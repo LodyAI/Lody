@@ -385,6 +385,10 @@ export class AppServerRuntime {
         if (!spawnEnv.LODY_PLATFORM) {
           spawnEnv.LODY_PLATFORM = this.checkLocalPlatform() ? 'local' : 'cloud'
         }
+        if (spawnEnv.LODY_CA_BUNDLE) {
+          // The engine's cloud sync reads extra roots from this variable only.
+          spawnEnv.LORO_STREAMS_EXTRA_CA_CERTS ??= spawnEnv.LODY_CA_BUNDLE
+        }
         const args = [
           'serve',
           '--host-secret-stdin',

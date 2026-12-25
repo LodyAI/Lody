@@ -17,9 +17,8 @@ use std::time::Duration;
 
 use lody_core::IntentKind;
 use lody_mobile_projection::roost_history::{
-    ProjectedRoostEntry, RawRoostTurn, RoostProjectionOptions,
-    is_valid_encrypted_proposal_outcome_update, preserves_immutable_encrypted_user_fields,
-    reconstruct_roost_entries_detailed_with_options,
+    ProjectedRoostEntry, RoostProjectionOptions, is_valid_encrypted_proposal_outcome_update,
+    preserves_immutable_encrypted_user_fields,
 };
 use lody_ports::{
     DataPlaneRoom, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
@@ -27,7 +26,7 @@ use lody_ports::{
 };
 use loro_repo_client::loro_repo_types::{
     BlockedDirection, ProtectFailureKind, RemoteHealthState, RepoError, RoomKey, RoomKind,
-    RoostQuery, WireValue,
+    RoomUploadFailureKind, RoostQuery, WireValue,
 };
 use loro_repo_client::{ClientError, Namespace, Observed, ReadMode, RoostHandle};
 use serde::Deserialize;
@@ -40,15 +39,19 @@ use self::projection::{
     select_turn_output, strip_mutable_user_turn_fields, validate_bounded_record,
     validate_roost_session_id, validate_workspace_id,
 };
-use super::access::SessionAccess;
+use super::access::{AuthorizedSession, SessionAccess};
 use super::{DesktopChannel, DesktopWindow, params, unsupported};
-use crate::error::map_client_err;
+use crate::error::{map_client_err, push_rooms};
 use crate::port::WorkspaceRolePolicy;
 use crate::rooms::{json_from_wire_value, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
-    McTurnKind, ensure_client_roost_index_caught_up, load_suppressed_turn_ids,
-    read_biz_entries_batch, read_perm_turn_ids_for_assistants, read_state_turn_ids_for_primaries,
-    resolve_authoritative_primary_turn_ids, scan_all_turn_entries, scan_turn_entries,
+    McTurnIndex, ensure_client_roost_index_caught_up, load_suppressed_turn_ids,
+    read_biz_entries_batch, resolve_authoritative_primary_turn_ids, scan_all_turn_entries,
+    scan_turn_entries,
+};
+use crate::roost_turns::{
+    RoostPrimary, authoritative_primaries, authoritative_turn_id, project_entries, read_entries,
+    read_entry_turns,
 };
 use crate::rpc::roost_ops::build_permission_response_envelope;
 use crate::rpc::roost_write::{
@@ -70,16 +73,7 @@ const PERMISSION_SCAN_PAGE_SIZE: usize = 40;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SessionTarget {
-    workspace_id: String,
-    session_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct ObserveParams {
-    workspace_id: String,
-    session_id: String,
     observation_id: String,
 }
 
@@ -95,8 +89,6 @@ enum PageDirection {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReadPageParams {
-    workspace_id: String,
-    session_id: String,
     direction: PageDirection,
     cursor: Option<String>,
     limit: usize,
@@ -105,16 +97,12 @@ struct ReadPageParams {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReadTurnsParams {
-    workspace_id: String,
-    session_id: String,
     turn_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CompareTurnOrderParams {
-    workspace_id: String,
-    session_id: String,
     left_turn_id: String,
     right_turn_id: String,
 }
@@ -122,24 +110,18 @@ struct CompareTurnOrderParams {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReadTurnOutputParams {
-    workspace_id: String,
-    session_id: String,
     user_turn_id: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UserTurnParams {
-    workspace_id: String,
-    session_id: String,
     entry: Value,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReplaceTurnParams {
-    workspace_id: String,
-    session_id: String,
     turn_id: String,
     turn: Value,
 }
@@ -147,8 +129,6 @@ struct ReplaceTurnParams {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RespondPermissionParams {
-    workspace_id: String,
-    session_id: String,
     request_id: String,
     outcome: Value,
     turn_id: Option<String>,
@@ -157,16 +137,12 @@ struct RespondPermissionParams {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ApplyHistoryActionParams {
-    workspace_id: String,
-    session_id: String,
     action: Value,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SyncParams {
-    workspace_id: String,
-    session_id: String,
     pull_only: Option<bool>,
     timeout_ms: Option<u64>,
 }
@@ -196,79 +172,41 @@ pub(super) async fn execute(
     };
 
     let (ws, sid) = extract_and_validate_target(&payload)?;
-    let doc_id = session_doc_id(&sid);
-    window.authorize_session(&ws, &doc_id, access).await?;
-    execute_authorized(window, action, payload).await
+    let session = window.authorize_roost_session(ws, sid, access).await?;
+    execute_authorized(window, &session, action, payload)
+        .await
+        .map_err(map_read_err)
 }
 
-/// Runs a Roost action after [`DesktopWindow::authorize_session`] has succeeded.
 async fn execute_authorized(
     window: &Arc<DesktopWindow>,
+    session: &AuthorizedSession,
     action: &str,
     payload: Value,
-) -> PortResult<Value> {
+) -> Result<Value, RoostReadError> {
     match action {
-        "roostObserve" => {
-            let input: ObserveParams = params(payload)?;
-            handle_observe(window, input).await
-        }
-        "roostReadPage" => {
-            let input: ReadPageParams = params(payload)?;
-            handle_read_page(window, input).await
-        }
-        "roostReadTurns" => {
-            let input: ReadTurnsParams = params(payload)?;
-            handle_read_turns(window, input).await
-        }
-        "roostReadSnapshot" => {
-            let input: SessionTarget = params(payload)?;
-            handle_read_snapshot(window, input).await
-        }
-        "roostReadMetadata" => {
-            let input: SessionTarget = params(payload)?;
-            handle_read_metadata(window, input).await
-        }
-        "roostCount" => {
-            let input: SessionTarget = params(payload)?;
-            handle_count(window, input).await
-        }
+        "roostObserve" => handle_observe(window, session, params(payload)?).await,
+        "roostReadPage" => handle_read_page(window, session, params(payload)?).await,
+        "roostReadTurns" => handle_read_turns(window, session, params(payload)?).await,
+        "roostReadSnapshot" => handle_read_snapshot(window, session).await,
+        "roostReadMetadata" => handle_read_metadata(window, session).await,
+        "roostCount" => handle_count(window, session).await,
         "roostCompareTurnOrder" => {
-            let input: CompareTurnOrderParams = params(payload)?;
-            handle_compare_turn_order(window, input).await
+            handle_compare_turn_order(window, session, params(payload)?).await
         }
-        "roostReadTurnOutput" => {
-            let input: ReadTurnOutputParams = params(payload)?;
-            handle_read_turn_output(window, input).await
-        }
-        "roostAcceptUserTurn" => {
-            let input: UserTurnParams = params(payload)?;
-            handle_accept_user_turn(window, input).await
-        }
-        "roostLookupUserTurn" => {
-            let input: UserTurnParams = params(payload)?;
-            handle_lookup_user_turn(window, input).await
-        }
-        "roostReplaceTurn" => {
-            let input: ReplaceTurnParams = params(payload)?;
-            handle_replace_turn(window, input).await
-        }
+        "roostReadTurnOutput" => handle_read_turn_output(window, session, params(payload)?).await,
+        "roostAcceptUserTurn" => handle_accept_user_turn(window, session, params(payload)?).await,
+        "roostLookupUserTurn" => handle_lookup_user_turn(window, session, params(payload)?).await,
+        "roostReplaceTurn" => handle_replace_turn(window, session, params(payload)?).await,
         "roostRespondPermission" => {
-            let input: RespondPermissionParams = params(payload)?;
-            handle_respond_permission(window, input).await
+            handle_respond_permission(window, session, params(payload)?).await
         }
         "roostApplyHistoryAction" => {
-            let input: ApplyHistoryActionParams = params(payload)?;
-            handle_apply_history_action(window, input).await
+            handle_apply_history_action(window, session, params(payload)?).await
         }
-        "roostSync" => {
-            let input: SyncParams = params(payload)?;
-            handle_sync(window, input).await
-        }
-        "roostSyncState" => {
-            let input: SessionTarget = params(payload)?;
-            handle_sync_state(window, input).await
-        }
-        _ => Err(unsupported(action)),
+        "roostSync" => handle_sync(window, session, params(payload)?).await,
+        "roostSyncState" => handle_sync_state(window, session).await,
+        _ => Err(unsupported(action).into()),
     }
 }
 
@@ -319,19 +257,107 @@ fn map_read_err(err: RoostReadError) -> PortError {
     }
 }
 
-async fn open_roost(
-    window: &DesktopWindow,
-    ws: &WorkspaceId,
-    sid: &SessionId,
-) -> PortResult<(Namespace, RoostHandle, bool)> {
+/// One chat whose Roost room exists locally.
+struct OpenRoost<'a> {
+    window: &'a DesktopWindow,
+    session: &'a AuthorizedSession,
+    ns: Namespace,
+    roost: RoostHandle,
+    encrypted: bool,
+}
+
+async fn open_roost<'a>(
+    window: &'a DesktopWindow,
+    session: &'a AuthorizedSession,
+) -> PortResult<OpenRoost<'a>> {
+    let ws = session.workspace_id();
     window.require_attached(ws)?;
     let runtime = window.runtime();
     check_not_halted(runtime, ws)?;
     let encrypted = workspace_encrypted(runtime, ws)?;
     let ns = runtime.open_namespace(ws).await?;
-    let roost = ns.roost(session_roost_id(ws, sid));
+    let roost = ns.roost(session_roost_id(ws, session.session_id()));
     ensure_roost_room(&roost).await?;
-    Ok((ns, roost, encrypted))
+    Ok(OpenRoost {
+        window,
+        session,
+        ns,
+        roost,
+        encrypted,
+    })
+}
+
+impl OpenRoost<'_> {
+    /// Brings the index up to the local turns. Every read of entries needs this first.
+    async fn catch_up(&self) -> Result<(), RoostReadError> {
+        ensure_client_roost_index_caught_up(&self.roost, self.encrypted).await?;
+        Ok(())
+    }
+
+    async fn projection_options(&self) -> Result<RoostProjectionOptions, RoostReadError> {
+        let local_owner_hex = load_roost_writer_identity(self.window.runtime())
+            .await
+            .ok()
+            .map(|(_, hex)| hex);
+        Ok(RoostProjectionOptions {
+            encrypted: self.encrypted,
+            local_owner_hex,
+            suppressed_turn_ids: load_suppressed_turn_ids(&self.roost).await?,
+            authoritative_primary_by_business_id: None,
+        })
+    }
+
+    async fn all_entries(&self) -> Result<Vec<Value>, RoostReadError> {
+        let opts = self.projection_options().await?;
+        let rows = scan_all_turn_entries(&self.roost).await?;
+        let primaries = authoritative_primaries(&self.roost, rows, &opts)
+            .await?
+            .into_iter()
+            .map(roost_primary)
+            .collect();
+        Ok(read_entries(&self.roost, primaries, &opts)
+            .await?
+            .into_iter()
+            .map(|p| p.entry)
+            .collect())
+    }
+
+    /// The entry `turn_id`, and whether its primary turn is sealed.
+    async fn entry_by_id(
+        &self,
+        turn_id: &str,
+    ) -> Result<Option<(ProjectedRoostEntry, bool)>, RoostReadError> {
+        let opts = self.projection_options().await?;
+        let Some(primary_tid) = authoritative_turn_id(&self.roost, turn_id, &opts).await? else {
+            return Ok(None);
+        };
+        let primary = RoostPrimary::new(primary_tid.clone(), Some(turn_id.to_string()))
+            .with_permissions(true);
+        let entries =
+            read_entry_turns(&self.roost, vec![primary], &opts.suppressed_turn_ids).await?;
+        let primary_sealed = entries
+            .iter()
+            .flat_map(|entry| &entry.turns)
+            .any(|turn| turn.turn_id == primary_tid && turn.sealed);
+        Ok(project_entries(entries, &opts)
+            .into_iter()
+            .next()
+            .map(|p| (p, primary_sealed)))
+    }
+
+    /// Tells other readers of this chat that this window changed it.
+    fn edited(&self) {
+        let session_id = self.session.session_id().0.clone();
+        self.window.edited(
+            self.session.workspace_id(),
+            DataPlaneRoom::RoostStream { session_id },
+        );
+    }
+}
+
+fn roost_primary((turn_id, info): (String, McTurnIndex)) -> RoostPrimary {
+    let is_assistant = info.role.as_deref() == Some("assistant");
+    RoostPrimary::new(turn_id, info.business_id).with_permissions(is_assistant)
 }
 
 async fn ensure_roost_room(roost: &RoostHandle) -> PortResult<()> {
@@ -362,11 +388,6 @@ async fn ensure_roost_room(roost: &RoostHandle) -> PortResult<()> {
     }
 }
 
-fn roost_edited(window: &DesktopWindow, ws: &WorkspaceId, sid: &SessionId) {
-    let session_id = sid.0.clone();
-    window.edited(ws, DataPlaneRoom::RoostStream { session_id });
-}
-
 /// A person sends messages only under their own name.
 async fn require_own_user_turn(
     window: &DesktopWindow,
@@ -383,129 +404,37 @@ async fn require_own_user_turn(
     ))
 }
 
-async fn optional_local_owner_hex(runtime: &LodyClientRuntime) -> Option<String> {
-    load_roost_writer_identity(runtime)
-        .await
-        .ok()
-        .map(|(_, hex)| hex)
-}
-
-async fn build_projection_opts(
-    runtime: &LodyClientRuntime,
-    roost: &RoostHandle,
-    encrypted: bool,
-    authoritative: Option<HashMap<String, String>>,
-) -> PortResult<RoostProjectionOptions> {
-    let suppressed_turn_ids = load_suppressed_turn_ids(roost)
-        .await
-        .map_err(map_read_err)?;
-    let local_owner_hex = optional_local_owner_hex(runtime).await;
-    Ok(RoostProjectionOptions {
-        encrypted,
-        local_owner_hex,
-        suppressed_turn_ids,
-        authoritative_primary_by_business_id: authoritative,
-    })
-}
-
-async fn hydrate_and_project_primaries(
-    runtime: &LodyClientRuntime,
-    roost: &RoostHandle,
-    encrypted: bool,
-    primary_entries: &[(String, Option<String>, Option<String>)],
-    authoritative: HashMap<String, String>,
-) -> PortResult<Vec<ProjectedRoostEntry>> {
-    if primary_entries.is_empty() {
-        return Ok(Vec::new());
-    }
-    let primary_tids: Vec<String> = primary_entries.iter().map(|(t, _, _)| t.clone()).collect();
-    let assistant_biz_ids: Vec<String> = primary_entries
-        .iter()
-        .filter(|(_, _, role)| role.as_deref() == Some("assistant"))
-        .filter_map(|(_, biz, _)| biz.clone())
-        .collect();
-
-    let mut fetch_ids: Vec<String> = primary_tids.clone();
-    let mut seen: HashSet<String> = primary_tids.iter().cloned().collect();
-
-    let state_map = read_state_turn_ids_for_primaries(roost, &primary_tids)
-        .await
-        .map_err(map_read_err)?;
-    for state_ids in state_map.into_values() {
-        for st in state_ids {
-            let lower = st.to_ascii_lowercase();
-            if seen.insert(lower.clone()) {
-                fetch_ids.push(lower);
-            }
-        }
-    }
-
-    if !assistant_biz_ids.is_empty() {
-        let perm_map = read_perm_turn_ids_for_assistants(roost, &assistant_biz_ids)
-            .await
-            .map_err(map_read_err)?;
-        for perm_ids in perm_map.into_values() {
-            for pm in perm_ids {
-                let lower = pm.to_ascii_lowercase();
-                if seen.insert(lower.clone()) {
-                    fetch_ids.push(lower);
-                }
-            }
-        }
-    }
-
-    let loaded = fetch_roost_turns_batch(roost, fetch_ids, ReadMode::LocalOnly)
-        .await
-        .map_err(map_read_err)?;
-    let mut raw_turns: Vec<RawRoostTurn> = loaded.into_values().collect();
-    raw_turns.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
-
-    let opts = build_projection_opts(runtime, roost, encrypted, Some(authoritative)).await?;
-    let (projected, _superseded) =
-        reconstruct_roost_entries_detailed_with_options(&raw_turns, &opts);
-    Ok(projected)
-}
-
 async fn decode_page_cursor(
-    runtime: &LodyClientRuntime,
     roost: &RoostHandle,
-    encrypted: bool,
-    cursor: &str,
-) -> PortResult<String> {
+    opts: &RoostProjectionOptions,
+    cursor: Option<&str>,
+) -> Result<String, RoostReadError> {
+    let cursor = cursor.ok_or_else(|| invalid_input("Roost history page cursor is required"))?;
     if is_hex_bytes(cursor, 16) {
         return Ok(cursor.to_ascii_lowercase());
     }
     if let Some(business_id) = cursor.strip_prefix("id:")
         && !business_id.is_empty()
+        && let Some(turn_id) = authoritative_turn_id(roost, business_id, opts).await?
     {
-        let opts = build_projection_opts(runtime, roost, encrypted, None).await?;
-        let biz_set = HashSet::from([business_id.to_string()]);
-        let empty = HashMap::new();
-        let resolved = resolve_authoritative_primary_turn_ids(roost, &biz_set, &empty, &opts)
-            .await
-            .map_err(map_read_err)?;
-        if let Some(tid) = resolved.authoritative.get(business_id) {
-            return Ok(tid.to_ascii_lowercase());
-        }
+        return Ok(turn_id);
     }
-    Err(invalid_input(
-        "Roost history page cursor is stale or unknown",
-    ))
+    Err(invalid_input("Roost history page cursor is stale or unknown").into())
 }
 
 // ---------------------------------------------------------------------------
 // 1. roostObserve
 // ---------------------------------------------------------------------------
 
-async fn handle_observe(window: &Arc<DesktopWindow>, input: ObserveParams) -> PortResult<Value> {
-    validate_workspace_id(&input.workspace_id)?;
-    validate_roost_session_id(&input.session_id)?;
+async fn handle_observe(
+    window: &Arc<DesktopWindow>,
+    session: &AuthorizedSession,
+    input: ObserveParams,
+) -> Result<Value, RoostReadError> {
     if input.observation_id.trim().is_empty() {
-        return Err(invalid_input("missing observationId"));
+        return Err(invalid_input("missing observationId").into());
     }
-    let ws = WorkspaceId(input.workspace_id);
-    let sid = SessionId(input.session_id);
-    let (_ns, roost, _encrypted) = open_roost(window, &ws, &sid).await?;
+    let OpenRoost { ns: _ns, roost, .. } = open_roost(window, session).await?;
 
     let mut obs = roost.observe(RoostQuery::Changes, true);
     let initial_cursor = match obs.next().await {
@@ -519,13 +448,15 @@ async fn handle_observe(window: &Arc<DesktopWindow>, input: ObserveParams) -> Po
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "native_roost_observation_invalidated",
-            ));
+            )
+            .into());
         }
     };
 
     let obs_id = input.observation_id;
     let win = Arc::clone(window);
-    let target = (ws.clone(), session_doc_id(&sid));
+    let ws = session.workspace_id().clone();
+    let target = (ws.clone(), session_doc_id(session.session_id()));
     let allowed = move |window: Arc<DesktopWindow>| {
         let (ws, doc_id) = target.clone();
         async move {
@@ -742,126 +673,43 @@ async fn classify_roost_events_since(
 // 2. roostReadPage
 // ---------------------------------------------------------------------------
 
-async fn handle_read_page(window: &Arc<DesktopWindow>, input: ReadPageParams) -> PortResult<Value> {
-    validate_workspace_id(&input.workspace_id)?;
-    validate_roost_session_id(&input.session_id)?;
+async fn handle_read_page(
+    window: &Arc<DesktopWindow>,
+    session: &AuthorizedSession,
+    input: ReadPageParams,
+) -> Result<Value, RoostReadError> {
     if input.limit == 0 || input.limit > SESSION_HISTORY_READ_MAX_PAGE {
-        return Err(invalid_input("Roost history page limit out of range"));
+        return Err(invalid_input("Roost history page limit out of range").into());
     }
-    let ws = WorkspaceId(input.workspace_id);
-    let sid = SessionId(input.session_id);
-    let (_ns, roost, encrypted) = open_roost(window, &ws, &sid).await?;
-    let runtime = window.runtime();
+    let open = open_roost(window, session).await?;
+    open.catch_up().await?;
+    let roost = &open.roost;
+    let opts = open.projection_options().await?;
 
-    let _meta = ensure_client_roost_index_caught_up(&roost, encrypted)
-        .await
-        .map_err(map_read_err)?;
-    let suppressed = load_suppressed_turn_ids(&roost)
-        .await
-        .map_err(map_read_err)?;
-    let proj_opts = build_projection_opts(runtime, &roost, encrypted, None).await?;
-
-    let (reverse, start_cursor) = match input.direction {
+    let cursor = input.cursor.as_deref();
+    let (reverse, mut scan_cursor) = match input.direction {
         PageDirection::Latest => (true, None),
-        PageDirection::Older => {
-            let raw = input
-                .cursor
-                .as_deref()
-                .ok_or_else(|| invalid_input("Roost history page cursor is required"))?;
-            (
-                true,
-                Some(decode_page_cursor(runtime, &roost, encrypted, raw).await?),
-            )
-        }
+        PageDirection::Older => (true, Some(decode_page_cursor(roost, &opts, cursor).await?)),
         PageDirection::Oldest => (false, None),
-        PageDirection::Newer => {
-            let raw = input
-                .cursor
-                .as_deref()
-                .ok_or_else(|| invalid_input("Roost history page cursor is required"))?;
-            (
-                false,
-                Some(decode_page_cursor(runtime, &roost, encrypted, raw).await?),
-            )
-        }
+        PageDirection::Newer => (false, Some(decode_page_cursor(roost, &opts, cursor).await?)),
     };
 
     let target = input.limit;
     let scan_batch = target
         .saturating_mul(2)
         .clamp(SCAN_BATCH_MIN, SCAN_BATCH_MAX);
-    let mut scan_cursor = start_cursor;
-    let mut kept: Vec<(String, Option<String>, Option<String>)> = Vec::with_capacity(target + 1);
-    let mut seen_biz: HashSet<String> = HashSet::new();
-    let mut authoritative_by_biz: HashMap<String, String> = HashMap::new();
-    let mut eliminated_biz: HashSet<String> = HashSet::new();
-    let mut superseded_tids: HashSet<String> = HashSet::new();
-    let empty_loaded = HashMap::new();
-
+    let mut kept: Vec<RoostPrimary> = Vec::with_capacity(target + 1);
     loop {
         let (rows, used_limit) =
-            scan_turn_entries(&roost, reverse, scan_batch, scan_cursor.as_deref())
-                .await
-                .map_err(map_read_err)?;
-        if rows.is_empty() {
-            break;
-        }
+            scan_turn_entries(roost, reverse, scan_batch, scan_cursor.as_deref()).await?;
         let exhausted = rows.len() < used_limit;
         let next_cursor = rows.last().map(|(tid, _)| tid.clone());
-
-        let mut page_biz: HashSet<String> = HashSet::new();
-        for (tid, info) in &rows {
-            if info.kind == McTurnKind::Primary
-                && !info.superseded
-                && !suppressed.contains(tid)
-                && let Some(ref biz) = info.business_id
-                && !authoritative_by_biz.contains_key(biz)
-                && !eliminated_biz.contains(biz)
-            {
-                page_biz.insert(biz.clone());
-            }
-        }
-        if !page_biz.is_empty() {
-            let resolved = resolve_authoritative_primary_turn_ids(
-                &roost,
-                &page_biz,
-                &empty_loaded,
-                &proj_opts,
-            )
-            .await
-            .map_err(map_read_err)?;
-            authoritative_by_biz.extend(resolved.authoritative);
-            superseded_tids.extend(resolved.superseded_turn_ids);
-            eliminated_biz.extend(resolved.eliminated_business_ids);
-        }
-
-        for (tid, info) in rows {
-            if info.kind != McTurnKind::Primary
-                || info.superseded
-                || suppressed.contains(&tid)
-                || superseded_tids.contains(&tid)
-            {
-                continue;
-            }
-            if let Some(ref biz) = info.business_id {
-                if eliminated_biz.contains(biz) {
-                    continue;
-                }
-                if let Some(auth_tid) = authoritative_by_biz.get(biz)
-                    && !auth_tid.eq_ignore_ascii_case(&tid)
-                {
-                    continue;
-                }
-                if !seen_biz.insert(biz.clone()) {
-                    continue;
-                }
-            }
-            kept.push((tid, info.business_id, info.role));
-            if kept.len() > target {
-                break;
-            }
-        }
-
+        kept.extend(
+            authoritative_primaries(roost, rows, &opts)
+                .await?
+                .into_iter()
+                .map(roost_primary),
+        );
         if kept.len() > target || exhausted || next_cursor == scan_cursor {
             break;
         }
@@ -874,12 +722,10 @@ async fn handle_read_page(window: &Arc<DesktopWindow>, input: ReadPageParams) ->
         kept.reverse();
     }
 
-    let oldest_turn_id = kept.first().map(|(tid, _, _)| tid.clone());
-    let newest_turn_id = kept.last().map(|(tid, _, _)| tid.clone());
+    let oldest_turn_id = kept.first().map(|p| p.turn_id.clone());
+    let newest_turn_id = kept.last().map(|p| p.turn_id.clone());
 
-    let projected =
-        hydrate_and_project_primaries(runtime, &roost, encrypted, &kept, authoritative_by_biz)
-            .await?;
+    let projected = read_entries(roost, kept, &opts).await?;
 
     let rows: Vec<Value> = projected
         .iter()
@@ -919,51 +765,28 @@ async fn handle_read_page(window: &Arc<DesktopWindow>, input: ReadPageParams) ->
 
 async fn handle_read_turns(
     window: &Arc<DesktopWindow>,
+    session: &AuthorizedSession,
     input: ReadTurnsParams,
-) -> PortResult<Value> {
-    validate_workspace_id(&input.workspace_id)?;
-    validate_roost_session_id(&input.session_id)?;
+) -> Result<Value, RoostReadError> {
     if input.turn_ids.len() > 256 {
-        return Err(invalid_input("too many turnIds"));
+        return Err(invalid_input("too many turnIds").into());
     }
     if input.turn_ids.is_empty() {
         return Ok(json!([]));
     }
-    let ws = WorkspaceId(input.workspace_id);
-    let sid = SessionId(input.session_id);
-    let (_ns, roost, encrypted) = open_roost(window, &ws, &sid).await?;
-    let runtime = window.runtime();
-
-    let _meta = ensure_client_roost_index_caught_up(&roost, encrypted)
-        .await
-        .map_err(map_read_err)?;
-    let proj_opts = build_projection_opts(runtime, &roost, encrypted, None).await?;
+    let open = open_roost(window, session).await?;
+    open.catch_up().await?;
+    let opts = open.projection_options().await?;
     let unique_ids: HashSet<String> = input.turn_ids.iter().cloned().collect();
-    let empty_loaded = HashMap::new();
     let resolved =
-        resolve_authoritative_primary_turn_ids(&roost, &unique_ids, &empty_loaded, &proj_opts)
-            .await
-            .map_err(map_read_err)?;
-
-    let primary_entries: Vec<(String, Option<String>, Option<String>)> = resolved
+        resolve_authoritative_primary_turn_ids(&open.roost, &unique_ids, &HashMap::new(), &opts)
+            .await?;
+    let primaries = resolved
         .authoritative
-        .iter()
-        .map(|(biz, tid)| {
-            (
-                tid.clone(),
-                Some(biz.clone()),
-                Some("assistant".to_string()),
-            )
-        })
+        .into_iter()
+        .map(|(biz, tid)| RoostPrimary::new(tid, Some(biz)).with_permissions(true))
         .collect();
-    let projected = hydrate_and_project_primaries(
-        runtime,
-        &roost,
-        encrypted,
-        &primary_entries,
-        resolved.authoritative,
-    )
-    .await?;
+    let projected = read_entries(&open.roost, primaries, &opts).await?;
 
     let by_id: HashMap<String, Value> = projected
         .into_iter()
@@ -993,230 +816,64 @@ async fn handle_read_turns(
 // 4-7. roostReadSnapshot, roostReadMetadata, roostCount, roostCompareTurnOrder, roostReadTurnOutput
 // ---------------------------------------------------------------------------
 
-async fn read_all_projected_entries(
+async fn read_all_entries(
     window: &DesktopWindow,
-    ws: &WorkspaceId,
-    sid: &SessionId,
-) -> PortResult<Vec<ProjectedRoostEntry>> {
-    let (_ns, roost, encrypted) = open_roost(window, ws, sid).await?;
-    let runtime = window.runtime();
-
-    let _meta = ensure_client_roost_index_caught_up(&roost, encrypted)
-        .await
-        .map_err(map_read_err)?;
-    let suppressed = load_suppressed_turn_ids(&roost)
-        .await
-        .map_err(map_read_err)?;
-    let all_turns = scan_all_turn_entries(&roost).await.map_err(map_read_err)?;
-    if all_turns.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let proj_opts = build_projection_opts(runtime, &roost, encrypted, None).await?;
-    let mut biz_ids: HashSet<String> = HashSet::new();
-    for (tid, info) in &all_turns {
-        if info.kind == McTurnKind::Primary
-            && !info.superseded
-            && !suppressed.contains(tid)
-            && let Some(ref biz) = info.business_id
-        {
-            biz_ids.insert(biz.clone());
-        }
-    }
-    let empty_loaded = HashMap::new();
-    let resolved =
-        resolve_authoritative_primary_turn_ids(&roost, &biz_ids, &empty_loaded, &proj_opts)
-            .await
-            .map_err(map_read_err)?;
-
-    let mut primaries: Vec<(String, Option<String>, Option<String>)> = Vec::new();
-    let mut seen_biz: HashSet<String> = HashSet::new();
-    for (tid, info) in all_turns {
-        if info.kind != McTurnKind::Primary
-            || info.superseded
-            || suppressed.contains(&tid)
-            || resolved.superseded_turn_ids.contains(&tid)
-        {
-            continue;
-        }
-        if let Some(ref biz) = info.business_id {
-            if resolved.eliminated_business_ids.contains(biz) {
-                continue;
-            }
-            if let Some(auth_tid) = resolved.authoritative.get(biz)
-                && !auth_tid.eq_ignore_ascii_case(&tid)
-            {
-                continue;
-            }
-            if !seen_biz.insert(biz.clone()) {
-                continue;
-            }
-        }
-        primaries.push((tid, info.business_id, info.role));
-    }
-
-    hydrate_and_project_primaries(
-        runtime,
-        &roost,
-        encrypted,
-        &primaries,
-        resolved.authoritative,
-    )
-    .await
+    session: &AuthorizedSession,
+) -> Result<Vec<Value>, RoostReadError> {
+    let open = open_roost(window, session).await?;
+    open.catch_up().await?;
+    open.all_entries().await
 }
 
 async fn handle_read_snapshot(
     window: &Arc<DesktopWindow>,
-    input: SessionTarget,
-) -> PortResult<Value> {
-    validate_workspace_id(&input.workspace_id)?;
-    validate_roost_session_id(&input.session_id)?;
-    let ws = WorkspaceId(input.workspace_id);
-    let sid = SessionId(input.session_id);
-    let projected = read_all_projected_entries(window, &ws, &sid).await?;
-    Ok(Value::Array(
-        projected.into_iter().map(|p| p.entry).collect(),
-    ))
+    session: &AuthorizedSession,
+) -> Result<Value, RoostReadError> {
+    Ok(Value::Array(read_all_entries(window, session).await?))
 }
 
 async fn handle_read_metadata(
     window: &Arc<DesktopWindow>,
-    input: SessionTarget,
-) -> PortResult<Value> {
-    validate_workspace_id(&input.workspace_id)?;
-    validate_roost_session_id(&input.session_id)?;
-    let ws = WorkspaceId(input.workspace_id);
-    let sid = SessionId(input.session_id);
-    let projected = read_all_projected_entries(window, &ws, &sid).await?;
-    let entries: Vec<Value> = projected.into_iter().map(|p| p.entry).collect();
+    session: &AuthorizedSession,
+) -> Result<Value, RoostReadError> {
+    let entries = read_all_entries(window, session).await?;
     Ok(Value::Array(build_history_metadata(&entries)))
 }
 
-async fn handle_count(window: &Arc<DesktopWindow>, input: SessionTarget) -> PortResult<Value> {
-    validate_workspace_id(&input.workspace_id)?;
-    validate_roost_session_id(&input.session_id)?;
-    let ws = WorkspaceId(input.workspace_id);
-    let sid = SessionId(input.session_id);
-    let (_ns, roost, encrypted) = open_roost(window, &ws, &sid).await?;
-    let runtime = window.runtime();
-
-    let _meta = ensure_client_roost_index_caught_up(&roost, encrypted)
-        .await
-        .map_err(map_read_err)?;
-    let suppressed = load_suppressed_turn_ids(&roost)
-        .await
-        .map_err(map_read_err)?;
-    let all_turns = scan_all_turn_entries(&roost).await.map_err(map_read_err)?;
-    if all_turns.is_empty() {
-        return Ok(json!(0));
-    }
-
-    let proj_opts = build_projection_opts(runtime, &roost, encrypted, None).await?;
-    let mut biz_ids: HashSet<String> = HashSet::new();
-    for (tid, info) in &all_turns {
-        if info.kind == McTurnKind::Primary
-            && !info.superseded
-            && !suppressed.contains(tid)
-            && let Some(ref biz) = info.business_id
-        {
-            biz_ids.insert(biz.clone());
-        }
-    }
-    let empty_loaded = HashMap::new();
-    let resolved =
-        resolve_authoritative_primary_turn_ids(&roost, &biz_ids, &empty_loaded, &proj_opts)
-            .await
-            .map_err(map_read_err)?;
-
-    let mut count = 0usize;
-    let mut seen_biz: HashSet<String> = HashSet::new();
-    for (tid, info) in all_turns {
-        if info.kind != McTurnKind::Primary
-            || info.superseded
-            || suppressed.contains(&tid)
-            || resolved.superseded_turn_ids.contains(&tid)
-        {
-            continue;
-        }
-        if let Some(biz) = info.business_id {
-            if resolved.eliminated_business_ids.contains(&biz) {
-                continue;
-            }
-            if let Some(auth_tid) = resolved.authoritative.get(&biz)
-                && !auth_tid.eq_ignore_ascii_case(&tid)
-            {
-                continue;
-            }
-            if !seen_biz.insert(biz) {
-                continue;
-            }
-        }
-        count = count.saturating_add(1);
-    }
-    Ok(json!(count))
+async fn handle_count(
+    window: &Arc<DesktopWindow>,
+    session: &AuthorizedSession,
+) -> Result<Value, RoostReadError> {
+    let open = open_roost(window, session).await?;
+    open.catch_up().await?;
+    let opts = open.projection_options().await?;
+    let rows = scan_all_turn_entries(&open.roost).await?;
+    let primaries = authoritative_primaries(&open.roost, rows, &opts).await?;
+    Ok(json!(primaries.len()))
 }
 
 async fn handle_compare_turn_order(
     window: &Arc<DesktopWindow>,
+    session: &AuthorizedSession,
     input: CompareTurnOrderParams,
-) -> PortResult<Value> {
-    validate_workspace_id(&input.workspace_id)?;
-    validate_roost_session_id(&input.session_id)?;
-    let ws = WorkspaceId(input.workspace_id);
-    let sid = SessionId(input.session_id);
-    let (_ns, roost, encrypted) = open_roost(window, &ws, &sid).await?;
-    let runtime = window.runtime();
-
-    let _meta = ensure_client_roost_index_caught_up(&roost, encrypted)
-        .await
-        .map_err(map_read_err)?;
-    let proj_opts = build_projection_opts(runtime, &roost, encrypted, None).await?;
-    let empty_loaded = HashMap::new();
-
-    if input.left_turn_id == input.right_turn_id {
-        let biz_set = HashSet::from([input.left_turn_id.clone()]);
-        let resolved =
-            resolve_authoritative_primary_turn_ids(&roost, &biz_set, &empty_loaded, &proj_opts)
-                .await
-                .map_err(map_read_err)?;
-        return Ok(
-            if resolved.authoritative.contains_key(&input.left_turn_id) {
-                json!(0)
-            } else {
-                Value::Null
-            },
-        );
-    }
-
-    let biz_set = HashSet::from([input.left_turn_id.clone(), input.right_turn_id.clone()]);
-    let resolved =
-        resolve_authoritative_primary_turn_ids(&roost, &biz_set, &empty_loaded, &proj_opts)
-            .await
-            .map_err(map_read_err)?;
-    let Some(left) = resolved.authoritative.get(&input.left_turn_id) else {
-        return Ok(Value::Null);
-    };
-    let Some(right) = resolved.authoritative.get(&input.right_turn_id) else {
-        return Ok(Value::Null);
-    };
-    let cmp = match left.cmp(right) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    };
-    Ok(json!(cmp))
+) -> Result<Value, RoostReadError> {
+    let open = open_roost(window, session).await?;
+    open.catch_up().await?;
+    let opts = open.projection_options().await?;
+    let left = authoritative_turn_id(&open.roost, &input.left_turn_id, &opts).await?;
+    let right = authoritative_turn_id(&open.roost, &input.right_turn_id, &opts).await?;
+    Ok(match (left, right) {
+        (Some(left), Some(right)) => json!(left.cmp(&right) as i8),
+        _ => Value::Null,
+    })
 }
 
 async fn handle_read_turn_output(
     window: &Arc<DesktopWindow>,
+    session: &AuthorizedSession,
     input: ReadTurnOutputParams,
-) -> PortResult<Value> {
-    validate_workspace_id(&input.workspace_id)?;
-    validate_roost_session_id(&input.session_id)?;
-    let ws = WorkspaceId(input.workspace_id);
-    let sid = SessionId(input.session_id);
-    let projected = read_all_projected_entries(window, &ws, &sid).await?;
-    let entries: Vec<Value> = projected.into_iter().map(|p| p.entry).collect();
+) -> Result<Value, RoostReadError> {
+    let entries = read_all_entries(window, session).await?;
     Ok(Value::Array(select_turn_output(
         &entries,
         &input.user_turn_id,
@@ -1234,15 +891,12 @@ enum PrimaryMatch {
 }
 
 async fn find_matching_primary_segment(
-    runtime: &LodyClientRuntime,
-    roost: &RoostHandle,
-    encrypted: bool,
+    open: &OpenRoost<'_>,
     business_id: &str,
     entry: &Value,
-) -> PortResult<PrimaryMatch> {
-    let biz_map = read_biz_entries_batch(roost, &[business_id.to_string()])
-        .await
-        .map_err(map_read_err)?;
+) -> Result<PrimaryMatch, RoostReadError> {
+    let roost = &open.roost;
+    let biz_map = read_biz_entries_batch(roost, &[business_id.to_string()]).await?;
     let Some(biz_idx) = biz_map.get(business_id) else {
         return Ok(PrimaryMatch::NotFound);
     };
@@ -1257,8 +911,7 @@ async fn find_matching_primary_segment(
         .collect();
     let loaded =
         fetch_roost_turns_batch(roost, biz_idx.primary_turn_ids.clone(), ReadMode::LocalOnly)
-            .await
-            .map_err(map_read_err)?;
+            .await?;
 
     let mut fallback_matched = false;
     for tid in biz_idx.primary_turn_ids.iter().rev() {
@@ -1276,11 +929,10 @@ async fn find_matching_primary_segment(
     }
 
     if fallback_matched {
-        let proj_opts = build_projection_opts(runtime, roost, encrypted, None).await?;
+        let opts = open.projection_options().await?;
         let biz_set = HashSet::from([business_id.to_string()]);
-        let resolved = resolve_authoritative_primary_turn_ids(roost, &biz_set, &loaded, &proj_opts)
-            .await
-            .map_err(map_read_err)?;
+        let resolved =
+            resolve_authoritative_primary_turn_ids(roost, &biz_set, &loaded, &opts).await?;
         let same_input = resolved
             .authoritative
             .get(business_id)
@@ -1303,10 +955,9 @@ async fn find_matching_primary_segment(
 
 async fn handle_accept_user_turn(
     window: &Arc<DesktopWindow>,
+    session: &AuthorizedSession,
     input: UserTurnParams,
-) -> PortResult<Value> {
-    validate_workspace_id(&input.workspace_id)?;
-    validate_roost_session_id(&input.session_id)?;
+) -> Result<Value, RoostReadError> {
     validate_bounded_record(&input.entry, "roost user turn")?;
 
     let entry = &input.entry;
@@ -1320,32 +971,24 @@ async fn handle_accept_user_turn(
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
     let (Some(turn_id), true, true) = (turn_id, role_ok, ts_ok) else {
-        return Err(invalid_input(
-            "Native Roost direct write requires a valid user turn",
-        ));
+        return Err(invalid_input("Native Roost direct write requires a valid user turn").into());
     };
-    let ws = WorkspaceId(input.workspace_id);
-    require_own_user_turn(window, &ws, entry).await?;
+    require_own_user_turn(window, session.workspace_id(), entry).await?;
 
-    let sid = SessionId(input.session_id);
-    let (ns, roost, encrypted) = open_roost(window, &ws, &sid).await?;
-    let runtime = window.runtime();
+    let open = open_roost(window, session).await?;
 
-    if encrypted && !has_valid_e2ee_intent(entry, IntentKind::MemberMessage) {
-        return Err(invalid_input(
-            "Encrypted user turn requires a signed e2eeIntent",
-        ));
+    if open.encrypted && !has_valid_e2ee_intent(entry, IntentKind::MemberMessage) {
+        return Err(invalid_input("Encrypted user turn requires a signed e2eeIntent").into());
     }
 
-    let _meta = ensure_client_roost_index_caught_up(&roost, encrypted)
-        .await
-        .map_err(map_read_err)?;
-    match find_matching_primary_segment(runtime, &roost, encrypted, turn_id, entry).await? {
+    open.catch_up().await?;
+    match find_matching_primary_segment(&open, turn_id, entry).await? {
         PrimaryMatch::Conflict => {
             return Err(PortError::new(
                 PortErrorKind::Conflict,
                 "native_roost_conflict: User turn identity conflict",
-            ));
+            )
+            .into());
         }
         PrimaryMatch::Matched { active } => {
             return Ok(json!({ "turnId": turn_id, "active": active }));
@@ -1353,37 +996,46 @@ async fn handle_accept_user_turn(
         PrimaryMatch::NotFound => {}
     }
 
-    let (owner_b64, _owner_hex) = load_roost_writer_identity(runtime).await?;
+    let (owner_b64, _owner_hex) = load_roost_writer_identity(window.runtime()).await?;
     let envelope = build_lody_message_envelope(turn_id, "primary", entry);
     let key_b64 = roost_binding_key_b64("message", turn_id, "primary");
 
-    match atomic_write_and_seal_roost_turn(&ns, &ws, &sid, &owner_b64, &key_b64, &envelope).await {
+    match atomic_write_and_seal_roost_turn(
+        &open.ns,
+        session.workspace_id(),
+        session.session_id(),
+        &owner_b64,
+        &key_b64,
+        &envelope,
+    )
+    .await
+    {
         Ok(_) => {
-            roost_edited(window, &ws, &sid);
+            open.edited();
             Ok(json!({ "turnId": turn_id, "active": true }))
         }
         Err(err) if err.kind == PortErrorKind::Conflict => {
-            drop(ensure_client_roost_index_caught_up(&roost, encrypted).await);
+            drop(open.catch_up().await);
             if let Ok(PrimaryMatch::Matched { active }) =
-                find_matching_primary_segment(runtime, &roost, encrypted, turn_id, entry).await
+                find_matching_primary_segment(&open, turn_id, entry).await
             {
                 return Ok(json!({ "turnId": turn_id, "active": active }));
             }
             Err(PortError::new(
                 PortErrorKind::Conflict,
                 format!("native_roost_conflict: {}", err.message),
-            ))
+            )
+            .into())
         }
-        Err(err) => Err(err),
+        Err(err) => Err(err.into()),
     }
 }
 
 async fn handle_lookup_user_turn(
     window: &Arc<DesktopWindow>,
+    session: &AuthorizedSession,
     input: UserTurnParams,
-) -> PortResult<Value> {
-    validate_workspace_id(&input.workspace_id)?;
-    validate_roost_session_id(&input.session_id)?;
+) -> Result<Value, RoostReadError> {
     validate_bounded_record(&input.entry, "roost user turn")?;
 
     let entry = &input.entry;
@@ -1393,26 +1045,24 @@ async fn handle_lookup_user_turn(
         .filter(|s| !s.trim().is_empty() && s.trim() == *s)
         .ok_or_else(|| invalid_input("Native Roost lookup requires a valid user turn"))?;
 
-    let ws = WorkspaceId(input.workspace_id);
-    let sid = SessionId(input.session_id);
-    let (ns, roost, encrypted) = open_roost(window, &ws, &sid).await?;
-    let runtime = window.runtime();
+    let open = open_roost(window, session).await?;
 
-    let has_remote = runtime.namespace_has_remote(&ws);
-    let pulled = if has_remote {
-        sync_roost_room_bounded(runtime, &ns, &ws, &sid, true, LOOKUP_PULL_TIMEOUT_MS).await
-    } else {
-        true
-    };
+    let pulled = sync_roost_room_bounded(
+        window.runtime(),
+        &open.ns,
+        session,
+        true,
+        LOOKUP_PULL_TIMEOUT_MS,
+    )
+    .await;
 
-    let _meta = ensure_client_roost_index_caught_up(&roost, encrypted)
-        .await
-        .map_err(map_read_err)?;
-    match find_matching_primary_segment(runtime, &roost, encrypted, turn_id, entry).await? {
+    open.catch_up().await?;
+    match find_matching_primary_segment(&open, turn_id, entry).await? {
         PrimaryMatch::Conflict => Err(PortError::new(
             PortErrorKind::Conflict,
             "native_roost_conflict: User turn identity conflict",
-        )),
+        )
+        .into()),
         PrimaryMatch::Matched { active } => Ok(json!({
             "status": "accepted",
             "turnId": turn_id,
@@ -1423,7 +1073,8 @@ async fn handle_lookup_user_turn(
                 return Err(PortError::new(
                     PortErrorKind::Unavailable,
                     "native_roost_transport_unavailable",
-                ));
+                )
+                .into());
             }
             Ok(json!({ "status": "unobserved" }))
         }
@@ -1434,135 +1085,53 @@ async fn handle_lookup_user_turn(
 // 10. roostReplaceTurn
 // ---------------------------------------------------------------------------
 
-async fn load_projected_turn_by_id(
-    runtime: &LodyClientRuntime,
-    roost: &RoostHandle,
-    encrypted: bool,
-    turn_id: &str,
-) -> PortResult<Option<(ProjectedRoostEntry, bool)>> {
-    let proj_opts = build_projection_opts(runtime, roost, encrypted, None).await?;
-    let biz_set = HashSet::from([turn_id.to_string()]);
-    let empty_loaded = HashMap::new();
-    let resolved =
-        resolve_authoritative_primary_turn_ids(roost, &biz_set, &empty_loaded, &proj_opts)
-            .await
-            .map_err(map_read_err)?;
-    let Some(primary_tid) = resolved.authoritative.get(turn_id).cloned() else {
-        return Ok(None);
-    };
-
-    let mut fetch_ids = vec![primary_tid.clone()];
-    let mut seen: HashSet<String> = HashSet::from([primary_tid.clone()]);
-    let state_map = read_state_turn_ids_for_primaries(roost, std::slice::from_ref(&primary_tid))
-        .await
-        .map_err(map_read_err)?;
-    for ids in state_map.into_values() {
-        for id in ids {
-            let lower = id.to_ascii_lowercase();
-            if seen.insert(lower.clone()) {
-                fetch_ids.push(lower);
-            }
-        }
-    }
-    let perm_map = read_perm_turn_ids_for_assistants(roost, &[turn_id.to_string()])
-        .await
-        .map_err(map_read_err)?;
-    for ids in perm_map.into_values() {
-        for id in ids {
-            let lower = id.to_ascii_lowercase();
-            if seen.insert(lower.clone()) {
-                fetch_ids.push(lower);
-            }
-        }
-    }
-
-    let loaded = fetch_roost_turns_batch(roost, fetch_ids, ReadMode::LocalOnly)
-        .await
-        .map_err(map_read_err)?;
-    let primary_sealed = loaded.get(&primary_tid).is_some_and(|t| t.sealed);
-    let mut raw_turns: Vec<RawRoostTurn> = loaded.into_values().collect();
-    raw_turns.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
-
-    let opts =
-        build_projection_opts(runtime, roost, encrypted, Some(resolved.authoritative)).await?;
-    let (projected, _) = reconstruct_roost_entries_detailed_with_options(&raw_turns, &opts);
-    Ok(projected
-        .into_iter()
-        .find(|p| p.primary_turn_id.eq_ignore_ascii_case(&primary_tid))
-        .map(|p| (p, primary_sealed)))
-}
-
-struct RoostWriteCtx<'a> {
-    runtime: &'a LodyClientRuntime,
-    ns: &'a Namespace,
-    roost: &'a RoostHandle,
-    ws: &'a WorkspaceId,
-    sid: &'a SessionId,
-    encrypted: bool,
-}
-
 async fn replace_turn_inner(
-    ctx: &RoostWriteCtx<'_>,
+    open: &OpenRoost<'_>,
     turn_id: &str,
     turn: &Value,
-) -> PortResult<()> {
-    let RoostWriteCtx {
-        runtime,
-        ns,
-        roost,
-        ws,
-        sid,
-        encrypted,
-    } = *ctx;
+) -> Result<(), RoostReadError> {
     validate_bounded_record(turn, "roost turn replacement")?;
     if turn.get("id").and_then(Value::as_str) != Some(turn_id) {
-        return Err(invalid_input(format!(
-            "Cannot change Roost turn id {turn_id}"
-        )));
+        return Err(invalid_input(format!("Cannot change Roost turn id {turn_id}")).into());
     }
     if turn.get("timestamp").and_then(Value::as_str).is_none() {
-        return Err(invalid_input(format!(
-            "Roost turn {turn_id} must include a timestamp"
-        )));
+        return Err(invalid_input(format!("Roost turn {turn_id} must include a timestamp")).into());
     }
 
-    let _meta = ensure_client_roost_index_caught_up(roost, encrypted)
-        .await
-        .map_err(map_read_err)?;
-    let Some((existing, primary_sealed)) =
-        load_projected_turn_by_id(runtime, roost, encrypted, turn_id).await?
-    else {
+    open.catch_up().await?;
+    let Some((existing, primary_sealed)) = open.entry_by_id(turn_id).await? else {
         return Err(PortError::new(
             PortErrorKind::NotFound,
             format!("Roost turn {turn_id} not found"),
-        ));
+        )
+        .into());
     };
 
     let existing_role = existing.entry.get("role").and_then(Value::as_str);
     let next_role = turn.get("role").and_then(Value::as_str);
     if existing_role != next_role {
-        return Err(invalid_input(format!(
-            "Cannot change Roost turn role for {turn_id}"
-        )));
+        return Err(invalid_input(format!("Cannot change Roost turn role for {turn_id}")).into());
     }
 
-    let (owner_b64, owner_hex) = load_roost_writer_identity(runtime).await?;
+    let (owner_b64, owner_hex) = load_roost_writer_identity(open.window.runtime()).await?;
     let is_own_primary = existing.primary_owner_hex.eq_ignore_ascii_case(&owner_hex);
     if !primary_sealed && !is_own_primary {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             format!("Cannot replace unsealed foreign Roost turn {turn_id}"),
-        ));
+        )
+        .into());
     }
 
-    if encrypted {
+    if open.encrypted {
         match next_role {
             Some("assistant") => {
                 if !is_own_primary {
                     return Err(PortError::new(
                         PortErrorKind::Forbidden,
                         format!("Cannot replace foreign encrypted assistant Roost turn {turn_id}"),
-                    ));
+                    )
+                    .into());
                 }
             }
             Some("user") => {
@@ -1570,13 +1139,15 @@ async fn replace_turn_inner(
                     return Err(PortError::new(
                         PortErrorKind::Forbidden,
                         format!("Cannot replace foreign encrypted user Roost turn {turn_id}"),
-                    ));
+                    )
+                    .into());
                 }
                 if !preserves_immutable_encrypted_user_fields(&existing.primary_entry, turn) {
                     return Err(PortError::new(
                         PortErrorKind::Forbidden,
                         format!("Cannot modify immutable encrypted user fields for {turn_id}"),
-                    ));
+                    )
+                    .into());
                 }
             }
             Some("system") => {
@@ -1586,7 +1157,8 @@ async fn replace_turn_inner(
                     return Err(PortError::new(
                         PortErrorKind::Forbidden,
                         format!("Cannot modify immutable encrypted system fields for {turn_id}"),
-                    ));
+                    )
+                    .into());
                 }
             }
             _ => {
@@ -1594,7 +1166,8 @@ async fn replace_turn_inner(
                     return Err(PortError::new(
                         PortErrorKind::Forbidden,
                         format!("Cannot replace foreign encrypted Roost turn {turn_id}"),
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -1610,37 +1183,26 @@ async fn replace_turn_inner(
     let envelope = build_lody_message_envelope(turn_id, &segment_id, turn);
     let key_b64 = roost_binding_key_b64("message", turn_id, &segment_id);
     atomic_write_and_seal_roost_turn_with_parents(
-        ns,
-        ws,
-        sid,
+        &open.ns,
+        open.session.workspace_id(),
+        open.session.session_id(),
         &owner_b64,
         &key_b64,
         &envelope,
         Vec::new(),
     )
     .await?;
+    open.edited();
     Ok(())
 }
 
 async fn handle_replace_turn(
     window: &Arc<DesktopWindow>,
+    session: &AuthorizedSession,
     input: ReplaceTurnParams,
-) -> PortResult<Value> {
-    validate_workspace_id(&input.workspace_id)?;
-    validate_roost_session_id(&input.session_id)?;
-    let ws = WorkspaceId(input.workspace_id);
-    let sid = SessionId(input.session_id);
-    let (ns, roost, encrypted) = open_roost(window, &ws, &sid).await?;
-    let ctx = RoostWriteCtx {
-        runtime: window.runtime(),
-        ns: &ns,
-        roost: &roost,
-        ws: &ws,
-        sid: &sid,
-        encrypted,
-    };
-    replace_turn_inner(&ctx, &input.turn_id, &input.turn).await?;
-    roost_edited(window, &ws, &sid);
+) -> Result<Value, RoostReadError> {
+    let open = open_roost(window, session).await?;
+    replace_turn_inner(&open, &input.turn_id, &input.turn).await?;
     Ok(Value::Null)
 }
 
@@ -1679,124 +1241,67 @@ fn has_permission_request(entry: &Value, request_id: &str) -> bool {
 
 async fn handle_respond_permission(
     window: &Arc<DesktopWindow>,
+    session: &AuthorizedSession,
     input: RespondPermissionParams,
-) -> PortResult<Value> {
-    validate_workspace_id(&input.workspace_id)?;
-    validate_roost_session_id(&input.session_id)?;
+) -> Result<Value, RoostReadError> {
     if input.request_id.trim().is_empty() {
         return Ok(Value::Bool(false));
     }
     validate_bounded_record(&input.outcome, "permission outcome")?;
     if !is_valid_permission_outcome(&input.outcome) {
-        return Err(invalid_input("Invalid permission outcome"));
+        return Err(invalid_input("Invalid permission outcome").into());
     }
 
-    let ws = WorkspaceId(input.workspace_id);
-    let sid = SessionId(input.session_id);
-    let (ns, roost, encrypted) = open_roost(window, &ws, &sid).await?;
-    let runtime = window.runtime();
+    let open = open_roost(window, session).await?;
 
-    if encrypted && !has_valid_e2ee_intent(&input.outcome, IntentKind::PermissionResponse) {
-        return Err(invalid_input(
-            "Encrypted permission response requires a signed e2eeIntent",
-        ));
+    if open.encrypted && !has_valid_e2ee_intent(&input.outcome, IntentKind::PermissionResponse) {
+        return Err(
+            invalid_input("Encrypted permission response requires a signed e2eeIntent").into(),
+        );
     }
 
-    let _meta = ensure_client_roost_index_caught_up(&roost, encrypted)
-        .await
-        .map_err(map_read_err)?;
+    open.catch_up().await?;
 
     let mut target_entry: Option<(String, Value)> = None;
     if let Some(ref turn_id) = input.turn_id {
-        if let Some((projected, _)) =
-            load_projected_turn_by_id(runtime, &roost, encrypted, turn_id).await?
+        if let Some((projected, _)) = open.entry_by_id(turn_id).await?
             && projected.entry.get("role").and_then(Value::as_str) == Some("assistant")
         {
             target_entry = Some((turn_id.clone(), projected.entry));
         }
     } else {
-        let suppressed = load_suppressed_turn_ids(&roost)
-            .await
-            .map_err(map_read_err)?;
-        let proj_opts = build_projection_opts(runtime, &roost, encrypted, None).await?;
-        let empty_loaded = HashMap::new();
+        let opts = open.projection_options().await?;
         let mut cursor: Option<String> = None;
 
         'scan: loop {
-            let (rows, used_limit) =
-                scan_turn_entries(&roost, true, PERMISSION_SCAN_PAGE_SIZE, cursor.as_deref())
-                    .await
-                    .map_err(map_read_err)?;
-            if rows.is_empty() {
-                break;
-            }
+            let (mut rows, used_limit) = scan_turn_entries(
+                &open.roost,
+                true,
+                PERMISSION_SCAN_PAGE_SIZE,
+                cursor.as_deref(),
+            )
+            .await?;
             let exhausted = rows.len() < used_limit;
             let next_cursor = rows.last().map(|(tid, _)| tid.clone());
 
-            let mut page_biz: HashSet<String> = HashSet::new();
-            let mut candidates: Vec<(String, Option<String>, Option<String>)> = Vec::new();
-            for (tid, info) in rows {
-                if info.kind == McTurnKind::Primary
-                    && !info.superseded
-                    && !suppressed.contains(&tid)
-                    && info.role.as_deref() == Some("assistant")
-                {
-                    if let Some(ref biz) = info.business_id {
-                        page_biz.insert(biz.clone());
-                    }
-                    candidates.push((tid, info.business_id, info.role));
-                }
-            }
-
-            if !candidates.is_empty() {
-                let resolved = resolve_authoritative_primary_turn_ids(
-                    &roost,
-                    &page_biz,
-                    &empty_loaded,
-                    &proj_opts,
-                )
-                .await
-                .map_err(map_read_err)?;
-                let filtered: Vec<(String, Option<String>, Option<String>)> = candidates
-                    .into_iter()
-                    .filter(|(tid, biz, _)| {
-                        if resolved.superseded_turn_ids.contains(tid) {
-                            return false;
-                        }
-                        if let Some(b) = biz {
-                            if resolved.eliminated_business_ids.contains(b) {
-                                return false;
-                            }
-                            if let Some(auth) = resolved.authoritative.get(b)
-                                && !auth.eq_ignore_ascii_case(tid)
-                            {
-                                return false;
-                            }
-                        }
-                        true
+            rows.retain(|(_, info)| info.role.as_deref() == Some("assistant"));
+            let primaries = authoritative_primaries(&open.roost, rows, &opts)
+                .await?
+                .into_iter()
+                .map(roost_primary)
+                .collect();
+            let projected = read_entries(&open.roost, primaries, &opts).await?;
+            for item in projected.into_iter().rev() {
+                if has_permission_request(&item.entry, &input.request_id)
+                    && let Some(id) = item.business_id.or_else(|| {
+                        item.entry
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
                     })
-                    .collect();
-
-                let projected = hydrate_and_project_primaries(
-                    runtime,
-                    &roost,
-                    encrypted,
-                    &filtered,
-                    resolved.authoritative,
-                )
-                .await?;
-                for item in projected.into_iter().rev() {
-                    if has_permission_request(&item.entry, &input.request_id)
-                        && let Some(id) = item.business_id.or_else(|| {
-                            item.entry
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned)
-                        })
-                    {
-                        target_entry = Some((id, item.entry));
-                        break 'scan;
-                    }
+                {
+                    target_entry = Some((id, item.entry));
+                    break 'scan;
                 }
             }
 
@@ -1814,7 +1319,7 @@ async fn handle_respond_permission(
         return Ok(Value::Bool(false));
     }
 
-    let (owner_b64, owner_hex) = load_roost_writer_identity(runtime).await?;
+    let (owner_b64, owner_hex) = load_roost_writer_identity(window.runtime()).await?;
     let segment_id = format!("response:{}", owner_hex.to_ascii_lowercase());
     let envelope = build_permission_response_envelope(
         &input.request_id,
@@ -1824,16 +1329,16 @@ async fn handle_respond_permission(
     );
     let key_b64 = roost_binding_key_b64("permission_response", &input.request_id, &segment_id);
     atomic_write_and_seal_roost_turn_with_parents(
-        &ns,
-        &ws,
-        &sid,
+        &open.ns,
+        open.session.workspace_id(),
+        open.session.session_id(),
         &owner_b64,
         &key_b64,
         &envelope,
         Vec::new(),
     )
     .await?;
-    roost_edited(window, &ws, &sid);
+    open.edited();
     Ok(Value::Bool(true))
 }
 
@@ -1843,10 +1348,9 @@ async fn handle_respond_permission(
 
 async fn handle_apply_history_action(
     window: &Arc<DesktopWindow>,
+    session: &AuthorizedSession,
     input: ApplyHistoryActionParams,
-) -> PortResult<Value> {
-    validate_workspace_id(&input.workspace_id)?;
-    validate_roost_session_id(&input.session_id)?;
+) -> Result<Value, RoostReadError> {
     validate_bounded_record(&input.action, "roost history action")?;
 
     let action_obj = input
@@ -1858,14 +1362,9 @@ async fn handle_apply_history_action(
         .and_then(Value::as_str)
         .ok_or_else(|| invalid_input("history action requires kind"))?;
 
-    let ws = WorkspaceId(input.workspace_id);
-    let sid = SessionId(input.session_id);
-    let (ns, roost, encrypted) = open_roost(window, &ws, &sid).await?;
-    let runtime = window.runtime();
+    let open = open_roost(window, session).await?;
 
-    let _meta = ensure_client_roost_index_caught_up(&roost, encrypted)
-        .await
-        .map_err(map_read_err)?;
+    open.catch_up().await?;
 
     let plan = match kind {
         "user-status" => {
@@ -1874,9 +1373,7 @@ async fn handle_apply_history_action(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| invalid_input("user-status action requires turnId"))?;
-            let existing = load_projected_turn_by_id(runtime, &roost, encrypted, turn_id)
-                .await?
-                .map(|(p, _)| p.entry);
+            let existing = open.entry_by_id(turn_id).await?.map(|(p, _)| p.entry);
             plan_user_status_action(existing.as_ref(), action_obj)?
         }
         "bot-action-resolved" => {
@@ -1885,9 +1382,7 @@ async fn handle_apply_history_action(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| invalid_input("bot-action-resolved requires turnId"))?;
-            let existing = load_projected_turn_by_id(runtime, &roost, encrypted, turn_id)
-                .await?
-                .map(|(p, _)| p.entry);
+            let existing = open.entry_by_id(turn_id).await?.map(|(p, _)| p.entry);
             plan_bot_action_resolved(existing.as_ref(), action_obj)?
         }
         "bot-output" => {
@@ -1896,12 +1391,9 @@ async fn handle_apply_history_action(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                load_projected_turn_by_id(runtime, &roost, encrypted, turn_id)
-                    .await?
-                    .map(|(p, _)| p.entry)
+                open.entry_by_id(turn_id).await?.map(|(p, _)| p.entry)
             } else {
-                let all = read_all_projected_entries(window, &ws, &sid).await?;
-                all.into_iter().rev().map(|p| p.entry).find(|e| {
+                open.all_entries().await?.into_iter().rfind(|e| {
                     e.get("role").and_then(Value::as_str) == Some("assistant")
                         && e.get("finished").and_then(Value::as_bool) != Some(true)
                         && e.get("endedAt").and_then(Value::as_f64).is_none()
@@ -1919,7 +1411,7 @@ async fn handle_apply_history_action(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty() && s.trim() == *s)
                 .ok_or_else(|| invalid_input("upsert-turn requires valid turn.id"))?;
-            let existing = load_projected_turn_by_id(runtime, &roost, encrypted, turn_id).await?;
+            let existing = open.entry_by_id(turn_id).await?;
             if existing.is_some() {
                 PlannedHistoryAction::ReplaceTurn {
                     turn_id: turn_id.to_string(),
@@ -1935,43 +1427,42 @@ async fn handle_apply_history_action(
         _ => {
             return Err(PortError::capability_unavailable(&format!(
                 "desktopWorkspace.roostApplyHistoryAction:{kind}"
-            )));
+            ))
+            .into());
         }
     };
 
     match plan {
         PlannedHistoryAction::NoOp { matched } => Ok(json!({ "matched": matched })),
         PlannedHistoryAction::ReplaceTurn { turn_id, turn } => {
-            let ctx = RoostWriteCtx {
-                runtime,
-                ns: &ns,
-                roost: &roost,
-                ws: &ws,
-                sid: &sid,
-                encrypted,
-            };
-            replace_turn_inner(&ctx, &turn_id, &turn).await?;
-            roost_edited(window, &ws, &sid);
+            replace_turn_inner(&open, &turn_id, &turn).await?;
             Ok(json!({ "matched": true }))
         }
         PlannedHistoryAction::AppendPrimary { turn_id, turn } => {
-            if encrypted
+            if open.encrypted
                 && turn.get("role").and_then(Value::as_str) == Some("user")
                 && !has_valid_e2ee_intent(&turn, IntentKind::MemberMessage)
             {
-                return Err(invalid_input(
-                    "Encrypted user turn requires a signed e2eeIntent",
-                ));
+                return Err(
+                    invalid_input("Encrypted user turn requires a signed e2eeIntent").into(),
+                );
             }
             if turn.get("role").and_then(Value::as_str) == Some("user") {
-                require_own_user_turn(window, &ws, &turn).await?;
+                require_own_user_turn(window, session.workspace_id(), &turn).await?;
             }
-            let (owner_b64, _) = load_roost_writer_identity(runtime).await?;
+            let (owner_b64, _) = load_roost_writer_identity(window.runtime()).await?;
             let envelope = build_lody_message_envelope(&turn_id, "primary", &turn);
             let key_b64 = roost_binding_key_b64("message", &turn_id, "primary");
-            atomic_write_and_seal_roost_turn(&ns, &ws, &sid, &owner_b64, &key_b64, &envelope)
-                .await?;
-            roost_edited(window, &ws, &sid);
+            atomic_write_and_seal_roost_turn(
+                &open.ns,
+                session.workspace_id(),
+                session.session_id(),
+                &owner_b64,
+                &key_b64,
+                &envelope,
+            )
+            .await?;
+            open.edited();
             Ok(json!({ "matched": true }))
         }
     }
@@ -1984,52 +1475,57 @@ async fn handle_apply_history_action(
 async fn sync_roost_room_bounded(
     runtime: &LodyClientRuntime,
     ns: &Namespace,
-    ws: &WorkspaceId,
-    sid: &SessionId,
+    session: &AuthorizedSession,
     pull_only: bool,
     timeout_ms: u64,
 ) -> bool {
+    let ws = session.workspace_id();
     if runtime.is_workspace_receive_halted(ws) {
         return false;
     }
     if !runtime.namespace_has_remote(ws) {
         return true;
     }
-    let room = RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
+    let room = RoomKey::new(
+        RoomKind::RoostStream,
+        session_roost_id(ws, session.session_id()),
+    );
     let remote_id = runtime.effective_remote_id_for(ws);
     let dur = Duration::from_millis(timeout_ms.clamp(1, MAX_SYNC_TIMEOUT_MS));
-    match tokio::time::timeout(
-        dur,
-        ns.sync_rooms(vec![room], remote_id.as_deref(), pull_only),
-    )
-    .await
-    {
+    let sync = async {
+        if pull_only {
+            ns.sync_rooms(vec![room], remote_id.as_deref(), true).await
+        } else {
+            push_rooms(ns, &[room], remote_id.as_deref()).await
+        }
+    };
+    match tokio::time::timeout(dur, sync).await {
         Ok(Ok(report)) => report.blocked_rooms == 0 && !runtime.is_workspace_receive_halted(ws),
         _ => false,
     }
 }
 
-async fn handle_sync(window: &Arc<DesktopWindow>, input: SyncParams) -> PortResult<Value> {
-    validate_workspace_id(&input.workspace_id)?;
-    validate_roost_session_id(&input.session_id)?;
-    let ws = WorkspaceId(input.workspace_id);
-    let sid = SessionId(input.session_id);
-    window.require_attached(&ws)?;
+async fn handle_sync(
+    window: &Arc<DesktopWindow>,
+    session: &AuthorizedSession,
+    input: SyncParams,
+) -> Result<Value, RoostReadError> {
+    let ws = session.workspace_id();
+    window.require_attached(ws)?;
     let runtime = window.runtime();
-    if runtime.is_workspace_receive_halted(&ws) {
+    if runtime.is_workspace_receive_halted(ws) {
         return Ok(Value::Bool(false));
     }
-    if !runtime.namespace_has_remote(&ws) {
+    if !runtime.namespace_has_remote(ws) {
         return Ok(Value::Bool(true));
     }
-    let ns = runtime.open_namespace(&ws).await?;
-    let roost = ns.roost(session_roost_id(&ws, &sid));
+    let ns = runtime.open_namespace(ws).await?;
+    let roost = ns.roost(session_roost_id(ws, session.session_id()));
     ensure_roost_room(&roost).await?;
     let ok = sync_roost_room_bounded(
         runtime,
         &ns,
-        &ws,
-        &sid,
+        session,
         input.pull_only.unwrap_or(false),
         input.timeout_ms.unwrap_or(DEFAULT_SYNC_TIMEOUT_MS),
     )
@@ -2037,32 +1533,32 @@ async fn handle_sync(window: &Arc<DesktopWindow>, input: SyncParams) -> PortResu
     Ok(Value::Bool(ok))
 }
 
-async fn handle_sync_state(window: &Arc<DesktopWindow>, input: SessionTarget) -> PortResult<Value> {
-    validate_workspace_id(&input.workspace_id)?;
-    validate_roost_session_id(&input.session_id)?;
-    let ws = WorkspaceId(input.workspace_id);
-    let sid = SessionId(input.session_id);
-    window.require_attached(&ws)?;
+async fn handle_sync_state(
+    window: &Arc<DesktopWindow>,
+    session: &AuthorizedSession,
+) -> Result<Value, RoostReadError> {
+    let ws = session.workspace_id();
+    window.require_attached(ws)?;
     let runtime = window.runtime();
-    check_not_halted(runtime, &ws)?;
+    check_not_halted(runtime, ws)?;
 
-    if !runtime.namespace_has_remote(&ws) {
+    if !runtime.namespace_has_remote(ws) {
         return Ok(json!({ "source": "streams", "phase": "ready" }));
     }
-    let remote_id = runtime.effective_remote_id_for(&ws);
-    let ns = runtime.open_namespace(&ws).await?;
+    let remote_id = runtime.effective_remote_id_for(ws);
+    let ns = runtime.open_namespace(ws).await?;
     let statuses = ns
         .remote_status(remote_id.as_deref())
         .await
         .unwrap_or_default();
-    check_not_halted(runtime, &ws)?;
+    check_not_halted(runtime, ws)?;
 
     if statuses.is_empty() {
         return Ok(json!({ "source": "streams", "phase": "retrying" }));
     }
 
-    let stream_id = session_roost_id(&ws, &sid);
-    let read_only = runtime.role_policy_for(&ws) == WorkspaceRolePolicy::ReadOnlyRole;
+    let stream_id = session_roost_id(ws, session.session_id());
+    let read_only = runtime.role_policy_for(ws) == WorkspaceRolePolicy::ReadOnlyRole;
     for status in &statuses {
         if status.paused || status.health == RemoteHealthState::Paused {
             return Ok(json!({ "source": "streams", "phase": "retrying" }));
@@ -2089,7 +1585,13 @@ async fn handle_sync_state(window: &Arc<DesktopWindow>, input: SessionTarget) ->
             }
             return Ok(json!({ "source": "streams", "phase": "retrying" }));
         }
-        if status.health == RemoteHealthState::WriteDenied {
+        let upload_failure = status
+            .upload_failures
+            .iter()
+            .find(|f| f.room.kind == RoomKind::RoostStream && f.room.id == stream_id);
+        if status.health == RemoteHealthState::WriteDenied
+            || upload_failure.is_some_and(|f| f.kind == RoomUploadFailureKind::Forbidden)
+        {
             return Ok(json!({
                 "source": "streams",
                 "phase": "refused",
@@ -2097,11 +1599,13 @@ async fn handle_sync_state(window: &Arc<DesktopWindow>, input: SessionTarget) ->
                 "writeBlocked": true,
             }));
         }
-        if matches!(
-            status.health,
-            RemoteHealthState::AuthRequired | RemoteHealthState::Retrying
-        ) || (status.health == RemoteHealthState::ProtectionBlocked
-            && status.blocked_rooms.is_empty())
+        if upload_failure.is_some()
+            || matches!(
+                status.health,
+                RemoteHealthState::AuthRequired | RemoteHealthState::Retrying
+            )
+            || (status.health == RemoteHealthState::ProtectionBlocked
+                && status.blocked_rooms.is_empty())
         {
             return Ok(json!({ "source": "streams", "phase": "retrying" }));
         }

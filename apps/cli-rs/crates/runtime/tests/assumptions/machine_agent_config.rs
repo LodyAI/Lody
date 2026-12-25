@@ -1,9 +1,7 @@
 use super::{
     DaemonDependencies, DaemonRuntime, FakeAcpLauncher, FixedProjects, MachineId, MemoryHistory,
-    MemoryInbox, NoopArtifacts, RecordingDiff, RecordingWorktree, SessionId, StaticMachineIdentity,
-    StorageLeaseMode, SystemClock, SystemIdGenerator, UnavailableAutomationSandbox,
-    UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
-    UnavailableScheduleRepo, UserId, VerifiedPrincipal, WorkspaceId, reopen_hub,
+    MemoryInbox, RecordingDiff, RecordingWorktree, SessionId, UserId, VerifiedPrincipal,
+    WorkspaceId, reopen_hub,
 };
 use lody_app::ApplicationService;
 use lody_engine::{LoroEngineHub, RepoEngineClient};
@@ -13,7 +11,6 @@ use lody_ports::{
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
@@ -21,34 +18,16 @@ fn open_runtime_with_hub(dir: &std::path::Path, mid: &str) -> (DaemonRuntime, Ar
     let machine_id = MachineId(mid.to_string());
     let hub = LoroEngineHub::open_dir(dir, machine_id.clone()).expect("open hub");
     let deps = DaemonDependencies {
-        machine_id: machine_id.clone(),
-        identity: Arc::new(StaticMachineIdentity(machine_id)),
-        default_cwd: PathBuf::from("."),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
         engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
         history: Arc::new(MemoryHistory::default()),
         inbox: Arc::new(MemoryInbox::default()),
         projects: Arc::new(FixedProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
         diff_store: Arc::new(RecordingDiff::default()),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
         acp: Arc::new(FakeAcpLauncher {
             cancel_calls: Arc::new(AtomicUsize::new(0)),
         }),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
         worktree: Arc::new(RecordingWorktree::default()),
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::support::noop_deps(machine_id.clone())
     };
     let runtime = DaemonRuntime::new(deps)
         .with_data_dir(dir.to_path_buf())
@@ -519,34 +498,17 @@ async fn local_provider_setup_save_fail_retry_ready_post_auth_and_restart_resume
     let hub = LoroEngineHub::open_dir(tmp.path(), machine_id.clone()).expect("open hub");
     let make_runtime = |hub: Arc<LoroEngineHub>| {
         DaemonRuntime::new(DaemonDependencies {
-            machine_id: machine_id.clone(),
-            identity: Arc::new(StaticMachineIdentity(machine_id.clone())),
-            default_cwd: PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(MemoryInbox::default()),
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(AuthAndProbeArtifacts),
             acp: Arc::new(FakeAcpLauncher {
                 cancel_calls: Arc::new(AtomicUsize::new(0)),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(machine_id.clone())
         })
         .with_data_dir(tmp.path().to_path_buf())
         .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)

@@ -861,7 +861,6 @@ const viewStyles = stylex.create({
   mtHalf: { marginTop: themeSpace[0.5] },
   breakWords: { overflowWrap: 'break-word' },
   roundedMd: { borderRadius: themeRadius.md },
-  resendSpinner: { width: 14, height: 14 },
   spinnerSm: {
     height: themeSpace[3],
     width: themeSpace[3],
@@ -5253,7 +5252,10 @@ export const SessionChatStreamView = forwardRef<
                       working={isScrollToLatestWorking}
                       ariaLabel={
                         isScrollToLatestWorking
-                          ? t('sessions.scrollToLatestWorking', 'Scroll to latest message (working)')
+                          ? t(
+                              'sessions.scrollToLatestWorking',
+                              'Scroll to latest message (working)'
+                            )
                           : t('sessions.scrollToLatest')
                       }
                       onClick={scrollToBottom}
@@ -7143,6 +7145,7 @@ const UserMessageRowView = ({
     if (inputBlocks.length === 0) {
       return;
     }
+    setResendDialogOpen(false);
     setIsResending(true);
     try {
       const accepted = await onResendUndelivered(message.id, inputBlocks);
@@ -7158,7 +7161,6 @@ const UserMessageRowView = ({
       toast.error(t('sessions.resendUndelivered.failed', 'Failed to resend the message'));
     } finally {
       setIsResending(false);
-      setResendDialogOpen(false);
     }
   }, [isResending, message, onResendUndelivered, sessionId, t]);
 
@@ -7166,11 +7168,13 @@ const UserMessageRowView = ({
     async (submission: UserMessageEditSubmission) => {
       if (!onEdit || isSavingEdit || !submission.text.trim()) return;
       setIsSavingEdit(true);
+      setIsEditing(false);
+      let saved = false;
       try {
-        if (await onEdit(message, submission)) {
-          setIsEditing(false);
-        }
+        saved = await onEdit(message, submission);
       } finally {
+        // A refused edit returns with what the user typed.
+        if (!saved) setIsEditing(true);
         setIsSavingEdit(false);
       }
     },
@@ -7633,13 +7637,8 @@ const ResendUndeliveredDialog = ({
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={isResending}>
-              {t('common.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
             <AlertDialog.Action disabled={isResending} onClick={onConfirm}>
-              {isResending ? (
-                <Spinner {...stylex.props(viewStyles.resendSpinner)} strokeWidth={2} />
-              ) : null}
               {t('sessions.resendUndelivered.continue', 'Continue')}
             </AlertDialog.Action>
           </AlertDialog.Footer>
@@ -7668,13 +7667,8 @@ const ResendUndeliveredDialog = ({
           </AlertDialog.Description>
         </AlertDialog.Header>
         <AlertDialog.Footer>
-          <AlertDialog.Cancel disabled={isResending}>
-            {t('common.cancel', 'Cancel')}
-          </AlertDialog.Cancel>
+          <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
           <AlertDialog.Action disabled={isResending} onClick={onConfirm}>
-            {isResending ? (
-              <Spinner {...stylex.props(viewStyles.iconSmPlain)} strokeWidth={2} />
-            ) : null}
             {t('sessions.resendUndelivered.action', 'Resend message')}
           </AlertDialog.Action>
         </AlertDialog.Footer>

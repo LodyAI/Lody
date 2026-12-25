@@ -1593,17 +1593,12 @@ fn _assert_port_error(_: PortError) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DaemonDependencies, SystemClock, SystemIdGenerator};
+
+    use crate::DaemonDependencies;
     use lody_ports::{
-        AcpLauncherPort, AcpSessionPort, AdmittedTurnInput, ArtifactRegistryPort, DataPlaneDelta,
-        DataPlanePushSink, DataPlaneSyncResult, EnginePort, HistoryPort, HistoryTurnRecord,
-        InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord, MachineId,
-        ManagedArtifactSource, McpServerMount, PermissionDecision, PortErrorKind, ProjectStorePort,
-        SessionId, SessionMetaSnapshot, StaticMachineIdentity, SteerVerdict, StorageLeaseMode,
-        TurnDiffSummary, TurnId, UnavailableAutomationSandbox, UnavailableAutomationStore,
-        UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailablePtyPort,
-        UnavailableScheduleLedger, UnavailableScheduleRepo, WorkspaceSecurityMode, WorktreeLease,
-        WorktreePort,
+        AcpLauncherPort, AcpSessionPort, ArtifactRegistryPort, DataPlaneDelta, DataPlanePushSink,
+        DataPlaneSyncResult, InstalledArtifact, MachineId, ManagedArtifactSource, McpServerMount,
+        PermissionDecision, PortErrorKind, SessionId, SteerVerdict,
     };
     use std::path::Path;
 
@@ -1692,170 +1687,6 @@ mod tests {
                 .log_trace_if_err("title_generator.test_notify");
         }
         fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
-    }
-
-    struct StubEngine;
-    impl EnginePort for StubEngine {
-        fn is_connected(&self) -> bool {
-            true
-        }
-        fn read_workspace_security_mode(
-            &self,
-            _: &WorkspaceId,
-        ) -> PortResult<WorkspaceSecurityMode> {
-            Ok(WorkspaceSecurityMode::Plaintext)
-        }
-        fn read_session_meta(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<SessionMetaSnapshot>> {
-            Ok(None)
-        }
-        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-            Ok(())
-        }
-        fn set_message_queue_paused(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
-    struct StubHistory;
-    impl HistoryPort for StubHistory {
-        fn backend_name(&self) -> &'static str {
-            "test"
-        }
-        fn is_user_turn_durable(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-        fn read_session_turns(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Vec<HistoryTurnRecord>> {
-            Ok(Vec::new())
-        }
-        fn upsert_turn_record(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &HistoryTurnRecord,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
-    struct StubInbox;
-    impl InboxStorePort for StubInbox {
-        fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<lody_ports::AdmissionVerdict> {
-            Ok(lody_ports::AdmissionVerdict::Admitted)
-        }
-        fn update_submission_stage(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: lody_ports::SubmissionStage,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn claim_next_runnable(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<AdmittedTurnInput>> {
-            Ok(None)
-        }
-        fn record_delegated_result(
-            &self,
-            _: &lody_ports::DelegatedResultRecord,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-        fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
-    struct StubProjects;
-    impl ProjectStorePort for StubProjects {
-        fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
-            Ok(LocalProjectRecord {
-                project_id: LocalProjectId("p1".to_string()),
-                name: name.to_string(),
-                root_path: root.to_path_buf(),
-                git_summary: None,
-            })
-        }
-        fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-            Ok(None)
-        }
-        fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-            Ok(Vec::new())
-        }
-    }
-
-    struct StubDiffs;
-    impl lody_ports::DiffStorePort for StubDiffs {
-        fn capture_turn_snapshot(
-            &self,
-            _: &WorkspaceId,
-            sid: &SessionId,
-            tid: &TurnId,
-            _: &Path,
-            _: &lody_ports::DiffCaptureScope,
-            _: i64,
-        ) -> PortResult<TurnDiffSummary> {
-            Ok(TurnDiffSummary {
-                session_id: sid.clone(),
-                turn_id: tid.clone(),
-                files: Vec::new(),
-            })
-        }
-        fn read_turn_diff(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: i64,
-        ) -> PortResult<Option<TurnDiffSummary>> {
-            Ok(None)
-        }
-    }
-
-    struct StubWorktree;
-    impl WorktreePort for StubWorktree {
-        fn supports_git_worktree(&self) -> bool {
-            false
-        }
-        fn acquire_worktree(
-            &self,
-            pid: &LocalProjectId,
-            root: &Path,
-            sid: &SessionId,
-            base_branch: Option<&str>,
-        ) -> PortResult<WorktreeLease> {
-            Ok(WorktreeLease {
-                project_id: pid.clone(),
-                session_id: sid.clone(),
-                worktree_path: root.to_path_buf(),
-                branch_name: format!("branch-{}", sid.0),
-                base_branch: base_branch.map(ToOwned::to_owned),
-            })
-        }
-        fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-            Ok(())
-        }
     }
 
     struct StubArtifacts;
@@ -1949,32 +1780,11 @@ mod tests {
         push_sink: Arc<StubPushSink>,
     ) -> DaemonRuntime {
         let deps = DaemonDependencies {
-            machine_id: MachineId("m-1".to_string()),
-            identity: Arc::new(StaticMachineIdentity(MachineId("m-1".to_string()))),
             default_cwd: std::env::temp_dir(),
             shell_command: ("sh".to_string(), vec![]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            engine: Arc::new(StubEngine),
-            history: Arc::new(StubHistory),
-            inbox: Arc::new(StubInbox),
-            projects: Arc::new(StubProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(StubDiffs),
             artifacts: Arc::new(StubArtifacts),
             acp: launcher,
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(StubWorktree),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
-            storage_lease: None,
+            ..crate::test_support::noop_deps(MachineId("m-1".to_string()))
         };
         let rt = DaemonRuntime::new(deps).with_data_plane(dp);
         *rt.push_sink_slot.write() = Some(push_sink);

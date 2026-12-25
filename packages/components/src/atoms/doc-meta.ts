@@ -558,6 +558,17 @@ export const sideSessionsAtomFamily = createChildSessionsAtomFamily(
   byCreatedAtAscending
 );
 
+// Archived side-session conversations for a given parent — surfaced only when
+// reviewing an archived workspace so its side chats stay reachable.
+export const archivedSideSessionsAtomFamily = createChildSessionsAtomFamily(
+  'contained',
+  (session, _parentId, parent) =>
+    isContainedSession(session, parent) &&
+    session.childSessionPlacement === 'side-panel' &&
+    !!session.isArchived,
+  byCreatedAtAscending
+);
+
 export const setDocMetaByRoomIdAtom = atom(null, (_get, set, roomId: string, meta: unknown) => {
   if (!isMetaObject(meta)) {
     reportInvalidMeta('set', roomId, meta);

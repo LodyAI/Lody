@@ -1,16 +1,14 @@
 import {
   inferSessionFileMimeType,
+  parseAllowedSessionImageMimeType,
   SESSION_FILE_MAX_COUNT,
-  SESSION_IMAGE_ALLOWED_MIME_TYPES,
+  SESSION_IMAGE_CANONICAL_EXTENSION_BY_MIME,
   SESSION_IMAGE_MAX_COUNT,
+  type AllowedSessionImageMimeType,
   type ExternalMessageAttachmentRef,
   type ExternalMessageFileKind,
 } from '@lody/shared';
-import type {
-  AllowedSessionImageMimeType,
-  ConnectorOutboundCardTone,
-  ConnectorOutboundRichCard,
-} from './types';
+import type { ConnectorOutboundCardTone, ConnectorOutboundRichCard } from './types';
 
 export type FeishuDomain = 'feishu' | 'lark';
 export type FeishuUploadFileType = 'opus' | 'mp4' | 'pdf' | 'doc' | 'xls' | 'ppt' | 'stream';
@@ -810,135 +808,8 @@ export function extractFeishuMessageAttachments(args: {
   return refs;
 }
 
-const IMAGE_EXTENSION_BY_MIME: Record<AllowedSessionImageMimeType, string> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
-};
-
 export function extensionForSessionImageMime(mimeType: AllowedSessionImageMimeType): string {
-  return IMAGE_EXTENSION_BY_MIME[mimeType];
-}
-
-function bytesStartWith(bytes: Uint8Array, prefix: readonly number[]): boolean {
-  if (bytes.length < prefix.length) return false;
-  for (let i = 0; i < prefix.length; i += 1) {
-    if (bytes[i] !== prefix[i]) return false;
-  }
-  return true;
-}
-
-function asciiAt(bytes: Uint8Array, offset: number, expected: string): boolean {
-  if (offset + expected.length > bytes.length) return false;
-  for (let i = 0; i < expected.length; i += 1) {
-    if (bytes[offset + i] !== expected.charCodeAt(i)) return false;
-  }
-  return true;
-}
-
-function readU16Be(bytes: Uint8Array, offset: number): number {
-  return ((bytes[offset] ?? 0) << 8) | (bytes[offset + 1] ?? 0);
-}
-
-function readU16Le(bytes: Uint8Array, offset: number): number {
-  return (bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8);
-}
-
-function readU24Le(bytes: Uint8Array, offset: number): number {
-  return (bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8) | ((bytes[offset + 2] ?? 0) << 16);
-}
-
-function readU32Be(bytes: Uint8Array, offset: number): number {
-  return (
-    (((bytes[offset] ?? 0) << 24) >>> 0) +
-    ((bytes[offset + 1] ?? 0) << 16) +
-    ((bytes[offset + 2] ?? 0) << 8) +
-    (bytes[offset + 3] ?? 0)
-  );
-}
-
-/**
- * Sniffs allowed Lody session image formats (PNG, JPEG, WebP, GIF) from magic bytes
- * and extracts best-effort intrinsic dimensions when readable.
- */
-export function sniffAllowedSessionImage(bytes: Uint8Array): {
-  readonly mimeType: AllowedSessionImageMimeType;
-  readonly width?: number;
-  readonly height?: number;
-} | null {
-  if (bytesStartWith(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) {
-    if (bytes.length >= 24 && asciiAt(bytes, 12, 'IHDR')) {
-      const width = readU32Be(bytes, 16);
-      const height = readU32Be(bytes, 20);
-      if (width > 0 && height > 0) return { mimeType: 'image/png', width, height };
-    }
-    return { mimeType: 'image/png' };
-  }
-
-  if (asciiAt(bytes, 0, 'GIF87a') || asciiAt(bytes, 0, 'GIF89a')) {
-    if (bytes.length >= 10) {
-      const width = readU16Le(bytes, 6);
-      const height = readU16Le(bytes, 8);
-      if (width > 0 && height > 0) return { mimeType: 'image/gif', width, height };
-    }
-    return { mimeType: 'image/gif' };
-  }
-
-  if (bytes.length >= 12 && asciiAt(bytes, 0, 'RIFF') && asciiAt(bytes, 8, 'WEBP')) {
-    if (bytes.length >= 30 && asciiAt(bytes, 12, 'VP8X')) {
-      const width = 1 + readU24Le(bytes, 24);
-      const height = 1 + readU24Le(bytes, 27);
-      if (width > 0 && height > 0) return { mimeType: 'image/webp', width, height };
-    } else if (bytes.length >= 25 && asciiAt(bytes, 12, 'VP8L')) {
-      const b1 = bytes[22] ?? 0;
-      const b2 = bytes[23] ?? 0;
-      const b3 = bytes[24] ?? 0;
-      const width = 1 + ((bytes[21] ?? 0) | ((b1 & 0x3f) << 8));
-      const height = 1 + ((b1 >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10));
-      if (width > 0 && height > 0) return { mimeType: 'image/webp', width, height };
-    } else if (bytes.length >= 30 && asciiAt(bytes, 12, 'VP8 ')) {
-      const width = readU16Le(bytes, 26) & 0x3fff;
-      const height = readU16Le(bytes, 28) & 0x3fff;
-      if (width > 0 && height > 0) return { mimeType: 'image/webp', width, height };
-    }
-    return { mimeType: 'image/webp' };
-  }
-
-  if (bytesStartWith(bytes, [0xff, 0xd8, 0xff])) {
-    let at = 2;
-    while (at + 9 < bytes.length) {
-      if (bytes[at] !== 0xff) break;
-      const marker = bytes[at + 1]!;
-      if (marker === 0xff) {
-        at += 1;
-        continue;
-      }
-      if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
-        at += 2;
-        continue;
-      }
-      if (marker === 0xd9 || marker === 0xda) break;
-      const length = readU16Be(bytes, at + 2);
-      if (
-        marker >= 0xc0 &&
-        marker <= 0xcf &&
-        marker !== 0xc4 &&
-        marker !== 0xc8 &&
-        marker !== 0xcc
-      ) {
-        const height = readU16Be(bytes, at + 5);
-        const width = readU16Be(bytes, at + 7);
-        if (width > 0 && height > 0) return { mimeType: 'image/jpeg', width, height };
-        break;
-      }
-      if (length < 2) break;
-      at += 2 + length;
-    }
-    return { mimeType: 'image/jpeg' };
-  }
-
-  return null;
+  return SESSION_IMAGE_CANONICAL_EXTENSION_BY_MIME[mimeType];
 }
 
 function fileExtensionLower(fileName: string | undefined): string {
@@ -951,8 +822,6 @@ function fileExtensionLower(fileName: string | undefined): string {
     .trim()
     .toLowerCase();
 }
-
-const ALLOWED_IMAGE_MIME_SET = new Set<string>(SESSION_IMAGE_ALLOWED_MIME_TYPES);
 
 /**
  * Selects the Feishu IM delivery plan for an outbound attachment:
@@ -970,10 +839,11 @@ export function classifyFeishuOutboundMedia(args: {
 }): FeishuOutboundMediaPlan {
   const ext = fileExtensionLower(args.fileName);
   const mime = args.mimeType.trim().toLowerCase().split(';')[0]?.trim() ?? '';
+  const allowedImageMime = parseAllowedSessionImageMimeType(args.mimeType);
   const maxImageBytes = args.maxImageBytes ?? FEISHU_UPLOAD_IMAGE_MAX_BYTES;
 
-  if (ALLOWED_IMAGE_MIME_SET.has(mime) && args.byteLength > 0 && args.byteLength <= maxImageBytes) {
-    return { msgType: 'image', mimeType: mime as AllowedSessionImageMimeType };
+  if (allowedImageMime && args.byteLength > 0 && args.byteLength <= maxImageBytes) {
+    return { msgType: 'image', mimeType: allowedImageMime };
   }
   if (!mime.startsWith('audio/') && (ext === 'mp4' || ext === 'm4v' || mime === 'video/mp4')) {
     return { msgType: 'media', fileType: 'mp4' };

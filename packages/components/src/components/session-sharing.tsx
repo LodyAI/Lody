@@ -441,21 +441,29 @@ function SessionAccessMembers({
   const memberName = (userId: string) =>
     directory.get(userId)?.name?.trim() ||
     t(state.membersLoading ? 'common.loading' : 'sessions.access.unknownMember');
+  // The change in flight, shown as already made until the shared state answers.
+  const [changing, setChanging] = useState<{ userId: string; shared: boolean } | null>(null);
   const ids = [
-    ...new Set([...(state.ownerUserId ? [state.ownerUserId] : []), ...(state.memberUserIds ?? [])]),
-  ];
+    ...new Set([
+      ...(state.ownerUserId ? [state.ownerUserId] : []),
+      ...(state.memberUserIds ?? []),
+      ...(changing?.shared ? [changing.userId] : []),
+    ]),
+  ].filter((userId) => changing?.shared !== false || userId !== changing.userId);
   const hasRemovableMembers =
     !!state.canManage && ids.some((userId) => userId !== state.ownerUserId);
   const change = async (userId: string, shared: boolean) => {
     if (!state.canManage || !state.setMemberReadAccess || busy || userId === state.ownerUserId)
       return;
     setBusy(true);
+    setChanging({ userId, shared });
     try {
       await state.setMemberReadAccess(userId, shared);
     } catch {
       toast.error(t('sessions.access.failed'));
     } finally {
       setBusy(false);
+      setChanging(null);
     }
   };
   const available = [...directory.values()].filter((member) => !ids.includes(member.userId));
@@ -633,11 +641,15 @@ export function SessionAccessControl({
   const [view, setView] = useState<AccessView>('home');
   const [moved, setMoved] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Only a publication under way holds the panel: closing would abandon it.
+  const [publishing, setPublishing] = useState(false);
+  const [chosenLevel, setChosenLevel] = useState<'read' | 'private' | null>(null);
   if (!state && (!sharingAllowed || !publicShare)) return null;
   const level =
-    state?.visibility === 'private'
+    chosenLevel ??
+    (state?.visibility === 'private'
       ? 'private'
-      : (state?.access ?? (state?.visibility === 'team' ? 'edit' : 'private'));
+      : (state?.access ?? (state?.visibility === 'team' ? 'edit' : 'private')));
   const individualCount = new Set(state?.memberUserIds ?? []).size;
   const label =
     level === 'private' && individualCount > 0
@@ -654,12 +666,14 @@ export function SessionAccessControl({
       return;
     }
     setBusy(true);
+    setChosenLevel(next ?? 'private');
     try {
       await state.setReadAccess(next);
     } catch {
       toast.error(t('sessions.access.failed'));
     } finally {
       setBusy(false);
+      setChosenLevel(null);
     }
   };
   const goTo = (next: AccessView) => {
@@ -716,7 +730,7 @@ export function SessionAccessControl({
                 variant="ghost"
                 size="small"
                 icon
-                disabled={busy}
+                disabled={publishing}
                 aria-label={t('common.back')}
                 onClick={() => goTo('home')}
               >
@@ -724,7 +738,7 @@ export function SessionAccessControl({
               </Button>
               <p {...stylex.props(accessPanel.title)}>{t('sharing.header.publishTitle')}</p>
             </div>
-            {publicShare.renderEditor({ onClose: () => goTo('home'), onBusyChange: setBusy })}
+            {publicShare.renderEditor({ onClose: () => goTo('home'), onBusyChange: setPublishing })}
           </>
         ) : (
           <div {...stylex.props(accessPanel.root)}>
@@ -823,7 +837,7 @@ export function SessionAccessControl({
       <Dialog.Root
         open={open}
         onOpenChange={(next) => {
-          if (!busy) {
+          if (!publishing) {
             setOpen(next);
             if (!next) onClose?.();
           }
@@ -839,7 +853,7 @@ export function SessionAccessControl({
     <Popover.Root
       open={open}
       onOpenChange={(next) => {
-        if (!busy) {
+        if (!publishing) {
           setOpen(next);
           if (!next) {
             setView('home');

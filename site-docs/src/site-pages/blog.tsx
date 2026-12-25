@@ -2,10 +2,27 @@ import { BlogIndexPage, BlogPostPage, blogCopy } from '@site/components/blog';
 import { isBlogGuide, type BlogEntry, type BlogLocale } from '@site/lib/blog';
 import { brandTitle, pageHead } from '@site/lib/metadata';
 import type { SiteHead } from '@site/lib/metadata';
+import { pageLastmod } from '@site/lib/page-lastmod.generated';
 import { buildLocaleAlternates, localeCode, localizeSitePath, SITE_LOCALES } from './shared';
 import { SITE_URL, absolutePageUrl, absoluteSiteUrl } from '@site/lib/site-url.mjs';
 import { articleBreadcrumbs } from '@site/lib/json-ld';
 import guideStyle from '@site/app/blog-guide.css?url';
+
+const GUIDE_VIDEO_BY_SLUG: Record<
+  string,
+  { contentUrl: string; thumbnailUrl: string; duration: string }
+> = {
+  'guides/switch-claude-code-codex-antigravity': {
+    contentUrl: 'https://media.lody.ai/guides/c6a6a3e33b22/switch-agents.mp4',
+    thumbnailUrl: '/_docs-assets/switch-agents/conversation.webp',
+    duration: 'PT27S',
+  },
+  'guides/how-to-orchestrate-any-coding-agent-in-lody': {
+    contentUrl: 'https://media.lody.ai/guides/11157068382a/orchestrate-agents.mp4',
+    thumbnailUrl: '/_docs-assets/helium/children.webp',
+    duration: 'PT14S',
+  },
+};
 
 const indexCopy: Record<
   BlogLocale,
@@ -207,6 +224,40 @@ export function blogPostHead(locale: BlogLocale, data: BlogEntry): SiteHead {
     lang: localeCode(lang),
     path: localizeSitePath(`/blog/${data.slug}`, lang),
   }));
+  const normalizedUrl = data.url.replace(/\/+$/u, '') || '/';
+  const dateModified = pageLastmod[normalizedUrl] ?? data.date;
+  const markdownLink =
+    locale === 'en'
+      ? [
+          {
+            rel: 'alternate',
+            type: 'text/markdown',
+            href: absoluteSiteUrl(`/blog/${data.slug}.md`),
+          },
+        ]
+      : [];
+  const guideVideo = GUIDE_VIDEO_BY_SLUG[data.slug];
+  const videoJsonLd = guideVideo
+    ? [
+        {
+          '@context': 'https://schema.org',
+          '@type': 'VideoObject',
+          name: data.title,
+          description: data.description ?? data.title,
+          contentUrl: guideVideo.contentUrl,
+          thumbnailUrl: absoluteSiteUrl(guideVideo.thumbnailUrl),
+          duration: guideVideo.duration,
+          inLanguage: localeCode(locale),
+          ...(data.date ? { uploadDate: data.date } : {}),
+          publisher: {
+            '@type': 'Organization',
+            name: 'Lody',
+            url: SITE_URL,
+          },
+        },
+      ]
+    : [];
+
   return pageHead({
     title: brandTitle(data.title),
     description: data.description,
@@ -217,9 +268,11 @@ export function blogPostHead(locale: BlogLocale, data: BlogEntry): SiteHead {
     image: data.image,
     imageAlt: data.imageAlt,
     alternates: alternates.length > 1 ? alternates : undefined,
-    links: guide
-      ? [...allFeedLinks(locale), { rel: 'stylesheet', href: guideStyle }]
-      : allFeedLinks(locale),
+    links: [
+      ...allFeedLinks(locale),
+      ...markdownLink,
+      ...(guide ? [{ rel: 'stylesheet', href: guideStyle }] : []),
+    ],
     jsonLd: [
       guide
         ? articleBreadcrumbs(
@@ -243,6 +296,7 @@ export function blogPostHead(locale: BlogLocale, data: BlogEntry): SiteHead {
         inLanguage: localeCode(locale),
         ...(data.description ? { description: data.description } : {}),
         ...(data.date ? { datePublished: data.date } : {}),
+        ...(dateModified ? { dateModified } : {}),
         ...(data.image ? { image: absoluteSiteUrl(data.image) } : {}),
         ...(data.tag ? { articleSection: data.tag } : {}),
         author: {
@@ -257,6 +311,7 @@ export function blogPostHead(locale: BlogLocale, data: BlogEntry): SiteHead {
           url: SITE_URL,
         },
       },
+      ...videoJsonLd,
     ],
   });
 }

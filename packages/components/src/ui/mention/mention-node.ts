@@ -11,15 +11,22 @@ import {
 
 /**
  * The range a chip was committed with. Only `value` and `kind` identify it; the
- * owner's other fields (`insertText`, `onMentionSelect`, …) ride along by
- * reference so reading the document back returns the same objects the owner
+ * owner's other fields (`insertText`, `onMentionSelect`, `meta`, …) ride along
+ * by reference so reading the document back returns the same objects the owner
  * gave, with fresh offsets.
+ *
+ * `meta` is an optional, product-neutral, **immutable** pure JS payload (for
+ * example a frozen pasted-text or quote body). Lexical's copy-on-write
+ * `EditorState` snapshots retain it across undo/redo and V8 GC reclaims it once
+ * evicted from `@lexical/history`. Never store mutable objects or browser
+ * handles (`blob:` URLs) in `meta`.
  */
 export type MentionNodeRange = {
   start: number;
   end: number;
   value: string;
   kind?: string;
+  readonly meta?: unknown;
 };
 
 export type SerializedMentionNode = Spread<

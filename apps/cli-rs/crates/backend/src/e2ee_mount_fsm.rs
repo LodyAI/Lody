@@ -82,6 +82,13 @@ impl E2eeWorkspaceMountState {
                 | Self::Removed
         )
     }
+
+    /// Whether the periodic sync cycle reads this workspace's ledger. An upgrade halt stays in it:
+    /// only a ledger read shows that this version supports what an older one stopped at.
+    #[must_use]
+    pub const fn wants_periodic_sync(&self) -> bool {
+        !self.is_fail_closed() || matches!(self, Self::UpgradeRequired { .. })
+    }
 }
 
 /// Pure input events driving [`transition`].

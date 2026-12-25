@@ -1,14 +1,10 @@
 use super::*;
-use crate::{DaemonDependencies, DaemonRuntime, SystemClock, SystemIdGenerator};
-use lody_app::{CodeCollabEncodedTextPayload, MachineId, ProfileId, TurnId, UserId};
+use crate::test_support::NoopArtifacts;
+use crate::{DaemonDependencies, DaemonRuntime, SystemClock};
+use lody_app::{CodeCollabEncodedTextPayload, MachineId, ProfileId, UserId};
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmittedTurnInput, DataPlaneDelta,
-    DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, HistoryPort,
-    HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectRecord,
-    ManagedArtifactSource, PortError, PortErrorKind, ProjectStorePort, SessionMetaSnapshot,
-    StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
-    UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
-    UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, WorkspaceSecurityMode,
+    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, LocalProjectRecord,
+    ManagedArtifactSource, PortError, PortErrorKind, ProjectStorePort,
 };
 use lody_worktree::GitWorktreeManager;
 use parking_lot::Mutex;
@@ -168,124 +164,6 @@ impl ProjectStorePort for ScopedMemoryProjects {
     }
 }
 
-struct StubEngine;
-impl EnginePort for StubEngine {
-    fn is_connected(&self) -> bool {
-        true
-    }
-    fn read_workspace_security_mode(&self, _: &WorkspaceId) -> PortResult<WorkspaceSecurityMode> {
-        Ok(WorkspaceSecurityMode::Plaintext)
-    }
-    fn read_session_meta(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<SessionMetaSnapshot>> {
-        Ok(None)
-    }
-    fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-        Ok(())
-    }
-    fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-struct NoopHistory;
-impl HistoryPort for NoopHistory {
-    fn backend_name(&self) -> &'static str {
-        "noop"
-    }
-    fn upsert_turn_record(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &HistoryTurnRecord,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    fn read_session_turns(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Vec<HistoryTurnRecord>> {
-        Ok(Vec::new())
-    }
-    fn is_user_turn_durable(&self, _: &WorkspaceId, _: &SessionId, _: &TurnId) -> PortResult<bool> {
-        Ok(true)
-    }
-}
-
-struct NoopInbox;
-impl InboxStorePort for NoopInbox {
-    fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<lody_ports::AdmissionVerdict> {
-        Ok(lody_ports::AdmissionVerdict::Admitted)
-    }
-    fn update_submission_stage(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: lody_ports::SubmissionStage,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    fn claim_next_runnable(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<AdmittedTurnInput>> {
-        Ok(None)
-    }
-    fn record_delegated_result(&self, _: &lody_ports::DelegatedResultRecord) -> PortResult<bool> {
-        Ok(true)
-    }
-    fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-struct NoopArtifacts(ManagedArtifactSource);
-impl lody_ports::ArtifactRegistryPort for NoopArtifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &self.0
-    }
-    fn resolve_acp_launch_spec(
-        &self,
-        cfg: &lody_ports::AgentConfigRecord,
-        cwd: &Path,
-        _: Vec<lody_ports::McpServerMount>,
-    ) -> PortResult<AcpSpawnSpec> {
-        Ok(AcpSpawnSpec {
-            adapter_id: cfg.agent_type.clone(),
-            command: PathBuf::from("true"),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: cwd.to_path_buf(),
-            mcp_mounts: Vec::new(),
-            resume_session_id: None,
-            session_config: None,
-        })
-    }
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::new(PortErrorKind::Unavailable, "noop"))
-    }
-}
-
-struct NoopAcp;
-impl AcpLauncherPort for NoopAcp {
-    fn max_concurrent_starts(&self) -> usize {
-        2
-    }
-    fn launch_session(
-        &self,
-        _: &AcpSpawnSpec,
-        _: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Box<dyn AcpSessionPort>> {
-        Err(PortError::new(PortErrorKind::Unavailable, "noop"))
-    }
-}
-
 use lody_ports::{ClockPort, DiffStorePort, WorktreePort};
 pub(super) fn build_code_collab_test_runtime_with(
     data_dir: PathBuf,
@@ -299,32 +177,13 @@ pub(super) fn build_code_collab_test_runtime_with(
     let mid = MachineId("m_here".to_string());
     DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd,
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(StubEngine),
-            history: Arc::new(NoopHistory),
-            inbox: Arc::new(NoopInbox),
             projects,
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
             diff_store,
             artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(UnavailablePtyPort),
             worktree,
-            backend: None,
             clock,
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::test_support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )

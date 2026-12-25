@@ -489,10 +489,11 @@ pub(crate) async fn run_finalization_pipeline<'a>(
 mod tests {
     use super::*;
     use crate::session_history_sink::{PermissionPromptInput, ToolCallDetailInput};
+    use crate::test_support::NoopDiff;
     use async_trait::async_trait;
-    use lody_ports::{PortResult, TurnDiffSummary, VirtualClock};
+    use lody_ports::VirtualClock;
     use serde_json::Value;
-    use std::path::Path;
+
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct NoopHistorySink;
@@ -551,40 +552,10 @@ mod tests {
         }
     }
 
-    struct NoopDiffStore;
-
-    impl DiffStorePort for NoopDiffStore {
-        fn capture_turn_snapshot(
-            &self,
-            _: &WorkspaceId,
-            sid: &SessionId,
-            tid: &TurnId,
-            _: &Path,
-            _: &DiffCaptureScope,
-            _: i64,
-        ) -> PortResult<TurnDiffSummary> {
-            Ok(TurnDiffSummary {
-                session_id: sid.clone(),
-                turn_id: tid.clone(),
-                files: Vec::new(),
-            })
-        }
-
-        fn read_turn_diff(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: i64,
-        ) -> PortResult<Option<TurnDiffSummary>> {
-            Ok(None)
-        }
-    }
-
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn await_native_work_settlement_times_out_and_continues_to_notification() {
         let ws = WorkspaceId("ws-finalize-timeout".to_string());
-        let diff_store: Arc<dyn DiffStorePort> = Arc::new(NoopDiffStore);
+        let diff_store: Arc<dyn DiffStorePort> = Arc::new(NoopDiff);
         let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(10_000));
         let sink = NoopHistorySink;
         let notified_interrupted = Arc::new(AtomicBool::new(false));

@@ -70,6 +70,7 @@ it('admits immediately on approval click without blocking on a legacy payment-re
   )!;
   await act(async () => approve.click());
   expect(io.refresh).not.toHaveBeenCalled();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
   expect(io.review).toHaveBeenCalledWith({ requestId: 'r1', decision: 'approved' });
 });
 it('blocks approval when debt is already known and offers recovery in the same dialog', async () => {

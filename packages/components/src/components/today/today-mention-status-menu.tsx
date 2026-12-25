@@ -19,6 +19,7 @@ import {
   type CustomSnoozeDialogTarget,
 } from '@/components/sidebar-status-snooze-dialog';
 import { useSessionActions } from '@/hooks/use-session-actions';
+import { useSessionFollowsParent } from '@/hooks/use-session-follows-parent';
 import { buildLocalizedSnoozePresets } from '@/lib/sidebar-status-group';
 import { toast } from '@/lib/toast';
 import { useTodayEditor } from './editor/today-editor-context';
@@ -171,6 +172,7 @@ function TodayMentionStatusMenuContent(props: {
   const { sessionId, actions } = props;
   const display = useTodaySessionDisplay(sessionId);
   const canManage = useCanManageSessionStatus(sessionId);
+  const followsParent = useSessionFollowsParent(sessionId);
   const now = new Date(getServerNow());
   if (display.state !== 'ok') return null;
   const laterLabel = t('sessions.contextMenu.snooze', 'Later');
@@ -205,7 +207,7 @@ function TodayMentionStatusMenuContent(props: {
             {t('sessions.contextMenu.markUnread', 'Mark as unread')}
           </Menu.Item>
         )}
-        {canManage ? (
+        {canManage && !followsParent ? (
           <Menu.Submenu>
             <Menu.SubmenuTrigger icon={AlarmClock}>
               {display.snoozeCountdown
@@ -237,7 +239,7 @@ function TodayMentionStatusMenuContent(props: {
             {t('today.markDone', 'Done')}
           </Menu.Item>
         ) : null}
-        {canManage && display.group !== 'focus' ? (
+        {canManage && (followsParent ? display.group === 'settled' : display.group !== 'focus') ? (
           <Menu.Item icon={ArrowUpCircle} onClick={() => run(actions.moveToFocus(sessionId))}>
             {t('sessions.contextMenu.moveToFocus', 'Move to Focus')}
           </Menu.Item>
@@ -255,7 +257,14 @@ function TodayMobileSessionMentionHost(props: {
   onClose: () => void;
 }) {
   const canManage = useCanManageSessionStatus(props.sessionId);
-  return <TodayMobileSessionMentionSheet {...props} canManage={canManage} />;
+  const followsParent = useSessionFollowsParent(props.sessionId);
+  return (
+    <TodayMobileSessionMentionSheet
+      {...props}
+      canManage={canManage}
+      followsParent={followsParent}
+    />
+  );
 }
 
 /**

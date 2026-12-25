@@ -19,7 +19,9 @@ import type {
 import {
   classifyJsonStreamReadFailure,
   getJsonStreamErrorStatus,
+  isInitialJsonStreamOffset,
   isJsonStreamNotFoundError,
+  type JsonStreamRecoveryAction,
   LORO_JSON_STREAM_START_OFFSET,
   resetJsonStreamReadState,
 } from './stream-recovery';
@@ -153,6 +155,38 @@ const readOwned = (
       })
   );
 
+export type E2eeStreamReaderEvent =
+  | {
+      readonly kind: 'ensure-failed';
+      readonly stream: string;
+      readonly status?: number;
+      readonly message: string;
+      readonly attempt: number;
+      readonly retryMs: number;
+    }
+  | {
+      readonly kind: 'read-recovery';
+      readonly stream: string;
+      readonly recovery: Exclude<JsonStreamRecoveryAction, 'none'>;
+      readonly previousOffset?: string;
+      readonly status?: number;
+      readonly message: string;
+      readonly retryMs: number;
+    }
+  | {
+      readonly kind: 'read-failed';
+      readonly stream: string;
+      readonly status?: number;
+      readonly message: string;
+      readonly attempt: number;
+      readonly retryMs: number;
+    }
+  | {
+      readonly kind: 'recovered';
+      readonly stream: string;
+      readonly failures: number;
+    };
+
 // Shared live reader loop for encrypted request/response streams. Resets the
 // saved offset/cursor on 404 (expired/deleted stream) and 410 (evicted offset)
 // using the same classification as ordinary Streams RPC.
@@ -162,11 +196,20 @@ const forkEncryptedJsonStreamReader = (options: {
   stream: string;
   isClosed: () => boolean;
   onBatch: LoroJsonLiveBatchHandler;
+  onStreamEvent?: (event: E2eeStreamReaderEvent) => void;
 }) => {
   const state: LoroJsonStreamState = { nextOffset: LORO_JSON_STREAM_START_OFFSET };
   const useWsAutoCreate = options.client.webSocketEnabled === true;
   let needsEnsure = !useWsAutoCreate;
   let reconnectAttempt = 0;
+  let consecutiveFailures = 0;
+  const emitStreamEvent = (event: E2eeStreamReaderEvent) => {
+    try {
+      options.onStreamEvent?.(event);
+    } catch {
+      /* Diagnostics never own intake. */
+    }
+  };
   return Effect.forkIn(
     Effect.gen(function* () {
       while (!options.isClosed()) {
@@ -183,7 +226,20 @@ const forkEncryptedJsonStreamReader = (options: {
               needsEnsure = false;
               break;
             }
-            yield* Effect.sleep(nextReconnectDelayMs(reconnectAttempt++));
+            const retryMs = nextReconnectDelayMs(reconnectAttempt++);
+            consecutiveFailures += 1;
+            const status = getJsonStreamErrorStatus(ensured.failure);
+            const message =
+              ensured.failure instanceof Error ? ensured.failure.message : String(ensured.failure);
+            emitStreamEvent({
+              kind: 'ensure-failed',
+              stream: options.stream,
+              ...(status !== undefined ? { status } : {}),
+              message,
+              attempt: consecutiveFailures,
+              retryMs,
+            });
+            yield* Effect.sleep(retryMs);
           }
           if (options.isClosed()) return;
         }
@@ -193,20 +249,59 @@ const forkEncryptedJsonStreamReader = (options: {
           state,
           (batch) => {
             reconnectAttempt = 0;
+            if (consecutiveFailures > 0) {
+              const failures = consecutiveFailures;
+              consecutiveFailures = 0;
+              emitStreamEvent({ kind: 'recovered', stream: options.stream, failures });
+            }
             if (options.isClosed()) return;
             return options.onBatch(batch);
           },
-          useWsAutoCreate ? E2EE_RPC_AUTO_CREATE : undefined
+          useWsAutoCreate && isInitialJsonStreamOffset(state.nextOffset)
+            ? E2EE_RPC_AUTO_CREATE
+            : undefined
         ).pipe(
           Effect.catch((cause) => {
             const recovery = classifyJsonStreamReadFailure(cause);
+            const previousOffset = state.nextOffset;
+            const status = getJsonStreamErrorStatus(cause);
+            const message = cause instanceof Error ? cause.message : String(cause);
+            const retryMs = nextReconnectDelayMs(reconnectAttempt++);
+            consecutiveFailures += 1;
             if (recovery === 'recreate_and_reset') {
               needsEnsure = true;
               resetJsonStreamReadState(state);
+              emitStreamEvent({
+                kind: 'read-recovery',
+                stream: options.stream,
+                recovery,
+                ...(previousOffset !== undefined ? { previousOffset } : {}),
+                ...(status !== undefined ? { status } : {}),
+                message,
+                retryMs,
+              });
             } else if (recovery === 'reset_offset') {
               resetJsonStreamReadState(state);
+              emitStreamEvent({
+                kind: 'read-recovery',
+                stream: options.stream,
+                recovery,
+                ...(previousOffset !== undefined ? { previousOffset } : {}),
+                ...(status !== undefined ? { status } : {}),
+                message,
+                retryMs,
+              });
+            } else {
+              emitStreamEvent({
+                kind: 'read-failed',
+                stream: options.stream,
+                ...(status !== undefined ? { status } : {}),
+                message,
+                attempt: consecutiveFailures,
+                retryMs,
+              });
             }
-            return Effect.sleep(nextReconnectDelayMs(reconnectAttempt++));
+            return Effect.sleep(retryMs);
           })
         );
       }
@@ -230,6 +325,7 @@ export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, O
   ) => Promise<Output | undefined>;
   trace?: (event: E2eeRpcTiming) => void;
   traceInput?: (input: Input) => string | undefined;
+  onStreamEvent?: (event: E2eeStreamReaderEvent) => void;
   /** Runs right before every frame append, including later chunks and transient retries; a
    * rejection stops the send (for example after the host's `upgrade-required` halt). */
   admit?: () => Promise<void>;
@@ -289,6 +385,7 @@ export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, O
     client: options.client,
     stream: responseStream,
     isClosed: () => closed,
+    onStreamEvent: options.onStreamEvent,
     onBatch: (batch) => {
       for (const message of batch.messages) {
         if (closed) return;
@@ -379,6 +476,7 @@ export const makeEncryptedStreamsRpc = (options: {
     frame: string
   ) => Promise<E2eeDispatchAck>;
   trace?: (event: E2eeRpcTiming) => void;
+  onStreamEvent?: (event: E2eeStreamReaderEvent) => void;
 }) =>
   makeEncryptedStreamsChannel({
     ...options,
@@ -393,6 +491,7 @@ export const makeEncryptedRpcListener = Effect.fnUntraced(function* (options: {
   client: LoroStreamsJsonStreamClient;
   receive: (envelope: { id: string; frame: string }) => Effect.Effect<void, unknown>;
   onFailure?: () => void;
+  onStreamEvent?: (event: E2eeStreamReaderEvent) => void;
   trace?: (event: E2eeRpcTiming) => void;
 }) {
   const scope = yield* Effect.scope;
@@ -428,6 +527,7 @@ export const makeEncryptedRpcListener = Effect.fnUntraced(function* (options: {
     client: options.client,
     stream,
     isClosed: () => closed,
+    onStreamEvent: options.onStreamEvent,
     onBatch: (batch) => {
       for (const message of batch.messages) {
         const parsed = envelopeSchema.safeParse(message);

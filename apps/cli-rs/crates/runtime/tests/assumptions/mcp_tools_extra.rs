@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::UnresolvedArtifacts;
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService as _, McpOrchestrationOutcome,
     McpSessionManageAction, McpStructuredError, parse_lody_agent_role_call,
@@ -8,25 +9,15 @@ use lody_app::{
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
     DataPlaneRoom, DataPlaneSyncPort, LocalProjectGitSummary, LocalProjectId, LocalProjectRecord,
-    MachineId, OperationItemRecord, OperationItemStatus, OperationKind, OperationState, PortError,
-    PortErrorKind, PortResult, ProjectStorePort, SequentialIdGenerator, StorageLeaseMode,
-    StoredOperationRecord, UserId, VirtualClock, WorkspaceId, WorktreeLease, WorktreePort,
+    MachineId, OperationItemRecord, OperationItemStatus, OperationKind, OperationState, PortResult,
+    ProjectStorePort, SequentialIdGenerator, StoredOperationRecord, UserId, VirtualClock,
+    WorkspaceId, WorktreeLease, WorktreePort,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-struct ExtraTestArtifacts(ManagedArtifactSource);
-impl ArtifactRegistryPort for ExtraTestArtifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &self.0
-    }
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::new(PortErrorKind::Unavailable, "noop"))
-    }
-}
 
 struct ExtraTestProjects {
     projects: Mutex<Vec<LocalProjectRecord>>,
@@ -210,34 +201,21 @@ fn build_extra_runtime(
     let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: PathBuf::from("/tmp/lody-extra-test"),
             shell_command: ("sh".to_string(), vec!["-c".to_string()]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine,
             history: Arc::new(MemoryHistory::default()),
             inbox,
             projects,
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(ExtraTestArtifacts(ManagedArtifactSource::Disabled)),
+            artifacts: Arc::new(UnresolvedArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(FakeAcpLauncher {
                 cancel_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(ExtraGitWorktree),
-            backend: None,
             clock,
             ids: Arc::new(SequentialIdGenerator::new(1)),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )

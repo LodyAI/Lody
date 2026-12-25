@@ -1795,7 +1795,11 @@ impl AcpSessionPort for StdioAcpSession {
                     AcpPromptBlock::Image { data, mime_type } => json!({
                         "type": "image",
                         "data": data,
-                        "mimeType": mime_type,
+                        // Self-heal legacy/external image blocks before crossing the ACP wire.
+                        "mimeType": lody_ports::SessionImageMime::heal_from_base64(
+                            data,
+                            Some(mime_type.as_str()),
+                        ),
                     }),
                     AcpPromptBlock::ResourceLink {
                         uri,

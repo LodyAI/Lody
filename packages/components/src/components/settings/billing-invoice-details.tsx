@@ -87,7 +87,7 @@ export function BillingInvoiceDetails(props: BillingInvoiceDetailsProps) {
     <Dialog.Root
       open
       onOpenChange={(open) => {
-        if (!open && !props.cancelPending) props.onClose();
+        if (!open) props.onClose();
       }}
     >
       <Dialog.Content>

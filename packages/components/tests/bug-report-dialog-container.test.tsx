@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createStore, Provider } from 'jotai';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { bugReportDialogOpenAtom, userAtom } from '@/atoms';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { BugReportDialogContainer } from '../src/components/bug-report/bug-report-dialog-container';
+import { toastManager } from '@/lib/toast';
 import { click, mount, one, press, step, type Mounted } from '../../ui/test/dom';
 
 vi.mock('@/atoms', async () => {
@@ -56,7 +57,21 @@ vi.mock('react-i18next', () => ({
 }));
 
 let mounted: Mounted | undefined;
+type Reported = Parameters<typeof toastManager.add>[0];
+let reported: Reported[] = [];
+beforeEach(() => {
+  reported = [];
+  vi.spyOn(toastManager, 'add').mockImplementation((toast) => {
+    reported.push(toast);
+    return toast.id ?? '';
+  });
+});
+/** Follows the last toast back to the dialog, as its button does. */
+const followToast = () =>
+  step(() => reported.at(-1)!.actionProps!.onClick!({} as React.MouseEvent<HTMLButtonElement>));
+const dialogOpen = () => document.querySelector('[role="dialog"]') !== null;
 afterEach(async () => {
+  vi.restoreAllMocks();
   await mounted?.unmount();
   mounted = undefined;
   vi.unstubAllGlobals();
@@ -164,6 +179,7 @@ it.each([
     expect(document.body.textContent).toContain(notice);
     await submit();
     expect(urls).toEqual(['https://auth.test/api/bug-reports/create']);
+    await followToast();
     expect(document.body.textContent).toContain('report-1');
     expect(document.body.textContent).not.toContain('client diagnostics');
     expect(document.body.textContent).not.toContain('Client diagnostics');
@@ -175,6 +191,8 @@ it.each(['Close', 'cross', 'Escape', 'backdrop'])(
   async (dismiss) => {
     const { store, requests, submit } = await setup();
     await submit();
+    expect(store.get(bugReportDialogOpenAtom)).toBe(false);
+    await followToast();
     expect(document.body.textContent).toContain('report-1');
     expect(document.body.textContent).toContain('Client diagnostics are uploading');
     if (dismiss === 'Close') await click(button('Close'));
@@ -190,6 +208,7 @@ it.each(['Close', 'cross', 'Escape', 'backdrop'])(
 it('keeps the ID visible and retries only the same attachment after failure', async () => {
   const { requests, submit, created } = await setup();
   await submit();
+  await followToast();
   await act(async () => requests[0]?.respond(new Response(null, { status: 502 })));
   expect(document.body.textContent).toContain('report-1');
   expect(document.body.textContent).toContain('Your report is saved');
@@ -215,9 +234,10 @@ it('keeps the ID visible and retries only the same attachment after failure', as
 it('ignores a closed upload response after another report starts', async () => {
   const { store, requests, submit } = await setup();
   await submit();
-  await click(button('Close'));
   await act(async () => store.set(bugReportDialogOpenAtom, true));
+  expect(one<HTMLTextAreaElement>('textarea').value).toBe('');
   await submit();
+  await followToast();
   expect(document.body.textContent).toContain('report-2');
   await act(async () => requests[0]?.respond(Response.json({ attached: true })));
   expect(document.body.textContent).toContain('report-2');
@@ -236,6 +256,19 @@ it.each(['account loss', 'unmount'])('cancels and retires diagnostics on %s', as
   expect(requests[0]?.signal?.aborted).toBe(true);
   await act(async () => requests[0]?.respond(Response.json({ attached: true })));
   expect(document.body.textContent).not.toContain('report-1');
+});
+
+it('closes on submit and brings the typed report back when it fails', async () => {
+  const { store, submit } = await setup('e2ee');
+  let answer!: (response: Response) => void;
+  vi.stubGlobal('fetch', () => new Promise<Response>((resolve) => (answer = resolve)));
+  await submit();
+  expect(dialogOpen()).toBe(false);
+  expect(store.get(bugReportDialogOpenAtom)).toBe(false);
+  await act(async () => answer(Response.json({ error: 'offline' }, { status: 503 })));
+  await followToast();
+  expect(one<HTMLTextAreaElement>('textarea').value).toBe('broken UI');
+  expect(button('Submit report').disabled).toBe(false);
 });
 
 describe('encrypted workspace native diagnostics', () => {
@@ -269,7 +302,7 @@ describe('encrypted workspace native diagnostics', () => {
       diagnostics: shown,
     });
     requests[0]!.respond(Response.json({ attached: true }));
-    await step(() => {});
+    await followToast();
     expect(document.body.textContent).toContain('Native engine diagnostics were uploaded.');
   });
 
@@ -280,6 +313,7 @@ describe('encrypted workspace native diagnostics', () => {
     await click(one('[role="checkbox"]'));
     await submit();
     expect(urls).toEqual(['https://auth.test/api/bug-reports/create']);
+    await followToast();
     expect(document.body.textContent).toContain('report-1');
   });
 

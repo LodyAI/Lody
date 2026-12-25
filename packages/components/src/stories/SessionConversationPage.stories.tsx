@@ -2309,6 +2309,7 @@ function ReadingReviewDiffLayout({
       secondaryPanel={
         <div {...stylex.props(mergedStoryLayout.part1)}>
           <SessionSidePanelTabBar
+            scopeKey="story-conversation-page"
             tabs={[
               { id: 'reading-panel', label, kind: isPreview ? 'browser' : 'diff', closeable: true },
             ]}

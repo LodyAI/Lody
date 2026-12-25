@@ -8,6 +8,7 @@
 pub mod auth;
 mod catalog_sync;
 mod commands;
+mod deleted_session_purge;
 pub mod desktop_workspace;
 pub mod doc_bridge;
 pub mod e2ee;
@@ -22,6 +23,7 @@ pub mod port;
 pub mod room_sync;
 pub mod rooms;
 pub(crate) mod roost_index_client;
+mod roost_turns;
 mod rpc;
 pub mod runtime;
 mod runtime_rpc_method;
@@ -68,9 +70,6 @@ pub use port::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,
     ClientStatus, ConnectivityMode, E2eeState, LodyClientPort, SessionEvent, WorkspaceRolePolicy,
 };
-pub use rpc::roost_access::{
-    check_e2ee_read_pregate_for_engine, check_e2ee_write_pregate_for_policy,
-    check_workspace_e2ee_read_pregate, pregate_workspace_write,
-};
+pub use rpc::roost_access::{check_workspace_e2ee_read_pregate, pregate_workspace_write};
 pub use runtime::{LodyClientRuntime, RuntimeRpcAccessClass, RuntimeRpcMethod};
 pub use today::{MetaSessionTitleResolver, RepoTodayMetaStore};

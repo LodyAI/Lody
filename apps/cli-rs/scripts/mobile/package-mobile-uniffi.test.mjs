@@ -247,6 +247,8 @@ test('publish-mobile-uniffi.yml pins all external Actions to 40-char SHAs and ob
   assert.match(yaml, /publish:/);
   assert.match(yaml, /persist-credentials:\s*false/);
   assert.match(yaml, /dry_run/);
+  assert.match(yaml, /gh release create "\$TAG"[\s\S]*--prerelease/);
+  assert.match(yaml, /gh release edit "\$TAG" --draft=false --prerelease --latest=false/);
 
   const usesMatches = [...yaml.matchAll(/uses:\s*([^\s#]+)/g)].map((m) => m[1]);
   assert.ok(usesMatches.length >= 6, 'expected external action uses in workflow');

@@ -14,7 +14,11 @@ import {
 import { useEnableLocalAgent } from '@/hooks/use-enable-local-agent';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { closeCurrentTabOrWindow } from '@/lib/desktop-tab-or-window-close';
-import { getIpcServices, onIpcEvent } from '@/lib/electron-ipc-client';
+import {
+  runFocusedEditableHistory,
+  subscribeEditableHistorySnapshot,
+} from '@/lib/editable-history-registry';
+import { getIpcServices, onIpcEvent, sendIpc } from '@/lib/electron-ipc-client';
 
 /**
  * Map menu-action IPC names to registry command ids. Electron menu accelerators are
@@ -129,7 +133,17 @@ export function ElectronMenuHandler() {
     if (typeof window === 'undefined' || !window.__LODY_ELECTRON__) {
       return undefined;
     }
-    return onIpcEvent('app.menuAction', (action) => {
+    const stopEditableHistory = subscribeEditableHistorySnapshot((snapshot) => {
+      sendIpc('app.editableHistory', snapshot);
+    });
+    const stopMenuAction = onIpcEvent('app.menuAction', (action) => {
+      if (action === 'edit-undo' || action === 'edit-redo') {
+        const direction = action === 'edit-undo' ? 'undo' : 'redo';
+        if (!runFocusedEditableHistory(direction)) {
+          document.execCommand(direction);
+        }
+        return;
+      }
       if (action === 'close-current-tab-or-window') {
         closeCurrentTabOrWindow();
         return;
@@ -141,6 +155,10 @@ export function ElectronMenuHandler() {
       }
       commands.execute(commandId);
     });
+    return () => {
+      stopEditableHistory();
+      stopMenuAction();
+    };
   }, []);
 
   return null;

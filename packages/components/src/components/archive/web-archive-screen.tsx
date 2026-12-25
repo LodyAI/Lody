@@ -116,6 +116,8 @@ export type WebArchiveScreenProps = {
   isBulkActionBusy: boolean;
   bulkRestoreDisabled?: boolean;
   bulkRestoreDisabledReason?: string;
+  bulkDeleteDisabled?: boolean;
+  bulkDeleteDisabledReason?: string;
   onArchiveScopeChange: (scope: ArchiveScope) => void;
   onBack?: () => void;
   onExitMultiSelect: () => void;
@@ -132,6 +134,8 @@ export function WebArchiveScreen({
   isBulkActionBusy,
   bulkRestoreDisabled = false,
   bulkRestoreDisabledReason,
+  bulkDeleteDisabled = false,
+  bulkDeleteDisabledReason,
   onArchiveScopeChange,
   onBack,
   onExitMultiSelect,
@@ -219,7 +223,8 @@ export function WebArchiveScreen({
                   type="button"
                   variant="destructive"
                   size="small"
-                  disabled={selectedCount === 0 || isBulkActionBusy}
+                  disabled={selectedCount === 0 || isBulkActionBusy || bulkDeleteDisabled}
+                  title={bulkDeleteDisabled ? bulkDeleteDisabledReason : undefined}
                   className={dragExemptClassName}
                   onClick={onRequestBulkDelete}
                 >

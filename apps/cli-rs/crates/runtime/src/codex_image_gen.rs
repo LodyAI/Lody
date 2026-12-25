@@ -12,7 +12,7 @@ use base64::Engine as _;
 use lody_ports::{
     AcpInlineImage, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalImageSource,
     LoroSessionDocMutation, PortError, PortErrorKind, PortResult, PrepareLocalImageRequest,
-    SESSION_IMAGE_MAX_SIZE_BYTES, SessionAttachmentPort, SessionId, WorkspaceId,
+    SESSION_IMAGE_MAX_SIZE_BYTES, SessionAttachmentPort, SessionId, SessionImageMime, WorkspaceId,
 };
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
@@ -200,45 +200,6 @@ fn resolve_saved_path(saved_path: Option<&str>, host_workdir: Option<&Path>) -> 
     }
 }
 
-fn normalize_image_mime(raw: &str) -> Option<&'static str> {
-    let lower = raw
-        .split(';')
-        .next()
-        .unwrap_or(raw)
-        .trim()
-        .to_ascii_lowercase();
-    match lower.as_str() {
-        "image/png" => Some("image/png"),
-        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
-        "image/webp" => Some("image/webp"),
-        "image/gif" => Some("image/gif"),
-        _ => None,
-    }
-}
-
-fn mime_for_extension(path: &Path) -> Option<&'static str> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)?;
-    match ext.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        _ => None,
-    }
-}
-
-fn ext_for_mime(mime: &str) -> &'static str {
-    match mime {
-        "image/jpeg" => "jpg",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        _ => "png",
-    }
-}
-
 fn validate_image_file(path: &Path) -> PortResult<(String, &'static str)> {
     let meta = std::fs::metadata(path).map_err(|err| {
         PortError::new(
@@ -271,12 +232,17 @@ fn validate_image_file(path: &Path) -> PortResult<(String, &'static str)> {
             ),
         ));
     }
-    let mime = mime_for_extension(path).ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::InvalidInput,
-            format!("Unsupported image extension: {}", path.display()),
-        )
-    })?;
+    use std::io::Read as _;
+    let mut header = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(4096).read_to_end(&mut header))
+        .map_err(|err| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("Generated image unreadable ({}): {err}", path.display()),
+            )
+        })?;
+    let mime = SessionImageMime::validate_for_upload(&header, Some(path), None)?.as_str();
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -287,12 +253,6 @@ fn validate_image_file(path: &Path) -> PortResult<(String, &'static str)> {
 }
 
 fn decode_inline_image(image: &AcpInlineImage) -> PortResult<(Vec<u8>, String, &'static str)> {
-    let mime = normalize_image_mime(&image.mime_type).ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::InvalidInput,
-            format!("Unsupported inline image MIME type: {}", image.mime_type),
-        )
-    })?;
     let payload = image
         .data
         .trim()
@@ -325,14 +285,15 @@ fn decode_inline_image(image: &AcpInlineImage) -> PortResult<(Vec<u8>, String, &
             ),
         ));
     }
+    let mime = SessionImageMime::validate_for_upload(&bytes, None, Some(&image.mime_type))?;
     let file_name = image
         .uri
         .as_deref()
         .and_then(|u| Path::new(u).file_name().and_then(|n| n.to_str()))
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("generated.{}", ext_for_mime(mime)));
-    Ok((bytes, file_name, mime))
+        .unwrap_or_else(|| format!("generated.{}", mime.canonical_ext()));
+    Ok((bytes, file_name, mime.as_str()))
 }
 
 fn write_temp_image_file(bytes: &[u8], mime: &str) -> PortResult<(tempfile::TempDir, PathBuf)> {
@@ -340,7 +301,10 @@ fn write_temp_image_file(bytes: &[u8], mime: &str) -> PortResult<(tempfile::Temp
         .prefix("lody-codex-img-")
         .tempdir()
         .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
-    let path = dir.path().join(format!("image.{}", ext_for_mime(mime)));
+    let ext = SessionImageMime::parse_hint(mime)
+        .map(SessionImageMime::canonical_ext)
+        .unwrap_or("png");
+    let path = dir.path().join(format!("image.{ext}"));
     std::fs::write(&path, bytes)
         .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
     #[cfg(unix)]
@@ -555,54 +519,16 @@ pub(crate) fn upload_and_attach_image(
 mod tests {
     use super::*;
     use crate::attachments::LocalSessionAttachmentStore;
-    use crate::test_support::{
-        NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-    };
+    use crate::test_support::NoopControlPlane;
     use crate::{SystemClock, SystemIdGenerator};
     use lody_ports::{
         BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ClockPort,
         CloudAttachmentUploadPort, ControlPlanePort, DataPlaneDelta, DataPlaneSyncResult,
-        EnginePort, IdGeneratorPort, MachineAccessCheck, MachineAccessDecision, MachineId,
-        ManagedArtifactSource, ProfileId, SessionMetaSnapshot, StaticMachineIdentity,
-        StorageLeaseMode, StreamsSyncToken, UnavailableAutomationSandbox,
-        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
-        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo,
-        UploadedSessionFile, UploadedSessionImage, WellKnownDiscoveryDocument,
-        WorkspaceSecurityMode,
+        IdGeneratorPort, MachineId, ProfileId, UploadedSessionFile, UploadedSessionImage,
+        WellKnownDiscoveryDocument,
     };
-    use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct StubEngine;
-    impl EnginePort for StubEngine {
-        fn is_connected(&self) -> bool {
-            false
-        }
-        fn read_workspace_security_mode(
-            &self,
-            _: &WorkspaceId,
-        ) -> PortResult<WorkspaceSecurityMode> {
-            Ok(WorkspaceSecurityMode::Plaintext)
-        }
-        fn read_session_meta(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<SessionMetaSnapshot>> {
-            Ok(None)
-        }
-        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-            Ok(())
-        }
-        fn set_message_queue_paused(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct RecordingDataPlane {
         appended_items: Mutex<Vec<(String, Vec<Value>)>>,
@@ -663,37 +589,6 @@ mod tests {
         }
     }
 
-    struct StubControlPlane;
-    impl ControlPlanePort for StubControlPlane {
-        fn verify_machine_access(
-            &self,
-            _: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        fn verify_delegated_machine_access(
-            &self,
-            _: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
-            Ok(())
-        }
-        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
-            Err(PortError::capability_unavailable("stub"))
-        }
-        fn verify_session_history_read(
-            &self,
-            _: &WorkspaceId,
-            _: &MachineId,
-            _: &SessionId,
-            _: &str,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-    }
-
     struct RecordingCloudUploader {
         calls: AtomicUsize,
     }
@@ -743,7 +638,7 @@ mod tests {
 
     struct StubCloudBackend {
         profile: BackendProfile,
-        control: StubControlPlane,
+        control: NoopControlPlane,
         uploader: RecordingCloudUploader,
     }
     impl BackendPort for StubCloudBackend {
@@ -817,7 +712,7 @@ mod tests {
                 },
                 network: BackendNetworkPolicy::default(),
             },
-            control: StubControlPlane,
+            control: NoopControlPlane,
             uploader: RecordingCloudUploader {
                 calls: AtomicUsize::new(0),
             },
@@ -839,32 +734,11 @@ mod tests {
                 Arc::clone(&ids),
             ));
         let deps = Arc::new(DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: dir.to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(StubEngine),
-            history: Arc::new(NoopHistory),
-            inbox: Arc::new(NoopInbox),
-            projects: Arc::new(NoopProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(NoopDiff),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(NoopWorktree),
             backend,
             clock,
             ids,
+            ..crate::test_support::noop_deps(mid.clone())
         });
         (deps, attachments)
     }

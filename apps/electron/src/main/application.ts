@@ -78,6 +78,7 @@ import {
 } from './services/window-badge-service'
 import { setupApplicationMenu, translateAppText } from './menu'
 import { requestRendererReload } from './renderer-recovery'
+import { editableHistoryStore, parseEditableHistorySnapshot } from './editable-history-state'
 import { windowShortcuts } from './window-shortcuts'
 import { closeProductWindowsForQuit } from './renderer-unload'
 import {
@@ -487,6 +488,13 @@ export function startApplication(
     onProductWindowMessage(IPC_SEND_CHANNELS.appWindowContentReady, (event, target) => {
       if (event.senderFrame === event.sender.mainFrame)
         handleWindowContentReady(event.sender.id, target)
+    })
+    onProductWindowMessage(IPC_SEND_CHANNELS.appEditableHistory, (event, payload) => {
+      if (event.senderFrame !== event.sender.mainFrame) return
+      const snapshot = parseEditableHistorySnapshot(payload)
+      if (snapshot) {
+        editableHistoryStore.set(event.sender, snapshot)
+      }
     })
     console.info('[Electron] Initial desktop surface selected', {
       initialPath,

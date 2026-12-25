@@ -1,4 +1,6 @@
 use super::*;
+use crate::support::NoopArtifacts;
+use crate::support::StaticBackend;
 use lody_app::{
     ApplicationService as _, McpSessionHistoryQuery, McpSessionListQuery, McpSessionReadOutcome,
 };
@@ -14,70 +16,6 @@ use lody_ports::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
-
-struct NoopTestArtifacts(ManagedArtifactSource);
-impl ArtifactRegistryPort for NoopTestArtifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &self.0
-    }
-
-    fn resolve_acp_launch_spec(
-        &self,
-        cfg: &lody_ports::AgentConfigRecord,
-        cwd: &Path,
-        _mcp_mounts: Vec<lody_ports::McpServerMount>,
-    ) -> PortResult<AcpSpawnSpec> {
-        Ok(AcpSpawnSpec {
-            adapter_id: cfg.agent_type.clone(),
-            command: PathBuf::from("true"),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: cwd.to_path_buf(),
-            mcp_mounts: Vec::new(),
-            resume_session_id: None,
-            session_config: None,
-        })
-    }
-
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::new(PortErrorKind::Unavailable, "noop"))
-    }
-}
-
-struct NoopTestProjects;
-impl ProjectStorePort for NoopTestProjects {
-    fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
-        Ok(LocalProjectRecord {
-            project_id: LocalProjectId("p_remote_sync".to_string()),
-            name: name.to_string(),
-            root_path: root.to_path_buf(),
-            git_summary: None,
-        })
-    }
-
-    fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-        Ok(None)
-    }
-
-    fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-        Ok(Vec::new())
-    }
-}
-
-struct NoopAcpLauncher;
-impl AcpLauncherPort for NoopAcpLauncher {
-    fn max_concurrent_starts(&self) -> usize {
-        1
-    }
-
-    fn launch_session(
-        &self,
-        _spec: &AcpSpawnSpec,
-        _sink: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Box<dyn AcpSessionPort>> {
-        Err(PortError::new(PortErrorKind::Unavailable, "noop acp"))
-    }
-}
 
 struct RemoteReadTestControlPlane {
     allowed_history_reads: BTreeSet<(String, String)>,
@@ -112,23 +50,8 @@ impl ControlPlanePort for RemoteReadTestControlPlane {
     }
 }
 
-struct RemoteReadTestBackend {
-    profile: BackendProfile,
-    cp: RemoteReadTestControlPlane,
-}
-
-impl BackendPort for RemoteReadTestBackend {
-    fn profile(&self) -> &BackendProfile {
-        &self.profile
-    }
-
-    fn control_plane(&self) -> &dyn ControlPlanePort {
-        &self.cp
-    }
-}
-
 fn build_test_backend(allowed_history_reads: BTreeSet<(String, String)>) -> Arc<dyn BackendPort> {
-    Arc::new(RemoteReadTestBackend {
+    Arc::new(StaticBackend {
         profile: BackendProfile {
             profile_id: ProfileId("p_remote_sync".to_string()),
             server_origin: "https://api.example.test".to_string(),
@@ -148,9 +71,9 @@ fn build_test_backend(allowed_history_reads: BTreeSet<(String, String)>) -> Arc<
             },
             network: BackendNetworkPolicy::default(),
         },
-        cp: RemoteReadTestControlPlane {
+        control: Arc::new(RemoteReadTestControlPlane {
             allowed_history_reads,
-        },
+        }),
     })
 }
 
@@ -440,32 +363,16 @@ fn build_remote_sync_runtime(
     let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
-            default_cwd: PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), vec![]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine,
             history: Arc::new(MemoryHistory::default()),
             inbox,
-            projects: Arc::new(NoopTestProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(NoopTestArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcpLauncher),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             worktree: Arc::new(RecordingWorktree::default()),
             backend,
             clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )

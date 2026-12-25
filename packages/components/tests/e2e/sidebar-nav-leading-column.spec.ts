@@ -238,7 +238,9 @@ test('nav icons sit on the sidebar leading column', async ({ page }) => {
 test('session rows centre their last trailing mark on one column', async ({ page }) => {
   const measureCentres = async (story: string, expectedSlots: number, expectedIdle: number) => {
     await page.goto(`/iframe.html?id=${story}&viewMode=story`);
-    await expect(page.locator('[data-session-idle]')).toHaveCount(expectedIdle, { timeout: 30_000 });
+    await expect(page.locator('[data-session-idle]')).toHaveCount(expectedIdle, {
+      timeout: 30_000,
+    });
     const slots = page.locator('[data-session-row-end-slot]');
     await expect(slots).toHaveCount(expectedSlots);
     const centres = await slots.evaluateAll((nodes) => {
@@ -737,4 +739,108 @@ test('sidebar footer replaces Help with a blue update-ready button and shows Chi
   await expect(restartingButton).toBeDisabled();
   await expect(restartingButton).toHaveAttribute('aria-busy', 'true');
   await expect(restartingButton.locator('[data-slot="spinner"]')).toBeVisible();
+});
+
+test('show more and show less rows match one-line session row height and title column across sidebar lists', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1000, height: 900 });
+  await page.goto('/iframe.html?id=sidebar-row-end-slot--show-more-rows&viewMode=story');
+
+  const sessionList = page.locator('[data-show-more-list="session-list"]');
+  await expect(sessionList.locator('[data-sidebar-show-more]')).toBeVisible({ timeout: 30_000 });
+  await sessionList.locator('[data-sidebar-show-more]').click();
+  await expect(sessionList.locator('[data-sidebar-show-less]')).toBeVisible();
+
+  const lists = [
+    {
+      name: 'updated',
+      showMoreSelector: '[data-sidebar-updated-show-more]',
+      showLessSelector: '[data-sidebar-updated-show-less]',
+    },
+    {
+      name: 'session-list',
+      showMoreSelector: '[data-sidebar-show-more]',
+      showLessSelector: '[data-sidebar-show-less]',
+    },
+    {
+      name: 'local-project',
+      showMoreSelector: '[data-sidebar-show-more]',
+      showLessSelector: '[data-sidebar-show-less]',
+    },
+  ] as const;
+
+  for (const fontSize of [12, 14, 16, 18]) {
+    await page.evaluate(
+      (size) => document.documentElement.style.setProperty('--ui-font-size', `${size}px`),
+      fontSize
+    );
+    for (const list of lists) {
+      const measured = await page
+        .locator(`[data-show-more-list="${list.name}"]`)
+        .evaluate((container, selectors) => {
+          const textLeft = (element: Element | null) => {
+            if (!element) return null;
+            const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+            let node = walker.nextNode();
+            while (node) {
+              if (node.textContent && node.textContent.trim().length > 0) {
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                const rect = range.getClientRects()[0];
+                if (rect) return rect.left;
+              }
+              node = walker.nextNode();
+            }
+            return element.getBoundingClientRect().left;
+          };
+          const row = container.querySelector('[data-sidebar-session-id]');
+          const showMore = container.querySelector(selectors.showMoreSelector);
+          const showLess = container.querySelector(selectors.showLessSelector);
+          if (!row || !showMore || !showLess) return null;
+          return {
+            sessionRow: {
+              height: row.getBoundingClientRect().height,
+              titleLeft: textLeft(row),
+            },
+            showMore: {
+              height: showMore.getBoundingClientRect().height,
+              labelLeft: textLeft(showMore),
+            },
+            showLess: {
+              height: showLess.getBoundingClientRect().height,
+              labelLeft: textLeft(showLess),
+            },
+          };
+        }, list);
+
+      expect(measured, `${list.name} at ${fontSize}px`).not.toBeNull();
+      const { sessionRow, showMore, showLess } = measured!;
+      expect(sessionRow.titleLeft, `${list.name} titleLeft at ${fontSize}px`).not.toBeNull();
+      expect(showMore.labelLeft, `${list.name} showMore labelLeft at ${fontSize}px`).not.toBeNull();
+      expect(showLess.labelLeft, `${list.name} showLess labelLeft at ${fontSize}px`).not.toBeNull();
+      expect(
+        Math.abs(showMore.height - sessionRow.height),
+        `${list.name} showMore height ${showMore.height} vs row ${sessionRow.height} at ${fontSize}px`
+      ).toBeLessThan(0.5);
+      expect(
+        Math.abs(showLess.height - sessionRow.height),
+        `${list.name} showLess height ${showLess.height} vs row ${sessionRow.height} at ${fontSize}px`
+      ).toBeLessThan(0.5);
+      expect(
+        Math.abs(showMore.labelLeft! - sessionRow.titleLeft!),
+        `${list.name} showMore labelLeft ${showMore.labelLeft} vs row ${sessionRow.titleLeft} at ${fontSize}px`
+      ).toBeLessThanOrEqual(1);
+      expect(
+        Math.abs(showLess.labelLeft! - sessionRow.titleLeft!),
+        `${list.name} showLess labelLeft ${showLess.labelLeft} vs row ${sessionRow.titleLeft} at ${fontSize}px`
+      ).toBeLessThanOrEqual(1);
+      if (fontSize === 14) {
+        expect(
+          Math.abs(sessionRow.height - 26),
+          `${list.name} row height ${sessionRow.height} at 14px`
+        ).toBeLessThan(0.5);
+      }
+    }
+  }
 });
