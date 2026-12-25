@@ -63,6 +63,9 @@ export function ModeSelector({
   if (options.length === 0) {
     return null;
   }
+  const modeLabel = t('chat.runConfig.modeLabel', 'Mode');
+  const currentModeLabel = options.find((option) => option.value === value)?.label;
+  const triggerTitle = currentModeLabel ? `${modeLabel}: ${currentModeLabel}` : modeLabel;
 
   return (
     <AcpSessionSelect
@@ -71,15 +74,15 @@ export function ModeSelector({
       value={value}
       onChange={onChange}
       options={options}
-      placeholder={t('chat.runConfig.modeLabel', 'Mode')}
+      placeholder={modeLabel}
       disabled={disabled || options.length === 0}
       align="start"
       icon={getModeIcon(value)}
       // Icon only (every mode has one): the mode's name is the tooltip. A label
       // such as "Bypass permissions" otherwise took most of the control row.
       iconOnly
-      ariaLabel={t('chat.runConfig.modeLabel', 'Mode')}
-      triggerTitle={t('chat.runConfig.modeLabel', 'Mode')}
+      ariaLabel={modeLabel}
+      triggerTitle={triggerTitle}
     />
   );
 }

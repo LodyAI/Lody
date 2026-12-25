@@ -129,4 +129,23 @@ describe('AcpAgentAuthorizationOutputParser', () => {
       userCode: 'ABCD-EFGH',
     });
   });
+
+  it('waits for a closing delimiter across split chunks and flushes at EOF across providers', () => {
+    const claude = new BuiltinAuthenticationOutputParser('claude');
+    expect(claude.push('Visit https://claude.ai/oauth/authorize?client_id=abc')).toBeUndefined();
+    expect(claude.push('&state=xyz-123\n')).toEqual({
+      authorizationUrl: 'https://claude.ai/oauth/authorize?client_id=abc&state=xyz-123',
+      acceptsAuthorizationCode: true,
+    });
+
+    const acp = new AcpAgentAuthorizationOutputParser();
+    expect(
+      acp.push('Authenticate at https://accounts.google.com/o/oauth2/auth?client_id=1')
+    ).toBeUndefined();
+    expect(acp.push('&scope=openid&state=full-token')).toBeUndefined();
+    expect(acp.flush()).toEqual({
+      authorizationUrl:
+        'https://accounts.google.com/o/oauth2/auth?client_id=1&scope=openid&state=full-token',
+    });
+  });
 });

@@ -341,4 +341,84 @@ describe('extractAbortableZip', () => {
 
     await expect(observedError).resolves.toMatchObject({ name: 'AbortError' });
   });
+
+  it('rejects out-of-root symlink targets and refuses overwriting through a leaf symlink', async () => {
+    const victimPath = join(rootDir, 'victim.txt');
+    await writeFile(victimPath, 'ORIGINAL');
+
+    class SequenceZipFile extends EventEmitter {
+      isOpen = true;
+      readonly reader = new EventEmitter();
+      private idx = 0;
+
+      constructor(private readonly entries: Array<{ entry: Entry; content: string }>) {
+        super();
+        this.reader.on('error', (error: Error) => this.emit('error', error));
+        this.reader.on('close', () => this.emit('close'));
+      }
+
+      readEntry(): void {
+        queueMicrotask(() => {
+          const item = this.entries[this.idx];
+          this.idx += 1;
+          if (item) {
+            this.emit('entry', item.entry);
+            return;
+          }
+          this.emit('end');
+        });
+      }
+
+      openReadStream(
+        value: Entry,
+        callback: (error: Error | null, stream: Readable) => void
+      ): void {
+        const match = this.entries.find((item) => item.entry === value);
+        callback(null, Readable.from(match?.content ?? ''));
+      }
+
+      close(): void {
+        if (!this.isOpen) return;
+        this.isOpen = false;
+        queueMicrotask(() => this.reader.emit('close'));
+      }
+    }
+
+    const symlinkEntry = (fileName: string): Entry =>
+      ({
+        fileName,
+        externalFileAttributes: (0o120777 << 16) >>> 0,
+        versionMadeBy: 3 << 8,
+      }) as Entry;
+
+    const escapingZip = new SequenceZipFile([
+      { entry: symlinkEntry('escape-link'), content: '../victim.txt' },
+      { entry: entry('escape-link'), content: 'PWNED' },
+    ]);
+    await expect(
+      extractAbortableZip(
+        join(rootDir, 'escape.zip'),
+        join(rootDir, 'output-escape'),
+        new AbortController().signal,
+        (_p, _o, cb) => cb(null, escapingZip as unknown as ZipFile)
+      )
+    ).rejects.toThrow(/Out of bound symlink target/);
+    expect(await readFile(victimPath, 'utf8')).toBe('ORIGINAL');
+
+    // Even an in-root leaf symlink must never be followed by a duplicate regular-file entry.
+    const internalZip = new SequenceZipFile([
+      { entry: entry('safe.txt'), content: 'SAFE' },
+      { entry: symlinkEntry('alias.txt'), content: 'safe.txt' },
+      { entry: entry('alias.txt'), content: 'OVERWRITTEN' },
+    ]);
+    await expect(
+      extractAbortableZip(
+        join(rootDir, 'internal.zip'),
+        join(rootDir, 'output-internal'),
+        new AbortController().signal,
+        (_p, _o, cb) => cb(null, internalZip as unknown as ZipFile)
+      )
+    ).rejects.toThrow(/Refusing to overwrite symbolic link/);
+    expect(await readFile(join(rootDir, 'output-internal', 'safe.txt'), 'utf8')).toBe('SAFE');
+  });
 });

@@ -1,8 +1,13 @@
 {
   "$schema": "https://context7.com/schema/context7.json",
+  "url": "https://context7.com/lodyai/lody",
+  "public_key": "pk_KSvZdAjiwV0JOUqp679ZM",
   "projectTitle": "Lody",
   "description": "Unified open-source workspace and harness for running AI coding agents (Claude Code, Codex, Antigravity, and ACP CLIs) in parallel with isolated Git worktrees, mid-session agent switching, MCP orchestration, live diff review, and mobile control.",
-  "folders": ["site-docs/content/docs/en", "site-docs/content/blog/en/guides"],
+  "folders": [
+    "site-docs/content/docs/en",
+    "site-docs/content/blog/en/guides"
+  ],
   "excludeFolders": [
     "apps",
     "packages",
@@ -22,7 +27,12 @@
     "site-docs/content/changelog",
     "site-docs/content/pages"
   ],
-  "excludeFiles": ["CHANGELOG.md", "CONTRIBUTING.md", "AGENTS.md", "CLAUDE.md"],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "AGENTS.md",
+    "CLAUDE.md"
+  ],
   "rules": [
     "Distinguish Agent Configs (provider runtimes like Claude Code, Codex, Antigravity, or Custom ACP) from Agent Roles (reusable @mention prompts and run-config presets).",
     "Lody connects to users' existing AI subscriptions and API keys (BYOK) with $0 token markup; do not claim Lody resells model tokens.",

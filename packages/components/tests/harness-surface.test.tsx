@@ -16,7 +16,11 @@ import type { SorbetHostSettings, SorbetHostSettingsUpdate } from '@lody/shared/
 
 import { __agentConfigs } from '../src/atoms/agents';
 import { LodyAgentSpotlightDialog } from '../src/components/feature-spotlight';
+import { Harness } from '../src/components/harness';
+import { firstGrapheme } from '../src/components/harness/catalog';
+import { machineToDevice } from '../src/components/harness/machines';
 import {
+  formatLocalizedMirrorAge,
   ModelsPanel,
   PermissionsPanel,
   PluginsPanel,
@@ -197,6 +201,7 @@ vi.mock('../src/components/harness/sorbet', () => {
     },
   };
   return {
+    SorbetBridge: ({ children }: { children: React.ReactNode }) => children,
     useSorbetTarget: () => null,
     useSorbetManagementTarget: () => ({
       machineId: 'machine-a',
@@ -1117,6 +1122,59 @@ describe('harness providers page: custom endpoints', () => {
     expect(button('Edit Magpie Gateway')).toBeNull();
     expect(button('Refresh models for Magpie Gateway')).not.toBeNull();
   });
+
+  it('extracts full emoji grapheme marks, handles empty endpoint/model names, localizes protocol badges, and guards NaN mirror timestamps', async () => {
+    expect(firstGrapheme('🚀', 'E')).toBe('🚀');
+    expect(firstGrapheme('🤖 Local vLLM', 'E')).toBe('🤖');
+    expect(firstGrapheme('👨‍👩‍👧‍👦 Family Cluster', 'E')).toBe('👨‍👩‍👧‍👦');
+    expect(firstGrapheme('   ', 'E')).toBe('E');
+
+    await initI18n('zh_CN');
+    expect(formatLocalizedMirrorAge(Number.NaN, (key, fallback) => String(fallback ?? key))).toBe(
+      ''
+    );
+
+    mockSorbet.applyRemote({
+      status: 'mirrored',
+      mirroredAt: Number.NaN,
+      credentials: {},
+      customs: [
+        {
+          id: 'emoji-gw',
+          name: '🚀 生产网关',
+          protocol: 'openai-completions',
+          baseUrl: 'http://127.0.0.1:8000/v1',
+          models: [
+            { id: 'qwen-coder', name: '' },
+            { id: '', name: '   ' },
+          ],
+        },
+        {
+          id: 'unnamed-gw',
+          name: '   ',
+          protocol: 'openai-responses',
+          baseUrl: 'http://127.0.0.1:9000/v1',
+          models: [],
+        },
+      ],
+      models: [],
+    });
+    await render();
+
+    const text = container.textContent ?? '';
+    expect(text).not.toContain('NaN');
+    expect(text).not.toContain('\uFFFD');
+    expect(text).toContain('🚀');
+    expect(text).toContain('未命名端点');
+    expect(text).toContain('OpenAI Chat');
+    expect(text).not.toContain('OpenAI · Completions');
+    expect(text).toContain('qwen-coder');
+    // The completely empty model ({ id: '', name: '   ' }) is skipped rather than rendering a blank chip.
+    const chips = [...container.querySelectorAll('span[title]')].filter(
+      (el) => el.getAttribute('title') === 'qwen-coder'
+    );
+    expect(chips).toHaveLength(1);
+  });
 });
 
 describe('harness permissions and plugins pages', () => {
@@ -1134,7 +1192,17 @@ describe('harness permissions and plugins pages', () => {
     agentStore.refused.clear();
     mcp.machineDefaults.clear();
     mcp.lastMachineId = null;
-    deviceRows.rows.length = 1;
+    deviceRows.rows = [
+      {
+        id: 'machine-a',
+        name: 'MyMac',
+        kind: 'laptop',
+        status: 'online',
+        os: 'macOS',
+        host: 'MyMac.local',
+        version: '0.76.0',
+      },
+    ];
     capabilities.current = {
       status: 'ready',
       models: [],
@@ -1816,5 +1884,167 @@ describe('harness permissions and plugins pages', () => {
       providerId: 'anthropic',
       action: 'reset',
     });
+  });
+
+  it('supports ARIA APG roving tabIndex and arrow-key navigation on Autonomy and Segmented radiogroups', async () => {
+    await initI18n('en');
+    mockSorbet.applyHostSettings({ sandboxMode: 'workspace-write' }, true);
+    await act(async () => {
+      root.render(<PermissionsPanel />);
+    });
+
+    const autonomyGroup = container.querySelector('[role="radiogroup"][aria-label="Autonomy"]')!;
+    const autonomyRadios = [...autonomyGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    expect(autonomyRadios.map((r) => r.tabIndex)).toEqual([0, -1, -1]);
+
+    await act(async () => {
+      autonomyRadios[0]!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true })
+      );
+    });
+    expect(autonomyRadios[1]!.getAttribute('aria-checked')).toBe('true');
+    expect(document.activeElement).toBe(autonomyRadios[1]);
+
+    const fileGroup = container.querySelector('[role="radiogroup"][aria-label="File access"]')!;
+    const fileRadios = [...fileGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    // 'workspace-write' (index 1) is active, so it owns tabIndex=0
+    expect(fileRadios.map((r) => r.tabIndex)).toEqual([-1, 0, -1]);
+    await act(async () => {
+      fileRadios[1]!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true })
+      );
+    });
+    expect(machine.hostPatches.at(-1)).toEqual({ sandboxMode: 'workspace-read' });
+    expect(document.activeElement).toBe(fileRadios[0]);
+  });
+
+  it('exposes WCAG 2.2 Pause/Play control, tablist semantics, device aria-pressed, and keyboard OpenAI toggle in Spotlight', async () => {
+    await initI18n('en');
+    await act(async () => {
+      root.render(
+        <LodyAgentSpotlightDialog open={true} onOpenChange={() => {}} onConfigure={() => {}} />
+      );
+    });
+
+    const dialog = document.body.querySelector('[data-lody-dialog-content]')!;
+    const pauseBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="Pause preview"], button[aria-label="Play preview"]'
+    );
+    expect(pauseBtn).not.toBeNull();
+    const initialPressed = pauseBtn!.getAttribute('aria-pressed');
+    await act(async () => {
+      pauseBtn!.click();
+    });
+    expect(pauseBtn!.getAttribute('aria-pressed')).not.toBe(initialPressed);
+
+    // Keyboard sign-in AND disconnect on OpenAI row
+    const signInBtn = [...dialog.querySelectorAll('button')].find(
+      (b) => b.textContent?.trim() === 'Sign in'
+    )!;
+    await act(async () => {
+      signInBtn.click();
+    });
+    const disconnectBtn = [...dialog.querySelectorAll('button')].find(
+      (b) => b.textContent?.trim() === 'Disconnect'
+    );
+    expect(disconnectBtn).toBeDefined();
+    await act(async () => {
+      disconnectBtn!.click();
+    });
+    expect(
+      [...dialog.querySelectorAll('button')].some((b) => b.textContent?.trim() === 'Sign in')
+    ).toBe(true);
+
+    // Tablist ARIA roles & arrow key navigation
+    const tablist = dialog.querySelector('[role="tablist"][aria-label="Lody Agent"]');
+    expect(tablist).not.toBeNull();
+    const tabs = [...tablist!.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    expect(tabs[0]?.getAttribute('aria-selected')).toBe('true');
+    await act(async () => {
+      tabs[0]!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true })
+      );
+    });
+    // End selects Devices tab
+    expect(tabs.at(-1)?.getAttribute('aria-selected')).toBe('true');
+    const deviceButtons = [...dialog.querySelectorAll<HTMLButtonElement>('button[aria-pressed]')];
+    // Pause button + 2 device buttons
+    expect(deviceButtons.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('marks Harness with data-native-tab-scope, formats unnamed devices, and supports DeviceSwitcher keyboard menu navigation', async () => {
+    await initI18n('en');
+    const unnamedProjected = machineToDevice(
+      {
+        id: 'raw-machine-uuid-123' as Parameters<typeof machineToDevice>[0]['id'],
+        name: '   ',
+        os: 'linux',
+        cliVersion: '0.80.0',
+      } as Parameters<typeof machineToDevice>[0],
+      'online'
+    );
+    expect(unnamedProjected.unnamed).toBe(true);
+
+    deviceRows.rows = [
+      unnamedProjected,
+      {
+        id: 'machine-b',
+        name: 'Studio Server',
+        kind: 'server',
+        status: 'online',
+        os: 'Linux',
+        host: 'studio.local',
+        version: '0.80.0',
+      },
+    ];
+    harness.finish(unnamedProjected.id);
+
+    await act(async () => {
+      root.render(
+        <MotionConfig reducedMotion="always">
+          <Harness />
+        </MotionConfig>
+      );
+    });
+
+    expect(container.querySelector('[data-native-tab-scope]')).not.toBeNull();
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!;
+    expect(trigger.textContent).toContain('Unnamed device');
+    expect(trigger.textContent).not.toContain('raw-machine-uuid-123');
+
+    trigger.focus();
+    await act(async () => {
+      trigger.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
+      );
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    });
+
+    const menu = container.querySelector<HTMLElement>('[role="menu"]')!;
+    expect(menu).not.toBeNull();
+    const menuItems = [...menu.querySelectorAll<HTMLButtonElement>('[role^="menuitem"]')];
+    expect(menuItems).toHaveLength(3);
+    expect(document.activeElement).toBe(menuItems[0]);
+
+    await act(async () => {
+      menu.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement).toBe(menuItems[1]);
+
+    await act(async () => {
+      menu.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement).toBe(menuItems[2]);
+
+    await act(async () => {
+      document.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement).toBe(trigger);
   });
 });

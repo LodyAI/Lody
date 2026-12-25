@@ -4,6 +4,7 @@
  * `sorbet/providers-create` and `sorbet/local-providers-probe` report what the
  * endpoint serves — so nothing here talks to the endpoint directly.
  */
+import type { TFunction } from 'i18next';
 import type { EndpointAuthMode, EndpointProtocol } from './store';
 
 export const ENDPOINT_PROTOCOLS: EndpointProtocol[] = [
@@ -17,6 +18,16 @@ export const PROTOCOL_LABEL: Record<EndpointProtocol, string> = {
   'openai-responses': 'OpenAI · Responses',
   'openai-completions': 'OpenAI · Completions',
 };
+
+export const PROTOCOL_LABEL_KEY: Record<EndpointProtocol, string> = {
+  'anthropic-messages': 'lodyAgentConnections.protocol.anthropicMessages',
+  'openai-responses': 'lodyAgentConnections.protocol.openaiResponses',
+  'openai-completions': 'lodyAgentConnections.protocol.openaiCompletions',
+};
+
+export function formatEndpointProtocol(protocol: EndpointProtocol, t: TFunction): string {
+  return t(PROTOCOL_LABEL_KEY[protocol], PROTOCOL_LABEL[protocol]);
+}
 
 export const ENDPOINT_AUTH_MODES: EndpointAuthMode[] = ['api_key', 'optional', 'none'];
 

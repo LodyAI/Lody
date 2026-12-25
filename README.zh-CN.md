@@ -43,6 +43,14 @@
   <a href="https://lody.ai/zh/docs/quickstart/">
     <b>快速开始</b>
   </a>
+  |
+  <a href="https://lody.ai/zh/download/">
+    <b>下载</b>
+  </a>
+  |
+  <a href="https://lody.ai/zh/llms.txt">
+    <b>llms.txt</b>
+  </a>
 </p>
 <p align="center">
   <a aria-label="X" href="https://x.com/intent/follow?screen_name=lody_ai" target="_blank">
@@ -65,13 +73,15 @@
 
 ### 接入你已经在使用的 Agents 和机器
 
-接入 Claude Code、Codex、Kimi、OpenCode 或其他兼容 ACP 的 Agent。继续使用各台笔记本、工作站、服务器和云主机上已有的订阅、登录状态、模型与权限配置。机器默认保持私有，只有所有者主动共享后才会加入团队工作空间。
+接入 Claude Code、Codex、Antigravity、Kimi、OpenCode 或其他兼容 ACP 的 Agent。继续使用各台笔记本、工作站、服务器和云主机上已有的订阅、登录状态、模型与权限配置。机器默认保持私有，只有所有者主动共享后才会加入团队工作空间。
 
 ### 从任意端调度工作
 
 从桌面端、移动端、网页端或 CLI 选择任意已连接的机器来调度工作。权限请求、运行进度、对话和代码改动会在这些入口间保持可见。
 
 ## 连接一台机器
+
+桌面端可从 [lody.ai/zh/download](https://lody.ai/zh/download/) 下载，macOS 也可通过 Homebrew 安装（`brew install --cask lody`）。
 
 用官方安装脚本在工作站、服务器或云主机上安装 Lody。
 
@@ -185,7 +195,7 @@ Lody 仍在走向完整的 local-first 支持。
 - `packages/turn-diff-store` — 本地按内容寻址的回合快照
 - `packages/iroh-native` — 加密工作区 RPC 的原生 iroh 传输（[规则](packages/iroh-native/AGENTS.md)）
 - `site-docs` — 官网、文档与博客
-- [`skills`](skills/README.md) — 官方 Agent 技能子模块（`LodyAI/skills`），包含 `lody` 与 `lody-cli`
+- [`skills`](skills/README.md) — 官方 Agent 技能子模块（`LodyAI/skills`），包含 `lody` 与 `lody-cli`（`npx skills add LodyAI/skills`）
 
 如果希望参与开发，请阅读 [CONTRIBUTING.md](./CONTRIBUTING.md)（含社区 PR 规模限制）。
 

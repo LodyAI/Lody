@@ -78,6 +78,9 @@ describe('Magpie import contract', () => {
     'http://localhost/api',
     'http://localhost?x=1',
     'http://localhost/#fragment',
+    'http://127.0.0.1:0',
+    'http://localhost:0',
+    'http://[::1]:0',
   ])('rejects noncanonical or nonlocal endpoints: %s', (url) => {
     expect(() => normalizeMagpieGateway(url)).toThrow();
   });
@@ -87,6 +90,25 @@ describe('Magpie import contract', () => {
       expect(normalizeMagpieGateway(url)).toBe(url);
     }
   );
+  it('accepts explicit default port :80 and rejects double-slash endpoint paths', () => {
+    const port80 = payload();
+    for (const ep of port80.endpoints) {
+      ep.baseUrl = ep.baseUrl.replace(gateway, 'http://127.0.0.1:80');
+      ep.modelsUrl = 'http://127.0.0.1:80/v1/models';
+    }
+    expect(parseMagpieImportLink(link(port80))).toEqual({
+      gatewayUrl: 'http://127.0.0.1',
+      targets: ['claude', 'codex', 'pi', 'dsh', 'kimi', 'grok', 'bub'],
+    });
+
+    const doubleSlashBase = payload();
+    doubleSlashBase.endpoints[1]!.baseUrl = `${gateway}//v1`;
+    expect(() => parseMagpieImportLink(link(doubleSlashBase))).toThrow();
+
+    const doubleSlashModels = payload();
+    doubleSlashModels.endpoints[1]!.modelsUrl = `${gateway}//v1/models`;
+    expect(() => parseMagpieImportLink(link(doubleSlashModels))).toThrow();
+  });
   it('rejects secrets, extra launch fields, cross-origin model discovery and invalid target mappings', () => {
     const secret = payload();
     secret.auth.apiKey = 'secret';

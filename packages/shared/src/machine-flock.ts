@@ -2151,11 +2151,21 @@ const normalizeAgentConfigMeta = (value: unknown): AgentConfigMeta | undefined =
     if (config.agentType !== 'pi') {
       delete runtimeOverrides.piExtensions;
       delete runtimeOverrides.piPath;
+      delete runtimeOverrides.overrideDigest;
     }
     if (config.agentType !== 'antigravity') {
       delete runtimeOverrides.antigravitySkipPermissions;
     }
-    config.runtimeOverrides = runtimeOverrides;
+    if (Object.keys(runtimeOverrides).length > 0) {
+      config.runtimeOverrides = runtimeOverrides;
+    }
+  }
+  if (
+    config.agentType === 'pi' &&
+    typeof value.runtimeOverridesDigest === 'string' &&
+    /^[0-9a-f]{64}$/.test(value.runtimeOverridesDigest)
+  ) {
+    config.runtimeOverridesDigest = value.runtimeOverridesDigest;
   }
   if (!isMissing(value.prompt)) {
     if (typeof value.prompt !== 'string') return undefined;

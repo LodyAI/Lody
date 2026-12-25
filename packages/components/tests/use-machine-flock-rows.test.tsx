@@ -1209,6 +1209,7 @@ describe('session ACP catalogs from Machine Flock', () => {
     config = { ...config, runtimeOverrides: undefined };
     await publish();
     expectCatalog(false);
+    capability = { ...capability, sourceVersion: 'builtin-pi:test' };
     act(() => {
       applyRefreshedCapability(runtime, machineId, {
         configId,
@@ -1217,7 +1218,6 @@ describe('session ACP catalogs from Machine Flock', () => {
     });
     await flushMicrotasks();
     expectCatalog(true);
-    capability = { ...capability, sourceVersion: 'builtin-pi:test' };
     await publish();
     expectCatalog(true);
     for (const mismatch of [

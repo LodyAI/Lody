@@ -64,9 +64,44 @@ describe('computeTitleGenerationDefaults', () => {
     expect(result).not.toHaveProperty('model');
   });
 
-  it('selects the least-privileged mode for claude', () => {
+  it('selects the least-privileged mode for claude and never picks dontAsk or bypass modes', () => {
     const result = computeTitleGenerationDefaults('builtin', 'claude', claudeOptions);
     expect(result['mode']).toBe('plan');
+
+    const claudeWithDontAsk: AcpConfigOptionSummary[] = [
+      claudeOptions[0]!,
+      makeOption('mode', 'mode', 'default', [
+        { value: 'default', name: 'Default' },
+        { value: 'acceptEdits', name: 'Accept Edits' },
+        { value: 'plan', name: 'Plan Mode' },
+        { value: 'dontAsk', name: "Don't Ask" },
+        { value: 'bypassPermissions', name: 'Bypass Permissions' },
+      ]),
+    ];
+    expect(computeTitleGenerationDefaults('builtin', 'claude', claudeWithDontAsk)['mode']).toBe(
+      'plan'
+    );
+  });
+
+  it('does not force gpt-5.6-luna when Codex runs through a Magpie or custom-API gateway', () => {
+    const magpieCodexOptions: AcpConfigOptionSummary[] = [
+      makeOption('model', 'model', 'vendor/qwen-coder', [
+        { value: 'vendor/qwen-coder', name: 'Qwen Coder' },
+      ]),
+    ];
+    const defaults = computeTitleGenerationDefaults('builtin', 'codex', magpieCodexOptions, {
+      magpieGatewayUrl: 'http://127.0.0.1:3425',
+    });
+    expect(defaults).not.toHaveProperty('model');
+    expect(defaults).toMatchObject({
+      reasoning_effort: 'low',
+      mode: 'agent-full-access',
+    });
+    expect(
+      computeTitleGenerationDefaults('builtin', 'codex', magpieCodexOptions, {
+        accountKind: 'gateway',
+      })
+    ).not.toHaveProperty('model');
   });
 
   it('uses the requested Codex defaults regardless of catalog order or cached defaults', () => {
