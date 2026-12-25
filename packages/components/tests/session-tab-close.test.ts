@@ -449,6 +449,55 @@ describe('closeSideChatSession', () => {
       reinsertSidePanelTabOnRollback(['session:failed', 'viewer:a'], 'session:failed', 0)
     ).toEqual(['session:failed', 'viewer:a']);
   });
+
+  it('guards persisted close snapshot cache writes against stale ops and newer cached state', async () => {
+    const { shouldApplyPersistedCloseSnapshot } = await import('../src/lib/session-tab-close');
+
+    // Stale operation (superseded by reopen or second close) must never write to cache.
+    expect(
+      shouldApplyPersistedCloseSnapshot({
+        isCurrentOp: false,
+        snapshot: { deleted: false, meta: { isTabClosed: true, lastMessageAt: 200 } },
+        cachedMeta: { isTabClosed: false, lastMessageAt: 100 },
+      })
+    ).toBe(false);
+
+    // Already removed/deleted from cache -> must not resurrect.
+    expect(
+      shouldApplyPersistedCloseSnapshot({
+        isCurrentOp: true,
+        snapshot: { deleted: false, meta: { isTabClosed: true, lastMessageAt: 200 } },
+        cachedMeta: undefined,
+      })
+    ).toBe(false);
+
+    // Newer cached state -> must not overwrite with older snapshot.
+    expect(
+      shouldApplyPersistedCloseSnapshot({
+        isCurrentOp: true,
+        snapshot: { deleted: false, meta: { isTabClosed: true, lastMessageAt: 200 } },
+        cachedMeta: { isTabClosed: false, lastMessageAt: 300 },
+      })
+    ).toBe(false);
+
+    // Already closed in cache -> no-op, do not clobber newer sibling fields.
+    expect(
+      shouldApplyPersistedCloseSnapshot({
+        isCurrentOp: true,
+        snapshot: { deleted: false, meta: { isTabClosed: true, lastMessageAt: 200 } },
+        cachedMeta: { isTabClosed: true, lastMessageAt: 200 },
+      })
+    ).toBe(false);
+
+    // Current op with current snapshot -> allowed.
+    expect(
+      shouldApplyPersistedCloseSnapshot({
+        isCurrentOp: true,
+        snapshot: { deleted: false, meta: { isTabClosed: true, lastMessageAt: 200 } },
+        cachedMeta: { isTabClosed: false, lastMessageAt: 100 },
+      })
+    ).toBe(true);
+  });
 });
 
 describe('archivedSideSessionsAtomFamily', () => {

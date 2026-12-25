@@ -196,6 +196,7 @@ import {
   childSessionsAtomFamily,
   archivedChildSessionsAtomFamily,
   archivedSideSessionsAtomFamily,
+  sessionMetaCacheAtom,
   setDocMetaByRoomIdAtom,
   sideSessionsAtomFamily,
   docMetaCacheReadyAtom,
@@ -404,6 +405,7 @@ import {
   closePersistedSessionTab,
   closeSideChatSession,
   reinsertSidePanelTabOnRollback,
+  shouldApplyPersistedCloseSnapshot,
 } from '@/lib/session-tab-close';
 import {
   isSessionDeleteDeniedError,
@@ -3611,6 +3613,12 @@ const SessionDetail = ({
         target !== undefined && isArchivedOutsideWorkspace(target, isWorkspaceArchived);
       if (isSideChatTarget) {
         activeSideChatCloseOpByIdRef.current.delete(tabSessionId);
+        setClosingSideSessionIds((current) => {
+          if (!current.has(tabSessionId)) return current;
+          const next = new Set(current);
+          next.delete(tabSessionId);
+          return next;
+        });
         setOptimisticallyClosedSideSessions((current) => {
           if (!current.has(tabSessionId)) return current;
           const next = new Map(current);
@@ -6494,6 +6502,15 @@ const SessionDetail = ({
         });
       };
 
+      const clearPendingForOp = () => {
+        setClosingSideSessionIds((current) => {
+          if (!current.has(sideSessionId)) return current;
+          const next = new Set(current);
+          next.delete(sideSessionId);
+          return next;
+        });
+      };
+
       try {
         await closeSideChatSession({
           fallbackMeta: sideSession,
@@ -6523,21 +6540,32 @@ const SessionDetail = ({
             }
           },
           onClosePersisted: (snapshot) => {
-            if (!isSameWorkspaceMounted()) return;
-            if (snapshot && !snapshot.deleted && snapshot.meta) {
-              jotaiStore.set(
-                setDocMetaByRoomIdAtom,
-                getSessionRoomId(sideSessionId),
-                snapshot.meta
-              );
+            if (!isCurrentOp() || !isSameWorkspaceMounted()) return;
+            const roomId = getSessionRoomId(sideSessionId);
+            const cachedMeta = jotaiStore.get(sessionMetaCacheAtom)[roomId];
+            if (
+              shouldApplyPersistedCloseSnapshot({
+                isCurrentOp: isCurrentOp(),
+                snapshot,
+                cachedMeta,
+              }) &&
+              cachedMeta &&
+              snapshot?.meta
+            ) {
+              jotaiStore.set(setDocMetaByRoomIdAtom, roomId, {
+                ...cachedMeta,
+                isTabClosed: snapshot.meta.isTabClosed,
+              });
             }
             if (isSameView()) {
               clearOptimisticForOp();
+              clearPendingForOp();
             }
           },
           onRollback: () => {
             if (!isCurrentOp() || !isSameView()) return;
             clearOptimisticForOp();
+            clearPendingForOp();
             setSidePanelTabOrder((current) =>
               reinsertSidePanelTabOnRollback(current, sideTabId, originalTabIndex)
             );

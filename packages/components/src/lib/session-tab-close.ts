@@ -64,6 +64,37 @@ export function reinsertSidePanelTabOnRollback(
 }
 
 /**
+ * Decides whether a settled close snapshot should be synced into the shared
+ * metadata cache. Rejects stale close operations, deleted snapshots, missing
+ * (already removed) cache entries, matching close states, and snapshots older
+ * than the cached metadata.
+ */
+export function shouldApplyPersistedCloseSnapshot(input: {
+  isCurrentOp: boolean;
+  snapshot: SideChatCloseMetaSnapshot | null;
+  cachedMeta: TabUsageMeta | undefined;
+}): boolean {
+  if (!input.isCurrentOp) return false;
+  if (!input.snapshot || input.snapshot.deleted || !input.snapshot.meta) return false;
+  if (!input.cachedMeta) return false;
+  if (Boolean(input.cachedMeta.isTabClosed) === Boolean(input.snapshot.meta.isTabClosed)) {
+    return false;
+  }
+  const timestampFields = ['lastMessageAt', 'lastReadAt', 'messageQueueUpdatedAt'] as const;
+  for (const field of timestampFields) {
+    const cachedVal = input.cachedMeta[field];
+    const snapshotVal = input.snapshot.meta[field];
+    if (
+      typeof cachedVal === 'number' &&
+      (typeof snapshotVal !== 'number' || cachedVal > snapshotVal)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Closes a persisted side chat without holding the UI on remote agent
  * termination. For a used side chat, `onOptimisticClose` runs synchronously,
  * `isTabClosed: true` is persisted first, and agent termination runs only

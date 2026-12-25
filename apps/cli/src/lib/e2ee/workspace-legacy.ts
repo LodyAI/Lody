@@ -685,6 +685,18 @@ const pairingIntent = (options: ActivationOptions): PairingIntent => ({
 type PairingOwner = Awaited<ReturnType<typeof openWorkspace>>;
 
 /**
+ * Whether `confirmedAt` proves a ledger refresh round that started at or after
+ * `requestedAt` (so an earlier in-flight round finishing cannot mask a failure
+ * of the round requested by this call).
+ */
+export function isAuthorityConfirmedSince(
+  confirmedAt: AuthorityStamp | undefined,
+  requestedAt: AuthorityStamp
+): boolean {
+  return confirmedAt !== undefined && confirmedAt.monotonic >= requestedAt.monotonic;
+}
+
+/**
  * Resolves a verified member role from an encrypted workspace's ledger after a
  * confirmed fresh catch-up. Returns `null` in every uncertain case: closed,
  * refresh not confirmed, upgrade required, no current key, or missing member.
@@ -3498,9 +3510,14 @@ async function openWorkspaceOwned(
         isClosed: () => closed || memberRemoved || deviceRevoked,
         refreshAndConfirm: async () => {
           skipInitialHistoryFetch = false;
-          const before = authorityConfirmedAt;
+          const requestedAt = authorityStamp();
           await refreshInBackground(false);
-          return !closed && !memberRemoved && !deviceRevoked && authorityConfirmedAt !== before;
+          return (
+            !closed &&
+            !memberRemoved &&
+            !deviceRevoked &&
+            isAuthorityConfirmedSince(authorityConfirmedAt, requestedAt)
+          );
         },
         readStatus: () => run(opened.runtime.status()),
         readLedgerRole: async (membershipId) => {

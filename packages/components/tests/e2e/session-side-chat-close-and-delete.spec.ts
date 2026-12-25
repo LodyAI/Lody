@@ -327,3 +327,46 @@ test('archived main conversation keeps its open side chats in the right panel an
     )
   ).toBeVisible();
 });
+
+test('reopening a side chat while its first stop request is still running clears pending state and allows closing it again', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await gotoStory(
+    page,
+    '/iframe.html?id=sessions-sidechatcloseanddeleteproof--side-chat-close-slow-stop-then-reopen&viewMode=story&globals=locale:en'
+  );
+
+  await expect(
+    page.getByText('Why did the checkout retry loop stall?', { exact: true })
+  ).toBeVisible({ timeout: 45_000 });
+  const showSidebar = page.getByRole('button', { name: 'Show sidebar' });
+  if (await showSidebar.isVisible()) {
+    await showSidebar.click();
+  }
+
+  const sideTab = page.getByRole('tab', { name: /Follow-up on retry backoff/ });
+  await expect(sideTab).toBeVisible({ timeout: 45_000 });
+
+  // First close while remote stop hangs (slow/offline machine).
+  await sideTab.hover();
+  await page.getByRole('button', { name: 'Close Follow-up on retry backoff' }).click();
+  await expect(sideTab).toBeHidden();
+
+  // Reopen from Closed conversations BEFORE the first stop resolves.
+  await page.getByRole('button', { name: 'Closed conversations' }).click();
+  await page.getByRole('button', { name: /Follow-up on retry backoff/ }).click();
+  await expect(sideTab).toBeVisible();
+
+  // The reopened side chat's × must NOT be stuck disabled/pending, and closing it a second time must work.
+  await sideTab.hover();
+  const closeBtn = page.getByRole('button', { name: 'Close Follow-up on retry backoff' });
+  await expect(closeBtn).toBeEnabled();
+  await closeBtn.click();
+  await expect(sideTab).toBeHidden();
+
+  const afterSecondClose = await readLoroState(page, 'side-chat-1');
+  expect(afterSecondClose.existenceMark).toBe(true);
+  expect(afterSecondClose.deleted).toBe(false);
+  expect(afterSecondClose.meta?.isTabClosed).toBe(true);
+});

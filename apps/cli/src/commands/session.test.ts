@@ -1664,6 +1664,32 @@ describe('session command helpers', () => {
     await expect(readFresh()).resolves.toBeNull();
   });
 
+  it('accepts only a ledger confirmation that started after readVerifiedMemberRole was called', async () => {
+    const { isAuthorityConfirmedSince, resolveVerifiedEncryptedMemberRole } =
+      await import('@/lib/e2ee/workspace-legacy');
+    const earlierStart = { wall: 1000, monotonic: 100n };
+    const requestedAt = { wall: 1001, monotonic: 200n };
+    const freshStart = { wall: 1002, monotonic: 300n };
+
+    // An earlier background refresh finishing after our call must NOT count as confirmed if our round failed.
+    expect(isAuthorityConfirmedSince(earlierStart, requestedAt)).toBe(false);
+    expect(isAuthorityConfirmedSince(undefined, requestedAt)).toBe(false);
+    expect(isAuthorityConfirmedSince(freshStart, requestedAt)).toBe(true);
+
+    await expect(
+      resolveVerifiedEncryptedMemberRole({
+        isClosed: () => false,
+        refreshAndConfirm: async () => isAuthorityConfirmedSince(earlierStart, requestedAt),
+        readStatus: async () => ({
+          upgradeRequired: null,
+          hasCurrentKey: true,
+          membershipId: 'm-1',
+        }),
+        readLedgerRole: async () => 'admin',
+      })
+    ).resolves.toBeNull();
+  });
+
   it('fetches plain workspace role once before preflight and once before the first write across a multi-child delete', async () => {
     const { assertCliSessionDeleteTargetAccess } = await import('./session');
     const repo = await LoroRepo.create({});

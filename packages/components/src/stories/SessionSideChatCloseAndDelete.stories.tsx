@@ -271,6 +271,7 @@ function RealLoroHarness({
   hasMachineAccess = true,
   readSharedSessionIds,
   terminateResult = DEFAULT_TERMINATE_RESULT,
+  hangTerminate = false,
   children,
 }: {
   accountId: string;
@@ -281,6 +282,7 @@ function RealLoroHarness({
   hasMachineAccess?: boolean;
   readSharedSessionIds?: readonly string[];
   terminateResult?: { success: boolean; error?: string };
+  hangTerminate?: boolean;
   children: React.ReactNode;
 }) {
   const [readyState, setReadyState] = useState<{
@@ -374,6 +376,9 @@ function RealLoroHarness({
         ) => readSessionOperationTargets(repo, sessionId, operation),
         requestSessionTerminate: async (_machineId: MachineId, sessionId: SessionId) => {
           terminated.push(sessionId);
+          if (hangTerminate) {
+            return await new Promise<{ success: boolean; error?: string }>(() => {});
+          }
           return terminateResult;
         },
         requestSessionCancel: async () => ({ success: true }),
@@ -464,6 +469,7 @@ function RealLoroHarness({
     hasMachineAccess,
     readSharedSessionIds,
     terminateResult,
+    hangTerminate,
   ]);
 
   if (!readyState) return null;
@@ -597,6 +603,21 @@ export const SideChatCloseWhileOffline: Story = {
       histories={SIDE_CHAT_HISTORIES}
       initialOpenSideChatId={SIDE_CHAT_ID}
       terminateResult={OFFLINE_TERMINATE_RESULT}
+    >
+      <SessionDetailWithHistoryAccess sessionId={MAIN_SESSION_ID} />
+    </RealLoroHarness>
+  ),
+};
+
+export const SideChatCloseSlowStopThenReopen: Story = {
+  render: () => (
+    <RealLoroHarness
+      accountId={MEMBER_USER_ID}
+      workspaceRole="member"
+      sessions={SIDE_CHAT_SESSIONS}
+      histories={SIDE_CHAT_HISTORIES}
+      initialOpenSideChatId={SIDE_CHAT_ID}
+      hangTerminate
     >
       <SessionDetailWithHistoryAccess sessionId={MAIN_SESSION_ID} />
     </RealLoroHarness>
