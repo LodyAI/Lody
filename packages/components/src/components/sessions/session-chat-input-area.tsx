@@ -242,6 +242,7 @@ import {
   isPastedTextTooLarge,
   normalizePastedTextDraft,
   shouldCapturePastedTextDraft,
+  toPastedTextMentionMeta,
   type PastedTextDraft,
 } from '@/lib/pasted-text-draft';
 import { wrapPastedTextChipLabel } from '@/components/mentions/mention-chips';
@@ -1989,16 +1990,17 @@ export const SessionChatInputArea = memo(
           return false;
         }
 
-        let currentValue = textareaRef.current ? getComposerText(textareaRef.current) : userInput;
+        const rawValue = textareaRef.current ? getComposerText(textareaRef.current) : userInput;
         // A quote is spliced against the input's own value, so it takes no
         // separator that the textarea would not also receive.
-        if (
+        const appendPrefix =
           options?.append &&
           options.kind !== 'message_quote' &&
-          currentValue &&
-          !currentValue.endsWith('\n\n')
-        )
-          currentValue += '\n\n';
+          rawValue &&
+          !rawValue.endsWith('\n\n')
+            ? '\n\n'
+            : '';
+        const currentValue = appendPrefix ? `${rawValue}${appendPrefix}` : rawValue;
         const selectionStart = options?.append
           ? currentValue.length
           : options?.kind === 'message_quote'
@@ -2042,30 +2044,33 @@ export const SessionChatInputArea = memo(
           result.draft.start,
           Math.min(selectionEnd ?? result.draft.start, currentValue.length)
         );
-
-        const beforeInsertion = getSessionPastedTextDrafts(session.id);
+        const insertedInEditor = Boolean(
+          mentionActionsRef.current?.insertExternalMention({
+            text: result.draft.displayText,
+            id: result.draft.id,
+            at: appendPrefix ? rawValue.length : result.draft.start,
+            replaceEnd: appendPrefix ? rawValue.length : editEnd,
+            prefix: appendPrefix || undefined,
+            meta: toPastedTextMentionMeta(result.draft),
+          })
+        );
         if (options?.kind === 'message_quote') {
-          if (
-            !mentionActionsRef.current?.insertExternalMention({
-              text: result.draft.displayText,
-              id: result.draft.id,
-              at: result.draft.start,
-            })
-          )
-            return false;
+          if (!insertedInEditor) return false;
           quoteCaretRef.current = {
             sessionId: session.id,
             position: result.draft.end,
           };
-        } else setUserInput(result.nextValue);
-        updatePastedTextDraftsForSession(session.id, (prev) =>
-          getPastedTextDraftsAfterInsertion({
-            drafts: options?.kind === 'message_quote' ? beforeInsertion : prev,
-            draft: result.draft,
-            editStart: result.draft.start,
-            editEnd,
-          })
-        );
+        } else if (!insertedInEditor) {
+          setUserInput(result.nextValue);
+          updatePastedTextDraftsForSession(session.id, (prev) =>
+            getPastedTextDraftsAfterInsertion({
+              drafts: prev,
+              draft: result.draft,
+              editStart: result.draft.start,
+              editEnd,
+            })
+          );
+        }
 
         requestAnimationFrame(() => {
           if (
