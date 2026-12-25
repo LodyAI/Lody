@@ -1733,10 +1733,36 @@ void test('private chats are offered in Rust mode and go to the app server', asy
     }
   })
   assert.equal(router.privateSessions, true)
+  assert.equal(router.nativeWorkspaceMeta, true)
+  assert.equal(router.appServerStreams, true)
   const input = { op: 'role', session: 'ps1_test' }
   assert.equal(await router.invoke('e2ee.privateSession', 'ws-1', input), 'owner')
+  await router.invoke('nativeWorkspaceMeta.observeEphemeral', {
+    workspaceId: 'ws-1',
+    observationId: 'obs-1',
+    channel: 'presence'
+  })
+  await router.invoke('nativeWorkspaceMeta.sendEncryptedDispatch', {
+    workspaceId: 'ws-1',
+    targetMachineId: 'm-1',
+    input: { sessionId: 's-1' }
+  })
   assert.deepEqual(commands, [
-    { domain: 'e2ee', action: 'desktop_private', workspace_id: 'ws-1', payload: input }
+    { domain: 'e2ee', action: 'desktop_private', workspace_id: 'ws-1', payload: input },
+    {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'observeEphemeral',
+      schema_version: 1,
+      payload: { workspaceId: 'ws-1', observationId: 'obs-1', channel: 'presence' }
+    },
+    {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'sendEncryptedDispatch',
+      schema_version: 1,
+      payload: { workspaceId: 'ws-1', targetMachineId: 'm-1', input: { sessionId: 's-1' } }
+    }
   ])
   client.close('test_done')
 })

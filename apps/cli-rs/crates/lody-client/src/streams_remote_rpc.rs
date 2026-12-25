@@ -206,7 +206,7 @@ fn encode_envelope(envelope: &Value, v3: bool) -> PortResult<Vec<u8>> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum ResponseBatchItem {
+pub(crate) enum ResponseBatchItem {
     Record(Value),
     BadMatchingV3,
 }
@@ -302,7 +302,10 @@ impl<'de> serde::de::Visitor<'de> for DefensiveObjectBatch {
     }
 }
 
-fn response_batch(bytes: &[u8], v3_id: Option<&str>) -> PortResult<Vec<ResponseBatchItem>> {
+pub(crate) fn response_batch(
+    bytes: &[u8],
+    v3_id: Option<&str>,
+) -> PortResult<Vec<ResponseBatchItem>> {
     use serde::Deserializer;
     if bytes.is_empty() {
         return Ok(Vec::new());

@@ -2602,10 +2602,11 @@ pub async fn build_assembled_server_state(
     #[cfg(not(feature = "connected"))]
     let default_target_origin: Option<String> = None;
 
-    let host_bridge: Arc<dyn ClientHostBridge> = Arc::new(
+    let desktop_host_bridge = Arc::new(
         RemoteDesktopHostBridge::new(Arc::clone(&coordinator))
             .with_default_target_origin(default_target_origin),
     );
+    let host_bridge: Arc<dyn ClientHostBridge> = desktop_host_bridge.clone();
     // Unlock supplies legacy decryption keys before the owned hub opens a namespace.
     let at_rest_keys = AtRestKeyRing::new();
     let (repo_client, owned_in_process_repo_client, owned_engine_hub, shared_engine_hub) =
@@ -2777,7 +2778,19 @@ pub async fn build_assembled_server_state(
     let personal_keyring = shared_engine_hub.map(|hub| Arc::new(PersonalHubKeyringSync::new(hub)));
     #[cfg(feature = "connected")]
     let (client_runtime, e2ee_engine) = if let Some(cloud_profile) = connected_e2ee_profile {
-        build_connected_client_runtime(
+        let rpc_http = match crate::desktop_rpc_http::DesktopRpcStreamsHttp::new(&cloud_profile) {
+            Ok(http) => {
+                Some(Arc::new(http) as Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>)
+            }
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    error = %err,
+                    "desktop RPC Streams HTTP client unavailable for this server profile"
+                );
+                None
+            }
+        };
+        let (runtime, engine) = build_connected_client_runtime(
             ConnectedClientRuntimeConfig {
                 repo_client,
                 control_backend: Arc::clone(&control_backend),
@@ -2791,7 +2804,14 @@ pub async fn build_assembled_server_state(
                 clock: Arc::clone(&config.clock),
             },
             host_rpc,
-        )
+        );
+        if let Some(http) = rpc_http {
+            desktop_host_bridge.set_rpc_streams_http(Arc::clone(&http));
+            desktop_host_bridge.set_remote_machine_rpc(Arc::new(
+                lody_client::StreamsRemoteMachineRpc::new(&engine, http),
+            ));
+        }
+        (runtime, engine)
     } else {
         build_local_client_runtime(LocalClientRuntimeConfig {
             repo_client,
