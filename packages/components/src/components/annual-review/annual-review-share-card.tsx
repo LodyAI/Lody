@@ -13,6 +13,7 @@ import { toast } from '@/lib/toast';
 import type { AnnualReviewModel } from '@/lib/annual-review';
 import { ContributionHeatmap } from './annual-review-charts';
 import {
+  ANNUAL_REVIEW_WATERCOLOR_MURAL_DARK,
   ANNUAL_REVIEW_WATERCOLOR_MURAL_RIGHT,
   ARCHETYPE_CATALOG,
   EDITION_DEFAULT_NAMES,
@@ -20,7 +21,7 @@ import {
 } from './archetype-catalog';
 import { formatAgentHours } from './report-markdown';
 
-export type ShareCardTone = 'paper' | 'ink';
+export type ShareCardTone = 'light' | 'dark';
 
 const cardStyles = stylex.create({
   card: {
@@ -39,17 +40,17 @@ const cardStyles = stylex.create({
     boxSizing: 'border-box',
     fontFamily: 'var(--font-sans)',
   },
-  cardPaper: {
+  cardLight: {
     backgroundColor: '#FAF9F4',
     color: '#18202C',
     boxShadow:
       '0 0 0 0.5px rgba(24, 32, 44, 0.14), 0 6px 18px -6px rgba(24, 32, 44, 0.1), 0 22px 48px -14px rgba(24, 32, 44, 0.16)',
   },
-  cardInk: {
-    backgroundColor: '#111622',
-    color: '#F4F2EC',
+  cardDark: {
+    backgroundColor: '#0E131E',
+    color: '#F5F3EE',
     boxShadow:
-      'inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 24px 52px -14px rgba(0, 0, 0, 0.65)',
+      'inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 22px 52px -14px rgba(4, 8, 16, 0.72)',
   },
   bgWash: {
     position: 'absolute',
@@ -62,28 +63,27 @@ const cardStyles = stylex.create({
     userSelect: 'none',
     zIndex: -2,
   },
-  bgWashPaper: {
-    opacity: 0.72,
+  bgWashLight: {
+    opacity: 0.74,
   },
-  bgWashInk: {
-    opacity: 0.24,
-    filter: 'saturate(1.25) contrast(1.08)',
+  bgWashDark: {
+    opacity: 0.96,
   },
-  bgScrimPaper: {
+  bgScrimLight: {
     position: 'absolute',
     inset: 0,
     zIndex: -1,
     pointerEvents: 'none',
     backgroundImage:
-      'linear-gradient(108deg, rgba(250, 249, 244, 0.92) 0%, rgba(250, 249, 244, 0.78) 48%, rgba(250, 249, 244, 0.18) 100%)',
+      'linear-gradient(108deg, rgba(250, 249, 244, 0.92) 0%, rgba(250, 249, 244, 0.76) 48%, rgba(250, 249, 244, 0.14) 100%)',
   },
-  bgScrimInk: {
+  bgScrimDark: {
     position: 'absolute',
     inset: 0,
     zIndex: -1,
     pointerEvents: 'none',
     backgroundImage:
-      'linear-gradient(108deg, rgba(17, 22, 34, 0.94) 0%, rgba(17, 22, 34, 0.82) 52%, rgba(17, 22, 34, 0.44) 100%)',
+      'linear-gradient(108deg, rgba(13, 18, 29, 0.62) 0%, rgba(13, 18, 29, 0.28) 48%, rgba(13, 18, 29, 0.04) 100%)',
   },
   header: {
     display: 'flex',
@@ -95,17 +95,17 @@ const cardStyles = stylex.create({
     letterSpacing: '0.03em',
     fontVariantNumeric: 'tabular-nums',
   },
-  headerPaper: { color: 'rgba(24, 32, 44, 0.56)' },
-  headerInk: { color: 'rgba(244, 242, 236, 0.56)' },
-  workspacePaper: {
+  headerLight: { color: 'rgba(24, 32, 44, 0.56)' },
+  headerDark: { color: 'rgba(245, 243, 238, 0.6)' },
+  workspaceLight: {
     color: '#2B5EA7',
     fontWeight: 600,
     fontFamily: 'var(--font-sans)',
     fontSize: '12px',
     letterSpacing: '-0.01em',
   },
-  workspaceInk: {
-    color: '#93C5FD',
+  workspaceDark: {
+    color: '#8CD7E8',
     fontWeight: 600,
     fontFamily: 'var(--font-sans)',
     fontSize: '12px',
@@ -128,8 +128,8 @@ const cardStyles = stylex.create({
     fontSize: '11.5px',
     fontWeight: 500,
   },
-  eyebrowPaper: { color: '#2B5EA7' },
-  eyebrowInk: { color: '#7DD3FC' },
+  eyebrowLight: { color: '#2B5EA7' },
+  eyebrowDark: { color: '#8CD7E8' },
   archetypeTitle: {
     margin: 0,
     fontSize: '27px',
@@ -142,8 +142,8 @@ const cardStyles = stylex.create({
     fontSize: '12.5px',
     lineHeight: 1.45,
   },
-  archetypeSubPaper: { color: 'rgba(24, 32, 44, 0.68)' },
-  archetypeSubInk: { color: 'rgba(244, 242, 236, 0.7)' },
+  archetypeSubLight: { color: 'rgba(24, 32, 44, 0.68)' },
+  archetypeSubDark: { color: 'rgba(245, 243, 238, 0.76)' },
   tagRow: {
     display: 'flex',
     flexWrap: 'wrap',
@@ -160,15 +160,15 @@ const cardStyles = stylex.create({
     fontWeight: 500,
     fontVariantNumeric: 'tabular-nums',
   },
-  tagPaper: {
-    backgroundColor: 'rgba(255, 255, 255, 0.72)',
-    color: 'rgba(24, 32, 44, 0.8)',
+  tagLight: {
+    backgroundColor: 'rgba(255, 255, 255, 0.76)',
+    color: 'rgba(24, 32, 44, 0.82)',
     boxShadow: '0 0 0 0.5px rgba(24, 32, 44, 0.12)',
   },
-  tagInk: {
-    backgroundColor: 'rgba(255, 255, 255, 0.08)',
-    color: 'rgba(244, 242, 236, 0.86)',
-    boxShadow: '0 0 0 0.5px rgba(255, 255, 255, 0.14)',
+  tagDark: {
+    backgroundColor: 'rgba(14, 20, 32, 0.56)',
+    color: 'rgba(245, 243, 238, 0.88)',
+    boxShadow: '0 0 0 0.5px rgba(255, 255, 255, 0.16)',
   },
   jellyWrap: {
     position: 'relative',
@@ -186,11 +186,11 @@ const cardStyles = stylex.create({
     pointerEvents: 'none',
     userSelect: 'none',
   },
-  jellyImgPaper: {
+  jellyImgLight: {
     filter: 'drop-shadow(0 8px 16px rgba(34, 72, 128, 0.16))',
   },
-  jellyImgInk: {
-    filter: 'drop-shadow(0 6px 20px rgba(125, 211, 252, 0.24))',
+  jellyImgDark: {
+    filter: 'brightness(1.06) contrast(1.04) drop-shadow(0 10px 24px rgba(56, 189, 248, 0.22))',
   },
   statsBand: {
     display: 'grid',
@@ -200,20 +200,20 @@ const cardStyles = stylex.create({
     borderRadius: radius.medium,
     cornerShape: corner.shape,
   },
-  statsBandPaper: {
-    backgroundColor: 'rgba(255, 255, 255, 0.74)',
+  statsBandLight: {
+    backgroundColor: 'rgba(255, 255, 255, 0.76)',
     boxShadow: '0 0 0 0.5px rgba(24, 32, 44, 0.1)',
   },
-  statsBandInk: {
-    backgroundColor: 'rgba(255, 255, 255, 0.06)',
-    boxShadow: '0 0 0 0.5px rgba(255, 255, 255, 0.1)',
+  statsBandDark: {
+    backgroundColor: 'rgba(12, 17, 28, 0.54)',
+    boxShadow: 'inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 0.5px rgba(255, 255, 255, 0.14)',
   },
   statLabel: {
     fontSize: '10.5px',
     lineHeight: 1.25,
   },
-  statLabelPaper: { color: 'rgba(24, 32, 44, 0.56)' },
-  statLabelInk: { color: 'rgba(244, 242, 236, 0.58)' },
+  statLabelLight: { color: 'rgba(24, 32, 44, 0.56)' },
+  statLabelDark: { color: 'rgba(245, 243, 238, 0.6)' },
   statValue: {
     marginTop: '3px',
     fontSize: '17px',
@@ -227,13 +227,13 @@ const cardStyles = stylex.create({
     borderRadius: radius.medium,
     cornerShape: corner.shape,
   },
-  heatWrapPaper: {
-    backgroundColor: 'rgba(255, 255, 255, 0.64)',
+  heatWrapLight: {
+    backgroundColor: 'rgba(255, 255, 255, 0.68)',
     boxShadow: '0 0 0 0.5px rgba(24, 32, 44, 0.08)',
   },
-  heatWrapInk: {
-    backgroundColor: 'rgba(255, 255, 255, 0.04)',
-    boxShadow: '0 0 0 0.5px rgba(255, 255, 255, 0.08)',
+  heatWrapDark: {
+    backgroundColor: 'rgba(12, 17, 28, 0.48)',
+    boxShadow: 'inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 0.5px rgba(255, 255, 255, 0.12)',
   },
   footer: {
     display: 'flex',
@@ -243,8 +243,8 @@ const cardStyles = stylex.create({
     fontSize: '11px',
     fontVariantNumeric: 'tabular-nums',
   },
-  footerPaper: { color: 'rgba(24, 32, 44, 0.56)' },
-  footerInk: { color: 'rgba(244, 242, 236, 0.54)' },
+  footerLight: { color: 'rgba(24, 32, 44, 0.56)' },
+  footerDark: { color: 'rgba(245, 243, 238, 0.6)' },
   repoFoot: {
     fontFamily: 'var(--font-mono)',
     overflow: 'hidden',
@@ -335,11 +335,11 @@ export type AnnualReviewShareCardProps = {
 
 export const AnnualReviewShareCard = forwardRef<HTMLDivElement, AnnualReviewShareCardProps>(
   function AnnualReviewShareCard(
-    { model, locale, tone = 'paper', showRepos = true, showLines = true },
+    { model, locale, tone = 'light', showRepos = true, showLines = true },
     ref
   ) {
     const { t } = useTranslation();
-    const isInk = tone === 'ink';
+    const isDark = tone === 'dark';
     const meta = ARCHETYPE_CATALOG[model.archetype.id];
     const editionName = EDITION_DEFAULT_NAMES[model.archetype.edition.id];
     const worktreePct = Math.round(model.fleet.worktreeRate * 100);
@@ -356,30 +356,30 @@ export const AnnualReviewShareCard = forwardRef<HTMLDivElement, AnnualReviewShar
         ref={ref}
         data-testid="annual-review-share-card"
         data-tone={tone}
-        {...stylex.props(cardStyles.card, isInk ? cardStyles.cardInk : cardStyles.cardPaper)}
+        {...stylex.props(cardStyles.card, isDark ? cardStyles.cardDark : cardStyles.cardLight)}
       >
         <img
-          src={ANNUAL_REVIEW_WATERCOLOR_MURAL_RIGHT}
+          src={isDark ? ANNUAL_REVIEW_WATERCOLOR_MURAL_DARK : ANNUAL_REVIEW_WATERCOLOR_MURAL_RIGHT}
           alt=""
           aria-hidden="true"
           {...stylex.props(
             cardStyles.bgWash,
-            isInk ? cardStyles.bgWashInk : cardStyles.bgWashPaper
+            isDark ? cardStyles.bgWashDark : cardStyles.bgWashLight
           )}
         />
         <div
           aria-hidden="true"
-          {...stylex.props(isInk ? cardStyles.bgScrimInk : cardStyles.bgScrimPaper)}
+          {...stylex.props(isDark ? cardStyles.bgScrimDark : cardStyles.bgScrimLight)}
         />
 
         <div
           {...stylex.props(
             cardStyles.header,
-            isInk ? cardStyles.headerInk : cardStyles.headerPaper
+            isDark ? cardStyles.headerDark : cardStyles.headerLight
           )}
         >
           <span>{`LODY · ${model.year} · EDITION ${model.archetype.edition.roman} (${editionName.toUpperCase()})`}</span>
-          <span {...stylex.props(isInk ? cardStyles.workspaceInk : cardStyles.workspacePaper)}>
+          <span {...stylex.props(isDark ? cardStyles.workspaceDark : cardStyles.workspaceLight)}>
             {model.workspaceName}
           </span>
         </div>
@@ -389,7 +389,7 @@ export const AnnualReviewShareCard = forwardRef<HTMLDivElement, AnnualReviewShar
             <span
               {...stylex.props(
                 cardStyles.eyebrow,
-                isInk ? cardStyles.eyebrowInk : cardStyles.eyebrowPaper
+                isDark ? cardStyles.eyebrowDark : cardStyles.eyebrowLight
               )}
             >
               {t('annualReview.shareCard.yearArchetype', '{{year}} Archetype', {
@@ -400,7 +400,7 @@ export const AnnualReviewShareCard = forwardRef<HTMLDivElement, AnnualReviewShar
             <p
               {...stylex.props(
                 cardStyles.archetypeSub,
-                isInk ? cardStyles.archetypeSubInk : cardStyles.archetypeSubPaper
+                isDark ? cardStyles.archetypeSubDark : cardStyles.archetypeSubLight
               )}
             >
               {archetypeSubtitle}
@@ -412,7 +412,7 @@ export const AnnualReviewShareCard = forwardRef<HTMLDivElement, AnnualReviewShar
                     key={tag.id}
                     {...stylex.props(
                       cardStyles.tag,
-                      isInk ? cardStyles.tagInk : cardStyles.tagPaper
+                      isDark ? cardStyles.tagDark : cardStyles.tagLight
                     )}
                   >
                     {formatTraitTagLabel(tag)}
@@ -428,7 +428,7 @@ export const AnnualReviewShareCard = forwardRef<HTMLDivElement, AnnualReviewShar
               alt={archetypeTitle}
               {...stylex.props(
                 cardStyles.jellyImg,
-                isInk ? cardStyles.jellyImgInk : cardStyles.jellyImgPaper
+                isDark ? cardStyles.jellyImgDark : cardStyles.jellyImgLight
               )}
             />
           </div>
@@ -437,14 +437,14 @@ export const AnnualReviewShareCard = forwardRef<HTMLDivElement, AnnualReviewShar
         <div
           {...stylex.props(
             cardStyles.statsBand,
-            isInk ? cardStyles.statsBandInk : cardStyles.statsBandPaper
+            isDark ? cardStyles.statsBandDark : cardStyles.statsBandLight
           )}
         >
           <div>
             <div
               {...stylex.props(
                 cardStyles.statLabel,
-                isInk ? cardStyles.statLabelInk : cardStyles.statLabelPaper
+                isDark ? cardStyles.statLabelDark : cardStyles.statLabelLight
               )}
             >
               {t('annualReview.report.sessions', 'Sessions')}
@@ -458,7 +458,7 @@ export const AnnualReviewShareCard = forwardRef<HTMLDivElement, AnnualReviewShar
             <div
               {...stylex.props(
                 cardStyles.statLabel,
-                isInk ? cardStyles.statLabelInk : cardStyles.statLabelPaper
+                isDark ? cardStyles.statLabelDark : cardStyles.statLabelLight
               )}
             >
               {showLines
@@ -476,7 +476,7 @@ export const AnnualReviewShareCard = forwardRef<HTMLDivElement, AnnualReviewShar
             <div
               {...stylex.props(
                 cardStyles.statLabel,
-                isInk ? cardStyles.statLabelInk : cardStyles.statLabelPaper
+                isDark ? cardStyles.statLabelDark : cardStyles.statLabelLight
               )}
             >
               {t('annualReview.report.mergedPrs', 'Merged PRs')}
@@ -488,7 +488,7 @@ export const AnnualReviewShareCard = forwardRef<HTMLDivElement, AnnualReviewShar
             <div
               {...stylex.props(
                 cardStyles.statLabel,
-                isInk ? cardStyles.statLabelInk : cardStyles.statLabelPaper
+                isDark ? cardStyles.statLabelDark : cardStyles.statLabelLight
               )}
             >
               {t('annualReview.shareCard.worktreeRate', 'Worktree rate')}
@@ -500,7 +500,7 @@ export const AnnualReviewShareCard = forwardRef<HTMLDivElement, AnnualReviewShar
         <div
           {...stylex.props(
             cardStyles.heatWrap,
-            isInk ? cardStyles.heatWrapInk : cardStyles.heatWrapPaper
+            isDark ? cardStyles.heatWrapDark : cardStyles.heatWrapLight
           )}
         >
           <ContributionHeatmap
@@ -510,7 +510,7 @@ export const AnnualReviewShareCard = forwardRef<HTMLDivElement, AnnualReviewShar
             cellSize={5.5}
             cellGap={1.5}
             showMonthLabels={false}
-            accentColor={isInk ? 'hsl(195 82% 68%)' : 'hsl(216 74% 52%)'}
+            accentColor={isDark ? 'hsl(192 78% 68%)' : 'hsl(216 74% 52%)'}
             interactive={false}
           />
         </div>
@@ -518,7 +518,7 @@ export const AnnualReviewShareCard = forwardRef<HTMLDivElement, AnnualReviewShar
         <div
           {...stylex.props(
             cardStyles.footer,
-            isInk ? cardStyles.footerInk : cardStyles.footerPaper
+            isDark ? cardStyles.footerDark : cardStyles.footerLight
           )}
         >
           <span {...stylex.props(cardStyles.repoFoot)}>
@@ -546,7 +546,7 @@ export function AnnualReviewShareDialog({
 }) {
   const { t } = useTranslation();
   const cardRef = useRef<HTMLDivElement | null>(null);
-  const [tone, setTone] = useState<ShareCardTone>('paper');
+  const [tone, setTone] = useState<ShareCardTone>('light');
   const [showRepos, setShowRepos] = useState(true);
   const [showLines, setShowLines] = useState(true);
   const [busy, setBusy] = useState<'copy' | 'save' | null>(null);
@@ -622,26 +622,26 @@ export function AnnualReviewShareDialog({
                 <button
                   type="button"
                   role="radio"
-                  aria-checked={tone === 'paper'}
-                  onClick={() => setTone('paper')}
+                  aria-checked={tone === 'light'}
+                  onClick={() => setTone('light')}
                   {...stylex.props(
                     dialogStyles.segBtn,
-                    tone === 'paper' && dialogStyles.segBtnActive
+                    tone === 'light' && dialogStyles.segBtnActive
                   )}
                 >
-                  {t('annualReview.shareCard.paper', 'Paper')}
+                  {t('annualReview.shareCard.light', 'Light')}
                 </button>
                 <button
                   type="button"
                   role="radio"
-                  aria-checked={tone === 'ink'}
-                  onClick={() => setTone('ink')}
+                  aria-checked={tone === 'dark'}
+                  onClick={() => setTone('dark')}
                   {...stylex.props(
                     dialogStyles.segBtn,
-                    tone === 'ink' && dialogStyles.segBtnActive
+                    tone === 'dark' && dialogStyles.segBtnActive
                   )}
                 >
-                  {t('annualReview.shareCard.ink', 'Night ink')}
+                  {t('annualReview.shareCard.dark', 'Dark')}
                 </button>
               </div>
             </div>

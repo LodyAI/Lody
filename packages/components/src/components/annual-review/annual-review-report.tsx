@@ -1,26 +1,24 @@
 import { type ReactNode, useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  Bot,
   Calendar,
-  CalendarDays,
+  CalendarClock,
   Check,
-  Clock,
   Copy,
   Cpu,
   Download,
   FileText,
   FolderGit2,
-  GitBranch,
-  GitFork,
   GitMerge,
   Laptop,
-  Layers,
+  Minimize2,
   Monitor,
-  Plug,
+  Quote,
   Server,
   Share,
-  Sun,
-  Wrench,
+  ShieldCheck,
+  Terminal,
 } from 'lucide-react';
 import type { AgentConfigCliType } from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
@@ -39,7 +37,8 @@ import type {
 import {
   ContributionHeatmap,
   HEATMAP_LEGEND_LEVELS,
-  HourlyRhythmChart,
+  RadialRhythmDial,
+  WeekdayRhythmBars,
   getHeatCellFill,
 } from './annual-review-charts';
 import { AnnualReviewShareDialog } from './annual-review-share-card';
@@ -47,6 +46,7 @@ import {
   ANNUAL_REVIEW_WATERCOLOR_MURAL_RIGHT,
   ARCHETYPE_CATALOG,
   EDITION_DEFAULT_NAMES,
+  formatTraitTagLabel,
 } from './archetype-catalog';
 import {
   formatAgentHours,
@@ -75,6 +75,22 @@ const WEEKDAY_LABELS = [
   'Sunday',
 ] as const;
 
+const CHRONOTYPE_STORY: Record<AnnualReviewModel['rhythm']['chronotype'], string> = {
+  dawn: 'Your sharpest sessions arrive with first light, long before the day gets noisy.',
+  daylight: 'You build in steady daylight rhythm, keeping momentum evenly across business hours.',
+  twilight: 'Your focus crests as the evening settles in — quiet hours, long uninterrupted runs.',
+  nocturnal:
+    'You do your deepest engineering after midnight when the rest of the world slows down.',
+  'all-hours': 'Your sessions span the full 24-hour clock, shipping whenever an idea catches fire.',
+};
+
+const DAY_PART_COLORS: Record<'morning' | 'afternoon' | 'evening' | 'night', string> = {
+  morning: 'hsl(38 72% 58%)',
+  afternoon: 'hsl(26 70% 56%)',
+  evening: 'hsl(216 58% 54%)',
+  night: 'hsl(228 38% 36%)',
+};
+
 function toAgentCliType(cliType: string): AgentConfigCliType {
   if (cliType === 'builtin' || cliType === 'registry' || cliType === 'custom') {
     return cliType;
@@ -96,15 +112,55 @@ function splitRepoFullName(fullName: string): {
   };
 }
 
+function resolveLoudestMonth(
+  monthly: AnnualReviewModel['calendar']['monthly'],
+  locale: string
+): string | null {
+  let best = monthly[0];
+  for (const item of monthly) {
+    if (best && item.lines > best.lines) best = item;
+  }
+  if (!best || best.lines <= 0) return null;
+  try {
+    return new Intl.DateTimeFormat(locale, { month: 'long' }).format(new Date(2026, best.month, 1));
+  } catch {
+    return null;
+  }
+}
+
+function computeDayPartShares(hourly: readonly number[]): ReadonlyArray<{
+  readonly key: 'morning' | 'afternoon' | 'evening' | 'night';
+  readonly range: string;
+  readonly pct: number;
+}> {
+  const sum = (start: number, end: number) => {
+    let acc = 0;
+    for (let h = start; h < end; h += 1) acc += Math.max(0, hourly[h] ?? 0);
+    return acc;
+  };
+  const buckets = [
+    { key: 'morning' as const, range: '06–12', raw: sum(6, 12) },
+    { key: 'afternoon' as const, range: '12–18', raw: sum(12, 18) },
+    { key: 'evening' as const, range: '18–24', raw: sum(18, 24) },
+    { key: 'night' as const, range: '00–06', raw: sum(0, 6) },
+  ];
+  const total = buckets.reduce((acc, b) => acc + b.raw, 0);
+  return buckets.map((b) => ({
+    key: b.key,
+    range: b.range,
+    pct: total > 0 ? Math.round((b.raw / total) * 100) : 0,
+  }));
+}
+
 function MachineGlyph({ name }: { readonly name: string }) {
   const lower = name.toLowerCase();
   if (/macbook|laptop|air|notebook/.test(lower)) {
-    return <Laptop size={15} strokeWidth={1.65} />;
+    return <Laptop size={14} strokeWidth={1.65} />;
   }
   if (/linux|vm|server|cloud|runner|docker|box|ec2/.test(lower)) {
-    return <Server size={15} strokeWidth={1.65} />;
+    return <Server size={14} strokeWidth={1.65} />;
   }
-  return <Monitor size={15} strokeWidth={1.65} />;
+  return <Monitor size={14} strokeWidth={1.65} />;
 }
 
 const styles = stylex.create({
@@ -248,9 +304,9 @@ const styles = stylex.create({
   },
   report: {
     width: '100%',
-    maxWidth: '780px',
+    maxWidth: '792px',
     marginInline: 'auto',
-    paddingBlock: '40px 64px',
+    paddingBlock: '36px 56px',
     paddingInline: 'clamp(16px, 4vw, 28px)',
     boxSizing: 'border-box',
   },
@@ -270,7 +326,7 @@ const styles = stylex.create({
   },
   masthead: {
     position: 'relative',
-    paddingBottom: space[8],
+    paddingBottom: space[6],
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.separator,
@@ -278,7 +334,7 @@ const styles = stylex.create({
   mastheadHero: {
     display: 'grid',
     gridTemplateColumns: {
-      default: 'minmax(0, 1fr) 156px',
+      default: 'minmax(0, 1fr) 168px',
       '@media (max-width: 640px)': '1fr',
     },
     alignItems: 'center',
@@ -297,26 +353,26 @@ const styles = stylex.create({
   },
   mastheadWash: {
     position: 'absolute',
-    inset: '-22px -28px -10px -18px',
-    width: 'calc(100% + 46px)',
-    height: 'calc(100% + 32px)',
+    inset: '-26px -34px -14px -22px',
+    width: 'calc(100% + 56px)',
+    height: 'calc(100% + 40px)',
     objectFit: 'cover',
     objectPosition: 'right center',
-    borderRadius: '28px',
-    opacity: 0.42,
+    borderRadius: '32px',
+    opacity: 0.48,
     pointerEvents: 'none',
     userSelect: 'none',
-    maskImage: 'radial-gradient(ellipse 72% 72% at 54% 48%, #000 32%, transparent 74%)',
-    WebkitMaskImage: 'radial-gradient(ellipse 72% 72% at 54% 48%, #000 32%, transparent 74%)',
+    maskImage: 'radial-gradient(ellipse 72% 72% at 54% 48%, #000 34%, transparent 74%)',
+    WebkitMaskImage: 'radial-gradient(ellipse 72% 72% at 54% 48%, #000 34%, transparent 74%)',
   },
   mastheadJelly: {
     position: 'relative',
-    width: '138px',
-    height: '138px',
+    width: '148px',
+    height: '148px',
     objectFit: 'contain',
     pointerEvents: 'none',
     userSelect: 'none',
-    filter: 'drop-shadow(0 8px 16px rgba(34, 72, 128, 0.14))',
+    filter: 'drop-shadow(0 8px 18px rgba(34, 72, 128, 0.16))',
   },
   mastheadArchetypeCaption: {
     position: 'relative',
@@ -330,11 +386,10 @@ const styles = stylex.create({
     display: 'flex',
     flexWrap: 'wrap',
     alignItems: 'center',
-    gap: '10px',
-    fontFamily: 'var(--font-mono)',
+    gap: '8px',
     fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
-    marginBottom: '14px',
+    marginBottom: '10px',
   },
   metaDot: {
     width: '6px',
@@ -347,28 +402,41 @@ const styles = stylex.create({
   },
   h1: {
     margin: 0,
-    fontSize: 'clamp(28px, 4.5vw, 38px)',
-    lineHeight: 1.1,
+    fontSize: 'clamp(28px, 4.2vw, 36px)',
+    lineHeight: 1.12,
     fontWeight: 600,
     letterSpacing: '-0.03em',
     color: colors.label,
   },
   lead: {
-    margin: '16px 0 0',
-    fontSize: '16px',
-    lineHeight: 1.6,
+    margin: '12px 0 0',
+    fontSize: '15px',
+    lineHeight: 1.62,
     color: colors.secondaryLabel,
-    maxWidth: '660px',
+    maxWidth: '580px',
   },
   leadStrong: {
     color: colors.label,
     fontWeight: 500,
     fontVariantNumeric: 'tabular-nums',
   },
-  leadMono: {
-    fontVariantNumeric: 'tabular-nums',
-    color: colors.label,
+  traitRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: '6px',
+    marginTop: '14px',
+  },
+  traitPill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    padding: '3px 10px',
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    backgroundColor: colors.secondaryBackground,
+    fontSize: text.footnoteSize,
     fontWeight: 500,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.secondaryLabel,
   },
   kpiRow: {
     display: 'grid',
@@ -377,8 +445,8 @@ const styles = stylex.create({
       '@media (max-width: 640px)': 'repeat(2, minmax(0, 1fr))',
     },
     gap: space[4],
-    marginTop: '28px',
-    paddingTop: space[6],
+    marginTop: '24px',
+    paddingTop: '20px',
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
     borderTopColor: colors.separator,
@@ -386,10 +454,10 @@ const styles = stylex.create({
   kpiLabel: {
     fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
-    marginBottom: '4px',
+    marginBottom: '3px',
   },
   kpiVal: {
-    fontSize: '28px',
+    fontSize: '27px',
     lineHeight: 1.15,
     fontWeight: 600,
     letterSpacing: '-0.03em',
@@ -397,7 +465,7 @@ const styles = stylex.create({
     color: colors.label,
   },
   kpiSub: {
-    marginTop: '4px',
+    marginTop: '3px',
     fontSize: text.footnoteSize,
     color: colors.tertiaryLabel,
     fontVariantNumeric: 'tabular-nums',
@@ -411,7 +479,7 @@ const styles = stylex.create({
     color: colors.tertiaryLabel,
   },
   chapter: {
-    paddingBlock: '36px',
+    paddingBlock: '28px',
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.separator,
@@ -426,12 +494,12 @@ const styles = stylex.create({
     alignItems: 'baseline',
     justifyContent: 'space-between',
     gap: space[3],
-    marginBottom: '18px',
+    marginBottom: '14px',
   },
   chapterTitleWrap: {
     display: 'flex',
     alignItems: 'baseline',
-    gap: space[3],
+    gap: '10px',
   },
   chapterNum: {
     fontFamily: 'var(--font-mono)',
@@ -456,13 +524,7 @@ const styles = stylex.create({
     borderRadius: radius.large,
     cornerShape: corner.shape,
     boxShadow: shadow.card,
-    padding: '20px',
-  },
-  region: {
-    backgroundColor: colors.secondaryBackground,
-    borderRadius: radius.medium,
-    cornerShape: corner.shape,
-    padding: '14px 16px',
+    padding: '18px',
   },
   heatmapFooter: {
     display: 'flex',
@@ -470,8 +532,8 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[3],
-    marginTop: '14px',
-    paddingTop: '14px',
+    marginTop: '12px',
+    paddingTop: '12px',
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
     borderTopColor: colors.separator,
@@ -504,10 +566,11 @@ const styles = stylex.create({
     borderRadius: '2px',
     display: 'inline-block',
   },
+  /* 02 · Agent watermark bento + compact side stack */
   fleetLayout: {
     display: 'grid',
     gridTemplateColumns: {
-      default: '1.22fr 1fr',
+      default: '1.32fr 1fr',
       '@media (max-width: 680px)': '1fr',
     },
     gap: space[3],
@@ -516,14 +579,117 @@ const styles = stylex.create({
   fleetLayoutSingle: {
     gridTemplateColumns: '1fr',
   },
-  fleetCard: {
+  agentBentoGrid: {
+    display: 'grid',
+    gridTemplateColumns: {
+      default: 'repeat(2, minmax(0, 1fr))',
+      '@media (max-width: 480px)': '1fr',
+    },
+    gap: '10px',
+  },
+  agentWatermarkCard: {
+    position: 'relative',
+    overflow: 'hidden',
     backgroundColor: colors.elevatedBackground,
     borderRadius: radius.large,
     cornerShape: corner.shape,
     boxShadow: shadow.card,
-    padding: '16px 18px',
+    padding: '14px 15px',
     display: 'flex',
     flexDirection: 'column',
+    justifyContent: 'space-between',
+    gap: '10px',
+    minHeight: '112px',
+    minWidth: 0,
+  },
+  agentWatermarkCardLead: {
+    backgroundColor: colors.elevatedBackground,
+    boxShadow: shadow.raised,
+  },
+  agentLeadWash: {
+    position: 'absolute',
+    inset: 0,
+    width: '100%',
+    height: '100%',
+    objectFit: 'cover',
+    objectPosition: 'right center',
+    opacity: 0.44,
+    pointerEvents: 'none',
+    userSelect: 'none',
+    maskImage: 'radial-gradient(ellipse 92% 96% at 86% 24%, #000 22%, transparent 78%)',
+    WebkitMaskImage: 'radial-gradient(ellipse 92% 96% at 86% 24%, #000 22%, transparent 78%)',
+  },
+  agentWatermarkBg: {
+    position: 'absolute',
+    right: '-14px',
+    bottom: '-18px',
+    width: '86px',
+    height: '86px',
+    opacity: 0.08,
+    transform: 'rotate(-8deg)',
+    pointerEvents: 'none',
+    userSelect: 'none',
+    color: colors.label,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  agentWatermarkBgLead: {
+    opacity: 0.11,
+  },
+  agentWatermarkSvg: {
+    width: '82px',
+    height: '82px',
+  },
+  agentCardTop: {
+    position: 'relative',
+    display: 'flex',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: space[2],
+  },
+  agentCardPct: {
+    fontSize: '24px',
+    lineHeight: 1.05,
+    fontWeight: 600,
+    letterSpacing: '-0.03em',
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.label,
+  },
+  agentCardMetaRight: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+  },
+  agentCardSessions: {
+    fontSize: text.captionSize,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.tertiaryLabel,
+    whiteSpace: 'nowrap',
+  },
+  agentCardInfo: {
+    position: 'relative',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+    minWidth: 0,
+  },
+  agentCardName: {
+    fontSize: text.bodySize,
+    fontWeight: 600,
+    letterSpacing: '-0.015em',
+    color: colors.label,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  agentCardMeta: {
+    fontSize: text.captionSize,
+    color: colors.secondaryLabel,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontVariantNumeric: 'tabular-nums',
   },
   fleetSideStack: {
     display: 'flex',
@@ -533,7 +699,7 @@ const styles = stylex.create({
   },
   compactRegion: {
     backgroundColor: colors.secondaryBackground,
-    borderRadius: radius.medium,
+    borderRadius: radius.large,
     cornerShape: corner.shape,
     padding: '12px 14px',
     flex: '1 1 auto',
@@ -549,106 +715,6 @@ const styles = stylex.create({
     fontSize: text.captionSize,
     fontVariantNumeric: 'tabular-nums',
     color: colors.tertiaryLabel,
-  },
-  agentRows: {
-    display: 'flex',
-    flexDirection: 'column',
-    flex: '1 1 auto',
-    justifyContent: 'space-between',
-  },
-  agentRow: {
-    display: 'grid',
-    gridTemplateColumns: 'auto minmax(0, 1fr) auto',
-    alignItems: 'center',
-    gap: '10px',
-    paddingBlock: '9px',
-    borderBottomWidth: '1px',
-    borderBottomStyle: 'solid',
-    borderBottomColor: colors.separator,
-  },
-  agentRowFirst: {
-    paddingTop: 0,
-  },
-  agentRowLast: {
-    paddingBottom: 0,
-    borderBottomWidth: 0,
-  },
-  agentIconTile: {
-    width: '28px',
-    height: '28px',
-    borderRadius: radius.small,
-    cornerShape: corner.shape,
-    backgroundColor: colors.secondaryBackground,
-    color: colors.label,
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    flexShrink: 0,
-  },
-  agentIconSvg: {
-    width: '15px',
-    height: '15px',
-  },
-  agentMain: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '5px',
-    minWidth: 0,
-  },
-  agentHeading: {
-    display: 'flex',
-    alignItems: 'baseline',
-    gap: '6px',
-    minWidth: 0,
-  },
-  agentName: {
-    fontSize: text.subheadlineSize,
-    fontWeight: 500,
-    color: colors.label,
-    whiteSpace: 'nowrap',
-  },
-  agentModel: {
-    fontSize: text.captionSize,
-    color: colors.secondaryLabel,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-  },
-  meterTrack: {
-    width: '100%',
-    height: '4px',
-    borderRadius: radius.full,
-    backgroundColor: colors.wellBackground,
-    overflow: 'hidden',
-  },
-  meterFillPrimary: {
-    display: 'block',
-    height: '100%',
-    borderRadius: radius.full,
-    backgroundColor: colors.accent,
-  },
-  meterFillSecondary: {
-    display: 'block',
-    height: '100%',
-    borderRadius: radius.full,
-    backgroundColor: colors.gray2,
-  },
-  agentMetrics: {
-    display: 'flex',
-    flexDirection: 'column',
-    alignItems: 'flex-end',
-    gap: '1px',
-    fontVariantNumeric: 'tabular-nums',
-    whiteSpace: 'nowrap',
-  },
-  agentShareVal: {
-    fontSize: text.subheadlineSize,
-    fontWeight: 600,
-    color: colors.label,
-  },
-  agentSessionCount: {
-    fontSize: text.captionSize,
-    color: colors.secondaryLabel,
   },
   subtleTitle: {
     fontSize: text.footnoteSize,
@@ -666,7 +732,7 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[2],
-    paddingBlock: '6px',
+    paddingBlock: '5.5px',
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.separator,
@@ -682,7 +748,7 @@ const styles = stylex.create({
   rowLeading: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: space[2],
+    gap: '7px',
     minWidth: 0,
     color: colors.label,
   },
@@ -708,26 +774,153 @@ const styles = stylex.create({
     color: colors.label,
     fontWeight: 500,
   },
-  cacheFooter: {
-    marginTop: space[3],
-    paddingTop: '10px',
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: colors.separator,
+  /* 03 · When you found flow — 24h solar/lunar dial + editorial chronotype panel */
+  rhythmShell: {
+    backgroundColor: colors.elevatedBackground,
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    boxShadow: shadow.card,
+    padding: '20px 22px',
+    display: 'grid',
+    gridTemplateColumns: {
+      default: '264px minmax(0, 1fr)',
+      '@media (max-width: 680px)': '1fr',
+    },
+    gap: '24px',
+    alignItems: 'center',
+  },
+  dialColumn: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: '6px',
+  },
+  dialLegend: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '14px',
+    fontSize: text.captionSize,
+    color: colors.tertiaryLabel,
+  },
+  dialLegendItem: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '5px',
+  },
+  dialLegendDot: {
+    width: '7px',
+    height: '7px',
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    display: 'inline-block',
+  },
+  rhythmEditorial: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '16px',
+    minWidth: 0,
+  },
+  chronoTitleRow: {
+    display: 'flex',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: space[2],
+  },
+  chronoTitle: {
+    margin: 0,
+    fontSize: '18px',
+    lineHeight: 1.25,
+    fontWeight: 600,
+    letterSpacing: '-0.02em',
+    color: colors.label,
+  },
+  chronoPeakPill: {
     fontSize: text.footnoteSize,
+    fontWeight: 500,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.secondaryLabel,
+    whiteSpace: 'nowrap',
+  },
+  chronoCopy: {
+    margin: '5px 0 0',
+    fontSize: text.subheadlineSize,
+    lineHeight: 1.55,
+    color: colors.secondaryLabel,
+  },
+  dayArcWrap: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '7px',
+  },
+  dayArcBar: {
+    display: 'flex',
+    height: '7px',
+    borderRadius: radius.full,
+    overflow: 'hidden',
+    gap: '2px',
+  },
+  dayArcLabels: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    gap: '8px',
+    fontSize: text.captionSize,
     fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
-  rhythmGrid: {
+  dayArcLabelItem: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '5px',
+  },
+  dayArcValStrong: {
+    color: colors.label,
+    fontWeight: 600,
+  },
+  weeklyBlock: {
+    paddingTop: '12px',
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+  },
+  flowFactsRow: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+    gap: '12px',
+    paddingTop: '12px',
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+  },
+  flowFact: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+  },
+  flowFactVal: {
+    fontSize: '17px',
+    lineHeight: 1.15,
+    fontWeight: 600,
+    letterSpacing: '-0.02em',
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.label,
+  },
+  flowFactLabel: {
+    fontSize: text.captionSize,
+    color: colors.secondaryLabel,
+  },
+  /* 04 · Repositories & craft — dense asymmetric editorial bento */
+  territoryLayout: {
     display: 'grid',
     gridTemplateColumns: {
-      default: '1.38fr 1fr',
+      default: '1.22fr 1fr',
       '@media (max-width: 680px)': '1fr',
     },
-    gap: space[4],
+    gap: space[3],
     alignItems: 'stretch',
   },
-  rhythmCard: {
+  repoPanel: {
     backgroundColor: colors.elevatedBackground,
     borderRadius: radius.large,
     cornerShape: corner.shape,
@@ -735,88 +928,46 @@ const styles = stylex.create({
     padding: '16px 18px',
     display: 'flex',
     flexDirection: 'column',
-    justifyContent: 'center',
-  },
-  statRow: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: space[3],
-    paddingBlock: '11px',
-    borderBottomWidth: '1px',
-    borderBottomStyle: 'solid',
-    borderBottomColor: colors.separator,
-    fontSize: text.subheadlineSize,
-  },
-  statRowFirst: {
-    paddingTop: '2px',
-  },
-  statRowLast: {
-    paddingBottom: '2px',
-    borderBottomWidth: 0,
-  },
-  statRowLeading: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: '9px',
-    color: colors.secondaryLabel,
+    gap: '12px',
     minWidth: 0,
   },
-  statRowIcon: {
-    color: colors.tertiaryLabel,
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    flexShrink: 0,
-  },
-  statRowVal: {
-    fontWeight: 500,
-    color: colors.label,
-    fontVariantNumeric: 'tabular-nums',
-    whiteSpace: 'nowrap',
-  },
-  repoGrid: {
-    display: 'grid',
-    gridTemplateColumns: {
-      default: 'repeat(2, minmax(0, 1fr))',
-      '@media (max-width: 640px)': '1fr',
-    },
-    gap: space[3],
-  },
-  repoCard: {
-    backgroundColor: colors.elevatedBackground,
-    borderRadius: radius.large,
+  leadRepoBlock: {
+    position: 'relative',
+    overflow: 'hidden',
+    padding: '12px 14px',
+    borderRadius: radius.medium,
     cornerShape: corner.shape,
-    boxShadow: shadow.card,
-    padding: '14px 16px',
+    backgroundColor: colors.secondaryBackground,
     display: 'flex',
     flexDirection: 'column',
-    gap: '10px',
-    minWidth: 0,
+    gap: '8px',
   },
-  repoCardTop: {
+  leadRepoWatermark: {
+    position: 'absolute',
+    right: '-8px',
+    bottom: '-14px',
+    opacity: 0.06,
+    color: colors.label,
+    pointerEvents: 'none',
+  },
+  leadRepoTop: {
+    position: 'relative',
     display: 'flex',
-    alignItems: 'center',
+    alignItems: 'baseline',
     justifyContent: 'space-between',
     gap: space[2],
-    minWidth: 0,
   },
-  repoTitleWrap: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: '8px',
-    minWidth: 0,
-  },
-  repoIcon: {
+  leadRepoEyebrow: {
+    fontSize: text.captionSize,
+    fontWeight: 500,
     color: colors.secondaryLabel,
-    display: 'inline-flex',
-    alignItems: 'center',
-    flexShrink: 0,
   },
-  repoNameText: {
-    fontSize: text.bodySize,
+  leadRepoName: {
+    position: 'relative',
+    fontSize: '17px',
+    lineHeight: 1.2,
     fontWeight: 600,
-    letterSpacing: '-0.015em',
+    letterSpacing: '-0.02em',
     color: colors.label,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -826,14 +977,29 @@ const styles = stylex.create({
     fontWeight: 400,
     color: colors.tertiaryLabel,
   },
-  repoShareBadge: {
-    fontSize: text.subheadlineSize,
+  repoShareBig: {
+    fontSize: '18px',
     fontWeight: 600,
+    letterSpacing: '-0.02em',
     fontVariantNumeric: 'tabular-nums',
     color: colors.label,
-    flexShrink: 0,
+  },
+  meterTrack: {
+    width: '100%',
+    height: '4px',
+    borderRadius: radius.full,
+    backgroundColor: colors.wellBackground,
+    overflow: 'hidden',
+  },
+  meterFillPrimary: {
+    display: 'block',
+    height: '100%',
+    borderRadius: radius.full,
+    backgroundColor: colors.label,
+    opacity: 0.78,
   },
   repoMetaRow: {
+    position: 'relative',
     display: 'flex',
     flexWrap: 'wrap',
     alignItems: 'center',
@@ -851,71 +1017,112 @@ const styles = stylex.create({
     color: colors.label,
     fontWeight: 500,
   },
-  craftLedger: {
-    marginTop: space[3],
-    backgroundColor: colors.secondaryBackground,
-    borderRadius: radius.large,
-    cornerShape: corner.shape,
-    padding: '12px 16px',
+  secondaryRepoList: {
     display: 'flex',
     flexDirection: 'column',
   },
-  craftRow: {
+  secondaryRepoRow: {
     display: 'grid',
-    gridTemplateColumns: {
-      default: '124px minmax(0, 1fr)',
-      '@media (max-width: 560px)': '1fr',
-    },
+    gridTemplateColumns: 'minmax(0, 1fr) auto',
     alignItems: 'center',
     gap: space[2],
-    paddingBlock: '9px',
+    paddingBlock: '8px',
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.separator,
   },
-  craftRowFirst: {
-    paddingTop: '2px',
+  secondaryRepoRowFirst: { paddingTop: '2px' },
+  secondaryRepoRowLast: { paddingBottom: 0, borderBottomWidth: 0 },
+  secondaryRepoName: {
+    fontSize: text.subheadlineSize,
+    fontWeight: 500,
+    color: colors.label,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
-  craftRowLast: {
-    paddingBottom: '2px',
-    borderBottomWidth: 0,
-  },
-  craftRowLabel: {
+  secondaryRepoStats: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: '7px',
+    gap: '10px',
     fontSize: text.footnoteSize,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.secondaryLabel,
+    whiteSpace: 'nowrap',
+  },
+  territorySideStack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '10px',
+    minWidth: 0,
+  },
+  signatureCard: {
+    backgroundColor: colors.elevatedBackground,
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    boxShadow: shadow.card,
+    padding: '14px 16px',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+  },
+  signatureEyebrow: {
+    fontSize: text.captionSize,
     fontWeight: 500,
     color: colors.secondaryLabel,
   },
-  craftPills: {
-    display: 'flex',
-    flexWrap: 'wrap',
-    gap: '6px',
+  signatureTitle: {
+    margin: 0,
+    fontSize: text.bodySize,
+    lineHeight: 1.4,
+    fontWeight: 600,
+    letterSpacing: '-0.015em',
+    color: colors.label,
   },
-  craftPill: {
-    display: 'inline-flex',
-    alignItems: 'baseline',
-    gap: '6px',
-    padding: '3px 9px',
-    borderRadius: radius.small,
-    cornerShape: corner.shape,
-    backgroundColor: colors.elevatedBackground,
-    boxShadow: shadow.card,
+  signatureMeta: {
     fontSize: text.footnoteSize,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.secondaryLabel,
+  },
+  telemetryGrid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+    gap: '8px',
+    flex: '1 1 auto',
+  },
+  telemetryTile: {
+    backgroundColor: colors.secondaryBackground,
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    padding: '10px 11px',
+    display: 'flex',
+    flexDirection: 'column',
+    justifyContent: 'space-between',
+    gap: '6px',
+    minWidth: 0,
+  },
+  telemetryIcon: {
+    color: colors.tertiaryLabel,
+    display: 'inline-flex',
+    alignItems: 'center',
+  },
+  telemetryVal: {
+    fontSize: '17px',
+    lineHeight: 1.1,
+    fontWeight: 600,
+    letterSpacing: '-0.02em',
     fontVariantNumeric: 'tabular-nums',
     color: colors.label,
   },
-  craftPillName: {
-    fontWeight: 500,
-  },
-  craftPillCount: {
-    color: colors.tertiaryLabel,
+  telemetryLabel: {
+    fontSize: text.captionSize,
+    color: colors.secondaryLabel,
+    lineHeight: 1.25,
   },
   closingBand: {
-    marginTop: space[8],
-    paddingBlock: '18px',
-    paddingInline: '20px',
+    marginTop: space[6],
+    paddingBlock: '16px',
+    paddingInline: '18px',
     borderRadius: radius.large,
     cornerShape: corner.shape,
     backgroundColor: colors.secondaryBackground,
@@ -995,6 +1202,7 @@ export function AnnualReviewReport({
   const { summary, calendar, fleet, rhythm, territories } = model;
   const archetypeMeta = ARCHETYPE_CATALOG[model.archetype.id];
   const archetypeTitle = t(archetypeMeta.titleKey, archetypeMeta.defaultTitle);
+  const archetypeHeadline = t(archetypeMeta.headlineKey, archetypeMeta.defaultHeadline);
   const editionName = EDITION_DEFAULT_NAMES[model.archetype.edition.id];
   const activePct = Math.round((calendar.activeDays / Math.max(1, calendar.days.length)) * 100);
   const worktreePct = Math.round(fleet.worktreeRate * 100);
@@ -1004,6 +1212,18 @@ export function AnnualReviewReport({
   const cachePct =
     summary.totalTokens > 0 ? Math.round((summary.cacheReadTokens / summary.totalTokens) * 100) : 0;
   const topWeekday = WEEKDAY_LABELS[resolveTopWeekdayIndex(rhythm.weekday)] ?? 'Wednesday';
+  const dayParts = useMemo(() => computeDayPartShares(rhythm.hourly), [rhythm.hourly]);
+  const peakDayPartKey = useMemo(() => {
+    let best = dayParts[0];
+    for (const part of dayParts) {
+      if (best && part.pct > best.pct) best = part;
+    }
+    return best?.key ?? 'evening';
+  }, [dayParts]);
+  const loudestMonth = resolveLoudestMonth(calendar.monthly, locale);
+  const topAgent = fleet.agents[0] ?? null;
+  const leadRepo = territories.topRepos[0] ?? null;
+  const secondaryRepos = territories.topRepos.slice(1, 5);
   const dateSpanLabel = formatDateSpan(
     model.dateSpan.firstDate,
     model.dateSpan.lastDate,
@@ -1024,10 +1244,45 @@ export function AnnualReviewReport({
   }, [locale, model, t]);
 
   const workspaceInitial = (model.workspaceName.trim()[0] || 'L').toUpperCase();
-  const hasCraftItems =
-    territories.topTools.length > 0 ||
-    territories.topMcpServers.length > 0 ||
-    territories.topSkills.length > 0;
+
+  const craftTelemetry = [
+    {
+      key: 'shell',
+      icon: <Terminal size={13} strokeWidth={1.65} />,
+      value: territories.shellCommands,
+      label: t('annualReview.report.telemetryShell', 'Shell runs'),
+    },
+    {
+      key: 'subagents',
+      icon: <Bot size={13} strokeWidth={1.65} />,
+      value: territories.subagentRuns,
+      label: t('annualReview.report.telemetrySubagents', 'Subagents'),
+    },
+    {
+      key: 'quotes',
+      icon: <Quote size={13} strokeWidth={1.65} />,
+      value: territories.quotesUsed,
+      label: t('annualReview.report.telemetryQuotes', 'Code quotes'),
+    },
+    {
+      key: 'approvals',
+      icon: <ShieldCheck size={13} strokeWidth={1.65} />,
+      value: territories.permissionApprovals,
+      label: t('annualReview.report.telemetryApprovals', 'Approvals'),
+    },
+    {
+      key: 'compactions',
+      icon: <Minimize2 size={13} strokeWidth={1.65} />,
+      value: territories.contextCompactions,
+      label: t('annualReview.report.telemetryCompactions', 'Compactions'),
+    },
+    {
+      key: 'scheduled',
+      icon: <CalendarClock size={13} strokeWidth={1.65} />,
+      value: summary.scheduledSessions,
+      label: t('annualReview.report.telemetryScheduled', 'Scheduled'),
+    },
+  ];
 
   return (
     <div data-testid="annual-review-report" {...stylex.props(styles.root)}>
@@ -1144,78 +1399,81 @@ export function AnnualReviewReport({
                 <div {...stylex.props(styles.metaStrip)}>
                   <span aria-hidden="true" {...stylex.props(styles.metaDot)} />
                   <span>
-                    {t('annualReview.report.eyebrow', '{{year}} ANNUAL REPORT', {
+                    {t('annualReview.report.eyebrow', '{{year}} · {{workspace}}', {
                       year: model.year,
+                      workspace: model.workspaceName,
                     })}
                   </span>
                   <span aria-hidden="true">·</span>
-                  <span>{dateSpanLabel.toUpperCase()}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    {mode === 'sample'
-                      ? t('annualReview.report.sourceSample', 'SAMPLE PREVIEW')
-                      : t('annualReview.report.sourceWorkspace', 'LOCAL WORKSPACE')}
-                  </span>
+                  <span>{dateSpanLabel}</span>
                 </div>
 
-                <h1 {...stylex.props(styles.h1)}>
-                  {t('annualReview.report.title', 'Your year in Lody')}
-                </h1>
+                <h1 {...stylex.props(styles.h1)}>{archetypeHeadline}</h1>
 
                 <p {...stylex.props(styles.lead)}>
-                  Across{' '}
+                  You showed up on{' '}
                   <strong {...stylex.props(styles.leadStrong)}>
-                    {t('annualReview.report.activeDaysCount', '{{count}} active days', {
+                    {t('annualReview.report.activeDaysCount', '{{count}} days', {
                       count: calendar.activeDays,
                     })}
                   </strong>{' '}
-                  and{' '}
+                  across{' '}
                   <strong {...stylex.props(styles.leadStrong)}>
                     {t('annualReview.report.sessionsCount', '{{count}} sessions', {
                       count: summary.totalSessions,
                     })}
                   </strong>
-                  , you shipped{' '}
-                  <strong {...stylex.props(styles.leadMono)}>
+                  {topAgent ? (
+                    <>
+                      , most often side-by-side with{' '}
+                      <strong {...stylex.props(styles.leadStrong)}>{topAgent.label}</strong>
+                    </>
+                  ) : null}
+                  . Along the way you shaped{' '}
+                  <strong {...stylex.props(styles.leadStrong)}>
                     {`+${formatCompactNumber(summary.linesAdded, locale)} / −${formatCompactNumber(summary.linesRemoved, locale)}`}
                   </strong>{' '}
                   lines
                   {summary.mergedPrs > 0 ? (
                     <>
                       {' '}
-                      and merged{' '}
+                      and landed{' '}
                       <strong {...stylex.props(styles.leadStrong)}>
-                        {summary.mergedPrs} pull {summary.mergedPrs === 1 ? 'request' : 'requests'}
+                        {summary.mergedPrs} merged {summary.mergedPrs === 1 ? 'PR' : 'PRs'}
                       </strong>
                     </>
                   ) : null}
-                  .{' '}
-                  {worktreePct > 0 ? (
+                  {calendar.peakDay ? (
                     <>
-                      <strong {...stylex.props(styles.leadStrong)}>{`${worktreePct}%`}</strong> of
-                      your work ran in isolated git worktrees
-                      {summary.peakConcurrency > 1 ? (
-                        <>
-                          , peaking at{' '}
-                          <strong {...stylex.props(styles.leadStrong)}>
-                            {`${summary.peakConcurrency} parallel sessions`}
-                          </strong>
-                        </>
-                      ) : null}
-                      {calendar.longestStreak > 1 ? (
+                      {' '}
+                      — hitting your stride on{' '}
+                      <strong {...stylex.props(styles.leadStrong)}>
+                        {formatShortDate(calendar.peakDay.date, locale)}
+                      </strong>
+                      {calendar.longestStreak > 3 ? (
                         <>
                           {' '}
-                          with a{' '}
+                          amid a{' '}
                           <strong {...stylex.props(styles.leadStrong)}>
                             {`${calendar.longestStreak}-day`}
                           </strong>{' '}
-                          longest streak
+                          streak
                         </>
                       ) : null}
-                      .
                     </>
                   ) : null}
+                  .
                 </p>
+
+                {model.archetype.tags.length > 0 ? (
+                  <div {...stylex.props(styles.traitRow)}>
+                    {model.archetype.tags.slice(0, 3).map((tag) => (
+                      <span key={tag.id} {...stylex.props(styles.traitPill)}>
+                        {formatTraitTagLabel(tag)}
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
               </div>
 
               <div {...stylex.props(styles.mastheadArt)}>
@@ -1292,17 +1550,17 @@ export function AnnualReviewReport({
             </div>
           </section>
 
-          {/* 01 · Cadence & activity */}
+          {/* 01 · The rhythm of your days */}
           <section {...stylex.props(styles.chapter)}>
             <div {...stylex.props(styles.chapterHead)}>
               <div {...stylex.props(styles.chapterTitleWrap)}>
                 <span {...stylex.props(styles.chapterNum)}>01</span>
                 <h2 {...stylex.props(styles.h2)}>
-                  {t('annualReview.report.cadenceTitle', 'Cadence & activity')}
+                  {t('annualReview.report.cadenceTitle', 'The rhythm of your days')}
                 </h2>
               </div>
               <span {...stylex.props(styles.chapterNote)}>
-                {`${calendar.activeDays} / ${calendar.days.length} active days · ${activePct}% of the year`}
+                {`${calendar.activeDays} / ${calendar.days.length} active days · ${activePct}%${loudestMonth ? ` · Loudest month: ${loudestMonth}` : ''}`}
               </span>
             </div>
 
@@ -1322,12 +1580,12 @@ export function AnnualReviewReport({
                   <Calendar size={14} strokeWidth={1.75} {...stylex.props(styles.peakIcon)} />
                   {inspectedDay ? (
                     <span>
-                      <strong {...stylex.props(styles.leadMono)}>
+                      <strong {...stylex.props(styles.leadStrong)}>
                         {formatShortDate(inspectedDay.date, locale)}
                       </strong>{' '}
-                      — {inspectedDay.sessions}{' '}
-                      {inspectedDay.sessions === 1 ? 'session' : 'sessions'},{' '}
-                      <strong {...stylex.props(styles.leadMono)}>
+                      · {inspectedDay.sessions}{' '}
+                      {inspectedDay.sessions === 1 ? 'session' : 'sessions'} ·{' '}
+                      <strong {...stylex.props(styles.leadStrong)}>
                         {inspectedDay.lines.toLocaleString(locale)}
                       </strong>{' '}
                       lines
@@ -1340,17 +1598,17 @@ export function AnnualReviewReport({
                           </strong>
                         </>
                       ) : null}
-                      {inspectedDay.highlightTitle ? ` (“${inspectedDay.highlightTitle}”)` : ''}.
+                      {inspectedDay.highlightTitle ? ` — ${inspectedDay.highlightTitle}` : ''}
                     </span>
                   ) : calendar.peakDay ? (
                     <span>
                       Busiest day:{' '}
-                      <strong {...stylex.props(styles.leadMono)}>
+                      <strong {...stylex.props(styles.leadStrong)}>
                         {formatShortDate(calendar.peakDay.date, locale)}
                       </strong>{' '}
-                      — {calendar.peakDay.sessions}{' '}
-                      {calendar.peakDay.sessions === 1 ? 'session' : 'sessions'},{' '}
-                      <strong {...stylex.props(styles.leadMono)}>
+                      · {calendar.peakDay.sessions}{' '}
+                      {calendar.peakDay.sessions === 1 ? 'session' : 'sessions'} ·{' '}
+                      <strong {...stylex.props(styles.leadStrong)}>
                         {calendar.peakDay.lines.toLocaleString(locale)}
                       </strong>{' '}
                       lines
@@ -1364,9 +1622,8 @@ export function AnnualReviewReport({
                         </>
                       ) : null}
                       {calendar.peakDay.highlightTitle
-                        ? ` (“${calendar.peakDay.highlightTitle}”)`
+                        ? ` — ${calendar.peakDay.highlightTitle}`
                         : ''}
-                      .
                     </span>
                   ) : (
                     <span>
@@ -1396,17 +1653,17 @@ export function AnnualReviewReport({
             </div>
           </section>
 
-          {/* 02 · Agent fleet & machines */}
+          {/* 02 · The crew beside you */}
           <section {...stylex.props(styles.chapter)}>
             <div {...stylex.props(styles.chapterHead)}>
               <div {...stylex.props(styles.chapterTitleWrap)}>
                 <span {...stylex.props(styles.chapterNum)}>02</span>
                 <h2 {...stylex.props(styles.h2)}>
-                  {t('annualReview.report.fleetTitle', 'Agent fleet & machines')}
+                  {t('annualReview.report.fleetTitle', 'The crew beside you')}
                 </h2>
               </div>
               <span {...stylex.props(styles.chapterNote)}>
-                {`${fleet.agents.length} ${fleet.agents.length === 1 ? 'agent' : 'agents'} · ${fleet.machines.length} ${fleet.machines.length === 1 ? 'machine' : 'machines'}${cachePct > 0 ? ` · ${cachePct}% cache hit rate` : ''}`}
+                {`${fleet.agents.length} ${fleet.agents.length === 1 ? 'agent' : 'agents'} · ${fleet.machines.length} ${fleet.machines.length === 1 ? 'machine' : 'machines'}${cachePct > 0 ? ` · ${cachePct}% cache hit` : ''}`}
               </span>
             </div>
 
@@ -1416,62 +1673,66 @@ export function AnnualReviewReport({
                 fleet.machines.length === 0 && fleet.models.length === 0 && styles.fleetLayoutSingle
               )}
             >
-              <div {...stylex.props(styles.fleetCard)}>
-                <div {...stylex.props(styles.subtleTitle)}>
-                  {t('annualReview.report.agentsByShare', 'Agents by session share')}
-                </div>
-                {fleet.agents.length > 0 ? (
-                  <div {...stylex.props(styles.agentRows)}>
-                    {fleet.agents.map((agent, index) => {
-                      const pct = Math.round(agent.share * 100);
-                      return (
-                        <div
-                          key={`${agent.cliType}:${agent.agentType}`}
+              {fleet.agents.length > 0 ? (
+                <div {...stylex.props(styles.agentBentoGrid)}>
+                  {fleet.agents.slice(0, 4).map((agent, index) => {
+                    const pct = Math.round(agent.share * 100);
+                    return (
+                      <article
+                        key={`${agent.cliType}:${agent.agentType}`}
+                        {...stylex.props(
+                          styles.agentWatermarkCard,
+                          index === 0 && styles.agentWatermarkCardLead
+                        )}
+                      >
+                        {index === 0 ? (
+                          <img
+                            src={ANNUAL_REVIEW_WATERCOLOR_MURAL_RIGHT}
+                            alt=""
+                            aria-hidden="true"
+                            {...stylex.props(styles.agentLeadWash)}
+                          />
+                        ) : null}
+                        <span
+                          aria-hidden="true"
                           {...stylex.props(
-                            styles.agentRow,
-                            index === 0 && styles.agentRowFirst,
-                            index === fleet.agents.length - 1 && styles.agentRowLast
+                            styles.agentWatermarkBg,
+                            index === 0 && styles.agentWatermarkBgLead
                           )}
                         >
-                          <span aria-hidden="true" {...stylex.props(styles.agentIconTile)}>
-                            <AgentIcon
-                              cliType={toAgentCliType(agent.cliType)}
-                              agentType={agent.agentType}
-                              className={stylex.props(styles.agentIconSvg).className}
-                            />
+                          <AgentIcon
+                            cliType={toAgentCliType(agent.cliType)}
+                            agentType={agent.agentType}
+                            className={stylex.props(styles.agentWatermarkSvg).className}
+                          />
+                        </span>
+
+                        <div {...stylex.props(styles.agentCardTop)}>
+                          <span {...stylex.props(styles.agentCardPct)}>{`${pct}%`}</span>
+                          <span {...stylex.props(styles.agentCardSessions)}>
+                            {`${agent.sessions} ${agent.sessions === 1 ? 'session' : 'sessions'}`}
                           </span>
-                          <div {...stylex.props(styles.agentMain)}>
-                            <div {...stylex.props(styles.agentHeading)}>
-                              <span {...stylex.props(styles.agentName)}>{agent.label}</span>
-                              {agent.topModel ? (
-                                <span {...stylex.props(styles.agentModel)}>{agent.topModel}</span>
-                              ) : null}
-                            </div>
-                            <div {...stylex.props(styles.meterTrack)}>
-                              <span
-                                {...stylex.props(
-                                  index === 0 ? styles.meterFillPrimary : styles.meterFillSecondary
-                                )}
-                                style={{ width: `${Math.max(4, pct)}%` }}
-                              />
-                            </div>
-                          </div>
-                          <div {...stylex.props(styles.agentMetrics)}>
-                            <span {...stylex.props(styles.agentShareVal)}>{`${pct}%`}</span>
-                            <span {...stylex.props(styles.agentSessionCount)}>
-                              {agent.sessions}
-                            </span>
-                          </div>
                         </div>
-                      );
-                    })}
-                  </div>
-                ) : (
+
+                        <div {...stylex.props(styles.agentCardInfo)}>
+                          <span {...stylex.props(styles.agentCardName)}>{agent.label}</span>
+                          <span {...stylex.props(styles.agentCardMeta)}>
+                            {agent.topModel
+                              ? `${agent.topModel} · ${formatCompactNumber(agent.lines, locale)} lines`
+                              : `${formatCompactNumber(agent.lines, locale)} lines`}
+                          </span>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div {...stylex.props(styles.card)}>
                   <p {...stylex.props(styles.emptyText)}>
                     {t('annualReview.report.noAgents', 'No agent sessions recorded.')}
                   </p>
-                )}
-              </div>
+                </div>
+              )}
 
               {fleet.machines.length > 0 || fleet.models.length > 0 ? (
                 <div {...stylex.props(styles.fleetSideStack)}>
@@ -1549,93 +1810,149 @@ export function AnnualReviewReport({
             </div>
           </section>
 
-          {/* 03 · Working rhythm */}
+          {/* 03 · When you found flow */}
           <section {...stylex.props(styles.chapter)}>
             <div {...stylex.props(styles.chapterHead)}>
               <div {...stylex.props(styles.chapterTitleWrap)}>
                 <span {...stylex.props(styles.chapterNum)}>03</span>
                 <h2 {...stylex.props(styles.h2)}>
-                  {t('annualReview.report.rhythmTitle', 'Working rhythm')}
+                  {t('annualReview.report.rhythmTitle', 'When you found flow')}
                 </h2>
               </div>
               <span {...stylex.props(styles.chapterNote)}>
-                {`${CHRONOTYPE_LABELS[rhythm.chronotype]} · Peak hour ${String(rhythm.peakHour).padStart(2, '0')}:00`}
+                {`${CHRONOTYPE_LABELS[rhythm.chronotype]} · Most active on ${topWeekday}s`}
               </span>
             </div>
 
-            <div {...stylex.props(styles.rhythmGrid)}>
-              <div {...stylex.props(styles.card)}>
-                <div {...stylex.props(styles.subtleTitle)}>
-                  {t('annualReview.report.hourlySubtitle', 'Turns across the 24-hour clock')}
-                </div>
-                <HourlyRhythmChart
+            <div {...stylex.props(styles.rhythmShell)}>
+              <div {...stylex.props(styles.dialColumn)}>
+                <RadialRhythmDial
                   hourly={rhythm.hourly}
                   peakHour={rhythm.peakHour}
-                  peakLabel={`Peak ${String(rhythm.peakHour).padStart(2, '0')}:00`}
+                  peakCaption={t('annualReview.report.peakHour', 'Peak hour')}
                 />
+                <div aria-hidden="true" {...stylex.props(styles.dialLegend)}>
+                  <span {...stylex.props(styles.dialLegendItem)}>
+                    <span
+                      {...stylex.props(styles.dialLegendDot)}
+                      style={{ backgroundColor: 'hsl(36 65% 56%)' }}
+                    />
+                    <span>{t('annualReview.report.dialDay', 'Daylight')}</span>
+                  </span>
+                  <span {...stylex.props(styles.dialLegendItem)}>
+                    <span
+                      {...stylex.props(styles.dialLegendDot)}
+                      style={{ backgroundColor: 'hsl(220 55% 56%)' }}
+                    />
+                    <span>{t('annualReview.report.dialNight', 'After dark')}</span>
+                  </span>
+                </div>
               </div>
 
-              <div {...stylex.props(styles.rhythmCard)}>
-                <div {...stylex.props(styles.statRow, styles.statRowFirst)}>
-                  <span {...stylex.props(styles.statRowLeading)}>
-                    <span aria-hidden="true" {...stylex.props(styles.statRowIcon)}>
-                      <Clock size={15} strokeWidth={1.65} />
+              <div {...stylex.props(styles.rhythmEditorial)}>
+                <div>
+                  <div {...stylex.props(styles.chronoTitleRow)}>
+                    <h3 {...stylex.props(styles.chronoTitle)}>
+                      {CHRONOTYPE_LABELS[rhythm.chronotype]}
+                    </h3>
+                    <span {...stylex.props(styles.chronoPeakPill)}>
+                      {formatHourRange(rhythm.peakHour)}
                     </span>
-                    <span>{t('annualReview.report.peakHour', 'Peak hour')}</span>
-                  </span>
-                  <span {...stylex.props(styles.statRowVal)}>
-                    {formatHourRange(rhythm.peakHour)}
-                  </span>
+                  </div>
+                  <p {...stylex.props(styles.chronoCopy)}>{CHRONOTYPE_STORY[rhythm.chronotype]}</p>
                 </div>
-                <div {...stylex.props(styles.statRow)}>
-                  <span {...stylex.props(styles.statRowLeading)}>
-                    <span aria-hidden="true" {...stylex.props(styles.statRowIcon)}>
-                      <CalendarDays size={15} strokeWidth={1.65} />
-                    </span>
-                    <span>{t('annualReview.report.topWeekday', 'Most active weekday')}</span>
-                  </span>
-                  <span {...stylex.props(styles.statRowVal)}>{topWeekday}</span>
+
+                <div {...stylex.props(styles.dayArcWrap)}>
+                  <div {...stylex.props(styles.dayArcBar)}>
+                    {dayParts.map((part) => (
+                      <span
+                        key={part.key}
+                        style={{
+                          width: `${Math.max(3, part.pct)}%`,
+                          backgroundColor: DAY_PART_COLORS[part.key],
+                          opacity: part.key === peakDayPartKey ? 0.92 : 0.42,
+                        }}
+                      />
+                    ))}
+                  </div>
+                  <div {...stylex.props(styles.dayArcLabels)}>
+                    {dayParts.map((part) => {
+                      const label =
+                        part.key === 'morning'
+                          ? t('annualReview.report.partMorning', 'Morning')
+                          : part.key === 'afternoon'
+                            ? t('annualReview.report.partAfternoon', 'Afternoon')
+                            : part.key === 'evening'
+                              ? t('annualReview.report.partEvening', 'Evening')
+                              : t('annualReview.report.partNight', 'Night');
+                      const isPeak = part.key === peakDayPartKey;
+                      return (
+                        <span key={part.key} {...stylex.props(styles.dayArcLabelItem)}>
+                          <span
+                            aria-hidden="true"
+                            {...stylex.props(styles.dialLegendDot)}
+                            style={{
+                              backgroundColor: DAY_PART_COLORS[part.key],
+                              opacity: isPeak ? 0.95 : 0.5,
+                            }}
+                          />
+                          <span>{label}</span>
+                          <span {...stylex.props(isPeak && styles.dayArcValStrong)}>
+                            {`${part.pct}%`}
+                          </span>
+                        </span>
+                      );
+                    })}
+                  </div>
                 </div>
-                <div {...stylex.props(styles.statRow)}>
-                  <span {...stylex.props(styles.statRowLeading)}>
-                    <span aria-hidden="true" {...stylex.props(styles.statRowIcon)}>
-                      <Sun size={15} strokeWidth={1.65} />
+
+                <div {...stylex.props(styles.weeklyBlock)}>
+                  <div {...stylex.props(styles.regionHeaderRow)}>
+                    <span {...stylex.props(styles.subtleTitleInline)}>
+                      {t('annualReview.report.weekdayCadence', 'Weekly cadence')}
                     </span>
-                    <span>{t('annualReview.report.weekendShare', 'Weekend share')}</span>
-                  </span>
-                  <span {...stylex.props(styles.statRowVal)}>{`${weekendPct}%`}</span>
+                    <span {...stylex.props(styles.regionHeaderMeta)}>
+                      {`${weekendPct}% ${t('annualReview.report.weekendShare', 'weekend')}`}
+                    </span>
+                  </div>
+                  <WeekdayRhythmBars weekday={rhythm.weekday} />
                 </div>
-                <div {...stylex.props(styles.statRow)}>
-                  <span {...stylex.props(styles.statRowLeading)}>
-                    <span aria-hidden="true" {...stylex.props(styles.statRowIcon)}>
-                      <GitBranch size={15} strokeWidth={1.65} />
+
+                <div {...stylex.props(styles.flowFactsRow)}>
+                  <div {...stylex.props(styles.flowFact)}>
+                    <span {...stylex.props(styles.flowFactVal)}>{`${worktreePct}%`}</span>
+                    <span {...stylex.props(styles.flowFactLabel)}>
+                      {t('annualReview.report.worktreeIsolation', 'In worktrees')}
                     </span>
-                    <span>{t('annualReview.report.worktreeIsolation', 'Worktree isolation')}</span>
-                  </span>
-                  <span {...stylex.props(styles.statRowVal)}>{`${worktreePct}% of sessions`}</span>
-                </div>
-                <div {...stylex.props(styles.statRow, styles.statRowLast)}>
-                  <span {...stylex.props(styles.statRowLeading)}>
-                    <span aria-hidden="true" {...stylex.props(styles.statRowIcon)}>
-                      <GitFork size={15} strokeWidth={1.65} />
+                  </div>
+                  <div {...stylex.props(styles.flowFact)}>
+                    <span {...stylex.props(styles.flowFactVal)}>
+                      {`${fleet.maxBranchFanout} ${fleet.maxBranchFanout === 1 ? 'branch' : 'branches'}`}
                     </span>
-                    <span>{t('annualReview.report.branchFanout', 'Max branch fanout')}</span>
-                  </span>
-                  <span {...stylex.props(styles.statRowVal)}>
-                    {`${fleet.maxBranchFanout} ${fleet.maxBranchFanout === 1 ? 'branch' : 'branches'}`}
-                  </span>
+                    <span {...stylex.props(styles.flowFactLabel)}>
+                      {t('annualReview.report.branchFanout', 'Max fanout')}
+                    </span>
+                  </div>
+                  <div {...stylex.props(styles.flowFact)}>
+                    <span {...stylex.props(styles.flowFactVal)}>
+                      {`${summary.peakConcurrency}×`}
+                    </span>
+                    <span {...stylex.props(styles.flowFactLabel)}>
+                      {t('annualReview.report.peakParallel', 'Peak parallel')}
+                    </span>
+                  </div>
                 </div>
               </div>
             </div>
           </section>
 
-          {/* 04 · Repositories & craft */}
+          {/* 04 · Where you left your mark */}
           <section {...stylex.props(styles.chapter, styles.chapterLast)}>
             <div {...stylex.props(styles.chapterHead)}>
               <div {...stylex.props(styles.chapterTitleWrap)}>
                 <span {...stylex.props(styles.chapterNum)}>04</span>
                 <h2 {...stylex.props(styles.h2)}>
-                  {t('annualReview.report.reposTitle', 'Repositories & craft')}
+                  {t('annualReview.report.reposTitle', 'Where you left your mark')}
                 </h2>
               </div>
               <span {...stylex.props(styles.chapterNote)}>
@@ -1643,164 +1960,153 @@ export function AnnualReviewReport({
               </span>
             </div>
 
-            {territories.topRepos.length > 0 ? (
-              <div {...stylex.props(styles.repoGrid)}>
-                {territories.topRepos.map((repo, index) => {
-                  const sharePct = Math.round(repo.share * 100);
-                  const { owner, repo: repoShort } = splitRepoFullName(repo.fullName);
-                  return (
-                    <article key={repo.fullName} {...stylex.props(styles.repoCard)}>
-                      <div {...stylex.props(styles.repoCardTop)}>
-                        <span {...stylex.props(styles.repoTitleWrap)}>
-                          <span aria-hidden="true" {...stylex.props(styles.repoIcon)}>
-                            <FolderGit2 size={15} strokeWidth={1.65} />
-                          </span>
-                          <span {...stylex.props(styles.repoNameText)} title={repo.fullName}>
+            <div {...stylex.props(styles.territoryLayout)}>
+              <div {...stylex.props(styles.repoPanel)}>
+                {leadRepo ? (
+                  <>
+                    {(() => {
+                      const sharePct = Math.round(leadRepo.share * 100);
+                      const { owner, repo } = splitRepoFullName(leadRepo.fullName);
+                      return (
+                        <div {...stylex.props(styles.leadRepoBlock)}>
+                          <FolderGit2
+                            size={72}
+                            strokeWidth={1.3}
+                            aria-hidden="true"
+                            {...stylex.props(styles.leadRepoWatermark)}
+                          />
+                          <div {...stylex.props(styles.leadRepoTop)}>
+                            <span {...stylex.props(styles.leadRepoEyebrow)}>
+                              {t('annualReview.report.homeBase', 'Home base')}
+                            </span>
+                            <span {...stylex.props(styles.repoShareBig)}>{`${sharePct}%`}</span>
+                          </div>
+                          <div {...stylex.props(styles.leadRepoName)} title={leadRepo.fullName}>
                             {owner ? (
                               <span {...stylex.props(styles.repoOwnerText)}>{`${owner}/`}</span>
                             ) : null}
-                            {repoShort}
-                          </span>
-                        </span>
-                        <span {...stylex.props(styles.repoShareBadge)}>{`${sharePct}%`}</span>
-                      </div>
+                            {repo}
+                          </div>
+                          <div {...stylex.props(styles.meterTrack)}>
+                            <span
+                              {...stylex.props(styles.meterFillPrimary)}
+                              style={{ width: `${Math.max(4, sharePct)}%` }}
+                            />
+                          </div>
+                          <div {...stylex.props(styles.repoMetaRow)}>
+                            <span {...stylex.props(styles.repoMetaItem)}>
+                              <strong {...stylex.props(styles.repoMetaStrong)}>
+                                {leadRepo.sessions}
+                              </strong>{' '}
+                              {leadRepo.sessions === 1 ? 'session' : 'sessions'}
+                            </span>
+                            <span {...stylex.props(styles.repoMetaItem)}>
+                              <strong {...stylex.props(styles.repoMetaStrong)}>
+                                {formatCompactNumber(leadRepo.lines, locale)}
+                              </strong>{' '}
+                              lines
+                            </span>
+                            {leadRepo.mergedPrs > 0 ? (
+                              <span {...stylex.props(styles.repoMetaItem)}>
+                                <GitMerge size={12} strokeWidth={1.75} />
+                                <strong {...stylex.props(styles.repoMetaStrong)}>
+                                  {leadRepo.mergedPrs}
+                                </strong>{' '}
+                                {leadRepo.mergedPrs === 1 ? 'PR' : 'PRs'}
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })()}
 
-                      <div {...stylex.props(styles.meterTrack)}>
-                        <span
-                          {...stylex.props(
-                            index === 0 ? styles.meterFillPrimary : styles.meterFillSecondary
-                          )}
-                          style={{ width: `${Math.max(4, sharePct)}%` }}
-                        />
+                    {secondaryRepos.length > 0 ? (
+                      <div {...stylex.props(styles.secondaryRepoList)}>
+                        {secondaryRepos.map((repo, index) => {
+                          const sharePct = Math.round(repo.share * 100);
+                          const { owner, repo: repoShort } = splitRepoFullName(repo.fullName);
+                          return (
+                            <div
+                              key={repo.fullName}
+                              {...stylex.props(
+                                styles.secondaryRepoRow,
+                                index === 0 && styles.secondaryRepoRowFirst,
+                                index === secondaryRepos.length - 1 && styles.secondaryRepoRowLast
+                              )}
+                            >
+                              <span
+                                {...stylex.props(styles.secondaryRepoName)}
+                                title={repo.fullName}
+                              >
+                                {owner ? (
+                                  <span {...stylex.props(styles.repoOwnerText)}>{`${owner}/`}</span>
+                                ) : null}
+                                {repoShort}
+                              </span>
+                              <span {...stylex.props(styles.secondaryRepoStats)}>
+                                <span>{`${formatCompactNumber(repo.lines, locale)} lines`}</span>
+                                {repo.mergedPrs > 0 ? <span>{`${repo.mergedPrs} PRs`}</span> : null}
+                                <strong {...stylex.props(styles.repoMetaStrong)}>
+                                  {`${sharePct}%`}
+                                </strong>
+                              </span>
+                            </div>
+                          );
+                        })}
                       </div>
-
-                      <div {...stylex.props(styles.repoMetaRow)}>
-                        <span {...stylex.props(styles.repoMetaItem)}>
-                          <strong {...stylex.props(styles.repoMetaStrong)}>{repo.sessions}</strong>{' '}
-                          {repo.sessions === 1 ? 'session' : 'sessions'}
-                        </span>
-                        <span {...stylex.props(styles.repoMetaItem)}>
-                          <strong {...stylex.props(styles.repoMetaStrong)}>
-                            {formatCompactNumber(repo.lines, locale)}
-                          </strong>{' '}
-                          lines
-                        </span>
-                        {repo.mergedPrs > 0 ? (
-                          <span {...stylex.props(styles.repoMetaItem)}>
-                            <GitMerge size={12} strokeWidth={1.75} />
-                            <strong {...stylex.props(styles.repoMetaStrong)}>
-                              {repo.mergedPrs}
-                            </strong>{' '}
-                            {repo.mergedPrs === 1 ? 'PR' : 'PRs'}
-                          </span>
-                        ) : null}
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            ) : (
-              <div {...stylex.props(styles.card)}>
-                <p {...stylex.props(styles.emptyText)}>
-                  {t(
-                    'annualReview.report.noRepos',
-                    'No linked repositories recorded in this year.'
-                  )}
-                </p>
-              </div>
-            )}
-
-            {hasCraftItems ? (
-              <div {...stylex.props(styles.craftLedger)}>
-                {territories.topTools.length > 0 ? (
-                  <div
-                    {...stylex.props(
-                      styles.craftRow,
-                      styles.craftRowFirst,
-                      territories.topMcpServers.length === 0 &&
-                        territories.topSkills.length === 0 &&
-                        styles.craftRowLast
+                    ) : null}
+                  </>
+                ) : (
+                  <p {...stylex.props(styles.emptyText)}>
+                    {t(
+                      'annualReview.report.noRepos',
+                      'No linked repositories recorded in this year.'
                     )}
-                  >
-                    <span {...stylex.props(styles.craftRowLabel)}>
-                      <Wrench size={13} strokeWidth={1.65} />
-                      <span>{t('annualReview.report.topTools', 'Top tools')}</span>
+                  </p>
+                )}
+              </div>
+
+              <div {...stylex.props(styles.territorySideStack)}>
+                {territories.longestSessionTitle ? (
+                  <div {...stylex.props(styles.signatureCard)}>
+                    <span {...stylex.props(styles.signatureEyebrow)}>
+                      {t('annualReview.report.deepestSession', 'Deepest session')}
                     </span>
-                    <div {...stylex.props(styles.craftPills)}>
-                      {territories.topTools.slice(0, 5).map((item) => (
-                        <span key={item.name} {...stylex.props(styles.craftPill)}>
-                          <span {...stylex.props(styles.craftPillName)}>{item.name}</span>
-                          <span {...stylex.props(styles.craftPillCount)}>
-                            {item.count.toLocaleString(locale)}
-                          </span>
-                        </span>
-                      ))}
-                    </div>
+                    <p {...stylex.props(styles.signatureTitle)}>
+                      {`“${territories.longestSessionTitle}”`}
+                    </p>
+                    <span {...stylex.props(styles.signatureMeta)}>
+                      {`${territories.longestSessionLines.toLocaleString(locale)} lines changed${calendar.peakDay ? ` · ${formatShortDate(calendar.peakDay.date, locale)}` : ''}`}
+                    </span>
                   </div>
                 ) : null}
 
-                {territories.topMcpServers.length > 0 ? (
-                  <div
-                    {...stylex.props(
-                      styles.craftRow,
-                      territories.topTools.length === 0 && styles.craftRowFirst,
-                      territories.topSkills.length === 0 && styles.craftRowLast
-                    )}
-                  >
-                    <span {...stylex.props(styles.craftRowLabel)}>
-                      <Plug size={13} strokeWidth={1.65} />
-                      <span>{t('annualReview.report.mcpServers', 'MCP servers')}</span>
-                    </span>
-                    <div {...stylex.props(styles.craftPills)}>
-                      {territories.topMcpServers.slice(0, 5).map((item) => (
-                        <span key={item.name} {...stylex.props(styles.craftPill)}>
-                          <span {...stylex.props(styles.craftPillName)}>{item.name}</span>
-                          <span {...stylex.props(styles.craftPillCount)}>
-                            {item.count.toLocaleString(locale)}
-                          </span>
-                        </span>
-                      ))}
+                <div {...stylex.props(styles.telemetryGrid)}>
+                  {craftTelemetry.map((item) => (
+                    <div key={item.key} {...stylex.props(styles.telemetryTile)}>
+                      <span aria-hidden="true" {...stylex.props(styles.telemetryIcon)}>
+                        {item.icon}
+                      </span>
+                      <div>
+                        <div {...stylex.props(styles.telemetryVal)}>
+                          {formatCompactNumber(item.value, locale)}
+                        </div>
+                        <div {...stylex.props(styles.telemetryLabel)}>{item.label}</div>
+                      </div>
                     </div>
-                  </div>
-                ) : null}
-
-                {territories.topSkills.length > 0 ? (
-                  <div
-                    {...stylex.props(
-                      styles.craftRow,
-                      territories.topTools.length === 0 &&
-                        territories.topMcpServers.length === 0 &&
-                        styles.craftRowFirst,
-                      styles.craftRowLast
-                    )}
-                  >
-                    <span {...stylex.props(styles.craftRowLabel)}>
-                      <Layers size={13} strokeWidth={1.65} />
-                      <span>{t('annualReview.report.skillsInvoked', 'Skills invoked')}</span>
-                    </span>
-                    <div {...stylex.props(styles.craftPills)}>
-                      {territories.topSkills.slice(0, 5).map((item) => (
-                        <span key={item.name} {...stylex.props(styles.craftPill)}>
-                          <span {...stylex.props(styles.craftPillName)}>{item.name}</span>
-                          <span {...stylex.props(styles.craftPillCount)}>
-                            {item.count.toLocaleString(locale)}
-                          </span>
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                ) : null}
+                  ))}
+                </div>
               </div>
-            ) : null}
+            </div>
 
             <div {...stylex.props(styles.closingBand)}>
               <div {...stylex.props(styles.closingCopy)}>
                 <strong {...stylex.props(styles.closingTitle)}>
-                  {t('annualReview.report.exportTitle', 'Export this report')}
+                  {t('annualReview.report.exportTitle', 'Keep a copy of your year')}
                 </strong>
                 {t(
                   'annualReview.report.exportSubtitle',
-                  'All figures are computed locally from workspace metadata and session history.'
+                  'Every number is computed locally from your workspace history — nothing leaves your machine.'
                 )}
               </div>
               <div {...stylex.props(styles.closingActions)}>

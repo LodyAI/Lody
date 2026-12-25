@@ -109,8 +109,8 @@ export const ShareCards: Story = {
         background: 'var(--bg-secondary, #f4f4f2)',
       }}
     >
-      <AnnualReviewShareCard model={sample2026} locale="en" tone="paper" />
-      <AnnualReviewShareCard model={sample2026} locale="en" tone="ink" />
+      <AnnualReviewShareCard model={sample2026} locale="en" tone="light" />
+      <AnnualReviewShareCard model={sample2026} locale="en" tone="dark" />
     </div>
   ),
 };

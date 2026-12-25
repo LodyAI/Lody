@@ -64,14 +64,17 @@ describe('AnnualReviewReport', () => {
   it('renders the editorial monograph sections with real metrics and repositories', () => {
     renderReport();
 
-    expect(container.textContent).toContain('Your year in Lody');
-    expect(container.textContent).toContain('Cadence & activity');
-    expect(container.textContent).toContain('Agent fleet & machines');
-    expect(container.textContent).toContain('Working rhythm');
-    expect(container.textContent).toContain('Repositories & craft');
+    expect(container.textContent).toContain('A year of building in parallel');
+    expect(container.textContent).toContain('The rhythm of your days');
+    expect(container.textContent).toContain('The crew beside you');
+    expect(container.textContent).toContain('When you found flow');
+    expect(container.textContent).toContain('Where you left your mark');
     expect(container.textContent).toContain('LodyAI/lody');
     expect(container.textContent).toContain('Claude Code');
     expect(container.textContent).toContain('MacBook Pro M4');
+    expect(container.textContent).toContain(
+      'Optical workspace engine & parallel worktree dispatch'
+    );
   });
 
   it('inspects an individual day when clicked on the contribution heatmap', () => {
