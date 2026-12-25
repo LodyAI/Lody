@@ -22,8 +22,8 @@ use std::collections::{HashMap, HashSet};
 
 use lody_ports::{PortError, PortErrorKind, PortResult, UserId, WorkspaceId};
 use loro_repo_client::loro_repo_types::{
-    ClientRequest, FlockReadBudget, FlockReadSelector, FlockStateEntry, RoomKey, RpcResult,
-    WritePrecondition,
+    ClientRequest, FlockBound, FlockPageCursor, FlockReadBudget, FlockReadSelector, FlockScanQuery,
+    FlockStateEntry, RoomKey, RpcResult, WireValue,
 };
 use serde_json::{Map, Value};
 
@@ -46,6 +46,13 @@ pub(crate) const SESSION_DELETE_VERIFY_UNAVAILABLE: &str = "session_delete_verif
 pub(crate) const DELETE_READ_BUDGET: FlockReadBudget = FlockReadBudget {
     max_rows: 4096,
     max_bytes: 1_048_576,
+};
+
+pub(crate) const MAX_FLOCK_READ_MANY_SELECTORS: usize = 128;
+
+const DELETE_SCAN_PAGE_BUDGET: FlockReadBudget = FlockReadBudget {
+    max_rows: 1024,
+    max_bytes: 262_144,
 };
 
 /// Constructs the canonical permanent-deletion permission denial error.
@@ -445,6 +452,138 @@ pub(crate) fn session_record_from_slots(
     SessionMachineRecord::from_meta_fields(session_id, &fields)
 }
 
+/// Helper: reads arbitrarily many selectors from `RoomKey::meta()` in chunks of at most
+/// [`MAX_FLOCK_READ_MANY_SELECTORS`] (128) for unconditioned discovery/hint reads.
+pub(crate) async fn read_meta_selectors_chunked(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    selectors: Vec<FlockReadSelector>,
+) -> PortResult<Vec<Vec<FlockStateEntry>>> {
+    if selectors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut all = Vec::with_capacity(selectors.len());
+    for chunk in selectors.chunks(MAX_FLOCK_READ_MANY_SELECTORS) {
+        let (part, _) = read_meta_selectors(runtime, ws, chunk.to_vec()).await?;
+        all.extend(part);
+    }
+    Ok(all)
+}
+
+/// Scans `Prefix(["e"])` in pages via `FlockScanPage` and returns all live `session-*` session IDs.
+///
+/// Handles cursor invalidation (`PreconditionFailed`) caused by concurrent Meta writes during a
+/// multi-page scan: restarts cleanly up to 4 times, and if Meta remains under continuous writes,
+/// resumes forward from `FlockBound::Exclusive { key: last_seen_key }` with `cursor: None` so
+/// discovery always makes forward progress without hitting the 4,096-row `FlockReadMany` budget.
+pub(crate) async fn scan_live_session_ids_paged(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+) -> PortResult<Vec<String>> {
+    const MAX_FULL_RESTARTS: usize = 4;
+    let mut full_restarts = 0usize;
+    let mut cursor: Option<FlockPageCursor> = None;
+    let mut resume_after_key: Option<Vec<WireValue>> = None;
+    let mut last_seen_key: Option<Vec<WireValue>> = None;
+    let mut live_ids = std::collections::BTreeSet::new();
+
+    loop {
+        let query = FlockScanQuery {
+            prefix: Some(flock_key(&["e"])),
+            start: resume_after_key
+                .clone()
+                .map(|key| FlockBound::Exclusive { key }),
+            ..Default::default()
+        };
+        let res = runtime
+            .repo_client()
+            .raw_call(ClientRequest::FlockScanPage {
+                namespace: ws.0.clone(),
+                room: RoomKey::meta(),
+                query,
+                budget: DELETE_SCAN_PAGE_BUDGET,
+                cursor: cursor.take(),
+            })
+            .await;
+
+        match res {
+            Ok(RpcResult::FlockPage { page, .. }) => {
+                for entry in &page.entries {
+                    last_seen_key = Some(entry.key.clone());
+                    if entry.deleted || entry.value.0.as_bool() != Some(true) {
+                        continue;
+                    }
+                    let Some(doc_id) = entry.key.get(1).and_then(|v| v.0.as_str()) else {
+                        continue;
+                    };
+                    if let Some(sid) = doc_id.strip_prefix(SESSION_DOC_PREFIX)
+                        && !sid.is_empty()
+                    {
+                        live_ids.insert(sid.to_owned());
+                    }
+                }
+                if page.eof || page.cursor.is_none() {
+                    return Ok(live_ids.into_iter().collect());
+                }
+                cursor = page.cursor;
+            }
+            Ok(other) => {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    format!("expected FlockPage for meta scan, got {other:?}"),
+                ));
+            }
+            Err(err) if is_conditional_precondition_failed(&err) => {
+                cursor = None;
+                if full_restarts < MAX_FULL_RESTARTS {
+                    full_restarts += 1;
+                    resume_after_key = None;
+                    last_seen_key = None;
+                    live_ids.clear();
+                } else {
+                    resume_after_key = last_seen_key.clone();
+                }
+            }
+            Err(err) => return Err(map_client_err(err)),
+        }
+    }
+}
+
+/// Discovers all live child tabs/side chats whose `parentSessionId == main_session_id` using a
+/// paged `["e"]` scan followed by chunked (`<= 128` selectors) `parentSessionId` reads.
+pub(crate) async fn discover_live_child_tabs(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    main_session_id: &str,
+) -> PortResult<Vec<String>> {
+    let live_ids = scan_live_session_ids_paged(runtime, ws).await?;
+    let candidates: Vec<String> = live_ids
+        .into_iter()
+        .filter(|id| id != main_session_id)
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let selectors: Vec<FlockReadSelector> = candidates
+        .iter()
+        .map(|id| {
+            let doc = format!("{SESSION_DOC_PREFIX}{id}");
+            FlockReadSelector::Key {
+                key: flock_key(&["m", &doc, "parentSessionId"]),
+            }
+        })
+        .collect();
+    let slots = read_meta_selectors_chunked(runtime, ws, selectors).await?;
+    let mut tabs = Vec::new();
+    for (id, slot) in candidates.into_iter().zip(slots.iter()) {
+        let parent_id = live_slot_json(slot).and_then(|v| v.as_str().map(ToOwned::to_owned));
+        if parent_id.as_deref() == Some(main_session_id) {
+            tabs.push(id);
+        }
+    }
+    Ok(tabs)
+}
+
 /// Collects `(machine_ids, machines_in_meta)` hints from local Meta for encrypted machine-sharing
 /// lookup before entering the row-conditioned commit loop.
 pub(crate) async fn collect_local_machine_hints(
@@ -462,7 +601,7 @@ pub(crate) async fn collect_local_machine_hints(
             key: flock_key(&["m", &doc_id, "machineId"]),
         });
     }
-    let (results, _) = read_meta_selectors(runtime, ws, selectors).await?;
+    let results = read_meta_selectors_chunked(runtime, ws, selectors).await?;
     let mut machine_ids = HashSet::new();
     for slot in &results {
         if let Some(mid) = live_slot_json(slot)
@@ -483,7 +622,7 @@ pub(crate) async fn collect_local_machine_hints(
             key: flock_key(&["e", &m_doc]),
         });
     }
-    let (m_results, _) = read_meta_selectors(runtime, ws, m_selectors).await?;
+    let m_results = read_meta_selectors_chunked(runtime, ws, m_selectors).await?;
     let mut machines_in_meta = HashSet::new();
     for (mid, slot) in mid_list.into_iter().zip(m_results.iter()) {
         if live_slot_json(slot).and_then(|v| v.as_bool()) == Some(true) {
@@ -516,6 +655,3 @@ pub(crate) fn is_conditional_precondition_failed(err: &loro_repo_client::ClientE
         )
     )
 }
-
-#[allow(dead_code)]
-pub(crate) fn _unused_precondition_anchor(_: WritePrecondition) {}

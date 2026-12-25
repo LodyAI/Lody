@@ -110,29 +110,56 @@ impl ConvexAuthProvider for BrokeredConvexAuth {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct BetterAuthOrgMemberReply {
+struct BetterAuthSessionUserReply {
+    #[serde(default)]
+    id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BetterAuthSessionMetaReply {
     #[serde(default)]
     user_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BetterAuthGetSessionReply {
     #[serde(default)]
-    organization_id: Option<String>,
+    user: Option<BetterAuthSessionUserReply>,
+    #[serde(default)]
+    session: Option<BetterAuthSessionMetaReply>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BetterAuthActiveMemberRoleReply {
     #[serde(default)]
     role: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BetterAuthFullOrgReply {
+struct BetterAuthErrorBody {
     #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    members: Vec<BetterAuthOrgMemberReply>,
+    code: Option<String>,
 }
+
+const NOT_A_MEMBER_ERROR_CODE: &str = "YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION";
 
 /// Queries the caller's live Better Auth organization role for `workspace_id`, bound to
 /// `expected_user_id` and `workspace_id`. Never caches the result.
 ///
-/// Returns `Ok(None)` when the workspace is not found, the caller is not a member, or the
-/// response is malformed; returns `Err(retryable)` on network/5xx/429/timeout failures.
+/// First verifies via `GET /api/auth/get-session` that `host_session_token` belongs to
+/// `expected_user_id` (we must not rely on `?userId=...` on `get-active-member-role`, because
+/// Better Auth's `getActiveMemberRole` allows any org member to query another member's role when
+/// `userId` is passed). Then queries
+/// `GET /api/auth/organization/get-active-member-role?organizationId=<workspace_id>` (without
+/// `userId`) using the same verified host session token, avoiding `get-full-organization`'s
+/// 100-member cap.
+///
+/// - Definite non-member (`HTTP 403` with `YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION`) or host
+///   session belonging to a different user -> `Ok(None)`.
+/// - Network errors, `401`, `429`, `5xx`, or expired/missing session -> `Err(...)` ("could not
+///   verify", never "no role" and never "allowed").
 pub async fn fetch_better_auth_organization_role(
     http: &reqwest::Client,
     auth_issuer_url: &AuthIssuerUrl,
@@ -145,9 +172,91 @@ pub async fn fetch_better_auth_organization_role(
     if token.is_empty() || is_three_segment_jwt(token) || expected_uid.is_empty() {
         return Ok(None);
     }
-    let url = auth_issuer_url.organization_full_url(&workspace_id.0)?;
+
+    // Step 1: verify that `host_session_token` actually belongs to `expected_user_id`.
+    let session_url = auth_issuer_url.get_session_url();
+    let session_resp = http
+        .get(&session_url)
+        .timeout(JWT_EXCHANGE_TIMEOUT)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|err| classify_transport_error("better auth session verification failed", err))?;
+    let session_status = session_resp.status();
+    let session_retry_after = parse_retry_after_ms(session_resp.headers());
+    if session_status == StatusCode::UNAUTHORIZED {
+        return Err(PortError::auth_revoked(
+            "better auth session expired or invalid",
+        ));
+    }
+    if !session_status.is_success() {
+        let body = session_resp.text().await.unwrap_or_default();
+        return Err(
+            if session_status == StatusCode::TOO_MANY_REQUESTS || session_status.is_server_error() {
+                classify_non_success_convex_response(
+                    "better auth session verification",
+                    session_status,
+                    &body,
+                    session_retry_after,
+                )
+            } else {
+                PortError::retryable(
+                    format!("better auth session verification failed (HTTP {session_status})"),
+                    session_retry_after,
+                )
+            },
+        );
+    }
+    let session_raw: Value = session_resp.json().await.map_err(|err| {
+        PortError::retryable(
+            format!("invalid better auth get-session response: {err}"),
+            None,
+        )
+    })?;
+    if session_raw.is_null() {
+        return Err(PortError::auth_revoked(
+            "better auth session expired or missing",
+        ));
+    }
+    let session_val = session_raw
+        .get("data")
+        .filter(|v| v.is_object())
+        .unwrap_or(&session_raw);
+    let parsed_session: BetterAuthGetSessionReply = serde_json::from_value(session_val.clone())
+        .map_err(|err| {
+            PortError::retryable(
+                format!("malformed better auth get-session payload: {err}"),
+                None,
+            )
+        })?;
+    let Some(session_user_id) = parsed_session
+        .user
+        .and_then(|u| u.id)
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+    else {
+        return Err(PortError::auth_revoked(
+            "better auth session missing user id",
+        ));
+    };
+    if session_user_id != expected_uid {
+        return Ok(None);
+    }
+    if let Some(meta_uid) = parsed_session
+        .session
+        .and_then(|s| s.user_id)
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        && meta_uid != expected_uid
+    {
+        return Ok(None);
+    }
+
+    // Step 2: query the verified session user's own role for `workspace_id`.
+    let role_url = auth_issuer_url.organization_active_member_role_url(&workspace_id.0)?;
     let resp = http
-        .get(&url)
+        .get(&role_url)
         .timeout(JWT_EXCHANGE_TIMEOUT)
         .header(reqwest::header::ACCEPT, "application/json")
         .bearer_auth(token)
@@ -163,45 +272,50 @@ pub async fn fetch_better_auth_organization_role(
             "better auth session expired or invalid",
         ));
     }
-    if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
-        return Ok(None);
+    if status == StatusCode::FORBIDDEN {
+        let body = resp.text().await.unwrap_or_default();
+        let code = serde_json::from_str::<BetterAuthErrorBody>(&body)
+            .ok()
+            .and_then(|b| b.code);
+        if code.as_deref() == Some(NOT_A_MEMBER_ERROR_CODE) {
+            return Ok(None);
+        }
+        return Err(PortError::retryable(
+            format!("better auth organization role query returned HTTP 403 ({body})"),
+            retry_after,
+        ));
     }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        return Err(classify_non_success_convex_response(
-            "better auth organization role query",
-            status,
-            &body,
-            retry_after,
-        ));
+        return Err(
+            if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                classify_non_success_convex_response(
+                    "better auth organization role query",
+                    status,
+                    &body,
+                    retry_after,
+                )
+            } else {
+                PortError::retryable(
+                    format!("better auth organization role query failed (HTTP {status})"),
+                    retry_after,
+                )
+            },
+        );
     }
     let raw: Value = match resp.json().await {
         Ok(val) => val,
         Err(_) => return Ok(None),
     };
-    let org_val = raw.get("data").filter(|v| v.is_object()).unwrap_or(&raw);
-    let Ok(parsed) = serde_json::from_value::<BetterAuthFullOrgReply>(org_val.clone()) else {
+    let role_val = raw.get("data").filter(|v| v.is_object()).unwrap_or(&raw);
+    let Ok(parsed) = serde_json::from_value::<BetterAuthActiveMemberRoleReply>(role_val.clone())
+    else {
         return Ok(None);
     };
-    if parsed.id.as_deref().map(str::trim) != Some(workspace_id.0.trim()) {
-        return Ok(None);
-    }
-    let role = parsed.members.into_iter().find_map(|member| {
-        if member.user_id.as_deref().map(str::trim) != Some(expected_uid) {
-            return None;
-        }
-        if let Some(org_id) = member.organization_id.as_deref().map(str::trim)
-            && !org_id.is_empty()
-            && org_id != workspace_id.0.trim()
-        {
-            return None;
-        }
-        member
-            .role
-            .map(|r| r.trim().to_string())
-            .filter(|r| !r.is_empty())
-    });
-    Ok(role)
+    Ok(parsed
+        .role
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty()))
 }
 
 /// Runs `op` with the provider's bearer, retrying once with a fresh bearer when `op`
@@ -828,60 +942,136 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn better_auth_organization_role_binds_workspace_and_account_and_classifies_errors() {
+    async fn better_auth_active_member_role_handles_large_orgs_session_binding_and_errors() {
         use axum::extract::Query;
-        use axum::http::HeaderMap;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::get;
+        use axum::{Json, Router};
         use std::collections::HashMap;
 
-        async fn handle_org(
-            headers: HeaderMap,
-            Query(q): Query<HashMap<String, String>>,
-        ) -> (axum::http::StatusCode, Json<Value>) {
+        async fn handle_get_session(headers: HeaderMap) -> (StatusCode, Json<Value>) {
             let auth = headers
                 .get(axum::http::header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            if auth != "Bearer good-session" {
-                return (
-                    axum::http::StatusCode::UNAUTHORIZED,
+            match auth {
+                "Bearer sess-admin-101" => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "user": { "id": "u-admin-101" },
+                        "session": { "userId": "u-admin-101" }
+                    })),
+                ),
+                "Bearer sess-member-b" => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "user": { "id": "u-member-b" },
+                        "session": { "userId": "u-member-b" }
+                    })),
+                ),
+                "Bearer sess-nonmember" => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "user": { "id": "u-nonmember" },
+                        "session": { "userId": "u-nonmember" }
+                    })),
+                ),
+                "Bearer sess-expired-null" => (StatusCode::OK, Json(Value::Null)),
+                "Bearer sess-401" => (
+                    StatusCode::UNAUTHORIZED,
                     Json(json!({ "code": "UNAUTHORIZED" })),
-                );
+                ),
+                "Bearer sess-429" => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({ "code": "RATE_LIMITED" })),
+                ),
+                "Bearer sess-500" => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "code": "INTERNAL_ERROR" })),
+                ),
+                _ => (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauth" }))),
             }
-            match q.get("organizationId").map(String::as_str) {
-                Some("ws-ok") => (
-                    axum::http::StatusCode::OK,
+        }
+
+        async fn handle_active_member_role(
+            headers: HeaderMap,
+            Query(q): Query<HashMap<String, String>>,
+        ) -> (StatusCode, Json<Value>) {
+            let auth = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let org_id = q.get("organizationId").map(String::as_str).unwrap_or("");
+            match (auth, org_id) {
+                ("Bearer sess-admin-101", "ws-large") => {
+                    (StatusCode::OK, Json(json!({ "role": "member, admin" })))
+                }
+                // Mimics Better Auth's behavior if a caller mistakenly passes `?userId=u-admin-101`
+                // with `u-member-b`'s session: Better Auth returns u-admin-101's role!
+                ("Bearer sess-member-b", "ws-large")
+                    if q.get("userId").map(String::as_str) == Some("u-admin-101") =>
+                {
+                    (StatusCode::OK, Json(json!({ "role": "admin" })))
+                }
+                ("Bearer sess-member-b", "ws-large") => {
+                    (StatusCode::OK, Json(json!({ "role": "member" })))
+                }
+                ("Bearer sess-nonmember", "ws-large") => (
+                    StatusCode::FORBIDDEN,
                     Json(json!({
-                        "id": "ws-ok",
-                        "members": [
-                            { "userId": "u-other", "organizationId": "ws-ok", "role": "owner" },
-                            { "userId": "u-me", "organizationId": "ws-ok", "role": "admin,member" }
-                        ]
+                        "code": "YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION",
+                        "message": "You are not a member of this organization"
                     })),
                 ),
-                Some("ws-mismatch") => (
-                    axum::http::StatusCode::OK,
-                    Json(json!({
-                        "id": "ws-other",
-                        "members": [
-                            { "userId": "u-me", "organizationId": "ws-other", "role": "owner" }
-                        ]
-                    })),
+                ("Bearer sess-admin-101", "ws-429") => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({ "code": "RATE_LIMITED" })),
                 ),
-                Some("ws-503") => (
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({ "error": "down" })),
+                ("Bearer sess-admin-101", "ws-503") => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "code": "UNAVAILABLE" })),
+                ),
+                ("Bearer sess-admin-101", "ws-401") => (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "code": "UNAUTHORIZED" })),
                 ),
                 _ => (
-                    axum::http::StatusCode::NOT_FOUND,
-                    Json(json!({ "code": "ORGANIZATION_NOT_FOUND" })),
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "code": "YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION"
+                    })),
                 ),
             }
         }
 
-        let app = Router::new().route(
-            "/api/auth/organization/get-full-organization",
-            get(handle_org),
-        );
+        // Legacy get-full-organization returns at most 100 members (default membershipLimit),
+        // omitting u-admin-101!
+        async fn handle_full_org() -> (StatusCode, Json<Value>) {
+            let members: Vec<Value> = (0..100)
+                .map(|i| {
+                    json!({
+                        "organizationId": "ws-large",
+                        "userId": format!("u-member-{i:03}"),
+                        "role": "member"
+                    })
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({ "id": "ws-large", "members": members })),
+            )
+        }
+
+        let app = Router::new()
+            .route("/api/auth/get-session", get(handle_get_session))
+            .route(
+                "/api/auth/organization/get-active-member-role",
+                get(handle_active_member_role),
+            )
+            .route(
+                "/api/auth/organization/get-full-organization",
+                get(handle_full_org),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -893,90 +1083,118 @@ mod tests {
         let issuer = AuthIssuerUrl::parse(&format!("http://{addr}")).expect("issuer");
         let http = reqwest::Client::new();
 
-        // Bound to user + workspace -> returns comma-separated role.
+        // 1. Admin #101 (outside get-full-organization's 100-member cap) MUST resolve via get-active-member-role.
         let role = fetch_better_auth_organization_role(
             &http,
             &issuer,
-            "good-session",
-            &lody_ports::WorkspaceId("ws-ok".to_owned()),
-            &lody_ports::UserId("u-me".to_owned()),
+            "sess-admin-101",
+            &lody_ports::WorkspaceId("ws-large".to_owned()),
+            &lody_ports::UserId("u-admin-101".to_owned()),
         )
         .await
-        .expect("ws-ok");
-        assert_eq!(role.as_deref(), Some("admin,member"));
+        .expect("admin 101 role");
+        assert_eq!(role.as_deref(), Some("member, admin"));
 
-        // Different account not in members -> None (never leaks u-other's owner role).
-        let missing_user = fetch_better_auth_organization_role(
+        // 2. Host session belongs to another account (u-member-b) while expected_user_id is u-admin-101:
+        //    MUST NOT return u-admin-101's role!
+        let spoofed = fetch_better_auth_organization_role(
             &http,
             &issuer,
-            "good-session",
-            &lody_ports::WorkspaceId("ws-ok".to_owned()),
-            &lody_ports::UserId("u-stranger".to_owned()),
+            "sess-member-b",
+            &lody_ports::WorkspaceId("ws-large".to_owned()),
+            &lody_ports::UserId("u-admin-101".to_owned()),
         )
         .await
-        .expect("missing user");
-        assert_eq!(missing_user, None);
+        .expect("mismatched session user must return None, not admin");
+        assert_eq!(spoofed, None);
 
-        // Mismatched organization id -> None.
-        let mismatch = fetch_better_auth_organization_role(
+        // 3. Definite non-member (403 YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION) -> Ok(None).
+        let nonmember = fetch_better_auth_organization_role(
             &http,
             &issuer,
-            "good-session",
-            &lody_ports::WorkspaceId("ws-mismatch".to_owned()),
-            &lody_ports::UserId("u-me".to_owned()),
+            "sess-nonmember",
+            &lody_ports::WorkspaceId("ws-large".to_owned()),
+            &lody_ports::UserId("u-nonmember".to_owned()),
         )
         .await
-        .expect("mismatch");
-        assert_eq!(mismatch, None);
+        .expect("non-member 403 must be Ok(None)");
+        assert_eq!(nonmember, None);
 
-        // 404 -> None.
-        let not_found = fetch_better_auth_organization_role(
-            &http,
-            &issuer,
-            "good-session",
-            &lody_ports::WorkspaceId("ws-missing".to_owned()),
-            &lody_ports::UserId("u-me".to_owned()),
-        )
-        .await
-        .expect("404");
-        assert_eq!(not_found, None);
+        // 4. 401, 429, 5xx, expired null session, and network errors MUST return Err ("could not verify").
+        assert!(
+            fetch_better_auth_organization_role(
+                &http,
+                &issuer,
+                "sess-admin-101",
+                &lody_ports::WorkspaceId("ws-401".to_owned()),
+                &lody_ports::UserId("u-admin-101".to_owned()),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            fetch_better_auth_organization_role(
+                &http,
+                &issuer,
+                "sess-expired-null",
+                &lody_ports::WorkspaceId("ws-large".to_owned()),
+                &lody_ports::UserId("u-admin-101".to_owned()),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            fetch_better_auth_organization_role(
+                &http,
+                &issuer,
+                "sess-admin-101",
+                &lody_ports::WorkspaceId("ws-429".to_owned()),
+                &lody_ports::UserId("u-admin-101".to_owned()),
+            )
+            .await
+            .expect_err("429 must be retryable")
+            .disposition
+            .is_retryable()
+        );
+        assert!(
+            fetch_better_auth_organization_role(
+                &http,
+                &issuer,
+                "sess-admin-101",
+                &lody_ports::WorkspaceId("ws-503".to_owned()),
+                &lody_ports::UserId("u-admin-101".to_owned()),
+            )
+            .await
+            .expect_err("503 must be retryable")
+            .disposition
+            .is_retryable()
+        );
 
-        // 503 -> retryable error (not Ok(None), not Forbidden).
-        let err_503 = fetch_better_auth_organization_role(
-            &http,
-            &issuer,
-            "good-session",
-            &lody_ports::WorkspaceId("ws-503".to_owned()),
-            &lody_ports::UserId("u-me".to_owned()),
-        )
-        .await
-        .expect_err("503 must error");
-        assert!(err_503.disposition.is_retryable());
-
-        // 401 -> Unauthorized.
-        let err_401 = fetch_better_auth_organization_role(
-            &http,
-            &issuer,
-            "bad-session",
-            &lody_ports::WorkspaceId("ws-ok".to_owned()),
-            &lody_ports::UserId("u-me".to_owned()),
-        )
-        .await
-        .expect_err("401 must error");
-        assert_eq!(err_401.kind, PortErrorKind::Unauthorized);
-
-        // 3-segment JWT is not sent to Better Auth -> Ok(None).
+        // 5. 3-segment JWT is not sent to Better Auth -> Ok(None).
         let jwt_none = fetch_better_auth_organization_role(
             &http,
             &issuer,
             "a.b.c",
-            &lody_ports::WorkspaceId("ws-ok".to_owned()),
-            &lody_ports::UserId("u-me".to_owned()),
+            &lody_ports::WorkspaceId("ws-large".to_owned()),
+            &lody_ports::UserId("u-admin-101".to_owned()),
         )
         .await
         .expect("jwt ignored");
         assert_eq!(jwt_none, None);
 
         server_task.abort();
+
+        // 6. Transport/network failure -> retryable error ("could not verify").
+        let unreachable_issuer = AuthIssuerUrl::parse("http://127.0.0.1:1").expect("issuer");
+        let net_err = fetch_better_auth_organization_role(
+            &http,
+            &unreachable_issuer,
+            "sess-admin-101",
+            &lody_ports::WorkspaceId("ws-large".to_owned()),
+            &lody_ports::UserId("u-admin-101".to_owned()),
+        )
+        .await
+        .expect_err("network error must fail");
+        assert!(net_err.disposition.is_retryable());
     }
 }

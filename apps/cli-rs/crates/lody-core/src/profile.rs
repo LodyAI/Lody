@@ -354,11 +354,16 @@ impl AuthIssuerUrl {
         format!("{}/api/auth/convex/token", self.0)
     }
 
-    /// Returns the Better Auth organization lookup URL for one workspace
-    /// (`/api/auth/organization/get-full-organization?organizationId=<workspace_id>`).
-    pub fn organization_full_url(&self, workspace_id: &str) -> PortResult<String> {
+    /// Returns the Better Auth session lookup URL (`/api/auth/get-session`).
+    pub fn get_session_url(&self) -> String {
+        format!("{}/api/auth/get-session", self.0)
+    }
+
+    /// Returns the Better Auth active member role URL for one workspace
+    /// (`/api/auth/organization/get-active-member-role?organizationId=<workspace_id>`).
+    pub fn organization_active_member_role_url(&self, workspace_id: &str) -> PortResult<String> {
         let mut parsed = Url::parse(&format!(
-            "{}/api/auth/organization/get-full-organization",
+            "{}/api/auth/organization/get-active-member-role",
             self.0
         ))
         .map_err(|e| {

@@ -2344,4 +2344,496 @@ mod delete_permission_tests {
 
         runtime.stop().await.expect("stop runtime");
     }
+
+    #[tokio::test]
+    async fn delete_session_succeeds_in_workspace_with_200_live_conversations() {
+        let dir = make_temp_dir("delete-perm-200-live");
+        let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+        let repo_client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-200-live".to_string());
+        let ns = repo_client.namespace(ws.0.clone(), NamespaceConfig::default());
+
+        // Seed 200 live conversations (exceeding the 128-selector FlockReadMany limit).
+        let mut ops = Vec::with_capacity(200 * 5);
+        for i in 0..200 {
+            let sid = format!("s-live-{i:03}");
+            let doc = session_doc_id(&SessionId(sid));
+            ops.push(FlockOp::Put {
+                key: flock_key(&["e", &doc]),
+                value: wire_val(&json!(true)),
+            });
+            ops.push(set_doc_meta_field(
+                &doc,
+                "userId",
+                wire_val(&json!("user-alice")),
+            ));
+            ops.push(set_doc_meta_field(
+                &doc,
+                "machineId",
+                wire_val(&json!("m-ok")),
+            ));
+            ops.push(set_doc_meta_field(
+                &doc,
+                "status",
+                wire_val(&json!({ "type": "idle" })),
+            ));
+        }
+        ns.meta()
+            .batch(ops, None)
+            .await
+            .expect("seed 200 live sessions");
+
+        let backend = Arc::new(PermBackend::cloud(
+            Some("user-alice"),
+            Some(WorkspaceVisibilityFacts {
+                machines: vec![VisibleMachineRecord {
+                    machine_id: "m-ok".to_string(),
+                    owner_user_id: "user-alice".to_string(),
+                    shared_with_team: false,
+                    updated_at: 1,
+                }],
+                local_projects: Vec::new(),
+                session_access: Vec::new(),
+            }),
+        ));
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x21u8; 32]));
+        e2ee.set_plaintext(&ws);
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client.clone(),
+            backend.clone(),
+            Arc::new(RpcHostBridge {
+                rpc: Arc::new(NoopRpcPort),
+            }),
+            e2ee,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: backend.profile.clone(),
+                base_data_dir: dir.to_path_buf(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+        attach_workspace(&runtime, &ws).await;
+
+        let res = runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-live-150" }),
+            )
+            .await
+            .expect("deleteSession must succeed in workspace with 200 live conversations");
+        assert_eq!(res["sessionIds"], json!(["s-live-150"]));
+        assert!(is_meta_doc_deleted(&ns, "s-live-150").await);
+        assert!(!is_meta_doc_deleted(&ns, "s-live-000").await);
+        assert!(!is_meta_doc_deleted(&ns, "s-live-199").await);
+
+        runtime.stop().await.expect("stop runtime");
+    }
+
+    #[tokio::test]
+    async fn delete_session_succeeds_with_over_4096_e_rows_mostly_deleted() {
+        let dir = make_temp_dir("delete-perm-over-4096-e");
+        let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+        let repo_client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-4200-e".to_string());
+        let ns = repo_client.namespace(ws.0.clone(), NamespaceConfig::default());
+
+        // Seed 4,200 deleted `e` rows (exceeding the 4,096-row FlockReadMany budget) + 1 live target.
+        for chunk in 0..14 {
+            let mut ops = Vec::with_capacity(300);
+            for j in 0..300 {
+                let idx = chunk * 300 + j;
+                let doc = session_doc_id(&SessionId(format!("s-old-{idx:04}")));
+                ops.push(mark_doc_deleted(doc));
+            }
+            ns.meta()
+                .batch(ops, None)
+                .await
+                .expect("seed deleted e rows");
+        }
+        seed_meta_session(
+            &ns,
+            "s-target",
+            Some("user-alice"),
+            None,
+            "m-ok",
+            None,
+            "idle",
+        )
+        .await;
+
+        let backend = Arc::new(PermBackend::cloud(
+            Some("user-alice"),
+            Some(WorkspaceVisibilityFacts {
+                machines: vec![VisibleMachineRecord {
+                    machine_id: "m-ok".to_string(),
+                    owner_user_id: "user-alice".to_string(),
+                    shared_with_team: false,
+                    updated_at: 1,
+                }],
+                local_projects: Vec::new(),
+                session_access: Vec::new(),
+            }),
+        ));
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x22u8; 32]));
+        e2ee.set_plaintext(&ws);
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client.clone(),
+            backend.clone(),
+            Arc::new(RpcHostBridge {
+                rpc: Arc::new(NoopRpcPort),
+            }),
+            e2ee,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: backend.profile.clone(),
+                base_data_dir: dir.to_path_buf(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+        attach_workspace(&runtime, &ws).await;
+
+        let res = runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-target" }),
+            )
+            .await
+            .expect("deleteSession must succeed with >4096 e rows");
+        assert_eq!(res["sessionIds"], json!(["s-target"]));
+        assert!(is_meta_doc_deleted(&ns, "s-target").await);
+
+        runtime.stop().await.expect("stop runtime");
+    }
+
+    #[tokio::test]
+    async fn delete_session_succeeds_for_conversation_with_40_tabs() {
+        let dir = make_temp_dir("delete-perm-40-tabs");
+        let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+        let repo_client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-40-tabs".to_string());
+        let ns = repo_client.namespace(ws.0.clone(), NamespaceConfig::default());
+
+        seed_meta_session(
+            &ns,
+            "s-main",
+            Some("user-alice"),
+            None,
+            "m-ok",
+            None,
+            "idle",
+        )
+        .await;
+        let mut ops = Vec::with_capacity(40 * 5);
+        for i in 0..40 {
+            let doc = session_doc_id(&SessionId(format!("s-tab-{i:02}")));
+            ops.push(FlockOp::Put {
+                key: flock_key(&["e", &doc]),
+                value: wire_val(&json!(true)),
+            });
+            ops.push(set_doc_meta_field(
+                &doc,
+                "userId",
+                wire_val(&json!("user-alice")),
+            ));
+            ops.push(set_doc_meta_field(
+                &doc,
+                "parentSessionId",
+                wire_val(&json!("s-main")),
+            ));
+            ops.push(set_doc_meta_field(
+                &doc,
+                "machineId",
+                wire_val(&json!("m-ok")),
+            ));
+            ops.push(set_doc_meta_field(
+                &doc,
+                "status",
+                wire_val(&json!({ "type": "idle" })),
+            ));
+        }
+        ns.meta().batch(ops, None).await.expect("seed 40 tabs");
+
+        let backend = Arc::new(PermBackend::cloud(
+            Some("user-alice"),
+            Some(WorkspaceVisibilityFacts {
+                machines: vec![VisibleMachineRecord {
+                    machine_id: "m-ok".to_string(),
+                    owner_user_id: "user-alice".to_string(),
+                    shared_with_team: false,
+                    updated_at: 1,
+                }],
+                local_projects: Vec::new(),
+                session_access: Vec::new(),
+            }),
+        ));
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x23u8; 32]));
+        e2ee.set_plaintext(&ws);
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client.clone(),
+            backend.clone(),
+            Arc::new(RpcHostBridge {
+                rpc: Arc::new(NoopRpcPort),
+            }),
+            e2ee,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: backend.profile.clone(),
+                base_data_dir: dir.to_path_buf(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+        attach_workspace(&runtime, &ws).await;
+
+        let res = runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-main" }),
+            )
+            .await
+            .expect("deleteSession must succeed for conversation with 40 tabs");
+        let deleted = res["sessionIds"]
+            .as_array()
+            .expect("sessionIds array")
+            .len();
+        assert_eq!(deleted, 41, "main + 40 tabs must all be reported deleted");
+        assert!(is_meta_doc_deleted(&ns, "s-main").await);
+        for i in 0..40 {
+            let tid = format!("s-tab-{i:02}");
+            assert!(
+                is_meta_doc_deleted(&ns, &tid).await,
+                "tab {tid} must be marked deleted"
+            );
+        }
+
+        runtime.stop().await.expect("stop runtime");
+    }
+
+    #[tokio::test]
+    async fn delete_session_succeeds_while_unrelated_conversations_are_created_continuously() {
+        let dir = make_temp_dir("delete-perm-concurrent-create");
+        let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+        let repo_client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-concurrent-create".to_string());
+        let ns = repo_client.namespace(ws.0.clone(), NamespaceConfig::default());
+
+        seed_meta_session(
+            &ns,
+            "s-target",
+            Some("user-alice"),
+            None,
+            "m-ok",
+            None,
+            "idle",
+        )
+        .await;
+
+        let backend = Arc::new(PermBackend::cloud(
+            Some("user-alice"),
+            Some(WorkspaceVisibilityFacts {
+                machines: vec![VisibleMachineRecord {
+                    machine_id: "m-ok".to_string(),
+                    owner_user_id: "user-alice".to_string(),
+                    shared_with_team: false,
+                    updated_at: 1,
+                }],
+                local_projects: Vec::new(),
+                session_access: Vec::new(),
+            }),
+        ));
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x24u8; 32]));
+        e2ee.set_plaintext(&ws);
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client.clone(),
+            backend.clone(),
+            Arc::new(RpcHostBridge {
+                rpc: Arc::new(NoopRpcPort),
+            }),
+            e2ee,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: backend.profile.clone(),
+                base_data_dir: dir.to_path_buf(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+        attach_workspace(&runtime, &ws).await;
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let ns_bg = repo_client.namespace(ws.0.clone(), NamespaceConfig::default());
+        let creator_task = tokio::spawn(async move {
+            let mut idx = 0u64;
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                let doc = session_doc_id(&SessionId(format!("s-created-{idx:05}")));
+                drop(
+                    ns_bg
+                        .meta()
+                        .batch(
+                            vec![
+                                FlockOp::Put {
+                                    key: flock_key(&["e", &doc]),
+                                    value: wire_val(&json!(true)),
+                                },
+                                set_doc_meta_field(&doc, "userId", wire_val(&json!("user-bob"))),
+                            ],
+                            None,
+                        )
+                        .await,
+                );
+                idx += 1;
+                tokio::task::yield_now().await;
+            }
+            idx
+        });
+
+        // Give the background creator a brief head start so it is actively writing new `e` rows.
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+
+        let res = runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-target" }),
+            )
+            .await
+            .expect("deleteSession must succeed despite continuous unrelated conversation creates");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let created = creator_task.await.expect("creator task join");
+        assert!(
+            created > 0,
+            "background task should have created conversations"
+        );
+        assert_eq!(res["sessionIds"], json!(["s-target"]));
+        assert!(is_meta_doc_deleted(&ns, "s-target").await);
+
+        runtime.stop().await.expect("stop runtime");
+    }
+
+    #[tokio::test]
+    async fn delete_session_many_targets_with_one_refused_deletes_nothing() {
+        let dir = make_temp_dir("delete-perm-many-one-refused");
+        let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+        let repo_client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-many-one-refused".to_string());
+        let ns = repo_client.namespace(ws.0.clone(), NamespaceConfig::default());
+
+        seed_meta_session(
+            &ns,
+            "s-main",
+            Some("user-alice"),
+            None,
+            "m-ok",
+            None,
+            "idle",
+        )
+        .await;
+        let mut ops = Vec::with_capacity(25 * 5);
+        for i in 0..25 {
+            let doc = session_doc_id(&SessionId(format!("s-tab-{i:02}")));
+            // Tab 24 runs on a machine Alice cannot access -> must block the ENTIRE deletion!
+            let machine = if i == 24 { "m-denied" } else { "m-ok" };
+            ops.push(FlockOp::Put {
+                key: flock_key(&["e", &doc]),
+                value: wire_val(&json!(true)),
+            });
+            ops.push(set_doc_meta_field(
+                &doc,
+                "userId",
+                wire_val(&json!("user-alice")),
+            ));
+            ops.push(set_doc_meta_field(
+                &doc,
+                "parentSessionId",
+                wire_val(&json!("s-main")),
+            ));
+            ops.push(set_doc_meta_field(
+                &doc,
+                "machineId",
+                wire_val(&json!(machine)),
+            ));
+            ops.push(set_doc_meta_field(
+                &doc,
+                "status",
+                wire_val(&json!({ "type": "idle" })),
+            ));
+        }
+        ns.meta().batch(ops, None).await.expect("seed 25 tabs");
+
+        let backend = Arc::new(PermBackend::cloud(
+            Some("user-alice"),
+            Some(WorkspaceVisibilityFacts {
+                machines: vec![VisibleMachineRecord {
+                    machine_id: "m-ok".to_string(),
+                    owner_user_id: "user-alice".to_string(),
+                    shared_with_team: false,
+                    updated_at: 1,
+                }],
+                local_projects: Vec::new(),
+                session_access: Vec::new(),
+            }),
+        ));
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x25u8; 32]));
+        e2ee.set_plaintext(&ws);
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client.clone(),
+            backend.clone(),
+            Arc::new(RpcHostBridge {
+                rpc: Arc::new(NoopRpcPort),
+            }),
+            e2ee,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: backend.profile.clone(),
+                base_data_dir: dir.to_path_buf(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+        attach_workspace(&runtime, &ws).await;
+
+        let err = runtime
+            .runtime_call(
+                Some(&ws),
+                "deleteSession",
+                json!({ "workspaceId": ws.0, "sessionId": "s-main" }),
+            )
+            .await
+            .expect_err("one refused tab among 25 must refuse the entire deletion");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+        assert_eq!(err.message, "session_delete_denied");
+        assert!(!is_meta_doc_deleted(&ns, "s-main").await);
+        for i in 0..25 {
+            let tid = format!("s-tab-{i:02}");
+            assert!(
+                !is_meta_doc_deleted(&ns, &tid).await,
+                "tab {tid} must NOT be marked deleted when another target was refused"
+            );
+        }
+
+        runtime.stop().await.expect("stop runtime");
+    }
 }

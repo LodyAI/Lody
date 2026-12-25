@@ -210,58 +210,12 @@ pub(super) async fn handle_delete_session(
     };
     let writer = super::session_delete::resolve_meta_writer(runtime, &ws)?;
 
-    // Helper: discover live `session-*` ids from `["e"]` and return `(exists, targets)` where
-    // `targets` are `session_id` + any live session whose `parentSessionId == session_id`.
-    let discover_targets = |parent_slots: &[Vec<
-        loro_repo_client::loro_repo_types::FlockStateEntry,
-    >],
-                            live_ids: &[String]|
-     -> (bool, Vec<String>) {
-        let exists = live_ids.iter().any(|id| id == &parsed.session_id);
-        let mut targets = Vec::new();
-        for (id, slot) in live_ids.iter().zip(parent_slots.iter()) {
-            let parent_id = super::session_delete::live_slot_json(slot)
-                .and_then(|v| v.as_str().map(ToOwned::to_owned));
-            if id == &parsed.session_id || parent_id.as_deref() == Some(parsed.session_id.as_str())
-            {
-                targets.push(id.clone());
-            }
-        }
-        (exists, targets)
-    };
-
-    // Initial local hint read for E2EE machine-sharing lookup (zero network I/O).
-    let initial_e = super::session_delete::read_meta_selectors(
-        runtime,
-        &ws,
-        vec![
-            loro_repo_client::loro_repo_types::FlockReadSelector::Prefix {
-                prefix: flock_key(&["e"]),
-            },
-        ],
-    )
-    .await?
-    .0;
-    let initial_live_ids =
-        live_session_ids_from_e_rows(initial_e.first().map_or(&[], Vec::as_slice));
-    let mut hint_target_ids = vec![parsed.session_id.clone()];
-    if !initial_live_ids.is_empty() {
-        let p_selectors: Vec<_> = initial_live_ids
-            .iter()
-            .map(|id| {
-                let doc = session_doc_id(&SessionId(id.clone()));
-                loro_repo_client::loro_repo_types::FlockReadSelector::Key {
-                    key: flock_key(&["m", &doc, "parentSessionId"]),
-                }
-            })
-            .collect();
-        let (p_slots, _) =
-            super::session_delete::read_meta_selectors(runtime, &ws, p_selectors).await?;
-        let (_, discovered) = discover_targets(&p_slots, &initial_live_ids);
-        if !discovered.is_empty() {
-            hint_target_ids = discovered;
-        }
-    }
+    // Initial local discovery (paged `["e"]` scan + chunked `parentSessionId` reads; never hits
+    // the 128-selector `FlockReadMany` cap or 4,096-row `Prefix(["e"])` budget).
+    let initial_tabs =
+        super::session_delete::discover_live_child_tabs(runtime, &ws, &parsed.session_id).await?;
+    let mut hint_target_ids = initial_tabs;
+    hint_target_ids.push(parsed.session_id.clone());
     let (machine_ids_hint, machines_in_meta_hint) =
         super::session_delete::collect_local_machine_hints(runtime, &ws, &hint_target_ids).await?;
 
@@ -274,75 +228,22 @@ pub(super) async fn handle_delete_session(
     )
     .await?;
 
-    // Local-only row-conditioned commit loop: ZERO network calls inside this loop.
+    // Helper: builds the 7 target selectors (`e`, `userId`, `parentSessionId`, `machineId`,
+    // `project`, `status`, `isArchived`) + optional parent selectors (`e`, `userId`) for a chunk
+    // of at most 17 targets (`17 * 7 + 2 = 121 <= 128` selectors).
+    const TARGET_SELECTOR_STRIDE: usize = 7;
+    const MAX_TARGETS_PER_CONDITIONAL_COMMIT: usize = 17;
     const MAX_DELETE_RETRIES: usize = 8;
-    let mut target_ids: Option<Vec<String>> = None;
-    for _attempt in 0..MAX_DELETE_RETRIES {
-        // 1. Read live session IDs + their `parentSessionId` to discover the current target set.
-        let e_rows = super::session_delete::read_meta_selectors(
-            runtime,
-            &ws,
-            vec![
-                loro_repo_client::loro_repo_types::FlockReadSelector::Prefix {
-                    prefix: flock_key(&["e"]),
-                },
-            ],
-        )
-        .await?
-        .0;
-        let live_ids = live_session_ids_from_e_rows(e_rows.first().map_or(&[], Vec::as_slice));
-        if !live_ids.iter().any(|id| id == &parsed.session_id) {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("session_not_found: {}", parsed.session_id),
-            ));
-        }
 
-        let mut probe_selectors = Vec::with_capacity(live_ids.len());
-        for id in &live_ids {
-            let doc = session_doc_id(&SessionId(id.clone()));
-            probe_selectors.push(loro_repo_client::loro_repo_types::FlockReadSelector::Key {
-                key: flock_key(&["m", &doc, "parentSessionId"]),
-            });
-        }
-        let (probe_parents, _) =
-            super::session_delete::read_meta_selectors(runtime, &ws, probe_selectors).await?;
-        let (_, candidate_targets) = discover_targets(&probe_parents, &live_ids);
-
-        // Identify any parent session ID of `parsed.session_id` (if deleting a tab/side chat).
-        let mut parent_ids: Vec<String> = Vec::new();
-        for (id, slot) in live_ids.iter().zip(probe_parents.iter()) {
-            if candidate_targets.iter().any(|t| t == id)
-                && let Some(pid) = super::session_delete::live_slot_json(slot)
-                    .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
-                    .filter(|p| !p.is_empty() && !parent_ids.contains(p))
-            {
-                parent_ids.push(pid);
-            }
-        }
-
-        // 2. Single conditioned `FlockReadMany` over ONLY the rows that matter:
-        //    - `Prefix(["e"])` (existence & target set)
-        //    - `["m", live_doc, "parentSessionId"]` for live sessions (tab membership)
-        //    - target fields: `userId`, `parentSessionId`, `machineId`, `project`, `status`, `isArchived`
-        //    - parent fields: `["e", parent_doc]`, `["m", parent_doc, "userId"]`
+    let build_chunk_selectors = |chunk: &[String], parent_id: Option<&str>| {
         let mut selectors = Vec::with_capacity(
-            1 + live_ids.len() + candidate_targets.len() * 6 + parent_ids.len() * 2,
+            chunk.len() * TARGET_SELECTOR_STRIDE + if parent_id.is_some() { 2 } else { 0 },
         );
-        selectors.push(
-            loro_repo_client::loro_repo_types::FlockReadSelector::Prefix {
-                prefix: flock_key(&["e"]),
-            },
-        );
-        for id in &live_ids {
+        for id in chunk {
             let doc = session_doc_id(&SessionId(id.clone()));
             selectors.push(loro_repo_client::loro_repo_types::FlockReadSelector::Key {
-                key: flock_key(&["m", &doc, "parentSessionId"]),
+                key: flock_key(&["e", &doc]),
             });
-        }
-        let target_fields_offset = selectors.len();
-        for id in &candidate_targets {
-            let doc = session_doc_id(&SessionId(id.clone()));
             for field in [
                 "userId",
                 "parentSessionId",
@@ -356,9 +257,8 @@ pub(super) async fn handle_delete_session(
                 });
             }
         }
-        let parent_fields_offset = selectors.len();
-        for pid in &parent_ids {
-            let pdoc = session_doc_id(&SessionId(pid.clone()));
+        if let Some(pid) = parent_id {
+            let pdoc = session_doc_id(&SessionId(pid.to_owned()));
             selectors.push(loro_repo_client::loro_repo_types::FlockReadSelector::Key {
                 key: flock_key(&["e", &pdoc]),
             });
@@ -366,61 +266,74 @@ pub(super) async fn handle_delete_session(
                 key: flock_key(&["m", &pdoc, "userId"]),
             });
         }
+        selectors
+    };
 
-        let (results, read_set) =
-            super::session_delete::read_meta_selectors(runtime, &ws, selectors).await?;
+    // 1. Paged discovery of current child tabs; order targets with tabs FIRST and the main
+    //    conversation LAST so that if a multi-chunk commit fails part way, the main conversation
+    //    is never deleted while its tabs remain live.
+    let child_tabs =
+        super::session_delete::discover_live_child_tabs(runtime, &ws, &parsed.session_id).await?;
+    let mut candidate_targets = child_tabs;
+    candidate_targets.push(parsed.session_id.clone());
 
-        // Re-verify live set and target set from this exact conditioned snapshot.
-        let snap_live_ids =
-            live_session_ids_from_e_rows(results.first().map_or(&[], Vec::as_slice));
-        if snap_live_ids != live_ids {
-            continue;
-        }
-        let snap_parent_slots = &results[1..1 + live_ids.len()];
-        let (exists, snap_targets) = discover_targets(snap_parent_slots, &live_ids);
-        if !exists {
+    if let Some(ref expected) = expected_ids {
+        let actual: BTreeSet<String> = candidate_targets.iter().cloned().collect();
+        if &actual != expected {
             return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("session_not_found: {}", parsed.session_id),
+                PortErrorKind::Conflict,
+                "session_delete_targets_changed",
             ));
         }
-        if snap_targets != candidate_targets {
-            continue;
-        }
+    }
 
-        let mut target_records = Vec::with_capacity(candidate_targets.len());
-        let mut any_busy = false;
-        for (idx, id) in candidate_targets.iter().enumerate() {
-            let base = target_fields_offset + idx * 6;
-            let user_id = super::session_delete::live_slot_json(&results[base]);
-            let parent_session_id = super::session_delete::live_slot_json(&results[base + 1]);
-            let machine_id = super::session_delete::live_slot_json(&results[base + 2]);
-            let project = super::session_delete::live_slot_json(&results[base + 3]);
-            let status = super::session_delete::live_slot_json(&results[base + 4]);
-            let archived = super::session_delete::live_slot_json(&results[base + 5])
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if !archived && is_meta_status_busy(status.as_ref()) {
-                any_busy = true;
-            }
-            target_records.push(super::session_delete::session_record_from_slots(
-                id.clone(),
-                user_id,
-                parent_session_id,
-                machine_id,
-                project,
-            ));
-        }
+    // Probe the main target's own `parentSessionId` (in case we are deleting a single tab/side chat).
+    let main_doc = session_doc_id(&SessionId(parsed.session_id.clone()));
+    let (main_probe, _) = super::session_delete::read_meta_selectors(
+        runtime,
+        &ws,
+        vec![
+            loro_repo_client::loro_repo_types::FlockReadSelector::Key {
+                key: flock_key(&["e", &main_doc]),
+            },
+            loro_repo_client::loro_repo_types::FlockReadSelector::Key {
+                key: flock_key(&["m", &main_doc, "parentSessionId"]),
+            },
+        ],
+    )
+    .await?;
+    let main_exists = super::session_delete::live_slot_json(&main_probe[0])
+        .and_then(|v| v.as_bool())
+        == Some(true);
+    if !main_exists {
+        return Err(PortError::new(
+            PortErrorKind::NotFound,
+            format!("session_not_found: {}", parsed.session_id),
+        ));
+    }
+    let governing_parent_id = super::session_delete::live_slot_json(&main_probe[1])
+        .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+        .filter(|p| !p.is_empty());
 
-        let mut parents_by_id = std::collections::HashMap::new();
-        for (idx, pid) in parent_ids.iter().enumerate() {
-            let base = parent_fields_offset + idx * 2;
-            let parent_live = super::session_delete::live_slot_json(&results[base])
+    // 2. Pre-write full check across ALL targets (chunked <= 17 targets per `FlockReadMany`):
+    //    every target must pass permission and `!busy` BEFORE any write happens, so a refused or
+    //    busy target among many deletes nothing.
+    let mut all_records = Vec::with_capacity(candidate_targets.len());
+    let mut all_parents = std::collections::HashMap::new();
+    let mut main_record_for_sweep = None;
+    let mut any_busy_preflight = false;
+    for chunk in candidate_targets.chunks(MAX_TARGETS_PER_CONDITIONAL_COMMIT) {
+        let selectors = build_chunk_selectors(chunk, governing_parent_id.as_deref());
+        let (results, _) =
+            super::session_delete::read_meta_selectors(runtime, &ws, selectors).await?;
+        if let Some(ref pid) = governing_parent_id {
+            let p_base = chunk.len() * TARGET_SELECTOR_STRIDE;
+            let parent_live = super::session_delete::live_slot_json(&results[p_base])
                 .and_then(|v| v.as_bool())
                 == Some(true);
             if parent_live {
-                let p_user_id = super::session_delete::live_slot_json(&results[base + 1]);
-                parents_by_id.insert(
+                let p_user_id = super::session_delete::live_slot_json(&results[p_base + 1]);
+                all_parents.insert(
                     pid.clone(),
                     super::session_delete::session_record_from_slots(
                         pid.clone(),
@@ -432,68 +345,283 @@ pub(super) async fn handle_delete_session(
                 );
             }
         }
-
-        super::session_delete::check_session_delete_targets_local(
-            &auth_snapshot,
-            &target_records,
-            &parents_by_id,
-        )?;
-        if any_busy {
-            return Err(PortError::new(PortErrorKind::Conflict, "session_busy"));
-        }
-        if let Some(ref expected) = expected_ids {
-            let actual: BTreeSet<String> = candidate_targets.iter().cloned().collect();
-            if &actual != expected {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "session_delete_targets_changed",
-                ));
-            }
-        }
-
-        let ops: Vec<FlockOp> = candidate_targets
-            .iter()
-            .map(|id| mark_doc_deleted(session_doc_id(&SessionId(id.clone()))))
-            .collect();
-
-        let write_res = runtime
-            .repo_client()
-            .raw_call(
-                loro_repo_client::loro_repo_types::ClientRequest::FlockBatchConditional {
-                    namespace: ws.0.clone(),
-                    room: loro_repo_client::loro_repo_types::RoomKey::meta(),
-                    ops: ops.clone(),
-                    read_set,
-                    writer: writer.clone(),
-                },
-            )
-            .await;
-
-        match write_res {
-            Ok(loro_repo_client::loro_repo_types::RpcResult::Ack { room_tx_id, .. }) => {
-                coord.publish_committed_meta_ops(ops, room_tx_id).await?;
-                target_ids = Some(candidate_targets);
-                break;
-            }
-            Ok(other) => {
-                return Err(PortError::new(
-                    PortErrorKind::Internal,
-                    format!("expected Ack for deleteSession, got {other:?}"),
-                ));
-            }
-            Err(err) if super::session_delete::is_conditional_precondition_failed(&err) => {
+        for (idx, id) in chunk.iter().enumerate() {
+            let base = idx * TARGET_SELECTOR_STRIDE;
+            let live = super::session_delete::live_slot_json(&results[base])
+                .and_then(|v| v.as_bool())
+                == Some(true);
+            if !live {
+                if id == &parsed.session_id {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        format!("session_not_found: {}", parsed.session_id),
+                    ));
+                }
                 continue;
             }
-            Err(err) => return Err(map_client_err(err)),
+            let user_id = super::session_delete::live_slot_json(&results[base + 1]);
+            let parent_session_id = super::session_delete::live_slot_json(&results[base + 2]);
+            let machine_id = super::session_delete::live_slot_json(&results[base + 3]);
+            let project = super::session_delete::live_slot_json(&results[base + 4]);
+            let status = super::session_delete::live_slot_json(&results[base + 5]);
+            let archived = super::session_delete::live_slot_json(&results[base + 6])
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !archived && is_meta_status_busy(status.as_ref()) {
+                any_busy_preflight = true;
+            }
+            let rec = super::session_delete::session_record_from_slots(
+                id.clone(),
+                user_id,
+                parent_session_id,
+                machine_id,
+                project,
+            );
+            if id == &parsed.session_id {
+                all_parents.insert(id.clone(), rec.clone());
+                main_record_for_sweep = Some(rec.clone());
+            }
+            all_records.push(rec);
+        }
+    }
+    super::session_delete::check_session_delete_targets_local(
+        &auth_snapshot,
+        &all_records,
+        &all_parents,
+    )?;
+    if any_busy_preflight {
+        return Err(PortError::new(PortErrorKind::Conflict, "session_busy"));
+    }
+
+    // 3. Row-conditioned commit (ZERO network calls, ZERO `Prefix(["e"])` in `read_set`).
+    //    For <= 17 targets this is a single atomic `FlockBatchConditional`. For > 17 targets,
+    //    tabs commit in earlier chunks and the main conversation commits in the final chunk.
+    let mut deleted_ids: Vec<String> = Vec::with_capacity(candidate_targets.len());
+    for chunk in candidate_targets.chunks(MAX_TARGETS_PER_CONDITIONAL_COMMIT) {
+        let mut chunk_committed = false;
+        let chunk_parent_id = governing_parent_id.as_deref().or_else(|| {
+            if chunk.iter().any(|id| id == &parsed.session_id) {
+                None
+            } else {
+                Some(parsed.session_id.as_str())
+            }
+        });
+        for _attempt in 0..MAX_DELETE_RETRIES {
+            let selectors = build_chunk_selectors(chunk, chunk_parent_id);
+            let (results, read_set) =
+                super::session_delete::read_meta_selectors(runtime, &ws, selectors).await?;
+
+            let mut parents_by_id = std::collections::HashMap::new();
+            if let Some(pid) = chunk_parent_id {
+                let p_base = chunk.len() * TARGET_SELECTOR_STRIDE;
+                let parent_live = super::session_delete::live_slot_json(&results[p_base])
+                    .and_then(|v| v.as_bool())
+                    == Some(true);
+                if parent_live {
+                    let p_user_id = super::session_delete::live_slot_json(&results[p_base + 1]);
+                    parents_by_id.insert(
+                        pid.to_owned(),
+                        super::session_delete::session_record_from_slots(
+                            pid.to_owned(),
+                            p_user_id,
+                            None,
+                            None,
+                            None,
+                        ),
+                    );
+                }
+            }
+
+            let mut live_chunk_ids = Vec::with_capacity(chunk.len());
+            let mut chunk_records = Vec::with_capacity(chunk.len());
+            let mut any_busy = false;
+            for (idx, id) in chunk.iter().enumerate() {
+                let base = idx * TARGET_SELECTOR_STRIDE;
+                let live = super::session_delete::live_slot_json(&results[base])
+                    .and_then(|v| v.as_bool())
+                    == Some(true);
+                if !live {
+                    if id == &parsed.session_id && deleted_ids.is_empty() {
+                        return Err(PortError::new(
+                            PortErrorKind::NotFound,
+                            format!("session_not_found: {}", parsed.session_id),
+                        ));
+                    }
+                    continue;
+                }
+                let user_id = super::session_delete::live_slot_json(&results[base + 1]);
+                let parent_session_id = super::session_delete::live_slot_json(&results[base + 2]);
+                let machine_id = super::session_delete::live_slot_json(&results[base + 3]);
+                let project = super::session_delete::live_slot_json(&results[base + 4]);
+                let status = super::session_delete::live_slot_json(&results[base + 5]);
+                let archived = super::session_delete::live_slot_json(&results[base + 6])
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !archived && is_meta_status_busy(status.as_ref()) {
+                    any_busy = true;
+                }
+                let rec = super::session_delete::session_record_from_slots(
+                    id.clone(),
+                    user_id,
+                    parent_session_id,
+                    machine_id,
+                    project,
+                );
+                if id == &parsed.session_id {
+                    parents_by_id.insert(id.clone(), rec.clone());
+                }
+                live_chunk_ids.push(id.clone());
+                chunk_records.push(rec);
+            }
+
+            if live_chunk_ids.is_empty() {
+                chunk_committed = true;
+                break;
+            }
+
+            super::session_delete::check_session_delete_targets_local(
+                &auth_snapshot,
+                &chunk_records,
+                &parents_by_id,
+            )?;
+            if any_busy {
+                return Err(PortError::new(PortErrorKind::Conflict, "session_busy"));
+            }
+
+            let ops: Vec<FlockOp> = live_chunk_ids
+                .iter()
+                .map(|id| mark_doc_deleted(session_doc_id(&SessionId(id.clone()))))
+                .collect();
+            let write_res = runtime
+                .repo_client()
+                .raw_call(
+                    loro_repo_client::loro_repo_types::ClientRequest::FlockBatchConditional {
+                        namespace: ws.0.clone(),
+                        room: loro_repo_client::loro_repo_types::RoomKey::meta(),
+                        ops: ops.clone(),
+                        read_set,
+                        writer: writer.clone(),
+                    },
+                )
+                .await;
+
+            match write_res {
+                Ok(loro_repo_client::loro_repo_types::RpcResult::Ack { room_tx_id, .. }) => {
+                    coord.publish_committed_meta_ops(ops, room_tx_id).await?;
+                    deleted_ids.extend(live_chunk_ids);
+                    chunk_committed = true;
+                    break;
+                }
+                Ok(other) => {
+                    return Err(PortError::new(
+                        PortErrorKind::Internal,
+                        format!("expected Ack for deleteSession, got {other:?}"),
+                    ));
+                }
+                Err(err) if super::session_delete::is_conditional_precondition_failed(&err) => {
+                    continue;
+                }
+                Err(err) => return Err(map_client_err(err)),
+            }
+        }
+        if !chunk_committed {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "deleteSession conflicted after conditional retries",
+            ));
         }
     }
 
-    let target_ids = target_ids.ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::Conflict,
-            "deleteSession conflicted after conditional retries",
-        )
-    })?;
+    // 4. Post-commit sweep: if a new tab was created for `parsed.session_id` between the initial
+    //    discovery scan and the commit, sweep and delete it so no child tab is silently orphaned.
+    for _sweep in 0..3 {
+        let late_tabs =
+            super::session_delete::discover_live_child_tabs(runtime, &ws, &parsed.session_id)
+                .await?;
+        if late_tabs.is_empty() {
+            break;
+        }
+        let mut sweep_parents = std::collections::HashMap::new();
+        if let Some(ref main_rec) = main_record_for_sweep {
+            sweep_parents.insert(parsed.session_id.clone(), main_rec.clone());
+        }
+        for chunk in late_tabs.chunks(MAX_TARGETS_PER_CONDITIONAL_COMMIT) {
+            for _attempt in 0..MAX_DELETE_RETRIES {
+                let selectors = build_chunk_selectors(chunk, None);
+                let (results, read_set) =
+                    super::session_delete::read_meta_selectors(runtime, &ws, selectors).await?;
+                let mut live_ids = Vec::with_capacity(chunk.len());
+                let mut recs = Vec::with_capacity(chunk.len());
+                for (idx, id) in chunk.iter().enumerate() {
+                    let base = idx * TARGET_SELECTOR_STRIDE;
+                    let live = super::session_delete::live_slot_json(&results[base])
+                        .and_then(|v| v.as_bool())
+                        == Some(true);
+                    if !live {
+                        continue;
+                    }
+                    let user_id = super::session_delete::live_slot_json(&results[base + 1]);
+                    let parent_session_id =
+                        super::session_delete::live_slot_json(&results[base + 2]);
+                    let machine_id = super::session_delete::live_slot_json(&results[base + 3]);
+                    let project = super::session_delete::live_slot_json(&results[base + 4]);
+                    live_ids.push(id.clone());
+                    recs.push(super::session_delete::session_record_from_slots(
+                        id.clone(),
+                        user_id,
+                        parent_session_id,
+                        machine_id,
+                        project,
+                    ));
+                }
+                if live_ids.is_empty() {
+                    break;
+                }
+                super::session_delete::check_session_delete_targets_local(
+                    &auth_snapshot,
+                    &recs,
+                    &sweep_parents,
+                )?;
+                let ops: Vec<FlockOp> = live_ids
+                    .iter()
+                    .map(|id| mark_doc_deleted(session_doc_id(&SessionId(id.clone()))))
+                    .collect();
+                let write_res = runtime
+                    .repo_client()
+                    .raw_call(
+                        loro_repo_client::loro_repo_types::ClientRequest::FlockBatchConditional {
+                            namespace: ws.0.clone(),
+                            room: loro_repo_client::loro_repo_types::RoomKey::meta(),
+                            ops: ops.clone(),
+                            read_set,
+                            writer: writer.clone(),
+                        },
+                    )
+                    .await;
+                match write_res {
+                    Ok(loro_repo_client::loro_repo_types::RpcResult::Ack {
+                        room_tx_id, ..
+                    }) => {
+                        coord.publish_committed_meta_ops(ops, room_tx_id).await?;
+                        deleted_ids.extend(live_ids);
+                        break;
+                    }
+                    Ok(other) => {
+                        return Err(PortError::new(
+                            PortErrorKind::Internal,
+                            format!("expected Ack for deleteSession sweep, got {other:?}"),
+                        ));
+                    }
+                    Err(err) if super::session_delete::is_conditional_precondition_failed(&err) => {
+                        continue;
+                    }
+                    Err(err) => return Err(map_client_err(err)),
+                }
+            }
+        }
+    }
+
+    let target_ids = deleted_ids;
 
     encode_result(
         "deleteSession",
@@ -501,29 +629,6 @@ pub(super) async fn handle_delete_session(
             session_ids: target_ids,
         },
     )
-}
-
-fn live_session_ids_from_e_rows(
-    rows: &[loro_repo_client::loro_repo_types::FlockStateEntry],
-) -> Vec<String> {
-    let mut ids: Vec<String> = rows
-        .iter()
-        .filter(|r| !r.deleted && r.value.0.as_bool() == Some(true))
-        .filter_map(|r| {
-            if r.key.len() == 2 && r.key[0].0.as_str() == Some("e") {
-                r.key[1]
-                    .0
-                    .as_str()
-                    .and_then(|doc_id| doc_id.strip_prefix("session-"))
-                    .map(ToOwned::to_owned)
-            } else {
-                None
-            }
-        })
-        .collect();
-    ids.sort();
-    ids.dedup();
-    ids
 }
 
 fn is_meta_status_busy(status: Option<&Value>) -> bool {
