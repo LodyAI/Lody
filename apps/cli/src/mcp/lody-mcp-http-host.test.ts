@@ -18,6 +18,7 @@ import {
   stopLodyMcpHttpServer,
 } from './lody-mcp-http-server';
 import {
+  buildLodyMcpHttpHeaders,
   MCP_HTTP_MACHINE_ID_HEADER,
   MCP_HTTP_SESSION_ID_HEADER,
   MCP_HTTP_TOKEN_ENV,
@@ -523,6 +524,53 @@ describe('MCP HTTP host wire behavior', () => {
     expect(response.status).toBe(401);
     const payload = (await response.json()) as { error?: { message?: string } };
     expect(payload.error?.message).toBe('Unauthorized');
+  });
+
+  it('accepts a session-bound token for its own context and rejects cross-session header spoofing with 401', async () => {
+    const rawHeaders = buildLodyMcpHttpHeaders(
+      { url: `${baseUrl}/mcp`, token: TOKEN },
+      {
+        sessionId: 'session-a',
+        workspaceId: 'workspace-a',
+        machineId: 'machine-a',
+        workdir: '/tmp/workdir-a',
+      }
+    );
+    const sessionAHeaders = Object.fromEntries(
+      rawHeaders.map((header) => [header.name.toLowerCase(), header.value])
+    );
+
+    const okResponse = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        accept: ACCEPT,
+        'content-type': 'application/json',
+        ...sessionAHeaders,
+      },
+      body: INITIALIZE_BODY,
+    });
+    expect(okResponse.status).toBe(200);
+
+    for (const spoofedHeader of [
+      { [MCP_HTTP_SESSION_ID_HEADER]: 'session-b' },
+      { [MCP_HTTP_WORKSPACE_ID_HEADER]: 'workspace-b' },
+      { [MCP_HTTP_MACHINE_ID_HEADER]: 'machine-b' },
+      {
+        [MCP_HTTP_WORKDIR_B64_HEADER]: Buffer.from('/tmp/workdir-b', 'utf8').toString('base64url'),
+      },
+    ]) {
+      const spoofed = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          accept: ACCEPT,
+          'content-type': 'application/json',
+          ...sessionAHeaders,
+          ...spoofedHeader,
+        },
+        body: INITIALIZE_BODY,
+      });
+      expect(spoofed.status).toBe(401);
+    }
   });
 });
 

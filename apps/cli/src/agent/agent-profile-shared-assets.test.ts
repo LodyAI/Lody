@@ -230,4 +230,28 @@ describe('syncAgentProfileSharedAssets', () => {
       lstat(path.join(profileDir, 'shared-asset-markers', `${digest}.json`))
     ).rejects.toThrow();
   });
+
+  it('refuses a symlinked skills directory inside a Codex profile home instead of writing outside', async () => {
+    const root = await makeTempDir('lody-shared-assets-symlink-escape-');
+    const hostHome = path.join(root, 'host-home');
+    const outsideDir = path.join(root, 'outside-target');
+    const profileDir = path.join(root, 'profile');
+    const profileHome = path.join(profileDir, 'home');
+    await mkdir(path.join(hostHome, '.codex', 'skills', 'demo'), { recursive: true });
+    await writeFile(path.join(hostHome, '.codex', 'skills', 'demo', 'SKILL.md'), 'demo');
+    await mkdir(outsideDir, { recursive: true });
+    await mkdir(profileHome, { recursive: true, mode: 0o700 });
+    await symlink(outsideDir, path.join(profileHome, 'skills'), 'dir');
+
+    await expect(
+      syncAgentProfileSharedAssets({
+        agentType: 'codex',
+        profileHome,
+        profileDir,
+        enabled: true,
+        hostHomeDir: hostHome,
+      })
+    ).rejects.toThrow(/Refusing symbolic link on isolated profile directory/);
+    expect(await readdir(outsideDir)).toEqual([]);
+  });
 });

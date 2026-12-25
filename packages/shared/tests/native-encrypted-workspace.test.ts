@@ -1370,6 +1370,8 @@ describe("a desktop's legacy backlog on the native engine", () => {
     expect(
       isPermanentReplayRefusal(new ExternalMetadataNotCommittedError('native_meta_scope_denied'))
     ).toBe(true);
+    expect(isPermanentReplayRefusal(new Error('session_delete_denied'))).toBe(true);
+    expect(isPermanentReplayRefusal(new Error('session_delete_verify_unavailable'))).toBe(false);
   });
 
   it('a refused item stays refused while the rest is replayed, and a second run sends nothing', async () => {

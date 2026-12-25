@@ -1189,3 +1189,118 @@ fn cached_user_id_returns_stored_account_id_for_opaque_cli_token_without_network
         Some(UserId("user_stored_owner".to_string()))
     );
 }
+
+#[tokio::test]
+async fn cli_token_fetch_ordinary_workspace_role_binds_workspace_and_user() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let st = Arc::new(MockConvexState {
+        origin: origin.clone(),
+        expected_token: "cli_tok_roles".to_string(),
+    });
+    let app = Router::new()
+        .route("/.well-known/lody-configuration", get(mock_well_known))
+        .route(
+            "/api/query",
+            post(
+                |State(st): State<Arc<MockConvexState>>, Json(body): Json<Value>| async move {
+                    let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+                    let tok = body
+                        .get("args")
+                        .and_then(|a| a.get("token"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if path == "deviceAuth:listMyWorkspacesForCliToken" && tok == st.expected_token
+                    {
+                        Json(json!({
+                            "status": "success",
+                            "value": {
+                                "valid": true,
+                                "userId": "user_cli_1",
+                                "workspaces": [
+                                    { "id": "ws_owner", "role": "owner" },
+                                    { "id": "ws_multi", "role": "member, admin" },
+                                    { "id": "ws_no_role" }
+                                ]
+                            }
+                        }))
+                    } else {
+                        Json(json!({
+                            "status": "success",
+                            "value": { "valid": false, "userId": null, "workspaces": [] }
+                        }))
+                    }
+                },
+            ),
+        )
+        .with_state(st);
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let profile = discover_server_profile(&origin, BackendNetworkPolicy::default())
+        .await
+        .expect("discover profile");
+    let backend = Arc::new(
+        ConvexControlBackend::from_profile(profile, Some("cli_tok_roles".to_string()), clock)
+            .expect("construct backend"),
+    );
+
+    assert_eq!(
+        backend
+            .fetch_ordinary_workspace_role(
+                &WorkspaceId("ws_owner".to_string()),
+                &UserId("user_cli_1".to_string()),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("owner")
+    );
+    assert_eq!(
+        backend
+            .fetch_ordinary_workspace_role(
+                &WorkspaceId("ws_multi".to_string()),
+                &UserId("user_cli_1".to_string()),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("member, admin")
+    );
+    // Missing role field or unknown workspace -> Ok(None) (unknown role)
+    assert_eq!(
+        backend
+            .fetch_ordinary_workspace_role(
+                &WorkspaceId("ws_no_role".to_string()),
+                &UserId("user_cli_1".to_string()),
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        backend
+            .fetch_ordinary_workspace_role(
+                &WorkspaceId("ws_other".to_string()),
+                &UserId("user_cli_1".to_string()),
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    // Bound to expected signed-in user: mismatched userId -> Ok(None)
+    assert_eq!(
+        backend
+            .fetch_ordinary_workspace_role(
+                &WorkspaceId("ws_owner".to_string()),
+                &UserId("user_someone_else".to_string()),
+            )
+            .await
+            .unwrap(),
+        None
+    );
+
+    server.abort();
+}

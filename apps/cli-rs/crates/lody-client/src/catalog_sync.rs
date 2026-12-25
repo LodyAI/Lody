@@ -1042,6 +1042,24 @@ impl WorkspaceCatalogCoordinator {
         .await
     }
 
+    /// Publishes already-committed Meta operations (e.g. from `FlockBatchConditional`) into the
+    /// local `MetaRoomCache` and notifies catalog subscribers.
+    pub(crate) async fn publish_committed_meta_ops(
+        self: &Arc<Self>,
+        ops: Vec<FlockOp>,
+        room_tx_id: TxId,
+    ) -> PortResult<()> {
+        self.commit_and_publish_local(
+            None,
+            Some(CommittedMeta {
+                ops,
+                tx_id: room_tx_id,
+            }),
+            &[],
+        )
+        .await
+    }
+
     /// Unified Meta CAS + optional Workspace Flock mutation + atomic local cache commit & publish.
     ///
     /// # Invariants

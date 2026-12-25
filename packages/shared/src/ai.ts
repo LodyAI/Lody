@@ -1,4 +1,6 @@
+import type { AgentAccountKind } from './agent-account-profile';
 import { decodeSessionFilePath } from './project-path';
+import { sha256Hex } from './incremental-sha256';
 import type { AgentRoleProposalMeta } from './agent-role-proposal';
 import type { LodyRateLimitsCapability } from 'acp-extension-core';
 import type { MemoryBinding } from './memory-provider';
@@ -164,6 +166,12 @@ export type BuiltinRuntimeOverrides = {
   piPath?: string;
   piExtensions?: string[];
   /**
+   * Path-free SHA-256 digest of `piExtensions`, published on projected Machine
+   * Flock rows so extension edits invalidate cached catalogs without exposing
+   * local filesystem paths.
+   */
+  overrideDigest?: string;
+  /**
    * Builtin Antigravity only: launch `agy acp --dangerously-skip-permissions`,
    * which approves every tool permission request inside agy. This is a launch
    * policy, not a runtime replacement, so it does not count as an override in
@@ -174,6 +182,37 @@ export type BuiltinRuntimeOverrides = {
 
 export const PI_EXTENSIONS_MAX_SELECTIONS = 32;
 export const PI_EXTENSION_PATH_MAX_LENGTH = 4096;
+const OVERRIDE_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+
+/**
+ * Validates a `runtimeOverrides.piExtensions` entry per `specs/builtin-pi.md`:
+ * trimmed non-empty string without NUL bytes or leading `-` CLI flags, and
+ * either an absolute path (`/`, `\\`, `C:\`, `C:/`) or home-relative `~/...`.
+ */
+export const isValidPiExtensionPath = (value: string): boolean => {
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > PI_EXTENSION_PATH_MAX_LENGTH ||
+    trimmed.includes('\0') ||
+    trimmed.startsWith('-')
+  ) {
+    return false;
+  }
+  return (
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\\\') ||
+    /^[A-Za-z]:[\\/]/u.test(trimmed) ||
+    ((trimmed.startsWith('~/') || trimmed.startsWith('~\\')) && trimmed.length > 2)
+  );
+};
+
+export const computePiExtensionsOverrideDigest = (
+  piExtensions: readonly string[] | undefined
+): string | undefined => {
+  if (!piExtensions || piExtensions.length === 0) return undefined;
+  return sha256Hex(new TextEncoder().encode(JSON.stringify(piExtensions)));
+};
 
 export const isBuiltinRuntimeOverrides = (value: unknown): value is BuiltinRuntimeOverrides => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -188,11 +227,15 @@ export const isBuiltinRuntimeOverrides = (value: unknown): value is BuiltinRunti
     devinPath?: unknown;
     piPath?: unknown;
     piExtensions?: unknown;
+    overrideDigest?: unknown;
     antigravitySkipPermissions?: unknown;
   };
   return (
     (record.antigravitySkipPermissions === undefined ||
       typeof record.antigravitySkipPermissions === 'boolean') &&
+    (record.overrideDigest === undefined ||
+      (typeof record.overrideDigest === 'string' &&
+        OVERRIDE_DIGEST_PATTERN.test(record.overrideDigest))) &&
     (record.antigravityPath === undefined || typeof record.antigravityPath === 'string') &&
     (record.codexPath === undefined || typeof record.codexPath === 'string') &&
     (record.claudeCodeExecutable === undefined ||
@@ -205,10 +248,7 @@ export const isBuiltinRuntimeOverrides = (value: unknown): value is BuiltinRunti
       (Array.isArray(record.piExtensions) &&
         record.piExtensions.length <= PI_EXTENSIONS_MAX_SELECTIONS &&
         record.piExtensions.every(
-          (entry) =>
-            typeof entry === 'string' &&
-            entry.trim().length > 0 &&
-            entry.length <= PI_EXTENSION_PATH_MAX_LENGTH
+          (entry) => typeof entry === 'string' && isValidPiExtensionPath(entry)
         )))
   );
 };
@@ -224,8 +264,12 @@ export const hasBuiltinRuntimeOverrideValues = (
   runtimeOverrides: BuiltinRuntimeOverrides | undefined
 ): boolean =>
   !!runtimeOverrides &&
-  Object.values(runtimeOverrides).some((value) =>
-    Array.isArray(value) ? value.length > 0 : typeof value === 'string' && value.trim().length > 0
+  Object.entries(runtimeOverrides).some(([key, value]) =>
+    key === 'overrideDigest'
+      ? false
+      : Array.isArray(value)
+        ? value.length > 0
+        : typeof value === 'string' && value.trim().length > 0
   );
 
 /** Whether `runtimeOverrides` carries anything a stored Provider must keep. */
@@ -594,6 +638,41 @@ export const getReadableAcpCapabilityCacheEntry = (
   return entry;
 };
 
+const extractPiExtensionsDigestFromOverridePayload = (payload: string): string | undefined => {
+  try {
+    const parsed: unknown = JSON.parse(payload);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const record = parsed as { overrideDigest?: unknown; piExtensions?: unknown };
+    if (
+      typeof record.overrideDigest === 'string' &&
+      OVERRIDE_DIGEST_PATTERN.test(record.overrideDigest)
+    ) {
+      return record.overrideDigest;
+    }
+    if (
+      Array.isArray(record.piExtensions) &&
+      record.piExtensions.length > 0 &&
+      record.piExtensions.every((item): item is string => typeof item === 'string')
+    ) {
+      return computePiExtensionsOverrideDigest(record.piExtensions);
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+};
+
+export const extractSourceVersionPiExtensionsDigest = (
+  sourceVersion: string | undefined
+): string | undefined => {
+  if (!sourceVersion) return undefined;
+  const markerIndex = sourceVersion.indexOf('+override:');
+  if (markerIndex < 0) return undefined;
+  return extractPiExtensionsDigestFromOverridePayload(
+    sourceVersion.slice(markerIndex + '+override:'.length)
+  );
+};
+
 export const getReadableAcpCapabilityCacheEntryForRuntimeOverrides = (
   entry: AcpCapabilityCacheEntry | undefined,
   runtimeOverrides: BuiltinRuntimeOverrides | undefined
@@ -603,6 +682,33 @@ export const getReadableAcpCapabilityCacheEntryForRuntimeOverrides = (
     return undefined;
   }
   const sourceVersionSuffix = getBuiltinRuntimeOverrideSourceVersionSuffix(runtimeOverrides);
+  if (sourceVersionSuffix && readableEntry.sourceVersion?.endsWith(sourceVersionSuffix) === true) {
+    return readableEntry;
+  }
+  const expectedPiDigest =
+    runtimeOverrides?.overrideDigest ??
+    computePiExtensionsOverrideDigest(runtimeOverrides?.piExtensions);
+  const entryPiDigest = extractSourceVersionPiExtensionsDigest(readableEntry.sourceVersion);
+  if (expectedPiDigest !== undefined || entryPiDigest !== undefined) {
+    // When either side carries a Pi extension digest (including projected Machine
+    // Flock rows where local paths were replaced with SHA-256), require exact
+    // extension digest equality if no raw local override path is also present.
+    const hasOtherRawOverride =
+      !!runtimeOverrides &&
+      Object.entries(runtimeOverrides).some(
+        ([key, value]) =>
+          key !== 'piExtensions' &&
+          key !== 'overrideDigest' &&
+          key !== 'antigravitySkipPermissions' &&
+          typeof value === 'string' &&
+          value.trim().length > 0
+      );
+    if (!hasOtherRawOverride) {
+      return expectedPiDigest !== undefined && expectedPiDigest === entryPiDigest
+        ? readableEntry
+        : undefined;
+    }
+  }
   const matches = sourceVersionSuffix
     ? readableEntry.sourceVersion?.endsWith(sourceVersionSuffix) === true
     : readableEntry.cliType !== 'builtin' ||
@@ -1424,11 +1530,31 @@ export function getBuiltinTitleGenerationDefaults(
 }
 
 const leastPermissionModeRank = (value: string, name: string): number => {
-  const normalized = `${value} ${name}`.toLowerCase().replace(/[\s_-]+/g, '-');
+  const canonicalId = normalizePermissionModeId(value).toLowerCase();
+  const normalized = `${canonicalId} ${value} ${name}`
+    .toLowerCase()
+    .replace(/['’]/g, '')
+    .replace(/[\s_-]+/g, '-');
+  if (
+    normalized.includes('dontask') ||
+    normalized.includes('dont-ask') ||
+    normalized.includes('no-ask') ||
+    normalized.includes('bypass') ||
+    normalized.includes('full') ||
+    normalized.includes('yolo') ||
+    normalized.includes('always') ||
+    normalized.includes('auto-accept') ||
+    normalized.includes('accept-edits') ||
+    normalized.includes('acceptedits')
+  ) {
+    return 99;
+  }
   if (normalized.includes('read-only') || normalized.includes('readonly')) return 0;
-  if (normalized.includes('ask')) return 1;
-  if (normalized.includes('plan')) return 2;
-  if (normalized.includes('auto') || normalized.includes('default')) return 3;
+  if (normalized.includes('plan')) return 1;
+  if (normalized.includes('ask') || normalized.includes('manual') || canonicalId === 'default') {
+    return 2;
+  }
+  if (normalized.includes('auto')) return 3;
   return 50;
 };
 
@@ -1469,9 +1595,17 @@ const selectByLowestRank = (
 export function computeTitleGenerationDefaults(
   cliType: AgentConfigCliType,
   agentType: AgentType,
-  configOptions: AcpConfigOptionSummary[]
+  configOptions: AcpConfigOptionSummary[],
+  context?: { magpieGatewayUrl?: string; accountKind?: AgentAccountKind }
 ): Record<string, AcpConfigOptionValue> {
   if (cliType === 'builtin' && agentType === 'codex') {
+    if (
+      context?.magpieGatewayUrl ||
+      context?.accountKind === 'gateway' ||
+      context?.accountKind === 'custom-api'
+    ) {
+      return { reasoning_effort: 'low', mode: 'agent-full-access' };
+    }
     return { model: 'gpt-5.6-luna', reasoning_effort: 'low', mode: 'agent-full-access' };
   }
   const defaults: Record<string, AcpConfigOptionValue> = {};

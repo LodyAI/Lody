@@ -56,12 +56,37 @@ describe('findPeerUidInProcNetTcp', () => {
     expect(findPeerUidInProcNetTcp(malformed, query('127.0.0.1', 1))).toBeNull();
   });
 
-  it('matches a v4-mapped IPv6 client entry in tcp6 format', () => {
+  it('matches a v4-mapped IPv6 client entry in both tcp6 and IPv4 tcp formats', () => {
     const tcp6 = [
       '  sl  local_address rem_address st ...',
       `   0: 0000000000000000FFFF00000100007F:A1B2 0000000000000000FFFF00000100007F:1F90 01 00000000:00000000 00:00000000 00000000  1002        0 42 1 0000000000000000 20 4 30 10 -1`,
     ].join('\n');
     expect(findPeerUidInProcNetTcp(tcp6, query('127.0.0.1', 0xa1b2))).toBe(1002);
+    expect(
+      findPeerUidInProcNetTcp(PROC_NET_TCP, {
+        peerAddressHexes: ipToProcNetHexes('::ffff:127.0.0.1'),
+        peerPort: 0xd031,
+        serverAddressHexes: ipToProcNetHexes('::ffff:127.0.0.1'),
+        serverPort: 0x1f90,
+      })
+    ).toBe(1000);
+  });
+
+  it('accepts active half-closed client states (FIN_WAIT1, FIN_WAIT2, CLOSE_WAIT) while rejecting TIME_WAIT and LISTEN', () => {
+    for (const [state, expected] of [
+      ['01', 1000],
+      ['04', 1000],
+      ['05', 1000],
+      ['08', 1000],
+      ['06', null],
+      ['0A', null],
+    ] as const) {
+      const table = [
+        '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode',
+        row('0100007F:C822', '0100007F:1F90', state, 1000, 0),
+      ].join('\n');
+      expect(findPeerUidInProcNetTcp(table, query('127.0.0.1', 0xc822)), state).toBe(expected);
+    }
   });
 });
 
@@ -75,8 +100,11 @@ describe('ipToProcNetHexes', () => {
     expect(ipToProcNetHexes('::1')).toEqual(['00000000000000000000000001000000']);
   });
 
-  it('encodes the ::ffff:127.0.0.1 spelling identically to the mapped form', () => {
-    expect(ipToProcNetHexes('::ffff:127.0.0.1')).toEqual(['0000000000000000FFFF00000100007F']);
+  it('encodes the ::ffff:127.0.0.1 spelling identically to 127.0.0.1 (both IPv4 and mapped IPv6 forms)', () => {
+    expect(ipToProcNetHexes('::ffff:127.0.0.1')).toEqual([
+      '0100007F',
+      '0000000000000000FFFF00000100007F',
+    ]);
   });
 
   it('rejects garbage', () => {

@@ -1,13 +1,14 @@
 import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { KeyRound, Plus, Server, Trash2 } from 'lucide-react';
+import { AlertCircle, KeyRound, Plus, Server, Trash2 } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import { Dialog } from '@lody/ui/dialog';
 import { Input } from '@lody/ui/input';
 import { Radio, RadioGroup } from '@lody/ui/radio';
+import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { useConfirmedForm } from '@/hooks/use-confirmed-form';
 import { AlertDialog } from '@/ui/dialog';
 import { CompactSection } from './compact-layout';
@@ -65,7 +66,23 @@ export interface LodyAgentConnectionsProps {
   endpointSignIn?: (provider: LodyAgentCustomProvider) => ReactNode;
 }
 
-type Connection = LodyAgentConnectionRef & { name: string; meta: string; attention: boolean };
+type Connection = LodyAgentConnectionRef & {
+  name: string;
+  meta: string;
+  baseUrl?: string;
+  attention: boolean;
+};
+
+export function isValidHttpEndpointUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
 
 /** Vendor and request shape are what a person recognises; the wire names are not. */
 const PROTOCOLS: readonly { value: LodyAgentProviderProtocol; labelKey: string }[] = [
@@ -77,11 +94,72 @@ const PROTOCOLS: readonly { value: LodyAgentProviderProtocol; labelKey: string }
 const styles = stylex.create({
   row: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
-    gap: '10px',
+    columnGap: '10px',
+    rowGap: space[1.5],
     minWidth: 0,
     paddingInlineStart: space[4],
     paddingBlock: space[2],
+  },
+  rowLead: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '10px',
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '11rem',
+    minWidth: 'min(11rem, 100%)',
+  },
+  rowBody: {
+    fontVariantNumeric: 'tabular-nums',
+  },
+  metaStatus: {
+    whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    maxWidth: '100%',
+  },
+  metaUrl: {
+    minWidth: 0,
+    maxWidth: '100%',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    color: colors.secondaryLabel,
+  },
+  rowActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    marginInlineStart: 'auto',
+    gap: space[1],
+    paddingInlineEnd: space[3],
+  },
+  headerActions: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[2],
+  },
+  loadingRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    fontSize: text.footnoteSize,
+  },
+  errorAlert: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    color: colors.destructive,
+    minWidth: 0,
+  },
+  fieldError: {
+    margin: 0,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.destructive,
   },
   attention: { color: colors.warning },
   inlineAction: {
@@ -108,6 +186,7 @@ const styles = stylex.create({
   },
   noteWithAction: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[2],
@@ -149,32 +228,119 @@ export function LodyAgentConnections({
   const connections: Connection[] = [
     ...credentials
       .filter((credential) => !endpointIds.has(credential.providerId))
-      .map((credential) => ({
-        kind: 'account' as const,
-        id: credential.providerId,
-        name: credential.providerId,
-        meta:
-          credential.type === 'oauth'
-            ? t('lodyAgentConnections.signedIn')
-            : credential.type === 'api_key' || credential.type === 'api-key'
-              ? t('lodyAgentConnections.apiKey')
-              : t('lodyAgentConnections.savedCredential'),
-        attention: false,
-      })),
-    ...providers.map((provider) => ({
-      kind: 'endpoint' as const,
-      id: provider.id,
-      name: provider.name,
-      meta: keyed.has(provider.id)
-        ? t('lodyAgentConnections.endpoint')
-        : t('lodyAgentConnections.needsKey'),
-      attention: !keyed.has(provider.id),
-    })),
+      .map((credential) => {
+        const trimmedName = credential.providerId.trim();
+        return {
+          kind: 'account' as const,
+          id: credential.providerId,
+          name: trimmedName || t('lodyAgentConnections.unnamedProvider', 'Unnamed provider'),
+          meta:
+            credential.type === 'oauth'
+              ? t('lodyAgentConnections.signedIn')
+              : credential.type === 'api_key' || credential.type === 'api-key'
+                ? t('lodyAgentConnections.apiKey')
+                : t('lodyAgentConnections.savedCredential'),
+          attention: false,
+        };
+      }),
+    ...providers.map((provider) => {
+      const trimmedName = provider.name.trim();
+      const trimmedUrl = provider.baseUrl.trim();
+      return {
+        kind: 'endpoint' as const,
+        id: provider.id,
+        name: trimmedName || t('lodyAgentConnections.unnamedEndpoint', 'Unnamed endpoint'),
+        baseUrl: trimmedUrl || undefined,
+        meta: keyed.has(provider.id)
+          ? t('lodyAgentConnections.endpoint')
+          : t('lodyAgentConnections.needsKey'),
+        attention: !keyed.has(provider.id),
+      };
+    }),
   ];
   const busy = removingId != null;
   const uncertain = new Set(uncertainRemovalIds);
-  // A refresh keeps whatever was read last: the list only gives way to a message
-  // when there is nothing to show, and a first read draws nothing at all.
+  const errorRow = (
+    <div key="error" {...stylex.props(styles.note, styles.noteWithAction)}>
+      <span role="alert" {...stylex.props(styles.errorAlert)}>
+        <AlertCircle {...stylex.props(catalog.icon)} aria-hidden="true" />
+        <span>{t('lodyAgentConnections.error')}</span>
+      </span>
+      <Button size="small" variant="secondary" onClick={onRetry}>
+        {t('lodyAgentConnections.retry')}
+      </Button>
+    </div>
+  );
+  const connectionRows = connections.map((connection) => {
+    const rowTitle = connection.baseUrl
+      ? `${connection.name} — ${connection.baseUrl}`
+      : connection.name;
+    return (
+      <div
+        key={`${connection.kind}:${connection.id}`}
+        data-connection-id={connection.id}
+        {...stylex.props(styles.row)}
+      >
+        <div {...stylex.props(styles.rowLead)}>
+          <span {...stylex.props(catalog.glyph)} aria-hidden="true">
+            {connection.kind === 'endpoint' ? (
+              <Server {...stylex.props(catalog.icon)} />
+            ) : (
+              <SorbetProviderIcon
+                providerId={connection.id}
+                className={stylex.props(catalog.icon).className}
+                fallback={<KeyRound {...stylex.props(catalog.icon)} />}
+              />
+            )}
+          </span>
+          <div {...stylex.props(catalog.body, styles.rowBody)}>
+            <span {...stylex.props(catalog.name)} title={rowTitle}>
+              <bdi dir="auto">{connection.name}</bdi>
+            </span>
+            <span
+              {...stylex.props(
+                catalog.meta,
+                (connection.attention || uncertain.has(connection.id)) && styles.attention
+              )}
+            >
+              <span {...stylex.props(styles.metaStatus)}>
+                {uncertain.has(connection.id)
+                  ? t('lodyAgentConnections.uncertain')
+                  : connection.meta}
+              </span>
+              {connection.baseUrl && !uncertain.has(connection.id) ? (
+                <span {...stylex.props(catalog.mono, styles.metaUrl)} title={connection.baseUrl}>
+                  <bdi dir="auto">{connection.baseUrl}</bdi>
+                </span>
+              ) : null}
+            </span>
+          </div>
+        </div>
+        <div {...stylex.props(styles.rowActions)}>
+          {connection.kind === 'endpoint' && !uncertain.has(connection.id)
+            ? endpointSignIn?.(providers.find((provider) => provider.id === connection.id)!)
+            : null}
+          {uncertain.has(connection.id) ? (
+            <Button size="small" variant="secondary" disabled={busy} onClick={onRetry}>
+              {t('lodyAgentConnections.checkAgain')}
+            </Button>
+          ) : (
+            <Button
+              size="small"
+              variant="ghost"
+              icon
+              disabled={busy || status !== 'ready'}
+              aria-label={t('lodyAgentConnections.removeLabel', { name: connection.name })}
+              onClick={() => setConfirming(connection)}
+            >
+              <Trash2 {...stylex.props(catalog.icon)} />
+            </Button>
+          )}
+        </div>
+      </div>
+    );
+  });
+
   const lines =
     status === 'unsupported'
       ? [
@@ -184,85 +350,54 @@ export function LodyAgentConnections({
           </div>,
         ]
       : connections.length > 0
-        ? connections.map((connection) => (
-            <div
-              key={`${connection.kind}:${connection.id}`}
-              data-connection-id={connection.id}
-              {...stylex.props(styles.row)}
-            >
-              <span {...stylex.props(catalog.glyph)} aria-hidden="true">
-                {connection.kind === 'endpoint' ? (
-                  <Server {...stylex.props(catalog.icon)} />
-                ) : (
-                  <SorbetProviderIcon
-                    providerId={connection.id}
-                    className={stylex.props(catalog.icon).className}
-                    fallback={<KeyRound {...stylex.props(catalog.icon)} />}
-                  />
-                )}
-              </span>
-              <div {...stylex.props(catalog.body)}>
-                <span {...stylex.props(catalog.name)}>{connection.name}</span>
-                <span
-                  {...stylex.props(
-                    catalog.meta,
-                    (connection.attention || uncertain.has(connection.id)) && styles.attention
-                  )}
-                >
-                  {uncertain.has(connection.id)
-                    ? t('lodyAgentConnections.uncertain')
-                    : connection.meta}
-                </span>
-              </div>
-              <div {...stylex.props(catalog.actions)}>
-                {connection.kind === 'endpoint' && !uncertain.has(connection.id)
-                  ? endpointSignIn?.(providers.find((provider) => provider.id === connection.id)!)
-                  : null}
-                {uncertain.has(connection.id) ? (
-                  <Button size="small" variant="secondary" disabled={busy} onClick={onRetry}>
-                    {t('lodyAgentConnections.checkAgain')}
-                  </Button>
-                ) : (
-                  <Button
-                    size="small"
-                    variant="ghost"
-                    icon
-                    disabled={busy || status !== 'ready'}
-                    aria-label={t('lodyAgentConnections.removeLabel', { name: connection.name })}
-                    onClick={() => setConfirming(connection)}
-                  >
-                    <Trash2 {...stylex.props(catalog.icon)} />
-                  </Button>
-                )}
-              </div>
-            </div>
-          ))
-        : status === 'error'
+        ? status === 'error'
+          ? [errorRow, ...connectionRows]
+          : connectionRows
+        : status === 'loading'
           ? [
-              <div key="error" {...stylex.props(styles.note, styles.noteWithAction)}>
-                <span role="alert">{t('lodyAgentConnections.error')}</span>
-                <Button size="small" variant="secondary" onClick={onRetry}>
-                  {t('lodyAgentConnections.retry')}
-                </Button>
+              <div
+                key="loading"
+                role="status"
+                aria-busy="true"
+                {...stylex.props(styles.note, styles.loadingRow)}
+              >
+                <Spinner size="small" label={null} />
+                <span>{t('lodyAgentConnections.loading', 'Reading connections…')}</span>
               </div>,
             ]
-          : status === 'ready' && !signIn
-            ? [
-                <p key="empty" {...stylex.props(styles.note)}>
-                  {t('lodyAgentConnections.empty')}
-                </p>,
-              ]
-            : [];
+          : status === 'error'
+            ? [errorRow]
+            : status === 'ready' && !signIn
+              ? [
+                  <p key="empty" {...stylex.props(styles.note)}>
+                    {t('lodyAgentConnections.empty')}
+                  </p>,
+                ]
+              : [];
 
   return (
     <>
       {lines.length > 0 || signIn ? (
         <CompactSection
           boxed
+          ariaBusy={status === 'loading'}
           title={t('lodyAgentConnections.title')}
           headerRightUnclipped
           headerRight={
-            onCreate ? (
+            status === 'loading' && connections.length > 0 ? (
+              <span {...stylex.props(styles.headerActions)}>
+                <Spinner
+                  size="small"
+                  label={t('lodyAgentConnections.loading', 'Reading connections…')}
+                />
+                {onCreate ? (
+                  <Button size="small" variant="secondary" onClick={() => setAdding(true)}>
+                    <Plus {...stylex.props(catalog.icon)} />
+                    {t('lodyAgentConnections.add')}
+                  </Button>
+                ) : null}
+              </span>
+            ) : onCreate ? (
               <Button
                 size="small"
                 variant="secondary"
@@ -361,7 +496,10 @@ function EndpointForm({
     initial?.protocol ?? 'openai-completions'
   );
   const [baseUrl, setBaseUrl] = useState(initial?.baseUrl ?? '');
-  const complete = name.trim().length > 0 && baseUrl.trim().length > 0;
+  const trimmedUrl = baseUrl.trim();
+  const urlValid = isValidHttpEndpointUrl(trimmedUrl);
+  const urlInvalid = trimmedUrl.length > 0 && !urlValid;
+  const complete = name.trim().length > 0 && urlValid;
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -404,10 +542,17 @@ function EndpointForm({
             required
             type="url"
             autoComplete="off"
+            aria-invalid={urlInvalid || undefined}
+            aria-describedby={urlInvalid ? `${id}-url-error` : undefined}
             placeholder={t('lodyAgentConnections.baseUrlPlaceholder')}
             value={baseUrl}
             onChange={(event) => setBaseUrl(event.target.value)}
           />
+          {urlInvalid ? (
+            <p id={`${id}-url-error`} role="alert" {...stylex.props(styles.fieldError)}>
+              {t('lodyAgentConnections.invalidUrl', 'Enter a valid http:// or https:// URL.')}
+            </p>
+          ) : null}
         </Field>
         {initial ? (
           <FormMessage tone="error">{t('lodyAgentConnections.createFailed')}</FormMessage>

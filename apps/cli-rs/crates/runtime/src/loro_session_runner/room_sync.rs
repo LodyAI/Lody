@@ -392,15 +392,34 @@ impl LoroSessionRunner {
                     if owned_ids.contains(sid.as_str()) {
                         continue;
                     }
-                    if let Ok(Some(info)) = dp_read_session_meta_entry(
+                    match dp_read_session_meta_entry(
                         Arc::clone(&self.data_plane),
                         workspace_id.clone(),
                         sid.clone(),
                     )
                     .await
-                        && (info.machine_id != mid || info.is_archived || info.is_deleted)
                     {
-                        self.clear_all_rpc_pending_turns(&workspace_id.0, &sid);
+                        Ok(Some(info))
+                            if info.machine_id != mid || info.is_archived || info.is_deleted =>
+                        {
+                            self.clear_all_rpc_pending_turns(&workspace_id.0, &sid);
+                        }
+                        Ok(None) => {
+                            let dp_del = Arc::clone(&self.data_plane);
+                            let ws_del = workspace_id.clone();
+                            let doc_id = format!("session-{sid}");
+                            if tokio::task::spawn_blocking(move || {
+                                dp_del.is_meta_doc_deleted(&ws_del, &doc_id)
+                            })
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                                == Some(true)
+                            {
+                                self.clear_all_rpc_pending_turns(&workspace_id.0, &sid);
+                            }
+                        }
+                        _ => {}
                     }
                 }
 
@@ -728,6 +747,7 @@ impl LoroSessionRunner {
         scanned_sessions: &[LoroMetaSessionInfo],
     ) {
         for info in tombstoned {
+            self.clear_all_rpc_pending_turns(&workspace_id.0, &info.session_id);
             if self.needs_session_cleanup(&workspace_id.0, &info.session_id) {
                 self.close_session_all_resources_with_sessions(
                     workspace_id,

@@ -80,11 +80,11 @@ minimumReleaseAge: 10080
 
 minimumReleaseAgeExclude:
   # Explicit GA delivery: only the selected ACP release bypasses the seven-day window.
-  - '@sorbetai/acp@0.1.0-alpha.50'
-  - '@sorbetai/acp-darwin-arm64@0.1.0-alpha.50'
-  - '@sorbetai/acp-darwin-x64@0.1.0-alpha.50'
-  - '@sorbetai/acp-linux-arm64@0.1.0-alpha.50'
-  - '@sorbetai/acp-linux-x64@0.1.0-alpha.50'
+  - '@sorbetai/acp@0.1.0-alpha.53'
+  - '@sorbetai/acp-darwin-arm64@0.1.0-alpha.53'
+  - '@sorbetai/acp-darwin-x64@0.1.0-alpha.53'
+  - '@sorbetai/acp-linux-arm64@0.1.0-alpha.53'
+  - '@sorbetai/acp-linux-x64@0.1.0-alpha.53'
   - '@loro-dev/sqlite-riverrun@0.5.0'
   - '@loro-dev/sqlite-riverrun-darwin-arm64@0.5.0'
   - '@loro-dev/sqlite-riverrun-darwin-x64@0.5.0'
@@ -95,6 +95,7 @@ minimumReleaseAgeExclude:
   - '@sorbetai/control'
   - '@sorbetai/artifacts'
   - '@sorbetai/context'
+  - '@sorbetai/i18n'
   - '@sorbetai/plugins'
   - '@sorbetai/runtime'
   - '@sorbetai/schema'

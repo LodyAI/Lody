@@ -121,16 +121,20 @@ describe('LodyAgentConnections', () => {
     expect(row('bespoke').querySelector('svg circle')).not.toBeNull();
   });
 
-  it('keeps the last list on screen while it refreshes', async () => {
+  it('keeps the last list on screen with an inline busy indicator while it refreshes', async () => {
     await render({ status: 'loading' });
     expect(row('Acme Gateway')).toBeTruthy();
+    expect(container.querySelector('section')?.getAttribute('aria-busy')).toBe('true');
+    expect(container.querySelector('[role="status"]')).not.toBeNull();
   });
 
-  it('draws nothing during a first read that has nothing to show yet', async () => {
+  it('renders an accessible loading card instead of a 0px void during a cold first read', async () => {
     await render({ status: 'loading', credentials: [], providers: [] });
-    // An empty card would promise a shape the read has not delivered.
-    expect(container.querySelector('section')).toBeNull();
-    expect(container.textContent).toBe('');
+    const section = container.querySelector('section');
+    expect(section).not.toBeNull();
+    expect(section?.getAttribute('aria-busy')).toBe('true');
+    const statusRow = container.querySelector('[role="status"][aria-busy="true"]');
+    expect(statusRow?.textContent).toContain('Reading connections…');
   });
 
   it('lists ways to sign in inside the same card, without an empty notice', async () => {
@@ -147,13 +151,71 @@ describe('LodyAgentConnections', () => {
     expect(card.contains(container.querySelector('[data-testid="sign-in-methods"]'))).toBe(true);
   });
 
-  it('offers a retry when the list cannot be read', async () => {
+  it('offers a retry when the list cannot be read on both cold reads and stale refreshes', async () => {
     await render({ status: 'error', credentials: [], providers: [] });
     expect(container.querySelector('[role="alert"]')?.textContent).toContain(
       'Could not read connections'
     );
     await click(button('Try again'));
     expect(props.onRetry).toHaveBeenCalledOnce();
+
+    // When a refresh fails while cached rows remain, keep both the alert/retry and the rows visible.
+    await render({ status: 'error' });
+    expect(row('Acme Gateway')).toBeTruthy();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      'Could not read connections'
+    );
+    await click(button('Try again'));
+    expect(props.onRetry).toHaveBeenCalledTimes(2);
+  });
+
+  it('falls back to localized names for empty provider/endpoint strings, isolates bidi text, and discloses baseUrl', async () => {
+    await render({
+      credentials: [{ providerId: '   ', type: 'oauth' }],
+      providers: [
+        {
+          id: 'empty-ep',
+          name: '',
+          protocol: 'openai-responses',
+          baseUrl: 'https://gw-alpha.internal/v1',
+          models: [],
+        },
+        {
+          id: 'rtl-ep',
+          name: 'بوابة OpenAI للإنتاج!',
+          protocol: 'openai-responses',
+          baseUrl: 'https://gw-beta.internal/v1',
+          models: [],
+        },
+      ],
+    });
+    expect(container.textContent).toContain('Unnamed provider');
+    expect(container.textContent).toContain('Unnamed endpoint');
+    expect(container.textContent).toContain('https://gw-alpha.internal/v1');
+    expect(button('Remove Unnamed provider')).toBeTruthy();
+    expect(button('Remove Unnamed endpoint')).toBeTruthy();
+    const bdiTexts = [...container.querySelectorAll('bdi[dir="auto"]')].map((el) => el.textContent);
+    expect(bdiTexts).toContain('بوابة OpenAI للإنتاج!');
+    expect(bdiTexts).toContain('https://gw-beta.internal/v1');
+  });
+
+  it('requires an http or https Base URL and surfaces inline aria-invalid feedback', async () => {
+    await render({ providers: [], credentials: [] });
+    await click(button('Add endpoint'));
+    const dialog = document.querySelector('[role="dialog"]')!;
+    await typeInto(field('Name'), 'Internal Proxy');
+    const urlInput = field('Base URL');
+
+    await typeInto(urlInput, 'ftp://legacy.internal/v1');
+    expect(urlInput.getAttribute('aria-invalid')).toBe('true');
+    expect(dialog.querySelector('[role="alert"]')?.textContent).toContain(
+      'Enter a valid http:// or https:// URL.'
+    );
+    expect((button('Add endpoint', dialog) as HTMLButtonElement).disabled).toBe(true);
+
+    await typeInto(urlInput, 'https://proxy.internal/v1');
+    expect(urlInput.getAttribute('aria-invalid')).toBeNull();
+    expect((button('Add endpoint', dialog) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it('removes only the confirmed connection', async () => {

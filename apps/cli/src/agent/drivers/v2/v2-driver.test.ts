@@ -33,6 +33,7 @@ import type { LoroRepo } from 'loro-repo';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { Logger } from '../../../utils/logger';
 import {
+  deriveLodyMcpHttpSessionToken,
   MCP_HTTP_MACHINE_ID_HEADER,
   MCP_HTTP_SESSION_ID_HEADER,
   MCP_HTTP_WORKDIR_B64_HEADER,
@@ -1369,6 +1370,7 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
       })
       .onNotification(v2.methods.agent.session.cancel, async () => {});
 
+    const hostToken = 'test-host-token';
     try {
       await withTestClient(
         sandboxedAgent,
@@ -1378,7 +1380,7 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
           machineId: 'mach-456' as MachineId,
           mcpHttpEndpointOverride: () => ({
             url: `http://127.0.0.1:${port}/mcp`,
-            token: 'secret-host-bearer-token',
+            token: hostToken,
           }),
         },
         async ({ client, clientStream }) => {
@@ -1391,9 +1393,18 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
         }
       );
 
+      const expectedMcpAuthorization = [
+        'Bearer',
+        deriveLodyMcpHttpSessionToken(hostToken, {
+          sessionId: 'lody-mcp-bridge',
+          workspaceId: 'ws-123',
+          machineId: 'mach-456',
+          workdir: '/sandbox/project',
+        }),
+      ].join(' ');
       expect(observedHeaders).toHaveLength(1);
       expect(observedHeaders[0]).toMatchObject({
-        authorization: 'Bearer secret-host-bearer-token',
+        authorization: expectedMcpAuthorization,
         'mcp-protocol-version': '2026-07-28',
         'mcp-method': 'tools/call',
         'mcp-name': 'lody_catalog',

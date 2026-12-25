@@ -43,6 +43,7 @@ import { installNativeTabBehavior } from './native-tab-behavior'
 import { createRendererErrorReporting, type RendererFatalScope } from './renderer-error-reporting'
 import { installAppIconBridge } from './app-icon'
 import { LocalE2eeRepairWizardHost } from './local-e2ee-repair-wizard'
+import { AppServerRecoveryBannerHost } from './app-server-recovery-banner'
 import { initRendererAppServerBridge } from './app-server-doc-bridge'
 import { markTodayWindowBoot } from '@lody/components/lib/today/today-window-boot-timeline'
 
@@ -329,6 +330,9 @@ try {
           <RouterProvider router={router} />
           <ErrorBoundary name="LocalE2eeRepairWizard" fallbackRender={() => null}>
             <LocalE2eeRepairWizardHost />
+          </ErrorBoundary>
+          <ErrorBoundary name="AppServerRecoveryBanner" fallbackRender={() => null}>
+            <AppServerRecoveryBannerHost />
           </ErrorBoundary>
         </Provider>
       </ErrorBoundary>
