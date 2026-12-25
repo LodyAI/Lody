@@ -171,14 +171,14 @@ lody session chat <会话ID> --steer "先看 token 刷新的竞态"
 
 ### 用 `@Role` 让一个 Agent 编排其他 Agent
 
-把机器、Agent、模型、权限和指令存成可复用的 [`@Role`](https://lody.ai/zh/docs/agent-roles/) 角色预设；在对话里直接 `@` 提及，就能让一个协调者在独立 Git 工作树里并行派活并交叉审查（本地项目限定同机，GitHub / GitLab 仓库支持跨机器派发）。[多 Agent 编排指南 →](https://lody.ai/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
+把机器、Agent Harness、模型、权限和指令存成可复用的 [`@Role`](https://lody.ai/zh/docs/agent-roles/) 角色预设；一句话就能让一个协调者在独立 Git 工作树里同时拉起 **10 种不同的 Agent Harness**（Claude Code、Codex、Antigravity、Kimi Code、OpenCode、Cursor CLI、Devin CLI、Pi、Copilot CLI、Cline 等）并行推进并交叉审查（本地项目限定同机，GitHub / GitLab 仓库支持跨机器派发）。[多 Agent 编排指南 →](https://lody.ai/zh/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
 
 <p>
   <a href="https://lody.ai/zh/docs/agent-roles/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-agent-roles-zh.webp" />
       <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-agent-roles-zh-light.webp" />
-      <img src="./site-docs/public/_docs-assets/readme-agent-roles-zh.webp" alt="协调者会话通过 Agent Role 预设向 Codex 的 @reviewer 与 Claude Code 的 @ios-fixer 并行派发独立工作树任务" width="800" />
+      <img src="./site-docs/public/_docs-assets/readme-agent-roles-zh.webp" alt="一个 Lody 协调者会话通过 @Role 预设在 5 台机器上并行拉起 10 个不同 Agent Harness（Claude Code、Codex、Antigravity、Kimi Code、OpenCode、Cursor CLI、Devin CLI、Pi、Copilot CLI、Cline）的独立工作树子会话" width="800" />
     </picture>
   </a>
 </p>

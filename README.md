@@ -171,14 +171,14 @@ Operate a remote **iOS Simulator or Android Emulator** next to the thread, or op
 
 ### Let one agent orchestrate others with `@Role`
 
-Save machine, agent, model, permissions, and instructions as reusable [`@Role`](https://lody.ai/docs/agent-roles/) presets — then `@mention` them in chat so one coordinator delegates work in isolated Git worktrees (on the same machine for local projects, or across machines for GitHub/GitLab repositories) and cross-checks the results. [Orchestration guide →](https://lody.ai/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
+Save machine, agent harness, model, permissions, and instructions as reusable [`@Role`](https://lody.ai/docs/agent-roles/) presets — then let one coordinator fan out a single prompt across **10 different harnesses** (Claude Code, Codex, Antigravity, Kimi Code, OpenCode, Cursor CLI, Devin CLI, Pi, Copilot CLI, Cline, and more) in isolated Git worktrees (on the same machine for local projects, or across machines for GitHub/GitLab repositories). [Orchestration guide →](https://lody.ai/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)
 
 <p>
   <a href="https://lody.ai/docs/agent-roles/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-agent-roles-en.webp" />
       <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-agent-roles-en-light.webp" />
-      <img src="./site-docs/public/_docs-assets/readme-agent-roles-en.webp" alt="Coordinator session delegating parallel worktree tasks to @reviewer on Codex and @ios-fixer on Claude Code using Agent Role presets" width="800" />
+      <img src="./site-docs/public/_docs-assets/readme-agent-roles-en.webp" alt="One Lody coordinator session fanning out 10 parallel worktree child sessions across 10 different coding agent harnesses (Claude Code, Codex, Antigravity, Kimi Code, OpenCode, Cursor CLI, Devin CLI, Pi, Copilot CLI, and Cline) and 5 machines" width="800" />
     </picture>
   </a>
 </p>
