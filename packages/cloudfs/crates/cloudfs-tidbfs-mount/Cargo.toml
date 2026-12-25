@@ -12,13 +12,13 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 cloudfs-core.workspace = true
-cloudfs-local.workspace = true
 parking_lot.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "process", "rt", "sync", "time"] }
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+cloudfs-core = { path = "../cloudfs-core", features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }
 url.workspace = true

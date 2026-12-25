@@ -4,13 +4,144 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use cloudfs_core::{
     ByteStream, CloudFsError, CloudFsResult, FileContent, FileEntry, FileStat, FindQuery, FsStore,
-    InMemoryFsStore, MigrationConflictPolicy, MigrationOptions, SearchHit, SearchQuery,
-    SecretString, StoreCapabilities, VolumeMigrator, VolumePath, VolumeTarget, WriteOptions,
+    InMemoryFsStore, MigrationConflictPolicy, MigrationOptions, Revision, SearchHit, SearchQuery,
+    SecretString, TiDbFsTarget, VolumeMigrator, VolumePath, VolumeTarget, WriteOptions,
     WriteResult,
 };
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use url::Url;
+
+type WriteHook = Box<
+    dyn Fn(
+            Arc<InMemoryFsStore>,
+            VolumePath,
+            Bytes,
+            WriteOptions,
+        ) -> Pin<Box<dyn Future<Output = CloudFsResult<WriteResult>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Reusable test wrapper over [`InMemoryFsStore`] with optional path folding, missing-root,
+/// stripped `stat().sha256`, and custom `write` fault hooks.
+struct HookedFsStore {
+    inner: Arc<InMemoryFsStore>,
+    fold_ascii_lower: bool,
+    missing_root: bool,
+    omit_stat_sha256: bool,
+    on_write: Option<WriteHook>,
+}
+
+impl HookedFsStore {
+    fn new(inner: Arc<InMemoryFsStore>) -> Self {
+        Self {
+            inner,
+            fold_ascii_lower: false,
+            missing_root: false,
+            omit_stat_sha256: false,
+            on_write: None,
+        }
+    }
+
+    fn map_path(&self, path: &VolumePath) -> VolumePath {
+        if !self.fold_ascii_lower || path.is_root() {
+            return path.clone();
+        }
+        VolumePath::parse(path.as_str().to_ascii_lowercase()).expect("folded path")
+    }
+}
+
+#[async_trait]
+impl FsStore for HookedFsStore {
+    async fn stat(&self, path: &VolumePath) -> CloudFsResult<FileStat> {
+        if self.missing_root {
+            return Err(CloudFsError::NotFound {
+                path: path.to_string(),
+            });
+        }
+        let mut s = self.inner.stat(&self.map_path(path)).await?;
+        if self.omit_stat_sha256 {
+            s.sha256 = None;
+        }
+        Ok(s)
+    }
+    async fn list(&self, prefix: &VolumePath) -> CloudFsResult<Vec<FileEntry>> {
+        if self.missing_root {
+            return Err(CloudFsError::NotFound {
+                path: prefix.to_string(),
+            });
+        }
+        self.inner.list(&self.map_path(prefix)).await
+    }
+    async fn read(&self, path: &VolumePath) -> CloudFsResult<FileContent> {
+        self.inner.read(&self.map_path(path)).await
+    }
+    async fn read_stream(&self, path: &VolumePath) -> CloudFsResult<ByteStream> {
+        self.inner.read_stream(&self.map_path(path)).await
+    }
+    async fn write(
+        &self,
+        path: &VolumePath,
+        data: Bytes,
+        opts: WriteOptions,
+    ) -> CloudFsResult<WriteResult> {
+        let mapped = self.map_path(path);
+        if let Some(ref hook) = self.on_write {
+            return hook(Arc::clone(&self.inner), mapped, data, opts).await;
+        }
+        self.inner.write(&mapped, data, opts).await
+    }
+    async fn write_stream(
+        &self,
+        path: &VolumePath,
+        stream: ByteStream,
+        size_bytes: u64,
+        opts: WriteOptions,
+    ) -> CloudFsResult<WriteResult> {
+        self.inner
+            .write_stream(&self.map_path(path), stream, size_bytes, opts)
+            .await
+    }
+    async fn mkdir(&self, path: &VolumePath) -> CloudFsResult<()> {
+        self.inner.mkdir(&self.map_path(path)).await
+    }
+    async fn rename(
+        &self,
+        from: &VolumePath,
+        to: &VolumePath,
+        overwrite: bool,
+    ) -> CloudFsResult<()> {
+        self.inner
+            .rename(&self.map_path(from), &self.map_path(to), overwrite)
+            .await
+    }
+    async fn copy(&self, from: &VolumePath, to: &VolumePath) -> CloudFsResult<()> {
+        self.inner
+            .copy(&self.map_path(from), &self.map_path(to))
+            .await
+    }
+    async fn delete(
+        &self,
+        path: &VolumePath,
+        expected_revision: Option<Revision>,
+    ) -> CloudFsResult<bool> {
+        self.inner
+            .delete(&self.map_path(path), expected_revision)
+            .await
+    }
+    async fn remove_all(&self, path: &VolumePath) -> CloudFsResult<()> {
+        self.inner.remove_all(&self.map_path(path)).await
+    }
+    async fn search(&self, query: SearchQuery) -> CloudFsResult<Vec<SearchHit>> {
+        self.inner.search(query).await
+    }
+    async fn find(&self, query: FindQuery) -> CloudFsResult<Vec<FileEntry>> {
+        self.inner.find(query).await
+    }
+}
 
 #[test]
 fn volume_path_rejects_traversal_control_chars_and_overlength() {
@@ -42,13 +173,12 @@ fn volume_path_rejects_traversal_control_chars_and_overlength() {
     let overlength = "a".repeat(cloudfs_core::MAX_VOLUME_PATH_BYTES + 1);
     assert!(VolumePath::parse(&overlength).is_err());
 
-    // Untrusted JSON deserialization must fail closed on traversal segments.
     let deserialized: Result<VolumePath, _> = serde_json::from_str(r#""../escape.txt""#);
     assert!(deserialized.is_err());
 }
 
 #[test]
-fn tidbfs_target_rejects_global_api_host_and_insecure_http() {
+fn tidbfs_target_enforces_endpoint_invariants_at_construction_and_deserialization() {
     let global = Url::parse("https://api.drive9.ai").expect("valid url");
     assert!(matches!(
         VolumeTarget::tidbfs("aws-us-east-1", global, VolumePath::root()),
@@ -67,91 +197,16 @@ fn tidbfs_target_rejects_global_api_host_and_insecure_http() {
     let loopback = Url::parse("http://127.0.0.1:9009").expect("valid url");
     assert!(VolumeTarget::tidbfs("local-dev", loopback, VolumePath::root()).is_ok());
 
+    // Deserializing untrusted JSON must enforce the same regional endpoint invariant.
+    let bad_global_json =
+        r#"{"region":"aws-us-east-1","endpoint":"https://api.drive9.ai","root_prefix":""}"#;
+    assert!(serde_json::from_str::<TiDbFsTarget>(bad_global_json).is_err());
+    let bad_http_json = r#"{"region":"aws-us-east-1","endpoint":"http://aws-us-east-1.drive9.ai","root_prefix":""}"#;
+    assert!(serde_json::from_str::<TiDbFsTarget>(bad_http_json).is_err());
+
     let secret = SecretString::new("d9_super_secret_token");
     assert!(!format!("{secret:?}").contains("d9_super_secret_token"));
     assert!(!format!("{secret}").contains("d9_super_secret_token"));
-}
-
-/// Fault-injecting wrapper that fails writes with `QuotaExceeded` once `fail_after` writes occur.
-struct FaultingTargetStore {
-    inner: Arc<InMemoryFsStore>,
-    writes: AtomicUsize,
-    fail_after: usize,
-    armed: AtomicBool,
-}
-
-#[async_trait]
-impl FsStore for FaultingTargetStore {
-    fn capabilities(&self) -> StoreCapabilities {
-        self.inner.capabilities()
-    }
-    async fn stat(&self, path: &VolumePath) -> CloudFsResult<FileStat> {
-        self.inner.stat(path).await
-    }
-    async fn list(&self, prefix: &VolumePath) -> CloudFsResult<Vec<FileEntry>> {
-        self.inner.list(prefix).await
-    }
-    async fn read(&self, path: &VolumePath) -> CloudFsResult<FileContent> {
-        self.inner.read(path).await
-    }
-    async fn read_stream(&self, path: &VolumePath) -> CloudFsResult<ByteStream> {
-        self.inner.read_stream(path).await
-    }
-    async fn write(
-        &self,
-        path: &VolumePath,
-        data: Bytes,
-        opts: WriteOptions,
-    ) -> CloudFsResult<WriteResult> {
-        let count = self.writes.fetch_add(1, Ordering::SeqCst);
-        if self.armed.load(Ordering::SeqCst) && count >= self.fail_after {
-            return Err(CloudFsError::QuotaExceeded {
-                message: "simulated quota limit reached".to_owned(),
-            });
-        }
-        self.inner.write(path, data, opts).await
-    }
-    async fn write_stream(
-        &self,
-        path: &VolumePath,
-        stream: ByteStream,
-        size_bytes: u64,
-        opts: WriteOptions,
-    ) -> CloudFsResult<WriteResult> {
-        self.inner
-            .write_stream(path, stream, size_bytes, opts)
-            .await
-    }
-    async fn mkdir(&self, path: &VolumePath) -> CloudFsResult<()> {
-        self.inner.mkdir(path).await
-    }
-    async fn rename(
-        &self,
-        from: &VolumePath,
-        to: &VolumePath,
-        overwrite: bool,
-    ) -> CloudFsResult<()> {
-        self.inner.rename(from, to, overwrite).await
-    }
-    async fn copy(&self, from: &VolumePath, to: &VolumePath) -> CloudFsResult<()> {
-        self.inner.copy(from, to).await
-    }
-    async fn delete(
-        &self,
-        path: &VolumePath,
-        expected_revision: Option<i64>,
-    ) -> CloudFsResult<bool> {
-        self.inner.delete(path, expected_revision).await
-    }
-    async fn remove_all(&self, path: &VolumePath) -> CloudFsResult<()> {
-        self.inner.remove_all(path).await
-    }
-    async fn search(&self, query: SearchQuery) -> CloudFsResult<Vec<SearchHit>> {
-        self.inner.search(query).await
-    }
-    async fn find(&self, query: FindQuery) -> CloudFsResult<Vec<FileEntry>> {
-        self.inner.find(query).await
-    }
 }
 
 #[tokio::test]
@@ -177,12 +232,26 @@ async fn migrator_preserves_source_on_mid_transfer_failure_and_resumes_idempoten
         .expect("seed p2");
 
     let target_inner = Arc::new(InMemoryFsStore::new());
-    let faulting_target = Arc::new(FaultingTargetStore {
-        inner: Arc::clone(&target_inner),
-        writes: AtomicUsize::new(0),
-        fail_after: 1,
-        armed: AtomicBool::new(true),
-    });
+    let writes = Arc::new(AtomicUsize::new(0));
+    let armed = Arc::new(AtomicBool::new(true));
+    let writes_hook = Arc::clone(&writes);
+    let armed_hook = Arc::clone(&armed);
+
+    let mut faulting_target = HookedFsStore::new(Arc::clone(&target_inner));
+    faulting_target.on_write = Some(Box::new(move |inner, path, data, opts| {
+        let writes = Arc::clone(&writes_hook);
+        let armed = Arc::clone(&armed_hook);
+        Box::pin(async move {
+            let count = writes.fetch_add(1, Ordering::SeqCst);
+            if armed.load(Ordering::SeqCst) && count >= 1 {
+                return Err(CloudFsError::QuotaExceeded {
+                    message: "simulated quota limit reached".to_owned(),
+                });
+            }
+            inner.write(&path, data, opts).await
+        })
+    }));
+    let faulting_target = Arc::new(faulting_target);
 
     let opts = MigrationOptions {
         concurrency: 1,
@@ -212,7 +281,7 @@ async fn migrator_preserves_source_on_mid_transfer_failure_and_resumes_idempoten
     );
 
     // Resume after quota is expanded: already-copied file is skipped, remainder transfers cleanly.
-    faulting_target.armed.store(false, Ordering::SeqCst);
+    armed.store(false, Ordering::SeqCst);
     let report = VolumeMigrator::execute(
         Arc::clone(&source) as Arc<dyn FsStore>,
         Arc::clone(&faulting_target) as Arc<dyn FsStore>,
@@ -278,7 +347,6 @@ async fn migrator_fail_on_conflict_aborts_before_writing_anything() {
     .expect_err("must fail closed on conflict");
     assert!(matches!(err, CloudFsError::AlreadyExists { .. }));
 
-    // Invariant: neither the conflicting file nor the non-conflicting sibling was mutated.
     assert_eq!(
         target
             .read(&conflict_path)
@@ -296,174 +364,14 @@ async fn migrator_fail_on_conflict_aborts_before_writing_anything() {
     );
 }
 
-/// Target store that silently corrupts written bytes with equal-length garbage and
-/// returns `WriteResult.sha256 = None` (matching remote stores without server-computed digests).
-struct CorruptingTargetStore {
-    inner: Arc<InMemoryFsStore>,
-}
-
-#[async_trait]
-impl FsStore for CorruptingTargetStore {
-    fn capabilities(&self) -> StoreCapabilities {
-        self.inner.capabilities()
-    }
-    async fn stat(&self, path: &VolumePath) -> CloudFsResult<FileStat> {
-        let mut s = self.inner.stat(path).await?;
-        s.sha256 = None;
-        Ok(s)
-    }
-    async fn list(&self, prefix: &VolumePath) -> CloudFsResult<Vec<FileEntry>> {
-        self.inner.list(prefix).await
-    }
-    async fn read(&self, path: &VolumePath) -> CloudFsResult<FileContent> {
-        self.inner.read(path).await
-    }
-    async fn read_stream(&self, path: &VolumePath) -> CloudFsResult<ByteStream> {
-        self.inner.read_stream(path).await
-    }
-    async fn write(
-        &self,
-        path: &VolumePath,
-        data: Bytes,
-        opts: WriteOptions,
-    ) -> CloudFsResult<WriteResult> {
-        let corrupted = Bytes::from(vec![b'X'; data.len()]);
-        let mut res = self.inner.write(path, corrupted, opts).await?;
-        res.sha256 = None;
-        Ok(res)
-    }
-    async fn write_stream(
-        &self,
-        path: &VolumePath,
-        stream: ByteStream,
-        size_bytes: u64,
-        opts: WriteOptions,
-    ) -> CloudFsResult<WriteResult> {
-        let mut res = self
-            .inner
-            .write_stream(path, stream, size_bytes, opts)
-            .await?;
-        res.sha256 = None;
-        Ok(res)
-    }
-    async fn mkdir(&self, path: &VolumePath) -> CloudFsResult<()> {
-        self.inner.mkdir(path).await
-    }
-    async fn rename(
-        &self,
-        from: &VolumePath,
-        to: &VolumePath,
-        overwrite: bool,
-    ) -> CloudFsResult<()> {
-        self.inner.rename(from, to, overwrite).await
-    }
-    async fn copy(&self, from: &VolumePath, to: &VolumePath) -> CloudFsResult<()> {
-        self.inner.copy(from, to).await
-    }
-    async fn delete(
-        &self,
-        path: &VolumePath,
-        expected_revision: Option<i64>,
-    ) -> CloudFsResult<bool> {
-        self.inner.delete(path, expected_revision).await
-    }
-    async fn remove_all(&self, path: &VolumePath) -> CloudFsResult<()> {
-        self.inner.remove_all(path).await
-    }
-    async fn search(&self, query: SearchQuery) -> CloudFsResult<Vec<SearchHit>> {
-        self.inner.search(query).await
-    }
-    async fn find(&self, query: FindQuery) -> CloudFsResult<Vec<FileEntry>> {
-        self.inner.find(query).await
-    }
-}
-
-/// Source store whose root directory does not exist.
-struct MissingRootStore;
-
-#[async_trait]
-impl FsStore for MissingRootStore {
-    fn capabilities(&self) -> StoreCapabilities {
-        StoreCapabilities::default()
-    }
-    async fn stat(&self, path: &VolumePath) -> CloudFsResult<FileStat> {
-        Err(CloudFsError::NotFound {
-            path: path.to_string(),
-        })
-    }
-    async fn list(&self, path: &VolumePath) -> CloudFsResult<Vec<FileEntry>> {
-        Err(CloudFsError::NotFound {
-            path: path.to_string(),
-        })
-    }
-    async fn read(&self, path: &VolumePath) -> CloudFsResult<FileContent> {
-        Err(CloudFsError::NotFound {
-            path: path.to_string(),
-        })
-    }
-    async fn read_stream(&self, path: &VolumePath) -> CloudFsResult<ByteStream> {
-        Err(CloudFsError::NotFound {
-            path: path.to_string(),
-        })
-    }
-    async fn write(
-        &self,
-        _path: &VolumePath,
-        _data: Bytes,
-        _opts: WriteOptions,
-    ) -> CloudFsResult<WriteResult> {
-        Err(CloudFsError::NotFound {
-            path: String::new(),
-        })
-    }
-    async fn write_stream(
-        &self,
-        _path: &VolumePath,
-        _stream: ByteStream,
-        _size_bytes: u64,
-        _opts: WriteOptions,
-    ) -> CloudFsResult<WriteResult> {
-        Err(CloudFsError::NotFound {
-            path: String::new(),
-        })
-    }
-    async fn mkdir(&self, _path: &VolumePath) -> CloudFsResult<()> {
-        Ok(())
-    }
-    async fn rename(
-        &self,
-        _from: &VolumePath,
-        _to: &VolumePath,
-        _overwrite: bool,
-    ) -> CloudFsResult<()> {
-        Ok(())
-    }
-    async fn copy(&self, _from: &VolumePath, _to: &VolumePath) -> CloudFsResult<()> {
-        Ok(())
-    }
-    async fn delete(
-        &self,
-        _path: &VolumePath,
-        _expected_revision: Option<i64>,
-    ) -> CloudFsResult<bool> {
-        Ok(false)
-    }
-    async fn remove_all(&self, _path: &VolumePath) -> CloudFsResult<()> {
-        Ok(())
-    }
-    async fn search(&self, _query: SearchQuery) -> CloudFsResult<Vec<SearchHit>> {
-        Ok(Vec::new())
-    }
-    async fn find(&self, _query: FindQuery) -> CloudFsResult<Vec<FileEntry>> {
-        Ok(Vec::new())
-    }
-}
-
 #[tokio::test]
 async fn migrator_fails_closed_on_missing_source_and_corrupted_target_bytes() {
+    let mut missing = HookedFsStore::new(Arc::new(InMemoryFsStore::new()));
+    missing.missing_root = true;
+
     let target = Arc::new(InMemoryFsStore::new());
     let missing_err = VolumeMigrator::execute(
-        Arc::new(MissingRootStore) as Arc<dyn FsStore>,
+        Arc::new(missing) as Arc<dyn FsStore>,
         Arc::clone(&target) as Arc<dyn FsStore>,
         &MigrationOptions::default(),
         |_| {},
@@ -482,12 +390,19 @@ async fn migrator_fails_closed_on_missing_source_and_corrupted_target_bytes() {
         .await
         .expect("seed source");
 
-    let corrupting = Arc::new(CorruptingTargetStore {
-        inner: Arc::new(InMemoryFsStore::new()),
-    });
+    let mut corrupting = HookedFsStore::new(Arc::new(InMemoryFsStore::new()));
+    corrupting.omit_stat_sha256 = true;
+    corrupting.on_write = Some(Box::new(|inner, path, data, opts| {
+        Box::pin(async move {
+            let corrupted = Bytes::from(vec![b'X'; data.len()]);
+            let mut res = inner.write(&path, corrupted, opts).await?;
+            res.sha256 = None;
+            Ok(res)
+        })
+    }));
     let verify_err = VolumeMigrator::execute(
         Arc::clone(&source) as Arc<dyn FsStore>,
-        corrupting as Arc<dyn FsStore>,
+        Arc::new(corrupting) as Arc<dyn FsStore>,
         &MigrationOptions {
             verify_checksum: true,
             ..MigrationOptions::default()
@@ -497,94 +412,6 @@ async fn migrator_fails_closed_on_missing_source_and_corrupted_target_bytes() {
     .await
     .expect_err("equal-length corrupted target bytes must fail checksum verification");
     assert!(matches!(verify_err, CloudFsError::Unavailable { .. }));
-}
-
-/// Simulates a case-insensitive filesystem (such as default macOS APFS / Windows NTFS)
-/// where `Readme.md` and `README.md` collapse onto one entry.
-struct CaseInsensitiveTargetStore {
-    inner: Arc<InMemoryFsStore>,
-}
-
-impl CaseInsensitiveTargetStore {
-    fn fold(path: &VolumePath) -> VolumePath {
-        if path.is_root() {
-            VolumePath::root()
-        } else {
-            VolumePath::parse(path.as_str().to_ascii_lowercase()).expect("folded path")
-        }
-    }
-}
-
-#[async_trait]
-impl FsStore for CaseInsensitiveTargetStore {
-    fn capabilities(&self) -> StoreCapabilities {
-        self.inner.capabilities()
-    }
-    async fn stat(&self, path: &VolumePath) -> CloudFsResult<FileStat> {
-        self.inner.stat(&Self::fold(path)).await
-    }
-    async fn list(&self, prefix: &VolumePath) -> CloudFsResult<Vec<FileEntry>> {
-        self.inner.list(&Self::fold(prefix)).await
-    }
-    async fn read(&self, path: &VolumePath) -> CloudFsResult<FileContent> {
-        self.inner.read(&Self::fold(path)).await
-    }
-    async fn read_stream(&self, path: &VolumePath) -> CloudFsResult<ByteStream> {
-        self.inner.read_stream(&Self::fold(path)).await
-    }
-    async fn write(
-        &self,
-        path: &VolumePath,
-        data: Bytes,
-        opts: WriteOptions,
-    ) -> CloudFsResult<WriteResult> {
-        self.inner.write(&Self::fold(path), data, opts).await
-    }
-    async fn write_stream(
-        &self,
-        path: &VolumePath,
-        stream: ByteStream,
-        size_bytes: u64,
-        opts: WriteOptions,
-    ) -> CloudFsResult<WriteResult> {
-        self.inner
-            .write_stream(&Self::fold(path), stream, size_bytes, opts)
-            .await
-    }
-    async fn mkdir(&self, path: &VolumePath) -> CloudFsResult<()> {
-        self.inner.mkdir(&Self::fold(path)).await
-    }
-    async fn rename(
-        &self,
-        from: &VolumePath,
-        to: &VolumePath,
-        overwrite: bool,
-    ) -> CloudFsResult<()> {
-        self.inner
-            .rename(&Self::fold(from), &Self::fold(to), overwrite)
-            .await
-    }
-    async fn copy(&self, from: &VolumePath, to: &VolumePath) -> CloudFsResult<()> {
-        self.inner.copy(&Self::fold(from), &Self::fold(to)).await
-    }
-    async fn delete(
-        &self,
-        path: &VolumePath,
-        expected_revision: Option<i64>,
-    ) -> CloudFsResult<bool> {
-        self.inner
-            .delete(&Self::fold(path), expected_revision)
-            .await
-    }
-    async fn remove_all(&self, path: &VolumePath) -> CloudFsResult<()> {
-        self.inner.remove_all(&Self::fold(path)).await
-    }
-    async fn search(&self, query: SearchQuery) -> CloudFsResult<Vec<SearchHit>> {
-        self.inner.search(query).await
-    }
-    async fn find(&self, query: FindQuery) -> CloudFsResult<Vec<FileEntry>> {
-        self.inner.find(query).await
-    }
 }
 
 #[tokio::test]
@@ -609,12 +436,11 @@ async fn migrator_fails_closed_on_case_insensitive_collision_and_drains_inflight
         .await
         .expect("seed README.md");
 
-    let ci_target = Arc::new(CaseInsensitiveTargetStore {
-        inner: Arc::new(InMemoryFsStore::new()),
-    });
+    let mut ci_target = HookedFsStore::new(Arc::new(InMemoryFsStore::new()));
+    ci_target.fold_ascii_lower = true;
     let collision_err = VolumeMigrator::execute(
         Arc::clone(&source) as Arc<dyn FsStore>,
-        ci_target as Arc<dyn FsStore>,
+        Arc::new(ci_target) as Arc<dyn FsStore>,
         &MigrationOptions {
             verify_checksum: true,
             ..MigrationOptions::default()
@@ -628,104 +454,6 @@ async fn migrator_fails_closed_on_case_insensitive_collision_and_drains_inflight
     // 2. When one concurrent transfer fails with QuotaExceeded, already-started sibling
     //    transfers must finish their cleanup before `execute()` returns, while queued
     //    files not yet started must never be scheduled.
-    struct DrainCheckTarget {
-        inner: Arc<InMemoryFsStore>,
-        b_started: Arc<tokio::sync::Notify>,
-        a_failed: Arc<tokio::sync::Notify>,
-        b_cleaned_up: Arc<AtomicBool>,
-        c_started: Arc<AtomicBool>,
-    }
-
-    #[async_trait]
-    impl FsStore for DrainCheckTarget {
-        fn capabilities(&self) -> StoreCapabilities {
-            self.inner.capabilities()
-        }
-        async fn stat(&self, path: &VolumePath) -> CloudFsResult<FileStat> {
-            self.inner.stat(path).await
-        }
-        async fn list(&self, prefix: &VolumePath) -> CloudFsResult<Vec<FileEntry>> {
-            self.inner.list(prefix).await
-        }
-        async fn read(&self, path: &VolumePath) -> CloudFsResult<FileContent> {
-            self.inner.read(path).await
-        }
-        async fn read_stream(&self, path: &VolumePath) -> CloudFsResult<ByteStream> {
-            self.inner.read_stream(path).await
-        }
-        async fn write(
-            &self,
-            path: &VolumePath,
-            data: Bytes,
-            opts: WriteOptions,
-        ) -> CloudFsResult<WriteResult> {
-            match path.as_str() {
-                "a.md" => {
-                    // Wait until `b.md` is definitely in-flight before failing.
-                    self.b_started.notified().await;
-                    self.a_failed.notify_one();
-                    Err(CloudFsError::QuotaExceeded {
-                        message: "quota hit".to_owned(),
-                    })
-                }
-                "b.md" => {
-                    self.b_started.notify_one();
-                    self.a_failed.notified().await;
-                    // Simulates completing an in-flight multipart abort/cleanup step.
-                    tokio::task::yield_now().await;
-                    self.b_cleaned_up.store(true, Ordering::SeqCst);
-                    self.inner.write(path, data, opts).await
-                }
-                "c.md" => {
-                    self.c_started.store(true, Ordering::SeqCst);
-                    self.inner.write(path, data, opts).await
-                }
-                _ => self.inner.write(path, data, opts).await,
-            }
-        }
-        async fn write_stream(
-            &self,
-            path: &VolumePath,
-            stream: ByteStream,
-            size_bytes: u64,
-            opts: WriteOptions,
-        ) -> CloudFsResult<WriteResult> {
-            self.inner
-                .write_stream(path, stream, size_bytes, opts)
-                .await
-        }
-        async fn mkdir(&self, path: &VolumePath) -> CloudFsResult<()> {
-            self.inner.mkdir(path).await
-        }
-        async fn rename(
-            &self,
-            from: &VolumePath,
-            to: &VolumePath,
-            overwrite: bool,
-        ) -> CloudFsResult<()> {
-            self.inner.rename(from, to, overwrite).await
-        }
-        async fn copy(&self, from: &VolumePath, to: &VolumePath) -> CloudFsResult<()> {
-            self.inner.copy(from, to).await
-        }
-        async fn delete(
-            &self,
-            path: &VolumePath,
-            expected_revision: Option<i64>,
-        ) -> CloudFsResult<bool> {
-            self.inner.delete(path, expected_revision).await
-        }
-        async fn remove_all(&self, path: &VolumePath) -> CloudFsResult<()> {
-            self.inner.remove_all(path).await
-        }
-        async fn search(&self, query: SearchQuery) -> CloudFsResult<Vec<SearchHit>> {
-            self.inner.search(query).await
-        }
-        async fn find(&self, query: FindQuery) -> CloudFsResult<Vec<FileEntry>> {
-            self.inner.find(query).await
-        }
-    }
-
     let src3 = Arc::new(InMemoryFsStore::new());
     for name in ["a.md", "b.md", "c.md"] {
         let _ = src3
@@ -738,19 +466,50 @@ async fn migrator_fails_closed_on_case_insensitive_collision_and_drains_inflight
             .expect("seed");
     }
 
+    let b_started = Arc::new(tokio::sync::Notify::new());
+    let a_failed = Arc::new(tokio::sync::Notify::new());
     let b_cleaned_up = Arc::new(AtomicBool::new(false));
     let c_started = Arc::new(AtomicBool::new(false));
-    let drain_target = Arc::new(DrainCheckTarget {
-        inner: Arc::new(InMemoryFsStore::new()),
-        b_started: Arc::new(tokio::sync::Notify::new()),
-        a_failed: Arc::new(tokio::sync::Notify::new()),
-        b_cleaned_up: Arc::clone(&b_cleaned_up),
-        c_started: Arc::clone(&c_started),
-    });
+
+    let b_started_h = Arc::clone(&b_started);
+    let a_failed_h = Arc::clone(&a_failed);
+    let b_cleaned_up_h = Arc::clone(&b_cleaned_up);
+    let c_started_h = Arc::clone(&c_started);
+
+    let mut drain_target = HookedFsStore::new(Arc::new(InMemoryFsStore::new()));
+    drain_target.on_write = Some(Box::new(move |inner, path, data, opts| {
+        let b_started = Arc::clone(&b_started_h);
+        let a_failed = Arc::clone(&a_failed_h);
+        let b_cleaned_up = Arc::clone(&b_cleaned_up_h);
+        let c_started = Arc::clone(&c_started_h);
+        Box::pin(async move {
+            match path.as_str() {
+                "a.md" => {
+                    b_started.notified().await;
+                    a_failed.notify_one();
+                    Err(CloudFsError::QuotaExceeded {
+                        message: "quota hit".to_owned(),
+                    })
+                }
+                "b.md" => {
+                    b_started.notify_one();
+                    a_failed.notified().await;
+                    tokio::task::yield_now().await;
+                    b_cleaned_up.store(true, Ordering::SeqCst);
+                    inner.write(&path, data, opts).await
+                }
+                "c.md" => {
+                    c_started.store(true, Ordering::SeqCst);
+                    inner.write(&path, data, opts).await
+                }
+                _ => inner.write(&path, data, opts).await,
+            }
+        })
+    }));
 
     let err = VolumeMigrator::execute(
         src3 as Arc<dyn FsStore>,
-        drain_target as Arc<dyn FsStore>,
+        Arc::new(drain_target) as Arc<dyn FsStore>,
         &MigrationOptions {
             concurrency: 2,
             ..MigrationOptions::default()

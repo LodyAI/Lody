@@ -2,10 +2,9 @@
 
 use cloudfs_core::{
     CloudFsError, CloudFsResult, FsCredential, MountMode, MountProfile, MountRequest,
-    RequestedMountMode, VolumeTarget,
+    RequestedMountMode, SecretString,
 };
 use std::collections::BTreeMap;
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -49,40 +48,40 @@ impl HostOs {
 }
 
 /// Fully constructed child-process specification for `drive9` mount/drain/unmount commands.
-#[derive(Clone, PartialEq, Eq)]
+///
+/// Secret environment variables live in [`Self::secret_env`] as [`SecretString`] values so
+/// zeroize-on-drop and `[REDACTED]` debug formatting are enforced by the type system.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountCommandSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub env_set: BTreeMap<String, String>,
+    pub secret_env: BTreeMap<String, SecretString>,
     pub env_remove: Vec<String>,
     pub resolved_mode: MountMode,
 }
 
-impl fmt::Debug for MountCommandSpec {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let redacted_env: BTreeMap<&str, &str> = self
-            .env_set
-            .iter()
-            .map(|(k, v)| {
-                let display_val = if k == ENV_DRIVE9_API_KEY {
-                    "[REDACTED]"
-                } else {
-                    v.as_str()
-                };
-                (k.as_str(), display_val)
-            })
-            .collect();
-        f.debug_struct("MountCommandSpec")
-            .field("program", &self.program)
-            .field("args", &self.args)
-            .field("env_set", &redacted_env)
-            .field("env_remove", &self.env_remove)
-            .field("resolved_mode", &self.resolved_mode)
-            .finish()
-    }
-}
-
 impl MountCommandSpec {
+    fn new(
+        program: &Path,
+        args: Vec<String>,
+        isolated_home_dir: &Path,
+        host_os: HostOs,
+        resolved_mode: MountMode,
+    ) -> Self {
+        Self {
+            program: program.to_path_buf(),
+            args,
+            env_set: isolated_home_env(isolated_home_dir, host_os),
+            secret_env: BTreeMap::new(),
+            env_remove: STRIPPED_AMBIENT_ENV_KEYS
+                .iter()
+                .map(|k| (*k).to_owned())
+                .collect(),
+            resolved_mode,
+        }
+    }
+
     /// Converts this specification into a configured [`tokio::process::Command`].
     pub fn to_tokio_command(&self) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(&self.program);
@@ -93,6 +92,9 @@ impl MountCommandSpec {
         for (key, val) in &self.env_set {
             cmd.env(key, val);
         }
+        for (key, secret) in &self.secret_env {
+            cmd.env(key, secret.expose_secret());
+        }
         cmd
     }
 }
@@ -100,11 +102,11 @@ impl MountCommandSpec {
 /// Builds a validated `drive9 mount` command specification for a managed TiDB FS target.
 ///
 /// Security and platform guarantees enforced here:
-/// - Rejects non-`TiDbFs` targets, `api.drive9.ai`, and non-HTTPS non-loopback URLs.
+/// - Requires a validated [`cloudfs_core::TiDbFsTarget`] (regional HTTPS or loopback only).
 /// - Pins the regional server explicitly via `--server` AND isolates `HOME`/`USERPROFILE`
 ///   to `isolated_home_dir` so an existing user `~/.drive9/config` can never override the
 ///   target server or receive Lody's scoped token.
-/// - Passes tokens strictly via [`ENV_DRIVE9_API_KEY`] — never in `args`.
+/// - Passes tokens strictly via [`MountCommandSpec::secret_env`] (`DRIVE9_API_KEY`) — never in `args`.
 /// - Keeps both FUSE (`--supervise-foreground`) and WebDAV (`--foreground`) attached to the
 ///   supervising parent process.
 /// - Rejects `--mode=fuse` on Windows and withholds FUSE-only flags (`--durability`, `--profile`,
@@ -116,13 +118,7 @@ pub fn build_mount_command(
     isolated_home_dir: &Path,
     host_os: HostOs,
 ) -> CloudFsResult<MountCommandSpec> {
-    req.target.validate()?;
-    let VolumeTarget::TiDbFs {
-        ref endpoint,
-        ref root_prefix,
-        ..
-    } = req.target
-    else {
+    let Some(tidbfs) = req.target.as_tidbfs() else {
         return Err(CloudFsError::InvalidTarget {
             reason: "TiDB FS mount requires VolumeTarget::TiDbFs".to_owned(),
         });
@@ -144,7 +140,7 @@ pub fn build_mount_command(
         });
     }
 
-    let server_url = endpoint.as_str().trim_end_matches('/').to_owned();
+    let server_url = tidbfs.endpoint().as_str().trim_end_matches('/').to_owned();
     let (resolved_mode, mode_flag) = resolve_mode(req.requested_mode, host_os)?;
     let mut args = vec![
         "mount".to_owned(),
@@ -155,16 +151,18 @@ pub fn build_mount_command(
 
     if resolved_mode == MountMode::Fuse {
         args.push("--supervise-foreground".to_owned());
-        match req.profile {
+        match &req.profile {
             MountProfile::ImmediateSync => {
                 args.push("--durability=close-sync".to_owned());
             }
-            MountProfile::CodingWorkspace => {
-                let local_root = req.local_overlay_root.as_ref().ok_or_else(|| {
-                    CloudFsError::InvalidArgument {
-                        reason: "CodingWorkspace FUSE mount requires local_overlay_root".to_owned(),
-                    }
-                })?;
+            MountProfile::CodingWorkspace { local_overlay_root } => {
+                let local_root =
+                    local_overlay_root
+                        .as_ref()
+                        .ok_or_else(|| CloudFsError::InvalidArgument {
+                            reason: "CodingWorkspace FUSE mount requires local_overlay_root"
+                                .to_owned(),
+                        })?;
                 if local_root.as_os_str().is_empty() {
                     return Err(CloudFsError::InvalidArgument {
                         reason: "local_overlay_root must not be empty".to_owned(),
@@ -179,29 +177,16 @@ pub fn build_mount_command(
         args.push("--foreground".to_owned());
     }
 
-    let remote_spec = format!(":{}", root_prefix.to_remote_absolute());
+    let remote_spec = format!(":{}", tidbfs.root_prefix().to_remote_absolute());
     args.push(remote_spec);
     args.push(req.mountpoint.to_string_lossy().into_owned());
 
-    let mut env_set = isolated_home_env(isolated_home_dir, host_os);
-    env_set.insert(ENV_DRIVE9_SERVER.to_owned(), server_url);
-    env_set.insert(
-        ENV_DRIVE9_API_KEY.to_owned(),
-        credential.token.expose_secret().to_owned(),
-    );
-
-    let env_remove = STRIPPED_AMBIENT_ENV_KEYS
-        .iter()
-        .map(|k| (*k).to_owned())
-        .collect();
-
-    Ok(MountCommandSpec {
-        program: binary.to_path_buf(),
-        args,
-        env_set,
-        env_remove,
-        resolved_mode,
-    })
+    let mut spec = MountCommandSpec::new(binary, args, isolated_home_dir, host_os, resolved_mode);
+    spec.env_set
+        .insert(ENV_DRIVE9_SERVER.to_owned(), server_url);
+    spec.secret_env
+        .insert(ENV_DRIVE9_API_KEY.to_owned(), credential.token.clone());
+    Ok(spec)
 }
 
 /// Builds a `drive9 mount drain` command specification sharing the mount's isolated home directory.
@@ -213,9 +198,9 @@ pub fn build_drain_command(
     host_os: HostOs,
 ) -> MountCommandSpec {
     let ms = timeout.as_millis().max(1);
-    MountCommandSpec {
-        program: binary.to_path_buf(),
-        args: vec![
+    MountCommandSpec::new(
+        binary,
+        vec![
             "mount".to_owned(),
             "drain".to_owned(),
             "--timeout".to_owned(),
@@ -223,13 +208,10 @@ pub fn build_drain_command(
             "--json".to_owned(),
             mountpoint.to_string_lossy().into_owned(),
         ],
-        env_set: isolated_home_env(isolated_home_dir, host_os),
-        env_remove: STRIPPED_AMBIENT_ENV_KEYS
-            .iter()
-            .map(|k| (*k).to_owned())
-            .collect(),
-        resolved_mode: MountMode::Fuse,
-    }
+        isolated_home_dir,
+        host_os,
+        MountMode::Fuse,
+    )
 }
 
 /// Builds a `drive9 umount` command specification sharing the mount's isolated home directory.
@@ -256,20 +238,17 @@ pub fn build_unmount_command(
     }
     args.push(mountpoint.to_string_lossy().into_owned());
 
-    MountCommandSpec {
-        program: binary.to_path_buf(),
+    MountCommandSpec::new(
+        binary,
         args,
-        env_set: isolated_home_env(isolated_home_dir, host_os),
-        env_remove: STRIPPED_AMBIENT_ENV_KEYS
-            .iter()
-            .map(|k| (*k).to_owned())
-            .collect(),
-        resolved_mode: if drain_before_stop {
+        isolated_home_dir,
+        host_os,
+        if drain_before_stop {
             MountMode::Fuse
         } else {
             MountMode::WebDav
         },
-    }
+    )
 }
 
 fn isolated_home_env(isolated_home_dir: &Path, host_os: HostOs) -> BTreeMap<String, String> {

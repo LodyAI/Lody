@@ -11,7 +11,7 @@ Design intent and boundaries live in
 
 | Crate | Purpose |
 | --- | --- |
-| [`crates/cloudfs-core`](crates/cloudfs-core/Cargo.toml) | Vendor-neutral traits (`FsStore`, `CredentialProvider`, `MountManager`), `VolumeTarget`, `VolumePath`, `VolumeMigrator`, reserved extension seams (`EventWatcher`, `LayerStore`), error taxonomy, and `InMemoryFsStore`. |
+| [`crates/cloudfs-core`](crates/cloudfs-core/Cargo.toml) | Vendor-neutral traits (`FsStore`, `CredentialProvider`, `MountManager`), validated targets (`LocalTarget`, `TiDbFsTarget`, `VolumeTarget`), `VolumePath`, `Revision`, `WriteCondition`, `VolumeMigrator`, error taxonomy, and `test-support` (`InMemoryFsStore`, `StaticCredentialProvider`). |
 | [`crates/cloudfs-local`](crates/cloudfs-local/Cargo.toml) | Pure local filesystem implementation (`LocalFsStore`) and zero-overhead `DirectLocal` passthrough mount (`LocalMountManager`). Zero network dependencies. |
 | [`crates/cloudfs-tidbfs`](crates/cloudfs-tidbfs/Cargo.toml) | Pure Rust HTTP data-plane client (`TiDbFsStore`) targeting regional TiDB Cloud Filesystem endpoints (`https://<region>.drive9.ai`). No OS mount or subprocess dependencies. |
 | [`crates/cloudfs-tidbfs-mount`](crates/cloudfs-tidbfs-mount/Cargo.toml) | CLI-only host mount lifecycle manager (`TiDbFsMountManager`, `CompositeMountManager`) wrapping a managed `drive9` binary with isolated credentials, `drain`, and `unmount`. |

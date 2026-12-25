@@ -7,11 +7,11 @@ use crate::wire::{
 };
 use bytes::BytesMut;
 use cloudfs_core::{
-    ByteStream, CloudFsError, CloudFsResult, VolumePath, WriteOptions, WriteResult,
+    ByteStream, CloudFsError, CloudFsResult, Revision, VolumePath, WriteOptions, WriteResult,
 };
 use futures_util::TryStreamExt;
 use reqwest::Method;
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::json;
 
 const PRESIGN_BATCH_WINDOW: i32 = 8;
@@ -35,28 +35,18 @@ impl TiDbFsStore {
         let init_req = WireUploadInitiateV2Request {
             path: full_path.to_remote_absolute(),
             total_size,
-            expected_revision: opts.expected_revision,
+            expected_revision: opts.condition.to_wire_expected_revision(),
             description: opts.description,
         };
-        let init_body =
-            serde_json::to_vec(&init_req).map_err(|err| CloudFsError::InvalidArgument {
-                reason: format!("serialize upload initiate payload: {err}"),
-            })?;
-
         let init_url = format!("{}/v2/uploads/initiate", self.base_url_str());
-        let resp = self
-            .send_with_auth_retry(Some(rel_path.as_str()), |http, mut headers| {
-                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                http.request(Method::POST, &init_url)
-                    .headers(headers)
-                    .body(init_body.clone())
-            })
+        let plan: WireUploadPlanV2 = self
+            .post_json(
+                Some(rel_path.as_str()),
+                &init_url,
+                &init_req,
+                "upload initiate",
+            )
             .await?;
-
-        let plan: WireUploadPlanV2 =
-            resp.json().await.map_err(|err| CloudFsError::Unavailable {
-                message: format!("decode upload initiate response: {err}"),
-            })?;
 
         let part_size =
             usize::try_from(plan.part_size.max(1)).map_err(|_| CloudFsError::Unavailable {
@@ -86,40 +76,31 @@ impl TiDbFsStore {
         if !opts.tags.is_empty() {
             complete_payload["tags"] = json!(opts.tags);
         }
-        let complete_body =
-            serde_json::to_vec(&complete_payload).map_err(|err| CloudFsError::InvalidArgument {
-                reason: format!("serialize upload complete payload: {err}"),
-            })?;
-
         let complete_url = format!(
             "{}/v2/uploads/{}/complete",
             self.base_url_str(),
             plan.upload_id
         );
-        let resp = match self
-            .send_with_auth_retry(Some(rel_path.as_str()), |http, mut headers| {
-                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                http.request(Method::POST, &complete_url)
-                    .headers(headers)
-                    .body(complete_body.clone())
-            })
+        let body: WireWriteResponse = match self
+            .post_json(
+                Some(rel_path.as_str()),
+                &complete_url,
+                &complete_payload,
+                "upload complete",
+            )
             .await
         {
-            Ok(resp) => resp,
+            Ok(body) => body,
             Err(err) => {
                 self.abort_upload_v2_best_effort(&plan.upload_id).await;
                 return Err(err);
             }
         };
 
-        let body: WireWriteResponse = resp
-            .json()
-            .await
-            .unwrap_or(WireWriteResponse { revision: None });
         Ok(WriteResult {
             path: rel_path.clone(),
             size_bytes,
-            revision: body.revision.unwrap_or(0),
+            revision: body.revision.and_then(Revision::from_i64),
             updated_at_ms: None,
             // Server does not return a server-computed SHA-256 on v2 upload complete.
             sha256: None,
@@ -215,27 +196,18 @@ impl TiDbFsStore {
         end: i32,
     ) -> CloudFsResult<Vec<WirePresignedPart>> {
         let entries: Vec<_> = (start..=end).map(|n| json!({ "part_number": n })).collect();
-        let body = serde_json::to_vec(&json!({ "parts": entries })).map_err(|err| {
-            CloudFsError::InvalidArgument {
-                reason: format!("serialize presign-batch request: {err}"),
-            }
-        })?;
         let url = format!(
             "{}/v2/uploads/{upload_id}/presign-batch",
             self.base_url_str()
         );
-        let resp = self
-            .send_with_auth_retry(Some(rel_path.as_str()), |http, mut headers| {
-                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                http.request(Method::POST, &url)
-                    .headers(headers)
-                    .body(body.clone())
-            })
+        let parsed: WirePresignBatchResponse = self
+            .post_json(
+                Some(rel_path.as_str()),
+                &url,
+                &json!({ "parts": entries }),
+                "presign-batch",
+            )
             .await?;
-        let parsed: WirePresignBatchResponse =
-            resp.json().await.map_err(|err| CloudFsError::Unavailable {
-                message: format!("decode presign-batch response: {err}"),
-            })?;
         Ok(parsed.parts)
     }
 
@@ -245,23 +217,14 @@ impl TiDbFsStore {
         upload_id: &str,
         part_number: i32,
     ) -> CloudFsResult<WirePresignedPart> {
-        let body = serde_json::to_vec(&json!({ "part_number": part_number })).map_err(|err| {
-            CloudFsError::InvalidArgument {
-                reason: format!("serialize presign request: {err}"),
-            }
-        })?;
         let url = format!("{}/v2/uploads/{upload_id}/presign", self.base_url_str());
-        let resp = self
-            .send_with_auth_retry(Some(rel_path.as_str()), |http, mut headers| {
-                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                http.request(Method::POST, &url)
-                    .headers(headers)
-                    .body(body.clone())
-            })
-            .await?;
-        resp.json().await.map_err(|err| CloudFsError::Unavailable {
-            message: format!("decode presign response: {err}"),
-        })
+        self.post_json(
+            Some(rel_path.as_str()),
+            &url,
+            &json!({ "part_number": part_number }),
+            "presign",
+        )
+        .await
     }
 
     async fn put_presigned_part_v2(

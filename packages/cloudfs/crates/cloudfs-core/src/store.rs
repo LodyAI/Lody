@@ -1,17 +1,127 @@
-//! Data-plane filesystem trait (`FsStore`), batch extension (`BatchStore`), and models.
+//! Data-plane filesystem trait (`FsStore`), CAS revision types, and shared stream/walk helpers.
 
-use crate::error::CloudFsResult;
+use crate::error::{CloudFsError, CloudFsResult};
 use crate::path::VolumePath;
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_core::Stream;
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 
 /// Asynchronous stream of byte chunks returned by streaming reads and accepted by streaming writes.
 pub type ByteStream = Pin<Box<dyn Stream<Item = CloudFsResult<Bytes>> + Send>>;
+
+/// Monotonic positive file revision (`>= 1`).
+///
+/// Using [`NonZeroU64`] prevents callers or backends from confusing "missing/create-only"
+/// (`0`) with a real persisted file revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Revision(NonZeroU64);
+
+impl Revision {
+    /// Revision `1`, assigned to newly created files.
+    pub const INITIAL: Self = Self(NonZeroU64::MIN);
+
+    /// Wraps a positive `u64`, returning `None` for `0`.
+    pub const fn new(value: u64) -> Option<Self> {
+        match NonZeroU64::new(value) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    /// Parses a positive signed wire revision (`>= 1`), rejecting `<= 0`.
+    pub fn from_i64(value: i64) -> Option<Self> {
+        u64::try_from(value).ok().and_then(Self::new)
+    }
+
+    /// Returns the underlying positive revision value.
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+
+    /// Returns the revision as a signed `i64` for wire headers / error payloads.
+    pub fn as_i64(self) -> i64 {
+        i64::try_from(self.0.get()).unwrap_or(i64::MAX)
+    }
+
+    /// Returns the next monotonic revision (`self + 1`).
+    pub fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+impl fmt::Display for Revision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Compare-and-swap write precondition eliminating magic `0` / negative integer meanings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum WriteCondition {
+    /// Overwrite or create unconditionally.
+    #[default]
+    Unconditional,
+    /// Create only; fail with [`CloudFsError::RevisionConflict`] if the file already exists.
+    CreateOnly,
+    /// Update only if the persisted file revision equals the given [`Revision`].
+    IfRevision(Revision),
+}
+
+impl WriteCondition {
+    /// Evaluates this precondition against `current` and returns the next revision on success.
+    pub fn evaluate(
+        &self,
+        path: &VolumePath,
+        current: Option<Revision>,
+    ) -> CloudFsResult<Revision> {
+        match (*self, current) {
+            (Self::Unconditional, None) => Ok(Revision::INITIAL),
+            (Self::Unconditional, Some(cur)) => Ok(cur.next()),
+            (Self::CreateOnly, None) => Ok(Revision::INITIAL),
+            (Self::CreateOnly, Some(actual)) => Err(CloudFsError::RevisionConflict {
+                path: path.to_string(),
+                expected: Some(0),
+                actual: Some(actual.as_i64()),
+                message: "file already exists".to_owned(),
+            }),
+            (Self::IfRevision(expected), Some(actual)) if actual == expected => Ok(actual.next()),
+            (Self::IfRevision(expected), actual) => Err(CloudFsError::RevisionConflict {
+                path: path.to_string(),
+                expected: Some(expected.as_i64()),
+                actual: actual.map(Revision::as_i64),
+                message: "expected revision does not match current revision".to_owned(),
+            }),
+        }
+    }
+
+    /// Encodes the condition for Drive9 wire headers (`None` for unconditional, `Some(0)` for create-only).
+    pub fn to_wire_expected_revision(self) -> Option<i64> {
+        match self {
+            Self::Unconditional => None,
+            Self::CreateOnly => Some(0),
+            Self::IfRevision(rev) => Some(rev.as_i64()),
+        }
+    }
+}
+
+/// Rejects the empty volume root path for operations that strictly target a file or child entry.
+pub fn ensure_non_root(path: &VolumePath, operation: &str) -> CloudFsResult<()> {
+    if path.is_root() {
+        return Err(CloudFsError::InvalidPath {
+            path: String::new(),
+            reason: format!("cannot {operation} at volume root"),
+        });
+    }
+    Ok(())
+}
 
 /// Distinguishes regular files from directories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -29,7 +139,7 @@ pub struct FileStat {
     pub size_bytes: u64,
     /// Server- or store-assigned monotonic revision when known (`None` for directories or
     /// when a remote `GET` response omits revision headers).
-    pub revision: Option<i64>,
+    pub revision: Option<Revision>,
     pub updated_at_ms: Option<i64>,
     pub sha256: Option<String>,
     pub tags: BTreeMap<String, String>,
@@ -42,7 +152,7 @@ pub struct FileEntry {
     pub path: VolumePath,
     pub kind: FileKind,
     pub size_bytes: u64,
-    pub revision: Option<i64>,
+    pub revision: Option<Revision>,
     pub updated_at_ms: Option<i64>,
 }
 
@@ -56,11 +166,8 @@ pub struct FileContent {
 /// Write options supporting CAS concurrency control and structured metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WriteOptions {
-    /// Compare-and-swap precondition:
-    /// - `None`: unconditional overwrite.
-    /// - `Some(0)`: create-only; fails with conflict if the file already exists.
-    /// - `Some(rev)` (`rev > 0`): update only if current revision equals `rev`.
-    pub expected_revision: Option<i64>,
+    /// Optimistic compare-and-swap precondition.
+    pub condition: WriteCondition,
     /// Optional key-value tags stored on the file.
     pub tags: BTreeMap<String, String>,
     /// Optional human- or agent-readable description stored on the file.
@@ -73,18 +180,18 @@ impl WriteOptions {
         Self::default()
     }
 
-    /// Create-only write (`expected_revision = Some(0)`).
+    /// Create-only write (fails if the target path already exists).
     pub fn create_only() -> Self {
         Self {
-            expected_revision: Some(0),
+            condition: WriteCondition::CreateOnly,
             ..Self::default()
         }
     }
 
     /// Optimistic compare-and-swap write requiring `revision`.
-    pub fn if_revision(revision: i64) -> Self {
+    pub fn if_revision(revision: Revision) -> Self {
         Self {
-            expected_revision: Some(revision),
+            condition: WriteCondition::IfRevision(revision),
             ..Self::default()
         }
     }
@@ -107,7 +214,8 @@ impl WriteOptions {
 pub struct WriteResult {
     pub path: VolumePath,
     pub size_bytes: u64,
-    pub revision: i64,
+    /// Server- or store-assigned revision (`None` when the backend omits revision on write).
+    pub revision: Option<Revision>,
     pub updated_at_ms: Option<i64>,
     /// Target-verified SHA-256 digest when confirmed by the storage backend itself
     /// (`None` when the remote protocol does not echo a server-computed digest).
@@ -141,17 +249,6 @@ pub struct FindQuery {
     pub max_size_bytes: Option<u64>,
 }
 
-/// Declared feature capabilities of a concrete [`FsStore`] implementation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct StoreCapabilities {
-    pub semantic_search: bool,
-    pub structured_find: bool,
-    pub batch_ops: bool,
-    pub cas_revisions: bool,
-    pub tags_and_descriptions: bool,
-    pub streaming_uploads: bool,
-}
-
 /// Uniform data-plane contract implemented by both pure local and TiDB FS backends.
 ///
 /// Every path passed to an `FsStore` is relative to that store's root (local
@@ -159,9 +256,6 @@ pub struct StoreCapabilities {
 /// root containment and never access paths outside their root.
 #[async_trait]
 pub trait FsStore: Send + Sync {
-    /// Reports the feature capabilities supported by this store backend.
-    fn capabilities(&self) -> StoreCapabilities;
-
     /// Returns metadata for a single file or directory.
     async fn stat(&self, path: &VolumePath) -> CloudFsResult<FileStat>;
 
@@ -216,7 +310,7 @@ pub trait FsStore: Send + Sync {
     async fn delete(
         &self,
         path: &VolumePath,
-        expected_revision: Option<i64>,
+        expected_revision: Option<Revision>,
     ) -> CloudFsResult<bool>;
 
     /// Recursively removes a file or directory subtree.
@@ -229,57 +323,35 @@ pub trait FsStore: Send + Sync {
     async fn find(&self, query: FindQuery) -> CloudFsResult<Vec<FileEntry>>;
 }
 
-/// Per-item stat result returned by [`BatchStore::batch_stat`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BatchStatItem {
-    pub path: VolumePath,
-    pub status: u16,
-    pub stat: Option<FileStat>,
-    pub error: Option<String>,
-}
-
-/// Per-item small-file read result returned by [`BatchStore::batch_read_small`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BatchReadItem {
-    pub path: VolumePath,
-    pub status: u16,
-    pub bytes: Option<Bytes>,
-    pub revision: Option<i64>,
-    pub error: Option<String>,
-}
-
-/// Per-item write request passed to [`BatchStore::batch_write`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BatchWriteItem {
-    pub path: VolumePath,
-    pub data: Bytes,
-    pub expected_revision: Option<i64>,
-}
-
-/// Per-item write result returned by [`BatchStore::batch_write`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BatchWriteResult {
-    pub path: VolumePath,
-    pub status: u16,
-    pub revision: Option<i64>,
-    pub error: Option<String>,
-}
-
-/// Optional high-throughput batch extension trait for WAN-backed stores (e.g. TiDB FS).
-#[async_trait]
-pub trait BatchStore: FsStore {
-    /// Stats multiple paths in one round-trip.
-    async fn batch_stat(&self, paths: &[VolumePath]) -> CloudFsResult<Vec<BatchStatItem>>;
-
-    /// Reads multiple small files in one round-trip.
-    async fn batch_read_small(
-        &self,
-        paths: &[VolumePath],
-        max_bytes: Option<u64>,
-    ) -> CloudFsResult<Vec<BatchReadItem>>;
-
-    /// Writes multiple small files in one round-trip.
-    async fn batch_write(&self, items: &[BatchWriteItem]) -> CloudFsResult<Vec<BatchWriteResult>>;
+/// Collects a sized [`ByteStream`] into [`Bytes`], aborting immediately if the stream
+/// yields more than `expected_size` bytes so misbehaving streams cannot exhaust memory.
+pub async fn collect_sized_stream(
+    mut stream: ByteStream,
+    expected_size: u64,
+    path: &VolumePath,
+) -> CloudFsResult<Bytes> {
+    let cap = usize::try_from(expected_size.min(1024 * 1024)).unwrap_or(1024 * 1024);
+    let mut buf = BytesMut::with_capacity(cap);
+    while let Some(chunk) = stream.try_next().await? {
+        let next_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
+        if next_len > expected_size {
+            return Err(CloudFsError::InvalidArgument {
+                reason: format!(
+                    "stream size exceeded declared {expected_size} bytes on `{path}` (received at least {next_len})"
+                ),
+            });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    if buf.len() as u64 != expected_size {
+        return Err(CloudFsError::InvalidArgument {
+            reason: format!(
+                "stream size mismatch on `{path}`: expected {expected_size}, received {}",
+                buf.len()
+            ),
+        });
+    }
+    Ok(buf.freeze())
 }
 
 /// Computes the lowercase hex SHA-256 digest of `bytes`.

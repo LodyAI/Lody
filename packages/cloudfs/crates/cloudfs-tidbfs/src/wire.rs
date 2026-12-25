@@ -1,7 +1,7 @@
 //! Drive9 / TiDB Cloud Filesystem HTTP wire encoding, DTOs, and error classification.
 
 use base64::Engine as _;
-use cloudfs_core::{CloudFsError, CloudFsResult, VolumePath};
+use cloudfs_core::{CloudFsError, CloudFsResult, Revision, VolumePath};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -152,11 +152,12 @@ pub(crate) fn classify_status_and_body(
     }
 }
 
-pub(crate) fn parse_header_i64(headers: &HeaderMap, name: &str) -> Option<i64> {
+pub(crate) fn parse_header_revision(headers: &HeaderMap, name: &str) -> Option<Revision> {
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<i64>().ok())
+        .and_then(Revision::from_i64)
 }
 
 pub(crate) fn parse_header_u64(headers: &HeaderMap, name: &str) -> Option<u64> {
@@ -173,21 +174,22 @@ pub(crate) fn parse_header_bool(headers: &HeaderMap, name: &str) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("true") || s == "1")
 }
 
-/// Parses an RFC 3339 or numeric epoch millisecond/second timestamp into milliseconds.
+/// Normalizes a Drive9 epoch timestamp (seconds or milliseconds) into epoch milliseconds.
+pub(crate) fn normalize_epoch_ms(raw: i64) -> i64 {
+    if raw.abs() < 10_000_000_000 {
+        raw.saturating_mul(1000)
+    } else {
+        raw
+    }
+}
+
+/// Parses a numeric epoch millisecond/second header value into milliseconds.
 pub(crate) fn parse_mtime_ms(raw: Option<&str>) -> Option<i64> {
     let raw = raw?.trim();
     if raw.is_empty() {
         return None;
     }
-    if let Ok(num) = raw.parse::<i64>() {
-        // Drive9 `FileInfo.mtime` may be seconds (10 digits) or milliseconds (13 digits).
-        return Some(if num.abs() < 10_000_000_000 {
-            num.saturating_mul(1000)
-        } else {
-            num
-        });
-    }
-    None
+    raw.parse::<i64>().ok().map(normalize_epoch_ms)
 }
 
 /// Parses a remote absolute Drive9 path back into a [`VolumePath`] relative to `root_prefix`.
@@ -236,80 +238,6 @@ pub(crate) struct WireSearchItem {
     pub size_bytes: i64,
     pub score: Option<f64>,
     pub snippet: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct WireBatchStatRequest {
-    pub paths: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct WireBatchStatResponse {
-    #[serde(default)]
-    pub results: Vec<WireBatchStatEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct WireBatchStatEntry {
-    pub path: String,
-    pub status: u16,
-    #[serde(rename = "isDir", default)]
-    pub is_dir: bool,
-    #[serde(default)]
-    pub size: i64,
-    pub revision: Option<i64>,
-    pub mtime: Option<i64>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct WireBatchReadSmallRequest {
-    pub paths: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_bytes: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct WireBatchReadSmallResponse {
-    #[serde(default)]
-    pub results: Vec<WireBatchReadSmallEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct WireBatchReadSmallEntry {
-    pub path: String,
-    pub status: u16,
-    pub data: Option<String>,
-    #[serde(default)]
-    pub size: i64,
-    pub revision: Option<i64>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct WireBatchWriteRequest {
-    pub items: Vec<WireBatchWriteEntry>,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct WireBatchWriteEntry {
-    pub path: String,
-    pub data: String,
-    pub expected_revision: i64,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct WireBatchWriteResponse {
-    #[serde(default)]
-    pub results: Vec<WireBatchWriteResultEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct WireBatchWriteResultEntry {
-    pub path: String,
-    pub status: u16,
-    pub revision: Option<i64>,
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

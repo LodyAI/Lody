@@ -3,13 +3,13 @@
 use async_trait::async_trait;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
 use cloudfs_core::{
-    AccessMode, BatchStore, BatchWriteItem, CloudFsError, CloudFsResult, CredentialProvider,
-    FindQuery, FsCredential, FsStore, SearchQuery, SecretString, StaticCredentialProvider,
-    VolumePath, VolumeTarget, WriteOptions,
+    AccessMode, CloudFsError, CloudFsResult, CredentialProvider, FindQuery, FsCredential, FsStore,
+    Revision, SearchQuery, SecretString, StaticCredentialProvider, VolumePath, VolumeTarget,
+    WriteOptions,
 };
 use cloudfs_tidbfs::{TiDbFsConfig, TiDbFsStore};
 use futures_util::stream;
@@ -63,7 +63,10 @@ async fn spawn_test_server(router: Router) -> Url {
 }
 
 #[tokio::test]
-async fn auth_refreshes_at_most_once_on_401_and_never_loops() {
+async fn auth_refreshes_at_most_once_on_401_including_across_remove_all_retries() {
+    let remove_calls = Arc::new(AtomicUsize::new(0));
+    let remove_calls_h = Arc::clone(&remove_calls);
+
     let router = Router::new().route(
         "/v1/fs/{*path}",
         get(|headers: HeaderMap| async move {
@@ -75,6 +78,32 @@ async fn auth_refreshes_at_most_once_on_401_and_never_loops() {
                 (StatusCode::OK, Bytes::from_static(b"ok"))
             } else {
                 (StatusCode::UNAUTHORIZED, Bytes::from_static(b"expired"))
+            }
+        })
+        .delete(move |headers: HeaderMap| {
+            let calls = Arc::clone(&remove_calls_h);
+            async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                match n {
+                    // 1st attempt: 401 -> triggers single refresh
+                    0 => (StatusCode::UNAUTHORIZED, [("retry-after", "0")], "expired"),
+                    // 2nd attempt (refreshed): 503 with Retry-After: 0
+                    1 if auth == "Bearer valid-refreshed-token" => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [("retry-after", "0")],
+                        "busy",
+                    ),
+                    // 3rd attempt (after 503 retry): 401 again -> must NOT refresh a second time!
+                    _ => (
+                        StatusCode::UNAUTHORIZED,
+                        [("retry-after", "0")],
+                        "still-401",
+                    ),
+                }
             }
         }),
     );
@@ -101,8 +130,8 @@ async fn auth_refreshes_at_most_once_on_401_and_never_loops() {
         refreshes: AtomicUsize::new(0),
         fresh_token: "still-invalid-token".to_owned(),
     });
-    let cfg2 =
-        TiDbFsConfig::from_regional("local-test", endpoint, VolumePath::root()).expect("config");
+    let cfg2 = TiDbFsConfig::from_regional("local-test", endpoint.clone(), VolumePath::root())
+        .expect("config");
     let store2 = TiDbFsStore::new(
         cfg2,
         Arc::clone(&provider_bad) as Arc<dyn CredentialProvider>,
@@ -114,6 +143,25 @@ async fn auth_refreshes_at_most_once_on_401_and_never_loops() {
         .expect_err("must fail closed after one refresh");
     assert!(matches!(err, CloudFsError::TokenExpired { .. }));
     assert_eq!(provider_bad.refreshes.load(Ordering::SeqCst), 1);
+
+    // Case 3: remove_all across 401 -> 503 -> 401 must still refresh at most once.
+    let provider_remove = Arc::new(CountingRefreshProvider {
+        refreshes: AtomicUsize::new(0),
+        fresh_token: "valid-refreshed-token".to_owned(),
+    });
+    let cfg3 =
+        TiDbFsConfig::from_regional("local-test", endpoint, VolumePath::root()).expect("config");
+    let store3 = TiDbFsStore::new(
+        cfg3,
+        Arc::clone(&provider_remove) as Arc<dyn CredentialProvider>,
+    )
+    .expect("store");
+    let err3 = store3
+        .remove_all(&VolumePath::parse("tree").expect("path"))
+        .await
+        .expect_err("second 401 after 503 retry must fail closed without second refresh");
+    assert!(matches!(err3, CloudFsError::TokenExpired { .. }));
+    assert_eq!(provider_remove.refreshes.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -179,7 +227,7 @@ async fn prefix_containment_and_error_classification() {
         .write(
             &VolumePath::parse("cas.md").expect("path"),
             Bytes::from_static(b"x"),
-            WriteOptions::if_revision(3),
+            WriteOptions::if_revision(Revision::new(3).expect("non-zero")),
         )
         .await
         .expect_err("cas");
@@ -270,57 +318,21 @@ struct WireParityState {
     saw_rename_query: Arc<AtomicBool>,
     saw_copy_query: Arc<AtomicBool>,
     saw_find_size_params: Arc<AtomicBool>,
-    saw_batch_write_data_field: Arc<AtomicBool>,
     saw_v2_initiate_description: Arc<AtomicBool>,
+    saw_202_fallback_complete: Arc<AtomicBool>,
+    part_put_url: Arc<tokio::sync::RwLock<String>>,
 }
 
 #[tokio::test]
-async fn tidbfs_wire_protocol_and_presigned_url_redaction() {
+async fn tidbfs_wire_protocol_202_fallback_and_presigned_url_redaction() {
     let state = WireParityState::default();
 
     let router = Router::new()
         .route(
-            "/v1/fs:batch-stat",
-            post(|| async {
-                Json(json!({
-                    "results": [
-                        { "path": "/a.md", "status": 200, "size": 5, "revision": 3 },
-                        { "path": "/missing.md", "status": 404, "error": "not found" }
-                    ]
-                }))
-            }),
-        )
-        .route(
-            "/v1/fs:batch-read-small",
-            post(|| async {
-                Json(json!({
-                    "results": [
-                        { "path": "/a.md", "status": 200, "data": "aGVsbG8=", "size": 5, "revision": 2 },
-                        { "path": "/empty.md", "status": 200, "size": 0, "revision": 1 }
-                    ]
-                }))
-            }),
-        )
-        .route(
-            "/v1/fs:batch-write",
-            post(|State(st): State<WireParityState>, Json(body): Json<Value>| async move {
-                let first = &body["items"][0];
-                if first.get("data").and_then(Value::as_str) == Some("aGVsbG8=")
-                    && first.get("content_base64").is_none()
-                {
-                    st.saw_batch_write_data_field.store(true, Ordering::SeqCst);
-                }
-                Json(json!({
-                    "results": [
-                        { "path": "/a.md", "status": 200, "revision": 4 }
-                    ]
-                }))
-            }),
-        )
-        .route(
             "/v1/fs/",
             get(
-                |State(st): State<WireParityState>, Query(params): Query<HashMap<String, String>>| async move {
+                |State(st): State<WireParityState>,
+                 Query(params): Query<HashMap<String, String>>| async move {
                     if params.contains_key("find") {
                         if params.get("minsize").map(String::as_str) == Some("10")
                             && params.get("maxsize").map(String::as_str) == Some("99")
@@ -340,29 +352,66 @@ async fn tidbfs_wire_protocol_and_presigned_url_redaction() {
         )
         .route(
             "/v1/fs/{*path}",
-            get(|| async { (StatusCode::OK, Bytes::from_static(b"plain")) }).post(
-                |State(st): State<WireParityState>, Query(params): Query<HashMap<String, String>>| async move {
-                    if params.contains_key("rename") {
-                        st.saw_rename_query.store(true, Ordering::SeqCst);
+            get(|| async { (StatusCode::OK, Bytes::from_static(b"plain")) })
+                .put(|| async {
+                    // Server has a lower inline threshold than the client -> responds 202 Accepted.
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(json!({ "status": "multipart_required" })),
+                    )
+                })
+                .post(
+                    |State(st): State<WireParityState>,
+                     Query(params): Query<HashMap<String, String>>| async move {
+                        if params.contains_key("rename") {
+                            st.saw_rename_query.store(true, Ordering::SeqCst);
+                        }
+                        if params.contains_key("copy") {
+                            st.saw_copy_query.store(true, Ordering::SeqCst);
+                        }
+                        StatusCode::OK
+                    },
+                )
+                .delete(|| async { StatusCode::OK }),
+        )
+        .route(
+            "/v2/uploads/initiate",
+            post(
+                |State(st): State<WireParityState>, Json(body): Json<Value>| async move {
+                    if body.get("description").and_then(Value::as_str) == Some("artifact desc") {
+                        st.saw_v2_initiate_description.store(true, Ordering::SeqCst);
+                        return Json(json!({
+                            "upload_id": "up_redact",
+                            "part_size": 4,
+                            "total_parts": 1
+                        }));
                     }
-                    if params.contains_key("copy") {
-                        st.saw_copy_query.store(true, Ordering::SeqCst);
-                    }
-                    StatusCode::OK
+                    Json(json!({
+                        "upload_id": "up_202",
+                        "part_size": 2,
+                        "total_parts": 1
+                    }))
                 },
             ),
         )
         .route(
-            "/v2/uploads/initiate",
-            post(|State(st): State<WireParityState>, Json(body): Json<Value>| async move {
-                if body.get("description").and_then(Value::as_str) == Some("artifact desc") {
-                    st.saw_v2_initiate_description.store(true, Ordering::SeqCst);
-                }
+            "/v2/uploads/up_202/presign-batch",
+            post(|State(st): State<WireParityState>| async move {
+                let url = st.part_put_url.read().await.clone();
                 Json(json!({
-                    "upload_id": "up_redact",
-                    "part_size": 4,
-                    "total_parts": 1
+                    "parts": [{ "number": 1, "url": url, "size": 2 }]
                 }))
+            }),
+        )
+        .route(
+            "/mock-s3/part-202",
+            put(|| async { (StatusCode::OK, [("etag", "\"etag-202\"")], "") }),
+        )
+        .route(
+            "/v2/uploads/up_202/complete",
+            post(|State(st): State<WireParityState>| async move {
+                st.saw_202_fallback_complete.store(true, Ordering::SeqCst);
+                Json(json!({ "revision": 11 }))
             }),
         )
         .route(
@@ -378,49 +427,23 @@ async fn tidbfs_wire_protocol_and_presigned_url_redaction() {
                 }))
             }),
         )
-        .route("/v2/uploads/up_redact/abort", post(|| async { StatusCode::OK }))
+        .route(
+            "/v2/uploads/up_redact/abort",
+            post(|| async { StatusCode::OK }),
+        )
+        .route("/v1/fs/dummy-delete", delete(|| async { StatusCode::OK }))
         .with_state(state.clone());
 
     let endpoint = spawn_test_server(router).await;
+    *state.part_put_url.write().await = format!("{endpoint}mock-s3/part-202");
+
     let cfg = TiDbFsConfig::from_regional("local-test", endpoint, VolumePath::root())
         .expect("config")
         .with_inline_threshold_bytes(4);
     let store =
         TiDbFsStore::new(cfg, Arc::new(StaticCredentialProvider::new("tok"))).expect("store");
 
-    // 1. BatchStore upstream wire fields (`status` and `data`, including 0-byte omitted `data`).
-    let a = VolumePath::parse("a.md").expect("valid");
-    let missing = VolumePath::parse("missing.md").expect("valid");
-    let empty = VolumePath::parse("empty.md").expect("valid");
-
-    let stats = store
-        .batch_stat(&[a.clone(), missing])
-        .await
-        .expect("batch_stat");
-    assert_eq!(stats[0].status, 200);
-    assert_eq!(stats[0].stat.as_ref().and_then(|s| s.revision), Some(3));
-    assert_eq!(stats[1].status, 404);
-    assert!(stats[1].stat.is_none());
-
-    let reads = store
-        .batch_read_small(&[a.clone(), empty], None)
-        .await
-        .expect("batch_read_small");
-    assert_eq!(reads[0].bytes, Some(Bytes::from_static(b"hello")));
-    assert_eq!(reads[1].bytes, Some(Bytes::new()));
-
-    let writes = store
-        .batch_write(&[BatchWriteItem {
-            path: a.clone(),
-            data: Bytes::from_static(b"hello"),
-            expected_revision: None,
-        }])
-        .await
-        .expect("batch_write");
-    assert_eq!(writes[0].status, 200);
-    assert!(state.saw_batch_write_data_field.load(Ordering::SeqCst));
-
-    // 2. Search/Find raw JSON array + minsize/maxsize params.
+    // 1. Search/Find raw JSON array + minsize/maxsize params.
     let hits = store
         .search(SearchQuery {
             query: "matched".to_owned(),
@@ -443,7 +466,8 @@ async fn tidbfs_wire_protocol_and_presigned_url_redaction() {
     assert_eq!(found.len(), 1);
     assert!(state.saw_find_size_params.load(Ordering::SeqCst));
 
-    // 3. Rename/copy query flags & GET missing X-Dat9-Revision -> None (never 0).
+    // 2. Rename/copy query flags & GET missing X-Dat9-Revision -> None (never 0).
+    let a = VolumePath::parse("a.md").expect("valid");
     store
         .rename(&a, &VolumePath::parse("b.md").expect("valid"), true)
         .await
@@ -457,6 +481,19 @@ async fn tidbfs_wire_protocol_and_presigned_url_redaction() {
 
     let read_no_rev = store.read(&a).await.expect("read");
     assert_eq!(read_no_rev.stat.revision, None);
+
+    // 3. Inline PUT receiving 202 Accepted transparently falls back to /v2/uploads/* instead
+    //    of reporting a fake revision 0 success.
+    let fallback_res = store
+        .write(
+            &VolumePath::parse("small-202.bin").expect("valid"),
+            Bytes::from_static(b"hi"),
+            WriteOptions::unconditional(),
+        )
+        .await
+        .expect("202 inline PUT must fall back to v2 multipart upload");
+    assert!(state.saw_202_fallback_complete.load(Ordering::SeqCst));
+    assert_eq!(fallback_res.revision, Revision::new(11));
 
     // 4. `write()` at the exact threshold (`size == inline_threshold_bytes == 4`) routes to
     //    /v2/uploads/initiate (matching Drive9 `IsLargeFile`), sends `description`, and redacts

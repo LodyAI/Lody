@@ -6,7 +6,7 @@
 //! `cloudfs-core` and `cloudfs-local`.
 
 pub mod mount;
-pub mod revisions;
+mod revisions;
 pub mod store;
 
 pub use mount::LocalMountManager;

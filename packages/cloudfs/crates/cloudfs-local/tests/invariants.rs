@@ -87,7 +87,7 @@ async fn local_store_cas_create_only_and_external_edit_invalidation() {
 
     let stat = store.stat(&path).await.expect("stat");
     let rev = stat.revision.expect("regular file has revision");
-    assert!(rev >= 1);
+    assert!(rev.get() >= 1);
 
     let updated = store
         .write(
@@ -97,6 +97,7 @@ async fn local_store_cas_create_only_and_external_edit_invalidation() {
         )
         .await
         .expect("matching CAS succeeds");
+    let updated_rev = updated.revision.expect("local write returns revision");
 
     // Out-of-band external disk edit invalidates the recorded revision.
     std::fs::write(dir.path().join("MEMORY.md"), b"external-edit").expect("external write");
@@ -104,7 +105,7 @@ async fn local_store_cas_create_only_and_external_edit_invalidation() {
         .write(
             &path,
             Bytes::from_static(b"stale-overwrite"),
-            WriteOptions::if_revision(updated.revision),
+            WriteOptions::if_revision(updated_rev),
         )
         .await
         .expect_err("stale CAS after external edit must fail closed");
