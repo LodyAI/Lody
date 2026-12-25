@@ -70,6 +70,7 @@ describe('message-schemas machine ACP capabilities refresh', () => {
         ],
         availableCommands: [{ name: 'help', futureCommandField: true }],
         systemPrompt: true,
+        futureCapabilityField: true,
         fetchedAt: 1_700_000_000_000,
       },
     });
@@ -77,7 +78,8 @@ describe('message-schemas machine ACP capabilities refresh', () => {
     expect(parsed.success).toBe(true);
     if (parsed.success) {
       expect(parsed.data).not.toHaveProperty('futureResponseField');
-      expect(parsed.data.capability).not.toHaveProperty('systemPrompt');
+      expect(parsed.data.capability).toHaveProperty('systemPrompt', true);
+      expect(parsed.data.capability).not.toHaveProperty('futureCapabilityField');
       expect(parsed.data.capability?.modes[0]).toEqual({ id: 'agent', name: 'Agent' });
       expect(parsed.data.capability?.models[0]).toEqual({ modelId: 'gpt-5', name: 'GPT-5' });
       expect(parsed.data.capability?.configOptions?.[0]?.options[0]).toEqual({

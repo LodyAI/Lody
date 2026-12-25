@@ -27,7 +27,7 @@ PR: https://github.com/LodyAI/Lody/pull/1065
 ## 所有权与终止
 
 NodeProcess 是同步 OS 边界，通过 Context.Service 和 Layer.effect 提供。spawn 同一步挂好监听器，
-Deferred 分别记录启动、退出、stdio 关闭与输出溢出。spawnScoped 通过 acquireRelease 管理资源，
+Deferred 分别记录启动、退出、stdio 关闭与输出溢出。ProcessSpawnerLive 通过 acquireRelease 管理资源，spawnProcess 把进程绑定到调用方的 Scope，
 shared 门面给尚未迁移的 Promise 调用方使用；CLI 的组合模块只提供日志和服务，不执行程序。
 
 ProcessTree 区分发信号与整棵树是否存活。POSIX 进程组在首进程退出后继续跟踪，cgroup 容器保留

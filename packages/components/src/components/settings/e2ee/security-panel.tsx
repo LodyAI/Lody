@@ -197,7 +197,7 @@ function Glyph(props: { children: ReactNode; tone?: 'secure' | 'attention' }) {
 type ErrorAction = 'retry' | 'settings' | 'authorize';
 /** One card per failure: a conclusion, the reason with what is still safe, and the one
  * next step that does something. Restart and operator work have no button here. */
-function errorCard(error: unknown): { kind: string; action?: ErrorAction } {
+export function errorCard(error: unknown): { kind: string; action?: ErrorAction } {
   const cause = typeof error === 'string' ? new Error(error) : error;
   const code = requestFailureCode(cause);
   if (e2eeAccessLoss(cause) || code === 'e2ee_device_revoked' || code === 'e2ee_member_removed')
@@ -418,8 +418,9 @@ export function E2eeSecurityPanel({
   );
 }
 
-/** The first card of Settings > Encryption: what is protected, the workspace key, and
- * waiting join requests. The key row always answers whether a replacement is due. */
+/** The first card of Settings > Encryption: what is protected, and what needs a decision
+ * now. The workspace key appears only when a replacement is due; while it is current there
+ * is nothing to do with it, so it is not shown. */
 export function E2eeEncryptionStatus({
   state,
   busy,
@@ -431,7 +432,6 @@ export function E2eeEncryptionStatus({
 }: PanelState & { onUpdate: () => void; onReview: () => void } & ErrorSteps) {
   const { t } = useTranslation();
   const error = effectiveError(state, actionError);
-  const needsUpdate = state?.rotationRequired || state?.updatePending;
   return (
     <CompactSection>
       <CompactRow
@@ -443,17 +443,6 @@ export function E2eeEncryptionStatus({
         label={t('e2ee.security.current')}
         helper={t('e2ee.security.aboutHelp')}
       />
-      {state && !needsUpdate && (
-        <CompactRow
-          leading={
-            <Glyph>
-              <KeyRound size={16} />
-            </Glyph>
-          }
-          label={t('e2ee.security.key')}
-          helper={t('e2ee.security.keyCurrent')}
-        />
-      )}
       <E2eeAttentionRows
         state={state}
         busy={busy}
@@ -566,11 +555,9 @@ export function E2eeDevicesPanel({
     setTypedWorkspaceName('');
   };
   const run = (action: () => void | Promise<void>) => {
+    closeConfirm();
     setRevoking(true);
-    void Promise.resolve(action()).finally(() => {
-      setRevoking(false);
-      closeConfirm();
-    });
+    void Promise.resolve(action()).finally(() => setRevoking(false));
   };
   return (
     <div {...stylex.props(styles.panel)}>
@@ -696,7 +683,7 @@ export function E2eeDevicesPanel({
       <Dialog.Root
         open={confirmKey !== null}
         onOpenChange={(open) => {
-          if (!open && !updating) closeConfirm();
+          if (!open) closeConfirm();
         }}
       >
         <Dialog.Content
@@ -766,7 +753,7 @@ export function E2eeDevicesPanel({
             </Alert.Root>
           )}
           <Dialog.Footer>
-            <Button variant="ghost" disabled={updating} onClick={closeConfirm}>
+            <Button variant="ghost" onClick={closeConfirm}>
               {t('common.cancel')}
             </Button>
             {lastPersonalWithoutRecovery && !confirmingIrreversible ? (

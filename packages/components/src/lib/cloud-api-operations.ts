@@ -696,6 +696,12 @@ export const cloudOperations = {
     getBillingInvoice: action<ConvexApi['billing']['getBillingInvoice']>(
       'billing:getBillingInvoice'
     ),
+    cancelBillingInvoice: action<ConvexApi['billing']['cancelBillingInvoice']>(
+      'billing:cancelBillingInvoice'
+    ),
+    cancelOpenCheckoutSession: action<ConvexApi['billing']['cancelOpenCheckoutSession']>(
+      'billing:cancelOpenCheckoutSession'
+    ),
     cancelPendingSeatInvoice: action<ConvexApi['billing']['cancelPendingSeatInvoice']>(
       'billing:cancelPendingSeatInvoice'
     ),

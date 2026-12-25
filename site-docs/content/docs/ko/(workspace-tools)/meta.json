@@ -1,0 +1,16 @@
+{
+  "title": "워크스페이스 및 도구",
+  "pages": [
+    "slash-commands",
+    "prompt-shortcuts",
+    "mention",
+    "diff-viewer",
+    "preview",
+    "file-list",
+    "file-attachments",
+    "genui",
+    "terminal",
+    "keyboard-shortcuts",
+    "notification"
+  ]
+}

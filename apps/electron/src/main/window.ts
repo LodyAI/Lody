@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   consumePendingDeepLink,
-  getMainWindow,
+  getPreferredConversationWindow,
   isAppQuitting,
   isWindowsTrayAvailable,
   setMainWindow,
@@ -39,12 +39,14 @@ import { createRendererHangWatchdog } from './renderer-hang-watchdog'
 import { recordRendererHang, registerRendererHangDocument } from './renderer-hang-diagnostics'
 import { installTodayEmbedReferrer } from './embed-frames'
 import { isLocalPlatform, desktopInstallationProfile, nativeWorkspaceMetaEnabled } from './platform'
+import { localWorkspacesAvailable } from './app-server-cutover-switch'
 import {
   resolveMainWindowRuntimePolicy,
   resolveProcessMainWindowRuntimePolicy
 } from './window-runtime-policy'
 import {
   E2EE_CLIENT_LOSS_PROBE,
+  LOCAL_WORKSPACES_ARGUMENT,
   NATIVE_WORKSPACE_META_IPC_ARGUMENT,
   type ElectronWindowTarget
 } from '@lody/shared/electron-ipc'
@@ -438,7 +440,8 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
             ]),
         // Preload admits the probe channels only when main registered them.
         ...(clientLossProbeEnabled() ? [E2EE_CLIENT_LOSS_PROBE.argument] : []),
-        ...(nativeWorkspaceMetaEnabled() ? [NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [])
+        ...(nativeWorkspaceMetaEnabled() ? [NATIVE_WORKSPACE_META_IPC_ARGUMENT] : []),
+        ...(localWorkspacesAvailable() ? [LOCAL_WORKSPACES_ARGUMENT] : [])
       ],
       sandbox: false,
       nodeIntegration: false,
@@ -658,10 +661,10 @@ export function openLinkInMainWindow(url: string): void {
 }
 
 export function openOrFocusMainWindow(options: OpenMainWindowOptions): BrowserWindow {
-  const mainWindow = getMainWindow()
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    focusMainWindow(mainWindow)
-    return mainWindow
+  const targetWindow = getPreferredConversationWindow()
+  if (targetWindow && !targetWindow.isDestroyed()) {
+    focusMainWindow(targetWindow)
+    return targetWindow
   }
 
   return openMainWindow(options)

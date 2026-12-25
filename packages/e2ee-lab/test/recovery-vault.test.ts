@@ -1078,6 +1078,42 @@ describe('encrypted recovery vault and genuine workflow', () => {
         )
       );
     }));
+  it('abandoning on a device that did not admit the new R reports it unconfirmed', () =>
+    inDir(async (dir) => {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const r = yield* replacementFixture(dir);
+            yield* r.newOwner.setup();
+            const local = yield* sqliteRecoveryVaultLocalStore({
+              path: join(dir, 'another-device.sqlite'),
+              mode: 'create',
+            });
+            const abandon = yield* abandonWorkspaceRecovery({
+              vaultId: r.newVault.vault.vaultId,
+              local,
+              genesis: r.f.initial.genesis,
+              membershipId: r.f.membership,
+              personalSigner: r.f.owner.ledgerSigner,
+              ledger: () => Effect.sync(r.f.view),
+              submitOriginal: r.submit,
+              genesisRecord: r.f.initial.record,
+            });
+            const result = yield* abandonVaultReplacement({
+              workspaces: [
+                {
+                  name: 'synthetic workspace',
+                  revokeOwnRecoveryDevice: abandon.revokeOwnRecoveryDevice,
+                },
+              ],
+              abandon: () => Effect.void,
+            });
+            expect(result).toEqual({ outcome: 'Committed', unconfirmed: true });
+            expect(r.recoveryDevices()).toHaveLength(2);
+          })
+        )
+      );
+    }));
   it('hands the envelope fetch the credential registered with this R', () =>
     inDir(async (dir) => {
       await Effect.runPromise(

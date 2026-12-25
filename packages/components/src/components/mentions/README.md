@@ -85,4 +85,4 @@ rules live in [AGENTS.md](AGENTS.md); the pipeline and its reasoning live in
 - `desktop-slash-command-hub.tsx`, `slash-hub-items.ts`, `slash-hub-session-actions.ts`,
   `slash-hub-types.ts`, and `slash-hub-controller-helpers.ts` implement the desktop `/`
   and `、` Slash Command Hub (backed by `lib/slash-hub-trigger.ts` for trigger and
-  global-`/` rules).
+  global-`/` rules, and `lib/slash-hub-usage.ts` for pick-frequency ranking).

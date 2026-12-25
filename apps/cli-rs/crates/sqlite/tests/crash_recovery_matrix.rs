@@ -581,7 +581,8 @@ fn verify_post_crash_invariants(
     for op_id in &model.delegated_ops {
         assert!(
             inbox
-                .get_delegated_result_by_operation(ws, op_id)
+                .list_delegated_results(ws, None, 100)
+                .map(|rows| rows.into_iter().find(|r| r.operation_id == *op_id))
                 .unwrap()
                 .is_some()
         );

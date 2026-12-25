@@ -207,7 +207,10 @@ export interface SessionActivePresenceService {
     phase?: SessionActivePresencePhase | null,
     detail?: string
   ) => Effect.Effect<SessionActivePresenceLease, SessionPresenceUnavailable, Scope.Scope>;
-  readonly setNativeWork: (sessionId: SessionId, work: 'running' | 'background' | null) => void;
+  readonly setNativeWork: (
+    sessionId: SessionId,
+    work: 'running' | 'requires_action' | 'background' | null
+  ) => void;
   /**
    * Scoped out-of-turn permission wait (refcounted). Publishes `requestPermission`
    * while no turn lease is held (shadowed by an active turn lease) and reconciles
@@ -246,7 +249,7 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
   const clock = yield* Clock.Clock;
   const parent = yield* Scope.Scope;
   const active = new Map<SessionId, ActivePresenceState>();
-  const nativeWork = new Map<SessionId, 'running'>();
+  const nativeWork = new Map<SessionId, 'running' | 'requires_action'>();
   const outOfTurnPermissionCounts = new Map<SessionId, number>();
   const lateActivityUntil = new Map<SessionId, number>();
   const outOfTurnLastOutputAt = new Map<SessionId, number>();
@@ -267,15 +270,19 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
     return false;
   };
 
-  const hasLiveOutOfTurnWork = (sessionId: SessionId, nowMs: number): boolean =>
-    nativeWork.has(sessionId) || hasActiveLateActivity(sessionId, nowMs);
-
   const outOfTurnStatus = (sessionId: SessionId, nowMs: number): SessionStatus | null => {
     if ((outOfTurnPermissionCounts.get(sessionId) ?? 0) > 0) {
       return SessionStatusFactory.requestPermission();
     }
-    return hasLiveOutOfTurnWork(sessionId, nowMs) ? SessionStatusFactory.running() : null;
+    const work = nativeWork.get(sessionId);
+    if (work === 'running') return SessionStatusFactory.running();
+    if (work === 'requires_action') return SessionStatusFactory.requestPermission();
+    if (hasActiveLateActivity(sessionId, nowMs)) return SessionStatusFactory.running();
+    return null;
   };
+
+  const hasLiveOutOfTurnWork = (sessionId: SessionId, nowMs: number): boolean =>
+    outOfTurnStatus(sessionId, nowMs) !== null;
 
   const reconcileOutOfTurn = (
     sessionId: SessionId,
@@ -496,7 +503,7 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
     holdPermissionWait,
     setNativeWork: (sessionId, work) => {
       if (retired) return;
-      if (work === 'running') nativeWork.set(sessionId, work);
+      if (work === 'running' || work === 'requires_action') nativeWork.set(sessionId, work);
       else nativeWork.delete(sessionId);
     },
     noteOutput: (sessionId, serverNowMs) => {

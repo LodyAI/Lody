@@ -132,7 +132,7 @@ it('measures fixed-prefix durable dispatch and append scaling', async () => {
   if (kind === 'roost')
     installRoostNodeSessionBackend({
       dbPath: join(dir, 'history.db'),
-      seed: new Uint8Array(32).fill(91),
+      legacySeed: new Uint8Array(32).fill(91),
     });
   const repo = await LoroRepo.create({ storageAdapter: store.storage });
   if (stage === 'prepare')

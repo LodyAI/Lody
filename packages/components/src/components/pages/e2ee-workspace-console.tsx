@@ -1243,12 +1243,14 @@ export function E2eeWorkspaceConsole({
           />
         </E2eeConsoleSection>
       )}
+      {sections}
+      {/* After the device list: the list is what the section is for, and a new device
+          usually asks for approval on its own. */}
       {port?.runtime && accountId && current?.history?.locallyPinned && (
         <E2eeConsoleSection tab="devices">
           <E2eeAddDeviceCard key={identity + ':account-pairing'} runtime={port.runtime} />
         </E2eeConsoleSection>
       )}
-      {sections}
       {DefaultRecoverySection && (
         <E2eeConsoleSection tab="recovery">
           {/* Remount per account: no plan, failure, retry or dialog state crosses accounts. */}

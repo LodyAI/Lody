@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider, createStore } from 'jotai';
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MarkdownRenderer } from '../src/components/ai-gui/markdown-renderer';
 import { SessionReadonlyContext } from '../src/components/ai-gui/session-readonly-context';
 import { SessionLinkProvider } from '../src/components/ai-gui/session-link-context';
@@ -24,11 +24,6 @@ const testI18n = createTestI18n();
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
-
-afterAll(async () => {
-  // Copy-tex installs a document listener; finish the renderer's lazy import before jsdom closes.
-  await vi.dynamicImportSettled();
-});
 
 describe('PR remote images', () => {
   let root: Root, container: HTMLDivElement;

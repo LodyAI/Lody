@@ -114,8 +114,8 @@ The owning test uses synthetic safeStorage with real crypto, filesystem, and sub
 
 `e2ee.readIdentity` is an account-bound local read granting no renderer capability; preserve existing readers, release cold hosts before replying, and require a reader for `status`.
 
-The recovery vault (`services/e2ee-recovery-vault.mts`) is enabled by default unless
-main starts with `LODY_E2EE_RECOVERY_VAULT=off`. Main owns recovery file dialogs/bytes,
+The recovery vault (`services/e2ee-recovery-vault.mts`) is enabled while
+`LODY_E2EE_RECOVERY_VAULT` is unset or `on`; any other value disables it. Main owns recovery file dialogs/bytes,
 passkey ceremonies and Argon2id password derivation, writing files only to user-chosen
 paths and returning outcomes or `e2ee_recovery_*` codes, never keys or file bytes.
 Its account journal holds pins, summaries and intents only. Spec: [recovery vault](../../../../specs/e2ee/recovery-vault.md).
@@ -123,13 +123,13 @@ Its account journal holds pins, summaries and intents only. Spec: [recovery vaul
 Team-member joining uses `services/e2ee-member-join.mts`: retain exact KeyPackages
 and every signed admission before I/O. Unknown outcomes cannot replace them;
 verify competing ledger bytes or a terminal server reservation before retirement.
-New accounts replay genuine history from their independently retained genesis;
-server labels never establish native identity. [Decision](../../../../.agents/notes/proposed/feature/2026-10-28-e2ee-team-joining-native.md).
+New accounts join from the link's retained checkpoint, or from its genesis for email;
+server labels never establish native identity. [Decision](../../../../.agents/notes/implemented/feature/2026-10-28-e2ee-team-joining-native.md).
 Approval never awaits a key round; account pairing alone waits, bounded, on `firstPass`: `services/e2ee-key-delivery.mts`
-owns later delivery and retries it on the shared backoff from a bounded main-owned due timer and due polls ([delivery](../../../../.agents/notes/proposed/feature/2026-10-28-e2ee-team-joining-native.md#key-delivery-after-admission)).
+owns later delivery and retries it on the shared backoff from a bounded main-owned due timer and due polls ([delivery](../../../../.agents/notes/implemented/feature/2026-10-28-e2ee-team-joining-native.md#key-delivery-after-admission)).
 
-Removal erases `member_joins` and `personal_join_histories`. All three join installs
-clear the removed marker only after verifying a different retained signing key.
+Removal erases both join tables, retained histories and checkpoints. Every join install
+clears the removed marker only after verifying a different retained signing key.
 Access-loss classification, refusal codes and dispatch confirmation follow the
 [IPC rules](ipc/AGENTS.md#e2ee-access-loss).
 

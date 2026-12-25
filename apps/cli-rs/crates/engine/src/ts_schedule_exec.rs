@@ -11,9 +11,9 @@ use crate::schedules::ts_schedule_messages::{
     is_safe_destination, is_safe_message_state, is_safe_trigger_with_manual,
 };
 use lody_ports::{
-    PURE_LOCAL_FORBIDDEN_FILES, PortError, PortErrorKind, PortResult, ScheduleDestination,
-    TsExecutableSchedule, UserId, WorkspaceId, WorkspaceSecurityMode, has_e2ee_catalog_evidence,
-    pure_local_catalog_owner, validate_schedule_identifier,
+    PortError, PortErrorKind, PortResult, ScheduleDestination, TsExecutableSchedule, UserId,
+    WorkspaceId, WorkspaceSecurityMode, has_e2ee_catalog_evidence, pure_local_catalog_owner,
+    validate_schedule_identifier,
 };
 use loro_repo_engine::RoomKey;
 use serde_json::{Map, Value};
@@ -91,12 +91,6 @@ fn read_pure_local_owner(
     workspace_id: &WorkspaceId,
     machine_id: &str,
 ) -> Option<String> {
-    if PURE_LOCAL_FORBIDDEN_FILES
-        .iter()
-        .any(|f| data_dir.join(f).try_exists().unwrap_or(true))
-    {
-        return None;
-    }
     let identity = read_json_file(&data_dir.join("local-identity.json"))?;
     let catalog = read_json_file(&data_dir.join("workspace-catalog.json"))?;
     pure_local_catalog_owner(&identity, &catalog, workspace_id, machine_id)
@@ -171,7 +165,7 @@ fn read_connected_plaintext_owner(
     workspace_id: &WorkspaceId,
     machine_id: &str,
 ) -> Option<String> {
-    if workspace_id.0 == "local" || workspace_id.0.starts_with("lw_") {
+    if lody_ports::names_local_workspace(&workspace_id.0) {
         return None;
     }
     let credentials_doc = read_json_file(&data_dir.join("credentials.json"))?;
@@ -277,7 +271,7 @@ pub(super) fn verify_plaintext_ts_origin(
         .data_dir()
         .and_then(Path::parent)
         .ok_or_else(unavailable)?;
-    let expected_uid = if workspace_id.0.starts_with("lw_") {
+    let expected_uid = if lody_ports::is_local_workspace_id(&workspace_id.0) {
         read_pure_local_owner(data_dir, workspace_id, &hub.machine_id().0)
     } else {
         read_connected_plaintext_owner(data_dir, workspace_id, &hub.machine_id().0)

@@ -27,7 +27,10 @@ export const panelStyles = stylex.create({
 
   plugs: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))',
+    gridTemplateColumns: {
+      default: 'repeat(auto-fit, minmax(250px, 1fr))',
+      '@media (max-width: 600px)': 'minmax(0, 1fr)',
+    },
     gap: '8px',
   },
   plugList: {
@@ -35,31 +38,50 @@ export const panelStyles = stylex.create({
     gap: '8px',
   },
   plug: {
-    display: 'flex',
-    justifyContent: 'space-between',
-    gap: '12px',
-    padding: '12px 14px',
+    display: 'grid',
+    gridTemplateColumns: 'minmax(0, 1fr) auto',
+    alignItems: 'start',
+    columnGap: {
+      default: '12px',
+      '@media (max-width: 600px)': '10px',
+    },
+    rowGap: '8px',
+    padding: {
+      default: '12px 14px',
+      '@media (max-width: 600px)': '11px 12px',
+    },
     borderRadius: '12px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
     cursor: 'pointer',
     backgroundColor: hx.panel,
-    boxShadow: `${hx.card}, 0 0 0 1px ${hx.lineSoft}`,
+    boxShadow: {
+      default: `${hx.card}, 0 0 0 1px ${hx.lineSoft}`,
+      '@media (hover: hover)': {
+        default: `${hx.card}, 0 0 0 1px ${hx.lineSoft}`,
+        ':hover': `${hx.card}, 0 0 0 1px color-mix(in oklab, ${hx.ink} 18%, transparent)`,
+      },
+    },
     transitionProperty: 'box-shadow, background-color',
     transitionDuration: '0.16s',
     transitionTimingFunction: hx.ease,
     userSelect: 'none',
-    ':hover': {
-      boxShadow: `${hx.card}, 0 0 0 1px color-mix(in oklab, ${hx.ink} 18%, transparent)`,
-    },
+    WebkitTapHighlightColor: 'transparent',
   },
   plugStatic: { cursor: 'default' },
   plugOn: {
     backgroundImage: `linear-gradient(180deg, color-mix(in oklab, ${hx.accent} 5%, ${hx.panel}), ${hx.panel})`,
     boxShadow: `${hx.card}, 0 0 0 1px color-mix(in oklab, ${hx.accent} 34%, transparent)`,
   },
+  plugDegraded: {
+    backgroundImage: `linear-gradient(180deg, color-mix(in oklab, ${hx.warn} 4.5%, ${hx.panel}), ${hx.panel})`,
+    boxShadow: `${hx.card}, 0 0 0 1px color-mix(in oklab, ${hx.warn} 30%, transparent)`,
+  },
   plugInvalid: {
     boxShadow: `${hx.card}, 0 0 0 1px color-mix(in oklab, ${hx.err} 28%, transparent)`,
   },
-  plugText: { display: 'grid', gap: '2px', minWidth: 0, flex: 1 },
+  plugText: { display: 'grid', gap: '3px', minWidth: 0, flex: 1 },
   plugName: {
     display: 'flex',
     alignItems: 'center',
@@ -74,7 +96,7 @@ export const panelStyles = stylex.create({
     alignItems: 'center',
     flexWrap: 'wrap',
     gap: '6px',
-    marginTop: '3px',
+    marginTop: '2px',
     minWidth: 0,
   },
   plugPath: {
@@ -86,10 +108,145 @@ export const panelStyles = stylex.create({
     whiteSpace: 'nowrap',
     maxWidth: '100%',
   },
+  /** Interactive status badge that opens a compatibility popover on hover or tap. */
+  plugBadgeTrigger: {
+    borderWidth: 0,
+    fontFamily: 'inherit',
+    cursor: 'pointer',
+    WebkitTapHighlightColor: 'transparent',
+    transitionProperty: 'box-shadow, filter',
+    transitionDuration: '0.14s',
+    transitionTimingFunction: hx.ease,
+    boxShadow: {
+      default: `inset 0 0 0 1px color-mix(in oklab, ${hx.warn} 24%, transparent)`,
+      '@media (hover: hover)': {
+        default: `inset 0 0 0 1px color-mix(in oklab, ${hx.warn} 24%, transparent)`,
+        ':hover': `inset 0 0 0 1px color-mix(in oklab, ${hx.warn} 52%, transparent)`,
+      },
+    },
+    ':focus-visible': {
+      outline: `2px solid ${hx.accent}`,
+      outlineOffset: '1px',
+    },
+  },
+  plugBadgeTriggerNeutral: {
+    boxShadow: {
+      default: `inset 0 0 0 1px ${hx.lineSoft}`,
+      '@media (hover: hover)': {
+        default: `inset 0 0 0 1px ${hx.lineSoft}`,
+        ':hover': `inset 0 0 0 1px ${hx.line}`,
+      },
+    },
+  },
+  /** Popover body holding Pi compatibility details (scroll contained per better-ui). */
+  plugCompatPopover: {
+    display: 'grid',
+    gap: '8px',
+    overscrollBehavior: 'contain',
+  },
+  plugCompatHead: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: '6px 10px',
+  },
+  plugCompatTitle: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+    fontSize: '12px',
+    fontWeight: 580,
+    color: hx.ink,
+  },
+  plugCompatTitleIcon: {
+    flexShrink: 0,
+    color: hx.warn,
+  },
+  plugCompatTitleIconNeutral: {
+    flexShrink: 0,
+    color: hx.muted,
+  },
+  plugCompatSource: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    height: '18px',
+    padding: '0 6px',
+    borderRadius: '5px',
+    fontSize: '10.5px',
+    fontWeight: 500,
+    color: hx.muted,
+    backgroundColor: hx.sunken,
+    boxShadow: `inset 0 0 0 1px ${hx.lineSoft}`,
+    whiteSpace: 'nowrap',
+  },
+  plugCompatList: {
+    display: 'grid',
+    gap: '7px',
+    margin: 0,
+    padding: 0,
+    listStyle: 'none',
+  },
+  plugCompatRow: {
+    display: 'grid',
+    gap: '2px',
+    fontSize: '11.5px',
+    lineHeight: 1.45,
+    color: hx.text,
+  },
+  plugCompatRowHead: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: '6px',
+  },
+  plugCompatSurface: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    padding: '1px 5px',
+    borderRadius: '5px',
+    fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
+    fontSize: '10.5px',
+    fontWeight: 560,
+    color: hx.warn,
+    backgroundColor: `color-mix(in oklab, ${hx.warn} 12%, ${hx.panel})`,
+    boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${hx.warn} 24%, transparent)`,
+    whiteSpace: 'nowrap',
+  },
+  plugCompatMsg: {
+    color: hx.muted,
+  },
+  plugCompatFile: {
+    fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
+    fontSize: '10.5px',
+    color: hx.faint,
+    whiteSpace: 'nowrap',
+  },
+  plugCompatUnverified: {
+    display: 'grid',
+    gap: '3px',
+    paddingTop: '7px',
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: hx.lineSoft,
+    fontSize: '11.5px',
+    lineHeight: 1.45,
+    color: hx.muted,
+  },
+  plugCompatUnverifiedStandalone: {
+    paddingTop: 0,
+    borderTopWidth: 0,
+  },
+  plugCompatUnverifiedLabel: {
+    fontSize: '11px',
+    fontWeight: 560,
+    color: hx.text,
+  },
   plugDiags: {
+    gridColumn: '1 / -1',
     display: 'grid',
     gap: '5px',
-    marginTop: '8px',
     padding: '8px 10px',
     borderRadius: '8px',
     backgroundColor: hx.sunken,
@@ -128,7 +285,10 @@ export const panelStyles = stylex.create({
 
   auto: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(195px, 1fr))',
+    gridTemplateColumns: {
+      default: 'repeat(auto-fit, minmax(195px, 1fr))',
+      '@media (max-width: 600px)': 'minmax(0, 1fr)',
+    },
     gap: '10px',
   },
   autoCard: {
@@ -219,13 +379,30 @@ export const panelStyles = stylex.create({
   summary: { display: 'grid', borderRadius: '12px', boxShadow: `0 0 0 1px ${hx.line}` },
   summaryRow: {
     display: 'grid',
-    gridTemplateColumns: '100px 1fr auto',
+    gridTemplateColumns: {
+      default: '100px 1fr auto',
+      '@media (max-width: 600px)': '1fr auto',
+    },
     alignItems: 'center',
-    gap: '12px',
-    padding: '11px 14px',
+    columnGap: '12px',
+    rowGap: {
+      default: '0px',
+      '@media (max-width: 600px)': '4px',
+    },
+    padding: {
+      default: '11px 14px',
+      '@media (max-width: 600px)': '10px 12px',
+    },
   },
   summaryRowRuled: { borderTopWidth: '1px', borderTopStyle: 'solid', borderTopColor: hx.lineSoft },
-  summaryTerm: { fontSize: '12px', color: hx.faint },
+  summaryTerm: {
+    fontSize: '12px',
+    color: hx.faint,
+    gridColumn: {
+      default: 'auto',
+      '@media (max-width: 600px)': '1 / -1',
+    },
+  },
   summaryValue: { color: hx.ink, fontWeight: 500 },
 
   checks: {

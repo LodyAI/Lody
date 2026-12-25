@@ -8,7 +8,7 @@ import type { WorkspaceId } from '@lody/shared';
 import { userAtom, currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { postHogPrivacy, setTelemetryRouteTarget } from '@/lib/posthog-privacy';
-import { act, createElement, type ReactNode } from 'react';
+import { act, createElement, useEffect, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getFunctionName, type FunctionReference } from 'convex/server';
@@ -124,6 +124,7 @@ import { ipcBridge } from '../../../apps/electron/src/preload/ipc-bridge';
 import { initI18n } from '@/i18n';
 import { MachineSharingController } from '@/components/settings/e2ee/machine-sharing-settings';
 import { CloudPlatformProvider as CloudProvider } from '@/providers/cloud-platform-provider';
+import { useE2eeDeviceRequests } from '@/components/pages/e2ee-device-requests';
 import { AuthenticatedConvexContext } from '@/hooks/use-authenticated-convex';
 import {
   E2EE_WORKSPACE_ACTION_TIMEOUT_MS,
@@ -173,6 +174,7 @@ function refetch(workspaceName: string) {
     organizations: [{ id: 'workspace-a', name: 'A', slug: 'a' }],
     activeOrganization: { id: 'workspace-a' },
     role: 'owner',
+    organizationsError: null,
     error: null,
     activateOrganization: async () => {},
     refetchActiveOrganization: async () => {},
@@ -491,6 +493,33 @@ describe('CloudPlatformProvider', () => {
     expect(seen.at(-1)!.identity.session.get()).toMatchObject({ status: 'authenticated' });
     expect(seen.at(-1)!.workspaces.state.get()).toEqual({ status: 'loading' });
     expect(postHogPrivacy.isAllowed()).toBe(false);
+  });
+
+  it('publishes workspacesStore error only from organizationsError, not active-org or mutation errors', async () => {
+    refetch('A');
+    fixture.organization = {
+      ...fixture.organization,
+      organizationsError: null,
+      error: new Error('Failed to switch organization'),
+    };
+    await render();
+    expect(seen.at(-1)!.workspaces.state.get()).toEqual({
+      status: 'ready',
+      workspaces: [{ id: 'workspace-a', name: 'A', slug: 'a', role: 'owner' }],
+      activeWorkspaceId: 'workspace-a',
+    });
+
+    fixture.organization = {
+      ...fixture.organization,
+      organizations: undefined,
+      organizationsError: new Error('Failed to load organizations'),
+      error: new Error('Failed to load organizations'),
+    };
+    await render();
+    expect(seen.at(-1)!.workspaces.state.get()).toEqual({
+      status: 'error',
+      message: 'Failed to load organizations',
+    });
   });
 
   it.each(['owner', 'admin'])(
@@ -1043,6 +1072,61 @@ describe('CloudPlatformProvider', () => {
     } finally {
       clearAuthBootstrapSnapshot();
     }
+  });
+
+  it('keeps children mounted across session hydration, account switch, and sign-out while resetting pairing inbox state', async () => {
+    let mounts = 0;
+    let unmounts = 0;
+    let latestRequestsCount: number | null = null;
+    function ChildApp() {
+      const [localDraft] = useState(() => `draft-${mounts + 1}`);
+      const requests = useE2eeDeviceRequests();
+      latestRequestsCount = requests?.count ?? null;
+      useEffect(() => {
+        mounts += 1;
+        return () => {
+          unmounts += 1;
+        };
+      }, []);
+      return createElement('div', { 'data-testid': 'child-app' }, localDraft);
+    }
+
+    // Start signed-out / hydrating (no user yet).
+    fixture.session = { data: null, isPending: true, isRetrying: false, isOptimistic: false };
+    await act(async () => {
+      root.render(createElement(CloudPlatformProvider, null, createElement(ChildApp)));
+    });
+    expect(mounts).toBe(1);
+    expect(unmounts).toBe(0);
+    expect(container.querySelector('[data-testid="child-app"]')?.textContent).toBe('draft-1');
+    expect(latestRequestsCount).toBe(0);
+
+    // Session resolves to user-a.
+    refetch('Workspace A');
+    await act(async () => {
+      root.render(createElement(CloudPlatformProvider, null, createElement(ChildApp)));
+    });
+    expect(mounts).toBe(1);
+    expect(unmounts).toBe(0);
+    expect(container.querySelector('[data-testid="child-app"]')?.textContent).toBe('draft-1');
+
+    // Switch directly to user-b, then sign out.
+    fixture.session = {
+      data: { user: { id: 'user-b', email: 'b@example.com', name: 'B', image: null } },
+      isPending: false,
+      isRetrying: false,
+      isOptimistic: false,
+    };
+    await act(async () => {
+      root.render(createElement(CloudPlatformProvider, null, createElement(ChildApp)));
+    });
+    fixture.session = { data: null, isPending: false, isRetrying: false, isOptimistic: false };
+    await act(async () => {
+      root.render(createElement(CloudPlatformProvider, null, createElement(ChildApp)));
+    });
+    expect(mounts).toBe(1);
+    expect(unmounts).toBe(0);
+    expect(container.querySelector('[data-testid="child-app"]')?.textContent).toBe('draft-1');
   });
 });
 

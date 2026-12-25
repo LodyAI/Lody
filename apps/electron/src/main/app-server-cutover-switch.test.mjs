@@ -60,16 +60,7 @@ void test('resolveAppServerCutoverSwitch enforces strict D4-A precedence: env > 
   try {
     assert.deepEqual(
       plain(mod.resolveAppServerCutoverSwitch({}, {}, { channel: 'stable', defaultEnabled: true })),
-      {
-        enabled: false,
-        source: 'default',
-        modules: {
-          workspaceMeta: false,
-          roostSessions: false,
-          todayBridge: false,
-          e2eeRuntime: false
-        }
-      }
+      { enabled: false, source: 'default' }
     )
 
     assert.equal(
@@ -83,33 +74,21 @@ void test('resolveAppServerCutoverSwitch enforces strict D4-A precedence: env > 
 
     const nightlySetting = mod.resolveAppServerCutoverSwitch(
       {},
-      { setting: true, modules: { workspaceMeta: true, roostSessions: false } },
+      { setting: true },
       { channel: 'nightly', settingEnables: true }
     )
-    assert.equal(nightlySetting.enabled, true)
-    assert.equal(nightlySetting.source, 'setting')
-    assert.deepEqual(plain(nightlySetting.modules), {
-      workspaceMeta: true,
-      roostSessions: false,
-      todayBridge: true,
-      e2eeRuntime: true
-    })
+    assert.deepEqual(plain(nightlySetting), { enabled: true, source: 'setting' })
 
     const envOverridesSetting = mod.resolveAppServerCutoverSwitch(
       {
-        LODY_DESKTOP_APP_SERVER: '1',
-        LODY_DESKTOP_APP_SERVER_MODULES: 'step2'
+        LODY_DESKTOP_APP_SERVER: '1'
       },
       {
         setting: false
       },
       { channel: 'stable', defaultEnabled: false }
     )
-    assert.deepEqual(plain(envOverridesSetting), {
-      enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: false }
-    })
+    assert.deepEqual(plain(envOverridesSetting), { enabled: true, source: 'environment' })
 
     const envForceOff = mod.resolveAppServerCutoverSwitch(
       { LODY_DESKTOP_APP_SERVER: '0' },
@@ -128,7 +107,10 @@ void test('channel isolation keeps Stable locked off while Nightly/Canary persis
   try {
     writeFileSync(
       join(sharedDir, 'app-server-cutover.json'),
-      JSON.stringify({ killSwitch: { disabled: true, reason: 'legacy-stub' } }),
+      JSON.stringify({
+        killSwitch: { disabled: true, reason: 'legacy-stub' },
+        modules: { e2eeRuntime: false }
+      }),
       'utf8'
     )
 
@@ -136,16 +118,10 @@ void test('channel isolation keeps Stable locked off while Nightly/Canary persis
     assert.equal(nightly.appServerCutoverSwitchView().settingAvailable, true)
     assert.equal(nightly.appServerCutoverSwitchView().enabled, false)
 
-    const updated = nightly.setAppServerCutoverSetting(true, nightly.modulesForCutoverStep(1))
+    const updated = nightly.setAppServerCutoverSetting(true)
     assert.equal(updated.nextEnabled, true)
     assert.equal(updated.nextSource, 'setting')
     assert.equal(updated.restartRequired, true)
-    assert.deepEqual(plain(updated.nextModules), {
-      workspaceMeta: true,
-      roostSessions: false,
-      todayBridge: false,
-      e2eeRuntime: false
-    })
 
     const nightlyRestarted = await loadCutoverModule({
       dataDir: sharedDir,
@@ -169,8 +145,7 @@ void test('channel isolation keeps Stable locked off while Nightly/Canary persis
     assert.equal(canary.appServerCutoverSwitchView().enabled, true)
 
     const cutoverFile = JSON.parse(readFileSync(join(sharedDir, 'app-server-cutover.json'), 'utf8'))
-    assert.equal(cutoverFile.setting, true)
-    assert.equal(cutoverFile.killSwitch, undefined)
+    assert.deepEqual(cutoverFile, { setting: true })
   } finally {
     rmSync(sharedDir, { recursive: true, force: true })
   }
@@ -221,17 +196,7 @@ void test('the Rust Engine setting is only offered where the app-server ships: N
   }
 })
 
-const ALL_MODULES = {
-  workspaceMeta: true,
-  roostSessions: true,
-  todayBridge: true,
-  e2eeRuntime: true
-}
-const CUTOVER_ENV_KEYS = [
-  'LODY_DESKTOP_APP_SERVER',
-  'LODY_DESKTOP_APP_SERVER_MODULES',
-  'LODY_DESKTOP_APP_SERVER_SOURCE'
-]
+const CUTOVER_ENV_KEYS = ['LODY_DESKTOP_APP_SERVER', 'LODY_DESKTOP_APP_SERVER_SOURCE']
 const cutoverKeysIn = (env) => CUTOVER_ENV_KEYS.filter((key) => Object.hasOwn(env, key))
 
 void test('turning the Rust Engine off and restarting really returns to the legacy engine, and the switch stays writable', async () => {
@@ -242,7 +207,7 @@ void test('turning the Rust Engine off and restarting really returns to the lega
   try {
     const first = await launch({})
     assert.equal(first.appServerCutoverSwitchView().enabled, false)
-    const enabled = first.setAppServerCutoverSetting(true, ALL_MODULES)
+    const enabled = first.setAppServerCutoverSetting(true)
     assert.equal(enabled.nextEnabled, true)
     assert.equal(enabled.restartRequired, true)
 
@@ -254,7 +219,6 @@ void test('turning the Rust Engine off and restarting really returns to the lega
     assert.equal(on.source, 'setting')
     assert.deepEqual(plain(second.appServerCutoverChildEnv()), {
       LODY_DESKTOP_APP_SERVER: '1',
-      LODY_DESKTOP_APP_SERVER_MODULES: 'workspaceMeta,roostSessions,todayBridge,e2eeRuntime',
       LODY_DESKTOP_APP_SERVER_SOURCE: 'setting'
     })
     assert.deepEqual(
@@ -277,35 +241,26 @@ void test('turning the Rust Engine off and restarting really returns to the lega
     assert.equal(back.settingAvailable, true)
     assert.deepEqual(plain(third.appServerCutoverChildEnv()), {})
     // ...and it can be turned on again.
-    assert.equal(third.setAppServerCutoverSetting(true, ALL_MODULES).nextEnabled, true)
+    assert.equal(third.setAppServerCutoverSetting(true).nextEnabled, true)
   } finally {
     rmSync(sharedDir, { recursive: true, force: true })
   }
 })
 
-void test('an environment override decides the engine, stays read-only, and is passed on untouched', async () => {
-  const sharedDir = mkdtempSync(join(tmpdir(), 'lody-cutover-env-lock-'))
+void test('an environment override decides the engine and is passed on untouched', async () => {
+  const sharedDir = mkdtempSync(join(tmpdir(), 'lody-cutover-env-'))
   try {
     const mod = await loadCutoverModule({
       dataDir: sharedDir,
       releaseChannel: 'nightly',
-      env: { LODY_DESKTOP_APP_SERVER: '1', LODY_DESKTOP_APP_SERVER_MODULES: 'step1' }
+      env: { LODY_DESKTOP_APP_SERVER: '1' }
     })
     const view = mod.appServerCutoverSwitchView()
     assert.equal(view.enabled, true)
     assert.equal(view.source, 'environment')
     assert.equal(view.nextSource, 'environment')
 
-    // A write the UI shows as locked is refused in Main too, not stored for a later launch.
-    const refused = mod.setAppServerCutoverSetting(false, ALL_MODULES)
-    assert.equal(refused.setting, null)
-    assert.equal(refused.nextEnabled, true)
-    assert.equal(existsSync(join(sharedDir, 'app-server-cutover.json')), false)
-
-    assert.deepEqual(plain(mod.fakeProcess.env), {
-      LODY_DESKTOP_APP_SERVER: '1',
-      LODY_DESKTOP_APP_SERVER_MODULES: 'step1'
-    })
+    assert.deepEqual(plain(mod.fakeProcess.env), { LODY_DESKTOP_APP_SERVER: '1' })
     assert.equal(mod.appServerCutoverChildEnv().LODY_DESKTOP_APP_SERVER_SOURCE, 'environment')
   } finally {
     rmSync(sharedDir, { recursive: true, force: true })
@@ -318,7 +273,7 @@ void test('a package built without lody-app-server never offers the switch or st
     // The setting was stored while a build that shipped the binary was installed.
     const withBinary = await loadCutoverModule({ dataDir: sharedDir, releaseChannel: 'nightly' })
     assert.equal(withBinary.appServerCutoverSwitchView().settingAvailable, true)
-    withBinary.setAppServerCutoverSetting(true, ALL_MODULES)
+    withBinary.setAppServerCutoverSetting(true)
 
     // A later Nightly for which the app-server build failed has no binary to start.
     const without = await loadCutoverModule({

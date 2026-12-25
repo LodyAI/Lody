@@ -254,6 +254,8 @@ function SupportedSchedulesWorkspace({
     setPendingDesktopModal(null);
   }, [mobile, pendingDesktopModal, setPendingDesktopModal, slug]);
   const activeScheduleId = mobile ? scheduleId : (desktopModalId ?? undefined);
+  const activeScheduleIdRef = useRef(activeScheduleId);
+  activeScheduleIdRef.current = activeScheduleId;
   const openSession = (id: string) => {
     if (!mobile) {
       setDesktopModalId(null);
@@ -271,13 +273,11 @@ function SupportedSchedulesWorkspace({
   const [confirmation, setConfirmation] = useState<{
     title: string;
     description: string;
-    accept: () => Promise<void | 'escalated'>;
+    accept: () => Promise<void>;
     /** Red answer for an irreversible action. */
     destructive?: boolean;
     confirmLabel?: string;
   }>();
-  const [confirming, setConfirming] = useState(false);
-  const confirmingRef = useRef(false);
   const inFlightRunsRef = useRef(new Set<string>());
   const [inFlightRunIds, setInFlightRunIds] = useState<ReadonlySet<string>>(() => new Set());
   const runGenerationRef = useRef(0);
@@ -687,7 +687,7 @@ function SupportedSchedulesWorkspace({
                       'detail'
                     )
                   );
-                  return 'escalated';
+                  return;
                 }
               }
               await dispatchManualRun(latest, { notify: false });
@@ -740,7 +740,8 @@ function SupportedSchedulesWorkspace({
       }
       throw err;
     }
-    if (activeScheduleId === id) open();
+    // The person kept working meanwhile; only the deleted schedule's own page closes.
+    if (activeScheduleIdRef.current === id) open();
   };
   const cancelMessage = (row: ScheduleRegistryRow) => async () => {
     if (!canWriteWorkspace || !repository || !user || !runtime) return;
@@ -1094,7 +1095,7 @@ function SupportedSchedulesWorkspace({
           sent={!!rowRuntime?.lastDispatch}
           state={rowRuntime?.messageState}
           onCancel={cancelMessage(row)}
-          onSaved={() => open()}
+          onClose={() => open()}
         />
       ) : (
         <ScheduleEditor
@@ -1161,7 +1162,7 @@ function SupportedSchedulesWorkspace({
       <AlertDialog.Root
         open={!!confirmation}
         onOpenChange={(isOpen) => {
-          if (!isOpen && !confirmingRef.current) setConfirmation(undefined);
+          if (!isOpen) setConfirmation(undefined);
         }}
       >
         <AlertDialog.Content>
@@ -1170,29 +1171,14 @@ function SupportedSchedulesWorkspace({
             <AlertDialog.Description>{confirmation?.description}</AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={confirming}>
-              {t('schedules.cancel', 'Cancel')}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('schedules.cancel', 'Cancel')}</AlertDialog.Cancel>
             <Button
               type="button"
               variant={confirmation?.destructive ? 'destructive' : 'primary'}
-              disabled={confirming}
               onClick={() => {
-                const current = confirmation;
-                if (!current || confirmingRef.current) return;
-                confirmingRef.current = true;
-                setConfirming(true);
-                void (async () => {
-                  try {
-                    const outcome = await mutate(() => current.accept());
-                    if (outcome !== 'escalated') {
-                      setConfirmation((active) => (active === current ? undefined : active));
-                    }
-                  } finally {
-                    confirmingRef.current = false;
-                    setConfirming(false);
-                  }
-                })();
+                const accept = confirmation?.accept;
+                setConfirmation(undefined);
+                if (accept) void mutate(accept);
               }}
             >
               {confirmation?.confirmLabel ?? t('schedules.confirm', 'Confirm')}

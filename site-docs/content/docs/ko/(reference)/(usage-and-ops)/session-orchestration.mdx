@@ -1,0 +1,125 @@
+---
+title: 에이전트 세션 제어
+description: 'Lody의 공개 내장 MCP 도구 23개 전체 레퍼런스: 전달 모드(queue, steer, interrupt), 상위-하위 계층 및 standalone, 사용자 확인 규칙, 16홉 위임 한도.'
+---
+
+# 에이전트 세션 제어
+
+모든 Lody 에이전트는 세션 조정, 워크스페이스 컨텍스트 조회, 역할·스케줄 제안, 백그라운드 자동화, Today 노트 편집, 첨부 업로드, 미리보기 관리를 위한 **내장 Lody MCP 도구**를 자동으로 제공받습니다.
+
+<Callout type="info" title="어느 페이지를 봐야 할까요?">
+
+- 여러 독립 세션을 직접 병렬 실행하기 → [권장 워크플로](/ko/docs/workflow)
+- 멀티 에이전트 협업 플레이북(코디네이터 + `@session` 멘션 + 교차 머신 역할) → [멀티 에이전트 협업](/ko/docs/agent-collaboration)
+- 진행 중인 세션을 팀원에게 넘기기 → [세션 핸드오프](/ko/docs/session-handoff)
+- 내장 MCP 도구, 전달 모드, 계층, 한도 전체 레퍼런스 → **이 페이지**
+
+</Callout>
+
+<Callout type="idea" title="MCP 도구는 에이전트가 호출합니다">
+  입력창에 `lody_session_create`나 `lody_session_chat`을 직접 입력할 필요가 없습니다. 자연어로 역할
+  분담을 설명하면 코디네이터 에이전트가 아래 도구를 호출합니다.
+</Callout>
+
+## 내장 MCP 도구 (공개 23개 도구)
+
+### 세션 생성 및 메시징
+
+| MCP 도구                      | 작업 / 용도                                                                                                                                                                                             |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_session_create_options` | 생성 전 현재 세션/워크트리 모드와 사용 가능한 머신, 프로젝트, 모드, 모델, 설정 옵션 확인                                                                                                                |
+| `lody_session_create`         | 권한이 있는 머신/프로젝트에 하위 세션, 중첩 세션(`parentConversationId`), 디렉터리 공유 탭(`useCurrentSessionAsParent: true`), 또는 독립 fire-and-forget 세션(`standalone: true`)을 단일 또는 일괄 생성 |
+| `lody_session_chat`           | 기존 세션에 단일 또는 일괄 메시지 전송(`queue`(기본값), `steer`, `interrupt`)                                                                                                                           |
+| `lody_session_queue`          | 실행 중인 턴을 취소하지 않고 아직 시작되지 않은 본인 대기 입력 관리: `list`, `withdraw`, `replace`(최선 노력)                                                                                           |
+| `lody_session_cancel`         | 단일 세션의 실행 중인 턴 중지 요청. 대기 입력은 유지되며 다른 세션 취소나 파일 변경 되돌리기는 수행하지 않음                                                                                            |
+| `lody_session_manage`         | `rename`, `archive`, `settle`(사용자 명시적 요청 시에만), `set_parent`(재배치 또는 `null`로 standalone 분리), `share`(사용자 승인 정적 링크), 그리고 호출 세션 전용 `pr_link`, `pr_unlink`, `pr_list`                              |
+
+### 조회 및 비동기 Operation
+
+| MCP 도구                   | 작업 / 용도                                                                                                                                                                                                                                                                                                 |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_session_list`        | 프로젝트, 에이전트, 생성자 `openedBy`, 논리 상위 `parentConversation`, 포함된 탭 `parent`, 보관/실행 상태로 목록 및 필터링(기본 20개, 최대 100개, `nextCursor` 페이지네이션)                                                                                                                                |
+| `lody_session_status_many` | 여러 세션의 실행 상태, 머신 온라인 여부, 최근 실패, 미확인 완료 Operation을 한 번에 확인                                                                                                                                                                                                                    |
+| `lody_session_history`     | 단일 세션 또는 탭의 표시 가능한 메시지를 페이지 조회(페이지 내 오래된순, 전/후방 커서, 또는 `turnId` + `offset` 단건 조회). 미확인 위임 Operation의 성공한 assistant 턴을 모두 읽으면 Inbox 알림이 확인 처리됨                                                                                              |
+| `lody_operation`           | 현재 세션/사용자가 소유한 비동기 Operation 읽기 전용 조회: `get`(단건 스냅샷; 완료된 항목을 읽으면 미확인 Inbox 알림 확인 처리), `batch`(`batchId` 기준 완료 배치 페이지 조회), `list`(요약 목록). [`lody operation list`](/ko/docs/cli-automation#lody-operation)로도 조회 가능. 대기·재개·재전송하지 않음 |
+| `lody_operation_cancel`    | 소유한 활성 Operation 1건 취소(`completion.type=cancelled`). 이미 생성된 대상 턴에 최선 노력 중지를 요청하지만 다른 대기 입력·Operation·하위 위임은 재귀 취소하지 않음                                                                                                                                      |
+
+### 탐색 및 스키마 도움말
+
+| MCP 도구       | 작업 / 용도                                                                                                                                                                                                                                               |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_catalog` | 워크스페이스 리소스 읽기 전용 목록: `machines`, `projects`, `mcp_servers`, `agent_configs`, `agent_roles`, `schedules`, `members`. `agent_configs`, `agent_roles`, `schedules`는 `id`로 단건 조회 가능. `nextCursor` 페이지네이션(`schedules`는 `offset`) |
+| `lody_help`    | 필요한 명령/작업의 정확한 스키마, 매개변수 규칙, 재시도 지침을 필요 시 조회(`detail: "full"`로 전체 시그니처 확인). `lody_session_create` 또는 `lody_automation` 첫 호출 전 확인 권장                                                                     |
+
+### 역할, 스케줄 및 자동화
+
+| MCP 도구          | 작업 / 용도                                                                                                                                                                                                                                           |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_agent_role` | 에이전트 역할 `create` 또는 `update` 제안. Lody에서 사용자가 **Save**를 눌러야 저장됨                                                                                                                                                                 |
+| `lody_schedule`   | `propose`(사용자가 **Create** 클릭), `propose_edit`(사용자가 **Apply** 클릭), 소유 스케줄 `pause`(재개는 사람이 직접 수행). 조회는 `lody_catalog` → `schedules` 사용                                                                                  |
+| `lody_automation` | `register`(`ctx.exec({ command, args })` 기반 영구 JS 조건 확인), `run`(현재 턴 이후에도 유지되고 종료 시 세션을 재개하는 명령), `list`, `show`, `activities`, `cancel`, `settings`, `configure`. 후속 재개는 기존 세션 권한을 사용하며 홉 1개를 소비 |
+
+### Today 아웃라인 노트
+
+| MCP 도구          | 작업 / 용도                                                                                                                                                                                           |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_today`      | 멤버 전체 Today 노트 읽기 전용 접근: `read`, `list`, `search`(검색어 및/또는 할 일 상태), `getImage`                                                                                                  |
+| `lody_today_edit` | Today 노트 편집: `add`, `edit`, `todo`(`toggle`/`open`/`done`/`clear`), `move`(같은 페이지 내), `rm`(비어 있지 않은 하위 트리는 `recursive: true`), `uploadImage`, `cell`, `editImage`, `removeImage` |
+
+### 아티팩트, 미리보기, MCP 설정 및 피드백
+
+| MCP 도구                        | 작업 / 용도                                                                                                                                                                                                                                                                              |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_upload`                   | 사용자의 명시적 요청 시 로컬 이미지 1–8개를 인라인 게시(`kind="images"`, PNG/JPG/JPEG/WEBP/GIF, 각 5 MB 이하)하거나 파일 1–8개를 다운로드용으로 첨부(`kind="files"`, 각 100 MB 이하, 일반 텍스트는 인라인 미리보기 가능). 재사용 URL을 반환하거나 워크스페이스 파일 영역에 저장하지 않음 |
+| `lody_report_preview_candidate` | 실행 중인 웹 개발 서버(`protocol`, `host`, `port`, 선택적 `path`/메타데이터)를 보고해 브라우저 미리보기 버튼 표시                                                                                                                                                                        |
+| `lody_simulator_preview`        | 네이티브 디바이스 미리보기 `list`, `start`, `status`, `stop`(macOS: `ios` 및 `android`, 그 외: `android`). 앱 빌드나 설치는 하지 않음                                                                                                                                                    |
+| `lody_mcp_configure`            | 사용자의 명시적 요청 시에만 stdio 또는 Streamable HTTP MCP 서버 1개를 워크스페이스 공유 카탈로그에 추가. 기본 미선택 상태이며 신뢰할 수 있는 UI/CLI에서 검토 후 활성화. 현재 실행 중인 에이전트가 아닌 이후 턴/새 세션부터 적용                                                          |
+| `lody_feedback`                 | 비밀정보, 프롬프트, 대화 내용, 파일 경로, 로그 없이 간결한 Lody 제품 피드백 전송                                                                                                                                                                                                         |
+
+<Callout type="info" title="사용 가능 조건 및 공개 범위">
+  표준 세션에서는 위 23개 공개 도구가 제공됩니다. `lody_simulator_preview`의 `ios`는 macOS
+  호스트에서만 사용할 수 있습니다(`android`는 모든 지원 호스트).
+</Callout>
+
+## 메시지 전달 모드 (`lody_session_chat`)
+
+대상 세션이 작업 중일 때의 동작은 `deliveryMode`로 제어합니다.
+
+| 모드                   | 대상 세션이 바쁠 때의 동작                                                  | 확인 / 순서                                                                      |
+| ---------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| **`queue`** _(기본값)_ | 현재 턴이 끝난 뒤 실행되도록 대기열에 추가                                  | `queued` 반환(중지 확인 없음). 대기열 순서 유지                                  |
+| **`steer`**            | 실행 중인 에이전트에 현재 턴의 방향 전환을 요청                             | 수락되면 `steered` 반환. 미지원 또는 설정 차이 시 `queue`로 폴백                 |
+| **`interrupt`**        | 메시지를 먼저 대기열에 넣고, 관측된 **특정 턴만** 중지 요청(중지 권한 필요) | `interrupt_requested` 반환(종료 처리 중일 수 있음). 기존 대기 메시지는 순서 유지 |
+
+## 상위-하위 계층, `standalone: true`, `settle`
+
+- **결과 자동 반환**: 위임된 하위 세션의 결과는 저장되며 다음 허용 입력 경계(정상 턴 종료 후 또는 다음 사용자 메시지 시)에 코디네이터로 자동 반환됩니다. 결과를 기다리며 `lody_operation`이나 `lody_session_status_many`를 폴링하지 마세요.
+- **조용한 완료**: 일반 하위 세션 완료는 코디네이터로만 전달되어 사람용 읽지 않음 점을 켜지 않습니다. 권한 요청과 실패는 즉시 알립니다.
+- **디렉터리 공유 탭 (`useCurrentSessionAsParent: true`)**: 같은 머신에서 실제 디렉터리/워크트리와 커밋되지 않은 파일을 공유하는 하위 탭을 만듭니다. 작업 디렉터리 공유는 대화 기록을 복사하지 않습니다. `workContext`, `standalone: true`, `parentConversationId`와 함께 쓸 수 없습니다.
+- **Fire-and-forget (`standalone: true`)**: 호출자가 완료 수신을 기다리지 않는 독립 최상위 대화를 만듭니다(자동 깨우기 없음). `useCurrentSessionAsParent: true`, `parentConversationId`와 함께 쓸 수 없습니다.
+- **유연한 재배치 (`set_parent`)**: 사용자(사이드바 `⋯`, 헤더, 정보 바)와 에이전트(`lody_session_manage` → `set_parent`) 모두 보관되지 않은 루트 대화를 상위 아래로 붙이거나 `null`로 standalone 분리할 수 있습니다(`openedBySessionId` 유지). 디렉터리 공유 탭은 재배치할 수 없습니다.
+- **접힌 상위 표시 및 `settle`**: 상위 행을 접으면 하위 세션의 주의 상태(`waiting`, `working`, `failed`, `unread`)가 상위에 합산됩니다. 완료된 하위 대화는 사용자가 확인할 수 있도록 기본적으로 Focus에 유지되며 에이전트가 자동으로 완료 처리하지 않습니다. 활성 주의 상태에서 제거하려면 직접 **`settle`**(또는 보관)하거나 에이전트에게 `lody_session_manage` → `settle`을 명시적으로 요청하세요.
+
+## 권한, 한도 및 가드레일
+
+- **사용자 확인 필요**: `lody_agent_role` 제안은 **Save**, `lody_schedule` 제안은 **Create** / **Apply**(일시정지 재개도 사람이 수행), `lody_session_manage` → `share`는 동의 카드 승인, `lody_mcp_configure`는 명시적 요청과 신뢰 UI/CLI 검토·선택이 필요합니다.
+- **16홉 위임 체인 한도**: 위임 턴마다 홉 1개 소비(최대 **16홉**). **8**홉부터 Operation 스냅샷에 `chainBudget` 경고가 붙습니다. **16**홉에 도달하면 `CHAIN_DEPTH_EXCEEDED`가 반환되어 추가 세션 생성·메시지 전송이 차단됩니다(완료 결과 조회와 보고는 가능). 사용자의 새 메시지가 새 체인을 시작합니다.
+- **접근 범위**: 에이전트는 권한 있는 워크스페이스 카탈로그와 Lody 관리 대화만 접근할 수 있습니다. `lody_session_manage`의 PR 작업(`pr_link`, `pr_unlink`, `pr_list`)은 호출 세션에만 적용됩니다.
+- **재시도**: `lody_session_create` / `lody_session_chat` 재시도 시 같은 `operationId`와 동일한 입력을 재사용하세요. 반복 일정과 조건 대기는 [예약 작업](/ko/docs/scheduled-tasks)과 [자동화](/ko/docs/automations)를 사용하세요.
+
+## 다음 단계
+
+<Cards>
+  <Card href="/ko/docs/agent-collaboration" title="멀티 에이전트 협업">
+    코디네이터, 교차 저장소, 리뷰 수정 실전 플레이북.
+  </Card>
+  <Card href="/ko/docs/agent-roles" title="에이전트 역할">
+    머신 + 제공자 + 모델 + 프롬프트 프리셋 정의.
+  </Card>
+  <Card href="/ko/docs/automations" title="자동화">
+    JavaScript 조건, 장시간 명령, 자동 전달 규칙 등록.
+  </Card>
+  <Card href="/ko/docs/mcp" title="MCP 서버">
+    내장 도구와 함께 외부 공식·커스텀 MCP 서버 연결.
+  </Card>
+</Cards>

@@ -133,6 +133,8 @@ pub(crate) struct PendingMachineOfferState {
     pub(crate) claim_secret: Zeroizing<[u8; 32]>,
     pub(crate) expires_at: u64,
     pub(crate) lifecycle: MachineOfferLifecycle,
+    /// The relay's claim as last shown to the user, after its MAC verified.
+    pub(crate) claim_reply: Option<Value>,
 }
 
 pub(super) struct PairCompleteOutcome {
@@ -1726,18 +1728,24 @@ impl LoroE2eeRuntimeEngine {
                     None => DEFAULT_MACHINE_OFFER_TTL_MS,
                 };
                 let expires_at_ms = now_ms.saturating_add(ttl_ms);
-                let default_origin = self
-                    .control_backend
-                    .profile()
-                    .server_origin_typed()?
-                    .as_str()
-                    .to_string();
+                // The CLI claims on the site, but fetches the ledger and key delivery
+                // through Convex. A split-origin server refuses RPCs at the site.
+                let profile = self.control_backend.profile();
+                let deployment = profile
+                    .control_api_url()?
+                    .to_url()?
+                    .origin()
+                    .ascii_serialization();
+                let ingress = match profile.typed_site_origin()? {
+                    Some(site) => site,
+                    None => profile.server_origin_typed()?,
+                };
                 let deployment_url = p
                     .deployment_url
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(&default_origin)
+                    .unwrap_or(&deployment)
                     .trim_end_matches('/')
                     .to_string();
                 let ingress_url = p
@@ -1745,7 +1753,7 @@ impl LoroE2eeRuntimeEngine {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(&deployment_url)
+                    .unwrap_or(ingress.as_str())
                     .trim_end_matches('/')
                     .to_string();
 
@@ -1811,6 +1819,7 @@ impl LoroE2eeRuntimeEngine {
                         claim_secret: claim_secret_bytes,
                         expires_at: expires_at_ms,
                         lifecycle: MachineOfferLifecycle::Offered,
+                        claim_reply: None,
                     },
                 );
 
@@ -1947,6 +1956,7 @@ impl LoroE2eeRuntimeEngine {
                             }
                         }
                     }
+                    current.claim_reply = Some(reply.clone());
                     return encode_s5(
                         "e2eeMachineOffer",
                         E2eeMachineOfferResult {
@@ -1967,13 +1977,7 @@ impl LoroE2eeRuntimeEngine {
 
                 if matches!(
                     status_str.as_str(),
-                    "expired"
-                        | "cancelled"
-                        | "canceled"
-                        | "conflict"
-                        | "admitted"
-                        | "ready"
-                        | "approved"
+                    "expired" | "cancelled" | "canceled" | "conflict" | "ready" | "approved"
                 ) {
                     let mut offers = self.pending_machine_offers.lock().await;
                     if offers.get(&offer_id).is_some_and(|entry| {
@@ -2042,7 +2046,9 @@ impl LoroE2eeRuntimeEngine {
                     })
                     .await?;
                 let status_str = reply["status"].as_str().unwrap_or("pending");
-                if status_str != "claimed" {
+                // An admission that already started may finish after the command ran out.
+                let resuming = matches!(status_str, "admitting" | "admitted" | "ready");
+                if status_str != "claimed" && !resuming {
                     return Err(PortError::new(
                         PortErrorKind::Conflict,
                         format!("machine offer cannot be approved in status '{status_str}'"),
@@ -2121,8 +2127,8 @@ impl LoroE2eeRuntimeEngine {
                         )
                     })?;
                     let now = self.clock.now_epoch_ms().as_u64();
-                    if now >= current.expires_at
-                        || expires_at.is_some_and(|t| now >= t)
+                    let expired = now >= current.expires_at || expires_at.is_some_and(|t| now >= t);
+                    if (expired && !resuming)
                         || target.machine_id != resolved_machine_id
                         || p.machine_id.as_deref() != Some(resolved_machine_id.as_str())
                     {
@@ -2172,21 +2178,18 @@ impl LoroE2eeRuntimeEngine {
                         self.pending_machine_offers.lock().await.remove(&offer_id);
                     }
                     Err(err) => {
+                        // The offer stays, so the user can approve again.
                         let mut offers = self.pending_machine_offers.lock().await;
-                        if is_retryable_machine_admit_error(&err) {
-                            if let Some(entry) = offers.get_mut(&offer_id)
-                                && let MachineOfferLifecycle::Admitting {
-                                    displayed_mac,
-                                    displayed_summary,
-                                } = &entry.lifecycle
-                            {
-                                entry.lifecycle = MachineOfferLifecycle::ClaimVerified {
-                                    displayed_mac: displayed_mac.clone(),
-                                    displayed_summary: displayed_summary.clone(),
-                                };
-                            }
-                        } else {
-                            offers.remove(&offer_id);
+                        if let Some(entry) = offers.get_mut(&offer_id)
+                            && let MachineOfferLifecycle::Admitting {
+                                displayed_mac,
+                                displayed_summary,
+                            } = &entry.lifecycle
+                        {
+                            entry.lifecycle = MachineOfferLifecycle::ClaimVerified {
+                                displayed_mac: displayed_mac.clone(),
+                                displayed_summary: displayed_summary.clone(),
+                            };
                         }
                         return Err(err);
                     }
@@ -2311,8 +2314,14 @@ impl LoroE2eeRuntimeEngine {
         };
         let active = |view: &LedgerStateSnapshot| !view.rotation_required && device_admitted(view);
         if snapshot.devices.contains_key(&target.device_id) {
-            if !active(&snapshot) {
+            if !device_admitted(&snapshot) {
                 return Err(invalid_machine_admission());
+            }
+            // An earlier approval can have stopped before the replaced machine's rotation.
+            if snapshot.rotation_required {
+                let _rotated_epoch = Box::pin(runtime.rotate_epoch(RotationKind::PublishEpoch))
+                    .await
+                    .map_err(|e| map_runtime_err(&e))?;
             }
             let result = cloud
                 .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachinePairingAuthorizeExisting {
@@ -2421,6 +2430,9 @@ impl LoroE2eeRuntimeEngine {
         id_hasher.update(b"\0");
         id_hasher.update(target.device_id);
         id_hasher.update(view.epoch.to_be_bytes());
+        // Each sealing differs, and the mailbox refuses a different one under a used id,
+        // so approving again after a lost reply needs an id of its own.
+        id_hasher.update(frame_hex.as_bytes());
         let mailbox_id = hex::encode(&id_hasher.finalize()[..16]);
         let receipt = cloud
             .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxPut {
@@ -2440,13 +2452,6 @@ impl LoroE2eeRuntimeEngine {
 
 fn invalid_machine_admission() -> PortError {
     PortError::new(PortErrorKind::Forbidden, "unverified machine admission")
-}
-
-fn is_retryable_machine_admit_error(err: &PortError) -> bool {
-    matches!(
-        err.kind,
-        PortErrorKind::Unavailable | PortErrorKind::Timeout
-    ) || err.disposition.is_retryable()
 }
 
 fn normalize_summary(summary: &str) -> String {
@@ -2483,7 +2488,7 @@ fn extract_claimed_machine_id(reply: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn verify_machine_claim_mac(
+pub(super) fn verify_machine_claim_mac(
     claim_secret: &[u8; 32],
     genesis_hash: &GroupId,
     offer_id: &str,

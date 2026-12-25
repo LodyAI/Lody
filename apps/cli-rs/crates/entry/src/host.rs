@@ -149,27 +149,6 @@ impl<R, E> DaemonHost<R, E> {
     pub fn into_parts(self) -> (String, R, Arc<dyn ApplicationService>, E) {
         (self.machine_id, self.runtime, self.service, self.extra)
     }
-
-    /// Dispatches a canonical `machine/*` or `session/*` RPC against this host.
-    pub async fn dispatch_machine_rpc(
-        &self,
-        caller: VerifiedPrincipal,
-        workspace_id: WorkspaceId,
-        method: &str,
-        session_id_hint: Option<&str>,
-        params: &Value,
-    ) -> PortResult<Value> {
-        dispatch_machine_rpc_value(
-            Arc::clone(&self.service),
-            &self.machine_id,
-            caller,
-            workspace_id,
-            method,
-            session_id_hint,
-            params,
-        )
-        .await
-    }
 }
 
 /// Resolves [`HostEnv`], falls back cleanly to a synthetic directory-scoped env when unset,
@@ -319,6 +298,18 @@ macro_rules! open_standard_daemon_host {
                 ::std::sync::Arc<dyn lody_runtime::E2eeWorkspaceTrustPort>,
             > = $e2ee_trust;
 
+            let sorbet_control = sorbet_control.unwrap_or_else(|| {
+                ::std::sync::Arc::new(lody_agent::sorbet_control::NodeSorbetControl::new(
+                    lody_agent::sorbet_control::SorbetControlHost {
+                        data_dir: ctx.effective_data_dir.clone(),
+                        install_root: ctx.runtimes_root.clone(),
+                        artifact_source: ctx.artifact_source.clone(),
+                        proxy_url: ctx.https_proxy.clone(),
+                        env: (ctx.agent_env_builder)(::std::path::Path::new("")),
+                    },
+                ))
+            });
+
             let storage_lease =
                 if let ::std::option::Option::Some(lease) = ctx.preacquired_storage_lease {
                     ::std::option::Option::Some(lease)
@@ -385,6 +376,44 @@ macro_rules! open_standard_daemon_host {
                     machine_id.clone(),
                 )?,
             };
+            engine_hub.set_clock(::std::sync::Arc::clone(&ctx.clock));
+            diff_store.set_local_workspaces(::std::sync::Arc::clone(&engine_hub)
+                as ::std::sync::Arc<dyn lody_ports::LocalWorkspacesPort>);
+            {
+                let base_env = (ctx.agent_env_builder)(::std::path::Path::new(""));
+                lody_agent::login_shell_env::warmup_login_shell_env(
+                    base_env.clone(),
+                    ::std::sync::Arc::clone(&ctx.clock),
+                );
+                if let ::std::option::Option::Some(ver) =
+                    lody_agent::detect_node_version_for_env(&base_env, ::std::option::Option::None)
+                {
+                    engine_hub.set_host_node_version(::std::option::Option::Some(ver));
+                } else {
+                    let hub_weak = ::std::sync::Arc::downgrade(&engine_hub);
+                    if let ::std::result::Result::Err(err) = ::std::thread::Builder::new()
+                        .name("lody-node-version-probe".to_string())
+                        .spawn(move || {
+                            let shell_env =
+                                lody_agent::login_shell_env::get_cached_login_shell_env();
+                            if let ::std::option::Option::Some(ver) =
+                                lody_agent::detect_node_version_for_env(
+                                    &base_env,
+                                    shell_env.as_ref(),
+                                )
+                                && let ::std::option::Option::Some(hub) = hub_weak.upgrade()
+                            {
+                                hub.set_host_node_version(::std::option::Option::Some(ver));
+                            }
+                        })
+                    {
+                        lody_telemetry::tracing::debug!(
+                            error = %err,
+                            "host.node_version_probe_spawn_failed"
+                        );
+                    }
+                }
+            }
 
             let mut runtime = lody_runtime::DaemonRuntime::new(lody_runtime::DaemonDependencies {
                 machine_id,
@@ -428,6 +457,7 @@ macro_rules! open_standard_daemon_host {
                     )
                     .with_launch_paths((ctx.agent_env_builder)(::std::path::Path::new("")))
                     .with_proxy_url(ctx.https_proxy)
+                    .with_gh_shim_session_bin_root(ctx.effective_data_dir.join("gh-session-bin"))
                     .with_effects(
                         ::std::sync::Arc::clone(&ctx.clock),
                         ::std::sync::Arc::clone(&ctx.ids),
@@ -447,10 +477,9 @@ macro_rules! open_standard_daemon_host {
             .with_data_dir(ctx.effective_data_dir)
             .with_data_plane(::std::sync::Arc::clone(&engine_hub)
                 as ::std::sync::Arc<dyn lody_ports::DataPlaneSyncPort>)
-            .with_sorbet_control(
-                sorbet_control
-                    .unwrap_or_else(|| ::std::sync::Arc::new(lody_agent::UnavailableSorbetControl)),
-            )
+            .with_local_workspaces(::std::sync::Arc::clone(&engine_hub)
+                as ::std::sync::Arc<dyn lody_ports::LocalWorkspacesPort>)
+            .with_sorbet_control(sorbet_control)
             .with_e2ee_remote_control($e2ee_remote_control_enabled);
 
             if let ::std::option::Option::Some(trust) = e2ee_trust {
@@ -464,6 +493,10 @@ macro_rules! open_standard_daemon_host {
             }
 
             let runtime = ::std::sync::Arc::new(runtime);
+            runtime.enable_default_provider_setup();
+            engine_hub.set_preview_control_enabled(lody_app::ApplicationService::has_web_preview(
+                runtime.as_ref(),
+            ));
             let service = ::std::sync::Arc::clone(&runtime)
                 as ::std::sync::Arc<dyn lody_app::ApplicationService>;
             ::std::result::Result::Ok((machine_id_str, runtime, service, engine_hub))
@@ -525,7 +558,7 @@ fn parse_optional_bool_flag(params: &Value, key: &str) -> PortResult<bool> {
     }
 }
 
-fn read_daemon_update_status(
+pub fn read_daemon_update_status(
     data_dir: &Path,
     machine_id: &str,
     cli_version: &str,
@@ -552,6 +585,7 @@ fn read_daemon_update_status(
     }
     if let Some(outcome) = state.last_outcome {
         let phase = match outcome.outcome {
+            crate::runner::UpgradeOutcomeKind::Waiting => "waiting",
             crate::runner::UpgradeOutcomeKind::Applied => {
                 if cli_version != outcome.running_version {
                     "unconfirmed"
@@ -905,6 +939,14 @@ pub async fn dispatch_machine_rpc_value(
             ))
         }
         "machine/status" => execute_machine_status(service, machine_id, caller, params, None).await,
+        control @ ("session/terminate" | "session/edit-and-resend") => {
+            let (control, params) = (control.to_string(), params.clone());
+            tokio::task::spawn_blocking(move || {
+                service.verified_session_control(&caller, &workspace_id, &control, params)
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+        }
         "machine/acp-binary-status" => {
             let agent_type = params
                 .get("agentType")
@@ -918,6 +960,8 @@ pub async fn dispatch_machine_rpc_value(
                     "missing params.agentType",
                 ));
             }
+            let include_runtime_update =
+                params.get("includeRuntimeUpdate").and_then(Value::as_bool) == Some(true);
             let agent_owned = agent_type.clone();
             let res = tokio::task::spawn_blocking(move || {
                 service.acp_binary_status(&caller, &agent_owned)
@@ -925,7 +969,11 @@ pub async fn dispatch_machine_rpc_value(
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             match res {
-                Ok(status) => Ok(format_acp_binary_status_response(machine_id, &status)),
+                Ok(status) => Ok(format_acp_binary_status_response(
+                    machine_id,
+                    &status,
+                    include_runtime_update,
+                )),
                 Err(err) => serialize_wire(MachineAcpBinaryStatusResponse {
                     kind: "machine/acp-binary-status_response".to_string(),
                     machine_id: machine_id.to_string(),
@@ -936,6 +984,7 @@ pub async fn dispatch_machine_rpc_value(
                     platform_arch: None,
                     install_path: None,
                     version: None,
+                    runtime_update: None,
                     current: None,
                     required: None,
                     error: Some(err.to_string()),
@@ -973,6 +1022,18 @@ pub async fn dispatch_machine_rpc_value(
             }
         }
         "session/dispatch-turn" => {
+            let input_origin = match params.get("inputOrigin") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if matches!(s.as_str(), "human" | "agent") => {
+                    Some(s.clone())
+                }
+                Some(_) => {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "params.inputOrigin must be 'human' or 'agent'",
+                    ));
+                }
+            };
             let (sid_str, turn) =
                 match parse_dispatch_turn_payload_with_hint(params, session_id_hint) {
                     Ok(parsed) => parsed,
@@ -983,7 +1044,13 @@ pub async fn dispatch_machine_rpc_value(
             let user_turn_id = turn.turn_id.clone();
             let session_id = SessionId(sid_str.clone());
             let res = tokio::task::spawn_blocking(move || {
-                service.dispatch_session_turn(&caller, &workspace_id, &session_id, turn)
+                service.dispatch_session_turn_with_origin(
+                    &caller,
+                    &workspace_id,
+                    &session_id,
+                    turn,
+                    input_origin.as_deref(),
+                )
             })
             .await;
             let resp = match res {
@@ -1069,6 +1136,41 @@ pub async fn dispatch_machine_rpc_value(
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
             serialize_wire(MachineAgentConfigRpcResult::operation(outcome))
+        }
+        "ios-simulator/control"
+        | "ios-simulator/agent-control"
+        | "android-emulator/control"
+        | "android-emulator/agent-control" => {
+            if workspace_id.0.trim().is_empty() || workspace_id.0.trim() == "*" {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "workspaceId must be an explicit non-wildcard workspace",
+                ));
+            }
+            let is_android = method.starts_with("android-emulator/");
+            let from_agent = method.ends_with("/agent-control");
+            let sid = extract_session_id(params, session_id_hint).ok_or_else(|| {
+                PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId")
+            })?;
+            if let Some(hint) = session_id_hint
+                && hint != sid
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "sessionId mismatch against bound session",
+                ));
+            }
+            let params_owned = params.clone();
+            tokio::task::spawn_blocking(move || {
+                let path = lody_app::DevicePreviewCallerPath::Local { from_agent };
+                if is_android {
+                    service.android_emulator_control(&caller, &workspace_id, params_owned, path)
+                } else {
+                    service.ios_simulator_control(&caller, &workspace_id, params_owned, path)
+                }
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
         }
         other => Err(PortError::new(
             PortErrorKind::InvalidInput,

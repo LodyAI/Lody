@@ -371,6 +371,11 @@
 /* Landing preview conversation scroller: keep scroll-pro behavior, but make
    the native scrollbar fully transparent and zero-width so it never steals
    layout space inside the embedded session view. */
+.lody-app-preview :is(input, textarea):focus,
+.lody-app-preview :is(input, textarea):focus-visible {
+  outline: none;
+}
+
 .lody-app-preview .chat-scrollbar {
   overscroll-behavior: contain;
   scrollbar-gutter: auto !important;

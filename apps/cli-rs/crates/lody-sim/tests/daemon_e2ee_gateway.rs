@@ -1,3 +1,10 @@
+mod support;
+
+use crate::support::NoopArtifacts;
+use crate::support::NoopDiffs;
+use crate::support::NoopHistory;
+use crate::support::NoopInbox;
+use crate::support::NoopProjects;
 mod common;
 
 use async_trait::async_trait;
@@ -17,12 +24,10 @@ use lody_core::{
 };
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, ArtifactRegistryPort, ClockPort,
-    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DiffCaptureScope, DiffStorePort, HistoryPort,
-    HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord,
-    MachineId, ManagedArtifactSource, PermissionDecision, PortError, PortErrorKind, PortResult,
-    ProjectStorePort, SequentialIdGenerator, SessionId, StaticMachineIdentity, SteerVerdict,
-    StorageLeaseMode, SubmissionStage, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
+    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, ClockPort, DataPlaneDelta,
+    DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, MachineId, ManagedArtifactSource,
+    PermissionDecision, PortErrorKind, PortResult, SequentialIdGenerator, SessionId,
+    StaticMachineIdentity, SteerVerdict, StorageLeaseMode, TurnId, UnavailableAutomationSandbox,
     UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
     UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, UserId, WorkspaceId,
     WorktreeLease, WorktreePort,
@@ -47,118 +52,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
-
-#[derive(Default)]
-struct NoopInbox;
-impl InboxStorePort for NoopInbox {
-    fn store_name(&self) -> &'static str {
-        "noop"
-    }
-    fn admit_turn(
-        &self,
-        _: &lody_ports::AdmittedTurnInput,
-    ) -> PortResult<lody_ports::AdmissionVerdict> {
-        Ok(lody_ports::AdmissionVerdict::Admitted)
-    }
-    fn claim_next_runnable(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<lody_ports::AdmittedTurnInput>> {
-        Ok(None)
-    }
-    fn update_submission_stage(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: SubmissionStage,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct NoopHistory;
-impl HistoryPort for NoopHistory {
-    fn backend_name(&self) -> &'static str {
-        "noop"
-    }
-    fn is_user_turn_durable(&self, _: &WorkspaceId, _: &SessionId, _: &TurnId) -> PortResult<bool> {
-        Ok(true)
-    }
-    fn read_session_turns(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Vec<HistoryTurnRecord>> {
-        Ok(Vec::new())
-    }
-    fn upsert_turn_record(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &HistoryTurnRecord,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct NoopProjects;
-impl ProjectStorePort for NoopProjects {
-    fn register_project(&self, _: &str, _: &Path) -> PortResult<LocalProjectRecord> {
-        Err(PortError::capability_unavailable("projects"))
-    }
-    fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-        Ok(None)
-    }
-    fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-        Ok(Vec::new())
-    }
-}
-
-#[derive(Default)]
-struct NoopDiffs;
-impl DiffStorePort for NoopDiffs {
-    fn capture_turn_snapshot(
-        &self,
-        _: &WorkspaceId,
-        sid: &SessionId,
-        tid: &TurnId,
-        _: &Path,
-        _: &DiffCaptureScope,
-        _: i64,
-    ) -> PortResult<TurnDiffSummary> {
-        Ok(TurnDiffSummary {
-            session_id: sid.clone(),
-            turn_id: tid.clone(),
-            files: Vec::new(),
-        })
-    }
-    fn read_turn_diff(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: i64,
-    ) -> PortResult<Option<TurnDiffSummary>> {
-        Ok(None)
-    }
-}
-
-struct NoopArtifacts(ManagedArtifactSource);
-impl ArtifactRegistryPort for NoopArtifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &self.0
-    }
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::capability_unavailable("artifacts"))
-    }
-}
 
 struct NoopSession;
 impl AcpSessionPort for NoopSession {
@@ -323,7 +216,7 @@ impl SorbetControlPort for RecordingSorbetControl {
                     },
                 })
             }
-            SorbetControlCommand::HostSettingsUpdate { patch } => {
+            SorbetControlCommand::HostSettingsUpdate { patch, .. } => {
                 Ok(SorbetControlResult::HostSettingsUpdate {
                     settings: SorbetHostSettings {
                         sandbox_mode: patch.sandbox_mode,
@@ -332,7 +225,24 @@ impl SorbetControlPort for RecordingSorbetControl {
                         approval_reviewer: patch.approval_reviewer.flatten(),
                         default_child_model: patch.default_child_model.flatten(),
                         harness_feedback: patch.harness_feedback,
+                        ..Default::default()
                     },
+                })
+            }
+            SorbetControlCommand::PluginsScan { workspace, .. } => {
+                Ok(SorbetControlResult::PluginsScan {
+                    scan: json!({ "workspace": workspace, "entries": [] }),
+                })
+            }
+            SorbetControlCommand::PluginsConfigGet => {
+                Ok(SorbetControlResult::PluginsConfigGet { config: json!({}) })
+            }
+            SorbetControlCommand::PluginsConfigUpdate { patch } => {
+                Ok(SorbetControlResult::PluginsConfigUpdate { config: patch })
+            }
+            SorbetControlCommand::PluginsEntryConfigure { entry } => {
+                Ok(SorbetControlResult::PluginsEntryConfigure {
+                    config: json!({ "entries": { "echo": entry } }),
                 })
             }
         }
@@ -485,6 +395,31 @@ fn build_signed_machine_sharing_version(
         frame_hex: hex::encode(frame),
     };
     (head, original)
+}
+
+/// An encrypted workspace reads this machine's own agent configs from its private store, not from
+/// the synced Machine Flock.
+fn save_own_agent_config(hub: &LoroEngineHub, workspace_id: &WorkspaceId, machine_id: &MachineId) {
+    let saved = DataPlaneSyncPort::control_machine_agents_with_capabilities(
+        hub,
+        workspace_id,
+        json!({
+            "action": "save",
+            "operationId": "00000000-0000-4000-8000-000000000001",
+            "expectedRevision": null,
+            "config": {
+                "id": "cfg-sorbet-1",
+                "machineId": machine_id.0,
+                "cliType": "builtin",
+                "agentType": "sorbet",
+                "name": "Sorbet",
+                "env": {},
+            },
+        }),
+        &["machineAgentConfig"],
+    )
+    .expect("save agent config");
+    assert_eq!(saved["ok"], true, "{saved}");
 }
 
 fn seed_agent_config_in_flock(
@@ -653,6 +588,8 @@ fn build_daemon_harness() -> DaemonSimHarness {
         Zeroizing::new(recipient_seed),
     );
 
+    // The store mirror also shares the Machine Flock, where the same row must survive.
+    save_own_agent_config(&hub, &workspace_id, &machine_id);
     seed_agent_config_in_flock(
         &hub,
         &workspace_id,
@@ -862,6 +799,16 @@ async fn loop_7_daemon_e2ee_gateway_sorbet_rpc_secret_v2_and_zero_secret_mirror(
                 }
             }),
         ),
+        ("sorbet/plugins-scan", json!({ "workspace": "/work" })),
+        ("sorbet/plugins-config-get", json!({})),
+        (
+            "sorbet/plugins-config-update",
+            json!({ "patch": { "discovery": { "piUser": true } } }),
+        ),
+        (
+            "sorbet/plugins-entry-configure",
+            json!({ "entryId": "directory:lint", "enabled": null, "config": { "apiKey": "x" } }),
+        ),
     ];
 
     for (idx, (m, p)) in other_methods.into_iter().enumerate() {
@@ -893,7 +840,7 @@ async fn loop_7_daemon_e2ee_gateway_sorbet_rpc_secret_v2_and_zero_secret_mirror(
             .unwrap_or_else(|e| panic!("{m} failed: {e}"));
         assert_eq!(out["type"], m);
     }
-    assert_eq!(h.sorbet.recorded_commands().len(), 10);
+    assert_eq!(h.sorbet.recorded_commands().len(), 14);
 
     // 3. Verify DaemonStoreMirrorSink wrote sorbetStore to Machine Flock with ZERO plaintext secrets (in memory & on disk!).
     let (mut flock, bundle_json) = read_sorbet_mirror_flock(&h.hub, &h.workspace_id, &h.machine_id);

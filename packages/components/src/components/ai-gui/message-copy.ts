@@ -37,11 +37,20 @@ function readCopyText(item: MessageContent) {
   return displayItemHints(item)?.readForCopy?.() ?? getCopyableItemText(item);
 }
 
-export const getTextContentFromMessageItems = (items: MessageContent[]): string =>
-  items
+export const getTextContentFromMessageItems = (items: MessageContent[]): string => {
+  const coordinatorBodies = items
+    .filter(
+      (item): item is Extract<MessageContent, { type: 'bot_message' }> =>
+        item.type === 'bot_message'
+    )
+    .map((item) => item.body.trim())
+    .filter((text) => text.length > 0);
+  if (coordinatorBodies.length > 0) return coordinatorBodies.join('\n\n');
+  return items
     .map(readCopyText)
     .filter((text) => text.trim().length > 0)
     .join('\n\n');
+};
 
 export async function collectReplyText(items: MessageContent[]): Promise<string> {
   const parts: string[] = [];
@@ -227,7 +236,7 @@ export function getMessageQuoteEditDraft(
  * the user wants when they copy, and a skill or session mention expands to a
  * path or a `lody://session/` link that remains meaningful pasted elsewhere.
  */
-const COPY_AS_LABEL_SPAN_KINDS: ReadonlySet<MessageTextSpanKind> = new Set(['agent_role']);
+const COPY_AS_LABEL_SPAN_KINDS: ReadonlySet<MessageTextSpanKind> = new Set(['agent_role', 'bot']);
 
 /**
  * Replace those regions with their label, so the copied text reads like the

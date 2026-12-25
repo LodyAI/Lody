@@ -19,11 +19,11 @@ for, and never move unless the user or the arrival of new output asks it to.
 - **Reading elsewhere.** Scrolling up (wheel, keys, scrollbar, touch) stops following at
   once. New output then grows below without moving what the user is reading. Scrolling a
   code block or terminal inside a message is not scrolling the conversation. The
-  "scroll to latest" control returns to following. When live Agent output is below the
-  reader, that control shows the working indicator; while the Agent is waiting for
-  permission, or when there is no live work, it shows the down arrow. Hovering or
-  keyboard-focusing the control reveals the down arrow even during live work;
-  leaving it restores the working indicator. Its scroll action is unchanged.
+  "scroll to latest" control returns to following. That control always keeps the down
+  arrow visible so clickability never depends on hover or pointer type; when live Agent
+  output is below the reader, an outer rim ring indicates active work (rendered as a
+  subtle static ring under reduced motion), while waiting for permission or idle omits
+  the ring. Its scroll action is unchanged.
 - **Sending a message** while the agent is idle smoothly scrolls the sent message to
   100 px below its usual top position (instantly when the system asks for reduced
   motion), keeping the previous message’s tail visible, and leaves the space below
@@ -46,6 +46,10 @@ for, and never move unless the user or the arrival of new output asks it to.
 - **Opening** shows the conversation in its first painted frame and never hides it.
   A conversation left while following opens at its end; one left while reading opens
   with the row the reader was reading at the top, even if rows above it changed since.
+  Opening or returning to an unread conversation that is actively working follows the
+  end unless the reader explicitly left it scrolled up (in which case that reading
+  position is preserved); unread idle or permission-waiting conversations land at the
+  last non-queued user turn.
   The first frame is already at that position: it does not flash through intermediate
   positions, and rows still being measured never leave the pane blank
   ([scroll engine](../.agents/notes/implemented/architecture/2026-09-27-conversation-scroll-engine.md)).
@@ -60,7 +64,9 @@ for, and never move unless the user or the arrival of new output asks it to.
 
 - Implementation: `packages/components/src/lib/conversation-scroll/`,
   `packages/components/src/components/ai-gui/conversation-list/engine-conversation-scroller.tsx`,
-  `packages/components/src/components/ai-gui/view.tsx`.
+  `packages/components/src/components/ai-gui/view.tsx`,
+  `packages/components/src/components/shared/scroll-to-latest-button.tsx`,
+  `packages/components/src/components/bot/bot-message-stream.tsx`.
 - Tests: `packages/components/tests/conversation-scroll-engine.test.ts` (model),
   `engine-conversation-scroller.test.tsx` (adapter),
   `conversation-viewport-contract.test.tsx`, and the browser specs

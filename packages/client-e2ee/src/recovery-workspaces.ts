@@ -6,6 +6,7 @@ import { accountPairingOffer, type PersonalPairingOffer } from '@lody/e2ee-clien
 import {
   persistedRecoveryLedgerWithOffset,
   readRecoveryHistory,
+  recoveryRestoreIncomplete,
   restoreOutcome,
   scopedRecoveryVault,
   type VaultWorkspaceRestoreResult,
@@ -13,6 +14,7 @@ import {
 import {
   recoveryFetchEnvelope,
   recoveryWorkspaceStatus,
+  type OwnRecoveryRevocation,
   type RecoveryVaultMethodsSummary,
   type RecoveryWorkspaceStatus,
   type VaultReplacementWorkspace,
@@ -34,7 +36,9 @@ import {
   recoveryRpc,
   type ClientRecoveryOptions,
   type ClientRecoveryReplaceCreate,
+  createsPasskeyVault,
   type ClientRecoveryUnlock,
+  type ClientRecoveryVaultSource,
 } from './recovery';
 import { clientRecoveryJournal } from './recovery-journal';
 import { hex, raw, historyPage } from './network';
@@ -53,7 +57,8 @@ export type RecoveryWorkspaceProgress = {
   waiting: boolean;
   pending: boolean;
 };
-/** Non-secret account plan. `covered` workspaces have a usable identity on this device. */
+/** Non-secret account plan. `covered` workspaces have a usable identity on this device and
+ * no unfinished restore; every other listed workspace is `uncovered`. */
 export type RecoveryWorkspacePlan = {
   readonly hasVault: boolean;
   readonly replacing: boolean;
@@ -406,7 +411,7 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
     );
   type Run = (
     kind: Kind,
-    unlock: ClientRecoveryUnlock,
+    unlock: ClientRecoveryVaultSource,
     selected: readonly string[],
     observe?: Observe,
     reserved?: boolean,
@@ -416,13 +421,18 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
   let active: { ready: Deferred.Deferred<Run, unknown> } | undefined;
   const batch = (
     kind: Kind,
-    unlock: ClientRecoveryUnlock,
+    unlock: ClientRecoveryVaultSource,
     selected: readonly string[],
     observe?: Observe,
     prefetchedPlan?: RecoveryWorkspacePlan
   ): Effect.Effect<RecoveryWorkspaceResult[], unknown> =>
     Effect.suspend(() => {
       check();
+      // A session already holds an open vault, so there is none left to create.
+      if (active && createsPasskeyVault(unlock))
+        return Effect.flatMap(Deferred.await(active.ready), () =>
+          Effect.fail(recoveryFailure({ code: 'exists' }))
+        );
       if (active)
         return Effect.flatMap(Deferred.await(active.ready), (run) =>
           run(kind, unlock, selected, observe, false, prefetchedPlan)
@@ -612,7 +622,12 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
             covered.push({ ...row, status: { kind: 'unknown' } });
             continue;
           }
-          if (!readyIds.has(workspace.id)) {
+          // A partial restore leaves its pin ready but still lacks the newest key. As on
+          // desktop it stays uncovered, so the next restore finishes it.
+          if (
+            !readyIds.has(workspace.id) ||
+            (yield* recoveryRestoreIncomplete(local, workspace.id))
+          ) {
             uncovered.push(row);
             continue;
           }
@@ -727,7 +742,7 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
   ): Effect.Effect<
     readonly {
       readonly name: string;
-      readonly revokeOwnRecoveryDevice: () => Effect.Effect<{ readonly outcome: string }, unknown>;
+      readonly revokeOwnRecoveryDevice: () => Effect.Effect<OwnRecoveryRevocation, unknown>;
     }[],
     unknown
   > =>
@@ -816,6 +831,22 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
     ) => batch('restore', unlock, [...selected], observe, prefetchedPlan),
     setup: (unlock: ClientRecoveryUnlock, selected: readonly string[], observe?: Observe) =>
       batch('setup', unlock, [...selected], observe),
+    /** Create the account's first vault with a passkey and set up the selected workspaces
+     * from that same open vault: two passkey prompts (register, then the PRF check) instead
+     * of a third one to unlock the vault again for setup. `onCreated` hears the public vault
+     * ID as soon as the vault exists, before any workspace result. */
+    createWithPasskeyAndSetup: (
+      label: string,
+      selected: readonly string[],
+      observe?: Observe,
+      onCreated?: (vaultId: string) => void
+    ) =>
+      batch(
+        'setup',
+        { createPasskey: label, ...(onCreated ? { onCreated } : {}) },
+        [...selected],
+        observe
+      ),
     dispose: () => {
       disposed = true;
       pins.close();

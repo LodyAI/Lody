@@ -4,7 +4,14 @@ import {
   type ProjectId,
 } from './workspace-project';
 import { normalizeAgentRole, serializeAgentRoleRow, type AgentRole } from './agent-role';
-import type { AgentRoleId, McpServerId, WorkspaceId } from './ids';
+import type { AgentRoleId, BotId, McpServerId, WorkspaceId } from './ids';
+import { normalizeWorkspaceBot, type WorkspaceBot } from './workspace-bot';
+import {
+  isValidMemoryRepoId,
+  normalizeMemoryRepoDoc,
+  type MemoryRepoDoc,
+  type MemoryRepoId,
+} from './memory-repo';
 import {
   isWorkspaceMcpServerMeta,
   isProjectMcpKey,
@@ -32,22 +39,32 @@ export type WorkspaceFlockProjectKey = ['project', ProjectId];
 export type WorkspaceFlockProjectMcpDefaultKey = ['projectMcpDefault', string];
 export type WorkspaceFlockPinSectionKey = ['pinSection', string];
 export type WorkspaceFlockGitIdentityKey = ['gitId', string];
+export type WorkspaceFlockBotKey = ['bot', BotId];
+export type WorkspaceFlockMemoryRepoKey = ['memoryRepo', MemoryRepoId];
 export type WorkspaceFlockKey =
   | WorkspaceFlockPinSectionKey
   | WorkspaceFlockProjectKey
   | WorkspaceFlockMcpServerKey
   | WorkspaceFlockAgentRoleKey
   | WorkspaceFlockProjectMcpDefaultKey
-  | WorkspaceFlockGitIdentityKey;
+  | WorkspaceFlockGitIdentityKey
+  | WorkspaceFlockBotKey
+  | WorkspaceFlockMemoryRepoKey;
 
 /**
- * Every family stored in the one workspace document.
+ * Every low-churn catalog family stored in the always-synced workspace document.
  *
  * Agent Roles share this document with the MCP catalog rather than getting a
  * document of their own, and private/workspace Roles share one family rather
  * than two: sharing a Role is then an ordinary update of its own row, with no
  * data moved between documents and no window where a Role exists in both or
  * neither.
+ *
+ * High-churn or heavy Bot data stays out of `{workspaceId}:wf:workspace`:
+ * - WorkItems live in lazy per-Bot Flock `{workspaceId}:bot:{botKey}` (`bot-flock.ts`).
+ * - Cross-member collaboration requests live in `{workspaceId}:br` (`bot-flock.ts`).
+ * - Custom Bot avatar blobs live in lazy `{workspaceId}:ba` (`bot-flock.ts`).
+ * - Triggers and persistent connections live solely in host SQLite + daemon RPC.
  */
 export const WORKSPACE_FLOCK_ROW_FAMILIES = [
   'mcpServer',
@@ -56,6 +73,8 @@ export const WORKSPACE_FLOCK_ROW_FAMILIES = [
   'projectMcpDefault',
   'pinSection',
   'gitId',
+  'bot',
+  'memoryRepo',
 ] as const;
 
 export const workspaceFlockKeys = {
@@ -68,6 +87,8 @@ export const workspaceFlockKeys = {
   agentRole: (id: AgentRoleId): WorkspaceFlockAgentRoleKey => ['agentRole', id],
   pinSection: (id: string): WorkspaceFlockPinSectionKey => ['pinSection', id],
   gitId: (userId: string): WorkspaceFlockGitIdentityKey => ['gitId', userId],
+  bot: (id: BotId): WorkspaceFlockBotKey => ['bot', id],
+  memoryRepo: (id: MemoryRepoId): WorkspaceFlockMemoryRepoKey => ['memoryRepo', id],
 } as const;
 
 export type ParsedWorkspaceFlockKey =
@@ -88,6 +109,16 @@ export type ParsedWorkspaceFlockKey =
       kind: 'gitId';
       key: WorkspaceFlockGitIdentityKey;
       userId: string;
+    }
+  | {
+      kind: 'bot';
+      key: WorkspaceFlockBotKey;
+      botId: BotId;
+    }
+  | {
+      kind: 'memoryRepo';
+      key: WorkspaceFlockMemoryRepoKey;
+      memoryRepoId: MemoryRepoId;
     };
 
 export const parseWorkspaceFlockKey = (
@@ -125,6 +156,13 @@ export const parseWorkspaceFlockKey = (
   if (key[0] === 'gitId') {
     return { kind: 'gitId', key: workspaceFlockKeys.gitId(id), userId: id };
   }
+  if (key[0] === 'bot') {
+    const botId = id as BotId;
+    return { kind: 'bot', key: workspaceFlockKeys.bot(botId), botId };
+  }
+  if (key[0] === 'memoryRepo' && isValidMemoryRepoId(id)) {
+    return { kind: 'memoryRepo', key: workspaceFlockKeys.memoryRepo(id), memoryRepoId: id };
+  }
   return undefined;
 };
 
@@ -146,13 +184,23 @@ export type WorkspaceFlockGitIdentityRow = {
   key: WorkspaceFlockGitIdentityKey;
   value: MemberGitIdentityPreference;
 };
+export type WorkspaceFlockBotRow = {
+  key: WorkspaceFlockBotKey;
+  value: WorkspaceBot;
+};
+export type WorkspaceFlockMemoryRepoRow = {
+  key: WorkspaceFlockMemoryRepoKey;
+  value: MemoryRepoDoc;
+};
 export type WorkspaceFlockRow =
   | WorkspaceFlockPinSectionRow
   | WorkspaceFlockProjectRow
   | WorkspaceFlockMcpServerRow
   | WorkspaceFlockAgentRoleRow
   | WorkspaceFlockProjectMcpDefaultRow
-  | WorkspaceFlockGitIdentityRow;
+  | WorkspaceFlockGitIdentityRow
+  | WorkspaceFlockBotRow
+  | WorkspaceFlockMemoryRepoRow;
 export type WorkspaceFlockRowId = string & { __brand: 'WorkspaceFlockRowId' };
 export type WorkspaceFlockRowMap = Record<WorkspaceFlockRowId, WorkspaceFlockRow>;
 
@@ -204,6 +252,14 @@ export const parseWorkspaceFlockRow = (
     const preference = normalizeMemberGitIdentityPreference(value);
     return preference ? { key: parsedKey.key, value: preference } : undefined;
   }
+  if (parsedKey.kind === 'bot') {
+    const bot = normalizeWorkspaceBot(value);
+    return bot?.id === parsedKey.botId ? { key: parsedKey.key, value: bot } : undefined;
+  }
+  if (parsedKey.kind === 'memoryRepo') {
+    const repo = normalizeMemoryRepoDoc(value);
+    return repo?.id === parsedKey.memoryRepoId ? { key: parsedKey.key, value: repo } : undefined;
+  }
   // Normalized rather than merely validated: an option key an older client
   // should never have written must not survive into a Session config just
   // because it is already in the document.
@@ -220,8 +276,30 @@ const isMcpServerRow = (row: WorkspaceFlockRow): row is WorkspaceFlockMcpServerR
 const isAgentRoleRow = (row: WorkspaceFlockRow): row is WorkspaceFlockAgentRoleRow =>
   row.key[0] === 'agentRole';
 
+const isProjectRow = (row: WorkspaceFlockRow): row is WorkspaceFlockProjectRow =>
+  row.key[0] === 'project';
+
 const isGitIdentityRow = (row: WorkspaceFlockRow): row is WorkspaceFlockGitIdentityRow =>
   row.key[0] === 'gitId';
+
+const isBotRow = (row: WorkspaceFlockRow): row is WorkspaceFlockBotRow => row.key[0] === 'bot';
+
+const isMemoryRepoRow = (row: WorkspaceFlockRow): row is WorkspaceFlockMemoryRepoRow =>
+  row.key[0] === 'memoryRepo';
+
+const readWorkspaceFlockFamilyFromFlock = (
+  flock: WorkspaceFlockReadableFlock,
+  family: (typeof WORKSPACE_FLOCK_ROW_FAMILIES)[number]
+): WorkspaceFlockRowMap => {
+  const rows: WorkspaceFlockRowMap = {};
+  for (const row of flock.scan({ prefix: [family] })) {
+    const parsed = parseWorkspaceFlockRow(row.key, row.value);
+    if (parsed) {
+      rows[serializeWorkspaceFlockKey(parsed.key)] = parsed;
+    }
+  }
+  return rows;
+};
 
 export const readWorkspaceFlockRowsFromFlock = (
   flock: WorkspaceFlockReadableFlock
@@ -250,17 +328,34 @@ export const getWorkspaceMcpCatalog = (
   return catalog;
 };
 
+/** Prefix-scans only `['mcpServer', ...]` rows without decoding other catalog families. */
+export const readWorkspaceMcpCatalogFromFlock = (
+  flock: WorkspaceFlockReadableFlock
+): Record<McpServerId, WorkspaceMcpServerMeta> =>
+  getWorkspaceMcpCatalog(readWorkspaceFlockFamilyFromFlock(flock, 'mcpServer'));
+
 export const listWorkspaceMcpServers = (rows: WorkspaceFlockRowMap): WorkspaceMcpServerMeta[] =>
   Object.values(rows)
     .filter(isMcpServerRow)
     .map((row) => row.value)
     .sort((left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
 
+/** Prefix-scans only `['mcpServer', ...]` rows in sorted display order. */
+export const readWorkspaceMcpServersFromFlock = (
+  flock: WorkspaceFlockReadableFlock
+): WorkspaceMcpServerMeta[] =>
+  listWorkspaceMcpServers(readWorkspaceFlockFamilyFromFlock(flock, 'mcpServer'));
+
 export const listWorkspaceAgentRoles = (rows: WorkspaceFlockRowMap): AgentRole[] =>
   Object.values(rows)
     .filter(isAgentRoleRow)
     .map((row) => row.value)
     .sort((left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
+
+/** Prefix-scans only `['agentRole', ...]` rows without decoding other catalog families. */
+export const readWorkspaceAgentRolesFromFlock = (
+  flock: WorkspaceFlockReadableFlock
+): AgentRole[] => listWorkspaceAgentRoles(readWorkspaceFlockFamilyFromFlock(flock, 'agentRole'));
 
 const workspaceFlockRowsEqual = (
   left: WorkspaceFlockRow | undefined,
@@ -382,9 +477,15 @@ const readSingleRow = (
 
 export const listWorkspaceProjects = (rows: WorkspaceFlockRowMap): WorkspaceProject[] =>
   Object.values(rows)
-    .filter((row): row is WorkspaceFlockProjectRow => row.key[0] === 'project')
+    .filter(isProjectRow)
     .map((row) => row.value)
     .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+
+/** Prefix-scans only `['project', ...]` rows without decoding other catalog families. */
+export const readWorkspaceProjectsFromFlock = (
+  flock: WorkspaceFlockReadableFlock
+): WorkspaceProject[] => listWorkspaceProjects(readWorkspaceFlockFamilyFromFlock(flock, 'project'));
+
 export const writeWorkspaceProjectToFlock = (
   flock: WorkspaceFlockWritableFlock,
   project: WorkspaceProject
@@ -403,6 +504,12 @@ export const getProjectMcpDefaults = (
   }
   return defaults;
 };
+
+/** Prefix-scans only `['projectMcpDefault', ...]` rows without decoding other catalog families. */
+export const readProjectMcpDefaultsFromFlock = (
+  flock: WorkspaceFlockReadableFlock
+): Record<string, ProjectMcpDefault> =>
+  getProjectMcpDefaults(readWorkspaceFlockFamilyFromFlock(flock, 'projectMcpDefault'));
 
 const isProjectMcpDefaultRow = (
   row: WorkspaceFlockRow
@@ -468,3 +575,74 @@ export const deleteWorkspaceMemberGitIdentityFromFlock = (
   if (!normalizedUserId) return false;
   return deleteWorkspaceFlockRow(flock, workspaceFlockKeys.gitId(normalizedUserId));
 };
+
+export const listWorkspaceBots = (rows: WorkspaceFlockRowMap): WorkspaceBot[] =>
+  Object.values(rows)
+    .filter(isBotRow)
+    .map((row) => row.value)
+    .sort((left, right) => left.createdAt - right.createdAt || left.name.localeCompare(right.name));
+
+/** Prefix-scans only `['bot', ...]` rows without decoding other catalog families. */
+export const readWorkspaceBotsFromFlock = (flock: WorkspaceFlockReadableFlock): WorkspaceBot[] =>
+  listWorkspaceBots(readWorkspaceFlockFamilyFromFlock(flock, 'bot'));
+
+export const readWorkspaceBotFromFlock = (
+  flock: WorkspaceFlockReadableFlock,
+  botId: BotId
+): WorkspaceBot | undefined => {
+  const key = workspaceFlockKeys.bot(botId);
+  const row = readSingleRow(flock, key)[serializeWorkspaceFlockKey(key)];
+  return row && isBotRow(row) ? row.value : undefined;
+};
+
+export const writeWorkspaceBotToFlock = (
+  flock: WorkspaceFlockWritableFlock,
+  bot: WorkspaceBot
+): boolean => writeWorkspaceFlockRow(flock, workspaceFlockKeys.bot(bot.id), bot);
+
+export const listWorkspaceMemoryRepos = (rows: WorkspaceFlockRowMap): MemoryRepoDoc[] =>
+  Object.values(rows)
+    .filter(isMemoryRepoRow)
+    .map((row) => row.value)
+    .sort(
+      (left, right) =>
+        right.updatedAt - left.updatedAt ||
+        left.name.localeCompare(right.name) ||
+        left.id.localeCompare(right.id)
+    );
+
+export const readMemoryReposFromFlock = (flock: WorkspaceFlockReadableFlock): MemoryRepoDoc[] => {
+  const out: MemoryRepoDoc[] = [];
+  for (const candidate of flock.scan({ prefix: ['memoryRepo'] })) {
+    const row = parseWorkspaceFlockRow(candidate.key, candidate.value);
+    if (row && isMemoryRepoRow(row)) {
+      out.push(row.value);
+    }
+  }
+  return out.sort(
+    (left, right) => left.createdAt - right.createdAt || left.name.localeCompare(right.name)
+  );
+};
+
+export const readMemoryRepoFromFlock = (
+  flock: WorkspaceFlockReadableFlock,
+  memoryId: MemoryRepoId
+): MemoryRepoDoc | undefined => {
+  if (!isValidMemoryRepoId(memoryId)) return undefined;
+  const key = workspaceFlockKeys.memoryRepo(memoryId);
+  const row = readSingleRow(flock, key)[serializeWorkspaceFlockKey(key)];
+  return row && isMemoryRepoRow(row) ? row.value : undefined;
+};
+
+export const writeMemoryRepoToFlock = (
+  flock: WorkspaceFlockWritableFlock,
+  repo: MemoryRepoDoc
+): boolean => writeWorkspaceFlockRow(flock, workspaceFlockKeys.memoryRepo(repo.id), repo);
+
+export const deleteMemoryRepoFromFlock = (
+  flock: WorkspaceFlockWritableFlock,
+  memoryId: MemoryRepoId
+): boolean =>
+  isValidMemoryRepoId(memoryId)
+    ? deleteWorkspaceFlockRow(flock, workspaceFlockKeys.memoryRepo(memoryId))
+    : false;

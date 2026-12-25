@@ -4,6 +4,7 @@ import {
   documentOwnsPageStylesheet,
   finalizePrerenderHtml,
   legacyPageRedirects,
+  retiredDocRedirects,
   injectLandingFirstPaintStyle,
   isCriticalModulePreloadHref,
   isLandingDocument,
@@ -195,4 +196,16 @@ test('legacy HTML links go directly to the matching language without redirecting
     '/changelog/v1',
   ]);
   assert.equal(rules, '/download.html /download/ 301\n/zh/docs/github.html /zh/docs/github/ 301\n');
+});
+
+test('retired doc slugs emit 301 redirects for every locale without duplicate slash rules', () => {
+  const rules = retiredDocRedirects(['en', 'zh']);
+  assert.match(rules, /^\/docs\/quota \/docs\/usage-and-quota\/ 301$/mu);
+  assert.match(rules, /^\/docs\/quota\.html \/docs\/usage-and-quota\/ 301$/mu);
+  assert.match(rules, /^\/zh\/docs\/cli-runtimes \/zh\/docs\/ai-providers\/ 301$/mu);
+  assert.match(rules, /^\/zh\/docs\/copy-md \/zh\/docs\/session\/ 301$/mu);
+  assert.match(rules, /^\/docs\/lody-agent \/docs\/ai-providers\/ 301$/mu);
+  assert.match(rules, /^\/docs\/cloud-machine \/docs\/machines\/ 301$/mu);
+  assert.match(rules, /^\/docs\/encrypted-workspaces \/docs\/team\/ 301$/mu);
+  assert.match(rules, /^\/zh\/docs\/encrypted-workspaces-ledger \/zh\/docs\/team\/ 301$/mu);
 });

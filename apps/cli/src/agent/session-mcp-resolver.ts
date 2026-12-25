@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
   getWorkspaceFlockDocId,
-  getWorkspaceMcpCatalog,
-  readWorkspaceFlockRowsFromFlock,
+  readWorkspaceMcpCatalogFromFlock,
   resolveSessionMcpServers,
   type McpServerId,
   type ResolveSessionMcpServersResult,
@@ -132,7 +131,7 @@ export const readSessionMcpConfigFingerprint = async (input: {
   if (input.selectedIds.length === 0) return EMPTY_MCP_CONFIG_FINGERPRINT;
   try {
     const handle = await input.repo.openFlockDoc(getWorkspaceFlockDocId(input.workspaceId));
-    const catalog = getWorkspaceMcpCatalog(readWorkspaceFlockRowsFromFlock(handle.flock));
+    const catalog = readWorkspaceMcpCatalogFromFlock(handle.flock);
     return computeSessionMcpConfigFingerprint({
       ...input,
       catalog,
@@ -196,7 +195,7 @@ export const loadSessionMcpCatalog = async (
   }
   try {
     const handle = await input.repo.openFlockDoc(docId);
-    const catalog = getWorkspaceMcpCatalog(readWorkspaceFlockRowsFromFlock(handle.flock));
+    const catalog = readWorkspaceMcpCatalogFromFlock(handle.flock);
     // Check every selected row before authentication preparation: a cold retry
     // must neither silently omit tools nor prepare credentials twice.
     if (

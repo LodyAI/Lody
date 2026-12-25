@@ -7,9 +7,8 @@ import {
   getMachineFlockDocId,
   getWorkspaceFlockDocId,
   isMachineDocRoomId,
-  listWorkspaceAgentRoles,
   readMachineFlockRowsFromFlock,
-  readWorkspaceFlockRowsFromFlock,
+  readWorkspaceAgentRolesFromFlock,
   type MachineId,
   type MachineMeta,
   type WorkspaceId,
@@ -223,7 +222,7 @@ export async function createResourceDiscovery(args: {
       await sync(id);
       const handle = await manager.repo.openFlockDoc(id);
       return [
-        ...listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(handle.flock)),
+        ...readWorkspaceAgentRolesFromFlock(handle.flock),
         ...(!args.delegatedRequester ? await manager.workflowAgentRoles(auth.machineId) : []),
       ];
     },

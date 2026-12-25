@@ -6,6 +6,7 @@ import {
 import { ChevronDown, Plus, TerminalSquare, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type PointerEvent } from 'react';
 import { useSetAtom } from 'jotai';
+import i18next from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { usePostHog } from '@/lib/posthog-context';
 import * as stylex from '@stylexjs/stylex';
@@ -20,6 +21,7 @@ import {
   terminalDockOpenAtom,
 } from './terminal-controller';
 import type { TerminalChannel, TerminalSnapshot } from './terminal-channel';
+import { resolveTerminalTabTitle } from './terminal-tab-title';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
   themeDuration,
@@ -53,6 +55,12 @@ const DARK_SCOPE =
 
 const styles = stylex.create({
   root: { flex: 'none', overflow: 'hidden' },
+  rootOpen: {
+    boxShadow: {
+      default: '0 -4px 14px -10px hsl(220 20% 10% / 0.12)',
+      [DARK_SCOPE]: '0 -6px 16px -10px hsl(0 0% 0% / 0.42)',
+    },
+  },
   heightTransition: {
     transitionProperty: 'height',
     transitionDuration: themeDuration[200],
@@ -66,8 +74,14 @@ const styles = stylex.create({
     overflow: 'hidden',
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
-    borderTopColor: 'hsl(var(--sidebar-border) / 0.8)',
-    backgroundColor: themeColors.sidebar,
+    borderTopColor: {
+      default: 'color-mix(in srgb, hsl(var(--foreground)) 11%, transparent)',
+      [DARK_SCOPE]: themeColors.sidebarBorder,
+    },
+    backgroundColor: {
+      default: 'color-mix(in srgb, hsl(220 14% 46%) 8%, hsl(var(--background)))',
+      [DARK_SCOPE]: 'color-mix(in srgb, hsl(var(--foreground)) 4.5%, hsl(var(--background)))',
+    },
   },
   resizeHandle: {
     position: 'absolute',
@@ -83,10 +97,13 @@ const styles = stylex.create({
     height: themeSpace[8],
     flex: 'none',
     alignItems: 'center',
-    gap: themeSpace[3],
+    gap: themeSpace[2],
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
-    borderBottomColor: 'hsl(var(--sidebar-border) / 0.6)',
+    borderBottomColor: {
+      default: 'color-mix(in srgb, hsl(var(--foreground)) 7%, transparent)',
+      [DARK_SCOPE]: 'color-mix(in srgb, hsl(var(--foreground)) 6.5%, transparent)',
+    },
     paddingInline: themeSpace[2],
     fontSize: '11px',
     color: themeColors.mutedForeground,
@@ -97,13 +114,13 @@ const styles = stylex.create({
     minWidth: 0,
     flex: '1 1 0%',
     alignItems: 'center',
-    gap: themeSpace[3],
+    gap: themeSpace[1.5],
     overflowX: 'auto',
   },
   tab: {
     display: 'flex',
     height: themeSpace[6],
-    maxWidth: 'calc(var(--spacing) * 44)',
+    maxWidth: 'calc(var(--spacing) * 56)',
     minWidth: 0,
     flexShrink: 0,
     alignItems: 'center',
@@ -115,11 +132,16 @@ const styles = stylex.create({
     transitionDuration: themeDuration[150],
     transitionTimingFunction: themeEasing['in-out'],
   },
-  // The tab's canvas is already the sidebar; the selected fill stays flat.
+  // Keep the selected pill flat on the rail (no bottom border or drop shadow)
+  // so it never doubles up against the header's 1px bottom hairline.
   tabActive: {
     backgroundColor: {
-      default: themeColors.background,
-      [DARK_SCOPE]: 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 16%, transparent)',
+      default: themeColors.popover,
+      [DARK_SCOPE]: 'color-mix(in srgb, hsl(var(--foreground)) 9.5%, hsl(var(--background)))',
+    },
+    boxShadow: {
+      default: 'none',
+      [DARK_SCOPE]: 'inset 0 1px 0 hsl(210 30% 96% / 0.06)',
     },
     color: themeColors.tabActiveForeground,
   },
@@ -184,7 +206,19 @@ const styles = stylex.create({
   plusGlyph: { width: themeSpace[3], height: themeSpace[3] },
   error: { color: themeColors.destructive },
   collapseGlyph: { width: themeSpace[3.5], height: themeSpace[3.5], opacity: 0.7 },
-  body: { minHeight: 0, flex: '1 1 0%', overflow: 'hidden' },
+  body: {
+    minHeight: 0,
+    flex: '1 1 0%',
+    overflow: 'hidden',
+    backgroundColor: {
+      default: 'color-mix(in srgb, hsl(220 14% 46%) 5.5%, hsl(var(--background)))',
+      [DARK_SCOPE]: 'color-mix(in srgb, hsl(var(--foreground)) 2.8%, hsl(var(--background)))',
+    },
+    paddingBlock: themeSpace[2],
+    paddingInline: themeSpace[3],
+    // Keep surface color synchronous for buildTerminalTheme even under reduced-motion rules.
+    transitionProperty: 'none',
+  },
   empty: {
     display: 'flex',
     height: '100%',
@@ -244,6 +278,13 @@ function formatTerminalError(error: unknown): string {
   if (message.includes('session_machine_mismatch')) {
     return 'Terminal is only available on the machine that owns this session.';
   }
+  // Producer: `terminal-workdir-resolver.ts` (`workdir_unavailable:workspace_reclaimed:`).
+  if (message.includes('workspace_reclaimed')) {
+    return i18next.t(
+      'sessions.terminal.workspaceReclaimed',
+      'This conversation’s workspace was reclaimed to free disk space. Send a message to restore it.'
+    );
+  }
   if (message.includes('workdir_unavailable')) {
     return 'Session workdir is unavailable.';
   }
@@ -257,6 +298,8 @@ export interface TerminalDockProps {
   channel: TerminalChannel;
   /** Active local session. Undefined => out of session: no terminal tabs. */
   sessionId?: string;
+  /** Human-readable fallback tab title (e.g. `repo · branch`) when the PTY only reports a shell name or worktree UUID. */
+  defaultTitle?: string;
   canCreateTerminal?: boolean;
   autoOpenFirstTerminal?: boolean;
   defaultView?: DockView;
@@ -266,12 +309,14 @@ export interface TerminalDockProps {
 export function TerminalDock({
   channel,
   sessionId,
+  defaultTitle,
   canCreateTerminal = Boolean(sessionId),
   autoOpenFirstTerminal = false,
   defaultView,
   className,
 }: TerminalDockProps) {
   const { t } = useTranslation();
+  const fallbackTabTitle = t('sessions.terminal.title', 'Terminal');
   const postHog = usePostHog();
   const [terminals, setTerminals] = useState<TerminalSnapshot[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -622,7 +667,8 @@ export function TerminalDock({
   return (
     <div
       className={cn(
-        stylex.props(styles.root, !isResizing && styles.heightTransition).className,
+        stylex.props(styles.root, isOpen && styles.rootOpen, !isResizing && styles.heightTransition)
+          .className,
         className
       )}
       style={{ height: isOpen ? bodyHeight + DOCK_CHROME_HEIGHT : 0 }}
@@ -645,6 +691,11 @@ export function TerminalDock({
               {sessionId
                 ? terminals.map((term) => {
                     const isActive = term.terminalId === activeId && view === 'terminal';
+                    const tabLabel = resolveTerminalTabTitle(term.title, {
+                      sessionId,
+                      defaultTitle,
+                      fallbackLabel: fallbackTabTitle,
+                    });
                     return (
                       <div
                         key={term.terminalId}
@@ -659,11 +710,12 @@ export function TerminalDock({
                       >
                         <button
                           type="button"
+                          title={tabLabel}
                           onClick={() => selectTerminal(term.terminalId)}
                           {...stylex.props(styles.tabButton)}
                         >
                           <TerminalSquare {...stylex.props(styles.terminalGlyph)} />
-                          <span {...stylex.props(styles.title)}>{term.title || 'shell'}</span>
+                          <span {...stylex.props(styles.title)}>{tabLabel}</span>
                         </button>
                         <button
                           type="button"
@@ -719,7 +771,7 @@ export function TerminalDock({
           </div>
 
           {/* Body: the active terminal. */}
-          <div {...stylex.props(styles.body)}>
+          <div data-terminal-dock-surface="" {...stylex.props(styles.body)}>
             {activeId ? (
               <LocalTerminalPanel
                 key={activeId}

@@ -8,7 +8,6 @@ import {
   assertLinuxGlibcFloor,
   defaultRepoRoot,
   defaultStagedCliDir,
-  isTruthyFlag,
   normalizeTargetPlatform,
   resolveRustBuildTargets,
   rustTargetTripleFor
@@ -22,6 +21,27 @@ import {
  */
 export const APP_SERVER_PACKAGING_CHANNELS = Object.freeze(['nightly', 'canary'])
 export const APP_SERVER_PACKAGING_PLATFORMS = Object.freeze(['darwin', 'linux'])
+export const APP_SERVER_VERSION_FILE = 'lody-app-server.version'
+
+export function resolveAppServerVersion({
+  version,
+  env = process.env,
+  repoRoot = defaultRepoRoot,
+  fsImpl = fs
+} = {}) {
+  const explicit =
+    version?.trim() ||
+    env.LODY_APP_SERVER_VERSION?.trim() ||
+    env.LODY_NIGHTLY_VERSION?.trim() ||
+    env.LODY_DAEMON_VERSION?.trim()
+  if (explicit) return explicit
+  const pkgPath = path.join(repoRoot, 'apps', 'electron', 'package.json')
+  if (fsImpl.existsSync(pkgPath)) {
+    const pkg = JSON.parse(fsImpl.readFileSync(pkgPath, 'utf8'))
+    if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim()
+  }
+  return null
+}
 
 export function appServerBinaryName(platform = process.platform) {
   return normalizeTargetPlatform(platform) === 'win32' ? 'lody-app-server.exe' : 'lody-app-server'
@@ -32,65 +52,6 @@ export function isAppServerPackaged({ channel, platform }) {
     APP_SERVER_PACKAGING_CHANNELS.includes(channel) &&
     APP_SERVER_PACKAGING_PLATFORMS.includes(normalizeTargetPlatform(platform))
   )
-}
-
-/**
- * How a package without the binary is reported: a GitHub annotation in CI so the omission
- * shows on the run, a plain line elsewhere.
- */
-export function appServerMissingNotice({ platform, arch, env = process.env }) {
-  const message =
-    `lody-app-server was not built for ${platform}-${arch}; this Nightly package ships ` +
-    'without it and its Lody Rust Engine switch stays hidden'
-  return isTruthyFlag(env.GITHUB_ACTIONS)
-    ? `::warning title=lody-app-server missing::${message}`
-    : `[app-server] WARNING: ${message}`
-}
-
-/** The first non-empty `lody-app-server` under the stage directory (`<platform>-<arch>/`). */
-function findStagedAppServerBinary(stageDir, fsImpl = fs) {
-  if (!fsImpl.existsSync(stageDir)) return null
-  for (const entry of fsImpl.readdirSync(stageDir, { withFileTypes: true })) {
-    const candidate = path.join(stageDir, entry.name)
-    if (entry.isDirectory()) {
-      const nested = findStagedAppServerBinary(candidate, fsImpl)
-      if (nested) return nested
-    } else if (
-      (entry.name === 'lody-app-server' || entry.name === 'lody-app-server.exe') &&
-      isNonEmptyRegularFile(candidate, fsImpl)
-    ) {
-      return candidate
-    }
-  }
-  return null
-}
-
-/**
- * Decides what CI leaves staged for packaging once the build steps have finished. Only a
- * binary from a build step that succeeded stays: a build that failed, timed out or was
- * cancelled can leave a partial file, and packaging that would fail afterPack and block the
- * whole platform's release. Anything else clears the stage so the platform ships without it.
- */
-export function finalizeAppServerStage({ stageDir, target, outcomes, fsImpl = fs }) {
-  if (outcomes.build === 'success' && findStagedAppServerBinary(stageDir, fsImpl)) {
-    return { staged: true, notice: null }
-  }
-  fsImpl.rmSync(stageDir, { recursive: true, force: true })
-  return {
-    staged: false,
-    notice:
-      `::warning title=lody-app-server not built::${target} ships without lody-app-server and its ` +
-      `Lody Rust Engine switch (toolchain: ${outcomes.toolchain}, fetch: ${outcomes.fetch}, build: ${outcomes.build})`
-  }
-}
-
-/**
- * Only an explicit `LODY_REQUIRE_APP_SERVER` makes a missing binary fatal (local and manual
- * packs that want the guarantee). CI deliberately leaves it unset: the Rust build must never
- * block a Nightly desktop release, so a platform whose build failed ships without it.
- */
-export function isAppServerPackagingRequired(env = process.env) {
-  return isTruthyFlag(env.LODY_REQUIRE_APP_SERVER)
 }
 
 /**
@@ -167,18 +128,18 @@ export function stageAppServerBinaryForTarget({
   platform,
   arch,
   channel,
+  version,
   destDir = defaultStagedCliDir,
   env = process.env,
   repoRoot = defaultRepoRoot,
   hostPlatform = process.platform,
   hostArch = process.arch,
-  required = isAppServerPackagingRequired(env),
   fsImpl = fs
 }) {
   const normalized = normalizeTargetPlatform(platform)
   const binName = appServerBinaryName(normalized)
 
-  for (const staleName of ['lody-app-server', 'lody-app-server.exe']) {
+  for (const staleName of ['lody-app-server', 'lody-app-server.exe', APP_SERVER_VERSION_FILE]) {
     const stalePath = path.join(destDir, staleName)
     if (fsImpl.existsSync(stalePath)) fsImpl.rmSync(stalePath, { force: true })
   }
@@ -196,13 +157,8 @@ export function stageAppServerBinaryForTarget({
     hostArch,
     fsImpl
   })
+  // A Nightly whose Rust build failed still ships, without the binary and without the switch.
   if (!resolution.found) {
-    if (required) {
-      throw new Error(
-        `[app-server] Missing lody-app-server binary (${binName}) for ${normalized}-${arch}` +
-          `${resolution.triple ? ` (${resolution.triple})` : ''}. Searched: ${resolution.searched.join(', ')}`
-      )
-    }
     return { staged: false, missing: true, binaryName: binName, sourcePath: null, destPath: null }
   }
 
@@ -210,7 +166,13 @@ export function stageAppServerBinaryForTarget({
   const destPath = path.join(destDir, binName)
   fsImpl.copyFileSync(resolution.found, destPath)
   if (normalized !== 'win32') fsImpl.chmodSync(destPath, 0o755)
-  return { staged: true, binaryName: binName, sourcePath: resolution.found, destPath }
+  const resolvedVersion = resolveAppServerVersion({ version, env, repoRoot, fsImpl })
+  let versionPath = null
+  if (resolvedVersion) {
+    versionPath = path.join(destDir, APP_SERVER_VERSION_FILE)
+    fsImpl.writeFileSync(versionPath, `${resolvedVersion}\n`, 'utf8')
+  }
+  return { staged: true, binaryName: binName, sourcePath: resolution.found, destPath, versionPath }
 }
 
 /**
@@ -223,7 +185,6 @@ export function assertPackagedAppServerBinary({
   platform,
   arch,
   channel,
-  required = isAppServerPackagingRequired(process.env),
   hostPlatform = process.platform,
   fsImpl = fs,
   spawn = spawnSync
@@ -234,7 +195,7 @@ export function assertPackagedAppServerBinary({
   const packedBinPath = path.join(packedCliDir, binName)
   const shipped = isAppServerPackaged({ channel, platform: normalized })
 
-  for (const name of shipped ? [otherBinName] : [binName, otherBinName]) {
+  for (const name of shipped ? [otherBinName] : [binName, otherBinName, APP_SERVER_VERSION_FILE]) {
     const wrongPath = path.join(packedCliDir, name)
     if (fsImpl.existsSync(wrongPath)) {
       throw new Error(
@@ -243,7 +204,7 @@ export function assertPackagedAppServerBinary({
     }
   }
   if (resourcesDir) {
-    for (const name of [binName, otherBinName]) {
+    for (const name of [binName, otherBinName, APP_SERVER_VERSION_FILE]) {
       const splitCopy = path.join(resourcesDir, 'resources', 'cli', name)
       if (fsImpl.existsSync(splitCopy)) {
         throw new Error(
@@ -255,11 +216,6 @@ export function assertPackagedAppServerBinary({
   if (!shipped) return { present: false, shipped, binaryPath: packedBinPath }
 
   if (!fsImpl.existsSync(packedBinPath)) {
-    if (required) {
-      throw new Error(
-        `[app-server] missing packaged lody-app-server at expected asarUnpack path: ${packedBinPath}`
-      )
-    }
     return { present: false, shipped, binaryPath: packedBinPath }
   }
   if (!isNonEmptyRegularFile(packedBinPath, fsImpl)) {
@@ -318,7 +274,7 @@ function resolveAppServerStagePath({ stageDir, platform, arch }) {
 }
 
 /**
- * Builds `lody-app-server` (`--features connected`) for the Electron matrix entry,
+ * Builds `lody-app-server` (`--features connected,embedded-js`) for the Electron matrix entry,
  * strips it, and stages it under `<stageDir>/<platform>-<arch>/lody-app-server`.
  * Matrix entries on a platform that does not ship it build nothing.
  */
@@ -326,6 +282,7 @@ export function buildAndStageAppServerForMatrix({
   target,
   buildScript,
   stageDir,
+  version,
   repoRoot = defaultRepoRoot,
   env = process.env,
   spawn = spawnSync,
@@ -376,6 +333,7 @@ export function buildAndStageAppServerForMatrix({
   }
 
   const manifestPath = path.join(repoRoot, 'apps', 'cli-rs', 'Cargo.toml')
+  const appServerVersion = resolveAppServerVersion({ version, env, repoRoot, fsImpl })
   const staged = []
   for (const entry of targets) {
     if (!entry.triple) {
@@ -393,7 +351,7 @@ export function buildAndStageAppServerForMatrix({
     }
 
     console.log(
-      `[app-server] building lody-app-server (--features connected) for ${entry.platform}-${entry.arch} (${entry.triple})`
+      `[app-server] building lody-app-server (--features connected,embedded-js) for ${entry.platform}-${entry.arch} (${entry.triple})`
     )
     const linux = entry.platform === 'linux'
     const build = spawn(
@@ -409,7 +367,7 @@ export function buildAndStageAppServerForMatrix({
         '--bin',
         'lody-app-server',
         '--features',
-        'connected',
+        'connected,embedded-js',
         '--target',
         linux ? `${entry.triple}.${LINUX_GLIBC_FLOOR}` : entry.triple
       ],
@@ -418,6 +376,7 @@ export function buildAndStageAppServerForMatrix({
         stdio: 'inherit',
         env: {
           ...env,
+          ...(appServerVersion ? { LODY_APP_SERVER_VERSION: appServerVersion } : {}),
           CARGO_NET_GIT_FETCH_WITH_CLI: env.CARGO_NET_GIT_FETCH_WITH_CLI || 'true',
           GIT_TERMINAL_PROMPT: env.GIT_TERMINAL_PROMPT || '0'
         }
@@ -473,25 +432,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     buildAndStageAppServerForMatrix({
       target: getArg('--target'),
       buildScript: getArg('--build-script'),
-      stageDir: getArg('--stage-dir') ?? process.env.LODY_APP_SERVER_STAGE_DIR
+      stageDir: getArg('--stage-dir') ?? process.env.LODY_APP_SERVER_STAGE_DIR,
+      version: getArg('--version')
     })
-  } else if (args[0] === 'finalize') {
-    const stageDir = getArg('--stage-dir') ?? process.env.LODY_APP_SERVER_STAGE_DIR
-    if (!stageDir?.trim()) throw new Error('[app-server] --stage-dir is required')
-    const result = finalizeAppServerStage({
-      stageDir,
-      target: getArg('--target') ?? 'this platform',
-      outcomes: {
-        toolchain: getArg('--toolchain') ?? 'unknown',
-        fetch: getArg('--fetch') ?? 'unknown',
-        build: getArg('--build') ?? 'unknown'
-      }
-    })
-    console.log(result.notice ?? `[app-server] lody-app-server staged for ${getArg('--target')}`)
   } else {
     throw new Error(
-      'Usage: node app-server-packaging.mjs build-stage --target <target> --build-script <script> --stage-dir <dir>\n' +
-        '       node app-server-packaging.mjs finalize --target <target> --stage-dir <dir> --toolchain <outcome> --fetch <outcome> --build <outcome>'
+      'Usage: node app-server-packaging.mjs build-stage --target <target> --build-script <script> --stage-dir <dir> [--version <version>]'
     )
   }
 }

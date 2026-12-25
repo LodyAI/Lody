@@ -6,14 +6,33 @@ import { Provider, createStore } from 'jotai';
 import type { GetNotificationPermissionStatusResult } from '@lody/shared/electron-ipc';
 
 import { GeneralSettingsComponent } from '../src/components/settings/general-setting';
-import { EarlyAccessSection } from '../src/components/settings/about-setting';
+import {
+  AboutSettingsComponent,
+  EarlyAccessSection,
+} from '../src/components/settings/about-setting';
+import {
+  formatRuntimeDiagnostics,
+  resolveAboutDisplayVersion,
+} from '../src/components/settings/about-version';
+import {
+  botModeBetaEnabledAtom,
+  developerModeEnabledAtom,
+  hiddenSidebarNavItemsAtom,
+} from '../src/atoms/settings';
 import { ForceDesktopLayoutProvider, ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import { initI18n } from '../src/i18n';
 import { setElectronIpcBridgeOverride } from '../src/lib/electron-ipc-client';
 import { settingContainerClass } from '../src/components/settings';
 import { PlatformContext } from '@lody/platform/react';
-import type { CloudApi, PlatformProvider } from '@lody/platform';
+import { LOCAL_PLATFORM_CAPABILITIES, type CloudApi, type PlatformProvider } from '@lody/platform';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
+
+const localPlatform: PlatformProvider = {
+  ...TEST_CLOUD_PLATFORM,
+  kind: 'local',
+  capabilities: LOCAL_PLATFORM_CAPABILITIES,
+  cloudApi: undefined,
+};
 
 const platform: PlatformProvider = {
   ...TEST_CLOUD_PLATFORM,
@@ -51,17 +70,22 @@ describe('Preferences page', () => {
     container?.remove();
     setElectronIpcBridgeOverride(null);
     vi.unstubAllGlobals();
-    window.localStorage.removeItem('lody-electron-session-completion-notifications-enabled');
+    window.localStorage.clear();
   });
 
-  async function render(node: React.ReactNode, mobile = false) {
+  async function render(
+    node: React.ReactNode,
+    mobile = false,
+    platformOverride: PlatformProvider = platform,
+    store = createStore()
+  ) {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => {
       root?.render(
-        <PlatformContext.Provider value={platform}>
-          <Provider store={createStore()}>
+        <PlatformContext.Provider value={platformOverride}>
+          <Provider store={store}>
             {mobile ? (
               <ForceMobileLayoutProvider force>{node}</ForceMobileLayoutProvider>
             ) : (
@@ -289,5 +313,158 @@ describe('Preferences page', () => {
     expect(text()).toContain('Theme');
     expect(text()).toContain('Language');
     expect(text()).toContain('Font ligatures');
+  });
+
+  it('persists Sidebar navigation item toggles in Preferences across desktop and mobile', async () => {
+    const store = createStore();
+    await render(<GeneralSettingsComponent />, false, platform, store);
+
+    const prsSwitch = container!.querySelector<HTMLButtonElement>('#sidebar-nav-prs-toggle')!;
+    const todaySwitch = container!.querySelector<HTMLButtonElement>('#sidebar-nav-today-toggle')!;
+    const schedulesSwitch = container!.querySelector<HTMLButtonElement>(
+      '#sidebar-nav-schedules-toggle'
+    )!;
+    expect(prsSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(todaySwitch.getAttribute('aria-checked')).toBe('true');
+    expect(schedulesSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(container!.querySelector('#sidebar-nav-bot-toggle')).toBeNull();
+
+    await act(async () => prsSwitch.click());
+    expect(prsSwitch.getAttribute('aria-checked')).toBe('false');
+    expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['prs']);
+
+    await act(async () => todaySwitch.click());
+    expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['prs', 'today']);
+
+    // Enabling Bot mode reveals the Bot sidebar toggle
+    await act(async () => {
+      store.set(developerModeEnabledAtom, true);
+      store.set(botModeBetaEnabledAtom, true);
+    });
+    const botSwitch = container!.querySelector<HTMLButtonElement>('#sidebar-nav-bot-toggle')!;
+    expect(botSwitch.getAttribute('aria-checked')).toBe('true');
+    await act(async () => botSwitch.click());
+    expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['prs', 'today', 'bot']);
+
+    // Re-enabling Pull Requests removes it from the hidden list
+    await act(async () => prsSwitch.click());
+    expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['today', 'bot']);
+
+    // Mobile Preferences shares the same persisted state
+    await act(async () => root?.unmount());
+    container?.remove();
+    await render(<GeneralSettingsComponent />, true, platform, store);
+    const mobilePrsSwitch = container!.querySelector<HTMLButtonElement>(
+      '#mobile-sidebar-nav-prs-toggle'
+    )!;
+    expect(mobilePrsSwitch.getAttribute('aria-checked')).toBe('true');
+    await act(async () => mobilePrsSwitch.click());
+    expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['today', 'bot', 'prs']);
+  });
+
+  it('displays the build-time Lody version instead of the Electron runtime version and reveals Runtime diagnostics in Developer mode', async () => {
+    vi.stubGlobal('__APP_VERSION__', '0.113.1');
+    vi.stubGlobal('__LODY_ELECTRON__', true);
+    vi.stubGlobal('__LODY_PLATFORM__', {
+      os: 'darwin',
+      homeDir: '/Users/dev',
+      electronVersion: '44.12.1',
+      chromiumVersion: '134.0.6998.205',
+    });
+    setElectronIpcBridgeOverride({
+      async invoke(channel) {
+        if (channel === 'updater.getState') {
+          return {
+            phase: 'disabled',
+            currentVersion: '44.12.1',
+            disabledReason: 'updater_disabled_in_dev',
+          };
+        }
+        if (channel === 'app.getDefaultLinkHandler') return { isDefault: true };
+        if (channel === 'app.getDevbarConfig') return { enabled: false, devframe: null };
+        if (channel === 'app.getWindowWarmup') return { enabled: false };
+        return { ok: true };
+      },
+    });
+
+    await render(<AboutSettingsComponent />, false, localPlatform);
+
+    expect(text()).toContain('Lody 0.113.1');
+    expect(text()).not.toContain('Lody 44.12.1');
+    expect(text()).not.toContain('Electron 44.12.1');
+
+    const licensesRow = [...container!.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Open Source Licenses')
+    );
+    expect(licensesRow).toBeDefined();
+    await act(async () => {
+      licensesRow?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    });
+
+    const devModeSwitch = container!.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Developer mode"]'
+    );
+    expect(devModeSwitch).not.toBeNull();
+    // Revealed but still off: runtime diagnostics stay hidden until enabled.
+    expect(text()).not.toContain('Electron 44.12.1');
+
+    await act(async () => {
+      devModeSwitch?.click();
+    });
+
+    expect(text()).toContain('Runtime');
+    expect(text()).toContain('Electron 44.12.1 · Chromium 134.0.6998.205');
+    const runtimeNode = [...container!.querySelectorAll('[data-text-selectable]')].find((node) =>
+      node.textContent?.includes('Electron 44.12.1 · Chromium 134.0.6998.205')
+    );
+    expect(runtimeNode).toBeDefined();
+
+    await act(async () => {
+      devModeSwitch?.click();
+    });
+    expect(text()).not.toContain('Electron 44.12.1');
+  });
+
+  it('prefers a packaged updater version distinct from Electron and omits runtime diagnostics when absent', async () => {
+    vi.stubGlobal('__APP_VERSION__', '0.113.1');
+    vi.stubGlobal('__LODY_ELECTRON__', true);
+    vi.stubGlobal('__LODY_PLATFORM__', {
+      os: 'darwin',
+      homeDir: '/Users/dev',
+      electronVersion: '44.12.1',
+    });
+    setElectronIpcBridgeOverride({
+      async invoke(channel) {
+        if (channel === 'updater.getState') {
+          return { phase: 'up_to_date', currentVersion: '0.113.2' };
+        }
+        if (channel === 'app.getDefaultLinkHandler') return { isDefault: true };
+        return { ok: true };
+      },
+    });
+
+    await render(<AboutSettingsComponent />, false, localPlatform);
+    expect(text()).toContain('Lody 0.113.2');
+    expect(text()).not.toContain('Lody 0.113.1');
+
+    expect(
+      resolveAboutDisplayVersion({
+        updaterVersion: ' 44.12.1 ',
+        appVersion: null,
+        electronVersion: '44.12.1',
+      })
+    ).toBeNull();
+    expect(formatRuntimeDiagnostics({ electronVersion: '44.12.1', chromiumVersion: '   ' })).toBe(
+      'Electron 44.12.1'
+    );
+
+    // Web (no Electron/Chromium versions on platform): Runtime row is omitted in Developer mode.
+    await act(async () => root?.unmount());
+    container?.remove();
+    vi.stubGlobal('__LODY_PLATFORM__', undefined);
+    const store = createStore();
+    store.set(developerModeEnabledAtom, true);
+    await render(<EarlyAccessSection />, false, platform, store);
+    expect(text()).not.toContain('Runtime');
   });
 });

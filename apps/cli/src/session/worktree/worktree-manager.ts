@@ -45,6 +45,12 @@ import {
   isAllocatedSessionBranchName,
   resolveAvailableBranchName,
 } from './branch-name-allocation';
+import {
+  reclaimWorktree,
+  recoverInterruptedReclaim,
+  type ReclaimOutcome,
+  type ReclaimOwner,
+} from './worktree-reclaim';
 
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const LODY_LOCAL_BRANCH_PREFIX = 'lody/';
@@ -1423,6 +1429,7 @@ export class WorktreeManager {
       let localBase: LocalProjectWorktreeBase | undefined;
       const worktreePath = this.getWorktreeHostPath(sessionId);
       const gitAdminCwd = this.getGitAdminCwd();
+      recoverInterruptedReclaim(worktreePath);
 
       // Check if worktree already exists. Restoring an on-disk worktree only
       // reads local git state, so it must not depend on origin being reachable.
@@ -1775,6 +1782,28 @@ export class WorktreeManager {
           await this.cleanupBranch(resolvedBranchName);
         }
       }
+    });
+  }
+
+  /** Reclaims a settled Session's worktree under this repository's lock (`worktree-reclaim.ts`). */
+  async reclaimDormantWorktree(sessionId: SessionId, owner: ReclaimOwner): Promise<ReclaimOutcome> {
+    assertSafeSessionId(sessionId);
+    if (this.worktreeSubdirectory) throw new Error('Project group worktrees are not reclaimed');
+    const worktreePath = this.getWorktreeHostPath(sessionId);
+    return await reclaimWorktree({
+      worktreePath,
+      owner,
+      withRepoLock: (run) => withRepoLock(this.repoId, run),
+      unregister: async () => {
+        try {
+          await this.runGit(['worktree', 'remove', '--force', worktreePath], this.getGitAdminCwd());
+        } catch (error) {
+          // The directory is gone either way; creation prunes a stale registration.
+          this.logger.warn(
+            `[${this.repoId}] Could not unregister reclaimed worktree ${sessionId}: ${formatErrorMessage(error)}`
+          );
+        }
+      },
     });
   }
 

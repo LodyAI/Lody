@@ -448,7 +448,11 @@ describe('DesktopRunConfigMenu role face', () => {
             planName: 'Claude Max',
             windows: [
               { usedPercent: 36, windowDurationSeconds: 5 * 60 * 60, resetsAtEpochSeconds: null },
-              { usedPercent: 22, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null },
+              {
+                usedPercent: 22,
+                windowDurationSeconds: 7 * 24 * 60 * 60,
+                resetsAtEpochSeconds: null,
+              },
             ],
           },
           [getRateLimitEntryKey('codex', 'codex', codexCfg.id)]: {
@@ -457,7 +461,11 @@ describe('DesktopRunConfigMenu role face', () => {
             planName: 'ChatGPT Pro',
             windows: [
               { usedPercent: 72, windowDurationSeconds: 5 * 60 * 60, resetsAtEpochSeconds: null },
-              { usedPercent: 86, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null },
+              {
+                usedPercent: 86,
+                windowDurationSeconds: 7 * 24 * 60 * 60,
+                resetsAtEpochSeconds: null,
+              },
             ],
           },
         },
@@ -645,7 +653,11 @@ describe('permission mode id aliases', () => {
   const renderDesktopPermission = (
     selectedModeId: string,
     modeOptions = antigravityModes
-  ): { ariaLabel: string | null; icon: SVGSVGElement | null } => {
+  ): {
+    button: HTMLButtonElement | null;
+    ariaLabel: string | null;
+    icon: SVGSVGElement | null;
+  } => {
     act(() => {
       root.render(
         createElement(
@@ -661,6 +673,7 @@ describe('permission mode id aliases', () => {
     });
     const button = view.querySelector<HTMLButtonElement>('button');
     return {
+      button,
       ariaLabel: button?.getAttribute('aria-label') ?? null,
       icon: button?.querySelector<SVGSVGElement>('svg') ?? null,
     };
@@ -671,6 +684,9 @@ describe('permission mode id aliases', () => {
     const kebabButton = renderDesktopPermission('accept-edits');
     const camelButton = renderDesktopPermission('acceptEdits', claudeModes);
 
+    expect(defaultButton.button?.getAttribute('data-variant')).toBe('ghost');
+    expect(defaultButton.button?.getAttribute('data-size')).toBe('small');
+    expect(defaultButton.icon?.getAttribute('stroke-width')).toBe('1.5');
     expect(kebabButton.ariaLabel).toBe('Mode: Accept edits');
     expect(kebabButton.icon?.classList.contains('lucide-pen-line')).toBe(true);
     expect(camelButton.icon?.classList.contains('lucide-pen-line')).toBe(true);

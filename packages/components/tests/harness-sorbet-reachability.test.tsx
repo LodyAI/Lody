@@ -2640,8 +2640,405 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       );
     });
     expect(container.textContent).toContain(
-      'Update Lody on MyMac to scan and configure external Sorbet and Pi plugins.'
+      'Update Lody on MyMac to scan and configure external Lody Agent and Pi plugins.'
     );
+  });
+
+  it('commits confirmed plugin toggles without snap-back flicker, serializes rapid clicks, and rolls back failed writes', async () => {
+    let piUserDiscovery = true;
+    let helperEnabled = false;
+    let scanCalls = 0;
+    const pendingScans: Array<() => void> = [];
+    const pendingWrites: Array<{
+      method: 'sorbet/plugins-config-update' | 'sorbet/plugins-entry-configure';
+      params: Record<string, unknown>;
+      resolve: (config: Record<string, unknown>) => void;
+      reject: (error: Error) => void;
+    }> = [];
+
+    const buildScan = () => ({
+      type: 'sorbet/plugins-scan' as const,
+      scan: {
+        dataDirectory: '/home/user/.lody/sorbet',
+        config: {
+          discovery: { piUser: piUserDiscovery, piWorkspace: true },
+          entries: { 'pi:user:helper': { enabled: helperEnabled } },
+        },
+        sources: [
+          {
+            id: 'primary',
+            kind: 'primary' as const,
+            ecosystem: 'sorbet' as const,
+            entryPrefix: 'directory:',
+            path: '/home/user/.lody/sorbet/plugins',
+            canonicalPath: '/home/user/.lody/sorbet/plugins',
+            enabled: true,
+            exists: true,
+          },
+          {
+            id: 'pi-user',
+            kind: 'pi-user' as const,
+            ecosystem: 'pi' as const,
+            entryPrefix: 'pi:user:',
+            path: '/home/user/.pi/agent/extensions',
+            canonicalPath: '/home/user/.pi/agent/extensions',
+            enabled: piUserDiscovery,
+            exists: true,
+          },
+        ],
+        entries: [
+          {
+            entryId: 'pi:user:helper',
+            sourceId: 'pi-user',
+            ecosystem: 'pi' as const,
+            format: 'pi-single-file' as const,
+            name: 'smx-agent-status.js',
+            version: '0.0.0',
+            path: '/home/user/.pi/agent/extensions/smx-agent-status.js',
+            entrypoints: ['smx-agent-status.js'],
+            skillDirectories: [],
+            hasLocalNodeModules: false,
+            configuredEnabled: helperEnabled,
+            effectiveEnabled: piUserDiscovery && helperEnabled,
+            status: 'ready' as const,
+            diagnostics: [],
+          },
+        ],
+        diagnostics: [],
+      },
+    });
+
+    mounted.machine = machine({
+      id: machineId,
+      name: 'MyMac',
+      protocolCapabilities: {
+        sorbetRemoteRpc: 1,
+        sorbetCredentials: 2,
+        sorbetProviders: 3,
+        sorbetHostSettings: 4,
+        sorbetPlugins: 1,
+      },
+    });
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'remote-ws-plugins-no-flicker',
+      requestLocalSorbetPlugins: (
+        _id: string,
+        request: { method: string; params: Record<string, unknown> }
+      ) => {
+        if (request.method === 'sorbet/plugins-scan') {
+          scanCalls += 1;
+          if (scanCalls === 1) {
+            return Promise.resolve(buildScan());
+          }
+          return new Promise((resolve) => {
+            pendingScans.push(() => resolve(buildScan()));
+          });
+        }
+        return new Promise((resolve, reject) => {
+          pendingWrites.push({
+            method: request.method as
+              | 'sorbet/plugins-config-update'
+              | 'sorbet/plugins-entry-configure',
+            params: request.params,
+            resolve: (config) => resolve({ type: request.method, config }),
+            reject,
+          });
+        });
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <PluginsPanel />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    for (
+      let turn = 0;
+      turn < 10 && !container.textContent?.includes('smx-agent-status.js');
+      turn += 1
+    ) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    const getEntrySwitch = () =>
+      container.querySelector<HTMLButtonElement>(
+        '[role="switch"][aria-label="Enable smx-agent-status.js"]'
+      )!;
+    const getPiUserSwitch = () =>
+      container.querySelector<HTMLButtonElement>(
+        '[role="switch"][aria-label="Discover Pi user extensions"]'
+      )!;
+
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('false');
+    expect(scanCalls).toBe(1);
+
+    // 1. Toggle plugin entry ON: flips on frame 0 and stays ON after write resolves
+    // without snapping back to OFF or triggering a redundant full rescan.
+    await act(async () => {
+      getEntrySwitch().click();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+    expect(getEntrySwitch().disabled).toBe(false);
+    expect(pendingWrites).toHaveLength(1);
+
+    await act(async () => {
+      helperEnabled = true;
+      pendingWrites[0]?.resolve({
+        discovery: { piUser: piUserDiscovery, piWorkspace: true },
+        entries: { 'pi:user:helper': { enabled: true } },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+    expect(scanCalls).toBe(1);
+
+    // 2. Rapid consecutive toggles (OFF then ON) serialize FIFO without dropping clicks or flickering.
+    await act(async () => {
+      getEntrySwitch().click();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('false');
+    expect(pendingWrites).toHaveLength(2);
+
+    await act(async () => {
+      getEntrySwitch().click();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+    // Second write waits behind the first in the FIFO scope queue.
+    expect(pendingWrites).toHaveLength(2);
+
+    // First write resolves (enabled: false) — UI must stay ON while second write runs.
+    await act(async () => {
+      helperEnabled = false;
+      pendingWrites[1]?.resolve({
+        discovery: { piUser: piUserDiscovery, piWorkspace: true },
+        entries: { 'pi:user:helper': { enabled: false } },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+    expect(pendingWrites).toHaveLength(3);
+
+    await act(async () => {
+      helperEnabled = true;
+      pendingWrites[2]?.resolve({
+        discovery: { piUser: piUserDiscovery, piWorkspace: true },
+        entries: { 'pi:user:helper': { enabled: true } },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+
+    // 3. Toggle discovery setting OFF: stays OFF after config-update resolves even while
+    // the background rescan is still in flight (no snap-back flicker).
+    await act(async () => {
+      getPiUserSwitch().click();
+    });
+    expect(getPiUserSwitch().getAttribute('aria-checked')).toBe('false');
+    expect(pendingWrites).toHaveLength(4);
+
+    await act(async () => {
+      piUserDiscovery = false;
+      pendingWrites[3]?.resolve({
+        discovery: { piUser: false, piWorkspace: true },
+        entries: { 'pi:user:helper': { enabled: true } },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // Background rescan is still pending, yet the switch MUST NOT snap back to true.
+    expect(pendingScans).toHaveLength(1);
+    expect(getPiUserSwitch().getAttribute('aria-checked')).toBe('false');
+
+    await act(async () => {
+      pendingScans.shift()?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getPiUserSwitch().getAttribute('aria-checked')).toBe('false');
+
+    // 4. Failed write reverts cleanly and triggers a single revalidation scan.
+    const scansBeforeError = scanCalls;
+    await act(async () => {
+      getEntrySwitch().click();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('false');
+    expect(pendingWrites).toHaveLength(5);
+
+    await act(async () => {
+      pendingWrites[4]?.reject(new Error('Disk busy'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+    expect(container.textContent).toContain('Could not update smx-agent-status.js.');
+    expect(scanCalls).toBe(scansBeforeError + 1);
+  });
+
+  it('requests v2 plugin compatibility metadata and renders degraded Pi surfaces without Sorbet codename leaks', async () => {
+    const scanParams: Array<Record<string, unknown>> = [];
+    mounted.machine = machine({
+      id: machineId,
+      name: 'MyMac',
+      protocolCapabilities: {
+        sorbetRemoteRpc: 1,
+        sorbetPlugins: 2,
+      },
+    });
+    store.set(localMachineIdAtom, machineId);
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'external-plugins-v2-compat',
+      requestLocalSorbetPlugins: (
+        _id: string,
+        request: { method: string; params: Record<string, unknown> }
+      ) => {
+        if (request.method === 'sorbet/plugins-scan') {
+          scanParams.push(request.params);
+          return Promise.resolve({
+            type: 'sorbet/plugins-scan',
+            scan: {
+              dataDirectory: '/tmp/sorbet',
+              config: { discovery: { piUser: true, piWorkspace: true } },
+              sources: [
+                {
+                  id: 'primary',
+                  kind: 'primary',
+                  ecosystem: 'sorbet',
+                  entryPrefix: 'sorbet:',
+                  path: '/tmp/sorbet/plugins',
+                  canonicalPath: '/tmp/sorbet/plugins',
+                  enabled: true,
+                  exists: true,
+                },
+                {
+                  id: 'pi-user',
+                  kind: 'pi-user',
+                  ecosystem: 'pi',
+                  entryPrefix: 'pi:user:',
+                  path: '/home/user/.pi/agent/extensions',
+                  canonicalPath: '/home/user/.pi/agent/extensions',
+                  enabled: true,
+                  exists: true,
+                },
+              ],
+              entries: [
+                {
+                  entryId: 'sorbet:repo-lint',
+                  sourceId: 'primary',
+                  ecosystem: 'sorbet',
+                  format: 'sorbet-directory',
+                  name: 'repo-lint',
+                  version: '0.4.0',
+                  path: '/tmp/sorbet/plugins/repo-lint',
+                  entrypoints: ['index.js'],
+                  skillDirectories: [],
+                  hasLocalNodeModules: false,
+                  effectiveEnabled: true,
+                  status: 'ready',
+                  diagnostics: [],
+                },
+                {
+                  entryId: 'pi:user:status-bar',
+                  sourceId: 'pi-user',
+                  ecosystem: 'pi',
+                  format: 'pi-package',
+                  name: 'status-bar',
+                  version: '1.2.0',
+                  description: 'Shows custom TUI widgets during turns.',
+                  path: '/home/user/.pi/agent/extensions/status-bar',
+                  entrypoints: ['index.ts'],
+                  skillDirectories: [],
+                  hasLocalNodeModules: false,
+                  effectiveEnabled: true,
+                  status: 'degraded',
+                  compatibility: {
+                    source: 'observed',
+                    degradedSurfaces: [
+                      {
+                        namespace: 'ctx.ui',
+                        member: 'setWidget',
+                        surface: 'ctx.ui.setWidget',
+                        code: 'pi_degraded_ui',
+                        message: 'Custom TUI widgets are ignored in headless sessions.',
+                        filePath: '/home/user/.pi/agent/extensions/status-bar/index.ts',
+                      },
+                    ],
+                    unverifiedReasons: ['Dynamic member access could not be checked statically.'],
+                  },
+                  diagnostics: [
+                    {
+                      severity: 'warning',
+                      code: 'pi_degraded_ui',
+                      message: 'Custom TUI widgets are ignored in headless sessions.',
+                      sourceId: 'pi-user',
+                      entryId: 'pi:user:status-bar',
+                    },
+                  ],
+                },
+              ],
+              diagnostics: [],
+            },
+          });
+        }
+        return Promise.resolve({ type: 'sorbet/plugins-config-get', config: {} });
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <PluginsPanel />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    for (let turn = 0; turn < 10 && !container.textContent?.includes('status-bar'); turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    expect(scanParams).toEqual([{ includeCompatibility: true, locale: 'en' }]);
+    // Keeps the plugin card compact by default and reveals compatibility details
+    // inside the Degraded badge popover without toggling the plugin entry.
+    expect(container.textContent).toContain('Degraded');
+    expect(container.textContent).not.toContain('ctx.ui.setWidget');
+    expect(container.textContent).toContain('Lody Agent dir');
+    expect(container.textContent).toContain('Lody Agent directory plugin');
+    expect(container.textContent).not.toMatch(/\bSorbet\b/);
+
+    const degradedTrigger = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Degraded'
+    );
+    expect(degradedTrigger).toBeDefined();
+    await act(async () => {
+      degradedTrigger?.click();
+      await Promise.resolve();
+    });
+
+    const pageText = document.body.textContent ?? '';
+    expect(pageText).toContain('Observed at runtime');
+    expect(pageText).toContain('ctx.ui.setWidget');
+    expect(pageText).toContain('Custom TUI widgets are ignored in headless sessions.');
+    expect(pageText).toContain('Dynamic member access could not be checked statically.');
+    // Duplicate warning diagnostic matching the degraded surface should not render twice.
+    const matches = pageText.match(/Custom TUI widgets are ignored in headless sessions\./g) ?? [];
+    expect(matches).toHaveLength(1);
   });
 
   it('re-reads local store queries after provider sign-in without triggering unfiltered network refresh or a duplicate capability probe', async () => {
@@ -2771,6 +3168,106 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     } finally {
       mounted.authPromise = null;
       mounted.probe = prevProbe;
+    }
+  });
+
+  it('stays in Settings instead of opening Setup when an already-configured machine fails a cold store read', async () => {
+    harness.reset();
+    mounted.machine = machine({
+      id: machineId,
+      name: 'MyMac',
+      protocolCapabilities: PLAINTEXT_DAEMON,
+    });
+    mounted.configs = [lodyAgent];
+    store.set(localMachineIdAtom, machineId);
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'cold-error-configured-machine',
+      requestLocalSorbetCredentials: async () => {
+        throw new Error('Daemon store RPC timed out');
+      },
+      requestLocalSorbetProviders: async () => {
+        throw new Error('Daemon store RPC timed out');
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <Harness />
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    for (let turn = 0; turn < 12; turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    expect(container.querySelector('nav[aria-label="Lody Agent"]')).not.toBeNull();
+    expect(container.textContent).not.toContain('Connect a model provider');
+  });
+
+  it('excludes optional unsynced MCP checks from Review "N to fix" failures', async () => {
+    vi.useFakeTimers();
+    try {
+      harness.reset();
+      harness.step(4, machineId);
+      mounted.machine = machine({
+        id: machineId,
+        name: 'MyMac',
+        protocolCapabilities: PLAINTEXT_DAEMON,
+      });
+      mounted.configs = [lodyAgent];
+      store.set(localMachineIdAtom, machineId);
+      store.set(activeWorkspaceRuntimeAtom, {
+        ...runtime,
+        workspaceId: 'review-optional-mcp',
+        requestLocalSorbetCredentials: async () => ({
+          type: 'sorbet/credentials-list',
+          credentials: [{ providerId: 'anthropic', type: 'oauth' }],
+          authenticationMethods: [],
+        }),
+        requestLocalSorbetProviders: async (_id: string, req: { method: string }) =>
+          req.method === 'sorbet/models-list'
+            ? {
+                type: 'sorbet/models-list',
+                models: [
+                  {
+                    selector: 'anthropic/claude-opus-4-6',
+                    providerId: 'anthropic',
+                    modelId: 'claude-opus-4-6',
+                    displayName: 'Claude Opus 4.6',
+                  },
+                ],
+              }
+            : { type: 'sorbet/providers-list', providers: [] },
+      } as never);
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <Provider store={store}>
+              <Harness />
+            </Provider>
+          </QueryClientProvider>
+        );
+      });
+      for (let turn = 0; turn < 8; turn += 1) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+        await Promise.resolve();
+      });
+
+      expect(container.textContent).not.toMatch(/\d+ to fix on/);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

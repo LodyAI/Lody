@@ -54,7 +54,8 @@ uses durable session statistics. Project Member selection retains its Member sco
 
 Scheduled-message drafts must not add an info-bar item. Their state is the
 composer's secondary action beside Send; the bar only carries machine, status,
-goal, schedule, and context. This is distinct from the pending Agent task countdown
+goal, schedule, and context. Sent reservations are machine-owned Schedules shown in the
+queue's Scheduled section ([decision](../notes/implemented/feature/2026-10-27-scheduled-messages.md)). This is distinct from the pending Agent task countdown
 and the schedule that created the conversation.
 With the compact mobile control, a private-access label collapses to its lock icon
 at container widths up to 420px, leaving room for repository actions. Its full
@@ -186,7 +187,7 @@ labelClassName`) so the stage diffstat never clips. Wired from
   upward-opening menu. A DEMOTED merge action must stay in that menu (as one item that
   performs the already-selected method) instead of being filtered out — dropping it
   would make Merge unreachable on exactly the dirty sessions that rank
-  Commit & Push first. Regression coverage: `tests/session-info-bar-actions.test.tsx`
+  Commit & Push first. Regression coverage: `tests/session-info-action-state.test.ts`
   - the `DirtyWorktreeOutranksMerge` story. The primary action + chevron form one subtle, borderless background
     surface with a low-contrast internal divider (single actions use the same surface without the chevron). Neither half
     leaves an external focus outline/ring; keyboard focus stays visible as an internal background tint.
@@ -296,7 +297,10 @@ offline non-merged `SessionMeta.autoDelivery` remains fallback evidence that it 
 on). Selecting Auto delivery opens `AutoDeliveryDialog`, which detects whether
 an open or draft PR/MR is linked and shows neutral guidance to create one (or make
 changes first) when none is linked, or lets the user retune or turn off an active
-delivery. Intent: [Spec](../../specs/session-auto-delivery.md).
+delivery. The dialog closes on the click: `useLocalSessionContinuation` overlays the
+unconfirmed setting until the owning Host answers, and `useAutoDeliveryDisplay` shows
+"Starting…" (or hides the status line after turning off) until the Host publishes
+`SessionMeta.autoDelivery`. A failed change rolls both back and reports a toast. Intent: [Spec](../../specs/session-auto-delivery.md).
 
 ## Repositories panel and the active repository
 
@@ -331,4 +335,4 @@ person wrote. Do not add a Tailwind size utility or a `text-[Npx]` here: both ig
 the Appearance setting, and a caption step one pixel under the footnote reads as noise.
 A role sets size and leading only; an element takes one role. Hierarchy rules:
 [Workspace visual hierarchy](../../specs/workspace-visual-hierarchy.md) (draft);
-decision: [note](../notes/proposed/architecture/2026-10-16-workspace-visual-hierarchy.md).
+decision: [note](../notes/implemented/architecture/2026-10-16-workspace-visual-hierarchy.md).

@@ -116,24 +116,7 @@ running a body. Other processes saw a lock owned by a live pid and backed off.
 
 ## Verification
 
-`packages/shared/tests/file-lock.test.ts` (29 cases) uses real files, injected
-clocks and explicit readiness signals:
-
-- A holder whose lock-file and scratch deletions both stall returns its value after
-  one five-second bound. A queued successor does not run until the original unlink
-  completes inside its own deadline.
-- An interrupted holder returns an interruption. A successor whose deadline expires
-  while the unlink is pending fails with `LockReleaseFailed` carrying the original
-  lease, and that lease never deletes a later generation.
-- A failed release keeps the body's value, fails the next holder before its body
-  runs, and recovers once deletion is allowed. Scratch failures behave the same.
-- A failing body reaches native and Legacy boundaries as its own error, and the
-  retained deletions are retried by the next holder.
-- A replaced generation yields `LockOwnershipLost` and leaves the replacement
-  untouched. After it disappears, the next holder succeeds.
-- Disposal still reports a pending deletion with a recovery lease.
-
-Ablations: restoring the holder failure on `LockReleaseFailed` fails five cases,
-including the incident regression. Giving the scratch directory its own
-five-second wait fails the incident regression. Linux only. Other platforms and a
-real starved event loop were not exercised.
+No checked-in test pins the holder-release behavior.
+`packages/shared/tests/file-lock-reclaim.test.ts` covers only stale reclamation across
+concurrent processes. The change was exercised on Linux only; other platforms and a real
+starved event loop were not.

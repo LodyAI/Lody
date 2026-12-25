@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { SessionDocument } from '../src/lib/loro/doc';
 import { RoostDispatchIndex } from '../src/session/roost-dispatch-index';
 import { RoostHistoryGeneration } from '../src/session/roost-history-generation';
-import { loadRoostOwnerSeedLegacy } from '../src/session/roost-writer-identity';
+import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
 import { dispatchEntry, selectDispatchHistory } from '../src/session/session-dispatch-history';
 import { SessionDispatchWatcher } from '../src/session/session-dispatch-watcher';
 import type { SessionExecutionService } from '../src/session/session-execution-service';
@@ -40,8 +40,8 @@ describe('Production Roost dispatch projection', () => {
     for (let i = 0; i < 45; i++)
       await fixture.backend.appendHistoryTurn(nativeUser(`position-pointer-old-${i}`));
     await fixture.backend.flushLocalWrites();
-    const seed = await loadRoostOwnerSeedLegacy(join(nativeDirectory, 'history.db'));
-    const generation = new RoostHistoryGeneration(client, Identity.fromSeed(seed).owner(), id);
+    const { ownerId: owner } = await loadRoostOwnerLegacy(join(nativeDirectory, 'history.db'));
+    const generation = new RoostHistoryGeneration(client, owner, id);
     const replacement = nativeUser('position-pointer-new');
     await generation.replace([replacement], 'position-pointer-activation');
     const raw = client.stream(root);

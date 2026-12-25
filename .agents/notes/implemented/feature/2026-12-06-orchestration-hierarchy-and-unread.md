@@ -88,7 +88,7 @@ remain deferred.
     (`turnNotificationAudience`) stays strictly author-derived while
     `resolveEffectiveTurnAudience` elevates `_lodyStandaloneCreate` for alerting;
     standalone create Operations persist terminal `items_json` in
-    `OperationStore.finish` and settle `operation_progress` cards at `'created'`.
+    `LodyOperationStore.finish` and settle `operation_progress` cards at `'created'`.
   - Humans adjust parent links from sidebar row `⋯`/context menus,
     `SessionHeaderMenu`, mobile WebView menus, and `SessionRelationsChip` via
     the workspace-singleton `<ParentConversationPickerHost />`
@@ -96,9 +96,16 @@ remain deferred.
     root parent and eligible candidates from `allActiveSessionsAtom`).
 - **Standing guidance**: The owner-approved preference for native subagents
   for quick read-only research remains in `SESSION_CREATE_EFFECTS_GUIDANCE`.
-  We withdrew the recommendation to settle finished sub-conversations because
-  it could move them out of Focus before users saw the results. Agents can
-  still settle conversations on request.
+  Merely removing the earlier proactive-settle sentence proved insufficient
+  because Agents still inferred proactive settling from `lody_session_manage`'s
+  `settle` discovery summary and help framing, moving sub-conversations out of
+  Focus before users saw the results. The product owner (`zxch3n`) approved one
+  concise sentence instructing Agents not to automatically settle completed
+  sub-conversations and to call `lody_session_manage(action="settle")` only when
+  the user explicitly asks, carried in `SESSION_COLLABORATION_GUIDANCE`,
+  `lody_session_manage` discovery/help, and the Rust parity mirrors
+  (`apps/cli-rs/crates/entry/src/{mcp_http.rs,mcp_skills.rs}`, serving both
+  CLI-rs and the Rust engine `lody-app-server`).
 - **Folded opener status aggregation**: Manually collapsed opener rows remain
   expanded by default and manual-only, and now roll hidden children's status
   (`sendFailed > waiting > working > sending > failedTurn > unread`) into the

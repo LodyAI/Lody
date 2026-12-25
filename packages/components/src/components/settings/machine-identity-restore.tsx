@@ -41,18 +41,13 @@ export function MachineIdentityRestore({
         'Reconnect this daemon to its old conversations after losing local configuration. Deleted files and agent state are not restored.'
       )}
     >
-      <Button variant="secondary" size="small" onClick={() => setConfirm(true)}>
+      <Button variant="secondary" size="small" disabled={pending} onClick={() => setConfirm(true)}>
         {t('settings.identityRestore.choose', 'Choose old identity')}
       </Button>
     </CompactRow>
   );
   const dialog = (
-    <AlertDialog.Root
-      open={confirm}
-      onOpenChange={(open) => {
-        if (!pending) setConfirm(open);
-      }}
-    >
+    <AlertDialog.Root open={confirm} onOpenChange={setConfirm}>
       <AlertDialog.Content>
         <AlertDialog.Header>
           <AlertDialog.Title>
@@ -80,12 +75,7 @@ export function MachineIdentityRestore({
         >
           <span>{machine.name}</span>
         </CompactRow>
-        <Select.Root
-          items={options}
-          value={targetId}
-          onValueChange={(value) => setTargetId(value)}
-          disabled={pending}
-        >
+        <Select.Root items={options} value={targetId} onValueChange={(value) => setTargetId(value)}>
           <Select.Trigger aria-label={t('settings.identityRestore.target', 'Old machine identity')}>
             <Select.Value
               placeholder={t('settings.identityRestore.target', 'Old machine identity')}
@@ -108,15 +98,15 @@ export function MachineIdentityRestore({
           </p>
         ) : null}
         <AlertDialog.Footer>
-          <AlertDialog.Cancel disabled={pending}>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
+          <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
           <Button
             disabled={!target || pending}
             onClick={() => {
               if (!target || pending) return;
               setPending(true);
+              setConfirm(false);
               void onRestore(machine.id, target.id)
                 .then(() => {
-                  setConfirm(false);
                   toast.success(
                     t(
                       'settings.identityRestore.accepted',

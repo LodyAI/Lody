@@ -398,11 +398,9 @@ export function WorkspaceJoinRequestsSettings({
         onRefresh={() => void run('refresh-billing', () => refreshSeatTerms({ workspaceId }))}
         onApprove={() => {
           if (!approvalId || !isSeatAdmissionReady(seatPreview)) return;
+          setApprovalId(null);
           void run(`approve:${approvalId}`, async () => {
-            await refreshSeatTerms({ workspaceId });
             await reviewRequest({ requestId: approvalId, decision: 'approved' });
-            if (!live.current) return;
-            setApprovalId(null);
             void refreshMembers();
           });
         }}
@@ -440,12 +438,7 @@ export function SeatApprovalDialog({
 }) {
   const { t } = useTranslation();
   return (
-    <Dialog.Root
-      open={open}
-      onOpenChange={(value) => {
-        if (!pending) onOpenChange(value);
-      }}
-    >
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content>
         <Dialog.Header>
           <Dialog.Title>{t('joinRequest.admin.approve')}</Dialog.Title>
@@ -453,7 +446,7 @@ export function SeatApprovalDialog({
         </Dialog.Header>
         <SeatCostNotice preview={preview} mode="approve" />
         <Dialog.Footer>
-          <Button variant="ghost" disabled={pending} onClick={() => onOpenChange(false)}>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
             {t('common.cancel')}
           </Button>
           <Button

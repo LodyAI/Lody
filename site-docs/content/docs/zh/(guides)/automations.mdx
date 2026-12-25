@@ -1,0 +1,181 @@
+---
+title: Automations
+description: 让 Lody 会话自动感知任意真实状态变化——监听 HTTP 服务部署、本机命令与容器、Daemon 托管长任务、会话组收敛、模型额度恢复以及内置 PR/MR 自动交付。
+---
+
+# Automations
+
+Lody 的 **Automations** 让会话能够持续感知外部与本地的真实状态变化，并在条件满足时自动唤醒 Agent 继续推进——哪怕当前轮次已经结束、空闲会话已被回收，甚至本机 Daemon 重启过。
+
+你不需要一直守在终端前盯构建日志，也不需要自己搭外部轮询脚本：可以直接在对话里用自然语言告诉 Agent（例如「等预发环境 `/health` 返回 200 后帮我跑一遍冒烟测试」），也可以通过会话菜单或 `lody automation` CLI 管理。所有自动化任务都在**会话所属机器的本地 Daemon** 上执行，并严格遵守包括**停止（Stop）**在内的常规安全边界。
+
+<Callout type="info" title="Automations 与定时任务的区别">
+  **Automations** 响应的是**真实状态变化**（服务健康就绪、耗时命令退出、部署完成、额度恢复、CI 结束）；按固定时间或周期触发的任务（如「每个工作日 9:00」）请使用[定时任务](/zh/docs/scheduled-tasks)。
+</Callout>
+
+## Automations 能做什么
+
+| 使用场景 | Automations 的处理方式 | 对应能力 |
+| --- | --- | --- |
+| **等待部署上线、预览环境或接口就绪** | 轮询任意本机、内网或公网 HTTP/HTTPS 接口，直到状态码正常或 JSON 字段变为 `ready`，自动唤醒会话开始测试与验收 | `register` + `ctx.fetch` |
+| **监听本机工具、容器或构建产物** | 在会话工作目录执行无 Shell 命令（如 `kubectl`、`docker`、`gh`、`glab`、自定义检查脚本），观察发布进度、文件生成或数据库状态 | `register` + `ctx.exec` |
+| **托管长耗时编译、E2E 测试或数据迁移** | 把耗时命令直接交给本地 Daemon 运行，不受单轮超时与空闲回收影响，退出时自动携退出码与日志唤醒会话 | `run` |
+| **协调多标签页与关联子会话** | 监听 `session.group` 全部空闲稳定或会话事件流 `events`，所有子任务收敛后自动唤醒主会话汇总结果 | `register` + `ctx.read` |
+| **额度恢复自动续跑与上下文维护** | 遇到额度耗尽或 Codex 过载后自动等待真实恢复并续跑；空闲时自动压缩上下文；PR 合入后自动归档回收工作树 | 内置 `configure` 策略 |
+| **PR / MR 自动交付** | Automations 面向 GitHub PR 与 GitLab MR 的一个内置开箱应用：草稿转正、修 CI、解冲突、跟踪 Merge Queue 并合入 | 内置**自动交付** |
+
+## 1. 自定义条件监听（`register`）
+
+条件监听是 Automations 最通用、可编程的核心原语。会话注册一个无状态 JavaScript 检查函数 `async ({ ctx }) => false | { resumeText, payload? }`，由本地 Daemon 按间隔（默认 **30 秒**，最短 **1 秒**，支持 `--expires-at` 截止时间）持续求值，命中后唤醒会话。
+
+你可以在检查函数中自由组合三种观测能力：
+
+<Tabs items={['HTTP 与服务状态（ctx.fetch）', '本机命令与环境（ctx.exec）', 'Lody 内部状态（ctx.read）']}>
+<Tab value="HTTP 与服务状态（ctx.fetch）">
+
+访问该机器可达的任意 HTTP / HTTPS 地址——本地开发服务、预发环境、预览链接或外部构建流水线状态接口（仅 `GET`/`HEAD`、响应体上限 64 KiB、禁止重定向）：
+
+```js
+// 等预发环境新版本部署完成并健康后，自动唤醒会话跑冒烟测试
+async ({ ctx }) => {
+  const res = await ctx.fetch('https://staging.example.com/health');
+  if (!res.ok) return false;
+  const data = await res.json();
+  if (data.status !== 'ready') return false;
+  return {
+    resumeText: '预发环境新版本已就绪，请运行冒烟测试并汇报结果。',
+    payload: data,
+  };
+};
+```
+
+</Tab>
+<Tab value="本机命令与环境（ctx.exec）">
+
+在会话工作目录中执行任意本地可执行程序（无 Shell 拼接、显式精简环境变量），可用于检查 Kubernetes 发布进度、Docker 容器健康、构建产物文件、Git 状态或项目自定义脚本：
+
+```js
+// 等 Kubernetes 部署滚动发布完成后唤醒会话继续验证
+async ({ ctx }) => {
+  const res = await ctx.exec({
+    command: 'kubectl',
+    args: ['rollout', 'status', 'deployment/api', '--timeout=5s'],
+  });
+  if (res.exitCode !== 0) return false;
+  return {
+    resumeText: 'API 服务已滚动发布完成，请核对指标并更新发布记录。',
+    payload: { stdout: res.stdout.trim() },
+  };
+};
+```
+
+</Tab>
+<Tab value="Lody 内部状态（ctx.read）">
+
+直接读取本地 Lody Daemon 维护的可信状态快照：
+
+| 资源名 | 可观测内容 |
+| --- | --- |
+| `session` | 当前会话的输入标识以及 `stopped` / `archived` 状态 |
+| `session.group` | 当前会话及关联子标签页/子任务是否已全部稳定（`yes`、`no`、`unknown`） |
+| `github.pullRequests` | 关联 PR 的生命周期与带时间戳的观测记录 |
+| `github.workflowRuns` | 当前 PR HEAD 提交的可信 GitHub Actions 运行与重试状态 |
+| `provider.capacity` | 当前 Provider 绑定的脱敏额度窗口与可用性判断 |
+| `events` | 当前会话已持久化的事实事件流（支持 `since` 与 `limit` 过滤） |
+
+```js
+// 等当前会话组的所有子标签页和关联任务全部收敛后再汇总
+async ({ ctx }) => {
+  const { value: group } = await ctx.read('session.group');
+  if (group.value !== 'yes') return false;
+  return {
+    resumeText: '本组所有关联任务已执行完毕，请汇总各分支的改动结果。',
+  };
+};
+```
+
+</Tab>
+</Tabs>
+
+在对话中直接提出需求即可让 Agent 调用 `lody_automation` 注册，也可以用 CLI 注册和管理：
+
+```bash
+lody automation register --file wait-deploy.js --key deploy --reason "等待预发环境部署就绪"
+lody automation list
+lody automation show <automation-id>
+lody automation cancel <automation-id>
+```
+
+### 核心可靠性保障
+
+- **必须基于真实观测：** 每次唤醒前至少调用一次 `ctx.read`、`ctx.fetch` 或 `ctx.exec`。未做任何观测就返回结果会立刻失败——纯时间等待请使用[定时任务](/zh/docs/scheduled-tasks)。
+- **单次命中、原子提交：** 一旦返回 `{ resumeText, payload? }`，结果与续跑消息会原子落盘，检查脚本不会再次执行。
+- **按 `key` 槽位去重与覆盖：** 每个会话拥有默认槽位与可选命名 `--key` 槽位。向同一槽位再次注册会原子替换旧的未完成等待（完全一致的重复注册自动去重），而使用不同 `key` 可并行挂起多个互不干扰的监听。
+- **失败显式回报：** 检查连续报错或参数不合法时，Daemon 会携冻结的错误信息唤醒会话一次，方便 Agent 修正或放弃，绝不静默消失。
+- **尊重停止：** 点击**停止（Stop）**会干净阻塞待投递续跑，直到你手动恢复。
+
+## 2. Daemon 托管后台长任务（`run`）
+
+空闲会话可能会被系统回收，普通由 Agent 启动的子进程也会随之终止。**`run`** 把长耗时命令直接交给本地 Lody Daemon 托管，跨过当前轮次与空闲回收，进程结束时自动唤醒会话继续下一步：
+
+```bash
+lody automation run --reason "运行完整端到端测试" -- pnpm test:e2e
+```
+
+适用于完整 E2E 回归、大型全量编译、数据库迁移、性能压测或打包构建等场景：
+
+- **完整日志落盘：** 标准输出与错误输出实时写入 Daemon 日志文件（上限 **16 MiB**，超过 7 天自动清理）。
+- **退出携事实唤醒：** 进程结束时向会话投递一次结构化回执，包含命令、退出码或信号、耗时、日志路径与末尾输出。
+- **干净取消、绝不静默重跑：** 取消任务会终止整棵进程树；若运行期间 Daemon 重启，Lody 会回报任务已中断（附 PID），绝不静默重跑可能带副作用的命令。
+
+## 3. 内置会话策略（零脚本一键开关）
+
+在会话菜单打开**自动化设置**（或执行 `lody automation configure`），可按会话独立开启常见生命周期策略（默认全部关闭）：
+
+| 策略 | 作用 |
+| --- | --- |
+| **容量恢复后继续**（`recoverCapacity`） | 遇到 Provider 额度耗尽或 Codex 过载时自动续跑（过载最多重试 3 次）。额度重置时间仅用于触发重新检测，只有在观测到额度真正可用时才唤醒会话。 |
+| **合并后自动归档**（`archiveAfterMerge`） | 监听关联的 PR / MR 状态，合入并等待整组会话及子标签页稳定后自动归档会话、回收工作树。 |
+| **空闲时自动压缩**（`compactWhenIdle`） | 会话空闲且上下文占用超过阈值或临近提示词缓存过期时，自动触发上下文压缩。 |
+| **自动交付**（`autoDeliver`） | 面向 PR / MR 交付流程的内置应用（见下方说明）。 |
+
+### 内置应用示例：PR / MR 自动交付（Auto Delivery）
+
+**自动交付**是 Automations 针对 [GitHub](/zh/docs/github) PR 与 [GitLab](/zh/docs/gitlab) MR 交付闭环提供的内置应用。当你和 Agent 对改动达成一致后，可在会话信息栏 **`⋯`** 菜单、**自动化设置**、输入 **`/auto-delivery`** 或直接让 Agent 开启。
+
+<SessionActionSpotlightPreview locale="zh" target="auto-delivery" />
+
+开启时可按需勾选允许 Lody 发起的步骤（默认全选）：
+
+- **修 CI：** 检测到检查失败时请 Agent 排查并推送修复（每次开启最多 **3 次**；若某次提交持续无任何 CI 上报，等待 5 分钟宽限期后才判定为无 CI 仓库）。
+- **解冲突：** 检测到合并冲突时请 Agent 解决（每次开启最多 **3 次**）。
+- **合入：** 检查通过后按所选方式（`Default`、`Squash`、`Merge`、`Rebase`）请 Agent 合入（每个 HEAD 提交最多 **1 次**）。
+
+自动交付还会自动把草稿 PR/MR 标记为可评审（每次开启最多 1 次）、完整兼容 **GitHub Merge Queue**（排队中安静等待，队列检查失败或冲突时自动修复）、支持单会话内多个 PR/MR 顺序交付；遇到缺少评审批准或修复上限耗尽等需人工介入的情况时会立即暂停并标出具体原因。本地 Daemon 不会直接改写 GitHub / GitLab，所有操作都由空闲后的 Agent 使用自身凭据完成。
+
+<Callout type="info" title="自动交付的适用范围">
+  自动交付面向单仓库的 [GitHub](/zh/docs/github) PR 与 [GitLab](/zh/docs/gitlab) MR 会话。
+</Callout>
+
+## 在对话、界面或 CLI 中管理 Automations
+
+- **在对话中直接说：** 告诉 Agent 你想等待什么状态或后台运行什么命令，Agent 会通过内置 `lody_automation` MCP 工具（支持 `register`、`run`、`configure`、`list`、`show`、`cancel`、`activities`、`settings`）自动完成。
+- **在界面中查看与控制：** 通过会话菜单的**自动化设置**与对话内联状态卡片随时开关策略、查看进度或取消待投递续跑。
+- **在命令行脚本中使用：** 通过 `lody automation` 跨会话管理与审计，完整参数、`ctx.read` 数据结构与配置格式见 [CLI 自动化与脚本](/zh/docs/cli-automation)。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/scheduled-tasks" title="定时任务">
+    按 Cron / 固定周期自动发起任务，或在对话中定时发送单次消息。
+  </Card>
+  <Card href="/zh/docs/cli-automation" title="CLI 自动化与脚本">
+    查阅 `lody automation`、`lody schedule`、`lody today` 与 `lody agent-role` 完整参考。
+  </Card>
+  <Card href="/zh/docs/agent-collaboration" title="多 Agent 协作与子会话">
+    了解父子会话委派与跨会话协作，搭配 Automations 构建更复杂的任务编排。
+  </Card>
+  <Card href="/zh/docs/github" title="GitHub 集成">
+    配置仓库授权、PR 状态同步、Merge Queue 与 Actions 检查。
+  </Card>
+</Cards>

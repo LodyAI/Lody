@@ -152,6 +152,7 @@ vi.mock('../src/hooks/use-code-collab-session-file-provider', () => ({
 import {
   SessionChatInputArea,
   clearSessionChatInputDrafts,
+  evictSessionChatInputMemoryDraftsForTest,
   setSessionChatInputTextDraft,
   type SessionChatInputAreaHandle,
   type SessionChatInputAreaProps,
@@ -1264,6 +1265,74 @@ describe('SessionChatInputArea submission feedback', () => {
     localStorage.removeItem(key);
   });
 
+  it('persists plain composer text across a cold reload and retires it only after acceptance', async () => {
+    const workspace = 'plain-draft-restart-workspace';
+    const sessionId = `plain-draft-restart-${++nextSession}`;
+    getDefaultStore().set(currentWorkspaceIdAtom, workspace as never);
+    const key = conversationQuoteDraftKey(workspace, sessionId);
+
+    const firstInput = await renderComposer({
+      sessionId,
+      overrides: { initialInputText: undefined },
+      onSendMessage: async () => true,
+    });
+    await act(async () => {
+      firstInput.edit('先让审核员对照实际尺寸检查一轮，不要直接合并');
+    });
+    expect(localStorage.getItem(key)).toBe(
+      JSON.stringify({ text: '先让审核员对照实际尺寸检查一轮，不要直接合并' })
+    );
+
+    await act(async () => root?.unmount());
+    root = null;
+    container?.remove();
+    container = null;
+    evictSessionChatInputMemoryDraftsForTest(sessionId as SessionId);
+
+    const submitted: SessionInputBlock[][] = [];
+    const reloadedInput = await renderComposer({
+      sessionId,
+      overrides: { initialInputText: undefined },
+      onSendMessage: async (blocks) => {
+        submitted.push(blocks);
+        return true;
+      },
+    });
+    expect(reloadedInput.value).toBe('先让审核员对照实际尺寸检查一轮，不要直接合并');
+
+    await submit('button');
+    expect(submitted).toEqual([
+      [{ type: 'text', text: '先让审核员对照实际尺寸检查一轮，不要直接合并' }],
+    ]);
+    expect(reloadedInput.value).toBe('');
+    expect(localStorage.getItem(key)).toBeNull();
+  });
+
+  it('hydrates a persisted composer draft when workspaceId resolves after initial mount instead of wiping it', async () => {
+    const workspace = 'delayed-workspace-id';
+    const sessionId = `delayed-draft-${++nextSession}`;
+    const key = conversationQuoteDraftKey(workspace, sessionId);
+    localStorage.setItem(key, JSON.stringify({ text: '等真机同步恢复后再发一版验证' }));
+    getDefaultStore().set(currentWorkspaceIdAtom, null);
+
+    const textarea = await renderComposer({
+      sessionId,
+      overrides: { initialInputText: undefined },
+      onSendMessage: async () => true,
+    });
+    expect(textarea.value).toBe('');
+    expect(localStorage.getItem(key)).not.toBeNull();
+
+    await act(async () => {
+      getDefaultStore().set(currentWorkspaceIdAtom, workspace as never);
+    });
+    expect(textarea.value).toBe('等真机同步恢复后再发一版验证');
+    expect(localStorage.getItem(key)).toBe(
+      JSON.stringify({ text: '等真机同步恢复后再发一版验证' })
+    );
+    localStorage.removeItem(key);
+  });
+
   it('expands the current quote range when typing and Enter occur before the next render', async () => {
     scheduleMachine.value = { protocolCapabilities: { messageQuotes: 1 } } as MachineMeta;
     const composerRef = createRef<SessionChatInputAreaHandle>();
@@ -1295,7 +1364,10 @@ describe('SessionChatInputArea submission feedback', () => {
     expect(textarea.value).toBe('Prefix ' + original);
   });
 
-  async function scheduledComposer(fail: boolean) {
+  async function scheduledComposer(
+    fail: boolean,
+    { repeat, schedules = 3 }: { repeat?: unknown; schedules?: number } = {}
+  ) {
     const store = getDefaultStore();
     store.set(userAtom, { id: 'user-1' } as never);
     store.set(currentWorkspaceIdAtom, 'workspace-upload' as never);
@@ -1303,10 +1375,11 @@ describe('SessionChatInputArea submission feedback', () => {
       id: 'machine-1',
       ownerUserId: 'user-1',
       timeZone: 'Asia/Shanghai',
-      protocolCapabilities: { schedules: 3 },
+      protocolCapabilities: { schedules },
     } as MachineMeta;
     const docs = new Map<string, LoroDoc>();
     const rows = new Map<string, unknown>();
+    const flushed = Promise.withResolvers<void>();
     const port: ScheduleRepositoryPort = {
       openPersistedDoc: async (id) => {
         if (!docs.has(id)) docs.set(id, new LoroDoc());
@@ -1321,6 +1394,7 @@ describe('SessionChatInputArea submission feedback', () => {
       }),
       flush: async () => {
         if (fail) throw new Error('Synthetic durable write failure');
+        flushed.resolve();
       },
     };
     store.set(runtimeAtom, {
@@ -1337,6 +1411,7 @@ describe('SessionChatInputArea submission feedback', () => {
         scheduleId: 'scheduled-test',
         activationId: 'activation',
         activityId: 'create',
+        ...(repeat ? { repeat } : {}),
       })
     );
     const composerRef = createRef<SessionChatInputAreaHandle>();
@@ -1363,6 +1438,7 @@ describe('SessionChatInputArea submission feedback', () => {
     return {
       composerRef,
       ordinary,
+      flushed: flushed.promise,
       repository: new ScheduleRepository(port, 'workspace-upload' as never),
     };
   }
@@ -1374,6 +1450,53 @@ describe('SessionChatInputArea submission feedback', () => {
   const openScheduleEdit = async () => {
     await act(async () => scheduledActionButton()!.click());
   };
+
+  const pressSend = () =>
+    act(async () => {
+      container!.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click();
+    });
+
+  it('saves a repeating send as an interval schedule for this chat, first sent at the chosen time', async () => {
+    const h = await scheduledComposer(false, {
+      repeat: { every: 3, unit: 'days' },
+      schedules: 5,
+    });
+    await pressSend();
+    const saved = await h.repository.read('scheduled-test');
+    expect(saved?.definition.trigger).toEqual({
+      kind: 'interval',
+      everyMs: 3 * 86_400_000,
+      anchorAt: '2099-01-01T00:00:00.000Z',
+    });
+    // A complete message is consumed by its first dispatch, so it must not be one.
+    expect(saved?.message).toBeUndefined();
+    expect(saved?.prompt).toBe('focus regression draft');
+    expect(saved?.definition.destination.kind).toBe('existing_session');
+    expect((await h.repository.list())[0]?.scheduledMessage).toBeUndefined();
+    expect(h.ordinary).toEqual([]);
+    expect(composerIn(container!).value).toBe('');
+  });
+
+  it('keeps the draft instead of dropping a reference from a repeating send', async () => {
+    const h = await scheduledComposer(false, {
+      repeat: { every: 3, unit: 'days' },
+      schedules: 5,
+    });
+    await act(async () => {
+      h.composerRef.current!.addCommentReference({
+        source: 'lody',
+        path: 'notes.ts',
+        lineNumber: 1,
+        side: 'additions',
+        commentBody: 'Review this',
+        authorName: 'Reviewer',
+      });
+    });
+    await pressSend();
+    expect(await h.repository.read('scheduled-test')).toBeNull();
+    expect(h.ordinary).toEqual([]);
+    expect(composerIn(container!).value).toBe('focus regression draft');
+  });
 
   it('schedules complete content without sending now and clears only after durable acceptance', async () => {
     const h = await scheduledComposer(false);
@@ -1435,6 +1558,7 @@ describe('SessionChatInputArea submission feedback', () => {
     expect(container!.querySelector('img[alt="sample.png"]')).not.toBeNull();
     await act(async () => {
       container!.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click();
+      await h.flushed;
     });
     const saved = await h.repository.read('scheduled-test');
     expect(saved?.message?.inputBlocks).toContainEqual(
@@ -1918,7 +2042,6 @@ describe('SessionChatInputArea submission feedback', () => {
     { isMachineRemoved: true },
     { isExternalHistoryRefreshing: true },
     { durableAgentRoleReady: false },
-    { freeTurnLimitNotice: { current: 20, limit: 20 } },
     { isArchived: true },
     { isVisible: false },
   ])('does not hand off drafts when blocked: %j', async (overrides) => {

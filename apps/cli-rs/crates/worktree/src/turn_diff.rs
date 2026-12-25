@@ -7,8 +7,8 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use lody_ports::{
     DiffCaptureScope, DiffDescriptorList, DiffFileEntry, DiffStoreOldSnapshot, DiffStorePort,
-    NonGitCurrentDiffDescriptor, PortError, PortErrorKind, PortResult, SessionId,
-    TurnDiffCompression, TurnDiffEventInput, TurnDiffFileDescriptor, TurnDiffSummary,
+    LocalWorkspacesPort, NonGitCurrentDiffDescriptor, PortError, PortErrorKind, PortResult,
+    SessionId, TurnDiffCompression, TurnDiffEventInput, TurnDiffFileDescriptor, TurnDiffSummary,
     TurnFileTexts, TurnId, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
@@ -20,7 +20,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const TURN_DIFF_APPLICATION_ID: i32 = 0x4c54_4431;
 pub const TURN_DIFF_SCHEMA_VERSION: i32 = 2;
@@ -1985,7 +1985,7 @@ fn count_lines(text: &str) -> u32 {
     }
 }
 
-fn read_utf8_if_text(path: &Path) -> Option<String> {
+pub(crate) fn read_utf8_if_text(path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_TRACKED_CAPTURE_FILE_BYTES {
         return None;
@@ -1997,7 +1997,7 @@ fn read_utf8_if_text(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn read_git_revision_file(workdir: &Path, rev: &str, rel_path: &str) -> Option<String> {
+pub(crate) fn read_git_revision_file(workdir: &Path, rev: &str, rel_path: &str) -> Option<String> {
     let spec = format!("{rev}:{rel_path}");
     let out = Command::new("git")
         .args(["show", &spec])
@@ -2095,7 +2095,14 @@ fn collect_candidate_changed_paths(
             if !raw_path.contains('\u{FFFD}') && !raw_path.is_empty() {
                 paths.insert(raw_path);
             }
-            if status.contains(&b'R') || status.contains(&b'C') {
+            if status.contains(&b'R') {
+                if let Some(old_raw) = iter.next() {
+                    let old_path = String::from_utf8_lossy(old_raw).into_owned();
+                    if !old_path.contains('\u{FFFD}') && !old_path.is_empty() {
+                        paths.insert(old_path);
+                    }
+                }
+            } else if status.contains(&b'C') {
                 iter.next();
             }
         }
@@ -2108,7 +2115,7 @@ fn collect_candidate_changed_paths(
                 {
                     let range = format!("{merge_base}..HEAD");
                     if let Ok(diff_out) = Command::new("git")
-                        .args(["diff", "--name-only", "-z", &range])
+                        .args(["diff", "--name-only", "-z", "--no-renames", &range])
                         .current_dir(workdir)
                         .stdin(Stdio::null())
                         .stderr(Stdio::null())
@@ -2150,6 +2157,7 @@ fn collect_candidate_changed_paths(
 
 pub struct LocalTurnDiffStore {
     data_dir: PathBuf,
+    local_workspaces: OnceLock<Arc<dyn LocalWorkspacesPort>>,
     stores: Mutex<HashMap<String, Arc<SqliteTurnDiffStore>>>,
 }
 
@@ -2157,18 +2165,32 @@ impl LocalTurnDiffStore {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
+            local_workspaces: OnceLock::new(),
             stores: Mutex::new(HashMap::new()),
         }
     }
 
-    fn get_or_open_workspace_store(
+    /// Keeps the changes of folder workspaces in their folders.
+    pub fn set_local_workspaces(&self, workspaces: Arc<dyn LocalWorkspacesPort>) {
+        drop(self.local_workspaces.set(workspaces));
+    }
+
+    fn db_path(&self, workspace_id: &str) -> PathBuf {
+        let folder = self
+            .local_workspaces
+            .get()
+            .and_then(|port| port.directory(&WorkspaceId(workspace_id.to_string())));
+        workspace_diff_db_path(folder.as_deref().unwrap_or(&self.data_dir), workspace_id)
+    }
+
+    pub(crate) fn get_or_open_workspace_store(
         &self,
         workspace_id: &str,
     ) -> PortResult<Arc<SqliteTurnDiffStore>> {
         if let Some(existing) = self.stores.lock().get(workspace_id).cloned() {
             return Ok(existing);
         }
-        let db_path = workspace_diff_db_path(&self.data_dir, workspace_id);
+        let db_path = self.db_path(workspace_id);
         let store = Arc::new(SqliteTurnDiffStore::open(TurnDiffStoreConfig::new(
             db_path,
         ))?);
@@ -2194,7 +2216,7 @@ impl LocalTurnDiffStore {
         &self,
         workspace_id: &str,
     ) -> PortResult<Option<Arc<SqliteTurnDiffStore>>> {
-        let db_path = workspace_diff_db_path(&self.data_dir, workspace_id);
+        let db_path = self.db_path(workspace_id);
         if !db_path
             .try_exists()
             .map_err(|err| PortError::new(PortErrorKind::Unavailable, err.to_string()))?
@@ -2297,7 +2319,7 @@ impl DiffStorePort for LocalTurnDiffStore {
         now_ms: i64,
         max_raw_bytes: usize,
     ) -> PortResult<TurnFileTexts> {
-        if !workspace_diff_db_path(&self.data_dir, &workspace_id.0).exists() {
+        if !self.db_path(&workspace_id.0).exists() {
             return Ok(TurnFileTexts::Unavailable);
         }
         let store = self.get_or_open_workspace_store(&workspace_id.0)?;
@@ -2366,7 +2388,32 @@ impl DiffStorePort for LocalTurnDiffStore {
             });
         }
 
-        let (candidates, baseline_rev) = collect_candidate_changed_paths(workdir, scope);
+        // Each repository of a project group is compared on its own.
+        let repositories = crate::project_group::member_repositories(workdir);
+        let mut candidates = Vec::new();
+        if repositories.is_empty() {
+            let (paths, baseline_rev) = collect_candidate_changed_paths(workdir, scope);
+            candidates.extend(paths.into_iter().map(|path| {
+                (
+                    path.clone(),
+                    workdir.to_path_buf(),
+                    path,
+                    baseline_rev.clone(),
+                )
+            }));
+        }
+        for repository in repositories {
+            let dir = workdir.join(&repository);
+            let (paths, baseline_rev) = collect_candidate_changed_paths(&dir, scope);
+            candidates.extend(paths.into_iter().map(|path| {
+                (
+                    format!("{repository}/{path}"),
+                    dir.clone(),
+                    path,
+                    baseline_rev.clone(),
+                )
+            }));
+        }
         if candidates.is_empty() {
             return Ok(TurnDiffSummary {
                 session_id: session_id.clone(),
@@ -2379,7 +2426,7 @@ impl DiffStorePort for LocalTurnDiffStore {
         let head_proof = store.allocate_head_proof()?;
         let mut events = Vec::new();
 
-        for rel_path in candidates {
+        for (rel_path, git_dir, git_path, baseline_rev) in candidates {
             let disk_path = workdir.join(&rel_path);
             let new_text = if disk_path.exists() {
                 let Some(txt) = read_utf8_if_text(&disk_path) else {
@@ -2394,7 +2441,7 @@ impl DiffStorePort for LocalTurnDiffStore {
                 TrackedLatestText::Tracked { text } => text,
                 TrackedLatestText::TooLarge { .. } => continue,
                 TrackedLatestText::Untracked => {
-                    read_git_revision_file(workdir, &baseline_rev, &rel_path)
+                    read_git_revision_file(&git_dir, &baseline_rev, &git_path)
                 }
             };
 
@@ -2431,6 +2478,36 @@ impl DiffStorePort for LocalTurnDiffStore {
         })
     }
 
+    fn capture_turn_baseline(
+        &self,
+        roots: &[lody_ports::TurnDiffRoot],
+    ) -> lody_ports::TurnDiffBaseline {
+        crate::turn_file_diff::capture_turn_baseline(roots)
+    }
+
+    fn capture_turn_snapshot_with_evidence(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        roots: &[lody_ports::TurnDiffRoot],
+        baseline: Option<&lody_ports::TurnDiffBaseline>,
+        evidence: &[lody_ports::TurnFileEvidenceEvent],
+        _scope: &DiffCaptureScope,
+        now_ms: i64,
+    ) -> PortResult<TurnDiffSummary> {
+        crate::turn_file_diff::capture_turn_snapshot_with_evidence(
+            self,
+            workspace_id,
+            session_id,
+            turn_id,
+            roots,
+            baseline,
+            evidence,
+            now_ms,
+        )
+    }
+
     fn read_turn_diff(
         &self,
         workspace_id: &WorkspaceId,
@@ -2438,7 +2515,7 @@ impl DiffStorePort for LocalTurnDiffStore {
         turn_id: &TurnId,
         now_ms: i64,
     ) -> PortResult<Option<TurnDiffSummary>> {
-        let db_path = workspace_diff_db_path(&self.data_dir, &workspace_id.0);
+        let db_path = self.db_path(&workspace_id.0);
         if !db_path.exists() {
             return Ok(None);
         }
@@ -2495,6 +2572,31 @@ impl DiffStorePort for LocalTurnDiffStore {
             }
         }
         Ok(None)
+    }
+
+    fn close_workspace(&self, workspace_id: &WorkspaceId) {
+        drop(self.stores.lock().remove(&workspace_id.0));
+    }
+
+    fn copy_workspace_diffs(&self, source: &WorkspaceId, target: &WorkspaceId) -> PortResult<()> {
+        let (from, to) = (self.db_path(&source.0), self.db_path(&target.0));
+        if !from.exists() || to.exists() {
+            return Ok(());
+        }
+        let io_failed = |err: std::io::Error| {
+            PortError::from_source(PortErrorKind::Unavailable, "copy workspace diffs", err)
+        };
+        let partial = to.with_extension("moving");
+        if let Some(dir) = to.parent() {
+            fs::create_dir_all(dir).map_err(io_failed)?;
+        }
+        if partial.exists() {
+            fs::remove_file(&partial).map_err(io_failed)?;
+        }
+        Connection::open(&from)
+            .and_then(|db| db.execute("VACUUM INTO ?1", [partial.to_string_lossy()]))
+            .map_err(map_sql)?;
+        fs::rename(&partial, &to).map_err(io_failed)
     }
 
     fn erase_workspace_diffs(&self, workspace_id: &WorkspaceId) -> PortResult<()> {

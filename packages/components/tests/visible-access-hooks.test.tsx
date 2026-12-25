@@ -39,7 +39,11 @@ const machineFlockMocks = vi.hoisted(() => {
 });
 const sharedMachineProjectIndexProbeRender = vi.fn();
 const catalogMocks = vi.hoisted(() => ({ roles: [] as unknown[], synced: false }));
-vi.mock('../src/hooks/use-workspace-catalog', () => ({ useWorkspaceCatalog: () => catalogMocks }));
+vi.mock('../src/hooks/use-workspace-catalog', () => ({
+  useWorkspaceCatalog: () => catalogMocks,
+  useWorkspaceCatalogSelector: <T,>(selector: (snapshot: typeof catalogMocks) => T) =>
+    selector(catalogMocks),
+}));
 
 vi.mock('../src/hooks/use-authenticated-convex', () => ({
   useAuthenticatedConvex: () => ({ isAuthenticated: true, isLoading: false }),
@@ -941,6 +945,8 @@ describe('encrypted shared machine visibility', () => {
     | undefined;
 
   let renderTree: (node: ReactNode) => Promise<void>;
+  const privateDirectory = vi.fn(async (_workspace: string) => ({ member, sessions: [] }));
+  const privateRole = vi.fn<(workspace: string, session: string) => Promise<'owner' | 'reader'>>();
   const consumer: Record<string, string[]> = {};
   function Consumer({ name, enabled }: { name: string; enabled: boolean }) {
     const index = useVisibleMachineMetas({ includeMachineFlock: false, enabled });
@@ -1031,6 +1037,8 @@ describe('encrypted shared machine visibility', () => {
       e2eeWorkspaces: {
         ...TEST_CLOUD_PLATFORM.e2eeWorkspaces,
         runtime: {
+          privateRole,
+          privateDirectory,
           readMachineSharing: async (id: string, machineId: string) => {
             // Reads for another workspace are recorded apart and never share its views.
             reads.push(id === workspaceId ? machineId : `${id}/${machineId}`);
@@ -1259,6 +1267,54 @@ describe('encrypted shared machine visibility', () => {
       expect(container.querySelector('article')?.textContent).toBe(parent.id);
     }
   );
+
+  it('keeps a private chat editable through offline refresh and retries without a sidebar', async () => {
+    privateRole.mockResolvedValue('owner');
+    privateDirectory.mockClear().mockRejectedValueOnce(new Error('offline'));
+    await renderTree(
+      <SessionHistoryAccessBoundary sessionId={'ps1_private-draft' as SessionId}>
+        <input aria-label="Execution composer" />
+      </SessionHistoryAccessBoundary>
+    );
+    const composer = container.querySelector('input');
+    expect(composer).not.toBeNull();
+    expect(privateDirectory).toHaveBeenCalledWith(workspaceId);
+    privateDirectory.mockClear();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(privateDirectory).toHaveBeenCalledWith(workspaceId);
+    expect(container.querySelector('input')).toBe(composer);
+    await renderTree(null);
+    privateDirectory.mockClear();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(privateDirectory).not.toHaveBeenCalled();
+  });
+
+  it('owning a machine gives no private history and a later read grant never mounts the composer', async () => {
+    const chat = {
+      ...createCachedSession(owner),
+      id: 'ps1_private-on-my-machine' as SessionId,
+      machineId: 'own-machine' as MachineId,
+    };
+    store.set(sessionMetaCacheAtom, { [getSessionRoomId(chat.id)]: chat });
+    privateRole.mockRejectedValue(new Error('unauthorized'));
+    await renderTree(
+      <SessionHistoryAccessBoundary sessionId={chat.id}>
+        <input aria-label="Execution composer" />
+      </SessionHistoryAccessBoundary>
+    );
+    expect(container.querySelector('input, article')).toBeNull();
+    const retry = [...container.querySelectorAll('button')].find(
+      (button) => button.textContent === 'common.retry'
+    )!;
+    privateRole.mockResolvedValue('reader');
+    await act(async () => retry.click());
+    expect(container.querySelector('article')?.textContent).toBe(chat.id);
+    expect(container.querySelector('input')).toBeNull();
+  });
 
   it('says a failed sharing check failed, not that the session is unshared, and retries it', async () => {
     const shared = {

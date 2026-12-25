@@ -1,0 +1,101 @@
+---
+title: "Capacidades avanzadas de sesión"
+description: "Redirección en vivo a mitad de turno (Steer), tarjetas AskUserQuestion, modos Fast y Ultrafast, objetivos duraderos (Goals), tareas en segundo plano y programadas, y sugerencias de seguimiento en Claude Code, Codex y otros proveedores."
+---
+
+# Capacidades avanzadas de sesión
+
+Lody detecta las capacidades de cada entorno al inicializar una sesión y expone controles avanzados directamente en la interfaz de conversación. Estas funciones insignia están encabezadas por **Claude Code** y **Codex**, y muchas también son compatibles con otros proveedores integrados como Kimi Code, DeepSeek Harness, Grok, Pi, Dimcode y MiniMax Code; consulta [Soporte de funciones ACP](/es/docs/acp-feature-support) para el desglose completo por proveedor.
+
+<Callout type="idea" title="¿Falta alguna capacidad tras actualizar?">
+Abre **Configuración → Proveedores de IA** y haz clic en **Actualizar** en esa configuración, o ejecuta `lody agent-config refresh-capabilities <idOrName>` en la máquina propietaria.
+</Callout>
+
+## Redirigir una tarea en curso
+
+Cuando un agente está en mitad de un turno tomando el camino equivocado —o recuerdas una restricción adicional— **Redirigir (Steer)** inyecta indicaciones en el turno activo sin cancelar el trabajo ya realizado.
+
+- **Redirección automática:** configura **Configuración → Preferencias → Comportamiento de mensajes encolados** en **Dirigir (Steer)** para que los mensajes que envíes mientras el agente está ocupado redirijan automáticamente el turno activo.
+- **Redirección bajo demanda:** si tu opción predeterminada es **Encolar (Queue)**, haz clic en **Steer** en el primer mensaje encolado para redirigir de inmediato el turno activo.
+- **Confirmación pendiente:** Lody mantiene una redirección marcada como **Pendiente** hasta que el proveedor confirma que ha asumido la instrucción, y luego transmite la dirección actualizada dentro del mismo turno.
+- **Cuando la redirección no está disponible o cambian los ajustes:** activa **Forzar interrupción y envío cuando la redirección no es compatible** en **Configuración → Preferencias** para interrumpir automáticamente en proveedores que no declaran redirección en vivo. Incluso en proveedores compatibles, si tu mensaje encolado cambia el modelo, modo u opciones de configuración, Lody lo deja pendiente para que puedas usar **Enviar ahora** sin perder esos cambios.
+- **Tareas en segundo plano preservadas:** redirigir el turno principal en Claude Code no cancela automáticamente las tareas en segundo plano en ejecución; Claude Code decide si siguen encajando en la nueva dirección.
+
+## AskUserQuestion
+
+En lugar de volcar preguntas numeradas en texto plano, los agentes compatibles pausan el turno a mitad y muestran tarjetas estructuradas **AskUserQuestion** con opciones de selección única, casillas de selección múltiple y respuestas opcionales de texto libre. Envía tu elección y el turno se reanuda de inmediato con tu respuesta estructurada.
+
+<AskQuestionPreview locale="es" />
+
+## Modo Fast y Ultrafast
+
+Cuando el modelo y proveedor activos anuncian niveles de inferencia acelerada, aparece un selector de velocidad (⚡) en la barra de configuración de ejecución del compositor. Hacer clic alterna entre tres niveles:
+
+**`Off` → `Fast` → `Ultrafast (2.5×)`**
+
+- Los niveles superiores reducen la latencia del turno a un coste por token más alto.
+- Tu selección persiste por sesión y se aplica al siguiente mensaje que envíes.
+- El selector solo aparece cuando la configuración elegida anuncia niveles de velocidad.
+
+<FastModePreview locale="es" />
+
+## Modo Goal (Objetivos)
+
+El **Modo Goal** fija un banner duradero de objetivo multiturno en la sesión para que el agente siga avanzando hacia una meta clara a lo largo de varios turnos mientras controla el tiempo transcurrido y el presupuesto de tokens.
+
+- Usa los controles del banner para **Pausar**, **Reanudar** o **Limpiar** un objetivo activo en cualquier momento.
+- Compatible con Claude Code, Codex, DeepSeek Harness, Dimcode y MiniMax Code.
+- En **Codex**, habilita primero la función en Codex si aún no está activa en tu máquina:
+
+```bash
+codex features enable goals
+```
+
+<GoalPreview locale="es" />
+
+## Tareas en segundo plano y sugerencias de seguimiento
+
+### Paneles de tareas en segundo plano vs. tareas programadas
+
+Lody muestra paneles de progreso de solo lectura directamente a partir de las declaraciones ACP de tareas del proveedor. Los proveedores anuncian uno de estos dos paneles (ningún proveedor integrado declara ambos):
+
+| Panel | Proveedores | Qué muestra Lody |
+| --- | --- | --- |
+| **Tareas en segundo plano** | Claude Code, Codex, Kimi Code, DeepSeek Harness | Panel en línea que muestra subagentes activos o comandos shell en segundo plano (`Esperando N tareas en segundo plano`), el actor actual y la herramienta en ejecución, además de un resumen plegable con conteo de tokens y herramientas al terminar. |
+| **Tareas programadas** | Grok | Banner sobre el compositor con las ejecuciones futuras pendientes (`La sesión continuará · N tareas programadas pendientes`), con cuentas atrás en vivo, insignias **Wakeup** / **Scheduled** / **Recurring** y descripciones. |
+
+Ambos paneles son indicadores de progreso de solo lectura; no cancelan subtareas individuales.
+
+### Sugerencias de seguimiento (Codex)
+
+Tras una respuesta satisfactoria fuera del modo Plan, Codex puede mostrar una sugerencia para el siguiente prompt dentro del compositor vacío:
+
+- Pulsa **Tab** en escritorio o toca **Aplicar** en móvil para pasar la sugerencia al compositor y editarla antes de enviar.
+- Las sugerencias están activadas por defecto y hacen una llamada adicional al modelo de la sesión por respuesta, que cuenta dentro de tu uso.
+- Para desactivar las sugerencias de seguimiento, abre **Configuración → Proveedores de IA → [Codex] → Variables de entorno** y añade:
+
+```text
+CODEX_ACP_PROMPT_SUGGESTIONS=false
+```
+
+## Comandos slash, archivos e imágenes generadas
+
+- Los **comandos slash** (como `/review`, `/compact`, `/model`, `/mcp` y comandos ACP exportados por el proveedor) se concentran en el [Centro de comandos `/`](/es/docs/slash-commands).
+- Las **entradas de archivos y salidas de imágenes generadas** (incluidas las respuestas con generación de imágenes de Codex subidas directamente al hilo) se tratan en [Archivos e imágenes adjuntas](/es/docs/file-attachments).
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/acp-feature-support" title="Matriz de soporte de funciones ACP">
+    Compara lado a lado las capacidades estándar ACP y extensiones de Lody de cada proveedor integrado.
+  </Card>
+  <Card href="/es/docs/slash-commands" title="Centro de comandos /">
+    Cambia modelos, roles, servidores MCP, prompts y comandos de agente desde `/`.
+  </Card>
+  <Card href="/es/docs/file-attachments" title="Archivos e imágenes adjuntas">
+    Adjunta capturas, CSVs y documentos, e inspecciona imágenes generadas por el agente en línea.
+  </Card>
+  <Card href="/es/docs/ai-providers" title="Proveedores de IA">
+    Configura entornos, actualiza capacidades y gestiona perfiles aislados.
+  </Card>
+</Cards>

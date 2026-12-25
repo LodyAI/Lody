@@ -153,7 +153,14 @@ function usePrimaryRoutes(locale: SiteLocale) {
       for (const path of ['/docs', '/changelog', '/blog', '/price', '/download']) {
         const to = localizeSitePath(path, locale);
         if (router.state.location.pathname.replace(/\/$/u, '') === to) continue;
-        void router.preloadRoute({ to: to as never }).catch(() => undefined);
+        // When a reader switches tabs, the router discards loader-free matches
+        // even if their chunks are still loading. Warm just the code in that case.
+        const route = router.routesByPath[to as keyof typeof router.routesByPath];
+        if (route && !route.options.loader) {
+          void router.loadRouteChunk(route)?.catch(() => undefined);
+        } else {
+          void router.preloadRoute({ to: to as never }).catch(() => undefined);
+        }
       }
     });
   }, [locale, router]);

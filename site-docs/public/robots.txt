@@ -1,50 +1,59 @@
+# Public marketing pages, documentation, blog, and guides are open to search,
+# AI retrieval, and AI training crawlers. Private app and auth routes are excluded.
 User-agent: *
-Content-signal: search=yes, ai-input=yes, ai-train=no
+Content-signal: search=yes, ai-input=yes, ai-train=yes
+Content-Usage: search=y, ai-use=y, train-ai=y
 Allow: /
+Disallow: /_app/
+Disallow: /app/
+Disallow: /login
+Disallow: /onboarding
+Disallow: /recovery
+Disallow: /reset-password
+Disallow: /forgot-password
+Disallow: /complete-email
+Disallow: /email-verified
+Disallow: /device
+Disallow: /invite/
+Disallow: /join/
+Disallow: /workspace/
+Disallow: /settings/
+Disallow: /desktop/
 
-# Search and retrieval crawlers may index public Lody content.
+# AI search, user-triggered fetchers, and AI training crawlers are explicitly welcome
+# on public Lody content.
 User-agent: OAI-SearchBot
-Allow: /
-
-User-agent: Claude-SearchBot
-Allow: /
-
-User-agent: PerplexityBot
-Allow: /
-
-# User-triggered fetchers may retrieve pages on behalf of a user.
 User-agent: ChatGPT-User
-Allow: /
-
-User-agent: Claude-User
-Allow: /
-
-User-agent: Perplexity-User
-Allow: /
-
-User-agent: GoogleOther
-Allow: /
-
-# Training crawlers are blocked while search and user retrieval remain available.
 User-agent: GPTBot
-Disallow: /
-
+User-agent: Claude-SearchBot
+User-agent: Claude-User
 User-agent: ClaudeBot
-Disallow: /
-
-User-agent: CCBot
-Disallow: /
-
-User-agent: Meta-ExternalAgent
-Disallow: /
-
+User-agent: anthropic-ai
+User-agent: PerplexityBot
+User-agent: Perplexity-User
+User-agent: GoogleOther
 User-agent: Google-Extended
-Disallow: /
-
 User-agent: Applebot-Extended
-Disallow: /
-
+User-agent: CCBot
+User-agent: Meta-ExternalAgent
 User-agent: Bytespider
-Disallow: /
+Content-signal: search=yes, ai-input=yes, ai-train=yes
+Content-Usage: search=y, ai-use=y, train-ai=y
+Allow: /
+Disallow: /_app/
+Disallow: /app/
+Disallow: /login
+Disallow: /onboarding
+Disallow: /recovery
+Disallow: /reset-password
+Disallow: /forgot-password
+Disallow: /complete-email
+Disallow: /email-verified
+Disallow: /device
+Disallow: /invite/
+Disallow: /join/
+Disallow: /workspace/
+Disallow: /settings/
+Disallow: /desktop/
 
 Sitemap: https://lody.ai/sitemap.xml

@@ -6,7 +6,7 @@ use lody_app::{
 };
 use lody_entry::{
     DaemonRunMetadata, DispatchPlan, LocalDaemonOptions, OneShotAction, execute_offline_oneshot,
-    parse_cli_args, serve_local_daemon_with_options,
+    parse_cli_args, serve_local_daemon,
 };
 use lody_ports::MachineId;
 use serde_json::{Value, json};
@@ -155,7 +155,7 @@ async fn electron_pairing_contract_over_the_daemons_control_socket() {
         let data = data.clone();
         let shutdown = shutdown.clone();
         async move {
-            serve_local_daemon_with_options(
+            serve_local_daemon(
                 &data,
                 &home,
                 "lody-oss",

@@ -56,9 +56,9 @@ headings show the conversation count. Activity indicators appear on the rows.
   available through the preference path, except in an encrypted workspace
   without the write role, where no pin can be sealed either (`canPrefer: false`).
 - A row nested under its opener carries its own id (`data-status-row-id`) and
-  its opener's (`data-status-root-id`). Its menu and swipes act on it alone
-  (the Spec's opened-by rule). It drags on its own like a desktop child row;
-  a drop on its own list is a no-op, elsewhere it lands as a top-level row.
+  its opener's (`data-status-root-id`). Its parent places it
+  (the layout's `followsParent`), so it offers Settle but no Later, Pin, section
+  or drag; a settled one offers Move to Focus.
 - Every other grouping takes explicitly settled conversations (the layout's
   Settled tier) out of their groups into one collapsed Settled section at the
   end, in layout order, each row labelled with its project; its rows have the
@@ -172,8 +172,8 @@ relative-time`, a collapsed `Archived (N)` disclosure whose rows restore and
 
 ## Run config and pickers
 
-- `mobile-native-select.tsx` — branded trigger over a real `<select>` for
-  touch-native target lists; used by the new-chat header and footer rail.
+- `mobile-native-select.tsx` — branded trigger over a real `<select>`; only its
+  `MobileNativeSelectOption` type is still imported (`chat-landing.tsx`).
 - `mobile-footer-rail.tsx` — horizontal footer scroller with a right-edge fade
   while more controls remain; used by the new-chat composer.
 - `mobile-new-chat-project-sheet.tsx` — mobile project picker: machine row, one
@@ -191,7 +191,6 @@ relative-time`, a collapsed `Archived (N)` disclosure whose rows restore and
 - Provider-defined pickers have a separate coordinator ID namespace, so an ACP
   option named `permission` or `model` cannot open or dismiss a built-in row.
   [Collision fix and builtin audit](../../../../../.agents/notes/implemented/bug-fix/2026-10-09-dimcode-mobile-permission-picker.md).
-- `mobile-fast-plan-toggles.tsx` survives for the in-session composer only.
 
 ## Settings
 

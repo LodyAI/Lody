@@ -64,7 +64,7 @@ pub(crate) enum WorkspaceE2eeSlot {
     Encrypted(Box<EncryptedWorkspaceSlot>),
 }
 
-pub(super) fn build_runtime_config(
+fn build_runtime_config(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &WorkspaceId,
     key_id: &str,
@@ -84,11 +84,11 @@ pub(super) fn build_runtime_config(
         Arc::new(backend_adapter),
         Arc::clone(&engine.store),
         kek_adapter,
-        Arc::clone(&engine.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>,
+        Arc::clone(&engine.keyring_sync),
     );
     cfg.writer = writer.to_string();
     cfg.key_id = key_id.to_string();
-    cfg.wiper = Arc::clone(&engine.wiper) as Arc<dyn loro_e2ee::NamespaceWiper>;
+    cfg.wiper = Arc::clone(&engine.wiper);
     cfg.clock = Arc::new(ClockPortE2eeClock::new(Arc::clone(&engine.clock)));
     cfg.verifier = Arc::clone(&engine.verifier);
     cfg
@@ -559,6 +559,20 @@ impl LoroE2eeRuntimeEngine {
                     workspace_id.clone(),
                     genesis,
                 ))?;
+                // An upgrade halt stops `unlock` after the runtime already opened its keys. The
+                // replay that clears the halt has to finish that unlock.
+                // A deliberate lock keeps the device id, and a device without custody is not locked,
+                // so both are checked.
+                if !self.is_workspace_unlocked(workspace_id)
+                    && rt.device_id().await.is_some()
+                    && !rt
+                        .status_snapshot()
+                        .await
+                        .map_err(|e| self.handle_runtime_err(workspace_id, e))?
+                        .locked
+                {
+                    self.finish_workspace_unlock(workspace_id).await?;
+                }
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
                     "workspaceId": workspace_id.0,
@@ -798,6 +812,10 @@ impl LoroE2eeRuntimeEngine {
             // workspace unlocked=false, and fire the synchronous pre-logout hook (halting
             // session observers + purging decrypted caches & `local_owner_hex`).
             let logout_fence = LogoutFenceGuard::enter(self);
+            self.open_key_rounds.cancel_all();
+            self.desktop_readers.write().clear();
+            self.desktop_rpc_originals.write().clear();
+            self.desktop_local_pairings.write().clear();
             *self.cached_recovery_vault.lock().await = None;
             let mounted: Vec<(WorkspaceId, Arc<E2eeRuntime>)> = self
                 .workspaces
@@ -849,7 +867,7 @@ impl LoroE2eeRuntimeEngine {
             }
 
             // Step 2: Acquire the short-held async `seed_lock` fence (never held across network
-            // I/O because `roost_writer_seed_b64` resolves account outside the lock and checks
+            // I/O because `roost_writer_owner_b64` resolves account outside the lock and checks
             // `logout_gen` on entry).
             let _seed_guard = self.seed_lock.lock().await;
 
@@ -929,7 +947,16 @@ impl LoroE2eeRuntimeEngine {
         if let Some(state) = self.legacy_cutover_reply(workspace_id, &rt).await? {
             return Ok(state);
         }
-        match rt.unlock().await {
+        let unlocked = match rt.unlock().await {
+            // The halt may come from an older version of this app. Only replaying the ledger with
+            // this version can tell, and clears the halt if every record is supported now.
+            Err(RuntimeError::UpgradeRequired { .. }) => match rt.sync_ledger().await {
+                Ok(_) => rt.unlock().await,
+                Err(err) => Err(err),
+            },
+            result => result,
+        };
+        match unlocked {
             Ok(()) => {
                 if let Some(scope) = rt.scope().await {
                     let genesis = GenesisHash::from_bytes(scope.group_id);
@@ -1329,7 +1356,8 @@ pub(super) fn map_runtime_err(err: &RuntimeError) -> PortError {
         RuntimeError::Backend(BackendError::RateLimited) => {
             PortError::with_code(ErrorCode::RateLimited, err.to_string())
         }
-        RuntimeError::Backend(BackendError::Network(msg)) => PortError::retryable(msg, None),
+        RuntimeError::Backend(BackendError::Network(msg))
+        | RuntimeError::Kek(KekError::Platform(msg)) => PortError::retryable(msg, None),
         RuntimeError::Kek(KekError::UnwrapFailed(msg)) => {
             PortError::new(PortErrorKind::Forbidden, msg)
         }

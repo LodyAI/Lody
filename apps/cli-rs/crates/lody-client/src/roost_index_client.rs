@@ -60,6 +60,9 @@ const SCAN_PAGE_LIMIT: usize = 500;
 const SUPP_PREFIX: &[u8] = b"supp:";
 const SUPP_PREFIX_END: &[u8] = b"supp;";
 const BURN_PREFIX: &[u8] = b"burn:";
+const BURN_PREFIX_END: &[u8] = b"burn;";
+const DISP_PREFIX: &[u8] = b"disp:";
+const DISP_PREFIX_END: &[u8] = b"disp;";
 
 /// Index header persisted in `lody_mc_meta_v1`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -146,6 +149,30 @@ pub(crate) struct BurnedPrimaryRecord {
     pub sealed_hash: String,
     #[serde(default)]
     pub burned_at_ms: i64,
+    /// `true` once the compensating `supersession` turn retiring `physical_turn_id` has been
+    /// durably sealed into local SQLite Roost (`P0-1`). While `false`, unconfirmed-upload drain
+    /// MUST NEVER push or un-suppress `physical_turn_id`.
+    #[serde(default)]
+    pub supersession_sealed: bool,
+}
+
+/// Durable pending `:meta` activation record for Roost `manageMessageQueue(send)` after transient
+/// upload timeout/503, stored in `lody_mc_supp_v1` under `disp:<sha256(logical_id)>` so recovery
+/// converges across reconnects and app restarts without stranding `pending` turns (`P1-4`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct PendingRoostDispatchRecord {
+    pub logical_turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_turn_id: Option<String>,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    /// Optional `:s:<sid>.mq` item identifier still awaiting CAS removal before `[doc]`/`[:meta]`
+    /// publication (handles Step B/C `remove_mq_item_doc_cas` CAS exhaustion safely).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mq_item_id: Option<String>,
+    /// Optional `burn:<sha256(burned_mq_key)>` key to clear only after `mq_item_id` removal commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burned_mq_key: Option<String>,
 }
 
 /// Authoritative full-stream primary resolution outcome for a set of business IDs.
@@ -175,6 +202,14 @@ fn burn_key(logical_turn_id: &str) -> Vec<u8> {
     let digest = sha256_bytes(logical_turn_id.as_bytes());
     let mut key = Vec::with_capacity(BURN_PREFIX.len().saturating_add(digest.len()));
     key.extend_from_slice(BURN_PREFIX);
+    key.extend_from_slice(&digest);
+    key
+}
+
+fn disp_key(logical_turn_id: &str) -> Vec<u8> {
+    let digest = sha256_bytes(logical_turn_id.as_bytes());
+    let mut key = Vec::with_capacity(DISP_PREFIX.len().saturating_add(digest.len()));
+    key.extend_from_slice(DISP_PREFIX);
     key.extend_from_slice(&digest);
     key
 }
@@ -1818,7 +1853,6 @@ pub(crate) async fn load_suppressed_turn_ids(
 }
 
 /// Inserts or updates one unconfirmed-upload suppression record in `lody_mc_supp_v1`.
-#[allow(dead_code)]
 pub(crate) async fn upsert_unconfirmed_upload(
     roost: &RoostHandle,
     record: &UnconfirmedUploadRecord,
@@ -1842,26 +1876,36 @@ pub(crate) async fn upsert_unconfirmed_upload(
     Ok(())
 }
 
-/// Deletes one unconfirmed-upload suppression record from `lody_mc_supp_v1`.
-#[allow(dead_code)]
-pub(crate) async fn remove_unconfirmed_upload(
+/// Forget only the requested input. A later 403 must win over a stale dismissal,
+/// even if the network response races the local index scan.
+pub(crate) async fn forget_unconfirmed_input(
     roost: &RoostHandle,
-    physical_turn_id: &str,
-) -> Result<(), RoostReadError> {
-    let key = supp_key(physical_turn_id);
-    let committed = cas_index(
-        roost,
-        Vec::new(),
-        vec![index_entry(MC_IDX_SUPP_TABLE, &key, None)],
-    )
-    .await?;
-    if !committed {
-        return Err(RoostReadError::Port(PortError::new(
-            PortErrorKind::Conflict,
-            "unconditional unconfirmed_upload remove did not commit",
-        )));
+    input_id: &str,
+    in_flight: impl Fn() -> HashSet<String>,
+) -> Result<bool, RoostReadError> {
+    let mut changed = false;
+    for record in load_unconfirmed_uploads(roost).await? {
+        if record.last_error_403
+            || record.business_id.as_deref() != Some(input_id)
+            || !matches!(
+                record.kind.as_deref(),
+                Some("user_turn" | "steer_turn" | "guide_turn" | "initial_turn")
+            )
+            || in_flight().contains(&record.physical_turn_id)
+        {
+            continue;
+        }
+        let key = supp_key(&record.physical_turn_id);
+        let before = encode_json_bytes(&record)?;
+        // A conflicting writer owns the updated record. Never retry with its new value.
+        changed |= cas_index(
+            roost,
+            vec![index_entry(MC_IDX_SUPP_TABLE, &key, Some(&before))],
+            vec![index_entry(MC_IDX_SUPP_TABLE, &key, None)],
+        )
+        .await?;
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Clears all non-in-flight `UnconfirmedUpload` records for this room (test helper).
@@ -1893,12 +1937,20 @@ where
         return Ok(0);
     }
     let existing = load_unconfirmed_uploads(roost).await?;
+    let unretired_burned: HashSet<String> = load_burned_primaries(roost)
+        .await?
+        .into_iter()
+        .filter(|rec| !rec.supersession_sealed)
+        .map(|rec| rec.physical_turn_id.to_ascii_lowercase())
+        .collect();
     let in_flight_turn_ids = sample_in_flight_turn_ids();
     let to_delete: Vec<RoostIndexEntry> = existing
         .into_iter()
         .filter(|rec| {
             let lower = rec.physical_turn_id.to_ascii_lowercase();
-            allowed_turn_ids.contains(&lower) && !in_flight_turn_ids.contains(&lower)
+            allowed_turn_ids.contains(&lower)
+                && !in_flight_turn_ids.contains(&lower)
+                && !unretired_burned.contains(&lower)
         })
         .map(|rec| index_entry(MC_IDX_SUPP_TABLE, &supp_key(&rec.physical_turn_id), None))
         .collect();
@@ -1915,8 +1967,38 @@ where
     Ok(count)
 }
 
+/// A push drains the entire stream, including any rejected primary still waiting for retirement.
+pub(crate) async fn roost_supersessions_sealed(
+    roost: &RoostHandle,
+) -> Result<bool, RoostReadError> {
+    Ok(load_burned_primaries(roost)
+        .await?
+        .iter()
+        .all(|rec| rec.supersession_sealed))
+}
+
+/// Loads all burned `CreateOnce` primary records from `lody_mc_supp_v1` (`P0-1`).
+pub(crate) async fn load_burned_primaries(
+    roost: &RoostHandle,
+) -> Result<Vec<BurnedPrimaryRecord>, RoostReadError> {
+    let rows = index_scan_all_range(
+        roost,
+        MC_IDX_SUPP_TABLE,
+        Some(BURN_PREFIX),
+        Some(BURN_PREFIX_END),
+    )
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (_k, v) in rows {
+        let mut rec = decode_index_json::<BurnedPrimaryRecord>(&v, MC_IDX_SUPP_TABLE)?;
+        rec.physical_turn_id = rec.physical_turn_id.to_ascii_lowercase();
+        rec.sealed_hash = rec.sealed_hash.to_ascii_lowercase();
+        out.push(rec);
+    }
+    Ok(out)
+}
+
 /// Records a burned `CreateOnce` primary in `lody_mc_supp_v1` (`REQ-WRITE-07`).
-#[allow(dead_code)]
 pub(crate) async fn mark_burned_primary(
     roost: &RoostHandle,
     record: &BurnedPrimaryRecord,
@@ -1926,23 +2008,45 @@ pub(crate) async fn mark_burned_primary(
     normalized.sealed_hash = normalized.sealed_hash.to_ascii_lowercase();
     let key = burn_key(&normalized.logical_turn_id);
     let bytes = encode_json_bytes(&normalized)?;
+    // Compare the decoded rejection, but CAS against its actual bytes. Older records
+    // can omit default fields or use a different JSON key order.
+    let conflict = || {
+        RoostReadError::Port(PortError::new(
+            PortErrorKind::Conflict,
+            "burned_primary changed during write",
+        ))
+    };
+    let expected = if normalized.supersession_sealed {
+        let raw = index_read_batch(roost, &[index_key(MC_IDX_SUPP_TABLE, &key)])
+            .await?
+            .into_iter()
+            .next()
+            .flatten()
+            .ok_or_else(conflict)?;
+        let mut current = decode_index_json::<BurnedPrimaryRecord>(&raw, MC_IDX_SUPP_TABLE)?;
+        current.physical_turn_id.make_ascii_lowercase();
+        current.sealed_hash.make_ascii_lowercase();
+        current.supersession_sealed = true;
+        if current != normalized {
+            return Err(conflict());
+        }
+        vec![index_entry(MC_IDX_SUPP_TABLE, &key, Some(&raw))]
+    } else {
+        Vec::new()
+    };
     let committed = cas_index(
         roost,
-        Vec::new(),
+        expected,
         vec![index_entry(MC_IDX_SUPP_TABLE, &key, Some(&bytes))],
     )
     .await?;
     if !committed {
-        return Err(RoostReadError::Port(PortError::new(
-            PortErrorKind::Conflict,
-            "unconditional burned_primary write did not commit",
-        )));
+        return Err(conflict());
     }
     Ok(())
 }
 
 /// Reads a burned primary record without removing it.
-#[allow(dead_code)]
 pub(crate) async fn peek_burned_primary(
     roost: &RoostHandle,
     logical_turn_id: &str,
@@ -1963,7 +2067,6 @@ pub(crate) async fn peek_burned_primary(
 }
 
 /// Atomically reads and removes a burned primary record via CAS (`MAX_CAS_RETRIES = 8`).
-#[allow(dead_code)]
 pub(crate) async fn take_burned_primary(
     roost: &RoostHandle,
     logical_turn_id: &str,
@@ -1979,6 +2082,12 @@ pub(crate) async fn take_burned_primary(
             return Ok(None);
         };
         let record = decode_index_json::<BurnedPrimaryRecord>(&bytes, MC_IDX_SUPP_TABLE)?;
+        if !record.supersession_sealed {
+            return Err(RoostReadError::Port(PortError::new(
+                PortErrorKind::Conflict,
+                "cannot remove an unretired burned primary",
+            )));
+        }
         let committed = cas_index(
             roost,
             vec![index_entry(MC_IDX_SUPP_TABLE, &key, Some(&bytes))],
@@ -1993,6 +2102,83 @@ pub(crate) async fn take_burned_primary(
         PortErrorKind::Conflict,
         "burned primary take CAS retry budget exhausted",
     )))
+}
+
+/// Loads all durable pending Roost `:meta` dispatch records from `lody_mc_supp_v1`, deterministically
+/// ordered by `(created_at_ms, logical_turn_id)`.
+pub(crate) async fn load_pending_roost_dispatches(
+    roost: &RoostHandle,
+) -> Result<Vec<PendingRoostDispatchRecord>, RoostReadError> {
+    let rows = index_scan_all_range(
+        roost,
+        MC_IDX_SUPP_TABLE,
+        Some(DISP_PREFIX),
+        Some(DISP_PREFIX_END),
+    )
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (_k, v) in rows {
+        let mut rec = decode_index_json::<PendingRoostDispatchRecord>(&v, MC_IDX_SUPP_TABLE)?;
+        rec.physical_turn_id = rec
+            .physical_turn_id
+            .map(|tid| tid.to_ascii_lowercase())
+            .filter(|tid| !tid.is_empty());
+        out.push(rec);
+    }
+    out.sort_by(|a, b| {
+        a.created_at_ms
+            .cmp(&b.created_at_ms)
+            .then_with(|| a.logical_turn_id.cmp(&b.logical_turn_id))
+    });
+    Ok(out)
+}
+
+/// Persists or updates one pending Roost `:meta` dispatch record in `lody_mc_supp_v1`.
+pub(crate) async fn upsert_pending_roost_dispatch(
+    roost: &RoostHandle,
+    record: &PendingRoostDispatchRecord,
+) -> Result<(), RoostReadError> {
+    let mut normalized = record.clone();
+    normalized.physical_turn_id = normalized
+        .physical_turn_id
+        .map(|tid| tid.to_ascii_lowercase())
+        .filter(|tid| !tid.is_empty());
+    let key = disp_key(&normalized.logical_turn_id);
+    let bytes = encode_json_bytes(&normalized)?;
+    let committed = cas_index(
+        roost,
+        Vec::new(),
+        vec![index_entry(MC_IDX_SUPP_TABLE, &key, Some(&bytes))],
+    )
+    .await?;
+    if !committed {
+        return Err(RoostReadError::Port(PortError::new(
+            PortErrorKind::Conflict,
+            "unconditional pending_roost_dispatch upsert did not commit",
+        )));
+    }
+    Ok(())
+}
+
+/// Removes one pending Roost `:meta` dispatch record from `lody_mc_supp_v1`.
+pub(crate) async fn remove_pending_roost_dispatch(
+    roost: &RoostHandle,
+    logical_turn_id: &str,
+) -> Result<(), RoostReadError> {
+    let key = disp_key(logical_turn_id);
+    let committed = cas_index(
+        roost,
+        Vec::new(),
+        vec![index_entry(MC_IDX_SUPP_TABLE, &key, None)],
+    )
+    .await?;
+    if !committed {
+        return Err(RoostReadError::Port(PortError::new(
+            PortErrorKind::Conflict,
+            "unconditional pending_roost_dispatch remove did not commit",
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

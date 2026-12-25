@@ -1,3 +1,5 @@
+mod support;
+
 use lody_conformance::{
     LocalIpcClient, TargetBinary, run_all_business_scenarios, run_differential_suite,
     run_shared_data_dir_handoff,
@@ -5,7 +7,7 @@ use lody_conformance::{
 use lody_scripted_acp::RecordedAcpEvent;
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -241,19 +243,24 @@ fn local_ipc_client_speaks_http_and_ndjson_over_unix_socket() {
         let (mut stream, _) = control_listener.accept().unwrap();
         let mut reader = BufReader::new(&mut stream);
         let mut saw_token = false;
+        let mut body_len = 0;
         loop {
             let mut h = String::new();
             reader.read_line(&mut h).unwrap();
-            if h.to_ascii_lowercase()
-                .starts_with("x-lody-local-token: secret-token")
-            {
+            let h = h.to_ascii_lowercase();
+            if h.starts_with("x-lody-local-token: secret-token") {
                 saw_token = true;
+            }
+            if let Some(len) = h.strip_prefix("content-length:") {
+                body_len = len.trim().parse().unwrap();
             }
             if h.trim().is_empty() {
                 break;
             }
         }
         assert!(saw_token);
+        // Closing with the body unread would break the client's pipe while it is still sending.
+        reader.read_exact(&mut vec![0; body_len]).unwrap();
         let ndjson = concat!(
             "{\"kind\":\"response\",\"response\":{\"type\":\"session/create_ack\",\"sessionId\":\"s-1\"}}\n",
             "{\"kind\":\"response\",\"response\":{\"type\":\"session/create_response\",\"sessionId\":\"s-1\",\"success\":true}}\n",
@@ -315,6 +322,10 @@ fn runs_live_target_and_optional_differential_conformance_when_configured() {
 
 #[cfg(unix)]
 mod e2ee_sorbet_ipc_conformance {
+    use crate::support::MainBranchWorktree;
+    use crate::support::NoopArtifacts;
+    use crate::support::NoopDiff;
+    use crate::support::NoopProjects;
     use async_trait::async_trait;
     use lody_agent::{
         SorbetAvailableModel, SorbetControlCommand, SorbetControlPort, SorbetControlResult,
@@ -331,18 +342,16 @@ mod e2ee_sorbet_ipc_conformance {
         encrypt_rpc_secret_v2, seal_machine_sharing_frame_v1_with_nonce,
     };
     use lody_engine::{LoroEngineHub, RepoEngineClient};
-    use lody_entry::{DaemonRunMetadata, send_unix_http, serve_local_daemon_with_data_plane};
+    use lody_entry::{DaemonRunMetadata, LocalDaemonOptions, send_unix_http, serve_local_daemon};
     use lody_ports::{
         AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmissionVerdict,
-        AdmittedTurnInput, ArtifactRegistryPort, ClockPort, DataPlaneDelta, DataPlaneRoom,
-        DataPlaneSyncPort, DiffCaptureScope, DiffStorePort, HistoryPort, HistoryTurnRecord,
-        InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord, MachineId,
-        ManagedArtifactSource, PermissionDecision, PortError, PortResult, ProjectStorePort,
-        SequentialIdGenerator, SessionId, StaticMachineIdentity, SteerVerdict, StorageLeaseMode,
-        SubmissionStage, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
-        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
-        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, UserId,
-        VirtualClock, WorkspaceId, WorktreeLease, WorktreePort,
+        AdmittedTurnInput, ClockPort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort,
+        HistoryPort, HistoryTurnRecord, InboxStorePort, MachineId, ManagedArtifactSource,
+        PermissionDecision, PortError, PortResult, SequentialIdGenerator, SessionId,
+        StaticMachineIdentity, SteerVerdict, StorageLeaseMode, SubmissionStage, TurnId,
+        UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
+        UnavailablePrPollerStore, UnavailablePtyPort, UnavailableScheduleLedger,
+        UnavailableScheduleRepo, UserId, VirtualClock, WorkspaceId,
     };
     use lody_runtime::{
         DaemonDependencies, DaemonRuntime, E2eeLedgerDeviceRecord, E2eeWorkspaceTrustState,
@@ -358,16 +367,13 @@ mod e2ee_sorbet_ipc_conformance {
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     #[derive(Default)]
     struct ConfInbox;
     impl InboxStorePort for ConfInbox {
-        fn store_name(&self) -> &'static str {
-            "conf"
-        }
         fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
             Ok(AdmissionVerdict::Admitted)
         }
@@ -423,59 +429,6 @@ mod e2ee_sorbet_ipc_conformance {
         }
     }
 
-    #[derive(Default)]
-    struct ConfProjects;
-    impl ProjectStorePort for ConfProjects {
-        fn register_project(&self, _: &str, _: &Path) -> PortResult<LocalProjectRecord> {
-            Err(PortError::capability_unavailable("projects"))
-        }
-        fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-            Ok(None)
-        }
-        fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-            Ok(Vec::new())
-        }
-    }
-
-    #[derive(Default)]
-    struct ConfDiffs;
-    impl DiffStorePort for ConfDiffs {
-        fn capture_turn_snapshot(
-            &self,
-            _: &WorkspaceId,
-            sid: &SessionId,
-            tid: &TurnId,
-            _: &Path,
-            _: &DiffCaptureScope,
-            _: i64,
-        ) -> PortResult<TurnDiffSummary> {
-            Ok(TurnDiffSummary {
-                session_id: sid.clone(),
-                turn_id: tid.clone(),
-                files: Vec::new(),
-            })
-        }
-        fn read_turn_diff(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: i64,
-        ) -> PortResult<Option<TurnDiffSummary>> {
-            Ok(None)
-        }
-    }
-
-    struct ConfArtifacts(ManagedArtifactSource);
-    impl ArtifactRegistryPort for ConfArtifacts {
-        fn source(&self) -> &ManagedArtifactSource {
-            &self.0
-        }
-        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-            Err(PortError::capability_unavailable("artifacts"))
-        }
-    }
-
     struct ConfSession;
     impl AcpSessionPort for ConfSession {
         fn acp_session_id(&self) -> &str {
@@ -509,31 +462,6 @@ mod e2ee_sorbet_ipc_conformance {
             _: Arc<dyn AcpEventSink>,
         ) -> PortResult<Box<dyn AcpSessionPort>> {
             Ok(Box::new(ConfSession))
-        }
-    }
-
-    struct ConfWorktree;
-    impl WorktreePort for ConfWorktree {
-        fn supports_git_worktree(&self) -> bool {
-            false
-        }
-        fn acquire_worktree(
-            &self,
-            pid: &LocalProjectId,
-            root: &Path,
-            sid: &SessionId,
-            base: Option<&str>,
-        ) -> PortResult<WorktreeLease> {
-            Ok(WorktreeLease {
-                session_id: sid.clone(),
-                project_id: pid.clone(),
-                branch_name: "main".to_string(),
-                base_branch: base.map(ToOwned::to_owned),
-                worktree_path: root.to_path_buf(),
-            })
-        }
-        fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-            Ok(())
         }
     }
 
@@ -880,6 +808,28 @@ mod e2ee_sorbet_ipc_conformance {
             },
         )
         .expect("import seed flock");
+        // An encrypted workspace reads this machine's own agent configs from its private store,
+        // not from the synced Machine Flock.
+        let saved = DataPlaneSyncPort::control_machine_agents_with_capabilities(
+            hub.as_ref(),
+            &workspace_id,
+            json!({
+                "action": "save",
+                "operationId": "00000000-0000-4000-8000-000000000001",
+                "expectedRevision": null,
+                "config": {
+                    "id": "cfg-conf-1",
+                    "machineId": machine_id.0,
+                    "cliType": "builtin",
+                    "agentType": "sorbet",
+                    "name": "Sorbet",
+                    "env": {},
+                },
+            }),
+            &["machineAgentConfig"],
+        )
+        .expect("save sorbet config");
+        assert_eq!(saved["ok"], true, "{saved}");
 
         let sorbet = Arc::new(ConfSorbetControl::default());
         let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
@@ -895,18 +845,18 @@ mod e2ee_sorbet_ipc_conformance {
             engine,
             history: Arc::new(ConfHistory),
             inbox: Arc::new(ConfInbox),
-            projects: Arc::new(ConfProjects),
+            projects: Arc::new(NoopProjects),
             schedule_repo: Arc::new(UnavailableScheduleRepo),
             schedule_ledger: Arc::new(UnavailableScheduleLedger),
             automation_store: Arc::new(UnavailableAutomationStore),
             automation_sandbox: Arc::new(UnavailableAutomationSandbox),
             pr_poller_store: Arc::new(UnavailablePrPollerStore),
             github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(ConfDiffs),
-            artifacts: Arc::new(ConfArtifacts(ManagedArtifactSource::Disabled)),
+            diff_store: Arc::new(NoopDiff),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(ConfAcp),
             pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(ConfWorktree),
+            worktree: Arc::new(MainBranchWorktree),
             backend: None,
             clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
             ids: Arc::new(SequentialIdGenerator::default()),
@@ -925,7 +875,7 @@ mod e2ee_sorbet_ipc_conformance {
         let home_dir_srv = home_dir.clone();
         let srv_handle = rt.spawn(async move {
             rt_start_mirror(&runtime_bg).await;
-            serve_local_daemon_with_data_plane(
+            serve_local_daemon(
                 &data_dir_srv,
                 &home_dir_srv,
                 "default",
@@ -933,6 +883,8 @@ mod e2ee_sorbet_ipc_conformance {
                 false,
                 service,
                 Some(dp),
+                None,
+                LocalDaemonOptions::default(),
             )
             .await
         });
@@ -1230,25 +1182,26 @@ fn runs_e2ee_remote_rpc_sorbet_ipc_conformance() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn ts_fenced_submitting_handoff_to_rust_actor_runs_only_new_send_chat_across_restarts() {
+    use crate::support::MainBranchWorktree;
+    use crate::support::NoopArtifacts;
+    use crate::support::NoopDiff;
+    use crate::support::NoopProjects;
     use lody_app::{
         AppCommand, MachineId, SessionId, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
     };
     use lody_engine::{LoroEngineHub, RepoEngineClient};
     use lody_ports::{
-        AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec,
-        ArtifactRegistryPort, DiffCaptureScope, DiffStorePort, EnginePort, HistoryPort,
-        HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord,
-        ManagedArtifactSource, PermissionDecision, PortError, PortResult, ProjectStorePort,
-        SequentialIdGenerator, SessionMetaSnapshot, SessionRunStatus, StaticMachineIdentity,
-        SteerVerdict, StorageLeaseMode, TurnDiffSummary, UnavailableAutomationSandbox,
+        AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, EnginePort,
+        HistoryPort, HistoryTurnRecord, InboxStorePort, ManagedArtifactSource, PermissionDecision,
+        PortResult, SequentialIdGenerator, SessionMetaSnapshot, SessionRunStatus,
+        StaticMachineIdentity, SteerVerdict, StorageLeaseMode, UnavailableAutomationSandbox,
         UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
         UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, VirtualClock,
-        WorktreeLease, WorktreePort,
     };
     use lody_runtime::{DaemonDependencies, DaemonRuntime};
     use lody_sqlite::{SqliteDataLayout, SqliteStore};
     use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use tokio::sync::watch;
 
@@ -1382,79 +1335,6 @@ async fn ts_fenced_submitting_handoff_to_rust_actor_runs_only_new_send_chat_acro
             Ok(())
         }
     }
-    struct NoopProjects;
-    impl ProjectStorePort for NoopProjects {
-        fn register_project(&self, _: &str, _: &Path) -> PortResult<LocalProjectRecord> {
-            Err(PortError::capability_unavailable("projects"))
-        }
-        fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-            Ok(None)
-        }
-        fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-            Ok(Vec::new())
-        }
-    }
-    struct NoopDiffs;
-    impl DiffStorePort for NoopDiffs {
-        fn capture_turn_snapshot(
-            &self,
-            _: &WorkspaceId,
-            sid: &SessionId,
-            tid: &TurnId,
-            _: &Path,
-            _: &DiffCaptureScope,
-            _: i64,
-        ) -> PortResult<TurnDiffSummary> {
-            Ok(TurnDiffSummary {
-                session_id: sid.clone(),
-                turn_id: tid.clone(),
-                files: Vec::new(),
-            })
-        }
-        fn read_turn_diff(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: i64,
-        ) -> PortResult<Option<TurnDiffSummary>> {
-            Ok(None)
-        }
-    }
-    struct NoopArtifacts(ManagedArtifactSource);
-    impl ArtifactRegistryPort for NoopArtifacts {
-        fn source(&self) -> &ManagedArtifactSource {
-            &self.0
-        }
-        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-            Err(PortError::capability_unavailable("artifacts"))
-        }
-    }
-    struct NoopWorktree;
-    impl WorktreePort for NoopWorktree {
-        fn supports_git_worktree(&self) -> bool {
-            false
-        }
-        fn acquire_worktree(
-            &self,
-            pid: &LocalProjectId,
-            root: &Path,
-            sid: &SessionId,
-            base: Option<&str>,
-        ) -> PortResult<WorktreeLease> {
-            Ok(WorktreeLease {
-                session_id: sid.clone(),
-                project_id: pid.clone(),
-                branch_name: "main".to_string(),
-                base_branch: base.map(ToOwned::to_owned),
-                worktree_path: root.to_path_buf(),
-            })
-        }
-        fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let mid = MachineId("mach_ts_handoff_conf".to_string());
     let ws = WorkspaceId("ws_ts_handoff_conf".to_string());
@@ -1554,11 +1434,11 @@ async fn ts_fenced_submitting_handoff_to_rust_actor_runs_only_new_send_chat_acro
                 automation_sandbox: Arc::new(UnavailableAutomationSandbox),
                 pr_poller_store: Arc::new(UnavailablePrPollerStore),
                 github_poller: Arc::new(UnavailableGithubPollerClient),
-                diff_store: Arc::new(NoopDiffs),
+                diff_store: Arc::new(NoopDiff),
                 artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
                 acp: Arc::new(RecLauncher(acp)),
                 pty: Arc::new(UnavailablePtyPort),
-                worktree: Arc::new(NoopWorktree),
+                worktree: Arc::new(MainBranchWorktree),
                 backend: None,
                 clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
                 ids: Arc::new(SequentialIdGenerator::default()),
@@ -1667,6 +1547,10 @@ async fn ts_fenced_submitting_handoff_to_rust_actor_runs_only_new_send_chat_acro
 
 #[tokio::test(flavor = "current_thread")]
 async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_without_false_settle() {
+    use crate::support::MainBranchWorktree;
+    use crate::support::NoopArtifacts;
+    use crate::support::NoopDiff;
+    use crate::support::NoopProjects;
     use lody_app::{
         AppCommand, AppQuery, AppResponse, MachineId, SessionId, TurnId, UserId, VerifiedPrincipal,
         WorkspaceId,
@@ -1674,22 +1558,20 @@ async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_with
     use lody_engine::{LoroEngineHub, RepoEngineClient};
     use lody_ports::{
         AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec,
-        ArtifactRegistryPort, AutomationMatchResult, AutomationReceiptPatch,
-        AutomationReceiptState, AutomationRegistrationInput, AutomationStorePort,
-        AutomationWaitCompletion, AutomationWorkspaceScope, DataPlaneRoom, DataPlaneSyncPort,
-        DiffCaptureScope, DiffStorePort, EnginePort, HistoryPort, HistoryTurnRecord,
-        InboxInputPresence, InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord,
-        ManagedArtifactSource, PermissionDecision, PortError, PortResult, ProjectStorePort,
-        SequentialIdGenerator, SessionMetaSnapshot, SessionRunStatus, StaticMachineIdentity,
-        SteerVerdict, StorageLeaseMode, TurnDiffSummary, TurnTerminalOutcome,
-        UnavailableAutomationSandbox, UnavailableGithubPollerClient, UnavailablePrPollerStore,
-        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, VirtualClock,
-        WorktreeLease, WorktreePort,
+        AutomationMatchResult, AutomationReceiptPatch, AutomationReceiptState,
+        AutomationRegistrationInput, AutomationStorePort, AutomationWaitCompletion,
+        AutomationWorkspaceScope, DataPlaneRoom, DataPlaneSyncPort, EnginePort, HistoryPort,
+        HistoryTurnRecord, InboxInputPresence, InboxStorePort, ManagedArtifactSource,
+        PermissionDecision, PortResult, SequentialIdGenerator, SessionMetaSnapshot,
+        SessionRunStatus, StaticMachineIdentity, SteerVerdict, StorageLeaseMode,
+        TurnTerminalOutcome, UnavailableAutomationSandbox, UnavailableGithubPollerClient,
+        UnavailablePrPollerStore, UnavailablePtyPort, UnavailableScheduleLedger,
+        UnavailableScheduleRepo, VirtualClock,
     };
     use lody_runtime::{DaemonDependencies, DaemonRuntime};
     use lody_sqlite::{SqliteAutomationStore, SqliteDataLayout, SqliteStore};
     use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
     use tokio::sync::watch;
@@ -1832,79 +1714,6 @@ async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_with
             Ok(())
         }
     }
-    struct NoopProjects;
-    impl ProjectStorePort for NoopProjects {
-        fn register_project(&self, _: &str, _: &Path) -> PortResult<LocalProjectRecord> {
-            Err(PortError::capability_unavailable("projects"))
-        }
-        fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-            Ok(None)
-        }
-        fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-            Ok(Vec::new())
-        }
-    }
-    struct NoopDiffs;
-    impl DiffStorePort for NoopDiffs {
-        fn capture_turn_snapshot(
-            &self,
-            _: &WorkspaceId,
-            sid: &SessionId,
-            tid: &TurnId,
-            _: &Path,
-            _: &DiffCaptureScope,
-            _: i64,
-        ) -> PortResult<TurnDiffSummary> {
-            Ok(TurnDiffSummary {
-                session_id: sid.clone(),
-                turn_id: tid.clone(),
-                files: Vec::new(),
-            })
-        }
-        fn read_turn_diff(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: i64,
-        ) -> PortResult<Option<TurnDiffSummary>> {
-            Ok(None)
-        }
-    }
-    struct NoopArtifacts(ManagedArtifactSource);
-    impl ArtifactRegistryPort for NoopArtifacts {
-        fn source(&self) -> &ManagedArtifactSource {
-            &self.0
-        }
-        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-            Err(PortError::capability_unavailable("artifacts"))
-        }
-    }
-    struct NoopWorktree;
-    impl WorktreePort for NoopWorktree {
-        fn supports_git_worktree(&self) -> bool {
-            false
-        }
-        fn acquire_worktree(
-            &self,
-            pid: &LocalProjectId,
-            root: &Path,
-            sid: &SessionId,
-            base: Option<&str>,
-        ) -> PortResult<WorktreeLease> {
-            Ok(WorktreeLease {
-                session_id: sid.clone(),
-                project_id: pid.clone(),
-                branch_name: "main".to_string(),
-                base_branch: base.map(ToOwned::to_owned),
-                worktree_path: root.to_path_buf(),
-            })
-        }
-        fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let mid = MachineId("mach_ts_sub_conf".to_string());
     let ws = WorkspaceId("ws_ts_sub_conf".to_string());
@@ -2123,11 +1932,11 @@ async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_with
             automation_sandbox: Arc::new(UnavailableAutomationSandbox),
             pr_poller_store: Arc::new(UnavailablePrPollerStore),
             github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(NoopDiffs),
+            diff_store: Arc::new(NoopDiff),
             artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(RecLauncher(Arc::clone(&acp))),
             pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(NoopWorktree),
+            worktree: Arc::new(MainBranchWorktree),
             backend: None,
             clock: Arc::new(VirtualClock::new(now_ms as u64)),
             ids: Arc::new(SequentialIdGenerator::default()),

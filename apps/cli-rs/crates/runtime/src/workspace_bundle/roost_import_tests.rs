@@ -420,6 +420,7 @@ mod cases {
         let no_dir_svc = LocalWorkspaceBundleService::new(
             "m-nodir".to_string(),
             Arc::new(VirtualClock::default()),
+            Arc::new(parking_lot::RwLock::new(None)),
         );
         no_dir_svc.attach_data_plane(Arc::clone(&dst_hub) as Arc<dyn DataPlaneSyncPort>);
         let nodir_err = no_dir_svc
@@ -976,6 +977,7 @@ mod cases {
         let svc = LocalWorkspaceBundleService::new(
             "m-dst".to_string(),
             Arc::new(VirtualClock::default()),
+            Arc::new(parking_lot::RwLock::new(None)),
         );
         svc.attach_data_plane(failing_dp);
         svc.set_data_dir(dst_dir.path().to_path_buf());
@@ -1155,6 +1157,7 @@ mod cases {
         let svc = LocalWorkspaceBundleService::new(
             "m-dst".to_string(),
             Arc::new(VirtualClock::default()),
+            Arc::new(parking_lot::RwLock::new(None)),
         );
         svc.attach_data_plane(failing_dp);
         svc.set_data_dir(dst_dir.path().to_path_buf());
@@ -1275,6 +1278,7 @@ mod cases {
         let svc = LocalWorkspaceBundleService::new(
             "m-dst".to_string(),
             Arc::new(VirtualClock::default()),
+            Arc::new(parking_lot::RwLock::new(None)),
         );
         svc.attach_data_plane(failing_dp);
         svc.set_data_dir(dst_dir.path().to_path_buf());

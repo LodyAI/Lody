@@ -1,0 +1,147 @@
+---
+title: 機器與連線
+description: 了解 Lody 的 3 類執行機器（桌面端內建 Daemon、遠端伺服器 CLI 與團隊共享機器），並在「設定 → 機器」中統一管理裝置。
+---
+
+# 機器與連線
+
+**機器（Machine）** 是 Coding Agent 真正執行程式碼的地方——負責讀寫檔案、跑編譯與測試、維護[工作樹](/zh-hant/docs/worktrees)以及啟動[預覽服務](/zh-hant/docs/preview)。Lody 將控制介面（桌面端、Web、行動端）與執行機器解耦，讓你可以在任意裝置上指揮任意一台在線機器完成開發任務。
+
+## 3 類執行機器
+
+| 類型 | 執行位置 | 適用場景 | 接入方式 |
+| --- | --- | --- | --- |
+| **桌面端內建 Daemon** | 你自己的電腦或工作站 | 日常本機開發 | 啟動 Lody 桌面端後自動上線 |
+| **獨立遠端伺服器 CLI** | Linux / macOS / Windows 伺服器或虛擬機 | 高算力建置、常駐開發機、無介面 SSH 伺服器 | 一鍵腳本搭配 30 分鐘有效期的 `--auth` 權杖 |
+| **團隊共享機器** | 同事接入的電腦或團隊建置機 | 共享算力或協作非 GitHub 本機專案 | 擁有者開啟**是否分享機器** |
+
+## 選擇你的安裝指令
+
+<QuickstartInstallPreview locale="zh-hant" />
+
+## 1. 桌面端內建 Daemon
+
+<SettingsSpotlightPreview locale="zh-hant" target="this-computer" />
+
+登入 Lody 桌面端後，用戶端會自動在背景啟動內建本機 Daemon，目前電腦會立刻出現在 **設定 → 機器** 中，無需再單獨安裝 CLI。
+
+<Callout type="info" title="把桌面端當作純遠端控制端">
+  如果你只想用桌面端控制遠端伺服器或團隊共享機器，不想在本機跑 Agent，開啟 **設定 → 偏好設定 → 本機**，關閉 **執行本機 Agent** 即可。關閉後仍可正常操作工作區內的其他機器。
+</Callout>
+
+## 2. 獨立遠端伺服器 CLI
+
+對於無介面的 Linux 伺服器、遠端 macOS 建置機或 Windows 主機，可以直接使用獨立 CLI 腳本接入，無需安裝桌面端。
+
+<Steps>
+<Step>
+
+### 產生配對指令
+
+<SettingsSpotlightPreview locale="zh-hant" target="machines" />
+
+在 Lody 中開啟 **設定 → 機器 → 新增機器 → 指令列**，複製產生的一鍵安裝指令。指令中會自動附帶一次性 `--auth` 配對權杖。
+
+<Callout type="warn" title="配對權杖 30 分鐘後過期">
+  產生的 `--auth` 權杖僅在 **30 分鐘內有效**。請勿將其傳送到不受信任的機器；如果逾時失效，在同一彈窗重新產生即可。
+</Callout>
+
+</Step>
+<Step>
+
+### 在目標機器上執行安裝腳本
+
+<Tabs items={['macOS / Linux', 'Windows（PowerShell）']}>
+<Tab value="macOS / Linux">
+
+```bash
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable' --auth '<配對權杖>'
+```
+
+在使用 `systemd` 的無介面 Linux 伺服器上，建議開啟使用者常駐（linger），防止斷開 SSH 後守護處理程序退出：
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+</Tab>
+<Tab value="Windows（PowerShell）">
+
+```powershell
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable' -Auth '<配對權杖>'
+```
+
+</Tab>
+</Tabs>
+
+腳本會自動校驗安裝包完整性、將 `lody` 安裝到 `~/.local/bin`、完成機器配對、啟動背景守護處理程序（`lody daemon start`）並設定開機自啟。更多 `npm`/`npx` 安裝方式與守護處理程序參數見 [CLI 指令參考](/zh-hant/docs/cli)。
+
+</Step>
+</Steps>
+
+## 3. 團隊共享機器
+
+<SettingsSpotlightPreview locale="zh-hant" target="machines-share" />
+
+你接入的每一台個人電腦或遠端伺服器**預設均為私密**——即使處於多人工作區中，其他成員也看不到它，也不能在上面發起工作階段。
+
+- **開啟共享**：機器擁有者可在 **設定 → 機器** 中選取目標機器並開啟 **是否分享機器**（或在工作階段共享選單點擊 **將裝置共享給團隊…**）。開啟後，團隊成員即可在該機器上對工作區授權的 Git 儲存庫及已共享資料夾發起工作階段。
+- **私密資料夾仍然保密**：共享機器不會暴露你本機的私密目錄。每個本機目錄預設私密，只有你單獨在[本機專案](/zh-hant/docs/local-project)中開啟共享後，隊友才能看到。
+
+工作區成員權限與可見性規則詳見[團隊與權限](/zh-hant/docs/team)。
+
+## 在「設定 → 機器」中管理機群
+
+開啟 **設定 → 機器**，即可一站式檢視並維運工作區內的所有機器：
+
+- **搜尋與篩選**：透過頂部搜尋框依機器名稱、擁有者或作業系統過濾（`搜尋名稱、擁有者或系統…`），多機協作也能快速定位。
+- **批次升級**：點擊 **更新我的所有機器**，依每台機器各自的發布頻道批次升級到最新版本；新版本若無法正常啟動會自動回滾。
+- **即時資源監控**：隨時檢視各機器的 CPU、記憶體佔用與常駐工作階段數，詳見[裝置資源監控](/zh-hant/docs/device-resource-monitoring)。
+
+### 單台機器操作一覽
+
+| 操作 | 作用 |
+| --- | --- |
+| **Ping** | 即時偵測 Lody 與該機器 Daemon 之間的連通性與往返延遲。 |
+| **重啟 daemon** | 遠端重啟目標機器上的 `lody` 守護處理程序，無需手動 SSH 登入。 |
+| **閒置後更新** | 等待目前所有執行中的工作階段輪次結束後，再自動執行升級並重啟。 |
+| **立即更新** | 立刻中斷目前執行中的對話並執行升級（升級後可在原工作階段繼續）。 |
+| **原地重新命名** | 在機器詳情頁頂欄直接修改名稱（例如改為 `mac-studio` 或 `tw-build-01`）。 |
+| **還原舊機器身份** | 重灌系統或遺失本機狀態後，將新守護處理程序重新綁定回舊的離線機器 ID 以接續原有工作階段；離線終端機也可執行 `lody machine restore-id <machineId>`。 |
+| **撤銷機器存取權限** | 立即讓該機器退出**所有**工作區，之後需要重新配對才能上線。 |
+| **從工作區移除** | 將一台離線機器從目前工作區清單移除，不會刪除該機器磁碟上的檔案。 |
+
+<Callout type="info" title="何時使用「還原舊機器身份」">
+  僅當你重灌了系統或清空了 `~/.lody` 本機狀態、且確認沒有其他機器仍在使用舊 ID 時，再使用 **還原舊機器身份**（或 CLI `lody machine restore-id <machineId>`）。它會重新關聯歷史工作階段，但不會復原已刪除的本機檔案或 Agent 設定。
+</Callout>
+
+## 常見問題
+
+### 在 Mac 或 Windows 電腦上安裝了桌面端，還需要再裝 CLI 嗎？
+
+不需要。Lody 桌面端已內建並自動管理本機 Daemon。只有在無介面伺服器或未安裝桌面端的機器上，才需要執行獨立 CLI 安裝腳本。
+
+### 把機器共享給團隊後，同事能看到我電腦上的所有本機檔案嗎？
+
+不能。開啟 **是否分享機器** 只允許隊友在該機器上執行工作區已授權的 Git 儲存庫工作階段，以及你**明確設為共享**的本機專案；其餘未共享的本機資料夾對隊友完全不可見。
+
+### 遠端升級 Daemon 失敗會導致機器徹底失聯嗎？
+
+不會。託管升級會先校驗新版 Daemon 能否正常啟動；如果啟動失敗或逾時，Lody 會自動回滾並恢復舊版 Daemon。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/device-resource-monitoring" title="裝置資源監控">
+    即時掌握每台機器的 CPU、記憶體與常駐 Agent 工作階段。
+  </Card>
+  <Card href="/zh-hant/docs/ai-providers" title="AI Providers">
+    為每台已連線的機器設定 Claude Code、Codex 與自訂 ACP 執行環境。
+  </Card>
+  <Card href="/zh-hant/docs/team" title="團隊與權限">
+    了解機器共享開關、本機專案可見性與團隊權限邊界。
+  </Card>
+  <Card href="/zh-hant/docs/cli" title="CLI 指令參考">
+    檢視完整安裝腳本參數、守護處理程序控制與伺服器維運指令。
+  </Card>
+</Cards>

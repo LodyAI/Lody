@@ -7,6 +7,13 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+mod placement;
+
+use placement::{
+    Placements, compare_manual_order, group_by_placeholder, placed_input, resolve_placements,
+    sv_woken, with_followers,
+};
+
 /// A single scanned Flock entry (`key` + optional `value`; `None` means deleted/absent).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlockRow {
@@ -327,6 +334,15 @@ pub struct StatusViewRow {
     pub idle: bool,
     pub can_manage: bool,
     pub can_prefer: bool,
+    /// The parent places this row: it takes no Later, Pin, section or Focus
+    /// order of its own.
+    #[serde(default)]
+    pub follows_parent: bool,
+    /// On a top-level Settled row whose parent is not settled: the parent's id.
+    /// The surface shows that parent as a placeholder above the consecutive rows
+    /// naming it.
+    #[serde(default)]
+    pub placeholder_parent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2374,6 +2390,7 @@ where
 fn tree_rows(
     ordered: &[&StatusViewSessionInput],
     tier: StatusViewRowTier,
+    placements: &Placements<'_>,
     now_ms: f64,
 ) -> Vec<StatusViewRow> {
     let mut index_by_id = HashMap::new();
@@ -2409,23 +2426,27 @@ fn tree_rows(
         opener_by_id.insert(*id, resolved);
     }
 
-    let make_row = |s: &StatusViewSessionInput| StatusViewRow {
-        id: s.id.clone(),
-        tier,
-        children: Vec::new(),
-        activity_at: sv_row_activity(s, now_ms),
-        unread: sv_unread(s, now_ms),
-        snoozed_until: if tier == StatusViewRowTier::Later {
-            s.snoozed_until
-        } else {
-            None
-        },
-        woken: tier == StatusViewRowTier::Focus
-            && status_view_woken_at(s.snoozed_until, s.focus_restored_at, now_ms).is_some(),
-        idle: matches!(tier, StatusViewRowTier::Focus | StatusViewRowTier::Pinned)
-            && sv_idle(s, now_ms),
-        can_manage: s.can_manage,
-        can_prefer: s.can_prefer,
+    let make_row = |s: &StatusViewSessionInput| {
+        let placement = &placements[s.id.as_str()];
+        StatusViewRow {
+            id: s.id.clone(),
+            tier,
+            children: Vec::new(),
+            activity_at: sv_row_activity(s, now_ms),
+            unread: sv_unread(s, now_ms),
+            snoozed_until: if tier == StatusViewRowTier::Later {
+                placement.owner.snoozed_until
+            } else {
+                None
+            },
+            woken: tier == StatusViewRowTier::Focus && sv_woken(s, placement, now_ms),
+            idle: matches!(tier, StatusViewRowTier::Focus | StatusViewRowTier::Pinned)
+                && sv_idle(&placed_input(s, placement, now_ms), now_ms),
+            can_manage: s.can_manage,
+            can_prefer: s.can_prefer,
+            follows_parent: placement.follows_parent,
+            placeholder_parent_id: None,
+        }
     };
 
     let mut children_by_root: HashMap<&str, Vec<StatusViewRow>> = HashMap::new();
@@ -2457,6 +2478,7 @@ fn build_status_view_layout_for_scope(
     scope_hidden_counts: &BTreeMap<String, usize>,
     now_ms: f64,
 ) -> StatusViewLayout {
+    let placements = resolve_placements(sessions, now_ms);
     let mut pinned_ids = HashSet::new();
     let mut ordered_sections: Vec<&PinSection> = sections.iter().collect();
     ordered_sections.sort_by(|a, b| {
@@ -2476,16 +2498,28 @@ fn build_status_view_layout_for_scope(
         buckets.insert(Some(sec.id.as_str()), Vec::new());
     }
 
+    // Only a row that places itself holds a slot; the rows that follow it nest there.
+    let mut followers: HashMap<&str, Vec<&StatusViewSessionInput>> = HashMap::new();
     for s in sessions {
-        // Resolve each row before nesting, just like the shared phone planner.
-        if !s.is_pinned || !matches!(sv_tier(s, now_ms), RawTier::Focus) {
+        let placement = &placements[s.id.as_str()];
+        let owner = placement.owner;
+        let places_itself = owner.id == s.id;
+        // A row standing apart from its parent is there to be answered in Focus.
+        if (places_itself && placement.follows_parent)
+            || !owner.is_pinned
+            || placement.tier != RawTier::Focus
+        {
             continue;
         }
-        let resolved_sec = s.pin_section_id.as_deref();
+        let resolved_sec = owner.pin_section_id.as_deref();
         if sections_loaded && resolved_sec.is_some_and(|id| !known_section_ids.contains(id)) {
             continue;
         }
         pinned_ids.insert(s.id.as_str());
+        if !places_itself {
+            followers.entry(owner.id.as_str()).or_default().push(s);
+            continue;
+        }
         if !sections_loaded && resolved_sec.is_some() {
             continue;
         }
@@ -2526,20 +2560,39 @@ fn build_status_view_layout_for_scope(
         entries.into_iter().map(|e| e.0).collect()
     }
 
+    for group in followers.values_mut() {
+        group.sort_by(|a, b| {
+            let key =
+                |s: &&StatusViewSessionInput| s.order_key.clone().filter(|k| is_pin_order_key(k));
+            compare_manual_order((key(a).as_deref(), &a.id), (key(b).as_deref(), &b.id))
+        });
+    }
+
     let mut pinned = Vec::with_capacity(ordered_sections.len() + 1);
-    let default_items = sort_pinned(buckets.remove(&None).unwrap_or_default());
+    let default_items = with_followers(
+        &followers,
+        sort_pinned(buckets.remove(&None).unwrap_or_default()),
+    );
     pinned.push(StatusViewPinnedSection {
         section_id: None,
         name: None,
-        rows: tree_rows(&default_items, StatusViewRowTier::Pinned, now_ms),
+        rows: tree_rows(
+            &default_items,
+            StatusViewRowTier::Pinned,
+            &placements,
+            now_ms,
+        ),
         hidden_count: *hidden.get(&None).unwrap_or(&0),
     });
     for sec in &ordered_sections {
-        let sec_items = sort_pinned(buckets.remove(&Some(sec.id.as_str())).unwrap_or_default());
+        let sec_items = with_followers(
+            &followers,
+            sort_pinned(buckets.remove(&Some(sec.id.as_str())).unwrap_or_default()),
+        );
         pinned.push(StatusViewPinnedSection {
             section_id: Some(sec.id.clone()),
             name: Some(sec.name.clone()),
-            rows: tree_rows(&sec_items, StatusViewRowTier::Pinned, now_ms),
+            rows: tree_rows(&sec_items, StatusViewRowTier::Pinned, &placements, now_ms),
             hidden_count: *hidden.get(&Some(sec.id.as_str())).unwrap_or(&0),
         });
     }
@@ -2551,7 +2604,7 @@ fn build_status_view_layout_for_scope(
         if pinned_ids.contains(s.id.as_str()) {
             continue;
         }
-        match sv_tier(s, now_ms) {
+        match placements[s.id.as_str()].tier {
             RawTier::Focus => focus_raw.push(s),
             RawTier::Later => later_raw.push(s),
             RawTier::Settled => settled_raw.push(s),
@@ -2561,7 +2614,7 @@ fn build_status_view_layout_for_scope(
     let mut woken: Vec<&StatusViewSessionInput> = Vec::new();
     let mut regular: Vec<&StatusViewSessionInput> = Vec::new();
     for s in focus_raw {
-        if status_view_woken_at(s.snoozed_until, s.focus_restored_at, now_ms).is_some() {
+        if sv_woken(s, &placements[s.id.as_str()], now_ms) {
             woken.push(s);
         } else {
             regular.push(s);
@@ -2574,21 +2627,22 @@ fn build_status_view_layout_for_scope(
             .then_with(|| a.id.cmp(&b.id))
     });
     regular.sort_by(|a, b| {
-        let lk = a.order_key.as_deref().filter(|k| is_pin_order_key(k));
-        let rk = b.order_key.as_deref().filter(|k| is_pin_order_key(k));
-        match (lk, rk) {
-            (Some(l), Some(r)) => compare_fractional_indices(l, r).then_with(|| a.id.cmp(&b.id)),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.id.cmp(&b.id),
-        }
+        compare_manual_order(
+            (placements[a.id.as_str()].order_key, &a.id),
+            (placements[b.id.as_str()].order_key, &b.id),
+        )
     });
     woken.extend(regular);
 
-    later_raw.sort_by(|a, b| {
-        a.snoozed_until
+    let later_until = |s: &StatusViewSessionInput| {
+        placements[s.id.as_str()]
+            .owner
+            .snoozed_until
             .unwrap_or(f64::MAX)
-            .total_cmp(&b.snoozed_until.unwrap_or(f64::MAX))
+    };
+    later_raw.sort_by(|a, b| {
+        later_until(a)
+            .total_cmp(&later_until(b))
             .then_with(|| a.id.cmp(&b.id))
     });
     settled_raw.sort_by(|a, b| {
@@ -2611,18 +2665,28 @@ fn build_status_view_layout_for_scope(
         }
     };
     for s in sessions {
-        if pinned_ids.contains(s.id.as_str()) {
-            consider(s.snoozed_until);
-        } else {
-            consider(sv_tier_change_at(s, now_ms));
+        // An elapsed snooze marks its own row unread wherever the row stands.
+        consider(s.snoozed_until);
+        if !pinned_ids.contains(s.id.as_str()) {
+            let input = placed_input(s, &placements[s.id.as_str()], now_ms);
+            consider(sv_tier_change_at(&input, now_ms));
         }
     }
 
     StatusViewLayout {
         pinned,
-        focus: tree_rows(&woken, StatusViewRowTier::Focus, now_ms),
-        later: tree_rows(&later_raw, StatusViewRowTier::Later, now_ms),
-        settled: tree_rows(&settled_raw, StatusViewRowTier::Settled, now_ms),
+        focus: tree_rows(&woken, StatusViewRowTier::Focus, &placements, now_ms),
+        later: tree_rows(&later_raw, StatusViewRowTier::Later, &placements, now_ms),
+        settled: group_by_placeholder(
+            tree_rows(
+                &settled_raw,
+                StatusViewRowTier::Settled,
+                &placements,
+                now_ms,
+            ),
+            sessions,
+            &placements,
+        ),
         can_manage_sections,
         next_change_at,
     }
@@ -2763,14 +2827,23 @@ pub fn build_catalog_status_view(
 
 /// Whether `session_id` appears in `layout` (as a root or nested child row).
 pub fn status_view_layout_contains(layout: &StatusViewLayout, session_id: &str) -> bool {
-    let in_rows = |rows: &[StatusViewRow]| {
-        rows.iter()
-            .any(|row| row.id == session_id || row.children.iter().any(|c| c.id == session_id))
-    };
-    layout.pinned.iter().any(|section| in_rows(&section.rows))
-        || in_rows(&layout.focus)
-        || in_rows(&layout.later)
-        || in_rows(&layout.settled)
+    status_view_layout_row(layout, session_id).is_some()
+}
+
+/// The row of `session_id` in `layout`, as a root or a nested child.
+pub fn status_view_layout_row<'a>(
+    layout: &'a StatusViewLayout,
+    session_id: &str,
+) -> Option<&'a StatusViewRow> {
+    layout
+        .pinned
+        .iter()
+        .flat_map(|section| &section.rows)
+        .chain(&layout.focus)
+        .chain(&layout.later)
+        .chain(&layout.settled)
+        .flat_map(|row| std::iter::once(row).chain(&row.children))
+        .find(|row| row.id == session_id)
 }
 
 /// Visible sub-conversation row ids rendered under `session_id` in the same

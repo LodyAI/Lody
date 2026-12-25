@@ -138,7 +138,8 @@ export type SlashHubSessionActions =
   | {
       isArchived: false;
       /** Must evaluate live status on each call so snooze expiry is never stale. */
-      getStatusGroup: () => StatusViewTier | 'named';
+      /** `named` is a pin section; `parent` is wherever the parent conversation stands. */
+      getStatusGroup: () => StatusViewTier | 'named' | 'parent';
       onSettle?: () => void | Promise<void>;
       onMoveToFocus?: () => void | Promise<void>;
       snooze?: {

@@ -149,7 +149,7 @@ fn int_e(m: impl Into<String>) -> PortError {
     PortError::new(PortErrorKind::Internal, m)
 }
 
-fn resolve_locator(
+pub(super) fn resolve_locator(
     engine: &LoroE2eeRuntimeEngine,
     explicit: Option<&str>,
     fallback: Option<&str>,
@@ -204,7 +204,7 @@ fn decode_vault_ct(val: Value, label: &str) -> PortResult<Option<VaultCiphertext
         .map_err(|e| forb(format!("invalid vault ciphertext: {e}")))
 }
 
-async fn load_password_slots(
+pub(super) async fn load_password_slots(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vault_id: &str,
 ) -> PortResult<Vec<Option<VaultCiphertext>>> {
@@ -229,7 +229,10 @@ async fn assert_passkey_prf(
     validate_typed_assertion(&assertion)
 }
 
-async fn has_installed_custody(engine: &LoroE2eeRuntimeEngine, gid: GroupId) -> PortResult<bool> {
+pub(super) async fn has_installed_custody(
+    engine: &LoroE2eeRuntimeEngine,
+    gid: GroupId,
+) -> PortResult<bool> {
     let st = engine
         .store
         .load(&custody_scope(engine, gid))
@@ -716,6 +719,8 @@ impl LoroE2eeRuntimeEngine {
         ws: &WorkspaceId,
         payload: &Value,
     ) -> PortResult<Value> {
+        let ws_lock = self.desktop_workspace_lock(ws);
+        let _ws_guard = ws_lock.lock().await;
         let new_key_id = require_str(payload, "newKeyId")?;
         let new_kek = self.kek_adapter(
             ws,
@@ -1146,7 +1151,7 @@ type ProvisionedVault = (
     Option<VerifiedPasskeyPrf>,
 );
 
-async fn cloud_put_and_optional_cas(
+pub(super) async fn cloud_put_and_optional_cas(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vid: &str,
     ct: &VaultCiphertext,
@@ -1480,7 +1485,7 @@ async fn persist_vault_state(
     Ok(())
 }
 
-async fn cloud_read_entry(
+pub(super) async fn cloud_read_entry(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vault_id: &str,
     entry_id: &str,
@@ -1495,7 +1500,7 @@ async fn cloud_read_entry(
     )
 }
 
-async fn cloud_read_index(
+pub(super) async fn cloud_read_index(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vault_id: &str,
 ) -> PortResult<Option<VaultCiphertext>> {
@@ -1507,7 +1512,7 @@ async fn cloud_read_index(
     decode_vault_ct(val, "e2eeRecoveryVault:readIndex")
 }
 
-async fn cloud_put_entry(
+pub(super) async fn cloud_put_entry(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vault_id: &str,
     ct: &VaultCiphertext,
@@ -1523,7 +1528,7 @@ async fn cloud_put_entry(
     Ok(())
 }
 
-async fn cloud_cas_index(
+pub(super) async fn cloud_cas_index(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vault_id: &str,
     update: &IndexUpdate,
@@ -1553,7 +1558,7 @@ async fn cloud_cas_index(
     Ok(())
 }
 
-async fn cloud_has_account_vault(cloud: &Arc<dyn E2eeCloudRpcPort>) -> PortResult<bool> {
+pub(super) async fn cloud_has_account_vault(cloud: &Arc<dyn E2eeCloudRpcPort>) -> PortResult<bool> {
     let reply = cloud
         .call_e2ee_endpoint(Ep::E2eeRecoveryVaultHasAccountVault)
         .await?;
@@ -1563,7 +1568,7 @@ async fn cloud_has_account_vault(cloud: &Arc<dyn E2eeCloudRpcPort>) -> PortResul
         .ok_or_else(|| unavail("missing boolean 'exists' field"))
 }
 
-async fn cloud_replacement_state(
+pub(super) async fn cloud_replacement_state(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
 ) -> PortResult<(Option<String>, Option<String>)> {
     let reply = cloud
@@ -1814,7 +1819,7 @@ async fn collect_unlocked_encrypted_workspaces(
     Ok(out)
 }
 
-async fn resolve_genesis_record_bytes(
+pub(super) async fn resolve_genesis_record_bytes(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     ws: &WorkspaceId,
     genesis_hash: &str,
@@ -2245,21 +2250,25 @@ async fn unlock_runtime_with_cred(
     }
 }
 
-async fn revoke_prior_recovery_devices(
+async fn revoke_matching_recovery_devices(
     engine: &LoroE2eeRuntimeEngine,
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     ws: &WorkspaceId,
     rt: &loro_e2ee::E2eeRuntime,
     gid: GroupId,
     mid: MembershipId,
-    keep_r: [u8; 32],
+    should_revoke: impl Fn(&[u8; 32]) -> bool,
 ) -> PortResult<()> {
+    // Finish or clear any staged rotation left by a previous interrupted revoke before reading the ledger.
+    drop(Box::pin(rt.resume_pending_rotations()).await);
     let (_recs, view) = fetch_and_verify_ledger_from_cloud(engine, cloud, &ws.0, gid).await?;
     let snap = view.inspect_state();
     let targets: Vec<[u8; 32]> = snap
         .devices
         .iter()
-        .filter(|&(d, v)| v.membership_id == mid && v.kind == DeviceKind::Recovery && *d != keep_r)
+        .filter(|&(d, v)| {
+            v.membership_id == mid && v.kind == DeviceKind::Recovery && should_revoke(d)
+        })
         .map(|(d, _)| *d)
         .collect();
     if targets.is_empty() {
@@ -2294,6 +2303,30 @@ async fn revoke_prior_recovery_devices(
         v = Box::pin(fut).await?;
     }
     Ok(())
+}
+
+pub(super) async fn revoke_prior_recovery_devices(
+    engine: &LoroE2eeRuntimeEngine,
+    cloud: &Arc<dyn E2eeCloudRpcPort>,
+    ws: &WorkspaceId,
+    rt: &loro_e2ee::E2eeRuntime,
+    gid: GroupId,
+    mid: MembershipId,
+    keep_r: [u8; 32],
+) -> PortResult<()> {
+    revoke_matching_recovery_devices(engine, cloud, ws, rt, gid, mid, |d| *d != keep_r).await
+}
+
+pub(super) async fn revoke_specific_recovery_device(
+    engine: &LoroE2eeRuntimeEngine,
+    cloud: &Arc<dyn E2eeCloudRpcPort>,
+    ws: &WorkspaceId,
+    rt: &loro_e2ee::E2eeRuntime,
+    gid: GroupId,
+    mid: MembershipId,
+    target_r: [u8; 32],
+) -> PortResult<()> {
+    revoke_matching_recovery_devices(engine, cloud, ws, rt, gid, mid, |d| *d == target_r).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2898,9 +2931,13 @@ async fn seal_and_install_custody_and_unlock(
         .save_atomic(scope, existing_rev, &local_state)
         .await
         .err_int("store save")?;
-    let rt = engine
-        .resolve_runtime_for_command(ws, Some(scope.group_id))
-        .await?;
+    // New keys replace what a removal retired on this device, so its slot starts over.
+    engine.workspaces.write().retain(|id, slot| {
+        id != ws
+            || !matches!(slot, WorkspaceE2eeSlot::Encrypted(slot) if slot.revoked_reason.is_some())
+    });
+    let rt =
+        super::lifecycle::resolve_runtime_for_command(engine, ws, Some(scope.group_id)).await?;
     Box::pin(rt.unlock())
         .await
         .map_err(|e| engine.handle_runtime_err(ws, e))?;

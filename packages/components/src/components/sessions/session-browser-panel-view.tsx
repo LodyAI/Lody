@@ -2,10 +2,13 @@ import type { ComponentProps, ReactNode, Ref } from 'react';
 import { Globe2, ShieldAlert } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
+import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { SessionBrowserToolbar } from './session-browser-toolbar';
 import * as Status from './preview-connection-status';
 
@@ -49,9 +52,55 @@ const s = stylex.create({
   pane: { display: 'flex', flex: 1, minHeight: 0, alignItems: 'center', justifyContent: 'center' },
   muted: { gap: 8, color: colors.secondaryLabel },
   prog: { fontSize: 14, lineHeight: '20px' },
-  empty: { flexDirection: 'column', paddingInline: 24, textAlign: 'center' },
-  dim: { opacity: 0.6 },
-  emptyT: { maxWidth: '20rem', margin: 0 },
+  empty: {
+    flexDirection: 'column',
+    paddingInline: space[6],
+    paddingBlock: space[8],
+    textAlign: 'center',
+  },
+  emptyCard: {
+    display: 'flex',
+    width: '100%',
+    maxWidth: '24rem',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: space[3],
+  },
+  emptyIcon: {
+    flexShrink: 0,
+    color: colors.tertiaryLabel,
+  },
+  emptyHeader: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: space[1],
+  },
+  emptyTitle: {
+    margin: 0,
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    fontWeight: 500,
+    color: colors.label,
+    textWrap: 'balance',
+  },
+  emptyT: {
+    maxWidth: '22rem',
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+    textWrap: 'balance',
+    overflowWrap: 'anywhere',
+  },
+  emptyForm: {
+    display: 'flex',
+    width: '100%',
+    alignItems: 'center',
+    gap: space[2],
+    marginTop: space[1],
+  },
+  emptyInput: { minWidth: 0, flex: '1 1 0%' },
 });
 
 export type ManagedNavigationPhase = 'resolving-machine' | 'opening-local' | 'creating-tunnel';
@@ -86,13 +135,14 @@ export function SessionBrowserPanelView(p: {
   const root = stylex.props(s.root, s.bg);
   const phase = p.navigationPhase ? PHASES[p.navigationPhase] : null;
   const url = p.suggestedAddress;
+  const emptySubmitDisabled = p.toolbar.busy || p.toolbar.address.trim().length === 0;
   const emptyText = !url
     ? t(
         'sessions.browser.emptyNoCandidate',
-        'No preview address reported yet. Enter a URL above, or ask the agent to report its dev server.'
+        'Enter a URL to preview, or ask the agent to report its dev server.'
       )
     : mob
-      ? t('sessions.browser.emptyWithCandidateMobile', 'Open {{url}} from the address bar', { url })
+      ? t('sessions.browser.emptyWithCandidateMobile', 'Tap Open to preview {{url}}', { url })
       : t('sessions.browser.emptyWithCandidate', 'Press Enter to open {{url}}', { url });
   const phaseMsg =
     phase &&
@@ -150,9 +200,49 @@ export function SessionBrowserPanelView(p: {
       ) : ps ? (
         <Status.PreviewConnectionPlaceholder {...ps} />
       ) : (
-        <div {...stylex.props(s.pane, s.muted, s.bg, s.empty)}>
-          <Globe2 size={28} {...stylex.props(s.dim)} aria-hidden />
-          <p {...stylex.props(s.t12, s.emptyT)}>{emptyText}</p>
+        <div {...stylex.props(s.pane, s.bg, s.empty)} data-testid="browser-preview-empty-state">
+          <div {...stylex.props(s.emptyCard)}>
+            <Globe2 size={24} strokeWidth={1.5} {...stylex.props(s.emptyIcon)} aria-hidden />
+            <div {...stylex.props(s.emptyHeader)}>
+              <p {...stylex.props(s.emptyTitle)}>
+                {t('sessions.browser.emptyTitle', 'Open a preview')}
+              </p>
+              <p {...stylex.props(s.emptyT)}>{emptyText}</p>
+            </div>
+            <form
+              {...stylex.props(s.emptyForm)}
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (emptySubmitDisabled) return;
+                p.toolbar.onNavigate();
+              }}
+            >
+              <Input
+                size="medium"
+                type="text"
+                inputMode="url"
+                value={p.toolbar.address}
+                onChange={(event) => p.toolbar.onAddressChange(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape' && !isImeComposingKeyboardEvent(event)) {
+                    event.preventDefault();
+                    p.toolbar.onRestoreAddress();
+                    event.currentTarget.blur();
+                  }
+                }}
+                placeholder={t('sessions.browser.emptyAddressPlaceholder', 'http://localhost:3000')}
+                aria-label={t('sessions.browser.emptyAddressLabel', 'Preview URL')}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                disabled={p.toolbar.busy}
+                xstyle={s.emptyInput}
+              />
+              <Button type="submit" variant="primary" size="medium" disabled={emptySubmitDisabled}>
+                {t('common.open', 'Open')}
+              </Button>
+            </form>
+          </div>
         </div>
       )}
     </div>

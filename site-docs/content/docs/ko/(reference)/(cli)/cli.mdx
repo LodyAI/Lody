@@ -1,0 +1,225 @@
+---
+title: CLI 레퍼런스
+description: 설치, 인증, 데몬 모드, 업그레이드, 제거, 워크스페이스 번들, 데스크톱 복구, 진단 등 28개 명령어 전체를 다루는 Lody CLI 허브입니다.
+---
+
+# CLI 레퍼런스
+
+`lody` CLI는 두 가지 역할을 수행합니다. 머신을 Lody 데스크톱·웹·모바일 클라이언트와 연결하는 **백그라운드 데몬**(`lody daemon start`), 그리고 워크스페이스·세션·프로젝트·AI 프로바이더·MCP 서버·Today 노트·예약 작업·자동화를 스크립트로 제어하는 **단발성 CLI**입니다.
+
+<Cards>
+  <Card href="/ko/docs/cli-sessions" title="CLI: 세션, 프로젝트 및 Git">
+    `session`, `project`, `machine` (`restore-id`), `github`, `git-host`, `git-identity`.
+  </Card>
+  <Card href="/ko/docs/cli-automation" title="CLI: 에이전트, MCP, Today 및 자동화">
+    `agent-config`, `agent-role`, `mcp`, `today`, `schedule`, `automation`, `dsh`, `operation`.
+  </Card>
+  <Card href="/ko/docs/lody-skills" title="Lody Skills (lody-cli)">
+    `LodyAI/skills`를 설치해 Grok Bot, Muse 같은 외부 에이전트가 `lody` CLI로 작업을 위임하게 합니다.
+  </Card>
+</Cards>
+
+## 설치
+
+### 독립형 설치 프로그램 (권장)
+
+공식 설치 프로그램은 자체 Node.js 런타임을 내장하고 다운로드를 검증하며 머신에 로그인하고 데몬을 시작한 뒤 로그인 자동 실행까지 등록합니다.
+
+<Tabs items={['macOS / Linux', 'Windows (PowerShell)']}>
+<Tab value="macOS / Linux">
+
+```bash
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+```
+
+</Tab>
+<Tab value="Windows (PowerShell)">
+
+```powershell
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
+
+</Tab>
+</Tabs>
+
+자주 쓰는 설치 플래그(**Settings → Machines → Add machine**에서도 자동 채워짐):
+
+| 플래그 | 용도 |
+| --- | --- |
+| `--channel <stable\|next\|nightly>` | 릴리스 채널 선택 (Windows에서는 `-Channel`) |
+| `--auth <token>` | 페어링 토큰 또는 CLI API 키로 비대화형 인증 |
+| `--no-modify-path` | 셸 프로필 파일을 수정하지 않고 `lody` 설치 |
+| `--uninstall` | 로컬 `lody` 심(shim)이 손상된 경우에도 제거 프로그램 실행 (Windows에서는 `-Uninstall`) |
+
+### npm / npx 대안
+
+Node 패키지 관리자를 선호한다면(**Node.js `22.23.4+`**, **`24.22.1+`** 또는 **`26.12.1+`** 필요):
+
+```bash
+npm install -g lody
+# 또는 일회성 실행:
+npx lody --help
+```
+
+macOS 및 Linux의 독립형 설치는 `lody upgrade`로 원활한 데몬 자체 업그레이드를 지원합니다. npm 설치는 패키지 관리자로 업그레이드하며, `npx` 실행은 자체 업그레이드 대상이 아닙니다.
+
+## 전체 28개 명령어 한눈에 보기
+
+정확한 플래그는 언제든 `lody <command> --help` 또는 `lody <command> <subcommand> --help`로 확인할 수 있습니다.
+
+| 명령어 | 용도 | 레퍼런스 |
+| --- | --- | --- |
+| `login` | 대화형 로그인 또는 `--auth <token>`으로 로그인 | [핵심 인증 및 포그라운드 런타임](#핵심-인증-및-포그라운드-런타임) |
+| `logout` | 이 머신에 저장된 자격 증명 삭제 | [핵심 인증 및 포그라운드 런타임](#핵심-인증-및-포그라운드-런타임) |
+| `start` | 디버깅을 위해 포그라운드에서 에이전트 서비스 실행 | [핵심 인증 및 포그라운드 런타임](#핵심-인증-및-포그라운드-런타임) |
+| `daemon` | 백그라운드 데몬 시작, 중지, 조회, 설치, 업그레이드 | [데몬 모드](#데몬-모드) |
+| `upgrade` | CLI 제자리 업그레이드 및 실행 중인 데몬 전환 | [업그레이드 및 제거](#업그레이드-및-제거) |
+| `uninstall` | 이 머신에서 Lody 제거 (`--purge` 없으면 데이터 유지) | [업그레이드 및 제거](#업그레이드-및-제거) |
+| `app` | 지정 디렉터리로 Lody 데스크톱 열기 또는 멈춘 데스크톱 캐시 초기화 | [데스크톱 앱 명령어](#데스크톱-앱-명령어) |
+| `workspace` | 워크스페이스 목록, 기본값 설정, 멤버 조회, 번들 내보내기/가져오기 | [워크스페이스 명령어](#워크스페이스-명령어) |
+| `doctor` | 로컬 동기화 로그 분석·내보내기 및 런타임 상태 점검 | [진단 및 데이터 유틸리티](#진단-및-데이터-유틸리티) |
+| `sync` | 워크스페이스 데이터를 로컬 캐시로 동기화 | [진단 및 데이터 유틸리티](#진단-및-데이터-유틸리티) |
+| `export` | 읽기 쉬운 형태로 워크스페이스 세션과 Today 노트 내보내기 | [진단 및 데이터 유틸리티](#진단-및-데이터-유틸리티) |
+| `migrate` | 동결된 로컬 OSS 스냅샷을 클라우드 워크스페이스로 가져오기 | [진단 및 데이터 유틸리티](#진단-및-데이터-유틸리티) |
+| `review` | `.review.md`를 자체 완결형 HTML로 렌더링해 브라우저에서 열기 | [진단 및 데이터 유틸리티](#진단-및-데이터-유틸리티) |
+| `feedback` | 계정 및 OS/CLI 진단 정보와 함께 제품 피드백 전송 | [진단 및 데이터 유틸리티](#진단-및-데이터-유틸리티) |
+| `session` | 세션 생성, 채팅, 취소, 목록, 관찰, 기록, 보관, 인박스 전달 | [CLI: 세션, 프로젝트 및 Git](/ko/docs/cli-sessions#lody-session) |
+| `project` | 로컬 프로젝트 등록, 목록 조회, 삭제 (또는 워크스페이스 카탈로그 탐색) | [CLI: 세션, 프로젝트 및 Git](/ko/docs/cli-sessions#lody-project) |
+| `machine` | 워크스페이스 머신 목록 조회 또는 로컬 머신 ID 복구 | [CLI: 세션, 프로젝트 및 Git](/ko/docs/cli-sessions#lody-machine) |
+| `github` | 워크스페이스에 연결된 GitHub 저장소 목록 조회 | [CLI: 세션, 프로젝트 및 Git](/ko/docs/cli-sessions#lody-github) |
+| `git-host` | 머신별 GitLab 호스트 탐색, 추가, 테스트, 제거 | [CLI: 세션, 프로젝트 및 Git](/ko/docs/cli-sessions#lody-git-host) |
+| `git-identity` | 워크스페이스별 Git 작성자/커미터 신원 조회 또는 설정 | [CLI: 세션, 프로젝트 및 Git](/ko/docs/cli-sessions#lody-git-identity) |
+| `agent-config` | AI 프로바이더 관리, 기능 새로고침, Magpie 가져오기 | [CLI: 에이전트, MCP, Today 및 자동화](/ko/docs/cli-automation#lody-agent-config) |
+| `agent-role` | 에이전트 역할 목록, 상세 조회, 생성/수정 제안 | [CLI: 에이전트, MCP, Today 및 자동화](/ko/docs/cli-automation#lody-agent-role) |
+| `mcp` | 공식 카탈로그 조회, MCP 서버 관리, OAuth/토큰 인증 | [CLI: 에이전트, MCP, Today 및 자동화](/ko/docs/cli-automation#lody-mcp) |
+| `dsh` | 로컬 프로바이더 프로필 안의 DeepSeek Harness 플러그인 관리 | [CLI: 에이전트, MCP, Today 및 자동화](/ko/docs/cli-automation#lody-dsh) |
+| `today` | Today 노트 읽기, 검색, 추가, 편집, 표 셀, 이미지, 내보내기, 열기 | [CLI: 에이전트, MCP, Today 및 자동화](/ko/docs/cli-automation#lody-today) |
+| `schedule` | 예약 작업 목록, 생성, 편집, 일시 중지, 재개, 실행, 삭제 | [CLI: 에이전트, MCP, Today 및 자동화](/ko/docs/cli-automation#lody-schedule) |
+| `automation` | JS 조건 대기 등록, 모니터링 명령 실행, 활동 로그 조회 | [CLI: 에이전트, MCP, Today 및 자동화](/ko/docs/cli-automation#lody-automation) |
+| `operation` | 이 머신이 소유한 조율된 다중 세션 작업 목록 조회 | [CLI: 에이전트, MCP, Today 및 자동화](/ko/docs/cli-automation#lody-operation) |
+
+## 핵심 인증 및 포그라운드 런타임
+
+```bash
+lody login                         # 대화형 브라우저 디바이스 인증
+lody login --auth <cli-token>      # 헤드리스 로그인 (CI, SSH, 컨테이너)
+lody start --auth <cli-token>      # 로그인과 포그라운드 런타임 실행을 한 번에 수행
+lody logout                        # 이 머신의 로컬 자격 증명 삭제
+```
+
+- 헤드리스 CLI 토큰은 **Settings → Account → CLI Token**에서 발급합니다(한 번만 표시되며, 취소하면 해당 토큰을 쓰는 모든 CLI가 즉시 비활성화됨). 기본 호스트 이름 대신 쓰려면 `--machine-name <name>`을 전달하세요.
+- 로컬에서 실행되는 명령(`session create`, `session chat`, `session cancel`, `agent-config refresh-capabilities`)은 `lody daemon start` 또는 포그라운드 `lody start`가 실행 중이어야 합니다.
+- **사용 데이터 공유 제어:** 클라우드 CLI 사용량 텔레메트리는 계정 수준의 **Settings → About → Share app usage data** 설정을 따릅니다. 로컬 강제 차단으로 환경 변수에 `LODY_DISABLE_USAGE_SHARING=1` 또는 `DO_NOT_TRACK=1`을 설정할 수 있습니다. 자격 증명, URL, 경로, 저장소/브랜치 이름, 명령 인자는 절대 업로드되지 않습니다.
+
+## 데몬 모드
+
+`lody daemon`은 터미널을 열어 두지 않아도 데스크톱·웹·모바일 클라이언트가 이 머신에 연결할 수 있도록 Lody를 백그라운드에서 상시 실행합니다. 백그라운드로 분리하기 전에 `daemon start`는 연결과 인증을 확인합니다(헤드리스 호스트에서는 `--auth <token>`, 사전 검사 생략은 `--skip-auth-check` 사용).
+
+| 하위 명령어 | 용도 |
+| --- | --- |
+| `lody daemon start` | 백그라운드 데몬 시작 (`--auth`, `--machine-name`, `--skip-auth-check`) |
+| `lody daemon stop` | 실행 중인 데몬을 정상 정리 후 중지 |
+| `lody daemon status` | 데몬 PID, 머신 ID, 연결 상태 표시 |
+| `lody daemon logs` | `~/.lody/logs`에서 최근 데몬 로그 출력 (`-n, --lines <count>`, 기본 `50`) |
+| `lody daemon restart` | 저장된 시작 옵션을 재사용해 데몬 중지 후 재시작 |
+| `lody daemon install` | 독립형 바이너리를 관리형 서비스 항목으로 설치 (`--auth`, `--start`, `--autostart`, `--replace`, `--no-modify-path`) |
+| `lody daemon upgrade` | 관리형 데몬 업그레이드 대기 등록 (`--target-version`, `--channel`, `--immediate`, `--allow-channel-change`, `--allow-downgrade`) |
+| `lody daemon update-status` | 대기 중인 관리형 업그레이드 상태 확인 (`--request-id <id>`) |
+
+```bash
+lody daemon start
+lody daemon status
+lody daemon logs --lines 100
+lody daemon restart
+lody daemon stop
+```
+
+## 업그레이드 및 제거
+
+### `lody upgrade`
+
+CLI를 제자리에서 업그레이드하고 실행 중인 데몬을 새 릴리스로 전환합니다(macOS/Linux 독립형 데몬은 다운로드·검증 후 진행 중인 작업이 끝나면 전환하며 비정상 기동 시 자동 롤백합니다. Windows 독립형 설치는 `install.ps1`을 다시 실행하세요).
+
+```bash
+lody upgrade                                           # 현재 채널의 최신 버전
+lody upgrade --immediate                               # 실행 중인 작업 종료를 기다리지 않고 즉시 전환
+lody upgrade --no-daemon                               # CLI 바이너리만 업그레이드
+lody upgrade --channel nightly --allow-channel-change  # npm 설치 채널 전환
+lody upgrade --target-version 1.2.3 --allow-downgrade  # 특정 이전 버전 설치
+```
+
+### `lody uninstall`
+
+데몬을 중지하고 자동 실행 서비스, 번들 런타임, `lody` 명령 심, PATH 추가 항목, 로컬 로그인을 제거하되 기본적으로 **로그, 로컬 동기화 캐시, 워크트리는 보존**합니다.
+
+```bash
+lody uninstall                        # 대화형; 로컬 데이터 유지
+lody uninstall --remove-from-account  # 계정에서 머신 접근 권한도 취소·제거
+lody uninstall --purge                # 대화형 전용; 모든 Lody 데이터와 키 삭제
+```
+
+비대화형 터미널에서는 `--yes`가 필요하며 `--purge`는 거부됩니다. npm 전역 설치는 `npm uninstall -g lody`로 제거하세요.
+
+## 데스크톱 앱 명령어
+
+| 명령어 | 용도 |
+| --- | --- |
+| `lody app [path]` | `path`가 선택된 새 채팅으로 Lody 데스크톱 열기 (필요 시 로컬 프로젝트 자동 등록) |
+| `lody app reset-cache` | 다음 데스크톱 실행 시 로컬 캐시 초기화 예약 (로그인과 초안 유지; 24시간 후 만료) |
+
+```bash
+lody app .                    # 현재 저장소를 Lody 데스크톱에서 열기
+lody app reset-cache          # 로그인을 유지한 채 멈춘 창 복구
+lody app reset-cache --hard   # 로컬 환경 설정 삭제 및 로그아웃까지 함께 수행
+lody app reset-cache --cancel # 재실행 전 예약된 초기화 취소
+```
+
+## 워크스페이스 명령어
+
+| 명령어 | 용도 |
+| --- | --- |
+| `lody workspace list` | 접근 가능한 워크스페이스 목록 (`ID`, `Name`, `Slug`; `*`가 기본값) |
+| `lody workspace use [idOrSlug]` | 기본 CLI 워크스페이스 설정, 조회 또는 해제 (`--clear`) |
+| `lody workspace members` | 워크스페이스 멤버 목록 조회 (`lody today --member`에 유용) |
+| `lody workspace export --out <file>` | 다시 가져올 수 있는 워크스페이스 번들 내보내기 (Owner/Admin 전용; `--offline` 지원) |
+| `lody workspace import <file>` | 워크스페이스 번들을 워크스페이스에 병합 (`--dry-run`, `--yes`) |
+
+```bash
+lody workspace list
+lody workspace use my-team
+lody workspace members --workspace my-team
+lody workspace export --workspace my-team --out ./backup.lody-bundle
+lody workspace import ./backup.lody-bundle --workspace my-team --dry-run
+```
+
+## 프로젝트 및 Git 명령어
+
+세션 실행, 로컬 프로젝트 등록, 머신 페어링/ID 복구, GitHub 저장소 목록, 머신별 GitLab 호스트, Git 커밋 신원은 [CLI: 세션, 프로젝트 및 Git](/ko/docs/cli-sessions)에서 다룹니다.
+
+## 진단 및 데이터 유틸리티
+
+| 명령어 | 사용법 및 주요 플래그 |
+| --- | --- |
+| **`lody doctor`** | 런타임 상태 진단 또는 동기화 로그 분석·내보내기: `lody doctor --sync-log [--date YYYY-MM-DD \| --file <path>] [--stream <id>] [--top 10] [--export out.jsonl.zst] [--json]` |
+| **`lody sync`** | 워크스페이스 데이터를 로컬 캐시로 동기화: `lody sync [--workspace <id> \| --all-workspace] [--json \| --jsonl]` |
+| **`lody export`** | 사용자용 세션 대화 기록 및 Today 노트를 Markdown/파일로 내보내기: `lody export [outputDir] [--workspace <id> \| --all-workspace] [--no-images] [--no-today] [--offline]` |
+| **`lody migrate`** | 동결된 로컬 OSS 스냅샷을 기존 클라우드 워크스페이스로 가져오기 *(클라우드 CLI 전용)*: `lody migrate --from-oss [--source ~/.lody-oss] --workspace <id> [--yes]` |
+| **`lody review`** | `.review.md`를 독립형 HTML로 렌더링해 브라우저에서 열기: `lody review [file] [-r/--repo <dir>] [-o/--output <html>] [--no-open]` (작성 프롬프트 출력은 `lody review prompt`) |
+| **`lody feedback`** | 계정 및 기본 CLI/OS 진단 정보와 함께 제품 피드백 전송: `lody feedback "message"` 또는 `echo "..." \| lody feedback --stdin` |
+
+## 다음 단계
+
+<Cards>
+  <Card href="/ko/docs/cli-sessions" title="CLI: 세션, 프로젝트 및 Git">
+    `session`, `project`, `machine`, `github`, `git-host`, `git-identity` 전체 레퍼런스입니다.
+  </Card>
+  <Card href="/ko/docs/cli-automation" title="CLI: 에이전트, MCP, Today 및 자동화">
+    `agent-config`, `agent-role`, `mcp`, `today`, `schedule`, `automation`, `dsh`, `operation` 전체 레퍼런스입니다.
+  </Card>
+  <Card href="/ko/docs/lody-skills" title="Lody Skills (lody-cli)">
+    공식 `lody-cli` 스킬을 설치해 외부 에이전트와 봇이 안전하게 Lody 작업을 위임·추적하도록 구성합니다.
+  </Card>
+  <Card href="/ko/docs/machines" title="머신 및 연결">
+    로컬 데몬, 원격 Linux 서버, 공유 머신이 함께 작동하는 방식을 이해합니다.
+  </Card>
+</Cards>

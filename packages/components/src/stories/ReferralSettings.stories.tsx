@@ -7,6 +7,12 @@ import {
   ReferralSettingsView,
 } from '../components/settings/referral-settings-pure';
 import { settingContainerClass } from '../components/settings';
+import referrerAvatar from './site-workspace/cat.webp';
+
+const storyAvatarUrl = () =>
+  typeof window === 'undefined'
+    ? 'https://example.com/avatar.png'
+    : new URL(referrerAvatar, window.location.href).href;
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = Date.UTC(2026, 9, 21);
@@ -123,11 +129,46 @@ export const DetailsLoading: DialogStory = {
 };
 
 export const OfferNoticeYearly: StoryObj<typeof ReferralOfferNotice> = {
-  render: () => <ReferralOfferNotice interval="year" regularCents={9600} onRemove={fn()} />,
+  render: () => (
+    <ReferralOfferNotice
+      interval="year"
+      regularCents={9600}
+      offer={{
+        kind: 'eligible',
+        referrer: { avatarUrl: storyAvatarUrl(), maskedEmail: 'a***@lody.ai' },
+        onRemove: fn(),
+      }}
+    />
+  ),
 };
 
 export const OfferNoticeMonthlyBound: StoryObj<typeof ReferralOfferNotice> = {
-  render: () => <ReferralOfferNotice interval="month" regularCents={1000} />,
+  render: () => (
+    <ReferralOfferNotice
+      interval="month"
+      regularCents={1000}
+      offer={{
+        kind: 'bound',
+        ignoredDifferentCode: true,
+        referrer: { avatarUrl: null, maskedEmail: 'l***@very-long-company-domain.example.com' },
+      }}
+    />
+  ),
+};
+
+export const OfferNoticeAvatarIconFallback: StoryObj<typeof ReferralOfferNotice> = {
+  render: () => (
+    <ReferralOfferNotice
+      interval="year"
+      regularCents={9600}
+      offer={{
+        kind: 'status',
+        bound: true,
+        status: 'expired',
+        referrer: { avatarUrl: null, maskedEmail: null },
+      }}
+    />
+  ),
 };
 
 const campaignPolicy = {
@@ -139,14 +180,23 @@ const campaignPolicy = {
 };
 export const Campaign: Story = { args: { overview: { ...overview, policy: campaignPolicy } } };
 export const CampaignAnnualCheckout: StoryObj<typeof ReferralOfferNotice> = {
-  render: () => <ReferralOfferNotice interval="year" regularCents={9600} policy={campaignPolicy} />,
+  render: () => (
+    <ReferralOfferNotice
+      interval="year"
+      regularCents={9600}
+      offer={{ kind: 'bound', policy: campaignPolicy }}
+    />
+  ),
 };
 export const RetainedCampaignCheckout: StoryObj<typeof ReferralOfferNotice> = {
   render: () => (
     <ReferralOfferNotice
       interval="year"
       regularCents={9600}
-      retained={{ policy: campaignPolicy, expiresAt: campaignPolicy.endsAt + 31 * 60000 }}
+      offer={{
+        kind: 'bound',
+        retained: { policy: campaignPolicy, expiresAt: campaignPolicy.endsAt + 31 * 60000 },
+      }}
     />
   ),
 };

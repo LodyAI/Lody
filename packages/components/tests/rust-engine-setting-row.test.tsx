@@ -12,13 +12,11 @@ import { TestCloudPlatformProvider } from './test-platform';
 interface CutoverView {
   enabled: boolean;
   source: 'environment' | 'setting' | 'default';
-  modules: Record<string, boolean>;
   channel: string;
   setting: boolean | null;
   settingAvailable: boolean;
   nextSource: 'environment' | 'setting' | 'default';
   nextEnabled: boolean;
-  nextModules: Record<string, boolean>;
   restartRequired: boolean;
 }
 
@@ -52,33 +50,18 @@ vi.mock('@tanstack/react-router', () => ({
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
-const ALL_MODULES = {
-  workspaceMeta: true,
-  roostSessions: true,
-  todayBridge: true,
-  e2eeRuntime: true,
-};
-const NO_MODULES = {
-  workspaceMeta: false,
-  roostSessions: false,
-  todayBridge: false,
-  e2eeRuntime: false,
-};
-
 const nightlyOff: CutoverView = {
   enabled: false,
   source: 'default',
-  modules: NO_MODULES,
   channel: 'nightly',
   setting: null,
   settingAvailable: true,
   nextSource: 'default',
   nextEnabled: false,
-  nextModules: NO_MODULES,
   restartRequired: false,
 };
 
-const LABEL = 'Lody Rust Engine (experimental)';
+const LABEL = 'Use Rust engine (experimental)';
 
 describe('the Lody Rust Engine setting in Beta features', () => {
   let container: HTMLDivElement;
@@ -149,15 +132,13 @@ describe('the Lody Rust Engine setting in Beta features', () => {
     expect(toggle()).toBeNull();
   });
 
-  it('warns that encrypted workspaces are unsupported on the Rust engine and nothing carries over', async () => {
+  it('says which encrypted workspaces open on the Rust engine and what is not available yet', async () => {
     ipc.view = nightlyOff;
     await mount();
     const text = container.textContent ?? '';
+    expect(text).toContain('local-only workspaces do not.');
     expect(text).toContain(
-      'Encrypted (E2EE) workspaces are not supported yet and cannot be opened while it is on.'
-    );
-    expect(text).toContain(
-      'Workspaces and keys from the other mode do not carry over in either direction.'
+      'Existing encrypted workspaces open after pairing this computer again or restoring from recovery.'
     );
     expect(text).toContain('Changes apply after Lody restarts.');
   });
@@ -169,15 +150,13 @@ describe('the Lody Rust Engine setting in Beta features', () => {
       setting: true,
       nextSource: 'setting',
       nextEnabled: true,
-      nextModules: ALL_MODULES,
       restartRequired: true,
     });
     await mount();
     expect(button('Restart now')).toBeUndefined();
 
     await act(async () => toggle()?.click());
-    // One switch turns on every cutover module, whatever an earlier partial choice left on disk.
-    expect(ipc.setEnabled).toHaveBeenCalledWith({ enabled: true, modules: ALL_MODULES });
+    expect(ipc.setEnabled).toHaveBeenCalledWith(true);
     expect(toggle()?.getAttribute('aria-checked')).toBe('true');
     expect(container.textContent).toContain('Restart Lody to apply this change.');
 
@@ -190,23 +169,20 @@ describe('the Lody Rust Engine setting in Beta features', () => {
       ...nightlyOff,
       enabled: true,
       source: 'setting',
-      modules: ALL_MODULES,
       setting: true,
       nextSource: 'setting',
       nextEnabled: true,
-      nextModules: ALL_MODULES,
     };
     ipc.setEnabled.mockResolvedValueOnce({
       ...ipc.view,
       setting: false,
       nextEnabled: false,
-      nextModules: NO_MODULES,
       restartRequired: true,
     });
     await mount();
     expect(toggle()?.getAttribute('aria-checked')).toBe('true');
     await act(async () => toggle()?.click());
-    expect(ipc.setEnabled).toHaveBeenCalledWith({ enabled: false, modules: ALL_MODULES });
+    expect(ipc.setEnabled).toHaveBeenCalledWith(false);
     expect(toggle()?.getAttribute('aria-checked')).toBe('false');
     expect(button('Restart now')).toBeDefined();
   });
@@ -216,10 +192,8 @@ describe('the Lody Rust Engine setting in Beta features', () => {
       ...nightlyOff,
       enabled: true,
       source: 'environment',
-      modules: ALL_MODULES,
       nextSource: 'environment',
       nextEnabled: true,
-      nextModules: ALL_MODULES,
     };
     await mount();
     expect(toggle()?.getAttribute('aria-checked')).toBe('true');

@@ -28,23 +28,30 @@ import { SorbetBridge, useHarnessMachine, useSorbetState } from './sorbet';
 import { useAtomValue } from 'jotai';
 import { getAllAgentConfigAtom, getAllProviderSetupsAtom } from '@/atoms/agents';
 import { deviceSetupStep, harness, isDeviceSetupDone, useHarness } from './store';
+import { HarnessToastHost } from './toast';
 import { shell } from './shell.styles';
 
 export type { HarnessPage } from './settings';
 
-export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
+export function Harness({
+  onFinish,
+  initialPage = 'providers',
+}: Pick<SetupProps, 'onFinish'> & { initialPage?: HarnessPage } = {}) {
   return (
     <SorbetBridge>
-      <HarnessSurface onFinish={onFinish} />
+      <HarnessSurface onFinish={onFinish} initialPage={initialPage} />
     </SorbetBridge>
   );
 }
 
-function HarnessSurface({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
+function HarnessSurface({
+  onFinish,
+  initialPage = 'providers',
+}: Pick<SetupProps, 'onFinish'> & { initialPage?: HarnessPage } = {}) {
   const state = useHarness();
   const sorbetState = useSorbetState();
   const { devices, isLoading: devicesLoading } = useHarnessDevices();
-  const [page, setPage] = useState<HarnessPage>('providers');
+  const [page, setPage] = useState<HarnessPage>(initialPage);
   const [setupOpen, setSetupOpen] = useState(false);
 
   const { machineId } = useHarnessMachine();
@@ -71,15 +78,16 @@ function HarnessSurface({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
   // browser / Web session against an already-configured machine enters Settings
   // directly once its connected credentials arrive.
   const [latchedWizardMachineId, setLatchedWizardMachineId] = useState<string | null>(null);
+  // Only enter the Setup wizard for an already-configured machine when the
+  // daemon affirmatively reports zero credentials (`status === 'ready'`). When
+  // the store RPC errors or the machine is unreadable/offline, stay in Settings
+  // so the honest error/read-only banner renders instead of restarting setup.
   const shouldStartWizard =
     !setupDone &&
     (setupStep > 0 ||
       hasPendingSetup ||
       !configured ||
-      (configured &&
-        sorbetState.status !== 'loading' &&
-        sorbetState.status !== 'no-agent' &&
-        !hasCredentials));
+      (configured && sorbetState.status === 'ready' && !hasCredentials));
 
   useEffect(() => {
     if (shouldStartWizard && machineId && latchedWizardMachineId !== machineId) {
@@ -92,11 +100,7 @@ function HarnessSurface({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
   const wizardActive =
     shouldStartWizard || (Boolean(machineId) && latchedWizardMachineId === machineId);
   const checkingExistingMachine =
-    !setupDone &&
-    !wizardActive &&
-    configured &&
-    !hasCredentials &&
-    (sorbetState.status === 'loading' || sorbetState.status === 'no-agent');
+    !setupDone && !wizardActive && configured && !hasCredentials && sorbetState.status !== 'ready';
   const alreadyReadyOnMachine = !setupDone && !wizardActive && configured && hasCredentials;
 
   useEffect(() => {
@@ -122,40 +126,42 @@ function HarnessSurface({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
   }, [stage, machineId]);
 
   return (
-    <div {...stylex.props(shell.surface)}>
-      {/*
-       * Which device the surface is scoped to is a page-level target, so it
-       * sits in the settings pane's own header beside the page title — not in
-       * the harness's tab row, where it competed with the pages.
-       */}
-      <SettingsPageActions>
-        {devices.length ? (
-          // Outside the harness surface, the switcher's menu uses the sheet's module-scoped tokens.
-          <div>
-            <DeviceSwitcher onManage={() => setPage('devices')} />
-          </div>
-        ) : null}
-      </SettingsPageActions>
+    <HarnessToastHost>
+      <div {...stylex.props(shell.surface)}>
+        {/*
+         * Which device the surface is scoped to is a page-level target, so it
+         * sits in the settings pane's own header beside the page title — not in
+         * the harness's tab row, where it competed with the pages.
+         */}
+        <SettingsPageActions>
+          {devices.length ? (
+            // Outside the harness surface, the switcher's menu uses the sheet's module-scoped tokens.
+            <div>
+              <DeviceSwitcher onManage={() => setPage('devices')} />
+            </div>
+          ) : null}
+        </SettingsPageActions>
 
-      <div {...stylex.props(shell.body)}>
-        {stage === 'setup' && setupOpen ? (
-          <SetupPage
-            onFinish={onFinish}
-            onSkip={() => {
-              setSetupOpen(false);
-            }}
-          />
-        ) : (
-          <Settings
-            stage={stage}
-            page={page}
-            onPage={setPage}
-            onResumeSetup={() => setSetupOpen(true)}
-            renderEmpty={() => <Empty />}
-          />
-        )}
+        <div {...stylex.props(shell.body)}>
+          {stage === 'setup' && setupOpen ? (
+            <SetupPage
+              onFinish={onFinish}
+              onSkip={() => {
+                setSetupOpen(false);
+              }}
+            />
+          ) : (
+            <Settings
+              stage={stage}
+              page={page}
+              onPage={setPage}
+              onResumeSetup={() => setSetupOpen(true)}
+              renderEmpty={() => <Empty />}
+            />
+          )}
+        </div>
       </div>
-    </div>
+    </HarnessToastHost>
   );
 }
 

@@ -34,9 +34,9 @@ Parent instructions apply. Background: [README.md](README.md).
 - Create tools resolve explicit Role ids from the catalog without mention authorization.
   Before accepting an Operation, freeze the Role target, Prompt prefix, revision and run
   config. Recovery uses the frozen canonical Prompt and dispatch config, never rereading
-  the Role. Roles may target any reachable Machine; Local
-  Projects default to child Sessions only for same-Machine Roles; a remote Role
-  defaults to the Local Project's linked GitHub repository only when the workspace enables it. `readDelegatedMachineAccess`
+  the Role. Roles may target any reachable Machine: managed remote Sessions
+  (`github`/`gitlab`) inherit their `workContext`; Local Projects default to child
+  Sessions only for same-Machine Roles, or a workspace-enabled linked GitHub repository remotely. `readDelegatedMachineAccess`
   requires access for both executing Machine owner and driving human (owned, or shared with
   shared project), never trusting synced `MachineMeta.ownerUserId`.
 - Operation identity comes only from active Host dispatch; reject absent runtime/userId.
@@ -121,8 +121,8 @@ Parent instructions apply. Background: [README.md](README.md).
   Machine RPC snapshot. Other Machines' Sessions use [transient reads](../lib/loro/AGENTS.md#opening-a-doc-pulls-its-stream);
   an unreadable Session degrades only its own item.
   Operation rules: [orchestration/AGENTS.md](../orchestration/AGENTS.md).
-- `session_history` pages through `SessionData.history.readVisiblePage`, never `getHistory()`:
-  `limit` counts displayable turns, the cursor is the raw position from the previous page, and
+- `session_history` pages through `pageVisibleTranscript`, never `getHistory()`:
+  `limit` counts displayable turns, the cursor is the raw position or opaque directory cursor from the previous page, and
   hidden/empty rows never shift it. A page reports `hasMore` from the underlying raw rows, so a
   scan budget never claims the history ended. Session mentions expand to
   `[@Title](lody://session/<id>?workspace=<id>)`; accept bare ids and legacy
@@ -151,5 +151,5 @@ Parent instructions apply. Background: [README.md](README.md).
   Role auto-Tab default when `standalone: true` or `parentConversationId` is set.
   `lody_session_manage` `set_parent` and `settle` run under `withMcpSessionManagementContext`,
   authorize target and parent/root before writing, and deduplicate batch ids after selector
-  resolution. Keep the native subagent guidance in `SESSION_CREATE_EFFECTS_GUIDANCE`.
-  Do not prompt Agents to settle finished sub-conversations ([details](README.md#hierarchy-standalone-creates-and-explicit-settle)).
+  resolution. Keep the native subagent and explicit-request-only `settle` guidance in MCP
+  instructions and `lody_session_manage` help ([details](README.md#hierarchy-standalone-creates-and-explicit-settle)).

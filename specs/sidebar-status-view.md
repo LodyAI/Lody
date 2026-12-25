@@ -28,11 +28,10 @@ and what can wait or has settled.
      reorder Focus rows via pointer drag-and-drop (reusing Pinned's drag
      interaction and settle animation). A newly created conversation is
      written an `orderKey` below every existing key so it opens at the top
-     of Focus; a conversation opened by another conversation (or a child
-     Tab) gets no key at creation, renders nested under its opener, and
-     never reorders that opener row. Conversations without an `orderKey`
-     sort after keyed rows by stable ascending `session.id` so ordinary new
-     replies never cause them to jump. Keyboard reordering is out of scope.
+     of Focus; a sub-conversation (or a child Tab) gets no key at creation and
+     never reorders its parent's row. Conversations without an `orderKey`, their own
+     or their parent's, sort after keyed rows by stable ascending `session.id` so
+     ordinary new replies never cause them to jump. Keyboard reordering is out of scope.
   2. **Later** (`稍后`): Collapsed by default (showing its count). Contains
      conversations with `snoozedUntil > now`. Sorted by `snoozedUntil`
      ascending (soonest wake-up first) when expanded. Each row displays a
@@ -57,23 +56,40 @@ and what can wait or has settled.
   display only: it changes no tier, writes nothing, and any status mark
   (waiting, working, failed, unread) replaces it. It shows in every organize
   mode.
-- **Logical child sessions (`parentConversationId` / `openedBySessionId`)**: Each
-  conversation is classified into its own Status tier based on its own metadata.
-  Hierarchy uses one parent rule on every surface and in write planning:
-  `parentConversationId` when set, none when it is `null` (explicitly
-  standalone), otherwise `openedBySessionId`, with the recorded
-  `openedByRootSessionId` standing in only while that opener is unknown. A Tab
-  stands for the conversation that owns it, and an archived ancestor is passed
-  over for its own parent. When parent
-  `A` and child `B` are in the same Status tier, `B` renders indented under `A`
-  (capped at one visual indent level). Acting on `B` (Later, Settle, Move to
-  Focus) updates only `B`; when `A` and `B` are in different tiers they appear
-  independently in their own tiers, and returning to the same tier restores the
-  indentation. Each row's menu reflects the tier it is rendered in, and root rows
-  offer **Set/Change parent conversation…** and **Detach as standalone**. When an
-  opener row is manually collapsed, its trailing status mark aggregates the
-  highest-priority status of its hidden children (`Waiting > Working > Failed > Unread`),
-  putting counts in the hover title and screen-reader label.
+
+### Sub-conversations
+
+A parent and the conversations under it are one unit of work, so the parent alone
+decides where they are listed. The place is derived when the list is computed and
+never stored on the sub-conversation; Later, pin and section values an earlier
+version stored on one no longer place it.
+
+- A sub-conversation is listed under its parent (one visual indent level) in
+  whatever place the parent has: Focus, Later, Pinned or a named section.
+- **Settled is the exception, on either side.** A settled sub-conversation is in
+  Settled while its parent stays where it is. The desktop sidebar lists it there
+  under a dimmed placeholder of that parent, so it still reads as the parent's. The
+  placeholder is not a conversation of the section: it is not counted, archived or
+  reached by keyboard navigation, shows the real conversation's info card on hover with a line
+  saying it is not settled, and opens the real conversation. Phones keep such siblings together without a placeholder. When the parent is settled and the
+  sub-conversation is not, the sub-conversation is an ordinary Focus row. Until it
+  is given an order of its own it sorts where its parent stood.
+- **An approval request is never hidden by Later.** When the parent is in Later and
+  the sub-conversation waits for permission, that row stands in Focus until it is
+  answered, then returns.
+- A sub-conversation placed by its parent offers Settle but no Later, Pin, section
+  or reordering. **Detach as standalone** gives it a place of its own. A settled one
+  offers Move to Focus, which returns it to its parent.
+- Every surface and write planning use one parent rule: `parentConversationId` when
+  set, none when it is `null` (explicitly standalone), otherwise
+  `openedBySessionId`, with the recorded `openedByRootSessionId` standing in only
+  while that opener is unknown. A Tab stands for the conversation that owns it, and
+  an archived ancestor is passed over for its own parent. A sub-conversation whose
+  parent is not in the list places itself.
+- Root rows offer **Set/Change parent conversation…** and **Detach as standalone**. A
+  collapsed parent's trailing status mark aggregates the highest-priority status of
+  its hidden children (`Waiting > Working > Failed > Unread`), with counts in the
+  hover title and screen-reader label.
 
 ### Settled in every organize mode
 
@@ -98,22 +114,18 @@ and what can wait or has settled.
   - **Settle** on every active row, or **Move to Focus**
     when in Settled.
 - In every grouping, desktop hover and phone swipe offer **Settle** on writable active rows, including Pinned and named sections. Only Settled offers the **Archive** shortcut. Archive remains available in the context menu.
-- Snoozing or settling a conversation only considers its visible opened
-  sub-conversations rendered in the same Status partition (e.g. when the
-  conversation is in Focus, only visible Focus sub-conversations; when it has
-  none in that partition, Settle or Later applies directly without popping a
-  confirmation modal). Moving a conversation back to Focus still asks across
-  all active opened sub-conversations — apply to this conversation only, or to
-  the whole opened-session tree. Contained Tabs follow their owner's bucket and
-  are never written separately, matching the sub-conversation summary the
-  Archive confirmation already shows. Dragging into Focus restores only the dropped row.
+- Settling a conversation that shows sub-conversations asks whether to settle them
+  too, because each settles on its own. Later and Move to Focus ask only about
+  settled sub-conversations; the others follow without a question or a write.
+  Contained Tabs follow their owner and are never written separately. Dragging into
+  Focus restores only the dropped row and what follows it.
 - Sending a message in a snoozed or settled conversation clears its
   `snoozedUntil` / `settledAt` state so it returns to Focus.
 - Dragging a row in Focus materializes real `orderKey`s for any expired-snooze
   rows at the top of Focus so the user's explicit drag placement always wins
   cleanly. Dragging a row from Later, Settled or the Pinned area (which unpins
   it) into Focus restores it at the dropped `orderKey`, and Move to Focus
-  restores it in place; its opened sub-conversations follow when included. Placement and
+  restores it in place. Placement and
   restore never consume a wake-up; only opening the conversation, sending in it
   or settling it does. A placed or restored row records `focusRestoredAt` and
   keeps an expired `snoozedUntil`, so it stays where it was put and stays unread
@@ -145,7 +157,7 @@ All three ship this; the design, its limits and what was verified are in the
   offers Settle in every active section and Archive in Settled. The menu offers **Set/Change parent conversation…** and **Detach as
   standalone** on root conversations; a folded parent row aggregates its hidden
   children's status (`Waiting > Working > Failed > Unread`) with counts in its
-  title and screen-reader label; and a nested row can be dragged on its own.
+  title and screen-reader label. A nested row cannot be dragged away from its parent.
   Outside the Status grouping, rows other than the Settled section's keep their
   swipe actions only.
 - The native clients' previous status grouping (Needs you, Running, Finished, Pull
@@ -197,8 +209,7 @@ All three ship this; the design, its limits and what was verified are in the
 - Drag-to-reparent sidebar gestures (parent changes use menus and the searchable picker dialog in this phase).
 - Per-user private Focus ordering or per-session LoroDoc scratch pads / Today
   outliner (tracked for a later experimental phase).
-- Encrypted workspaces on the native iOS and Android clients, which do not open
-  encrypted workspaces at all yet. The phone WebView supports them.
+- Encrypted workspaces on the native iOS and Android clients. The phone WebView supports them.
 - Live session presence on the native clients.
 
 ## Evidence
@@ -231,7 +242,7 @@ Implementation:
   shared runtime and lists in the `apps/mobile/ios` and `apps/mobile/android`
   submodules.
 
-Executed validation: the golden vectors (13 layout and 39 command cases) in
+Executed validation: the golden vectors (16 layout and 49 command cases) in
 `packages/shared/tests/status-view.test.ts` and against the desktop and phone
 adapters in `packages/components` (the earlier 38 command cases also ran in the
 pinned iOS and Android runtime tests); the Storybook

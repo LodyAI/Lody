@@ -1,0 +1,116 @@
+---
+title: 从 Codex 或 Claude Code 过来
+description: 保留你原有的 Codex / Claude Code 订阅与 CLI 习惯，导入本地历史，马上获得多任务 Worktree 隔离、可视化 Diff 审阅与跨端控制。
+---
+
+# 从 Codex 或 Claude Code 过来
+
+<Callout type="info" title="一句话总结">
+原有的 Claude / OpenAI 订阅、API Key、MCP、Skills 和仓库配置全部保留。Lody 在你自己的机器上直接运行这些运行时，并在其上补齐了多任务 Worktree 隔离、逐轮 Diff 审阅、Browser 预览与多端实时同步。
+</Callout>
+
+## 哪些习惯与资产可以保留
+
+- **订阅与凭据：** 继续在本机使用你自己的 Claude 或 Codex 订阅（或自定义网关），无中转加价。
+- **代码仍在本地：** Agent 通过你电脑或服务器上的 Lody Daemon 本地执行，源码与环境都在你掌控中。
+- **随时与终端配合：** 你依然可以在终端照常运行 `claude` / `codex`；在任意仓库终端里输入 `lody app .` 即可直接用 Lody 桌面端打开当前目录，并可导入原有 CLI 历史会话。
+- **仓库指令与 Skills：** `CLAUDE.md`、`AGENTS.md` 以及 `.agents/skills`、`.claude/skills`、`.codex/skills` 会自动生效。
+
+## 概念对照：终端 CLI → Lody
+
+| 你现在在 CLI 里的做法 | 在 Lody 里对应的方式 |
+| --- | --- |
+| 开一个终端跑 `claude` / `codex` | 启动一个[会话（Session）](/zh/docs/session)（或在仓库目录执行 `lody app .`） |
+| 开 2–3 个终端怕互相覆盖文件 | GitHub 和 GitLab 会话自动分配独立[工作树（Worktree）](/zh/docs/worktrees)与分支；本地项目需勾选 **Worktree** |
+| 翻终端滚动条查改了哪些代码 | 逐轮查看结构化[代码差异与行评论](/zh/docs/diff-viewer) |
+| 给同事截屏或发聊天记录 | 直接[把活会话交接给同事](/zh/docs/session-handoff)，对方接着同一工作树继续 |
+| 反复切模型、权限或粘贴常用 Prompt | 用 [`/` Slash Command Hub](/zh/docs/slash-commands) 或保存为 [Agent 角色](/zh/docs/agent-roles) |
+| 守在工位等长任务或审批命令 | 在 [iOS / Android 移动端](/zh/docs/mobile)收到推送后审批、看 Diff 并追问 |
+
+## 直观感受一下差异
+
+每轮任务完成后，不必再从几百行终端日志里翻改动，Lody 会直接给出可点击的文件变更摘要与行级 Diff 审阅界面：
+
+<ConversationDiffPreview locale="zh" />
+
+## 6 步平滑迁移清单
+
+<Steps>
+<Step>
+
+### 1. 安装 Lody 桌面端（或开发机 CLI）
+
+按[快速开始](/zh/docs/quickstart)完成安装与登录，桌面端会自动启动内置本地 Daemon。
+
+</Step>
+<Step>
+
+### 2. 在 AI Providers 中接入 Claude Code / Codex
+
+前往 **设置 → AI Providers** 添加 **Claude Code** 或 **Codex**（两者均由 Lody 自动托管更新），完成登录并点击 **测试**。如需多账号隔离，也可创建多个独立账号 Profile。详见 [AI Providers](/zh/docs/ai-providers)。
+
+</Step>
+<Step>
+
+### 3. 添加项目并导入已有 CLI 历史
+
+在仓库目录运行 `lody app .`，或在 **设置 → 项目** 中添加本地目录。你可以把机器上已有的 Codex / Claude Code 本地对话记录同步进 Lody 继续推进。详见[本地项目：同步已有 Agent 历史](/zh/docs/local-project#同步已有-agent-历史)。
+
+具体示例见[如何在 Claude Code、Codex 与 Antigravity 之间切换](/zh/blog/guides/switch-claude-code-codex-antigravity/)。
+
+</Step>
+<Step>
+
+### 4. 用一个真实任务体验逐轮审阅
+
+对照[第一次会话](/zh/docs/first-session)体验运行中 **Steer** 引导、当轮 Diff 行评论以及 `/` 命令中心。
+
+</Step>
+<Step>
+
+### 5. 接入 GitHub 或 GitLab 解锁并行工作树
+
+连接 [GitHub](/zh/docs/github) 或 [GitLab](/zh/docs/gitlab) 后，每个任务自动独立开 Worktree、同步 PR/MR 与 CI 状态，并可开启 [Auto Delivery 自动交付](/zh/docs/automations)。
+
+</Step>
+<Step>
+
+### 6. 把高频组合沉淀为 Agent 角色
+
+把常用组合（如「Opus 代码审查」「Codex 快速修复」）存成 [Agent 角色](/zh/docs/agent-roles)，之后随时通过 `@角色` 一键调用。
+
+</Step>
+</Steps>
+
+## 什么时候继续用纯终端 CLI 更顺手
+
+- 一次性单行 Shell 管道处理（例如 `cat error.log | claude -p ...`）。
+- 临时登录、不想安装后台守护进程的极简 SSH 环境。
+
+## 常见问题
+
+### 用 Lody 会阉割 Claude Code 或 Codex 的原生能力吗？
+
+不会。Lody 直接维护 Claude Code 与 Codex 适配器，完整支持运行中 Steer、`AskUserQuestion`、Fast / Ultrafast 档位、后台任务、Goal 模式与上下文压缩状态展示。详见[高级会话能力](/zh/docs/claude-codex-capabilities)与[ACP 能力支持矩阵](/zh/docs/acp-feature-support)。
+
+### 可以在同一个工作区里混用多个 Agent 吗？
+
+可以。你可以同时并行运行 Claude Code、Codex、Antigravity、Kimi Code、Pi、DeepSeek Harness 等运行时，甚至可以在同一条会话中途原地切换 Agent 并自动交接上下文。
+
+### 安装 Lody 会影响我原来的 `claude` / `codex` 命令吗？
+
+不会。Lody 的托管运行时与工作树都隔离存放在 `~/.lody/` 下，不会覆盖你原有的全局命令或本地仓库目录。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/quickstart" title="快速开始">
+    3 分钟完成安装与首个 Provider 配置。
+  </Card>
+  <Card href="/zh/docs/ai-providers" title="AI Providers">
+    了解全部 11 个内置 Provider、多账号 Profile 与自定义 ACP。
+  </Card>
+  <Card href="/zh/docs/acp-feature-support" title="ACP 能力支持矩阵">
+    并排对比各内置 Provider 支持的标准与扩展能力。
+  </Card>
+</Cards>

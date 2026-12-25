@@ -236,3 +236,57 @@ fn is_antigravity_update_steps_call(update: &Value) -> bool {
         && update.get("title").and_then(Value::as_str) == Some(ANTIGRAVITY_UPDATE_STEPS_TOOL_TITLE)
         && extract_steps_value(update).is_some()
 }
+
+pub const ANTIGRAVITY_VERIFICATION_MESSAGE: &str =
+    "Verify your account to continue using Antigravity.";
+
+/// Recognizes Antigravity's inline account-verification banner chunk so the
+/// turn fails as `AuthRequired` instead of saving provider error copy as
+/// assistant text. Matches TS `v1-provider-quirks.ts:141-164`.
+pub fn read_verification_error(update: &Value) -> Option<&'static str> {
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
+        return None;
+    }
+    let content = update.get("content")?;
+    if content.get("type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    let text = content.get("text").and_then(Value::as_str)?.trim();
+    let after_warn = text.strip_prefix('⚠')?;
+    let after_vs = after_warn.strip_prefix('\u{FE0F}').unwrap_or(after_warn);
+    let body = after_vs.trim_start();
+    let is_match = body.eq_ignore_ascii_case("verification required")
+        || body.eq_ignore_ascii_case("verify your account to continue")
+        || body.eq_ignore_ascii_case("verify your account to continue.")
+        || body.eq_ignore_ascii_case("verify your account to continue using antigravity")
+        || body.eq_ignore_ascii_case("verify your account to continue using antigravity.");
+    is_match.then_some(ANTIGRAVITY_VERIFICATION_MESSAGE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_antigravity_verification_banners_without_matching_normal_text() {
+        for text in [
+            "\n⚠ Verification Required\n",
+            "  ⚠️  Verify your account to continue using Antigravity.  ",
+            "⚠ verify your account to continue",
+        ] {
+            let chunk = json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": text }
+            });
+            assert_eq!(
+                read_verification_error(&chunk),
+                Some(ANTIGRAVITY_VERIFICATION_MESSAGE)
+            );
+        }
+        let normal = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "⚠ Verification Required at https://example.com" }
+        });
+        assert_eq!(read_verification_error(&normal), None);
+    }
+}

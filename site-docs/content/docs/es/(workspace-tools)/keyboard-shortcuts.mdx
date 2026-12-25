@@ -1,0 +1,80 @@
+---
+title: "Atajos de teclado y Paleta de comandos"
+description: "Hoja de referencia interactiva de los atajos de teclado de Lody para macOS, Windows y Linux, incluida la Paleta de comandos, saltos de sesión en la barra lateral, navegación de pestañas, historial del compositor y atajos globales de escritorio."
+---
+
+# Atajos de teclado y Paleta de comandos
+
+Navega entre sesiones, pestañas, paneles y ajustes sin apartar las manos del teclado. Filtra por categoría o alterna entre **macOS** y **Windows / Linux** en la referencia en vivo siguiente.
+
+<KeyboardShortcutsPreview locale="es" />
+
+## Paleta de comandos (`Cmd/Ctrl+K`)
+
+Pulsa `Cmd/Ctrl+K` o `Cmd/Ctrl+Shift+P` —o haz clic en **Buscar** en la barra lateral izquierda— para abrir la Paleta de comandos:
+
+- Busca todos los comandos disponibles en la pantalla actual y muestra su atajo activo.
+- Salta directamente a sesiones por título, etiqueta de proyecto/repositorio o nombre de rama.
+- Admite navegación con `↑` / `↓`, `Enter` para ejecutar y `Escape` para cerrar.
+
+Para buscar texto de mensajes *dentro* de la conversación abierta actualmente en lugar de cambiar de sesión, pulsa `Cmd/Ctrl+F` en escritorio (`Cmd/Ctrl+Alt+F` en web).
+
+## Cambio de sesiones y pestañas
+
+En escritorio, los saltos entre sesiones de la barra lateral y el desplazamiento entre pestañas están separados intencionadamente:
+
+- **Saltar a sesiones visibles 1–9 de la barra lateral:** `Cmd/Ctrl+1` a `Cmd/Ctrl+9` saltan directamente a las **primeras 9 sesiones visibles de la barra lateral izquierda** a través de las secciones expandidas (`Cmd/Ctrl+9` selecciona la novena sesión visible, no la última pestaña). Solo en escritorio: los navegadores web reservan `Cmd/Ctrl+<dígito>` para pestañas del navegador.
+- **Avanzar o retroceder entre sesiones visibles:** `Cmd/Ctrl+Shift+[` (anterior) y `Cmd/Ctrl+Shift+]` (siguiente) en escritorio.
+- **Cambiar de pestaña dentro de la sesión actual:** `Cmd/Ctrl+Shift+,` (pestaña anterior) y `Cmd/Ctrl+Shift+.` (pestaña siguiente) en escritorio.
+- **Abrir una pestaña nueva:** `Alt+N` (además de `Cmd/Ctrl+T` en escritorio). Cuando la terminal integrada tiene el foco, `Alt+N` abre en su lugar una nueva pestaña de terminal.
+
+## Recuperar mensajes enviados
+
+Con el compositor **vacío**, pulsa `↑` para recuperar el último mensaje que enviaste en esa conversación. Sigue pulsando `↑` para retroceder más y `↓` para avanzar (pulsar `↓` más allá de la entrada más reciente vuelve a limpiar el compositor).
+
+- Recupera únicamente el texto del mensaje (no adjuntos ni comentarios citados).
+- Escribir, pulsar `←` / `→` o hacer clic dentro del borrador vuelve a la edición normal. Cuando el compositor ya contiene texto, `↑` y `↓` mueven el cursor como de costumbre.
+
+## Personalizar atajos y alternadores sin asignar
+
+<SettingsSpotlightPreview locale="es" target="shortcuts" />
+
+Abre **Configuración → Preferencias → Atajos de teclado** para inspeccionar y personalizar combinaciones:
+
+- Reasigna cualquier comando, borra una combinación o restablece todos los atajos de la aplicación a sus valores predeterminados.
+- Los conflictos se detectan y rechazan antes de guardar.
+- Las personalizaciones se guardan **por dispositivo** y no se sincronizan entre máquinas. Algunas combinaciones reservadas por el navegador (como `Cmd/Ctrl+N`, `Cmd/Ctrl+T` y `Cmd/Ctrl+W`) no pueden interceptarse en la app web.
+
+### Alternadores reasignables sin atajo inicial
+
+Mientras **Alternar modo de agente** viene asignado a `Shift+Tab` dentro del compositor, otros cuatro alternadores llegan **sin asignar por defecto** para que les asignes tus propios atajos en **Configuración → Preferencias → Atajos de teclado**:
+
+- **Cambiar proveedor ACP (Cycle ACP Provider)**
+- **Alternar modelo (Cycle Model)**
+- **Alternar esfuerzo de pensamiento (Cycle Thinking Effort)**
+- **Alternar tema (Cycle Theme)**
+
+## Atajos globales de escritorio
+
+La app de escritorio registra dos atajos a nivel de sistema operativo que funcionan incluso cuando Lody está en segundo plano. Gestiónalos en la sección **Atajos globales** de **Configuración → Preferencias → Atajos de teclado**:
+
+| Acción global | macOS | Windows / Linux | Qué hace |
+| --- | --- | --- | --- |
+| **Traer Lody al frente** | `⌘⇧L` | `Ctrl+Shift+L` | Enfoca y eleva la ventana principal de Lody Desktop desde cualquier lugar. |
+| **Alternar ventana de Today** | `⌥⇧N` | `Alt+Shift+N` | Muestra u oculta la ventana independiente de [Today](/es/docs/today-notes). |
+
+Los atajos globales deben incluir `Command`, `Control` o `Alt`. Si tu sistema operativo u otra aplicación ya ocupa una combinación, Lody mantiene la asignación anterior e informa del conflicto.
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/slash-commands" title="Centro de comandos /">
+    Cambia modelos, roles, permisos y ejecuta acciones de sesión desde el menú de teclado del compositor.
+  </Card>
+  <Card href="/es/docs/today-notes" title="Today">
+    Captura planes diarios en la ventana independiente de Today y convierte viñetas en sesiones.
+  </Card>
+  <Card href="/es/docs/terminal" title="Terminal integrada">
+    Alterna pestañas de terminal de escritorio con Ctrl+` o Cmd/Ctrl+J.
+  </Card>
+</Cards>

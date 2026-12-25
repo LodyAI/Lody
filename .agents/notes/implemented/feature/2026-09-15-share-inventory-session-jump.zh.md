@@ -21,4 +21,4 @@ Translation: current
 
 `packages/components/tests/share-management-setting.test.tsx` 覆盖两种状态：来源会话未知时该操作不存在；点击时关闭设置弹窗并使用解析出的工作区 slug 跳转到会话路由。该用例 mock 了路由器，因此它证明的是发起了预期的跳转，而不是目标路由能够渲染。栏目顺序没有测试，它只是 `settings-tabs.tsx` 中一个静态数组位置。
 
-相关：[静态会话分享](../../proposed/architecture/2026-09-12-static-session-sharing.md)、[会话标题栏的分享控件](2026-09-14-session-header-share-control.zh.md)。
+相关：[静态会话分享](../architecture/2026-09-12-static-session-sharing.md)、[会话标题栏的分享控件](2026-09-14-session-header-share-control.zh.md)。

@@ -33,7 +33,7 @@ StyleX rules must land in the initial renderer stylesheet: `index` for Web and
   range, not digits in a box**: the root clamps and returns `number | null`, and
   its input states the `aria-invalid` Base UI omits. A secret's shell is the
   input's own `render`, so `Field.Root` reaches the eye too; `Field.Item`
-  orphans the label.
+  orphans the label. A `Slider` lands only on its `stops`; pair it with an exact field.
 - A trigger reads `field` and the list it opens reads `popup`: different rungs,
   and the list's vocabulary is a menu's, not an input's. `src/popup/surface.ts`
   holds what floating parts share, as `src/field/well.ts` does for controls and
@@ -131,3 +131,4 @@ StyleX rules must land in the initial renderer stylesheet: `index` for Web and
   never reveal a bar on container hover.
 - Document listeners (`focus-modality`, `scrollbar-presence`) and `popup-container`
   helpers stay cross-realm safe (`src/dom/realm.ts`, no bare `instanceof`).
+- `site-docs` renders `@lody/ui` under SSR; keep module scope and initial renders browser-free.

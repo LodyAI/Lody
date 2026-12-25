@@ -1,4 +1,5 @@
 use super::*;
+use crate::e2ee_sorbet::{DeviceKeys, derive_keys};
 use lody_app::ApplicationService as _;
 use lody_ports::{
     AcpInboundEvent, AcpPromptBlock, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort,
@@ -69,9 +70,6 @@ impl RecordingInbox {
 }
 
 impl InboxStorePort for RecordingInbox {
-    fn store_name(&self) -> &'static str {
-        self.inner.store_name()
-    }
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
         self.inner.admit_turn(input)
     }
@@ -290,6 +288,85 @@ impl AcpLauncherPort for RecordingAcpLauncher {
     }
 }
 
+const TEST_GENESIS: [u8; 32] = [0x47; 32];
+const TEST_LEDGER_HEAD: [u8; 32] = [0x48; 32];
+const TEST_OWNER_MEMBERSHIP: [u8; 16] = [0x49; 16];
+
+/// The keys of the machine the daemon under test runs on.
+fn machine_keys() -> DeviceKeys {
+    derive_keys(0x0B)
+}
+
+fn ledger_device(
+    keys: &DeviceKeys,
+    membership: [u8; 16],
+    is_owner: bool,
+) -> lody_runtime::E2eeLedgerDeviceRecord {
+    lody_runtime::E2eeLedgerDeviceRecord {
+        device_id: keys.device_id,
+        membership_id: hex::encode(membership),
+        user_id: UserId(format!("u-{}", membership[0])),
+        is_owner,
+        is_recovery: false,
+        revoked: false,
+        signing_public_key: keys.signing_pk.clone(),
+    }
+}
+
+/// A verified ledger in which this machine belongs to the only member.
+fn encrypted_trust(
+    ws: &WorkspaceId,
+    clock: Arc<dyn lody_ports::ClockPort>,
+) -> Arc<lody_runtime::InMemoryE2eeWorkspaceTrust> {
+    let trust = Arc::new(lody_runtime::InMemoryE2eeWorkspaceTrust::with_clock(clock));
+    trust.set_workspace_trust(lody_runtime::E2eeWorkspaceTrustState {
+        workspace_id: ws.clone(),
+        genesis: TEST_GENESIS,
+        owner_membership_id: hex::encode(TEST_OWNER_MEMBERSHIP),
+        generation: hex::encode([0x4A; 32]),
+        protocol_profile: loro_e2ee_core::ProtocolProfile::lody_v1(),
+    });
+    trust.insert_ledger_head(ws.clone(), 1, TEST_LEDGER_HEAD);
+    let machine = machine_keys();
+    trust.set_local_machine_device_id(ws.clone(), machine.device_id);
+    trust.upsert_device(
+        ws.clone(),
+        ledger_device(&machine, TEST_OWNER_MEMBERSHIP, true),
+    );
+    trust
+}
+
+/// Signs `content` for this machine. The machine's own turns are the derived kind.
+fn signed_intent(
+    kind: lody_core::IntentKind,
+    ws: &WorkspaceId,
+    machine_id: &str,
+    sid: &str,
+    message_id: &str,
+    content: &str,
+    signer: &DeviceKeys,
+) -> String {
+    use sha2::Digest as _;
+    lody_core::ExecutionIntentSubject {
+        kind,
+        genesis: TEST_GENESIS,
+        workspace_id: ws.0.clone(),
+        target_machine_id: machine_id.to_string(),
+        scope: sid.to_string(),
+        message_id: message_id.to_string(),
+        content_digest: sha2::Sha256::digest(content.as_bytes()).into(),
+        ledger_position: 1,
+        ledger_head: TEST_LEDGER_HEAD,
+    }
+    .sign_record_with_device_seed(
+        &signer.seed,
+        signer.device_id,
+        &loro_e2ee_core::ProtocolProfile::lody_v1(),
+    )
+    .and_then(|record| record.encode_base64url())
+    .expect("sign intent")
+}
+
 struct ConfigurableEngine {
     encrypted_workspaces: BTreeSet<WorkspaceId>,
     genesis_hashes: BTreeMap<WorkspaceId, String>,
@@ -318,7 +395,7 @@ impl EnginePort for ConfigurableEngine {
                     .genesis_hashes
                     .get(ws)
                     .cloned()
-                    .unwrap_or_else(|| "gen_test".to_string()),
+                    .unwrap_or_else(|| hex::encode(TEST_GENESIS)),
             })
         } else {
             Ok(WorkspaceSecurityMode::Plaintext)
@@ -346,23 +423,7 @@ impl EnginePort for ConfigurableEngine {
         Ok(())
     }
 
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
-
     fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
         Ok(())
     }
 }
@@ -542,6 +603,17 @@ impl DataPlaneSyncPort for StubDataPlane {
             .filter(|((w, _), m)| w == &ws.0 && m.machine_id == machine_id)
             .map(|(_, m)| m.clone())
             .collect())
+    }
+
+    fn scan_machine_session_lifecycle(
+        &self,
+        ws: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
+        Ok(lody_ports::MachineSessionLifecycleScan {
+            active: self.list_machine_sessions_needing_dispatch(ws, machine_id)?,
+            tombstoned: Vec::new(),
+        })
     }
 
     fn read_session_meta_entry(
@@ -918,32 +990,15 @@ fn build_recording_runtime(
     let inbox = Arc::new(RecordingInbox::default());
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
-            default_cwd: PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
             history,
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(StubArtifacts),
             acp: Arc::new(RecordingAcpLauncher { state: acp_state }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
@@ -995,6 +1050,7 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
                 },
             })
         }));
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
 
     dp.mcp_catalog.lock().expect("catalog").extend([
         ("stdio".to_owned(), json!({ "name": "docs", "transport": "stdio", "connection": {
@@ -1039,6 +1095,9 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
                 custom_acp: None,
                 mcp_server_ids: selected.clone(),
                 prompt: "hello".to_owned(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1221,6 +1280,7 @@ async fn permission_replies_stay_on_the_original_turn_and_tool_across_replay_and
             Duration::from_secs(60),
         );
         let runtime = runtime.with_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
+        runtime.set_offered_message_wait(std::time::Duration::ZERO);
         let changes = Arc::new(DocChanges(WatchSignal::default()));
         runtime.set_data_plane_push_sink(changes.clone());
         let prompt = acp.prompt_notify.subscribe_next();
@@ -1246,6 +1306,7 @@ async fn permission_replies_stay_on_the_original_turn_and_tool_across_replay_and
                 tool_call_id: id.into(),
                 title: "Apply?".into(),
                 options: options.clone(),
+                meta: None,
             })
         };
         let answer = |assistant: &str, tool: &str, req: &str, choice: &str| {
@@ -1413,6 +1474,7 @@ async fn permission_replies_stay_on_the_original_turn_and_tool_across_replay_and
                 selected_option_id: Some("deny".into()),
                 cancelled: false,
                 notes: None,
+                meta: None,
             },
         };
         runtime
@@ -1484,6 +1546,9 @@ async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "run tool".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1497,6 +1562,7 @@ async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
         tool_call_id: "tc_1".to_string(),
         title: "Execute?".to_string(),
         options: Vec::new(),
+        meta: None,
     });
 
     // Wait until phase becomes Running with waiting permission.
@@ -1597,6 +1663,9 @@ async fn permission_timeout_auto_cancels_via_configured_deadline_and_auto_resolv
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "ask".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1616,6 +1685,7 @@ async fn permission_timeout_auto_cancels_via_configured_deadline_and_auto_resolv
             "optionId": "allow_once",
             "autoResolveAt": 1,
         })],
+        meta: None,
     });
     tokio::time::timeout(Duration::from_secs(2), notified)
         .await
@@ -1665,6 +1735,9 @@ async fn silent_no_output_records_failed_with_agent_no_output_notice() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "empty?".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1752,6 +1825,8 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
@@ -1790,6 +1865,8 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
@@ -1926,6 +2003,8 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
@@ -1997,6 +2076,8 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
@@ -2039,6 +2120,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
         tool_call_id: "tc_loro".to_string(),
         title: "Allow?".to_string(),
         options: Vec::new(),
+        meta: None,
     });
     tokio::time::timeout(Duration::from_secs(2), async {
         let mut rx = dp.meta_fields_notify.subscribe();
@@ -2126,6 +2208,9 @@ async fn blocking_steer_runs_off_worker_and_does_not_block_cancel_session() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "initial turn".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -2391,6 +2476,9 @@ mod acp_resume_continuity;
 #[path = "session_turn_controls.rs"]
 mod session_turn_controls;
 
+#[path = "encrypted_synced_input.rs"]
+mod encrypted_synced_input;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start() {
     let temp = tempfile::tempdir().expect("temp dir");
@@ -2400,17 +2488,26 @@ async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start
     let sid = SessionId("sess_custom_reopen".to_string());
 
     let hub = lody_engine::LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
+    // The first Machine Flock sync has completed.
+    lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+        &*hub,
+        &ws,
+        &lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+    )
+    .expect("mark first sync");
     hub.configure_workspace_e2ee(&ws_e2ee, [1u8; 32], [2u8; 32], &[])
         .expect("configure e2ee workspace");
-    assert!(
-        hub.control_machine_agents(&ws_e2ee, json!({"action": "list"}))
-            .is_err(),
-        "encrypted workspace must stay isolated from ordinary private agent store"
-    );
-    assert!(
+    let e2ee_list = hub
+        .control_machine_agents(&ws_e2ee, json!({"action": "list"}))
+        .expect("unlocked encrypted workspace uses its own isolated private store");
+    assert_eq!(e2ee_list["ok"], json!(true));
+    assert_eq!(e2ee_list["configs"], json!([]));
+    assert_eq!(
         hub.read_private_machine_agent_configs(&ws_e2ee, &mid.0)
-            .expect("e2ee read returns None")
-            .is_none()
+            .expect("unlocked e2ee owns its private store rows"),
+        Some(Vec::new())
     );
 
     let saved = hub
@@ -2498,7 +2595,7 @@ async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start
     hub.suspend_storage().await.expect("suspend hub");
     drop(hub);
 
-    let reopened = lody_engine::LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub");
+    let reopened = reopen_hub(temp.path(), mid).await;
     let acp = Arc::new(RecordingAcpState::default());
     let (runtime, _, _) = build_recording_runtime(
         Arc::clone(&acp),
@@ -2507,6 +2604,7 @@ async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start
         Duration::from_secs(60),
     );
     let runtime = runtime.with_data_plane(Arc::clone(&reopened) as Arc<dyn DataPlaneSyncPort>);
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
     let prompt_sent = acp.prompt_notify.subscribe_next();
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
@@ -2613,6 +2711,15 @@ async fn unmigrated_private_only_turn_launches_and_migrated_empty_store_rejects_
         flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
     };
     let hub = lody_engine::LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+    // The first Machine Flock sync has completed.
+    lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+        &*hub,
+        &ws,
+        &lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+    )
+    .expect("mark first sync");
     assert_eq!(
         hub.control_machine_agents(&ws, json!({ "action": "list" }))
             .unwrap()["ok"],
@@ -2663,6 +2770,7 @@ async fn unmigrated_private_only_turn_launches_and_migrated_empty_store_rejects_
         Duration::from_secs(60),
     );
     let runtime = runtime.with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
         account_id: None,
@@ -2808,8 +2916,7 @@ async fn unmigrated_private_only_turn_launches_and_migrated_empty_store_rejects_
         .expect("suspend hub before reopen");
     drop(hub);
 
-    let reopened =
-        lody_engine::LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub after migrate");
+    let reopened = reopen_hub(temp.path(), mid).await;
     let acp_reopen = Arc::new(RecordingAcpState::default());
     let (runtime_reopen, _, _) = build_recording_runtime(
         Arc::clone(&acp_reopen),
@@ -2819,6 +2926,7 @@ async fn unmigrated_private_only_turn_launches_and_migrated_empty_store_rejects_
     );
     let runtime_reopen =
         runtime_reopen.with_data_plane(Arc::clone(&reopened) as Arc<dyn DataPlaneSyncPort>);
+    runtime_reopen.set_offered_message_wait(std::time::Duration::ZERO);
     let prompt_sent_3 = acp_reopen.prompt_notify.subscribe_next();
     runtime_reopen
         .dispatch_session_turn(

@@ -6,7 +6,12 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider, createStore, useAtom } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SessionId, WorkspaceId } from '@lody/shared';
+import {
+  SESSION_FILE_MAX_COUNT,
+  type ForkedConversationContext,
+  type SessionId,
+  type WorkspaceId,
+} from '@lody/shared';
 
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
@@ -14,9 +19,11 @@ import { createSessionSendResources } from '../src/lib/session-send-resources';
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 import {
+  attachForkedConversationAtom,
   buildChatLandingDraftKey,
   buildChatLandingSurfaceDraftKey,
   chatLandingDraftSessionIdAtomFamily,
+  privateDraftAtomFamily,
   chatLandingPendingFilesAtomFamily,
   chatLandingPendingImagesAtomFamily,
 } from '../src/atoms/chat-landing-draft';
@@ -73,6 +80,7 @@ vi.mock('../src/lib/posthog-analytics', () => ({ capturePostHogEvent: vi.fn() })
 
 vi.mock('../src/lib/session-image-upload', () => ({
   validateSessionImageFile: () => null,
+  validateSessionImageDraftFile: () => null,
   uploadSessionImage: ({ signal }: { signal?: AbortSignal }) => {
     uploadMocks.imageUpload = deferred<unknown>();
     const upload = uploadMocks.imageUpload;
@@ -123,12 +131,15 @@ type Harness = {
   attachments: import('../src/lib/session-attachment-draft').SessionAttachmentDraft[];
   imageItems: ChatLandingImageDraftItem[];
   fileItems: ChatLandingFileDraftItem[];
+  forkContext: ForkedConversationContext | undefined;
   sessionId: SessionId | null;
+  reserveSessionId: ReturnType<typeof useChatLandingDraftSession>['reserveSessionId'];
   prompt: string;
   setPrompt: (prompt: string) => void;
   addImages: (files: File[]) => void;
   addFiles: (files: File[]) => void;
   removeImage: (localId: string) => void;
+  removeFile: (localId: string) => void;
   clearDraft: () => void;
 };
 
@@ -136,7 +147,7 @@ let harness: Harness | null = null;
 
 function DraftHarness({ draftKey }: { draftKey: string }) {
   const [sessionState, setSessionState] = useAtom(chatLandingSessionStateAtomFamily(draftKey));
-  const { sessionId, ensureSessionId } = useChatLandingDraftSession(draftKey);
+  const { sessionId, ensureSessionId, reserveSessionId } = useChatLandingDraftSession(draftKey);
   const imageDraft = useChatLandingImageDraft({
     draftKey,
     workspaceId: 'workspace-a' as WorkspaceId,
@@ -155,9 +166,12 @@ function DraftHarness({ draftKey }: { draftKey: string }) {
     ensureSessionId,
   });
   harness = {
+    reserveSessionId,
     attachments: [...imageDraft.attachments, ...fileDraft.attachments],
     imageItems: imageDraft.imageItems,
     fileItems: fileDraft.fileItems,
+    forkContext: fileDraft.forkContext,
+    removeFile: fileDraft.handleRemoveFile,
     sessionId,
     prompt: sessionState.prompt,
     setPrompt: (prompt) => {
@@ -253,6 +267,26 @@ afterEach(async () => {
 });
 
 describe('chat landing draft persistence', () => {
+  it('retries a failed private send using the new machine and its matching reservation after a switch', () => {
+    const machine = privateDraftAtomFamily(WORKSPACE_A_KEY);
+    const a = 'ps1_a' as SessionId,
+      b = 'ps1_b' as SessionId;
+    store.set(machine, 'A');
+    mountLanding(WORKSPACE_A_KEY);
+    act(() => {
+      expect(readHarness().reserveSessionId(a, 'A')).toBe(true);
+    });
+    act(() => {
+      expect(readHarness().reserveSessionId(b, 'B', a)).toBe(true);
+    });
+    // The submit failed before clearing the draft. A late completion for A must not win.
+    unmountLanding();
+    mountLanding(WORKSPACE_A_KEY);
+    expect(readHarness().reserveSessionId(a, 'A', a)).toBe(false);
+    expect(store.get(machine)).toBe('B');
+    expect(readHarness().sessionId).toBe(b);
+  });
+
   it('persists prompt text separately for each workspace', () => {
     mountLanding(WORKSPACE_A_KEY);
     act(() => {
@@ -276,6 +310,53 @@ describe('chat landing draft persistence', () => {
     store = createStore();
     mountLanding(WORKSPACE_B_KEY);
     expect(readHarness().prompt).toBe('draft from workspace B');
+  });
+
+  const attachFork = (title: string): boolean => {
+    let attached = false;
+    act(() => {
+      attached = store.set(attachForkedConversationAtom, {
+        draftKey: WORKSPACE_A_KEY,
+        localId: `fork-${title}`,
+        file: new File([`# ${title}`], `${title}.md`),
+        context: { v: 1, sourceSessionId: title, sourceTitle: title, estimatedTokens: 38_000 },
+      });
+    });
+    return attached;
+  };
+
+  it('forks one conversation at a time and leaves the fork state on removal', () => {
+    mountLanding(WORKSPACE_A_KEY);
+    act(() => {
+      readHarness().setPrompt('keep my words');
+      readHarness().addFiles([textFile('notes.txt')]);
+    });
+
+    expect(attachFork('first')).toBe(true);
+    expect(attachFork('second')).toBe(true);
+    expect(readHarness().fileItems.map((item) => item.name)).toEqual(['second.md', 'notes.txt']);
+    expect(readHarness().fileItems[0]?.forkedConversation).toMatchObject({
+      title: 'second',
+      estimatedTokens: 38_000,
+    });
+    expect(readHarness().forkContext?.sourceSessionId).toBe('second');
+
+    act(() => readHarness().removeFile('fork-second'));
+    expect(readHarness().forkContext).toBeUndefined();
+    expect(readHarness().fileItems.map((item) => item.name)).toEqual(['notes.txt']);
+    expect(readHarness().prompt).toBe('keep my words');
+  });
+
+  it('refuses a fork when the draft already holds the maximum number of files', () => {
+    mountLanding(WORKSPACE_A_KEY);
+    act(() => {
+      readHarness().addFiles(
+        Array.from({ length: SESSION_FILE_MAX_COUNT }, (_, index) => textFile(`${index}.txt`))
+      );
+    });
+    expect(attachFork('late')).toBe(false);
+    expect(readHarness().fileItems).toHaveLength(SESSION_FILE_MAX_COUNT);
+    expect(readHarness().forkContext).toBeUndefined();
   });
 
   it('uses the same durable workspace draft from every peer window', () => {

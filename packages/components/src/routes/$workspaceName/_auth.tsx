@@ -1,6 +1,6 @@
+import { useIsLocalComposition } from '@/lib/app-composition';
 import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
 import { useWorkspaceNotificationMutation } from '@/hooks/use-workspace-notifications';
-import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useCloudMutation, useCloudQuery, usePlatformCapability } from '@lody/platform/react';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { createFileRoute } from '@tanstack/react-router';
@@ -36,7 +36,6 @@ import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useFireOncePerKey } from '@/hooks/use-fire-once';
 import { type LodyLiveActivityBridge, useLodyLiveActivity } from '@/hooks/use-lody-live-activity';
 import { isNativeIOSAppShell } from '@/lib/native-platform';
-import { isLocalAppPlatform } from '@/lib/app-platform';
 import { useResolvedWorkspaceScope } from '../../hooks/use-resolved-workspace-scope';
 import { WorkspaceSyncStuckReporter } from '@/components/workspace-sync-stuck-reporter';
 import {
@@ -75,10 +74,9 @@ export const Route = createFileRoute('/$workspaceName/_auth')({
 
 function MainLayoutComponent() {
   const { workspaceName } = Route.useParams();
-  // Local (open-source) platform: no cloud session/organization machinery.
-  // The parent $workspaceName guard already resolved the implicit workspace,
-  // so mount the layout directly.
-  if (isLocalAppPlatform()) {
+  // A local workspace has no cloud session/organization machinery. The parent
+  // $workspaceName guard already resolved it, so mount the layout directly.
+  if (useIsLocalComposition()) {
     return <LocalPlatformLayoutContent workspaceName={workspaceName} />;
   }
   return <CloudMainLayoutComponent workspaceName={workspaceName} />;
@@ -229,7 +227,6 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
     typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true ? 'skip' : {}
   );
   const registerPush = useWorkspaceNotificationMutation(cloudOperations.pushSubscriptions.register);
-  const notificationRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
   const notificationAdmission = useLegacyWorkspaceQueryStatus(currentWorkspaceId, true);
   const unregisterPush = useCloudMutation(cloudOperations.pushSubscriptions.unregister);
   useEffect(
@@ -290,13 +287,12 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
     bridge
       .configurePermissionActions({
         ...(token ? { authToken: token } : {}),
-        permissionActionsEnabled: notificationRuntime?.contentMode === 'plaintext',
         convexSiteUrl,
       })
       .catch((configureError: unknown) => {
-        console.error('Failed to configure Live Activity permission actions', configureError);
+        console.error('Failed to configure Live Activity push credentials', configureError);
       });
-  }, [session?.session?.token, notificationRuntime?.contentMode]);
+  }, [session?.session?.token]);
 
   if (confirmedUnauthenticated) {
     const currentPath = getAppCurrentPathWithSearch();

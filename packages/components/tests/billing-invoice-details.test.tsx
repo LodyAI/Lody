@@ -8,6 +8,7 @@ import {
 } from '../src/components/settings/billing-invoice-details';
 import {
   BillingInvoiceRow,
+  BillingSettingsView,
   formatDate,
   invoiceDisplayAmount,
 } from '../src/components/settings/billing-setting-pure';
@@ -159,4 +160,130 @@ describe('invoice details', () => {
       expect(button('Cancel order')).toBeUndefined();
     }
   );
+  it('requires explicit downgrade-to-Free confirmation for past_due_renewal invoices and passes confirmCancelSubscription=true', async () => {
+    const cancelArgs: Array<boolean | undefined> = [];
+    const pastDueInvoice = {
+      ...invoice,
+      id: 'in_past_due',
+      status: 'uncollectible',
+      reason: 'subscription_renewed' as const,
+      seatChange: null,
+      hostedInvoiceUrl: 'https://invoice.stripe.com/i/past-due',
+    };
+    await render({
+      invoice: pastDueInvoice,
+      detail: {
+        invoice: pastDueInvoice,
+        lines: [],
+        canCancel: false,
+        cancelKind: 'past_due_renewal',
+        canCancelWithSubscriptionTermination: true,
+      },
+      onCancel: (confirmCancelSubscription) => {
+        cancelArgs.push(confirmCancelSubscription);
+      },
+    });
+    expect(document.querySelector<HTMLAnchorElement>('a')?.textContent).toBe('Pay invoice');
+    await act(async () => button('Cancel invoice & end Plus')!.click());
+    expect(cancelArgs).toEqual([]);
+    expect(document.body.textContent).toContain('downgrade to Free');
+    await act(async () => button('Confirm & downgrade to Free')!.click());
+    expect(cancelArgs).toEqual([true]);
+  });
+
+  it('surfaces a pending interval switch banner with review/cancel actions and allows canceling open checkouts', async () => {
+    const canceledSwitches: string[] = [];
+    const viewedSwitches: string[] = [];
+    let checkoutCanceled = 0;
+    const baseOverview = {
+      billingAccountId: 'acc_1',
+      giftStackingSupported: true,
+      effectivePlanTier: 'plus' as const,
+      entitlementSource: 'stripe' as const,
+      offerKey: null,
+      promotionalEntitlementEndsAt: null,
+      giftStartsAt: null,
+      giftEndsAt: null,
+      nextBillingAt: null,
+      autoRenewAfterGift: false,
+      canResumeAfterGift: false,
+      scheduledBillingInterval: null,
+      scheduleManaged: false,
+      subscriptionSetupPending: false,
+      checkoutPending: false,
+      checkoutInterval: null,
+      subscriptionStatus: 'active',
+      billingInterval: 'month' as const,
+      cancelAtPeriodEnd: false,
+      currentPeriodEnd: Date.now() + 15 * 86400_000,
+      seatCount: 2,
+      canManageBilling: true,
+      pendingUpdate: {
+        expiresAt: Date.now() + 20 * 3600_000,
+        targetInterval: 'year' as const,
+        invoiceId: 'in_pend_1',
+      },
+      pricing: {
+        monthlyAmountCents: 1000,
+        yearlyAmountCents: 9600,
+        monthlyOfferKey: null,
+        yearlyOfferKey: null,
+      },
+    };
+    const commonProps = {
+      sessionCount: 5,
+      interval: 'year' as const,
+      pendingAction: null,
+      redeemPending: false,
+      cancelPending: false,
+      invoices: [{ ...invoice, id: 'in_pend_1', status: 'open' }],
+      invoicesError: false,
+      paymentProcessing: false,
+      switchIntervalPending: false,
+      onIntervalChange: () => {},
+      onUpgrade: () => {},
+      onSwitchInterval: () => {},
+      onCancelSubscription: () => {},
+      onResumeSubscription: () => {},
+      onRedeemCode: () => {},
+      onRetryInvoices: () => {},
+      onCancelPendingSwitch: (id: string) => canceledSwitches.push(id),
+      onViewPendingSwitch: (id: string) => viewedSwitches.push(id),
+      onCancelCheckout: () => {
+        checkoutCanceled += 1;
+      },
+    };
+
+    await act(async () =>
+      root.render(createElement(BillingSettingsView, { ...commonProps, overview: baseOverview }))
+    );
+    expect(container.textContent).toContain('Switch to yearly awaiting payment');
+    expect(container.textContent).not.toContain('Unpaid invoice');
+    expect(button('Switch to yearly')).toBeUndefined();
+    expect(button('Cancel subscription')?.disabled).toBe(true);
+    await act(async () => button('Review & pay')!.click());
+    await act(async () => button('Cancel switch')!.click());
+    expect(viewedSwitches).toEqual(['in_pend_1']);
+    expect(canceledSwitches).toEqual(['in_pend_1']);
+
+    await act(async () =>
+      root.render(
+        createElement(BillingSettingsView, {
+          ...commonProps,
+          overview: {
+            ...baseOverview,
+            effectivePlanTier: 'free',
+            entitlementSource: 'free',
+            billingInterval: null,
+            pendingUpdate: null,
+            checkoutPending: true,
+            checkoutInterval: 'year',
+          },
+          invoices: [],
+        })
+      )
+    );
+    await act(async () => button('Cancel checkout')!.click());
+    expect(checkoutCanceled).toBe(1);
+  });
 });

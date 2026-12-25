@@ -76,14 +76,9 @@ html.light .site-page {
   content: '';
   position: absolute;
   inset: auto 0 -9px;
-  height: 1px;
-  background: currentColor;
-  opacity: 0.55;
-}
-.site-page[data-water='none'] .site-nav__link[aria-current]::after {
   height: 2px;
   border-radius: 1px;
-  background: var(--page-focus);
+  background: var(--page-focus, hsl(var(--landing-primary)));
   opacity: 0.85;
 }
 .blog-tag {
@@ -130,7 +125,7 @@ html.light .site-heading {
 }
 
 /* Tinted surfaces avoid filtering the page as content scrolls. */
-.site-page :is(.pricing-card, .download-card, .blog-lead) {
+.site-page :is(.pricing-card, .download-card) {
   border: 1px solid var(--landing-glass-edge);
   border-radius: var(--panel-radius);
   background: var(--panel-fill);
@@ -182,7 +177,7 @@ html.light .site-page :is(.pricing-card-featured, .download-card[data-active='tr
   --glass-base: #f5fbffd9;
 }
 @media (prefers-reduced-transparency: reduce), (forced-colors: active) {
-  .site-frame.site-page :is(.pricing-card, .download-card, .blog-lead) {
+  .site-frame.site-page :is(.pricing-card, .download-card) {
     background: hsl(var(--landing-surface-1));
   }
 }
@@ -442,7 +437,7 @@ html.light .site-page :is(.pricing-card-featured, .download-card[data-active='tr
   color: hsl(var(--landing-ink));
   font-weight: 510;
 }
-:is(.download-meta__dot, .blog-meta-dot) {
+.download-meta__dot {
   width: 3px;
   height: 3px;
   border-radius: 50%;

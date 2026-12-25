@@ -9,14 +9,6 @@ type RustEngineView = Awaited<
   ReturnType<NonNullable<ReturnType<typeof getIpcServices>>['app']['getAppServerCutoverSwitch']>
 >;
 
-/** One switch moves the whole engine, so it always turns on every cutover module. */
-const ALL_CUTOVER_MODULES = {
-  workspaceMeta: true,
-  roostSessions: true,
-  todayBridge: true,
-  e2eeRuntime: true,
-};
-
 /**
  * Desktop only: runs Lody on the Rust `lody-app-server`, with the local agent daemon
  * inside it. Main reports the setting available only on Nightly/Canary builds for
@@ -41,7 +33,7 @@ export function RustEngineSettingRow() {
 
   if (!view?.settingAvailable) return null;
   const locked = view.nextSource === 'environment';
-  const label = t('settings.rustEngine.label', 'Lody Rust Engine (experimental)');
+  const label = t('settings.rustEngine.label', 'Use Rust engine (experimental)');
   const status = locked
     ? t(
         'settings.rustEngine.environment',
@@ -52,7 +44,7 @@ export function RustEngineSettingRow() {
       : t('settings.rustEngine.restartNote', 'Changes apply after Lody restarts.');
   const helper = `${t(
     'settings.rustEngine.helper',
-    'Run this computer on the experimental Rust engine, including its local agent. Encrypted (E2EE) workspaces are not supported yet and cannot be opened while it is on. Workspaces and keys from the other mode do not carry over in either direction.'
+    'Runs the local agent, sessions, chats, Today, sync, and encryption on the experimental Rust engine. It keeps its own copy of your data: cloud workspaces download again, local-only workspaces do not carry over, and encrypted workspaces open after pairing this computer again or restoring from recovery. Changes that have not been uploaded stay with the engine that made them.'
   )} ${status}`;
 
   return (
@@ -71,9 +63,7 @@ export function RustEngineSettingRow() {
         disabled={locked}
         aria-label={label}
         onCheckedChange={(enabled) => {
-          void getIpcServices()
-            ?.app.setAppServerCutoverEnabled({ enabled, modules: ALL_CUTOVER_MODULES })
-            .then(setView);
+          void getIpcServices()?.app.setAppServerCutoverEnabled(enabled).then(setView);
         }}
       />
     </CompactRow>

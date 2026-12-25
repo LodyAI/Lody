@@ -4,12 +4,34 @@ use lody_core::e2ee::rpc_secret::{
     RpcSecretRecipientV2, machine_acp_authentication_input_secret_context,
     machine_acp_authorization_code_secret_context,
 };
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
 };
 use tokio::sync::{Semaphore, mpsc};
+use tokio_util::sync::CancellationToken;
+
+pub(super) type RefreshCancels = Arc<Mutex<BTreeMap<String, Arc<CancellationToken>>>>;
+
+struct RefreshCancelGuard {
+    id: String,
+    token: Arc<CancellationToken>,
+    map: RefreshCancels,
+}
+
+impl Drop for RefreshCancelGuard {
+    fn drop(&mut self) {
+        let mut map = self.map.lock();
+        if map
+            .get(&self.id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.token))
+        {
+            map.remove(&self.id);
+        }
+    }
+}
 
 const AUTH: &str = "machine/acp-authenticate";
 struct Login {
@@ -161,6 +183,7 @@ impl CloudCoordinator {
         link: &Arc<WorkspaceCloudLink>,
         slots: &Arc<Semaphore>,
         logins: &mut Logins,
+        refresh_cancels: Option<&RefreshCancels>,
         req: &Value,
         mut response: Value,
     ) -> Result<(), &'static str> {
@@ -206,7 +229,23 @@ impl CloudCoordinator {
         let config_id = params["configId"].clone();
         let auth_start = is_auth && !followup;
         let local_login = login.as_ref().map(|l| l.local_id.clone());
+        let cancel_guard = if method == "machine/acp-capabilities-refresh"
+            && let Some(cancels) = refresh_cancels
+            && let Some(req_id) = req["id"].as_str().filter(|s| !s.is_empty())
+        {
+            let token = Arc::new(CancellationToken::new());
+            cancels.lock().insert(req_id.to_owned(), Arc::clone(&token));
+            Some(RefreshCancelGuard {
+                id: req_id.to_owned(),
+                token,
+                map: Arc::clone(cancels),
+            })
+        } else {
+            None
+        };
+        let cancel_token = cancel_guard.as_ref().map(|g| Arc::clone(&g.token));
         let task = async move {
+            let _cancel_guard = cancel_guard;
             let ws = &provider_link.workspace_id;
             let workspace = WorkspaceId(ws.clone());
             let attempt = if auth_start {
@@ -243,9 +282,19 @@ impl CloudCoordinator {
             }));
             tokio::pin!(deadline);
             let mut authenticated = false;
+            let mut explicit_cancel = false;
             loop {
                 let ev = tokio::select! {
                     _=provider_link.cancel.cancelled()=>None,
+                    _=async {
+                        match cancel_token.as_ref() {
+                            Some(tok) => tok.cancelled().await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    }=>{
+                        explicit_cancel = true;
+                        None
+                    }
                     _=&mut deadline=>None,
                     v=rx.recv()=>{if v.is_none(){break}v}
                 };
@@ -270,7 +319,9 @@ impl CloudCoordinator {
                         if let Some(object) = response.as_object_mut() {
                             object.remove("result");
                         }
-                        let message = if authenticated {
+                        let message = if explicit_cancel {
+                            "Provider operation cancelled"
+                        } else if authenticated {
                             "Authentication succeeded, but capability verification timed out"
                         } else {
                             "Provider operation timed out"
@@ -350,7 +401,7 @@ impl CloudCoordinator {
                         .ctx
                         .local_push_sink
                         .notify_room_updated(ws, room.clone());
-                    owner.push_room_delta(ws, room).await;
+                    owner.flush_room(ws, room).await;
                 }
             } else {
                 if let Some(object) = response.as_object_mut() {

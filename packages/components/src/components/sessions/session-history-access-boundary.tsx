@@ -64,7 +64,8 @@ export function SessionHistoryAccessBoundary({
   children: ReactNode;
 }) {
   const accountId = useWorkspaceLocalAccountId();
-  const localOnly = !usePlatform().capabilities.has('teamSharing');
+  const platform = usePlatform();
+  const localOnly = !platform.capabilities.has('teamSharing');
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const routed = useSessionTarget(sessionId);
   const parent = useSessionTarget((routed?.parentSessionId ?? sessionId) as SessionId);
@@ -84,6 +85,9 @@ export function SessionHistoryAccessBoundary({
   } = useVisibleMachineIdSet();
   const { visibleLocalProjectKeys, isLoading: projectsLoading } = useVisibleLocalProjectKeySet();
   const validTab = selectedId === rootId || isContainedSession(selected, root);
+  const reserved = [sessionId, rootId, selectedId].some((id) => id.startsWith('ps1_'));
+  const privateHost = platform.e2eeWorkspaces?.runtime;
+  const [role, setRole] = useState<{ key: object; value: 'owner' | 'reader' | 'unavailable' }>();
   const rootEditable =
     !!root &&
     (ownedMachineIds.has(root.machineId) ||
@@ -116,10 +120,59 @@ export function SessionHistoryAccessBoundary({
   // for missed version notifications. The old policy cannot admit the first read.
   const checkKey = useMemo(
     () => ({}),
-    [runtime, root?.machineId, selectedId, access.store, attempt]
+    [
+      runtime,
+      root?.machineId,
+      sessionId,
+      rootId,
+      selectedId,
+      access.store,
+      attempt,
+      privateHost,
+      accountId,
+    ]
   );
+  // A deep link can keep a private stream open without mounting the sidebar.
+  // Refresh in the background, independently of role checks and writes.
+  useEffect(() => {
+    if (
+      !reserved ||
+      runtime?.contentMode !== 'e2ee' ||
+      !accountId ||
+      !privateHost?.privateDirectory
+    )
+      return;
+    const refresh = () => void privateHost.privateDirectory!(runtime.workspaceId).catch(() => {});
+    refresh();
+    const timer = setInterval(refresh, 60_000);
+    return () => clearInterval(timer);
+  }, [reserved, runtime, accountId, privateHost]);
+
   useEffect(() => {
     let retired = false;
+    if (reserved) {
+      if (
+        !privateHost?.privateRole ||
+        !accountId ||
+        runtime?.contentMode !== 'e2ee' ||
+        rootId !== sessionId ||
+        selectedId !== sessionId
+      ) {
+        setRole({ key: checkKey, value: 'unavailable' });
+        return;
+      }
+      void privateHost.privateRole(runtime.workspaceId, sessionId).then(
+        (value) => {
+          if (!retired) setRole({ key: checkKey, value });
+        },
+        () => {
+          if (!retired) setRole({ key: checkKey, value: 'unavailable' });
+        }
+      );
+      return () => {
+        retired = true;
+      };
+    }
     if (localOnly || editable) {
       return;
     }
@@ -142,7 +195,36 @@ export function SessionHistoryAccessBoundary({
     return () => {
       retired = true;
     };
-  }, [root?.machineId, access.store, editable, localOnly, checkKey]);
+  }, [
+    root?.machineId,
+    access.store,
+    editable,
+    localOnly,
+    checkKey,
+    reserved,
+    runtime,
+    privateHost,
+    rootId,
+    selectedId,
+    sessionId,
+    accountId,
+  ]);
+  if (reserved) {
+    if (role?.key !== checkKey) return <SessionAccessWait />;
+    if (role.value === 'unavailable')
+      return <SessionAccessReadFailed onRetry={() => setAttempt((n) => n + 1)} />;
+    if (role.value === 'reader' || (!editable && !localOnly && root))
+      return (
+        <SessionHistoryReader
+          key={sessionId}
+          rootSessionId={sessionId}
+          sessionId={sessionId}
+          onMobileBack={onMobileBack}
+          onMobilePresented={onMobilePresented}
+        />
+      );
+    return children;
+  }
   if (editable || localOnly) return children;
   // Without a machine policy to read, the effect only records the check; waiting for
   // it would paint one loading frame.

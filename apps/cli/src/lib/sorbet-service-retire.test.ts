@@ -136,4 +136,11 @@ describe('retireSorbetAcpService', () => {
 
     expect(await retireSorbetAcpService({ dataDirectory })).toBe(false);
   });
+
+  it('rejects registrations pointing at non-loopback hosts', async () => {
+    const port = await startFakeService(() => {});
+    writeRegistration(dataDirectory, { ...validRegistration(port), host: '192.0.2.10' });
+
+    expect(await retireSorbetAcpService({ dataDirectory })).toBe(false);
+  });
 });

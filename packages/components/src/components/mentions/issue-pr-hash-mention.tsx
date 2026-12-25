@@ -131,21 +131,6 @@ export function __resetIssuePrFetchFreshnessForTests() {
   issuePrUnavailableKeys.clear();
 }
 
-function fnv1a32(value: string) {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < value.length; i++) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  // Convert to unsigned hex
-  return (hash >>> 0).toString(16).padStart(8, '0');
-}
-
-function getRepoAnalyticsId(repoFullName: string, isPublic: boolean) {
-  if (isPublic) return repoFullName;
-  return `private:${fnv1a32(repoFullName.toLowerCase())}`;
-}
-
 function getIsOnline(): boolean | null {
   if (typeof navigator === 'undefined') return null;
   return navigator.onLine;
@@ -433,7 +418,6 @@ export function useRepoIssuesAndPRs(
       const workspaceIdValue = workspaceId;
       const repoFullNameValue = repoFullName;
       const isPublicValue = isPublic ?? false;
-      const repoAnalyticsId = getRepoAnalyticsId(repoFullNameValue, isPublicValue);
       const key = getCacheKey(workspaceIdValue, repoFullNameValue);
 
       const cached = issuePrMemoryCache.get(key);
@@ -484,10 +468,10 @@ export function useRepoIssuesAndPRs(
 
       const fetchStart = Date.now();
       const source = 'github-direct';
+      // Never send the repository name, or a hash of it: a public name is easy to recover.
       capturePostHogEvent(postHog, 'mention/issue_pr/fetch_start', {
         workspace_id: workspaceIdValue,
         source,
-        repo: repoAnalyticsId,
         repoIsPublic: isPublicValue,
         online: getIsOnline(),
       });
@@ -501,7 +485,6 @@ export function useRepoIssuesAndPRs(
         capturePostHogEvent(postHog, 'mention/issue_pr/fetch_success', {
           workspace_id: workspaceIdValue,
           source,
-          repo: repoAnalyticsId,
           repoIsPublic: isPublicValue,
           durationMs: Date.now() - fetchStart,
           itemsCount: entry.items.length,
@@ -535,7 +518,6 @@ export function useRepoIssuesAndPRs(
         capturePostHogEvent(postHog, 'mention/issue_pr/fetch_error', {
           workspace_id: workspaceIdValue,
           source,
-          repo: repoAnalyticsId,
           repoIsPublic: isPublicValue,
           durationMs: Date.now() - fetchStart,
           error_code: normalizeGithubFetchErrorCode(err),

@@ -1,10 +1,9 @@
 //! Remote machine presence, flock synchronization, and session dispatch helpers
 //! for [`super::CloudCoordinator`] and [`super::CloudSyncHandle`].
-use super::{CloudCoordinator, DataPlaneRoom, RoomSyncEntry, WorkspaceCloudLink};
+use super::{CloudCoordinator, DataPlaneRoom, WorkspaceCloudLink};
 use crate::loro_streams::SseEvent;
 use lody_ports::{
-    DataPlaneDelta, PortError, PortErrorKind, PortResult, RemoteMachinePresence, RemoteSyncHandle,
-    WorkspaceId,
+    PortError, PortErrorKind, PortResult, RemoteMachinePresence, RemoteSyncHandle, WorkspaceId,
 };
 use loro::LoroValue;
 use loro::awareness::EphemeralStore;
@@ -98,6 +97,41 @@ fn read_machine_presence_from_states(
     RemoteMachinePresence::Offline
 }
 
+fn has_fresh_desktop_foreground_presence(
+    map: &std::collections::BTreeMap<String, WorkspacePresenceState>,
+    user_id: &str,
+    now_ms: i128,
+) -> bool {
+    for state in map.values() {
+        if !state.synced {
+            continue;
+        }
+        for val in state.store.get_all_states().values() {
+            let LoroValue::Map(fields) = val else {
+                continue;
+            };
+            let is_desktop = matches!(
+                fields.get("kind"),
+                Some(LoroValue::String(k)) if k.as_str() == "desktop-foreground"
+            );
+            let matches_user = matches!(
+                fields.get("userId"),
+                Some(LoroValue::String(uid)) if uid.as_str() == user_id
+            );
+            if !is_desktop || !matches_user {
+                continue;
+            }
+            let Some(updated_at) = fields.get("updatedAt").and_then(loro_value_as_i128) else {
+                continue;
+            };
+            if now_ms - updated_at < LODY_PRESENCE_TTL_MS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl CloudCoordinator {
     pub(super) fn handle_presence_sse_event(&self, workspace_id: &str, ev: &SseEvent) {
         let mut map = self.presence_states.lock();
@@ -131,7 +165,13 @@ impl CloudCoordinator {
         )
     }
 
-    async fn wait_for_workspace_link(
+    pub(super) fn is_recipient_desktop_open(&self, user_id: &str) -> bool {
+        let now_ms = i128::from(self.ctx.clock.now_epoch_ms().as_u64());
+        let map = self.presence_states.lock();
+        has_fresh_desktop_foreground_presence(&map, user_id, now_ms)
+    }
+
+    pub(super) async fn wait_for_workspace_link(
         &self,
         workspace_id: &str,
     ) -> PortResult<Arc<WorkspaceCloudLink>> {
@@ -221,65 +261,16 @@ impl CloudCoordinator {
         Ok(())
     }
 
-    pub(super) fn doc_push_url(&self, base: &str, ws: &str, doc_id: &str) -> Option<String> {
-        if let Some(sid) = doc_id.strip_prefix("session-") {
-            Some(self.session_doc_url_for_workspace(base, ws, sid))
-        } else if let Some(id) = doc_id.strip_prefix("schedule-") {
-            Some(self.schedule_doc_url_for_workspace(base, ws, id))
-        } else {
-            self.today_doc_url(base, ws, doc_id).ok()
-        }
+    pub(super) async fn refresh_workspace_meta(&self, workspace_id: &str) -> PortResult<()> {
+        self.refresh_room(workspace_id, DataPlaneRoom::Meta).await
     }
 
-    fn today_doc_url(&self, base: &str, ws: &str, doc_id: &str) -> PortResult<String> {
-        let (member, date) = doc_id
-            .strip_prefix("today-")
-            .and_then(|key| key.split_at_checked(key.len().checked_sub(10)?))
-            .and_then(|(prefix, date)| Some((prefix.strip_suffix('-')?, date)))
-            .filter(|(member, date)| {
-                !member.is_empty()
-                    && !member.contains(':')
-                    && date.bytes().enumerate().all(|(i, b)| {
-                        if matches!(i, 4 | 7) {
-                            b == b'-'
-                        } else {
-                            b.is_ascii_digit()
-                        }
-                    })
-            })
-            .ok_or_else(|| {
-                PortError::new(PortErrorKind::InvalidInput, "invalid Today document id")
-            })?;
-        crate::loro_streams::durable_stream_url_in_bucket(
-            base,
-            self.workspace_bucket_id(ws),
-            &format!("{ws}:td:{member}:{date}"),
-        )
-    }
-
-    pub(super) async fn refresh_workspace_meta(
-        self: &Arc<Self>,
-        workspace_id: &str,
-    ) -> PortResult<()> {
+    async fn refresh_room(&self, workspace_id: &str, room: DataPlaneRoom) -> PortResult<()> {
         let link = self.wait_for_workspace_link(workspace_id).await?;
-        let snap = link
-            .auth
-            .current_or_proactive_refresh(self.as_ref())
-            .await?;
-        let meta_entry = match self.get_room_entry(workspace_id, &DataPlaneRoom::Meta) {
-            Some(entry) => entry,
-            None => {
-                let url = self.meta_url_for_workspace(&snap.gateway_base_url, workspace_id);
-                self.register_room_entry(workspace_id, DataPlaneRoom::Meta, url, true, false)
-            }
-        };
-        drop(
-            self.bootstrap_room_from_remote(workspace_id, &DataPlaneRoom::Meta, &meta_entry, &link)
-                .await?,
-        );
+        self.pull_room(&link, &room).await?;
         self.ctx
             .local_push_sink
-            .notify_room_updated(workspace_id, DataPlaneRoom::Meta);
+            .notify_room_updated(workspace_id, room);
         Ok(())
     }
 
@@ -292,70 +283,18 @@ impl CloudCoordinator {
             return Ok(());
         }
         let link = self.wait_for_workspace_link(workspace_id).await?;
-        let snap = link
-            .auth
-            .current_or_proactive_refresh(self.as_ref())
-            .await?;
         let room = DataPlaneRoom::FlockDoc {
             flock_doc_id: format!("{workspace_id}:mf:{machine_id}"),
         };
-        let url =
-            self.machine_flock_url_for_workspace(&snap.gateway_base_url, workspace_id, machine_id);
-        let entry = self.register_room_entry(workspace_id, room.clone(), url, true, true);
+        self.pull_room(&link, &room).await?;
         let key = (workspace_id.to_string(), machine_id.to_string());
-        let first_subscribe = self.synced_remote_flocks.lock().insert(key.clone());
-        let next_offset = match self
-            .bootstrap_room_from_remote(workspace_id, &room, &entry, &link)
-            .await
-        {
-            Ok(offset) => offset,
-            Err(err) => {
-                if first_subscribe {
-                    self.synced_remote_flocks.lock().remove(&key);
-                }
-                return Err(err);
-            }
-        };
-        if first_subscribe {
-            self.spawn_crdt_sse_loop(
-                Arc::clone(&link),
-                link.cancel.clone(),
-                room.clone(),
-                entry,
-                next_offset,
-            );
+        if self.synced_remote_flocks.lock().insert(key) {
+            self.spawn_room_watch(Arc::clone(&link), link.cancel.clone(), room.clone(), None);
         }
         self.ctx
             .local_push_sink
             .notify_room_updated(workspace_id, room);
         Ok(())
-    }
-
-    async fn flush_room_push_result(
-        self: &Arc<Self>,
-        workspace_id: &str,
-        room: &DataPlaneRoom,
-        entry: &Arc<RoomSyncEntry>,
-        link: &Arc<WorkspaceCloudLink>,
-    ) -> PortResult<()> {
-        let res = {
-            let _guard = entry.lock.lock().await;
-            if link.cancel.is_cancelled() || link.auth.is_revoked() {
-                return Err(PortError::new(
-                    PortErrorKind::Unavailable,
-                    "cloud sync link closed",
-                ));
-            }
-            if !entry.dirty.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-            self.push_room_delta_locked(workspace_id, room, entry, link)
-                .await
-        };
-        if let Err(ref err) = res {
-            self.maybe_schedule_room_push_retry(workspace_id, room, entry, link, err);
-        }
-        res
     }
 
     pub(super) async fn dispatch_remote_session_rooms(
@@ -364,83 +303,35 @@ impl CloudCoordinator {
         session_id: &str,
     ) -> PortResult<()> {
         let link = self.wait_for_workspace_link(workspace_id).await?;
-        let snap = link
-            .auth
-            .current_or_proactive_refresh(self.as_ref())
-            .await?;
         let doc_room = DataPlaneRoom::Doc {
             doc_id: format!("session-{session_id}"),
         };
-        let doc_url =
-            self.session_doc_url_for_workspace(&snap.gateway_base_url, workspace_id, session_id);
-        let doc_entry =
-            self.register_room_entry(workspace_id, doc_room.clone(), doc_url, false, false);
-
-        // Push the session document before Meta so the remote executor finds the doc ready as
-        // soon as Meta updates `latestUserMsgId`. Return errors before pushing Meta so failed
-        // or timed-out doc pushes never publish an orphaned Meta pointer.
-        doc_entry.dirty.store(true, Ordering::SeqCst);
-        let doc_flush = tokio::time::timeout(
-            REMOTE_DISPATCH_FLUSH_WAIT,
-            self.flush_room_push_result(workspace_id, &doc_room, &doc_entry, &link),
-        )
-        .await;
-        match doc_flush {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(err),
-            Err(_) => {
-                return Err(PortError::new(
-                    PortErrorKind::Timeout,
-                    format!("Timed out flushing remote session doc '{session_id}'"),
-                ));
-            }
+        // INVARIANT: the session document is remote before Meta points at it. The other machine
+        // starts on the Meta change and must find the message; on any failure Meta stays as it was.
+        for room in [&doc_room, &DataPlaneRoom::Meta] {
+            tokio::time::timeout(REMOTE_DISPATCH_FLUSH_WAIT, self.push_room(&link, room))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(PortError::new(
+                        PortErrorKind::Timeout,
+                        format!("Timed out sending session '{session_id}' to its machine"),
+                    ))
+                })?;
         }
-
-        let Some((meta_link, meta_entry)) =
-            self.mark_room_dirty(workspace_id, &DataPlaneRoom::Meta)
-        else {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                format!("Workspace Meta sync link unavailable for '{workspace_id}'"),
-            ));
-        };
-        let meta_flush = tokio::time::timeout(
-            REMOTE_DISPATCH_FLUSH_WAIT,
-            self.flush_room_push_result(
-                workspace_id,
-                &DataPlaneRoom::Meta,
-                &meta_entry,
-                &meta_link,
-            ),
-        )
-        .await;
-        match meta_flush {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(err),
-            Err(_) => {
-                return Err(PortError::new(
-                    PortErrorKind::Timeout,
-                    format!("Timed out flushing workspace Meta for remote session '{session_id}'"),
-                ));
-            }
-        }
-
-        // Start bounded session watcher after initial doc + Meta push succeeds (long-lived
-        // retention is held separately via RetainObserver while delegated ops remain active).
+        // Follow the answer for a while. Longer retention comes from RetainObserver while
+        // delegated operations are active.
         drop(self.request_session_watcher(
-            Arc::clone(&link),
-            &snap.gateway_base_url,
+            link,
             session_id.to_string(),
             super::SessionWatcherDemand::TransientLease {
                 retain_ms: super::TRANSIENT_SESSION_RETAIN_MS,
             },
         ));
-        self.ctx
-            .local_push_sink
-            .notify_room_updated(workspace_id, doc_room);
-        self.ctx
-            .local_push_sink
-            .notify_room_updated(workspace_id, DataPlaneRoom::Meta);
+        for room in [doc_room, DataPlaneRoom::Meta] {
+            self.ctx
+                .local_push_sink
+                .notify_room_updated(workspace_id, room);
+        }
         Ok(())
     }
 }
@@ -487,29 +378,28 @@ impl RemoteSyncHandle for super::CloudSyncHandle {
             .read_machine_presence(workspace_id, machine_id)
     }
 
+    fn is_recipient_desktop_open(&self, user_id: &str) -> bool {
+        self.coordinator.is_recipient_desktop_open(user_id)
+    }
+
+    fn proxy_remote_machine_rpc(
+        &self,
+        input: lody_ports::RemoteMachineRpcProxyInput,
+    ) -> PortResult<Value> {
+        let coord = Arc::clone(&self.coordinator);
+        self.rt
+            .block_on(async move { coord.proxy_remote_machine_rpc(input).await })
+    }
+
     fn authorize_today_write(&self, ws: &str) -> PortResult<()> {
         self.coordinator.authorize_today_write(ws)
     }
 
     fn refresh_today_doc(&self, ws: &str, doc_id: &str) -> PortResult<()> {
-        let coord = &self.coordinator;
-        self.rt.block_on(async {
-            let link = coord.wait_for_workspace_link(ws).await?;
-            let snap = link
-                .auth
-                .current_or_proactive_refresh(coord.as_ref())
-                .await?;
-            let url = coord.today_doc_url(&snap.gateway_base_url, ws, doc_id)?;
-            let room = DataPlaneRoom::Doc {
-                doc_id: doc_id.to_owned(),
-            };
-            let entry = coord.register_room_entry(ws, room.clone(), url, false, false);
-            coord
-                .bootstrap_room_from_remote(ws, &room, &entry, &link)
-                .await?;
-            coord.ctx.local_push_sink.notify_room_updated(ws, room);
-            Ok(())
-        })
+        let room = DataPlaneRoom::Doc {
+            doc_id: doc_id.to_owned(),
+        };
+        self.rt.block_on(self.coordinator.refresh_room(ws, room))
     }
 
     fn flush_today_doc(&self, ws: &str, doc_id: &str) -> PortResult<()> {
@@ -517,86 +407,16 @@ impl RemoteSyncHandle for super::CloudSyncHandle {
         let doc = DataPlaneRoom::Doc {
             doc_id: doc_id.to_owned(),
         };
-        self.rt.block_on(async {
-            let res = tokio::time::timeout(REMOTE_DISPATCH_FLUSH_WAIT, async {
-                let link = coord.wait_for_workspace_link(ws).await?;
-                let snap = link
-                    .auth
-                    .current_or_proactive_refresh(coord.as_ref())
-                    .await?;
-                let url = coord.today_doc_url(&snap.gateway_base_url, ws, doc_id)?;
-                coord.register_room_entry(ws, doc.clone(), url, false, false);
-                let mut first_err: Option<PortError> = None;
-                for room in [doc.clone(), DataPlaneRoom::Meta] {
-                    let entry = match coord.get_room_entry(ws, &room) {
-                        Some(entry) => entry,
-                        None => {
-                            let err = PortError::new(
-                                PortErrorKind::Unavailable,
-                                "Today sync room unavailable",
-                            );
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
-                            continue;
-                        }
-                    };
-                    let push_res = {
-                        let _guard = entry.lock.lock().await;
-                        if link.cancel.is_cancelled()
-                            || link.auth.is_revoked()
-                            || entry.read_only.load(Ordering::SeqCst)
-                        {
-                            Err(PortError::new(
-                                PortErrorKind::Unavailable,
-                                "Today sync unavailable",
-                            ))
-                        } else {
-                            coord.push_room_delta_locked(ws, &room, &entry, &link).await
-                        }
-                    };
-                    if let Err(err) = push_res
-                        && first_err.is_none()
-                    {
-                        first_err = Some(err);
-                    }
-                }
-                match first_err {
-                    Some(err) => Err(err),
-                    None => Ok(()),
-                }
-            })
-            .await
-            .map_err(|_| PortError::retryable("Today sync timed out", None))
-            .and_then(|inner| inner);
-
-            match &res {
-                Ok(()) => coord.clear_today_pending(ws, doc_id),
-                Err(err)
-                    if err.disposition.is_auth_revoked()
-                        || err.kind == PortErrorKind::Forbidden =>
-                {
-                    coord.clear_today_pending(ws, doc_id);
-                }
-                Err(err) => {
-                    // Record durable dirty room BEFORE scheduling background retry so a fast
-                    // retry completion can never clear before record.
-                    coord.record_today_pending(ws, doc_id);
-                    if let Some(link) = coord.workspace_link_for(ws) {
-                        for room in [&doc, &DataPlaneRoom::Meta] {
-                            if let Some(entry) = coord.get_room_entry(ws, room) {
-                                entry.dirty.store(true, Ordering::SeqCst);
-                                coord.maybe_schedule_room_push_retry(ws, room, &entry, &link, err);
-                            }
-                        }
-                    } else {
-                        coord.queue_offline_room(ws, &doc);
-                        coord.queue_offline_room(ws, &DataPlaneRoom::Meta);
-                    }
-                }
-            }
-            res
-        })
+        self.rt
+            .block_on(tokio::time::timeout(
+                REMOTE_DISPATCH_FLUSH_WAIT,
+                async move {
+                    let link = coord.wait_for_workspace_link(ws).await?;
+                    coord.push_room(&link, &doc).await?;
+                    coord.push_room(&link, &DataPlaneRoom::Meta).await
+                },
+            ))
+            .unwrap_or_else(|_| Err(PortError::retryable("Today sync timed out", None)))
     }
 
     fn refresh_workspace_meta(&self, workspace_id: &str) -> PortResult<()> {
@@ -643,60 +463,6 @@ impl RemoteSyncHandle for super::CloudSyncHandle {
     }
 }
 
-fn is_non_dispatch_meta_bundle_key(raw_key: &str) -> bool {
-    if !raw_key.starts_with('[') || !raw_key.contains("lastMessageAt") {
-        return false;
-    }
-    let Ok(segs) = serde_json::from_str::<Vec<Value>>(raw_key) else {
-        return false;
-    };
-    segs.len() == 3
-        && segs[0].as_str() == Some("m")
-        && segs[1]
-            .as_str()
-            .is_some_and(|s| s.strip_prefix("session-").is_some_and(|id| !id.is_empty()))
-        && segs[2].as_str() == Some("lastMessageAt")
-}
-
-/// Positively confirms a Meta delta only updates live `["m", "session-<id>", "lastMessageAt"]`
-/// fields via Flock JSON `version: 0` so binary deltas, missing/unknown versions, and
-/// unknown/control/lifecycle mutations never skip owner sync.
-pub(super) fn meta_delta_skips_owner_sync(delta: &DataPlaneDelta) -> bool {
-    let DataPlaneDelta::FlockJson { bundle } = delta else {
-        return false;
-    };
-    let Some(bundle_obj) = bundle.as_object() else {
-        return false;
-    };
-    if !bundle_obj
-        .keys()
-        .all(|k| matches!(k.as_str(), "version" | "entries"))
-    {
-        return false;
-    }
-    if bundle_obj.get("version").and_then(Value::as_u64) != Some(0) {
-        return false;
-    }
-    let Some(entries) = bundle_obj.get("entries").and_then(Value::as_object) else {
-        return false;
-    };
-    if entries.is_empty() {
-        return false;
-    }
-    entries.iter().all(|(raw_key, record_val)| {
-        is_non_dispatch_meta_bundle_key(raw_key)
-            && record_val.as_object().is_some_and(|rec| {
-                rec.get("c").is_some_and(Value::is_string)
-                    && rec.get("d").is_some_and(|v| !v.is_null())
-            })
-    })
-}
-
-#[cfg(test)]
-pub(super) fn meta_deltas_skip_owner_sync(deltas: &[DataPlaneDelta]) -> bool {
-    !deltas.is_empty() && deltas.iter().all(meta_delta_skips_owner_sync)
-}
-
 impl CloudCoordinator {
     pub(super) async fn session_belongs_to_local_machine(
         &self,
@@ -728,3 +494,40 @@ impl CloudCoordinator {
 #[cfg(test)]
 #[path = "remote_dispatch_tests.rs"]
 mod tests;
+
+impl CloudCoordinator {
+    /// An idle owner can have an empty local queue even after a phone has
+    /// uploaded a new draft. Pull the control document once for each unseen
+    /// marker. Only the normal dispatch path can promote a validated draft.
+    pub(super) fn owner_sync_demand(
+        sync: &dyn lody_ports::DataPlaneSyncPort,
+        ws: &WorkspaceId,
+        link: &WorkspaceCloudLink,
+        info: lody_ports::LoroMetaSessionInfo,
+    ) -> Option<(String, bool, Option<u64>)> {
+        if info.is_deleted || info.is_archived {
+            return None;
+        }
+        let roost = info.history_backend.as_deref() == Some("roost");
+        if Self::session_needs_owner_sync(sync, ws, &info) {
+            return Some((info.session_id, roost, None));
+        }
+        let stamp = info.message_queue_updated_at?;
+        if !roost || link.queue_bootstraps.read().get(&info.session_id) == Some(&stamp) {
+            return None;
+        }
+        Some((info.session_id, roost, Some(stamp)))
+    }
+}
+
+impl super::SessionWatcherState {
+    pub(super) fn retain_transient(&self, now: u64, retain_ms: u64, follow: bool) {
+        if follow {
+            self.sse_after_boot.store(true, Ordering::SeqCst);
+        }
+        let deadline = now.saturating_add(retain_ms.max(1));
+        let mut until = self.transient_until_mono_ms.lock();
+        *until = Some(until.map_or(deadline, |prev| prev.max(deadline)));
+        self.transient_wake.notify_one();
+    }
+}

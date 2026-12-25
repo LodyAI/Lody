@@ -112,13 +112,9 @@ CLI:
 
 ## Verification and limits
 
-- `event-loop-stall-profiler.test.ts` blocks a real main thread until the worker
-  has written its profile, then asserts that the blocking code and the live
-  rotation file are named. A second case blocks in `spawnSync` of a child that
-  exits only when the watchdog's native-stall line appears, then asserts the
-  `after-stall` label. Both end on explicit signals; their deadlines only bound a
-  failure. (`Atomics.wait` is not a native block: V8 services interrupts inside
-  it.) The lag-monitor and desktop-log tests use injected clocks.
+- No checked-in test covers the stall profiler or the lag monitor.
+  `Atomics.wait` is not a native block: V8 services interrupts inside it. The
+  desktop-log tests use injected clocks.
 - The profiler extracted from the Vite bundle ran under Node 24 and under
   Electron 39.5.1 with `ELECTRON_RUN_AS_NODE=1` (Node 22.22.0, the user's
   runtime). Both attached in about 30 ms and attributed the blocking frame. A
@@ -136,7 +132,6 @@ CLI:
 - The worker inlines three shared helpers through `Function.prototype.toString()`.
   A future transform that injects references into function bodies (for example
   esbuild `keepNames`) would make the worker fail at startup, which is logged as
-  a warning. The profiler test runs the inlined source under the test transform,
-  and the bundle was checked by hand.
+  a warning. The bundle was checked by hand.
 - The handshake timer can still kill a host that already answered. The trace
   makes that visible; changing the timeout behavior is a separate decision.

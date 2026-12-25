@@ -283,6 +283,20 @@ export function getSessionFileErrorPresentation(
     };
   }
 
+  // A long-settled conversation's worktree is reclaimed to free disk space and
+  // recreated by its next turn. Producer: `message-handler.ts`
+  // (WORKSPACE_RECLAIMED_RESOLUTION), reported as `workspace_root_unavailable`.
+  if (normalized.includes('workspace was reclaimed')) {
+    return {
+      kind: 'content-unavailable',
+      title: t('sessions.fileError.workspaceReclaimed.title', 'Workspace was reclaimed'),
+      description: t(
+        'sessions.fileError.workspaceReclaimed.description',
+        'This conversation was idle, so Lody removed its working copy to free disk space. Its branch and local files are saved. Send a message to restore it.'
+      ),
+    };
+  }
+
   // Protected-workspace refusals (Guest role, host without signed file RPC) arrive
   // as `permission_denied`; "Access denied" would wrongly blame filesystem rights.
   const trimmed = message.trim();

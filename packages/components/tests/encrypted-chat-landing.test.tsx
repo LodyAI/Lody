@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { toastManager } from '../src/lib/toast';
 import { useVisibleSessionMetas } from '../src/hooks/use-visible-session-metas';
 import { act, Profiler, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -480,7 +481,7 @@ it.each(['Archive', 'Restore', 'Delete', 'Pin'])(
   }
 );
 
-it('desktop archive leaves history-only sessions and children intact when permanent delete is invoked', async () => {
+it('desktop archive offers no permanent delete for a history-only session of another member', async () => {
   const repo = await LoroRepo.create({});
   const meta = {
     id: 'archived-private' as SessionId,
@@ -511,12 +512,7 @@ it('desktop archive leaves history-only sessions and children intact when perman
       });
     }, 'archive');
     expect(container.textContent).toContain('Synthetic archived history');
-    const remove = container.querySelector<HTMLButtonElement>(
-      'button[aria-label="Delete permanently"]'
-    );
-    expect(remove).not.toBeNull();
-    await act(async () => remove!.click());
-    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="Delete permanently"]')).toBeNull();
     for (const original of [meta, child])
       expect((await repo.getDocMeta(getSessionRoomId(original.id)))?.meta).toEqual(original);
   } finally {
@@ -1178,7 +1174,6 @@ async function renderEmbeddedLanding(
 ) {
   const repo = await LoroRepo.create({});
   const accepted: SessionId[] = [];
-  const pending: boolean[] = [];
   const rendered = await renderLanding(
     (store) => {
       store.set(runtimeAtom, {
@@ -1228,7 +1223,6 @@ async function renderEmbeddedLanding(
         embedding={{
           surface: 'today-convert',
           onSessionAccepted: ({ sessionId }) => accepted.push(sessionId),
-          onPendingChange: (next) => pending.push(next),
         }}
       />
     )
@@ -1246,7 +1240,7 @@ async function renderEmbeddedLanding(
       'page-reserved'
     );
   };
-  return { ...rendered, repo, accepted, pending, send, expectPageDraftUntouched };
+  return { ...rendered, repo, accepted, send, expectPageDraftUntouched };
 }
 
 it('an embedded landing hands the accepted session to its host instead of navigating', async () => {
@@ -1270,8 +1264,6 @@ it('an embedded landing hands the accepted session to its host instead of naviga
       title: 'Ship the outline',
     });
     expect(landing.router.state.location.pathname).toBe('/chat');
-    expect(landing.pending).toContain(true);
-    expect(landing.pending.at(-1)).toBe(false);
     expect(landing.store.get(chatLandingSessionStateAtomFamily(SURFACE_DRAFT_KEY)).prompt).toBe('');
     landing.expectPageDraftUntouched();
   } finally {
@@ -1393,7 +1385,7 @@ it('unmounting an embedded landing releases its attachments and draft, not the p
   }
 });
 
-it('the Convert-to-task dialog seeds its draft, holds while sending and closes on acceptance', async () => {
+it('the Convert-to-task dialog seeds its draft, closes on Start task and hands over the accepted session', async () => {
   let releaseWrite!: () => void;
   const written: SessionId[] = [];
   const openChanges: boolean[] = [];
@@ -1443,11 +1435,9 @@ it('the Convert-to-task dialog seeds its draft, holds while sending and closes o
 
     await landing.send();
     expect(written).toHaveLength(1);
-    await escape(false);
-    expect(cancel.disabled).toBe(true);
-    // Even a Cancel that reaches the host mid-send cannot release the draft.
-    await act(async () => cancel.click());
-    expect(openChanges).toEqual([]);
+    // The write has not answered, and the dialog has already asked to close.
+    expect(landing.accepted).toEqual([]);
+    expect(openChanges).toEqual([false]);
 
     await act(async () => releaseWrite());
     expect(landing.accepted).toEqual(written);
@@ -1455,6 +1445,55 @@ it('the Convert-to-task dialog seeds its draft, holds while sending and closes o
     expect(landing.router.state.location.pathname).toBe('/chat');
     landing.expectPageDraftUntouched();
   } finally {
+    await landing.repo.destroy();
+  }
+});
+
+it('a task whose dialog is gone retries with the same input and leaves the next draft alone', async () => {
+  const attempts: SessionId[] = [];
+  let fail = true;
+  const reported = vi.spyOn(toastManager, 'add');
+  function Host({ accepted }: { accepted: SessionId[] }) {
+    const [open, setOpen] = useState(true);
+    return open ? (
+      <TodayConvertDialog
+        open
+        prompt="Plan the launch"
+        onAccepted={(sessionId) => accepted.push(sessionId)}
+        onOpenChange={setOpen}
+      />
+    ) : null;
+  }
+  const landing = await renderEmbeddedLanding(
+    async (sessionId) => {
+      attempts.push(sessionId as SessionId);
+      if (fail) throw new Error('Workspace storage unavailable');
+    },
+    undefined,
+    (accepted) => <Host accepted={accepted} />
+  );
+  try {
+    await landing.send();
+    expect(document.querySelector('[data-testid="today-convert-dialog"]')).toBeNull();
+    expect(landing.accepted).toEqual([]);
+    const failure = reported.mock.lastCall![0];
+    expect(failure.description).toBe('Workspace storage unavailable');
+
+    const draft = chatLandingSessionStateAtomFamily(SURFACE_DRAFT_KEY);
+    await act(async () =>
+      landing.store.set(draft, (previous) => ({ ...previous, prompt: 'the next node' }))
+    );
+    fail = false;
+    await act(async () => failure.actionProps!.onClick!({} as React.MouseEvent<HTMLButtonElement>));
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]).toBe(attempts[0]);
+    expect(landing.accepted).toEqual([attempts[0]]);
+    expect((await landing.repo.getDocMeta(getSessionRoomId(attempts[0]!)))?.meta).toMatchObject({
+      title: 'Plan the launch',
+    });
+    expect(landing.store.get(draft).prompt).toBe('the next node');
+  } finally {
+    reported.mockRestore();
     await landing.repo.destroy();
   }
 });
@@ -1678,4 +1717,142 @@ it('mounts E2eeRemoteMachinePairingDialog in mobile home so mobile E2EE onboardi
   );
   expect(dialog).not.toBeNull();
   expect(dialog!.textContent).toContain('Remote machine pairing');
+});
+
+function seedGitLabLandingStore(
+  store: ReturnType<typeof createTourStore>,
+  prompt: string,
+  defaultBranch: string
+) {
+  store.set(runtimeAtom, {
+    ...store.get(runtimeAtom)!,
+    requestMachineGitHostControl: async () => ({
+      ok: true,
+      type: 'machine/git-host-control',
+      branches: { branches: [defaultBranch], defaultBranch },
+    }),
+  } as never);
+  store.set(runtimeInitializingAtom, false);
+  store.set(docMetaCacheReadyAtom, true);
+  store.set(localProbeAttemptedAtom, true);
+  store.set(localProbeResultAtom, {
+    ok: true,
+    machineId: TOUR_MACHINE_ID,
+    workspaceId: TOUR_WORKSPACE_ID,
+  });
+  store.set(chatLandingSessionStateAtomFamily(PAGE_DRAFT_KEY), {
+    prompt,
+    pastedTextDrafts: [],
+    mentionRanges: [],
+  });
+  store.set(chatLandingDraftSessionIdAtomFamily(PAGE_DRAFT_KEY), RESERVED_ID);
+}
+
+it('restores a remembered desktop GitLab project on plain /chat instead of creating a plain chat', async () => {
+  localStorage.clear();
+  const gitlabRepo = {
+    provider: 'gitlab' as const,
+    baseUrl: 'https://git.corp.internal',
+    repoPath: 'platform/api',
+  };
+  localStorage.setItem(
+    'lody-gitlab-projects',
+    JSON.stringify({
+      [JSON.stringify([TOUR_USER_ID, TOUR_WORKSPACE_ID, TOUR_MACHINE_ID])]: [
+        {
+          instanceId: 'gl-inst-1',
+          remoteRepo: gitlabRepo,
+          defaultBranch: 'main',
+        },
+      ],
+    })
+  );
+
+  const turns: SessionId[] = [];
+  const landing = await renderEmbeddedLanding(
+    async (sessionId) => {
+      turns.push(sessionId as SessionId);
+    },
+    (store) => {
+      seedGitLabLandingStore(store, 'Investigate GitLab CI failure', 'main');
+      writeChatLandingDefaults(TOUR_WORKSPACE_ID, {
+        contextType: 'chat',
+        agentId: TOUR_AGENT_CONFIG_ID,
+        machineId: TOUR_MACHINE_ID,
+        lastUsedProject: {
+          kind: 'gitlab',
+          machineId: TOUR_MACHINE_ID,
+          remoteRepo: gitlabRepo,
+          defaultBranch: 'main',
+        },
+      });
+    },
+    () => <ChatLanding workspaceSlug={TOUR_WORKSPACE_SLUG} />
+  );
+  try {
+    await landing.send();
+    expect(turns).toEqual([RESERVED_ID]);
+    expect((await landing.repo.getDocMeta(getSessionRoomId(RESERVED_ID)))?.meta).toMatchObject({
+      id: RESERVED_ID,
+      isWorktree: true,
+      baseBranch: 'main',
+      project: {
+        kind: 'gitlab',
+        remoteRepo: gitlabRepo,
+        branch: 'main',
+      },
+    });
+  } finally {
+    await landing.repo.destroy();
+    localStorage.clear();
+  }
+});
+
+it('preserves a sidebar-preselected GitLab repo even without device-local project cache or GitHub repos', async () => {
+  localStorage.clear();
+  const gitlabRepo = {
+    provider: 'gitlab' as const,
+    baseUrl: 'https://git.corp.internal/gitlab',
+    repoPath: 'team/sub/service',
+  };
+  const turns: SessionId[] = [];
+  const syncedSearches: unknown[] = [];
+  const landing = await renderEmbeddedLanding(
+    async (sessionId) => {
+      turns.push(sessionId as SessionId);
+    },
+    (store) => {
+      seedGitLabLandingStore(store, 'Fix GitLab worktree bug', 'release');
+    },
+    () => (
+      <ChatLanding
+        workspaceSlug={TOUR_WORKSPACE_SLUG}
+        preSelection={{
+          context: 'gitlab',
+          machine: TOUR_MACHINE_ID,
+          repo: gitlabRepo.repoPath,
+          baseUrl: gitlabRepo.baseUrl,
+        }}
+        onSelectionUrlSync={(next) => syncedSearches.push(next)}
+      />
+    )
+  );
+  try {
+    await landing.send();
+    expect(turns).toEqual([RESERVED_ID]);
+    expect(syncedSearches).toEqual([]);
+    expect((await landing.repo.getDocMeta(getSessionRoomId(RESERVED_ID)))?.meta).toMatchObject({
+      id: RESERVED_ID,
+      isWorktree: true,
+      baseBranch: 'release',
+      project: {
+        kind: 'gitlab',
+        remoteRepo: gitlabRepo,
+        branch: 'release',
+      },
+    });
+  } finally {
+    await landing.repo.destroy();
+    localStorage.clear();
+  }
 });

@@ -34,6 +34,12 @@ export const SUMMARY_PROSE_LIMIT = Math.max(
 
 export const firstTextOf = (items: readonly MessageContent[]): string | null => {
   for (const item of items) {
+    if (item.type !== 'bot_message') continue;
+    const raw = item.body;
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    return raw.slice(0, SUMMARY_SOURCE_WINDOW);
+  }
+  for (const item of items) {
     if (item.type !== 'text') continue;
     const raw = item.text;
     if (typeof raw !== 'string' || !raw.trim()) continue;
@@ -58,6 +64,8 @@ export const proseLengthOf = (message: Pick<SessionHistoryParsed, 'items'>): num
       total +=
         displayItemHints(item)?.proseLength?.() ??
         (typeof item.markdown === 'string' ? item.markdown.length : 0);
+    } else if (item.type === 'bot_message') {
+      total += typeof item.body === 'string' ? item.body.length : 0;
     }
     if (total >= SUMMARY_PROSE_LIMIT) return SUMMARY_PROSE_LIMIT;
   }

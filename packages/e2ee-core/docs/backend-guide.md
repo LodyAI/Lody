@@ -20,8 +20,8 @@ backend. A complete runnable reference of the mailbox rules is
 (`src/adapters/node-sqlite/reference-mailbox-host.ts`).
 
 **Authentication.** Every mailbox and staging request is made by an
-authenticated device. The server derives the _principal_ (the device's signing
-key) from the session or from a device access credential bound when the device
+authenticated device. The server derives the _principal_ (the device's deviceId)
+from the session or from a device access credential bound when the device
 was admitted, never from the request body.
 
 **Where signatures are verified.** Signature checks have two tiers. The required
@@ -58,11 +58,11 @@ and its signatures must verify over the record's fields; any other record carrie
 evidence. (3) In one transaction, store the exact evidence for the workspace's lifetime and
 reserve the self-service byte quota for tags 4, 5 and 12 (`selfServiceChargeBytes`,
 `selfServiceRetryAt`; default 96 KiB per rolling hour and 256 KiB per 24 hours per
-membership); a refused reservation stores no evidence. Charging each original once is the host's obligation: deduplicate by the
+membership); a refused reservation stores no evidence and returns
+`self-service-rate-limited` with absolute millisecond `retryAt`, before any CAS. Charging each original once is the host's obligation: deduplicate by the
 exact original bytes, never by record hash, because one body can carry two valid
-signatures. Unknown outcomes keep their reservation; checkpoints and management
-operations are exempt. (4) Attempt the CAS append. A refusal returns
-`self-service-rate-limited` with absolute millisecond `retryAt`. The public reference is
+signatures. Unknown outcomes keep their reservation; checkpoints and all other
+operations are exempt, whatever the signer's role. (4) Attempt the CAS append. The public reference is
 Lab `control-gateway.ts` with SQLite storage; private Cloud enforcement/deployment needs
 separate verification. See [control-plane availability](../../../specs/e2ee/control-plane-availability.md).
 
@@ -134,20 +134,23 @@ failures map to `unavailable`.
 
 Immutable storage for a rotation's complete envelope group, keyed by
 `(genesis, epoch, commitment, recordHash)`. Use the DTOs `EpochStagedGroupDto` /
-`EpochStagedGroupKeyDto` and their `decode…`/`encode…` helpers.
+`EpochStagedGroupKeyDto` and their `decode…`/`encode…` helpers. The
+[staging adapter decision](../../../.agents/notes/implemented/architecture/2026-10-26-e2ee-epoch-staging-adapter.md)
+explains why the complete group is stored before the ledger record is appended.
 
 - **Stage**: the principal must be the record's signing device named by the
   group. Optional tier: check the principal's v2 device signature with
   `verifyEpochStagingRequest({ principal, request: { operation: 'stage', workspaceId, group }, proof })`
   (P-384 over `epochStagingRequestSigningBytes`, signer named by deviceId), where
-  `workspaceId` is your own workspace identifier, and run
+  `workspaceId` is your own workspace identifier and `principal` is the device's full
+  key bundle, which you must take from verified ledger state, and run
   `checkEpochStageRequest({ genesis, principal, group })`. Store the group if
   absent. A retry must match every byte, otherwise refuse. Clients verify a
   staged group with `authenticateEpochStagedGroup` before using it.
 - **Read**: return the stored group or nothing. Anyone in the workspace may
   read; groups are ciphertext.
 - **Delete**: only the record's signing device (the principal), naming an
-  `occupied` epoch and commitment that differs from the group's. Optional tier:
+  `occupied` publication with the group's epoch and a different commitment. Optional tier:
   require the request signature as well.
   Check ownership and delete atomically. The client has already verified that
   the occupied commitment is genuine.
@@ -169,9 +172,9 @@ writer sealed. It does not decrypt them; readers still verify the AEAD.
   frame's signature and permission. The batch is accepted or rejected as a whole,
   and the unchanged original bytes are forwarded.
 - `admitStreamsSnapshotEffect` for a `loro` or `flock` snapshot (header 4; `roost` is
-  rejected): additionally, a `StreamsRecordBoundaryPort` must prove the signed
-  continuation offset is a record boundary no later than the head. String
-  ordering is not proof.
+  rejected). It does not check the continuation offset's position: the host must
+  additionally ask its own `StreamsRecordBoundaryPort` to prove that the signed
+  offset is a record boundary no later than the head. String ordering is not proof.
 
 A single-host reference of an exactly-once snapshot publication journal is
 `makeSqliteSnapshotPublication` in `@lody/e2ee-core/adapters/node-sqlite`.
@@ -195,7 +198,8 @@ unlock secret, master key or recovery private key.
 ## What a server learns
 
 Who talks to whom and when, workspace and device identifiers, epoch numbers,
-sizes and timing. It never sees epoch keys, document keys or plaintext, and it
+sizes, timing and the plaintext signed ledger (members, roles, devices and public
+keys). It never sees epoch keys, document keys or plaintext, and it
 cannot produce a valid record, envelope or report. See the whitepaper's threat
 model: [specs/e2ee/whitepaper.md](../../../specs/e2ee/whitepaper.md).
 
@@ -207,15 +211,15 @@ repair and publish. The core test suites in `test/keys/` show the
 fault cases worth reproducing: lost acknowledgements, retries after restart,
 rejected frames and revocation during a request.
 
-## Machine sharing policy storage (unconnected contract)
+## Machine sharing policy storage
 
 Every Scope includes workspace/genesis, machine, owner membership instance and
-`generation` (hex32 initial machine-admission signing key of the uninterrupted
-replacement chain). A verified initial admission plus exact atomic replacements
-qualifies generation through `verifyMachineSharingGeneration`. Pass its opaque
-`machineGeneration` to all core policy operations. The original ledger records and
-snapshot/retained formats do not change. Unknown checkpoint prefixes need genuine
-ledger-history qualification, never a server-chosen root or counter.
+`generation` (hex32 deviceId of the initial machine admission of the uninterrupted
+replacement chain). `verifyMachineSharingGeneration` reads it from the verified ledger
+state, which snapshots and retained state also carry; a supplied `admissionChain` is
+additionally checked record by record and needs a view that verified those positions.
+Pass its opaque `machineGeneration` to all core policy operations. Never accept a
+server-chosen root or counter.
 
 Control operations require device credentials/current ledger eligibility. New
 commits require the machine owner's active personal device and
@@ -224,10 +228,10 @@ same internal mutation as full scope/status/revision/digest CAS, request-intent
 deduplication and original/head insertion. Action-level verification alone cannot
 fence a removal between verification and commit. Every new generation starts at
 revision 1/null parent. Within it, increment by one and reference the complete
-original ciphertext's SHA-256 digest; the frame limit is 262319 bytes.
+original ciphertext's SHA-256 digest; the frame limit is 269487 bytes.
 
 Removal permanently closes the old generation and captures its cleanup cutoff.
-Readmission, even for the same member and machineId, has a new initial key and
+Readmission, even for the same member and machineId, has a new initial deviceId and
 resource: require fresh owner intent, private defaults and a new revision-one
 chain, without old policy bytes or pins. Old pending requests must conflict with
 the current ledger generation; no old head can be reactivated. Atomic same-member
@@ -245,7 +249,6 @@ Local cache age is strictly less than 15 minutes from before latest-read I/O,
 intersected with ledger/request deadlines. A server withholding newer versions
 can hide unknown withdrawal indefinitely despite those reads. Signatures and
 local chains provide no globally-latest proof; trusting complete latest delivery
-remains pending owner confirmation. No network or execution integration is enabled
-by this contract. See the [Spec increment](../../../specs/e2ee-foundations.md#machine-sharing-policy-owner-approved-2026-11-24).
+is an owner-accepted premise. See the [Spec increment](../../../specs/e2ee-foundations.md#machine-sharing-policy-owner-approved-2026-11-24).
 
 A host `self-service-rate-limited` response must mean this attempt never entered CAS; never relabel an unknown upstream outcome with it. Clients use this guarantee only for a fresh first attempt; old pending originals still reconcile. The reference host clamps clock rollback to the member’s latest persisted issue time and maps storage/closed/transport failures to 500/503/502.

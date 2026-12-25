@@ -1,124 +1,173 @@
 ---
 title: 工作树
-description: 了解 Lody 如何使用 Git worktree 隔离并发编码 Agent 任务、同步改动并避免文件冲突。
+description: 了解 Lody 如何在 GitHub、GitLab 与本地 Git 项目中使用隔离的 Git worktree 并行运行多个 Agent，包括目录结构、初始化与清理脚本以及自动回收保护边界。
 ---
 
 # 工作树
 
-工作树是 Lody 隔离和管理并发任务的基础。
+**Git 工作树（Worktree）** 是 Lody 在同一仓库上并行运行多个 Coding Agent 而不互相覆盖文件的核心基础。Lody 在 **[GitHub](/zh/docs/github)**、**[GitLab](/zh/docs/gitlab)** 以及 **[本地 Git 项目](/zh/docs/local-project)** 上提供一致的托管工作树体验。
 
 ## 什么是工作树？
 
-Git 工作树是仓库的一个链接工作副本。每个工作树都有自己的工作目录和单独检出的分支，但与主仓库共享相同的 Git 历史。
+Git 工作树是挂载在同一个共享 Git 仓库下的独立工作目录。每个工作树检出自己的分支、拥有独立文件目录，同时复用底层 Git 历史对象——因此创建快、Diff 干净，且多任务之间互不干扰。
 
-## Lody 如何使用工作树
+## Lody 如何创建与组织工作树
 
-当你在 Lody 中创建任务时，它会自动：
+当你启用 Worktree 发起一个 Git 会话时，Lody 会自动完成四步：
 
-1. **创建新分支** - 默认分支名为 `session/<shortSessionId>`（`sessionId` 的前 8 位；你也可以后续重命名）
-2. **设置工作树** - 代理工作的隔离目录（每个会话一个）
-3. **运行 setup 脚本** - 可选的项目级命令，例如安装依赖或复制 env 模板
-4. **同步更改** - 实时更新在 Web UI 中可见
+1. **创建独立分支**：默认命名为 `session/<shortSessionId>`（取 `sessionId` 前 8 位，后续可随时重命名）。
+2. **检出独立工作树目录**：每个根会话对应一个独立目录。
+3. **运行 Setup 脚本**：可选的项目级初始化命令（如复制 `.env.example`、安装依赖）。
+4. **实时同步改动**：文件变更实时呈现到桌面端、Web 与移动端，绝不改动你原本的工作检出。
 
-```
-~/.lody/repos/<repoId>/
-├── bare.git/                # Bare Git repository (shared history)
-├── cache/                   # Build cache, etc.
-└── worktrees/
-    ├── <sessionId-1>/       # Worktree for session 1
-    └── <sessionId-2>/       # Worktree for session 2
-```
+<Files>
+  <Folder name="~/.lody/repos/<repoId>" defaultOpen>
+    <Folder name="bare.git" />
+    <Folder name="cache" />
+    <Folder name="worktrees" defaultOpen>
+      <Folder name="<sessionId-1>" defaultOpen>
+        <File name="…（会话 1 的独立工作目录）" />
+      </Folder>
+      <Folder name="<sessionId-2>" defaultOpen>
+        <File name="…（会话 2 的独立工作目录）" />
+      </Folder>
+    </Folder>
+  </Folder>
+</Files>
 
-## 优势
+<span id="automatic-cleanup" />
 
-### 并行执行
+## 自动清理
 
-同时运行多个代理而不会冲突：
-
-每个任务都有自己的工作树，代理之间的更改永远不会相互干扰。
-
-### 干净隔离
-
-- 任务之间没有未提交的更改混淆
-- 易于审查、批准或放弃单个任务
-- 每个任务简单创建 PR
-
-<span id="automatic-cleanup"></span>
-
-### 自动清理
-
-归档会让根会话的 Lody 托管工作树进入可清理状态。对话在永久删除之前仍保留于归档列表，工作目录则可能更早被移除。
+归档根会话会让该会话对应的 Lody 托管工作树进入可回收状态。会话在永久删除前仍保留在归档列表中，而磁盘上的工作树目录则可更早由所属机器回收。
 
 | 资源 | 归档并清理之后 | 永久删除会话之后 |
 | --- | --- | --- |
-| 对话历史 | 保留，可恢复会话 | 删除；会话删除无法撤销 |
-| Lody 托管的 worktree 目录 | 由所属机器移除 | 若仍存在，继续等待清理 |
-| 本地 Git 分支与提交 | 保留，包括备份提交 | 保留；删除会话不会回收分支 |
-| 待提交的非 ignored 改动 | 移除前暂存并提交到本地分支 | 对剩余工作树使用相同备份规则 |
-| 被 Git 忽略的文件，如 `.env`、依赖和构建产物 | 可能随目录丢弃 | 不保证恢复 |
-| 原始本地项目目录 | 不属于托管工作树清理范围 | 不属于托管工作树清理范围 |
+| **对话历史** | 保留，可随时恢复会话 | 永久删除（无法撤销） |
+| **Lody 托管的 worktree 目录** | 由所属机器从磁盘移除 | 若尚未移除，继续按规则清理 |
+| **本地 Git 分支与提交** | 保留，包含清理前的本地备份提交 | 保留；删除会话不会删掉分支 |
+| **待提交的非忽略改动** | 移除目录前自动暂存并提交到本地分支 | 剩余工作树遵循相同备份规则 |
+| **Git 忽略文件（`.env`、`node_modules`、构建产物）** | **不纳入备份**——随目录回收一并丢弃 | 无恢复保障 |
+| **原始本地项目目录** | 不在托管工作树清理范围内 | 不在托管工作树清理范围内 |
 
-所属机器的 daemon 只清理 Lody 数据目录下的托管工作树，且必须先完成工作区元数据同步、释放会话运行时。机器离线或移除失败时，清理可能延后。活跃或归属未知的工作树会保留；单独归档子标签页不会移除根会话共享的工作树。仓库无法解析或备份提交失败时，目录会保留并等待重试。
+<Callout type="warn" title="归档前请注意：忽略文件与 Cleanup 脚本的保护边界">
+  自动备份是一次**本地 Git 提交**，并非远端推送或整目录压缩备份：
 
-备份是本地 Git 提交，不是远程推送或整个目录的备份。配置的 cleanup 脚本在备份之前执行，因此它删除或修改的文件不在该保护范围内；脚本失败也不会阻止移除。归档前，请把需要的 ignored 文件及脚本可能影响的文件另存到 worktree 之外。
+  - **Cleanup 脚本在备份提交之前执行**：脚本删除或改写的文件不受备份提交保护，且脚本执行失败不会阻止后续目录回收。
+  - **`.env` 等被 Git 忽略的文件不会备份**：本地密钥、未跟踪的忽略文件、依赖包与构建缓存会随工作树目录回收而丢失。归档前请把需要保留的忽略文件另存到工作树之外。
+</Callout>
 
-恢复并继续已清理工作树的会话时，Lody 会从保留的本地分支重新创建工作树，并再次运行 setup 脚本；ignored 文件需要另外重建。恢复依赖所属仓库和分支仍然存在；被移除的本地项目需要重新添加。手动删除 Lody 仓库数据也会删除这些本地分支与备份，因此不等同于归档或删除会话。
+### 归属保护与恢复行为
+
+- **安全归属边界**：所属机器的 Daemon 只会清理位于 Lody 数据目录下的托管目录，且必须等待工作区元数据同步完成并释放会话运行时。正在运行的会话不会被误删；单独归档一个子对话标签页也不会删除根会话共享的工作树。若备份提交失败，目录会保留等待重试。
+- **恢复已清理的会话**：当你取消归档并继续一个已回收工作树的会话时，Lody 会从保留的本地分支重新创建工作树并重新运行 Setup 脚本；被忽略的文件需另行重建。手动删除 `~/.lody/repos` 会一并抹除本地分支与备份，切勿用手动删目录代替应用内归档。
+
+<span id="idle-worktree-reclaim" />
+
+## 闲置工作树回收
+
+标为已完成满三天的会话（或显示为闲置后再过三天的会话），只要工作树里没有仅存在于本机的内容，就会释放工作树占用的磁盘空间。对话本身不受影响。再次发送消息时，Lody 会从同一个本地分支重建工作树、放回保存的文件，并重新运行 Setup 脚本。
+
+- **只回收干净的工作树**：没有未提交或未跟踪的改动，没有进行中的 merge 或 rebase，检出的是一个分支，且子模块的提交都已推送。会话自身分支上未推送的提交是安全的，因为分支会保留。
+- **保留被忽略的文件**：`.env` 等文件会随工作树一起回来，并且以你的版本为准，不会被 Setup 脚本写入的默认内容替换。`node_modules`、`dist` 等被忽略的构建产物会丢弃。保留的文件超过 20 MB 时，工作树原样保留。
+- **永远不会回收**：置顶的会话、正在运行的会话、项目组，以及打开了终端的工作树。
+- **等机器空闲再回收**：有会话正在运行、CPU 繁忙或内存紧张时不回收。每次只回收少量工作树，最早完成的优先，积压较多时会在几个小时内逐步释放。
+
+在下一条消息之前，文件列表和终端会提示工作区已被回收。归档或删除会话会丢弃保存的文件。
 
 ## Worktree Setup 与 Cleanup 脚本
 
-项目级脚本可以让每个新会话都以一致的方式准备工作目录。
+项目级脚本可以让每个新建工作树在 Agent 收到首条消息前自动完成环境准备，并在归档回收前清理大体积临时产物。
 
-**Setup 脚本**会在 Lody 创建 worktree 之后、Agent 收到第一条 prompt 之前运行，适合执行：
+<Steps>
+<Step>
 
-```bash
+### 1. 打开项目设置
+
+进入 **设置 → 项目**，选择一个本地 Git 项目或 GitHub 仓库。
+
+</Step>
+<Step>
+
+### 2. 填写 Setup 与 Cleanup 命令
+
+分别打开 **Worktree setup**（在创建工作树之后、首轮对话开始前运行）和 **Worktree cleanup**（在归档后、备份提交与移除目录前运行，也会在闲置工作树被回收前运行），离开编辑框即自动保存。
+
+<Tabs items={['Bash (macOS / Linux)', 'PowerShell (Windows)']}>
+<Tab value="Bash (macOS / Linux)">
+
+```bash title="Worktree setup（Bash）"
 cp .env.example .env
-pnpm install
+pnpm install --frozen-lockfile
 ```
 
-**Cleanup 脚本**会在会话归档、Lody 从磁盘移除 worktree 之前运行，适合执行：
-
-```bash
-rm -rf node_modules
+```bash title="Worktree cleanup（Bash）"
+rm -rf node_modules .next
 ```
 
-### 配置方式
+</Tab>
+<Tab value="PowerShell (Windows)">
 
-1. 打开 **Settings** -> **Projects**。
-2. 选择一个本地项目或 GitHub 仓库。
-3. 打开 **Worktree setup** 和 **Worktree cleanup**。
-4. 填写对应 shell 的命令，离开编辑框后会自动保存。
-
-本地项目会显示该项目所在机器实际使用的 shell：Windows 使用 PowerShell，macOS、Linux 和 WSL 使用 Bash。
-GitHub 仓库可能在不同系统的机器上运行，所以可以同时填写 Bash 和 PowerShell。
-
-脚本会在 worktree 目录内执行。在脚本里 export 的环境变量只在脚本进程中有效；如果 Agent 进程本身需要环境变量，
-请在 [Agent Config](/zh/docs/quickstart) 中配置。
-
-<span id="available-environment-variables"></span>
-
-### 可用环境变量
-
-Setup 和 cleanup 脚本运行时，Lody 会注入这些环境变量：
-
-| 变量                         | 说明                                        |
-| ---------------------------- | ------------------------------------------- |
-| `LODY_WORKSPACE_ID`          | 当前 workspace ID                           |
-| `LODY_SESSION_ID`            | 当前对话/session ID                         |
-| `LODY_WORKTREE_PATH`         | 当前 session worktree 的绝对路径            |
-| `LODY_WORKTREE_BRANCH`       | worktree 中检出的分支                       |
-| `LODY_WORKTREE_SCRIPT_PHASE` | `setup` 或 `cleanup`                        |
-| `LODY_GITHUB_REPO`           | GitHub 项目的仓库全名，仅 GitHub project 有 |
-| `LODY_LOCAL_PROJECT_ID`      | 本地项目 ID，仅 local project 有            |
-
-脚本进程的当前工作目录也会设为 `LODY_WORKTREE_PATH`，所以可以直接使用 `pwd`，也可以读取显式环境变量：
-
-```bash
-echo "$LODY_SESSION_ID"
-echo "$LODY_WORKTREE_PATH"
-pnpm install
+```powershell title="Worktree setup（PowerShell）"
+Copy-Item .env.example .env
+pnpm install --frozen-lockfile
 ```
+
+```powershell title="Worktree cleanup（PowerShell）"
+Remove-Item -Recurse -Force node_modules, .next -ErrorAction SilentlyContinue
+```
+
+</Tab>
+</Tabs>
+
+本地项目会自动展示该机器对应的 Shell（Windows 为 PowerShell，macOS / Linux / WSL 为 Bash）；跨平台使用的 GitHub 仓库可同时配置 Bash 与 PowerShell 两套脚本。
+
+</Step>
+</Steps>
+
+<Callout type="info" title="脚本环境变量 vs Agent 运行时环境变量">
+  在工作树脚本中 `export` 的环境变量仅对该脚本进程生效。如果 Agent 进程本身需要特定环境变量，请前往 [AI Providers](/zh/docs/ai-providers) 配置。
+</Callout>
+
+<Accordions>
+  <Accordion title="Worktree 脚本可用环境变量一览">
+    脚本启动时默认以 `LODY_WORKTREE_PATH` 作为当前工作目录，并自动注入以下环境变量：
+
+    | 变量 | 说明 |
+    | --- | --- |
+    | `LODY_WORKSPACE_ID` | 当前工作区 ID |
+    | `LODY_SESSION_ID` | 当前会话 ID |
+    | `LODY_WORKTREE_PATH` | 当前会话工作树的绝对路径 |
+    | `LODY_WORKTREE_BRANCH` | 工作树当前检出的 Git 分支 |
+    | `LODY_WORKTREE_SCRIPT_PHASE` | 阶段标识：`setup` 或 `cleanup` |
+    | `LODY_GITHUB_REPO` | GitHub 仓库全名（仅 GitHub 项目） |
+    | `LODY_LOCAL_PROJECT_ID` | 本地项目 ID（仅本地项目） |
+  </Accordion>
+</Accordions>
+
+## 常见问题
+
+### 使用工作树会修改我原本的本地仓库检出目录吗？
+
+不会。Lody 在 `~/.lody/repos/<repoId>/worktrees/` 中以独立分支维护托管工作树，你原本的本地目录和当前分支保持原封不动。
+
+### 为什么归档会话后磁盘空间没有立刻释放？
+
+目录回收由工作树所属机器在释放会话运行时并完成元数据同步后执行；如果该机器当时离线，回收会在重新上线后自动完成。
 
 ## 下一步
 
-- [配置代理](/zh/docs/quickstart) - 设置你喜欢的 AI 编程代理
-- [并行 Coding Agents](/zh/docs/parallel-agents) - 多会话、隔离 Worktree、团队可见性
+<Cards>
+  <Card href="/zh/docs/ai-providers" title="AI Providers">
+    按机器配置 Agent 运行时及 Agent 级环境变量。
+  </Card>
+  <Card href="/zh/docs/workflow" title="日常开发工作流">
+    把多工作树并行开发融入日常任务拆解与 PR 交付。
+  </Card>
+  <Card href="/zh/docs/session" title="会话与多标签">
+    分清何时 Fork 到新 Worktree、何时共用当前工作区。
+  </Card>
+  <Card href="/zh/docs/local-project" title="本地项目">
+    查看本地 Git 项目创建工作树时的本地/远端分支判定规则。
+  </Card>
+</Cards>

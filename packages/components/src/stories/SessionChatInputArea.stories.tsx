@@ -99,7 +99,6 @@ type StoryShellProps = {
   isAgentBusy: boolean;
   isDark?: boolean;
   initialInputText?: string;
-  showFreeTurnLimitNotice?: boolean;
   onSendMessage?: SessionChatInputAreaProps['onSendMessage'];
   disableImageUpload?: boolean;
   isArchived?: boolean;
@@ -121,7 +120,6 @@ function StoryShell({
   isAgentBusy,
   isDark = true,
   initialInputText = '',
-  showFreeTurnLimitNotice = false,
   onSendMessage = async () => true,
   claimNavigationFocus,
   disableImageUpload = true,
@@ -174,15 +172,6 @@ function StoryShell({
               modeOptions={[]}
               modelOptions={[]}
               availableCommands={[]}
-              freeTurnLimitNotice={
-                showFreeTurnLimitNotice
-                  ? {
-                      current: 25,
-                      limit: 30,
-                      onUpgrade: () => {},
-                    }
-                  : null
-              }
               onModeChange={() => {}}
               onModelChange={() => {}}
               onSendMessage={onSendMessage}
@@ -213,7 +202,6 @@ const meta = {
   args: {
     isAgentBusy: false,
     initialInputText: '',
-    showFreeTurnLimitNotice: false,
   },
 } satisfies Meta<typeof StoryShell>;
 
@@ -242,15 +230,6 @@ export const RunningDark: Story = {
 export const DraftDark: Story = {
   args: {
     initialInputText: 'Audit the theme token mapping for the current session input controls.',
-  },
-  globals: {
-    theme: 'dark',
-  },
-};
-
-export const FreeTurnLimitNoticeDark: Story = {
-  args: {
-    showFreeTurnLimitNotice: true,
   },
   globals: {
     theme: 'dark',

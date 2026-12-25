@@ -27,15 +27,16 @@ Parent mobile and repository rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
   drain allows a replacement. Independent bindings remain independent.
 - Normal reopen, logout, cache recovery and blank-screen recovery never create or
   delete keys. Only explicit scoped reset or authenticated removal may delete,
-  after drain and comparison of the complete incarnation.
+  after drain and comparison of the complete incarnation. The one unscoped exception is
+  the user's [full native reset](../../native-reset.md) on iOS.
 - No generic file/signing bridge, native error text, secret logging or plaintext
-  persistence. Machine-policy support is absent until a real portable host exists.
+  persistence. Machine policy goes only through the shared portable
+  `@lody/e2ee-machine-sharing` host.
 
-- `makeMobileRecovery` remains the vault controller used by the account screen.
-  `makeMobileRecoveryWorkspaces` is the same shared per-workspace engine as Web,
+- `makeMobileRecoveryWorkspaces` is the same shared per-workspace engine as Web,
   with `platform: 'mobile'` fixed; only the console's recovery port
   (`../recovery/recovery-port.ts`) uses it, over the app's existing runtime.
-- Both wrappers fix the recovery file locator to the canonical origin of `VITE_SITE_URL`,
+- That wrapper fixes the recovery file locator to the canonical origin of `VITE_SITE_URL`,
   defaulting to Lody Cloud, so phone files match desktop and Web. Never derive it from the
   WebView origin, the Convex URL or the account.
 - `LodyPasskey` implements the public passkey port behind its native signing/build

@@ -1,4 +1,10 @@
-import type { GitHostKind, LocalProjectId, SessionMeta, SessionToCreate } from '@lody/shared';
+import type {
+  GitLabRepoRef,
+  LocalProjectId,
+  MachineId,
+  SessionMeta,
+  SessionToCreate,
+} from '@lody/shared';
 import {
   resolveProjectGitHubRepo,
   resolveProjectRemoteRepo,
@@ -9,10 +15,13 @@ function normalizeRepoFullName(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-export type SessionRepoIdentity = {
-  fullName: string;
-  provider: GitHostKind;
-};
+export type SessionRepoIdentity =
+  | { provider: 'github'; fullName: string }
+  | { provider: 'gitlab'; fullName: string; baseUrl?: string };
+
+export type SessionRepoNavigationTarget =
+  | { provider: 'github'; repoFullName: string }
+  | { provider: 'gitlab'; remoteRepo: GitLabRepoRef; machineId?: MachineId | null };
 
 /**
  * Single-pass derivation of a session's remote repository path and host.
@@ -25,7 +34,9 @@ export function resolveSessionRepoIdentity(
 ): SessionRepoIdentity | null {
   const remote = resolveProjectRemoteRepo(project);
   if (remote) {
-    return { fullName: remote.repoPath, provider: remote.provider };
+    return remote.provider === 'gitlab'
+      ? { provider: 'gitlab', fullName: remote.repoPath, baseUrl: remote.baseUrl }
+      : { provider: 'github', fullName: remote.repoPath };
   }
   const legacy = normalizeRepoFullName(legacyRepoFullName);
   return legacy ? { fullName: legacy, provider: 'github' } : null;

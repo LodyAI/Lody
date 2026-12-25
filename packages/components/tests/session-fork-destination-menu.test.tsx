@@ -28,10 +28,12 @@ import {
 import { act, createElement, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
+  FORKED_CONVERSATION_MIME_TYPE,
   formatAgentSwitchedTurnId,
   formatMessageQuote,
   type MachineId,
   type SessionHistory,
+  type SessionHistoryParsed,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
@@ -120,6 +122,77 @@ describe('SessionForkDestinationMenu', () => {
     await act(async () => items[0]?.click());
     expect(copied).toBe(true);
   });
+
+  it('offers forking as text above copying, also without a native fork', async () => {
+    let forked = 0;
+    await renderMenu({
+      nativeForkAvailable: false,
+      worktreeAvailability: 'hidden',
+      onForkAsText: () => {
+        forked += 1;
+      },
+      onCopyContext: () => {},
+    });
+    const items = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+    expect(items.map((item) => item.dataset.testid)).toEqual(['fork-as-text', 'fork-copy-context']);
+    await act(async () => items[0]?.click());
+    expect(forked).toBe(1);
+  });
+
+  it.each([
+    ['the forked history', FORKED_CONVERSATION_MIME_TYPE, true],
+    ['an ordinary file', 'text/markdown', false],
+  ])('names the source above a first message carrying %s', async (_label, mimeType, shown) => {
+    const opened: unknown[] = [];
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          createElement(MessageRowView, {
+            sessionId: 'forked' as SessionId,
+            onNavigateSession: (target) => opened.push(target),
+            message: {
+              id: 'first',
+              role: 'user',
+              timestamp: '2026-09-10T00:00:00Z',
+              read: true,
+              items: [
+                {
+                  type: 'local_attachment',
+                  kind: 'file',
+                  machineId: 'machine-1',
+                  path: '/tmp/source.md',
+                  fileName: 'source.md',
+                  mimeType,
+                  sizeBytes: 12,
+                },
+                { type: 'text', text: 'Continue' },
+              ],
+              inputConfig: {
+                prompt: 'Continue',
+                cliType: 'builtin',
+                agentType: 'codex',
+                forkContext: {
+                  v: 1,
+                  sourceSessionId: 'source',
+                  sourceTitle: 'Synthetic source',
+                  estimatedTokens: 38_000,
+                },
+              },
+            } as SessionHistoryParsed,
+          }),
+          testI18n
+        )
+      )
+    );
+    expect(container.textContent?.includes('This conversation was forked from')).toBe(shown);
+    const source = container.querySelector<HTMLElement>('button[title="Synthetic source"]');
+    expect(source !== null).toBe(shown);
+    if (source) {
+      await act(async () => source.click());
+      expect(opened).toEqual([{ sessionId: 'source' }]);
+    }
+  });
+
   it.each([
     ['plain text', true],
     ['no provider boundary', false],
@@ -522,6 +595,7 @@ describe('Optimistic fork preview & Send Gate helpers', () => {
       kind: 'awaiting-ready',
       docReady: true,
       metaReady: false,
+      syncError: null,
     });
     store.set(optimisticForkRegistryAtom, (prev) => markOptimisticForkMetaReady(prev, t1));
     expect(store.get(optimisticForkRegistryAtom).active[t1]).toBeUndefined();
@@ -538,6 +612,7 @@ describe('Optimistic fork preview & Send Gate helpers', () => {
       kind: 'awaiting-ready',
       docReady: false,
       metaReady: true,
+      syncError: null,
     });
     store.set(optimisticForkRegistryAtom, (prev) => markOptimisticForkDocReady(prev, t2));
     expect(await wait2).toBe(true);
