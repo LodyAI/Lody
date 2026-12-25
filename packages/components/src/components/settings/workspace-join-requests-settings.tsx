@@ -400,7 +400,6 @@ export function WorkspaceJoinRequestsSettings({
           if (!approvalId || !isSeatAdmissionReady(seatPreview)) return;
           setApprovalId(null);
           void run(`approve:${approvalId}`, async () => {
-            await refreshSeatTerms({ workspaceId });
             await reviewRequest({ requestId: approvalId, decision: 'approved' });
             void refreshMembers();
           });

@@ -11,6 +11,7 @@ const meta = {
   tags: ['autodocs'],
   args: {
     onDismiss: () => {},
+    onCancelCheckout: () => {},
     onGoToCheckout: () => {},
   },
 } satisfies Meta<typeof WorkspaceCheckoutPendingDialogView>;
