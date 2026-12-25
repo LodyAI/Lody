@@ -1271,11 +1271,156 @@ async fn execute_session(
             let sid = require_session_id(session_id, &payload)?;
             reject_legacy_session_write_if_roost(runtime, &workspace_id, &ns, &sid).await?;
             let doc_id = session_doc_id(&sid);
-            let ack = ns
-                .meta()
-                .batch(vec![mark_doc_deleted(doc_id)], None)
-                .await
-                .map_err(crate::error::map_client_err)?;
+            let writer = crate::rpc::session_delete::resolve_meta_writer(runtime, &workspace_id)?;
+            let (machine_ids_hint, machines_in_meta_hint) =
+                crate::rpc::session_delete::collect_local_machine_hints(
+                    runtime,
+                    &workspace_id,
+                    std::slice::from_ref(&sid.0),
+                )
+                .await?;
+            let auth_snapshot = crate::rpc::session_delete::fetch_session_delete_auth_snapshot(
+                runtime,
+                &workspace_id,
+                &machine_ids_hint,
+                &machines_in_meta_hint,
+            )
+            .await?;
+
+            let mut tx_id = None;
+            for _attempt in 0..8 {
+                let probe_parent = crate::rpc::session_delete::read_meta_selectors(
+                    runtime,
+                    &workspace_id,
+                    vec![loro_repo_client::loro_repo_types::FlockReadSelector::Key {
+                        key: flock_key(&["m", &doc_id, "parentSessionId"]),
+                    }],
+                )
+                .await?
+                .0;
+                let parent_id = probe_parent
+                    .first()
+                    .and_then(|s| crate::rpc::session_delete::live_slot_json(s))
+                    .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+                    .filter(|s| !s.is_empty());
+
+                let mut selectors = vec![
+                    loro_repo_client::loro_repo_types::FlockReadSelector::Key {
+                        key: flock_key(&["e", &doc_id]),
+                    },
+                    loro_repo_client::loro_repo_types::FlockReadSelector::Key {
+                        key: flock_key(&["m", &doc_id, "userId"]),
+                    },
+                    loro_repo_client::loro_repo_types::FlockReadSelector::Key {
+                        key: flock_key(&["m", &doc_id, "parentSessionId"]),
+                    },
+                    loro_repo_client::loro_repo_types::FlockReadSelector::Key {
+                        key: flock_key(&["m", &doc_id, "machineId"]),
+                    },
+                    loro_repo_client::loro_repo_types::FlockReadSelector::Key {
+                        key: flock_key(&["m", &doc_id, "project"]),
+                    },
+                ];
+                if let Some(ref pid) = parent_id {
+                    let pdoc = session_doc_id(&SessionId(pid.clone()));
+                    selectors.push(loro_repo_client::loro_repo_types::FlockReadSelector::Key {
+                        key: flock_key(&["e", &pdoc]),
+                    });
+                    selectors.push(loro_repo_client::loro_repo_types::FlockReadSelector::Key {
+                        key: flock_key(&["m", &pdoc, "userId"]),
+                    });
+                }
+
+                let (results, read_set) = crate::rpc::session_delete::read_meta_selectors(
+                    runtime,
+                    &workspace_id,
+                    selectors,
+                )
+                .await?;
+                let exists = crate::rpc::session_delete::live_slot_json(&results[0])
+                    .and_then(|v| v.as_bool())
+                    == Some(true);
+                if !exists {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        format!("session_not_found: {}", sid.0),
+                    ));
+                }
+                let actual_parent = crate::rpc::session_delete::live_slot_json(&results[2])
+                    .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+                    .filter(|s| !s.is_empty());
+                if actual_parent != parent_id {
+                    continue;
+                }
+                let record = crate::rpc::session_delete::session_record_from_slots(
+                    sid.0.clone(),
+                    crate::rpc::session_delete::live_slot_json(&results[1]),
+                    crate::rpc::session_delete::live_slot_json(&results[2]),
+                    crate::rpc::session_delete::live_slot_json(&results[3]),
+                    crate::rpc::session_delete::live_slot_json(&results[4]),
+                );
+                let mut parents_by_id = std::collections::HashMap::new();
+                if let Some(ref pid) = parent_id
+                    && crate::rpc::session_delete::live_slot_json(&results[5])
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+                {
+                    parents_by_id.insert(
+                        pid.clone(),
+                        crate::rpc::session_delete::session_record_from_slots(
+                            pid.clone(),
+                            crate::rpc::session_delete::live_slot_json(&results[6]),
+                            None,
+                            None,
+                            None,
+                        ),
+                    );
+                }
+                crate::rpc::session_delete::check_session_delete_targets_local(
+                    &auth_snapshot,
+                    &[record],
+                    &parents_by_id,
+                )?;
+
+                let write_res = runtime
+                    .repo_client()
+                    .raw_call(
+                        loro_repo_client::loro_repo_types::ClientRequest::FlockBatchConditional {
+                            namespace: workspace_id.0.clone(),
+                            room: RoomKey::meta(),
+                            ops: vec![mark_doc_deleted(doc_id.clone())],
+                            read_set,
+                            writer: writer.clone(),
+                        },
+                    )
+                    .await;
+                match write_res {
+                    Ok(loro_repo_client::loro_repo_types::RpcResult::Ack {
+                        tx_id: ack_tx, ..
+                    }) => {
+                        tx_id = Some(ack_tx.0);
+                        break;
+                    }
+                    Ok(other) => {
+                        return Err(PortError::new(
+                            PortErrorKind::Internal,
+                            format!("expected Ack for session delete, got {other:?}"),
+                        ));
+                    }
+                    Err(err)
+                        if crate::rpc::session_delete::is_conditional_precondition_failed(&err) =>
+                    {
+                        continue;
+                    }
+                    Err(err) => return Err(crate::error::map_client_err(err)),
+                }
+            }
+            let tx_id = tx_id.ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Conflict,
+                    "delete conflicted after conditional retries",
+                )
+            })?;
             drop(runtime.event_bus().emit(ClientEventKind::Catalog(
                 CatalogEvent::SessionListUpdated {
                     workspace_id: workspace_id.clone(),
@@ -1285,7 +1430,7 @@ async fn execute_session(
                 "workspaceId": workspace_id.0,
                 "sessionId": sid.0,
                 "deleted": true,
-                "txId": ack.tx_id.0,
+                "txId": tx_id,
             }))
         }
         "read_presence" => {

@@ -233,6 +233,23 @@ pub struct ListedDeviceEntry {
     pub approved_at: Option<u64>,
 }
 
+/// Verified workspace member role read from a trusted local ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedWorkspaceRole {
+    Owner,
+    Admin,
+    Member,
+    Guest,
+}
+
+impl VerifiedWorkspaceRole {
+    /// Returns `true` for roles that may permanently delete any conversation in the workspace
+    /// without requiring access to the computer or project it ran on.
+    pub const fn is_admin(self) -> bool {
+        matches!(self, Self::Owner | Self::Admin)
+    }
+}
+
 /// Verified desktop E2EE workspace access state from the local verified ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopEncryptedWorkspaceState {
@@ -483,6 +500,16 @@ pub trait ClientE2eeEngine: Send + Sync {
         _machine_id: &str,
     ) -> PortResult<DesktopEncryptedMachineSharing> {
         Err(PortError::capability_unavailable("e2ee_desktop_access"))
+    }
+
+    /// Returns this device's verified workspace role from the encrypted member ledger, or `None`
+    /// when the workspace is not encrypted, is locked, halted (`upgrade_required`), revoked,
+    /// sealing-held, missing current epoch keys, or the ledger cannot be verified.
+    async fn verified_encrypted_member_role(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> Option<VerifiedWorkspaceRole> {
+        None
     }
 }
 

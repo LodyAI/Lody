@@ -544,6 +544,33 @@ fn spawn_fake_meta_repo(rows: Arc<RwLock<BTreeMap<String, Value>>>) -> Arc<RepoC
                         },
                     }
                 }
+                ClientRequest::FlockReadMany { selectors, .. } => {
+                    let all = meta_entries_from_rows(&rows.read());
+                    let results = selectors
+                        .into_iter()
+                        .map(|sel| match sel {
+                            loro_repo_client::loro_repo_types::FlockReadSelector::Key { key } => {
+                                all.iter().filter(|e| e.key == key).cloned().collect()
+                            }
+                            loro_repo_client::loro_repo_types::FlockReadSelector::Prefix {
+                                prefix,
+                            } => all
+                                .iter()
+                                .filter(|e| {
+                                    e.key.len() >= prefix.len()
+                                        && e.key.iter().zip(prefix.iter()).all(|(a, b)| a == b)
+                                })
+                                .cloned()
+                                .collect(),
+                        })
+                        .collect();
+                    RpcResult::FlockReadMany {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        results,
+                        read_set: "1".to_string(),
+                    }
+                }
                 ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
                     tx_id: TxId(1),
                     room_tx_id: TxId(1),
@@ -746,6 +773,7 @@ struct MockE2eeEngine {
     workspace_state: RwLock<DesktopEncryptedWorkspaceState>,
     views: RwLock<HashMap<String, DesktopEncryptedMachineSharing>>,
     read_calls: RwLock<Vec<String>>,
+    verified_role: RwLock<Option<crate::e2ee::VerifiedWorkspaceRole>>,
 }
 
 impl MockE2eeEngine {
@@ -761,7 +789,12 @@ impl MockE2eeEngine {
             workspace_state: RwLock::new(workspace_state),
             views: RwLock::new(HashMap::new()),
             read_calls: RwLock::new(Vec::new()),
+            verified_role: RwLock::new(None),
         }
+    }
+
+    fn set_verified_role(&self, role: Option<crate::e2ee::VerifiedWorkspaceRole>) {
+        *self.verified_role.write() = role;
     }
 
     fn set_view(&self, view: DesktopEncryptedMachineSharing) {
@@ -836,6 +869,37 @@ impl ClientE2eeEngine for MockE2eeEngine {
             .get(machine_id)
             .cloned()
             .unwrap_or_else(|| default_e2ee_view(machine_id)))
+    }
+
+    async fn state_v2(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Option<crate::e2ee::E2eeStateV2>> {
+        match self.modes.read().get(workspace_id) {
+            Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => {
+                Ok(Some(crate::e2ee::E2eeStateV2::Unlocked {
+                    workspace_id: workspace_id.clone(),
+                    genesis_hash: genesis_hash.clone(),
+                    epoch: Some(1),
+                    can_seal_writes: true,
+                    installed_epochs: vec![1],
+                    write_grace_deadline_ms: None,
+                }))
+            }
+            Some(WorkspaceSecurityMode::Plaintext) => {
+                Ok(Some(crate::e2ee::E2eeStateV2::Plaintext {
+                    workspace_id: workspace_id.clone(),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn verified_encrypted_member_role(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> Option<crate::e2ee::VerifiedWorkspaceRole> {
+        *self.verified_role.read()
     }
 }
 
@@ -1376,4 +1440,226 @@ async fn plaintext_cloud_list_shows_own_and_granted_sessions_with_their_side_pan
         .await
         .expect("readable ids");
     assert_eq!(readable, set(&["granted", "side", "assigned"]));
+}
+
+#[tokio::test]
+async fn desktop_meta_delete_doc_enforces_permanent_session_delete_permission() {
+    let ws = WorkspaceId("ws-desktop-del".to_owned());
+    let tmp = TestTempDir::new("desktop-del");
+    let clock = Arc::new(VirtualClock::new(60_000));
+    let backend = Arc::new(MockControlBackend::cloud(
+        Some("me"),
+        WorkspaceVisibilityFacts::default(),
+    ));
+    let e2ee = Arc::new(MockE2eeEngine::new(
+        &ws,
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: "aa".repeat(32),
+        },
+        DesktopEncryptedWorkspaceState {
+            membership_id: Some("mine".to_owned()),
+            may_write: true,
+            upgrade_required: false,
+            ledger_head_hex: Some("bb".repeat(32)),
+        },
+    ));
+    e2ee.set_verified_role(Some(crate::e2ee::VerifiedWorkspaceRole::Member));
+    let repo = spawn_fake_meta_repo(Arc::new(RwLock::new(synthetic_meta_rows())));
+    let profile = backend.profile().clone();
+    let runtime = Arc::new(LodyClientRuntime::new(
+        repo,
+        backend,
+        Arc::new(StubHostBridge),
+        e2ee.clone(),
+        clock as Arc<dyn ClockPort>,
+    ));
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: tmp.path().to_path_buf(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+    drop(
+        runtime
+            .attach_workspace(&ws, None)
+            .await
+            .expect("attach workspace"),
+    );
+    let window = Arc::new(DesktopWindow::new(Arc::clone(&runtime), Arc::new(|_| {})));
+
+    // Member cannot delete another user's session ("hidden", owned by "other" on machine "b").
+    let err = window
+        .execute(
+            "commit",
+            json!({
+                "workspaceId": ws.0,
+                "command": { "kind": "delete-doc", "docId": "session-hidden" }
+            }),
+        )
+        .await
+        .expect_err("member must not delete another user's session via desktop meta.commit");
+    assert_eq!(err.kind, PortErrorKind::Forbidden);
+    assert_eq!(err.message, "session_delete_denied");
+
+    // Verified encrypted admin CAN delete another user's session without machine access.
+    e2ee.set_verified_role(Some(crate::e2ee::VerifiedWorkspaceRole::Admin));
+    let res = window
+        .execute(
+            "commit",
+            json!({
+                "workspaceId": ws.0,
+                "command": { "kind": "delete-doc", "docId": "session-hidden" }
+            }),
+        )
+        .await
+        .expect("verified encrypted admin may delete without machine access");
+    assert_eq!(res["outcome"], json!("committed"));
+}
+
+#[tokio::test]
+async fn desktop_meta_delete_doc_on_already_deleted_session_is_noop() {
+    let ws = WorkspaceId("ws-desktop-noop".to_owned());
+    let tmp = TestTempDir::new("desktop-noop");
+    let clock = Arc::new(VirtualClock::new(61_000));
+    let backend = Arc::new(MockControlBackend::cloud(
+        Some("me"),
+        WorkspaceVisibilityFacts::default(),
+    ));
+    let e2ee = Arc::new(MockE2eeEngine::new(
+        &ws,
+        WorkspaceSecurityMode::Plaintext,
+        DesktopEncryptedWorkspaceState {
+            membership_id: None,
+            may_write: true,
+            upgrade_required: false,
+            ledger_head_hex: None,
+        },
+    ));
+    let mut rows = BTreeMap::new();
+    rows.insert(
+        "session-already-gone".to_owned(),
+        json!({ "userId": "other", "machineId": "b" }),
+    );
+    // Custom fake repo where `["e", "session-already-gone"]` is already `false`.
+    let (client_io, server_io) = duplex(128 * 1024);
+    let (mut reader, mut writer) = tokio::io::split(server_io);
+    drop(tokio::spawn(async move {
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                break;
+            };
+            let data = match env.request {
+                ClientRequest::FlockScanPage { .. } => RpcResult::FlockPage {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    page: FlockReadPage {
+                        examined_rows: 1,
+                        examined_bytes: 0,
+                        entries: vec![FlockStateEntry {
+                            key: vec![
+                                to_wire_value(&json!("e")),
+                                to_wire_value(&json!("session-already-gone")),
+                            ],
+                            value: to_wire_value(&json!(false)),
+                            deleted: false,
+                        }],
+                        cursor: None,
+                        eof: true,
+                    },
+                },
+                ClientRequest::FlockReadMany { selectors, .. } => {
+                    let results = selectors
+                        .into_iter()
+                        .map(|_| {
+                            vec![FlockStateEntry {
+                                key: vec![
+                                    to_wire_value(&json!("e")),
+                                    to_wire_value(&json!("session-already-gone")),
+                                ],
+                                value: to_wire_value(&json!(false)),
+                                deleted: false,
+                            }]
+                        })
+                        .collect();
+                    RpcResult::FlockReadMany {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        results,
+                        read_set: "1".to_string(),
+                    }
+                }
+                ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    entries: Vec::new(),
+                },
+                ClientRequest::GetRemoteStatus { .. } => RpcResult::RemoteStatusSnapshot {
+                    statuses: Vec::new(),
+                },
+                _ => RpcResult::Ack {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    receiving_held: false,
+                },
+            };
+            let msg = ServerMessage::Ok {
+                req_id: env.req_id,
+                data,
+            };
+            if let Ok(frame) = encode_length_prefixed(&msg)
+                && writer.write_all(&frame).await.is_err()
+            {
+                break;
+            }
+        }
+    }));
+    let repo = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let profile = backend.profile().clone();
+    let runtime = Arc::new(LodyClientRuntime::new(
+        repo,
+        backend,
+        Arc::new(StubHostBridge),
+        e2ee,
+        clock as Arc<dyn ClockPort>,
+    ));
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: tmp.path().to_path_buf(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+    drop(
+        runtime
+            .attach_workspace(&ws, None)
+            .await
+            .expect("attach workspace"),
+    );
+    let window = Arc::new(DesktopWindow::new(Arc::clone(&runtime), Arc::new(|_| {})));
+
+    let res = window
+        .execute(
+            "commit",
+            json!({
+                "workspaceId": ws.0,
+                "command": { "kind": "delete-doc", "docId": "session-already-gone" }
+            }),
+        )
+        .await
+        .expect("deleting an already-deleted session must remain a successful no-op");
+    assert_eq!(res["outcome"], json!("committed"));
 }

@@ -53,11 +53,22 @@ struct ConvexCanRequestMachineReply {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ConvexWorkspaceRoleEntry {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ConvexWorkspaceListReply {
     #[serde(default)]
     valid: bool,
     #[serde(default)]
     user_id: Option<String>,
+    #[serde(default)]
+    workspaces: Vec<ConvexWorkspaceRoleEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -357,6 +368,27 @@ impl ConvexControlBackend {
     pub fn with_auth_provider(mut self, provider: Arc<dyn ConvexAuthProvider>) -> Self {
         self.auth_provider = Some(provider);
         self
+    }
+
+    /// Queries the caller's live Better Auth organization role using an explicit host session
+    /// token, reusing this backend's configured HTTP client and `auth_issuer_url`.
+    pub async fn fetch_ordinary_workspace_role_with_host_session(
+        &self,
+        host_session_token: &str,
+        workspace_id: &WorkspaceId,
+        expected_user_id: &UserId,
+    ) -> PortResult<Option<String>> {
+        let auth_issuer_url = self.profile.auth_issuer_url()?;
+        let convex = self.current_convex();
+        let http = convex.http_client();
+        crate::convex_auth::fetch_better_auth_organization_role(
+            http,
+            &auth_issuer_url,
+            host_session_token,
+            workspace_id,
+            expected_user_id,
+        )
+        .await
     }
 
     /// Overrides the advertised [`ScmProviderKind`] (e.g., GitHub Enterprise or GitLab).
@@ -771,6 +803,58 @@ impl AuthAndAccessPort for ConvexControlBackend {
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty())
             .map(UserId))
+    }
+
+    async fn fetch_ordinary_workspace_role(
+        &self,
+        workspace_id: &WorkspaceId,
+        expected_user_id: &UserId,
+    ) -> PortResult<Option<String>> {
+        if let Some(provider) = &self.auth_provider {
+            let Some(host_session) = provider.host_session_token().await? else {
+                return Ok(None);
+            };
+            let auth_issuer_url = self.profile.auth_issuer_url()?;
+            let convex = self.current_convex();
+            let http = convex.http_client();
+            return crate::convex_auth::fetch_better_auth_organization_role(
+                http,
+                &auth_issuer_url,
+                &host_session,
+                workspace_id,
+                expected_user_id,
+            )
+            .await;
+        }
+        let Some(token) = self.optional_token() else {
+            return Ok(None);
+        };
+        let val = self
+            .current_convex()
+            .call_convex(
+                "query",
+                "deviceAuth:listMyWorkspacesForCliToken",
+                json!({ "token": token }),
+            )
+            .await?;
+        let Ok(reply) = serde_json::from_value::<ConvexWorkspaceListReply>(val) else {
+            return Ok(None);
+        };
+        if !reply.valid {
+            return Ok(None);
+        }
+        if reply.user_id.as_deref().map(str::trim) != Some(expected_user_id.0.trim()) {
+            return Ok(None);
+        }
+        let role = reply.workspaces.into_iter().find_map(|ws| {
+            if ws.id.trim() != workspace_id.0.trim() {
+                return None;
+            }
+            ws.role
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+        });
+        Ok(role)
     }
 
     fn cached_user_id(&self) -> Option<UserId> {
