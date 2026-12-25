@@ -3,12 +3,11 @@ import {
   formatConnectorTriggerSummary,
   isBotBackgroundContextSession,
   parseBotTriggerWakePrompt,
+  readBotWorkItemsFromBotFlock,
   readSessionPendingDecision,
-  readWorkspaceBotTriggersFromFlock,
-  readWorkspaceBotWorkItemsFromFlock,
   resolveGitHubTriggerRepos,
   schedulePolicyTriggerId,
-  writeWorkspaceBotWorkItemToFlock,
+  writeBotWorkItemToBotFlock,
   type BotTriggerReceiptMeta,
   type SessionId,
   type WorkspaceId,
@@ -125,7 +124,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     });
     expect(upsertRes.ok).toBe(true);
 
-    expect(readWorkspaceBotTriggersFromFlock(h.flock, h.botId).trg_gh_bugs).toMatchObject({
+    expect(upsertRes.triggers?.find((item) => item.id === 'trg_gh_bugs')).toMatchObject({
       id: 'trg_gh_bugs',
       pluginId: 'github',
       title: 'GitHub Bug Monitor',
@@ -169,7 +168,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       ],
     });
 
-    const workingItems = Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId));
+    const workingItems = Object.values(readBotWorkItemsFromBotFlock(await h.getBotStateFlock()));
     expect(workingItems).toHaveLength(1);
     expect(workingItems[0]).toMatchObject({
       origin: 'trigger',
@@ -196,7 +195,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     });
     expect(settled).toBe(true);
 
-    expect(Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId))[0]?.stage).toBe(
+    expect(Object.values(readBotWorkItemsFromBotFlock(await h.getBotStateFlock()))[0]?.stage).toBe(
       'done'
     );
     expect(readSessionPendingDecision(h.metaMap.get(h.coordinatorId))).toBeNull();
@@ -291,7 +290,9 @@ describe('BotTriggerService & pluggable connectors', () => {
     expect(readSessionPendingDecision(h.metaMap.get(h.coordinatorId))).toMatchObject({
       title: '是否派发回滚任务？',
     });
-    expect(Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId))[0]).toMatchObject({
+    expect(
+      Object.values(readBotWorkItemsFromBotFlock(await h.getBotStateFlock()))[0]
+    ).toMatchObject({
       origin: 'trigger',
       pluginId: 'github',
       stage: 'blocked',
@@ -439,8 +440,9 @@ describe('BotTriggerService & pluggable connectors', () => {
       },
     });
     expect(upsertRes.ok).toBe(true);
-    expect(readWorkspaceBotTriggersFromFlock(h.flock, h.botId)).toMatchObject({
-      trg_bot_survives_reset: { id: 'trg_bot_survives_reset', title: 'Bot Issue Watch' },
+    expect(upsertRes.triggers?.find((item) => item.id === 'trg_bot_survives_reset')).toMatchObject({
+      id: 'trg_bot_survives_reset',
+      title: 'Bot Issue Watch',
     });
 
     h.resetPrimarySession(newSessionId, h.now() + 1_000);
@@ -462,7 +464,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     const contextQueue = await h.getQueue(contextMeta.id);
     expect(contextQueue).toHaveLength(1);
 
-    const flockItems = Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId));
+    const flockItems = Object.values(readBotWorkItemsFromBotFlock(await h.getBotStateFlock()));
     expect(flockItems).toHaveLength(1);
     expect(flockItems[0]).toMatchObject({
       origin: 'trigger',
@@ -486,7 +488,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         )
       )
     ).toBe(true);
-    expect(Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId))[0]?.stage).toBe(
+    expect(Object.values(readBotWorkItemsFromBotFlock(await h.getBotStateFlock()))[0]?.stage).toBe(
       'done'
     );
 
@@ -495,11 +497,11 @@ describe('BotTriggerService & pluggable connectors', () => {
       triggerId: 'trg_bot_survives_reset',
     });
     expect(deleteRes.ok).toBe(true);
-    expect(readWorkspaceBotTriggersFromFlock(h.flock, h.botId)).toEqual({});
+    expect(deleteRes.triggers).toEqual([]);
     expect(h.metaMap.get(contextMeta.id)?.isArchived).toBe(true);
   });
 
-  it('avoids Workspace Flock writes on no-op polls and repeated errors while serving live lastCheckAt via status', async () => {
+  it('keeps triggers completely out of Workspace Flock across upserts, polls, errors, and recovery while serving live snapshots via status', async () => {
     let failMode: string | null = null;
     const h = await createTriggerHarness({
       workspaceId: 'workspace-flock-quiet' as WorkspaceId,
@@ -521,42 +523,38 @@ describe('BotTriggerService & pluggable connectors', () => {
         policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2 },
       },
     });
-    expect(h.getFlockWriteCount()).toBe(1);
+    expect(h.getFlockWriteCount()).toBe(0);
 
     for (let i = 0; i < 3; i += 1) {
       h.advanceBy(61_000);
       await h.service.runPass();
     }
-    expect(h.getFlockWriteCount()).toBe(1);
-    expect(
-      readWorkspaceBotTriggersFromFlock(h.flock, h.botId).trg_quiet?.lastCheckAt
-    ).toBeUndefined();
+    expect(h.getFlockWriteCount()).toBe(0);
 
     const statusRes = await h.service.handleAction(h.coordinatorId, { kind: 'status' });
     expect(statusRes.ok).toBe(true);
     expect(statusRes.lastCheckAtByTriggerId?.trg_quiet).toBe(h.now());
+    expect(statusRes.triggers?.find((item) => item.id === 'trg_quiet')?.lastCheckAt).toBe(h.now());
 
     failMode = 'upstream unavailable';
     h.advanceBy(61_000);
     await h.service.runPass();
-    expect(h.getFlockWriteCount()).toBe(2);
-    expect(readWorkspaceBotTriggersFromFlock(h.flock, h.botId).trg_quiet?.lastError).toBeTruthy();
+    expect(h.getFlockWriteCount()).toBe(0);
+    const errStatus = await h.service.handleAction(h.coordinatorId, { kind: 'status' });
+    expect(errStatus.triggers?.find((item) => item.id === 'trg_quiet')?.lastError).toBeTruthy();
 
     h.advanceBy(61_000);
     await h.service.runPass();
-    expect(h.getFlockWriteCount()).toBe(2);
+    expect(h.getFlockWriteCount()).toBe(0);
 
     failMode = null;
     h.advanceBy(61_000);
     await h.service.runPass();
-    expect(h.getFlockWriteCount()).toBe(3);
+    expect(h.getFlockWriteCount()).toBe(0);
+    const recoveredStatus = await h.service.handleAction(h.coordinatorId, { kind: 'status' });
     expect(
-      readWorkspaceBotTriggersFromFlock(h.flock, h.botId).trg_quiet?.lastError
+      recoveredStatus.triggers?.find((item) => item.id === 'trg_quiet')?.lastError
     ).toBeUndefined();
-
-    h.advanceBy(61_000);
-    await h.service.runPass();
-    expect(h.getFlockWriteCount()).toBe(3);
   });
 
   it('rotates the trigger background context session when turn count or age cap is reached and archives the old context', async () => {
@@ -654,7 +652,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         offset: 7_000,
       },
     ]) {
-      writeWorkspaceBotWorkItemToFlock(h.flock, h.botId, {
+      writeBotWorkItemToBotFlock(await h.getBotStateFlock(), {
         id: item.id,
         title: item.title,
         stage: item.stage,
@@ -696,7 +694,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       advanceBeforeOutcomeMs: 5_000,
     });
 
-    const remaining = readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId);
+    const remaining = readBotWorkItemsFromBotFlock(await h.getBotStateFlock());
     expect(remaining['chat-done-keep']).toBeDefined();
     expect(remaining['trg-blocked-keep']).toBeDefined();
     expect(remaining['trg-done-old-1']).toBeUndefined();
@@ -783,7 +781,9 @@ describe('BotTriggerService & pluggable connectors', () => {
         )
       )
     ).toHaveLength(1);
-    expect(Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId))[0]).toMatchObject({
+    expect(
+      Object.values(readBotWorkItemsFromBotFlock(await h.getBotStateFlock()))[0]
+    ).toMatchObject({
       origin: 'trigger',
       pluginId: 'schedule',
       stage: 'done',

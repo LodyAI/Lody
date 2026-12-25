@@ -39,7 +39,11 @@ const machineFlockMocks = vi.hoisted(() => {
 });
 const sharedMachineProjectIndexProbeRender = vi.fn();
 const catalogMocks = vi.hoisted(() => ({ roles: [] as unknown[], synced: false }));
-vi.mock('../src/hooks/use-workspace-catalog', () => ({ useWorkspaceCatalog: () => catalogMocks }));
+vi.mock('../src/hooks/use-workspace-catalog', () => ({
+  useWorkspaceCatalog: () => catalogMocks,
+  useWorkspaceCatalogSelector: <T,>(selector: (snapshot: typeof catalogMocks) => T) =>
+    selector(catalogMocks),
+}));
 
 vi.mock('../src/hooks/use-authenticated-convex', () => ({
   useAuthenticatedConvex: () => ({ isAuthenticated: true, isLoading: false }),

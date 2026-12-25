@@ -24,6 +24,7 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { BotAvatarPicker, BotSoulField } from '@/components/bot/bot-form-primitives';
 import {
   saveBotProfileAndTitle,
+  syncBotAvatarMutation,
   useResetBotConversation,
 } from '@/components/bot/bot-session-lifecycle';
 import { useBotRunConfigSummary } from '@/components/bot/bot-run-config';
@@ -39,6 +40,7 @@ import {
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import {
+  resolveBotAvatarUrl,
   useWorkspaceBotActions,
   useWorkspaceBotsCatalog,
 } from '@/hooks/use-workspace-bots-catalog';
@@ -463,7 +465,8 @@ export function BotSetting() {
   const localMachineId = useAtomValue(localMachineIdAtom);
   const onlineMachineIds = useOnlineMachineIds();
   const setSettingsOpen = useSetAtom(settingsDialogOpenAtom);
-  const { primaryBot } = useWorkspaceBotsCatalog();
+  const { primaryBot, avatarsByBotId } = useWorkspaceBotsCatalog();
+  const primaryBotAvatarUrl = resolveBotAvatarUrl(primaryBot, avatarsByBotId);
   const { upsert: upsertBot } = useWorkspaceBotActions();
   const { repos: memoryRepos } = useMemoryRepos();
   const { readFile, writeFile } = useMemoryRepoActions();
@@ -702,11 +705,21 @@ export function BotSetting() {
         setInitialSoul(soul);
       }
 
+      const nextAvatarRev = runtime
+        ? await syncBotAvatarMutation({
+            runtime,
+            botId: primaryBot.id,
+            currentAvatarRev: primaryBot.avatarRev,
+            currentAvatarUrl: primaryBotAvatarUrl,
+            nextAvatarUrl: avatarUrl,
+          })
+        : primaryBot.avatarRev;
+
       await saveBotProfileAndTitle({
         bot: primaryBot,
         patch: {
           name,
-          avatarUrl: avatarUrl ?? undefined,
+          avatarRev: nextAvatarRev,
           memory: finalMemory,
         },
         upsertBot,
@@ -763,7 +776,7 @@ export function BotSetting() {
       soulLoading={soulLoading}
       soulDisabled={soulDisabled}
       soulHelperNote={soulHelperNote}
-      initialAvatarUrl={primaryBot?.avatarUrl ?? null}
+      initialAvatarUrl={primaryBotAvatarUrl}
       initialMemoryBinding={primaryBot?.memory ?? null}
       memoryBinding={selectedMemory ?? null}
       onMemoryBindingChange={setSelectedMemory}

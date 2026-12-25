@@ -1,3 +1,4 @@
+import { isBotWorkspaceFlockDocId } from './bot-flock';
 import { isWorkspaceCodeCollabFlockDocId } from './code-collab-rooms';
 import { getE2eeDeviceNotesFlockDocId } from './e2ee-device-notes';
 import {
@@ -89,7 +90,8 @@ export function encryptedWorkspaceRoom(
         flockDocId === getScheduleRegistryFlockDocId(workspaceId as WorkspaceId) ||
         flockDocId === getE2eeDeviceNotesFlockDocId(workspaceId) ||
         isWorkspaceCodeCollabFlockDocId(workspaceId, flockDocId) ||
-        flockDocId === getWorkspaceShortcutIndexStreamId(workspaceId)
+        flockDocId === getWorkspaceShortcutIndexStreamId(workspaceId) ||
+        isBotWorkspaceFlockDocId(workspaceId, flockDocId)
       ) {
         return { resource: `flock:${flockDocId}`, model: 'flock' };
       }

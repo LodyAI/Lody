@@ -83,11 +83,7 @@ import {
 import type { EncryptedAgentExecution } from './e2ee/agent-execution';
 import { decideEncryptedDerivation } from './e2ee/derivation-limits';
 import { isScheduledMessageFile } from './schedules/scheduled-message-files';
-import {
-  getWorkspaceFlockDocId,
-  listWorkspaceProjects,
-  readWorkspaceFlockRowsFromFlock,
-} from '@lody/shared';
+import { getWorkspaceFlockDocId, readWorkspaceProjectsFromFlock } from '@lody/shared';
 import {
   encodeSessionFilePath,
   isForkedConversationBlock,
@@ -4416,6 +4412,8 @@ export class MessageHandler {
     this.executionService = new SessionExecutionService({
       readMemoryBootstrap: (binding, requesterUserId) =>
         this.memoryRepos.readBootstrapContext(binding, requesterUserId),
+      listBotConnectedChannels: (botId) =>
+        this.botRuntime.getTriggers()?.listConnectedChannels(botId) ?? [],
       encryptedExecution: this.encryptedExecution,
       encryptedWorkspace: config.encryptedWorkspace,
       ...(this.cloudPort.ensureCloudMachineAwake
@@ -5452,6 +5450,8 @@ export class MessageHandler {
       forkOperationStore: createFileSessionForkOperationStore(),
       readMemoryBootstrap: (binding, requesterUserId) =>
         this.memoryRepos.readBootstrapContext(binding, requesterUserId),
+      listBotConnectedChannels: (botId) =>
+        this.botRuntime.getTriggers()?.listConnectedChannels(botId) ?? [],
       isSourceBusy: (sessionId) => {
         const live = resolveSessionLiveStatus({
           presence: this.sessionActivePresence.getStatus(sessionId),
@@ -5479,6 +5479,8 @@ export class MessageHandler {
       },
       readMemoryBootstrap: (binding, requesterUserId) =>
         this.memoryRepos.readBootstrapContext(binding, requesterUserId),
+      listBotConnectedChannels: (botId) =>
+        this.botRuntime.getTriggers()?.listConnectedChannels(botId) ?? [],
     });
     this.operationCoordinator = new LodyOperationCoordinator({
       onAvailabilityChange: config.onInboxAvailabilityChange,
@@ -6492,7 +6494,7 @@ export class MessageHandler {
         throw new Error('Project catalog is not ready');
       }
       const catalog = await this.workspaceDocument.repo.openFlockDoc(catalogId);
-      const projects = listWorkspaceProjects(readWorkspaceFlockRowsFromFlock(catalog.flock));
+      const projects = readWorkspaceProjectsFromFlock(catalog.flock);
       const sessions = (await listAliveSessionMetas(this.workspaceDocument)).map(
         ({ meta }) => meta
       );

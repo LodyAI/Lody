@@ -36,6 +36,7 @@ import {
   resolveBotSessionBootstrap,
   resolveEffectiveTurnMemoryBinding,
   type BotSessionBootstrap,
+  type BotConnectedChannelsReader,
   type MemoryBootstrapReader,
 } from '@/bot/bot-catalog';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -336,6 +337,7 @@ export class SessionForkService {
       inspectGitWorkdir?: (workdir: string) => Promise<{ dirty: boolean; headSha: string }>;
       resolveGitBranch?: (workdir: string) => Promise<string | undefined>;
       readMemoryBootstrap?: MemoryBootstrapReader;
+      listBotConnectedChannels?: BotConnectedChannelsReader;
     }
   ) {}
 
@@ -872,6 +874,7 @@ export class SessionForkService {
       source,
       {
         readMemoryBootstrap: this.deps.readMemoryBootstrap,
+        listConnectedChannels: this.deps.listBotConnectedChannels,
         requesterUserId,
         explicitMemory,
       }

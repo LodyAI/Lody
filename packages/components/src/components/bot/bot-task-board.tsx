@@ -20,13 +20,14 @@ import {
 } from '@lody/shared';
 import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import {
+  resolveBotAvatarUrl,
+  useAllWorkspaceBotCollabRequests,
   useBotProfileForSession,
   useWorkspaceBotById,
   useWorkspaceBotsCatalog,
   useWorkspaceBotWorkItemActions,
   useWorkspaceBotWorkItems,
 } from '@/hooks/use-workspace-bots-catalog';
-import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
 import {
@@ -1412,8 +1413,7 @@ export function BotTaskBoard({
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const { currentUserId } = useMySessionScope();
   const { allActiveSessions } = useVisibleSessionMetas();
-  const { allBots, primaryBot } = useWorkspaceBotsCatalog();
-  const { botRequestsByBotId } = useWorkspaceCatalog();
+  const { allBots, primaryBot, avatarsByBotId } = useWorkspaceBotsCatalog();
   const { members } = useWorkspaceMembers();
   const { dismissedIds: dismissedCollabIds, dismissRequests: dismissCollabRequests } =
     useBotCollabDismissed(primaryBot?.id);
@@ -1440,6 +1440,7 @@ export function BotTaskBoard({
   const restoreTask = useRestoreBotTask(coordinatorSessionId);
 
   const isOwnPrimaryBot = isOwnPrimaryBotSession(primaryBot, botSession?.id, currentUserId);
+  const botRequestsByBotId = useAllWorkspaceBotCollabRequests(isOwnPrimaryBot);
 
   const outgoingCollabRequests = useMemo<BotTaskBoardCollabItem[]>(() => {
     if (!isOwnPrimaryBot || !currentUserId || !botRequestsByBotId) return [];
@@ -1459,7 +1460,7 @@ export function BotTaskBoard({
             request: req,
             direction: 'outgoing',
             targetOwnerName,
-            targetAvatarUrl: targetBot?.avatarUrl ?? null,
+            targetAvatarUrl: resolveBotAvatarUrl(targetBot, avatarsByBotId),
             visibleStatus,
           });
         } else if (req.toOwnerUserId === currentUserId) {
@@ -1472,7 +1473,7 @@ export function BotTaskBoard({
             request: req,
             direction: 'incoming',
             targetOwnerName: requesterName,
-            targetAvatarUrl: requesterBot?.avatarUrl ?? null,
+            targetAvatarUrl: resolveBotAvatarUrl(requesterBot, avatarsByBotId),
             visibleStatus,
           });
         }
@@ -1487,6 +1488,7 @@ export function BotTaskBoard({
     return collected.slice(0, MAX_BOARD_COLLAB_REQUESTS);
   }, [
     allBots,
+    avatarsByBotId,
     botRequestsByBotId,
     botsById,
     currentUserId,

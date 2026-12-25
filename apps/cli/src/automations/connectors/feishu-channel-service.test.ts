@@ -1,9 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   getSessionRoomId,
+  readBotWorkItemsFromBotFlock,
   readSessionBotContextKind,
-  readWorkspaceBotConnectionsFromFlock,
-  readWorkspaceBotWorkItemsFromFlock,
   type BotId,
   type MachineId,
   type SessionId,
@@ -55,7 +54,9 @@ describe('BotTriggerService Feishu channel integration', () => {
       }),
     });
     expect(badUpsert.ok).toBe(false);
-    expect(readWorkspaceBotConnectionsFromFlock(h.flock, h.botId)).toEqual({});
+    expect((await h.service.handleAction(h.coordinatorId, { kind: 'status' })).connections).toEqual(
+      []
+    );
 
     const connectRes = await h.service.handleAction(h.coordinatorId, {
       kind: 'connection_upsert',
@@ -70,9 +71,10 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(connectRes.remoteBotName).toBe('Chief (cli_a1b2c3d4e5f60001)');
     expect(await h.secretStore!.get('conn_feishu_poc')).toEqual({ appSecret: 'sec_valid_feishu' });
 
-    const flockConn = readWorkspaceBotConnectionsFromFlock(h.flock, h.botId)['conn_feishu_poc'];
-    expect(flockConn?.accountLabel).toBe('cli_a1b2c3d4e5f60001');
-    expect(JSON.stringify(flockConn)).not.toContain('sec_valid_feishu');
+    const rpcConn = connectRes.connections?.find((c) => c.id === 'conn_feishu_poc');
+    expect(rpcConn?.accountLabel).toBe('cli_a1b2c3d4e5f60001');
+    expect(JSON.stringify(rpcConn)).not.toContain('sec_valid_feishu');
+    expect(h.service.listConnectedChannels(h.botId)).toEqual(['Feishu / Lark']);
 
     await feishu.emit(
       makeFeishuMessageInput({
@@ -113,13 +115,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(okPair.ok).toBe(true);
     expect(feishu.sent).toHaveLength(2);
     expect(feishu.sent[1]!.text).toContain('身份绑定');
-
-    const flockConnAfterPair = readWorkspaceBotConnectionsFromFlock(h.flock, h.botId)[
-      'conn_feishu_poc'
-    ];
-    expect(flockConnAfterPair?.boundIdentities).toEqual([]);
-    expect(flockConnAfterPair?.boundIdentityCount).toBe(1);
-    expect(JSON.stringify(flockConnAfterPair)).not.toContain('ou_owner_feishu');
 
     const statusAfterPair = await h.service.handleAction(h.coordinatorId, { kind: 'status' });
     const rpcConnAfterPair = statusAfterPair.connections?.find((c) => c.id === 'conn_feishu_poc');
@@ -165,7 +160,7 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(await h.getQueue(h.coordinatorId)).toHaveLength(0);
 
     const channelWorkItem = Object.values(
-      readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId)
+      readBotWorkItemsFromBotFlock(await h.getBotStateFlock())
     ).find((wi) => wi.contextSessionId === channelSessionId);
     expect(channelWorkItem).toMatchObject({
       origin: 'channel',
@@ -256,7 +251,7 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(delRes.connections).toEqual([]);
     expect(feishu.disposedCount).toBe(1);
     expect(await h.secretStore!.get('conn_feishu_poc')).toBeNull();
-    expect(readWorkspaceBotConnectionsFromFlock(h.flock, h.botId)).toEqual({});
+    expect(h.service.listConnectedChannels(h.botId)).toEqual([]);
   });
 
   it('deduplicates concurrent and retried connection upserts on the same Bot and blocks cross-Bot account conflicts', async () => {
@@ -312,10 +307,7 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(thirdRes.ok).toBe(true);
     expect(secondRes.connectionId).toBe(firstRes.connectionId);
     expect(thirdRes.connectionId).toBe(firstRes.connectionId);
-    expect(thirdRes.connections).toHaveLength(1);
-    expect(Object.keys(readWorkspaceBotConnectionsFromFlock(h.flock, h.botId))).toEqual([
-      firstRes.connectionId!,
-    ]);
+    expect(thirdRes.connections?.map((c) => c.id)).toEqual([firstRes.connectionId!]);
     expect(feishu.startCallCount).toBe(1);
     expect(feishu.testCallCount).toBe(1);
     expect(feishu.seenKnownRemoteBots[0]).toEqual({ name: 'Lody', id: 'ou_bot_lody' });
@@ -334,7 +326,7 @@ describe('BotTriggerService Feishu channel integration', () => {
     });
     expect(conflictRes.ok).toBe(false);
     expect(conflictRes.error).toContain('already connected to another Bot');
-    expect(readWorkspaceBotConnectionsFromFlock(h.flock, bot2Id)).toEqual({});
+    expect(h.service.listConnectedChannels(bot2Id)).toEqual([]);
 
     const toggleGroupRes = await h.service.handleAction(h.coordinatorId, {
       kind: 'connection_upsert',
