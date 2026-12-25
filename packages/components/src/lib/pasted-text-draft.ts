@@ -17,6 +17,40 @@ export interface PastedTextDraft {
   kind?: 'message_quote';
 }
 
+/**
+ * Immutable payload stored in `Mention.meta` on `pasted_text` Lexical nodes so
+ * `@lexical/history` retains and garbage-collects pasted/quote content directly
+ * across undo/redo without an external archive map.
+ */
+export type PastedTextMentionMeta = {
+  readonly text: string;
+  readonly displayText: string;
+  readonly kind?: 'message_quote';
+};
+
+export function toPastedTextMentionMeta(
+  draft: Pick<PastedTextDraft, 'text' | 'displayText' | 'kind'>
+): PastedTextMentionMeta {
+  return Object.freeze(
+    draft.kind === 'message_quote'
+      ? { text: draft.text, displayText: draft.displayText, kind: 'message_quote' }
+      : { text: draft.text, displayText: draft.displayText }
+  );
+}
+
+export function readPastedTextMentionMeta(meta: unknown): PastedTextMentionMeta | null {
+  if (!meta || typeof meta !== 'object') return null;
+  const candidate = meta as Partial<PastedTextMentionMeta>;
+  if (typeof candidate.text !== 'string' || typeof candidate.displayText !== 'string') {
+    return null;
+  }
+  return Object.freeze(
+    candidate.kind === 'message_quote'
+      ? { text: candidate.text, displayText: candidate.displayText, kind: 'message_quote' }
+      : { text: candidate.text, displayText: candidate.displayText }
+  );
+}
+
 export const LARGE_PASTED_TEXT_MIN_CHAR_COUNT = 1024;
 
 /**

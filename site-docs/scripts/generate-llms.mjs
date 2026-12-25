@@ -82,33 +82,53 @@ function docsFilesForLlms(localeRoot) {
   return [...ordered, ...extras];
 }
 
-function docsEntries() {
-  const localeRoot = path.join(docsRoot, 'en');
+const LOCALIZED_LLMS_LOCALES = [
+  { locale: 'zh', label: '简体中文', prefix: '/zh' },
+  { locale: 'ja', label: '日本語', prefix: '/ja' },
+  { locale: 'ko', label: '한국어', prefix: '/ko' },
+];
+
+function docsEntriesForLocale(locale) {
+  const localeRoot = path.join(docsRoot, locale);
+  if (!statSync(localeRoot, { throwIfNoEntry: false })?.isDirectory()) return [];
+  const prefix = locale === 'en' ? '' : `/${locale}`;
   return docsFilesForLlms(localeRoot).map((file) => {
     const { frontmatter, body } = parseMdxFile(file);
     const title = requireString(frontmatter.title, 'title', file);
     const description = requireString(frontmatter.description, 'description', file);
     const slug = slugFromMdxFile(file, localeRoot);
-    const sitePath = slug.length === 0 ? '/docs' : `/docs/${slug}`;
-    return { title, description, sitePath, body };
+    const sitePath = slug.length === 0 ? `${prefix}/docs` : `${prefix}/docs/${slug}`;
+    return { title, description, sitePath, slug, body };
   });
 }
 
-function blogEntries() {
-  return listMdxFiles(blogRoot)
+function docsEntries() {
+  return docsEntriesForLocale('en');
+}
+
+function blogEntriesForLocale(locale) {
+  const localeBlogRoot = path.join(packageRoot, 'content', 'blog', locale);
+  if (!statSync(localeBlogRoot, { throwIfNoEntry: false })?.isDirectory()) return [];
+  const prefix = locale === 'en' ? '' : `/${locale}`;
+  return listMdxFiles(localeBlogRoot)
     .map((file) => {
       const { frontmatter, body } = parseMdxFile(file);
       if (frontmatter.draft === true) return null;
-      const slug = slugFromMdxFile(file, blogRoot);
+      const slug = slugFromMdxFile(file, localeBlogRoot);
       return {
         title: requireString(frontmatter.title, 'title', file),
         description: requireString(frontmatter.description, 'description', file),
-        sitePath: `/blog/${slug}`,
-        guide: isBlogGuideSource(path.relative(blogRoot, file).split(path.sep).join('/')),
+        sitePath: `${prefix}/blog/${slug}`,
+        slug,
+        guide: isBlogGuideSource(path.relative(localeBlogRoot, file).split(path.sep).join('/')),
         body,
       };
     })
     .filter(Boolean);
+}
+
+function blogEntries() {
+  return blogEntriesForLocale('en');
 }
 
 function stripMdxJsx(markdown) {
@@ -174,8 +194,18 @@ function normalizeMdx(body) {
     .trim();
 }
 
-function renderLink(entry) {
-  return `- [${entry.title}](${absoluteSiteUrl(entry.sitePath)}) - ${entry.description}`;
+function markdownTwinPath(entry) {
+  if (entry.sitePath === '/docs') return '/docs/index.md';
+  return `${entry.sitePath}.md`;
+}
+
+function renderLink(entry, includeMarkdown = false) {
+  const canonical = absoluteSiteUrl(entry.sitePath);
+  if (!includeMarkdown) {
+    return `- [${entry.title}](${canonical}) - ${entry.description}`;
+  }
+  const mdUrl = absoluteSiteUrl(markdownTwinPath(entry));
+  return `- [${entry.title}](${canonical}) ([Markdown](${mdUrl})) - ${entry.description}`;
 }
 
 function renderAnswer(block) {
@@ -254,7 +284,7 @@ Authoritative pricing lives at [https://lody.ai/price/](${absoluteSiteUrl('/pric
 
 ## Documentation
 
-${docs.map(renderLink).join('\n')}
+${docs.map((entry) => renderLink(entry, true)).join('\n')}
 
 ## Answers
 
@@ -262,8 +292,15 @@ ${LLMS_ANSWERS.map(renderAnswer).join('\n\n')}
 
 ## Blog Posts
 
-${teamPosts.map(renderLink).join('\n')}
-${guides.length ? `\n## Guides\n\n${guides.map(renderLink).join('\n')}\n` : ''}
+${teamPosts.map((entry) => renderLink(entry, true)).join('\n')}
+${guides.length ? `\n## Guides\n\n${guides.map((entry) => renderLink(entry, true)).join('\n')}\n` : ''}
+
+## Localized Documentation
+
+${LOCALIZED_LLMS_LOCALES.map(
+  ({ label, prefix }) =>
+    `- [${label} (${prefix}/llms.txt)](${absoluteSiteUrl(`${prefix}/llms.txt`)}) - Localized documentation and guides index.`
+).join('\n')}
 
 ## External Links
 
@@ -297,6 +334,50 @@ mkdirSync(publicDir, { recursive: true });
 writeFileSync(path.join(publicDir, 'llms.txt'), llms, 'utf8');
 writeFileSync(path.join(publicDir, 'llms-full.txt'), llmsFull, 'utf8');
 
+let markdownCount = 0;
+for (const entry of [...docs, ...blog]) {
+  const relPath = markdownTwinPath(entry).replace(/^\//u, '');
+  const outFile = path.join(publicDir, relPath);
+  mkdirSync(path.dirname(outFile), { recursive: true });
+  const content = `# ${entry.title}
+
+> ${entry.description}
+
+Source: ${absoluteSiteUrl(entry.sitePath)}
+
+${normalizeMdx(entry.body)}
+`;
+  writeFileSync(outFile, content, 'utf8');
+  markdownCount += 1;
+}
+
+for (const { locale, label, prefix } of LOCALIZED_LLMS_LOCALES) {
+  const locDocs = docsEntriesForLocale(locale);
+  const locBlog = blogEntriesForLocale(locale);
+  const locGuides = locBlog.filter((entry) => entry.guide);
+  const locTeam = locBlog.filter((entry) => !entry.guide);
+  const locLlms = `# Lody (${label})
+
+> ${PRODUCT_DESCRIPTION}
+
+For the English index and full context, see [llms.txt](${absoluteSiteUrl('/llms.txt')}) and [llms-full.txt](${absoluteSiteUrl('/llms-full.txt')}).
+
+## Product
+
+- [Home](${absoluteSiteUrl(prefix)})
+- [Download](${absoluteSiteUrl(`${prefix}/download`)})
+- [Pricing](${absoluteSiteUrl(`${prefix}/price`)})
+- [Guides](${absoluteSiteUrl(`${prefix}/blog/guides`)})
+
+## Documentation
+
+${locDocs.map((entry) => renderLink(entry)).join('\n')}
+${locGuides.length ? `\n## Guides\n\n${locGuides.map((entry) => renderLink(entry)).join('\n')}\n` : ''}${locTeam.length ? `\n## Blog\n\n${locTeam.map((entry) => renderLink(entry)).join('\n')}\n` : ''}`;
+  const locFile = path.join(publicDir, locale, 'llms.txt');
+  mkdirSync(path.dirname(locFile), { recursive: true });
+  writeFileSync(locFile, locLlms, 'utf8');
+}
+
 process.stdout.write(
-  `Generated public/llms.txt and public/llms-full.txt from ${docs.length} docs and ${blog.length} blog posts\n`
+  `Generated public/llms.txt, public/llms-full.txt, ${LOCALIZED_LLMS_LOCALES.length} localized llms.txt files, and ${markdownCount} Markdown pages from ${docs.length} docs and ${blog.length} blog posts\n`
 );

@@ -412,4 +412,42 @@ describe('PrTabContainer ready-for-review auth recovery', () => {
     await act(async () => linkSettingsButton?.click());
     expect(mocks.openSettings).toHaveBeenCalledWith('preferences');
   });
+
+  it('settles offline GitLab MR views to an actionable error instead of hanging on loading, and invokes onAfterPreferExternalBrowser', async () => {
+    const onAfterPreferExternalBrowser = vi.fn();
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
+    store.set(currentWorkspaceSlugAtom, 'acme');
+
+    try {
+      await act(async () => {
+        root?.render(
+          <Provider store={store}>
+            <PrTabContainer
+              provider="gitlab"
+              baseUrl="https://gitlab.example.com"
+              machineId={null}
+              repoFullName="acme/platform"
+              prNumber={19}
+              sessionId={null}
+              actionSessionId={null}
+              onAfterPreferExternalBrowser={onAfterPreferExternalBrowser}
+            />
+          </Provider>
+        );
+      });
+
+      const unavailable = container?.querySelector('[data-pr-unavailable]');
+      expect(unavailable).not.toBeNull();
+      expect(unavailable?.textContent).toContain('No online machine with GitLab integration');
+
+      const preferBrowserButton = Array.from(container?.querySelectorAll('button') ?? []).find(
+        (button) => button.textContent?.includes('Always open in browser')
+      );
+      expect(preferBrowserButton).toBeDefined();
+      await act(async () => preferBrowserButton?.click());
+      expect(onAfterPreferExternalBrowser).toHaveBeenCalledTimes(1);
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
 });

@@ -109,33 +109,40 @@ export function PricingPage({ locale }: { locale: PricingLocale }) {
           </div>
 
           <div className="pricing-feature-table-wrap">
-            <div className="pricing-feature-table" role="table" aria-label={page.featuresLabel}>
-              <div className="pricing-feature-table-head" role="row">
-                <div
-                  className="pricing-feature-table-cell pricing-feature-name"
-                  role="columnheader"
-                >
-                  {page.comparisonFeatureLabel}
-                </div>
+            <table className="pricing-feature-table" aria-label={page.featuresLabel}>
+              <colgroup>
+                <col className="pricing-feature-col-name" />
                 {page.comparisonColumns.map((column) => (
-                  <div
-                    className="pricing-feature-table-cell pricing-feature-plan"
-                    key={column}
-                    role="columnheader"
-                  >
-                    {column}
-                  </div>
+                  <col className="pricing-feature-col-plan" key={column} />
                 ))}
-              </div>
-
-              {page.featureSections.map((section) => (
-                <FeatureSectionBlock
-                  includedLabel={page.includedLabel}
-                  key={section.title}
-                  section={section}
-                />
-              ))}
-            </div>
+              </colgroup>
+              <thead>
+                <tr className="pricing-feature-table-head">
+                  <th className="pricing-feature-table-cell pricing-feature-name" scope="col">
+                    {page.comparisonFeatureLabel}
+                  </th>
+                  {page.comparisonColumns.map((column) => (
+                    <th
+                      className="pricing-feature-table-cell pricing-feature-plan"
+                      key={column}
+                      scope="col"
+                    >
+                      {column}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {page.featureSections.map((section) => (
+                  <FeatureSectionBlock
+                    columnCount={page.comparisonColumns.length + 1}
+                    includedLabel={page.includedLabel}
+                    key={section.title}
+                    section={section}
+                  />
+                ))}
+              </tbody>
+            </table>
           </div>
         </section>
 
@@ -169,29 +176,30 @@ export function PricingPage({ locale }: { locale: PricingLocale }) {
 }
 
 function FeatureSectionBlock({
+  columnCount,
   section,
   includedLabel,
 }: {
+  columnCount: number;
   section: FeatureSection;
   includedLabel: string;
 }) {
   return (
     <>
-      <div className="pricing-feature-section-row" role="row">
-        <div className="pricing-feature-section-title" role="cell">
+      <tr className="pricing-feature-section-row">
+        <th className="pricing-feature-section-title" colSpan={columnCount} scope="colgroup">
           {section.title}
-        </div>
-      </div>
+        </th>
+      </tr>
       {section.rows.map((row) => (
-        <div className="pricing-feature-row" key={row.feature} role="row">
-          <div className="pricing-feature-table-cell pricing-feature-name" role="cell">
+        <tr className="pricing-feature-row" key={row.feature}>
+          <th className="pricing-feature-table-cell pricing-feature-name" scope="row">
             {row.feature}
-          </div>
+          </th>
           {row.availability.map((value, index) => (
-            <div
+            <td
               className="pricing-feature-table-cell pricing-feature-value"
               key={`${row.feature}-${index}`}
-              role="cell"
             >
               {value === true ? (
                 <span className="pricing-feature-check">
@@ -201,9 +209,9 @@ function FeatureSectionBlock({
               ) : (
                 <span className="pricing-feature-value-text">{value as ReactNode}</span>
               )}
-            </div>
+            </td>
           ))}
-        </div>
+        </tr>
       ))}
     </>
   );
@@ -278,10 +286,22 @@ function PricingCard({
       </header>
 
       <div className="pricing-price-row">
-        {plan.prefix ? <span className="pricing-price-prefix">{plan.prefix}</span> : null}
+        {numericPrice !== null ? (
+          <span className="sr-only">
+            {`${plan.prefix}${currentPriceLabel}${plan.unit ? ` ${plan.unit}` : ''}`}
+          </span>
+        ) : null}
+        {plan.prefix ? (
+          <span
+            aria-hidden={numericPrice !== null ? true : undefined}
+            className="pricing-price-prefix"
+          >
+            {plan.prefix}
+          </span>
+        ) : null}
         {numericPrice !== null ? (
           <NumberFlow
-            aria-label={`${currentPriceLabel}${plan.unit}`}
+            aria-hidden="true"
             className="pricing-price-value"
             format={{
               useGrouping: false,
@@ -302,13 +322,25 @@ function PricingCard({
             {regularPrice}
           </s>
         ) : null}
-        {plan.unit ? <span className="pricing-price-unit">{plan.unit}</span> : null}
+        {plan.unit ? (
+          <span
+            aria-hidden={numericPrice !== null ? true : undefined}
+            className="pricing-price-unit"
+          >
+            {plan.unit}
+          </span>
+        ) : null}
       </div>
 
       <p className="pricing-price-note">
         <span className="pricing-price-note-text" key={note}>
           {note}
         </span>
+        {numericPrice !== null && plan.yearly !== plan.monthly ? (
+          <span className="sr-only">
+            {` (${plan.prefix}${isYearly ? plan.monthly : plan.yearly}${plan.unit ? ` ${plan.unit}` : ''}, ${isYearly ? plan.monthlyNote : plan.yearlyNote})`}
+          </span>
+        ) : null}
       </p>
 
       <SiteAnchor
