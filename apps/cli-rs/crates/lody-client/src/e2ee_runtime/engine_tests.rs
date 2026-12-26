@@ -2278,6 +2278,7 @@ mod rotate_epoch_staging_tests {
         stage_calls: AtomicUsize,
         fail_stage_network_once: AtomicBool,
         force_stage_unauthorized_once: AtomicBool,
+        fail_fetch_ledger_unauthorized_once: AtomicBool,
     }
 
     impl StrictStagingBackend {
@@ -2288,6 +2289,7 @@ mod rotate_epoch_staging_tests {
                 stage_calls: AtomicUsize::new(0),
                 fail_stage_network_once: AtomicBool::new(false),
                 force_stage_unauthorized_once: AtomicBool::new(false),
+                fail_fetch_ledger_unauthorized_once: AtomicBool::new(false),
             }
         }
     }
@@ -2300,6 +2302,14 @@ mod rotate_epoch_staging_tests {
             after_seq: u64,
             limit: u32,
         ) -> Result<LedgerPage, BackendError> {
+            if self
+                .fail_fetch_ledger_unauthorized_once
+                .swap(false, Ordering::SeqCst)
+            {
+                return Err(BackendError::Unauthorized(
+                    "e2eeWorkspaces:history HTTP 401 Unauthorized".to_string(),
+                ));
+            }
             self.inner
                 .fetch_ledger_events(group, after_seq, limit)
                 .await
@@ -2852,22 +2862,31 @@ mod rotate_epoch_staging_tests {
             group_id: gid,
         };
 
-        // (a) Direct low-level rotate_epoch while rotationRequired=false hits e2ee_staging_unauthorized;
-        // candidate must be cleared from both store and runtime so exclusive ops stay usable.
-        let err = owner
-            .execute_e2ee_command(&ws, "rotate_epoch", json!({ "kind": "publish_epoch" }))
-            .await
-            .expect_err("strict staging must reject tag-7 publishEpoch");
-        assert_eq!(err.kind, PortErrorKind::Unauthorized);
-        assert!(err.message.contains("e2ee_staging_unauthorized"));
-        assert!(
-            store
-                .load(&scope)
+        let assert_forbidden_staging_err = |e: &PortError| {
+            assert_eq!(e.code, lody_ports::ErrorCode::Forbidden);
+            assert_eq!(e.kind, PortErrorKind::Forbidden);
+            assert!(!e.disposition.is_auth_revoked());
+            assert!(!e.disposition.is_retryable());
+            assert!(e.message.contains("e2ee_staging_unauthorized"));
+        };
+        let load_cands = |s: Arc<MemE2eeStore>, sc: CustodyScope| async move {
+            s.load(&sc)
                 .await
                 .unwrap()
                 .unwrap()
                 .safety_flags
                 .staged_candidates
+        };
+
+        // (a) Direct low-level rotate_epoch while rotationRequired=false hits e2ee_staging_unauthorized.
+        let err = owner
+            .execute_e2ee_command(&ws, "rotate_epoch", json!({ "kind": "publish_epoch" }))
+            .await
+            .expect_err("strict staging must reject tag-7 publishEpoch");
+        assert_forbidden_staging_err(&err);
+        assert!(
+            load_cands(Arc::clone(&store), scope.clone())
+                .await
                 .is_empty()
         );
         seal_vault_exclusive(&owner, &cloud, &ws, gid).await;
@@ -2878,7 +2897,8 @@ mod rotate_epoch_staging_tests {
                 .expect("rewrap_kek must not be wedged"),
         );
 
-        // (b) Transient Network failure during staging preserves the candidate and retries exact bytes.
+        // (b) Transient Network failure preserves the candidate; a session 401 during resume must
+        // keep that exact record_hash so the next retry commits it.
         let member1 = [0x31u8; 16];
         let _ = admit_synthetic_member(&owner, &ws, gid, member1, [0x32u8; 32], [0x33u8; 16], 0x51)
             .await;
@@ -2896,16 +2916,24 @@ mod rotate_epoch_staging_tests {
             net_err.disposition.is_retryable(),
             "expected retryable err: {net_err:?}"
         );
-        let pending = store
-            .load(&scope)
-            .await
-            .unwrap()
-            .unwrap()
-            .safety_flags
-            .staged_candidates;
+        let pending = load_cands(Arc::clone(&store), scope.clone()).await;
         assert_eq!(pending.len(), 1);
         assert!(pending[0].stage_token.is_none());
         let saved_record_hash = pending[0].record_hash;
+
+        strict
+            .fail_fetch_ledger_unauthorized_once
+            .store(true, Ordering::SeqCst);
+        let session_err = owner
+            .execute_e2ee_command(&ws, "resume_pending_rotations", json!({}))
+            .await
+            .expect_err("expired session during ledger sync must fail");
+        assert_eq!(session_err.code, lody_ports::ErrorCode::Unauthorized);
+        assert!(session_err.disposition.is_auth_revoked());
+        let kept = load_cands(Arc::clone(&store), scope.clone()).await;
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].stage_token.is_none());
+        assert_eq!(kept[0].record_hash, saved_record_hash);
 
         let resumed = owner
             .handle_s5_rpc(
@@ -2930,8 +2958,7 @@ mod rotate_epoch_staging_tests {
         }));
         assert!(!rt.sync_ledger().await.expect("sync").rotation_required);
 
-        // (c) Definitive e2ee_staging_unauthorized during resume_pending_rotations clears the
-        // pre-existing unstaged candidate and leaves subsequent exclusive ops unwedged.
+        // (c) Definitive e2ee_staging_unauthorized during resume_pending_rotations clears it.
         let member2 = [0x34u8; 16];
         let _ = admit_synthetic_member(&owner, &ws, gid, member2, [0x35u8; 32], [0x36u8; 16], 0x71)
             .await;
@@ -2945,17 +2972,7 @@ mod rotate_epoch_staging_tests {
             )
             .await
             .expect_err("transient network failure leaves candidate");
-        assert_eq!(
-            store
-                .load(&scope)
-                .await
-                .unwrap()
-                .unwrap()
-                .safety_flags
-                .staged_candidates
-                .len(),
-            1
-        );
+        assert_eq!(load_cands(Arc::clone(&store), scope.clone()).await.len(), 1);
 
         strict
             .force_stage_unauthorized_once
@@ -2964,18 +2981,8 @@ mod rotate_epoch_staging_tests {
             .execute_e2ee_command(&ws, "resume_pending_rotations", json!({}))
             .await
             .expect_err("resume must propagate definitive unauthorized");
-        assert_eq!(resume_err.kind, PortErrorKind::Unauthorized);
-        assert!(resume_err.message.contains("e2ee_staging_unauthorized"));
-        assert!(
-            store
-                .load(&scope)
-                .await
-                .unwrap()
-                .unwrap()
-                .safety_flags
-                .staged_candidates
-                .is_empty()
-        );
+        assert_forbidden_staging_err(&resume_err);
+        assert!(load_cands(Arc::clone(&store), scope).await.is_empty());
         drop(
             owner
                 .execute_e2ee_command(
