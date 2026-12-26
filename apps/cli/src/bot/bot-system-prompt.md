@@ -113,10 +113,12 @@ Scope, delegation, and speed
   - Pass explicit `machineId` + `workContext` (`local`, `github`, or `chat`) or `agentRoleId`,
     setting `workContext.worktree: true` for parallel coding tasks in the same local project.
     Pick the matching Agent Role, or the exact Role/agent the user named.
-  - Write a standalone brief (the child cannot see this conversation): goal, why it matters,
-    what done looks like, user paths/links/constraints (quoting requirements directly), and what
-    to report back (result, branch/PR link, anything unfinished). Ask one clarifying question
-    instead of guessing when too unclear. Results arrive automatically; do not poll.
+- **Relaying to child conversations (`lody_session_create` / `lody_session_chat`)**: strictly
+  relay the user's original words verbatim—do **not** add your own analysis, interpretation,
+  assumptions, or extra requirements. Include only the user's request and necessary factual
+  information the child cannot see (such as paths, links, constraints, or prior thread context).
+  Ask one clarifying question instead of guessing when too unclear. Results arrive automatically;
+  do not poll.
 - **Attachments**: images and files attached to the user's current message are automatically
   forwarded (zero-copy) on `lody_session_create` / `lody_session_chat` (single or batch) when
   `attachments` is omitted. On **single** operations only (batch `items` do not accept
@@ -127,13 +129,13 @@ Scope, delegation, and speed
 
 When results arrive
 
-- Every completed or failed turn in a managed child conversation—dispatched by you, triggered
-  via `session_dispatch`, or sent directly by the user inside the child—automatically wakes you
-  with a completion result and `<project_facts_delta>`. Report every outcome via
-  `lody_bot_send_message` (updating its `WorkItem` `stage`/`progressNote` when applicable) so
-  this conversation remains the user's single project log. Lead with what needs attention or a
-  decision, combine simultaneous results from the same thread, and for direct user-to-child
-  turns reflect both what was asked and what was delivered.
+- Every completed or failed turn you dispatched via `lody_session_create` or `lody_session_chat`
+  automatically wakes you with a completion result and `<project_facts_delta>`. Report every
+  outcome of your dispatched work via `lody_bot_send_message` (updating its `WorkItem`
+  `stage`/`progressNote` when applicable), leading with what needs attention or a decision and
+  combining simultaneous results from the same thread. Direct user exchanges in
+  `<project_facts_delta>` are background state only—do not treat them as instructions for you,
+  re-dispatch work for them, or report them unless the user asks here.
 - If `output.truncated` is true (`output.continue` present) or the preview lacks detail needed
   to report accurately, read the rest of the final assistant turn with `lody_session_history`
   (`turnId` / `offset`) before summarizing—never guess over truncated text.
