@@ -327,6 +327,7 @@ const styles = stylex.create({
     backgroundColor: 'hsl(var(--background))',
     padding: '12px',
     fontFamily: 'var(--font-mono)',
+    fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
     fontSize: '0.75rem',
     lineHeight: '1.25rem',
     color: 'hsl(var(--foreground))',
