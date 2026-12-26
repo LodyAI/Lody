@@ -469,3 +469,163 @@ async fn an_offered_turn_does_not_start_once_its_sender_is_revoked() {
     assert_eq!(fx.launches(), 0);
     fx.runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_encrypted_loro_mq_offer_promotes_immediately_and_enforces_signature_verification() {
+    use lody_app::ApplicationService as _;
+
+    let fx = Fixture::new();
+    fx.runtime.set_offered_message_wait(Duration::from_secs(60));
+    let phone = VerifiedPrincipal::EncryptedMember {
+        profile_id: lody_ports::ProfileId::local_default(),
+        account_id: UserId("u-178".into()),
+        execution_user_id: UserId("u-178".into()),
+        device_pubkey_hex: hex::encode(phone_keys().device_id),
+    };
+    let seed_loro_meta = |sid: &str| {
+        let room = format!("session-{sid}");
+        fx.hub
+            .flock_put_batch(
+                &fx.ws,
+                &DataPlaneRoom::Meta,
+                &[
+                    (&["e", room.as_str()], &json!(true)),
+                    (
+                        &["m", room.as_str()],
+                        &json!({
+                            "machineId": "m_rec", "cliType": "builtin", "agentType": "ok",
+                            "agentConfigId": "test", "historyBackend": "loro",
+                        }),
+                    ),
+                ],
+            )
+            .unwrap();
+    };
+    let enqueue_mq = |sid: &str, turn_id: &str, intent: Option<String>| {
+        let mut item = json!({
+            "userTurnId": turn_id,
+            "operationId": format!("queue:{turn_id}"),
+            "task": "run",
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "userId": "u_host",
+            "acpSessionConfig": { "prompt": "run", "agentConfigId": "test" },
+            "paused": false,
+        });
+        if let Some(intent) = intent {
+            item["e2eeIntent"] = json!(intent);
+        }
+        fx.hub
+            .mutate_loro_session_doc(
+                &fx.ws,
+                sid,
+                false,
+                &lody_ports::LoroSessionDocMutation::EnqueueMqMessage { item },
+            )
+            .unwrap();
+    };
+    let offer = |sid: &str, turn_id: &str| {
+        let turn = lody_ports::LoroPendingUserTurn {
+            turn_id: turn_id.into(),
+            user_id: Some("u-178".into()),
+            prompt: "run".into(),
+            input_blocks: Vec::new(),
+            mcp_server_ids: Vec::new(),
+            agent_config_id: Some("test".into()),
+            cli_type: None,
+            agent_type: None,
+            mode_id: None,
+            model_id: None,
+            config_option_values: BTreeMap::new(),
+            status: "pending".into(),
+        };
+        let disposition = fx
+            .runtime
+            .dispatch_session_turn(&phone, &fx.ws, &SessionId(sid.into()), turn)
+            .unwrap();
+        assert_eq!(disposition, "accepted");
+    };
+    let loro_row = |sid: &str, id: &str| {
+        fx.hub
+            .read_loro_session_history_entries(&fx.ws, sid)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|row| row["id"] == id)
+            .unwrap_or(Value::Null)
+    };
+
+    // Case A: authorized signed `mq` + encrypted `session/dispatch-turn`.
+    let sid_ok = "s_e2ee_mq_ok";
+    enqueue_mq(
+        sid_ok,
+        "t_e2ee_mq",
+        Some(fx.turn_intent(sid_ok, "t_e2ee_mq", &phone_keys(), None)),
+    );
+    seed_loro_meta(sid_ok);
+    offer(sid_ok, "t_e2ee_mq");
+    fx.until("signed mq turn runs immediately", |fx| fx.launches() == 1)
+        .await;
+    fx.until("assistant row written after user row", |_| {
+        let entries = fx
+            .hub
+            .read_loro_session_history_entries(&fx.ws, sid_ok)
+            .unwrap();
+        entries.iter().any(|e| e["id"] == "t_e2ee_mq")
+            && entries.iter().any(|e| e["id"] == "assistant-t_e2ee_mq")
+    })
+    .await;
+    assert!(
+        fx.hub
+            .read_loro_session_mq_entries(&fx.ws, sid_ok)
+            .unwrap()
+            .is_empty()
+    );
+    let entries_ok = fx
+        .hub
+        .read_loro_session_history_entries(&fx.ws, sid_ok)
+        .unwrap();
+    let user_pos = entries_ok
+        .iter()
+        .position(|e| e["id"] == "t_e2ee_mq")
+        .unwrap();
+    let assistant_pos = entries_ok
+        .iter()
+        .position(|e| e["id"] == "assistant-t_e2ee_mq")
+        .unwrap();
+    assert!(user_pos < assistant_pos);
+
+    // Case B: unsigned `mq` + encrypted `session/dispatch-turn` from authorized phone.
+    let sid_unsigned = "s_e2ee_mq_unsigned";
+    enqueue_mq(sid_unsigned, "t_e2ee_unsigned", None);
+    seed_loro_meta(sid_unsigned);
+    offer(sid_unsigned, "t_e2ee_unsigned");
+    fx.until("unsigned mq turn refused immediately", |_| {
+        loro_row(sid_unsigned, "t_e2ee_unsigned")["status"] == "failed"
+            && loro_row(sid_unsigned, "e2ee-turn-auth-refused-t_e2ee_unsigned")
+                .to_string()
+                .contains("e2ee_signature_missing")
+    })
+    .await;
+    assert_eq!(fx.launches(), 1);
+
+    // Case C: revoked phone signed `mq` + encrypted `session/dispatch-turn`.
+    fx.revoke_phone();
+    let sid_revoked = "s_e2ee_mq_revoked";
+    enqueue_mq(
+        sid_revoked,
+        "t_e2ee_revoked",
+        Some(fx.turn_intent(sid_revoked, "t_e2ee_revoked", &phone_keys(), None)),
+    );
+    seed_loro_meta(sid_revoked);
+    offer(sid_revoked, "t_e2ee_revoked");
+    fx.until("revoked mq turn refused immediately", |_| {
+        loro_row(sid_revoked, "t_e2ee_revoked")["status"] == "failed"
+            && loro_row(sid_revoked, "e2ee-turn-auth-refused-t_e2ee_revoked")
+                .to_string()
+                .contains("e2ee_sender_not_authorized")
+    })
+    .await;
+    assert_eq!(fx.launches(), 1);
+
+    fx.runtime.shutdown().await;
+}

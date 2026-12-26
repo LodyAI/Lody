@@ -841,14 +841,34 @@ impl LoroSessionRunner {
                 break;
             }
 
+            if selected_pending.is_none()
+                && !skip_auto_promote
+                && !self.shutdown_token.is_cancelled()
+                && self
+                    .promote_first_queued(&workspace_id, &session_id, is_roost, &slot)
+                    .await
+            {
+                continue;
+            }
+
             let (next_turn, from_history) = if let Some(turn) = selected_pending {
                 (Some((turn, None)), true)
             } else {
                 match self
-                    .take_next_rpc_pending_turn(&workspace_id, &session_id)
+                    .take_next_rpc_pending_turn(
+                        &workspace_id,
+                        &session_id,
+                        is_roost,
+                        &slot,
+                        skip_auto_promote,
+                    )
                     .await
                 {
-                    Ok(offer) => (offer.map(|offer| (offer.turn.clone(), Some(offer))), false),
+                    Ok(rpc_turns::RpcPendingTurnPick::Offer(offer)) => {
+                        (Some((offer.turn.clone(), Some(*offer))), false)
+                    }
+                    Ok(rpc_turns::RpcPendingTurnPick::YieldToDrain) => continue,
+                    Ok(rpc_turns::RpcPendingTurnPick::None) => (None, false),
                     Err(err) => {
                         lody_telemetry::tracing::warn!(error = %err, "RPC history check failed");
                         break;
@@ -1011,7 +1031,7 @@ impl LoroSessionRunner {
         }
     }
 
-    async fn promote_first_queued(
+    pub(super) async fn promote_first_queued(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
