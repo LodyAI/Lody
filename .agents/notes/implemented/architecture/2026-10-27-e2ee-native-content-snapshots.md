@@ -65,6 +65,8 @@ origin through the same protected update decoder and durability barriers (`catch
 
 With the upgrade to `@loro-dev/streams-crdt@0.20.0`, the former local streams-crdt 0.19.2 patch is removed; protected snapshot history fallback, `maxBytesSinceRemoteSnapshot` forced-checkpoint thresholds, and Flock local export coalescing are all provided directly by the released SDK.
 
+Since `@loro-dev/streams-crdt@0.28.0` (upstream [loro-streams#656](https://github.com/loro-dev/loro-streams/pull/656)), a rejected snapshot at offset 0 fails the sync instead of falling back, even when later history exists: that snapshot precedes all history, so a replay cannot show that nothing is missing. Rejected snapshots at later offsets still fall back when the server retains the history. The same release scales snapshot upload thresholds with the last snapshot's size ([loro-streams#659](https://github.com/loro-dev/loro-streams/pull/659)); the configured 1 MiB and 4 MiB are now lower bounds.
+
 ## Evidence and limits
 
 Deterministic suites use real Loro, IndexedDB, cryptography and host custody

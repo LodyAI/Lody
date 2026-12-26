@@ -30,7 +30,7 @@ node scripts/streams-pilot/smoke.mjs   # live, anonymous, no stream reads or wri
 (cd apps/mobile/ios && node --experimental-strip-types --test apps/ios/tests/cloud/streams-routes.test.mjs)
 ```
 
-The JS patch pins streams-client 0.17.2. Regenerate it with `node scripts/streams-pilot/generate.mjs` after reviewing the iOS selector and Android receipt hooks, then reinstall. Regeneration requires the corresponding mobile source checkouts and npm access. Android pins 0.17.1 and mirrors just the two selector files in its verified vendor snapshot. Update the provenance and hashes when changing the source. The generated patch retains the existing catch-up marker.
+The JS patch pins streams-client 0.19.0. Regenerate it with `node scripts/streams-pilot/generate.mjs` after reviewing the iOS selector and Android receipt hooks, then reinstall. Regeneration requires the corresponding mobile source checkouts and npm access. Android pins 0.17.1 and mirrors just the two selector files in its verified vendor snapshot. Update the provenance and hashes when changing the source.
 
 ## Native pilot
 

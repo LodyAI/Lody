@@ -31,8 +31,8 @@ catalog:
   '@loro-dev/flock-wasm': ^0.5.0
   '@loro-dev/loro-cli': 0.6.0
   '@loro-dev/roost': 0.5.0
-  '@loro-dev/streams-client': 0.17.2
-  '@loro-dev/streams-crdt': 0.26.2
+  '@loro-dev/streams-client': 0.19.0
+  '@loro-dev/streams-crdt': 0.28.0
   '@tanstack/react-query': 5.108.7
   '@tanstack/react-router': ^1.127.9
   '@tanstack/react-router-devtools': ^1.127.9
@@ -222,8 +222,8 @@ minimumReleaseAgeExclude:
   - '@vitest/spy@5.0.2 || 5.1.0 || 5.1.2'
   - '@vitest/utils@5.1.2'
   - loro-crdt@1.21.1
-  - '@loro-dev/streams-crdt@0.22.1 || 0.23.0 || 0.24.0 || 0.25.0 || 0.26.1 || 0.26.2'
-  - '@loro-dev/streams-client@0.14.0 || 0.15.0 || 0.16.0 || 0.17.0 || 0.17.1 || 0.17.2'
+  - '@loro-dev/streams-crdt@0.22.1 || 0.23.0 || 0.24.0 || 0.25.0 || 0.26.1 || 0.26.2 || 0.28.0'
+  - '@loro-dev/streams-client@0.14.0 || 0.15.0 || 0.16.0 || 0.17.0 || 0.17.1 || 0.17.2 || 0.19.0'
   - loro-repo@0.26.0 || 0.28.0 || 0.29.0 || 0.29.1 || 0.29.2
   - '@loro-dev/json-patch@0.3.0'
   - '@loro-dev/loro-repo-client@0.3.0'
@@ -279,10 +279,10 @@ overrides:
   '@storybook/react-dom-shim@>=10.6.0 <10.6.2': 10.6.2
   '@storybook/builder-vite@>=10.6.0 <10.6.2': 10.6.2
   '@loro-dev/streams-crdt>@loro-dev/flock-wasm': ^0.5.0
-  '@loro-dev/streams-crdt>@loro-dev/streams-client': 0.17.2
-  '@loro-dev/roost>@loro-dev/streams-client': 0.17.2
+  '@loro-dev/streams-crdt>@loro-dev/streams-client': 0.19.0
+  '@loro-dev/roost>@loro-dev/streams-client': 0.19.0
   'loro-repo>@loro-dev/flock-wasm': ^0.5.0
-  'loro-repo>@loro-dev/streams-crdt': 0.26.2
+  'loro-repo>@loro-dev/streams-crdt': 0.28.0
   '@opencode/codemode>effect': 4.0.2
   '@peculiar/x509>@peculiar/asn1-schema': 2.10.0
   '@sorbetai/acp>undici': 8.14.1
@@ -306,8 +306,7 @@ packageExtensions:
 packageManagerStrictVersion: true
 
 patchedDependencies:
-  '@loro-dev/streams-crdt@0.26.2': patches/@loro-dev__streams-crdt@0.26.2.patch
-  '@loro-dev/streams-client@0.17.2': patches/@loro-dev__streams-client@0.17.2.patch
+  '@loro-dev/streams-client@0.19.0': patches/@loro-dev__streams-client@0.19.0.patch
   'loro-repo@0.29.2': patches/loro-repo@0.29.2.patch
   '@better-auth/api-key@1.7.29': patches/@better-auth__api-key@1.7.29.patch
   '@lobehub/streamdown@1.4.0': patches/@lobehub__streamdown@1.4.0.patch

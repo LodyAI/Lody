@@ -579,8 +579,8 @@ identity, detaches the channel abort signal from `/ds/ws` probes, and pre-warms 
 `autoCreate`-enabled response channel on cloud attach (retrying on token refresh or
 `online`) when WS and dispatch are enabled.
 Presence retains its sharded HTTP URL for fallback. Disposable eager-sync workers
-receive no WS option. The pinned `loro-repo` 0.29.2, `@loro-dev/streams-crdt` 0.26.2,
-and `@loro-dev/streams-client` 0.17.2 packages implement URL override, Repo
+receive no WS option. The pinned `loro-repo` 0.29.2, `@loro-dev/streams-crdt` 0.28.0,
+and `@loro-dev/streams-client` 0.19.0 packages implement URL override, Repo
 forwarding, per-lease WS pool auth failover, startup/outage WS recovery, wake
 liveness probing (`verifyLive`), and ephemeral error self-healing while keeping
 WS default off. Physical connection reuse is not proven by HTTP compatibility
