@@ -8,6 +8,9 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { runInNewContext } from 'node:vm'
 import test from 'node:test'
+import { createAuthClient } from 'better-auth/client'
+import { parseSetCookieHeader } from 'better-auth/cookies'
+import Conf from 'conf'
 import ts from 'typescript'
 import { AppServerHostControl } from './app-server-host-control.ts'
 import { createHostRequestHandlers } from './app-server-host-handlers.ts'
@@ -2573,9 +2576,6 @@ void test('Round 7 P0: unverified fallback cookie is never paired with cached us
 })
 
 void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-only servers and migrates legacy better-auth_cookie', async (t) => {
-  const { default: Conf } = await import('conf')
-  const { createAuthClient } = await import('better-auth/client')
-  const { parseSetCookieHeader } = await import('better-auth/cookies')
   const { createDesktopAuthFetch } = await import('../auth-fetch.ts')
   const {
     ELECTRON_AUTH_COOKIE_KEY,
