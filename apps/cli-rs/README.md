@@ -153,6 +153,12 @@ start, the receipt is still printed (`daemonStarted: false` with `--json`), the 
 stderr, and the exit code is non-zero. Only the `lody` binary honors `--start`. After a reboot
 run `lody daemon start`; nothing starts the daemon at boot.
 
+When switching from the TS CLI, approve a new offer for the Rust device. Both clients
+can use the same account/workspace reference. Rust keeps the TS activation, device,
+signed routing record and matching binding intact. In a shared directory it writes
+`rust-remote-bootstrap.json` and restores only its own indexed device. The TS CLI
+can still use its original device while that authorization remains valid.
+
 Internal testers install the nightly single-file binary on macOS or Linux with
 `curl -fsSL <installer url> | sh -s -- --channel nightly --runtime rust [--e2ee-offer <token>]`
 (see [SEA.md](../cli/SEA.md#experimental-rust-daemon)). A standalone install has no deployment

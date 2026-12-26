@@ -94,10 +94,9 @@ fn resolve_remote_paired_account_id(
         let Some(dir_hash) = account_dir.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        let boot_path = account_dir
-            .path()
-            .join(&workspace_id.0)
-            .join("remote-bootstrap.json");
+        let boot_path = lody_core::e2ee::retained_binding::remote_bootstrap_path(
+            &account_dir.path().join(&workspace_id.0),
+        );
         let Some(boot_json) = read_json_file(&boot_path) else {
             continue;
         };
@@ -1113,11 +1112,11 @@ mod tests {
             crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::ConnectedSyncPending
         );
 
-        // Tampered signature in remote-bootstrap.json fails closed at both auth and gate!
+        // A mixed directory must never retry a damaged Rust record with the other signature.
         let mut tampered: Value = serde_json::from_slice(&boot_bytes).unwrap();
         tampered["signature"] = json!("00".repeat(96));
         std::fs::write(
-            ws_dir.join("remote-bootstrap.json"),
+            ws_dir.join("rust-remote-bootstrap.json"),
             serde_json::to_vec(&tampered).unwrap(),
         )
         .unwrap();
@@ -1131,7 +1130,7 @@ mod tests {
         );
 
         // Restore valid signed bootstrap, then verify pending_wipe.json fails closed at both!
-        std::fs::write(ws_dir.join("remote-bootstrap.json"), &boot_bytes).unwrap();
+        std::fs::write(ws_dir.join("rust-remote-bootstrap.json"), &boot_bytes).unwrap();
         std::fs::write(ws_dir.join("pending_wipe.json"), b"{}").unwrap();
         assert_eq!(
             resolve_connected_e2ee_user_id(&runtime, &ws, &genesis_hex),

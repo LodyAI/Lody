@@ -50,8 +50,9 @@ use lody_core::e2ee::machine_pairing::{
     MachineBootstrapV2, MachineKeyProtection, RemoteMachineCommandV2, RemoteMachineOfferContext,
 };
 use lody_core::e2ee::retained_binding::{
-    RetainedBinding, RetainedModeVerdict, classify_retained_e2ee_mode, delete_retained_binding,
-    identity_directory, read_retained_binding, write_retained_binding,
+    REMOTE_BOOTSTRAP_FILE, RUST_REMOTE_BOOTSTRAP_FILE, RetainedBinding, RetainedModeVerdict,
+    classify_retained_e2ee_mode, delete_retained_binding, identity_directory,
+    read_retained_binding, write_retained_binding,
 };
 use lody_ports::{ClockPort, ErrorCode, PortError, PortErrorKind, PortResult};
 use lody_telemetry::ResultObserveExt as _;
@@ -95,7 +96,6 @@ const LEDGER_PAGE_SIZE: u32 = 128;
 const PREPARED_KEK_ID_PREFIX: &str = "e2ee-prepared-secret-v1";
 const CONTROLLER_INDEX_FILE: &str = "controller-index.json";
 const PREPARED_DIR_NAME: &str = "prepared";
-const REMOTE_BOOTSTRAP_FILE: &str = "remote-bootstrap.json";
 const ACTIVATION_FILE: &str = "activation.json";
 const CUSTODY_SUBDIR_NAME: &str = "custody";
 const E2EE_DIR_NAME: &str = "e2ee";
@@ -1585,6 +1585,14 @@ impl E2eeMachineLifecycleController {
             }
         }
 
+        let id_dir =
+            identity_directory(&self.cfg.data_dir, &offer.account_id, &offer.workspace_id)?;
+        if recovery::requires_os_custody(&id_dir) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "e2ee_identity_lost: legacy TS custody requires OS protection",
+            ));
+        }
         let (custody, protection) = self
             .custody_protection_for_prepare(&offer.account_id, &offer.workspace_id)
             .await?;
@@ -1656,15 +1664,32 @@ impl E2eeMachineLifecycleController {
             .map(|m| m.user_id)
             .unwrap_or_else(|| hash_account_id(&offer.account_id));
 
-        write_retained_binding(
-            &self.cfg.data_dir,
-            &offer.account_id,
-            &RetainedBinding {
-                workspace_id: offer.workspace_id.clone(),
-                genesis_hash: to_lower_hex(&offer.genesis_hash),
-                genesis_record_hex: Some(genesis_record_hex),
-            },
-        )?;
+        // V2 TS bindings pin the hash without embedding the genesis record.
+        // Recheck after admission and leave a matching original byte-for-byte intact.
+        match read_retained_binding(&self.cfg.data_dir, &offer.account_id, &offer.workspace_id)? {
+            Some(binding)
+                if binding.genesis_hash != to_lower_hex(&offer.genesis_hash)
+                    || binding
+                        .genesis_record_hex
+                        .as_ref()
+                        .is_some_and(|record| record != &genesis_record_hex) =>
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "e2ee_binding_conflict",
+                ));
+            }
+            Some(_) => {}
+            None => write_retained_binding(
+                &self.cfg.data_dir,
+                &offer.account_id,
+                &RetainedBinding {
+                    workspace_id: offer.workspace_id.clone(),
+                    genesis_hash: to_lower_hex(&offer.genesis_hash),
+                    genesis_record_hex: Some(genesis_record_hex),
+                },
+            )?,
+        }
 
         let mount_state = Box::pin(self.install_custody_and_unlock(
             &offer.account_id,
@@ -1682,7 +1707,7 @@ impl E2eeMachineLifecycleController {
         ))
         .await?;
 
-        // Sign and persist MachineBootstrapV2 (`remote-bootstrap.json`).
+        // Sign for this device only. The TS device needs its own signature on rollback.
         let unsigned_boot = UnsignedMachineBootstrapV2 {
             account_id: offer.account_id.clone(),
             workspace_id: offer.workspace_id.clone(),
@@ -1695,15 +1720,18 @@ impl E2eeMachineLifecycleController {
         let sig_seed = SignatureSeed::from_bytes(secrets.signature_seed);
         let signed_boot =
             MachineBootstrapV2::sign(unsigned_boot, &sig_seed, &ProtocolProfile::LODY_V1)?;
-        let id_dir =
-            identity_directory(&self.cfg.data_dir, &offer.account_id, &offer.workspace_id)?;
+        let boot_path = if recovery::has_ts_device(&id_dir).map_err(map_io_err)? {
+            id_dir.join(RUST_REMOTE_BOOTSTRAP_FILE)
+        } else {
+            lody_core::e2ee::retained_binding::remote_bootstrap_path(&id_dir)
+        };
         let boot_bytes = serde_json::to_vec_pretty(&signed_boot).map_err(|e| {
             PortError::new(
                 PortErrorKind::Internal,
                 format!("encode remote-bootstrap.json: {e}"),
             )
         })?;
-        atomic_write_private_file(&id_dir.join(REMOTE_BOOTSTRAP_FILE), &boot_bytes)?;
+        atomic_write_private_file(&boot_path, &boot_bytes)?;
 
         self.persist_workspace_index_entry(
             &offer.account_id,
@@ -2190,7 +2218,12 @@ impl E2eeMachineLifecycleController {
         let id_dir = identity_directory(&self.cfg.data_dir, account_id, workspace_id)?;
         self.erase_identity_plugins_in_dir(workspace_id, &id_dir)
             .await;
-        for file_name in [RUNTIME_STATE_FILE, ACTIVATION_FILE, REMOTE_BOOTSTRAP_FILE] {
+        for file_name in [
+            RUNTIME_STATE_FILE,
+            ACTIVATION_FILE,
+            REMOTE_BOOTSTRAP_FILE,
+            RUST_REMOTE_BOOTSTRAP_FILE,
+        ] {
             let path = id_dir.join(file_name);
             if path.exists() {
                 fs::remove_file(&path).log_debug_if_err("e2ee_machine_controller.wipe_rm_file");
@@ -2332,6 +2365,7 @@ impl E2eeMachineLifecycleController {
                 RUNTIME_STATE_FILE,
                 ACTIVATION_FILE,
                 REMOTE_BOOTSTRAP_FILE,
+                RUST_REMOTE_BOOTSTRAP_FILE,
                 PENDING_WIPE_FILE,
             ] {
                 let p = dir.join(name);

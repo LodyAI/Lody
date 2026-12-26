@@ -341,9 +341,7 @@ impl E2eeMachineLifecycleController {
         workspace_id: &str,
         machine_id: &str,
     ) -> PortResult<()> {
-        use super::{
-            ACTIVATION_FILE, E2eeWorkspaceAccessProvider, REMOTE_BOOTSTRAP_FILE, SecretString,
-        };
+        use super::{ACTIVATION_FILE, E2eeWorkspaceAccessProvider, SecretString};
         if machine_id != self.cfg.machine_id || !self.allows_remote_pulls(workspace_id)? {
             return Err(PortError::auth_revoked(
                 "encrypted machine binding is not active",
@@ -365,13 +363,16 @@ impl E2eeMachineLifecycleController {
             )
         };
         let dir = identity_directory(&self.cfg.data_dir, &account, workspace_id)?;
-        if dir.join(REMOTE_BOOTSTRAP_FILE).try_exists().map_err(|e| {
-            PortError::from_source(
-                PortErrorKind::Unavailable,
-                "cannot inspect machine bootstrap",
-                e,
-            )
-        })? {
+        if lody_core::e2ee::retained_binding::remote_bootstrap_path(&dir)
+            .try_exists()
+            .map_err(|e| {
+                PortError::from_source(
+                    PortErrorKind::Unavailable,
+                    "cannot inspect machine bootstrap",
+                    e,
+                )
+            })?
+        {
             self.machine_backend
                 .pairing_bootstrap(workspace_id, &credential, machine_id)
                 .await?
