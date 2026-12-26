@@ -1751,3 +1751,451 @@ fn encrypted_pre_bootstrap_save_survives_restart_and_converges_after_bootstrap()
             .any(|c| c["id"] == "cfg-remote-custom")
     );
 }
+
+#[test]
+fn republish_machine_agents_before_bootstrap_with_no_store_file_does_not_prune_remote_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("ws-e2ee-repub-no-file".into());
+    let mid = MachineId("agent-host".into());
+    let meta_room = RoomKey::meta();
+    let mf_room_id = format!("{}:mf:{}", ws.0, mid.0);
+    let mf_room = RoomKey::flock(mf_room_id.clone());
+    let dp_mf_room = lody_ports::DataPlaneRoom::FlockDoc {
+        flock_doc_id: mf_room_id,
+    };
+    let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+
+    let genesis = [0x91; 32];
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["workspace", "securityMode"],
+        &json!({ "mode": "encrypted", "genesis_hash": hex::encode(genesis) }),
+    )
+    .unwrap();
+    hub.configure_workspace_e2ee(&ws, genesis, [0x92; 32], &[])
+        .unwrap();
+
+    // Seed remote rows before first sync completes, with no private store file on disk.
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["agentConfig", "cfg-remote-plain"],
+        &json!({
+            "id": "cfg-remote-plain",
+            "machineId": mid.0,
+            "name": "Remote Plain Claude",
+            "cliType": "builtin",
+            "agentType": "claude",
+            "env": {},
+        }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["providerSetup", "cfg-remote-setup"],
+        &json!({
+            "v": 1,
+            "id": "cfg-remote-setup",
+            "machineId": mid.0,
+            "status": "queued",
+            "attempt": 1,
+            "config": {
+                "id": "cfg-remote-setup",
+                "machineId": mid.0,
+                "name": "Remote Setup",
+                "cliType": "builtin",
+                "agentType": "codex",
+                "env": { "OPENAI_API_KEY": "setup-secret" },
+            },
+        }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["builtinAgentOptOut", "grok"],
+        &json!({ "v": 1, "removedAt": 1234 }),
+    )
+    .unwrap();
+
+    assert!(
+        !DataPlaneSyncPort::republish_machine_agents(&*hub, &ws).unwrap(),
+        "republish before bootstrap with no store file must be a no-op"
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-remote-plain"])
+            .unwrap()
+            .is_some(),
+        "republish before bootstrap must not prune remote plain agentConfig"
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["providerSetup", "cfg-remote-setup"])
+            .unwrap()
+            .is_some(),
+        "republish before bootstrap must not prune remote providerSetup"
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["builtinAgentOptOut", "grok"])
+            .unwrap()
+            .is_some(),
+        "republish before bootstrap must not prune remote builtinAgentOptOut"
+    );
+
+    hub.mark_remote_room_bootstrapped(&ws, &dp_mf_room).unwrap();
+    hub.ensure_machine_agent_store_migrated(&ws).unwrap();
+
+    assert!(
+        hub.read_agent_config(&ws, &mid.0, "cfg-remote-plain")
+            .unwrap()
+            .is_some(),
+        "remote plain builtin must import and become launchable after bootstrap"
+    );
+    let listed = hub
+        .control_machine_agents(&ws, json!({ "action": "list" }))
+        .unwrap();
+    assert!(
+        listed["pendingReview"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "cfg-remote-setup"),
+        "remote providerSetup must enter pendingReview after bootstrap: {listed}"
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["builtinAgentOptOut", "grok"])
+            .unwrap()
+            .is_some(),
+        "remote builtinAgentOptOut must survive migration"
+    );
+}
+
+#[test]
+fn republish_machine_agents_before_bootstrap_with_legacy_store_file_does_not_prune_or_skip_migration()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("ws-e2ee-repub-legacy".into());
+    let mid = MachineId("agent-host".into());
+    let meta_room = RoomKey::meta();
+    let mf_room_id = format!("{}:mf:{}", ws.0, mid.0);
+    let mf_room = RoomKey::flock(mf_room_id.clone());
+    let dp_mf_room = lody_ports::DataPlaneRoom::FlockDoc {
+        flock_doc_id: mf_room_id,
+    };
+    let store_path = temp.path().join("agent-configs").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(json!([ws.0, mid.0]).to_string().as_bytes()))
+    ));
+    let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+
+    let genesis = [0xa1; 32];
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["workspace", "securityMode"],
+        &json!({ "mode": "encrypted", "genesis_hash": hex::encode(genesis) }),
+    )
+    .unwrap();
+    hub.configure_workspace_e2ee(&ws, genesis, [0xa2; 32], &[])
+        .unwrap();
+
+    // Seed legacy `agents-<hash>.json` under hub.data_dir() with no `agent-configs/<hash>.json`.
+    let legacy_path = hub.data_dir().expect("data_dir").join(format!(
+        "agents-{}.json",
+        hex::encode(Sha256::digest(format!("{}\0{}", ws.0, mid.0)))
+    ));
+    std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &legacy_path,
+        serde_json::to_vec(&json!({
+            "sequence": 1,
+            "configs": {
+                "cfg-legacy": {
+                    "id": "cfg-legacy",
+                    "machineId": mid.0,
+                    "name": "Legacy Custom",
+                    "cliType": "custom",
+                    "agentType": "scripted-acp",
+                    "customAcp": { "command": "/bin/legacy-acp", "args": [] },
+                    "env": { "LEGACY_SECRET": "legacy-secret-val" },
+                }
+            },
+            "revisions": { "cfg-legacy": 1 },
+            "receipts": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!store_path.exists());
+
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["agentConfig", "cfg-remote-plain"],
+        &json!({
+            "id": "cfg-remote-plain",
+            "machineId": mid.0,
+            "name": "Remote Plain Claude",
+            "cliType": "builtin",
+            "agentType": "claude",
+            "env": {},
+        }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["builtinAgentOptOut", "grok"],
+        &json!({ "v": 1, "removedAt": 1234 }),
+    )
+    .unwrap();
+
+    // Republishing before bootstrap publishes legacy display rows additively without pruning remote rows.
+    assert!(
+        DataPlaneSyncPort::republish_machine_agents(&*hub, &ws).unwrap(),
+        "republish before bootstrap with legacy file must publish legacy display row"
+    );
+    let proj_legacy = hub
+        .flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-legacy"])
+        .unwrap()
+        .expect("legacy display row published additively before bootstrap");
+    assert_eq!(proj_legacy["name"], json!("Legacy Custom"));
+    assert_eq!(proj_legacy["env"], json!({}));
+    assert!(proj_legacy.get("customAcp").is_none());
+    assert!(!proj_legacy.to_string().contains("legacy-secret-val"));
+
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-remote-plain"])
+            .unwrap()
+            .is_some(),
+        "republish before bootstrap with legacy file must not prune remote plain agentConfig"
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["builtinAgentOptOut", "grok"])
+            .unwrap()
+            .is_some(),
+        "republish before bootstrap with legacy file must not prune remote builtinAgentOptOut"
+    );
+
+    hub.mark_remote_room_bootstrapped(&ws, &dp_mf_room).unwrap();
+    hub.ensure_machine_agent_store_migrated(&ws).unwrap();
+
+    let listed = hub
+        .control_machine_agents(&ws, json!({ "action": "list" }))
+        .unwrap();
+    let ids: Vec<&str> = listed["configs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .collect();
+    assert!(
+        ids.contains(&"cfg-legacy"),
+        "legacy config must remain after migration: {listed}"
+    );
+    assert!(
+        ids.contains(&"cfg-remote-plain"),
+        "remote plain config must be imported after migration: {listed}"
+    );
+    assert!(
+        hub.read_agent_config(&ws, &mid.0, "cfg-legacy")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        hub.read_agent_config(&ws, &mid.0, "cfg-remote-plain")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["builtinAgentOptOut", "grok"])
+            .unwrap()
+            .is_some(),
+        "remote builtinAgentOptOut must survive migration"
+    );
+    let persisted: Value = serde_json::from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+    assert_eq!(persisted["migrated"], json!(true));
+}
+
+#[test]
+fn encrypted_approvals_only_migrated_store_recovers_synced_agents_and_preserves_approvals() {
+    let await_hash = "a".repeat(64);
+    let awaiting_item = json!({
+        "hash": await_hash,
+        "kind": "mcp-stdio",
+        "id": "srv-1",
+    });
+
+    // Sub-case A: legacy `migrated: true` file holding only an `awaiting` approval entry.
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("ws-e2ee-approvals-recover".into());
+    let mid = MachineId("agent-host".into());
+    let meta_room = RoomKey::meta();
+    let mf_room_id = format!("{}:mf:{}", ws.0, mid.0);
+    let mf_room = RoomKey::flock(mf_room_id.clone());
+    let dp_mf_room = lody_ports::DataPlaneRoom::FlockDoc {
+        flock_doc_id: mf_room_id,
+    };
+    let store_path = temp.path().join("agent-configs").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(json!([ws.0, mid.0]).to_string().as_bytes()))
+    ));
+    let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+
+    let genesis = [0xb1; 32];
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["workspace", "securityMode"],
+        &json!({ "mode": "encrypted", "genesis_hash": hex::encode(genesis) }),
+    )
+    .unwrap();
+    hub.configure_workspace_e2ee(&ws, genesis, [0xb2; 32], &[])
+        .unwrap();
+
+    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &store_path,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "migrated": true,
+            "sequence": 0,
+            "rows": [],
+            "revisions": {},
+            "deleted": [],
+            "pendingReview": [],
+            "awaiting": {
+                (&await_hash): awaiting_item,
+            },
+            "operations": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["agentConfig", "cfg-plain-claude"],
+        &json!({
+            "id": "cfg-plain-claude",
+            "machineId": mid.0,
+            "name": "Plain Claude",
+            "cliType": "builtin",
+            "agentType": "claude",
+            "env": {},
+        }),
+    )
+    .unwrap();
+
+    assert!(
+        !DataPlaneSyncPort::republish_machine_agents(&*hub, &ws).unwrap(),
+        "republish before bootstrap on approvals-only recovered store must be a no-op"
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-plain-claude"])
+            .unwrap()
+            .is_some(),
+        "republish before bootstrap must not prune remote plain claude"
+    );
+
+    hub.mark_remote_room_bootstrapped(&ws, &dp_mf_room).unwrap();
+    let listed = hub
+        .control_machine_agents(&ws, json!({ "action": "list" }))
+        .unwrap();
+    assert!(
+        listed["configs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "cfg-plain-claude"),
+        "approvals-only migrated:true store must recover synced plain claude: {listed}"
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-plain-claude"])
+            .unwrap()
+            .is_some(),
+        "recovered plain claude must remain published in Machine Flock"
+    );
+    assert!(
+        hub.read_agent_config(&ws, &mid.0, "cfg-plain-claude")
+            .unwrap()
+            .is_some(),
+        "recovered plain claude must be launchable"
+    );
+    let approvals = hub
+        .control_machine_agents(&ws, json!({ "action": "approvals" }))
+        .unwrap();
+    assert!(
+        approvals["approvals"]["awaiting"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["hash"] == await_hash),
+        "awaiting approval entry must survive recovery: {approvals}"
+    );
+    let persisted: Value = serde_json::from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+    assert_eq!(persisted["migrated"], json!(true));
+    assert_eq!(persisted["awaiting"][&await_hash]["id"], json!("srv-1"));
+
+    // Sub-case B: approvals-only `migrated: false` file with empty remote persists `migrated: true`.
+    let temp_b = tempfile::tempdir().unwrap();
+    let ws_b = WorkspaceId("ws-e2ee-approvals-empty-remote".into());
+    let mf_room_b = lody_ports::DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws_b.0, mid.0),
+    };
+    let store_path_b = temp_b.path().join("agent-configs").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(
+            json!([ws_b.0, mid.0]).to_string().as_bytes()
+        ))
+    ));
+    let hub_b = LoroEngineHub::open_dir(temp_b.path(), mid.clone()).unwrap();
+    let genesis_b = [0xc1; 32];
+    hub_b
+        .flock_put(
+            &ws_b,
+            &meta_room,
+            &["workspace", "securityMode"],
+            &json!({ "mode": "encrypted", "genesis_hash": hex::encode(genesis_b) }),
+        )
+        .unwrap();
+    hub_b
+        .configure_workspace_e2ee(&ws_b, genesis_b, [0xc2; 32], &[])
+        .unwrap();
+
+    std::fs::create_dir_all(store_path_b.parent().unwrap()).unwrap();
+    std::fs::write(
+        &store_path_b,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "migrated": false,
+            "sequence": 0,
+            "rows": [],
+            "revisions": {},
+            "deleted": [],
+            "pendingReview": [],
+            "awaiting": {
+                (&await_hash): awaiting_item,
+            },
+            "operations": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    hub_b
+        .mark_remote_room_bootstrapped(&ws_b, &mf_room_b)
+        .unwrap();
+    hub_b.ensure_machine_agent_store_migrated(&ws_b).unwrap();
+
+    let persisted_b: Value =
+        serde_json::from_slice(&std::fs::read(&store_path_b).unwrap()).unwrap();
+    assert_eq!(
+        persisted_b["migrated"],
+        json!(true),
+        "approvals-only migrated:false store must persist migrated:true even with empty remote"
+    );
+    assert_eq!(persisted_b["awaiting"][&await_hash]["id"], json!("srv-1"));
+}

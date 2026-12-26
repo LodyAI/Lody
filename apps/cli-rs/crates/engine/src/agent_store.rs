@@ -263,8 +263,6 @@ impl AgentStore {
             && self.revisions.is_empty()
             && self.deleted.is_empty()
             && self.pending_review.is_empty()
-            && self.approved.is_empty()
-            && self.awaiting.is_empty()
             && self.operations.is_empty()
     }
 
@@ -309,7 +307,7 @@ impl AgentStore {
                 ));
                 let mut initial = Self {
                     version: 1,
-                    migrated: true,
+                    migrated: false,
                     ..Self::default()
                 };
                 match fs::read(legacy) {
@@ -969,11 +967,8 @@ impl LoroEngineHub {
         }
         let existed = file.try_exists().map_err(|_| unavailable())?;
         if !stores.contains_key(ws) {
-            let mut initial =
+            let initial =
                 AgentStore::load(self.data_dir().ok_or_else(unavailable)?, ws, mid, file)?;
-            if !existed && !can_migrate {
-                initial.migrated = false;
-            }
             stores.insert(ws.clone(), initial);
         }
         if !can_migrate {
@@ -982,7 +977,10 @@ impl LoroEngineHub {
         let store = stores.get_mut(ws).ok_or_else(unavailable)?;
         if !existed || !store.migrated {
             // An untouched empty store that stays empty is already on disk.
-            let mut changed = !existed || !store.is_untouched_empty();
+            let mut changed = !existed
+                || !store.is_untouched_empty()
+                || !store.approved.is_empty()
+                || !store.awaiting.is_empty();
             let mut migrated = if keep_all {
                 self.collect_legacy_meta_agent_configs(ws, mid)?
             } else {
