@@ -49,6 +49,10 @@ const DARK: readonly Pair[] = [
   ['#9a90d4', '#b5a6d8'],
   ['#dcb878', '#e2cda0'],
 ];
+/** The color a project has on the paper. */
+export const pigmentColor = (pigment: PigmentIndex, dark: boolean): string =>
+  (dark ? DARK : LIGHT)[pigment]![0];
+
 const CORAL_LIGHT: Pair = ['#f3987d', '#f5b09a'];
 const CORAL_DARK: Pair = ['#f0826e', '#f1a38f'];
 

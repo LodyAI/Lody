@@ -1,4 +1,6 @@
+import { useAtomValue } from 'jotai';
 import * as stylex from '@stylexjs/stylex';
+import { annualReviewOpenAtom } from '@/atoms/annual-review';
 import jellyfishSmall from '@/assets/annual-review/jellyfish-small.webp';
 
 const STILL = '@media (prefers-reduced-motion: reduce)';
@@ -21,10 +23,14 @@ const styles = stylex.create({
     maxWidth: 'none',
     pointerEvents: 'none',
     transformOrigin: '50% 30%',
-    transitionProperty: 'transform',
-    transitionDuration: '.4s',
+    transitionProperty: 'transform, opacity',
+    transitionDuration: '.4s, .18s',
+    /* On its way home it is drawn by the ink; it settles here as that one arrives. */
+    transitionDelay: '0s, .6s',
     transitionTimingFunction: 'cubic-bezier(.2,0,0,1)',
   },
+  /* It has swum off into the story. */
+  away: { opacity: 0, transitionDelay: '0s' },
   swims: {
     transform: {
       default: 'none',
@@ -44,12 +50,13 @@ const styles = stylex.create({
 
 /** The film's jellyfish, waiting in the sidebar. It takes one stroke upwards when pointed at. */
 export function SidebarJellyfish() {
+  const away = useAtomValue(annualReviewOpenAtom);
   return (
     <img
       src={jellyfishSmall}
       alt=""
       draggable={false}
-      {...stylex.props(styles.jellyfish, styles.swims)}
+      {...stylex.props(styles.jellyfish, styles.swims, away && styles.away)}
     />
   );
 }

@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
 import { useSetAtom } from 'jotai';
-import { annualReviewOpenAtom } from '@/atoms/annual-review';
+import { openAnnualReviewAtom } from '@/atoms/annual-review';
 
 export const Route = createFileRoute('/$workspaceName/_auth/annual-review')({
   component: AnnualReviewRoute,
@@ -11,10 +11,10 @@ export const Route = createFileRoute('/$workspaceName/_auth/annual-review')({
 function AnnualReviewRoute() {
   const { workspaceName } = Route.useParams();
   const navigate = useNavigate();
-  const setOpen = useSetAtom(annualReviewOpenAtom);
+  const openReview = useSetAtom(openAnnualReviewAtom);
   useEffect(() => {
-    setOpen(true);
+    openReview();
     void navigate({ to: '/$workspaceName/chat', params: { workspaceName }, replace: true });
-  }, [navigate, setOpen, workspaceName]);
+  }, [navigate, openReview, workspaceName]);
   return null;
 }

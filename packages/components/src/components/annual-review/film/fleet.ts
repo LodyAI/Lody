@@ -25,6 +25,12 @@ export type FleetGeometry = {
   readonly centre: { readonly x: number; readonly y: number };
 };
 
+/** Where the middle of the paper is on the stage, in pixels from the stage's own middle. */
+export type PaperView = { readonly x: number; readonly y: number; readonly zoom: number };
+
+/** How far below the middle of the stage the folded boat touches the water, in stage heights. */
+export const TOUCHDOWN = 0.1;
+
 const SMALL_FLEET = 6;
 const HARBOUR: readonly (readonly [number, number])[] = [
   [0.27, 0.5],
@@ -38,6 +44,9 @@ export class Fleet {
   private boats: readonly Boat[] = [];
   private unit = 1;
   private halfPaper = 1;
+  private stageHeight = 1;
+  /** Where the folded boat came down on the paper, so the painted one takes over in place. */
+  private berth: { readonly x: number; readonly y: number; readonly width: number } | null = null;
   /** Which way they sail: 1 is right. */
   direction: 1 | -1 = 1;
   /** Screen width of the boat folded from the letter. */
@@ -55,6 +64,8 @@ export class Fleet {
     const toPaper = 1 / (g.unit * g.zoom);
     this.unit = g.unit;
     this.halfPaper = g.paperWidth / 2 / g.unit;
+    this.stageHeight = g.stageHeight;
+    this.berth = null;
     this.direction = g.centre.x > 0 ? -1 : 1;
     const half = g.paperHeight / 2 / g.unit - 0.05;
     this.boats = this.elements.map((element, i) => {
@@ -88,11 +99,25 @@ export class Fleet {
     this.leadWidth = (this.boats[0]?.width ?? 0) * g.zoom;
   }
 
-  /** `sailing` is how long ago the folded boat touched the water. */
-  sail(landed: boolean, sailing: number, paperTransform: string): void {
+  /**
+   * `sailing` is how long ago the folded boat touched the water, and `view` is the close-up
+   * it came down in, if there was one.
+   */
+  sail(landed: boolean, sailing: number, paperTransform: string, view: PaperView | null): void {
     this.container.style.transform = paperTransform;
-    this.boats.forEach((boat, i) => {
+    if (!landed) this.berth = null;
+    else if (!this.berth && view) {
+      const scale = this.unit * view.zoom;
+      this.berth = {
+        x: -view.x / scale,
+        y: (TOUCHDOWN * this.stageHeight - view.y) / scale,
+        width: this.leadWidth / view.zoom,
+      };
+    }
+    this.boats.forEach((painted, i) => {
+      const boat = i === 0 && this.berth ? { ...painted, ...this.berth } : painted;
       const { element, width } = boat;
+      if (i === 0) element.style.width = `${width}px`;
       const entry = 250 + (1700 * i) / this.boats.length;
       const here = i > 0 ? ease(sailing, entry, entry + 700) : landed ? 1 : 0;
       const arriving = i > 0 && !this.still ? Math.pow(1 - clamp((sailing - entry) / 2300), 3) : 0;

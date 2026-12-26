@@ -19,7 +19,7 @@ vi.mock('../src/hooks/use-plaintext-copy', () => ({
   usePlaintextCopy: () => ({ run: async () => undefined }),
 }));
 
-import { annualReviewOpenAtom } from '../src/atoms/annual-review';
+import { annualReviewOpenAtom, openAnnualReviewAtom } from '../src/atoms/annual-review';
 import { currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
 import { AnnualReviewDialog } from '../src/components/annual-review/annual-review-dialog';
 import { initI18n } from '../src/i18n';
@@ -120,5 +120,77 @@ describe('Since you came', () => {
     await act(async () => store.set(annualReviewOpenAtom, true));
     await act(async () => window.dispatchEvent(new PopStateEvent('popstate')));
     expect(store.get(annualReviewOpenAtom)).toBe(false);
+  });
+
+  describe('the dive', () => {
+    let frames: FrameRequestCallback[] = [];
+    let clock = 0;
+    const play = async (ms: number) => {
+      for (let t = 0; t < ms; t += 40) {
+        clock += 40;
+        const due = frames;
+        frames = [];
+        await act(async () => due.forEach((frame) => frame(clock)));
+      }
+    };
+    const water = () => document.querySelector('[data-part="dive"]');
+    const isHidden = () => {
+      const { opacity, maskImage } = (sheet() as HTMLElement).style;
+      return opacity === '0' || maskImage !== '';
+    };
+
+    beforeEach(() => {
+      frames = [];
+      clock = 0;
+      const gl = new Proxy({} as Record<string, unknown>, {
+        get: (_target, name) =>
+          name === 'getExtension' || name === 'getUniformLocation' ? () => null : () => true,
+      });
+      vi.stubGlobal('WebGL2RenderingContext', class {});
+      vi.stubGlobal('matchMedia', () => ({
+        matches: false,
+        addEventListener() {},
+        removeEventListener() {},
+      }));
+      vi.stubGlobal('requestAnimationFrame', (frame: FrameRequestCallback) => frames.push(frame));
+      vi.stubGlobal('cancelAnimationFrame', () => {});
+      vi.spyOn(performance, 'now').mockImplementation(() => clock);
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(gl as never);
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('hides the sheet only until light reaches it, and leaves nothing behind', async () => {
+      const { store } = await openApp(root, '/acme/today');
+      await act(async () => store.set(openAnnualReviewAtom));
+      expect(water()).not.toBeNull();
+      expect(isHidden()).toBe(true);
+      await play(4600);
+      expect(isHidden()).toBe(false);
+      expect(water()).toBeNull();
+
+      await act(async () => button('Close').click());
+      expect(store.get(annualReviewOpenAtom)).toBe(false);
+      expect(water()).not.toBeNull();
+      await play(1200);
+      expect(water()).toBeNull();
+    });
+
+    it('shows the sheet at once when the water is lost half way', async () => {
+      const { store } = await openApp(root, '/acme/today');
+      await act(async () => store.set(openAnnualReviewAtom));
+      await play(200);
+      expect(isHidden()).toBe(true);
+      await act(async () => water()!.dispatchEvent(new Event('webglcontextlost')));
+      expect(isHidden()).toBe(false);
+      expect(water()).toBeNull();
+    });
+
+    it('shows the sheet when there is no water to be had', async () => {
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+      const { store } = await openApp(root, '/acme/today');
+      await act(async () => store.set(openAnnualReviewAtom));
+      expect(water()).toBeNull();
+      expect(isHidden()).toBe(false);
+    });
   });
 });

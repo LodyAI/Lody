@@ -24,6 +24,7 @@ import jellyfishBlue from '@/assets/annual-review/jellyfish-blue.webp';
 import jellyfishCoral from '@/assets/annual-review/jellyfish-coral.webp';
 import jellyfishPale from '@/assets/annual-review/jellyfish-pale.webp';
 import letter from '@/assets/annual-review/letter.webp';
+import lodyMark from '@/assets/annual-review/lody-mark.webp';
 import paperDark from '@/assets/annual-review/paper-dark.webp';
 import paperLight from '@/assets/annual-review/paper.webp';
 import wall from '@/assets/annual-review/wall.webp';
@@ -41,7 +42,7 @@ export const FILM_ART: FilmArt = {
 
 export const BOATS = [boat1, boat2, boat3, boat4, boat5, boat6] as const;
 export const CUP_OF_YOURS = cupYou;
-export { deepWater, deskWood, jellyfishBlue, letter, paperDark, paperLight };
+export { deepWater, deskWood, jellyfishBlue, letter, lodyMark, paperDark, paperLight };
 
 const CUPS = { claude: cupTerracotta, codex: cupInk, kimi: cupIndigo, opencode: cupOchre };
 

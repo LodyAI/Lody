@@ -65,8 +65,6 @@ export type StoryPeakDay = {
   readonly highlight: number;
   /** Last sign of work before the next morning. */
   readonly stoppedAt: number;
-  /** First session of the following day, if there was one. */
-  readonly nextDayStart: number | null;
   /** The peak is today, so there is no next day to speak of yet. */
   readonly isToday: boolean;
 };
@@ -75,12 +73,58 @@ export type StoryPeakDay = {
 export type StoryRoutine = {
   readonly sitDown: number;
   readonly leave: number;
-  readonly usualFirst: { readonly project: string; readonly tenths: number } | null;
   readonly busiestHour: number;
-  readonly busiestTitle: string | null;
-  readonly quietHour: number | null;
-  readonly helpers: { readonly hour: number; readonly most: number } | null;
+  /** The most sessions one session ever opened; `null` below three. */
+  readonly helpers: { readonly most: number } | null;
   readonly afterMidnight: { readonly nights: number; readonly latestAt: number } | null;
+};
+
+/** Another project took over. `month` is `YYYY-MM`: from then on it was opened on more days. */
+export type ProjectShift = { readonly from: string; readonly to: string; readonly month: string };
+/** Put down while other work went on, and picked up again. */
+export type ProjectReturn = {
+  readonly project: string;
+  readonly pausedAt: number;
+  readonly resumedAt: number;
+  readonly days: number;
+};
+/** Two projects that keep turning up on the same day. */
+export type ProjectPair = { readonly projects: readonly [string, string]; readonly days: number };
+/** The longest run of days in a row on one project. */
+export type ProjectStreak = {
+  readonly project: string;
+  readonly days: number;
+  readonly firstAt: number;
+  readonly lastAt: number;
+};
+/** The companion someone turns to for one project more than for the rest. */
+export type ProjectPartner = {
+  readonly project: string;
+  readonly companion: string;
+  readonly sessions: number;
+  readonly of: number;
+};
+/** What the evenings are for, when it is not what the days are for. */
+export type ProjectNight = { readonly day: string; readonly night: string };
+
+/** Counted from the sessions the person opened in a known project. `null`: nothing to say. */
+export type StoryProjects = {
+  /** Most days first. Never empty. */
+  readonly all: ReadonlyArray<{ readonly name: string; readonly days: number }>;
+  readonly main: {
+    readonly name: string;
+    readonly days: number;
+    readonly sessions: number;
+    readonly mergedPrs: number;
+    readonly firstAt: number;
+    readonly lastAt: number;
+  };
+  readonly shift: ProjectShift | null;
+  readonly pause: ProjectReturn | null;
+  readonly pair: ProjectPair | null;
+  readonly streak: ProjectStreak | null;
+  readonly partner: ProjectPartner | null;
+  readonly night: ProjectNight | null;
 };
 
 export type StoryDeepest = {
@@ -130,6 +174,8 @@ export type SinceYouCameStory = {
   readonly first: { readonly sessionId: string; readonly title: string | null };
   readonly peak: StoryPeakDay;
   readonly routine: StoryRoutine;
+  /** `null` when no session belongs to a project. */
+  readonly projects: StoryProjects | null;
   readonly deepest: StoryDeepest;
   readonly jellyfish: JellyfishId;
   readonly facts: StoryJellyfishFacts;

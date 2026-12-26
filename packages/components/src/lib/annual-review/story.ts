@@ -1,4 +1,5 @@
 import { chooseJellyfish } from './jellyfish';
+import { readProjects } from './projects';
 import { dateKeysBetween, storyDateKey, storyDayStart, storyMinute } from './story-day';
 import type {
   PigmentIndex,
@@ -86,7 +87,6 @@ function buildPeak(
   date: string,
   bucket: DayBucket,
   dayDates: readonly string[],
-  buckets: ReadonlyMap<string, DayBucket>,
   companionName: BuildStoryInput['companionName']
 ): StoryPeakDay {
   const { opened } = bucket;
@@ -115,7 +115,6 @@ function buildPeak(
     stoppedAt = Math.max(stoppedAt, row.createdAt);
     if (storyDateKey(row.lastAt) === date) stoppedAt = Math.max(stoppedAt, row.lastAt);
   }
-  const next = dayDates[dayDates.indexOf(date) + 1];
   return {
     date,
     sessions: opened.length,
@@ -123,8 +122,7 @@ function buildPeak(
     moments,
     highlight,
     stoppedAt,
-    nextDayStart: (next && buckets.get(next)?.opened[0]?.createdAt) || null,
-    isToday: next === undefined,
+    isToday: date === dayDates.at(-1),
   };
 }
 
@@ -135,11 +133,9 @@ function buildRoutine(
 ): StoryRoutine {
   const firsts: number[] = [];
   const lasts: number[] = [];
-  const firstRows: Row[] = [];
   for (const [date, { opened }] of buckets) {
     if (opened.length === 0) continue;
     firsts.push(storyMinute(opened[0]!.createdAt));
-    firstRows.push(opened[0]!);
     let last = 0;
     for (const row of opened) {
       last = Math.max(last, storyMinute(row.createdAt));
@@ -157,20 +153,6 @@ function buildRoutine(
   for (let hour = 5; hour < 29; hour += 1)
     if (hourly[hour]! > hourly[busiestHour]!) busiestHour = hour;
 
-  /* A gap only means something between hours that are themselves lived in. */
-  let quietHour: number | null = null;
-  const from = Math.floor(sitDown / 60) + 2;
-  const to = Math.min(23, Math.floor(leave / 60) - 2);
-  const usual = rows.length / Math.max(1, to - from + 5);
-  for (let hour = from; hour <= to; hour += 1) {
-    const isDip = hourly[hour - 1]! > hourly[hour]! && hourly[hour + 1]! > hourly[hour]!;
-    if (!isDip || hourly[hour]! > usual * 0.5) continue;
-    if (quietHour === null || hourly[hour]! < hourly[quietHour]!) quietHour = hour;
-  }
-
-  const [favourite] = countBy(firstRows, (row) => row.session.project);
-  const tenths = favourite ? Math.round((favourite[1] / firstRows.length) * 10) : 0;
-
   const childrenOf = new Map<string, Row[]>();
   for (const row of everyRow) {
     const parent = row.session.parentSessionId ?? row.session.openedBySessionId;
@@ -180,9 +162,6 @@ function buildRoutine(
     else childrenOf.set(parent, [row]);
   }
   const busiestCrew = [...childrenOf.values()].sort((a, b) => b.length - a.length)[0];
-  const helperHours = countBy([...childrenOf.values()].flat(), (row) =>
-    String(new Date(row.createdAt).getHours())
-  );
 
   const late = rows.filter((row) => storyMinute(row.createdAt) >= 1440);
   const latest = late.reduce<Row | undefined>(
@@ -193,16 +172,8 @@ function buildRoutine(
   return {
     sitDown,
     leave,
-    usualFirst: favourite && tenths >= 4 ? { project: favourite[0], tenths } : null,
     busiestHour: busiestHour % 24,
-    busiestTitle: titleOf(
-      largest(rows.filter((row) => Math.floor(storyMinute(row.createdAt) / 60) === busiestHour))
-    ),
-    quietHour,
-    helpers:
-      busiestCrew && busiestCrew.length >= 3
-        ? { hour: Number(helperHours[0]![0]), most: busiestCrew.length }
-        : null,
+    helpers: busiestCrew && busiestCrew.length >= 3 ? { most: busiestCrew.length } : null,
     afterMidnight: latest
       ? { nights: new Set(late.map((row) => row.day)).size, latestAt: latest.createdAt }
       : null,
@@ -361,10 +332,30 @@ export function buildSinceYouCameStory(input: BuildStoryInput): SinceYouCameStor
       dayDates[peakIndex]!,
       buckets.get(dayDates[peakIndex]!)!,
       dayDates,
-      buckets,
       input.companionName
     ),
     routine,
+    projects: readProjects(
+      rows.flatMap(({ session, day, createdAt }) =>
+        session.project
+          ? [
+              {
+                project: session.project,
+                day,
+                createdAt,
+                minute: storyMinute(createdAt),
+                companion: input.companionName(session),
+              },
+            ]
+          : []
+      ),
+      (project) =>
+        new Set(
+          everyRow.flatMap(({ session }) =>
+            session.project === project ? session.mergedPrUrls : []
+          )
+        ).size
+    ),
     deepest: findDeepest(rows),
     jellyfish: chooseJellyfish({
       sessions: total,

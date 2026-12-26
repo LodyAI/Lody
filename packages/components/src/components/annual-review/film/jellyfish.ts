@@ -32,7 +32,7 @@ type Swimmer = {
 };
 
 /** The painted canvas has room around the animal for its glow; this is the part with the animal. */
-const CROP = { x: 1 / 6, y: 0.18, size: 1 / 1.5 };
+export const JELLYFISH_CROP = { x: 1 / 6, y: 0.18, size: 1 / 1.5 };
 /** Bell width as a fraction of that part. */
 const BELL = 0.36;
 
@@ -46,10 +46,10 @@ export function drawJellyfish(
   context.clearRect(0, 0, target.width, target.height);
   context.drawImage(
     source,
-    w * CROP.x,
-    w * CROP.y,
-    w * CROP.size,
-    w * CROP.size,
+    w * JELLYFISH_CROP.x,
+    w * JELLYFISH_CROP.y,
+    w * JELLYFISH_CROP.size,
+    w * JELLYFISH_CROP.size,
     0,
     0,
     target.width,

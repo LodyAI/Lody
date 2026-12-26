@@ -3,10 +3,13 @@ import {
   parseDateKey,
   toQuote,
   type JellyfishId,
+  type PigmentIndex,
   type SinceYouCameStory,
+  type StoryProjects,
   type StoryQuotes,
 } from '@/lib/annual-review';
 import type { DayFrame } from './film/day-frames';
+import type { KeepsakeText } from './keepsake/keepsake-layers';
 import { createStoryFormat, type StoryFormat } from './story-format';
 import { DAILY_STROKES } from './paint/composition';
 
@@ -15,8 +18,9 @@ export const LODY_MARK = '\uE000';
 
 /** Until someone has come a few times there is no "usually" to speak of. */
 const SETTLED_DAYS = 3;
-/** Later than usual by this much is worth mentioning. */
-const LATE_MINUTES = 60;
+const MOST_NAMES = 4;
+const ENDING_PROJECTS = 4;
+const ENDING_COMPANIONS = 3;
 
 export type FrameCopy = { readonly label: string; readonly title: string; readonly body: string };
 
@@ -65,10 +69,39 @@ export type StoryCopy = {
     readonly why: string;
     readonly summary: string;
   };
+  readonly keepsake: {
+    /** What the card says, for someone who cannot see it. */
+    readonly label: string;
+    readonly print: KeepsakeText;
+  };
+  readonly ending: EndingCopy;
   readonly describe: (
     from: number,
     to: number
   ) => { readonly title: string; readonly lines: readonly string[] };
+};
+
+export type EndingFact = { readonly figure: string; readonly label: string };
+/** Everything together, lying around the card. What there is nothing to say about is `null`. */
+export type EndingCopy = {
+  readonly title: string;
+  readonly came: EndingFact;
+  readonly lines: EndingFact | null;
+  readonly merged: EndingFact | null;
+  readonly beside: EndingFact;
+  readonly peak: EndingFact | null;
+  readonly hour: EndingFact | null;
+  /** How many projects, when they may not be named. */
+  readonly opened: EndingFact | null;
+  /** `null` when there are none, or when they may not be named. */
+  readonly projects: {
+    readonly title: string;
+    readonly rows: ReadonlyArray<{
+      readonly name: string;
+      readonly days: string;
+      readonly pigment: PigmentIndex | null;
+    }>;
+  } | null;
 };
 
 export type StoryCopyInput = {
@@ -92,6 +125,12 @@ export function createUnits(t: TFunction, format: StoryFormat) {
       t('annualReview.unit.sessions', '{{n}} sessions', { count, n: format.number(count) }),
     messages: (count: number) =>
       t('annualReview.unit.messages', '{{n}} messages', { count, n: format.number(count) }),
+    projects: (count: number) =>
+      t('annualReview.unit.projects', '{{n}} projects', { count, n: format.number(count) }),
+    helpers: (count: number) =>
+      t('annualReview.unit.helpers', '{{n}} helpers', { count, n: format.number(count) }),
+    boats: (count: number) =>
+      t('annualReview.unit.boats', '{{n}} paper boats', { count, n: format.number(count) }),
     lines: (count: number) =>
       t('annualReview.unit.lines', '{{n}} lines', { count, n: format.number(count) }),
   };
@@ -201,153 +240,192 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
           }),
   };
 
-  const frameCopy = (frame: DayFrame): FrameCopy => {
-    switch (frame.kind) {
-      case 'nextDay': {
-        const label = t('annualReview.window.nextDay.label', 'The next day');
-        const next = peak.nextDayStart;
-        if (next === null) {
-          return {
-            label,
-            title: t('annualReview.window.nextDay.away', 'You stayed away.'),
-            body: t(
-              'annualReview.window.nextDay.awayBody',
-              'The window stood open. The tea went cold.'
-            ),
-          };
-        }
-        const at = new Date(next);
-        const late = at.getHours() * 60 + at.getMinutes() - routine.sitDown > LATE_MINUTES;
-        return late && settled
-          ? {
-              label,
-              title: t('annualReview.window.nextDay.late', 'You did not come until {{time}}.', {
-                time: format.clock(next),
-              }),
-              body: t(
-                'annualReview.window.nextDay.lateBody',
-                'On most days you would have been here a good while already.'
-              ),
-            }
-          : {
-              label,
-              title: t('annualReview.window.nextDay.back', 'You were back.'),
-              body: t(
-                'annualReview.window.nextDay.backBody',
-                'As if it had been a day like any other.'
-              ),
-            };
+  const { projects } = story;
+  const mainProjectCopy = ({ all, main }: StoryProjects): FrameCopy => {
+    const name = { project: main.name };
+    const from = format.dayOfStay(main.firstAt, story.now);
+    const to = format.dayOfStay(main.lastAt, story.now);
+    const sessions = units.sessions(main.sessions);
+    const body =
+      from === to
+        ? t('annualReview.window.project.oneDay', 'On {{from}}, {{sessions}}.', { from, sessions })
+        : t('annualReview.window.project.body', 'From {{from}} to {{to}}, {{sessions}}.', {
+            from,
+            to,
+            sessions,
+          });
+    const merged =
+      main.mergedPrs > 0
+        ? t('annualReview.window.project.merged', '{{n}} pull requests were merged.', {
+            count: main.mergedPrs,
+            n: format.number(main.mergedPrs),
+          })
+        : '';
+    return {
+      label: units.days(main.days),
+      title:
+        all.length === 1
+          ? hidden
+            ? t('annualReview.window.project.onlyHidden', 'All for|one project')
+            : t('annualReview.window.project.only', 'All for|{{project}}', name)
+          : hidden
+            ? t('annualReview.window.project.hidden', 'You came most|for one project')
+            : t('annualReview.window.project.title', 'You came most|for {{project}}', name),
+      body: format.sentences([body, merged]),
+    };
+  };
+  const rhythmCopy = (): FrameCopy => {
+    const times = {
+      from: format.clockOfMinute(routine.sitDown),
+      to: format.clockOfMinute(routine.leave),
+    };
+    const late = routine.afterMidnight;
+    return {
+      label: '',
+      title: settled
+        ? t(
+            'annualReview.window.rhythm.title',
+            'All these days, you mostly|sat down at {{from}}|and left at {{to}}.',
+            times
+          )
+        : t(
+            'annualReview.window.rhythm.early',
+            'You sat down at {{from}}.|The last word came at {{to}}.',
+            times
+          ),
+      body: late
+        ? t(
+            'annualReview.window.rhythm.late',
+            'On {{nights}} you were still here past midnight. The latest you began something new was {{time}}.',
+            { nights: units.nights(late.nights), time: format.spokenClock(late.latestAt) }
+          )
+        : settled
+          ? t('annualReview.window.rhythm.asleep', 'You never began anything after midnight. Good.')
+          : '',
+    };
+  };
+  const frameCopy = ({ kind }: DayFrame): FrameCopy => {
+    switch (kind) {
+      case 'projects': {
+        const names = projects!.all.map(({ name }) => name);
+        return {
+          label: units.projects(names.length),
+          title: t('annualReview.window.projects.title', 'So many things|you have opened here'),
+          body: hidden
+            ? t(
+                'annualReview.window.projects.hidden',
+                'Each of them has its own color on the paper.'
+              )
+            : names.length > MOST_NAMES
+              ? t('annualReview.window.projects.more', '{{projects}}, and others.', {
+                  projects: names.slice(0, MOST_NAMES).join(t('annualReview.window.comma', ', ')),
+                })
+              : t('annualReview.window.projects.body', '{{projects}}.', {
+                  projects: format.list(names),
+                }),
+        };
       }
-      case 'sitDown': {
-        const { usualFirst } = routine;
-        const always = usualFirst !== null && usualFirst.tenths >= 10;
-        const title = settled
-          ? t('annualReview.window.sitDown.title', 'This is when you usually sit down')
-          : t('annualReview.window.sitDown.early', 'This is when you sat down');
-        const body =
-          !settled || !usualFirst
-            ? t('annualReview.window.sitDown.plain', 'Everything else in the day comes after this.')
-            : hidden
-              ? t(
-                  'annualReview.window.sitDown.hidden',
-                  'More often than not, you open the same project first.'
-                )
-              : always
-                ? t(
-                    'annualReview.window.sitDown.always',
-                    '{{project}} is always what you open first.',
-                    {
-                      project: usualFirst.project,
-                    }
-                  )
-                : t(
-                    'annualReview.window.sitDown.project',
-                    '{{tenths}} times out of ten, you open {{project}} first.',
-                    { tenths: usualFirst.tenths, project: usualFirst.project }
-                  );
-        return { label: format.clockOfMinute(routine.sitDown), title, body };
+      case 'main':
+        return mainProjectCopy(projects!);
+      case 'shift': {
+        const { from, to, month } = projects!.shift!;
+        return {
+          label: format.monthOfStay(month, story.now),
+          title: hidden
+            ? t('annualReview.window.shift.hidden', 'Another project|took over')
+            : t('annualReview.window.shift.title', '{{project}}|took over', { project: to }),
+          body: hidden
+            ? t('annualReview.window.shift.hiddenBody', 'Until then you mostly came for another.')
+            : t('annualReview.window.shift.body', 'Until then you mostly came for {{project}}.', {
+                project: from,
+              }),
+        };
+      }
+      case 'pause': {
+        const { project, days, pausedAt, resumedAt } = projects!.pause!;
+        return {
+          label: units.days(days),
+          title: hidden
+            ? t('annualReview.window.return.hidden', 'You put a project down,|and came back to it')
+            : t('annualReview.window.return.title', 'You put {{project}} down,|and came back', {
+                project,
+              }),
+          body: t('annualReview.window.return.body', 'Left on {{from}}, picked up on {{to}}.', {
+            from: format.dayOfStay(pausedAt, story.now),
+            to: format.dayOfStay(resumedAt, story.now),
+          }),
+        };
+      }
+      case 'streak': {
+        const { project, days, firstAt, lastAt } = projects!.streak!;
+        return {
+          label: units.days(days),
+          title: hidden
+            ? t('annualReview.window.streak.hidden', 'In a row,|on one project')
+            : t('annualReview.window.streak.title', 'In a row,|on {{project}}', { project }),
+          body: t(
+            'annualReview.window.streak.body',
+            'From {{from}} to {{to}} you did not miss a day.',
+            {
+              from: format.dayOfStay(firstAt, story.now),
+              to: format.dayOfStay(lastAt, story.now),
+            }
+          ),
+        };
+      }
+      case 'pair': {
+        const { projects: pair, days } = projects!.pair!;
+        return {
+          label: units.days(days),
+          title: hidden
+            ? t('annualReview.window.together.hidden', 'Two projects,|on the same day')
+            : t('annualReview.window.together.title', '{{projects}},|on the same day', {
+                projects: format.list(pair),
+              }),
+          body: t('annualReview.window.together.body', 'Neither had to wait for the other.'),
+        };
+      }
+      case 'partner': {
+        const { project, companion, sessions, of } = projects!.partner!;
+        return {
+          label: companion,
+          title: hidden
+            ? t('annualReview.window.partner.hidden', 'The one you call|for one of the projects')
+            : t('annualReview.window.partner.title', 'The one you call|for {{project}}', {
+                project,
+              }),
+          body: t(
+            'annualReview.window.partner.body',
+            '{{n}} of the {{total}} sessions there were with it.',
+            { n: format.number(sessions), total: format.number(of) }
+          ),
+        };
+      }
+      case 'night': {
+        const { day, night } = projects!.night!;
+        return {
+          label: t('annualReview.window.night.label', 'After dark'),
+          title: hidden
+            ? t('annualReview.window.night.hidden', 'You come for|another project')
+            : t('annualReview.window.night.title', 'You come|for {{project}}', { project: night }),
+          body: hidden
+            ? t('annualReview.window.night.hiddenBody', 'The daytime belongs to something else.')
+            : t('annualReview.window.night.body', 'The daytime belongs to {{project}}.', {
+                project: day,
+              }),
+        };
       }
       case 'helpers':
         return {
-          label: format.clockOfMinute(routine.helpers!.hour * 60),
-          title: t('annualReview.window.helpers.title', 'This is when you share out the work'),
+          label: units.helpers(routine.helpers!.most),
+          title: t('annualReview.window.helpers.title', 'You shared out|some of the work'),
           body: t(
             'annualReview.window.helpers.body',
-            'The most one session ever called in: {{n}} helpers.',
-            { n: format.number(routine.helpers!.most) }
+            'That is the most one session ever called in.'
           ),
         };
-      case 'quiet':
-        return {
-          label: format.clockOfMinute(routine.quietHour! * 60),
-          title: t('annualReview.window.quiet.title', 'Around now you are often away'),
-          body: t(
-            'annualReview.window.quiet.body',
-            'This hour tends to stay empty. Perhaps you are out finding something to eat.'
-          ),
-        };
-      case 'busiest': {
-        const title = say(routine.busiestTitle);
-        return {
-          label: format.clockOfMinute(routine.busiestHour * 60),
-          title: settled
-            ? t('annualReview.window.busiest.title', 'This is when you have the most to say')
-            : t('annualReview.window.busiest.early', 'This is when you said the most'),
-          body: title
-            ? t('annualReview.window.busiest.quote', '“{{title}}” began around this time.', {
-                title,
-              })
-            : t(
-                'annualReview.window.busiest.plain',
-                'More conversations begin in this hour than in any other.'
-              ),
-        };
-      }
-      case 'afterMidnight': {
-        const { nights, latestAt } = routine.afterMidnight!;
-        return {
-          label: format.clock(latestAt),
-          title: t(
-            'annualReview.window.afterMidnight.title',
-            '{{nights}} past midnight, still here',
-            {
-              nights: units.nights(nights),
-            }
-          ),
-          body: t(
-            'annualReview.window.afterMidnight.body',
-            'The latest you ever started something new: {{date}}, {{time}}.',
-            { date: format.day(latestAt), time: format.spokenClock(latestAt) }
-          ),
-        };
-      }
-      case 'asleep':
-        return {
-          label: format.clockOfMinute(Math.round((frame.hour % 24) * 60)),
-          title: t('annualReview.window.asleep.title', 'You have never come at this hour'),
-          body: t('annualReview.window.asleep.body', 'Asleep. Good.'),
-        };
-      case 'closing': {
-        const times = {
-          from: format.clockOfMinute(routine.sitDown),
-          to: format.clockOfMinute(routine.leave),
-        };
-        return {
-          label: '',
-          title: settled
-            ? t(
-                'annualReview.window.closing',
-                'An ordinary day:|you sit down at {{from}}|and leave at {{to}}.',
-                times
-              )
-            : t(
-                'annualReview.window.closingEarly',
-                'You sat down at {{from}}.|The last word came at {{to}}.',
-                times
-              ),
-          body: '',
-        };
-      }
+      case 'rhythm':
+        return rhythmCopy();
     }
   };
 
@@ -431,6 +509,23 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
   };
 
   const jellyfish = jellyfishCopy(story, t, format, units);
+  const usualHour = t('annualReview.ending.hourFigure', '{{hour}}', {
+    hour: format.spokenHour(routine.busiestHour),
+  });
+  const print: KeepsakeText = {
+    days: format.number(story.dayDates.length),
+    range: [...new Set([story.dayDates[0]!, story.dayDates.at(-1)!])]
+      .map(format.dayKey)
+      .join(' – '),
+    today: hero.today,
+    name: jellyfish.name,
+    line: jellyfish.line,
+    facts: [
+      units.sessions(story.sessions),
+      ...(story.mergedPrs > 0 ? [units.boats(story.mergedPrs)] : []),
+      usualHour,
+    ].join('  ·  '),
+  };
   return {
     hero,
     calendar,
@@ -462,6 +557,11 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
         }
       ),
     },
+    keepsake: {
+      label: [print.today, print.name, print.line, print.facts].join(' '),
+      print,
+    },
+    ending: endingCopy(input, format, units, usualHour),
     describe: (from, to) => {
       const days = story.days.slice(from, to + 1).filter((day) => day !== null);
       const sessions = days.reduce((sum, day) => sum + day.sessions, 0);
@@ -483,6 +583,95 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
         ].filter((line) => line !== null),
       };
     },
+  };
+}
+
+function endingCopy(
+  { story, hidden, t }: StoryCopyInput,
+  format: StoryFormat,
+  units: ReturnType<typeof createUnits>,
+  usualHour: string
+): EndingCopy {
+  const { projects, pigments, peak, companions } = story;
+  const settled = story.activeDays >= SETTLED_DAYS;
+  const lines = story.days.reduce((sum, day) => sum + (day?.lines ?? 0), 0);
+  const nearest = companions.slice(0, ENDING_COMPANIONS);
+  return {
+    title:
+      story.activeDays === 1
+        ? t('annualReview.ending.titleFirst', 'The first day,|on its own page')
+        : t('annualReview.ending.title', 'These days,|all on one page'),
+    came: {
+      figure: units.days(story.activeDays),
+      label:
+        story.longestStreak >= SETTLED_DAYS
+          ? t('annualReview.ending.cameStreak', 'you were here, {{days}} in a row at the longest', {
+              days: units.days(story.longestStreak),
+            })
+          : t('annualReview.ending.came', 'you were here'),
+    },
+    lines:
+      hidden || lines === 0
+        ? null
+        : {
+            figure: format.tidy(
+              t('annualReview.unit.lines', '{{n}} lines', {
+                count: lines,
+                n: format.compact(lines),
+              })
+            ),
+            label: t('annualReview.ending.lines', 'changed along the way'),
+          },
+    merged:
+      story.mergedPrs === 0
+        ? null
+        : {
+            figure: t('annualReview.ending.merged', '{{n}} PRs', {
+              count: story.mergedPrs,
+              n: format.number(story.mergedPrs),
+            }),
+            label: t('annualReview.ending.mergedLabel', 'merged, each one a paper boat'),
+          },
+    beside: {
+      /* A name stays in one piece. */
+      figure: format.list(nearest.map(({ label }) => label.replaceAll(' ', '\u00a0'))),
+      label: t('annualReview.ending.companions', 'beside you for {{sessions}}', {
+        sessions: units.sessions(nearest.reduce((sum, { sessions }) => sum + sessions, 0)),
+      }),
+    },
+    peak: settled
+      ? {
+          figure: format.dayOfStay(parseDateKey(peak.date).getTime(), story.now),
+          label: t('annualReview.ending.peak', 'the deepest day, {{sessions}}', {
+            sessions: units.sessions(peak.sessions),
+          }),
+        }
+      : null,
+    hour: settled
+      ? { figure: usualHour, label: t('annualReview.ending.hour', 'when you came most often') }
+      : null,
+    opened:
+      hidden && projects
+        ? {
+            figure: units.projects(projects.all.length),
+            label: t('annualReview.ending.projectsHidden', 'opened here'),
+          }
+        : null,
+    projects:
+      hidden || !projects
+        ? null
+        : {
+            title: t('annualReview.ending.projects', 'What you came for most'),
+            rows: projects.all.slice(0, ENDING_PROJECTS).map(({ name, days }) => {
+              const pigment = pigments.basis === 'project' ? pigments.names.indexOf(name) : -1;
+              return {
+                name,
+                days: units.days(days),
+                pigment:
+                  pigments.basis === 'agent' ? null : ((pigment < 0 ? 3 : pigment) as PigmentIndex),
+              };
+            }),
+          },
   };
 }
 

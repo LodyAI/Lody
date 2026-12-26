@@ -7,8 +7,8 @@ import { Button } from '@lody/ui/button';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   annualReviewDismissedVersionAtom,
-  annualReviewOpenAtom,
   createStorySessionsAtom,
+  openAnnualReviewAtom,
 } from '@/atoms/annual-review';
 import { docMetaCacheReadyAtom } from '@/atoms/doc-meta';
 import { conversationWideModeAtom } from '@/atoms/settings';
@@ -127,7 +127,7 @@ export function AnnualReviewInvitationCard({
   readonly tone: ChatLandingTone;
   readonly days: number;
   readonly sessions: number;
-  readonly onOpen: () => void;
+  readonly onOpen: (pressed: Element) => void;
   readonly onDismiss: () => void;
 }) {
   const { t, i18n } = useTranslation();
@@ -161,7 +161,12 @@ export function AnnualReviewInvitationCard({
           sessions: units.sessions(sessions),
         })}
       </p>
-      <Button variant="primary" size="small" onClick={onOpen} xstyle={cardStyles.open}>
+      <Button
+        variant="primary"
+        size="small"
+        onClick={(event) => onOpen(event.currentTarget)}
+        xstyle={cardStyles.open}
+      >
         {t('annualReview.prompt.open', 'Take a look')}
       </Button>
     </div>
@@ -173,7 +178,7 @@ function useAnnualReviewPromptController(args: {
   readonly hasComposerNotice: boolean;
   readonly hasActiveDraft: boolean;
 }) {
-  const setOpen = useSetAtom(annualReviewOpenAtom);
+  const handleOpen = useSetAtom(openAnnualReviewAtom);
   const currentUserId = useWorkspaceLocalAccountId();
   const metaReady = useAtomValue(docMetaCacheReadyAtom);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
@@ -213,8 +218,6 @@ function useAnnualReviewPromptController(args: {
     workspaceKey,
     year,
   ]);
-
-  const handleOpen = useCallback(() => setOpen(true), [setOpen]);
 
   const handleDismiss = useCallback(() => {
     dismissAnnualReview(workspaceKey, year);
@@ -296,7 +299,12 @@ export function AnnualReviewCompactPillHost({
   return (
     <div {...stylex.props(wideComposer ? cardStyles.compactWrapWideMode : cardStyles.compactWrap)}>
       <div {...stylex.props(dark && nightPaper, cardStyles.compact)}>
-        <Button variant="ghost" size="small" shape="pill" onClick={handleOpen}>
+        <Button
+          variant="ghost"
+          size="small"
+          shape="pill"
+          onClick={(event) => handleOpen(event.currentTarget)}
+        >
           <img
             src={jellyfishBlue}
             alt=""

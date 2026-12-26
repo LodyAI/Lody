@@ -35,9 +35,8 @@ export function skyAt(hour: number): SkyMix {
 
 export type WindowFrame = {
   readonly seconds: number;
-  readonly fromHour: number;
-  readonly toHour: number;
-  readonly blend: number;
+  /** May run past 24. */
+  readonly hour: number;
   readonly camera: readonly [x: number, y: number, zoom: number];
   readonly softness: number;
 };
@@ -95,12 +94,9 @@ export class SceneRenderer {
     return (canvas, frame) => {
       const view = windowView(canvas.width / canvas.height);
       const [x, y, zoom] = frame.camera;
-      const from = skyAt(frame.fromHour);
-      const to = skyAt(frame.toHour);
-      const sky = from.map((v, i) => v + (to[i]! - v) * frame.blend) as SkyMix;
       this.draw(this.window, canvas, ['A', 'B', 'C', 'D', 'E'], textures, (gl, at) => {
         gl.uniform1f(at('T'), frame.seconds);
-        gl.uniform4f(at('w'), ...sky);
+        gl.uniform4f(at('w'), ...skyAt(frame.hour));
         gl.uniform4f(at('view'), x, y, view.width / zoom, view.height / zoom);
         gl.uniform1f(at('soft'), frame.softness);
         gl.uniform1f(at('boat'), (frame.seconds / 46 + 0.25) % 1);

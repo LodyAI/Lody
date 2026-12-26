@@ -1,4 +1,5 @@
 import { parseDateKey } from '@/lib/annual-review';
+import { formatCompactNumber } from '@/lib/format-compact-number';
 
 /** Dates and hours as someone would say them, in the product language. */
 export type StoryFormat = ReturnType<typeof createStoryFormat>;
@@ -28,20 +29,37 @@ export function createStoryFormat(locale: string) {
   });
   const dayAndClock = make({ month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit' });
   const plainHour = make({ hour: 'numeric' });
+  /* The long form spells the number out in Chinese. */
+  const monthName = chinese ? 'short' : 'long';
+  const wholeMonth = make({ month: monthName });
+  const monthAndYear = make({ year: 'numeric', month: monthName });
+  const sameYear = (at: number | Date, now: number) =>
+    new Date(at).getFullYear() === new Date(now).getFullYear();
   const number = new Intl.NumberFormat(locale);
   const list = new Intl.ListFormat(locale, { type: 'conjunction' });
   const atMinute = (minute: number) => new Date(2024, 0, 1, 0, minute);
 
   return {
     number: (value: number) => number.format(value),
+    compact: (value: number) => formatCompactNumber(value, locale),
+    /** “7 万行”, not “7万 行”. */
+    tidy: (text: string) => (chinese ? text.replace(/(\d)(\p{Script=Han}) /u, '$1 $2') : text),
     list: (names: readonly string[]) => set(list.format(names)),
     month: (date: Date) => set(month.format(date)),
     day: (at: number | Date) => set(day.format(at)),
+    /** Names the year only when it is not the one they are in. */
+    dayOfStay: (at: number, now: number) => set((sameYear(at, now) ? day : dayAndYear).format(at)),
+    monthOfStay: (key: string, now: number) => {
+      const date = parseDateKey(`${key}-01`);
+      return set((sameYear(date, now) ? wholeMonth : monthAndYear).format(date));
+    },
+    sentences: (parts: readonly string[]) =>
+      parts.filter(Boolean).join(/^(zh|ja)/.test(locale) ? '' : ' '),
     dayKey: (key: string) => set(day.format(parseDateKey(key))),
     dayKeyWithYear: (key: string) => set(dayAndYear.format(parseDateKey(key))),
     dayWithYear: (at: number | Date) => set(dayAndYear.format(at)),
     dayWithWeekday: (key: string) =>
-      set(dayAndWeekday.format(parseDateKey(key)).replace(/日(?=星期)/, '日，')),
+      set(dayAndWeekday.format(parseDateKey(key)).replace(/日(?=星期)/, '日，|')),
     weekday: (key: string) => weekday.format(parseDateKey(key)),
     range: (from: string, to: string) =>
       from === to

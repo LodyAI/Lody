@@ -16,6 +16,9 @@ const steam = stylex.keyframes({
 
 const EDGES =
   'linear-gradient(90deg,transparent,#000 5%,#000 95%,transparent),linear-gradient(transparent,#000 7%,#000 93%,transparent)';
+/* Runs off the stage at first; its edges soften as soon as they come into view. */
+const DRYING =
+  'linear-gradient(90deg,transparent,#000 calc(var(--dry,0)*24%),#000 calc(100% - var(--dry,0)*24%),transparent),linear-gradient(transparent,#000 calc(var(--dry,0)*24%),#000 calc(100% - var(--dry,0)*24%),transparent)';
 const WRITING = 'linear-gradient(90deg,#000 45%,transparent 55%)';
 const GUTTER = 'max(8cqw,calc(50cqw - 500px))';
 const SWELL = 'calc((1 + sin(calc(var(--order)*1rad)))*1.6cqw)';
@@ -234,6 +237,19 @@ export const film = stylex.create({
     visibility: 'hidden',
     pointerEvents: 'none',
     willChange: 'transform',
+  },
+
+  flood: {
+    position: 'absolute',
+    inset: 0,
+    zIndex: 1,
+    width: '100%',
+    height: '100%',
+    transformOrigin: '0 0',
+    pointerEvents: 'none',
+    willChange: 'transform,opacity',
+    maskImage: DRYING,
+    maskComposite: 'intersect',
   },
 
   /* The deepest day, drawn as water three stages deep. */
@@ -652,7 +668,9 @@ export const film = stylex.create({
     left: { default: 'max(40px,calc(50cqw - 550px))', [NARROW]: '20px' },
     top: { default: '50%', [NARROW]: '72px' },
     translate: { default: '0 -54%', [NARROW]: 'none' },
-    width: { default: 'min(680px,58cqw)', [NARROW]: 'calc(100cqw - 40px)' },
+    /* The water begins where the words end. */
+    width: { default: 'min(640px,47cqw)', [NARROW]: 'calc(100cqw - 40px)' },
+    textShadow: paper.wordShade,
   },
   heroNote: { margin: 0, color: paper.softInk, fontSize: 'clamp(17px,1.45cqw,20px)' },
   heroWords: {
@@ -665,7 +683,7 @@ export const film = stylex.create({
     right: { default: 'auto', [NARROW]: '22px' },
     top: { default: '50%', [NARROW]: '60px' },
     translate: { default: '0 -58%', [NARROW]: 'none' },
-    width: { default: '23cqw', [NARROW]: 'auto' },
+    width: { default: '21.5cqw', [NARROW]: 'auto' },
     display: 'grid',
     alignItems: { default: 'center', [NARROW]: 'start' },
   },
@@ -697,6 +715,7 @@ export const film = stylex.create({
     fontSize: { default: 'clamp(23px,2.4cqw,40px)', [NARROW]: '30px' },
     lineHeight: 1.42,
   },
+  dayClosingBody: { marginBlockStart: '14px' },
   across: { insetInline: 0, paddingInline: '24px', textAlign: 'center' },
   cupsText: { top: '9cqh' },
   boatsText: { top: '12cqh', color: paper.ink },

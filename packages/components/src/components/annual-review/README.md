@@ -12,8 +12,23 @@ be warm for someone who arrived a week ago.
 - Whatever was on screen stays mounted behind it, and closing returns there. It has no
   page of its own: `/$workspaceName/annual-review` leads to the landing and opens it.
 - On a phone the sheet covers the whole screen.
+- It opens as a dive (`opening/`). Water darkens the workspace from the place that was
+  pressed, the jellyfish swims down to where the film has it, and light spreads around it
+  until the first scene is there. Closing draws the light back to the same place. Openers
+  pass the pressed element to `openAnnualReviewAtom`; without one it starts in the middle.
+- The water is only drawn over the page. Focus, Escape and the workspace never wait for
+  it, and a slow device or a lost context ends it at once. With reduced motion or without
+  WebGL2 the sheet opens like any large dialog.
 - Its sidebar button is the painted jellyfish, not a line icon, and takes one swimming
   stroke when pointed at. `jellyfish-small.webp` is cropped from `jellyfish-blue.webp`.
+
+## The first scene
+
+The water the reader dived through is the first day's stroke, so close that it runs off
+the page (`flood` in `film/film.ts`). Scrolling pulls back until all of it is one dab, the
+first on the calendar. The extra washes and drops around it are the same paint and leave
+as the camera does; only the first stroke itself lands on the calendar. The words keep
+the left of the page, and the water begins where they end.
 
 ## What the numbers mean
 
@@ -24,8 +39,15 @@ be warm for someone who arrived a week ago.
   short wait.
 - The story is frozen for the visit. A session that moves while the page is open
   must not restart the film.
+- The window goes through one day, from dawn to the small hours, and each of its seven
+  lights says one thing about all the days together: what was opened, the project they came
+  for most, a change between projects, a run or a pair, who helps with what, what the
+  evenings are for, and the usual hours. A light with nothing to say is skipped, and the
+  scene is only as long as its lights (`film/day-frames.ts`).
+- A change between projects needs at least three days on each side; see
+  `src/lib/annual-review/projects.ts`.
 - Copy never claims more than the data supports. Each scene has wording for few
-  days, no quotes, no pull requests or an hour nobody ever came.
+  days, no quotes, no projects or no pull requests.
 
 ## The painting
 
@@ -36,11 +58,38 @@ The random rolls are taken in a fixed order: moving one repaints everyone's past
 Without WebGL2 the same places and colors are laid with
 plain canvas layers (`paint/plain-wash.ts`).
 
+## The ending
+
+The last scene is one screen that sums the days up (`ending/`): the card, and around it
+the things met along the way, each with the number it stands for. The cups are who helped,
+the boats are pull requests, the window shows the usual hour, the coral is the deepest day.
+A number with no thing of its own stays with the title. Nothing to say means no thing,
+never an empty place. On a phone they lie in two columns under the card.
+
+`ending-layout.ts` places everything, in units of its own frame, and breaks the lines. The
+page and the saved picture both draw that layout, so what is moved there moves in both; how
+a thing looks (its shadow, the edge of a print) is still written in each.
+
+The card (`keepsake/`) is cast from clear sheets, to wipe, tilt and save.
+
+- One shader traces a ray per pixel through every sheet, so parallax, the edges and the
+  reflected window follow from the same tilt. Moving a sheet means changing its depth.
+- The painting runs to the edge and dyes the sides of the block. There is no white rim.
+- The back sheet is always the night painting: light and breath do not show on pale paper.
+- `fog.ts` holds the breath and the beads and knows nothing about drawing. The card is
+  clear first, then clouds over, so the reader has seen what is under the fog. Once about
+  half is wiped the rest lifts and it stays clear, so a screenshot shows the card.
+- A mouse wipes without pressing. On a phone the card takes the touch and the paper
+  around it scrolls.
+- Saved pictures keep breath only along the edges, whatever state the card is in.
+- It is lit only while on screen and gives up sharpness before smoothness. Without
+  WebGL2 the same sheets are pressed flat, and nothing speaks of fog.
+
 ## Privacy
 
 One switch hides quotes, session titles, project names, machine names and line counts
-in the page, the copied text and the postcard. The painting and wallpapers hold no
-words. The note to next year stays in this device's local storage.
+in the page, the copied text, the postcard and the ending. The painting and wallpapers
+hold no words, and the card itself never names a project or a person. The note to next year stays in this device's local storage.
 
 ## The look
 

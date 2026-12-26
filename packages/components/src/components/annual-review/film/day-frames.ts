@@ -1,14 +1,16 @@
-import { storyMinute, type SinceYouCameStory } from '@/lib/annual-review';
+import type { SinceYouCameStory } from '@/lib/annual-review';
 
 export type DayFrameKind =
-  | 'nextDay'
-  | 'sitDown'
+  | 'projects'
+  | 'main'
+  | 'shift'
+  | 'pause'
+  | 'streak'
+  | 'pair'
+  | 'partner'
+  | 'night'
   | 'helpers'
-  | 'quiet'
-  | 'busiest'
-  | 'afterMidnight'
-  | 'asleep'
-  | 'closing';
+  | 'rhythm';
 
 /** Where the jellyfish waits in the window painting, in fractions of it. */
 export type JellyfishSpot = {
@@ -27,38 +29,39 @@ export type DayFrame = {
   readonly spot: JellyfishSpot;
 };
 
-const SPOTS: Record<DayFrameKind, JellyfishSpot> = {
-  nextDay: { x: 0.505, y: 0.36, size: 0.062, turn: -0.25 },
-  sitDown: { x: 0.545, y: 0.31, size: 0.08, turn: 0.25 },
-  helpers: { x: 0.48, y: 0.27, size: 0.088, turn: -0.08, young: true },
-  quiet: { x: 0.6, y: 0.485, size: 0.022, turn: 0.3 },
-  busiest: { x: 0.5, y: 0.255, size: 0.105, turn: 0.1 },
-  afterMidnight: { x: 0.535, y: 0.27, size: 0.095, turn: -0.15 },
-  asleep: { x: 0.56, y: 0.4, size: 0.05, turn: 0.2 },
-  closing: { x: 0.48, y: 0.36, size: 0.07, turn: 0.08 },
-};
+type Hour = { readonly hour: number; readonly spot: JellyfishSpot };
 
-const frame = (kind: DayFrameKind, hour: number): DayFrame => ({ kind, hour, spot: SPOTS[kind] });
+const DAWN: Hour = { hour: 6.4, spot: { x: 0.505, y: 0.37, size: 0.06, turn: -0.25 } };
+const MORNING: Hour = { hour: 9, spot: { x: 0.545, y: 0.31, size: 0.08, turn: 0.25 } };
+const NOON: Hour = { hour: 13, spot: { x: 0.49, y: 0.27, size: 0.094, turn: -0.12 } };
+const AFTERNOON: Hour = { hour: 17.4, spot: { x: 0.575, y: 0.36, size: 0.07, turn: 0.3 } };
+const DUSK: Hour = { hour: 19.7, spot: { x: 0.5, y: 0.3, size: 0.088, turn: -0.2 } };
+const NIGHT: Hour = { hour: 21.6, spot: { x: 0.53, y: 0.27, size: 0.1, turn: 0.12 } };
+const SMALL_HOURS: Hour = { hour: 26.4, spot: { x: 0.49, y: 0.36, size: 0.072, turn: 0.08 } };
 
-/** After midnight an hour of day continues the evening instead of starting over. */
-const afterFive = (hour: number): number => (hour < 5 ? hour + 24 : hour);
-
-/** One day at the window, made of the hours that say something about this person. */
-export function buildDayFrames({ peak, routine }: SinceYouCameStory): DayFrame[] {
-  const frames: DayFrame[] = [frame('sitDown', routine.sitDown / 60)];
-  const busiest = afterFive(routine.busiestHour);
-  if (Math.abs(busiest + 0.5 - routine.sitDown / 60) > 1)
-    frames.push(frame('busiest', busiest + 0.2));
-  if (routine.helpers) frames.push(frame('helpers', afterFive(routine.helpers.hour) + 0.1));
-  if (routine.quietHour !== null) frames.push(frame('quiet', routine.quietHour + 0.9));
-  frames.push(
-    routine.afterMidnight
-      ? frame('afterMidnight', storyMinute(routine.afterMidnight.latestAt) / 60)
-      : frame('asleep', 26.5)
-  );
-  frames.sort((a, b) => a.hour - b.hour);
-  frames.push(frame('closing', frames.at(-1)!.hour));
-  if (peak.isToday) return frames;
-  const next = peak.nextDayStart;
-  return [frame('nextDay', next ? storyMinute(next) / 60 : 13.2), ...frames];
+/**
+ * The window from dawn to the small hours. Every light it goes through has one
+ * thing to say about all the days together, and is passed over when it has none.
+ */
+export function buildDayFrames({ projects, routine }: SinceYouCameStory): DayFrame[] {
+  const looks: [Hour, DayFrameKind | false | null | undefined][] = [
+    [DAWN, projects && projects.all.length > 2 && 'projects'],
+    [MORNING, projects && 'main'],
+    [
+      NOON,
+      projects?.shift
+        ? 'shift'
+        : projects?.pause
+          ? 'pause'
+          : projects?.streak && projects.pair && 'pair',
+    ],
+    [AFTERNOON, projects?.streak ? 'streak' : projects?.pair && 'pair'],
+    [DUSK, projects?.partner && 'partner'],
+    [NIGHT, projects?.night ? 'night' : routine.helpers && 'helpers'],
+    [SMALL_HOURS, 'rhythm'],
+  ];
+  return looks.flatMap(([{ hour, spot }, kind]) => {
+    if (!kind) return [];
+    return [{ kind, hour, spot: kind === 'helpers' ? { ...spot, young: true as const } : spot }];
+  });
 }

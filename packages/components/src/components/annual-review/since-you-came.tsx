@@ -8,6 +8,7 @@ import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { exportPngBlob } from '@/lib/share-image-export';
 import { after } from './after-film-styles';
 import { BOATS, paperDark, paperLight } from './art';
+import { EndingSection } from './ending/ending-section';
 import { ExportButton, type RunExport } from './export-button';
 import { buildCalendarGrid } from './film/calendar-grid';
 import { buildDayFrames } from './film/day-frames';
@@ -249,6 +250,16 @@ export function SinceYouCame({
         format={format}
         runExport={runExport}
         onCopyText={copyText}
+      />
+      <EndingSection
+        story={story}
+        copy={copy.ending}
+        card={copy.keepsake}
+        dark={dark}
+        still={still}
+        hidden={hidden}
+        onHiddenChange={setHidden}
+        runExport={runExport}
       />
       <section {...stylex.props(after.bye)}>
         <Reveal>

@@ -863,7 +863,7 @@ export interface LoroSidebarProps {
   /** Opens the workspace's standalone Bot main interface. */
   onBotClicked?: () => void;
   onArchiveClicked?: () => void;
-  onAnnualReviewClicked?: () => void;
+  onAnnualReviewClicked?: (pressed: Element) => void;
   annualReviewLabel?: string;
   /** Shows the Schedules entry; absent where there is nowhere to go. */
   onSchedulesClicked?: () => void;
@@ -2682,7 +2682,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                 label={annualReviewLabel ?? t('annualReview.entry', 'Since you came')}
                 title={annualReviewLabel ?? t('annualReview.entry', 'Since you came')}
                 className={stylex.props(stylex.defaultMarker()).className}
-                onClick={onAnnualReviewClicked}
+                onClick={(event) => onAnnualReviewClicked(event.currentTarget)}
               >
                 <SidebarJellyfish />
               </IconButton>

@@ -6,16 +6,27 @@ import {
   readYearNotes,
   toQuote,
   writeYearNote,
+  type StoryProjects,
   type StorySessionInput,
 } from '../src/lib/annual-review';
 import {
+  firstDayStory,
   fixtureCompanionName,
   FIXTURE_NOW,
   newcomerStory,
   session,
   yearStory,
 } from '../src/stories/since-you-came-fixture';
-import { buildDayFrames } from '../src/components/annual-review/film/day-frames';
+import { thingsFor } from '../src/components/annual-review/ending/ending-art';
+import { layoutEnding, TYPE } from '../src/components/annual-review/ending/ending-layout';
+import { buildDayFrames, type DayFrameKind } from '../src/components/annual-review/film/day-frames';
+import { Fleet } from '../src/components/annual-review/film/fleet';
+import {
+  createReel,
+  FILM_END,
+  WINDOW_LENGTH,
+  WINDOW_START,
+} from '../src/components/annual-review/film/timeline';
 import { composePainting } from '../src/components/annual-review/paint/composition';
 import { buildStoryCopy } from '../src/components/annual-review/story-copy';
 import { storyMarkdown } from '../src/components/annual-review/story-lines';
@@ -53,7 +64,6 @@ describe('since you came', () => {
       sessions: 2,
       highlight: 1,
       stoppedAt: at(3, 4, 3, 26).getTime(),
-      nextDayStart: null,
       isToday: false,
     });
     expect(story.routine.afterMidnight).toEqual({ nights: 1, latestAt: at(3, 4, 1, 10).getTime() });
@@ -70,7 +80,7 @@ describe('since you came', () => {
     )!;
     expect(story.activeDays).toBe(1);
     expect(story.sessions).toBe(5);
-    expect(story.routine.helpers).toEqual({ hour: 15, most: 3 });
+    expect(story.routine.helpers).toEqual({ most: 3 });
     expect(story.companions.map(({ label, sessions }) => [label, sessions])).toEqual([
       ['Codex', 3],
       ['Claude Code', 2],
@@ -121,6 +131,149 @@ describe('since you came', () => {
     expect(year.companions).toHaveLength(4);
     expect(year.pigments.names).toHaveLength(3);
     expect(year.pigments.hasOther).toBe(true);
+  });
+});
+
+describe('the projects', () => {
+  const visits = (project: string, days: readonly Date[]) =>
+    days.map((day) => session(day, { project }));
+  const march = (...days: number[]) => days.map((day) => at(3, day, 10));
+  const april = (...days: number[]) => days.map((day) => at(4, day, 10));
+
+  it('puts first the one opened on the most days, however many sessions a day took', () => {
+    const story = build(
+      [
+        ...visits('steady', march(2, 3, 4, 5)),
+        ...[1, 2, 3, 4, 5, 6].map((n) => session(at(3, 6, 10, n), { project: 'burst' })),
+        session(at(3, 6, 12), {
+          project: 'steady',
+          scheduleId: 'nightly',
+          mergedPrUrls: ['https://example.com/pull/1'],
+        }),
+      ],
+      at(3, 7, 12)
+    )!;
+    expect(story.projects).toMatchObject({
+      all: [
+        { name: 'steady', days: 4 },
+        { name: 'burst', days: 1 },
+      ],
+      main: { name: 'steady', days: 4, sessions: 4, mergedPrs: 1 },
+      shift: null,
+      pause: null,
+      pair: null,
+      partner: null,
+      night: null,
+    });
+    expect(build([session(at(3, 2, 10))], at(3, 2, 12))!.projects).toBeNull();
+  });
+
+  it('sees another project take over, and does not call one busy month a change', () => {
+    const before = visits('old', march(2, 3, 4, 5, 6));
+    const after = visits('new', april(1, 2, 3, 4));
+    expect(build([...before, ...after], at(4, 5, 12))!.projects!.shift).toEqual({
+      from: 'old',
+      to: 'new',
+      month: '2026-04',
+    });
+    const back = visits(
+      'old',
+      [4, 5, 6, 7].map((day) => at(5, day, 10))
+    );
+    expect(build([...before, ...after, ...back], at(5, 8, 12))!.projects!.shift).toBeNull();
+  });
+
+  it('remembers a project put down for other work, not one left while away', () => {
+    const early = visits('garden', march(2, 3, 4));
+    const late = visits('garden', march(24, 25));
+    const between = visits('house', march(8, 12, 16));
+    expect(build([...early, ...between, ...late], at(3, 26, 12))!.projects!.pause).toEqual({
+      project: 'garden',
+      pausedAt: at(3, 4, 10).getTime(),
+      resumedAt: at(3, 24, 10).getTime(),
+      days: 20,
+    });
+    expect(build([...early, ...late], at(3, 26, 12))!.projects!.pause).toBeNull();
+  });
+
+  it('notices two projects that share their days', () => {
+    const story = build(
+      [...visits('left', march(2, 3, 4, 5)), ...visits('right', march(3, 4, 5))],
+      at(3, 6, 12)
+    )!;
+    expect(story.projects!.pair).toEqual({
+      projects: ['left', 'right'],
+      days: 3,
+    });
+  });
+
+  it('counts days in a row, and starts over after one is missed', () => {
+    const story = build(visits('daily', march(2, 3, 5, 6, 7, 8, 9)), at(3, 10, 12))!;
+    expect(story.projects!.streak).toEqual({
+      project: 'daily',
+      days: 5,
+      firstAt: at(3, 5, 10).getTime(),
+      lastAt: at(3, 9, 10).getTime(),
+    });
+    expect(build(visits('daily', march(2, 3, 4)), at(3, 5, 12))!.projects!.streak).toBeNull();
+  });
+
+  it('knows who is called for one project more than for the others', () => {
+    const days = Array.from({ length: 8 }, (_, index) => index + 1);
+    const work = (project: string, agentType: string) =>
+      days.map((day) => session(at(3, day, 10), { project, agentType }));
+    const mixed = build([...work('engine', 'codex'), ...work('site', 'claude')], at(3, 9, 12))!;
+    expect(mixed.projects!.partner).toMatchObject({ sessions: 8, of: 8 });
+    const same = build([...work('engine', 'codex'), ...work('site', 'codex')], at(3, 9, 12))!;
+    expect(same.projects!.partner).toBeNull();
+  });
+
+  it('tells the evenings from the days only when they are for something else', () => {
+    const late = (project: string) => [2, 3, 4].map((day) => session(at(3, day, 22), { project }));
+    const days = visits('work', march(2, 3, 4));
+    expect(build([...days, ...late('own')], at(3, 5, 12))!.projects!.night).toEqual({
+      day: 'work',
+      night: 'own',
+    });
+    expect(build([...days, ...late('work')], at(3, 5, 12))!.projects!.night).toBeNull();
+  });
+});
+
+describe('the window', () => {
+  it('goes from dawn to the small hours, and skips a light with nothing to say', () => {
+    for (const story of [firstDayStory(), newcomerStory(), yearStory()]) {
+      const frames = buildDayFrames(story);
+      expect(frames.at(-1)!.kind).toBe('rhythm');
+      const hours = frames.map(({ hour }) => hour);
+      expect(hours).toEqual([...hours].sort((a, b) => a - b));
+    }
+    expect(buildDayFrames(firstDayStory())).toHaveLength(1);
+    expect(buildDayFrames(yearStory()).map(({ kind }) => kind)).toEqual([
+      'projects',
+      'main',
+      'shift',
+      'streak',
+      'partner',
+      'night',
+      'rhythm',
+    ]);
+  });
+
+  it.each([1, 3, 7])('gives %i frames equal room and loses none of the film', (frames) => {
+    const reel = createReel(frames);
+    expect(reel.at(0)).toBe(0);
+    expect(reel.at(reel.length)).toBe(FILM_END);
+    const seen = new Array<number>(frames).fill(0);
+    let last = 0;
+    for (let scrolled = 0; scrolled <= reel.length; scrolled += 0.01) {
+      const u = reel.at(scrolled);
+      expect(u).toBeGreaterThanOrEqual(last);
+      expect(u - last).toBeLessThan(0.05);
+      last = u;
+      const frame = Math.floor((u - WINDOW_START) / (WINDOW_LENGTH / frames));
+      if (frame >= 0 && frame < frames) seen[frame]! += 1;
+    }
+    expect(Math.max(...seen) - Math.min(...seen)).toBeLessThanOrEqual(1);
   });
 });
 
@@ -223,6 +376,40 @@ describe('the words', () => {
     return JSON.stringify([copy, storyMarkdown('Since you came', copy), tips]);
   };
 
+  it('names no project in any light when hidden', () => {
+    const base = yearStory();
+    const story = {
+      ...base,
+      projects: {
+        all: ['a', 'b', 'c', 'd', 'e'].map((name) => ({ name: `secret-${name}`, days: 3 })),
+        main: { ...base.projects!.main, name: 'secret-main' },
+        shift: { from: 'secret-old', to: 'secret-new', month: '2026-04' },
+        pause: { project: 'secret-pause', pausedAt: 1, resumedAt: 2, days: 20 },
+        pair: { projects: ['secret-left', 'secret-right'], days: 9 },
+        streak: { project: 'secret-streak', days: 5, firstAt: 1, lastAt: 2 },
+        partner: { project: 'secret-partner', companion: 'Codex', sessions: 8, of: 9 },
+        night: { day: 'secret-day', night: 'secret-night' },
+      } satisfies StoryProjects,
+    };
+    const kinds: DayFrameKind[] = [
+      'projects',
+      'main',
+      'shift',
+      'pause',
+      'pair',
+      'streak',
+      'partner',
+      'night',
+    ];
+    const frames = kinds.map((kind) => ({ kind, hour: 12, spot: buildDayFrames(base)[0]!.spot }));
+    const say = (hidden: boolean) =>
+      buildStoryCopy({ story, frames, quotes, hidden, locale: 'en', t }).frames.map((frame) =>
+        JSON.stringify(frame)
+      );
+    for (const frame of say(false)) expect(frame).toContain('secret-');
+    for (const frame of say(true)) expect(frame).not.toContain('secret-');
+  });
+
   it.each([
     ['a newcomer', newcomerStory],
     ['a year-long regular', yearStory],
@@ -242,5 +429,119 @@ describe('the words', () => {
       expect(shown).toContain(secret);
       expect(hidden).not.toContain(secret);
     }
+  });
+
+  it('lays everything beside the card or under it, and nothing on top of anything else', () => {
+    /* Letters of roughly these widths; what matters is that the layout trusts them. */
+    const measure = (text: string, size: number) =>
+      [...text].reduce((sum, char) => sum + (char > '\u2e80' ? 1 : 0.56), 0) * size;
+    type Rect = { group: number; left: number; top: number; right: number; bottom: number };
+    for (const build of [firstDayStory, newcomerStory, yearStory]) {
+      for (const hidden of [false, true]) {
+        for (const narrow of [false, true]) {
+          const story = build();
+          const { ending } = buildStoryCopy({
+            story,
+            frames: [],
+            quotes: {},
+            hidden,
+            locale: 'en',
+            t,
+          });
+          const layout = layoutEnding(ending, thingsFor(story), narrow, measure);
+          const { card } = layout;
+          const words = layout.texts.map(({ x, y, lines, role, centred, group }): Rect => {
+            const { size, leading } = TYPE[role];
+            const width = Math.max(...lines.map((line) => measure(line, size)));
+            const left = centred ? x - width / 2 : x;
+            return { group, left, top: y, right: left + width, bottom: y + lines.length * leading };
+          });
+          const things = layout.sprites
+            .filter(({ kind }) => kind !== 'dab')
+            .map(({ x, y, width, height, group }): Rect => ({
+              group,
+              left: x,
+              top: y,
+              right: x + width,
+              bottom: y + height,
+            }));
+          /* The card fills this much of the stage it leans on. */
+          const body = { x: card.height * 0.282, y: card.height * 0.4 };
+          const cardRect: Rect = {
+            group: -1,
+            left: card.x - body.x,
+            top: card.y - body.y,
+            right: card.x + body.x,
+            bottom: card.y + body.y,
+          };
+          const apart = (a: Rect, b: Rect) =>
+            a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
+          for (const [i, text] of words.entries()) {
+            expect(text.left).toBeGreaterThanOrEqual(0);
+            expect(text.right).toBeLessThanOrEqual(layout.width);
+            expect(text.top).toBeGreaterThanOrEqual(0);
+            expect(text.bottom).toBeLessThanOrEqual(layout.height);
+            for (const other of [cardRect, ...things, ...words.slice(i + 1)]) {
+              expect(apart(text, other), JSON.stringify([text, other])).toBe(true);
+            }
+          }
+          for (const thing of things) expect(apart(thing, cardRect)).toBe(true);
+          if (narrow) continue;
+          expect(words.some(({ right }) => right < cardRect.left)).toBe(true);
+          expect(words.some(({ left }) => left > cardRect.right)).toBe(true);
+        }
+      }
+    }
+  });
+
+  it('names what they came for most in the colors of the painting', () => {
+    const endingOf = (story: ReturnType<typeof newcomerStory>, hidden = false) =>
+      buildStoryCopy({ story, frames: [], quotes, hidden, locale: 'en', t }).ending;
+    const story = yearStory();
+    const { projects } = endingOf(story);
+    expect(projects!.rows.map(({ name }) => name)).toEqual(
+      story.projects!.all.slice(0, 4).map(({ name }) => name)
+    );
+    /* The dots are the colors of the painting, and what has none of its own is ochre. */
+    for (const { name, pigment } of projects!.rows) {
+      expect(story.pigments.names[pigment!] ?? name).toBe(name);
+    }
+    expect(endingOf(story, true).projects).toBeNull();
+  });
+});
+
+describe('the boats', () => {
+  it('lets the painted boat take over exactly where the folded one came down', () => {
+    const boat = document.createElement('div');
+    const fleet = new Fleet(
+      document.createElement('div'),
+      [boat, document.createElement('div')],
+      false
+    );
+    fleet.arrange({
+      stageWidth: 1200,
+      stageHeight: 700,
+      paperWidth: 1100,
+      paperHeight: 620,
+      unit: 620,
+      portrait: false,
+      zoom: 2.3,
+      centre: { x: -0.3, y: 0.1 },
+    });
+    /* The camera is held back by the paper's edge, and has crept closer while the boat fell. */
+    const view = { x: 341, y: -88, zoom: 2.36 };
+    fleet.sail(false, 0, '', view);
+    expect(boat.style.visibility).toBe('hidden');
+    fleet.sail(true, 0, '', view);
+    const width = Number.parseFloat(boat.style.width);
+    const [, left, top] = /translate\((.+?)px, ?(.+?)px\)/.exec(boat.style.transform)!;
+    expect(width * view.zoom).toBeCloseTo(fleet.leadWidth);
+    expect(view.x + (Number(left) + width / 2) * view.zoom).toBeCloseTo(0);
+    expect(view.y + (Number(top) + width * 0.45) * view.zoom).toBeCloseTo(70);
+
+    /* From there on it belongs to the paper, not to the camera. */
+    const { transform } = boat.style;
+    fleet.sail(true, 100, '', { x: 0, y: 0, zoom: 2.4 });
+    expect(boat.style.transform).toBe(transform);
   });
 });

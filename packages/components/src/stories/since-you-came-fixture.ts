@@ -161,13 +161,28 @@ export function yearStory(): SinceYouCameStory {
               ? 20 + Math.floor(roll() * 3)
               : 24;
       const pick = roll();
+      /* One project gives way to another in summer, and the evenings are for something small. */
+      const [main, other] = day < 170 ? ['loro', 'lody'] : ['lody', 'loro'];
+      const project =
+        hour >= 20
+          ? pick < 0.3
+            ? main
+            : pick < 0.4
+              ? other
+              : 'notes'
+          : pick < 0.6
+            ? main
+            : pick < 0.84
+              ? other
+              : 'design-system';
       const parent = session(
         new Date(at.getFullYear(), at.getMonth(), at.getDate(), hour, Math.floor(roll() * 60)),
         {
           title: titles[Math.floor(roll() * titles.length)],
-          project:
-            pick < 0.52 ? 'lody' : pick < 0.76 ? 'loro' : pick < 0.93 ? 'design-system' : 'notes',
-          agentType: ['claude', 'claude', 'claude', 'codex', 'codex', 'kimi', 'opencode'][
+          project,
+          agentType: (project === 'loro'
+            ? ['codex', 'codex', 'codex', 'codex', 'claude', 'kimi', 'codex']
+            : ['claude', 'claude', 'claude', 'codex', 'codex', 'kimi', 'opencode'])[
             Math.floor(roll() * 7)
           ],
           machineId: ['laptop', 'laptop', 'studio', 'vm'][Math.floor(roll() * 4)],

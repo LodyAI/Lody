@@ -8,6 +8,19 @@ import { createSessionListAtom } from './session-meta-cache';
 /** Whether the story lies open over the workspace. */
 export const annualReviewOpenAtom = atom(false);
 
+/** Middle of what was pressed to open it, in window pixels. The story comes out of there. */
+export const annualReviewOriginAtom = atom<{ readonly x: number; readonly y: number } | null>(null);
+
+/** Opens the story from the pressed element, or from nowhere in particular. */
+export const openAnnualReviewAtom = atom(null, (_get, set, pressed?: Element) => {
+  const rect = pressed?.getBoundingClientRect();
+  set(
+    annualReviewOriginAtom,
+    rect ? { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 } : null
+  );
+  set(annualReviewOpenAtom, true);
+});
+
 /** Bumped whenever an arrival card is dismissed so mounted prompts sync immediately. */
 export const annualReviewDismissedVersionAtom = atom(0);
 

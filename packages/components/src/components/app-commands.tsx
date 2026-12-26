@@ -2,7 +2,7 @@ import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import {
-  annualReviewOpenAtom,
+  openAnnualReviewAtom,
   currentWorkspaceSlugAtom,
   settingsDialogOpenAtom,
   toggleZenLayoutModeAtom,
@@ -32,7 +32,7 @@ export function AppCommands() {
   const { openSettings, closeSettings } = useOpenSettings();
   const { theme, setTheme } = useTheme();
   const toggleZenLayoutMode = useSetAtom(toggleZenLayoutModeAtom);
-  const setAnnualReviewOpen = useSetAtom(annualReviewOpenAtom);
+  const openAnnualReview = useSetAtom(openAnnualReviewAtom);
 
   // window.history.back()/forward() (not router.history — TanStack doesn't expose it);
   // both are safe no-ops at the history boundaries, so no `when` gating is needed.
@@ -103,7 +103,7 @@ export function AppCommands() {
     category: 'View',
     keybindings: [],
     when: () => !!workspaceSlug,
-    run: () => setAnnualReviewOpen(true),
+    run: () => openAnnualReview(),
   });
 
   // ⌘, toggles settings: open from anywhere (remembering where we came from so the

@@ -25,14 +25,15 @@ const phraseSpace = (text: string) => (CJK.test(text) && !/[\uac00-\ud7af]/.test
 /** Words that must not be broken across lines. Scripts with spaces already keep theirs. */
 export function splitWords(text: string): string[] {
   if (!CJK.test(text) || typeof Intl.Segmenter !== 'function') {
-    return text.split(/(?<=\s)/);
+    return text.split(/(?<=[^\S\u00a0])/);
   }
   const words: string[] = [];
   for (const { segment, isWordLike } of new Intl.Segmenter(undefined, {
     granularity: 'word',
   }).segment(text)) {
-    /* Punctuation stays with the word before it. */
-    if (isWordLike || words.length === 0) words.push(segment);
+    /* Punctuation stays with the word before it, and what is tied together stays so. */
+    const tied = words.at(-1)?.endsWith('\u00a0');
+    if ((isWordLike && !tied) || words.length === 0) words.push(segment);
     else words[words.length - 1] += segment;
   }
   return words;
@@ -44,9 +45,11 @@ export function Phrase({ text }: { readonly text: string }) {
   if (parts.length === 1) {
     if (!CJK.test(text)) return text;
     return splitWords(text).map((word, index) => (
-      <span key={index} {...stylex.props(word.length < 9 && styles.together)}>
-        {word}
-      </span>
+      /* A box drops the space at its own end, so that space goes after it. */
+      <Fragment key={index}>
+        <span {...stylex.props(word.length < 9 && styles.together)}>{word.trimEnd()}</span>
+        {word.slice(word.trimEnd().length)}
+      </Fragment>
     ));
   }
   const space = phraseSpace(text);

@@ -13,13 +13,13 @@ import { SceneRenderer, windowView, type JellyfishFrame, type WindowFrame } from
 import { WatercolorPainter, type LivePainting, type PaintOptions } from '../paint/watercolor';
 import type { CalendarGrid } from './calendar-grid';
 import type { DayFrame } from './day-frames';
-import { Fleet } from './fleet';
+import { Fleet, type PaperView } from './fleet';
 import { drawJellyfish, Jellyfish, type JellyfishPose } from './jellyfish';
 import { foldPaperBoat, type PaperBoatParts } from './paper-boat';
 import {
   clamp,
   ease,
-  FILM_END,
+  createReel,
   keyframes,
   mix,
   mixLog,
@@ -64,6 +64,61 @@ export const toPaintingInput = (story: SinceYouCameStory): PaintingInput => ({
   seed: story.seed,
 });
 
+/** How long the light takes to change from one look out of the window to the next. */
+const LIGHT_TURNS_MS = 950;
+/** The boats are met up close until here; then the camera pulls back to the whole painting. */
+const CLOSE_UP_ENDS = 10.9;
+
+/** Drops thrown clear of it: where they fall and how large, against its radius. */
+const SPLASHES: readonly (readonly [x: number, y: number, size: number])[] = [
+  [-0.98, -0.62, 0.05],
+  [-1.12, -0.5, 0.024],
+  [-0.72, -0.96, 0.034],
+  [-1.3, 0.72, 0.045],
+  [-1.46, 0.6, 0.02],
+];
+/** How long the first water takes to run across the page. Most of it happens under the dive. */
+const FLOOD_MS = 3400;
+/** On the dark sheet a whole stage of paint would glare. */
+const FLOOD_AT_NIGHT = 0.68;
+
+/**
+ * The first day's stroke, so close that it fills the stage, with more of the same
+ * paint laid into it while it is wet. The left stays paper, for the words.
+ */
+function floodWashes(
+  first: Wash,
+  stage: { readonly width: number; readonly height: number },
+  [x, y]: readonly [number, number],
+  radius: number
+): Wash[] {
+  const pool = (dx: number, dy: number, size: number, more: Partial<Wash>): Wash =>
+    aimAt({ ...first, peak: false, ...more }, stage, {
+      x: x + dx * radius,
+      y: y + dy * radius,
+      radius: size * radius,
+    });
+  /* Coral is strong enough thin. */
+  const deep = first.load * (first.peak ? 0.62 : 1);
+  return [
+    pool(0, 0, 1, { load: deep * 1.2 }),
+    /* Thin water running out along the foot of the page. */
+    pool(-1.25, 1.02, 0.66, { seed: 0.81, load: deep * 0.42, wet: 0.7, rot: 1.2, asp: 1.5 }),
+    pool(0.62, -0.7, 0.86, { seed: 0.12, load: deep * 0.95, wet: 0.3, rot: 4.4 }),
+    pool(0.5, 0.74, 0.92, { seed: 0.67, load: deep * 1.25, wet: 0.2, rot: 2.1 }),
+    pool(0.95, 0.1, 0.62, { seed: 0.44, load: deep * 1.1, wet: 0.45, rot: 5.3 }),
+    ...SPLASHES.map(([dx, dy, size], i) =>
+      pool(dx, dy, size, { seed: (i * 0.37 + 0.09) % 1, load: deep, wet: 0.1, rot: i, back: 0 })
+    ),
+  ];
+}
+
+/** Shifts the paper no further than keeps it covering the stage. */
+const keepCovered = (shift: number, paper: number, stage: number): number => {
+  const slack = Math.max(0, (paper - stage) / 2);
+  return clamp(shift, -slack, slack);
+};
+
 type Cup = readonly [x: number, y: number, diameter: number];
 const CUPS_FEW: readonly Cup[] = [
   [-262, 74, 256],
@@ -94,6 +149,9 @@ type Geometry = {
   readonly unit: number;
   readonly washes: readonly Wash[];
   readonly firstWash: Wash;
+  /** The first day's paint seen from inside: it runs off the stage. */
+  readonly flood: readonly Wash[];
+  readonly floodPoint: readonly [number, number];
   readonly cover: number;
   readonly openingZoom: number;
   readonly fleetZoom: number;
@@ -119,6 +177,7 @@ type Geometry = {
 export class Film {
   private readonly painter = new WatercolorPainter();
   private readonly calendarPainter = new WatercolorPainter();
+  private readonly floodPainter = new WatercolorPainter();
   private readonly studioPainter = new WatercolorPainter();
   private scene: SceneRenderer | null = null;
   private paintWindow: ((canvas: HTMLCanvasElement, frame: WindowFrame) => void) | null = null;
@@ -135,6 +194,7 @@ export class Film {
   private geometry!: Geometry;
   private painting: LivePainting | null = null;
   private calendarPainting: LivePainting | null = null;
+  private floodPainting: LivePainting | null = null;
   private calendarStarted = false;
   private job = 0;
   private disposed = false;
@@ -145,9 +205,13 @@ export class Film {
   private position: number | null = null;
   private elapsed = 16;
   private sailing = 0;
+  private readonly reel: ReturnType<typeof createReel>;
   private frameIndex = -1;
   private frameBefore = 0;
   private frameBlend = 1;
+  /** Hour outside the window. It passes through every light between two frames. */
+  private skyHour = 0;
+  private skyHourBefore = 0;
   private windowDrawnAt = 0;
   private teaDrawnAt = 0;
   private inkDrawnAt = 0;
@@ -165,7 +229,8 @@ export class Film {
       input.still
     );
     this.fleet = new Fleet(parts.fleet, parts.boats, input.still);
-    parts.film.style.height = `${(FILM_END * SCROLL_PER_UNIT + 1) * 100}cqh`;
+    this.reel = createReel(input.frames.length);
+    parts.film.style.height = `${(this.reel.length * SCROLL_PER_UNIT + 1) * 100}cqh`;
     this.sizeWindow();
     const side = Math.round(840 * Math.min(this.sharpness, 1.25));
     parts.jellyfishCanvas.width = parts.jellyfishCanvas.height = side;
@@ -199,8 +264,10 @@ export class Film {
     this.resize.disconnect();
     this.painting?.stop();
     this.calendarPainting?.stop();
+    this.floodPainting?.stop();
     this.painter.dispose();
     this.calendarPainter.dispose();
+    this.floodPainter.dispose();
     this.studioPainter.dispose();
     this.scene?.dispose();
   }
@@ -245,6 +312,7 @@ export class Film {
       paper: one('paper'),
       painting: one<HTMLCanvasElement>('painting'),
       veil: one<HTMLCanvasElement>('veil'),
+      flood: one<HTMLCanvasElement>('flood'),
       paintingTip: one('painting-tip'),
       fleet: one('fleet'),
       boats: all('fleet-boat'),
@@ -309,6 +377,10 @@ export class Film {
     const washes = composePainting(painting, look);
     const firstWash = washes.find((wash) => wash.n === 0) ?? washes[0]!;
     const cover = Math.max(vw / paperWidth, vh / paperHeight);
+    const floodPoint = portrait
+      ? ([0.54 * vw, 0.7 * vh] as const)
+      : ([0.77 * vw, 0.5 * vh] as const);
+    const floodRadius = portrait ? 0.3 * vh : Math.max(0.52 * vh, 0.27 * vw);
 
     const centreOf = (element: HTMLElement): [number, number] => {
       let x = element.offsetWidth / 2;
@@ -390,6 +462,7 @@ export class Film {
     });
 
     const fleetZoom = Math.max(cover * 1.25, portrait ? 2 : 2.3);
+    const scale = unit * fleetZoom;
     this.fleet.arrange({
       stageWidth: vw,
       stageHeight: vh,
@@ -398,7 +471,11 @@ export class Film {
       unit,
       portrait,
       zoom: fleetZoom,
-      centre: firstWash,
+      /* What the close-up really is centred on, once it has been kept off the paper's edge. */
+      centre: {
+        x: -keepCovered(-firstWash.x * scale, paperWidth * fleetZoom, vw) / scale,
+        y: -keepCovered(-firstWash.y * scale, paperHeight * fleetZoom, vh) / scale,
+      },
     });
 
     return {
@@ -411,10 +488,9 @@ export class Film {
       washes,
       firstWash,
       cover,
-      openingZoom: Math.max(
-        cover * 1.03,
-        (portrait ? 0.44 * vw : 0.37 * Math.min(vh, vw * 0.62)) / (firstWash.r * unit)
-      ),
+      openingZoom: floodRadius / (firstWash.r * unit),
+      flood: floodWashes(firstWash, { width: vw, height: vh }, floodPoint, floodRadius),
+      floodPoint,
       fleetZoom,
       firstCell: cellPoint(firstVisible),
       firstRadius: radiusOf(parts.cells.get(firstVisible)!, story.days[firstVisible]!.sessions),
@@ -463,7 +539,8 @@ export class Film {
     const stale = () => this.disposed || job !== this.job;
     this.painting?.stop();
     this.calendarPainting?.stop();
-    this.painting = this.calendarPainting = null;
+    this.floodPainting?.stop();
+    this.painting = this.calendarPainting = this.floodPainting = null;
     this.calendarStarted = false;
     this.pick(-1);
     const g = (this.geometry = this.measure());
@@ -485,6 +562,12 @@ export class Film {
       });
 
       const q = Math.min(devicePixelRatio || 1, 1.5);
+      parts.flood.width = Math.round(g.vw * q);
+      parts.flood.height = Math.round(g.vh * q);
+      this.floodPainting = this.floodPainter.live(parts.flood, g.flood, options);
+      if (input.still) this.floodPainting.show(g.flood.length);
+      else this.floodPainting.paintTo(g.flood.length, FLOOD_MS);
+
       parts.dabs.width = Math.round(parts.dabs.offsetWidth * q);
       parts.dabs.height = Math.round(parts.dabs.offsetHeight * q);
       this.calendarPainting = this.calendarPainter.live(parts.dabs, g.dabs, options);
@@ -535,6 +618,7 @@ export class Film {
       }
     };
     stain(parts.dabs, g.dabs, parts.dabs.offsetWidth, parts.dabs.offsetHeight);
+    stain(parts.flood, g.flood, g.vw, g.vh);
     for (const canvas of parts.legend) {
       const pigment = Number(canvas.dataset.pigment) as 0 | 1 | 2 | 3;
       const [dab] = composePainting(
@@ -628,8 +712,8 @@ export class Film {
     }
 
     const reach = this.geometry.vh * SCROLL_PER_UNIT;
-    const wanted = clamp((scroller.scrollTop - film.offsetTop) / reach, 0, FILM_END);
-    if (this.replaying && (this.painting?.isDone() || wanted < FILM_END - 0.4)) {
+    const wanted = clamp((scroller.scrollTop - film.offsetTop) / reach, 0, this.reel.length);
+    if (this.replaying && (this.painting?.isDone() || wanted < this.reel.length - 0.4)) {
       this.replaying = false;
       this.painting?.settle();
       this.input.onReplay(null);
@@ -642,7 +726,8 @@ export class Film {
         : from + (wanted - from) * (1 - Math.exp(-this.elapsed / 130));
     if (Math.abs(wanted - position) < 0.0004) position = wanted;
     this.position = position;
-    if (film.offsetTop + film.offsetHeight - scroller.scrollTop > -50) this.render(position, now);
+    if (film.offsetTop + film.offsetHeight - scroller.scrollTop > -50)
+      this.render(this.reel.at(position), now);
   };
 
   private render(u: number, now: number): void {
@@ -658,7 +743,7 @@ export class Film {
     const landing = ease(passage, 0.76, 0.92);
     const onWater = landing > 0;
 
-    const paperTransform = this.movePaper(c, onWater);
+    const paper = this.movePaper(c, onWater);
     if (this.painting && !this.replaying) {
       const whole = u >= 4.7;
       this.painting.setTransparent(!whole);
@@ -680,7 +765,12 @@ export class Film {
 
     if (passage >= 1 && c > 9.6) this.sailing += this.elapsed;
     else this.sailing = 0;
-    this.fleet.sail(passage >= 1, this.sailing, paperTransform);
+    this.fleet.sail(
+      passage >= 1,
+      this.sailing,
+      paper.transform,
+      c <= CLOSE_UP_ENDS ? paper.view : null
+    );
 
     const windowIn = ease(c, 4.3, 4.6);
     const view = this.lookOutside(u, c, windowIn, now);
@@ -718,21 +808,38 @@ export class Film {
   }
 
   /** The sheet of paper: first a close-up of one wash, later a whole painting. */
-  private movePaper(c: number, onWater: boolean): string {
+  private movePaper(
+    c: number,
+    onWater: boolean
+  ): { readonly transform: string; readonly view: PaperView } {
     const { parts, geometry: g } = this;
-    const { vw, vh, unit, firstWash: first, portrait } = g;
+    const { vw, vh, unit, firstWash: first } = g;
     const whole = c >= 12.08;
-    let transform: string;
+    let view: PaperView;
     if (!onWater) {
       const t = ease(c, 0.35, 0.9);
       const zoom = mixLog(g.openingZoom, g.firstRadius / (first.r * unit), t);
-      const x = mix((portrait ? 0.56 : 0.76) * vw, g.firstCell[0], t);
-      const y = mix((portrait ? 0.68 : 0.5) * vh, g.firstCell[1], t);
-      transform = `translate(${x - vw / 2 - first.x * unit * zoom}px,${y - vh / 2 - first.y * unit * zoom}px) scale(${zoom})`;
+      const x = mix(g.floodPoint[0], g.firstCell[0], t);
+      const y = mix(g.floodPoint[1], g.firstCell[1], t);
+      /* All that water turns out to be one dab, the first on the calendar. */
+      const wet = 1 - ease(t, 0.15, 0.55);
+      const away = zoom / g.openingZoom;
+      parts.flood.style.opacity = String(wet * (this.input.dark ? FLOOD_AT_NIGHT : 1));
+      parts.flood.style.setProperty('--dry', String(clamp((1 - away) * 8)));
+      parts.flood.style.visibility = wet > 0 ? 'visible' : 'hidden';
+      parts.flood.style.transform = `translate(${x - g.floodPoint[0] * away}px,${y - g.floodPoint[1] * away}px) scale(${away})`;
+      parts.painting.style.opacity = String(ease(t, 0.05, 0.3));
+      view = {
+        x: x - vw / 2 - first.x * unit * zoom,
+        y: y - vh / 2 - first.y * unit * zoom,
+        zoom,
+      };
     } else {
+      parts.painting.style.opacity = '1';
+      parts.flood.style.visibility = 'hidden';
       const [x, y, logZoom] = keyframes<[number, number, number]>(c, [
         [9.3, first.x, first.y, Math.log(g.fleetZoom)],
-        [10.9, first.x, first.y, Math.log(g.fleetZoom * 1.04)],
+        [CLOSE_UP_ENDS, first.x, first.y, Math.log(g.fleetZoom * 1.04)],
         [12.1, 0, 0, 0],
       ]);
       const zoom = Math.exp(logZoom);
@@ -740,18 +847,18 @@ export class Film {
       const hold = 1 - ease(c, 11, 11.5);
       const place = (at: number, paper: number, stage: number) => {
         const free = -at * unit * zoom;
-        const slack = Math.max(0, (paper * zoom - stage) / 2);
-        return mix(free, clamp(free, -slack, slack), hold);
+        return mix(free, keepCovered(free, paper * zoom, stage), hold);
       };
-      transform = `translate(${place(x, g.paperWidth, vw)}px,${place(y, g.paperHeight, vh)}px) scale(${zoom})`;
+      view = { x: place(x, g.paperWidth, vw), y: place(y, g.paperHeight, vh), zoom };
     }
+    const transform = `translate(${view.x}px,${view.y}px) scale(${view.zoom})`;
     parts.paper.style.transform = whole ? 'none' : transform;
     parts.paper.dataset.whole = String(c > 11.1);
     parts.paper.style.cursor = whole ? 'crosshair' : '';
     if (!whole) this.pick(-1);
     parts.pool.style.zIndex = onWater ? '6' : '1';
     parts.pool.style.visibility = c < 0.9 || onWater ? 'visible' : 'hidden';
-    return transform;
+    return { transform, view };
   }
 
   /** The calendar paints itself day by day, then the camera goes up to the reddest one. */
@@ -838,18 +945,20 @@ export class Film {
       this.frameBefore = this.frameIndex < 0 || !visible ? index : this.frameIndex;
       this.frameIndex = index;
       this.frameBlend = this.frameBefore === index || still ? 1 : 0;
+      this.skyHourBefore = this.skyHour;
     }
-    this.frameBlend = Math.min(1, this.frameBlend + this.elapsed / 750);
+    this.frameBlend = Math.min(1, this.frameBlend + this.elapsed / LIGHT_TURNS_MS);
     const t = this.frameBlend;
+    this.skyHour = mix(this.skyHourBefore, frames[index]!.hour, ease(t, 0, 1));
     parts.dayFrames.forEach((text, i) => {
       const settled = this.frameBefore === index;
       const opacity =
         i === index
           ? settled
             ? 1
-            : clamp((t - 0.42) / 0.58)
+            : clamp((t - 0.42) / 0.4)
           : i === this.frameBefore
-            ? clamp(1 - t / 0.42)
+            ? clamp(1 - t / 0.32)
             : 0;
       text.style.opacity = String(opacity);
       text.style.visibility = opacity > 0.01 ? 'inherit' : 'hidden';
@@ -878,18 +987,15 @@ export class Film {
     ] as const;
 
     if (visible) {
-      const toHour = frames[index]!.hour;
       if (!this.paintWindow) {
-        const hour = toHour % 24;
+        const hour = this.skyHour % 24;
         const sky = hour < 5 || hour >= 21 ? 3 : hour < 8 ? 0 : hour < 17 ? 1 : 2;
         parts.skies.forEach((image, i) => (image.style.opacity = i === sky ? '1' : '0'));
       } else if (now - this.windowDrawnAt > 30) {
         this.windowDrawnAt = now;
         this.paintWindow(parts.window, {
           seconds: still ? 0 : now / 1000,
-          fromHour: frames[this.frameBefore]!.hour,
-          toHour,
-          blend: t * t * (3 - 2 * t),
+          hour: this.skyHour,
           camera,
           softness: ease(c, 6.8, 7.2) * 0.8,
         });
@@ -1070,7 +1176,7 @@ export class Film {
     }
   ): JellyfishPose {
     const { geometry: g, input } = this;
-    const { vw, vh, portrait, unit } = g;
+    const { vw, vh, portrait } = g;
     const night = input.dark ? 0.35 : 0;
     const view = windowView(vw / vh);
     const onStage = (x: number, y: number) => ({
@@ -1079,14 +1185,12 @@ export class Film {
     });
 
     if (c < 0.55) {
-      /* Out of the first drop of paint. */
-      const r = g.firstWash.r * unit * g.openingZoom;
+      /* In the first of the water, close enough to see it breathe. */
       return {
-        x: (portrait ? 0.56 : 0.76) * vw - r * (portrait ? 0.55 : 1.02),
-        y: (portrait ? 0.68 : 0.5) * vh + r * (portrait ? 0.98 : 0.42),
-        width: portrait ? 54 : 78,
-        mix: [1, 0, 0],
-        turn: 0.22,
+        x: (portrait ? 0.56 : 0.755) * vw,
+        y: (portrait ? 0.56 : 0.37) * vh,
+        width: portrait ? Math.min(0.34 * vw, 0.17 * vh) : Math.min(0.17 * vw, 0.27 * vh),
+        turn: 0.2,
         glow: night,
       };
     }
@@ -1099,10 +1203,8 @@ export class Film {
         this.calendarStarted && live
           ? Math.min(1, live.painted() / Math.max(1, g.dabs.length - 1))
           : 0;
-      const blue = ease(progress, 0.1, 0.9);
       const base = {
         width: few ? 46 : 36,
-        mix: [1 - blue, blue, 0] as const,
         glow: night,
       };
       if (progress >= 1) {
@@ -1141,11 +1243,13 @@ export class Film {
       };
     }
     if (c < 6.62) {
-      const { spot, hour } = input.frames[Math.max(0, this.frameIndex)]!;
+      const { spot } = input.frames[Math.max(0, this.frameIndex)]!;
+      const hour = this.skyHour % 24;
       const crowded = portrait && spot.size > 0.12 ? 0.72 : 1;
       const daylight = hour > 7 && hour < 17.5;
       return {
-        ...onStage(spot.x, spot.y),
+        /* On a narrow stage the words lie across the sky, so it stays below them. */
+        ...onStage(spot.x, portrait ? Math.max(spot.y, 0.45) : spot.y),
         width: (spot.size / (view.width / s.camera[2])) * vw * crowded,
         glow: daylight ? 0.13 : 0.5,
         turn: spot.turn,

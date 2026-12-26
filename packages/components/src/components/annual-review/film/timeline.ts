@@ -4,6 +4,8 @@ export const FILM_END = 12.3;
 /** The window scene: when its frames start, and how long they share. */
 export const WINDOW_START = 4.42;
 export const WINDOW_LENGTH = 2.2;
+/** Units of scrolling one frame of the window takes, however many there are. */
+const FRAME_SCROLL = 0.34;
 
 export const clamp = (x: number, low = 0, high = 1): number => Math.max(low, Math.min(high, x));
 export const mix = (a: number, b: number, t: number): number => a + (b - a) * t;
@@ -14,6 +16,24 @@ export const ease = (u: number, from: number, to: number): number => {
 };
 export const mixLog = (a: number, b: number, t: number): number =>
   Math.exp(mix(Math.log(a), Math.log(b), t));
+
+/** Maps scrolling to film: the window scene is only as long as what there is to say there. */
+export function createReel(frames: number): {
+  readonly length: number;
+  readonly at: (scrolled: number) => number;
+} {
+  const windowScroll = clamp(frames * FRAME_SCROLL, 0.6, WINDOW_LENGTH);
+  const saved = WINDOW_LENGTH - windowScroll;
+  return {
+    length: FILM_END - saved,
+    at: (scrolled) => {
+      const within = scrolled - WINDOW_START;
+      if (within <= 0) return scrolled;
+      if (within >= windowScroll) return Math.min(FILM_END, scrolled + saved);
+      return WINDOW_START + (within / windowScroll) * WINDOW_LENGTH;
+    },
+  };
+}
 
 type Key<N extends number[]> = readonly [at: number, ...values: N];
 

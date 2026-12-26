@@ -24,7 +24,9 @@ import { film as styles } from './film-styles';
 const MOST_BOATS = 42;
 const CUP_SLICES = 30;
 /** Past this many characters a clock no longer fits in the large size. */
-const SHORT_CLOCK = 5;
+/** In narrow letters; an East Asian one is twice as wide. */
+const SHORT_CLOCK = 6;
+const widthOf = (label: string) => label.replace(/[\u2e80-\uffdc]/g, 'xx').length;
 /** Moments above this depth lie in pale water, where light text would vanish. */
 const SHALLOWS = 0.3;
 
@@ -104,6 +106,7 @@ export function FilmView(props: FilmViewProps) {
             <div data-part="painting-tip" role="status" {...stylex.props(styles.tip)} />
           </div>
         </div>
+        <canvas data-part="flood" aria-hidden="true" {...stylex.props(styles.flood)} />
         <FleetLayer count={story.mergedPrs} />
         <CalendarLayer
           story={story}
@@ -265,7 +268,9 @@ const SeaLayer = memo(function SeaLayer({
         )}
       />
       <div {...stylex.props(styles.seaHead)}>
-        <h2 {...stylex.props(styles.heading, styles.seaTitle)}>{copy.date}</h2>
+        <h2 {...stylex.props(styles.heading, styles.seaTitle)}>
+          <Phrase text={copy.date} />
+        </h2>
         <p {...stylex.props(styles.seaBody)}>
           <Phrase text={copy.body} />
         </p>
@@ -469,7 +474,7 @@ const Words = memo(function Words({ copy }: { readonly copy: StoryCopy }) {
                 <div
                   {...stylex.props(
                     styles.dayClock,
-                    frame.label.length > SHORT_CLOCK && styles.dayClockLong
+                    widthOf(frame.label) > SHORT_CLOCK && styles.dayClockLong
                   )}
                 >
                   {frame.label}
@@ -480,9 +485,12 @@ const Words = memo(function Words({ copy }: { readonly copy: StoryCopy }) {
                 <p {...stylex.props(styles.dayBody)}>{frame.body}</p>
               </>
             ) : (
-              <h2 {...stylex.props(styles.heading, styles.dayClosing)}>
-                <Phrase text={frame.title} />
-              </h2>
+              <>
+                <h2 {...stylex.props(styles.heading, styles.dayClosing)}>
+                  <Phrase text={frame.title} />
+                </h2>
+                <p {...stylex.props(styles.dayBody, styles.dayClosingBody)}>{frame.body}</p>
+              </>
             )}
           </div>
         ))}

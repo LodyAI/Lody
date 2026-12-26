@@ -1,3 +1,4 @@
+import { TOUCHDOWN } from './fleet';
 import { clamp, ease, mix } from './timeline';
 
 export type PaperBoatParts = {
@@ -84,6 +85,6 @@ export function foldPaperBoat(p: number, parts: PaperBoatParts, stage: PaperBoat
     boat.style.opacity = String(
       boat === parts.afloat ? ease(p, 0.955, 0.995) : ease(p, 0.76, 0.79)
     );
-    boat.style.transform = `translateY(${mix(-0.03, 0.1, drop * drop) * stageHeight}px) scale(${mix(0.62, 1, opened) * pop},${mix(1.12, 1, opened) * (1 - 0.1 * ease(drop, 0.86, 1))})`;
+    boat.style.transform = `translateY(${mix(-0.03, TOUCHDOWN, drop * drop) * stageHeight}px) scale(${mix(0.62, 1, opened) * pop},${mix(1.12, 1, opened) * (1 - 0.1 * ease(drop, 0.86, 1))})`;
   }
 }
