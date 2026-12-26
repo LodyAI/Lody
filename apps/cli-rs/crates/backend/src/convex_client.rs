@@ -183,9 +183,10 @@ fn classify_e2ee_structured_code(
         | "e2ee_invalid_credential"
         | "e2ee_pairing_key_revoked"
         | "e2ee_pairing_mac_invalid" => Some(PortError::auth_revoked(msg)),
-        "e2ee_pairing_forbidden" | "e2ee_pairing_unavailable" => {
-            Some(PortError::with_code(ErrorCode::Forbidden, msg))
-        }
+        "e2ee_pairing_forbidden"
+        | "e2ee_pairing_unavailable"
+        | "e2ee_staging_unauthorized"
+        | "e2ee_unauthorized_transition" => Some(PortError::with_code(ErrorCode::Forbidden, msg)),
         "e2ee_conflict"
         | "e2ee_pairing_claimed_by_another_machine"
         | "e2ee_pairing_conflict_create_new_command" => {
@@ -1829,5 +1830,17 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
         assert_eq!(err.disposition(), ErrorDisposition::ClientInvalid);
         assert_eq!(err.message(), "e2ee_pairing_expired_create_new_command");
         assert!(RemotePairingExpired::is_error(&err));
+    }
+
+    #[test]
+    fn staging_and_transition_unauthorized_classify_as_forbidden() {
+        for code in ["e2ee_staging_unauthorized", "e2ee_unauthorized_transition"] {
+            let err = classify_e2ee_structured_code(code, "refused", None)
+                .expect("unauthorized code should classify");
+            assert_eq!(err.code, ErrorCode::Forbidden, "{code}");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "{code}");
+            assert_ne!(err.code, ErrorCode::Unauthorized, "{code}");
+            assert!(!err.disposition.is_retryable(), "{code}");
+        }
     }
 }

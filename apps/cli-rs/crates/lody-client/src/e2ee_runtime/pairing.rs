@@ -2319,9 +2319,10 @@ impl LoroE2eeRuntimeEngine {
             }
             // An earlier approval can have stopped before the replaced machine's rotation.
             if snapshot.rotation_required {
-                let _rotated_epoch = Box::pin(runtime.rotate_epoch(RotationKind::PublishEpoch))
-                    .await
-                    .map_err(|e| map_runtime_err(&e))?;
+                let _rotated_epoch =
+                    Box::pin(self.run_rotate_epoch(runtime, RotationKind::PublishEpoch))
+                        .await
+                        .map_err(|e| map_runtime_err(&e))?;
             }
             let result = cloud
                 .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachinePairingAuthorizeExisting {
@@ -2390,9 +2391,10 @@ impl LoroE2eeRuntimeEngine {
                 return Err(invalid_machine_admission());
             }
             if replaces.is_some() || confirmed.rotation_required {
-                let _rotated_epoch = Box::pin(runtime.rotate_epoch(RotationKind::PublishEpoch))
-                    .await
-                    .map_err(|e| map_runtime_err(&e))?;
+                let _rotated_epoch =
+                    Box::pin(self.run_rotate_epoch(runtime, RotationKind::PublishEpoch))
+                        .await
+                        .map_err(|e| map_runtime_err(&e))?;
             }
         }
         let view = runtime

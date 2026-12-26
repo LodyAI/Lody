@@ -612,13 +612,110 @@ impl LoroE2eeRuntimeEngine {
         }
     }
 
+    async fn discard_rejected_unstaged_candidates(&self, rt: &E2eeRuntime) {
+        let Some(scope) = rt.scope().await else {
+            return;
+        };
+        let mut removed = false;
+        for attempt in 0..MAX_STAGED_CLEANUP_OCC_RETRIES {
+            let loaded = match self.store.load(&scope).await {
+                Ok(Some(state)) => state,
+                Ok(None) => return,
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        error = %err,
+                        "failed to load e2ee store while discarding rejected unstaged rotation candidate"
+                    );
+                    return;
+                }
+            };
+            if loaded.safety_flags.effective_wipe_reason().is_some()
+                || loaded.custody_blob.is_empty()
+            {
+                return;
+            }
+            if !loaded
+                .safety_flags
+                .staged_candidates
+                .iter()
+                .any(|c| c.stage_token.is_none())
+            {
+                return;
+            }
+            let expected_rev = loaded.rev;
+            let mut next = loaded;
+            next.safety_flags
+                .staged_candidates
+                .retain(|c| c.stage_token.is_some());
+            match self
+                .store
+                .save_atomic(&scope, Some(expected_rev), &next)
+                .await
+            {
+                Ok(_) => {
+                    removed = true;
+                    break;
+                }
+                Err(StoreError::Conflict { .. })
+                    if attempt + 1 < MAX_STAGED_CLEANUP_OCC_RETRIES =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        error = %err,
+                        "failed to discard rejected unstaged rotation candidate from e2ee store"
+                    );
+                    return;
+                }
+            }
+        }
+        if removed && let Err(err) = Box::pin(rt.unlock()).await {
+            lody_telemetry::tracing::warn!(
+                error = %err,
+                "failed to reload e2ee runtime after discarding rejected unstaged rotation candidate"
+            );
+        }
+    }
+
+    pub(super) async fn run_rotate_epoch(
+        &self,
+        rt: &E2eeRuntime,
+        kind: RotationKind,
+    ) -> Result<u32, RuntimeError> {
+        match Box::pin(rt.rotate_epoch(kind)).await {
+            Ok(epoch) => Ok(epoch),
+            Err(err) => {
+                if is_definitive_stage_rejection(&err) {
+                    self.discard_rejected_unstaged_candidates(rt).await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) async fn run_resume_pending_rotations(
+        &self,
+        rt: &E2eeRuntime,
+    ) -> Result<Vec<u32>, RuntimeError> {
+        match Box::pin(rt.resume_pending_rotations()).await {
+            Ok(epochs) => Ok(epochs),
+            Err(err) => {
+                if is_definitive_stage_rejection(&err) {
+                    self.discard_rejected_unstaged_candidates(rt).await;
+                }
+                Err(err)
+            }
+        }
+    }
+
     pub(super) async fn rotate_epoch_typed(
         &self,
         workspace_id: &WorkspaceId,
         kind: RotationKind,
     ) -> PortResult<(u32, Value)> {
         let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
-        match Box::pin(rt.rotate_epoch(kind)).await {
+        match Box::pin(self.run_rotate_epoch(&rt, kind)).await {
             Ok(epoch) => {
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok((epoch, state))
@@ -687,8 +784,7 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
     ) -> PortResult<Value> {
         let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
-        let completed_epochs = rt
-            .resume_pending_rotations()
+        let completed_epochs = Box::pin(self.run_resume_pending_rotations(&rt))
             .await
             .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
         let state = self.refresh_and_emit_status(workspace_id).await?;
@@ -1134,6 +1230,19 @@ impl LoroE2eeRuntimeEngine {
         }
         map_runtime_err(&err)
     }
+}
+
+const MAX_STAGED_CLEANUP_OCC_RETRIES: usize = 8;
+
+fn is_definitive_stage_rejection(err: &RuntimeError) -> bool {
+    matches!(
+        err,
+        RuntimeError::Backend(
+            BackendError::Unauthorized(_)
+                | BackendError::Protocol(_)
+                | BackendError::Unsupported(_)
+        )
+    )
 }
 
 pub(super) fn parse_user_id_or_default(payload: &Value) -> PortResult<UserId> {

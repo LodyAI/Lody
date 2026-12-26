@@ -572,6 +572,10 @@ impl ConvexE2eeBackend {
             error: BackendError::Unauthorized(ref reason),
             ..
         }) = result
+            && !matches!(
+                reason.as_str(),
+                "e2ee_staging_unauthorized" | "e2ee_unauthorized_transition"
+            )
             && let (Some(provider), Some(rejected)) = (&self.auth_provider, rejected)
             && provider.invalidate(rejected.expose_secret())
         {
@@ -1992,6 +1996,8 @@ fn classify_e2ee_code(code: &str) -> Option<BackendError> {
         "e2ee_device_revoked"
             | "e2ee_member_removed"
             | "e2ee_unauthorized"
+            | "e2ee_unauthorized_transition"
+            | "e2ee_staging_unauthorized"
             | "e2ee_account_mismatch"
             | "e2ee_not_authenticated"
             | "e2ee_invalid_credential"

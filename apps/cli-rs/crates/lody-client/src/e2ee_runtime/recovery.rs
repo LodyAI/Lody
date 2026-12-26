@@ -2260,7 +2260,7 @@ async fn revoke_matching_recovery_devices(
     should_revoke: impl Fn(&[u8; 32]) -> bool,
 ) -> PortResult<()> {
     // Finish or clear any staged rotation left by a previous interrupted revoke before reading the ledger.
-    drop(Box::pin(rt.resume_pending_rotations()).await);
+    drop(Box::pin(engine.run_resume_pending_rotations(rt)).await);
     let (_recs, view) = fetch_and_verify_ledger_from_cloud(engine, cloud, &ws.0, gid).await?;
     let snap = view.inspect_state();
     let targets: Vec<[u8; 32]> = snap
@@ -2278,7 +2278,7 @@ async fn revoke_matching_recovery_devices(
     if snap.members.get(&mid).is_some_and(|m| is_mgr(&m.role)) {
         for target_device_id in targets {
             let k = RotationKind::RevokeDeviceAndPublishEpoch { target_device_id };
-            let r = Box::pin(rt.rotate_epoch(k)).await;
+            let r = Box::pin(engine.run_rotate_epoch(rt, k)).await;
             let _rot = r.map_err(|e| engine.handle_runtime_err(ws, e))?;
         }
         return Ok(());

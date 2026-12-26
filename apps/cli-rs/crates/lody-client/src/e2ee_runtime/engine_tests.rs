@@ -2121,3 +2121,872 @@ async fn clear_runtime_secrets_scrubs_sync_state_and_bounds_contended_async_lock
     );
     drop(_vault_hold);
 }
+
+mod rotate_epoch_staging_tests {
+    use super::*;
+    use crate::host_bridge::{ClientHostBridge, KekCustodyPort};
+    use crate::util::decode_hex_32;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use lody_core::{
+        AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
+        ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+    };
+    use lody_ports::{
+        MachineAccessCheck, MachineAccessDecision, MachineId, StreamsSyncToken,
+        UserId as PortUserId, VirtualClock,
+    };
+    use loro_e2ee::clock::OsCryptoRng;
+    use loro_e2ee::custody::seal_device_secrets;
+    use loro_e2ee::loro_e2ee_core::protocol::epoch::NodeDeviceKind;
+    use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
+    use loro_e2ee::loro_e2ee_core::protocol::epoch::staging::{
+        EpochPublicationOperation, parse_epoch_publication_record,
+    };
+    use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
+        MemberEvidenceFields, sign_member_evidence_with_rnd,
+    };
+    use loro_e2ee::loro_e2ee_core::protocol::ledger::hash_record_bytes;
+    use loro_e2ee::loro_e2ee_core::protocol::ledger::records::{
+        Operation, sign_ordinary_record_with_rng,
+    };
+    use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{KeyBundle, LedgerTip};
+    use loro_e2ee::loro_e2ee_core::{DeviceId, GroupId, ProtocolProfile};
+    use loro_e2ee::{
+        AppendLedgerEventMetadata, AppendLedgerReceipt, BackendError, CoreLedgerVerifier,
+        CustodyContainer, CustodyScope, E2eeBackend, E2eeStore, EnvelopePage, EpochStagedGroupDto,
+        GroupLocalState, KekCustody as _, LedgerPage, LedgerVerifier, MemE2eeStore,
+        RecoveryVaultCasOutcome, RecoveryVaultCiphertextDto, RecoveryVaultIndexVersionDto,
+        SignedSnapshotRecord, SimControlCloud, StageToken, StagedEpochBundle, scoped_kek_key_id,
+    };
+    use parking_lot::Mutex;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct TestControlBackend(ServerProfile);
+
+    #[async_trait]
+    impl AuthAndAccessPort for TestControlBackend {
+        async fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        async fn verify_delegated_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        async fn register_machine(&self, _w: &WorkspaceId, _m: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+        async fn current_user_id(&self) -> PortResult<Option<PortUserId>> {
+            Ok(Some(PortUserId("user-owner".to_string())))
+        }
+    }
+
+    #[async_trait]
+    impl StreamsTokenPort for TestControlBackend {
+        async fn mint_streams_sync_token(&self, _w: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("offline"))
+        }
+        async fn mint_streams_sync_token_with_host_auth(
+            &self,
+            _w: &WorkspaceId,
+            _tok: &str,
+        ) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("offline"))
+        }
+    }
+
+    impl LodyControlBackend for TestControlBackend {
+        fn profile(&self) -> &ServerProfile {
+            &self.0
+        }
+        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+            self
+        }
+        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+            self
+        }
+    }
+
+    #[derive(Default)]
+    struct TestKek(Mutex<BTreeMap<(String, String), Vec<u8>>>);
+
+    #[async_trait]
+    impl KekCustodyPort for TestKek {
+        async fn load_kek(&self, ns: &str, id: &str) -> PortResult<Option<Vec<u8>>> {
+            Ok(self
+                .0
+                .lock()
+                .get(&(ns.to_string(), id.to_string()))
+                .cloned())
+        }
+        async fn store_kek(&self, ns: &str, id: &str, ct: &[u8]) -> PortResult<()> {
+            self.0
+                .lock()
+                .insert((ns.to_string(), id.to_string()), ct.to_vec());
+            Ok(())
+        }
+        async fn delete_kek(&self, ns: &str, id: &str) -> PortResult<()> {
+            self.0.lock().remove(&(ns.to_string(), id.to_string()));
+            Ok(())
+        }
+        async fn wrap_kek(&self, ns: &str, id: &str, pt: &[u8]) -> PortResult<Option<Vec<u8>>> {
+            let mut out = vec![0x5Au8];
+            out.extend_from_slice(pt);
+            self.0
+                .lock()
+                .insert((ns.to_string(), id.to_string()), out.clone());
+            Ok(Some(out))
+        }
+        async fn unwrap_kek(&self, ns: &str, id: &str, ct: &[u8]) -> PortResult<Option<Vec<u8>>> {
+            if self
+                .0
+                .lock()
+                .get(&(ns.to_string(), id.to_string()))
+                .map(Vec::as_slice)
+                != Some(ct)
+                || ct.first() != Some(&0x5Au8)
+            {
+                return Err(PortError::new(PortErrorKind::Forbidden, "kek mismatch"));
+            }
+            Ok(Some(ct[1..].to_vec()))
+        }
+    }
+
+    struct TestBridge(Arc<TestKek>);
+
+    #[async_trait]
+    impl ClientHostBridge for TestBridge {
+        async fn current_auth_token(&self, _: &ServerId) -> PortResult<Option<String>> {
+            Ok(Some("tok".to_string()))
+        }
+        fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
+            Some(self.0.as_ref())
+        }
+    }
+
+    /// Mirrors the `e2eeEpochStaging:stageGroup` contract rejecting tag-7 `publishEpoch`
+    /// unless `rotationRequired === true`, plus injectable staging faults.
+    struct StrictStagingBackend {
+        inner: Arc<SimControlCloud>,
+        enforce_tag7_rotation_required: bool,
+        stage_calls: AtomicUsize,
+        fail_stage_network_once: AtomicBool,
+        force_stage_unauthorized_once: AtomicBool,
+    }
+
+    impl StrictStagingBackend {
+        fn new(inner: Arc<SimControlCloud>) -> Self {
+            Self {
+                inner,
+                enforce_tag7_rotation_required: true,
+                stage_calls: AtomicUsize::new(0),
+                fail_stage_network_once: AtomicBool::new(false),
+                force_stage_unauthorized_once: AtomicBool::new(false),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl E2eeBackend for StrictStagingBackend {
+        async fn fetch_ledger_events(
+            &self,
+            group: &GroupId,
+            after_seq: u64,
+            limit: u32,
+        ) -> Result<LedgerPage, BackendError> {
+            self.inner
+                .fetch_ledger_events(group, after_seq, limit)
+                .await
+        }
+        async fn append_ledger_event(
+            &self,
+            group: &GroupId,
+            expected_head_seq: u64,
+            signed_event_cbor: Vec<u8>,
+        ) -> Result<AppendLedgerReceipt, BackendError> {
+            self.inner
+                .append_ledger_event(group, expected_head_seq, signed_event_cbor)
+                .await
+        }
+        async fn append_ledger_event_with_metadata(
+            &self,
+            group: &GroupId,
+            expected_head_seq: u64,
+            signed_event_cbor: Vec<u8>,
+            metadata: AppendLedgerEventMetadata,
+        ) -> Result<AppendLedgerReceipt, BackendError> {
+            self.inner
+                .append_ledger_event_with_metadata(
+                    group,
+                    expected_head_seq,
+                    signed_event_cbor,
+                    metadata,
+                )
+                .await
+        }
+        async fn fetch_latest_snapshot(
+            &self,
+            group: &GroupId,
+        ) -> Result<Option<SignedSnapshotRecord>, BackendError> {
+            self.inner.fetch_latest_snapshot(group).await
+        }
+        async fn publish_snapshot(
+            &self,
+            group: &GroupId,
+            snapshot: SignedSnapshotRecord,
+        ) -> Result<(), BackendError> {
+            self.inner.publish_snapshot(group, snapshot).await
+        }
+        async fn fetch_envelopes(
+            &self,
+            group: &GroupId,
+            recipient: &DeviceId,
+            cursor: Option<&str>,
+        ) -> Result<EnvelopePage, BackendError> {
+            self.inner.fetch_envelopes(group, recipient, cursor).await
+        }
+        async fn fetch_recovery_envelopes(
+            &self,
+            group: &GroupId,
+            recovery_device_id: &DeviceId,
+            access_credential: &[u8; 32],
+            cursor: Option<&str>,
+        ) -> Result<EnvelopePage, BackendError> {
+            self.inner
+                .fetch_recovery_envelopes(group, recovery_device_id, access_credential, cursor)
+                .await
+        }
+        async fn ack_envelopes(
+            &self,
+            group: &GroupId,
+            recipient: &DeviceId,
+            ids: &[String],
+        ) -> Result<(), BackendError> {
+            self.inner.ack_envelopes(group, recipient, ids).await
+        }
+        async fn deliver_envelope(
+            &self,
+            group: &GroupId,
+            recipient: &DeviceId,
+            epoch: u32,
+            envelope_cbor: Vec<u8>,
+        ) -> Result<(), BackendError> {
+            self.inner
+                .deliver_envelope(group, recipient, epoch, envelope_cbor)
+                .await
+        }
+        async fn stage_epoch(
+            &self,
+            group: &GroupId,
+            staged: StagedEpochBundle,
+        ) -> Result<StageToken, BackendError> {
+            self.inner.stage_epoch(group, staged).await
+        }
+        async fn stage_epoch_group(
+            &self,
+            group: &GroupId,
+            staged: EpochStagedGroupDto,
+        ) -> Result<StageToken, BackendError> {
+            self.stage_calls.fetch_add(1, Ordering::SeqCst);
+            if self
+                .force_stage_unauthorized_once
+                .swap(false, Ordering::SeqCst)
+            {
+                return Err(BackendError::Unauthorized(
+                    "e2ee_staging_unauthorized".to_string(),
+                ));
+            }
+            if self.fail_stage_network_once.swap(false, Ordering::SeqCst) {
+                return Err(BackendError::Network(
+                    "simulated transient staging failure".to_string(),
+                ));
+            }
+            if self.enforce_tag7_rotation_required {
+                let page = self.inner.fetch_ledger_events(group, 0, 1024).await?;
+                let raw_events: Vec<&[u8]> = page
+                    .events
+                    .iter()
+                    .map(|e| e.signed_event_cbor.as_slice())
+                    .collect();
+                let last = raw_events
+                    .last()
+                    .ok_or_else(|| BackendError::Protocol("empty ledger".to_string()))?;
+                let tip = LedgerTip {
+                    head: hash_record_bytes(last, &ProtocolProfile::LODY_V1)
+                        .map_err(|e| BackendError::Protocol(e.to_string()))?,
+                    length: raw_events.len() as u64,
+                };
+                let view = CoreLedgerVerifier::default()
+                    .verify_ledger(*group, &raw_events, tip, &ProtocolProfile::LODY_V1)
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                let rec = hex::decode(&staged.record_hex)
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                let parsed = parse_epoch_publication_record(&rec)
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                if matches!(
+                    parsed.operation,
+                    EpochPublicationOperation::PublishEpoch { .. }
+                ) && !view.inspect_state().rotation_required
+                {
+                    return Err(BackendError::Unauthorized(
+                        "e2ee_staging_unauthorized".to_string(),
+                    ));
+                }
+            }
+            self.inner.stage_epoch_group(group, staged).await
+        }
+        async fn commit_staged_epoch(
+            &self,
+            group: &GroupId,
+            stage_token: &StageToken,
+            signed_commit_event_cbor: Vec<u8>,
+        ) -> Result<AppendLedgerReceipt, BackendError> {
+            self.inner
+                .commit_staged_epoch(group, stage_token, signed_commit_event_cbor)
+                .await
+        }
+        async fn abort_staged_epoch(
+            &self,
+            group: &GroupId,
+            stage_token: &StageToken,
+        ) -> Result<(), BackendError> {
+            self.inner.abort_staged_epoch(group, stage_token).await
+        }
+        async fn vault_put_entry(
+            &self,
+            vault_id: &str,
+            entry: RecoveryVaultCiphertextDto,
+        ) -> Result<(), BackendError> {
+            self.inner.vault_put_entry(vault_id, entry).await
+        }
+        async fn vault_read_entry(
+            &self,
+            vault_id: &str,
+            entry_id: &str,
+        ) -> Result<Option<RecoveryVaultCiphertextDto>, BackendError> {
+            self.inner.vault_read_entry(vault_id, entry_id).await
+        }
+        async fn vault_read_index(
+            &self,
+            vault_id: &str,
+        ) -> Result<Option<RecoveryVaultCiphertextDto>, BackendError> {
+            self.inner.vault_read_index(vault_id).await
+        }
+        async fn vault_cas_index(
+            &self,
+            vault_id: &str,
+            expected: Option<RecoveryVaultIndexVersionDto>,
+            next: RecoveryVaultCiphertextDto,
+            referenced_entry_ids: Vec<String>,
+        ) -> Result<RecoveryVaultCasOutcome, BackendError> {
+            self.inner
+                .vault_cas_index(vault_id, expected, next, referenced_entry_ids)
+                .await
+        }
+        async fn vault_delete_entry(
+            &self,
+            vault_id: &str,
+            entry_id: &str,
+            expected_index: RecoveryVaultIndexVersionDto,
+        ) -> Result<(), BackendError> {
+            self.inner
+                .vault_delete_entry(vault_id, entry_id, expected_index)
+                .await
+        }
+    }
+
+    fn test_profile() -> ServerProfile {
+        ServerProfile {
+            server_id: ServerId::official_cloud(),
+            server_origin: "https://api.lody.ai".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-rotate-staging".to_string(),
+                control_api_url: "https://api.lody.ai/api".to_string(),
+                auth_issuer_url: "https://api.lody.ai".to_string(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        }
+    }
+
+    fn make_engine(
+        backend: Arc<StrictStagingBackend>,
+        store: Arc<MemE2eeStore>,
+    ) -> (LoroE2eeRuntimeEngine, tokio::task::JoinHandle<()>) {
+        let (wire, srv) = spawn_test_repo_client(None);
+        let kek = Arc::new(TestKek::default());
+        let engine = LoroE2eeRuntimeEngine::new(
+            wire,
+            Arc::new(TestControlBackend(test_profile())),
+            Arc::new(TestBridge(kek)),
+            store,
+            Arc::new(VirtualClock::new(1_760_000_000_000)),
+        )
+        .with_blind_backend(backend);
+        (engine, srv)
+    }
+
+    async fn admit_synthetic_member(
+        owner: &LoroE2eeRuntimeEngine,
+        ws: &WorkspaceId,
+        gid: GroupId,
+        member_id: [u8; 16],
+        user_id: [u8; 32],
+        req_id: [u8; 16],
+        seed_byte: u8,
+    ) -> NodeDeviceSecrets {
+        let secrets = NodeDeviceSecrets {
+            transport_seed: [seed_byte; 32],
+            encryption_seed: [seed_byte.wrapping_add(1); 32],
+            signature_seed: [seed_byte.wrapping_add(2); 32],
+        };
+        let proto = ProtocolProfile::LODY_V1;
+        let ident = secrets.derive_identity(&proto).expect("derive identity");
+        let kb = KeyBundle::from_parts(
+            &ident.control_public_key,
+            &ident.signing_public_key,
+            &ident.encryption_public_key,
+            &ident.transport_public_key,
+        )
+        .expect("key bundle");
+        let (evidence, _) = sign_member_evidence_with_rnd(
+            &secrets.signature_seed,
+            &MemberEvidenceFields {
+                genesis: gid,
+                request_id: req_id,
+                user_id,
+                key_bundle: kb.clone(),
+                expires_at: None,
+            },
+            &[seed_byte.wrapping_add(3); 32],
+            &proto,
+        )
+        .expect("sign evidence");
+        let kb_cbor = custody::encode_key_bundle_cbor(&kb).expect("encode key bundle");
+        drop(
+            owner
+                .execute_e2ee_command(
+                    ws,
+                    "admit_member",
+                    json!({
+                        "membershipId": hex::encode(member_id),
+                        "userId": hex::encode(user_id),
+                        "requestId": hex::encode(req_id),
+                        "keyBundleCborB64": BASE64_STANDARD.encode(kb_cbor),
+                        "evidenceCborB64": BASE64_STANDARD.encode(evidence),
+                    }),
+                )
+                .await
+                .expect("admit member"),
+        );
+        secrets
+    }
+
+    async fn append_plain_remove_member(
+        owner: &LoroE2eeRuntimeEngine,
+        cloud: &SimControlCloud,
+        ws: &WorkspaceId,
+        gid: GroupId,
+        target_member: [u8; 16],
+    ) {
+        let page = cloud
+            .fetch_ledger_events(&gid, 0, 1024)
+            .await
+            .expect("ledger");
+        let last = page.events.last().expect("non-empty ledger");
+        let head = hash_record_bytes(&last.signed_event_cbor, &ProtocolProfile::LODY_V1)
+            .expect("hash head");
+        let unsealed = owner
+            .unseal_workspace_custody(ws)
+            .await
+            .expect("unseal owner");
+        let (rec, _) = sign_ordinary_record_with_rng(
+            &unsealed.signature_seed(),
+            &unsealed.device_id,
+            &head,
+            &Operation::RemoveMember {
+                membership_id: target_member,
+            },
+            &mut OsCryptoRng,
+            &ProtocolProfile::LODY_V1,
+        )
+        .expect("sign RemoveMember");
+        let _receipt = cloud
+            .append_ledger_event(&gid, last.seq, rec)
+            .await
+            .expect("append RemoveMember");
+    }
+
+    async fn seal_vault_exclusive(
+        engine: &LoroE2eeRuntimeEngine,
+        cloud: &SimControlCloud,
+        ws: &WorkspaceId,
+        gid: GroupId,
+    ) {
+        let page = cloud
+            .fetch_ledger_events(&gid, 0, 1)
+            .await
+            .expect("genesis");
+        let genesis_b64 = BASE64_STANDARD.encode(&page.events[0].signed_event_cbor);
+        let ClientReply::Json { data: created, .. } = engine
+            .execute_e2ee_command(ws, "vault_create", json!({ "kind": "file" }))
+            .await
+            .expect("vault_create must not be wedged")
+        else {
+            panic!("expected json");
+        };
+        drop(
+            engine
+                .execute_e2ee_command(
+                    ws,
+                    "vault_unlock",
+                    json!({
+                        "vaultId": created["vaultId"],
+                        "recoveryFileB64": created["recoveryFileB64"],
+                        "sealGroup": true,
+                        "genesisRecordB64": genesis_b64,
+                    }),
+                )
+                .await
+                .expect("vault_unlock sealGroup must not be wedged"),
+        );
+    }
+
+    #[tokio::test]
+    async fn s5_manage_action_rotate_epoch_matches_staging_contract_and_checks_role() {
+        let cloud = Arc::new(SimControlCloud::default());
+        let strict = Arc::new(StrictStagingBackend::new(Arc::clone(&cloud)));
+        let store = Arc::new(MemE2eeStore::new());
+        let (owner, owner_srv) = make_engine(Arc::clone(&strict), Arc::clone(&store));
+        let ws = WorkspaceId("ws-s5-rotate".to_string());
+
+        let created = owner
+            .handle_create_group(
+                &ws,
+                &json!({
+                    "userId": "user-owner",
+                    "membershipId": hex::encode([0x10u8; 16]),
+                }),
+            )
+            .await
+            .expect("create group");
+        let gid = decode_hex_32(created["genesisHash"].as_str().unwrap(), "gid").unwrap();
+        let scope = CustodyScope {
+            server_id: ServerId::official_cloud().as_str().to_string(),
+            group_id: gid,
+        };
+
+        let not_req = owner
+            .handle_s5_rpc(
+                "e2eeManageAction",
+                json!({ "workspaceId": ws.0, "action": "rotate_epoch" }),
+            )
+            .await
+            .expect("not_required should succeed without staging");
+        assert_eq!(not_req["ok"], true);
+        assert_eq!(not_req["epoch"], 0);
+        assert_eq!(not_req["status"], "not_required");
+        assert_eq!(strict.stage_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            store
+                .load(&scope)
+                .await
+                .unwrap()
+                .unwrap()
+                .safety_flags
+                .staged_candidates
+                .is_empty()
+        );
+        seal_vault_exclusive(&owner, &cloud, &ws, gid).await;
+
+        let member_mid = [0x20u8; 16];
+        let member_uid = [0x21u8; 32];
+        let member_secrets =
+            admit_synthetic_member(&owner, &ws, gid, member_mid, member_uid, [0x22u8; 16], 0x41)
+                .await;
+
+        let member_store = Arc::new(MemE2eeStore::new());
+        let (member_engine, member_srv) =
+            make_engine(Arc::clone(&strict), Arc::clone(&member_store));
+        member_engine
+            .verify_and_pin_mode(
+                &ws,
+                &WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: hex::encode(gid),
+                },
+            )
+            .expect("pin member ws");
+        let dek = Zeroizing::new([0x61u8; 32]);
+        let mut rng = OsCryptoRng;
+        let (member_ident, enc_dev) = seal_device_secrets(
+            &dek,
+            &gid,
+            NodeDeviceKind::Personal,
+            &member_secrets,
+            &ProtocolProfile::LODY_V1,
+            &mut rng,
+        )
+        .expect("seal member device");
+        let key_id = scoped_kek_key_id(DEFAULT_KEK_ID, &scope);
+        let kek_aad = loro_e2ee::custody_kek_aad(&scope, &member_ident.device_id).expect("aad");
+        let wrapped_dek = member_engine
+            .kek_adapter(&ws, "lody-host-kek")
+            .wrap_kek(&key_id, &kek_aad, &dek)
+            .await
+            .expect("wrap member dek");
+        let member_container = CustodyContainer {
+            version: 1,
+            wiped: false,
+            key_id,
+            wrapped_dek,
+            device_id: member_ident.device_id,
+            member_id: member_mid,
+            user_id: member_uid,
+            encrypted_device_blob: enc_dev,
+            installed_epochs: Vec::new(),
+            encrypted_credential_blob: None,
+        };
+        let _saved = member_store
+            .save_atomic(
+                &scope,
+                None,
+                &GroupLocalState {
+                    rev: 1,
+                    upgrade_required: false,
+                    custody_blob: member_container.encode().expect("encode"),
+                    ledger_checkpoint_cbor: Vec::new(),
+                    member_id: Some(hex::encode(member_mid)),
+                    safety_flags: Default::default(),
+                },
+            )
+            .await
+            .expect("save member custody");
+        drop(
+            member_engine
+                .execute_e2ee_command(&ws, "unlock", json!({}))
+                .await
+                .expect("unlock member"),
+        );
+        let member_err = member_engine
+            .handle_s5_rpc(
+                "e2eeManageAction",
+                json!({ "workspaceId": ws.0, "action": "rotate_epoch" }),
+            )
+            .await
+            .expect_err("non-manager member must be denied rotate_epoch");
+        assert_eq!(member_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(member_err.message, "e2ee_management_unauthorized");
+        assert_eq!(strict.stage_calls.load(Ordering::SeqCst), 0);
+
+        append_plain_remove_member(&owner, &cloud, &ws, gid, member_mid).await;
+        let rotated = owner
+            .handle_s5_rpc(
+                "e2eeManageAction",
+                json!({ "workspaceId": ws.0, "action": "rotate_epoch" }),
+            )
+            .await
+            .expect("rotate_epoch when rotationRequired=true");
+        assert_eq!(rotated["ok"], true);
+        assert_eq!(rotated["epoch"], 1);
+        assert_eq!(rotated["status"], "rotated");
+        assert_eq!(strict.stage_calls.load(Ordering::SeqCst), 1);
+
+        let rt = owner
+            .resolve_runtime_for_command(&ws, Some(gid))
+            .await
+            .expect("owner rt");
+        assert!(!rt.sync_ledger().await.expect("sync").rotation_required);
+
+        let repeat = owner
+            .handle_s5_rpc(
+                "e2eeManageAction",
+                json!({ "workspaceId": ws.0, "action": "rotate_epoch" }),
+            )
+            .await
+            .expect("repeat rotate_epoch after rotation");
+        assert_eq!(repeat["ok"], true);
+        assert_eq!(repeat["epoch"], 1);
+        assert_eq!(repeat["status"], "not_required");
+        assert_eq!(strict.stage_calls.load(Ordering::SeqCst), 1);
+
+        member_srv.abort();
+        owner_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn definitive_staging_unauthorized_clears_unstaged_candidate_without_wedging_exclusive_ops()
+     {
+        let cloud = Arc::new(SimControlCloud::default());
+        let strict = Arc::new(StrictStagingBackend::new(Arc::clone(&cloud)));
+        let store = Arc::new(MemE2eeStore::new());
+        let (owner, srv) = make_engine(Arc::clone(&strict), Arc::clone(&store));
+        let ws = WorkspaceId("ws-unauth-cleanup".to_string());
+
+        let created = owner
+            .handle_create_group(
+                &ws,
+                &json!({
+                    "userId": "user-owner",
+                    "membershipId": hex::encode([0x30u8; 16]),
+                }),
+            )
+            .await
+            .expect("create group");
+        let gid = decode_hex_32(created["genesisHash"].as_str().unwrap(), "gid").unwrap();
+        let scope = CustodyScope {
+            server_id: ServerId::official_cloud().as_str().to_string(),
+            group_id: gid,
+        };
+
+        // (a) Direct low-level rotate_epoch while rotationRequired=false hits e2ee_staging_unauthorized;
+        // candidate must be cleared from both store and runtime so exclusive ops stay usable.
+        let err = owner
+            .execute_e2ee_command(&ws, "rotate_epoch", json!({ "kind": "publish_epoch" }))
+            .await
+            .expect_err("strict staging must reject tag-7 publishEpoch");
+        assert_eq!(err.kind, PortErrorKind::Unauthorized);
+        assert!(err.message.contains("e2ee_staging_unauthorized"));
+        assert!(
+            store
+                .load(&scope)
+                .await
+                .unwrap()
+                .unwrap()
+                .safety_flags
+                .staged_candidates
+                .is_empty()
+        );
+        seal_vault_exclusive(&owner, &cloud, &ws, gid).await;
+        drop(
+            owner
+                .execute_e2ee_command(&ws, "rewrap_kek", json!({ "newKeyId": "kek-after-reject" }))
+                .await
+                .expect("rewrap_kek must not be wedged"),
+        );
+
+        // (b) Transient Network failure during staging preserves the candidate and retries exact bytes.
+        let member1 = [0x31u8; 16];
+        let _ = admit_synthetic_member(&owner, &ws, gid, member1, [0x32u8; 32], [0x33u8; 16], 0x51)
+            .await;
+        append_plain_remove_member(&owner, &cloud, &ws, gid, member1).await;
+
+        strict.fail_stage_network_once.store(true, Ordering::SeqCst);
+        let net_err = owner
+            .handle_s5_rpc(
+                "e2eeManageAction",
+                json!({ "workspaceId": ws.0, "action": "rotate_epoch" }),
+            )
+            .await
+            .expect_err("transient network failure must propagate");
+        assert!(
+            net_err.disposition.is_retryable(),
+            "expected retryable err: {net_err:?}"
+        );
+        let pending = store
+            .load(&scope)
+            .await
+            .unwrap()
+            .unwrap()
+            .safety_flags
+            .staged_candidates;
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].stage_token.is_none());
+        let saved_record_hash = pending[0].record_hash;
+
+        let resumed = owner
+            .handle_s5_rpc(
+                "e2eeManageAction",
+                json!({ "workspaceId": ws.0, "action": "rotate_epoch" }),
+            )
+            .await
+            .expect("retry resumes exact candidate");
+        assert_eq!(resumed["status"], "rotated");
+        assert_eq!(resumed["epoch"], 1);
+        let rt = owner
+            .resolve_runtime_for_command(&ws, Some(gid))
+            .await
+            .expect("owner rt");
+        let page = cloud
+            .fetch_ledger_events(&gid, 0, 1024)
+            .await
+            .expect("ledger");
+        assert!(page.events.iter().any(|e| {
+            hash_record_bytes(&e.signed_event_cbor, &ProtocolProfile::LODY_V1)
+                == Ok(saved_record_hash)
+        }));
+        assert!(!rt.sync_ledger().await.expect("sync").rotation_required);
+
+        // (c) Definitive e2ee_staging_unauthorized during resume_pending_rotations clears the
+        // pre-existing unstaged candidate and leaves subsequent exclusive ops unwedged.
+        let member2 = [0x34u8; 16];
+        let _ = admit_synthetic_member(&owner, &ws, gid, member2, [0x35u8; 32], [0x36u8; 16], 0x71)
+            .await;
+        append_plain_remove_member(&owner, &cloud, &ws, gid, member2).await;
+
+        strict.fail_stage_network_once.store(true, Ordering::SeqCst);
+        let _ = owner
+            .handle_s5_rpc(
+                "e2eeManageAction",
+                json!({ "workspaceId": ws.0, "action": "rotate_epoch" }),
+            )
+            .await
+            .expect_err("transient network failure leaves candidate");
+        assert_eq!(
+            store
+                .load(&scope)
+                .await
+                .unwrap()
+                .unwrap()
+                .safety_flags
+                .staged_candidates
+                .len(),
+            1
+        );
+
+        strict
+            .force_stage_unauthorized_once
+            .store(true, Ordering::SeqCst);
+        let resume_err = owner
+            .execute_e2ee_command(&ws, "resume_pending_rotations", json!({}))
+            .await
+            .expect_err("resume must propagate definitive unauthorized");
+        assert_eq!(resume_err.kind, PortErrorKind::Unauthorized);
+        assert!(resume_err.message.contains("e2ee_staging_unauthorized"));
+        assert!(
+            store
+                .load(&scope)
+                .await
+                .unwrap()
+                .unwrap()
+                .safety_flags
+                .staged_candidates
+                .is_empty()
+        );
+        drop(
+            owner
+                .execute_e2ee_command(
+                    &ws,
+                    "rewrap_kek",
+                    json!({ "newKeyId": "kek-after-resume-reject" }),
+                )
+                .await
+                .expect("rewrap_kek after resume rejection must succeed"),
+        );
+
+        srv.abort();
+    }
+}

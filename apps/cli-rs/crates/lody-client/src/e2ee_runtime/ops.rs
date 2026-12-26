@@ -53,7 +53,7 @@ use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::{
 use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
     MemberEvidenceFields, decode_member_evidence, sign_member_evidence_with_rnd,
 };
-use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{KeyBundle, Role, UserId};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{DeviceKind, KeyBundle, Role, UserId};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{LedgerView, MembershipId, hash_record_bytes};
 use loro_e2ee::loro_e2ee_core::protocol::pairing::{
     DeviceCredentialBinding, MemberOfferBodyV2, MemberOfferMode, sign_device_credential_binding,
@@ -2650,9 +2650,46 @@ async fn s5_manage_action(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
             )
         }
         E2eeManageActionKind::RotateEpoch => {
-            let (epoch, _state) = engine
-                .rotate_epoch_typed(&ws, loro_e2ee::RotationKind::PublishEpoch)
-                .await?;
+            let rt = engine.resolve_runtime_for_command(&ws, None).await?;
+            let completed = Box::pin(engine.run_resume_pending_rotations(&rt))
+                .await
+                .map_err(|e| engine.finish_runtime_err(&ws, e))?;
+            let snap = rt
+                .sync_ledger()
+                .await
+                .map_err(|e| engine.finish_runtime_err(&ws, e))?;
+            let own_dev = rt.device_id().await.and_then(|did| snap.devices.get(&did));
+            let may_rotate = own_dev.is_some_and(|d| d.kind == DeviceKind::Personal)
+                && own_dev
+                    .and_then(|d| snap.members.get(&d.membership_id))
+                    .is_some_and(|m| matches!(m.role, Role::Owner | Role::Admin));
+            if !may_rotate {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_management_unauthorized",
+                ));
+            }
+            if !snap.rotation_required {
+                let _state = engine.refresh_and_emit_status(&ws).await?;
+                return encode_s5(
+                    "e2eeManageAction",
+                    E2eeManageActionResult {
+                        ok: true,
+                        epoch: Some(i64::from(snap.epoch)),
+                        status: if completed.is_empty() {
+                            "not_required"
+                        } else {
+                            "rotated"
+                        }
+                        .to_string(),
+                    },
+                );
+            }
+            let epoch =
+                Box::pin(engine.run_rotate_epoch(&rt, loro_e2ee::RotationKind::PublishEpoch))
+                    .await
+                    .map_err(|e| engine.finish_runtime_err(&ws, e))?;
+            let _state = engine.refresh_and_emit_status(&ws).await?;
             encode_s5(
                 "e2eeManageAction",
                 E2eeManageActionResult {
