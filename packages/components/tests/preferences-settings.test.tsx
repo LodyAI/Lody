@@ -18,6 +18,7 @@ import {
   botModeBetaEnabledAtom,
   developerModeEnabledAtom,
   hiddenSidebarNavItemsAtom,
+  localFileLinkModifierActionAtom,
 } from '../src/atoms/settings';
 import { ForceDesktopLayoutProvider, ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import { initI18n } from '../src/i18n';
@@ -360,6 +361,76 @@ describe('Preferences page', () => {
     expect(mobilePrsSwitch.getAttribute('aria-checked')).toBe('true');
     await act(async () => mobilePrsSwitch.click());
     expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['today', 'bot', 'prs']);
+  });
+
+  it('shows and persists the desktop local file link modifier preference per platform and hides it on Web', async () => {
+    // Non-Electron (Web) hides the desktop-only preference row.
+    await render(<GeneralSettingsComponent />);
+    expect(container!.querySelector('#local-file-link-modifier-action-select')).toBeNull();
+    expect(text()).not.toContain('Local file links');
+
+    await act(async () => root?.unmount());
+    container?.remove();
+
+    // macOS Electron normalizes invalid stored values to default-app and persists changes.
+    window.localStorage.setItem('lody-local-file-link-modifier-action', JSON.stringify('invalid'));
+    vi.stubGlobal('__LODY_ELECTRON__', true);
+    vi.stubGlobal('__LODY_PLATFORM__', { os: 'darwin' });
+    const macStore = createStore();
+    await render(<GeneralSettingsComponent />, false, localPlatform, macStore);
+
+    expect(text()).toContain('Local file links (⌘+Click)');
+    const trigger = container!.querySelector<HTMLButtonElement>(
+      '#local-file-link-modifier-action-select'
+    )!;
+    expect(trigger.textContent).toContain('System default app');
+    expect(macStore.get(localFileLinkModifierActionAtom)).toBe('default-app');
+
+    const pointerClick = async (element: HTMLElement) => {
+      const init = { bubbles: true, cancelable: true, button: 0, detail: 1 };
+      await act(async () => {
+        element.dispatchEvent(new MouseEvent('pointerdown', init));
+        element.dispatchEvent(new MouseEvent('mousedown', init));
+        element.focus();
+        element.dispatchEvent(new MouseEvent('pointerup', init));
+        element.dispatchEvent(new MouseEvent('mouseup', init));
+        element.click();
+        await Promise.resolve();
+      });
+    };
+
+    const chooseOption = async (label: string) => {
+      await pointerClick(trigger);
+      const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((node) =>
+        node.textContent?.includes(label)
+      );
+      if (!option) throw new Error(`Missing option: ${label}`);
+      await pointerClick(option);
+    };
+
+    await chooseOption('Selected editor');
+    expect(trigger.textContent).toContain('Selected editor');
+    expect(macStore.get(localFileLinkModifierActionAtom)).toBe('editor');
+    expect(window.localStorage.getItem('lody-local-file-link-modifier-action')).toBe('"editor"');
+
+    await chooseOption('Built-in preview');
+    expect(trigger.textContent).toContain('Built-in preview');
+    expect(macStore.get(localFileLinkModifierActionAtom)).toBe('built-in');
+    expect(window.localStorage.getItem('lody-local-file-link-modifier-action')).toBe('"built-in"');
+
+    // Windows Electron shows Ctrl+Click label and restores the persisted preference.
+    await act(async () => root?.unmount());
+    container?.remove();
+    vi.stubGlobal('__LODY_PLATFORM__', { os: 'win32' });
+    const winStore = createStore();
+    await render(<GeneralSettingsComponent />, false, localPlatform, winStore);
+
+    expect(text()).toContain('Local file links (Ctrl+Click)');
+    const winTrigger = container!.querySelector<HTMLButtonElement>(
+      '#local-file-link-modifier-action-select'
+    )!;
+    expect(winTrigger.textContent).toContain('Built-in preview');
+    expect(winStore.get(localFileLinkModifierActionAtom)).toBe('built-in');
   });
 
   it('displays the build-time Lody version instead of the Electron runtime version and reveals Runtime diagnostics in Developer mode', async () => {

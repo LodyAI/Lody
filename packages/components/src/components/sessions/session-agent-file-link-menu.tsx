@@ -18,7 +18,10 @@ import {
 import { checkV3MultiRootSessionPaths, CodeCollabV3ContextClient } from '@/lib/code-collab-v3';
 import { describeCodeCollabError, warnCodeCollab } from '@/lib/code-collab-debug';
 import { AgentFileLinkContextMenuItemsContext } from '../ai-gui/markdown-renderer';
-import { AgentFileLinkIndexContext } from '../ai-gui/agent-file-link-context';
+import {
+  AgentFileLinkIndexContext,
+  AgentFileLinkModifierClickContext,
+} from '../ai-gui/agent-file-link-context';
 
 function FileLinkIndexSource({
   session,
@@ -83,7 +86,9 @@ export function SessionAgentFileLinkMenuProvider({
   readonly isVisible?: boolean;
   readonly children: ReactNode;
 }) {
-  const { buildMarkdownLinkMenuItems } = useSessionFileActions({ session });
+  const { buildMarkdownLinkMenuItems, handleMarkdownLinkModifierClick } = useSessionFileActions({
+    session,
+  });
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const machineId = session.machineId as MachineId | undefined;
   const sessionId = session.id as SessionId;
@@ -296,12 +301,14 @@ export function SessionAgentFileLinkMenuProvider({
 
   return (
     <AgentFileLinkContextMenuItemsContext.Provider value={buildMarkdownLinkMenuItems}>
-      <AgentFileLinkIndexContext.Provider value={index}>
-        {children}
-        {shouldMountLegacyFlockSource ? (
-          <FileLinkIndexSource session={session} workspaceId={workspaceId} index={index} />
-        ) : null}
-      </AgentFileLinkIndexContext.Provider>
+      <AgentFileLinkModifierClickContext.Provider value={handleMarkdownLinkModifierClick}>
+        <AgentFileLinkIndexContext.Provider value={index}>
+          {children}
+          {shouldMountLegacyFlockSource ? (
+            <FileLinkIndexSource session={session} workspaceId={workspaceId} index={index} />
+          ) : null}
+        </AgentFileLinkIndexContext.Provider>
+      </AgentFileLinkModifierClickContext.Provider>
     </AgentFileLinkContextMenuItemsContext.Provider>
   );
 }

@@ -3,7 +3,7 @@ import { CodeCollabSessionFileProvider } from '../src/lib/code-collab-session-fi
 
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { atom, Provider } from 'jotai';
+import { atom, createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 let localMachineId: string | null = 'machine-local';
@@ -66,6 +66,7 @@ import type {
 import { createFakeSessionFileProvider } from '../src/lib/session-file-provider';
 import { toast } from '../src/lib/toast';
 import type { SessionMeta } from '@lody/shared';
+import { localFileLinkModifierActionAtom } from '../src/atoms/settings';
 import { MarkdownRenderer } from '../src/components/ai-gui/markdown-renderer';
 import { SessionAgentFileLinkMenuProvider } from '../src/components/sessions/session-agent-file-link-menu';
 import { initI18n } from '../src/i18n';
@@ -120,6 +121,7 @@ describe('SessionAgentFileLinkMenuProvider', () => {
     document.querySelectorAll('[role="menu"]').forEach((node) => node.remove());
     delete (window as { __LODY_ELECTRON__?: boolean }).__LODY_ELECTRON__;
     delete (window as { __LODY_PLATFORM__?: { os: string } }).__LODY_PLATFORM__;
+    window.localStorage.clear();
   });
 
   const openContextMenu = async (region: HTMLElement) => {
@@ -313,5 +315,229 @@ describe('SessionAgentFileLinkMenuProvider', () => {
     await act(async () => finish([file('src/a.ts')]));
     expect(container?.querySelector('button[title]')).toBeNull();
     expect(container?.querySelector('code')?.textContent).toBe('src/a.ts');
+  });
+
+  it('keeps plain left-click in preview while Cmd+Click opens local file:/// links on macOS Electron', async () => {
+    const store = createStore();
+    const onAgentFileLinkClick = vi.fn();
+    const href = 'file:///Users/dev/project/report.pdf';
+    await act(async () => {
+      root?.render(
+        createElement(
+          Provider,
+          { store },
+          createElement(
+            SessionAgentFileLinkMenuProvider,
+            { session: ROOT_SESSION },
+            createElement(MarkdownRenderer, {
+              text: `[report.pdf](${href})`,
+              onAgentFileLinkClick,
+            })
+          )
+        )
+      );
+      await Promise.resolve();
+    });
+
+    const link = container?.querySelector<HTMLButtonElement>(`button[title="${href}"]`);
+    if (!link) throw new Error('file:/// link did not render');
+
+    // Plain left-click keeps opening Lody's built-in preview.
+    await act(async () => {
+      link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    });
+    expect(onAgentFileLinkClick).toHaveBeenCalledTimes(1);
+    expect(onAgentFileLinkClick).toHaveBeenLastCalledWith(href);
+    expect(openLocalPath).not.toHaveBeenCalled();
+    expect(launchLocalPath).not.toHaveBeenCalled();
+
+    // Cmd+Click opens in system default app by default without opening preview.
+    await act(async () => {
+      link.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, metaKey: true })
+      );
+      await Promise.resolve();
+    });
+    expect(openLocalPath).toHaveBeenCalledTimes(1);
+    expect(openLocalPath).toHaveBeenLastCalledWith('/Users/dev/project/report.pdf');
+    expect(onAgentFileLinkClick).toHaveBeenCalledTimes(1);
+
+    // Ctrl+Click and extra-modifier combos on macOS do not trigger external open.
+    for (const init of [
+      { ctrlKey: true },
+      { metaKey: true, shiftKey: true },
+      { metaKey: true, altKey: true },
+      { metaKey: true, ctrlKey: true },
+    ]) {
+      await act(async () => {
+        link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init }));
+        await Promise.resolve();
+      });
+    }
+    expect(openLocalPath).toHaveBeenCalledTimes(1);
+    expect(launchLocalPath).not.toHaveBeenCalled();
+    expect(onAgentFileLinkClick).toHaveBeenCalledTimes(5);
+  });
+
+  it.each([
+    {
+      os: 'win32',
+      href: 'file:///C:/Users/dev/report.pdf',
+      expectedPath: 'C:/Users/dev/report.pdf',
+    },
+    {
+      os: 'linux',
+      href: 'file:///home/dev/report.pdf',
+      expectedPath: '/home/dev/report.pdf',
+    },
+  ])(
+    'uses Ctrl+Click on $os Electron and honors default-app, editor, and built-in preferences',
+    async ({ os, href, expectedPath }) => {
+      (window as { __LODY_PLATFORM__?: { os: string } }).__LODY_PLATFORM__ = { os };
+      const store = createStore();
+      const onAgentFileLinkClick = vi.fn();
+      await act(async () => {
+        root?.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(
+              SessionAgentFileLinkMenuProvider,
+              { session: ROOT_SESSION },
+              createElement(MarkdownRenderer, {
+                text: `[report.pdf](${href})`,
+                onAgentFileLinkClick,
+              })
+            )
+          )
+        );
+        await Promise.resolve();
+      });
+
+      const link = container?.querySelector<HTMLButtonElement>(`button[title="${href}"]`);
+      if (!link) throw new Error('file:/// link did not render');
+
+      await act(async () => {
+        link.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true })
+        );
+        await Promise.resolve();
+      });
+      expect(openLocalPath).toHaveBeenCalledTimes(1);
+      expect(openLocalPath).toHaveBeenLastCalledWith(expectedPath);
+      expect(onAgentFileLinkClick).not.toHaveBeenCalled();
+
+      // Meta+Click and Shift/Alt combos do not trigger external open on Windows/Linux.
+      for (const init of [
+        { metaKey: true },
+        { ctrlKey: true, shiftKey: true },
+        { ctrlKey: true, altKey: true },
+      ]) {
+        await act(async () => {
+          link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init }));
+          await Promise.resolve();
+        });
+      }
+      expect(openLocalPath).toHaveBeenCalledTimes(1);
+      expect(launchLocalPath).not.toHaveBeenCalled();
+      expect(onAgentFileLinkClick).toHaveBeenCalledTimes(3);
+
+      // Selected editor preference invokes path launcher instead of default app or preview.
+      await act(async () => {
+        store.set(localFileLinkModifierActionAtom, 'editor');
+      });
+      await act(async () => {
+        link.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true })
+        );
+        await Promise.resolve();
+      });
+      expect(launchLocalPath).toHaveBeenCalledTimes(1);
+      expect(launchLocalPath).toHaveBeenLastCalledWith(
+        expect.objectContaining({ targetPath: expectedPath })
+      );
+      expect(openLocalPath).toHaveBeenCalledTimes(1);
+      expect(onAgentFileLinkClick).toHaveBeenCalledTimes(3);
+
+      // Built-in preview preference disables external open on Ctrl+Click.
+      await act(async () => {
+        store.set(localFileLinkModifierActionAtom, 'built-in');
+      });
+      await act(async () => {
+        link.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true })
+        );
+        await Promise.resolve();
+      });
+      expect(openLocalPath).toHaveBeenCalledTimes(1);
+      expect(launchLocalPath).toHaveBeenCalledTimes(1);
+      expect(onAgentFileLinkClick).toHaveBeenCalledTimes(4);
+    }
+  );
+
+  it('never opens externally on modifier-click for remote sessions or non-Electron hosts', async () => {
+    const href = 'file:///Users/dev/project/report.pdf';
+    const onRemoteClick = vi.fn();
+    await act(async () => {
+      root?.render(
+        createElement(
+          Provider,
+          null,
+          createElement(
+            SessionAgentFileLinkMenuProvider,
+            { session: SIDE_SESSION },
+            createElement(MarkdownRenderer, {
+              text: `[report.pdf](${href})`,
+              onAgentFileLinkClick: onRemoteClick,
+            })
+          )
+        )
+      );
+      await Promise.resolve();
+    });
+    const remoteLink = container?.querySelector<HTMLButtonElement>(`button[title="${href}"]`);
+    if (!remoteLink) throw new Error('Remote link did not render');
+    await act(async () => {
+      remoteLink.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, metaKey: true })
+      );
+      await Promise.resolve();
+    });
+    expect(onRemoteClick).toHaveBeenCalledWith(href);
+    expect(openLocalPath).not.toHaveBeenCalled();
+    expect(launchLocalPath).not.toHaveBeenCalled();
+
+    // Non-Electron (Web/mobile) host never opens externally even for matching machineId.
+    (window as { __LODY_ELECTRON__?: boolean }).__LODY_ELECTRON__ = false;
+    const onWebClick = vi.fn();
+    await act(async () => {
+      root?.render(
+        createElement(
+          Provider,
+          null,
+          createElement(
+            SessionAgentFileLinkMenuProvider,
+            { session: ROOT_SESSION },
+            createElement(MarkdownRenderer, {
+              text: `[report.pdf](${href})`,
+              onAgentFileLinkClick: onWebClick,
+            })
+          )
+        )
+      );
+      await Promise.resolve();
+    });
+    const webLink = container?.querySelector<HTMLButtonElement>(`button[title="${href}"]`);
+    if (!webLink) throw new Error('Web link did not render');
+    await act(async () => {
+      webLink.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, metaKey: true })
+      );
+      await Promise.resolve();
+    });
+    expect(onWebClick).toHaveBeenCalledWith(href);
+    expect(openLocalPath).not.toHaveBeenCalled();
+    expect(launchLocalPath).not.toHaveBeenCalled();
   });
 });

@@ -12,6 +12,7 @@ import {
   botModeFeatureEnabledAtom,
   electronSuppressMobilePushWhenFocusedAtom,
   hiddenSidebarNavItemsAtom,
+  localFileLinkModifierActionAtom,
   mobileKeyboardActionAtom,
   prLinkOpenDestinationAtom,
   prRemoteImagesEnabledAtom,
@@ -20,6 +21,7 @@ import {
   setSidebarNavItemVisibility,
   steerForceInterruptAtom,
   type CustomizableSidebarNavItem,
+  type LocalFileLinkModifierAction,
   type PrLinkOpenDestination,
 } from '@/atoms';
 import { useAtom, useAtomValue } from 'jotai';
@@ -137,6 +139,7 @@ function DesktopGeneralSettings() {
   const steerForceInterruptHelperId = `${preferenceId}-steer-force-interrupt-helper`;
   const prImagesLabelId = `${preferenceId}-pr-images-label`;
   const prImagesHelperId = `${preferenceId}-pr-images-helper`;
+  const localFileLinkModifierLabelId = `${preferenceId}-local-file-link-modifier-label`;
   const notificationLabelId = `${preferenceId}-notification-label`;
   const notificationHelperId = `${preferenceId}-notification-helper`;
   const sidebarBotLabelId = `${preferenceId}-sidebar-bot-label`;
@@ -164,6 +167,9 @@ function DesktopGeneralSettings() {
   const [queuedMessageBehavior, setQueuedMessageBehavior] = useAtom(queuedMessageBehaviorAtom);
   const [steerForceInterrupt, setSteerForceInterrupt] = useAtom(steerForceInterruptAtom);
   const [prLinkOpenDestination, setPrLinkOpenDestination] = useAtom(prLinkOpenDestinationAtom);
+  const [localFileLinkModifierAction, setLocalFileLinkModifierAction] = useAtom(
+    localFileLinkModifierActionAtom
+  );
   const [prImagesEnabled, setPrImagesEnabled] = useAtom(prRemoteImagesEnabledAtom);
   const [preventSleepEnabled, setPreventSleepEnabled] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -196,6 +202,23 @@ function DesktopGeneralSettings() {
       {
         value: 'browser' satisfies PrLinkOpenDestination,
         label: t('settings.general.prLinkDestination.browser', 'Default browser'),
+      },
+    ],
+    [t]
+  );
+  const localFileLinkModifierOptions = useMemo(
+    () => [
+      {
+        value: 'default-app' satisfies LocalFileLinkModifierAction,
+        label: t('settings.general.localFileLinkModifier.defaultApp', 'System default app'),
+      },
+      {
+        value: 'editor' satisfies LocalFileLinkModifierAction,
+        label: t('settings.general.localFileLinkModifier.editor', 'Selected editor'),
+      },
+      {
+        value: 'built-in' satisfies LocalFileLinkModifierAction,
+        label: t('settings.general.localFileLinkModifier.builtIn', 'Built-in preview'),
       },
     ],
     [t]
@@ -392,6 +415,59 @@ function DesktopGeneralSettings() {
               </Select.Content>
             </Select.Root>
           </CompactRow>
+          {isElectron ? (
+            <CompactRow
+              labelId={localFileLinkModifierLabelId}
+              label={
+                electronPlatform === 'darwin'
+                  ? t(
+                      'settings.general.localFileLinkModifier.labelMac',
+                      'Local file links (⌘+Click)'
+                    )
+                  : t(
+                      'settings.general.localFileLinkModifier.labelOther',
+                      'Local file links (Ctrl+Click)'
+                    )
+              }
+              info={
+                electronPlatform === 'darwin'
+                  ? t(
+                      'settings.general.localFileLinkModifier.helperMac',
+                      'Action when you ⌘+Click a local file link on this computer. Plain click opens the built-in preview.'
+                    )
+                  : t(
+                      'settings.general.localFileLinkModifier.helperOther',
+                      'Action when you Ctrl+Click a local file link on this computer. Plain click opens the built-in preview.'
+                    )
+              }
+            >
+              <Select.Root
+                items={localFileLinkModifierOptions}
+                value={localFileLinkModifierAction}
+                onValueChange={(value) => {
+                  if (value === 'default-app' || value === 'editor' || value === 'built-in') {
+                    setLocalFileLinkModifierAction(value);
+                  }
+                }}
+              >
+                <div {...stylex.props(styles.select)}>
+                  <Select.Trigger
+                    id="local-file-link-modifier-action-select"
+                    aria-labelledby={localFileLinkModifierLabelId}
+                  >
+                    <Select.Value />
+                  </Select.Trigger>
+                </div>
+                <Select.Content>
+                  {localFileLinkModifierOptions.map((option) => (
+                    <Select.Item key={option.value} value={option.value}>
+                      {option.label}
+                    </Select.Item>
+                  ))}
+                </Select.Content>
+              </Select.Root>
+            </CompactRow>
+          ) : null}
           <ConversationSearchSettingRow />
           <CompactRow
             labelId={notificationLabelId}

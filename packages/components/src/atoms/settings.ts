@@ -38,6 +38,34 @@ export const prLinkOpenDestinationAtom = atom(
   }
 );
 
+export const LOCAL_FILE_LINK_MODIFIER_ACTION_VALUES = [
+  'default-app',
+  'editor',
+  'built-in',
+] as const;
+export type LocalFileLinkModifierAction = (typeof LOCAL_FILE_LINK_MODIFIER_ACTION_VALUES)[number];
+
+export function normalizeLocalFileLinkModifierAction(value: unknown): LocalFileLinkModifierAction {
+  if (value === 'editor' || value === 'built-in') return value;
+  return 'default-app';
+}
+
+const localFileLinkModifierActionStorageAtom = atomWithStorage<unknown>(
+  'lody-local-file-link-modifier-action',
+  'default-app',
+  undefined,
+  { getOnInit: true }
+);
+
+/** Desktop app: action when Cmd/Ctrl-clicking a local file link in an agent reply. */
+export const localFileLinkModifierActionAtom = atom(
+  (get): LocalFileLinkModifierAction =>
+    normalizeLocalFileLinkModifierAction(get(localFileLinkModifierActionStorageAtom)),
+  (_get, set, nextValue: LocalFileLinkModifierAction) => {
+    set(localFileLinkModifierActionStorageAtom, normalizeLocalFileLinkModifierAction(nextValue));
+  }
+);
+
 export const languageAtom = atomWithStorage<SupportedLanguage>('lody-language', 'en');
 
 export const DEFAULT_CONVERSATION_FONT_SIZE = 14;

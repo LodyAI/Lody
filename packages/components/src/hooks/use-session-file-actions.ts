@@ -13,6 +13,7 @@ import { toast } from '@/lib/toast';
 import { useTranslation } from 'react-i18next';
 import { type CodeCollabContentUnavailableReason, type SessionMeta } from '@lody/shared';
 import { localHomeDirAtom, localMachineIdAtom } from '@/atoms/local-probe';
+import { localFileLinkModifierActionAtom } from '@/atoms/settings';
 import { useSessionWorkspacePath } from '@/hooks/use-session-workspace-path';
 import { usePostHog } from '@/lib/posthog-context';
 import { useWindowClipboard } from '@/lib/popup-window-context';
@@ -25,11 +26,13 @@ import type {
   FileWorkspaceOpenResult,
 } from '@/lib/file-workspace-provider';
 import {
+  isLocalFileLinkModifierClick,
   normalizeSessionFileActionPlatform,
   resolveOpenFileLabel,
   resolveOpenFileTarget,
   resolveRevealFileLabel,
   resolveSessionFileActionAvailability,
+  type LocalFileLinkModifierClickEvent,
   type SessionFileErrorActions,
 } from '@/lib/session-file-actions';
 import { isAbsoluteFilePath, resolveLocalWorkspaceFilePath } from '@/lib/session-local-file-path';
@@ -108,7 +111,11 @@ type SessionFileAnalyticsAction =
   | 'download'
   | 'native_share'
   | 'copy_path';
-type SessionFileAnalyticsSource = 'file_fallback' | 'md_link_context_menu' | 'file_menu';
+type SessionFileAnalyticsSource =
+  | 'file_fallback'
+  | 'md_link_context_menu'
+  | 'md_link_modifier_click'
+  | 'file_menu';
 
 export type SessionFileActions = {
   readonly workspacePath: string | null;
@@ -133,6 +140,15 @@ export type SessionFileActions = {
     href: string,
     copyPath?: string
   ) => readonly MarkdownAgentFileLinkMenuItem[];
+  /**
+   * Handles Cmd/Ctrl-click on a Markdown file link when the user is on the
+   * owning local Electron machine and has an external modifier action enabled.
+   * Returns true when handled externally so the caller skips built-in preview.
+   */
+  readonly handleMarkdownLinkModifierClick: (
+    href: string,
+    event: LocalFileLinkModifierClickEvent
+  ) => boolean;
   /**
    * The same actions as a menu, for the file tree's context menu and the side
    * panel's ⋯ menu. Stable across renders so a memoized tree row can take it.
@@ -192,6 +208,7 @@ export function useSessionFileActions({
   );
   const localMachineId = useAtomValue(localMachineIdAtom);
   const localHomeDir = useAtomValue(localHomeDirAtom);
+  const localFileLinkModifierAction = useAtomValue(localFileLinkModifierActionAtom);
   const isElectronRenderer = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
   const isLocalMachine = Boolean(localMachineId) && session?.machineId === localMachineId;
   const platform = normalizeSessionFileActionPlatform(
@@ -767,6 +784,46 @@ export function useSessionFileActions({
     ]
   );
 
+  const handleMarkdownLinkModifierClick = useCallback(
+    (href: string, event: LocalFileLinkModifierClickEvent): boolean => {
+      if (
+        !isLocalFileLinkModifierClick(event, {
+          isElectron: isElectronRenderer,
+          platform,
+        })
+      ) {
+        return false;
+      }
+      if (localFileLinkModifierAction === 'built-in') return false;
+      const filePath = resolveDirectMarkdownFileOpenTarget(href)?.filePath;
+      // The exact same local-host gate protects every path handed to Electron.
+      if (!filePath || !localHost || !resolveHostPath(filePath)) return false;
+
+      if (localFileLinkModifierAction === 'editor') {
+        const editorLauncher = availableEditorLaunchers?.selected ?? selectedEditorLauncher;
+        if (!editorLauncher) return false;
+        trackFileAction('open_in_editor', 'md_link_modifier_click', filePath);
+        runEditorAction(editorLauncher, filePath);
+        return true;
+      }
+
+      trackFileAction('open_external', 'md_link_modifier_click', filePath);
+      localHost.openInDefaultApp(filePath);
+      return true;
+    },
+    [
+      availableEditorLaunchers,
+      isElectronRenderer,
+      localFileLinkModifierAction,
+      localHost,
+      platform,
+      resolveHostPath,
+      runEditorAction,
+      selectedEditorLauncher,
+      trackFileAction,
+    ]
+  );
+
   const menuItems = useMemo<readonly SessionFileMenuItem[]>(() => {
     if (!session) return [];
     const items: SessionFileMenuItem[] = [
@@ -848,6 +905,7 @@ export function useSessionFileActions({
     download,
     buildErrorActions,
     buildMarkdownLinkMenuItems,
+    handleMarkdownLinkModifierClick,
     menuItems,
   };
 }

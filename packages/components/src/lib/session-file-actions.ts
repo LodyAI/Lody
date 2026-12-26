@@ -22,6 +22,36 @@ export function normalizeSessionFileActionPlatform(
   return 'unknown';
 }
 
+export type LocalFileLinkModifierClickEvent = {
+  readonly metaKey: boolean;
+  readonly ctrlKey: boolean;
+  readonly shiftKey: boolean;
+  readonly altKey: boolean;
+  readonly button: number;
+};
+
+/**
+ * Primary modifier-click for local file links in Electron:
+ * Cmd+Click on macOS, Ctrl+Click on Windows and Linux. Extra modifiers
+ * (Shift/Alt or the other platform modifier) and non-Electron surfaces stay
+ * out of this path.
+ */
+export function isLocalFileLinkModifierClick(
+  event: LocalFileLinkModifierClickEvent,
+  options: {
+    readonly isElectron: boolean;
+    readonly platform: SessionFileActionPlatform;
+  }
+): boolean {
+  if (!options.isElectron) return false;
+  if (event.button !== 0 || event.shiftKey || event.altKey) return false;
+  if (options.platform === 'darwin') return event.metaKey && !event.ctrlKey;
+  if (options.platform === 'win32' || options.platform === 'linux') {
+    return event.ctrlKey && !event.metaKey;
+  }
+  return false;
+}
+
 /** The file manager has a name on macOS and Windows; elsewhere it does not. */
 export function resolveRevealFileLabel(
   platform: SessionFileActionPlatform,

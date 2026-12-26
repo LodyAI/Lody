@@ -61,7 +61,11 @@ import { MonochromeFileIcon } from '@/components/icons/file-icons';
 import { useOwnerDocument, useWindowClipboard } from '@/lib/popup-window-context';
 import { openExternalUrl } from '@/lib/native-browser';
 import { toast } from '@/lib/toast';
-import { AgentFileLinkIndexContext, useAgentFileLinkMatch } from './agent-file-link-context';
+import {
+  AgentFileLinkIndexContext,
+  AgentFileLinkModifierClickContext,
+  useAgentFileLinkMatch,
+} from './agent-file-link-context';
 import { isAbsoluteFilePath } from '@/lib/session-local-file-path';
 import {
   isMarkdownAgentFileHref,
@@ -164,6 +168,8 @@ const MarkdownInsideLinkContext = createContext(false);
 export const AgentFileLinkContextMenuItemsContext = createContext<
   ((href: string, copyPath?: string) => readonly MarkdownAgentFileLinkMenuItem[]) | undefined
 >(undefined);
+
+export { AgentFileLinkModifierClickContext };
 
 type MarkdownCodeProps = ComponentPropsWithoutRef<'code'> & {
   node?: unknown;
@@ -1707,6 +1713,8 @@ const AgentFileLink = ({
   ) => readonly MarkdownAgentFileLinkMenuItem[];
 }) => {
   const { writeTextToClipboard } = useWindowClipboard();
+  const readonly = useContext(SessionReadonlyContext);
+  const onModifierClick = useContext(AgentFileLinkModifierClickContext);
   const [didCopy, setDidCopy] = useState(false);
   useEffect(() => {
     if (!didCopy) return undefined;
@@ -1718,18 +1726,26 @@ const AgentFileLink = ({
   const contextMenuItems = getContextMenuItems?.(href, copyPath) ?? [];
   const { t } = useTranslation();
 
-  const handleClick = useCallback(async () => {
-    if (onFilePathClick) {
-      onFilePathClick(href);
-      return;
-    }
+  const handleClick = useCallback(
+    async (event: React.MouseEvent<HTMLButtonElement>) => {
+      if (readonly === null && onModifierClick?.(href, event)) {
+        event.preventDefault();
+        return;
+      }
 
-    const ok = await writeTextToClipboard(copyPath);
-    if (!ok) return;
+      if (onFilePathClick) {
+        onFilePathClick(href);
+        return;
+      }
 
-    setDidCopy(true);
-    toast.success(t('sessions.fileViewer.pathCopied', 'File path copied'));
-  }, [writeTextToClipboard, copyPath, href, onFilePathClick, t]);
+      const ok = await writeTextToClipboard(copyPath);
+      if (!ok) return;
+
+      setDidCopy(true);
+      toast.success(t('sessions.fileViewer.pathCopied', 'File path copied'));
+    },
+    [writeTextToClipboard, copyPath, href, onFilePathClick, onModifierClick, readonly, t]
+  );
 
   const link = fileCard ? (
     <SessionFileCardLayout
@@ -1738,16 +1754,16 @@ const AgentFileLink = ({
       subtitle={hasOpenAction ? openAgentFileLabel : copyAgentFileLabel}
       actionIcon={hasOpenAction ? null : didCopy ? <Check /> : <Copy />}
       isInteractive
-      onClick={() => {
-        void handleClick();
+      onClick={(event) => {
+        void handleClick(event);
       }}
     />
   ) : (
     <button
       type="button"
       {...{ [MARKDOWN_DOM.agentFileLinkAttr]: '' }}
-      onClick={() => {
-        void handleClick();
+      onClick={(event) => {
+        void handleClick(event);
       }}
       title={href}
       aria-label={`${hasOpenAction ? openAgentFileLabel : copyAgentFileLabel}: ${href}`}
