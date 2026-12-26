@@ -91,6 +91,7 @@ export const operationInboxLegacy = (options: {
     inputEnded: (w: string, s: string, id: string) => Effect.runSync(queries.inputEnded(w, s, id)),
     inputCanceled: (w: string, s: string, id: string) =>
       Effect.runSync(queries.inputCanceled(w, s, id)),
+    isPaused: (w: string, s: string) => Effect.runSync(queries.isPaused(w, s)),
     inputKind: (s: InboxScope, id: string) => Effect.runSync(queries.inputKind(s, id)),
     acceptedAutomationInput: (s: InboxScope, id: string) =>
       Effect.runSync(queries.acceptedAutomationInput(s, id)),

@@ -738,6 +738,15 @@ export class InboxSqlite {
       .get(workspaceId, sessionId, inputId) as { canceled: number } | undefined;
     return row?.canceled === 1;
   }
+  isPaused(workspaceId: string, sessionId: string): boolean {
+    return (
+      this.db
+        .prepare(
+          'SELECT 1 FROM inbox_sessions WHERE workspace_id=? AND session_id=? AND paused=1 LIMIT 1'
+        )
+        .get(workspaceId, sessionId) !== undefined
+    );
+  }
   canSubmit(scope: InboxScope, executionId: string, owner: string): boolean {
     const current = this.state(scope);
     return (
