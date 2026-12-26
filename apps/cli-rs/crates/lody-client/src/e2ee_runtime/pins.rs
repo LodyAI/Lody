@@ -159,17 +159,23 @@ impl super::LoroE2eeRuntimeEngine {
         if self.workspace_security_mode(workspace_id) != WorkspaceSecurityMode::Unknown {
             return Ok(());
         }
-        let reply = self
-            .require_cloud_rpc()?
+        let (expected_server_id, cloud_rpc) = {
+            let backend = self.control_backend.read();
+            let server_id = backend.profile().server_id.clone();
+            let rpc = self.require_cloud_rpc()?;
+            (server_id, rpc)
+        };
+        let reply = cloud_rpc
             .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesDescribe {
                 workspace_id: workspace_id.0.clone(),
             })
             .await?;
-        self.commit_verified_pin(VerifiedPinProof::from_backend_workspace_describe(
+        let proof = VerifiedPinProof::from_backend_workspace_describe(
             workspace_id.clone(),
             &WorkspaceSecurityMode::Plaintext,
             &reply,
-        )?)
+        )?;
+        self.commit_verified_pin_for_server(&expected_server_id, proof)
     }
 }
 
@@ -245,6 +251,13 @@ impl WorkspaceModePins {
             .read()
             .as_ref()
             .and_then(|p| p.parent().map(Path::to_path_buf))
+    }
+
+    /// Clears in-memory pin cache and store binding without modifying files on disk.
+    pub(super) fn clear_in_memory(&self) {
+        self.pins.write().clear();
+        *self.isolation.write() = PinIsolationState::default();
+        *self.pin_store_path.write() = None;
     }
 
     /// Returns the number of valid pinned workspaces loaded in memory.

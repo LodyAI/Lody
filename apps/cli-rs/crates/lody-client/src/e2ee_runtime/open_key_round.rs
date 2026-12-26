@@ -438,7 +438,7 @@ impl LoroE2eeRuntimeEngine {
         else {
             return;
         };
-        let Some(cloud) = self.cloud_rpc.as_ref().map(Arc::clone) else {
+        let Some(cloud) = self.cloud_rpc() else {
             return;
         };
 
@@ -478,7 +478,7 @@ impl LoroE2eeRuntimeEngine {
             account_id: account_id.to_owned(),
             workspace_id: workspace_id.clone(),
             server_id: self
-                .control_backend
+                .control_backend()
                 .profile()
                 .server_id
                 .as_str()

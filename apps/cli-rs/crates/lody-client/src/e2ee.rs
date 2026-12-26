@@ -1,8 +1,9 @@
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
+use crate::e2ee_runtime::BlindE2eeBackendFactory;
 use crate::port::{ClientReply, E2eeState};
 use crate::rooms::{LODY_E2EE_STREAMS_BUCKET_ID, LODY_STREAMS_BUCKET_ID};
 use async_trait::async_trait;
-use lody_core::GenesisHash;
+use lody_core::{GenesisHash, LodyControlBackend};
 use lody_mobile_projection::{E2eeStateEvent, E2eeWorkspaceStateKind};
 use lody_ports::{
     PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode, is_local_workspace_id,
@@ -300,6 +301,15 @@ pub trait ClientE2eeEngine: Send + Sync {
     /// Best-effort teardown scrubbing in-memory E2EE keys, host keyring entries, and
     /// at-rest keys when a client runtime stops. Continues across all workspaces.
     async fn clear_runtime_secrets(&self) {}
+
+    /// Replaces profile-scoped control/E2EE transports when switching server profiles.
+    fn replace_profile_backends(
+        &self,
+        _control_backend: Arc<dyn LodyControlBackend>,
+        _cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
+        _blind_backend_factory: Option<BlindE2eeBackendFactory>,
+    ) {
+    }
 
     /// Mint a scoped grant without exposing the device credential to RepoClient.
     async fn content_grant(

@@ -37,13 +37,61 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
+struct SwappableRemoteMachineRpc {
+    inner: RwLock<Option<Arc<dyn lody_client::RemoteMachineRpcPort>>>,
+}
+
+impl SwappableRemoteMachineRpc {
+    fn new() -> Self {
+        Self {
+            inner: RwLock::new(None),
+        }
+    }
+
+    fn set(&self, rpc: Option<Arc<dyn lody_client::RemoteMachineRpcPort>>) {
+        *self.inner.write() = rpc;
+    }
+
+    fn is_configured(&self) -> bool {
+        self.inner.read().is_some()
+    }
+}
+
+#[async_trait]
+impl lody_client::RemoteMachineRpcPort for SwappableRemoteMachineRpc {
+    async fn send_feature_rpc(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &lody_ports::MachineId,
+        request_id: &str,
+        method: &str,
+        params: serde_json::Value,
+        e2ee_intent: Option<String>,
+    ) -> PortResult<lody_client::RemoteFeatureRpcReply> {
+        let rpc = self
+            .inner
+            .read()
+            .clone()
+            .ok_or_else(|| PortError::capability_unavailable("e2eeRemoteMachineRpc"))?;
+        rpc.send_feature_rpc(
+            workspace_id,
+            machine_id,
+            request_id,
+            method,
+            params,
+            e2ee_intent,
+        )
+        .await
+    }
+}
+
 /// Remote [`ClientHostBridge`], [`KekCustodyPort`], and [`PasskeyAssertionPort`]
 /// backed by reverse JSON-RPC requests to the active `DesktopHost` connection.
 pub struct RemoteDesktopHostBridge {
     coordinator: Arc<DesktopHostCoordinator>,
     default_target_origin: RwLock<Option<String>>,
     rpc_streams_http: RwLock<Option<Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>>>,
-    remote_machine_rpc: std::sync::OnceLock<Arc<dyn lody_client::RemoteMachineRpcPort>>,
+    remote_machine_rpc: SwappableRemoteMachineRpc,
 }
 
 impl RemoteDesktopHostBridge {
@@ -53,21 +101,21 @@ impl RemoteDesktopHostBridge {
             coordinator,
             default_target_origin: RwLock::new(None),
             rpc_streams_http: RwLock::new(None),
-            remote_machine_rpc: std::sync::OnceLock::new(),
+            remote_machine_rpc: SwappableRemoteMachineRpc::new(),
         }
     }
 
-    /// Attaches the profile-configured HTTP client for Durable Streams JSON RPCs.
+    /// Attaches, replaces, or clears the profile-configured HTTP client for Durable Streams JSON RPCs.
     pub fn set_rpc_streams_http(
         &self,
-        http: Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>,
+        http: Option<Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>>,
     ) {
-        *self.rpc_streams_http.write() = Some(http);
+        *self.rpc_streams_http.write() = http;
     }
 
-    /// Attaches the remote machine RPC port backed by `StreamsRemoteMachineRpc`.
-    pub fn set_remote_machine_rpc(&self, rpc: Arc<dyn lody_client::RemoteMachineRpcPort>) {
-        drop(self.remote_machine_rpc.set(rpc));
+    /// Attaches, replaces, or clears the remote machine RPC port backed by `StreamsRemoteMachineRpc`.
+    pub fn set_remote_machine_rpc(&self, rpc: Option<Arc<dyn lody_client::RemoteMachineRpcPort>>) {
+        self.remote_machine_rpc.set(rpc);
     }
 
     /// Sets the default canonical origin attached to `host/auth-token` requests that do not pass
@@ -597,7 +645,9 @@ impl ClientHostBridge for RemoteDesktopHostBridge {
     }
 
     fn remote_machine_rpc(&self) -> Option<&dyn lody_client::RemoteMachineRpcPort> {
-        self.remote_machine_rpc.get().map(Arc::as_ref)
+        self.remote_machine_rpc
+            .is_configured()
+            .then_some(&self.remote_machine_rpc as &dyn lody_client::RemoteMachineRpcPort)
     }
 }
 
@@ -962,6 +1012,7 @@ pub struct DefaultHostControlPort {
     base_data_dir: PathBuf,
     client_port: Arc<dyn LodyClientPort>,
     host_bridge: Option<Arc<dyn ClientHostBridge>>,
+    default_network: BackendNetworkPolicy,
     state: Mutex<HostControlState>,
     transition_lock: tokio::sync::Mutex<()>,
 }
@@ -988,6 +1039,7 @@ impl DefaultHostControlPort {
             base_data_dir,
             client_port,
             host_bridge: None,
+            default_network: BackendNetworkPolicy::default(),
             state: Mutex::new(HostControlState {
                 profile: None,
                 running: false,
@@ -1017,6 +1069,11 @@ impl DefaultHostControlPort {
         self
     }
 
+    pub(crate) fn with_network_policy(mut self, network: BackendNetworkPolicy) -> Self {
+        self.default_network = network;
+        self
+    }
+
     async fn resolve_account_key(&self, profile: &ServerProfile) -> Option<ActiveAccountKey> {
         if !profile.supports(lody_ports::PlatformCapability::CloudSync) {
             return Some(ActiveAccountKey::Local);
@@ -1024,21 +1081,7 @@ impl DefaultHostControlPort {
         let Some(bridge) = &self.host_bridge else {
             return Some(ActiveAccountKey::Local);
         };
-        let target_origin = profile
-            .discovery
-            .site_origin
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| {
-                let s = profile.discovery.auth_issuer_url.trim();
-                (!s.is_empty()).then(|| s.to_string())
-            })
-            .or_else(|| {
-                let s = profile.discovery.control_api_url.trim();
-                (!s.is_empty()).then(|| s.to_string())
-            });
+        let target_origin = profile.auth_target_origin();
         match bridge
             .current_account_identity(&profile.server_id, target_origin.as_deref())
             .await
@@ -1053,7 +1096,7 @@ impl DefaultHostControlPort {
             return ServerProfile::from_discovery_json(
                 origin,
                 raw_json,
-                BackendNetworkPolicy::default(),
+                self.default_network.clone(),
             );
         }
         let server_id = ServerId::new(&params.server_id)?;
@@ -1082,7 +1125,7 @@ impl DefaultHostControlPort {
             server_id,
             server_origin: origin,
             discovery,
-            network: BackendNetworkPolicy::default(),
+            network: self.default_network.clone(),
         })
     }
 }
@@ -1277,6 +1320,12 @@ pub trait AgentRunnerPort: Send + Sync {
         &self,
         params: PreviewEndpointRevokeParams,
     ) -> PortResult<PreviewEndpointRevokeResult>;
+    #[cfg(test)]
+    async fn resolve_active_runner_user_id_for_test(&self) -> PortResult<lody_ports::UserId> {
+        Err(PortError::capability_unavailable(
+            "resolve_active_runner_user_id_for_test",
+        ))
+    }
 }
 
 /// Default [`AgentRunnerPort`] stub validating loopback preview hosts, path traversal,

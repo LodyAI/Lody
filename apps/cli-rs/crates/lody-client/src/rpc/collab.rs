@@ -1166,8 +1166,8 @@ pub(super) async fn handle_session_sharing(
         })
         .and_then(|r| r.value.as_ref().and_then(Value::as_str))
         .map(ToOwned::to_owned);
-    let sharing_port = runtime
-        .control_backend()
+    let backend = runtime.control_backend();
+    let sharing_port = backend
         .session_sharing()
         .ok_or_else(|| PortError::capability_unavailable("session_sharing"))?;
 

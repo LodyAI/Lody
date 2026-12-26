@@ -1161,7 +1161,7 @@ impl LoroE2eeRuntimeEngine {
                 .has_content_remote(workspace_id)
                 .then(|| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
             VerifiedNamespaceEncryption::Plaintext => self
-                .control_backend
+                .control_backend()
                 .profile()
                 .typed_streams_sync_url()?
                 .map(|_| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
@@ -1208,7 +1208,7 @@ impl LoroE2eeRuntimeEngine {
 
     fn ensure_v2_peer_supported(&self, payload: &Value) -> PortResult<()> {
         if !self
-            .control_backend
+            .control_backend()
             .profile()
             .discovery
             .capabilities
@@ -1381,7 +1381,7 @@ impl LoroE2eeRuntimeEngine {
 
         if let Some(block) = resolve_agent_block(
             is_owner,
-            self.control_backend
+            self.control_backend()
                 .profile()
                 .discovery
                 .capabilities

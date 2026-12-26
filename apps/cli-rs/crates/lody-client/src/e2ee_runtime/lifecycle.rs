@@ -71,7 +71,7 @@ fn build_runtime_config(
     writer: &str,
 ) -> E2eeRuntimeConfig {
     let server_id = engine
-        .control_backend
+        .control_backend()
         .profile()
         .server_id
         .as_str()
