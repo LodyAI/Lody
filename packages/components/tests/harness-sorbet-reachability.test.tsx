@@ -518,6 +518,156 @@ describe('an unreadable machine store', () => {
     expect(loggedOut).toEqual(['anthropic']);
   });
 
+  it('exposes credentialsFetching and modelsFetching while store queries are in flight', async () => {
+    getDefaultStore().set(localMachineIdAtom, machineId);
+    const credsDeferred = Promise.withResolvers<unknown>();
+    const modelsDeferred = Promise.withResolvers<unknown>();
+    getDefaultStore().set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      requestLocalSorbetCredentials: async (
+        id: string,
+        request: { method: string; params?: { configId?: string } }
+      ) => {
+        if (request.method === 'sorbet/credentials-list' && request.params?.configId) {
+          return credsDeferred.promise;
+        }
+        return runtime.requestLocalSorbetCredentials(id, request);
+      },
+      requestLocalSorbetProviders: async (id: string, request: { method: string }) => {
+        if (request.method === 'sorbet/models-list') {
+          return modelsDeferred.promise;
+        }
+        return runtime.requestLocalSorbetProviders(id, request);
+      },
+    } as never);
+
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <SorbetBridge>
+            <SorbetProbe out={observed} />
+            <span>surface</span>
+          </SorbetBridge>
+        </QueryClientProvider>
+      );
+    });
+    for (let turn = 0; turn < 10 && !observed.state?.credentialsFetching; turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    expect(observed.state?.credentialsFetching).toBe(true);
+    expect(observed.state?.modelsFetching).toBe(true);
+
+    await act(async () => {
+      credsDeferred.resolve({
+        type: 'sorbet/credentials-list',
+        credentials: [{ providerId: 'openai-codex', type: 'oauth' }],
+      });
+      await credsDeferred.promise;
+      for (let turn = 0; turn < 10 && observed.state?.credentialsFetching; turn += 1) {
+        await Promise.resolve();
+      }
+    });
+
+    expect(observed.state?.status).toBe('ready');
+    expect(observed.state?.credentialsFetching).toBe(false);
+    expect(observed.state?.modelsFetching).toBe(true);
+
+    await act(async () => {
+      modelsDeferred.resolve({ type: 'sorbet/models-list', models: [] });
+      await modelsDeferred.promise;
+      for (let turn = 0; turn < 10 && observed.state?.modelsFetching; turn += 1) {
+        await Promise.resolve();
+      }
+    });
+
+    expect(observed.state?.modelsFetching).toBe(false);
+  });
+
+  it('keeps disconnect pending until the post-logout store re-read settles on success and failure', async () => {
+    getDefaultStore().set(localMachineIdAtom, machineId);
+    let logoutAttempt = 0;
+    let credentialsRereadDeferred: ReturnType<typeof Promise.withResolvers<unknown>> | null = null;
+    getDefaultStore().set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      requestLocalSorbetCredentials: async (
+        id: string,
+        request: { method: string; params?: { configId?: string; providerId?: string } }
+      ) => {
+        if (request.method === 'sorbet/credentials-logout') {
+          logoutAttempt += 1;
+          credentialsRereadDeferred = Promise.withResolvers<unknown>();
+          if (logoutAttempt === 2) {
+            throw new Error('logout boom');
+          }
+          return { type: 'sorbet/credentials-logout' };
+        }
+        if (
+          request.method === 'sorbet/credentials-list' &&
+          request.params?.configId &&
+          credentialsRereadDeferred
+        ) {
+          return credentialsRereadDeferred.promise;
+        }
+        return runtime.requestLocalSorbetCredentials(id, request);
+      },
+    } as never);
+
+    await render(
+      <SorbetBridge>
+        <SorbetProbe out={observed} />
+        <span>surface</span>
+      </SorbetBridge>
+    );
+
+    // Success case: stays pending until the post-logout credentials re-read finishes.
+    let settled = false;
+    let successPromise!: Promise<void>;
+    await act(async () => {
+      successPromise = observed.actions!.disconnect('anthropic').finally(() => {
+        settled = true;
+      });
+      for (let turn = 0; turn < 10; turn += 1) {
+        await Promise.resolve();
+      }
+    });
+    expect(settled).toBe(false);
+    await act(async () => {
+      credentialsRereadDeferred?.resolve({ type: 'sorbet/credentials-list', credentials: [] });
+      await successPromise;
+    });
+    expect(settled).toBe(true);
+
+    // Failure case: waits for reconciliation re-read, then rethrows the original logout error.
+    let caught: unknown = null;
+    let failureSettled = false;
+    let failurePromise!: Promise<void>;
+    await act(async () => {
+      failurePromise = observed
+        .actions!.disconnect('anthropic')
+        .catch((error: unknown) => {
+          caught = error;
+        })
+        .finally(() => {
+          failureSettled = true;
+        });
+      for (let turn = 0; turn < 10; turn += 1) {
+        await Promise.resolve();
+      }
+    });
+    expect(failureSettled).toBe(false);
+    await act(async () => {
+      credentialsRereadDeferred?.resolve({ type: 'sorbet/credentials-list', credentials: [] });
+      await failurePromise;
+    });
+    expect(failureSettled).toBe(true);
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toBe('logout boom');
+  });
+
   it('does not ask for a provider before a model list it could not read', async () => {
     await render(
       <SorbetBridge>
@@ -1865,7 +2015,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     expect(observed.state?.authenticationStatus).toBe('ready');
     expect(container.textContent).toContain('Anthropic');
     expect(container.textContent).toContain('Acme Gateway');
-    expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+    expect(container.querySelector('[role="status"][aria-busy="true"]')).toBeNull();
 
     releaseCatalog?.();
   });
@@ -2027,7 +2177,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
 
     expect(observed.state?.status).toBe('ready');
     expect(container.contains(gatewayRowBefore!)).toBe(true);
-    expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+    expect(container.querySelector('[role="status"][aria-busy="true"]')).toBeNull();
 
     await act(async () => {
       releaseRefresh();

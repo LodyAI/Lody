@@ -672,6 +672,8 @@ describe('AcpAuthenticationAuthorizationView', () => {
       );
       expect(action?.disabled).toBe(false);
       await act(async () => action?.click());
+      expect(action?.getAttribute('aria-busy')).toBe('true');
+      expect(action?.querySelector('[data-slot="spinner"]')).not.toBeNull();
       expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain(
         'Add sorbet API key'
       );

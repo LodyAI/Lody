@@ -927,10 +927,15 @@ function ProviderRow({
     : providerSubtitle(provider, t);
   const displayName =
     provider.name.trim() || t('lodyAgentConnections.unnamedProvider', 'Unnamed provider');
+  const rowSyncing = state.credentialsFetching || (Boolean(credential) && state.modelsFetching);
+  const showRowSpinner = rowSyncing && !(pending && confirmDisconnect);
 
   return (
     <div {...stylex.props(ruled && parts.listRuled)}>
-      <div {...stylex.props(parts.prov, (credential || isOverridden) && parts.provConnected)}>
+      <div
+        aria-busy={rowSyncing || pending || undefined}
+        {...stylex.props(parts.prov, (credential || isOverridden) && parts.provConnected)}
+      >
         <div {...stylex.props(parts.provLead)}>
           <ProviderMark provider={provider} />
           <div {...stylex.props(parts.provText)}>
@@ -959,6 +964,11 @@ function ProviderRow({
               {isOverridden ? (
                 <span {...stylex.props(parts.tag)}>
                   {t('harness.providers.customGatewayBadge', 'Custom gateway')}
+                </span>
+              ) : null}
+              {showRowSpinner ? (
+                <span {...stylex.props(parts.provSpinner)}>
+                  <Spinner size={12} />
                 </span>
               ) : null}
             </div>

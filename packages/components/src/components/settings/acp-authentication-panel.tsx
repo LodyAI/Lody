@@ -1270,11 +1270,13 @@ export function AcpAuthenticationPanel({
           size="small"
           variant={actionVariant}
           disabled={waiting || !authArgs || !interactiveProtocolSupported || !canSelectAuthMethod}
+          aria-busy={waiting || undefined}
           onClick={() => {
             setActionOpen(true);
             void startAuthenticationFromPersistedConfig(actionMethodId);
           }}
         >
+          {waiting ? <Spinner size="small" label={null} /> : null}
           {actionLabel}
         </Button>
       ) : methodRows ? (

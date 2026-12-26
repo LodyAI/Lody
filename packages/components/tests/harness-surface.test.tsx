@@ -72,6 +72,7 @@ const machine = vi.hoisted(() => ({
     action: 'set' | 'reset';
   }>,
   localScans: 0,
+  disconnectGate: null as null | (() => Promise<void>),
 }));
 const mockSorbet = vi.hoisted(() => {
   const listeners = new Set<() => void>();
@@ -86,6 +87,8 @@ const mockSorbet = vi.hoisted(() => {
     configurableEndpoints: [],
     localProbeResults: [],
     localProbeScanning: false,
+    credentialsFetching: false,
+    modelsFetching: false,
   });
   const initialHost = (): Omit<SorbetHostSettingsState, 'update' | 'retry'> => ({
     settings: null,
@@ -149,7 +152,9 @@ const mockSorbet = vi.hoisted(() => {
 
 vi.mock('../src/components/harness/sorbet', () => {
   const actions = {
-    disconnect: async () => {},
+    disconnect: async () => {
+      if (machine.disconnectGate) await machine.disconnectGate();
+    },
     createEndpoint: async (endpoint: Record<string, unknown>) => {
       machine.createdEndpoints.push(endpoint);
       return 'created-endpoint-1';
@@ -1110,6 +1115,104 @@ describe('harness providers page: custom endpoints', () => {
     expect(container.textContent).not.toContain('OpenAI (ChatGPT subscription)');
     // Rows with one obvious method keep saying what it is.
     expect(container.textContent).toContain('Anthropic (Claude Pro/Max)');
+  });
+
+  it('shows a small row spinner while credentials or signed-in models are syncing, without duplicating the disconnect button spinner', async () => {
+    await initI18n('en');
+    const disconnectDeferred = Promise.withResolvers<void>();
+    machine.disconnectGate = () => disconnectDeferred.promise;
+    try {
+      act(() =>
+        mockSorbet.applyRemote({
+          status: 'ready',
+          authenticationStatus: 'ready',
+          credentialsFetching: false,
+          modelsFetching: false,
+          authenticationMethods: [
+            {
+              id: 'sorbet:openai-codex:oauth',
+              providerId: 'openai-codex',
+              providerName: 'OpenAI Codex',
+              type: 'oauth',
+              name: 'OpenAI (ChatGPT Plus/Pro)',
+              isCustom: false,
+            },
+            {
+              id: 'sorbet:anthropic:oauth',
+              providerId: 'anthropic',
+              providerName: 'Anthropic',
+              type: 'oauth',
+              name: 'Anthropic (Claude Pro/Max)',
+              isCustom: false,
+            },
+          ],
+          credentials: {
+            'openai-codex': {
+              provider: 'openai-codex',
+              method: 'oauth',
+              account: 'Signed in',
+              addedAt: 1,
+            },
+          },
+          models: [],
+        })
+      );
+      await render();
+
+      const rowFor = (name: string) =>
+        [...container.querySelectorAll<HTMLElement>('[aria-busy], div')].find(
+          (el) =>
+            el.querySelector(':scope > div > div > div')?.textContent?.includes(name) &&
+            el.querySelectorAll('button').length > 0 &&
+            !el.parentElement
+              ?.querySelector(':scope > div > div > div')
+              ?.textContent?.includes(name)
+        );
+      const codexRow = () =>
+        [...container.querySelectorAll<HTMLElement>('div')].find(
+          (el) => el.hasAttribute('aria-busy') && el.textContent?.includes('OpenAI Codex')
+        ) ?? rowFor('OpenAI Codex');
+      const anthropicRow = () =>
+        [...container.querySelectorAll<HTMLElement>('div')].find(
+          (el) => el.hasAttribute('aria-busy') && el.textContent?.includes('Anthropic')
+        ) ?? rowFor('Anthropic');
+
+      expect(container.querySelectorAll('[data-slot="spinner"]')).toHaveLength(0);
+
+      // Credentials syncing: every provider row shows a spinner and marks itself busy.
+      act(() => mockSorbet.applyRemote({ credentialsFetching: true }));
+      expect(container.querySelectorAll('[aria-busy="true"]').length).toBeGreaterThanOrEqual(2);
+      expect(container.querySelectorAll('[data-slot="spinner"]').length).toBeGreaterThanOrEqual(2);
+
+      // Only models syncing: signed-in OpenAI Codex shows a spinner; unconnected Anthropic does not.
+      act(() => mockSorbet.applyRemote({ credentialsFetching: false, modelsFetching: true }));
+      expect(codexRow()?.getAttribute('aria-busy')).toBe('true');
+      expect(codexRow()?.querySelectorAll('[data-slot="spinner"]')).toHaveLength(1);
+      expect(anthropicRow()?.getAttribute('aria-busy')).toBeNull();
+      expect(container.querySelectorAll('[data-slot="spinner"]')).toHaveLength(1);
+
+      // During disconnect confirmation, keep only the Disconnect button spinner rather than doubling up.
+      await act(async () => {
+        button('Disconnect OpenAI Codex')?.click();
+      });
+      await act(async () => {
+        button('Disconnect')?.click();
+      });
+      expect(codexRow()?.getAttribute('aria-busy')).toBe('true');
+      expect(codexRow()?.querySelectorAll('[data-slot="spinner"]')).toHaveLength(1);
+      expect(button('Disconnect')?.querySelector('[data-slot="spinner"]')).not.toBeNull();
+
+      await act(async () => {
+        disconnectDeferred.resolve();
+        await disconnectDeferred.promise;
+      });
+      act(() => mockSorbet.applyRemote({ credentialsFetching: false, modelsFetching: false }));
+      expect(container.querySelectorAll('[aria-busy="true"]')).toHaveLength(0);
+      expect(container.querySelectorAll('[data-slot="spinner"]')).toHaveLength(0);
+    } finally {
+      machine.disconnectGate = null;
+      disconnectDeferred.resolve();
+    }
   });
 
   it('offers no edit on a daemon without endpoint updates', async () => {
