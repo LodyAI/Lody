@@ -5,6 +5,14 @@ Android shells. Invariants live in [`apps/cli-rs/AGENTS.md`](../../AGENTS.md#mob
 and the module docs of `src/lib.rs`; this page lists API surfaces native
 sessions build on.
 
+## Account pairing
+
+When `e2eePairStart` in requester mode recognizes a verified pending request
+shown by a new device, `MobileClientError.Failed.code` is
+`e2ee_pairing_shown_by_new_device`. The shell can use the same code in
+approver mode to show the device for review. Approval still requires an explicit
+user action. A generic `conflict` never triggers this switch.
+
 ## Encrypted Roost sessions
 
 The iOS and Android shells use `runtime_call` for the same session operations.

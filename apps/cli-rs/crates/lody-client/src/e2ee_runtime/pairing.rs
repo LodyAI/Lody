@@ -10,7 +10,7 @@ use super::pins::VerifiedPinProof;
 use super::projection::format_safety_number_from_bytes;
 use super::recovery::{fetch_and_verify_ledger_from_cloud, try_install_custody_from_mailbox};
 use super::{DEFAULT_OFFER_TTL_MS, DEFAULT_PAIRING_TTL_MS, LoroE2eeRuntimeEngine};
-use crate::e2ee::{E2EE_REASON_PAIRING, E2eeCloudRpcPort};
+use crate::e2ee::{E2EE_PAIRING_SHOWN_BY_NEW_DEVICE, E2EE_REASON_PAIRING, E2eeCloudRpcPort};
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use crate::port::E2eeState;
 use crate::util::{decode_hex_16, decode_hex_32, optional_str, random_bytes, require_str};
@@ -50,10 +50,10 @@ use loro_e2ee::loro_e2ee_core::protocol::ledger::{
 };
 use loro_e2ee::loro_e2ee_core::protocol::pairing::{
     AdmissionDeviceKind, MemberOfferMode, PairingDirection, PairingKeys, PairingRequestRowV2,
-    PairingRequestV2, decode_and_verify_device_evidence, derive_pairing_keys,
-    encode_pairing_request, encode_pairing_secret, format_pairing_string, pairing_request_digest,
-    pairing_request_tag, parse_pairing_string, verify_pairing_approval_bytes_and_tag,
-    verify_pairing_request_bytes_and_tag,
+    PairingRequestV2, check_pairing_request_lifetime, decode_and_verify_device_evidence,
+    derive_pairing_keys, encode_pairing_request, encode_pairing_secret, format_pairing_string,
+    pairing_request_digest, pairing_request_tag, parse_pairing_string,
+    verify_pairing_approval_bytes_and_tag, verify_pairing_request_bytes_and_tag,
 };
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
 use loro_e2ee::{
@@ -811,10 +811,7 @@ impl LoroE2eeRuntimeEngine {
                         )
                     })?,
                 };
-                let account = self
-                    .current_account_id()
-                    .await
-                    .unwrap_or_else(|_| "account@lody".to_string());
+                let account = self.current_account_id().await;
                 let device_name = p
                     .device_label
                     .filter(|s| !s.trim().is_empty())
@@ -835,6 +832,24 @@ impl LoroE2eeRuntimeEngine {
                     })?;
                     let keys = derive_pairing_keys(secret.as_bytes());
                     let pairing_session_id = hex::encode(keys.lookup_id);
+                    // Both directions use the same QR format. Only a verified incoming
+                    // request redirects to review. Otherwise let submit report its own result.
+                    if let Ok(account) = &account
+                        && let Ok(Some(record)) = rt.read_pairing_request(&pairing_session_id).await
+                        && record.lookup_id == pairing_session_id
+                        && is_shown_by_new_device(
+                            &keys,
+                            &record,
+                            account,
+                            p.workspace_id.as_ref().map(|_| gid),
+                            self.clock.now_epoch_ms().as_u64(),
+                        )
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            E2EE_PAIRING_SHOWN_BY_NEW_DEVICE,
+                        ));
+                    }
                     let server_id = self
                         .control_backend()
                         .profile()
@@ -892,7 +907,7 @@ impl LoroE2eeRuntimeEngine {
                     let device_credential = Zeroizing::new(random_bytes::<32>()?);
                     let cred_hash: [u8; 32] = Sha256::digest(device_credential.as_slice()).into();
                     let req = PairingRequestV2 {
-                        account,
+                        account: account.unwrap_or_else(|_| "account@lody".to_string()),
                         lookup_id: keys.lookup_id,
                         direction: PairingDirection::ApproverShows,
                         device_name: device_name.clone(),
@@ -971,7 +986,7 @@ impl LoroE2eeRuntimeEngine {
                     .pair_initiate_typed(
                         &ws,
                         gid,
-                        &account,
+                        account.as_deref().unwrap_or("account@lody"),
                         &device_name,
                         member_id,
                         DEFAULT_PAIRING_TTL_MS,
@@ -2528,10 +2543,10 @@ pub(super) fn verify_machine_claim_mac(
     .unwrap_or(false)
 }
 
-fn verify_approver_request_summary(
+fn authenticated_pairing_request(
     keys: &PairingKeys,
     summary: &AccountPairingRequestRecord,
-) -> PortResult<Option<String>> {
+) -> PortResult<PairingRequestV2> {
     let req_bytes = hex::decode(&summary.request_hex)
         .map_err(|_| PortError::new(PortErrorKind::Forbidden, "invalid pairing requestHex"))?;
     let req_tag = hex::decode(&summary.request_tag_hex)
@@ -2543,6 +2558,36 @@ fn verify_approver_request_summary(
                 "pairing request authentication tag mismatch",
             )
         })?;
+    Ok(req)
+}
+
+fn is_shown_by_new_device(
+    keys: &PairingKeys,
+    record: &AccountPairingRequestRecord,
+    account: &str,
+    expected_genesis: Option<GroupId>,
+    now_ms: u64,
+) -> bool {
+    let Ok(request) = authenticated_pairing_request(keys, record) else {
+        return false;
+    };
+    record.summary.status == AccountPairingStatus::Pending
+        && request.direction == PairingDirection::RequesterShows
+        && request.account == account
+        && request.lookup_id == keys.lookup_id
+        && check_pairing_request_lifetime(request.expires_at, now_ms).is_ok()
+        && expected_genesis.is_none_or(|gid| request.rows.iter().any(|row| row.genesis == gid))
+        && request
+            .rows
+            .iter()
+            .all(|row| decode_device_evidence_key_bundle(&row.possession_evidence).is_ok())
+}
+
+fn verify_approver_request_summary(
+    keys: &PairingKeys,
+    summary: &AccountPairingRequestRecord,
+) -> PortResult<Option<String>> {
+    let req = authenticated_pairing_request(keys, summary)?;
     Ok(req
         .rows
         .first()
