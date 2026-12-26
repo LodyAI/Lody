@@ -31,6 +31,7 @@ import {
   MACHINE_PAIRING_TTL_MS,
   type MachinePairingView,
 } from '../../../packages/shared/src/machine-pairing.ts';
+import { streamsSnapshotCodec } from '../../../packages/shared/src/streams-snapshot-codec.ts';
 import type {
   E2eeAccountPairingApproval,
   E2eeAccountPairingReplies,
@@ -2368,21 +2369,86 @@ export async function startMobileSelfhostServer(
     };
     if (options.seedE2ee !== false) await seedE2eeWorkspace();
 
+    const isMissingStreamSyncError = (error: unknown): boolean => {
+      const seen = new Set<unknown>();
+      let current: unknown = error;
+      while (current && typeof current === 'object' && !seen.has(current)) {
+        seen.add(current);
+        const record = current as {
+          code?: unknown;
+          status?: unknown;
+          context?: { status?: unknown; originalCode?: unknown } | null;
+          cause?: unknown;
+        };
+        if (
+          record.code === 'stream_not_found' ||
+          record.code === 'not_found' ||
+          record.status === 404 ||
+          record.context?.status === 404 ||
+          record.context?.originalCode === 'stream_not_found' ||
+          record.context?.originalCode === 'not_found'
+        ) {
+          return true;
+        }
+        current = record.cause;
+      }
+      return false;
+    };
+
+    const formatStreamsSyncError = (error: unknown): string => {
+      if (error instanceof Error) return error.message || error.name;
+      if (error && typeof error === 'object') {
+        const record = error as {
+          code?: unknown;
+          status?: unknown;
+          message?: unknown;
+        };
+        if (typeof record.message === 'string' && record.message.length > 0) {
+          const prefix = [
+            typeof record.code === 'string' ? record.code : null,
+            typeof record.status === 'number' ? String(record.status) : null,
+          ]
+            .filter(Boolean)
+            .join(' ');
+          return prefix ? `${prefix}: ${record.message}` : record.message;
+        }
+        try {
+          return JSON.stringify(error);
+        } catch {
+          return String(error);
+        }
+      }
+      return String(error);
+    };
+
     const readMetaFlock = async (): Promise<InstanceType<typeof Flock> | null> => {
       const flock = new Flock(`meta-reader-${randomUUID().slice(0, 8)}`);
+      const streamId = `${workspaceId}:meta`;
       const crdt = new streamsFlock.StreamsCrdt({
-        streamUrl: `${riverrun.baseUrl}/ds/lody/${encodeURIComponent(`${workspaceId}:meta`)}`,
+        streamUrl: `${riverrun.baseUrl}/ds/lody/${encodeURIComponent(streamId)}`,
         adapter: streamsFlock.createFlockAdapter(flock),
+        snapshotCodec: streamsSnapshotCodec,
         auth: async () => 'parity-cloud-streams-token',
       });
       try {
         const res = await crdt.sync();
         if (!res.ok) {
+          const error = res.error ?? res;
+          if (!isMissingStreamSyncError(error)) {
+            const msg = formatStreamsSyncError(error);
+            console.warn(`[mobile-selfhost] readMetaFlock sync failed (${streamId}): ${msg}`);
+            recordError('riverrun:readMetaFlock', msg);
+          }
           flock.free?.();
           return null;
         }
         return flock;
-      } catch {
+      } catch (err) {
+        if (!isMissingStreamSyncError(err)) {
+          const msg = formatStreamsSyncError(err);
+          console.warn(`[mobile-selfhost] readMetaFlock threw (${streamId}): ${msg}`);
+          recordError('riverrun:readMetaFlock', msg);
+        }
         flock.free?.();
         return null;
       } finally {
@@ -2392,19 +2458,32 @@ export async function startMobileSelfhostServer(
 
     const readSessionDoc = async (sid: string): Promise<InstanceType<typeof LoroDoc> | null> => {
       const doc = new LoroDoc();
+      const streamId = `${workspaceId}:s:${sid}`;
       const crdt = new streamsLoro.StreamsCrdt({
-        streamUrl: `${riverrun.baseUrl}/ds/lody/${encodeURIComponent(`${workspaceId}:s:${sid}`)}`,
+        streamUrl: `${riverrun.baseUrl}/ds/lody/${encodeURIComponent(streamId)}`,
         adapter: streamsLoro.createLoroDocAdapter(doc),
+        snapshotCodec: streamsSnapshotCodec,
         auth: async () => 'parity-cloud-streams-token',
       });
       try {
         const res = await crdt.sync();
         if (!res.ok) {
+          const error = res.error ?? res;
+          if (!isMissingStreamSyncError(error)) {
+            const msg = formatStreamsSyncError(error);
+            console.warn(`[mobile-selfhost] readSessionDoc sync failed (${streamId}): ${msg}`);
+            recordError(`riverrun:readSessionDoc:${sid}`, msg);
+          }
           doc.free();
           return null;
         }
         return doc;
-      } catch {
+      } catch (err) {
+        if (!isMissingStreamSyncError(err)) {
+          const msg = formatStreamsSyncError(err);
+          console.warn(`[mobile-selfhost] readSessionDoc threw (${streamId}): ${msg}`);
+          recordError(`riverrun:readSessionDoc:${sid}`, msg);
+        }
         doc.free();
         return null;
       } finally {
@@ -4294,6 +4373,7 @@ export async function startMobileSelfhostServer(
       const seedMetaCrdt = new streamsFlock.StreamsCrdt({
         streamUrl: metaStreamUrl,
         adapter: streamsFlock.createFlockAdapter(seedMetaFlock),
+        snapshotCodec: streamsSnapshotCodec,
         auth: remoteAuth,
       });
       await seedMetaCrdt.join();
@@ -4317,6 +4397,7 @@ export async function startMobileSelfhostServer(
       const seedMfCrdt = new streamsFlock.StreamsCrdt({
         streamUrl: mfStreamUrl,
         adapter: streamsFlock.createFlockAdapter(seedMfFlock),
+        snapshotCodec: streamsSnapshotCodec,
         auth: remoteAuth,
       });
       await seedMfCrdt.join();
