@@ -244,6 +244,8 @@ export function useSchedules() {
   );
 }
 
+const SCHEDULE_DETAIL_SYNC_TIMEOUT_MS = 5_000;
+
 export function useScheduleDocument(id: string | undefined) {
   const activeRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
   const scope = useResolvedWorkspaceScope();
@@ -254,11 +256,13 @@ export function useScheduleDocument(id: string | undefined) {
     id: string;
     document: ScheduleDocument | null;
     ready: boolean;
-  }>({ runtime: null, id: '', document: null, ready: false });
+    syncTimedOut: boolean;
+  }>({ runtime: null, id: '', document: null, ready: false, syncTimedOut: false });
   useEffect(() => {
     if (!runtime || !id || id === 'new') return undefined;
     let disposed = false;
     let release: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     void runtime
       .acquireScheduleStore(id)
       .then(async (store) => {
@@ -269,7 +273,7 @@ export function useScheduleDocument(id: string | undefined) {
         let synced = false;
         const update = () => {
           const document = store.getState();
-          if (!disposed) setValue({ runtime, id, document, ready: !!document || synced });
+          if (!disposed) setValue({ runtime, id, document, ready: synced, syncTimedOut: false });
         };
         const off = store.subscribe(update);
         release = () => {
@@ -277,17 +281,28 @@ export function useScheduleDocument(id: string | undefined) {
           runtime.releaseScheduleStoreRef(id);
         };
         update();
-        await store.firstSynced;
+        timer = setTimeout(() => {
+          if (!disposed)
+            setValue({ runtime, id, document: null, ready: false, syncTimedOut: true });
+        }, SCHEDULE_DETAIL_SYNC_TIMEOUT_MS);
+        try {
+          await store.firstSynced;
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
         synced = true;
         update();
       })
       .catch(() => {
-        if (!disposed) setValue({ runtime, id, document: null, ready: true });
+        if (!disposed) setValue({ runtime, id, document: null, ready: true, syncTimedOut: false });
       });
     return () => {
       disposed = true;
+      if (timer !== undefined) clearTimeout(timer);
       release?.();
     };
   }, [runtime, id]);
-  return value.runtime === runtime && value.id === id ? value : { document: null, ready: false };
+  return value.runtime === runtime && value.id === id
+    ? value
+    : { document: null, ready: false, syncTimedOut: false };
 }
