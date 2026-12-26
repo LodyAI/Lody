@@ -106,7 +106,7 @@ Loro / Durable Streams 直接提供这些能力：`@lody/e2ee-core/adapters/loro
 `admitMachineSharingFrame`。在同一个 internal mutation 中复查当前代次／资格，
 比较完整 scope／status／版本／摘要，去重意图并插入原文／head；仅 Action 验证无法
 阻止验签到提交之间发生移除。每个新代次从 1/null 父项开始，同代后续加一并引用完整
-原始密文帧的 SHA-256 摘要，帧上限为 269487 字节。
+原始密文帧的 SHA-256 摘要，格式不设帧上限，由后端限制自己保存的大小。
 
 移除永久关闭旧代次并保存清理 cutoff；即使成员／machineId 相同，重新准入也有新的初始
 deviceId 和资源，需要新所有者意图、私有默认值及新的首版链，不读取旧策略正文或 pin。旧

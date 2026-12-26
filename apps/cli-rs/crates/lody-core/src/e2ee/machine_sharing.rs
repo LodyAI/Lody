@@ -35,33 +35,25 @@ pub const MACHINE_SHARING_FRESHNESS_TTL_MS: u64 = 900_000;
 /// Cooldown between forced policy refreshes on cached denial decisions (5 seconds).
 pub const MACHINE_SHARING_DENIAL_COOLDOWN_MS: u64 = 5_000;
 
-/// Maximum encoded CBOR byte length of an inner `MachineSharingPolicyBody` (256 KiB).
-pub const MACHINE_SHARING_POLICY_CBOR_MAX_BYTES: usize = 256 * 1024;
-
-/// Maximum encoded CBOR byte length of an outer `MachineSharingOuterEnvelope` (`formats-v1 §18.2`).
-pub const MACHINE_SHARING_OUTER_CBOR_MAX_BYTES: usize = 269_312;
-
-/// Maximum number of projects or session grants in one policy.
-pub const MACHINE_SHARING_MAX_LIST_LEN: usize = 4096;
-
 /// Maximum UTF-8 byte length for string identifiers inside machine-sharing policies.
 pub const MACHINE_SHARING_MAX_ID_BYTES: usize = 256;
 
 /// Maximum JS safe integer (`2^53 - 1`) for revision and issuedAt bounds.
 pub const MACHINE_SHARING_MAX_SAFE_INT: u64 = (1u64 << 53) - 1;
 
+// The policy lists what a machine shares, so its size has no format cap; the host bounds a frame.
 const POLICY_CBOR_LIMITS: CborLimits = CborLimits {
-    max_bytes: MACHINE_SHARING_POLICY_CBOR_MAX_BYTES,
+    max_bytes: usize::MAX,
     max_depth: 8,
-    max_array_len: MACHINE_SHARING_MAX_LIST_LEN,
+    max_array_len: usize::MAX,
     max_bstr_len: MACHINE_SHARING_MAX_ID_BYTES,
 };
 
 const OUTER_CBOR_LIMITS: CborLimits = CborLimits {
-    max_bytes: MACHINE_SHARING_OUTER_CBOR_MAX_BYTES,
+    max_bytes: usize::MAX,
     max_depth: 8,
     max_array_len: 32,
-    max_bstr_len: MACHINE_SHARING_POLICY_CBOR_MAX_BYTES,
+    max_bstr_len: usize::MAX,
 };
 
 fn validate_non_empty_id(value: &str, field: &str) -> PortResult<()> {
@@ -165,12 +157,6 @@ fn session_sort_key(grant: &MachineSharingSessionGrant) -> PortResult<String> {
 }
 
 fn canonicalize_projects(projects: &[String]) -> PortResult<Vec<String>> {
-    if projects.len() > MACHINE_SHARING_MAX_LIST_LEN {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "machine sharing project list exceeds maximum bound",
-        ));
-    }
     let mut rows: Vec<String> = Vec::with_capacity(projects.len());
     for project in projects {
         validate_non_empty_id(project, "localProjectId")?;
@@ -191,12 +177,6 @@ fn canonicalize_projects(projects: &[String]) -> PortResult<Vec<String>> {
 fn canonicalize_sessions(
     sessions: &[MachineSharingSessionGrant],
 ) -> PortResult<Vec<MachineSharingSessionGrant>> {
-    if sessions.len() > MACHINE_SHARING_MAX_LIST_LEN {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "machine sharing session list exceeds maximum bound",
-        ));
-    }
     let mut keyed: Vec<(String, MachineSharingSessionGrant)> = Vec::with_capacity(sessions.len());
     for grant in sessions {
         let key = session_sort_key(grant)?;
