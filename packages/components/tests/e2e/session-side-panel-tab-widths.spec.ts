@@ -44,6 +44,28 @@ test('compresses side panel tabs before scrolling and keeps the selected tab clo
   );
 });
 
+test('middle-click closes active and inactive side panel tabs and skips pending tabs', async ({
+  page,
+}) => {
+  await page.goto('/iframe.html?id=sessions-sessionsidepaneltabbar--pending-tab&viewMode=story');
+  const selected = page.getByRole('tab', { selected: true });
+  const pending = page.getByRole('tab', { name: '(fork) Fix login race' });
+  const files = page.getByRole('tab', { name: 'Files', exact: true });
+  const app = page.getByRole('tab', { name: 'app.tsx', exact: true });
+
+  await pending.click({ button: 'middle' });
+  await expect(pending).toBeVisible();
+  await expect(selected).toHaveAccessibleName('app.tsx');
+
+  await files.click({ button: 'middle' });
+  await expect(files).toHaveCount(0);
+  await expect(selected).toHaveAccessibleName('app.tsx');
+
+  await app.click({ button: 'middle' });
+  await expect(app).toHaveCount(0);
+  await expect(selected).toHaveAccessibleName('All Changes');
+});
+
 test('keeps both members of a compressed device split selectable', async ({ page }) => {
   await page.goto('/iframe.html?id=sessions-sessionsidepaneltabbar--device-split&viewMode=story');
   await page.locator(frame).evaluate((element) => {
