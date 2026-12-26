@@ -7,10 +7,13 @@ import { fileURLToPath } from 'node:url';
 import { LoroRepo } from 'loro-repo';
 import { connectNativeRepo } from '../../shared/src/node/native-repo';
 import { createNativeRemoteHistoryPort } from '../../shared/src/node/native-docs';
+import type { SessionDocDraft } from '../src/atoms/runtime';
 import { createNativeRemoteSessionStore } from '../src/providers/native-remote-session-store';
+import { QueueSignalError } from '../src/lib/session-accepted-inputs';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
 import { cancelSessionTurn } from '../src/lib/session-send-delivery';
 import { createSessionMirror } from '@lody/shared/session-mirror';
+import { RemoteWriteIndeterminateError } from '@lody/shared/session-data';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { Flock } from '@loro-dev/flock-wasm';
 import { LoroDoc } from 'loro-crdt';
@@ -90,9 +93,15 @@ describe('createDirectWorkspaceWriter', () => {
         stopHost = undefined;
       };
       onTestFinished(close);
-      return { port: createNativeRemoteHistoryPort(connection.client, 'workspace', roomId), close };
+      const compact = () =>
+        connection.client.compactRoom('workspace', { kind: 'loro_doc', id: roomId });
+      return {
+        port: createNativeRemoteHistoryPort(connection.client, 'workspace', roomId),
+        close,
+        compact,
+      };
     };
-    const { port, close } = await open();
+    const { port, close, compact } = await open();
     let nextPatch: { afterCommit: boolean; wait: () => Promise<void> } | undefined;
     const holdNextPatch = (phase: 'before' | 'after' = 'before') => {
       const entered = Promise.withResolvers<void>();
@@ -158,8 +167,58 @@ describe('createDirectWorkspaceWriter', () => {
       });
       return { store, port: reopened.port };
     };
-    return { store, port, writer, sessionId, repo, enqueue, holdNextPatch, reopen };
+    return { store, port, writer, sessionId, repo, enqueue, holdNextPatch, reopen, compact };
   }
+
+  it('keeps the next input when its receipt compacts the native queue base', async () => {
+    const { store, port, writer, sessionId, enqueue, holdNextPatch, compact } =
+      await openNativeQueue();
+    await enqueue('drop');
+    const cid = store.getState().mq![0]!.$cid;
+    await store.commitState!((draft: SessionDocDraft) => {
+      draft.humanInputReceipts ??= {};
+      draft.humanInputReceipts.keep = { userId: 'user' };
+    });
+    const blocked = holdNextPatch();
+    const keep = enqueue('keep');
+    await blocked.entered;
+    expect(store.getState().mq?.map((row) => row.task)).toEqual(['drop', 'keep']);
+    await compact();
+    const removed = writer.removeSessionMessage(sessionId, cid);
+    blocked.release();
+    await Promise.all([keep, removed]);
+    expect(await port.readPath(['mq'])).toMatchObject([{ userTurnId: 'keep' }]);
+    expect(store.getState().mq?.map((row) => row.task)).toEqual(['keep']);
+  });
+
+  it('withdraws by identity when another row moves ahead before compaction', async () => {
+    const { store, port, writer, sessionId, enqueue, holdNextPatch, compact } =
+      await openNativeQueue();
+    await enqueue('drop');
+    await enqueue('keep');
+    const blocked = holdNextPatch();
+    const removed = writer.removeSessionMessage(sessionId, store.getState().mq![0]!.$cid);
+    await blocked.entered;
+    const { roomTxId } = await port.readPathAt(['mq']);
+    await port.applyPatch([{ op: 'move', from: ['mq', 1], to: ['mq', 0] }], {
+      mode: 'cas',
+      expected_room_tx_id: roomTxId,
+    });
+    await compact();
+    blocked.release();
+    await removed;
+    expect(await port.readPath(['mq'])).toMatchObject([{ userTurnId: 'keep' }]);
+  });
+
+  it('does not append twice when the native commit reply is lost', async () => {
+    const { port, enqueue, holdNextPatch } = await openNativeQueue();
+    const blocked = holdNextPatch('after');
+    const keep = enqueue('keep');
+    await blocked.entered;
+    blocked.reject(new RemoteWriteIndeterminateError());
+    await expect(keep).rejects.toBeInstanceOf(QueueSignalError);
+    expect(await port.readPath(['mq'])).toMatchObject([{ userTurnId: 'keep' }]);
+  });
 
   it.each(['pending', 'confirmed'])(
     'keeps the %s head visible until the engine has only its sibling',

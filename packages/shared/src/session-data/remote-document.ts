@@ -254,6 +254,22 @@ export function createRemoteControlState<S extends Record<string, unknown>>(
     confirmed = next as S;
     project();
   };
+  const applyRoot = async (root: string, ops: RemotePatchOp[], write: (draft: S) => void) => {
+    for (let attempt = 1; ops.length; attempt++) {
+      try {
+        return await port.applyPatch(ops, {
+          mode: 'rebase',
+          base_room_tx_id: readAt.get(root) ?? 0,
+        });
+      } catch (error) {
+        if (!(error instanceof RemoteWriteConflictError) || attempt >= MAX_ATTEMPTS) throw error;
+        // A receipt can advance the room past the queue's last read and compaction
+        // can retire that base. Recompute positions by identity on the fresh root.
+        await reload([root]);
+        ops = diffJson(confirmed[root], produce(confirmed, write)[root], [root]);
+      }
+    }
+  };
   const observation = port.observePaths((event) => {
     const touched =
       event.kind === 'reset'
@@ -282,17 +298,14 @@ export function createRemoteControlState<S extends Record<string, unknown>>(
       return serial(async () => {
         try {
           const before = confirmed;
-          const bases = new Map(readAt);
           const after = produce(before, write);
           let frontiers: unknown;
           for (const root of roots) {
             const ops = diffJson(before[root], after[root], [root]);
             if (!ops.length) continue;
             try {
-              ({ frontiers } = await port.applyPatch(ops, {
-                mode: 'rebase',
-                base_room_tx_id: bases.get(root) ?? 0,
-              }));
+              const result = await applyRoot(root, ops, write);
+              if (result) frontiers = result.frontiers;
             } catch (error) {
               if (error instanceof RemoteWriteIndeterminateError) throw error;
               throw new RemoteWriteRejectedError(error);
