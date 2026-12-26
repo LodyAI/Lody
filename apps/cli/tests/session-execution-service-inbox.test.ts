@@ -1,5 +1,6 @@
 import { MessageHandler } from '../src/lib/message-handler';
-import { subscribeSessionChanges } from '../src/lib/loro/doc';
+import { SessionDispatchWatcher } from '../src/session/session-dispatch-watcher';
+import { SessionDocument, subscribeSessionChanges } from '../src/lib/loro/doc';
 import * as quotaRunner from '../src/agent/acp-runner';
 import { ProviderQuotaRefreshCache } from '../src/session/provider-quota-refresh-cache';
 import { TurnHistoryGate } from '../src/session/turn-history-gate';
@@ -1993,6 +1994,235 @@ describe('Operation Inbox execution boundary', () => {
       release.resolve();
       await f.close();
     }
+  });
+
+  describe('encrypted human queue withdrawal', () => {
+    const setup = async () => {
+      const entered = createDeferred();
+      const finish = createDeferred();
+      const received: string[] = [];
+      const f = inboxExecutionFixture(async (blocks) => {
+        received.push(blocks.map((b) => (b.type === 'text' ? b.text : '')).join(''));
+        if (received.length === 1) {
+          entered.resolve();
+          await finish.promise;
+        }
+        return { stopReason: 'end_turn' };
+      });
+      const { sessionId, workspaceId, machineId, userId } = f.message;
+      const workspaceDocument = f.deps.workspaceDocument;
+      const watcher = new SessionDispatchWatcher({
+        workspaceDocument,
+        logger: f.deps.logger,
+        machineId,
+        workspaceId,
+        executionService: f.service,
+        encryptedWorkspace: true,
+        resolveEncryptedRequester: async () => ({ userId }),
+        canUseMachine: async () => ({ outcome: 'allowed' }),
+        userResolver: {
+          resolve: async (id) => ({ id, name: 'User', email: 'user@example.com' }),
+          clear: () => {},
+        },
+      });
+      let saved: Uint8Array | undefined;
+      workspaceDocument.repo.persistDocNow = async (_room, doc) => {
+        saved = doc.export({ mode: 'snapshot' });
+      };
+      workspaceDocument.syncDocOrThrow = async () => {};
+      const handler: MessageHandler = Object.create(MessageHandler.prototype);
+      Object.assign(handler, {
+        machineId,
+        workspaceId,
+        userId,
+        encryptedAttachments: true,
+        workspaceDocument,
+        executionService: f.service,
+        sessionDispatchWatcher: watcher,
+        logger: f.deps.logger,
+      });
+      await f.accept();
+      const running = f.service.continueSession(f.message);
+      await entered.promise;
+      const push = (doc: SessionDocument, id: string) =>
+        doc.pushMessageQueue({
+          operationId: `queue:${id}`,
+          isEditing: false,
+          editingStartedAt: undefined,
+          e2eeIntent: undefined,
+          task: id,
+          userTurnId: id,
+          userId,
+          author: id === 'late' ? undefined : { v: 1, kind: 'human', userId },
+          timestamp: '2026-11-20T00:00:00Z',
+          project: undefined,
+          acpSessionConfig: { ...f.message.acpSessionConfig, prompt: id },
+        });
+      await push(f.doc, 'drop');
+      await push(f.doc, 'keep');
+      const [drop, keep] = await f.doc.getMessageQueue();
+      if (!drop || !keep) throw Error('Missing queued drafts');
+      const params = { sessionId, userId, userTurnId: 'drop', queueItemId: drop.$cid };
+      const withdraw = (patch: Partial<typeof params> = {}) =>
+        handler.handleEncryptedSessionWork(
+          {
+            method: 'session/withdraw-input',
+            workspaceId,
+            machineId,
+            params: { ...params, ...patch },
+          },
+          { accountId: userId, executionUserId: userId }
+        );
+      const close = async () => {
+        finish.resolve();
+        await running;
+        watcher.stop();
+        await f.close();
+      };
+      return {
+        ...f,
+        close,
+        withdraw,
+        finish,
+        running,
+        received,
+        watcher,
+        drop,
+        keep,
+        push,
+        saved: () => {
+          if (!saved) throw Error('No durable withdrawal');
+          return saved;
+        },
+      };
+    };
+
+    it.each(['completion', 'Stop'])(
+      'removes only drop before %s and never replays it',
+      async (end) => {
+        const f = await setup();
+        const { sessionId, workspaceId, machineId } = f.message;
+        try {
+          expect(await f.withdraw()).toEqual({
+            ok: true,
+            result: {
+              type: 'session/withdraw-input_response',
+              sessionId,
+              userTurnId: 'drop',
+              outcome: 'withdrawn',
+            },
+          });
+          const reopened = new SessionDocument(
+            f.deps.workspaceDocument.repo,
+            sessionId,
+            async () => {},
+            f.deps.logger
+          );
+          const replica = new LoroDoc();
+          replica.import(f.saved());
+          composeTestSessionDoc(reopened, { doc: replica });
+          expect((await reopened.getMessageQueue()).map((row) => row.userTurnId)).toEqual(['keep']);
+          await reopened.destroy({ preserveStatus: true });
+          if (end === 'Stop') {
+            await f.service.cancelSession({
+              type: 'session/cancel',
+              sessionId,
+              workspaceId,
+              machineId,
+              turnId: 'assistant:human-input',
+              cancelId: 'stop-current',
+            });
+          }
+          f.finish.resolve();
+          await f.running;
+          await f.watcher.enqueueSessionCheck(sessionId);
+          expect(f.received).toEqual(
+            end === 'Stop' ? ['CURRENT_REQUEST'] : ['CURRENT_REQUEST', 'keep']
+          );
+          expect(await f.doc.sessionData.history.readTurn('drop')).toMatchObject({
+            state: 'missing',
+          });
+          expect(
+            (await f.doc.getMessageQueue()).map((row) => [row.userTurnId, row.paused])
+          ).toEqual(end === 'Stop' ? [['keep', true]] : []);
+        } finally {
+          await f.close();
+        }
+      }
+    );
+
+    it('catches up a late queue insert and never acknowledges a failed local save', async () => {
+      const f = await setup();
+      const peer = new SessionDocument(
+        f.deps.workspaceDocument.repo,
+        f.message.sessionId,
+        async () => {},
+        f.deps.logger
+      );
+      try {
+        const remote = composeTestSessionDoc(peer);
+        await f.push(peer, 'late');
+        const late = await peer.peekReadyMessageQueue();
+        if (!late) throw Error('Missing remote row');
+        f.deps.workspaceDocument.syncDocOrThrow = async () => {
+          f.doc.handle?.doc.import(remote.export({ mode: 'update' }));
+        };
+        const request = { userTurnId: 'late', queueItemId: late.$cid };
+        expect(await f.withdraw(request)).toMatchObject({ result: { outcome: 'withdrawn' } });
+        expect(await f.withdraw(request)).toMatchObject({ result: { outcome: 'not_found' } });
+        expect((await f.doc.getMessageQueue()).map((row) => row.userTurnId)).toEqual([
+          'drop',
+          'keep',
+        ]);
+        f.deps.workspaceDocument.repo.persistDocNow = async () => {
+          throw Error('save failed');
+        };
+        expect(await f.withdraw()).toMatchObject({ ok: false, error: 'save failed' });
+      } finally {
+        await peer.destroy({ preserveStatus: true });
+        await f.close();
+      }
+    });
+
+    it('refuses a mismatched sender, session, row, turn or already admitted input', async () => {
+      const f = await setup();
+      try {
+        await expect(f.withdraw({ userId: 'other' })).rejects.toThrow('e2ee_feature_requester');
+        expect(await f.withdraw({ sessionId: 'other' as SessionId })).toMatchObject({
+          result: { outcome: 'error' },
+        });
+        expect(await f.withdraw({ queueItemId: f.keep.$cid })).toMatchObject({
+          result: { outcome: 'not_found' },
+        });
+        expect(await f.withdraw({ userTurnId: 'human-input' })).toMatchObject({
+          result: { outcome: 'already_started' },
+        });
+        const release = f.service.tryAcquireSessionRewriteConflictLease(f.message.sessionId);
+        if (!release) throw Error('Queue promotion already locked');
+        try {
+          expect(await f.withdraw()).toMatchObject({ result: { outcome: 'error' } });
+        } finally {
+          release();
+        }
+        await f.doc.updateMessageQueueItem(f.drop.$cid, { userId: 'other' });
+        expect(await f.withdraw()).toMatchObject({ result: { outcome: 'not_owner' } });
+        await f.doc.updateMessageQueueItem(f.drop.$cid, {
+          userId: 'user-1',
+          author: { v: 1, kind: 'human', userId: 'other' },
+        });
+        expect(await f.withdraw()).toMatchObject({ result: { outcome: 'not_owner' } });
+        await f.doc.updateMessageQueueItem(f.drop.$cid, {
+          author: { v: 1, kind: 'agent', sessionId: 'caller', turnId: 'turn', name: 'Agent' },
+        });
+        expect(await f.withdraw()).toMatchObject({ result: { outcome: 'not_owner' } });
+        expect((await f.doc.getMessageQueue()).map((row) => row.userTurnId)).toEqual([
+          'drop',
+          'keep',
+        ]);
+      } finally {
+        await f.close();
+      }
+    });
   });
 
   it('Stop preserves all queued drafts and an explicit resend runs only its selected task', async () => {
