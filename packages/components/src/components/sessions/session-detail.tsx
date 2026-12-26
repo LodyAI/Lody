@@ -56,6 +56,7 @@ import {
   Image,
   Link,
   LockKeyhole,
+  MessageSquarePlus,
   Monitor,
   Pencil,
   Pin,
@@ -139,7 +140,11 @@ import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import { useStableCallback } from '@/hooks/use-stable-callback';
 import { atom, useAtomValue, useSetAtom, useStore } from 'jotai';
-import { dismissOptimisticFork, optimisticForkRegistryAtom } from '@/lib/optimistic-session-fork';
+import {
+  dismissOptimisticFork,
+  isStandaloneOptimisticForkPlacement,
+  optimisticForkRegistryAtom,
+} from '@/lib/optimistic-session-fork';
 import {
   useOptimisticForkRecord,
   useOptimisticRootForkSessions,
@@ -1716,7 +1721,8 @@ const SessionDetail = ({
   const docMetaCacheSettled = useAtomValue(sessionMetaCacheSettledAtomFamily(sessionId));
   const activeSession =
     session ??
-    (activeOptimisticWorktreeFork?.placement === 'worktree'
+    (activeOptimisticWorktreeFork &&
+    isStandaloneOptimisticForkPlacement(activeOptimisticWorktreeFork.placement)
       ? activeOptimisticWorktreeFork.optimisticMeta
       : null);
   const hasHostedGitHub = usePlatformCapability('githubIntegration');
@@ -2262,10 +2268,12 @@ const SessionDetail = ({
   const activeSessionMachineId = activeSession?.machineId ?? null;
   const { machine: sessionMachine, machineFlockRows } =
     useResolvedMachineMeta(activeSessionMachineId);
-  const { canForkSession, canForkSessionToWorktree } = useSessionForkCapabilities(
-    activeSessionMachineId,
-    sessionMachine?.acpCapabilities
-  );
+  const { canForkSession, canForkSessionToWorktree, canForkSessionToNewSession } =
+    useSessionForkCapabilities(
+      activeSessionMachineId,
+      sessionMachine?.acpCapabilities,
+      sessionMachine
+    );
   const canForkActiveTab = Boolean(
     !activeDraftTab &&
     activeTabSession &&
@@ -2305,6 +2313,10 @@ const SessionDetail = ({
       return 'checking';
     },
     [canForkSessionToWorktree, getSourceLocalProjectMeta, worktreeAvailabilityBySessionId]
+  );
+  const getForkNewSessionAvailable = useCallback(
+    (source: SessionMeta): boolean => canForkSessionToNewSession(source, activeSession),
+    [activeSession, canForkSessionToNewSession]
   );
   const resolveForkWorktreeAvailability = useCallback(
     async (source: SessionMeta) => {
@@ -5371,7 +5383,11 @@ const SessionDetail = ({
       void forkController.startFork(
         source,
         turnId,
-        destination === 'new-worktree' ? 'worktree' : 'tab',
+        destination === 'new-worktree'
+          ? 'worktree'
+          : destination === 'new-session'
+            ? 'new-session'
+            : 'tab',
         { draft }
       );
     },
@@ -5379,9 +5395,9 @@ const SessionDetail = ({
   );
 
   // Single fork entry point for every launcher: the header/footer action forks
-  // into a top tab, the side-panel launcher forks into a right-hand panel.
+  // into a top tab (or standalone session/worktree), the side-panel launcher forks into a right-hand panel.
   const forkActiveConversation = useCallback(
-    (placement: 'tab' | 'side-panel' | 'worktree' = 'tab') => {
+    (placement: 'tab' | 'side-panel' | 'new-session' | 'worktree' = 'tab') => {
       if (
         !canForkActiveTab ||
         !activeTabSession ||
@@ -5411,7 +5427,13 @@ const SessionDetail = ({
   );
   const handleForkCurrentSession = useCallback(
     (destination?: SessionForkDestination) => {
-      forkActiveConversation(destination === 'new-worktree' ? 'worktree' : 'tab');
+      forkActiveConversation(
+        destination === 'new-worktree'
+          ? 'worktree'
+          : destination === 'new-session'
+            ? 'new-session'
+            : 'tab'
+      );
     },
     [forkActiveConversation]
   );
@@ -7461,6 +7483,9 @@ const SessionDetail = ({
         forkWorktreeAvailability: activeTabSession
           ? getForkWorktreeAvailability(activeTabSession)
           : 'hidden',
+        forkNewSessionAvailable: activeTabSession
+          ? getForkNewSessionAvailable(activeTabSession)
+          : false,
         onForkWorktreeMenuOpen: activeTabSession
           ? () => {
               void resolveForkWorktreeAvailability(activeTabSession);
@@ -7503,6 +7528,7 @@ const SessionDetail = ({
     canForkActiveTab,
     handleForkCurrentSession,
     getForkWorktreeAvailability,
+    getForkNewSessionAvailable,
     resolveForkWorktreeAvailability,
     forkController.getForkingTurnId,
     activeSessionSharing,
@@ -7936,7 +7962,8 @@ const SessionDetail = ({
       if (canForkActiveTab && activeTabSession) {
         const pendingForkTurnId = forkController.getForkingTurnId(activeTabSession.id);
         const worktreeAvailability = getForkWorktreeAvailability(activeTabSession);
-        if (worktreeAvailability === 'hidden') {
+        const newSessionAvailable = getForkNewSessionAvailable(activeTabSession);
+        if (worktreeAvailability === 'hidden' && !newSessionAvailable) {
           mobileMenuActions.push({
             id: 'fork',
             icon: pendingForkTurnId ? (
@@ -7949,12 +7976,16 @@ const SessionDetail = ({
             disabled: pendingForkTurnId !== undefined,
           });
         } else {
-          for (const option of getSessionForkDestinationOptions(t, worktreeAvailability)) {
+          for (const option of getSessionForkDestinationOptions(t, worktreeAvailability, {
+            newSessionAvailable,
+          })) {
             mobileMenuActions.push({
               id: `fork-${option.id}`,
               icon:
                 option.id === 'new-worktree' ? (
                   <WorktreeIcon className={stylex.props(detailStyles.icon14).className} />
+                ) : option.id === 'new-session' ? (
+                  <MessageSquarePlus {...stylex.props(detailStyles.icon14)} />
                 ) : (
                   <Folder {...stylex.props(detailStyles.icon14)} />
                 ),
@@ -8414,6 +8445,7 @@ const SessionDetail = ({
                         : undefined
                     }
                     forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
+                    forkNewSessionAvailable={getForkNewSessionAvailable(tabSession)}
                     forkingAssistantMessageId={forkController.getForkingTurnId(tabSession.id)}
                     onNavigateSession={handleNavigateSession}
                     onRetryOptimisticFork={forkController.retryFork}
@@ -9307,6 +9339,7 @@ const SessionDetail = ({
                     : undefined
                 }
                 forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
+                forkNewSessionAvailable={getForkNewSessionAvailable(tabSession)}
                 forkingAssistantMessageId={forkController.getForkingTurnId(tabSession.id)}
               />
             </div>

@@ -2335,6 +2335,8 @@
   "sessions.forkDestination.title": "Bifurcar conversación",
   "sessions.forkDestination.newTab": "Bifurcar en una nueva pestaña",
   "sessions.forkDestination.newTabHint": "Abre una nueva pestaña en esta sesión que trabaja en el mismo directorio, compartiendo sus archivos y los cambios sin confirmar.",
+  "sessions.forkDestination.newSession": "Bifurcar en una nueva sesión",
+  "sessions.forkDestination.newSessionHint": "Inicia una sesión independiente de nivel superior con el historial de conversación hasta este punto.",
   "sessions.forkDestination.newWorktree": "Bifurcar en un nuevo worktree",
   "sessions.forkDestination.newWorktreeHint": "Inicia una nueva sesión en un worktree de Git independiente a partir del último HEAD confirmado. Los cambios sin confirmar permanecen aquí.",
   "sessions.forkDestination.newWorktreeChecking": "Comprobando el estado de Git…",

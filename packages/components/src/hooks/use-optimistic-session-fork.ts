@@ -3,10 +3,7 @@ import { atom, useAtom, useAtomValue, useStore } from 'jotai';
 import { SessionForkOperationSchema, type SessionId, type SessionMeta } from '@lody/shared';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
 import type { RoomSyncState } from '@/lib/room-sync-state';
-import {
-  createForkPreviewConversationView,
-  type ConversationView,
-} from '@/lib/conversation-view';
+import { createForkPreviewConversationView, type ConversationView } from '@/lib/conversation-view';
 import { useConversationVersion } from '@/hooks/use-conversation-view';
 import {
   acceptOptimisticFork,
@@ -15,6 +12,7 @@ import {
   failOptimisticFork,
   getOptimisticForkError,
   hasForkOriginNotice,
+  isStandaloneOptimisticForkPlacement,
   markOptimisticForkDocReady,
   markOptimisticForkMetaReady,
   optimisticForkRegistryAtom,
@@ -391,7 +389,7 @@ export function useSessionForkController({
 
   const hasRealMetaForTarget = useCallback(
     (placement: OptimisticForkPlacement, targetSessionId: SessionId): boolean =>
-      placement === 'worktree'
+      isStandaloneOptimisticForkPlacement(placement)
         ? targetSessionId === activeRouteSessionIdRef.current && hasRealRootMetaRef.current
         : realChildAndSideSessionIdsRef.current.has(targetSessionId),
     []
@@ -515,7 +513,11 @@ export function useSessionForkController({
                   : {}),
               },
             }
-          : {}),
+          : placement === 'new-session'
+            ? {
+                targetContext: { kind: 'new-session' as const },
+              }
+            : {}),
         ...(placement === 'side-panel' ? { targetPlacement: 'side-panel' as const } : {}),
       };
       const requestOptions = { timeoutMs: placement === 'worktree' ? 15_000 : 120_000 };
@@ -540,7 +542,7 @@ export function useSessionForkController({
       if (!response?.success) {
         const errorMessage =
           response?.error?.message ?? t('sessions.forkFailed', 'Unable to fork session');
-        if (placement === 'worktree' && !options.alreadyOnTargetRoute) {
+        if (isStandaloneOptimisticForkPlacement(placement) && !options.alreadyOnTargetRoute) {
           setRegistry((prev) => dismissOptimisticFork(prev, targetSessionId));
         } else {
           setRegistry((prev) => failOptimisticFork(prev, targetSessionId, errorMessage, 'rpc'));
@@ -566,7 +568,7 @@ export function useSessionForkController({
       );
 
       if (
-        placement === 'worktree' &&
+        isStandaloneOptimisticForkPlacement(placement) &&
         workspaceSlug &&
         !options.alreadyOnTargetRoute &&
         activeRouteSessionIdRef.current === originRouteSessionId

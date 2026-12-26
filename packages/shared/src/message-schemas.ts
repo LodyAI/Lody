@@ -955,6 +955,7 @@ export const SessionForkSpecSchema = z
     targetContext: z
       .discriminatedUnion('kind', [
         z.object({ kind: z.literal('shared') }).strict(),
+        z.object({ kind: z.literal('new-session') }).strict(),
         z
           .object({
             kind: z.literal('new-worktree'),
@@ -966,10 +967,18 @@ export const SessionForkSpecSchema = z
     targetPlacement: z.literal('side-panel').optional(),
   })
   .strict()
-  .refine((spec) => !(spec.targetContext?.kind === 'new-worktree' && spec.targetPlacement), {
-    message: 'A new-worktree fork cannot use child-session placement.',
-    path: ['targetPlacement'],
-  });
+  .refine(
+    (spec) =>
+      !(
+        (spec.targetContext?.kind === 'new-worktree' ||
+          spec.targetContext?.kind === 'new-session') &&
+        spec.targetPlacement
+      ),
+    {
+      message: 'A standalone or new-worktree fork cannot use child-session placement.',
+      path: ['targetPlacement'],
+    }
+  );
 
 export const SessionForkResponseSchema = z
   .object({

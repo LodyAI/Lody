@@ -2622,6 +2622,8 @@
   "sessions.forkDestination.title": "分岔對話",
   "sessions.forkDestination.newTab": "分岔至新分頁",
   "sessions.forkDestination.newTabHint": "在此工作階段中開啟新分頁，於相同目錄中作業，並共用其中的檔案與未提交的變更。",
+  "sessions.forkDestination.newSession": "分岔至新工作階段",
+  "sessions.forkDestination.newSessionHint": "建立一個獨立的頂層工作階段，並保留截至目前位置的對話記錄。",
   "sessions.forkDestination.newWorktree": "分岔至新 worktree",
   "sessions.forkDestination.newWorktreeHint": "從最新提交的 HEAD 在獨立的 Git worktree 中開始新工作階段；未提交的變更會保留在此處。",
   "sessions.forkDestination.newWorktreeChecking": "正在檢查 Git 狀態…",

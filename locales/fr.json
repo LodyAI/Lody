@@ -2335,6 +2335,8 @@
   "sessions.forkDestination.title": "Forker la conversation",
   "sessions.forkDestination.newTab": "Forker dans un nouvel onglet",
   "sessions.forkDestination.newTabHint": "Ouvre un nouvel onglet dans cette session qui travaille dans le même répertoire, en partageant ses fichiers et ses modifications non commitées.",
+  "sessions.forkDestination.newSession": "Forker dans une nouvelle session",
+  "sessions.forkDestination.newSessionHint": "Démarre une session indépendante de premier niveau avec l'historique de la conversation jusqu'à ce point.",
   "sessions.forkDestination.newWorktree": "Forker dans un nouveau worktree",
   "sessions.forkDestination.newWorktreeHint": "Démarre une nouvelle session dans un worktree Git distinct à partir du dernier HEAD commité. Les modifications non commitées restent ici.",
   "sessions.forkDestination.newWorktreeChecking": "Vérification de l'état Git…",

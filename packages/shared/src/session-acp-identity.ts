@@ -99,3 +99,19 @@ export function resolveForkableAcpOrigin(
       return undefined;
   }
 }
+
+/**
+ * Whether a session relies on a root-owned Git worktree or project group,
+ * so a standalone `new-session` fork without creating a new worktree must be rejected.
+ */
+export function isWorktreeBackedForkSource(
+  meta: Pick<SessionMeta, 'project' | 'repoFullName' | 'isWorktree' | 'projectRun'> | undefined
+): boolean {
+  if (!meta) return false;
+  if (meta.projectRun) return true;
+  if (meta.isWorktree === true) return true;
+  if (meta.project?.kind === 'github' || meta.project?.kind === 'gitlab') return true;
+  if (meta.project?.kind === 'local' && meta.project.useWorktree === true) return true;
+  if (!meta.project && Boolean(meta.repoFullName?.trim())) return true;
+  return false;
+}

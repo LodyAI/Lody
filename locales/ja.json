@@ -2335,6 +2335,8 @@
   "sessions.forkDestination.title": "会話をフォーク",
   "sessions.forkDestination.newTab": "新しいタブにフォーク",
   "sessions.forkDestination.newTabHint": "このセッション内に新しいタブを開き、同じディレクトリでファイルや未コミットの変更を共有しながら作業します。",
+  "sessions.forkDestination.newSession": "新しいセッションにフォーク",
+  "sessions.forkDestination.newSessionHint": "この時点までの会話履歴を引き継いで、独立したトップレベルセッションを開始します。",
   "sessions.forkDestination.newWorktree": "新しい worktree にフォーク",
   "sessions.forkDestination.newWorktreeHint": "最新のコミット済み HEAD から別の Git worktree で新しいセッションを開始します。未コミットの変更はこちらに残ります。",
   "sessions.forkDestination.newWorktreeChecking": "Git のステータスを確認中…",

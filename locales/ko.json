@@ -2335,6 +2335,8 @@
   "sessions.forkDestination.title": "대화 포크",
   "sessions.forkDestination.newTab": "새 탭으로 포크",
   "sessions.forkDestination.newTabHint": "이 세션에서 같은 디렉터리로 작업하는 새 탭을 열어 파일과 커밋되지 않은 변경 사항을 공유합니다.",
+  "sessions.forkDestination.newSession": "새 세션으로 포크",
+  "sessions.forkDestination.newSessionHint": "이 시점까지의 대화 기록을 포함해 별도의 최상위 세션을 시작합니다.",
   "sessions.forkDestination.newWorktree": "새 Worktree로 포크",
   "sessions.forkDestination.newWorktreeHint": "최신 커밋된 HEAD를 기준으로 별도의 Git worktree에서 새 세션을 시작합니다. 커밋되지 않은 변경 사항은 여기에 남습니다.",
   "sessions.forkDestination.newWorktreeChecking": "Git 상태 확인 중…",

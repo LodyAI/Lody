@@ -432,6 +432,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "gitHostControl": 4,
         "memoryProviders": 4,
         "sessionAgentSwitch": 1,
+        "sessionForkNewSession": 1,
         "sessionTitleRegeneration": 1,
         "iosSimulator": 1,
         "iosSimulatorControls": 2,
@@ -2273,6 +2274,7 @@ mod tests {
     fn machine_protocol_capabilities_advertise_served_session_rpcs() {
         let caps = default_machine_protocol_capabilities();
         assert_eq!(caps["sessionAgentSwitch"], 1);
+        assert_eq!(caps["sessionForkNewSession"], 1);
         // Settings disables every key and form sign-in without this.
         assert_eq!(caps["acpAuthenticationInteractions"], 2);
         assert_eq!(caps["sessionTitleRegeneration"], 1);

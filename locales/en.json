@@ -2505,6 +2505,8 @@
   "sessions.forkDestination.title": "Fork conversation",
   "sessions.forkDestination.newTab": "Fork to new tab",
   "sessions.forkDestination.newTabHint": "Opens a new tab in this session that works in the same directory, sharing its files and uncommitted changes.",
+  "sessions.forkDestination.newSession": "Fork to new session",
+  "sessions.forkDestination.newSessionHint": "Starts a separate top-level session with the conversation history up to this point.",
   "sessions.forkDestination.newWorktree": "Fork to new worktree",
   "sessions.forkDestination.newWorktreeHint": "Starts a new session in a separate Git worktree from the latest committed HEAD. Uncommitted changes stay here.",
   "sessions.forkDestination.newWorktreeChecking": "Checking Git status…",

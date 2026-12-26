@@ -2085,6 +2085,7 @@ export interface SessionChatStreamViewProps {
     draft?: string
   ) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
+  forkNewSessionAvailable?: boolean;
   onForkWorktreeMenuOpen?: () => void;
   forkingAssistantMessageId?: string | null;
   agentActivityLabel?: string | null;
@@ -3612,6 +3613,7 @@ export const SessionChatStreamView = forwardRef<
       onCopyContext,
       onForkAsText,
       forkWorktreeAvailability = 'hidden',
+      forkNewSessionAvailable = false,
       onForkWorktreeMenuOpen,
       forkingAssistantMessageId,
       agentActivityLabel = null,
@@ -5023,6 +5025,7 @@ export const SessionChatStreamView = forwardRef<
               )}
               onFork={canForkAssistantMessage ? onForkLastAssistant : undefined}
               forkWorktreeAvailability={forkWorktreeAvailability}
+              forkNewSessionAvailable={forkNewSessionAvailable}
               onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
               isForking={forkingAssistantMessageId === row.item.message.id}
               onFileDiffClick={onFileDiffClick}
@@ -8833,6 +8836,7 @@ const AssistantForkButton = ({
   xstyle,
   isForking,
   worktreeAvailability,
+  newSessionAvailable = false,
   onFork,
   onWorktreeMenuOpen,
 }: {
@@ -8841,6 +8845,7 @@ const AssistantForkButton = ({
   xstyle?: stylex.StyleXStyles;
   isForking?: boolean;
   worktreeAvailability: SessionForkWorktreeAvailability;
+  newSessionAvailable?: boolean;
   onFork?: (turnId: string, destination?: SessionForkDestination) => void;
   onWorktreeMenuOpen?: () => void;
 }) => {
@@ -8874,6 +8879,7 @@ const AssistantForkButton = ({
         if (open) onWorktreeMenuOpen?.();
       }}
       worktreeAvailability={worktreeAvailability}
+      newSessionAvailable={newSessionAvailable}
       nativeForkAvailable={!!onFork && !isForking}
       onEditInFork={onEditInFork}
       onForkAsText={forkAsText ? () => forkAsText(turnId) : undefined}
@@ -8897,6 +8903,7 @@ export const AssistantTurnFooter = ({
   isLatestTurn = false,
   onFork,
   forkWorktreeAvailability = 'hidden',
+  forkNewSessionAvailable = false,
   onForkWorktreeMenuOpen,
   isForking,
 }: {
@@ -8913,6 +8920,7 @@ export const AssistantTurnFooter = ({
   isLatestTurn?: boolean;
   onFork?: (turnId: string, destination?: SessionForkDestination) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
+  forkNewSessionAvailable?: boolean;
   onForkWorktreeMenuOpen?: () => void;
   isForking?: boolean;
 }) => {
@@ -9135,6 +9143,7 @@ export const AssistantTurnFooter = ({
                   xstyle={viewStyles.forkFooterSpacing}
                   isForking={isForking}
                   worktreeAvailability={forkWorktreeAvailability}
+                  newSessionAvailable={forkNewSessionAvailable}
                   onFork={showFinishedMetadata ? onFork : undefined}
                   onWorktreeMenuOpen={onForkWorktreeMenuOpen}
                 />
@@ -9208,6 +9217,7 @@ interface AssistantChatItemProps {
   assistantActions?: AssistantMessageAction[];
   onFork?: (turnId: string, destination?: SessionForkDestination) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
+  forkNewSessionAvailable?: boolean;
   onForkWorktreeMenuOpen?: () => void;
   isForking?: boolean;
   onFileDiffClick?: (turnId: string, filePath: string) => void;
@@ -9319,6 +9329,7 @@ const areAssistantChatItemPropsEqual = (
   prev.onWorkedGroupExpandedChange === next.onWorkedGroupExpandedChange &&
   prev.onFork === next.onFork &&
   prev.forkWorktreeAvailability === next.forkWorktreeAvailability &&
+  prev.forkNewSessionAvailable === next.forkNewSessionAvailable &&
   prev.onForkWorktreeMenuOpen === next.onForkWorktreeMenuOpen &&
   prev.isForking === next.isForking &&
   prev.isTurnHovered === next.isTurnHovered &&
@@ -9338,6 +9349,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
   assistantActions,
   onFork,
   forkWorktreeAvailability,
+  forkNewSessionAvailable,
   onForkWorktreeMenuOpen,
   isForking,
   onFileDiffClick,
@@ -9490,6 +9502,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
               isLatestTurn={isLatestTurn}
               onFork={onFork}
               forkWorktreeAvailability={forkWorktreeAvailability}
+              forkNewSessionAvailable={forkNewSessionAvailable}
               onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
               isForking={isForking}
             />

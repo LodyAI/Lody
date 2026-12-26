@@ -2335,6 +2335,8 @@
   "sessions.forkDestination.title": "Ответвить диалог",
   "sessions.forkDestination.newTab": "Ответвить в новую вкладку",
   "sessions.forkDestination.newTabHint": "Открывает новую вкладку в этой сессии с тем же каталогом, общими файлами и незафиксированными изменениями.",
+  "sessions.forkDestination.newSession": "Ответвить в новую сессию",
+  "sessions.forkDestination.newSessionHint": "Запускает отдельную сессию верхнего уровня с историей диалога до этого момента.",
   "sessions.forkDestination.newWorktree": "Ответвить в новый worktree",
   "sessions.forkDestination.newWorktreeHint": "Запускает новую сессию в отдельном Git worktree на основе последнего коммита (HEAD). Незафиксированные изменения останутся здесь.",
   "sessions.forkDestination.newWorktreeChecking": "Проверка статуса Git…",

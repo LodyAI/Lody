@@ -1149,6 +1149,7 @@ describe('session ACP catalogs from Machine Flock', () => {
         cliVersion: '',
         os: '',
         sessions: [],
+        protocolCapabilities: { sessionForkNewSession: 1 },
       },
     } as unknown as Record<string, MachineMeta>);
     function Composer() {
@@ -1158,10 +1159,8 @@ describe('session ACP catalogs from Machine Flock', () => {
         cliType: 'builtin',
         agentType: 'pi',
       });
-      const { canForkSession, canForkSessionToWorktree } = useSessionForkCapabilities(
-        machineId,
-        sessionMachine?.acpCapabilities
-      );
+      const { canForkSession, canForkSessionToWorktree, canForkSessionToNewSession } =
+        useSessionForkCapabilities(machineId, sessionMachine?.acpCapabilities, sessionMachine);
       const target = {
         machineId,
         agentConfigId: configId,
@@ -1169,6 +1168,35 @@ describe('session ACP catalogs from Machine Flock', () => {
         agentType: 'pi',
         acpSessionId: '/fixture/session.jsonl',
         project: { kind: 'github' },
+      } as SessionMeta;
+      const chatTarget = {
+        machineId,
+        agentConfigId: configId,
+        cliType: 'builtin',
+        agentType: 'pi',
+        acpSessionId: '/fixture/session.jsonl',
+      } as SessionMeta;
+      const localNonWorktreeTarget = {
+        machineId,
+        agentConfigId: configId,
+        cliType: 'builtin',
+        agentType: 'pi',
+        acpSessionId: '/fixture/session.jsonl',
+        isWorktree: false,
+        project: { kind: 'local', localProjectId: 'proj-1', name: 'Demo', useWorktree: false },
+      } as SessionMeta;
+      const localWorktreeRoot = {
+        machineId,
+        agentConfigId: configId,
+        cliType: 'builtin',
+        agentType: 'pi',
+        acpSessionId: '/fixture/session.jsonl',
+        isWorktree: true,
+        project: { kind: 'local', localProjectId: 'proj-1', name: 'Demo', useWorktree: true },
+      } as SessionMeta;
+      const childOfWorktree = {
+        ...localNonWorktreeTarget,
+        parentSessionId: 'root-wt',
       } as SessionMeta;
       return createElement(
         'output',
@@ -1178,17 +1206,34 @@ describe('session ACP catalogs from Machine Flock', () => {
           commands: availableCommands.map((command) => command.name),
           fork: canForkSession(target),
           worktreeFork: canForkSessionToWorktree(target),
+          newSessionForkGitHub: canForkSessionToNewSession(target),
+          newSessionForkChat: canForkSessionToNewSession(chatTarget),
+          newSessionForkLocalDir: canForkSessionToNewSession(localNonWorktreeTarget),
+          worktreeForkLocalDir: canForkSessionToWorktree(localNonWorktreeTarget),
+          newSessionForkLocalWorktree: canForkSessionToNewSession(localWorktreeRoot),
+          newSessionForkChildOfWorktree: canForkSessionToNewSession(
+            childOfWorktree,
+            localWorktreeRoot
+          ),
+          newSessionForkChildWithoutRoot: canForkSessionToNewSession(childOfWorktree, null),
         })
       );
     }
     render(createElement(Provider, { store }, createElement(Composer)));
     await flushMicrotasks();
-    const expectCatalog = (visible: boolean) =>
+    const expectCatalog = (visible: boolean, legacyDaemon = false) =>
       expect(JSON.parse(container?.textContent ?? '{}')).toEqual({
         models: visible ? ['fixture/model'] : [],
         commands: visible ? ['fixture'] : [],
         fork: visible,
         worktreeFork: visible,
+        newSessionForkGitHub: false,
+        newSessionForkChat: visible && !legacyDaemon,
+        newSessionForkLocalDir: visible && !legacyDaemon,
+        worktreeForkLocalDir: visible,
+        newSessionForkLocalWorktree: false,
+        newSessionForkChildOfWorktree: false,
+        newSessionForkChildWithoutRoot: false,
       });
     const publish = async () => {
       await act(async () => {
@@ -1219,6 +1264,32 @@ describe('session ACP catalogs from Machine Flock', () => {
     await flushMicrotasks();
     expectCatalog(true);
     await publish();
+    expectCatalog(true);
+    // Legacy daemons without `sessionForkNewSession` hide standalone new-session forks.
+    await act(async () => {
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(machineId)]: {
+          id: machineId,
+          name: 'Pi machine',
+          cliVersion: '',
+          os: '',
+          sessions: [],
+        },
+      } as unknown as Record<string, MachineMeta>);
+    });
+    expectCatalog(true, true);
+    await act(async () => {
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(machineId)]: {
+          id: machineId,
+          name: 'Pi machine',
+          cliVersion: '',
+          os: '',
+          sessions: [],
+          protocolCapabilities: { sessionForkNewSession: 1 },
+        },
+      } as unknown as Record<string, MachineMeta>);
+    });
     expectCatalog(true);
     for (const mismatch of [
       { machineId: 'another-machine' as MachineId },

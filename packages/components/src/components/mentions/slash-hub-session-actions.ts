@@ -158,7 +158,9 @@ function buildForkItems(
       keywords:
         opt.id === 'new-worktree'
           ? 'fork worktree branch 分叉 新工作树 派生 fencha worktree'
-          : 'fork workspace current branch 分叉 当前工作区 派生 fencha',
+          : opt.id === 'new-session'
+            ? 'fork new session standalone 分叉 新会话 独立会话 派生 fencha xinhuihua'
+            : 'fork workspace current branch 分叉 当前工作区 派生 fencha',
       description: opt.description,
       trailingText: opt.status,
       icon: GitFork,
