@@ -299,6 +299,22 @@ pub(crate) fn map_cbor_err(err: CborError) -> PortError {
     PortError::new(PortErrorKind::InvalidInput, err.to_string())
 }
 
+/// Returns `true` for E2EE domain/ledger authorization refusal codes that are
+/// policy rejections rather than revoked or expired user credentials.
+pub fn is_e2ee_domain_authorization_refusal(code: &str) -> bool {
+    matches!(
+        code,
+        "e2ee_staging_unauthorized" | "e2ee_unauthorized_transition"
+    )
+}
+
+/// Returns `true` for server-emitted epoch-staging payload rejection codes that
+/// definitively reject an unstaged candidate rather than indicating a local decode
+/// or transport error.
+pub fn is_e2ee_staging_protocol_refusal(code: &str) -> bool {
+    matches!(code, "e2ee_staging_invalid" | "e2ee_staging_corrupt")
+}
+
 #[cfg(test)]
 mod tests {
     use super::GenesisHash;
