@@ -3680,3 +3680,278 @@ async fn an_mq_backed_non_roost_offer_promotes_without_waiting_60s() {
 
     fx.runtime.shutdown().await;
 }
+
+/// When a running turn is stopped with `pause_inbox: true`, `skip_auto_promote` is set for
+/// the drain iteration that follows. An offered turn B whose `userTurnId` matches the first
+/// unpaused `mq` item (skipping earlier paused drafts) must still promote and run promptly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_mq_backed_offer_runs_after_stop_when_first_unpaused_mq_matches() {
+    let fx = super::session_fork::Fixture::new();
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    let sid = "sess-stop-match";
+    fx.seed_session_meta(sid, "loro", Vec::new());
+
+    fx.acp.hold_prompts.store(true, Ordering::SeqCst);
+    fx.sync_user_message(sid, "u-t1");
+    fx.wait_until("T is running", || {
+        fx.acp
+            .prompts
+            .lock()
+            .expect("prompts")
+            .iter()
+            .any(|(_, p)| p == "u-t1")
+            && fx
+                .runtime
+                .session_live_status(&caller, &fx.ws, &SessionId(sid.to_string()), false)
+                .is_ok_and(|s| s.state == "running")
+    })
+    .await;
+    fx.acp.hold_prompts.store(false, Ordering::SeqCst);
+
+    let enqueue = |turn_id: &str, paused: bool| {
+        fx.hub
+            .mutate_loro_session_doc(
+                &fx.ws,
+                sid,
+                false,
+                &lody_ports::LoroSessionDocMutation::EnqueueMqMessage {
+                    item: json!({
+                        "userTurnId": turn_id,
+                        "operationId": format!("queue:{turn_id}"),
+                        "task": turn_id,
+                        "timestamp": "2026-01-01T00:00:00.000Z",
+                        "userId": "user-local",
+                        "paused": paused,
+                        "acpSessionConfig": { "prompt": turn_id },
+                    }),
+                },
+            )
+            .expect("enqueue mq message");
+    };
+    enqueue("u-p1", true);
+    enqueue("u-b1", false);
+
+    let turn_b = serde_json::from_value(json!({
+        "turnId": "u-b1", "prompt": "u-b1", "configOptionValues": {}, "status": "pending",
+    }))
+    .expect("turn");
+    let disposition = fx
+        .runtime
+        .dispatch_session_turn(&caller, &fx.ws, &SessionId(sid.to_string()), turn_b)
+        .expect("offer u-b1");
+    assert_eq!(disposition, "accepted");
+
+    let cancel = fx
+        .runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: fx.ws.clone(),
+                session_id: SessionId(sid.to_string()),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: Some("stop-match-1".to_string()),
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("stop T");
+    assert_eq!(
+        cancel,
+        AppResponse::SessionCancelled {
+            session_id: SessionId(sid.to_string()),
+            applied: true,
+        }
+    );
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fx.wait_roost_turn_handled(sid, "u-b1"),
+    )
+    .await
+    .expect("matching mq offer B must run promptly after stop");
+
+    let history = fx
+        .hub
+        .read_loro_session_history_entries(&fx.ws, sid)
+        .expect("history");
+    let user_b_pos = history
+        .iter()
+        .position(|entry| entry["role"] == "user" && entry["id"] == "u-b1")
+        .expect("user u-b1 in history");
+    let assistant_b_pos = history
+        .iter()
+        .position(|entry| entry["role"] == "assistant" && entry["userTurnId"] == "u-b1")
+        .expect("assistant for u-b1 in history");
+    assert!(
+        user_b_pos < assistant_b_pos,
+        "user u-b1 must precede assistant u-b1: {history:?}"
+    );
+    let tail: Vec<_> = history[history.len() - 2..]
+        .iter()
+        .map(|entry| {
+            (
+                entry["role"].as_str().unwrap_or_default().to_string(),
+                entry["id"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            ("user".to_string(), "u-b1".to_string()),
+            ("assistant".to_string(), "assistant-u-b1".to_string()),
+        ]
+    );
+
+    let mq_entries = fx
+        .hub
+        .read_loro_session_mq_entries(&fx.ws, sid)
+        .expect("mq");
+    assert!(
+        !mq_entries.iter().any(|e| e["userTurnId"] == "u-b1"),
+        "u-b1 must be removed from mq: {mq_entries:?}"
+    );
+    assert!(
+        mq_entries
+            .iter()
+            .any(|e| e["userTurnId"] == "u-p1" && e["paused"] == true),
+        "paused draft u-p1 must remain paused in mq: {mq_entries:?}"
+    );
+    {
+        let prompts = fx.acp.prompts.lock().expect("prompts");
+        assert!(
+            prompts.iter().any(|(_, p)| p == "u-b1"),
+            "prompt u-b1 must be sent: {prompts:?}"
+        );
+        assert!(
+            !prompts.iter().any(|(_, p)| p == "u-p1"),
+            "paused draft u-p1 must not be prompted: {prompts:?}"
+        );
+    }
+
+    fx.runtime.shutdown().await;
+}
+
+/// When a running turn is stopped with `pause_inbox: true` and an unrelated unpaused draft A
+/// sits ahead of offered turn B in `mq`, A must stay held in `mq` while B's offer waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unrelated_unpaused_mq_draft_stays_held_after_stop_while_later_offer_waits() {
+    let fx = super::session_fork::Fixture::new();
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    let (sid, other) = ("sess-stop-nomatch", "sess-stop-other");
+    for s in [sid, other] {
+        fx.seed_session_meta(s, "loro", Vec::new());
+    }
+
+    fx.acp.hold_prompts.store(true, Ordering::SeqCst);
+    fx.sync_user_message(sid, "u-t2");
+    fx.wait_until("T is running", || {
+        fx.acp
+            .prompts
+            .lock()
+            .expect("prompts")
+            .iter()
+            .any(|(_, p)| p == "u-t2")
+            && fx
+                .runtime
+                .session_live_status(&caller, &fx.ws, &SessionId(sid.to_string()), false)
+                .is_ok_and(|s| s.state == "running")
+    })
+    .await;
+    fx.acp.hold_prompts.store(false, Ordering::SeqCst);
+
+    let enqueue = |turn_id: &str| {
+        fx.hub
+            .mutate_loro_session_doc(
+                &fx.ws,
+                sid,
+                false,
+                &lody_ports::LoroSessionDocMutation::EnqueueMqMessage {
+                    item: json!({
+                        "userTurnId": turn_id,
+                        "operationId": format!("queue:{turn_id}"),
+                        "task": turn_id,
+                        "timestamp": "2026-01-01T00:00:00.000Z",
+                        "userId": "user-local",
+                        "paused": false,
+                        "acpSessionConfig": { "prompt": turn_id },
+                    }),
+                },
+            )
+            .expect("enqueue mq message");
+    };
+    enqueue("u-a2");
+    enqueue("u-b2");
+
+    let turn_b = serde_json::from_value(json!({
+        "turnId": "u-b2", "prompt": "u-b2", "configOptionValues": {}, "status": "pending",
+    }))
+    .expect("turn");
+    let disposition = fx
+        .runtime
+        .dispatch_session_turn(&caller, &fx.ws, &SessionId(sid.to_string()), turn_b)
+        .expect("offer u-b2");
+    assert_eq!(disposition, "accepted");
+
+    let cancel = fx
+        .runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: fx.ws.clone(),
+                session_id: SessionId(sid.to_string()),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: Some("stop-nomatch-1".to_string()),
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("stop T");
+    assert_eq!(
+        cancel,
+        AppResponse::SessionCancelled {
+            session_id: SessionId(sid.to_string()),
+            applied: true,
+        }
+    );
+
+    fx.notify_doc(sid);
+    fx.sync_user_message(other, "u-other-nomatch");
+    fx.wait_roost_turn_handled(other, "u-other-nomatch").await;
+
+    let mq_entries = fx
+        .hub
+        .read_loro_session_mq_entries(&fx.ws, sid)
+        .expect("mq");
+    assert!(
+        mq_entries.iter().any(|e| e["userTurnId"] == "u-a2"),
+        "unrelated draft u-a2 must stay in mq: {mq_entries:?}"
+    );
+    let history = fx
+        .hub
+        .read_loro_session_history_entries(&fx.ws, sid)
+        .expect("history");
+    assert!(
+        !history.iter().any(|e| e["id"] == "u-a2"),
+        "unrelated draft u-a2 must be absent from history: {history:?}"
+    );
+    {
+        let prompts = fx.acp.prompts.lock().expect("prompts");
+        assert!(
+            !prompts.iter().any(|(_, p)| p == "u-a2"),
+            "no prompt must be sent for unrelated draft u-a2: {prompts:?}"
+        );
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), fx.runtime.shutdown())
+        .await
+        .expect("shutdown while offer waits");
+}
