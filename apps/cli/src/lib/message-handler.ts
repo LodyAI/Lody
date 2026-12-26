@@ -258,7 +258,7 @@ import {
   E2EE_SESSION_FORK_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
   SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION,
   SORBET_LOCAL_PROVIDERS_REMOTE_PROTOCOL_VERSION,
   SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
@@ -879,15 +879,13 @@ export interface MessageHandlerConfig {
     ) => Promise<import('@lody/shared/local-machine-rpc').SorbetLocalGatewayProbeResult[]>;
     /** Machine-wide Sorbet Host settings; not bound to a config. */
     getHostSettings: (
-      options:
-        | boolean
-        | { includeHarnessFeedback: boolean; includeLocale?: boolean; includeTools?: boolean },
+      options: boolean | { includeHarnessFeedback: boolean; includeLocale?: boolean },
       signal?: AbortSignal
     ) => Promise<SorbetHostSettings>;
     updateHostSettings: (
       patch: SorbetHostSettingsUpdate,
       signal?: AbortSignal,
-      options?: { includeLocale?: boolean; includeTools?: boolean }
+      options?: { includeLocale?: boolean }
     ) => Promise<SorbetHostSettings>;
     /** Machine-wide Sorbet/Pi plugin scan and `plugins.json` configuration. */
     scanPlugins: (
@@ -5629,7 +5627,7 @@ export class MessageHandler {
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
                 sorbetProviderEndpoints: SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION,
                 sorbetLocalProviders: SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
                 sorbetPlugins: SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
@@ -5638,7 +5636,7 @@ export class MessageHandler {
                       sorbetProviderEndpointsRemote:
                         SORBET_PROVIDER_ENDPOINTS_REMOTE_PROTOCOL_VERSION,
                       sorbetLocalProvidersRemote: SORBET_LOCAL_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
                       sorbetPluginsRemote: SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
                     }
                   : {
@@ -8522,7 +8520,7 @@ export class MessageHandler {
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
                 sorbetProviderEndpoints: SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION,
                 sorbetLocalProviders: SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
                 sorbetPlugins: SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
@@ -8531,7 +8529,7 @@ export class MessageHandler {
                       sorbetProviderEndpointsRemote:
                         SORBET_PROVIDER_ENDPOINTS_REMOTE_PROTOCOL_VERSION,
                       sorbetLocalProvidersRemote: SORBET_LOCAL_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
                       sorbetPluginsRemote: SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
                     }
                   : {
@@ -10403,7 +10401,6 @@ export class MessageHandler {
                   {
                     includeHarnessFeedback: request.params.includeHarnessFeedback === true,
                     includeLocale: request.params.includeLocale === true,
-                    includeTools: request.params.includeTools === true,
                   },
                   signal
                 ),
@@ -10414,10 +10411,7 @@ export class MessageHandler {
               settings: await this.sorbetCredentials.updateHostSettings(
                 request.params.patch,
                 signal,
-                {
-                  includeLocale: request.params.includeLocale === true,
-                  includeTools: request.params.includeTools === true,
-                }
+                { includeLocale: request.params.includeLocale === true }
               ),
             });
           } catch {

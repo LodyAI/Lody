@@ -123,9 +123,6 @@ export function applySorbetHostSettingsPatch(
       ...patch.harnessFeedback,
     };
   }
-  if (patch.tools !== undefined) {
-    next.tools = patch.tools;
-  }
   return next;
 }
 
@@ -403,7 +400,6 @@ export function useSorbetHostSettingsQuery(args: {
   hostFeedbackCapable: boolean;
   hostClearCapable: boolean;
   hostLocaleCapable: boolean;
-  hostToolsCapable: boolean;
 }) {
   const {
     runtime,
@@ -414,7 +410,6 @@ export function useSorbetHostSettingsQuery(args: {
     hostFeedbackCapable,
     hostClearCapable,
     hostLocaleCapable,
-    hostToolsCapable,
   } = args;
   const queryClient = useQueryClient();
   const canAsk = !effectiveLoading && Boolean(runtime && machineId && hostSettingsCapable);
@@ -455,7 +450,7 @@ export function useSorbetHostSettingsQuery(args: {
     },
     onSuccess: (settings, patch) => {
       queryClient.setQueryData<SorbetHostSettings>(queryKey, (previous) =>
-        // Older v2-v5 daemons omit harnessFeedback on non-feedback writes; preserve
+        // Older v2-v4 daemons omit harnessFeedback on non-feedback writes; preserve
         // the previously read value so Support does not falsely report an outdated daemon.
         settings.harnessFeedback === undefined &&
         patch.harnessFeedback === undefined &&
@@ -502,7 +497,6 @@ export function useSorbetHostSettingsQuery(args: {
     (effectiveSettings === null || effectiveSettings.harnessFeedback !== undefined);
   const clearSupported = supported && hostClearCapable;
   const localeSupported = supported && hostLocaleCapable;
-  const toolsSupported = supported && hostToolsCapable;
 
   const mutateAsync = updateMutation.mutateAsync;
   const refetch = query.refetch;
@@ -526,7 +520,6 @@ export function useSorbetHostSettingsQuery(args: {
       feedbackSupported,
       clearSupported,
       localeSupported,
-      toolsSupported,
       saving,
       update,
       retry,
@@ -540,7 +533,6 @@ export function useSorbetHostSettingsQuery(args: {
       saving,
       status,
       supported,
-      toolsSupported,
       update,
     ]
   );
