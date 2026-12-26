@@ -28,11 +28,20 @@ export type ConnectorMediaErrorCode =
 
 export class ConnectorMediaError extends Error {
   readonly code: ConnectorMediaErrorCode;
+  /** Optional provider-authored user-facing remediation hint (e.g. missing platform scope). */
+  readonly userHint?: string;
 
-  constructor(code: ConnectorMediaErrorCode, message: string, options?: { cause?: unknown }) {
+  constructor(
+    code: ConnectorMediaErrorCode,
+    message: string,
+    options?: { cause?: unknown; userHint?: string }
+  ) {
     super(message, options);
     this.name = 'ConnectorMediaError';
     this.code = code;
+    if (options?.userHint) {
+      this.userHint = options.userHint;
+    }
   }
 }
 
@@ -68,30 +77,15 @@ export type ConnectorDownloadedMedia =
       readonly fileName: string;
     };
 
-export type ChannelInboundMediaInput =
-  | {
-      readonly kind: 'image';
-      readonly sessionId: SessionId;
-      readonly bytes: Buffer;
-      readonly mimeType: AllowedSessionImageMimeType;
-      readonly fileName: string;
-      readonly width?: number;
-      readonly height?: number;
-    }
-  | {
-      readonly kind: 'file';
-      readonly sessionId: SessionId;
-      readonly bytes: Buffer;
-      readonly mimeType: string;
-      readonly fileName: string;
-    };
-
 /**
  * Total host-side media store for bidirectional IM channels.
  * Keeps plaintext local-blob + backfill vs E2EE encrypted-attachment invariants in one place.
  */
 export interface BotChannelMediaStore {
-  storeInbound(input: ChannelInboundMediaInput): Promise<ChannelAttachment>;
+  storeInbound(input: {
+    readonly sessionId: SessionId;
+    readonly media: ConnectorDownloadedMedia;
+  }): Promise<ChannelAttachment>;
   readOutbound(args: {
     readonly sessionId: SessionId;
     readonly attachment: ChannelAttachment;
@@ -207,47 +201,49 @@ export interface ConnectorOutboundRichCard {
 }
 
 /**
- * Discriminated outbound delivery destination. Makes unanchored `replyInThread`
- * or missing reply message IDs unrepresentable at the type level.
+ * Discriminated outbound delivery destination. Every target carries its owning `chatId`
+ * so channel-scoped REST APIs (Discord `/channels/{id}/messages`) and message-scoped
+ * APIs (Feishu `/messages/{id}/reply`) share one uniform contract.
  */
 export type ConnectorDeliveryTarget =
-  | { readonly kind: 'chat'; readonly chatId: string }
+  | { readonly kind: 'chat'; readonly chatId: string; readonly threadId?: string }
   | {
       readonly kind: 'reply';
+      readonly chatId: string;
       readonly messageId: string;
+      readonly threadId?: string;
       readonly replyInThread?: boolean;
-      /** Direct chat destination used if the provider rejects an anchored reply (e.g. deleted parent). */
-      readonly fallbackChatId?: string;
+      /** Fall back to a direct send in `chatId` if the provider rejects an anchored reply (e.g. deleted parent). */
+      readonly fallbackToChat?: boolean;
     };
 
 /**
  * Reusable outbound reply transport exposed by bidirectional IM Connector Connections
- * (Feishu, Slack, Telegram, Discord, etc.).
+ * (Feishu, Discord, Slack, Telegram, etc.).
  */
 export interface ConnectorMessenger {
-  /** Maximum single outbound attachment size supported by this provider (e.g. Feishu 30 MB). */
+  /** Maximum single outbound attachment size supported by this provider (e.g. Feishu 30 MB, Discord 10 MB). */
   readonly maxOutboundMediaBytes?: number;
-  sendMessage(args: {
-    chatId: string;
-    text: string;
-    card?: ConnectorOutboundRichCard;
-    idempotencyKey?: string;
-  }): Promise<{ messageId?: string }>;
-  replyMessage(args: {
-    messageId: string;
-    text: string;
-    card?: ConnectorOutboundRichCard;
-    replyInThread?: boolean;
-    idempotencyKey?: string;
+  send(args: {
+    readonly target: ConnectorDeliveryTarget;
+    readonly text: string;
+    readonly card?: ConnectorOutboundRichCard;
+    readonly idempotencyKey?: string;
   }): Promise<{ messageId?: string }>;
   /** Optional best-effort lookup for a human-readable group/channel title. */
   getChatTitle?(chatId: string): Promise<string | undefined>;
-  /** Optional best-effort discovery of group chats the remote bot belongs to. */
+  /** Optional best-effort discovery of group chats / channels the remote bot belongs to. */
   listChats?(): Promise<ReadonlyArray<{ readonly chatId: string; readonly title?: string }>>;
-  /** Optional best-effort lookup for a referenced/quoted message by provider message ID. */
-  getMessage?(messageId: string): Promise<ExternalQuotedMessage | undefined>;
+  /** Optional DM channel opener for providers where DM channels are created on demand (e.g. Discord). */
+  openDm?(externalUserId: string): Promise<string | undefined>;
+  /** Optional best-effort lookup for a referenced/quoted message by channel + message ID. */
+  getMessage?(args: {
+    readonly chatId: string;
+    readonly messageId: string;
+  }): Promise<ExternalQuotedMessage | undefined>;
   /** Optional download for an inbound message image, video, audio, or file resource. */
   downloadMedia?(args: {
+    readonly chatId?: string;
     readonly ref: ExternalMessageAttachmentRef;
     readonly maxBytes?: number;
   }): Promise<ConnectorDownloadedMedia>;
@@ -259,8 +255,12 @@ export interface ConnectorMessenger {
     readonly fileName: string;
     readonly idempotencyKey?: string;
   }): Promise<{ messageId?: string }>;
-  /** Optional best-effort emoji reaction on an inbound message (e.g. Feishu `OnIt`). */
-  addReaction?(args: { messageId: string; emoji: string }): Promise<{ reactionId?: string }>;
+  /** Optional best-effort emoji reaction on an inbound message (e.g. Feishu `OnIt`, Discord `👀`). */
+  addReaction?(args: {
+    readonly chatId: string;
+    readonly messageId: string;
+    readonly emoji: string;
+  }): Promise<{ reactionId?: string }>;
 }
 
 export interface ConnectorConnectionTestResult {
@@ -271,7 +271,7 @@ export interface ConnectorConnectionTestResult {
 }
 
 export interface ConnectorConnectionHandle {
-  readonly messenger?: ConnectorMessenger;
+  readonly messenger: ConnectorMessenger;
   readonly remoteBotName?: string;
   readonly remoteBotId?: string;
   getRuntimeStatus(): BotConnectionRuntimeStatus;
@@ -301,68 +301,96 @@ export interface ConnectorPollResult<TCursor = Record<string, unknown>> {
   readonly partialError?: string;
 }
 
-export interface ConnectorPluginRuntime<
+interface ConnectorPluginBase {
+  readonly pluginId: ConnectorPluginId;
+  /** Declarative plugin manifest published to clients for schema-driven catalog & form UI. */
+  readonly manifest?: ConnectorPluginManifest;
+  /** Human-readable provider name used in generic runtime messages and WorkItem labels. */
+  readonly displayName: string;
+}
+
+/**
+ * Push-based bidirectional IM channel plugin (e.g. Feishu, Discord).
+ * Type-enforces all persistent-connection hooks without dummy poll-trigger stubs.
+ */
+export interface ChannelConnectorPlugin<
+  TConnConfig extends BotConnectionConfig = BotConnectionConfig,
+> extends ConnectorPluginBase {
+  readonly kind: 'channel';
+  readonly deliveryMode: 'push';
+  readonly capabilities?: readonly ConnectorCapability[];
+  /** Secret keys required in the local credential vault for persistent connections (e.g. `['appSecret']`, `['botToken']`). */
+  readonly requiredSecretKeys: readonly string[];
+  /** Optional provider-native emoji code attached immediately on accepted inbound channel messages. */
+  readonly ackReactionEmoji?: string;
+  /** Provider-specific guidance when media download or upload fails with `permission_denied`. */
+  formatMediaPermissionHint(args: {
+    readonly direction: 'inbound' | 'outbound';
+    readonly bucket: 'image' | 'file';
+  }): string;
+  validateConnectionConfig(config: TConnConfig): void;
+  formatConnectionSummary(config: TConnConfig): string | undefined;
+  /**
+   * Normalized account/app key (e.g. `feishu:cli_xxx`, `discord:12345`) used to deduplicate
+   * retried saves for the same Bot and prevent duplicate active connections across Bots.
+   */
+  getConnectionAccountKey(config: TConnConfig, remoteBotId?: string): string | undefined;
+  testConnection(
+    ctx: ConnectorHostContext,
+    config: TConnConfig,
+    secrets: Readonly<Record<string, string>>
+  ): Promise<ConnectorConnectionTestResult>;
+  startConnection(
+    args: ConnectorConnectionStartArgs<TConnConfig>
+  ): Promise<ConnectorConnectionHandle> | ConnectorConnectionHandle;
+}
+
+/**
+ * Poll or hybrid trigger plugin (e.g. GitHub, Schedule).
+ * Type-enforces auth, cursor seeding, and delta polling without connection stubs.
+ */
+export interface TriggerConnectorPlugin<
   TConfig extends ConnectorTriggerConfig = ConnectorTriggerConfig,
   TCursor = Record<string, unknown>,
-  TConnConfig extends BotConnectionConfig = BotConnectionConfig,
-> {
-  readonly pluginId: ConnectorPluginId;
-  /** Human-readable provider name used in generic runtime messages and WorkItem labels. */
-  readonly displayName?: string;
-  readonly deliveryMode: ConnectorDeliveryMode;
+> extends ConnectorPluginBase {
+  readonly kind: 'trigger';
+  readonly deliveryMode: Extract<ConnectorDeliveryMode, 'poll' | 'hybrid'>;
   readonly capabilities?: readonly ConnectorCapability[];
-  /** Secret keys required in the local credential vault for persistent connections (e.g. `['appSecret']`). */
-  readonly requiredSecretKeys?: readonly string[];
-  /** Optional provider-native emoji code attached immediately on accepted inbound channel messages (e.g. Feishu `'OnIt'`). */
-  readonly ackReactionEmoji?: string;
   /**
    * When true, each triggered run uses a fresh one-shot hidden background context
    * that is archived immediately upon turn settlement (e.g. recurring schedules).
    */
   readonly ephemeralContext?: boolean;
-  /** Optional plugin-specific semantic validation run when saving a trigger config. */
   validateConfig?(config: TConfig): void;
-  /** Optional plugin-specific validation run when saving a connection config. */
-  validateConnectionConfig?(config: TConnConfig): void;
-  /** Optional non-sensitive single-line account/app label derived from connection config. */
-  formatConnectionSummary?(config: TConnConfig): string | undefined;
-  /**
-   * Optional normalized account/app key (e.g. `feishu:cli_xxx`) used to deduplicate retried
-   * saves for the same Bot and prevent duplicate active connections for the same app across Bots.
-   */
-  getConnectionAccountKey?(config: TConnConfig): string | undefined;
-  /** Polling cadence for fixed-interval poll/hybrid plugins. */
   getPollIntervalMs?(config: TConfig): number;
-  /**
-   * Exact next wall-clock timestamp (ms) when this plugin should next be evaluated
-   * (e.g. cron/interval/once schedule slots), or `null` when no future slot exists.
-   * When provided, takes precedence over fixed `getPollIntervalMs`.
-   */
   getNextPollAt?(config: TConfig, cursor: TCursor | null, now: number): number | null;
   checkAuth(
     ctx: ConnectorHostContext,
     hints?: ConnectorWorkspaceHints
   ): Promise<ConnectorPluginStatus>;
   seedCursor(config: TConfig, now: number): TCursor;
-  /** Pull-based delta fetch for poll/hybrid trigger plugins. */
-  pollDelta?(
+  pollDelta(
     ctx: ConnectorHostContext,
     config: TConfig,
     cursor: TCursor | null,
     now: number,
     options?: { forceManual?: boolean }
   ): Promise<ConnectorPollResult<TCursor>>;
-  /** Validates credentials and resolves remote app/bot identity for persistent Connections. */
-  testConnection?(
-    ctx: ConnectorHostContext,
-    config: TConnConfig,
-    secrets: Readonly<Record<string, string>>
-  ): Promise<ConnectorConnectionTestResult>;
-  /**
-   * Starts a single persistent Connection (e.g. Feishu WebSocket long-connection) shared
-   * across bidirectional Channel conversations and Triggers for one Bot.
-   */
-  startConnection?(
-    args: ConnectorConnectionStartArgs<TConnConfig>
-  ): Promise<ConnectorConnectionHandle> | ConnectorConnectionHandle;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type AnyTriggerConnectorPlugin = TriggerConnectorPlugin<any, any>;
+
+export type AnyConnectorPlugin = ChannelConnectorPlugin | AnyTriggerConnectorPlugin;
+
+export function isChannelConnectorPlugin(
+  plugin: AnyConnectorPlugin | undefined
+): plugin is ChannelConnectorPlugin {
+  return plugin?.kind === 'channel';
+}
+
+export function isTriggerConnectorPlugin(
+  plugin: AnyConnectorPlugin | undefined
+): plugin is AnyTriggerConnectorPlugin {
+  return plugin?.kind === 'trigger';
 }

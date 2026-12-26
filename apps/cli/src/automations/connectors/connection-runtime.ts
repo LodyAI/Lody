@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import {
-  CONNECTOR_PLUGIN_CATALOG,
   SESSION_FILE_MAX_COUNT,
   SESSION_FILE_MAX_SIZE_BYTES,
   SESSION_IMAGE_MAX_COUNT,
@@ -42,6 +41,7 @@ import {
   archiveSessionBestEffort,
   createConnectorHostContext,
   createHiddenBotContextSession,
+  formatPrimarySessionUnavailableReason,
   readAliveSessionMeta,
   resolveActivePrimaryBotSession,
   resolveBotIdForSession,
@@ -54,13 +54,12 @@ import {
   type ExtractedBotMessage,
 } from './dispatch';
 import {
+  authorizeChannelActor,
   claimInboundEventDedup,
   confirmConnectionPairing,
-  findBoundIdentity,
   formatPairingFailureMessage,
   getConnectionRow,
   issueOrReusePairingCode,
-  listConnectionIdentities,
   listConnectionRowsForBot,
   parseConnectionConfig,
   pluginDisplayName,
@@ -73,7 +72,7 @@ import {
   type ChannelRuntimeContext,
   type ConnectionStatusSnapshot,
 } from './pairing';
-import type { ConnectorPluginRegistry } from './registry';
+import { getChannelPlugin, resolvePluginManifest, type ConnectorPluginRegistry } from './registry';
 import {
   deleteConnectionRecords,
   initBotConnectorSchema,
@@ -144,12 +143,16 @@ const INBOUND_MEDIA_POLICIES: Record<
 function formatInboundMediaFailureReply(
   bucket: InboundMediaBucketKind,
   providerLabel: string,
-  code: ConnectorMediaErrorCode | undefined
+  code: ConnectorMediaErrorCode | undefined,
+  permissionHint?: string
 ): string {
   const policy = INBOUND_MEDIA_POLICIES[bucket];
   switch (code) {
     case 'permission_denied':
-      return `无法下载${providerLabel}${policy.zhNoun}，请在${providerLabel}开放平台为应用开启 im:resource（获取与上传图片或文件资源）权限并重新发布应用版本后重试。`;
+      return (
+        permissionHint ??
+        `无法下载${providerLabel}${policy.zhNoun}，请检查 ${providerLabel} 应用的媒体读取权限后重试。`
+      );
     case 'too_large':
       return bucket === 'image'
         ? `图片大小超过 ${policy.limitLabel} 限制，请压缩后再发送。`
@@ -173,7 +176,7 @@ function formatInboundMediaWarning(
       : `${policy.enNoun[0]?.toUpperCase() ?? ''}${policy.enNoun.slice(1)}`;
   switch (code) {
     case 'permission_denied':
-      return `${prefix} could not be downloaded: missing app im:resource permission`;
+      return `${prefix} could not be downloaded: missing provider media permission`;
     case 'too_large':
       return `${prefix} skipped: exceeds ${policy.limitLabel} limit`;
     case 'unsupported_format':
@@ -189,7 +192,9 @@ interface InboundMediaBucketOutcome {
   readonly attachedQuotedCount: number;
   readonly warnings: string[];
   readonly firstDirectFailureCode?: ConnectorMediaErrorCode;
+  readonly firstDirectPermissionHint?: string;
   readonly firstQuotedFailureCode?: ConnectorMediaErrorCode;
+  readonly firstQuotedPermissionHint?: string;
 }
 
 const PLACEHOLDER_ONLY_QUOTED_TEXT = /^\[(?:图片|文件(?:[:：].*)?|视频(?:[:：/].*)?|语音消息)\]$/;
@@ -204,6 +209,7 @@ function resolveInboundMediaFailure(args: {
 }): {
   readonly bucket: InboundMediaBucketKind;
   readonly code?: ConnectorMediaErrorCode;
+  readonly permissionHint?: string;
   readonly suffix: string;
 } | null {
   if (args.hasUserText) return null;
@@ -215,6 +221,9 @@ function resolveInboundMediaFailure(args: {
       return {
         bucket: 'image',
         code: args.images.firstDirectFailureCode,
+        ...(args.images.firstDirectPermissionHint
+          ? { permissionHint: args.images.firstDirectPermissionHint }
+          : {}),
         suffix: `image-failed:${args.images.firstDirectFailureCode ?? 'error'}`,
       };
     }
@@ -222,6 +231,9 @@ function resolveInboundMediaFailure(args: {
       return {
         bucket: 'file',
         code: args.files.firstDirectFailureCode,
+        ...(args.files.firstDirectPermissionHint
+          ? { permissionHint: args.files.firstDirectPermissionHint }
+          : {}),
         suffix: `file-failed:${args.files.firstDirectFailureCode ?? 'error'}`,
       };
     }
@@ -241,9 +253,14 @@ function resolveInboundMediaFailure(args: {
       : 'file';
     const code =
       bucket === 'image' ? args.images.firstQuotedFailureCode : args.files.firstQuotedFailureCode;
+    const permissionHint =
+      bucket === 'image'
+        ? args.images.firstQuotedPermissionHint
+        : args.files.firstQuotedPermissionHint;
     return {
       bucket,
       code,
+      ...(permissionHint ? { permissionHint } : {}),
       suffix: `quoted-${bucket}-failed:${code ?? 'error'}`,
     };
   }
@@ -408,9 +425,10 @@ export class BotConnectionRuntime {
       .all(botId) as Array<{ plugin_id: string }>;
     const titles = new Set<string>();
     for (const row of rows) {
-      const manifest = CONNECTOR_PLUGIN_CATALOG.find((item) => item.id === row.plugin_id);
+      const pluginId = row.plugin_id as ConnectorPluginId;
+      const manifest = resolvePluginManifest(this.deps.registry, pluginId);
       if (manifest && !manifest.capabilities.includes('channel')) continue;
-      titles.add(manifest?.defaultTitle || row.plugin_id);
+      titles.add(manifest?.defaultTitle || pluginDisplayName(this.deps.registry, pluginId));
     }
     return [...titles];
   }
@@ -448,10 +466,22 @@ export class BotConnectionRuntime {
     return existing;
   }
 
+  private computeAccountKey(
+    pluginId: ConnectorPluginId,
+    config: BotConnectionConfig,
+    remoteBotId?: string
+  ): string | undefined {
+    const plugin = getChannelPlugin(this.deps.registry, pluginId);
+    const cleanBotId = remoteBotId?.trim() || undefined;
+    const explicit = plugin?.getConnectionAccountKey(config, cleanBotId);
+    if (explicit) return explicit;
+    return cleanBotId ? `${pluginId}:bot:${cleanBotId}` : undefined;
+  }
+
   private resolveRowAccountKey(row: StoredConnectionRow): string | undefined {
     const config = parseConnectionConfig(row.config_json, row.id, this.deps.logger);
     if (!config) return undefined;
-    return this.deps.registry.get(config.pluginId)?.getConnectionAccountKey?.(config);
+    return this.computeAccountKey(config.pluginId, config, row.remote_bot_id ?? undefined);
   }
 
   private assertNoAccountConflict(args: {
@@ -460,9 +490,10 @@ export class BotConnectionRuntime {
     connectionId: string;
     pluginId: ConnectorPluginId;
     config: BotConnectionConfig;
+    remoteBotId?: string;
   }): void {
-    const plugin = this.deps.registry.get(args.pluginId);
-    const accountKey = plugin?.getConnectionAccountKey?.(args.config);
+    const plugin = getChannelPlugin(this.deps.registry, args.pluginId);
+    const accountKey = this.computeAccountKey(args.pluginId, args.config, args.remoteBotId);
     if (!accountKey) return;
     const otherEnabled = this.deps.connection.raw
       .prepare(`SELECT * FROM bot_connections WHERE plugin_id = ? AND enabled = 1 AND id != ?`)
@@ -470,7 +501,7 @@ export class BotConnectionRuntime {
     const conflict = otherEnabled.find((row) => this.resolveRowAccountKey(row) === accountKey);
     if (!conflict) return;
     const providerLabel = pluginDisplayName(this.deps.registry, args.pluginId);
-    const summary = plugin?.formatConnectionSummary?.(args.config) || accountKey;
+    const summary = plugin?.formatConnectionSummary(args.config) || args.remoteBotId || accountKey;
     if (rowBelongsToBot(conflict, args.botSessionId, args.botId)) {
       throw new Error(
         `This ${providerLabel} app (${summary}) is already connected on this Bot (${conflict.title}). Edit or remove the existing connection instead.`
@@ -511,8 +542,8 @@ export class BotConnectionRuntime {
 
     const config = parseConnectionConfig(row.config_json, row.id, this.deps.logger);
     if (!config) return;
-    const plugin = this.deps.registry.get(config.pluginId);
-    if (!plugin?.startConnection) return;
+    const plugin = getChannelPlugin(this.deps.registry, config.pluginId);
+    if (!plugin) return;
 
     await this.stopConnectionHandle(row.id);
     if (!this.lifecycle.isRunning) return;
@@ -656,13 +687,13 @@ export class BotConnectionRuntime {
     this.assertNotDisposed();
     return await this.lifecycle.track(
       (async () => {
-        const plugin = this.deps.registry.get(args.config.pluginId);
-        if (!plugin?.testConnection) {
+        const plugin = getChannelPlugin(this.deps.registry, args.config.pluginId);
+        if (!plugin) {
           throw new Error(
             `Connector plugin "${args.config.pluginId}" does not support connections`
           );
         }
-        plugin.validateConnectionConfig?.(args.config);
+        plugin.validateConnectionConfig(args.config);
 
         let storedSecrets: Record<string, string> | null = null;
         if (args.connectionId) {
@@ -730,14 +761,14 @@ export class BotConnectionRuntime {
       secrets?: Readonly<Record<string, string>>;
     }
   ): Promise<SessionBotTriggersResponse> {
-    const plugin = this.deps.registry.get(payload.config.pluginId);
-    if (!plugin?.startConnection) {
+    const plugin = getChannelPlugin(this.deps.registry, payload.config.pluginId);
+    if (!plugin) {
       throw new Error(`Connector plugin "${payload.config.pluginId}" does not support connections`);
     }
-    plugin.validateConnectionConfig?.(payload.config);
+    plugin.validateConnectionConfig(payload.config);
 
     const now = this.deps.now();
-    const accountKey = plugin.getConnectionAccountKey?.(payload.config);
+    const accountKey = plugin.getConnectionAccountKey(payload.config);
     const serializedConfig = JSON.stringify(payload.config);
 
     let connectionId = payload.connectionId;
@@ -804,6 +835,17 @@ export class BotConnectionRuntime {
       }
       this.assertNotDisposed();
 
+      if (payload.enabled && remoteBotId) {
+        this.assertNoAccountConflict({
+          botSessionId,
+          botId,
+          connectionId: resolvedConnectionId,
+          pluginId: payload.config.pluginId,
+          config: payload.config,
+          remoteBotId,
+        });
+      }
+
       if ((secretChanged || !existing) && Object.keys(effectiveSecrets).length > 0) {
         await this.deps.secretStore.set(resolvedConnectionId, effectiveSecrets);
       }
@@ -868,6 +910,8 @@ export class BotConnectionRuntime {
         Boolean(existingConfig) &&
         existingConfig!.channel.enableDm === payload.config.channel.enableDm &&
         existingConfig!.channel.enableGroupAt === payload.config.channel.enableGroupAt &&
+        (existingConfig!.channel.groupSessionScope ?? 'per_chat') ===
+          (payload.config.channel.groupSessionScope ?? 'per_chat') &&
         Boolean(existing!.enabled) === payload.enabled;
       const canReuseLiveHandle =
         transportConfigUnchanged &&
@@ -910,6 +954,7 @@ export class BotConnectionRuntime {
               connectionId,
               pluginId: config.pluginId,
               config,
+              ...(existing.remote_bot_id ? { remoteBotId: existing.remote_bot_id } : {}),
             });
           }
         }
@@ -996,10 +1041,10 @@ export class BotConnectionRuntime {
         const matched = outcome.candidate;
 
         const handle = this.activeHandles.get(connectionId);
-        if (handle?.messenger && matched.chat_id) {
+        if (handle && matched.chat_id) {
           await handle.messenger
-            .sendMessage({
-              chatId: matched.chat_id,
+            .send({
+              target: { kind: 'chat', chatId: matched.chat_id },
               text: '✅ 已完成 Lody 身份绑定！现在可以直接在这里向我发消息了。',
               idempotencyKey: `pair-ok:${matched.pairing_id}`,
             })
@@ -1148,42 +1193,49 @@ export class BotConnectionRuntime {
       const providerLabel = pluginDisplayName(this.deps.registry, ref.pluginId);
       const preferQuoteReply =
         (config.channel.replyToMessage || ref.chatType === 'group') && Boolean(ref.messageId);
+      const inboundThreadId = ref.chatType === 'group' ? ref.threadId : undefined;
       const sendDirectReply = (text: string, idempotencySuffix: string) =>
         sendDirectChannelReply(this.runtimeCtx, handle?.messenger, {
           connectionId,
           chatId: ref.chatId,
           messageId: ref.messageId,
-          threadId: ref.threadId,
+          threadId: inboundThreadId,
           preferQuoteReply,
           text,
           idempotencySuffix,
         });
 
-      const identity = findBoundIdentity(
-        this.deps.connection,
-        connectionId,
-        ref.senderId,
-        ref.tenantKey
-      );
-      if (identity && ref.chatType === 'p2p') {
-        updateBoundIdentityDmChat(this.deps.connection, identity, ref.chatId);
-      }
-
       let recordedGroupTitle: string | undefined;
+      const groupScopeId =
+        ref.chatType === 'group' ? ref.groupScopeId?.trim() || ref.chatId : ref.chatId;
       if (ref.chatType === 'group') {
         recordedGroupTitle = await recordKnownGroup(this.deps.connection, handle, {
           connectionId,
-          chatId: ref.chatId,
+          chatId: groupScopeId,
           tenantKey: ref.tenantKey,
+          ...(ref.groupScopeTitle ? { knownTitle: ref.groupScopeTitle } : {}),
           now,
         });
       }
 
-      const hasBoundOwner = listConnectionIdentities(this.deps.connection, connectionId).length > 0;
-      const isAuthorizedGroup =
-        ref.chatType === 'group' &&
-        hasBoundOwner &&
-        config.channel.allowedGroupIds.includes(ref.chatId);
+      const authScopes =
+        ref.chatType === 'group' && ref.authScopeIds && ref.authScopeIds.length > 0
+          ? ref.authScopeIds
+          : [ref.chatId];
+      const connOwnerUserId = row.owner_user_id || this.deps.userId;
+      const auth = authorizeChannelActor(this.deps.connection, {
+        connectionId,
+        ownerUserId: connOwnerUserId,
+        externalUserId: ref.senderId,
+        tenantKey: ref.tenantKey,
+        chatType: ref.chatType,
+        scopeIds: authScopes,
+        allowedGroupIds: config.channel.allowedGroupIds,
+      });
+      const { identity, hasBoundOwner, isAuthorizedGroup } = auth;
+      if (identity && ref.chatType === 'p2p') {
+        updateBoundIdentityDmChat(this.deps.connection, identity, ref.chatId);
+      }
 
       if (!identity && !isAuthorizedGroup) {
         if (ref.chatType === 'group') {
@@ -1285,24 +1337,16 @@ export class BotConnectionRuntime {
 
       const primary = await resolveActivePrimaryBotSession(this.deps.manager, primarySessionId);
       if (!primary.ok) {
-        if (primary.reason === 'archived') {
-          await sendDirectReply('当前 Bot 主对话已归档，请先在 Lody 中开启对话。', 'no-primary');
-        } else if (primary.reason === 'stopped') {
-          await sendDirectReply('当前 Bot 已暂停执行，请在 Lody 中恢复后再试。', 'stopped');
-        } else {
-          await sendDirectReply(
-            'Bot 尚未配置可用的 Agent 运行时，请先在 Lody 中完成配置。',
-            'no-agent'
-          );
-        }
+        const unavailable = formatPrimarySessionUnavailableReason(primary.reason);
+        await sendDirectReply(unavailable.text, unavailable.suffix);
         return;
       }
 
       const fireAckReaction = () => {
-        const ackEmoji = this.deps.registry.get(ref.pluginId)?.ackReactionEmoji;
-        if (!ackEmoji || !handle?.messenger?.addReaction || !ref.messageId) return;
+        const ackEmoji = getChannelPlugin(this.deps.registry, ref.pluginId)?.ackReactionEmoji;
+        if (!ackEmoji || !handle?.messenger.addReaction || !ref.messageId) return;
         void handle.messenger
-          .addReaction({ messageId: ref.messageId, emoji: ackEmoji })
+          .addReaction({ chatId: ref.chatId, messageId: ref.messageId, emoji: ackEmoji })
           .catch((error) => {
             this.deps.logger.debug(
               `[bot-connections] Failed to add inbound reaction on ${connectionId}: ${formatErrorMessage(error)}`
@@ -1319,12 +1363,14 @@ export class BotConnectionRuntime {
 
       let effectiveMessage = message;
       if (isMergeForward && !hasUserText && handle?.messenger?.getMessage) {
-        const expanded = await handle.messenger.getMessage(ref.messageId).catch((error) => {
-          this.deps.logger.debug(
-            `[bot-connections] Failed to expand merge_forward message ${ref.messageId} on ${connectionId}: ${formatErrorMessage(error)}`
-          );
-          return undefined;
-        });
+        const expanded = await handle.messenger
+          .getMessage({ chatId: ref.chatId, messageId: ref.messageId })
+          .catch((error) => {
+            this.deps.logger.debug(
+              `[bot-connections] Failed to expand merge_forward message ${ref.messageId} on ${connectionId}: ${formatErrorMessage(error)}`
+            );
+            return undefined;
+          });
         const expandedText = expanded?.text?.trim() || '[合并转发消息]';
         effectiveMessage = { ...effectiveMessage, text: expandedText };
         hasUserText = Boolean(expandedText);
@@ -1334,12 +1380,14 @@ export class BotConnectionRuntime {
       }
 
       if (!effectiveMessage.quotedMessage && quoteMessageId && handle?.messenger?.getMessage) {
-        const quoted = await handle.messenger.getMessage(quoteMessageId).catch((error) => {
-          this.deps.logger.debug(
-            `[bot-connections] Failed to fetch quoted message ${quoteMessageId} on ${connectionId}: ${formatErrorMessage(error)}`
-          );
-          return undefined;
-        });
+        const quoted = await handle.messenger
+          .getMessage({ chatId: ref.chatId, messageId: quoteMessageId })
+          .catch((error) => {
+            this.deps.logger.debug(
+              `[bot-connections] Failed to fetch quoted message ${quoteMessageId} on ${connectionId}: ${formatErrorMessage(error)}`
+            );
+            return undefined;
+          });
         if (quoted) {
           effectiveMessage = { ...effectiveMessage, quotedMessage: quoted };
         }
@@ -1390,6 +1438,7 @@ export class BotConnectionRuntime {
       const quotedAttachments = effectiveMessage.quotedMessage?.attachments ?? [];
       const ingested = await this.ingestInboundAttachments({
         connectionId,
+        chatId: ref.chatId,
         contextSessionId,
         messenger: handle?.messenger,
         messageAttachments: effectiveMessage.attachments ?? [],
@@ -1409,11 +1458,20 @@ export class BotConnectionRuntime {
         files: ingested.files,
       });
       if (terminalMediaFailure) {
+        const pluginPermissionHint =
+          terminalMediaFailure.code === 'permission_denied'
+            ? (terminalMediaFailure.permissionHint ??
+              getChannelPlugin(this.deps.registry, ref.pluginId)?.formatMediaPermissionHint({
+                direction: 'inbound',
+                bucket: terminalMediaFailure.bucket,
+              }))
+            : undefined;
         await sendDirectReply(
           formatInboundMediaFailureReply(
             terminalMediaFailure.bucket,
             providerLabel,
-            terminalMediaFailure.code
+            terminalMediaFailure.code,
+            pluginPermissionHint
           ),
           terminalMediaFailure.suffix
         );
@@ -1481,7 +1539,7 @@ export class BotConnectionRuntime {
         contextSessionId,
         primarySessionId,
         messageId: ref.messageId,
-        threadId: ref.threadId ?? null,
+        threadId: inboundThreadId ?? null,
         updateContextThreadId: true,
         userTurnId,
         workItemId,
@@ -1537,8 +1595,9 @@ export class BotConnectionRuntime {
   private async ingestInboundMediaBucket(args: {
     readonly bucket: InboundMediaBucketKind;
     readonly connectionId: string;
+    readonly chatId: string;
     readonly contextSessionId: SessionId;
-    readonly messenger: ConnectorConnectionHandle['messenger'];
+    readonly messenger: ConnectorConnectionHandle['messenger'] | undefined;
     readonly directRefs: readonly ExternalMessageAttachmentRef[];
     readonly quotedRefs: readonly ExternalMessageAttachmentRef[];
   }): Promise<InboundMediaBucketOutcome> {
@@ -1589,7 +1648,12 @@ export class BotConnectionRuntime {
 
     type SlotOutcome =
       | { ok: true; source: 'message' | 'quoted'; block: SessionInputAttachment }
-      | { ok: false; source: 'message' | 'quoted'; code?: ConnectorMediaErrorCode };
+      | {
+          ok: false;
+          source: 'message' | 'quoted';
+          code?: ConnectorMediaErrorCode;
+          permissionHint?: string;
+        };
 
     const outcomes: Array<SlotOutcome | undefined> = new Array(candidates.length);
     let cursor = 0;
@@ -1602,36 +1666,36 @@ export class BotConnectionRuntime {
           const entry = candidates[index]!;
           try {
             const downloaded = await downloadMedia({
+              chatId: args.chatId,
               ref: entry.ref,
               maxBytes: policy.maxBytes,
             });
-            const stored =
-              downloaded.kind === 'image'
-                ? await mediaStore.storeInbound({
-                    kind: 'image',
-                    sessionId: args.contextSessionId,
-                    bytes: downloaded.bytes,
-                    mimeType: downloaded.mimeType,
-                    fileName: entry.ref.fileName ?? downloaded.fileName,
-                    width: downloaded.width,
-                    height: downloaded.height,
-                  })
-                : await mediaStore.storeInbound({
-                    kind: 'file',
-                    sessionId: args.contextSessionId,
-                    bytes: downloaded.bytes,
-                    mimeType: downloaded.mimeType,
-                    fileName: downloaded.fileName,
-                  });
+            const media =
+              downloaded.kind === 'image' && entry.ref.fileName
+                ? { ...downloaded, fileName: entry.ref.fileName }
+                : downloaded;
+            const stored = await mediaStore.storeInbound({
+              sessionId: args.contextSessionId,
+              media,
+            });
             const block: SessionInputAttachment =
               stored.kind === 'image' ? { type: 'image', ...stored.payload } : stored.payload;
             outcomes[index] = { ok: true, source: entry.source, block };
           } catch (error) {
             const code = error instanceof ConnectorMediaError ? error.code : 'download_failed';
+            const permissionHint =
+              error instanceof ConnectorMediaError && error.code === 'permission_denied'
+                ? error.userHint
+                : undefined;
             this.deps.logger.warn(
               `[bot-connections] Failed to ingest inbound ${policy.enNoun} ${entry.ref.resourceKey} on ${args.connectionId}: ${formatErrorMessage(error)}`
             );
-            outcomes[index] = { ok: false, source: entry.source, code };
+            outcomes[index] = {
+              ok: false,
+              source: entry.source,
+              code,
+              ...(permissionHint ? { permissionHint } : {}),
+            };
           }
         }
       })
@@ -1641,7 +1705,9 @@ export class BotConnectionRuntime {
     let attachedMessageCount = 0;
     let attachedQuotedCount = 0;
     let firstDirectFailureCode: ConnectorMediaErrorCode | undefined;
+    let firstDirectPermissionHint: string | undefined;
     let firstQuotedFailureCode: ConnectorMediaErrorCode | undefined;
+    let firstQuotedPermissionHint: string | undefined;
     const warningSet = new Set(warnings);
 
     for (const outcome of outcomes) {
@@ -1653,9 +1719,11 @@ export class BotConnectionRuntime {
       } else {
         if (outcome.source === 'message' && !firstDirectFailureCode) {
           firstDirectFailureCode = outcome.code;
+          firstDirectPermissionHint = outcome.permissionHint;
         }
         if (outcome.source === 'quoted' && !firstQuotedFailureCode) {
           firstQuotedFailureCode = outcome.code;
+          firstQuotedPermissionHint = outcome.permissionHint;
         }
         const warning = formatInboundMediaWarning(args.bucket, outcome.source, outcome.code);
         if (!warningSet.has(warning)) {
@@ -1671,14 +1739,17 @@ export class BotConnectionRuntime {
       attachedQuotedCount,
       warnings,
       ...(firstDirectFailureCode ? { firstDirectFailureCode } : {}),
+      ...(firstDirectPermissionHint ? { firstDirectPermissionHint } : {}),
       ...(firstQuotedFailureCode ? { firstQuotedFailureCode } : {}),
+      ...(firstQuotedPermissionHint ? { firstQuotedPermissionHint } : {}),
     };
   }
 
   private async ingestInboundAttachments(args: {
     readonly connectionId: string;
+    readonly chatId: string;
     readonly contextSessionId: SessionId;
-    readonly messenger: ConnectorConnectionHandle['messenger'];
+    readonly messenger: ConnectorConnectionHandle['messenger'] | undefined;
     readonly messageAttachments: readonly ExternalMessageAttachmentRef[];
     readonly quotedAttachments: readonly ExternalMessageAttachmentRef[];
   }): Promise<{
@@ -1690,6 +1761,7 @@ export class BotConnectionRuntime {
       this.ingestInboundMediaBucket({
         bucket: 'image',
         connectionId: args.connectionId,
+        chatId: args.chatId,
         contextSessionId: args.contextSessionId,
         messenger: args.messenger,
         directRefs: args.messageAttachments.filter((a) => a.kind === 'image'),
@@ -1698,6 +1770,7 @@ export class BotConnectionRuntime {
       this.ingestInboundMediaBucket({
         bucket: 'file',
         connectionId: args.connectionId,
+        chatId: args.chatId,
         contextSessionId: args.contextSessionId,
         messenger: args.messenger,
         directRefs: args.messageAttachments.filter((a) => a.kind !== 'image'),
@@ -1757,19 +1830,27 @@ export class BotConnectionRuntime {
 
     const senderLabel = identity?.display_name?.trim() || maskExternalId(ref.senderId);
     const providerLabel = pluginDisplayName(this.deps.registry, ref.pluginId);
+    const groupScopeId = ref.chatType === 'group' ? ref.groupScopeId?.trim() || ref.chatId : null;
+    const refThreadId = ref.chatType === 'group' ? ref.threadId : undefined;
+    const isThreadContext = Boolean(
+      ref.chatType === 'group' && refThreadId && ref.conversationKey.startsWith('thread:')
+    );
     const groupTitle =
       resolvedGroupTitle ??
+      (ref.chatType === 'group' ? ref.groupScopeTitle : undefined) ??
       (ref.chatType === 'group'
         ? await this.activeHandles
             .get(connectionRow.id)
-            ?.messenger?.getChatTitle?.(ref.chatId)
+            ?.messenger.getChatTitle?.(ref.chatId)
             .catch(() => undefined)
         : undefined);
     const groupLabel = groupTitle?.trim() || maskExternalId(ref.chatId) || botName;
     const channelTitle =
       ref.chatType === 'p2p'
         ? `${providerLabel} DM · ${senderLabel}`.slice(0, 140)
-        : `${providerLabel} Group · ${groupLabel}`.slice(0, 140);
+        : isThreadContext
+          ? `${providerLabel} Thread · ${groupLabel}`.slice(0, 140)
+          : `${providerLabel} Group · ${groupLabel}`.slice(0, 140);
 
     const { sessionId: contextSessionId, meta: contextMeta } = await createHiddenBotContextSession({
       manager: this.deps.manager,
@@ -1793,8 +1874,9 @@ export class BotConnectionRuntime {
       plugin_id: ref.pluginId,
       tenant_key: ref.tenantKey,
       chat_id: ref.chatId,
+      group_scope_id: groupScopeId,
       chat_type: ref.chatType,
-      thread_id: ref.threadId ?? null,
+      thread_id: refThreadId ?? null,
       external_user_id: ref.senderId,
       title: channelTitle,
       last_inbound_message_id: ref.messageId,
@@ -1810,12 +1892,12 @@ export class BotConnectionRuntime {
         .prepare(
           `INSERT OR REPLACE INTO bot_channel_contexts (
             connection_id, conversation_key, context_session_id, bot_id, primary_session_id,
-            plugin_id, tenant_key, chat_id, chat_type, thread_id, external_user_id, title,
+            plugin_id, tenant_key, chat_id, group_scope_id, chat_type, thread_id, external_user_id, title,
             last_inbound_message_id, last_inbound_user_turn_id, work_item_id,
             turn_count, created_at, last_used_at
           ) VALUES (
             @connection_id, @conversation_key, @context_session_id, @bot_id, @primary_session_id,
-            @plugin_id, @tenant_key, @chat_id, @chat_type, @thread_id, @external_user_id, @title,
+            @plugin_id, @tenant_key, @chat_id, @group_scope_id, @chat_type, @thread_id, @external_user_id, @title,
             @last_inbound_message_id, @last_inbound_user_turn_id, @work_item_id,
             @turn_count, @created_at, @last_used_at
           )`

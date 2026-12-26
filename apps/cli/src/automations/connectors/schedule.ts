@@ -8,7 +8,7 @@ import {
   type NormalizedTriggerEvent,
   type ScheduleTriggerConfig,
 } from '@lody/shared';
-import type { ConnectorPluginRuntime } from './types';
+import type { TriggerConnectorPlugin } from './types';
 
 export interface ScheduleConnectorCursor {
   /** Timestamp (ms) from which this schedule became active (never fires before this). */
@@ -29,11 +29,13 @@ export interface ScheduleConnectorCursor {
  *   that archives immediately on settlement, keeping the user's primary Bot chat clean.
  * - Uses `getNextPollAt` to sleep directly until the next due slot (zero wasted polling ticks).
  */
-export const scheduleConnectorPlugin: ConnectorPluginRuntime<
+export const scheduleConnectorPlugin: TriggerConnectorPlugin<
   ScheduleTriggerConfig,
   ScheduleConnectorCursor
 > = {
+  kind: 'trigger',
   pluginId: 'schedule',
+  displayName: 'Schedule',
   deliveryMode: 'poll',
   ephemeralContext: true,
 

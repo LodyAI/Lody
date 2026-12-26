@@ -32,6 +32,7 @@ import {
   BotConnectionPendingPairingSchema,
   BotConnectionRuntimeStatusSchema,
   ConnectorPluginIdSchema,
+  ConnectorPluginManifestSchema,
 } from './bot-connectors';
 import {
   BotConnectorStatusSummarySchema,
@@ -2858,6 +2859,7 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
       remoteBotName: z.string().optional(),
       remoteBotId: z.string().optional(),
       connectors: BotConnectorStatusSummarySchema.optional(),
+      pluginManifests: z.array(ConnectorPluginManifestSchema).optional(),
       lastCheckAtByTriggerId: z.record(z.string(), z.number()).optional(),
       triggers: z.array(BotTriggerDocSchema).optional(),
       connections: z.array(BotConnectionDocSchema).optional(),

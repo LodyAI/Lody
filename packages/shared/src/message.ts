@@ -1110,6 +1110,8 @@ export type SessionBotTriggersResponse = {
   remoteBotName?: string;
   remoteBotId?: string;
   connectors?: import('./bot-triggers').BotConnectorStatusSummary;
+  /** Daemon-published manifests of installed connector plugins (including channel UI schemas). */
+  pluginManifests?: import('./bot-connectors').ConnectorPluginManifest[];
   /** Local SQLite poll timestamps keyed by triggerId, returned on demand without writing heartbeats to Workspace Flock. */
   lastCheckAtByTriggerId?: Record<string, number>;
   /** Authoritative snapshot of triggers owned by the local daemon for this Bot. */
