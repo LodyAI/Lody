@@ -174,6 +174,7 @@ impl WiredE2eeBundle {
             &host_env.data_dir,
             effective_data_dir,
             &profile,
+            host_env.platform == lody_env::InstallationPlatform::Cloud,
             has_persisted_profile,
         );
         Self::prepare_with_profile_and_token(
@@ -523,9 +524,13 @@ fn load_daemon_cli_token(
     base_data_dir: &Path,
     effective_data_dir: &Path,
     profile: &ServerProfile,
+    is_cloud_platform: bool,
     has_persisted_profile: bool,
 ) -> Option<String> {
-    if !has_persisted_profile && same_data_dir(base_data_dir, effective_data_dir) {
+    if is_cloud_platform
+        && !has_persisted_profile
+        && same_data_dir(base_data_dir, effective_data_dir)
+    {
         load_server_bearer_token_for_flat_layout(base_data_dir, profile)
     } else {
         load_server_bearer_token(base_data_dir, profile)
@@ -2864,7 +2869,7 @@ mod tests {
         assert!(!has_persisted);
         assert!(!profile.server_id.is_official_cloud());
 
-        // Untagged legacy TS V3 flat credentials accepted in flat-env layout only.
+        // Untagged legacy TS V3 flat credentials accepted only in cloud flat-env layout.
         std::fs::write(
             data.path().join("credentials.json"),
             json!({ "version": 3, "token": "tok-legacy-flat", "user": { "id": "u_1" } })
@@ -2872,16 +2877,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            load_daemon_cli_token(data.path(), data.path(), &profile, has_persisted).as_deref(),
+            load_daemon_cli_token(data.path(), data.path(), &profile, true, has_persisted)
+                .as_deref(),
             Some("tok-legacy-flat")
+        );
+        // Non-cloud (local) platform with LODY_SERVER_URL must not read flat credentials.
+        assert_eq!(
+            load_daemon_cli_token(data.path(), data.path(), &profile, false, has_persisted),
+            None
         );
         // Persisted server-profile.json rejects untagged flat credentials.
         assert_eq!(
-            load_daemon_cli_token(data.path(), data.path(), &profile, true),
+            load_daemon_cli_token(data.path(), data.path(), &profile, true, true),
             None
         );
 
-        // Mismatched-origin flat credentials strictly rejected even in flat-env layout.
+        // Mismatched-origin flat credentials strictly rejected even in cloud flat-env layout.
         std::fs::write(
             data.path().join("credentials.json"),
             json!({
@@ -2893,11 +2904,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            load_daemon_cli_token(data.path(), data.path(), &profile, false),
+            load_daemon_cli_token(data.path(), data.path(), &profile, true, false),
             None
         );
 
-        // Explicitly matching flat credentials accepted with persisted profile, and scoped wins.
+        // Matching-origin flat credentials still stay unread on local platform and with persisted profile.
         std::fs::write(
             data.path().join("credentials.json"),
             json!({
@@ -2912,7 +2923,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            load_daemon_cli_token(data.path(), data.path(), &profile, true).as_deref(),
+            load_daemon_cli_token(data.path(), data.path(), &profile, false, false),
+            None
+        );
+        assert_eq!(
+            load_daemon_cli_token(data.path(), data.path(), &profile, true, true),
+            None
+        );
+        assert_eq!(
+            load_daemon_cli_token(data.path(), data.path(), &profile, true, false).as_deref(),
             Some("tok-matching-flat")
         );
         let scoped = profile.scoped_data_dir(data.path());
@@ -2923,11 +2942,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            load_daemon_cli_token(data.path(), &scoped, &profile, true).as_deref(),
+            load_daemon_cli_token(data.path(), &scoped, &profile, true, true).as_deref(),
             Some("tok-scoped")
         );
         assert_eq!(
-            load_daemon_cli_token(data.path(), data.path(), &profile, false).as_deref(),
+            load_daemon_cli_token(data.path(), data.path(), &profile, true, false).as_deref(),
+            Some("tok-scoped")
+        );
+        assert_eq!(
+            load_daemon_cli_token(data.path(), data.path(), &profile, false, false).as_deref(),
             Some("tok-scoped")
         );
     }

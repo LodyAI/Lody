@@ -5,7 +5,6 @@ use lody_ports::{
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -904,24 +903,6 @@ fn normalize_credential_origin(raw: &str) -> Option<String> {
     Some(parsed.origin().ascii_serialization())
 }
 
-fn profile_allowed_origins(profile: &ServerProfile) -> BTreeSet<String> {
-    let mut allowed = BTreeSet::new();
-    for raw in [
-        Some(profile.server_origin.as_str()),
-        Some(profile.discovery.control_api_url.as_str()),
-        Some(profile.discovery.auth_issuer_url.as_str()),
-        profile.discovery.site_origin.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Some(origin) = normalize_credential_origin(raw) {
-            allowed.insert(origin);
-        }
-    }
-    allowed
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CredentialServerBinding {
     ExplicitMatch,
@@ -969,7 +950,9 @@ fn classify_credential_server_binding(
         }
     }
 
-    let allowed_origins = profile_allowed_origins(profile);
+    // Match origin claims exclusively against the profile's own `server_origin`
+    // (never discovery-supplied `control_api_url`, `auth_issuer_url`, or `site_origin`).
+    let canonical_server_origin = normalize_credential_origin(&profile.server_origin);
     let check_origin = |value: &serde_json::Value| -> bool {
         let Some(raw) = value.as_str() else {
             return false;
@@ -977,7 +960,7 @@ fn classify_credential_server_binding(
         let Some(origin) = normalize_credential_origin(raw) else {
             return false;
         };
-        if allowed_origins.contains(&origin) {
+        if canonical_server_origin.as_deref() == Some(origin.as_str()) {
             return true;
         }
         profile.server_id.is_official_cloud()
@@ -1050,7 +1033,7 @@ fn extract_bearer_token(val: &serde_json::Value) -> Option<String> {
 fn load_server_bearer_token_inner(
     base_data_dir: &Path,
     profile: &ServerProfile,
-    allow_unbound_flat: bool,
+    allow_flat_fallback: bool,
 ) -> Option<String> {
     let scoped_path = profile
         .scoped_data_dir(base_data_dir)
@@ -1067,38 +1050,40 @@ fn load_server_bearer_token_inner(
         }
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => None,
         Err(_) => {
-            if profile.server_id.is_official_cloud() {
+            if !allow_flat_fallback || profile.server_id.is_official_cloud() {
                 return None;
             }
             let flat_raw = std::fs::read_to_string(base_data_dir.join("credentials.json")).ok()?;
             let val: serde_json::Value = serde_json::from_str(&flat_raw).ok()?;
-            match classify_credential_server_binding(&val, profile) {
-                CredentialServerBinding::ExplicitMatch => extract_bearer_token(&val),
-                CredentialServerBinding::Unbound if allow_unbound_flat => {
-                    extract_bearer_token(&val)
-                }
-                CredentialServerBinding::Unbound | CredentialServerBinding::Mismatch => None,
+            if classify_credential_server_binding(&val, profile)
+                == CredentialServerBinding::Mismatch
+            {
+                return None;
             }
+            extract_bearer_token(&val)
         }
     }
 }
 
 /// Loads the bearer token for `profile` from its [`ServerProfile::scoped_data_dir`]
-/// `credentials.json`. Scoped files always take strict precedence (a corrupt, empty, or
-/// mismatched scoped file returns `None` rather than falling back). On non-official-cloud
-/// profiles, falls back to flat `<base_data_dir>/credentials.json` only when it carries
-/// explicit server-binding metadata matching `profile`; unbound or mismatched flat
-/// credentials are strictly rejected.
+/// `credentials.json`. On self-hosted profiles this never falls back to the flat
+/// `<base_data_dir>/credentials.json`. A corrupt, empty, or mismatched-server file
+/// returns `None`. Origin claims are matched only against `profile.server_origin`
+/// (and `*.lody.ai` for official cloud), never discovery-supplied URLs.
 pub fn load_server_bearer_token(base_data_dir: &Path, profile: &ServerProfile) -> Option<String> {
     load_server_bearer_token_inner(base_data_dir, profile, false)
 }
 
-/// Like [`load_server_bearer_token`], except that untagged legacy flat
-/// `<base_data_dir>/credentials.json` files (without server-binding metadata) are also
-/// accepted when no scoped file exists. Call this only for legacy unisolated flat-layout
-/// sessions where no `server-profile.json` is persisted and `effective_data_dir == base_data_dir`.
-/// Scoped files still take strict precedence, and any explicit server-binding mismatch is
-/// strictly rejected.
+/// Like [`load_server_bearer_token`], except that when no scoped file exists on a
+/// non-official-cloud profile it also reads flat `<base_data_dir>/credentials.json`
+/// (accepting untagged legacy TS V3 files or files whose `server_id` / `server_origin`
+/// claims match `profile`). Scoped files still take strict precedence, and any
+/// mismatching claim (including discovery-only origins distinct from `server_origin`)
+/// is rejected. Call this only for unisolated flat-layout cloud sessions where no
+/// `server-profile.json` is persisted and `effective_data_dir == base_data_dir`.
+/// Because an untagged legacy file carries no origin metadata, its issuing server
+/// cannot be proven from the file alone; this path relies on the configured cloud
+/// environment being the one that issued it.
 pub fn load_server_bearer_token_for_flat_layout(
     base_data_dir: &Path,
     profile: &ServerProfile,
@@ -1518,8 +1503,8 @@ mod tests {
     }
 
     #[test]
-    fn bearer_token_falls_back_to_matching_flat_credentials_and_rejects_unbound_unless_flat_layout()
-    {
+    fn bearer_token_stays_scoped_only_for_selfhost_and_flat_layout_accepts_legacy_or_matching_server_origin()
+     {
         let profile = selfhost_profile(
             "https://selfhost.example:8443",
             "https://convex.selfhost.example:443/api",
@@ -1543,18 +1528,14 @@ mod tests {
             }),
             serde_json::json!({
                 "version": 3,
-                "token": "tok-server-url",
-                "serverUrl": "https://convex.selfhost.example/api"
+                "token": "tok-server-id",
+                "serverId": profile.server_id.as_str()
             }),
             serde_json::json!({
                 "version": 3,
-                "token": "tok-auth-url",
-                "authUrl": "https://auth.selfhost.example/auth"
-            }),
-            serde_json::json!({
-                "version": 3,
-                "token": "tok-site-origin",
-                "server": { "url": "https://app.selfhost.example:443" }
+                "token": "tok-legacy-ts",
+                "user": { "id": "u_1" },
+                "machine": { "machineId": "m_1" }
             }),
         ];
         for payload in matching_payloads {
@@ -1562,41 +1543,18 @@ mod tests {
             let expected = payload["token"].as_str().unwrap();
             std::fs::write(dir.path.join("credentials.json"), payload.to_string()).unwrap();
             assert_eq!(
-                load_server_bearer_token(&dir.path, &profile).as_deref(),
-                Some(expected),
-                "explicitly matching flat credentials must be accepted: {payload}"
+                load_server_bearer_token(&dir.path, &profile),
+                None,
+                "load_server_bearer_token must never read flat credentials on selfhost: {payload}"
             );
             assert_eq!(
                 load_server_bearer_token_for_flat_layout(&dir.path, &profile).as_deref(),
-                Some(expected)
+                Some(expected),
+                "flat-layout loader must accept untagged or server_id/server_origin-matching flat credentials: {payload}"
             );
         }
 
-        // Legacy untagged TS V3 credentials (no server metadata).
-        let untagged_dir = TestTempDir::new("flat-untagged");
-        std::fs::write(
-            untagged_dir.path.join("credentials.json"),
-            serde_json::json!({
-                "version": 3,
-                "token": "tok-legacy-ts",
-                "user": { "id": "u_1" },
-                "machine": { "machineId": "m_1" }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert_eq!(
-            load_server_bearer_token(&untagged_dir.path, &profile),
-            None,
-            "multi-server load_server_bearer_token must reject untagged flat credentials on selfhost"
-        );
-        assert_eq!(
-            load_server_bearer_token_for_flat_layout(&untagged_dir.path, &profile).as_deref(),
-            Some("tok-legacy-ts"),
-            "flat-layout loader must accept untagged legacy TS credentials when scoped is absent"
-        );
-
-        // Default :80 HTTP normalization works for selfhost origin matching.
+        // Default :80 HTTP normalization works for selfhost origin matching in flat layout only.
         let http_profile = selfhost_profile(
             "http://intranet.local:80",
             "http://intranet.local/api",
@@ -1614,9 +1572,86 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            load_server_bearer_token(&http_dir.path, &http_profile).as_deref(),
+            load_server_bearer_token(&http_dir.path, &http_profile),
+            None
+        );
+        assert_eq!(
+            load_server_bearer_token_for_flat_layout(&http_dir.path, &http_profile).as_deref(),
             Some("tok-http")
         );
+    }
+
+    #[test]
+    fn bearer_token_never_trusts_discovery_supplied_origins_for_credential_matching() {
+        let cases = [
+            // B publishes authIssuerUrl = A's origin.
+            (
+                selfhost_profile(
+                    "https://server-b.example",
+                    "https://server-b.example",
+                    "https://server-a.example",
+                    None,
+                ),
+                serde_json::json!({
+                    "token": "tok-a",
+                    "serverOrigin": "https://server-a.example"
+                }),
+            ),
+            // B publishes siteOrigin = A's origin.
+            (
+                selfhost_profile(
+                    "https://server-b.example",
+                    "https://server-b.example",
+                    "https://server-b.example",
+                    Some("https://server-a.example"),
+                ),
+                serde_json::json!({
+                    "token": "tok-a",
+                    "server": { "origin": "https://server-a.example" }
+                }),
+            ),
+            // B publishes authIssuerUrl = official cloud origin.
+            (
+                selfhost_profile(
+                    "https://server-b.example",
+                    "https://server-b.example",
+                    "https://api.lody.ai",
+                    None,
+                ),
+                serde_json::json!({
+                    "token": "tok-cloud",
+                    "serverOrigin": "https://api.lody.ai"
+                }),
+            ),
+            // B publishes controlApiUrl = A's origin.
+            (
+                selfhost_profile(
+                    "https://server-b.example",
+                    "https://server-a.example/api",
+                    "https://server-b.example",
+                    None,
+                ),
+                serde_json::json!({
+                    "token": "tok-a",
+                    "serverUrl": "https://server-a.example/api"
+                }),
+            ),
+        ];
+
+        for (profile, payload) in cases {
+            let dir = TestTempDir::new("discovery-origin-reject");
+            std::fs::write(dir.path.join("credentials.json"), payload.to_string()).unwrap();
+            assert_eq!(
+                load_server_bearer_token(&dir.path, &profile),
+                None,
+                "load_server_bearer_token must reject discovery-only origin match: {payload}"
+            );
+            assert_eq!(
+                load_server_bearer_token_for_flat_layout(&dir.path, &profile),
+                None,
+                "flat-layout loader must reject discovery-only origin match: {payload}"
+            );
+        }
     }
 
     #[test]
