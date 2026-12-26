@@ -222,6 +222,10 @@ to retire it with `cancelPending`. Only a `cancelled` reply writes the terminal 
 receipt, so the next invitation prepares a replacement identity; an `admitting` or
 `committed` reply is returned unchanged and the earlier join continues.
 
+After confirmed member removal, a new invitation prepares a separate device without
+retiring the approved request at the relay. Its originals remain intact. The new
+request survives retries and requires its own verified admission before activation.
+
 ## Post-quantum identities and possession evidence
 
 A client identity holds four wrapped originals: the 32-byte signature seed, the Ed25519

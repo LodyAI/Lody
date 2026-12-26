@@ -553,6 +553,10 @@ export async function boot(
           genesis: genesis.genesis,
         },
         protection: 'web-crypto',
+        confirmsMemberRemoval: (binding) =>
+          Effect.sync(
+            () => view().classifyDevice?.(deviceIdHex(binding.deviceId)) === 'member-removed'
+          ),
         members: {
           createInvitation: (access, input) =>
             Effect.gen(function* () {
@@ -2407,6 +2411,20 @@ export async function joinInvoke(action: string, accountId: string) {
         joinInvite = { ...joinInvite, checkpointHash: 'ab'.repeat(32) };
         value = true;
         break;
+      case 'ownerRemoves': {
+        const { request } = decodeMemberKeyPackage(memberRelay.submitted!.at(-1)!);
+        const proposal = Result.getOrThrow(
+          prepareLedgerCommand(view(), ownerDeviceId(), {
+            _tag: 'RemoveMember',
+            membershipId: Result.getOrThrow(Bytes.membershipId(request.requestId.toBytes())),
+          })
+        );
+        records.push(await Effect.runPromise(signLedgerRecord(proposal, ownerLedger)));
+        retain();
+        await joiner.close(offer.workspaceId, accountId);
+        value = true;
+        break;
+      }
       case 'ownerAdmits': {
         // The genesis owner signs the real AdmitMember for exactly the submitted package.
         const { request } = decodeMemberKeyPackage(memberRelay.submitted!.at(-1)!);

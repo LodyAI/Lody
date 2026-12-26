@@ -1828,6 +1828,26 @@ it.each(['chromium', 'webkit'] as const)(
       expect(await ok('claim')).toEqual({ ready: true, state: 'committed' });
       // A reopened join page learns this device is already joined before it claims.
       expect(await ok('pending')).toMatchObject({ requestId: request.requestId, joined: true });
+
+      // An approval stays live until this installation's membership is confirmed removed.
+      await ok('secondInvite');
+      expect(await joining('prepare')).toMatchObject({ ok: false, reason: 'conflict' });
+      await ok('ownerRemoves');
+      // A previous failed prepare may have pinned this link before saving any request.
+      expect(await ok('pending')).toBeNull();
+      const next = (await ok('prepare')) as { requestId: string; keyPackageHex: string };
+      expect(next).toMatchObject({ state: 'pending' });
+      expect(next.requestId).not.toBe(request.requestId);
+      expect(await ok('signingKey')).not.toBe(joined.signingPublicKey);
+      expect(await ok('prepare')).toMatchObject({ keyPackageHex: next.keyPackageHex });
+      expect(await ok('claim')).toEqual({ ready: false, state: 'pending' });
+      expect((await joining('open')).ok).toBe(false);
+      await ok('ownerAdmits');
+      expect(await ok('claim')).toEqual({ ready: true, state: 'committed' });
+      expect(await ok('open')).toMatchObject({
+        membershipId: next.requestId,
+        memberRole: 'member',
+      });
     } finally {
       await context?.close();
       await rm(directory, { recursive: true, force: true });
