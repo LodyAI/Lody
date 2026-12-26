@@ -113,4 +113,50 @@ describe('continuing a Turn interrupted by a process end', () => {
     });
     expect(plan({ queuedInputCount: 1 })).toEqual({ kind: 'skip', reason: 'queued-input' });
   });
+
+  it('skips stopped Sessions, paused Inboxes, settled or canceled turns, and automation turns', () => {
+    const skip = (overrides: Parameters<typeof plan>[0], reason: string) =>
+      expect(plan(overrides)).toEqual({ kind: 'skip', reason });
+    skip({ meta: { ...meta, collaborationStopped: true } }, 'session-stopped');
+    skip({ collaborationStopped: true }, 'session-stopped');
+    skip({ inboxPaused: true }, 'inbox-paused');
+    skip({ inputCanceled: true }, 'turn-settled');
+    for (const status of ['canceled', 'handled', 'failed', 'delivery_unknown'] as const)
+      skip({ interruptedTurn: { ...interruptedTurn, status } }, 'turn-settled');
+    const _lodyAutomation = {
+      invocationId: 'i',
+      ruleId: 'r',
+      ruleRevision: 1,
+      eventRef: 'e',
+      authorizationUserId: 'owner',
+    };
+    const autoTurn = {
+      ...interruptedTurn,
+      inputConfig: { ...interruptedTurn.inputConfig, _lodyAutomation },
+    };
+    skip({ interruptedTurn: autoTurn }, 'automation-turn');
+  });
+
+  it('forwards causal chainDepth, replyTo, and issuePRMentions without inheriting _lodyStandaloneCreate', () => {
+    const forwarded = {
+      chainDepth: 11,
+      replyTo: {
+        target: { kind: 'bot_bubble' as const, turnId: 'b1', bubbleId: 'bb1' },
+        threadRootId: 'bubble:b1:bb1',
+        author: 'bot' as const,
+        previewText: 'Confirm',
+      },
+      issuePRMentions: [
+        { type: 'issue' as const, title: 'Bug', url: 'https://x.test/1', number: 1 },
+      ],
+    };
+    const cfg = { ...interruptedTurn.inputConfig, ...forwarded, _lodyStandaloneCreate: true };
+    const result = plan({ interruptedTurn: { ...interruptedTurn, inputConfig: cfg } });
+    expect(result).toMatchObject({
+      kind: 'continue',
+      entry: { threadRoots: 'bubble:b1:bb1', inputConfig: { prompt: 'continue', ...forwarded } },
+    });
+    if (result.kind === 'continue')
+      expect(result.entry.inputConfig._lodyStandaloneCreate).toBeUndefined();
+  });
 });

@@ -456,12 +456,12 @@ export class OperationInbox extends Context.Service<
             return yield* withGate(
               i,
               Effect.gen(function* () {
-                if (beforeAccept && !(yield* beforeAccept)) return false;
                 for (const [key, receipt] of pauses) {
                   if (inboxScopeKey(receipt.scope) !== inboxScopeKey(i)) continue;
                   yield* repo.pause(receipt.scope, receipt.id, receipt.ids, receipt.cancelId);
                   if (pauses.get(key) === receipt) pauses.delete(key);
                 }
+                if (beforeAccept && !(yield* beforeAccept)) return false;
                 return yield* repo.accept(i);
               }).pipe(
                 Effect.tap((accepted) =>

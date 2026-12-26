@@ -10,6 +10,7 @@ export const makeInboxQueries = (sql: InboxSqlite): InboxQueries => {
     inputCancellationReason: (w, s, id) => io(() => sql.inputCancellationReason(w, s, id)),
     inputEnded: (w, s, id) => io(() => sql.inputEnded(w, s, id)),
     inputCanceled: (w, s, id) => io(() => sql.inputCanceled(w, s, id)),
+    isPaused: (w, s) => io(() => sql.isPaused(w, s)),
     inputKind: (s, id) => io(() => sql.inputKind(s, id)),
     acceptedAutomationInput: (s, id) => io(() => sql.acceptedAutomationInput(s, id)),
     pauseTarget: (w, s, id) => io(() => sql.pauseTarget(w, s, id)),

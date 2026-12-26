@@ -21,6 +21,7 @@ export interface InboxQueries {
     sessionId: string,
     id: string
   ): Effect.Effect<boolean, unknown>;
+  isPaused(workspaceId: string, sessionId: string): Effect.Effect<boolean, unknown>;
   inputKind(
     scope: InboxScope,
     id: string

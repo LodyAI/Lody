@@ -3984,6 +3984,322 @@ describe('Operation Inbox execution boundary', () => {
     }
   });
 
+  const makeTestUserTurn = (id: string, cfg: Record<string, unknown>, extra = {}) => ({
+    id,
+    role: 'user' as const,
+    userId: 'user-1',
+    timestamp: '2026-10-12T00:00:02Z',
+    status: 'pending' as const,
+    items: [{ type: 'text' as const, text: String(cfg.prompt ?? id) }],
+    inputConfig: cfg,
+    ...extra,
+  });
+
+  const makeHumanInboxInput = (
+    sessionId: string,
+    inputId: string,
+    config: SessionTurnInputConfig
+  ) =>
+    ({
+      workspaceId: 'workspace-1',
+      sessionId,
+      userId: 'user-1',
+      inputId,
+      kind: 'human',
+      config,
+    }) as const;
+
+  it('does not auto-continue or unpause a paused Operation Inbox', async () => {
+    const received: ContentBlock[][] = [];
+    const f = inboxExecutionFixture(async (b) => (received.push(b), { stopReason: 'end_turn' }));
+    const sid = f.message.sessionId;
+    const cfg = f.message.acpSessionConfig;
+    const repo = f.deps.workspaceDocument.repo as unknown as {
+      upsertDocMeta: (id: string, patch: Partial<SessionMeta>) => Promise<void>;
+    };
+    try {
+      const prior = makeHumanInboxInput(sid, 'prior-input', cfg);
+      expect(f.store.inbox.accept(prior)).toBe(true);
+      expect(f.store.inbox.begin(prior, 'assistant:prior-input')).toBe(true);
+      expect(f.store.inbox.pause(prior, 'assistant:prior-input', [], 'stop-paused')).toBe(true);
+      f.store.inbox.release({
+        ...prior,
+        executionId: 'assistant:prior-input',
+        outcome: 'user_stop',
+      });
+      await repo.upsertDocMeta('', {
+        latestUserMsgId: 'human-input',
+        processingUserMsgId: 'human-input',
+      });
+      expect(await f.service.continueInterruptedTurn(sid, f.doc, 'human-input')).toBe(true);
+      const backend = await createSessionBackend(f.doc);
+      expect((await backend.readTurn('human-input')).turn).toMatchObject({ status: 'canceled' });
+      expect((await backend.readTurn('lody-continue-human-input')).state).toBe('missing');
+
+      const contId = 'lody-continue-human-input';
+      const contCfg = { ...cfg, prompt: 'continue' };
+      await f.doc.appendUserTurn(
+        makeTestUserTurn(contId, contCfg, { author: { v: 1, kind: 'system' } })
+      );
+      await f.service.acceptInboxHumanInput({
+        sessionId: sid,
+        inputId: contId,
+        userId: 'user-1',
+        config: contCfg,
+      });
+      await f.service.continueSession({
+        ...f.message,
+        userTurnId: contId,
+        acpSessionConfig: contCfg,
+      });
+      expect(received).toEqual([]);
+      expect(f.service.isInboxPaused(sid)).toBe(true);
+      expect(f.store.inbox.isPaused('workspace-1', sid)).toBe(true);
+      expect((await backend.readTurn(contId)).turn).toMatchObject({ status: 'canceled' });
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('preserves causal and reply metadata on eligible continuations and skips stopped, canceled, or automation turns', async () => {
+    const f = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
+    const repo = f.deps.workspaceDocument.repo as unknown as {
+      getDocMeta: (id: string) => Promise<{ meta: Partial<SessionMeta> } | undefined>;
+      upsertDocMeta: (id: string, patch: Partial<SessionMeta>) => Promise<void>;
+    };
+    try {
+      const backend = await createSessionBackend(f.doc);
+      const stage = async (
+        id: string,
+        cfg = f.message.acpSessionConfig,
+        meta: Partial<SessionMeta> = {}
+      ) => {
+        await backend.appendHistoryTurn(makeTestUserTurn(id, cfg));
+        await repo.upsertDocMeta('', { ...meta, latestUserMsgId: id, processingUserMsgId: id });
+        expect(await f.service.continueInterruptedTurn(f.message.sessionId, f.doc, id)).toBe(true);
+      };
+      const forwarded = {
+        chainDepth: 11,
+        replyTo: {
+          target: { kind: 'bot_bubble' as const, turnId: 'b1', bubbleId: 'bb1' },
+          threadRootId: 'bubble:b1:bb1',
+          author: 'bot' as const,
+          previewText: 'Confirm',
+        },
+        issuePRMentions: [
+          { type: 'issue' as const, title: 'Bug', url: 'https://x.test/1', number: 1 },
+        ],
+      };
+      await stage('rich-turn', {
+        ...f.message.acpSessionConfig,
+        ...forwarded,
+        _lodyStandaloneCreate: true,
+      });
+      const richCont = await backend.readTurn('lody-continue-rich-turn');
+      expect(richCont.turn).toMatchObject({
+        threadRoots: 'bubble:b1:bb1',
+        inputConfig: { prompt: 'continue', ...forwarded },
+      });
+      if (richCont.state === 'ready' && richCont.turn.role === 'user')
+        expect(richCont.turn.inputConfig?._lodyStandaloneCreate).toBeUndefined();
+
+      const baseGet = repo.getDocMeta.bind(repo);
+      vi.spyOn(repo, 'getDocMeta').mockImplementation(async (id: string) =>
+        id === getSessionRoomId('p-stop' as SessionId)
+          ? { meta: { id: 'p-stop' as SessionId, collaborationStopped: true } }
+          : baseGet(id)
+      );
+      await stage('stopped-child', f.message.acpSessionConfig, {
+        parentSessionId: 'p-stop' as SessionId,
+      });
+      expect((await backend.readTurn('lody-continue-stopped-child')).state).toBe('missing');
+
+      expect(
+        f.store.inbox.accept(
+          makeHumanInboxInput(f.message.sessionId, 'canceled-turn', f.message.acpSessionConfig)
+        )
+      ).toBe(true);
+      f.store.inbox.abandonInput('workspace-1', f.message.sessionId, 'canceled-turn');
+      await stage('canceled-turn', f.message.acpSessionConfig, { parentSessionId: undefined });
+      expect((await backend.readTurn('lody-continue-canceled-turn')).state).toBe('missing');
+
+      const _lodyAutomation = {
+        invocationId: 'i',
+        ruleId: 'r',
+        ruleRevision: 1,
+        eventRef: 'e',
+        authorizationUserId: 'user-1',
+      };
+      await stage('auto-turn', { ...f.message.acpSessionConfig, _lodyAutomation });
+      expect((await backend.readTurn('auto-turn')).turn).toMatchObject({ status: 'canceled' });
+      expect((await backend.readTurn('lody-continue-auto-turn')).state).toBe('missing');
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each([
+    'settlementProcessingClear',
+    'setStatus',
+    'appendTurn',
+    'postAppendQueueCheck',
+    'publishActivation',
+  ] as const)(
+    'does not overwrite newer session pointers arriving during %s in continueInterruptedTurn',
+    async (stage) => {
+      const f = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
+      type MetaEvent = { kind: string; docId: string; patch: Partial<SessionMeta> };
+      const watchers = new Set<(e: MetaEvent) => void>();
+      const repo = f.deps.workspaceDocument.repo as unknown as {
+        upsertDocMeta: (id: string, patch: Partial<SessionMeta>) => Promise<void>;
+        watch?: (cb: (e: MetaEvent) => void) => { unsubscribe: () => void };
+      };
+      const origUpsert = repo.upsertDocMeta.bind(repo);
+      const roomId = getSessionRoomId(f.message.sessionId);
+      repo.upsertDocMeta = async (id, patch) => {
+        await origUpsert(id, patch);
+        for (const cb of watchers) cb({ kind: 'doc-metadata', docId: id || roomId, patch });
+      };
+      repo.watch = (cb) => (watchers.add(cb), { unsubscribe: () => watchers.delete(cb) });
+      const writeNewer = (extra?: Partial<SessionMeta>) =>
+        repo.upsertDocMeta(roomId, { latestUserMsgId: 'newer-human-input', ...extra });
+      try {
+        await repo.upsertDocMeta(roomId, {
+          latestUserMsgId: 'human-input',
+          processingUserMsgId: 'human-input',
+        });
+        const cmds = f.doc.sessionData.commands;
+        const origAppend = cmds.appendTurn.bind(cmds);
+        const origApply = cmds.applyHistoryAction.bind(cmds);
+        const origSet = f.doc.setStatus.bind(f.doc);
+        const origQueue = f.doc.getMessageQueue.bind(f.doc);
+        const origPublish = f.doc.publishUserTurnActivation.bind(f.doc);
+        let appended = false;
+        if (stage === 'settlementProcessingClear') {
+          vi.spyOn(cmds, 'applyHistoryAction').mockImplementationOnce(async (a) => {
+            const res = await origApply(a);
+            await writeNewer({ processingUserMsgId: 'newer-human-input' });
+            return res;
+          });
+        } else if (stage === 'setStatus') {
+          vi.spyOn(f.doc, 'setStatus').mockImplementationOnce(
+            async (s) => (await writeNewer(), origSet(s))
+          );
+        } else if (stage === 'appendTurn') {
+          vi.spyOn(cmds, 'appendTurn').mockImplementationOnce(
+            async (t) => (await origAppend(t), writeNewer())
+          );
+        } else if (stage === 'postAppendQueueCheck') {
+          vi.spyOn(cmds, 'appendTurn').mockImplementationOnce(
+            async (t) => (await origAppend(t), void (appended = true))
+          );
+          vi.spyOn(f.doc, 'getMessageQueue').mockImplementation(async () => {
+            const q = await origQueue();
+            if (appended && !(appended = false)) await writeNewer();
+            return q;
+          });
+        } else {
+          vi.spyOn(f.doc, 'publishUserTurnActivation').mockImplementationOnce(
+            async (id) => (await writeNewer(), origPublish(id))
+          );
+        }
+        expect(
+          await f.service.continueInterruptedTurn(f.message.sessionId, f.doc, 'human-input')
+        ).toBe(true);
+        const finalMeta = await f.doc.getMetaState();
+        expect(finalMeta?.latestUserMsgId).toBe('newer-human-input');
+        if (stage === 'settlementProcessingClear')
+          expect(finalMeta?.processingUserMsgId).toBe('newer-human-input');
+        const cont = await (
+          await createSessionBackend(f.doc)
+        ).readTurn('lody-continue-human-input');
+        const unappended = stage === 'settlementProcessingClear' || stage === 'setStatus';
+        expect(unappended ? cont.state : cont.state === 'ready' && cont.turn.status).toBe(
+          unappended ? 'missing' : 'canceled'
+        );
+      } finally {
+        await f.close();
+      }
+    }
+  );
+
+  it('defers interrupted-turn settlement and preempted continuation cleanup across rewrite lease contention', async () => {
+    const f = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
+    const repo = f.deps.workspaceDocument.repo as unknown as {
+      upsertDocMeta: (id: string, patch: Partial<SessionMeta>) => Promise<void>;
+    };
+    let releasedCount = 0;
+    const inbox = (f.service as unknown as { operationInbox: OperationInboxLegacy }).operationInbox;
+    f.service.setOperationInbox(inbox, () => {
+      releasedCount += 1;
+    });
+    try {
+      const backend = await createSessionBackend(f.doc);
+      await repo.upsertDocMeta('', {
+        latestUserMsgId: 'human-input',
+        processingUserMsgId: 'human-input',
+      });
+      const releaseRewrite = f.service.tryAcquireSessionRewriteConflictLease(f.message.sessionId);
+      expect(releaseRewrite).not.toBeNull();
+      expect(
+        await f.service.continueInterruptedTurn(f.message.sessionId, f.doc, 'human-input')
+      ).toBe(true);
+      const deferred = f.service.waitForDeferredContinuationWork(f.message.sessionId);
+      expect(deferred).toBeInstanceOf(Promise);
+      expect((await backend.readTurn('human-input')).turn).toMatchObject({ status: 'seen' });
+      expect((await f.doc.getMetaState())?.processingUserMsgId).toBe('human-input');
+
+      releaseRewrite!();
+      await deferred;
+      await f.service.drainInboxExecutions();
+      expect(f.service.waitForDeferredContinuationWork(f.message.sessionId)).toBeUndefined();
+      expect((await backend.readTurn('human-input')).turn).toMatchObject({ status: 'canceled' });
+      expect((await backend.readTurn('lody-continue-human-input')).turn).toMatchObject({
+        status: 'seen',
+      });
+      expect((await f.doc.getMetaState())?.processingUserMsgId).toBeUndefined();
+      expect((await f.doc.getMetaState())?.latestUserMsgId).toBe('lody-continue-human-input');
+      expect(releasedCount).toBeGreaterThan(0);
+
+      const beforePreemptReleases = releasedCount;
+      let holdDuringPreempt: (() => void) | null = null;
+      const origAbandon = f.store.inbox.abandonInput.bind(f.store.inbox);
+      vi.spyOn(f.store.inbox, 'abandonInput').mockImplementationOnce((w, sid, id, unless) => {
+        origAbandon(w, sid, id, unless);
+        holdDuringPreempt = f.service.tryAcquireSessionRewriteConflictLease(sid as SessionId);
+      });
+      const origBegin = f.store.inbox.begin.bind(f.store.inbox);
+      vi.spyOn(f.store.inbox, 'begin').mockImplementationOnce((scope, executionId, owner) => {
+        f.store.inbox.accept(
+          makeHumanInboxInput(f.message.sessionId, 'human-preempt', {
+            ...f.message.acpSessionConfig,
+            prompt: 'override',
+          })
+        );
+        return origBegin(scope, executionId, owner);
+      });
+      await f.service.continueSession({
+        ...f.message,
+        userTurnId: 'lody-continue-human-input',
+        acpSessionConfig: { ...f.message.acpSessionConfig, prompt: 'continue' },
+      });
+      expect(holdDuringPreempt).not.toBeNull();
+      expect((await backend.readTurn('lody-continue-human-input')).turn).toMatchObject({
+        status: 'seen',
+      });
+
+      holdDuringPreempt!();
+      await f.service.drainInboxExecutions();
+      expect((await backend.readTurn('lody-continue-human-input')).turn).toMatchObject({
+        status: 'canceled',
+      });
+      expect((await f.doc.getMetaState())?.lastHandledUserMsgId).toBe('lody-continue-human-input');
+      expect(releasedCount).toBeGreaterThan(beforePreemptReleases);
+    } finally {
+      await f.close();
+    }
+  });
+
   it('notifies once after five children, partial summaries and a follow-up delegation finish', async () => {
     const summaries = [createDeferred<void>(), createDeferred<void>(), createDeferred<void>()];
     let summaryCount = 0;
