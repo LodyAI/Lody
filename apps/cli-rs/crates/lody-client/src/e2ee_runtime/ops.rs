@@ -422,10 +422,11 @@ impl LoroE2eeRuntimeEngine {
         let real_rt = self
             .resolve_runtime_for_command(&real_ws, Some(gid))
             .await?;
-        Box::pin(real_rt.unlock())
+        let guard = Box::pin(self.unlock_runtime_with_at_rest_key(&real_ws, &real_rt))
             .await
             .map_err(|e| self.handle_runtime_err(&real_ws, e))?;
-        self.finish_workspace_unlock(&real_ws).await?;
+        self.finish_workspace_unlock_with_guard(&real_ws, guard)
+            .await?;
         drop(self.refresh_and_emit_status(&real_ws).await?);
 
         let (recovery_bundle_json, recovery_file_name) =

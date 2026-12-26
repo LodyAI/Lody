@@ -116,9 +116,12 @@ impl LoroE2eeRuntimeEngine {
             .resolve_desktop_runtime_for_command(workspace_id, Some(custody.scope.group_id))
             .await?;
         if rt.is_locked().await {
+            let guard = self.prepare_at_rest_key_from_custody(workspace_id, &custody);
             Box::pin(rt.unlock())
                 .await
                 .map_err(|e| map_runtime_err(&e))?;
+            self.finish_workspace_unlock_with_guard(workspace_id, guard)
+                .await?;
         }
         drop(rt.resume_pending_rotations().await);
         let snap = self

@@ -1,6 +1,7 @@
 //! E2EE recovery vault lifecycle (`RecoveryVault` over `E2eeCloudRpcPort` /
 //! `E2eeConvexEndpoint` + `E2eeRuntime` vault commands) and v2 JSON recovery bundles.
 
+use super::at_rest::PendingAtRestKeyGuard;
 use super::custody::{
     PersistedVaultEntry, PersistedVaultState, load_vault_state, save_vault_state,
 };
@@ -835,9 +836,10 @@ async fn pin_and_finish_unlock(
     engine: &LoroE2eeRuntimeEngine,
     ws: &WorkspaceId,
     genesis: GenesisHash,
+    guard: PendingAtRestKeyGuard<'_>,
 ) -> PortResult<()> {
     engine.commit_verified_pin(VerifiedPinProof::from_verified_ledger(ws.clone(), genesis))?;
-    engine.finish_workspace_unlock(ws).await?;
+    engine.finish_workspace_unlock_with_guard(ws, guard).await?;
     drop(engine.refresh_and_emit_status(ws).await?);
     Ok(())
 }
@@ -1358,7 +1360,7 @@ async fn restore_workspace_from_v2_bundle(
     if has_installed_custody(engine, gid).await? {
         engine.commit_verified_pin(VerifiedPinProof::from_verified_ledger(ws.clone(), genesis))?;
         let rt = engine.resolve_runtime_for_command(&ws, Some(gid)).await?;
-        Box::pin(rt.unlock())
+        let guard = Box::pin(engine.unlock_runtime_with_at_rest_key(&ws, &rt))
             .await
             .map_err(|e| engine.handle_runtime_err(&ws, e))?;
         if let (Some(actual), Some(exp)) = (rt.device_id().await, bundle_dev)
@@ -1368,7 +1370,9 @@ async fn restore_workspace_from_v2_bundle(
                 "recovery bundle deviceId does not match local device custody",
             ));
         }
-        engine.finish_workspace_unlock(&ws).await?;
+        engine
+            .finish_workspace_unlock_with_guard(&ws, guard)
+            .await?;
         drop(engine.refresh_and_emit_status(&ws).await?);
         return Ok((ws_id, genesis_hash));
     }
@@ -2095,7 +2099,7 @@ async fn handle_vault_restore(
         })
         .ok_nf("no active recovery entry for workspace")?;
     let mut partial = false;
-    if has_installed_custody(engine, gid).await? {
+    let guard = if has_installed_custody(engine, gid).await? {
         let pkg = rt
             .open_group_from_recovery_vault(&entry.entry_id)
             .await
@@ -2118,7 +2122,9 @@ async fn handle_vault_restore(
                 "invalid recovery trust anchor or inactive recovery device",
             ));
         }
-        Box::pin(rt.unlock()).await.map_err(on_err)?;
+        Box::pin(engine.unlock_runtime_with_at_rest_key(&ws, &rt))
+            .await
+            .map_err(on_err)?
     } else {
         let report = Box::pin(rt.recover_group_from_vault(&entry.entry_id))
             .await
@@ -2127,8 +2133,9 @@ async fn handle_vault_restore(
         if report.group_id != gid {
             return Err(forb("recovered group mismatch"));
         }
-    }
-    pin_and_finish_unlock(engine, &ws, genesis).await?;
+        PendingAtRestKeyGuard::noop()
+    };
+    pin_and_finish_unlock(engine, &ws, genesis, guard).await?;
     upsert_persisted_vault_entry(
         engine,
         persisted,
@@ -2938,10 +2945,10 @@ async fn seal_and_install_custody_and_unlock(
     });
     let rt =
         super::lifecycle::resolve_runtime_for_command(engine, ws, Some(scope.group_id)).await?;
-    Box::pin(rt.unlock())
+    let guard = Box::pin(engine.unlock_runtime_with_at_rest_key(ws, &rt))
         .await
         .map_err(|e| engine.handle_runtime_err(ws, e))?;
-    engine.finish_workspace_unlock(ws).await?;
+    engine.finish_workspace_unlock_with_guard(ws, guard).await?;
     drop(engine.refresh_and_emit_status(ws).await?);
     Ok(())
 }
