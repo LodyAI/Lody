@@ -9,7 +9,10 @@ import {
   runCommandTextLegacy,
   startProcessLegacy
 } from '@lody/shared/node/process'
-import { isAppServerEndpointReachable } from '@lody/shared/node/app-server-pipe'
+import {
+  probeAppServerEndpoint,
+  type AppServerEndpointProbeResult
+} from '@lody/shared/node/app-server-pipe'
 import {
   extractIncompatibleE2eeWorkspaces,
   type IncompatibleE2eeWorkspace
@@ -152,7 +155,7 @@ export interface AppServerRuntimeOptions {
   readonly probeDaemonState?: () => Promise<CliRuntimeState | null>
   readonly resetDaemonE2eeIdentity?: (message: LocalE2eeResetRequest) => Promise<unknown>
   readonly isPidAlive?: (pid: number) => boolean
-  readonly isEndpointReachable?: (ipcPath: string) => Promise<boolean>
+  readonly probeEndpoint?: (ipcPath: string) => Promise<AppServerEndpointProbeResult>
   readonly waitForServerExit?: (pid: number | undefined, timeoutMs: number) => Promise<boolean>
   readonly waitForServerReady?: (
     timeoutMs: number,
@@ -279,7 +282,7 @@ export class AppServerRuntime {
   private agentSubsystemE2eeState: Record<string, unknown> | undefined
   private agentSubsystemIssues: CliRuntimeState['issues'] = []
   private readonly isPidAlive: (pid: number) => boolean
-  private readonly isEndpointReachable: (ipcPath: string) => Promise<boolean>
+  private readonly probeEndpoint: (ipcPath: string) => Promise<AppServerEndpointProbeResult>
   private readonly waitForServerExitFn?: (
     pid: number | undefined,
     timeoutMs: number
@@ -450,8 +453,7 @@ export class AppServerRuntime {
         return spawnedHandle
       })
     this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive
-    this.isEndpointReachable =
-      options.isEndpointReachable ?? ((ipcPath) => isAppServerEndpointReachable(ipcPath))
+    this.probeEndpoint = options.probeEndpoint ?? ((ipcPath) => probeAppServerEndpoint(ipcPath))
     this.waitForServerExitFn = options.waitForServerExit
     this.waitForServerReadyFn = options.waitForServerReady
     this.shutdownHandoffTimeoutMs = options.shutdownHandoffTimeoutMs ?? 5_000
@@ -914,13 +916,10 @@ export class AppServerRuntime {
     if (discovery.status === 'ready' && discovery.source === 'metadata') {
       const pid = discovery.metadata?.pid
       const pidAlive = pid === undefined ? true : this.isPidAlive(pid)
-      const reachable = pidAlive ? await this.isEndpointReachable(discovery.ipcPath) : false
-      if (this.startGeneration !== gen) return false
-      if (!pidAlive || !reachable) {
+      if (!pidAlive) {
         this.logInfo('[app-server-runtime] ignoring stale app-server metadata', {
           pid: pid ?? null,
-          pidAlive,
-          reachable,
+          pidAlive: false,
           endpoint: discovery.endpoint
         })
         if (discovery.metadata) {
@@ -935,6 +934,31 @@ export class AppServerRuntime {
           status: 'absent',
           dataDir: discovery.dataDir,
           metadataPath: discovery.metadataPath ?? getAppServerMetadataPath(discovery.dataDir)
+        }
+      } else {
+        const probe = await this.probeEndpoint(discovery.ipcPath)
+        if (this.startGeneration !== gen) return false
+        if (probe.status === 'not_listening') {
+          this.logInfo('[app-server-runtime] ignoring stale app-server metadata', {
+            pid: pid ?? null,
+            pidAlive: true,
+            code: probe.code,
+            endpoint: discovery.endpoint
+          })
+          // Keep app-server.json when the PID is live so a misclassified live server
+          // remains discoverable; waitForSpawnedServerReady matches spawned.pid and
+          // the new server replaces the file via atomic rename.
+          discovery = {
+            status: 'absent',
+            dataDir: discovery.dataDir,
+            metadataPath: discovery.metadataPath ?? getAppServerMetadataPath(discovery.dataDir)
+          }
+        } else if (probe.status === 'inconclusive') {
+          this.logWarn('[app-server-runtime] endpoint probe inconclusive; keeping attach path', {
+            pid: pid ?? null,
+            reason: probe.reason,
+            endpoint: discovery.endpoint
+          })
         }
       }
     }

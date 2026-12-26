@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -26,7 +27,8 @@ import {
 import {
   AppServerPipeConnection,
   AppServerTransportError,
-  isAppServerEndpointReachable,
+  probeAppServerEndpoint,
+  type PipeSocketLike,
 } from '../src/node/app-server-pipe';
 
 const tempDirs: string[] = [];
@@ -418,9 +420,9 @@ describe('app-server-discovery & app-server-pipe', () => {
       await expect(abortedPromise).rejects.toThrow();
 
       holdClientReads = true;
-      await expect(conn.request('never/responds', {}, { timeoutMs: 25 })).rejects.toThrow(
-        /timed out/
-      );
+      await expect(
+        conn.request('never/responds', {}, { timeoutMs: 25 })
+      ).rejects.toThrow(/timed out/);
 
       const closeStart = Date.now();
       await conn.close();
@@ -535,7 +537,7 @@ describe('app-server-discovery & app-server-pipe', () => {
     }
   });
 
-  it('probes local endpoint reachability for live, missing, and dead sockets', async () => {
+  it('classifies endpoint probe results into reachable, not_listening, and inconclusive', async () => {
     const dataDir = makePrivateDataDir();
     const runDir = path.join(dataDir, 'run');
     fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
@@ -543,8 +545,14 @@ describe('app-server-discovery & app-server-pipe', () => {
     const missingSockPath = path.join(runDir, 'missing.sock');
     const staleSockPath = path.join(runDir, 'stale.sock');
 
-    expect(await isAppServerEndpointReachable(missingSockPath, { timeoutMs: 250 })).toBe(false);
-    expect(await isAppServerEndpointReachable('', { timeoutMs: 250 })).toBe(false);
+    expect(await probeAppServerEndpoint(missingSockPath, { timeoutMs: 250 })).toEqual({
+      status: 'not_listening',
+      code: 'ENOENT',
+    });
+    expect(await probeAppServerEndpoint('', { timeoutMs: 250 })).toEqual({
+      status: 'inconclusive',
+      reason: 'empty_ipc_path',
+    });
 
     const sockets = new Set<net.Socket>();
     const server = net.createServer((socket) => {
@@ -560,15 +568,19 @@ describe('app-server-discovery & app-server-pipe', () => {
       });
     });
 
+    let linkedStaleSocket = false;
     try {
-      expect(await isAppServerEndpointReachable(liveSockPath, { timeoutMs: 1_000 })).toBe(true);
+      expect(await probeAppServerEndpoint(liveSockPath, { timeoutMs: 1_000 })).toEqual({
+        status: 'reachable',
+      });
 
       // Retain a dead socket inode after closing the listener (POSIX ECONNREFUSED).
       if (process.platform !== 'win32') {
         try {
           fs.linkSync(liveSockPath, staleSockPath);
+          linkedStaleSocket = true;
         } catch {
-          fs.writeFileSync(staleSockPath, '');
+          linkedStaleSocket = false;
         }
       }
     } finally {
@@ -576,9 +588,80 @@ describe('app-server-discovery & app-server-pipe', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
 
-    if (process.platform !== 'win32') {
-      expect(await isAppServerEndpointReachable(staleSockPath, { timeoutMs: 250 })).toBe(false);
+    if (linkedStaleSocket) {
+      expect(await probeAppServerEndpoint(staleSockPath, { timeoutMs: 250 })).toEqual({
+        status: 'not_listening',
+        code: 'ECONNREFUSED',
+      });
     }
-    expect(await isAppServerEndpointReachable(liveSockPath, { timeoutMs: 250 })).toBe(false);
+    expect(await probeAppServerEndpoint(liveSockPath, { timeoutMs: 250 })).toEqual({
+      status: 'not_listening',
+      code: 'ENOENT',
+    });
+
+    const makeErrorSocket = (error: NodeJS.ErrnoException) => () => {
+      const sock = new EventEmitter() as unknown as PipeSocketLike & {
+        emit(event: 'error', err: Error): boolean;
+      };
+      sock.destroy = () => {};
+      queueMicrotask(() => sock.emit('error', error));
+      return sock;
+    };
+    const makeHangingSocket = () => {
+      const sock = new EventEmitter() as unknown as PipeSocketLike;
+      sock.destroy = () => {};
+      return sock;
+    };
+
+    const enotsockErr: NodeJS.ErrnoException = Object.assign(new Error('not a socket'), {
+      code: 'ENOTSOCK',
+    });
+    expect(
+      await probeAppServerEndpoint('/tmp/non-socket', {
+        timeoutMs: 250,
+        createSocket: makeErrorSocket(enotsockErr),
+      })
+    ).toEqual({
+      status: 'not_listening',
+      code: 'ENOTSOCK',
+    });
+
+    expect(
+      await probeAppServerEndpoint('/tmp/stalled.sock', {
+        timeoutMs: 30,
+        createSocket: makeHangingSocket,
+      })
+    ).toEqual({
+      status: 'inconclusive',
+      reason: 'timeout',
+    });
+
+    const busyErr: NodeJS.ErrnoException = Object.assign(new Error('ERROR_PIPE_BUSY'), {
+      code: 'EBUSY',
+    });
+    expect(
+      await probeAppServerEndpoint('\\\\.\\pipe\\lody-busy', {
+        kind: 'pipe',
+        pipeBusyMaxRetries: 1,
+        pipeBusyInitialDelayMs: 1,
+        createSocket: makeErrorSocket(busyErr),
+      })
+    ).toEqual({
+      status: 'inconclusive',
+      reason: 'pipe_busy',
+    });
+
+    const emfileErr: NodeJS.ErrnoException = Object.assign(new Error('too many open files'), {
+      code: 'EMFILE',
+    });
+    expect(
+      await probeAppServerEndpoint('/tmp/emfile.sock', {
+        timeoutMs: 250,
+        createSocket: makeErrorSocket(emfileErr),
+      })
+    ).toEqual({
+      status: 'inconclusive',
+      reason: 'EMFILE',
+    });
   });
 });

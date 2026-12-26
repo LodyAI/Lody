@@ -183,9 +183,7 @@ export function resolveAppServerDataDir(
   }
   const platform =
     options.platformKind ??
-    (env.LODY_PLATFORM === 'cloud' || env.LODY_PLATFORM === 'local'
-      ? env.LODY_PLATFORM
-      : undefined);
+    (env.LODY_PLATFORM === 'cloud' || env.LODY_PLATFORM === 'local' ? env.LODY_PLATFORM : undefined);
   return getLodyDataDir(platform);
 }
 
@@ -609,7 +607,8 @@ export function discoverAppServerForDesktop(
   const runDir = path.join(dataDir, 'run');
   const metadataPath = path.join(runDir, APP_SERVER_METADATA_FILENAME);
   const hostSecret =
-    env[APP_SERVER_HOST_SECRET_ENV]?.trim() || readOptionalHostSecretFile(runDir, options.platform);
+    env[APP_SERVER_HOST_SECRET_ENV]?.trim() ||
+    readOptionalHostSecretFile(runDir, options.platform);
   const uiToken = env[APP_SERVER_UI_TOKEN_ENV]?.trim() || undefined;
 
   const explicitEndpoint =

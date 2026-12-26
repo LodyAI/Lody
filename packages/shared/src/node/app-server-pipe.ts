@@ -88,22 +88,20 @@ export type AppServerRpcErrorKind =
   | 'INTERNAL_ERROR'
   | 'UNKNOWN';
 
-const RPC_ERROR_CLASSIFICATION: Record<
-  number,
-  { kind: AppServerRpcErrorKind; retryable: boolean }
-> = {
-  [JSONRPC_ERROR_CODES.BUSY]: { kind: 'BUSY', retryable: true },
-  [JSONRPC_ERROR_CODES.FORBIDDEN]: { kind: 'FORBIDDEN', retryable: false },
-  [JSONRPC_ERROR_CODES.NOT_INITIALIZED]: { kind: 'NOT_INITIALIZED', retryable: false },
-  [JSONRPC_ERROR_CODES.CONFLICT]: { kind: 'CONFLICT', retryable: false },
-  [JSONRPC_ERROR_CODES.UNAVAILABLE]: { kind: 'UNAVAILABLE', retryable: true },
-  [JSONRPC_ERROR_CODES.UNAUTHORIZED]: { kind: 'UNAUTHORIZED', retryable: false },
-  [JSONRPC_ERROR_CODES.METHOD_NOT_FOUND]: { kind: 'METHOD_NOT_FOUND', retryable: false },
-  [JSONRPC_ERROR_CODES.INVALID_PARAMS]: { kind: 'INVALID_PARAMS', retryable: false },
-  [JSONRPC_ERROR_CODES.INVALID_REQUEST]: { kind: 'INVALID_REQUEST', retryable: false },
-  [JSONRPC_ERROR_CODES.PARSE_ERROR]: { kind: 'PARSE_ERROR', retryable: false },
-  [JSONRPC_ERROR_CODES.INTERNAL_ERROR]: { kind: 'INTERNAL_ERROR', retryable: false },
-};
+const RPC_ERROR_CLASSIFICATION: Record<number, { kind: AppServerRpcErrorKind; retryable: boolean }> =
+  {
+    [JSONRPC_ERROR_CODES.BUSY]: { kind: 'BUSY', retryable: true },
+    [JSONRPC_ERROR_CODES.FORBIDDEN]: { kind: 'FORBIDDEN', retryable: false },
+    [JSONRPC_ERROR_CODES.NOT_INITIALIZED]: { kind: 'NOT_INITIALIZED', retryable: false },
+    [JSONRPC_ERROR_CODES.CONFLICT]: { kind: 'CONFLICT', retryable: false },
+    [JSONRPC_ERROR_CODES.UNAVAILABLE]: { kind: 'UNAVAILABLE', retryable: true },
+    [JSONRPC_ERROR_CODES.UNAUTHORIZED]: { kind: 'UNAUTHORIZED', retryable: false },
+    [JSONRPC_ERROR_CODES.METHOD_NOT_FOUND]: { kind: 'METHOD_NOT_FOUND', retryable: false },
+    [JSONRPC_ERROR_CODES.INVALID_PARAMS]: { kind: 'INVALID_PARAMS', retryable: false },
+    [JSONRPC_ERROR_CODES.INVALID_REQUEST]: { kind: 'INVALID_REQUEST', retryable: false },
+    [JSONRPC_ERROR_CODES.PARSE_ERROR]: { kind: 'PARSE_ERROR', retryable: false },
+    [JSONRPC_ERROR_CODES.INTERNAL_ERROR]: { kind: 'INTERNAL_ERROR', retryable: false },
+  };
 
 /** Map a JSON-RPC 2.0 error code (and optional `data.code`) to a typed Lody error category. */
 export function classifyAppServerRpcError(
@@ -364,11 +362,20 @@ export async function connectPipeSocket(args: {
   throw new AppServerTransportError('CONNECT_FAILED', 'Failed to connect to app-server endpoint');
 }
 
+export type AppServerEndpointProbeResult =
+  | { readonly status: 'reachable' }
+  | { readonly status: 'not_listening'; readonly code: 'ENOENT' | 'ECONNREFUSED' | 'ENOTSOCK' }
+  | { readonly status: 'inconclusive'; readonly reason: string };
+
+const DEFINITIVE_NOT_LISTENING_CODES = new Set(['ENOENT', 'ECONNREFUSED', 'ENOTSOCK']);
+
 /**
  * Probe whether a local UDS or Windows Named Pipe endpoint is actively accepting
  * connections, closing the probe socket immediately upon connect.
+ * Only definitive "nobody is listening" OS errors (`ENOENT`, `ECONNREFUSED`, `ENOTSOCK`)
+ * report `not_listening`; timeouts, pipe-busy, and other errors report `inconclusive`.
  */
-export async function isAppServerEndpointReachable(
+export async function probeAppServerEndpoint(
   ipcPath: string,
   options: {
     kind?: 'unix' | 'pipe';
@@ -377,9 +384,9 @@ export async function isAppServerEndpointReachable(
     pipeBusyInitialDelayMs?: number;
     createSocket?: (ipcPath: string) => PipeSocketLike;
   } = {}
-): Promise<boolean> {
+): Promise<AppServerEndpointProbeResult> {
   if (!ipcPath.trim()) {
-    return false;
+    return { status: 'inconclusive', reason: 'empty_ipc_path' };
   }
   try {
     const socket = await connectPipeSocket({
@@ -394,9 +401,32 @@ export async function isAppServerEndpointReachable(
     // concurrent peer resets during immediate teardown.
     socket.on('error', () => {});
     socket.destroy();
-    return true;
-  } catch {
-    return false;
+    return { status: 'reachable' };
+  } catch (error) {
+    if (error instanceof AppServerTransportError && error.code === 'TIMEOUT') {
+      return { status: 'inconclusive', reason: 'timeout' };
+    }
+    const cause =
+      error instanceof Error ? (error.cause as NodeJS.ErrnoException | undefined) : undefined;
+    if (isWindowsPipeBusyError(error) || isWindowsPipeBusyError(cause)) {
+      return { status: 'inconclusive', reason: 'pipe_busy' };
+    }
+    const errnoCode = typeof cause?.code === 'string' ? cause.code : undefined;
+    if (
+      error instanceof AppServerTransportError &&
+      error.code === 'CONNECT_FAILED' &&
+      errnoCode &&
+      DEFINITIVE_NOT_LISTENING_CODES.has(errnoCode)
+    ) {
+      return {
+        status: 'not_listening',
+        code: errnoCode as 'ENOENT' | 'ECONNREFUSED' | 'ENOTSOCK',
+      };
+    }
+    return {
+      status: 'inconclusive',
+      reason: errnoCode ?? (error instanceof AppServerTransportError ? error.code : 'unknown'),
+    };
   }
 }
 
@@ -515,9 +545,7 @@ function runInitializeHandshake(args: {
           error instanceof Error ? error.message : String(error),
           secrets
         );
-        fail(
-          new AppServerTransportError('PROTOCOL_ERROR', msg, { cause: error, retryable: false })
-        );
+        fail(new AppServerTransportError('PROTOCOL_ERROR', msg, { cause: error, retryable: false }));
         return;
       }
 
