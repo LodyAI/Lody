@@ -98,30 +98,6 @@ function withBase(
   };
 }
 
-export function captureMentionMenuOpen(
-  postHog: PostHogAnalyticsClient | null | undefined,
-  base: MentionAnalyticsBaseProps,
-  props: { level: string; categoryCount: number }
-): void {
-  capturePostHogEvent(
-    postHog,
-    'mention/menu_open',
-    withBase({ level: props.level, category_count: props.categoryCount }, base)
-  );
-}
-
-export function captureMentionCategoryEnter(
-  postHog: PostHogAnalyticsClient | null | undefined,
-  base: MentionAnalyticsBaseProps,
-  props: { category: string; termLength: number }
-): void {
-  capturePostHogEvent(
-    postHog,
-    'mention/category_enter',
-    withBase({ category: props.category, term_length: props.termLength }, base)
-  );
-}
-
 export function captureMentionSelect(
   postHog: PostHogAnalyticsClient | null | undefined,
   base: MentionAnalyticsBaseProps,

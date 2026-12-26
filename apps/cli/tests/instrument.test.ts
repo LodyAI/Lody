@@ -145,7 +145,7 @@ describe('CLI exception ingestion using the real SDK', () => {
     });
   });
 
-  it('reports a received Session create with its dispatch source and no status transitions', async () => {
+  it('omits redundant CLI create, turn, and status telemetry on normal session runs', async () => {
     const { writeUsageSharing } = await import('@lody/shared/node/usage-sharing');
     writeUsageSharing(true);
     const { initCliAnalytics, flushCliAnalytics } = await import('../src/lib/analytics/posthog');
@@ -159,22 +159,18 @@ describe('CLI exception ingestion using the real SDK', () => {
       dispatchSource: 'crdt',
     });
     await flushCliAnalytics();
-    const events = bodies.flatMap(
-      (body) =>
-        (body as { batch: Array<{ event: string; properties: Record<string, unknown> }> }).batch
-    );
-    expect(events.filter((event) => event.event === 'session/create_received')).toEqual([
-      expect.objectContaining({
-        properties: expect.objectContaining({
-          session_id: 'synthetic-create',
-          dispatch_source: 'crdt',
-          cli_type: 'builtin',
-          agent_type: 'codex',
-          project_kind: 'none',
-        }),
-      }),
-    ]);
-    expect(events.map((event) => event.event)).not.toContain('session/status_changed');
+    const eventNames = bodies
+      .flatMap(
+        (body) =>
+          (body as { batch: Array<{ event: string; properties: Record<string, unknown> }> }).batch
+      )
+      .map((event) => event.event);
+    expect(eventNames).not.toContain('session/create_received');
+    expect(eventNames).not.toContain('acp/agent_config_used');
+    expect(eventNames).not.toContain('session/init_completed');
+    expect(eventNames).not.toContain('session/turn_started');
+    expect(eventNames).not.toContain('session/turn_completed');
+    expect(eventNames).not.toContain('session/status_changed');
   });
 
   it('honors DO_NOT_TRACK=1 for standalone cloud CLI telemetry', async () => {

@@ -92,7 +92,6 @@ import {
 import { traceAsync } from '@/utils/trace-span';
 import {
   captureAgentServiceEvent,
-  captureCliActivePing,
   createCliDailyActiveTracker,
   ACTIVE_PING_MIN_INTERVAL_MS,
 } from './analytics-events';
@@ -1021,11 +1020,6 @@ async function startAgentService(
       const snapshot = runtimeStateReporter.snapshot();
       if ((snapshot.activeSessionCount ?? 0) <= 0) return;
       dailyActive.recordIfNewDay({ auth_method: authMethod });
-      captureCliActivePing({
-        active_context: 'cli_agent_service',
-        active_session_count: snapshot.activeSessionCount,
-        connected_room_count: snapshot.connectedRoomCount,
-      });
     }, ACTIVE_PING_MIN_INTERVAL_MS);
     activePingTimer.unref?.();
 

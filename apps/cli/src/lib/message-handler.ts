@@ -341,7 +341,6 @@ import {
 import { getHostMachineProtocolCapabilities } from '../agent/managed-agent-runtime';
 import { ISession, SessionManager } from '../session/session-manager';
 import { getDefaultSessionWorkdir } from '../session/session';
-import { captureCli } from '@/lib/analytics/posthog';
 import { LoroDocumentManager, SessionDocument, subscribeSessionChanges } from './loro/doc';
 import {
   createSessionBackend,
@@ -13823,7 +13822,6 @@ export class MessageHandler {
       stopSignal && agentSignal
         ? AbortSignal.any([stopSignal, agentSignal])
         : (stopSignal ?? agentSignal);
-    const abortSource = () => (stopSignal?.aborted ? 'turn_stopped' : 'agent_aborted');
     const isAskUserQuestionRequest = isAskUserQuestionPermissionRequest(request);
     const askUserQuestionMeta = isAskUserQuestionRequest
       ? parseAskUserQuestionPermissionMeta(request._meta)
@@ -13851,42 +13849,7 @@ export class MessageHandler {
       `[${sessionId}] Processing permission request ${requestId} for tool call ${request.toolCall.toolCallId}`
     );
 
-    const permissionRequestedAt = Date.now();
-    // acp/permission_requested (spec §8c, P0). Non-PII: only request/tool kinds.
-    captureCli(
-      'acp/permission_requested',
-      {
-        session_id: sessionId,
-        workspace_id: this.workspaceId,
-        request_kind: requestKind,
-        ...(toolKind ? { tool_kind: toolKind } : {}),
-      },
-      { tier: 'A' }
-    );
-    const capturePermissionResolved = (
-      outcome: 'allow' | 'deny' | 'cancelled' | 'timeout',
-      opts: { resolutionSource: string }
-    ): void => {
-      captureCli(
-        'acp/permission_resolved',
-        {
-          session_id: sessionId,
-          workspace_id: this.workspaceId,
-          request_kind: requestKind,
-          ...(toolKind ? { tool_kind: toolKind } : {}),
-          outcome,
-          wait_ms: Date.now() - permissionRequestedAt,
-          was_timeout: outcome === 'timeout',
-          resolution_source: opts.resolutionSource,
-        },
-        { tier: 'A' }
-      );
-    };
-
     if (signal?.aborted) {
-      capturePermissionResolved('cancelled', {
-        resolutionSource: abortSource(),
-      });
       return { outcome: { outcome: 'cancelled' } };
     }
 
@@ -13971,9 +13934,6 @@ export class MessageHandler {
 
     if (signal?.aborted) {
       await persistCancellationIfNeeded();
-      capturePermissionResolved('cancelled', {
-        resolutionSource: abortSource(),
-      });
       return { outcome: { outcome: 'cancelled' } };
     }
 
@@ -13985,9 +13945,6 @@ export class MessageHandler {
       this.logger.warn(
         `[${sessionId}] Permission request ${requestId} owner turn ended before waiting; cancelling`
       );
-      capturePermissionResolved('cancelled', {
-        resolutionSource: 'turn_ended',
-      });
       return { outcome: { outcome: 'cancelled' } };
     }
 
@@ -13995,9 +13952,6 @@ export class MessageHandler {
       this.logger.warn(
         `[${sessionId}] Permission request ${requestId} for tool call ${request.toolCall.toolCallId} could not be attached to an active assistant entry; cancelling to avoid waiting for an unobservable permission outcome`
       );
-      capturePermissionResolved('cancelled', {
-        resolutionSource: 'unobservable',
-      });
       return { outcome: { outcome: 'cancelled' } };
     }
 
@@ -14030,10 +13984,8 @@ export class MessageHandler {
         return { outcome: { outcome: 'cancelled' } };
       }
       if (stopSignal?.aborted) {
-        capturePermissionResolved('cancelled', { resolutionSource: 'turn_stopped' });
         return { outcome: { outcome: 'cancelled' } };
       }
-      capturePermissionResolved('allow', { resolutionSource: 'run_config_auto_approve' });
       return { outcome: automaticOutcome };
     }
 
@@ -14167,14 +14119,13 @@ export class MessageHandler {
     this.permissionRequestStartTimes.set(requestId, Date.now());
 
     return new Promise<RequestPermissionResponse>((resolve) => {
-      let timedOutResolution = false;
       let unsubscribe: (() => void) | null = null;
       let unsubscribeConfig: (() => void) | undefined;
       let timeoutId: NodeJS.Timeout | null = null;
       let resolving = false;
       const onSignalAbort = () => {
         if (resolved) return;
-        void resolveWithOutcome({ outcome: 'cancelled' }, abortSource(), true);
+        void resolveWithOutcome({ outcome: 'cancelled' }, true);
       };
 
       const cleanup = () => {
@@ -14198,7 +14149,6 @@ export class MessageHandler {
 
       const resolveWithOutcome = async (
         outcome: RequestPermissionResponse['outcome'],
-        resolutionSource: string = 'client',
         persistOutcome = false
       ) => {
         if (resolved || resolving) return;
@@ -14314,14 +14264,6 @@ export class MessageHandler {
                 : { outcome: 'cancelled' },
           })
         );
-        if (!timedOutResolution) {
-          capturePermissionResolved(
-            effectiveOutcome.outcome === 'selected' ? 'allow' : 'cancelled',
-            {
-              resolutionSource,
-            }
-          );
-        }
         if (notificationService) {
           void permissionInboxRecordPromise.then(async () => {
             await this.runTurnCloudSideEffect(
@@ -14498,7 +14440,7 @@ export class MessageHandler {
         await checkForOutcome();
         if (resolved || isAskUserQuestionRequest) return;
         const outcome = agentClient?.getAutomaticToolPermissionOutcome(request, pending);
-        if (outcome) await resolveWithOutcome(outcome, 'run_config_auto_approve', true);
+        if (outcome) await resolveWithOutcome(outcome, true);
       };
       if (agentClient && !isAskUserQuestionRequest) {
         let wasAutomatic =
@@ -14536,11 +14478,6 @@ export class MessageHandler {
           this.logger.debug(
             `[${sessionId}] Permission request ${requestId} timed out after ${permissionTimeoutMs}ms`
           );
-
-          timedOutResolution = true;
-          capturePermissionResolved('timeout', {
-            resolutionSource: usesProviderAutoResolution ? 'provider_auto_resolution' : 'timeout',
-          });
 
           if (
             !(

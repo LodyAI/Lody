@@ -81,17 +81,6 @@ export function createCliDailyActiveTracker(now: () => number = getServerNow): {
 }
 
 /**
- * Minimum interval between `app/active_ping` emissions (spec §3.3: >= 60s).
- * Exported so the per-session heartbeat and the service-level loop share the
- * same floor.
+ * Minimum interval between active-daemon rollover checks (60s).
  */
 export const ACTIVE_PING_MIN_INTERVAL_MS = 60_000;
-
-/**
- * Emit `app/active_ping` (tier C: high-frequency telemetry, sampled). Callers
- * MUST gate this to >= ACTIVE_PING_MIN_INTERVAL_MS and stop while idle; this
- * helper only applies tier-C sampling.
- */
-export function captureCliActivePing(properties?: Props, opts?: { distinctId?: string }): void {
-  captureCli('app/active_ping', properties, { tier: 'C', distinctId: opts?.distinctId });
-}

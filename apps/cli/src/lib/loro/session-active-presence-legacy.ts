@@ -1,15 +1,8 @@
 import { Cause, Clock, Effect, Exit, Scope } from 'effect';
-import {
-  hashAnalyticsId,
-  type MachineId,
-  type SessionId,
-  type SessionStatus,
-  type WorkspaceId,
-} from '@lody/shared';
+import { type MachineId, type SessionId, type SessionStatus, type WorkspaceId } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
 import { captureMessage, isErrorReportingEnabled } from '@/instrument';
 import { formatErrorMessage } from '@/utils/format-error';
-import { captureCli } from '../analytics/posthog';
 import type { TonboHoldHandle } from '../tonbo-hold';
 import type { LoroDocumentManager } from './doc';
 import {
@@ -237,11 +230,7 @@ export class SessionActivePresenceControllerLegacy {
         );
         break;
       case 'active-ping':
-        captureCli(
-          'app/active_ping',
-          { active_context: 'session_turn', session_id_hash: hashAnalyticsId(sessionId) },
-          { tier: 'C' }
-        );
+        // High-frequency session heartbeat event removed to control PostHog volume.
         break;
       case 'slow': {
         this.logger.debug(`[${sessionId}] ${event.message}`);

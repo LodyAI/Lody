@@ -254,10 +254,7 @@ import {
   captureAgentRoleApplied,
   captureAgentRoleMentionsApplied,
 } from '@/lib/agent-role-analytics';
-import {
-  SESSION_ACP_CONFIG_USED_EVENT,
-  buildSessionCreateAcpAnalyticsProperties,
-} from '@/lib/session-create-analytics';
+import { buildSessionCreateAcpAnalyticsProperties } from '@/lib/session-create-analytics';
 import { toIntlLocale } from '@/lib/intl-locale';
 import {
   arePastedTextDraftsEqual,
@@ -1759,8 +1756,6 @@ function WorkspaceChatLanding({
     },
     !isMobile && !isEmbedded
   );
-  const landingLoadStartMsRef = useRef(getPerformanceNowMs());
-  const fireLandingViewedOnce = useFireOncePerKey();
   const firePaywallShownOnce = useFireOncePerKey();
   const previousContextTypeRef = useRef(contextType);
   const preSelectionAppliedRef = useRef<string | null>(null);
@@ -3095,41 +3090,6 @@ function WorkspaceChatLanding({
   ]);
 
   useEffect(() => {
-    // The page funnel counts page views; an embedded landing is not one.
-    if (isEmbedded) return;
-    if (!postHog || !userId || !workspaceId) return;
-    if (!fireLandingViewedOnce(`${userId}:${workspaceId}`)) return;
-    capturePostHogEvent(postHog, 'chat_landing/viewed', {
-      user_id: userId,
-      workspace_id: workspaceId,
-      context_type: contextType,
-      launch_mode: launchMode,
-      is_mobile: isMobile,
-      has_preselected_context: Boolean(preSelectedContext),
-      has_preselected_project: Boolean(preSelectedProject || preSelectedRepo),
-      github_repo_count: repositories?.length ?? null,
-      local_project_count: localProjectCount,
-      online_machine_count: onlineMachineCount,
-      ready_ms: getDurationSinceMs(landingLoadStartMsRef.current),
-    });
-  }, [
-    contextType,
-    fireLandingViewedOnce,
-    isEmbedded,
-    isMobile,
-    launchMode,
-    localProjectCount,
-    onlineMachineCount,
-    postHog,
-    preSelectedContext,
-    preSelectedProject,
-    preSelectedRepo,
-    repositories?.length,
-    userId,
-    workspaceId,
-  ]);
-
-  useEffect(() => {
     const previousContextType = previousContextTypeRef.current;
     if (previousContextType === contextType) return;
     previousContextTypeRef.current = contextType;
@@ -4341,26 +4301,6 @@ function WorkspaceChatLanding({
           Date.now()
         )
       );
-      capturePostHogEvent(postHog, 'session/start_requested', {
-        user_id: userId,
-        workspace_id: workspaceId,
-        session_id: sessionId,
-        machine_id: selectedAgent.machineId,
-        agent_config_id: selectedAgent.agentId,
-        cli_type: selectedConfig.cliType,
-        agent_type: selectedConfig.agentType,
-        ...acpAnalyticsProperties,
-        repo_id_hash: hashAnalyticsId(repoFullNameForMentions),
-        project_kind: analyticsProjectKind,
-        local_project_id: selectedLocalProject?.localProjectId ?? null,
-        workdir_mode: contextType === 'local' ? effectiveWorkdirMode : null,
-        has_images: inputBlocks.some((block) => block.type === 'image'),
-        image_count: inputBlocks.filter((block) => block.type === 'image').length,
-        entrypoint: sessionEntrypoint,
-        launch_mode: launchMode,
-        submit_prepare_ms: getDurationSinceMs(submitStartedAtMs),
-        agent_role_used: activeAgentRole != null,
-      });
       if (activeAgentRole) {
         // The composer's Role picker only offers Roles bound to the machine the
         // chat starts on, so a new-chat Role is never cross-machine.
@@ -4373,19 +4313,6 @@ function WorkspaceChatLanding({
         spans: expandedPrompt.spans,
         roles: workspaceAgentRoles,
         executionMachineId: selectedAgent.machineId,
-      });
-      capturePostHogEvent(postHog, SESSION_ACP_CONFIG_USED_EVENT, {
-        user_id: userId,
-        workspace_id: workspaceId,
-        session_id: sessionId,
-        machine_id: selectedAgent.machineId,
-        agent_config_id: selectedAgent.agentId,
-        cli_type: selectedConfig.cliType,
-        agent_type: selectedConfig.agentType,
-        ...acpAnalyticsProperties,
-        project_kind: analyticsProjectKind,
-        entrypoint: sessionEntrypoint,
-        launch_mode: launchMode,
       });
 
       const dispatchStartedAtMs = getPerformanceNowMs();
@@ -4818,7 +4745,6 @@ function WorkspaceChatLanding({
         disableClientFilter={contextType === 'local' && Boolean(activeBranchQuery)}
         onReachEnd={onBranchListEnd}
         footer={branchListFooter}
-
         disabled={isBranchDisabled}
       />
     </span>
