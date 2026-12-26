@@ -2684,6 +2684,8 @@
   "sessions.tabs.empty": "No conversation open",
   "sessions.tabWaitingForSync": "Waiting for this conversation to sync…",
   "sessions.contentSync.updating": "Syncing",
+  "sessions.contentSync.loadFailed": "Couldn’t load this conversation",
+  "sessions.contentSync.loadFailedDetail": "Lody will keep trying.",
   "sessions.contentSync.loadingConversation": "Loading conversation",
   "sessions.historySync.checking": "Checking cloud history",
   "sessions.historySync.ownerRequired": "The target machine must confirm access to this history",

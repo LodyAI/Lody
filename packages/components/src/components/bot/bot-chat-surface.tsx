@@ -47,7 +47,10 @@ import { localMachineIdAtom } from '@/atoms/local-probe';
 import { sessionLivePresenceAtomFamily } from '@/atoms/presence';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { developerModeEnabledAtom } from '@/atoms/settings';
-import { ConversationSkeleton } from '@/components/ai-gui/conversation-sync-placeholders';
+import {
+  ConversationLoadFailed,
+  ConversationSkeleton,
+} from '@/components/ai-gui/conversation-sync-placeholders';
 import { MessageSendStatusContext } from '@/components/ai-gui/message-send-status-context';
 import { SessionLinkProvider } from '@/components/ai-gui/session-link-context';
 import type { AgentActivityTone } from '@/components/ai-gui/view';
@@ -82,7 +85,7 @@ import { useComposerCycleCommands } from '@/hooks/use-composer-cycle-commands';
 import { useConversationStreamItems } from '@/hooks/use-conversation-stream-items';
 import { useConversationTail, useConversationVersion } from '@/hooks/use-conversation-view';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
-import { useDisplayedContentSyncState } from '@/hooks/use-displayed-content-sync-state';
+import { useSessionContentSyncState } from '@/hooks/use-displayed-content-sync-state';
 import { useDropZone } from '@/hooks/use-drop-zone';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import { useHistoryLiveWindow } from '@/hooks/use-history-live-window';
@@ -108,7 +111,6 @@ import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { hasFileTransfer, readDroppedTransfer } from '@/lib/file-drop';
 import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
 import { ownDisplayName } from '@/lib/session-attachment-draft';
-import { resolveSessionContentSyncState } from '@/lib/session-content-sync-state';
 import {
   resolveUnstartedTrailingDispatchAtMs,
   UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS,
@@ -612,19 +614,15 @@ export const BotChatSurface = memo(
       shouldShowTitleSyncing,
       TITLE_SYNCING_INDICATOR_DELAY_MS
     );
-    const contentCaughtUpRef = useRef({ sessionId: session.id, caughtUp: false });
-    if (contentCaughtUpRef.current.sessionId !== session.id) {
-      contentCaughtUpRef.current = { sessionId: session.id, caughtUp: false };
-    }
-    if (sessionDocSyncState === 'synced') contentCaughtUpRef.current.caughtUp = true;
-    const contentSyncState = useDisplayedContentSyncState(
-      resolveSessionContentSyncState({
-        docReady: sessionDocReady,
-        historyLength: sessionHistoryLength,
-        syncState: sessionDocSyncState,
-        hasCaughtUp: contentCaughtUpRef.current.caughtUp,
-        knownToHaveMessages: session.lastMessageAt != null,
-      })
+    const contentSyncState = useSessionContentSyncState(session.id, {
+      docReady: sessionDocReady,
+      historyLength: sessionHistoryLength,
+      syncState: sessionDocSyncState,
+      knownToHaveMessages: session.lastMessageAt != null,
+    });
+    const retryContentSync = useCallback(
+      async () => runtime?.retrySessionSync?.(session.id, session.machineId),
+      [runtime, session.id, session.machineId]
     );
 
     const historyLive = useHistoryLiveWindow(
@@ -1002,6 +1000,8 @@ export const BotChatSurface = memo(
               >
                 {showInitialSkeleton ? (
                   <ConversationSkeleton />
+                ) : contentSyncState === 'failed' && sessionHistoryLength === 0 ? (
+                  <ConversationLoadFailed onRetry={retryContentSync} />
                 ) : (
                   <MessageSendStatusContext.Provider value={sendingMessageIds}>
                     <BotMessageStream

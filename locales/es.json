@@ -2514,6 +2514,8 @@
   "sessions.tabs.empty": "Ninguna conversación abierta",
   "sessions.tabWaitingForSync": "Esperando a que se sincronice esta conversación…",
   "sessions.contentSync.updating": "Sincronizando",
+  "sessions.contentSync.loadFailed": "No se pudo cargar esta conversación",
+  "sessions.contentSync.loadFailedDetail": "Lody seguirá intentándolo.",
   "sessions.contentSync.loadingConversation": "Cargando conversación",
   "sessions.historySync.checking": "Comprobando el historial en la nube",
   "sessions.historySync.ownerRequired": "El equipo de destino debe confirmar el acceso a este historial",

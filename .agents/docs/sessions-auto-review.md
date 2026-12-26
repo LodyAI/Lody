@@ -25,4 +25,6 @@ this page is the full text of the rules summarised there.
   (`isSyncingRoomSyncState`) behind a ~400ms `useDelayedFlag`. The conversation's own
   loading states (`lib/session-content-sync-state.ts`: skeleton while nothing is
   cached, "Updating" in the info bar while a saved copy first catches up) follow
-  the same rule and never cover a degraded connection.
+  the same rule: once a copy is cached they never cover a degraded connection.
+  With nothing cached, a first sync that failed replaces the skeleton with
+  "Couldn't load this conversation" and Retry (`ConversationLoadFailed`).

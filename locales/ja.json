@@ -2514,6 +2514,8 @@
   "sessions.tabs.empty": "開いている会話はありません",
   "sessions.tabWaitingForSync": "この会話の同期を待機しています…",
   "sessions.contentSync.updating": "同期中",
+  "sessions.contentSync.loadFailed": "この会話を読み込めませんでした",
+  "sessions.contentSync.loadFailedDetail": "Lody は引き続き自動で再試行します。",
   "sessions.contentSync.loadingConversation": "会話を読み込み中",
   "sessions.historySync.checking": "クラウドの履歴を確認中",
   "sessions.historySync.ownerRequired": "履歴へのアクセスには接続先のコンピュータによる確認が必要です",

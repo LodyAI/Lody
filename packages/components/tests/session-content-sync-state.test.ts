@@ -6,10 +6,12 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  CONTENT_SYNC_FAILED_AFTER_MS,
   CONTENT_SYNC_MIN_VISIBLE_MS,
   CONTENT_SYNC_SHOW_AFTER_MS,
   type DisplayedContentSyncState,
   useDisplayedContentSyncState,
+  useSessionContentSyncState,
 } from '../src/hooks/use-displayed-content-sync-state';
 import {
   resolveSessionContentSyncState,
@@ -30,6 +32,7 @@ const base: SessionContentSyncInput = {
   historyLength: 12,
   syncState: 'syncing',
   hasCaughtUp: false,
+  hasFailed: false,
   knownToHaveMessages: true,
 };
 const resolve = (patch: Partial<SessionContentSyncInput>) =>
@@ -61,7 +64,16 @@ describe('resolveSessionContentSyncState', () => {
     expect(resolve({ syncState: 'syncing', hasCaughtUp: true })).toBe('current');
   });
 
-  it('never surfaces a degraded connection as a content state', () => {
+  it('reports a failed first sync only when there is nothing to show', () => {
+    expect(resolve({ historyLength: 0, hasFailed: true })).toBe('failed');
+    expect(resolve({ hasFailed: true, syncState: 'error' })).toBe('current');
+    expect(resolve({ historyLength: 0, hasFailed: true, knownToHaveMessages: false })).toBe(
+      'current'
+    );
+    expect(resolve({ historyLength: 0, hasFailed: true, docReady: false })).toBe('opening');
+  });
+
+  it('never surfaces a degraded connection over a cached copy', () => {
     for (const syncState of ['reconnecting', 'disconnected', 'error'] as const) {
       expect(resolve({ syncState })).toBe('current');
     }
@@ -165,6 +177,107 @@ describe('useDisplayedContentSyncState', () => {
     // The cache fills with a still-syncing copy: the switch is immediate.
     await render('catching-up');
     expect(shown).toBe('catching-up');
+  });
+});
+
+describe('useSessionContentSyncState', () => {
+  let root: Root | null = null;
+  let container: HTMLDivElement | null = null;
+  let shown: DisplayedContentSyncState | null = null;
+
+  type Input = Parameters<typeof useSessionContentSyncState>[1];
+  function Probe({ id, input }: { id: string; input: Input }) {
+    shown = useSessionContentSyncState(id, input);
+    return null;
+  }
+  const render = async (patch: Partial<Input>, id = 'session-a') => {
+    const input = {
+      docReady: true,
+      historyLength: 0,
+      syncState: 'connecting' as const,
+      knownToHaveMessages: true,
+      ...patch,
+    };
+    await act(async () => {
+      root!.render(React.createElement(Probe, { id, input }));
+    });
+  };
+  const advance = async (ms: number) => {
+    await act(async () => {
+      vi.advanceTimersByTime(ms);
+    });
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root?.unmount());
+    container?.remove();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('replaces the skeleton after a lasting failure and keeps it through automatic retries', async () => {
+    await render({});
+    expect(shown).toBe('cold');
+    await render({ syncState: 'error' });
+    await advance(CONTENT_SYNC_FAILED_AFTER_MS / 2);
+    // A retry does not restart the wait.
+    await render({ syncState: 'connecting' });
+    await advance(CONTENT_SYNC_FAILED_AFTER_MS / 2 - 1);
+    expect(shown).toBe('cold');
+    await advance(1);
+    expect(shown).toBe('failed');
+
+    await render({ syncState: 'connecting' });
+    await render({ syncState: 'error' });
+    expect(shown).toBe('failed');
+
+    // The conversation arrives before the sync settles.
+    await render({ syncState: 'syncing', historyLength: 3 });
+    expect(shown).toBe('catching-up');
+    await render({ syncState: 'synced', historyLength: 3 });
+    await advance(CONTENT_SYNC_MIN_VISIBLE_MS);
+    expect(shown).toBe('current');
+  });
+
+  it('keeps the skeleton when a retry succeeds quickly', async () => {
+    await render({});
+    await render({ syncState: 'error' });
+    await advance(CONTENT_SYNC_FAILED_AFTER_MS - 1);
+    await render({ syncState: 'synced', historyLength: 3 });
+    await advance(CONTENT_SYNC_FAILED_AFTER_MS);
+    expect(shown).toBe('current');
+  });
+
+  it('shows the skeleton, not a blank pane, while a failure is still fresh', async () => {
+    await render({ docReady: false });
+    expect(shown).toBe('current');
+    await render({ syncState: 'error' });
+    expect(shown).toBe('cold');
+    await advance(CONTENT_SYNC_FAILED_AFTER_MS);
+    expect(shown).toBe('failed');
+  });
+
+  it('starts over for another conversation and stays quiet for a preview', async () => {
+    await render({ syncState: 'error' });
+    await advance(CONTENT_SYNC_FAILED_AFTER_MS);
+    expect(shown).toBe('failed');
+    await render({}, 'session-b');
+    expect(shown).toBe('cold');
+
+    await render({ syncState: 'error', isPreview: true }, 'session-b');
+    await advance(CONTENT_SYNC_FAILED_AFTER_MS);
+    expect(shown).toBe('current');
+    // The preview must not count as having caught up.
+    await render({}, 'session-b');
+    expect(shown).toBe('cold');
   });
 });
 

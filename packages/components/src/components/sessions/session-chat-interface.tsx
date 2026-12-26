@@ -551,15 +551,17 @@ import {
 import { SessionPin } from './session-pin';
 import { SessionPinContext, type SessionPinContextValue } from './session-pin-context';
 import { SessionSyncingIndicator } from './session-syncing-indicator';
-import { ConversationSkeleton } from '@/components/ai-gui/conversation-sync-placeholders';
+import {
+  ConversationLoadFailed,
+  ConversationSkeleton,
+} from '@/components/ai-gui/conversation-sync-placeholders';
 import {
   resolveHistoryLiveSync,
   type LiveTurnActivity,
 } from '@/components/ai-gui/assistant-turn-timing';
 import { useHistoryLiveWindow } from '@/hooks/use-history-live-window';
 import { sessionUnsentNewConversationAtomFamily } from '@/atoms/session-send-status';
-import { useDisplayedContentSyncState } from '@/hooks/use-displayed-content-sync-state';
-import { resolveSessionContentSyncState } from '@/lib/session-content-sync-state';
+import { useSessionContentSyncState } from '@/hooks/use-displayed-content-sync-state';
 import { ChildTabEmptyState } from './child-tab-empty-state';
 import {
   SessionConversationPage,
@@ -3966,19 +3968,16 @@ export const SessionChatInterface = memo(
     // How current the shown conversation is: a skeleton while nothing is cached,
     // "Syncing" in the info bar while a cached copy catches up. "Caught up"
     // is sticky per open, so later sync blips (live output) stay quiet.
-    const contentCaughtUpRef = useRef({ sessionId: session.id, caughtUp: false });
-    if (contentCaughtUpRef.current.sessionId !== session.id) {
-      contentCaughtUpRef.current = { sessionId: session.id, caughtUp: false };
-    }
-    if (sessionDocSyncState === 'synced') contentCaughtUpRef.current.caughtUp = true;
-    const contentSyncState = useDisplayedContentSyncState(
-      resolveSessionContentSyncState({
-        docReady: effectiveDocReady,
-        historyLength: sessionHistoryLength,
-        syncState: forkSurface.isShowingPreview ? 'synced' : sessionDocSyncState,
-        hasCaughtUp: contentCaughtUpRef.current.caughtUp || forkSurface.isShowingPreview,
-        knownToHaveMessages: session.lastMessageAt != null,
-      })
+    const contentSyncState = useSessionContentSyncState(session.id, {
+      docReady: effectiveDocReady,
+      historyLength: sessionHistoryLength,
+      syncState: sessionDocSyncState,
+      knownToHaveMessages: session.lastMessageAt != null,
+      isPreview: forkSurface.isShowingPreview,
+    });
+    const retryContentSync = useCallback(
+      async () => runtime?.retrySessionSync?.(session.id, session.machineId),
+      [runtime, session.id, session.machineId]
     );
 
     const mcpSelection = useSessionMcpSelection(sessionConversationConfig.mcpServerIds, {
@@ -6242,6 +6241,8 @@ export const SessionChatInterface = memo(
           pendingMessages.trailingContent
         ) : contentSyncState === 'cold' ? (
           <ConversationSkeleton />
+        ) : contentSyncState === 'failed' ? (
+          <ConversationLoadFailed onRetry={retryContentSync} />
         ) : isChildSession ? (
           <ChildTabEmptyState onSuggest={handleChildEmptyStateSuggest} />
         ) : (
@@ -6252,6 +6253,7 @@ export const SessionChatInterface = memo(
         handleChildEmptyStateSuggest,
         isChildSession,
         pendingMessages.trailingContent,
+        retryContentSync,
         unsentFirstMessage,
       ]
     );
