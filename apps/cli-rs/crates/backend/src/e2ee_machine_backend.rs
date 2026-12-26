@@ -1308,9 +1308,17 @@ impl E2eeMachineBackend {
         if let Some(rej) = rejected_token {
             secrets.push(rej);
         }
-        let wire: ContentTokenWire = self
-            .call_convex_typed("action", "e2eeContent:contentStreamsToken", args, &secrets)
+        let val = self
+            .call_convex_value("action", "e2eeContent:contentStreamsToken", args, &secrets)
             .await?;
+        crate::loro_streams::validate_e2ee_content_bucket_value(&val)?;
+        let wire: ContentTokenWire = serde_json::from_value(val).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("e2eeContent:contentStreamsToken response decode error: {e}"),
+                e,
+            )
+        })?;
         Ok(E2eeContentTokenReply {
             token: SecretString::new(wire.token),
             attachment_token: wire

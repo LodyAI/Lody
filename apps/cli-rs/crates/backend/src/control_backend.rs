@@ -1117,25 +1117,19 @@ impl E2eeControlPort for ConvexControlBackend {
         let val = if let Some(provider) = &self.auth_provider {
             let url = self.profile.control_api_url()?.convex_rpc_url("action")?;
             let (http, url, args) = (convex.http_client(), &url, &args);
-            let grant = with_convex_auth_retry(provider.as_ref(), |bearer| async move {
+            with_convex_auth_retry(provider.as_ref(), |bearer| async move {
                 let token =
                     bearer.ok_or_else(|| PortError::auth_revoked("missing account token"))?;
                 post_convex_rpc(http, url, path, args, Some(&token)).await
             })
-            .await?;
-            if grant["bucketId"] != crate::loro_streams::LORO_STREAMS_E2EE_BUCKET_ID {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "invalid encrypted content bucket",
-                ));
-            }
-            grant
+            .await?
         } else {
             if let Some(tok) = self.optional_token() {
                 args["cliToken"] = Value::String(tok);
             }
             convex.call_convex("action", path, args).await?
         };
+        crate::loro_streams::validate_e2ee_content_bucket_value(&val)?;
         let reply: ConvexE2eeContentTokenReply = serde_json::from_value(val).map_err(|e| {
             PortError::from_source(
                 PortErrorKind::Internal,
