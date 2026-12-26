@@ -61,6 +61,70 @@ describe('Session buildShellEnv', () => {
     vi.unstubAllEnvs();
   });
 
+  it('defaults FORCE_COLOR to 1 when no color setting is provided', () => {
+    vi.stubEnv('NO_COLOR', undefined);
+    vi.stubEnv('FORCE_COLOR', undefined);
+    delete process.env.NO_COLOR;
+    delete process.env.FORCE_COLOR;
+    const session = new Session(createConfig(), createSilentLogger());
+
+    const env = (session as unknown as { buildShellEnv(): NodeJS.ProcessEnv }).buildShellEnv();
+
+    expect(env.NO_COLOR).toBeUndefined();
+    expect(env.FORCE_COLOR).toBe('1');
+  });
+
+  it.each(['process', 'config', 'extra', 'login shell'] as const)(
+    'does not inject FORCE_COLOR when NO_COLOR comes from %s',
+    (source) => {
+      vi.stubEnv('NO_COLOR', undefined);
+      vi.stubEnv('FORCE_COLOR', undefined);
+      delete process.env.NO_COLOR;
+      delete process.env.FORCE_COLOR;
+      if (source === 'process') vi.stubEnv('NO_COLOR', '1');
+      if (source === 'login shell') loginShellOverlay.value = { NO_COLOR: '1' };
+      const extraEnv = source === 'extra' ? { NO_COLOR: '1' } : undefined;
+      const session = new Session(
+        createConfig({ env: source === 'config' ? { NO_COLOR: '1' } : {} }),
+        createSilentLogger()
+      );
+
+      const env = (
+        session as unknown as {
+          buildShellEnv(extra?: Record<string, string>): NodeJS.ProcessEnv;
+        }
+      ).buildShellEnv(extraEnv);
+
+      expect(env.NO_COLOR).toBe('1');
+      expect(env.FORCE_COLOR).toBeUndefined();
+    }
+  );
+
+  it.each(['process', 'config', 'extra', 'login shell'] as const)(
+    'preserves explicit FORCE_COLOR from %s even when NO_COLOR is set',
+    (source) => {
+      vi.stubEnv('NO_COLOR', '1');
+      vi.stubEnv('FORCE_COLOR', undefined);
+      delete process.env.FORCE_COLOR;
+      if (source === 'process') vi.stubEnv('FORCE_COLOR', '2');
+      if (source === 'login shell') loginShellOverlay.value = { FORCE_COLOR: '2' };
+      const extraEnv = source === 'extra' ? { FORCE_COLOR: '2' } : undefined;
+      const session = new Session(
+        createConfig({ env: source === 'config' ? { FORCE_COLOR: '2' } : {} }),
+        createSilentLogger()
+      );
+
+      const env = (
+        session as unknown as {
+          buildShellEnv(extra?: Record<string, string>): NodeJS.ProcessEnv;
+        }
+      ).buildShellEnv(extraEnv);
+
+      expect(env.NO_COLOR).toBe('1');
+      expect(env.FORCE_COLOR).toBe('2');
+    }
+  );
+
   it('exposes session identity for a child Tab', () => {
     const session = new Session(
       createConfig({
@@ -117,9 +181,9 @@ describe('Session buildShellEnv', () => {
       onError: () => {},
     } as unknown as CreateAgentConfig;
 
-    await expect(
-      session.createAgent({ ...baseCallbacks, command: process.execPath })
-    ).rejects.toBe(reachedSandbox);
+    await expect(session.createAgent({ ...baseCallbacks, command: process.execPath })).rejects.toBe(
+      reachedSandbox
+    );
     await expect(
       session.createAgent({ ...baseCallbacks, command: '/usr/local/bin/custom-agent' })
     ).rejects.toBe(reachedSandbox);
