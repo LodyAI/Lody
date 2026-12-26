@@ -120,6 +120,9 @@ export const isAcpSessionNotFoundError = (error: unknown): boolean => {
   ) {
     return false;
   }
+  if (isAuthenticationRequiredACPError(error)) {
+    return false;
+  }
   return /\bsession not found\b/i.test(getACPDiagnosticText(error, parsed));
 };
 

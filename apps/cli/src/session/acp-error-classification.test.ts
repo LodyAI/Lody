@@ -167,6 +167,37 @@ describe('ACP error classification', () => {
     ).toBe(false);
   });
 
+  it.each([
+    {
+      code: ACP_ERROR_CODES.RESOURCE_NOT_FOUND,
+      message: 'Session not found',
+      data: { details: 'OAuth session expired' },
+    },
+    {
+      code: ACP_ERROR_CODES.INTERNAL_ERROR,
+      message: 'Session not found: Authentication required',
+    },
+  ])(
+    'keeps auth-qualified session-not-found ($code) as acp_auth_required without stale retry',
+    (error) => {
+      const parsed = parseACPError(error);
+      if (!parsed) {
+        throw new Error('expected ACP error to parse');
+      }
+      expect(isAuthenticationRequiredACPError(error)).toBe(true);
+      expect(isAcpSessionNotFoundError(error)).toBe(false);
+      expect(mapACPErrorToFailureReason(parsed)).toBe('acp_auth_required');
+      expect(shouldTerminateOnACPError(parsed, 'acp_auth_required')).toBe(true);
+      expect(
+        shouldRecoverStaleACPConnectionPrompt({
+          error,
+          alreadyAttempted: false,
+          hasPromptOutput: false,
+        })
+      ).toBe(false);
+    }
+  );
+
   it('keeps upstream API failures retryable without terminating the session', () => {
     const parsed = parseACPError({
       code: ACP_ERROR_CODES.INTERNAL_ERROR,
