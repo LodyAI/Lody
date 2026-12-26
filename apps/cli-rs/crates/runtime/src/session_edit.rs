@@ -80,6 +80,100 @@ fn parse<T: DeserializeOwned>(
     })
 }
 
+/// v2 human withdrawal never cancels an input already admitted to history.
+/// The authenticated account and the exact draft are checked again under the
+/// same Session lock that promotes the next input at natural completion.
+pub(crate) fn withdraw_user_draft(
+    runner: &LoroSessionRunner,
+    principal: &VerifiedPrincipal,
+    ws: &WorkspaceId,
+    params: Value,
+) -> PortResult<Value> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Draft {
+        session_id: String,
+        user_turn_id: String,
+        queue_item_id: String,
+        user_id: String,
+    }
+
+    let draft: Draft = parse(principal, params, "session/withdraw-input")?;
+    if !matches!(principal, VerifiedPrincipal::EncryptedMember { account_id, .. } if account_id.0 == draft.user_id)
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_feature_requester",
+        ));
+    }
+    let sid = &draft.session_id;
+    if [
+        sid,
+        &draft.user_turn_id,
+        &draft.user_id,
+        &draft.queue_item_id,
+    ]
+    .iter()
+    .any(|id| id.trim().is_empty())
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Missing queued input identity",
+        ));
+    }
+    let dp = &runner.data_plane;
+    let meta = dp
+        .read_session_meta_entry(ws, sid)?
+        .filter(|meta| {
+            meta.machine_id == runner.deps.machine_id.0 && !meta.is_archived && !meta.is_deleted
+        })
+        .ok_or_else(|| {
+            PortError::new(PortErrorKind::Forbidden, "No live Session on this machine")
+        })?;
+    let room = lody_ports::DataPlaneRoom::Doc {
+        doc_id: format!("session-{sid}"),
+    };
+    let mutation = LoroSessionDocMutation::WithdrawUserDraft {
+        queue_item_id: draft.queue_item_id,
+        turn_id: draft.user_turn_id.clone(),
+        user_id: draft.user_id,
+    };
+    let withdraw = || {
+        dp.mutate_loro_session_doc(
+            ws,
+            sid,
+            meta.history_backend.as_deref() == Some("roost"),
+            &mutation,
+        )
+    };
+    let mut result = withdraw()?;
+    // The RPC can overtake the queue insertion on the room subscription.
+    // A pull is only a catch-up opportunity. Only a committed deletion is success.
+    if result.is_none() {
+        let sync = runner.remote_sync.read().clone();
+        if let Some(sync) = sync {
+            const PULL_TIMEOUT_MS: u64 = 2_000;
+            sync.sync_room_for_read_blocking(
+                &ws.0,
+                room.clone(),
+                PULL_TIMEOUT_MS,
+                PULL_TIMEOUT_MS,
+            )?;
+            result = withdraw()?;
+        }
+    }
+    let outcome = result.as_deref().unwrap_or("not_found");
+    if outcome == "withdrawn" {
+        runner.notify_room(&ws.0, room);
+    }
+    Ok(json!({
+        "type": "session/withdraw-input_response",
+        "sessionId": sid,
+        "userTurnId": draft.user_turn_id,
+        "outcome": outcome,
+    }))
+}
+
 pub(crate) fn session_terminate(
     runtime: &DaemonRuntime,
     principal: &VerifiedPrincipal,

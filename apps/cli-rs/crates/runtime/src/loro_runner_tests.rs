@@ -1003,6 +1003,137 @@ async fn wait_meta_handled(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn natural_completion_observes_remote_queue_removal_before_promoting_the_next_turn() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use lody_ports::AcpInboundEvent;
+
+    for roost in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let sid = "s_remote_queue";
+        let (hub, runner, acp, mut prompts, _term, _sync, mut meta, ws) =
+            setup_handoff_runner(temp.path(), &MachineId("owner".into()), sid);
+        if roost {
+            hub.update_loro_session_meta_fields(
+                &ws,
+                sid,
+                &BTreeMap::from([("historyBackend".into(), json!("roost"))]),
+            )
+            .unwrap();
+        }
+        let room = DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        };
+        runner
+            .offer_rpc_turn(&ws, sid, make_rpc_turn("first", "slow"))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), prompts.wait_for(|&n| n >= 1))
+            .await
+            .unwrap()
+            .unwrap();
+        let agent = acp.next_sink();
+        agent.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "streaming".into(),
+        });
+
+        // Only the inserts have crossed the wire. The browser keeps both
+        // drafts until the owner commits a withdrawal.
+        let web = loro::LoroDoc::new();
+        let mq = web.get_movable_list("mq");
+        for id in ["drop", "keep"] {
+            let row = mq.push_container(loro::LoroMap::new()).unwrap();
+            row.insert("userTurnId", id).unwrap();
+            row.insert("userId", "u_host").unwrap();
+            row.insert("task", id).unwrap();
+        }
+        web.commit();
+        hub.import_room_delta(
+            &ws,
+            &room,
+            DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD.encode(web.export(loro::ExportMode::Snapshot).unwrap()),
+            },
+        )
+        .unwrap();
+        runner.handle_room_changed(ws.clone(), room.clone()).await;
+        assert_eq!(
+            hub.read_loro_session_control(&ws, sid)
+                .unwrap()
+                .queued_count,
+            2
+        );
+        let rows = hub.read_loro_session_mq_entries(&ws, sid).unwrap();
+        let withdraw = |index: usize, user: &str| {
+            let principal = lody_app::VerifiedPrincipal::EncryptedMember {
+                profile_id: lody_ports::ProfileId("test".into()),
+                account_id: lody_app::UserId(user.into()),
+                execution_user_id: lody_app::UserId("u_host".into()),
+                device_pubkey_hex: "00".repeat(32),
+            };
+            crate::app_service::session_edit::withdraw_user_draft(
+                &runner,
+                &principal,
+                &ws,
+                json!({
+                    "sessionId": sid, "userId": user,
+                    "queueItemId": rows[index]["_queueCid"],
+                    "userTurnId": rows[index]["userTurnId"]
+                }),
+            )
+            .unwrap()
+        };
+        assert_eq!(withdraw(0, "other")["outcome"], "not_owner");
+        assert_eq!(withdraw(0, "u_host")["outcome"], "withdrawn");
+        assert_eq!(
+            hub.read_loro_session_mq_entries(&ws, sid).unwrap(),
+            [rows[1].clone()]
+        );
+        let finish = || {
+            agent.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".into(),
+            })
+        };
+        finish();
+        tokio::time::timeout(Duration::from_secs(3), prompts.wait_for(|&n| n >= 2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(withdraw(1, "u_host")["outcome"], "already_started");
+        assert_eq!(*acp.prompts.lock(), ["slow", "keep"]);
+        agent.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "kept reply".into(),
+        });
+        finish();
+        wait_meta_handled(&hub, &ws, sid, "keep", &mut meta).await;
+        let mut active = runner.slot_for(&ws, sid).lock().drain_active_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), active.wait_for(|running| !*running))
+            .await
+            .unwrap()
+            .unwrap();
+        let check_history = |engine: &lody_engine::LoroEngineHub| {
+            let history = engine.read_history_entries(&ws, sid, roost).unwrap();
+            assert!(!history.iter().any(|row| row["id"] == "drop"));
+            let mut kept = history.iter().filter(|row| row["id"] == "keep");
+            assert_eq!(kept.next().unwrap()["status"], "handled", "{history:?}");
+            assert!(kept.next().is_none(), "{history:?}");
+            assert!(
+                !engine
+                    .read_loro_session_control(&ws, sid)
+                    .unwrap()
+                    .has_queued_drafts
+            );
+        };
+        check_history(&hub);
+        assert_eq!(*acp.prompts.lock(), ["slow", "keep"]);
+        runner.shutdown().await;
+        drop(runner);
+        drop(hub);
+        let reopened =
+            lody_engine::LoroEngineHub::open_dir(temp.path(), MachineId("owner".into())).unwrap();
+        check_history(&reopened);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handoff_rapid_return_during_drain_retire_retains_rescan_and_avoids_dual_exec() {
     use std::sync::atomic::Ordering;
 

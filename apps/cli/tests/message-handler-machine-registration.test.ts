@@ -267,7 +267,7 @@ describe('MessageHandler machine registration', () => {
         mcpLocalAuthentication: 2,
         codexAuthProfiles: 1,
         agentAccountProfiles: 1,
-        sessionInputWithdraw: 1,
+        sessionInputWithdraw: encryptedWorkspace ? 2 : 1,
         ...(hostCapabilities.builtinPi ? { builtinPi: 1 } : {}),
         ...(hostCapabilities.piExtensions ? { piExtensions: 1 } : {}),
         acpAuthenticationInteractions: 2,

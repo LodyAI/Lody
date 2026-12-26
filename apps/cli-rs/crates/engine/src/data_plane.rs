@@ -379,6 +379,7 @@ fn e2ee_capabilities(
     caps["codeCollabV3E2eeDiffList"] = json!(1);
     if remote_control {
         caps["e2eeRemoteControl"] = json!(E2EE_REMOTE_CONTROL_PROTOCOL_VERSION);
+        caps["sessionInputWithdraw"] = json!(2);
         caps["e2eeAcpInteraction"] = json!(2);
         crate::sorbet_capabilities::advertise_encrypted_control(&mut caps);
     }
@@ -1688,6 +1689,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 mutation,
                 LoroSessionDocMutation::EnqueueMqMessage { .. }
                     | LoroSessionDocMutation::WithdrawMqMessage { .. }
+                    | LoroSessionDocMutation::WithdrawUserDraft { .. }
             )
         {
             self.notify_push_sink(

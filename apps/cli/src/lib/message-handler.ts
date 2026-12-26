@@ -5614,6 +5614,7 @@ export class MessageHandler {
                 e2eeSessionFork: E2EE_SESSION_FORK_PROTOCOL_VERSION,
                 e2eeSessionEditAndResend: E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
                 e2eeRemoteControl: E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
+                sessionInputWithdraw: 2,
                 e2eePrivateSessions: 1,
                 e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
@@ -8507,6 +8508,7 @@ export class MessageHandler {
                 e2eeSessionFork: E2EE_SESSION_FORK_PROTOCOL_VERSION,
                 e2eeSessionEditAndResend: E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
                 e2eeRemoteControl: E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
+                sessionInputWithdraw: 2,
                 e2eePrivateSessions: 1,
                 e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
@@ -11208,12 +11210,11 @@ export class MessageHandler {
     return await this.executionService.encryptedSessionExecutionScope(sessionId);
   }
 
-  /**
-   * Verified encrypted fork. `executionRequesterUserId` is the signer's execution identity
-   * (owner account or `e2ee-member:`); `spec.requestedByUserId` stays the display account.
-   */
   private async withdrawSessionInputWithAccessCheck(
-    args: { sessionId: SessionId; userTurnId: string; requesterSessionId: SessionId },
+    args: { sessionId: SessionId; userTurnId: string } & (
+      | { requesterSessionId: SessionId }
+      | { queueItemId: string; userId: string }
+    ),
     requesterUserId: string
   ): Promise<SessionWithdrawInputResponse> {
     const access = await this.verifySessionMachineAccess(args.sessionId, requesterUserId);
@@ -11225,7 +11226,66 @@ export class MessageHandler {
         outcome: 'error',
         error: `Withdraw access verification ${access.outcome}`,
       };
-    return await this.withdrawQueuedInput(args);
+    if ('requesterSessionId' in args) return await this.withdrawQueuedInput(args);
+
+    const { sessionId, userTurnId } = args;
+    const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+    const attempt = async (): Promise<SessionWithdrawInputResponse['outcome']> => {
+      const meta = await doc.getMetaState();
+      if (
+        !meta ||
+        doc.sessionId !== sessionId ||
+        meta.id !== sessionId ||
+        meta.machineId !== this.machineId ||
+        meta.isArchived
+      )
+        return 'error';
+      const backend = await createSessionBackend(doc, meta);
+      // Promotion and its crash recovery hold this same lease from selection
+      // through history acceptance and removal. Never cancel an admitted turn.
+      const release = this.executionService.tryAcquireSessionRewriteConflictLease(sessionId);
+      if (!release) return 'error';
+      try {
+        const history = await backend.readTurn(userTurnId);
+        if (
+          history.state === 'ready' ||
+          meta.processingUserMsgId === userTurnId ||
+          meta.lastHandledUserMsgId === userTurnId ||
+          meta.settledActivationUserMsgId === userTurnId ||
+          meta.steerTurnStatuses?.[userTurnId] !== undefined ||
+          this.executionService.getActiveUserTurnId(sessionId) === userTurnId ||
+          this.executionService.getTerminalUserTurnStatusWithoutEntry(sessionId, userTurnId) ||
+          Object.values(meta.queuePromotionLedger ?? {}).some(
+            (entry) => entry.userTurnId === userTurnId && entry.state !== 'prepared'
+          )
+        )
+          return 'already_started';
+        if (history.state !== 'missing') return 'error';
+        return doc.withdrawUserDraft(args);
+      } finally {
+        release();
+        // A turn may have finished while promotion was excluded.
+        void this.sessionDispatchWatcher.enqueueSessionCheck(sessionId);
+      }
+    };
+    let outcome = await attempt();
+    if (outcome === 'not_found') {
+      // The encrypted request can overtake the queue insert on the subscription.
+      // Never hold the promotion lease for a network wait.
+      try {
+        await this.workspaceDocument.syncDocOrThrow(doc.roomId, {
+          reason: 'session-withdraw-input',
+          timeoutMs: 2_000,
+        });
+      } catch (error) {
+        this.logger.debug(`[${sessionId}] Queue catch-up failed: ${formatErrorMessage(error)}`);
+      }
+      outcome = await attempt();
+    }
+    if (outcome === 'withdrawn') {
+      await doc.persistScopedWrites('doc');
+    }
+    return { type: 'session/withdraw-input_response', sessionId, userTurnId, outcome };
   }
 
   /** Session and project work the encrypted receiver admitted for a verified signer. It
@@ -11261,6 +11321,23 @@ export class MessageHandler {
             case 'session/generate-title':
               return await this.generateSessionTitleWithAccessCheck(request.params, as);
             case 'session/withdraw-input':
+              if ('queueItemId' in request.params) {
+                if (
+                  !this.encryptedAttachments ||
+                  request.workspaceId !== this.workspaceId ||
+                  request.machineId !== this.machineId
+                )
+                  throw new Error('e2ee_feature_unavailable');
+                return await this.withdrawSessionInputWithAccessCheck(
+                  {
+                    sessionId: request.params.sessionId as SessionId,
+                    userTurnId: request.params.userTurnId,
+                    queueItemId: request.params.queueItemId,
+                    userId: requester.accountId,
+                  },
+                  as
+                );
+              }
               return await this.withdrawSessionInputWithAccessCheck(
                 {
                   sessionId: request.params.sessionId as SessionId,
@@ -11339,6 +11416,10 @@ export class MessageHandler {
     );
   }
 
+  /**
+   * Verified encrypted fork. `executionRequesterUserId` is the signer's execution identity
+   * (owner account or `e2ee-member:`); `spec.requestedByUserId` stays the display account.
+   */
   async handleEncryptedSessionFork(
     spec: SessionForkSpec,
     executionRequesterUserId: string

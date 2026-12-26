@@ -1246,6 +1246,12 @@ pub enum LoroSessionDocMutation {
         operation_id: String,
         turn_id: String,
     },
+    /// Withdraw exactly one human-authored draft under the queue promotion lock.
+    WithdrawUserDraft {
+        queue_item_id: String,
+        turn_id: String,
+        user_id: String,
+    },
     EnsurePreparedHistoryEntries {
         entries: Vec<Value>,
     },

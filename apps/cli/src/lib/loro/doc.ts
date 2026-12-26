@@ -98,6 +98,7 @@ import {
   type SessionExternalHistoryCursorDocState,
   ACP_CAPABILITY_CACHE_VERSION,
   MessageQueueItem,
+  readMessageAuthor,
   type MessageQueueItemInput,
   SessionTitleSource,
   getAcpCapabilityCacheKey,
@@ -7182,6 +7183,34 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       }
       return prev;
     });
+  }
+
+  /** Match the live row and delete it in one control-document mutation. */
+  withdrawUserDraft(input: {
+    queueItemId: string;
+    userTurnId: string;
+    userId: string;
+  }): 'withdrawn' | 'not_owner' | 'not_found' {
+    if (!this.mirror) throw new Error('SessionDocument not initialized');
+    let outcome: 'withdrawn' | 'not_owner' | 'not_found' = 'not_found';
+    this.mirror.setState((draft) => {
+      const queue = draft.mq;
+      if (!queue) return;
+      const index = queue.findIndex((item) => item.$cid === input.queueItemId);
+      const item = queue[index];
+      if (!item || item.userTurnId !== input.userTurnId) return;
+      const author = readMessageAuthor(item.author);
+      if (
+        item.userId !== input.userId ||
+        (item.author !== undefined && (author?.kind !== 'human' || author.userId !== input.userId))
+      ) {
+        outcome = 'not_owner';
+        return;
+      }
+      queue.splice(index, 1);
+      outcome = 'withdrawn';
+    });
+    return outcome;
   }
 
   async removeMessageQueueItem(cid: string): Promise<void> {
