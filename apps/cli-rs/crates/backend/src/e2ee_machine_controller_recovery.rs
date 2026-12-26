@@ -23,7 +23,8 @@ use lody_core::e2ee::encrypted_attachment::{
 use lody_core::e2ee::machine_custody::{MachineKekCustody, WrappedKekBlob as CoreWrappedKekBlob};
 use lody_core::e2ee::private_session::{BRANCH_ENVELOPE_BYTES, MachineBranch, PairScope};
 use lody_core::e2ee::retained_binding::{
-    RetainedModeVerdict, classify_retained_e2ee_mode, identity_directory,
+    RUST_REMOTE_BOOTSTRAP_FILE, RetainedModeVerdict, classify_retained_e2ee_mode,
+    identity_directory, remote_bootstrap_path,
 };
 use lody_core::{
     MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4, RpcSecretPublicKeyV2,
@@ -78,9 +79,9 @@ impl E2eeMachineLifecycleController {
     ) -> PortResult<Vec<String>> {
         self.resume_pending_wipes().await?;
 
-        self.scan_legacy_or_corrupt_directories().await;
-
         let index = self.read_controller_index();
+        self.scan_legacy_or_corrupt_directories(&index).await;
+
         let mut restored = Vec::new();
         for (ws_id, entry) in index.workspaces {
             if !entry.activated
@@ -105,7 +106,7 @@ impl E2eeMachineLifecycleController {
         Ok(restored)
     }
 
-    async fn scan_legacy_or_corrupt_directories(&self) {
+    async fn scan_legacy_or_corrupt_directories(&self, index: &ControllerIndexDisk) {
         let e2ee_dir = self.cfg.data_dir.join(E2EE_DIR_NAME);
         if !e2ee_dir.is_dir() {
             return;
@@ -136,7 +137,12 @@ impl E2eeMachineLifecycleController {
                 if ws_path.join("removed.json").is_file() {
                     continue;
                 }
-                if let Some(detail) = detect_legacy_or_corrupt_ws_dir(&ws_path) {
+                let indexed = index.workspaces.get(&ws_id).is_some_and(|entry| {
+                    entry.activated
+                        && entry.workspace_id == ws_id
+                        && acc.file_name() == sha256_hex(&entry.account_id).as_str()
+                });
+                if let Some(detail) = detect_legacy_or_corrupt_ws_dir(&ws_path, indexed) {
                     self.record_incompatible_workspace(
                         &ws_id,
                         acc_prefix.clone(),
@@ -230,7 +236,7 @@ impl E2eeMachineLifecycleController {
             }
         }
 
-        if let Some(detail) = detect_legacy_or_corrupt_ws_dir(&id_dir) {
+        if let Some(detail) = detect_legacy_or_corrupt_ws_dir(&id_dir, true) {
             self.record_incompatible_workspace(
                 ws_id,
                 acc_prefix,
@@ -365,6 +371,45 @@ impl E2eeMachineLifecycleController {
                 return Ok(false);
             }
         };
+
+        // Earlier Rust pairings wrote the shared filename even on TS upgrades.
+        // Accept either location only under the restored Rust device's signing key.
+        if has_ts_device(&id_dir).unwrap_or(true)
+            || id_dir
+                .join(RUST_REMOTE_BOOTSTRAP_FILE)
+                .try_exists()
+                .unwrap_or(true)
+        {
+            let verified = unsealed
+                .ledger_view
+                .as_ref()
+                .and_then(|view| view.historical_device_signing_key(&expected_device_id))
+                .and_then(|pk| {
+                    let bytes = fs::read(remote_bootstrap_path(&id_dir)).ok()?;
+                    let value = serde_json::from_slice(&bytes).ok()?;
+                    super::MachineBootstrapV2::verify_from_json_value(value, pk).ok()
+                });
+            if !verified.is_some_and(|boot| {
+                entry.workspace_id == ws_id
+                    && container.member_id == membership_id
+                    && entry.user_id_hex == hex::encode(container.user_id)
+                    && boot.data.device_id == expected_device_id
+                    && boot.data.machine_id == self.cfg.machine_id
+                    && boot.data.account_id == entry.account_id
+                    && boot.data.workspace_id == ws_id
+                    && boot.data.genesis_hash == genesis_hash
+            }) {
+                self.record_incompatible_workspace(
+                    ws_id,
+                    acc_prefix,
+                    "local_data_incompatible",
+                    "missing or mismatched Rust machine bootstrap".to_string(),
+                    false,
+                )
+                .await;
+                return Ok(false);
+            }
+        }
 
         let cred_hex = hex::encode(*unsealed.device_credential);
         let (runtime, e2ee_backend, _) = self.build_workspace_runtime(
@@ -1416,23 +1461,38 @@ fn decode_fixed_hex<const N: usize>(raw: &str) -> Result<[u8; N], String> {
     <[u8; N]>::try_from(bytes).map_err(|_| format!("expected {N} bytes"))
 }
 
-fn detect_legacy_or_corrupt_ws_dir(ws_dir: &Path) -> Option<String> {
-    if let Some(os_marker) = ws_dir.to_str().map(|p| format!("{p}.require-os"))
-        && Path::new(&os_marker).exists()
-    {
+pub(super) fn requires_os_custody(ws_dir: &Path) -> bool {
+    let mut marker = ws_dir.as_os_str().to_owned();
+    marker.push(".require-os");
+    Path::new(&marker).try_exists().unwrap_or(true)
+}
+
+pub(super) fn has_ts_device(ws_dir: &Path) -> std::io::Result<bool> {
+    let entries = match fs::read_dir(ws_dir.join(CUSTODY_SUBDIR_NAME)) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        if entry?
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".machine.device")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn detect_legacy_or_corrupt_ws_dir(ws_dir: &Path, indexed: bool) -> Option<String> {
+    if requires_os_custody(ws_dir) {
         return Some("legacy TS E2EE '.require-os' marker detected".to_string());
     }
-    let custody_dir = ws_dir.join(CUSTODY_SUBDIR_NAME);
-    if custody_dir.is_dir()
-        && let Ok(entries) = fs::read_dir(&custody_dir)
-    {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str()
-                && name.ends_with(".machine.device")
-            {
-                return Some("legacy TS '*.machine.device' custody layout detected".to_string());
-            }
-        }
+    // A TS original is never a Rust credential. An indexed Rust runtime can
+    // coexist with it, subject to full restore and device signature checks.
+    if !indexed && has_ts_device(ws_dir).unwrap_or(true) {
+        return Some("legacy TS '*.machine.device' custody layout detected".to_string());
     }
     if ws_dir.join("binding.json").exists()
         && !ws_dir.join(RUNTIME_STATE_FILE).exists()

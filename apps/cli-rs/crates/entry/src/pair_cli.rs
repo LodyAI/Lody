@@ -895,7 +895,13 @@ pub fn list_paired_workspaces(data_dir: &Path) -> Vec<PairedWorkspace> {
             continue;
         };
         for ws_dir in workspaces.flatten() {
-            let Some(record) = fs::read_to_string(ws_dir.path().join("remote-bootstrap.json"))
+            let Some(record) = fs::read_to_string(ws_dir.path().join("rust-remote-bootstrap.json"))
+                .or_else(|err| match err.kind() {
+                    std::io::ErrorKind::NotFound => {
+                        fs::read_to_string(ws_dir.path().join("remote-bootstrap.json"))
+                    }
+                    _ => Err(err),
+                })
                 .ok()
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             else {

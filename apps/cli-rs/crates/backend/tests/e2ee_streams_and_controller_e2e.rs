@@ -44,7 +44,7 @@ use loro_e2ee::loro_e2ee_core::protocol::ledger::{
     sign_ordinary_record_with_rng,
 };
 use loro_e2ee::loro_e2ee_core::protocol::pairing::{
-    UnsignedRemoteMachineOfferV2, decode_and_verify_device_evidence,
+    UnsignedMachineBootstrapV2, UnsignedRemoteMachineOfferV2, decode_and_verify_device_evidence,
 };
 use loro_e2ee::{NamespaceKeyringState, from_hex, to_lower_hex};
 use parking_lot::Mutex;
@@ -79,6 +79,7 @@ struct MockCloudState {
     genesis_hash: String,
     records: Vec<Vec<u8>>,
     record_hashes: Vec<String>,
+    hold_mail: bool,
     mailboxes: Vec<(u32, String, String, String)>,
     admitted_credential_hashes: Vec<[u8; 32]>,
     pairing_sessions: BTreeMap<String, MockPairingSession>,
@@ -238,7 +239,7 @@ async fn handle_convex_rpc(
             let items: Vec<Value> = guard
                 .mailboxes
                 .iter()
-                .filter(|(ep, _, _, _)| *ep == epoch)
+                .filter(|(ep, _, _, _)| !guard.hold_mail && *ep == epoch)
                 .map(|(_, _, sender, frame_hex)| json!({ "sender": sender, "frameHex": frame_hex }))
                 .collect();
             convex_ok(json!({ "items": items, "next": null }))
@@ -1648,6 +1649,20 @@ fn find_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
 
 #[tokio::test]
 async fn e2ee_controller_pair_remote_offer_end_to_end() {
+    check_remote_offer(false, false).await;
+}
+
+#[tokio::test]
+async fn pair_remote_offer_after_ts_preserves_rollback_and_restores_only_rust() {
+    check_remote_offer(true, false).await;
+}
+
+#[tokio::test]
+async fn pair_remote_offer_after_ts_resumes_before_key_delivery() {
+    check_remote_offer(true, true).await;
+}
+
+async fn check_remote_offer(upgrade: bool, hold_mail: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let account_id = "acc-remote-1";
     let ws_id = "ws_remote_1";
@@ -1661,6 +1676,7 @@ async fn e2ee_controller_pair_remote_offer_end_to_end() {
     let (ckpt_pos, ckpt_hash) = owner.latest_checkpoint();
 
     let cloud = Arc::new(Mutex::new(MockCloudState {
+        hold_mail,
         expected_auth_token: String::new(), // headless!
         streams_token: "ec-tok-remote".to_string(),
         workspace_id: ws_id.to_string(),
@@ -1727,17 +1743,91 @@ async fn e2ee_controller_pair_remote_offer_end_to_end() {
     cfg.keyring_bridge = Arc::clone(&bridge) as Arc<dyn E2eeKeyringBridgePort>;
     cfg.remote_pair_poll_interval_ms = 0; // deterministic zero-sleep polling in tests!
     cfg.remote_pair_max_polls = 5;
-    let controller = E2eeMachineLifecycleController::new(cfg).unwrap();
+    let id_dir = identity_directory(tmp.path(), account_id, ws_id).unwrap();
+    let genesis = hex::encode(owner.genesis_hash);
+    let ts_boot = MachineBootstrapV2::sign(
+        UnsignedMachineBootstrapV2 {
+            account_id: account_id.into(),
+            workspace_id: ws_id.into(),
+            genesis_hash: owner.genesis_hash,
+            device_id: owner.owner_device_id,
+            machine_id: machine_id.into(),
+            deployment_url: command.offer.deployment_url.clone(),
+            ingress_url: Some(command.offer.ingress_url.clone()),
+        },
+        &owner_seed,
+        &ProtocolProfile::LODY_V1,
+    )
+    .unwrap();
+    let binding = json!({"workspaceId":ws_id, "genesisHash":genesis});
+    let activation = json!({
+        "genesisHash":genesis,
+        "signingPublicKey":hex::encode(owner.owner_secrets.derive_identity(&ProtocolProfile::LODY_V1).unwrap().control_public_key),
+    });
+    let originals = [
+        (
+            id_dir.join("remote-bootstrap.json"),
+            serde_json::to_vec(&ts_boot).unwrap(),
+        ),
+        (
+            id_dir.join("binding.json"),
+            serde_json::to_vec(&binding).unwrap(),
+        ),
+        (
+            id_dir.join("activation.json"),
+            serde_json::to_vec(&activation).unwrap(),
+        ),
+        (
+            id_dir.join(format!("custody/{genesis}.machine.device")),
+            b"opaque TS original".to_vec(),
+        ),
+    ];
+    let restart = || E2eeMachineLifecycleController::new(cfg.clone()).unwrap();
+    let restore = async |controller: &E2eeMachineLifecycleController| {
+        controller
+            .restore_selected_workspaces(Some((account_id, ws_id)))
+            .await
+            .unwrap()
+    };
+    if upgrade {
+        std::fs::create_dir_all(id_dir.join("custody")).unwrap();
+        for (path, bytes) in &originals {
+            std::fs::write(path, bytes).unwrap();
+        }
+        assert!(restore(&restart()).await.is_empty());
+    }
+    if hold_mail {
+        // Fail the final index publish after signed admission, then retry the same offer.
+        let index = tmp.path().join("e2ee/controller-index.json");
+        std::fs::create_dir(&index).unwrap();
+        assert!(
+            Box::pin(restart().pair_remote_offer(&encoded_cmd))
+                .await
+                .is_err()
+        );
+        assert!(id_dir.join("rust-remote-bootstrap.json").is_file());
+        std::fs::remove_dir(index).unwrap();
+        let interrupted = restart();
+        assert!(restore(&interrupted).await.is_empty());
+        assert_eq!(
+            interrupted.workspace_stream_mode(ws_id),
+            WorkspaceStreamMode::Encrypted
+        );
+        assert!(!interrupted.allows_remote_pulls(ws_id).unwrap());
+    }
+    let controller = restart();
 
     let mut displayed = None;
     let receipt = Box::pin(
         controller.pair_remote_offer_with_progress(&encoded_cmd, |progress| {
             // The first claim can immediately be approved. It must not race ahead of display.
-            assert!(
-                cloud.lock().pairing_sessions[&hex::encode(psid)]
-                    .material
-                    .is_none()
-            );
+            if !hold_mail {
+                assert!(
+                    cloud.lock().pairing_sessions[&hex::encode(psid)]
+                        .material
+                        .is_none()
+                );
+            }
             assert_eq!(progress.workspace_id, ws_id);
             assert_eq!(progress.machine_id, machine_id);
             displayed = Some((
@@ -1765,21 +1855,36 @@ async fn e2ee_controller_pair_remote_offer_end_to_end() {
     assert!(receipt.get("token").is_none());
     assert_eq!(receipt["ok"], true);
     assert_eq!(receipt["reference"], format!("{account_id}/{ws_id}"));
-    assert_eq!(receipt["activeEpoch"], 0);
-    assert!(matches!(
-        controller.mount_state(ws_id),
-        E2eeWorkspaceMountState::Unlocked {
-            active_epoch: 0,
-            sealing_held: false,
-            ..
-        }
-    ));
+    assert_eq!(receipt["keyInstalled"], !hold_mail);
+    if hold_mail {
+        assert!(receipt["activeEpoch"].is_null());
+        assert!(matches!(
+            controller.mount_state(ws_id),
+            E2eeWorkspaceMountState::AwaitingKeyInstall { .. }
+        ));
+    } else {
+        assert_eq!(receipt["activeEpoch"], 0);
+        assert!(matches!(
+            controller.mount_state(ws_id),
+            E2eeWorkspaceMountState::Unlocked {
+                active_epoch: 0,
+                sealing_held: false,
+                ..
+            }
+        ));
+    }
 
-    // Verify signed remote-bootstrap.json on disk using the enrolled device's P-384 signing key.
-    let id_dir = identity_directory(tmp.path(), account_id, ws_id).unwrap();
-    let boot_json: Value =
-        serde_json::from_slice(&std::fs::read(id_dir.join("remote-bootstrap.json")).unwrap())
-            .unwrap();
+    let boot_path = id_dir.join(if upgrade {
+        "rust-remote-bootstrap.json"
+    } else {
+        "remote-bootstrap.json"
+    });
+    if upgrade {
+        for (path, bytes) in &originals {
+            assert!(std::fs::read(path).unwrap() == *bytes, "overwrote {path:?}");
+        }
+    }
+    let boot_json: Value = serde_json::from_slice(&std::fs::read(&boot_path).unwrap()).unwrap();
     let dev_id_bytes: [u8; 32] = from_hex(receipt["deviceId"].as_str().unwrap())
         .unwrap()
         .try_into()
@@ -1798,12 +1903,44 @@ async fn e2ee_controller_pair_remote_offer_end_to_end() {
     let boot = MachineBootstrapV2::verify_from_json_value(boot_json, &pk).unwrap();
     assert_eq!(boot.data.workspace_id, ws_id);
     assert_eq!(boot.data.machine_id, machine_id);
+    drop(controller);
+    let restarted = restart();
+    assert_eq!(restore(&restarted).await, [ws_id]);
+    assert_eq!(restarted.workspace_device_id(ws_id), Some(dev_id_bytes));
+    if hold_mail {
+        cloud.lock().hold_mail = false;
+        restarted.sync_workspace_e2ee(ws_id).await.unwrap();
+    }
+    assert!(matches!(
+        restarted.mount_state(ws_id),
+        E2eeWorkspaceMountState::Unlocked {
+            active_epoch: 0,
+            ..
+        }
+    ));
     assert_eq!(
         bridge.applied.lock()[ws_id].last().unwrap().epoch_keys[0]
             .0
             .0,
         0
     );
+    if upgrade {
+        let signed = std::fs::read(&boot_path).unwrap();
+        std::fs::write(&boot_path, &originals[0].1).unwrap();
+        assert!(restore(&restart()).await.is_empty());
+        std::fs::write(&boot_path, &signed).unwrap();
+        let marker = id_dir.with_extension("require-os");
+        std::fs::write(&marker, b"").unwrap();
+        assert!(restore(&restart()).await.is_empty());
+        std::fs::remove_file(marker).unwrap();
+        assert_eq!(restore(&restart()).await, [ws_id]);
+
+        // Pre-fix Rust already wrote its own signed record over the TS file.
+        std::fs::remove_file(&boot_path).unwrap();
+        assert!(restore(&restart()).await.is_empty());
+        std::fs::write(&originals[0].0, signed).unwrap();
+        assert_eq!(restore(&restart()).await, [ws_id]);
+    }
 }
 
 struct EchoCiphertextRpcHandler {
