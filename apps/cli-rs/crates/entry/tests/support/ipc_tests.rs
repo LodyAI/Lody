@@ -364,6 +364,126 @@ mod moved_tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn read_local_machine_data_plane_config_accepts_ts_omitted_content_mode_and_gates_e2ee() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalog_path = dir.path().join("workspace-catalog.json");
+        let bound_dir = dir.path().join("e2ee/acc-hash/ws-bound");
+        fs::create_dir_all(&bound_dir).expect("mkdir bound");
+        fs::write(bound_dir.join("binding.json"), "{}").expect("write binding");
+        fs::write(dir.path().join("e2ee/controller-index.json"), "{}").expect("write sibling");
+
+        fs::write(
+            &catalog_path,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "identity": { "userId": "user-cloud-1" },
+                "machine": { "machineId": "m-1", "machineName": "Mac" },
+                "e2ee": { "ws-map": { "genesisHash": "aa".repeat(32) } },
+                "workspaces": [
+                    { "workspaceId": "ws-ts-plain", "name": "TS Plain", "slug": "ts-plain", "role": "owner", "state": "active" },
+                    { "workspaceId": "ws-explicit", "name": "Explicit", "slug": "explicit", "role": "owner", "contentMode": "plaintext", "state": "active" },
+                    { "workspaceId": "ws-unknown", "name": "Unknown", "slug": "unknown", "role": "owner", "contentMode": "future_v2", "state": "active" },
+                    { "workspaceId": "ws-num", "name": "Num", "slug": "num", "role": "owner", "contentMode": 123, "state": "active" },
+                    { "workspaceId": "ws-marker", "name": "Marker", "slug": "marker", "role": "owner", "genesisHash": "bb".repeat(32), "state": "active" },
+                    { "workspaceId": "ws-map", "name": "Map", "slug": "map", "role": "owner", "state": "active" },
+                    { "workspaceId": "ws-bound", "name": "Bound", "slug": "bound", "role": "owner", "state": "active" }
+                ]
+            }))
+            .expect("encode catalog"),
+        )
+        .expect("write catalog");
+
+        let cfg = crate::ipc::ipc_helpers::read_local_machine_data_plane_config(
+            &catalog_path,
+            "m-1",
+            "0.121.0",
+            "local:fallback",
+            "Fallback",
+            None,
+            false,
+            Arc::new(lody_app::VirtualClock::new(1_800_000_000_000)),
+            Arc::new(lody_app::SequentialIdGenerator::new(1)),
+        );
+        let mut keys: Vec<&str> = cfg.workspace_owners.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["ws-explicit", "ws-ts-plain"]);
+
+        // Machine-wide unavailability (.e2ee-invalid, malformed .e2ee, non-object top-level e2ee)
+        // keeps explicit plaintext while rejecting omitted cloud rows; workspace-specific evidence
+        // still blocks explicit plaintext and cloud IDs spoofing slug="local".
+        let bound_spoof = dir.path().join("e2ee/acc-hash/ws-spoof-local");
+        fs::create_dir_all(&bound_spoof).expect("mkdir spoof");
+        fs::write(bound_spoof.join("binding.json"), "{}").expect("write spoof binding");
+        let bound_explicit = dir.path().join("e2ee/acc-hash/ws-explicit-bound");
+        fs::create_dir_all(&bound_explicit).expect("mkdir explicit");
+        fs::write(bound_explicit.join("binding.json"), "{}").expect("write explicit binding");
+        fs::write(
+            &catalog_path,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "identity": { "userId": "user-cloud-1" },
+                "machine": { "machineId": "m-1", "machineName": "Mac" },
+                "e2ee": [],
+                "workspaces": [
+                    { "workspaceId": "ws-ts-plain", "role": "owner", "state": "active" },
+                    { "workspaceId": "ws-explicit", "role": "owner", "contentMode": "plaintext", "state": "active" },
+                    { "workspaceId": "ws-explicit-bound", "role": "owner", "contentMode": "plaintext", "state": "active" },
+                    { "workspaceId": "ws-explicit-sidecar", "role": "owner", "contentMode": "plaintext", "state": "active" },
+                    { "workspaceId": "ws-spoof-local", "slug": "local", "role": "owner", "state": "active" },
+                    { "workspaceId": "ws-enc-str", "role": "owner", "encrypted": "true", "state": "active" }
+                ]
+            }))
+            .expect("encode catalog"),
+        )
+        .expect("write catalog");
+        fs::write(dir.path().join("workspace-catalog.json.e2ee-invalid"), "{}").expect("invalid");
+        fs::write(
+            dir.path().join("workspace-catalog.json.e2ee"),
+            json!({ "workspaces": [{ "workspaceId": "ws-explicit-sidecar" }] }).to_string(),
+        )
+        .expect("sidecar");
+
+        let cfg_invalid = crate::ipc::ipc_helpers::read_local_machine_data_plane_config(
+            &catalog_path,
+            "m-1",
+            "0.121.0",
+            "local:fallback",
+            "Fallback",
+            None,
+            false,
+            Arc::new(lody_app::VirtualClock::new(1_800_000_000_000)),
+            Arc::new(lody_app::SequentialIdGenerator::new(1)),
+        );
+        let keys_invalid: Vec<&str> = cfg_invalid
+            .workspace_owners
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys_invalid, vec!["ws-explicit"]);
+
+        fs::remove_file(dir.path().join("workspace-catalog.json.e2ee-invalid")).expect("rm");
+        fs::write(dir.path().join("workspace-catalog.json.e2ee"), "{bad").expect("bad");
+        let cfg_bad_sidecar = crate::ipc::ipc_helpers::read_local_machine_data_plane_config(
+            &catalog_path,
+            "m-1",
+            "0.121.0",
+            "local:fallback",
+            "Fallback",
+            None,
+            false,
+            Arc::new(lody_app::VirtualClock::new(1_800_000_000_000)),
+            Arc::new(lody_app::SequentialIdGenerator::new(1)),
+        );
+        let keys_bad_sidecar: Vec<&str> = cfg_bad_sidecar
+            .workspace_owners
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys_bad_sidecar, vec!["ws-explicit", "ws-explicit-sidecar"]);
+    }
+
+    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn offline_catalog_failure_keeps_healthz_live_and_refresh_mounts_new_workspace() {
         let dir = tempfile::tempdir().expect("tempdir");

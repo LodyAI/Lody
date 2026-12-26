@@ -272,6 +272,8 @@ pub use workspace_bundle::{
     map_bundle_room_id,
 };
 pub use workspace_catalog::{
-    has_e2ee_catalog_evidence, is_local_workspace_id, local_identity_user_id,
+    CatalogE2eeEvidence, allows_cached_plaintext_catalog_workspace,
+    classify_catalog_top_level_e2ee, classify_e2ee_sidecar_doc, has_e2ee_catalog_evidence,
+    is_cached_plaintext_catalog_workspace, is_local_workspace_id, local_identity_user_id,
     names_local_workspace, pure_local_catalog_owner,
 };
