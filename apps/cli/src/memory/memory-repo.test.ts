@@ -1341,7 +1341,7 @@ describe('MemoryRepoService', () => {
 
   it('integrates MemoryRepoService with createCloudFsMemoryStoragePort for scope rollback, migration cutover guards, and fail-closed deletion', async () => {
     const drive9Files = new Map<string, { content: string; revision: number; mtime: number }>();
-    let corruptHeadSize = false;
+    let corruptTargetContent = false;
 
     const jsonResp = (status: number, body: unknown, headers?: Record<string, string>) =>
       new Response(JSON.stringify(body), {
@@ -1393,9 +1393,7 @@ describe('MemoryRepoService', () => {
         return new Response(null, {
           status: 200,
           headers: {
-            'Content-Length': String(
-              corruptHeadSize ? 9999 : Buffer.byteLength(file.content, 'utf8')
-            ),
+            'Content-Length': String(Buffer.byteLength(file.content, 'utf8')),
             'X-Dat9-IsDir': 'false',
             'X-Dat9-Mtime': String(file.mtime),
             'X-Dat9-Revision': String(file.revision),
@@ -1431,7 +1429,14 @@ describe('MemoryRepoService', () => {
       if (method === 'GET') {
         const file = drive9Files.get(absPath);
         if (!file) return jsonResp(404, { error: 'not found' });
-        return new Response(file.content, { status: 200 });
+        const body =
+          corruptTargetContent && absPath.startsWith('/memories/')
+            ? `${file.content}!corrupt`
+            : file.content;
+        return new Response(body, {
+          status: 200,
+          headers: { 'X-Dat9-Revision': String(file.revision), 'X-Dat9-Mtime': String(file.mtime) },
+        });
       }
       if (method === 'PUT') {
         const body = String(init?.body ?? '');
@@ -1597,12 +1602,12 @@ describe('MemoryRepoService', () => {
     await fs.mkdir(path.join(localDir, '.history', 'commits'), { recursive: true });
     await fs.writeFile(path.join(localDir, '.history', 'commits', 'c1.json'), '{"snap":1}');
 
-    corruptHeadSize = true;
+    corruptTargetContent = true;
     await expectMemoryErrorCode(
       service.migrateStorage(localDoc.id, 'cloud', OWNER_USER_ID),
       'unavailable'
     );
-    corruptHeadSize = false;
+    corruptTargetContent = false;
 
     // Gate first cloud write to test (a) activeControlOps blocking writeFile + updateRepo, and
     // (b) stale Flock revision rejection at cutover.
@@ -1613,18 +1618,29 @@ describe('MemoryRepoService', () => {
       cloudPort.openRepo = (ref) => {
         const backend = origOpen(ref);
         if (ref.memoryId !== localDoc.id) return backend;
+        const gateOnce = async () => {
+          if (!gatedOnce) {
+            gatedOnce = true;
+            resolve();
+            await new Promise<void>((done) => {
+              releaseWrite = done;
+            });
+          }
+        };
         return {
           ...backend,
           async write(p, c, opts, sig) {
-            if (!gatedOnce) {
-              gatedOnce = true;
-              resolve();
-              await new Promise<void>((done) => {
-                releaseWrite = done;
-              });
-            }
+            await gateOnce();
             return await backend.write(p, c, opts, sig);
           },
+          ...(backend.writeBatch
+            ? {
+                async writeBatch(items, opts, sig) {
+                  await gateOnce();
+                  return await backend.writeBatch!(items, opts, sig);
+                },
+              }
+            : {}),
         };
       };
     });

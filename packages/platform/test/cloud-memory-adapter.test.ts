@@ -25,10 +25,13 @@ function createInMemoryCloudFsHarness() {
   const abortedUploads: string[] = [];
   const tokenRequests: Array<Record<string, unknown>> = [];
   const presignedAuthHeaders: Array<string | null> = [];
+  const proxyRequests: Array<{ readonly method: string; readonly suffix: string }> = [];
   let uploadSeq = 0;
 
   const knobs = {
     endpointOverride: 'https://aws-us-east-1.drive9.ai',
+    provisioned: false,
+    includeGetRevision: false,
     omitHeadRevision: false,
     return202OnInlinePut: false,
     failPresignedPutStatus: 0,
@@ -36,7 +39,11 @@ function createInMemoryCloudFsHarness() {
     failCompleteStatus: 0,
     failHistoryRename: false,
     failRollbackRename: false,
-    mutateOnceDuringGet: null as { path: string; nextContent: string } | null,
+    mutateOnceDuringGet: null as {
+      path: string;
+      nextContent: string;
+      skipFirst?: number;
+    } | null,
   };
 
   const jsonResp = (status: number, body: unknown, headers?: Record<string, string>) =>
@@ -83,14 +90,17 @@ function createInMemoryCloudFsHarness() {
     if (url.pathname.endsWith('/cloudfs/status')) {
       return jsonResp(200, {
         available: true,
-        provisioned: true,
+        provisioned: knobs.provisioned,
         region: 'aws-us-east-1',
-        endpoint: knobs.endpointOverride,
+        ...(knobs.provisioned ? { endpoint: knobs.endpointOverride } : {}),
       });
     }
     if (url.pathname.endsWith('/cloudfs/token')) {
       const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       tokenRequests.push(payload);
+      if (payload.provision === true) {
+        knobs.provisioned = true;
+      }
       return jsonResp(200, {
         region: 'aws-us-east-1',
         endpoint: knobs.endpointOverride,
@@ -103,6 +113,7 @@ function createInMemoryCloudFsHarness() {
     const proxyIdx = url.pathname.indexOf('/cloudfs/proxy');
     if (proxyIdx === -1) return jsonResp(404, { error: 'not found' });
     const suffix = url.pathname.slice(proxyIdx + '/cloudfs/proxy'.length);
+    proxyRequests.push({ method, suffix });
 
     if (method === 'POST' && suffix === '/v2/uploads/initiate') {
       const body = JSON.parse(String(init?.body ?? '{}')) as {
@@ -259,15 +270,25 @@ function createInMemoryCloudFsHarness() {
       const file = files.get(absPath);
       if (!file) return jsonResp(404, { error: 'not found' });
       const body = file.content;
+      const responseRev = file.revision;
       if (knobs.mutateOnceDuringGet && knobs.mutateOnceDuringGet.path === absPath) {
-        files.set(absPath, {
-          content: knobs.mutateOnceDuringGet.nextContent,
-          revision: file.revision + 1,
-          mtime: file.mtime + 1,
-        });
-        knobs.mutateOnceDuringGet = null;
+        if ((knobs.mutateOnceDuringGet.skipFirst ?? 0) > 0) {
+          knobs.mutateOnceDuringGet.skipFirst = (knobs.mutateOnceDuringGet.skipFirst ?? 1) - 1;
+        } else {
+          files.set(absPath, {
+            content: knobs.mutateOnceDuringGet.nextContent,
+            revision: file.revision + 1,
+            mtime: file.mtime + 1,
+          });
+          knobs.mutateOnceDuringGet = null;
+        }
       }
-      return new Response(body, { status: 200, headers: { 'Content-Type': 'text/plain' } });
+      const headers: Record<string, string> = { 'Content-Type': 'text/plain' };
+      if (knobs.includeGetRevision) {
+        headers['X-Dat9-Revision'] = String(responseRev);
+        headers['X-Dat9-Mtime'] = String(file.mtime);
+      }
+      return new Response(body, { status: 200, headers });
     }
 
     if (method === 'PUT') {
@@ -335,7 +356,7 @@ function createInMemoryCloudFsHarness() {
     sleep: async () => {},
   });
 
-  return { port, files, knobs, abortedUploads, tokenRequests, presignedAuthHeaders };
+  return { port, files, knobs, abortedUploads, tokenRequests, presignedAuthHeaders, proxyRequests };
 }
 
 describe('createCloudFsMemoryStoragePort', () => {
@@ -353,6 +374,7 @@ describe('createCloudFsMemoryStoragePort', () => {
       code: 'unavailable',
     });
 
+    h.knobs.provisioned = false;
     h.knobs.endpointOverride = 'https://aws-us-east-1.drive9.ai';
     const status = await h.port.ensureProvisioned(WORKSPACE_ID);
     expect(status).toEqual({
@@ -366,6 +388,10 @@ describe('createCloudFsMemoryStoragePort', () => {
       prefix: '/memories/shared',
       access: 'read',
     });
+    // Subsequent ensureProvisioned short-circuits via GET /status without minting another token.
+    const tokenCountAfterProvision = h.tokenRequests.length;
+    await expect(h.port.ensureProvisioned(WORKSPACE_ID)).resolves.toEqual(status);
+    expect(h.tokenRequests.length).toBe(tokenCountAfterProvision);
   });
 
   it('guards HEAD -> GET -> HEAD read consistency, concurrent HEAD.json snapshots, delete(expectedRevision: 0), and single-file revert size ceiling', async () => {
@@ -380,10 +406,11 @@ describe('createCloudFsMemoryStoragePort', () => {
     await backend.write('MEMORY.md', '# Index\n');
     await backend.write('SOUL.md', '# v1\n');
 
-    // Concurrent write between GET and second HEAD triggers retry and returns matching (content, rev).
+    // Concurrent write inside the fallback HEAD -> GET -> HEAD bracket triggers retry and returns matching (content, rev).
     h.knobs.mutateOnceDuringGet = {
       path: `/memories/private/${OWNER_USER_ID}/bot-mem/SOUL.md`,
       nextContent: '# v2-raced\n',
+      skipFirst: 1,
     };
     const read = await backend.read('SOUL.md');
     expect(read.content).toBe('# v2-raced\n');
@@ -492,5 +519,75 @@ describe('createCloudFsMemoryStoragePort', () => {
         err.message.includes('history move unavailable') &&
         err.message.includes('rollback failed')
     );
+  });
+
+  it('uses 1-RTT GET-first reads, 1-RTT inline HEAD.json history (with fallback beyond 30), single-snapshot writeBatch, and blob-reusing move', async () => {
+    const h = createInMemoryCloudFsHarness();
+    h.knobs.includeGetRevision = true;
+    const backend = h.port.openRepo({
+      workspaceId: WORKSPACE_ID,
+      memoryId: 'fast-mem',
+      ownerUserId: OWNER_USER_ID,
+      scope: 'private',
+    });
+
+    // 1. writeBatch writes 3 files (2 with identical content -> 1 deduplicated blob) in a single snapshot.
+    const batchResults = await backend.writeBatch!(
+      [
+        { path: 'MEMORY.md', content: '# Index\n' },
+        { path: 'a.md', content: 'shared-body\n' },
+        { path: 'b.md', content: 'shared-body\n' },
+      ],
+      { snapshotMessage: 'Initialize fast repo' }
+    );
+    expect(batchResults).toHaveLength(3);
+    const blobKeys = [...h.files.keys()].filter((k) => k.includes('/blobs/'));
+    expect(blobKeys).toHaveLength(2);
+
+    // 2. GET-first read takes exactly 1 GET and 0 HEAD requests when GET carries X-Dat9-Revision.
+    h.proxyRequests.length = 0;
+    const fastRead = await backend.read('a.md');
+    expect(fastRead.content).toBe('shared-body\n');
+    expect(fastRead.revision).toBe(1);
+    expect(h.proxyRequests).toEqual([
+      { method: 'GET', suffix: `/v1/fs/memories/private/${OWNER_USER_ID}/fast-mem/a.md` },
+    ]);
+
+    // 3. listHistory serves from HEAD.json inline recentCommits in 1 RTT (0 commit-file GETs).
+    h.proxyRequests.length = 0;
+    const history = await backend.listHistory({ limit: 10 });
+    expect(history).toHaveLength(1);
+    expect(history[0]!.message).toBe('Initialize fast repo');
+    expect(h.proxyRequests).toEqual([
+      { method: 'GET', suffix: `/v1/fs/_history/memories/private/${OWNER_USER_ID}/fast-mem/HEAD.json` },
+    ]);
+
+    // 4. move() reuses existing blob hash from HEAD.json without re-downloading or re-uploading content.
+    h.proxyRequests.length = 0;
+    await backend.move('b.md', 'b-moved.md');
+    expect(
+      h.proxyRequests.some((req) => req.method === 'GET' && req.suffix.endsWith('/b-moved.md'))
+    ).toBe(false);
+    expect(
+      h.proxyRequests.some((req) => req.method === 'PUT' && req.suffix.includes('/blobs/'))
+    ).toBe(false);
+
+    // 5. History depth > 30 still resolves seamlessly by walking commit files past the inline window.
+    for (let i = 0; i < 31; i += 1) {
+      await backend.write('counter.md', `v${i}\n`);
+    }
+    const deepHistory = await backend.listHistory({ limit: 35 });
+    expect(deepHistory).toHaveLength(33);
+    expect(deepHistory.at(-1)!.message).toBe('Initialize fast repo');
+
+    // 6. O(1) direct revertCommit restores the oldest commit directly without walking the chain.
+    const oldestSha = deepHistory.at(-1)!.sha;
+    h.proxyRequests.length = 0;
+    await backend.revertCommit(oldestSha);
+    const commitGets = h.proxyRequests.filter(
+      (req) => req.method === 'GET' && req.suffix.includes('/commits/')
+    );
+    expect(commitGets).toHaveLength(1);
+    expect((await backend.read('b.md')).content).toBe('shared-body\n');
   });
 });

@@ -5,6 +5,7 @@ import type {
   E2eeContentToken,
   E2eeMailboxRequests,
   E2eeMailboxReplies,
+  MemoryStorageBatchWriteItem,
   MemoryStorageCommit,
   MemoryStorageDeleteOptions,
   MemoryStorageEntry,
@@ -437,6 +438,15 @@ export interface CloudMemoryRepoBackend {
     options?: MemoryStorageWriteOptions,
     signal?: AbortSignal
   ): Promise<MemoryStorageWriteResult>;
+  /**
+   * Optional batched replace-write that uploads multiple files concurrently and records a single
+   * consolidated snapshot (used by repository initialization and Local <-> Cloud migration).
+   */
+  writeBatch?(
+    files: readonly MemoryStorageBatchWriteItem[],
+    options?: { readonly snapshotMessage?: string },
+    signal?: AbortSignal
+  ): Promise<readonly MemoryStorageWriteResult[]>;
   move(
     fromPath: string,
     toPath: string,

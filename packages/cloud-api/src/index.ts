@@ -88,6 +88,7 @@ export type * from './e2ee-machine-sharing';
 export type * from './cloud-machines';
 export {
   CLOUDFS_API_PREFIX,
+  CloudFsHistoryCommitSummarySchema,
   CloudFsHistoryHeadDocSchema,
   CloudFsSnapshotCommitDocSchema,
   CloudFsStatusResponseSchema,

@@ -50,12 +50,14 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
   compositions keep `memoryStorage` / `cloudMemory` strictly `null`; never mint
   workspace-root write tokens or probe cloud reachability on local startup.
 - `createCloudFsMemoryStoragePort` routes all Memory operations through the
-  workspace CloudFS proxy (`/api/workspaces/:id/cloudfs/proxy/*`), rejects
-  non-HTTPS remote origins and `https://api.drive9.ai`, pairs revisions with
-  bodies via `HEAD -> GET -> HEAD`, uploads payloads `>= inlineThresholdBytes`
-  (and `202 Accepted` fallbacks) via `/v2/uploads/*` without sending Lody auth
-  to presigned S3 URLs, orders snapshots through CAS on `HEAD.json`, and
-  surfaces rollback errors rather than swallowing them.
+  workspace CloudFS proxy (`/api/workspaces/:id/cloudfs/proxy/*`) via
+  `drive9-proxy-client.ts`, rejects non-HTTPS remote origins and
+  `https://api.drive9.ai`, pairs revisions with bodies via `GET`-first reads
+  (falling back to `HEAD -> GET -> HEAD` when GET omits `X-Dat9-Revision`),
+  uploads payloads `>= inlineThresholdBytes` (and `202 Accepted` fallbacks) via
+  `/v2/uploads/*` without sending Lody auth to presigned S3 URLs, orders
+  snapshots through CAS on `HEAD.json` (inlining recent commit summaries for
+  1-RTT history), and surfaces rollback errors rather than swallowing them.
 - `executeMemoryContentAction` enforces `isMemoryRepoAccessibleToUser`,
   `MEMORY.md` protection, and `MEMORY_FILE_MAX_BYTES` across both CLI and UI.
 

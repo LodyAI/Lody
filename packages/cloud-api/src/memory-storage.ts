@@ -33,6 +33,13 @@ export type MemoryStorageWriteOptions = {
   description?: string;
 };
 
+export type MemoryStorageBatchWriteItem = {
+  readonly path: string;
+  readonly content: string;
+  readonly tags?: readonly string[];
+  readonly description?: string;
+};
+
 export type MemoryStorageMoveOptions = {
   overwrite?: boolean;
   expectedRevision?: number;
@@ -239,8 +246,7 @@ export const CloudFsWirePresignBatchResponseSchema = z.object({
   parts: z.array(CloudFsWirePresignedPartSchema).default([]),
 });
 
-export const CloudFsSnapshotCommitDocSchema = z.object({
-  v: z.literal(1),
+export const CloudFsHistoryCommitSummarySchema = z.object({
   sha: z.string().regex(MEMORY_REPO_COMMIT_ID_PATTERN),
   parentSha: z.string().regex(MEMORY_REPO_COMMIT_ID_PATTERN).optional(),
   shortSha: z.string().min(1).max(24),
@@ -249,6 +255,11 @@ export const CloudFsSnapshotCommitDocSchema = z.object({
   authorEmail: z.string(),
   timestamp: z.string(),
   touchedPaths: z.array(z.string()).default([]),
+});
+export type CloudFsHistoryCommitSummary = z.infer<typeof CloudFsHistoryCommitSummarySchema>;
+
+export const CloudFsSnapshotCommitDocSchema = CloudFsHistoryCommitSummarySchema.extend({
+  v: z.literal(1),
   tree: z.record(z.string(), z.string()).default({}),
 });
 export type CloudFsSnapshotCommitDoc = z.infer<typeof CloudFsSnapshotCommitDocSchema>;
@@ -257,5 +268,7 @@ export const CloudFsHistoryHeadDocSchema = z.object({
   v: z.literal(1),
   headSha: z.string().regex(MEMORY_REPO_COMMIT_ID_PATTERN),
   tree: z.record(z.string(), z.string()).default({}),
+  /** Most recent commit summaries inlined newest-first so `listHistory` resolves in 1 RTT. */
+  recentCommits: z.array(CloudFsHistoryCommitSummarySchema).default([]),
 });
 export type CloudFsHistoryHeadDoc = z.infer<typeof CloudFsHistoryHeadDocSchema>;

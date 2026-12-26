@@ -80,6 +80,47 @@ export type UpdateMemoryRepoInput = Omit<
 const DEFAULT_SEARCH_ALL_LIMIT = 30;
 const MAX_SEARCH_ALL_LIMIT = 100;
 const SCOPE_ROLLBACK_TIMEOUT_MS = 15_000;
+const MIGRATION_IO_CONCURRENCY = 4;
+
+async function runBounded<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+  signal?: AbortSignal
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const out = new Array<R>(items.length);
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let nextIndex = 0;
+  let firstError: unknown = null;
+  let hasError = false;
+
+  const runWorker = async () => {
+    while (!hasError) {
+      if (signal?.aborted) {
+        hasError = true;
+        firstError = new MemoryRepoError('unavailable', 'Memory operation aborted');
+        return;
+      }
+      const index = nextIndex;
+      if (index >= items.length) return;
+      nextIndex += 1;
+      try {
+        out[index] = await worker(items[index]!);
+      } catch (error) {
+        if (!hasError) {
+          hasError = true;
+          firstError = error;
+        }
+        return;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  if (hasError) throw firstError;
+  return out;
+}
 
 function compareCodeUnits(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
@@ -271,8 +312,20 @@ export class MemoryRepoService {
         [MEMORY_INDEX_FILE, indexContent],
         ...extraFiles.entries(),
       ];
-      for (const [relPath, content] of starterFiles) {
-        await this.runBackendOp(() => backend.write(relPath, content, { mode: 'replace' }, signal));
+      if (backend.writeBatch) {
+        await this.runBackendOp(() =>
+          backend.writeBatch!(
+            starterFiles.map(([relPath, content]) => ({ path: relPath, content })),
+            { snapshotMessage: 'Initialize memory repository' },
+            signal
+          )
+        );
+      } else {
+        for (const [relPath, content] of starterFiles) {
+          await this.runBackendOp(() =>
+            backend.write(relPath, content, { mode: 'replace' }, signal)
+          );
+        }
       }
     } else {
       const backend = this.openLocalBackend(doc.id);
@@ -693,28 +746,25 @@ export class MemoryRepoService {
         );
       }
 
-      const filesToCopy: Array<{
-        readonly path: string;
-        readonly content: string;
-        readonly sizeBytes: number;
-        readonly sha256: string;
-        readonly revision: number;
-        readonly tags?: readonly string[];
-        readonly description?: string;
-      }> = [];
-      for (const relPath of sourcePathSet) {
-        assertNotAborted(signal, 'Memory storage migration aborted');
-        const file = await this.runBackendOp(() => source.read(relPath, signal));
-        filesToCopy.push({
-          path: relPath,
-          content: file.content,
-          sizeBytes: Buffer.byteLength(file.content, 'utf8'),
-          sha256: file.sha256 ?? createHash('sha256').update(file.content, 'utf8').digest('hex'),
-          revision: file.revision,
-          ...(file.tags ? { tags: file.tags } : {}),
-          ...(file.description !== undefined ? { description: file.description } : {}),
-        });
-      }
+      const sourcePathsList = [...sourcePathSet];
+      const filesToCopy = await runBounded(
+        sourcePathsList,
+        MIGRATION_IO_CONCURRENCY,
+        async (relPath) => {
+          assertNotAborted(signal, 'Memory storage migration aborted');
+          const file = await this.runBackendOp(() => source.read(relPath, signal));
+          return {
+            path: relPath,
+            content: file.content,
+            sizeBytes: Buffer.byteLength(file.content, 'utf8'),
+            sha256: file.sha256 ?? createHash('sha256').update(file.content, 'utf8').digest('hex'),
+            revision: file.revision,
+            ...(file.tags ? { tags: file.tags } : {}),
+            ...(file.description !== undefined ? { description: file.description } : {}),
+          };
+        },
+        signal
+      );
 
       let destination: MemoryRepoBackend;
       if (targetKind === 'cloud') {
@@ -730,80 +780,112 @@ export class MemoryRepoService {
         destination = localDestination;
       }
 
-      for (const file of filesToCopy) {
-        assertNotAborted(signal, 'Memory storage migration aborted');
+      if (destination.writeBatch) {
         await this.runBackendOp(() =>
-          destination.write(
-            file.path,
-            file.content,
-            {
-              mode: 'replace',
+          destination.writeBatch!(
+            filesToCopy.map((file) => ({
+              path: file.path,
+              content: file.content,
               ...(file.tags ? { tags: file.tags } : {}),
               ...(file.description !== undefined ? { description: file.description } : {}),
+            })),
+            {
+              snapshotMessage:
+                targetKind === 'cloud'
+                  ? 'Migrate memory repository to cloud'
+                  : 'Migrate memory repository to local',
             },
             signal
           )
         );
+      } else {
+        for (const file of filesToCopy) {
+          assertNotAborted(signal, 'Memory storage migration aborted');
+          await this.runBackendOp(() =>
+            destination.write(
+              file.path,
+              file.content,
+              {
+                mode: 'replace',
+                ...(file.tags ? { tags: file.tags } : {}),
+                ...(file.description !== undefined ? { description: file.description } : {}),
+              },
+              signal
+            )
+          );
+        }
       }
 
-      // Confirm source did not change while migrating before cutting over Flock.
-      const sourcePathsAfter = await this.listValidatedContentPaths(source, signal);
+      // Confirm source did not change while migrating and destination matches source exactly.
+      const [sourcePathsAfter, dstPathsAfter] = await Promise.all([
+        this.listValidatedContentPaths(source, signal),
+        this.listValidatedContentPaths(destination, signal),
+      ]);
       if (
         sourcePathsAfter.size !== sourcePathSet.size ||
-        [...sourcePathSet].some((p) => !sourcePathsAfter.has(p))
+        sourcePathsList.some((p) => !sourcePathsAfter.has(p))
       ) {
         throw new MemoryRepoError(
           'conflict',
           'Source memory repository changed during migration; retry'
         );
       }
-      for (const file of filesToCopy) {
-        assertNotAborted(signal, 'Memory storage migration aborted');
-        const srcStat = await this.runBackendOp(() => source.stat(file.path, signal));
-        if (
-          !srcStat ||
-          srcStat.kind !== 'file' ||
-          srcStat.sizeBytes !== file.sizeBytes ||
-          srcStat.revision !== file.revision ||
-          (srcStat.sha256 !== undefined && srcStat.sha256 !== file.sha256)
-        ) {
-          throw new MemoryRepoError(
-            'conflict',
-            `Source file ${file.path} changed during migration; retry`
-          );
-        }
-      }
-
-      // Confirm destination file set and every file's size & content SHA-256 match source.
-      const dstPathsAfter = await this.listValidatedContentPaths(destination, signal);
       if (
         dstPathsAfter.size !== sourcePathSet.size ||
-        [...sourcePathSet].some((p) => !dstPathsAfter.has(p))
+        sourcePathsList.some((p) => !dstPathsAfter.has(p))
       ) {
         throw new MemoryRepoError(
           'conflict',
           'Destination file set does not match source after migration'
         );
       }
-      for (const file of filesToCopy) {
-        assertNotAborted(signal, 'Memory storage migration aborted');
-        const dstStat = await this.runBackendOp(() => destination.stat(file.path, signal));
-        if (!dstStat || dstStat.kind !== 'file' || dstStat.sizeBytes !== file.sizeBytes) {
-          throw new MemoryRepoError(
-            'unavailable',
-            `Migration verification failed for ${file.path}: expected ${file.sizeBytes} bytes`
-          );
-        }
-        const dstSha =
-          dstStat.sha256 ??
-          (await this.runBackendOp(() => destination.read(file.path, signal))).sha256;
-        if (dstSha !== file.sha256) {
-          throw new MemoryRepoError(
-            'unavailable',
-            `Migration checksum verification failed for ${file.path}`
-          );
-        }
-      }
+
+      await Promise.all([
+        runBounded(
+          filesToCopy,
+          MIGRATION_IO_CONCURRENCY,
+          async (file) => {
+            assertNotAborted(signal, 'Memory storage migration aborted');
+            const srcStat = await this.runBackendOp(() => source.stat(file.path, signal));
+            if (
+              !srcStat ||
+              srcStat.kind !== 'file' ||
+              srcStat.sizeBytes !== file.sizeBytes ||
+              srcStat.revision !== file.revision ||
+              (srcStat.sha256 !== undefined && srcStat.sha256 !== file.sha256)
+            ) {
+              throw new MemoryRepoError(
+                'conflict',
+                `Source file ${file.path} changed during migration; retry`
+              );
+            }
+          },
+          signal
+        ),
+        runBounded(
+          filesToCopy,
+          MIGRATION_IO_CONCURRENCY,
+          async (file) => {
+            assertNotAborted(signal, 'Memory storage migration aborted');
+            const dstRead = await this.runBackendOp(() => destination.read(file.path, signal));
+            if (dstRead.sizeBytes !== file.sizeBytes) {
+              throw new MemoryRepoError(
+                'unavailable',
+                `Migration verification failed for ${file.path}: expected ${file.sizeBytes} bytes`
+              );
+            }
+            const dstSha =
+              dstRead.sha256 ?? createHash('sha256').update(dstRead.content, 'utf8').digest('hex');
+            if (dstSha !== file.sha256) {
+              throw new MemoryRepoError(
+                'unavailable',
+                `Migration checksum verification failed for ${file.path}`
+              );
+            }
+          },
+          signal
+        ),
+      ]);
 
       const updatedDoc = await this.withFlockStrict((flock) => {
         const latest = readOwnedDocOrThrow(flock, doc.id, requesterUserId, 'migrate');
