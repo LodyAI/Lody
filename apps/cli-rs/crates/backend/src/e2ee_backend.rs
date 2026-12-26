@@ -1990,6 +1990,7 @@ fn classify_e2ee_code(code: &str) -> Option<BackendError> {
     if matches!(
         code,
         "e2ee_device_revoked"
+            | "e2ee_device_unauthorized"
             | "e2ee_member_removed"
             | "e2ee_unauthorized"
             | "e2ee_account_mismatch"
@@ -2055,5 +2056,20 @@ fn classify_http_status(
         _ => BackendError::Network(format!(
             "{path} HTTP {status} (retry_after_ms={retry_after_ms:?}): {bounded}"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e2ee_device_unauthorized_classifies_as_unauthorized() {
+        assert_eq!(
+            classify_e2ee_code("e2ee_device_unauthorized"),
+            Some(BackendError::Unauthorized(
+                "e2ee_device_unauthorized".to_string()
+            ))
+        );
     }
 }
