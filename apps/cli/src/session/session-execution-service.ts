@@ -107,6 +107,7 @@ import { InboxExecutionRejected } from '@/orchestration/inbox/admission-failure'
 import {
   batchHistoryMembers,
   batchPreview,
+  InboxAdmissionRejected,
   type InboxBatch,
   type InboxInput,
   type InboxScope,
@@ -158,6 +159,7 @@ import {
   getSessionRoomId,
   hasBuiltinRuntimeOverrideValues,
   hasEmptyModelSelectOption,
+  hasPendingUserTurnActivation,
   isEmptyAcpCapabilityCatalog,
   hasManagedAccountProfile,
   hasRecentResumeNotice,
@@ -254,6 +256,7 @@ import type { MachineAccessVerification } from './session-access-retry';
 import { createSessionBackend, getSteerOperationId, type SessionBackend } from './session-backend';
 import {
   interruptedTurnContinuationId,
+  isInterruptedTurnContinuationId,
   isTurnInterruptedByProcessEnd,
   planInterruptedTurnContinuation,
 } from './interrupted-turn-continuation';
@@ -1455,6 +1458,7 @@ export class SessionExecutionService {
     userId: string;
     config: SessionTurnInputConfig;
   }): Promise<void> {
+    if (isInterruptedTurnContinuationId(args.inputId)) return;
     if (this.operationInbox) {
       const doc = await this.deps.workspaceDocument.getOrCreateSessionDoc(args.sessionId);
       const meta = await doc.getMetaState();
@@ -1491,6 +1495,65 @@ export class SessionExecutionService {
 
   isInboxInputCanceled(sessionId: SessionId, inputId: string): boolean {
     return this.operationInbox?.inputCanceled(this.deps.workspaceId, sessionId, inputId) ?? false;
+  }
+  isInboxPaused(sessionId: SessionId): boolean {
+    return this.operationInbox?.isPaused(this.deps.workspaceId, sessionId) ?? false;
+  }
+  private resolveInboxInputKind(
+    sessionId: SessionId,
+    userId: string,
+    inputId: string
+  ): 'human' | 'task' | 'automation' {
+    if (isInterruptedTurnContinuationId(inputId)) return 'automation';
+    return (
+      this.operationInbox?.inputKind(
+        { workspaceId: this.deps.workspaceId, sessionId, userId },
+        inputId
+      ) ?? 'task'
+    );
+  }
+  private async readLiveRoomMeta(roomId: string): Promise<SessionMeta | undefined> {
+    const raw = await this.deps.workspaceDocument.repo.getDocMeta(roomId);
+    return raw && !isLoroRepoDocDeleted(raw) ? (raw.meta as SessionMeta | undefined) : undefined;
+  }
+  private async cancelBlockedContinuationTurn(
+    sessionId: SessionId,
+    sessionDoc: SessionDocument,
+    turnId: string,
+    holdingLease = false,
+    assistantTurnId?: string
+  ): Promise<boolean> {
+    const release = holdingLease ? () => {} : this.tryAcquireSessionRewriteConflictLease(sessionId);
+    if (!release) {
+      const state = this.getOrCreateDeferredContinuation(sessionId);
+      const existing = state.blocked.get(turnId) ?? new Set<string>();
+      if (assistantTurnId) existing.add(assistantTurnId);
+      state.blocked.set(turnId, existing);
+      return false;
+    }
+    try {
+      this.deferredContinuations.get(sessionId)?.blocked.delete(turnId);
+      const read = await (await createSessionBackend(sessionDoc)).readTurn(turnId);
+      if (read.state === 'ready' && read.turn.role === 'user') {
+        if (['pending', 'seen', 'prepared', 'pending_apply'].includes(read.turn.status ?? ''))
+          await this.setTerminalUserTurnStatus(sessionId, sessionDoc, turnId, 'canceled');
+        else if (read.turn.status !== 'canceled') return true;
+      }
+      if (this.liveTurnId(sessionId) != null) return true;
+      const meta = await this.getSessionMeta(sessionId);
+      if (meta?.processingUserMsgId === turnId || meta?.latestUserMsgId === turnId) {
+        await this.upsertSessionMeta(sessionId, {
+          ...(meta.latestUserMsgId === undefined || meta.latestUserMsgId === turnId
+            ? { lastHandledUserMsgId: turnId }
+            : {}),
+          ...(meta.processingUserMsgId === turnId ? { processingUserMsgId: undefined } : {}),
+        });
+      }
+      return true;
+    } finally {
+      release();
+      this.resolveDeferredContinuationIfIdle(sessionId);
+    }
   }
   /** True once the input finished or was canceled; begin never admits it again. */
   isInboxInputEnded(sessionId: SessionId, inputId: string): boolean {
@@ -1600,6 +1663,17 @@ export class SessionExecutionService {
   private readonly rewriteBarrierSessions = new Set<SessionId>();
   private readonly childAdmissions = new Map<SessionId, number>();
   private readonly rewriteConflictLeaseSessions = new Set<SessionId>();
+  private readonly deferredContinuations = new Map<
+    SessionId,
+    {
+      interrupted: Set<string>;
+      blocked: Map<string, Set<string>>;
+      draining: boolean;
+      active: number;
+      promise: Promise<void>;
+      resolve: () => void;
+    }
+  >();
   /** At most one goal action waits per session; a newer action replaces it. */
   private readonly pendingGoalTurnBySession = new Map<SessionId, SessionGoalTurnRequest>();
   private readonly goalTurnWaiterSessions = new Set<SessionId>();
@@ -2065,6 +2139,7 @@ export class SessionExecutionService {
       }
       released = true;
       this.rewriteBarrierSessions.delete(sessionId);
+      this.scheduleDeferredContinuationDrain(sessionId);
     };
   }
 
@@ -2085,7 +2160,87 @@ export class SessionExecutionService {
       if (released) return;
       released = true;
       this.rewriteConflictLeaseSessions.delete(sessionId);
+      this.scheduleDeferredContinuationDrain(sessionId);
     };
+  }
+
+  waitForDeferredContinuationWork(sessionId: SessionId): Promise<void> | undefined {
+    const state = this.deferredContinuations.get(sessionId);
+    return state && (state.active > 0 || state.interrupted.size > 0 || state.blocked.size > 0)
+      ? state.promise
+      : undefined;
+  }
+
+  private getOrCreateDeferredContinuation(sessionId: SessionId) {
+    let state = this.deferredContinuations.get(sessionId);
+    if (!state) {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => (resolve = r));
+      state = {
+        interrupted: new Set(),
+        blocked: new Map(),
+        draining: false,
+        active: 0,
+        promise,
+        resolve,
+      };
+      this.deferredContinuations.set(sessionId, state);
+    }
+    return state;
+  }
+
+  private resolveDeferredContinuationIfIdle(sessionId: SessionId): void {
+    const s = this.deferredContinuations.get(sessionId);
+    if (!s || s.active > 0 || s.interrupted.size > 0 || s.blocked.size > 0) return;
+    this.deferredContinuations.delete(sessionId);
+    s.resolve();
+  }
+
+  private scheduleDeferredContinuationDrain(sessionId: SessionId): void {
+    const s = this.deferredContinuations.get(sessionId);
+    if (!s || s.draining || (!s.interrupted.size && !s.blocked.size)) return;
+    s.draining = true;
+    void this.ownBookkeeping(
+      sessionId,
+      Promise.resolve().then(() => {
+        s.draining = false;
+        return this.drainDeferredContinuationWork(sessionId);
+      })
+    );
+  }
+
+  private async drainDeferredContinuationWork(sessionId: SessionId): Promise<void> {
+    const state = this.deferredContinuations.get(sessionId);
+    if (
+      !state ||
+      this.rewriteBarrierSessions.has(sessionId) ||
+      this.rewriteConflictLeaseSessions.has(sessionId)
+    )
+      return;
+    state.active += 1;
+    let woke = false;
+    try {
+      const doc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
+      for (const userTurnId of [...state.interrupted]) {
+        await this.continueInterruptedTurn(sessionId, doc, userTurnId, true);
+        if (state.interrupted.has(userTurnId)) return;
+        await this.closeDeadAssistantTurn(sessionId, { requireSettledUserTurn: true });
+        woke = true;
+      }
+      for (const [turnId, assistantTurnIds] of [...state.blocked.entries()]) {
+        if (!(await this.cancelBlockedContinuationTurn(sessionId, doc, turnId))) return;
+        for (const assistantTurnId of assistantTurnIds)
+          await this.closeDeadAssistantTurn(sessionId, {
+            turnId: assistantTurnId,
+            requireSettledUserTurn: true,
+          });
+        woke = true;
+      }
+    } finally {
+      state.active -= 1;
+      this.resolveDeferredContinuationIfIdle(sessionId);
+    }
+    if (woke) this.onInboxReleased?.(sessionId);
   }
 
   async waitForTurnRelease(sessionId: SessionId, turnId: string): Promise<void> {
@@ -2840,15 +2995,7 @@ export class SessionExecutionService {
             ...runtime.inboxOwner?.input,
             userId: options.userId,
             inputId: options.userTurnId,
-            kind:
-              this.operationInbox?.inputKind(
-                {
-                  workspaceId: this.deps.workspaceId,
-                  sessionId: options.sessionId,
-                  userId: options.userId,
-                },
-                options.userTurnId
-              ) ?? 'task',
+            kind: this.resolveInboxInputKind(options.sessionId, options.userId, options.userTurnId),
             config: effectiveSteerInputConfig,
           };
           try {
@@ -4685,36 +4832,208 @@ export class SessionExecutionService {
   async continueInterruptedTurn(
     sessionId: SessionId,
     sessionDoc: SessionDocument,
-    userTurnId: string
+    userTurnId: string,
+    settledAfterDeferral = false
   ): Promise<boolean> {
     // Encrypted starts run only signed input; Lody cannot sign for the requester.
     if (this.deps.encryptedExecution) return false;
-    const raw = await this.deps.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
-    const meta = raw?.meta as SessionMeta | undefined;
-    if (!isTurnInterruptedByProcessEnd(meta, this.deps.machineId, userTurnId)) return false;
-    const backend = await createSessionBackend(sessionDoc);
-    const [interrupted, existing, queue] = await Promise.all([
-      backend.readTurn(userTurnId),
-      backend.readTurn(interruptedTurnContinuationId(userTurnId)),
-      backend.getMessageQueue(),
-    ]);
-    const plan = planInterruptedTurnContinuation({
-      interruptedTurnId: userTurnId,
-      interruptedTurn: interrupted.state === 'ready' ? interrupted.turn : undefined,
-      meta: raw && !isLoroRepoDocDeleted(raw) ? meta : undefined,
-      queuedInputCount: queue.length,
-      continuationExists: existing.state !== 'missing',
-      timestamp: new Date(getServerNow()).toISOString(),
-    });
-    await this.markDispatchCancelled(sessionId, sessionDoc, userTurnId);
-    await sessionDoc.setStatus(SessionStatusFactory.idle());
-    this.deps.logger.info(
-      `[${sessionId}] Interrupted Turn ${userTurnId}: ${plan.kind === 'continue' ? 'continuing' : `not continued (${plan.reason})`}`
-    );
-    if (plan.kind === 'continue') {
-      await backend.appendUserTurn(plan.entry);
-      this.onInboxReleased?.(sessionId);
+    const roomId = getSessionRoomId(sessionId);
+    const repo = this.deps.workspaceDocument.repo;
+    if (
+      !settledAfterDeferral &&
+      !isTurnInterruptedByProcessEnd(
+        await this.readLiveRoomMeta(roomId),
+        this.deps.machineId,
+        userTurnId
+      )
+    )
+      return false;
+    const releaseConflict = this.tryAcquireSessionRewriteConflictLease(sessionId);
+    if (!releaseConflict) {
+      this.getOrCreateDeferredContinuation(sessionId).interrupted.add(userTurnId);
+      return true;
     }
+
+    const continuationId = interruptedTurnContinuationId(userTurnId);
+    const timestamp = new Date(getServerNow()).toISOString();
+    let published = false;
+    let skipReason: string | undefined;
+    let appendedEntryId: string | undefined;
+    let observedNewerLatestId: string | undefined;
+    const metaWatch =
+      typeof repo.watch === 'function'
+        ? repo.watch(
+            (event) => {
+              if (event.kind !== 'doc-metadata' || event.docId !== roomId) return;
+              const next = (event.patch as Partial<SessionMeta> | undefined)?.latestUserMsgId;
+              if (typeof next === 'string' && next !== userTurnId && next !== continuationId)
+                observedNewerLatestId = next;
+            },
+            { kinds: ['doc-metadata'] }
+          )
+        : undefined;
+    try {
+      this.deferredContinuations.get(sessionId)?.interrupted.delete(userTurnId);
+      const [meta, backend] = await Promise.all([
+        this.readLiveRoomMeta(roomId),
+        createSessionBackend(sessionDoc),
+      ]);
+      const interrupted = await backend.readTurn(userTurnId);
+      const interruptedTurn = interrupted.state === 'ready' ? interrupted.turn : undefined;
+      const isTerminalUser =
+        interruptedTurn?.role === 'user' &&
+        ['handled', 'failed', 'canceled', 'delivery_unknown'].includes(
+          interruptedTurn.status ?? ''
+        );
+      const settleInterruptedTurnRow = async () => {
+        if (interruptedTurn?.role === 'user' && !isTerminalUser)
+          await this.setTerminalUserTurnStatus(sessionId, sessionDoc, userTurnId, 'canceled');
+      };
+      if (!isTurnInterruptedByProcessEnd(meta, this.deps.machineId, userTurnId)) {
+        if (meta) await settleInterruptedTurnRow();
+        skipReason = 'newer-input';
+      } else {
+        const readTailNewerUserId = async () => {
+          const tailRows = backend.history.readLatestDirectoryPage
+            ? (await backend.history.readLatestDirectoryPage(8)).rows
+            : await backend
+                .readHistoryCount()
+                .then((n) => backend.readHistoryDirectory(Math.max(0, n - 8), n));
+          let afterContinuation = false;
+          let newer: string | undefined;
+          for (const row of tailRows) {
+            const s = row.scalars;
+            if (!s || s.role !== 'user') continue;
+            if (s.id === continuationId) afterContinuation = true;
+            else if (afterContinuation && s.id !== userTurnId) newer = s.id;
+          }
+          return newer;
+        };
+        const evaluatePlan = async (allowExisting = false, activated = false) => {
+          const [existing, queue, stopped, tailNewerId, cur] = await Promise.all([
+            allowExisting ? { state: 'missing' as const } : backend.readTurn(continuationId),
+            backend.getMessageQueue(),
+            isSessionCollaborationStopped(repo, sessionId),
+            allowExisting ? readTailNewerUserId() : Promise.resolve(undefined),
+            this.readLiveRoomMeta(roomId),
+          ]);
+          if (tailNewerId) observedNewerLatestId ??= tailNewerId;
+          if (
+            observedNewerLatestId ||
+            this.machineIdentityRestoreSealed ||
+            this.liveTurnId(sessionId) != null
+          )
+            return { kind: 'skip' as const, reason: 'newer-input' as const };
+          if (
+            cur?.latestUserMsgId &&
+            cur.latestUserMsgId !== userTurnId &&
+            cur.latestUserMsgId !== continuationId
+          ) {
+            observedNewerLatestId = cur.latestUserMsgId;
+            return { kind: 'skip' as const, reason: 'newer-input' as const };
+          }
+          if (cur && cur.machineId !== this.deps.machineId)
+            return { kind: 'skip' as const, reason: 'session-unavailable' as const };
+          const m =
+            activated && cur?.latestUserMsgId === continuationId
+              ? { ...cur, latestUserMsgId: userTurnId }
+              : cur;
+          if (
+            m &&
+            ((m.processingUserMsgId !== undefined && m.processingUserMsgId !== userTurnId) ||
+              (m.processingUserMsgId === undefined && hasPendingUserTurnActivation(m)))
+          )
+            return { kind: 'skip' as const, reason: 'newer-input' as const };
+          return planInterruptedTurnContinuation({
+            interruptedTurnId: userTurnId,
+            interruptedTurn,
+            meta: m,
+            queuedInputCount: queue.length,
+            continuationExists: existing.state !== 'missing',
+            collaborationStopped: stopped,
+            inboxPaused: this.isInboxPaused(sessionId),
+            inputCanceled: this.isInboxInputCanceled(sessionId, userTurnId),
+            timestamp,
+          });
+        };
+
+        const initialPlan = await evaluatePlan();
+        await settleInterruptedTurnRow();
+        const settleMeta = await this.readLiveRoomMeta(roomId);
+        if (!this.liveTurnId(sessionId) && settleMeta?.processingUserMsgId === userTurnId) {
+          const keepLatest =
+            settleMeta.latestUserMsgId === undefined || settleMeta.latestUserMsgId === userTurnId;
+          await this.upsertSessionMeta(sessionId, {
+            ...(keepLatest ? { lastHandledUserMsgId: userTurnId } : {}),
+            processingUserMsgId: undefined,
+          });
+        }
+        if (!this.liveTurnId(sessionId)) await sessionDoc.setStatus(SessionStatusFactory.idle());
+
+        if (initialPlan.kind !== 'continue') {
+          skipReason = initialPlan.reason;
+        } else {
+          const guardUserId = initialPlan.entry.userId ?? meta?.userId ?? '';
+          const work = async () => {
+            const prePlan = await evaluatePlan();
+            if (prePlan.kind !== 'continue') {
+              skipReason = prePlan.reason;
+              return;
+            }
+            await backend.appendHistoryTurn(prePlan.entry);
+            appendedEntryId = prePlan.entry.id;
+            const midPlan = await evaluatePlan(true);
+            if (midPlan.kind !== 'continue') {
+              skipReason = midPlan.reason;
+              return;
+            }
+            if (observedNewerLatestId) {
+              skipReason = 'newer-input';
+              return;
+            }
+            await backend.publishUserTurnActivation(prePlan.entry.id);
+            const postPlan = await evaluatePlan(true, true);
+            if (postPlan.kind !== 'continue') skipReason = postPlan.reason;
+            else published = true;
+          };
+          if (this.operationInbox && guardUserId)
+            await this.operationInbox.guard(
+              [{ workspaceId: this.deps.workspaceId, sessionId, userId: guardUserId }],
+              work
+            );
+          else await work();
+        }
+      }
+    } catch (cause) {
+      if (cause instanceof InboxAdmissionRejected) skipReason = 'inbox-paused';
+      else throw cause;
+    } finally {
+      try {
+        if (!published && observedNewerLatestId) {
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            const target: string | undefined = observedNewerLatestId;
+            const curMeta = await this.readLiveRoomMeta(roomId);
+            if (!target || curMeta?.latestUserMsgId !== continuationId) break;
+            await this.upsertSessionMeta(sessionId, { latestUserMsgId: target });
+            if (observedNewerLatestId === target) break;
+          }
+        }
+        if (!published && appendedEntryId)
+          await this.cancelBlockedContinuationTurn(sessionId, sessionDoc, appendedEntryId, true);
+      } finally {
+        metaWatch?.unsubscribe();
+        releaseConflict();
+        this.resolveDeferredContinuationIfIdle(sessionId);
+      }
+    }
+    if (!published) {
+      this.deps.logger.info(
+        `[${sessionId}] Interrupted Turn ${userTurnId}: not continued (${skipReason ?? 'newer-input'})`
+      );
+      return true;
+    }
+    this.deps.logger.info(`[${sessionId}] Interrupted Turn ${userTurnId}: continuing`);
+    this.onInboxReleased?.(sessionId);
     return true;
   }
 
@@ -5597,12 +5916,16 @@ export class SessionExecutionService {
         throw cause;
       }
     }
+    const isContinuationInput = Boolean(
+      invocation && isInterruptedTurnContinuationId(invocation.sourceTurnId)
+    );
     try {
       if (
         inbox &&
         invocation?.requesterUserId &&
         !options.inboxBatch &&
-        !invocation.inputConfig._lodyAutomation
+        !invocation.inputConfig._lodyAutomation &&
+        !isContinuationInput
       ) {
         const control = await sessionDoc.getDocState();
         const receipt = control?.humanInputReceipts?.[invocation.sourceTurnId];
@@ -5632,28 +5955,57 @@ export class SessionExecutionService {
               sessionId,
               userId: invocation.requesterUserId,
               inputId: invocation.sourceTurnId,
-              kind:
-                this.operationInbox?.inputKind(
-                  {
-                    workspaceId: this.deps.workspaceId,
-                    sessionId,
-                    userId: invocation.requesterUserId,
-                  },
-                  invocation.sourceTurnId
-                ) ?? 'task',
+              kind: this.resolveInboxInputKind(
+                sessionId,
+                invocation.requesterUserId,
+                invocation.sourceTurnId
+              ),
               config: invocation.inputConfig,
             }
         : undefined;
+    let inboxAccepted = true;
     try {
-      if (inboxInput && inboxInput.kind !== 'automatic' && !(await inbox!.accept(inboxInput))) {
-        releaseConflict();
-        span.end({ outcome: 'inbox-paused' });
-        return 'inbox-paused';
+      const beforeAccept = isContinuationInput
+        ? async () => {
+            if (
+              this.isInboxPaused(sessionId) ||
+              this.isInboxInputCanceled(sessionId, invocation!.sourceTurnId) ||
+              (await isSessionCollaborationStopped(this.deps.workspaceDocument.repo, sessionId))
+            )
+              return false;
+            const [queue, latestMeta] = await Promise.all([
+              createSessionBackend(sessionDoc).then((b) => b.getMessageQueue()),
+              this.readLiveRoomMeta(getSessionRoomId(sessionId)),
+            ]);
+            return !(
+              latestMeta?.isArchived === true ||
+              latestMeta?.collaborationStopped === true ||
+              (latestMeta?.latestUserMsgId !== undefined &&
+                latestMeta.latestUserMsgId !== invocation!.sourceTurnId) ||
+              queue.length > 0
+            );
+          }
+        : undefined;
+      if (inboxInput && inboxInput.kind !== 'automatic') {
+        inboxAccepted = await inbox!.accept(inboxInput, beforeAccept);
+      }
+      if (!inboxAccepted && isContinuationInput) {
+        await this.cancelBlockedContinuationTurn(
+          sessionId,
+          sessionDoc,
+          userTurnId ?? invocation!.sourceTurnId,
+          true
+        );
       }
     } catch (cause) {
       releaseConflict();
       span.end({ outcome: 'inbox-accept-failed' });
       throw cause;
+    }
+    if (!inboxAccepted) {
+      releaseConflict();
+      span.end({ outcome: 'inbox-paused' });
+      return 'inbox-paused';
     }
     let turnId!: string;
     let runtime!: TurnRuntimeState;
@@ -5766,6 +6118,35 @@ export class SessionExecutionService {
         await closeLeftoverEntry();
         span.end({ outcome: 'inbox-input-ended' });
         return 'inbox-input-ended';
+      }
+      if (
+        !runtime.releaseFailure &&
+        !releaseRetryFailed &&
+        isContinuationInput &&
+        inboxInput &&
+        cause instanceof InboxExecutionRejected &&
+        (this.isInboxPaused(sessionId) || this.getPreferredInboxHumanInput(sessionId) !== undefined)
+      ) {
+        await inbox!
+          .abandonInput(this.deps.workspaceId, sessionId, inboxInput.inputId, true)
+          .catch((error: unknown) =>
+            this.deps.logger.warn(
+              `[${sessionId}] Failed to retire preempted continuation ${inboxInput.inputId}: ${formatErrorMessage(error)}`
+            )
+          );
+        const cleaned = await this.cancelBlockedContinuationTurn(
+          sessionId,
+          sessionDoc,
+          userTurnId ?? inboxInput.inputId,
+          false,
+          turnId
+        );
+        if (cleaned) {
+          await closeLeftoverEntry();
+          this.onInboxReleased?.(sessionId);
+        }
+        span.end({ outcome: 'inbox-paused' });
+        return 'inbox-paused';
       }
       if (releaseRetryFailed) {
         await this.recordKnownChatFailure({

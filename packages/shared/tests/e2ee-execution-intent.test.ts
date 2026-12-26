@@ -85,6 +85,7 @@ describe('encrypted execution intent', () => {
     const partial = turnExecutionDigest({ inputConfig: { prompt: 'partial', resume: 'any' } });
     expect(partial).toBe(turnExecutionDigest({ inputConfig: { prompt: 'partial' } }));
     expect(partial).not.toBe(turnExecutionDigest({ inputConfig: { prompt: 'other' } }));
+    expect(turnExecutionDigest({ inputConfig: { ...config, chainDepth: 11 } })).toBe(digest);
   });
 
   it('enforces §14.1 canonical JSON key order and IEEE-754 number serialization', () => {

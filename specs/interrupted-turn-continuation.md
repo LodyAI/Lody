@@ -72,17 +72,19 @@ delay); `LODY-TURN-005` guards it.
   `SessionExecutionService.continueInterruptedTurn` settles it like Stop instead of the
   send-again failure, then `session/interrupted-turn-continuation.ts` appends one user turn
   with text `continue`, author `{ kind: 'system' }`, id `lody-continue-<interrupted id>` and
-  the interrupted input's agent, model, mode, options, MCP and Role selection; ordinary
-  dispatch runs it. It is skipped for continuation ids (at most once), an existing
-  continuation, archived or deleted Sessions, a newer activated input or queued input. No
+  the interrupted input's agent, model, mode, options, MCP, Role, causal depth, reply and
+  mention metadata; ordinary dispatch runs it without unpausing a paused Operation Inbox. It
+  is skipped for continuation ids (at most once), an existing continuation, archived,
+  deleted or collaboration-stopped Sessions, a paused Operation Inbox, an already settled or
+  canceled input, `_lodyAutomation` turns, a newer activated input or queued input. No
   local table or schema is added. Other devices see the same metadata a crash leaves: the
   Session idle with the input still claimed until this Machine starts again.
 - Limits: the conversation shows the `system`-authored `continue` like a human message (no
-  distinct label yet). Automatic Inbox batches are not continued. Encrypted workspaces keep
-  the send-again failure (Lody cannot sign the requester's intent). An orderly exit before
+  distinct label yet). Automatic Inbox batches and `_lodyAutomation` turns are not continued.
+  Encrypted workspaces keep the send-again failure (Lody cannot sign the requester's intent). An orderly exit before
   the prompt starts is not continued; a crash after the prompt ended but before its
   bookkeeping cleared the claim (at most seconds) is continued once. Remote machines
-  continue their own interrupted Turns; scheduled runs continue as their recorded input.
+  continue their own interrupted Turns.
 - Executed validation: `apps/cli/src/session/interrupted-turn-continuation.test.ts`
   (detection incl. Machine filter, text, attribution, configuration, at-most-once, user
   wins), `apps/cli/tests/session-execution-service-inbox.test.ts` (shutdown keeps the claim

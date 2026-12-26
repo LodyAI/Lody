@@ -394,10 +394,11 @@ lease in `SessionExecutionService.closeDeadAssistantTurn` before closing that en
   was still in flight and the user had not stopped it. When restart dispatch finds that
   claim on its own Machine for an ended Inbox input, it settles the input as stopped (not
   the send-again failure) and appends one Lody-authored `continue` input with the
-  interrupted input's Agent configuration (`interrupted-turn-continuation.ts`), unless the
-  Session is archived or deleted, newer or queued input exists, a continuation already
-  exists, or the input was itself a continuation (id prefix `lody-continue-`). Encrypted
-  workspaces keep the failure. See the [spec](../../../../specs/interrupted-turn-continuation.md).
+  interrupted input's Agent config and causal/reply metadata (`interrupted-turn-continuation.ts`),
+  unless the Session is archived, deleted or collaboration-stopped, the Inbox is paused, the
+  input is settled/canceled, `_lodyAutomation`, or `lody-continue-*`, or newer/queued input or
+  a continuation exists; `lody-continue-*` never unpauses the Inbox. Encrypted workspaces keep
+  the failure. See the [spec](../../../../specs/interrupted-turn-continuation.md).
 - Queue acknowledgement requires an empty local queue **and** observation of the control
   frontier carried by that exact `messageQueueUpdatedAt` signal. Renderer queue mutations
   capture `messageQueueUpdateVersion` before releasing their store. Metadata arriving first
