@@ -5,7 +5,11 @@ import { join } from 'node:path'
 import test from 'node:test'
 import Conf from 'conf'
 import {
+  ELECTRON_AUTH_COOKIE_KEY,
+  LEGACY_CROSS_DOMAIN_COOKIE_KEY,
+  LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY,
   backupAuthStorageFile,
+  createElectronAuthStorageWithLegacyMigration,
   createRecoveringAuthStorage,
   openAuthStorageBackend,
   makeOfflineAuthIdentityCache
@@ -166,4 +170,203 @@ void test('offline E2EE identity survives reopening without an expiry and only m
   assert.equal(reopened.read(null), null)
   reopened.clear()
   assert.equal(cache(open().store).read('synthetic-device-session'), null)
+})
+
+function migratingFixture(
+  t,
+  { ready = true, available = true, decryptError = null, matchesOfflineIdentity } = {}
+) {
+  const { dir, path, open } = fixture(t, { ready, available })
+  const { store } = open()
+  const cipher = {
+    isReady: () => ready,
+    isEncryptionAvailable: () => available,
+    decryptString: (buffer) => {
+      if (decryptError) throw decryptError
+      const text = buffer.toString('utf8')
+      if (!text.startsWith(CURRENT_KEY)) throw new Error('Error while decrypting the ciphertext')
+      return text.slice(CURRENT_KEY.length)
+    },
+    encryptString: (plainText) => Buffer.from(`${CURRENT_KEY}${plainText}`, 'utf8')
+  }
+  const backend = {
+    path,
+    get: (key) => store.get(key, null),
+    set: (key, value) => store.set(key, value),
+    delete: (key) => store.delete(key)
+  }
+  const recovering = createRecoveringAuthStorage(backend, {
+    encryptedKeys: [ELECTRON_AUTH_COOKIE_KEY, 'better-auth.local_cache'],
+    cipher,
+    backup: (source) => backupAuthStorageFile(source),
+    onRecovered: () => {}
+  })
+  const auth = createElectronAuthStorageWithLegacyMigration(recovering, backend, {
+    cipher,
+    matchesOfflineIdentity
+  })
+  return { dir, path, store, open, auth, backend }
+}
+
+void test('legacy better-auth_cookie migrates into encrypted better-auth.cookie and cleans up legacy keys', (t) => {
+  const { open, store, auth } = migratingFixture(t)
+  const future = new Date(Date.now() + 3_600_000).toISOString()
+  store.set(
+    LEGACY_CROSS_DOMAIN_COOKIE_KEY,
+    JSON.stringify({
+      'better-auth.session_token': { value: 'legacy-token.sig', expires: future },
+      'better-auth.other': { value: 'keep-me', expires: future },
+      'better-auth.expired': {
+        value: 'drop-me',
+        expires: new Date(Date.now() - 1_000).toISOString()
+      }
+    })
+  )
+  store.set(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, JSON.stringify({ user: { id: 'u1' } }))
+
+  const migrated = auth.getItem(ELECTRON_AUTH_COOKIE_KEY)
+  assert.ok(migrated)
+  const decrypted = Buffer.from(migrated, 'base64').toString('utf8')
+  assert.ok(decrypted.startsWith(CURRENT_KEY))
+  assert.deepEqual(JSON.parse(decrypted.slice(CURRENT_KEY.length)), {
+    'better-auth.session_token': { value: 'legacy-token.sig', expires: future },
+    'better-auth.other': { value: 'keep-me', expires: future }
+  })
+
+  const reopened = open().store
+  assert.equal(reopened.get(ELECTRON_AUTH_COOKIE_KEY, null), migrated)
+  assert.equal(reopened.get(LEGACY_CROSS_DOMAIN_COOKIE_KEY, null), null)
+  assert.equal(reopened.get(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, null), null)
+})
+
+void test('legacy migration chooses offline-identity match or later expiry and strips stale session cookies', (t) => {
+  const sooner = new Date(Date.now() + 1_000_000).toISOString()
+  const later = new Date(Date.now() + 5_000_000).toISOString()
+
+  // Offline identity matches legacy token while current encrypted jar has a different token.
+  {
+    const { store, auth } = migratingFixture(t, {
+      matchesOfflineIdentity: (token) => token.startsWith('legacy-token')
+    })
+    store.set(
+      ELECTRON_AUTH_COOKIE_KEY,
+      encrypt(
+        JSON.stringify({
+          'better-auth.session_token': { value: 'current-token.sig', expires: later },
+          'better-auth.session_data': { value: 'stale-data', expires: later },
+          'better-auth.csrf': { value: 'csrf-keep', expires: null }
+        })
+      )
+    )
+    store.set(
+      LEGACY_CROSS_DOMAIN_COOKIE_KEY,
+      JSON.stringify({
+        'better-auth.session_token': { value: 'legacy-token.sig', expires: sooner }
+      })
+    )
+    store.set(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, '{}')
+
+    const result = auth.getItem(ELECTRON_AUTH_COOKIE_KEY)
+    const parsed = JSON.parse(
+      Buffer.from(result, 'base64').toString('utf8').slice(CURRENT_KEY.length)
+    )
+    assert.deepEqual(parsed, {
+      'better-auth.csrf': { value: 'csrf-keep', expires: null },
+      'better-auth.session_token': { value: 'legacy-token.sig', expires: sooner }
+    })
+    assert.equal(store.get(LEGACY_CROSS_DOMAIN_COOKIE_KEY, null), null)
+    assert.equal(store.get(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, null), null)
+  }
+
+  // Neither matches offline identity: later expiry wins.
+  {
+    const { store, auth } = migratingFixture(t, { matchesOfflineIdentity: () => false })
+    const currentEncrypted = encrypt(
+      JSON.stringify({
+        'better-auth.session_token': { value: 'current-token.sig', expires: later }
+      })
+    )
+    store.set(ELECTRON_AUTH_COOKIE_KEY, currentEncrypted)
+    store.set(
+      LEGACY_CROSS_DOMAIN_COOKIE_KEY,
+      JSON.stringify({
+        'better-auth.session_token': { value: 'legacy-token.sig', expires: sooner }
+      })
+    )
+    store.set(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, '{}')
+
+    assert.equal(auth.getItem(ELECTRON_AUTH_COOKIE_KEY), currentEncrypted)
+    assert.equal(store.get(LEGACY_CROSS_DOMAIN_COOKIE_KEY, null), null)
+    assert.equal(store.get(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, null), null)
+  }
+})
+
+void test('legacy migration preserves both entries when not ready, encryption unavailable, or keychain locked', (t) => {
+  const future = new Date(Date.now() + 3_600_000).toISOString()
+  const legacyValue = JSON.stringify({
+    'better-auth.session_token': { value: 'legacy-token.sig', expires: future }
+  })
+
+  for (const options of [
+    { ready: false, available: true },
+    { ready: true, available: false }
+  ]) {
+    const { store, auth } = migratingFixture(t, options)
+    store.set(LEGACY_CROSS_DOMAIN_COOKIE_KEY, legacyValue)
+    store.set(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, '{}')
+    assert.equal(auth.getItem(ELECTRON_AUTH_COOKIE_KEY), null)
+    assert.equal(store.get(ELECTRON_AUTH_COOKIE_KEY, null), null)
+    assert.equal(store.get(LEGACY_CROSS_DOMAIN_COOKIE_KEY, null), legacyValue)
+    assert.equal(store.get(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, null), '{}')
+  }
+
+  const locked = migratingFixture(t, {
+    ready: true,
+    available: true,
+    decryptError: new Error('Keychain is locked (errSecInteractionNotAllowed)')
+  })
+  const encrypted = encrypt(JSON.stringify({ 'better-auth.session_token': { value: 'live' } }))
+  locked.store.set(ELECTRON_AUTH_COOKIE_KEY, encrypted)
+  locked.store.set(LEGACY_CROSS_DOMAIN_COOKIE_KEY, legacyValue)
+  locked.store.set(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, '{}')
+  assert.equal(locked.auth.getItem(ELECTRON_AUTH_COOKIE_KEY), null)
+  assert.equal(locked.store.get(ELECTRON_AUTH_COOKIE_KEY, null), encrypted)
+  assert.equal(locked.store.get(LEGACY_CROSS_DOMAIN_COOKIE_KEY, null), legacyValue)
+  assert.equal(locked.store.get(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, null), '{}')
+})
+
+void test('expired or empty legacy cookie is cleaned without overwriting current cookie, and setItem cleans legacy keys', (t) => {
+  const { store, auth } = migratingFixture(t)
+  const currentEncrypted = encrypt(
+    JSON.stringify({ 'better-auth.session_token': { value: 'current', expires: null } })
+  )
+  store.set(ELECTRON_AUTH_COOKIE_KEY, currentEncrypted)
+  store.set(
+    LEGACY_CROSS_DOMAIN_COOKIE_KEY,
+    JSON.stringify({
+      'better-auth.session_token': {
+        value: 'expired',
+        expires: new Date(Date.now() - 1_000).toISOString()
+      }
+    })
+  )
+  store.set(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, '{}')
+
+  assert.equal(auth.getItem(ELECTRON_AUTH_COOKIE_KEY), currentEncrypted)
+  assert.equal(store.get(LEGACY_CROSS_DOMAIN_COOKIE_KEY, null), null)
+  assert.equal(store.get(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, null), null)
+
+  // Empty store returns null with zero writes.
+  const empty = migratingFixture(t)
+  assert.equal(empty.auth.getItem(ELECTRON_AUTH_COOKIE_KEY), null)
+  assert.equal(empty.store.size, 0)
+
+  // setItem on better-auth.cookie removes lingering legacy keys.
+  store.set(LEGACY_CROSS_DOMAIN_COOKIE_KEY, '{"better-auth.session_token":{"value":"stale"}}')
+  store.set(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, '{"stale":true}')
+  const nextEncrypted = encrypt('{}')
+  auth.setItem(ELECTRON_AUTH_COOKIE_KEY, nextEncrypted)
+  assert.equal(store.get(ELECTRON_AUTH_COOKIE_KEY, null), nextEncrypted)
+  assert.equal(store.get(LEGACY_CROSS_DOMAIN_COOKIE_KEY, null), null)
+  assert.equal(store.get(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, null), null)
 })

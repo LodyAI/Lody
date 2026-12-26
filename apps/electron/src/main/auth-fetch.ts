@@ -35,6 +35,26 @@ function normalizeInitHeaders(headers: HeadersInit | undefined): HeadersInit | u
   return cleaned
 }
 
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
+
+function mirrorCrossDomainSetCookie(response: Response): Response {
+  const mirrored = response.headers.get('set-better-auth-cookie')?.trim()
+  if (!mirrored) {
+    return response
+  }
+  const existing = response.headers.get('set-cookie')
+  if (existing && (existing.includes(mirrored) || existing.includes('session_token='))) {
+    return response
+  }
+  const headers = new Headers(response.headers)
+  headers.append('set-cookie', mirrored)
+  return new Response(NULL_BODY_STATUSES.has(response.status) ? null : response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  })
+}
+
 // Keep Better Auth's response/cookie hooks and AbortSignal intact while using
 // Electron's Chromium transport, which honors system proxy and certificate trust.
 export function createDesktopAuthFetch(transport: DesktopAuthTransport): typeof fetch {
@@ -53,6 +73,10 @@ export function createDesktopAuthFetch(transport: DesktopAuthTransport): typeof 
     const normalizedHeaders = init ? normalizeInitHeaders(init.headers) : undefined
     const normalizedInit =
       init && normalizedHeaders !== init.headers ? { ...init, headers: normalizedHeaders } : init
-    return transport.fetch(request instanceof URL ? request.toString() : request, normalizedInit)
+    const response = await transport.fetch(
+      request instanceof URL ? request.toString() : request,
+      normalizedInit
+    )
+    return mirrorCrossDomainSetCookie(response)
   }
 }

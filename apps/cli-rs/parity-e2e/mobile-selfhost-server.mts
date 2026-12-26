@@ -533,6 +533,8 @@ export interface MobileSelfhostServerOptions {
   enableDaemonStreamsWs?: boolean;
   enableCodeCollabWrites?: boolean;
   seedE2ee?: boolean;
+  /** Strip Set-Cookie on auth responses and emit only Set-Better-Auth-Cookie (crossDomain mirror). */
+  mirrorCrossDomainCookiesOnly?: boolean;
   email?: string;
   password?: string;
   signal?: AbortSignal;
@@ -2916,7 +2918,9 @@ export async function startMobileSelfhostServer(
           };
           authSessions.set(token, session);
           const cookieVal = `better-auth.session_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`;
-          res.setHeader('Set-Cookie', cookieVal);
+          if (!options.mirrorCrossDomainCookiesOnly) {
+            res.setHeader('Set-Cookie', cookieVal);
+          }
           res.setHeader('Set-Better-Auth-Cookie', cookieVal);
           const { password: _, ...safeUser } = user;
           sendJson(res, 200, {
@@ -2989,7 +2993,9 @@ export async function startMobileSelfhostServer(
           };
           authSessions.set(token, session);
           const cookieVal = `better-auth.session_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`;
-          res.setHeader('Set-Cookie', cookieVal);
+          if (!options.mirrorCrossDomainCookiesOnly) {
+            res.setHeader('Set-Cookie', cookieVal);
+          }
           res.setHeader('Set-Better-Auth-Cookie', cookieVal);
           const { password: _, ...safeUser } = newUser;
           sendJson(res, 200, { token, user: safeUser, session });
@@ -3001,7 +3007,9 @@ export async function startMobileSelfhostServer(
           const resolved = resolveSessionFromRequest(req);
           if (resolved) authSessions.delete(resolved.session.token);
           const clearCookie = 'better-auth.session_token=; Path=/; HttpOnly; Max-Age=0';
-          res.setHeader('Set-Cookie', clearCookie);
+          if (!options.mirrorCrossDomainCookiesOnly) {
+            res.setHeader('Set-Cookie', clearCookie);
+          }
           res.setHeader('Set-Better-Auth-Cookie', clearCookie);
           sendJson(res, 200, { success: true });
           return;

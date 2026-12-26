@@ -130,6 +130,94 @@ test('createDesktopAuthFetch preserves abort behavior and URL stringification', 
   assert.equal(calls[0].input, 'https://example.test/url')
 })
 
+test('createDesktopAuthFetch mirrors Set-Better-Auth-Cookie into Set-Cookie when no session Set-Cookie is present', async () => {
+  const mirrored =
+    'better-auth.session_token=synthetic-token.sig; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600'
+  const fetch = createDesktopAuthFetch({
+    whenReady: async () => undefined,
+    fetch: async () =>
+      Response.json(
+        { ok: true },
+        {
+          status: 201,
+          headers: { 'Set-Better-Auth-Cookie': mirrored }
+        }
+      )
+  })
+  const response = await fetch('https://example.test/api/auth/sign-in/email', { method: 'POST' })
+  assert.equal(response.status, 201)
+  assert.deepEqual(await response.json(), { ok: true })
+  assert.equal(response.headers.get('set-better-auth-cookie'), mirrored)
+  assert.equal(response.headers.get('set-cookie'), mirrored)
+})
+
+test('createDesktopAuthFetch mirrors Set-Better-Auth-Cookie deletion on 204 null-body responses without throwing', async () => {
+  const cleared = 'better-auth.session_token=; Path=/; HttpOnly; Max-Age=0'
+  const fetch = createDesktopAuthFetch({
+    whenReady: async () => undefined,
+    fetch: async () =>
+      new Response(null, {
+        status: 204,
+        headers: { 'Set-Better-Auth-Cookie': cleared }
+      })
+  })
+  const response = await fetch('https://example.test/api/auth/sign-out', { method: 'POST' })
+  assert.equal(response.status, 204)
+  assert.equal(response.body, null)
+  assert.equal(response.headers.get('set-cookie'), cleared)
+  assert.equal(response.headers.get('set-better-auth-cookie'), cleared)
+})
+
+test('createDesktopAuthFetch leaves responses with an existing identical or session Set-Cookie untouched', async () => {
+  const mirrored = 'better-auth.session_token=synthetic-token.sig; Path=/; HttpOnly'
+  const identical = Response.json(
+    { ok: true },
+    {
+      headers: {
+        'Set-Cookie': mirrored,
+        'Set-Better-Auth-Cookie': mirrored
+      }
+    }
+  )
+  const otherSession = Response.json(
+    { ok: true },
+    {
+      headers: {
+        'Set-Cookie': '__Secure-better-auth.session_token=newer-token; Path=/; HttpOnly',
+        'Set-Better-Auth-Cookie': mirrored
+      }
+    }
+  )
+  let next = identical
+  const fetch = createDesktopAuthFetch({
+    whenReady: async () => undefined,
+    fetch: async () => next
+  })
+  assert.equal(await fetch('https://example.test/a'), identical)
+  next = otherSession
+  assert.equal(await fetch('https://example.test/b'), otherSession)
+})
+
+test('createDesktopAuthFetch appends mirrored Set-Better-Auth-Cookie alongside unrelated proxy Set-Cookie', async () => {
+  const proxyCookie = '__cf_bm=synthetic-proxy; Path=/; HttpOnly'
+  const mirrored = 'better-auth.session_token=synthetic-token.sig; Path=/; HttpOnly'
+  const fetch = createDesktopAuthFetch({
+    whenReady: async () => undefined,
+    fetch: async () =>
+      Response.json(
+        { ok: true },
+        {
+          headers: {
+            'Set-Cookie': proxyCookie,
+            'Set-Better-Auth-Cookie': mirrored
+          }
+        }
+      )
+  })
+  const response = await fetch('https://example.test/api/auth/sign-in/email', { method: 'POST' })
+  assert.deepEqual(response.headers.getSetCookie(), [proxyCookie, mirrored])
+})
+
 test('self-host Chromium trust requires a current, directly signed server certificate for this host', () => {
   const ca = `-----BEGIN CERTIFICATE-----
 MIIBrDCCAVOgAwIBAgIUEEOSYTGV2Naf+rkqVr3HUIrvILYwCgYIKoZIzj0EAwIw
