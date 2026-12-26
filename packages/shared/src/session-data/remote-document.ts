@@ -269,6 +269,7 @@ export function createRemoteControlState<S extends Record<string, unknown>>(
         ops = diffJson(confirmed[root], produce(confirmed, write)[root], [root]);
       }
     }
+    return undefined;
   };
   const observation = port.observePaths((event) => {
     const touched =
