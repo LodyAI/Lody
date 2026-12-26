@@ -7,7 +7,7 @@ pub(crate) mod mcp_simulator_runtime;
 #[path = "mcp_today_runtime.rs"]
 mod mcp_today_runtime;
 #[path = "session_edit.rs"]
-mod session_edit;
+pub(crate) mod session_edit;
 
 use crate::invocation_context::{
     resolve_active_invocation_context, resolve_session_exists_in_workspace,
@@ -94,6 +94,13 @@ impl ApplicationService for DaemonRuntime {
             "session/dispatch-turn" => rpc::session_dispatch_turn(self, caller, ws, &params),
             "session/cancel" => rpc::session_cancel(self, caller, ws, &params),
             "session/steer" => rpc::session_steer(self, caller, ws, &params),
+            "session/withdraw-input" if params.get("queueItemId").is_some() => {
+                let runner = self
+                    .loro_runner
+                    .as_ref()
+                    .ok_or_else(|| PortError::capability_unavailable("sessionInputWithdraw"))?;
+                session_edit::withdraw_user_draft(runner, caller, ws, params)
+            }
             "session/withdraw-input" => rpc::session_withdraw_input(self, caller, ws, &params),
             "session/terminate" => session_edit::session_terminate(self, caller, ws, params),
             "session/edit-and-resend" => {

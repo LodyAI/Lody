@@ -1007,35 +1007,6 @@ async fn natural_completion_observes_remote_queue_removal_before_promoting_the_n
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use lody_ports::AcpInboundEvent;
 
-    struct RemoteQueue {
-        hub: Arc<lody_engine::LoroEngineHub>,
-        room: DataPlaneRoom,
-        removal: DataPlaneDelta,
-    }
-    impl lody_ports::RemoteSyncHandle for RemoteQueue {
-        fn shutdown(&self) {}
-    }
-    impl lody_ports::DataPlanePushSink for RemoteQueue {
-        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
-        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
-        fn sync_room_for_read_blocking(
-            &self,
-            workspace_id: &str,
-            room: DataPlaneRoom,
-            _timeout_ms: u64,
-            _retain_ms: u64,
-        ) -> PortResult<()> {
-            if room == self.room {
-                self.hub.import_room_delta(
-                    &WorkspaceId(workspace_id.to_owned()),
-                    &room,
-                    self.removal.clone(),
-                )?;
-            }
-            Ok(())
-        }
-    }
-
     for roost in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let sid = "s_remote_queue";
@@ -1064,8 +1035,8 @@ async fn natural_completion_observes_remote_queue_removal_before_promoting_the_n
             text: "streaming".into(),
         });
 
-        // The watch has delivered both inserts. The deletion is available at the
-        // remote, but its watch notification hasn't reached the owner at end_turn.
+        // Only the inserts have crossed the wire. The browser keeps both
+        // drafts until the owner commits a withdrawal.
         let web = loro::LoroDoc::new();
         let mq = web.get_movable_list("mq");
         for id in ["drop", "keep"] {
@@ -1090,17 +1061,32 @@ async fn natural_completion_observes_remote_queue_removal_before_promoting_the_n
                 .queued_count,
             2
         );
-        let before = web.oplog_vv();
-        mq.delete(0, 1).unwrap();
-        web.commit();
-        runner.set_remote_sync(Arc::new(RemoteQueue {
-            hub: hub.clone(),
-            room,
-            removal: DataPlaneDelta::DocUpdate {
-                data_base64: STANDARD
-                    .encode(web.export(loro::ExportMode::updates(&before)).unwrap()),
-            },
-        }));
+        let rows = hub.read_loro_session_mq_entries(&ws, sid).unwrap();
+        let withdraw = |index: usize, user: &str| {
+            let principal = lody_app::VerifiedPrincipal::EncryptedMember {
+                profile_id: lody_ports::ProfileId("test".into()),
+                account_id: lody_app::UserId(user.into()),
+                execution_user_id: lody_app::UserId("u_host".into()),
+                device_pubkey_hex: "00".repeat(32),
+            };
+            crate::app_service::session_edit::withdraw_user_draft(
+                &runner,
+                &principal,
+                &ws,
+                json!({
+                    "sessionId": sid, "userId": user,
+                    "queueItemId": rows[index]["_queueCid"],
+                    "userTurnId": rows[index]["userTurnId"]
+                }),
+            )
+            .unwrap()
+        };
+        assert_eq!(withdraw(0, "other")["outcome"], "not_owner");
+        assert_eq!(withdraw(0, "u_host")["outcome"], "withdrawn");
+        assert_eq!(
+            hub.read_loro_session_mq_entries(&ws, sid).unwrap(),
+            [rows[1].clone()]
+        );
         let finish = || {
             agent.on_acp_event(AcpInboundEvent::PromptFinished {
                 stop_reason: "end_turn".into(),
@@ -1111,6 +1097,7 @@ async fn natural_completion_observes_remote_queue_removal_before_promoting_the_n
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(withdraw(1, "u_host")["outcome"], "already_started");
         assert_eq!(*acp.prompts.lock(), ["slow", "keep"]);
         agent.on_acp_event(AcpInboundEvent::MessageChunk {
             text: "kept reply".into(),
@@ -1122,33 +1109,27 @@ async fn natural_completion_observes_remote_queue_removal_before_promoting_the_n
             .await
             .unwrap()
             .unwrap();
-        if roost {
-            let history = hub.roost_read_raw_entries(&ws, sid).unwrap();
+        let check_history = |engine: &lody_engine::LoroEngineHub| {
+            let history = engine.read_history_entries(&ws, sid, roost).unwrap();
             assert!(!history.iter().any(|row| row["id"] == "drop"));
+            let mut kept = history.iter().filter(|row| row["id"] == "keep");
+            assert_eq!(kept.next().unwrap()["status"], "handled", "{history:?}");
+            assert!(kept.next().is_none(), "{history:?}");
             assert!(
-                history
-                    .iter()
-                    .any(|row| row["id"] == "keep" && row["status"] == "handled"),
-                "{history:?}"
-            );
-        } else {
-            let kept = hub
-                .read_loro_session_history_entry(&ws, sid, "keep")
-                .unwrap()
-                .unwrap();
-            assert_eq!(kept["status"], "handled", "{kept:?}");
-            assert!(
-                hub.read_loro_session_history_entry(&ws, sid, "drop")
+                !engine
+                    .read_loro_session_control(&ws, sid)
                     .unwrap()
-                    .is_none()
+                    .has_queued_drafts
             );
-        }
-        assert!(
-            !hub.read_loro_session_control(&ws, sid)
-                .unwrap()
-                .has_queued_drafts
-        );
+        };
+        check_history(&hub);
         assert_eq!(*acp.prompts.lock(), ["slow", "keep"]);
+        runner.shutdown().await;
+        drop(runner);
+        drop(hub);
+        let reopened =
+            lody_engine::LoroEngineHub::open_dir(temp.path(), MachineId("owner".into())).unwrap();
+        check_history(&reopened);
     }
 }
 

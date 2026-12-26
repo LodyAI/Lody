@@ -301,6 +301,9 @@ fn dispatch(
             session_dispatch_turn(context.service.as_ref(), principal, workspace_id, params)
         }
         "session/steer" => session_steer(context.service.as_ref(), principal, workspace_id, params),
+        "session/withdraw-input" if params.get("queueItemId").is_some() => context
+            .service
+            .verified_session_control(principal, workspace_id, method, params.clone()),
         "session/withdraw-input" => {
             session_withdraw_input(context.service.as_ref(), principal, workspace_id, params)
         }

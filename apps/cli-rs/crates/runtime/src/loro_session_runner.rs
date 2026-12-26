@@ -1018,22 +1018,9 @@ impl LoroSessionRunner {
         is_roost: bool,
         slot: &Arc<Mutex<SessionSlot>>,
     ) -> bool {
-        // A live watch may still be delivering a removal when the current prompt
-        // ends. Refresh before the ownership check and let the engine pick the
-        // head under its normal lock, never from the pre-pull snapshot.
-        if !self
-            .refresh_queue_before_promotion(workspace_id, session_id)
-            .await
-        {
-            return false;
-        }
         {
             let guard = slot.lock();
-            if self.shutdown_token.is_cancelled()
-                || guard.stopping
-                || guard.ownership_lost
-                || guard.state.is_archived()
-            {
+            if guard.ownership_lost || guard.state.is_archived() {
                 return false;
             }
         }

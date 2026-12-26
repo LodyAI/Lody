@@ -8,6 +8,8 @@
   barrel defines reaches every module the barrel re-exports, and each daemon process then
   evaluates their Zod schemas ([decision](../../../.agents/notes/implemented/architecture/2026-11-21-daemon-memory-footprint.md)).
 
+- Encrypted Web must await a matching `sessionInputWithdraw` v2 receipt from the machine before removing an active human draft from the queue.
+
 Parent contracts apply. Before changing MCP catalog serialization, also read
 [the authorization decision](../../../.agents/notes/implemented/architecture/2026-10-26-mcp-oauth-local-credentials.md).
 

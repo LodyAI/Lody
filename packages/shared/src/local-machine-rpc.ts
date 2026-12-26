@@ -1440,14 +1440,27 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/withdraw-input'),
-    params: z
-      .object({
-        sessionId: z.string().trim().min(1),
-        userTurnId: z.string().trim().min(1),
-        requesterSessionId: z.string().trim().min(1),
-        userId: z.string().trim().min(1),
-      })
-      .strict(),
+    params: z.union([
+      z
+        .object({
+          sessionId: z.string().trim().min(1),
+          userTurnId: z.string().trim().min(1),
+          requesterSessionId: z.string().trim().min(1),
+          userId: z.string().trim().min(1),
+        })
+        .strict(),
+      // sessionInputWithdraw v2. The encrypted member selects their own
+      // queue container, never another Session's Agent input.
+      z
+        .object({
+          sessionId: z.string().trim().min(1),
+          userTurnId: z.string().trim().min(1),
+          queueItemId: z.string().trim().min(1),
+          userId: z.string().trim().min(1),
+          requesterSessionId: z.never().optional(),
+        })
+        .strict(),
+    ]),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('file/list-dir'),
@@ -1547,7 +1560,8 @@ export const SessionLiveActivitySchema = z
 export type SessionLiveActivity = z.infer<typeof SessionLiveActivitySchema>;
 
 /**
- * Best-effort withdrawal of a queued input that has not started. `withdrawn`
+ * For a v2 queueItemId, only a deletion committed before promotion is withdrawn.
+ * Agent withdrawal (requesterSessionId) remains best effort. `withdrawn`
  * means the input was still pending and is now canceled; a dispatch racing the
  * withdrawal may still run it, which callers observe in the target history.
  */
