@@ -511,32 +511,38 @@ fn resolve_profile(
         }
         return Ok(profile);
     }
-    let origin = host_env
-        .server_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    fn trim_opt(opt: &Option<String>) -> Option<&str> {
+        opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+    let server_url = trim_opt(&host_env.server_url);
+    let auth_url = trim_opt(&host_env.auth_url);
+    let auth_site_url = trim_opt(&host_env.auth_site_url);
+    let streams_url = trim_opt(&host_env.loro_streams_base_url);
+
+    let origin = server_url
+        .or(auth_url)
+        .or(auth_site_url)
         .unwrap_or(CANONICAL_LODY_CLOUD_ORIGIN);
-    let control_origin = host_env
-        .auth_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(origin);
-    let auth_origin = host_env
-        .auth_site_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(control_origin);
-    let discovery_json = json!({
+    let control_origin = auth_url.unwrap_or(origin);
+    let auth_origin = auth_site_url.unwrap_or(control_origin);
+    let streams_origin = streams_url.unwrap_or(origin);
+    let streams_is_http = streams_origin.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    });
+    let blob_origin = server_url.filter(|url| {
+        url.trim_end_matches('/') != control_origin.trim_end_matches('/') || !streams_is_http
+    });
+    let mut discovery = json!({
         "schemaVersion": 1,
         "instanceId": "default",
         "controlApiUrl": control_origin,
-        "streamsSyncUrl": origin,
+        "streamsSyncUrl": streams_origin,
         "authIssuerUrl": auth_origin
-    })
-    .to_string();
+    });
+    if let Some(blob_origin) = blob_origin {
+        discovery["blobServiceUrl"] = json!(blob_origin);
+    }
+    let discovery_json = discovery.to_string();
     let profile = ServerProfile::from_discovery_json(origin, &discovery_json, network.clone())?;
     Ok(profile)
 }
@@ -2583,6 +2589,86 @@ mod tests {
         assert_eq!(
             profile.discovery.streams_sync_url.as_deref(),
             Some("https://worker.example")
+        );
+        assert_eq!(
+            profile.discovery.blob_service_url.as_deref(),
+            Some("https://worker.example")
+        );
+    }
+
+    #[test]
+    fn split_origin_env_respects_streams_base_url_and_server_url() {
+        let data = tempfile::tempdir().unwrap();
+        let data_dir = data.path().to_string_lossy().into_owned();
+
+        // X2 split-origin: LODY_SERVER_URL == LODY_AUTH_URL, distinct streams worker URL.
+        let x2_env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::LODY_DATA_DIR => Some(data_dir.clone()),
+            lody_env::keys::LODY_PLATFORM => Some("cloud".into()),
+            lody_env::keys::LODY_SERVER_URL => Some("https://127.0.0.1:52251".into()),
+            lody_env::keys::LODY_AUTH_URL => Some("https://127.0.0.1:52251".into()),
+            lody_env::keys::LODY_AUTH_SITE_URL => Some("https://127.0.0.1:52252".into()),
+            lody_env::keys::LODY_LORO_STREAMS_BASE_URL => Some("https://127.0.0.1:52253".into()),
+            _ => None,
+        })
+        .unwrap();
+        let x2_profile = resolve_profile(&x2_env, &BackendNetworkPolicy::default()).unwrap();
+        assert_eq!(x2_profile.server_origin, "https://127.0.0.1:52251");
+        assert_eq!(
+            x2_profile.discovery.control_api_url,
+            "https://127.0.0.1:52251"
+        );
+        assert_eq!(
+            x2_profile.discovery.auth_issuer_url,
+            "https://127.0.0.1:52252"
+        );
+        assert_eq!(
+            x2_profile.discovery.streams_sync_url.as_deref(),
+            Some("https://127.0.0.1:52253")
+        );
+        assert_eq!(x2_profile.discovery.blob_service_url, None);
+
+        // 4-origin split with HTTPS streams URL and non-HTTP wss:// streams URL.
+        for streams in ["https://streams.example", "wss://streams.example"] {
+            let split_env = HostEnv::from_lookup(|key| match key {
+                lody_env::keys::LODY_DATA_DIR => Some(data_dir.clone()),
+                lody_env::keys::LODY_PLATFORM => Some("cloud".into()),
+                lody_env::keys::LODY_SERVER_URL => Some("https://worker.example".into()),
+                lody_env::keys::LODY_AUTH_URL => Some("https://convex.example".into()),
+                lody_env::keys::LODY_AUTH_SITE_URL => Some("https://site.example".into()),
+                lody_env::keys::LODY_LORO_STREAMS_BASE_URL => Some(streams.into()),
+                _ => None,
+            })
+            .unwrap();
+            let split_profile =
+                resolve_profile(&split_env, &BackendNetworkPolicy::default()).unwrap();
+            assert_eq!(split_profile.server_origin, "https://worker.example");
+            assert_eq!(
+                split_profile.discovery.streams_sync_url.as_deref(),
+                Some(streams)
+            );
+            assert_eq!(
+                split_profile.discovery.blob_service_url.as_deref(),
+                Some("https://worker.example")
+            );
+        }
+
+        // Omitted LODY_SERVER_URL falls back to LODY_AUTH_URL so selfhost is not misclassified as official cloud.
+        let omitted_server_env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::LODY_DATA_DIR => Some(data_dir.clone()),
+            lody_env::keys::LODY_PLATFORM => Some("cloud".into()),
+            lody_env::keys::LODY_AUTH_URL => Some("https://convex.example".into()),
+            lody_env::keys::LODY_LORO_STREAMS_BASE_URL => Some("https://streams.example".into()),
+            _ => None,
+        })
+        .unwrap();
+        let omitted_profile =
+            resolve_profile(&omitted_server_env, &BackendNetworkPolicy::default()).unwrap();
+        assert!(!omitted_profile.server_id.is_official_cloud());
+        assert_eq!(omitted_profile.server_origin, "https://convex.example");
+        assert_eq!(
+            omitted_profile.discovery.streams_sync_url.as_deref(),
+            Some("https://streams.example")
         );
     }
 
