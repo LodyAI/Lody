@@ -103,7 +103,7 @@ impl LoroE2eeRuntimeEngine {
                     };
                     CustodyScope {
                         server_id: self
-                            .control_backend
+                            .control_backend()
                             .profile()
                             .server_id
                             .as_str()
