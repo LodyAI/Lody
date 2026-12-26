@@ -37,6 +37,7 @@ test('createDesktopAuthFetch drops empty or whitespace-only cookie headers from 
   })
   const headers = sentHeaders(calls[0])
   assert.equal(headers.has('cookie'), false)
+  assert.equal(headers.has('better-auth-cookie'), false)
   assert.equal(headers.get('authorization'), 'Bearer token')
 
   await fetch('https://example.test/api/auth/update-user', {
@@ -47,17 +48,46 @@ test('createDesktopAuthFetch drops empty or whitespace-only cookie headers from 
     }
   })
   assert.equal(sentHeaders(calls[1]).has('cookie'), false)
+  assert.equal(sentHeaders(calls[1]).has('better-auth-cookie'), false)
 })
 
-test('createDesktopAuthFetch keeps a populated cookie header and preserves init reference', async () => {
+test('createDesktopAuthFetch moves a populated cookie header to Better-Auth-Cookie across init forms', async () => {
   const { transport, calls } = captureTransport()
   const fetch = createDesktopAuthFetch(transport)
-  const init = {
-    headers: { cookie: 'better-auth=abc; __Secure-better-auth=def' }
-  }
-  await fetch('https://example.test/api/auth/get-session', init)
-  assert.equal(calls[0].init, init)
-  assert.equal(sentHeaders(calls[0]).get('cookie'), 'better-auth=abc; __Secure-better-auth=def')
+  const cookie = 'better-auth=abc; __Secure-better-auth=def'
+
+  await fetch('https://example.test/api/auth/get-session', {
+    headers: { cookie }
+  })
+  assert.equal(sentHeaders(calls[0]).has('cookie'), false)
+  assert.equal(sentHeaders(calls[0]).get('better-auth-cookie'), cookie)
+
+  await fetch('https://example.test/api/auth/update-user', {
+    method: 'POST',
+    headers: new Headers({
+      cookie,
+      'Better-Auth-Cookie': 'other=1'
+    })
+  })
+  assert.equal(sentHeaders(calls[1]).has('cookie'), false)
+  assert.equal(sentHeaders(calls[1]).get('better-auth-cookie'), `other=1; ${cookie}`)
+
+  await fetch('https://example.test/api/auth/sign-out', {
+    method: 'POST',
+    headers: [
+      ['Cookie', cookie],
+      ['accept', 'application/json'],
+      ['better-auth-cookie', cookie]
+    ]
+  })
+  assert.equal(sentHeaders(calls[2]).has('cookie'), false)
+  assert.equal(sentHeaders(calls[2]).get('better-auth-cookie'), cookie)
+  assert.equal(sentHeaders(calls[2]).get('accept'), 'application/json')
+
+  // No cookie header: preserve init reference untouched.
+  const init = { headers: { authorization: 'Bearer tok' } }
+  await fetch('https://example.test/api/auth/no-cookie', init)
+  assert.equal(calls[3].init, init)
 })
 
 test('createDesktopAuthFetch drops an empty cookie header from Headers and array forms', async () => {
@@ -68,6 +98,7 @@ test('createDesktopAuthFetch drops an empty cookie header from Headers and array
   await fetch('https://example.test/a', { headers: asHeaders })
   const headersInit = sentHeaders(calls[0])
   assert.equal(headersInit.has('cookie'), false)
+  assert.equal(headersInit.has('better-auth-cookie'), false)
   assert.equal(headersInit.get('x-custom'), 'v')
 
   await fetch('https://example.test/b', {
@@ -78,6 +109,7 @@ test('createDesktopAuthFetch drops an empty cookie header from Headers and array
   })
   const arrayInit = sentHeaders(calls[1])
   assert.equal(arrayInit.has('cookie'), false)
+  assert.equal(arrayInit.has('better-auth-cookie'), false)
   assert.equal(arrayInit.get('accept'), 'application/json')
 })
 
@@ -95,6 +127,7 @@ test('createDesktopAuthFetch drops an empty cookie header carried on a POST Requ
   assert.equal(await calls[0].input.text(), '{"organizationId":"org-1"}')
   const headers = sentHeaders(calls[0])
   assert.equal(headers.has('cookie'), false)
+  assert.equal(headers.has('better-auth-cookie'), false)
   assert.equal(headers.get('content-type'), 'application/json')
 
   const overridden = new Request('https://example.test/api/auth/update-user', {
@@ -103,18 +136,31 @@ test('createDesktopAuthFetch drops an empty cookie header carried on a POST Requ
   })
   await fetch(overridden, { headers: { authorization: 'Bearer token', cookie: '' } })
   assert.equal(sentHeaders(calls[1]).has('cookie'), false)
+  assert.equal(sentHeaders(calls[1]).has('better-auth-cookie'), false)
   assert.equal(sentHeaders(calls[1]).get('authorization'), 'Bearer token')
 })
 
-test('createDesktopAuthFetch keeps a Request with a populated cookie header untouched', async () => {
+test('createDesktopAuthFetch moves a populated cookie header from a POST Request and keeps cookieless Requests untouched', async () => {
   const { transport, calls } = captureTransport()
   const fetch = createDesktopAuthFetch(transport)
-  const request = new Request('https://example.test/keep', {
-    headers: { cookie: 'better-auth=abc' }
+  const request = new Request('https://example.test/api/auth/update-user', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: 'better-auth=abc' },
+    body: JSON.stringify({ name: 'Ada' })
   })
   await fetch(request)
-  assert.equal(calls[0].input, request)
-  assert.equal(sentHeaders(calls[0]).get('cookie'), 'better-auth=abc')
+  assert.equal(calls[0].input instanceof Request, true)
+  assert.equal(calls[0].input.method, 'POST')
+  assert.equal(await calls[0].input.text(), '{"name":"Ada"}')
+  assert.equal(sentHeaders(calls[0]).has('cookie'), false)
+  assert.equal(sentHeaders(calls[0]).get('better-auth-cookie'), 'better-auth=abc')
+  assert.equal(sentHeaders(calls[0]).get('content-type'), 'application/json')
+
+  const withoutCookie = new Request('https://example.test/keep', {
+    headers: { authorization: 'Bearer tok' }
+  })
+  await fetch(withoutCookie)
+  assert.equal(calls[1].input, withoutCookie)
 })
 
 test('createDesktopAuthFetch preserves abort behavior and URL stringification', async () => {

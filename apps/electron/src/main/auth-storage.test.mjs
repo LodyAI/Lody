@@ -370,3 +370,52 @@ void test('expired or empty legacy cookie is cleaned without overwriting current
   assert.equal(store.get(LEGACY_CROSS_DOMAIN_COOKIE_KEY, null), null)
   assert.equal(store.get(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, null), null)
 })
+
+void test('legacy migration percent-decodes Better Auth 1.5 values and compares decoded values', (t) => {
+  const sooner = new Date(Date.now() + 1_000_000).toISOString()
+  const later = new Date(Date.now() + 5_000_000).toISOString()
+
+  // Percent-encoded signed value decodes once; malformed percent sequence stays raw.
+  {
+    const { store, auth } = migratingFixture(t)
+    store.set(
+      LEGACY_CROSS_DOMAIN_COOKIE_KEY,
+      JSON.stringify({
+        'better-auth.session_token': { value: 'legacy-token.sig%2B1%2F2%3D', expires: later },
+        'better-auth.other': { value: 'raw%ZZvalue', expires: later }
+      })
+    )
+    store.set(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, '{}')
+    const migrated = auth.getItem(ELECTRON_AUTH_COOKIE_KEY)
+    const parsed = JSON.parse(
+      Buffer.from(migrated, 'base64').toString('utf8').slice(CURRENT_KEY.length)
+    )
+    assert.deepEqual(parsed, {
+      'better-auth.session_token': { value: 'legacy-token.sig+1/2=', expires: later },
+      'better-auth.other': { value: 'raw%ZZvalue', expires: later }
+    })
+    assert.equal(store.get(LEGACY_CROSS_DOMAIN_COOKIE_KEY, null), null)
+    assert.equal(store.get(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, null), null)
+  }
+
+  // Same token (encoded in legacy, decoded in current) keeps existing encrypted cookie untouched.
+  {
+    const { store, auth } = migratingFixture(t)
+    const currentEncrypted = encrypt(
+      JSON.stringify({
+        'better-auth.session_token': { value: 'same-token.sig+1/2=', expires: sooner }
+      })
+    )
+    store.set(ELECTRON_AUTH_COOKIE_KEY, currentEncrypted)
+    store.set(
+      LEGACY_CROSS_DOMAIN_COOKIE_KEY,
+      JSON.stringify({
+        'better-auth.session_token': { value: 'same-token.sig%2B1%2F2%3D', expires: later }
+      })
+    )
+    store.set(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, '{}')
+    assert.equal(auth.getItem(ELECTRON_AUTH_COOKIE_KEY), currentEncrypted)
+    assert.equal(store.get(LEGACY_CROSS_DOMAIN_COOKIE_KEY, null), null)
+    assert.equal(store.get(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, null), null)
+  }
+})

@@ -552,8 +552,11 @@ test('Electron LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-only ser
   const peer = await listenForDesktopHost(d.box.root)
   const port = Number(new URL(d.server.readyInfo.convexUrl).port)
   const authRequests: Array<{
+    method: string
     path: string
+    hasCookie: boolean
     hasBetterAuthCookie: boolean
+    statusCode: number | undefined
     responseSetCookie: string | undefined
     responseBetterAuthCookie: string | undefined
   }> = []
@@ -564,16 +567,22 @@ test('Electron LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-only ser
       response: import('node:http').ServerResponse
     }
     if (request.socket.localPort !== port) return
+    const method = (request.method ?? 'GET').toUpperCase()
+    if (method === 'OPTIONS') return
     const path = new URL(request.url ?? '/', d.server.readyInfo.convexUrl).pathname
     if (!path.startsWith('/api/auth/')) return
     const entry = {
+      method,
       path,
+      hasCookie: request.headers.cookie !== undefined,
       hasBetterAuthCookie: request.headers['better-auth-cookie'] !== undefined,
+      statusCode: undefined as number | undefined,
       responseSetCookie: undefined as string | undefined,
       responseBetterAuthCookie: undefined as string | undefined
     }
     authRequests.push(entry)
     response.once('finish', () => {
+      entry.statusCode = response.statusCode
       const sc = response.getHeader('set-cookie')
       const sbac = response.getHeader('set-better-auth-cookie')
       entry.responseSetCookie = sc === undefined ? undefined : String(sc)
@@ -621,9 +630,10 @@ test('Electron LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-only ser
 
     const signInHit = authRequests.find((r) => r.path === '/api/auth/sign-in/email')
     expect(signInHit).toBeDefined()
+    expect(signInHit?.hasCookie).toBe(false)
+    expect(signInHit?.hasBetterAuthCookie).toBe(false)
     expect(signInHit?.responseSetCookie).toBeUndefined()
     expect(signInHit?.responseBetterAuthCookie).toContain('better-auth.session_token=')
-    expect(authRequests.some((r) => r.hasBetterAuthCookie)).toBe(false)
 
     // Repeated host/auth-token reads return the session token without oscillating accountEpoch.
     const statusBefore = await d.invoke<{ accountEpoch: number }>('app.getAppServerBridgeStatus')
@@ -632,6 +642,28 @@ test('Electron LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-only ser
     }
     const statusAfter = await d.invoke<{ accountEpoch: number }>('app.getAppServerBridgeStatus')
     expect(statusAfter.accountEpoch).toBe(statusBefore.accountEpoch)
+    const getSessionHits = authRequests.filter((r) => r.path === '/api/auth/get-session')
+    expect(getSessionHits.length).toBeGreaterThan(0)
+    for (const hit of getSessionHits) {
+      expect(hit.hasCookie).toBe(false)
+      expect(hit.hasBetterAuthCookie).toBe(true)
+    }
+
+    // Signed-in non-GET request must travel via Better-Auth-Cookie (not Cookie) so Origin: null does not 403.
+    const updated = await d.invoke<{
+      data?: { status?: boolean; user?: { name?: string } }
+      error?: unknown
+    }>('auth.updateUser', { name: 'Bug020 Updated' })
+    expect(updated.error).toBeNull()
+    expect(updated.data?.user?.name).toBe('Bug020 Updated')
+    const updateHit = authRequests.find(
+      (r) => r.method === 'POST' && r.path === '/api/auth/update-user'
+    )
+    expect(updateHit).toMatchObject({
+      statusCode: 200,
+      hasCookie: false,
+      hasBetterAuthCookie: true
+    })
 
     // Conf stores dot-notation `better-auth.cookie` nested at config['better-auth'].cookie.
     const afterSignInConfig = await readConfig()
@@ -677,6 +709,22 @@ test('Electron LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-only ser
     expect(afterMigrationConfig['better-auth_session_data']).toBeUndefined()
 
     await d.invoke('auth.signOut')
+    const signOutHit = authRequests.find(
+      (r) => r.method === 'POST' && r.path === '/api/auth/sign-out'
+    )
+    expect(signOutHit).toMatchObject({
+      statusCode: 200,
+      hasCookie: false,
+      hasBetterAuthCookie: true
+    })
+    const postSignOutSessionRes = await fetch(
+      `${d.server.readyInfo.convexUrl}/api/auth/get-session`,
+      {
+        headers: { authorization: `Bearer ${login.data.token}` }
+      }
+    )
+    expect(postSignOutSessionRes.status).toBe(200)
+    expect(await postSignOutSessionRes.json()).toBeNull()
     expect(await requestAuthToken()).toEqual({})
   } finally {
     requests.unsubscribe(observe)

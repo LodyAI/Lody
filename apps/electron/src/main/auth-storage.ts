@@ -51,6 +51,25 @@ type CookieJarEntry = { value?: unknown; expires?: unknown }
 type CookieJar = Record<string, CookieJarEntry>
 type ActiveSessionEntry = { key: string; value: string; expiresMs: number | null }
 
+function decodeLegacyCookieValue(raw: string): string {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
+function decodeLegacyCookieJar(jar: CookieJar): CookieJar {
+  const decoded: CookieJar = {}
+  for (const [entryKey, entryValue] of Object.entries(jar)) {
+    decoded[entryKey] =
+      entryValue && typeof entryValue.value === 'string'
+        ? { ...entryValue, value: decodeLegacyCookieValue(entryValue.value) }
+        : entryValue
+  }
+  return decoded
+}
+
 function parseCookieJar(raw: string): CookieJar | null {
   try {
     const parsed: unknown = JSON.parse(raw)
@@ -125,7 +144,8 @@ export function createElectronAuthStorageWithLegacyMigration(
       if (currentEncrypted === null && typeof backend.get(key) === 'string') return null
 
       const nowMs = now()
-      const legacyJar = parseCookieJar(legacyRaw)
+      const parsedLegacyJar = parseCookieJar(legacyRaw)
+      const legacyJar = parsedLegacyJar ? decodeLegacyCookieJar(parsedLegacyJar) : null
       const legacySession = legacyJar ? findActiveSessionEntry(legacyJar, nowMs) : null
       if (!legacyJar || !legacySession) {
         clearLegacyKeys()

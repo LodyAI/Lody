@@ -3,34 +3,95 @@ type DesktopAuthTransport = {
   fetch: (input: string | Request, init?: RequestInit) => Promise<Response>
 }
 
-function isEmptyCookieEntry(name: string, value: unknown): boolean {
-  return name.toLowerCase() === 'cookie' && (typeof value !== 'string' || value.trim().length === 0)
+function mergeCrossDomainCookie(existing: string, added: string): string {
+  if (!existing) return added
+  if (existing.includes(added)) return existing
+  return `${existing}; ${added}`
 }
 
-function copyHeadersWithoutEmptyCookie(headers: Headers): Headers | null {
-  if (!headers.has('cookie') || headers.get('cookie')) return null
+// Electron net.fetch rewrites custom-scheme Origins to `Origin: null` on POST,
+// and Better Auth rejects Cookie-bearing non-GET requests with 403
+// MISSING_OR_NULL_ORIGIN. Carry cookies in Better-Auth-Cookie instead.
+function moveCookieHeaderToCrossDomain(headers: Headers): Headers | null {
+  if (!headers.has('cookie')) return null
+  const cookie = headers.get('cookie')?.trim() ?? ''
   const copy = new Headers(headers)
   copy.delete('cookie')
+  if (cookie.length > 0) {
+    copy.set(
+      'better-auth-cookie',
+      mergeCrossDomainCookie(copy.get('better-auth-cookie')?.trim() ?? '', cookie)
+    )
+  }
   return copy
 }
 
 function normalizeInitHeaders(headers: HeadersInit | undefined): HeadersInit | undefined {
   if (headers === undefined) return headers
   if (headers instanceof Headers) {
-    return copyHeadersWithoutEmptyCookie(headers) ?? headers
+    return moveCookieHeaderToCrossDomain(headers) ?? headers
   }
   if (Array.isArray(headers)) {
-    const kept = headers.filter(([name, value]) => !isEmptyCookieEntry(name, value))
-    return kept.length === headers.length ? headers : kept
+    if (!headers.some(([name]) => name.toLowerCase() === 'cookie')) {
+      return headers
+    }
+    const cookieParts: string[] = []
+    const existingCrossDomain: string[] = []
+    const kept: Array<[string, string]> = []
+    for (const [name, value] of headers) {
+      const lower = name.toLowerCase()
+      if (lower === 'cookie') {
+        const trimmed = typeof value === 'string' ? value.trim() : ''
+        if (trimmed.length > 0) cookieParts.push(trimmed)
+        continue
+      }
+      if (lower === 'better-auth-cookie') {
+        const trimmed = typeof value === 'string' ? value.trim() : ''
+        if (trimmed.length > 0) existingCrossDomain.push(trimmed)
+        continue
+      }
+      kept.push([name, value])
+    }
+    const mergedAdded = cookieParts.join('; ')
+    if (mergedAdded.length > 0) {
+      let merged = existingCrossDomain.reduce((acc, part) => mergeCrossDomainCookie(acc, part), '')
+      merged = mergeCrossDomainCookie(merged, mergedAdded)
+      kept.push(['Better-Auth-Cookie', merged])
+    } else if (existingCrossDomain.length > 0) {
+      for (const [name, value] of headers) {
+        if (name.toLowerCase() === 'better-auth-cookie') kept.push([name, value])
+      }
+    }
+    return kept
   }
   const entries = Object.entries(headers)
-  if (!entries.some(([name, value]) => isEmptyCookieEntry(name, value))) {
+  if (!entries.some(([name]) => name.toLowerCase() === 'cookie')) {
     return headers
   }
+  const cookieParts: string[] = []
+  let existingCrossDomain = ''
   const cleaned: Record<string, string> = {}
   for (const [name, value] of entries) {
-    if (isEmptyCookieEntry(name, value)) continue
+    const lower = name.toLowerCase()
+    if (lower === 'cookie') {
+      const trimmed = typeof value === 'string' ? value.trim() : ''
+      if (trimmed.length > 0) cookieParts.push(trimmed)
+      continue
+    }
+    if (lower === 'better-auth-cookie') {
+      const trimmed = typeof value === 'string' ? value.trim() : ''
+      if (trimmed.length > 0) {
+        existingCrossDomain = mergeCrossDomainCookie(existingCrossDomain, trimmed)
+      }
+      continue
+    }
     cleaned[name] = value
+  }
+  const mergedAdded = cookieParts.join('; ')
+  if (mergedAdded.length > 0) {
+    cleaned['Better-Auth-Cookie'] = mergeCrossDomainCookie(existingCrossDomain, mergedAdded)
+  } else if (existingCrossDomain.length > 0) {
+    cleaned['Better-Auth-Cookie'] = existingCrossDomain
   }
   return cleaned
 }
@@ -65,7 +126,7 @@ export function createDesktopAuthFetch(transport: DesktopAuthTransport): typeof 
     signal?.throwIfAborted()
     let request = input
     if (input instanceof Request && init?.headers === undefined) {
-      const headers = copyHeadersWithoutEmptyCookie(input.headers)
+      const headers = moveCookieHeaderToCrossDomain(input.headers)
       if (headers) {
         request = new Request(input, { headers })
       }

@@ -593,6 +593,14 @@ function isAllowedOrigin(origin: string): boolean {
   );
 }
 
+function isTrustedAuthOrigin(origin: string | undefined): boolean {
+  const trimmed = origin?.trim();
+  if (!trimmed || trimmed === 'null') return false;
+  return /^(?:capacitor:\/\/localhost|(?:lody|ai\.lody\.(?:stable|nightly)):\/(?:\S*)?|https?:\/\/(?:127\.0\.0\.1|(?:[a-z0-9-]+\.)*localhost)(?::\d+)?)$/i.test(
+    trimmed
+  );
+}
+
 function applyCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
   const origin = req.headers.origin?.trim();
   res.setHeader('Vary', 'Origin');
@@ -2885,6 +2893,22 @@ export async function startMobileSelfhostServer(
 
         if (pathname === '/__state' && method === 'GET') {
           sendJson(res, 200, await getDiagnosticState());
+          return;
+        }
+
+        if (
+          pathname.startsWith('/api/auth/') &&
+          method !== 'GET' &&
+          method !== 'HEAD' &&
+          method !== 'OPTIONS' &&
+          typeof req.headers.cookie === 'string' &&
+          req.headers.cookie.trim().length > 0 &&
+          !isTrustedAuthOrigin(req.headers.origin)
+        ) {
+          sendJson(res, 403, {
+            code: 'MISSING_OR_NULL_ORIGIN',
+            message: 'Missing or null origin',
+          });
           return;
         }
 

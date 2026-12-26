@@ -6,10 +6,13 @@ Parent [module rules](../AGENTS.md) apply.
 Main authentication uses `electronClient` as the sole cookie owner (no `crossDomainClient`)
 with `auth-fetch.ts` over Electron Chromium networking after app readiness. Preserve Better
 Auth cookie hooks and cancellation; never bypass certificate verification. `auth-fetch.ts`
-mirrors `Set-Better-Auth-Cookie` into `Set-Cookie` when no session `Set-Cookie` is present,
-and `auth-storage.ts` migrates legacy `better-auth_cookie` into `safeStorage`-encrypted
-`better-auth.cookie` once ready, cleaning legacy keys on adoption, write, or sign-out.
-Behavior: [login Spec](../../../../specs/desktop-browser-login.md).
+moves non-empty `Cookie` headers into `Better-Auth-Cookie` (stripping `Cookie`) because
+Electron `net.fetch` rewrites custom-scheme `Origin` to `Origin: null` on POST and Better
+Auth rejects `Cookie`-bearing non-GET requests with `403 MISSING_OR_NULL_ORIGIN`. It also
+mirrors `Set-Better-Auth-Cookie` into `Set-Cookie` when no session `Set-Cookie` is present.
+`auth-storage.ts` migrates legacy `better-auth_cookie` (percent-decoding Better Auth 1.5.x
+values) into `safeStorage`-encrypted `better-auth.cookie` once ready and cleans legacy keys
+on adoption, write, or sign-out. Behavior: [login Spec](../../../../specs/desktop-browser-login.md).
 
 When `AuthService.getSession` retries a rejected renderer bearer using its durable
 cookie, preserve the fallback's error/result. A network failure or 5xx must never

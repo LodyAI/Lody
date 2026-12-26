@@ -2650,14 +2650,33 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
     const sessionUser = { id: 'user-bug020', email: 'bug020@example.test', name: 'Bug020' }
     const serverFetch = async (input, init) => {
       const request = new Request(input, init)
+      const method = request.method.toUpperCase()
       const pathname = new URL(request.url).pathname
+      const rawCookie = request.headers.get('cookie') ?? ''
+      const crossDomainCookie = request.headers.get('better-auth-cookie') ?? ''
+      const authHeader = request.headers.get('authorization') ?? ''
       requests.push({
+        method,
         pathname,
+        hasCookie: request.headers.has('cookie'),
         hasBetterAuthCookie: request.headers.has('better-auth-cookie'),
-        cookie: request.headers.get('cookie') ?? '',
-        authorization: request.headers.get('authorization') ?? ''
+        cookie: rawCookie,
+        crossDomainCookie,
+        authorization: authHeader
       })
-      if (pathname === '/api/auth/sign-in/email' && request.method === 'POST') {
+      if (
+        pathname.startsWith('/api/auth/') &&
+        method !== 'GET' &&
+        method !== 'HEAD' &&
+        method !== 'OPTIONS' &&
+        rawCookie.trim().length > 0
+      ) {
+        return Response.json(
+          { code: 'MISSING_OR_NULL_ORIGIN', message: 'Missing or null origin' },
+          { status: 403 }
+        )
+      }
+      if (pathname === '/api/auth/sign-in/email' && method === 'POST') {
         activeToken = 'tok-bug020-live'
         return Response.json(
           {
@@ -2674,11 +2693,9 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
         )
       }
       if (pathname === '/api/auth/get-session') {
-        const cookieToken = request.headers.get('cookie') ?? ''
-        const authHeader = request.headers.get('authorization') ?? ''
         const matched =
           activeToken &&
-          (cookieToken.includes(`better-auth.session_token=${activeToken}`) ||
+          (crossDomainCookie.includes(`better-auth.session_token=${activeToken}`) ||
             authHeader === `Bearer ${activeToken}`)
         if (!matched) {
           return Response.json(null, { status: 200 })
@@ -2688,8 +2705,24 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
           { status: 200 }
         )
       }
-      if (pathname === '/api/auth/sign-out' && request.method === 'POST') {
-        activeToken = null
+      if (pathname === '/api/auth/update-user' && method === 'POST') {
+        const matched =
+          activeToken &&
+          (crossDomainCookie.includes(`better-auth.session_token=${activeToken}`) ||
+            authHeader === `Bearer ${activeToken}`)
+        if (!matched) {
+          return Response.json({ code: 'UNAUTHORIZED', message: 'Not signed in' }, { status: 401 })
+        }
+        const body = await request.json()
+        return Response.json(
+          { status: true, user: { ...sessionUser, name: body.name } },
+          { status: 200 }
+        )
+      }
+      if (pathname === '/api/auth/sign-out' && method === 'POST') {
+        if (activeToken && crossDomainCookie.includes(`better-auth.session_token=${activeToken}`)) {
+          activeToken = null
+        }
         return Response.json(
           { success: true },
           {
@@ -2849,10 +2882,10 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
     password: 'synthetic-password',
     rememberMe: true
   })
-  assert.equal(
-    fresh.requests.some((r) => r.hasBetterAuthCookie),
-    false
-  )
+  const signInReq = fresh.requests.find((r) => r.pathname === '/api/auth/sign-in/email')
+  assert.ok(signInReq)
+  assert.equal(signInReq.hasCookie, false)
+  assert.equal(signInReq.hasBetterAuthCookie, false)
   assert.equal(typeof fresh.conf.get(ELECTRON_AUTH_COOKIE_KEY, null), 'string')
   assert.equal(fresh.conf.get(LEGACY_CROSS_DOMAIN_COOKIE_KEY, null), null)
   assert.deepEqual(
@@ -2862,10 +2895,35 @@ void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-onl
     }),
     { token: 'tok-bug020-live', userId: fresh.sessionUser.id }
   )
+  const getSessionReq = fresh.requests.find((r) => r.pathname === '/api/auth/get-session')
+  assert.ok(getSessionReq)
+  assert.equal(getSessionReq.hasCookie, false)
+  assert.equal(getSessionReq.hasBetterAuthCookie, true)
   assert.equal(observed.length, 1)
   assert.equal(observed[0].userId, fresh.sessionUser.id)
 
+  const updateRes = await fresh.authService.updateUser({ name: 'Bug020 Updated' })
+  assert.equal(updateRes.error, null)
+  assert.equal(updateRes.data?.user?.name, 'Bug020 Updated')
+  const updateReq = fresh.requests.find(
+    (r) => r.method === 'POST' && r.pathname === '/api/auth/update-user'
+  )
+  assert.ok(updateReq)
+  assert.equal(updateReq.hasCookie, false)
+  assert.equal(updateReq.hasBetterAuthCookie, true)
+
   await fresh.authService.signOut()
+  const signOutReq = fresh.requests.find(
+    (r) => r.method === 'POST' && r.pathname === '/api/auth/sign-out'
+  )
+  assert.ok(signOutReq)
+  assert.equal(signOutReq.hasCookie, false)
+  assert.equal(signOutReq.hasBetterAuthCookie, true)
+  // Server session must actually have been revoked on sign-out.
+  const revokedCheck = await fresh.authService.getSession({
+    fetchOptions: { headers: { Authorization: 'Bearer tok-bug020-live' } }
+  })
+  assert.equal(revokedCheck.data, null)
   fresh.requests.length = 0
   assert.deepEqual({ ...(await fresh.authService.getSession()) }, { data: null, error: null })
   assert.deepEqual(
