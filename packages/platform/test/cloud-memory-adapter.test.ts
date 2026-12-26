@@ -15,8 +15,8 @@ interface MockUpload {
 }
 
 /**
- * Pure in-memory `fetch` harness simulating the Lody CloudFS control plane,
- * proxy boundary, Drive9 `/v1/fs/*` + `/v2/uploads/*`, and presigned S3 PUTs
+ * Pure in-memory `fetch` harness simulating the Lody CloudFS control plane and
+ * proxy boundary (`/v1/fs/*` + `/v2/uploads/*` including server-relayed part PUTs)
  * with zero network sockets or wall-clock sleeps.
  */
 function createInMemoryCloudFsHarness() {
@@ -24,8 +24,8 @@ function createInMemoryCloudFsHarness() {
   const uploads = new Map<string, MockUpload>();
   const abortedUploads: string[] = [];
   const tokenRequests: Array<Record<string, unknown>> = [];
-  const presignedAuthHeaders: Array<string | null> = [];
   const proxyRequests: Array<{ readonly method: string; readonly suffix: string }> = [];
+  const externalOrigins: string[] = [];
   let uploadSeq = 0;
 
   const knobs = {
@@ -33,17 +33,18 @@ function createInMemoryCloudFsHarness() {
     provisioned: false,
     includeGetRevision: false,
     omitHeadRevision: false,
-    return202OnInlinePut: false,
-    failPresignedPutStatus: 0,
-    expirePresignedPutOnce: false,
+    omitPutRevisionOnce: false,
+    failPartStatus: 0,
     failCompleteStatus: 0,
     failHistoryRename: false,
     failRollbackRename: false,
+    failNextHeadPut: false,
     mutateOnceDuringGet: null as {
       path: string;
       nextContent: string;
       skipFirst?: number;
     } | null,
+    onBeforePut: null as ((absPath: string, body: string) => Promise<void>) | null,
   };
 
   const jsonResp = (status: number, body: unknown, headers?: Record<string, string>) =>
@@ -59,34 +60,15 @@ function createInMemoryCloudFsHarness() {
     const method = (init?.method ?? 'GET').toUpperCase();
     const reqHeaders = new Headers(init?.headers);
 
-    // 1. Simulated S3 presigned part PUT (external origin, must NEVER receive Lody auth).
-    if (url.origin === 'https://s3.example.test') {
-      presignedAuthHeaders.push(reqHeaders.get('authorization'));
-      if (knobs.expirePresignedPutOnce && url.searchParams.get('fresh') !== '1') {
-        knobs.expirePresignedPutOnce = false;
-        return new Response('expired presigned url', { status: 403 });
-      }
-      if (knobs.failPresignedPutStatus > 0) {
-        return new Response('s3 failure', { status: knobs.failPresignedPutStatus });
-      }
-      const [, , uploadId, partRaw] = url.pathname.split('/');
-      const upload = uploads.get(uploadId ?? '');
-      const partNum = Number(partRaw);
-      if (!upload || !Number.isInteger(partNum)) return new Response(null, { status: 404 });
-      const data =
-        init?.body instanceof Uint8Array
-          ? init.body
-          : new TextEncoder().encode(String(init?.body ?? ''));
-      const etag = `"etag-${uploadId}-${partNum}"`;
-      upload.parts.set(partNum, { data: new Uint8Array(data), etag });
-      return new Response(null, { status: 200, headers: { ETag: etag } });
+    if (url.origin !== 'http://[::1]:8787') {
+      externalOrigins.push(url.origin);
+      return jsonResp(403, { error: 'unexpected external origin fetch' });
     }
-
     if (reqHeaders.get('authorization') !== 'Bearer lody-tok') {
       return jsonResp(401, { error: 'unauthorized' });
     }
 
-    // 2. Control plane `/status` and `/token`.
+    // 1. Control plane `/status` and `/token`.
     if (url.pathname.endsWith('/cloudfs/status')) {
       return jsonResp(200, {
         available: true,
@@ -109,7 +91,7 @@ function createInMemoryCloudFsHarness() {
       });
     }
 
-    // 3. Proxy `/cloudfs/proxy/*`.
+    // 2. Proxy `/cloudfs/proxy/*`.
     const proxyIdx = url.pathname.indexOf('/cloudfs/proxy');
     if (proxyIdx === -1) return jsonResp(404, { error: 'not found' });
     const suffix = url.pathname.slice(proxyIdx + '/cloudfs/proxy'.length);
@@ -149,7 +131,25 @@ function createInMemoryCloudFsHarness() {
       });
     }
 
-    const v2Match = /^\/v2\/uploads\/([^/]+)\/(presign-batch|presign|complete|abort)$/.exec(suffix);
+    const v2PartMatch = /^\/v2\/uploads\/([^/]+)\/parts\/([1-9][0-9]*)$/.exec(suffix);
+    if (method === 'PUT' && v2PartMatch) {
+      const uploadId = decodeURIComponent(v2PartMatch[1]!);
+      const partNumber = Number(v2PartMatch[2]!);
+      if (knobs.failPartStatus > 0) {
+        return jsonResp(knobs.failPartStatus, { error: 'relayed part upload failed' });
+      }
+      const upload = uploads.get(uploadId);
+      if (!upload) return jsonResp(404, { error: 'upload not found' });
+      const data =
+        init?.body instanceof Uint8Array
+          ? init.body
+          : new TextEncoder().encode(String(init?.body ?? ''));
+      const etag = `"etag-${uploadId}-${partNumber}"`;
+      upload.parts.set(partNumber, { data: new Uint8Array(data), etag });
+      return jsonResp(200, { number: partNumber, etag });
+    }
+
+    const v2Match = /^\/v2\/uploads\/([^/]+)\/(complete|abort)$/.exec(suffix);
     if (method === 'POST' && v2Match) {
       const uploadId = decodeURIComponent(v2Match[1]!);
       const action = v2Match[2]!;
@@ -160,61 +160,40 @@ function createInMemoryCloudFsHarness() {
       }
       const upload = uploads.get(uploadId);
       if (!upload) return jsonResp(404, { error: 'upload not found' });
-      if (action === 'presign-batch') {
-        const body = JSON.parse(String(init?.body ?? '{}')) as {
-          parts: Array<{ part_number: number }>;
-        };
-        return jsonResp(200, {
-          parts: body.parts.map(({ part_number }) => {
-            const start = (part_number - 1) * upload.partSize;
-            return {
-              number: part_number,
-              url: `https://s3.example.test/parts/${uploadId}/${part_number}?X-Amz-Signature=SECRET_SIG`,
-              size: Math.max(0, Math.min(upload.partSize, upload.totalSize - start)),
-            };
-          }),
-        });
+      if (knobs.failCompleteStatus > 0) {
+        return jsonResp(knobs.failCompleteStatus, { error: 'complete failed' });
       }
-      if (action === 'presign') {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { part_number: number };
-        const start = (body.part_number - 1) * upload.partSize;
-        return jsonResp(200, {
-          number: body.part_number,
-          url: `https://s3.example.test/parts/${uploadId}/${body.part_number}?fresh=1&X-Amz-Signature=SECRET_SIG_2`,
-          size: Math.max(0, Math.min(upload.partSize, upload.totalSize - start)),
-        });
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        parts: Array<{ number: number; etag: string }>;
+        tags?: unknown;
+      };
+      // Guard: Memory tags must never be forwarded to Drive9 v2 complete as string[].
+      if (Array.isArray(body.tags)) {
+        return jsonResp(400, { error: 'Drive9 expects tags map, not array' });
       }
-      if (action === 'complete') {
-        if (knobs.failCompleteStatus > 0) {
-          return jsonResp(knobs.failCompleteStatus, { error: 'complete failed' });
-        }
-        const body = JSON.parse(String(init?.body ?? '{}')) as {
-          parts: Array<{ number: number; etag: string }>;
-        };
-        const chunks: Uint8Array[] = [];
-        let total = 0;
-        for (const p of body.parts) {
-          const stored = upload.parts.get(p.number);
-          if (!stored || stored.etag !== p.etag) return jsonResp(400, { error: 'etag mismatch' });
-          chunks.push(stored.data);
-          total += stored.data.byteLength;
-        }
-        const merged = new Uint8Array(total);
-        let offset = 0;
-        for (const c of chunks) {
-          merged.set(c, offset);
-          offset += c.byteLength;
-        }
-        const existing = files.get(upload.path);
-        const nextRev = (existing?.revision ?? 0) + 1;
-        files.set(upload.path, {
-          content: new TextDecoder().decode(merged),
-          revision: nextRev,
-          mtime: 1_700_000_000,
-        });
-        uploads.delete(uploadId);
-        return jsonResp(200, { revision: nextRev }, { 'X-Dat9-Revision': String(nextRev) });
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (const p of body.parts) {
+        const stored = upload.parts.get(p.number);
+        if (!stored || stored.etag !== p.etag) return jsonResp(400, { error: 'etag mismatch' });
+        chunks.push(stored.data);
+        total += stored.data.byteLength;
       }
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const c of chunks) {
+        merged.set(c, offset);
+        offset += c.byteLength;
+      }
+      const existing = files.get(upload.path);
+      const nextRev = (existing?.revision ?? 0) + 1;
+      files.set(upload.path, {
+        content: new TextDecoder().decode(merged),
+        revision: nextRev,
+        mtime: 1_700_000_000,
+      });
+      uploads.delete(uploadId);
+      return jsonResp(200, { revision: nextRev }, { 'X-Dat9-Revision': String(nextRev) });
     }
 
     if (!suffix.startsWith('/v1/fs')) return jsonResp(404, { error: 'unknown route' });
@@ -292,9 +271,17 @@ function createInMemoryCloudFsHarness() {
     }
 
     if (method === 'PUT') {
+      // Guard: Memory tags/description must never be sent via Drive9 inline headers.
+      if (reqHeaders.has('x-dat9-tag') || reqHeaders.has('x-dat9-description')) {
+        return jsonResp(400, { error: 'unexpected Drive9 tag/description header' });
+      }
       const body = String(init?.body ?? '');
-      if (knobs.return202OnInlinePut) {
-        return jsonResp(202, { status: 'use_v2_upload' });
+      if (knobs.onBeforePut) {
+        await knobs.onBeforePut(absPath, body);
+      }
+      if (knobs.failNextHeadPut && absPath.endsWith('/HEAD.json')) {
+        knobs.failNextHeadPut = false;
+        return jsonResp(500, { error: 'simulated HEAD write failure' });
       }
       if (new TextEncoder().encode(body).byteLength >= 50_000) {
         return jsonResp(400, { error: 'requires v2 upload' });
@@ -309,6 +296,10 @@ function createInMemoryCloudFsHarness() {
       }
       const nextRev = (existing?.revision ?? 0) + 1;
       files.set(absPath, { content: body, revision: nextRev, mtime: 1_700_000_000 });
+      if (knobs.omitPutRevisionOnce) {
+        knobs.omitPutRevisionOnce = false;
+        return jsonResp(200, {});
+      }
       return jsonResp(200, { revision: nextRev }, { 'X-Dat9-Revision': String(nextRev) });
     }
 
@@ -356,11 +347,11 @@ function createInMemoryCloudFsHarness() {
     sleep: async () => {},
   });
 
-  return { port, files, knobs, abortedUploads, tokenRequests, presignedAuthHeaders, proxyRequests };
+  return { port, files, knobs, abortedUploads, tokenRequests, proxyRequests, externalOrigins };
 }
 
 describe('createCloudFsMemoryStoragePort', () => {
-  it('enforces origin security: rejects remote HTTP and api.drive9.ai, accepts IPv6 loopback [::1]', async () => {
+  it('enforces origin security: rejects remote HTTP and api.drive9.ai, accepts IPv6 loopback [::1], and short-circuits ensureProvisioned', async () => {
     expect(() =>
       createCloudFsMemoryStoragePort({
         apiBaseUrl: 'http://remote.example.com',
@@ -388,13 +379,12 @@ describe('createCloudFsMemoryStoragePort', () => {
       prefix: '/memories/shared',
       access: 'read',
     });
-    // Subsequent ensureProvisioned short-circuits via GET /status without minting another token.
     const tokenCountAfterProvision = h.tokenRequests.length;
     await expect(h.port.ensureProvisioned(WORKSPACE_ID)).resolves.toEqual(status);
     expect(h.tokenRequests.length).toBe(tokenCountAfterProvision);
   });
 
-  it('guards HEAD -> GET -> HEAD read consistency, concurrent HEAD.json snapshots, delete(expectedRevision: 0), and single-file revert size ceiling', async () => {
+  it('guards HEAD -> GET -> HEAD read consistency, same-file monotonic snapshot ordering, move after failed HEAD, delete(expectedRevision: 0), and strict write revisions', async () => {
     const h = createInMemoryCloudFsHarness();
     const backend = h.port.openRepo({
       workspaceId: WORKSPACE_ID,
@@ -416,24 +406,67 @@ describe('createCloudFsMemoryStoragePort', () => {
     expect(read.content).toBe('# v2-raced\n');
     expect(read.revision).toBe(2);
 
-    // Missing revision metadata fails closed instead of fabricating revision 0.
+    // Missing revision metadata on read OR write fails closed instead of fabricating a revision.
     h.knobs.omitHeadRevision = true;
     await expect(backend.read('SOUL.md')).rejects.toMatchObject({ code: 'unavailable' });
     h.knobs.omitHeadRevision = false;
 
-    // Concurrent writes preserve BOTH files in HEAD.json tree and full-repo restore keeps both.
+    h.knobs.omitPutRevisionOnce = true;
+    await expect(backend.write('rev-check.md', 'body')).rejects.toMatchObject({
+      code: 'unavailable',
+    });
+
+    // Regression P1-1a: out-of-order same-file writes (rev 2 commits HEAD after rev 3) never regress HEAD.
+    await backend.write('ordered.md', 'v1');
+    let releaseRev2Head!: () => void;
+    let rev2HeadReached!: () => void;
+    const rev2Paused = new Promise<void>((resolve) => {
+      rev2HeadReached = resolve;
+    });
+    const rev2Gate = new Promise<void>((resolve) => {
+      releaseRev2Head = resolve;
+    });
+    let interceptedOnce = false;
+    h.knobs.onBeforePut = async (absPath, body) => {
+      if (!interceptedOnce && absPath.endsWith('/HEAD.json') && body.includes('Update ordered.md')) {
+        interceptedOnce = true;
+        rev2HeadReached();
+        await rev2Gate;
+      }
+    };
+    const writeA = backend.write('ordered.md', 'A-rev2', { expectedRevision: 1 });
+    await rev2Paused;
+    h.knobs.onBeforePut = null;
+    await backend.write('ordered.md', 'B-rev3', { expectedRevision: 2 });
+    releaseRev2Head();
+    await writeA;
+
+    const latestAfterRace = (await backend.listHistory({ limit: 1 }))[0]!;
+    await backend.revertCommit(latestAfterRace.sha);
+    expect((await backend.read('ordered.md')).content).toBe('B-rev3');
+
+    // Regression P1-1b: move after a failed HEAD write hashes live moved content (V2), not stale HEAD blob (V1).
+    await backend.write('moved.md', 'V1');
+    h.knobs.failNextHeadPut = true;
+    await expect(backend.write('moved.md', 'V2')).rejects.toMatchObject({ code: 'unavailable' });
+    await backend.move('moved.md', 'moved-new.md');
+    const latestAfterMove = (await backend.listHistory({ limit: 1 }))[0]!;
+    await backend.revertCommit(latestAfterMove.sha);
+    expect((await backend.read('moved-new.md')).content).toBe('V2');
+
+    // Concurrent distinct-file writes preserve BOTH files in HEAD.json tree and full-repo restore keeps both.
     await Promise.all([backend.write('a.md', 'alpha\n'), backend.write('b.md', 'beta\n')]);
     const history = await backend.listHistory();
     await backend.revertCommit(history[0]!.sha);
     expect((await backend.read('a.md')).content).toBe('alpha\n');
     expect((await backend.read('b.md')).content).toBe('beta\n');
 
-    // Regression: delete with expectedRevision: 0 fails closed with conflict.
+    // Delete with expectedRevision: 0 fails closed with conflict.
     await expect(backend.delete('a.md', { expectedRevision: 0 })).rejects.toMatchObject({
       code: 'conflict',
     });
 
-    // Regression: single-file revertCommit enforces MEMORY_FILE_MAX_BYTES on snapshot blobs.
+    // Single-file revertCommit enforces MEMORY_FILE_MAX_BYTES on snapshot blobs.
     const headRaw = JSON.parse(
       h.files.get(`/_history/memories/private/${OWNER_USER_ID}/bot-mem/HEAD.json`)!.content
     ) as { headSha: string; tree: Record<string, string> };
@@ -448,8 +481,9 @@ describe('createCloudFsMemoryStoragePort', () => {
     });
   });
 
-  it('routes >= 50KB and 202 inline PUT through /v2/uploads/*, re-presigns 403, redacts URLs, and only aborts before uncertain 5xx complete', async () => {
+  it('relays >= 50KB multipart uploads strictly through the workspace proxy (CSP/CORS safe), stores UTF-8 tags/description in HEAD.json, and aborts cleanly', async () => {
     const h = createInMemoryCloudFsHarness();
+    h.knobs.includeGetRevision = true;
     const backend = h.port.openRepo({
       workspaceId: WORKSPACE_ID,
       memoryId: 'large-mem',
@@ -457,31 +491,43 @@ describe('createCloudFsMemoryStoragePort', () => {
       scope: 'private',
     });
 
-    // Large write (>= 50KB) with one expired 403 presigned part -> re-presigns once and succeeds.
-    h.knobs.expirePresignedPutOnce = true;
+    // Small file with UTF-8 Chinese description & string[] tags succeeds and round-trips through read + move.
+    await backend.write('note.md', '小文件\n', {
+      tags: ['project', 'decision'],
+      description: '项目决策记录',
+    });
+    const smallRead = await backend.read('note.md');
+    expect(smallRead.tags).toEqual(['project', 'decision']);
+    expect(smallRead.description).toBe('项目决策记录');
+
+    await backend.move('note.md', 'note-moved.md');
+    const movedRead = await backend.read('note-moved.md');
+    expect(movedRead.tags).toEqual(['project', 'decision']);
+    expect(movedRead.description).toBe('项目决策记录');
+
+    // Large write (>= 50KB) with tags & Chinese description relays via `/v2/uploads/:id/parts/:n` (0 external origins).
     const big = `# Big\n${'L'.repeat(64_000)}\n`;
-    await backend.write('big.md', big);
-    expect((await backend.read('big.md')).content).toBe(big);
-    expect(h.presignedAuthHeaders.length).toBeGreaterThan(0);
-    expect(h.presignedAuthHeaders.every((auth) => auth === null)).toBe(true);
+    await backend.write('big.md', big, {
+      tags: ['arch', 'spec'],
+      description: '大文件设计说明',
+    });
+    const bigRead = await backend.read('big.md');
+    expect(bigRead.content).toBe(big);
+    expect(bigRead.tags).toEqual(['arch', 'spec']);
+    expect(bigRead.description).toBe('大文件设计说明');
+    expect(h.externalOrigins).toEqual([]);
+    expect(
+      h.proxyRequests.some((req) => req.method === 'PUT' && req.suffix.includes('/parts/1'))
+    ).toBe(true);
 
-    // 202 Accepted on small inline PUT transparently falls back to /v2/uploads/*.
-    h.knobs.return202OnInlinePut = true;
-    await backend.write('small.md', 'tiny');
-    h.knobs.return202OnInlinePut = false;
-    expect((await backend.read('small.md')).content).toBe('tiny');
-
-    // Failed presigned part PUT aborts server upload and redacts presigned query signature.
-    h.knobs.failPresignedPutStatus = 500;
+    // Failed relayed part PUT aborts server upload.
+    h.knobs.failPartStatus = 502;
     const abortsBefore = h.abortedUploads.length;
-    await expect(backend.write('fail-part.md', 'X'.repeat(60_000))).rejects.toSatisfy(
-      (err: unknown) =>
-        err instanceof CloudMemoryHttpError &&
-        err.code === 'unavailable' &&
-        !err.message.includes('SECRET_SIG')
-    );
+    await expect(backend.write('fail-part.md', 'X'.repeat(60_000))).rejects.toMatchObject({
+      code: 'unavailable',
+    });
     expect(h.abortedUploads.length).toBe(abortsBefore + 1);
-    h.knobs.failPresignedPutStatus = 0;
+    h.knobs.failPartStatus = 0;
 
     // 5xx on `/complete` must NOT abort an upload that may already have finalized server-side.
     h.knobs.failCompleteStatus = 503;
@@ -521,7 +567,7 @@ describe('createCloudFsMemoryStoragePort', () => {
     );
   });
 
-  it('uses 1-RTT GET-first reads, 1-RTT inline HEAD.json history (with fallback beyond 30), single-snapshot writeBatch, and blob-reusing move', async () => {
+  it('uses 1-RTT GET-first reads, 1-RTT inline HEAD.json history (with fallback beyond 30), single-snapshot writeBatch, and O(1) revert', async () => {
     const h = createInMemoryCloudFsHarness();
     h.knobs.includeGetRevision = true;
     const backend = h.port.openRepo({
@@ -531,11 +577,10 @@ describe('createCloudFsMemoryStoragePort', () => {
       scope: 'private',
     });
 
-    // 1. writeBatch writes 3 files (2 with identical content -> 1 deduplicated blob) in a single snapshot.
     const batchResults = await backend.writeBatch!(
       [
         { path: 'MEMORY.md', content: '# Index\n' },
-        { path: 'a.md', content: 'shared-body\n' },
+        { path: 'a.md', content: 'shared-body\n', tags: ['t1'], description: '中文描述' },
         { path: 'b.md', content: 'shared-body\n' },
       ],
       { snapshotMessage: 'Initialize fast repo' }
@@ -544,43 +589,36 @@ describe('createCloudFsMemoryStoragePort', () => {
     const blobKeys = [...h.files.keys()].filter((k) => k.includes('/blobs/'));
     expect(blobKeys).toHaveLength(2);
 
-    // 2. GET-first read takes exactly 1 GET and 0 HEAD requests when GET carries X-Dat9-Revision.
+    // GET-first read issues 0 HEAD requests (concurrently fetches file + HEAD.json for metadata).
     h.proxyRequests.length = 0;
     const fastRead = await backend.read('a.md');
     expect(fastRead.content).toBe('shared-body\n');
     expect(fastRead.revision).toBe(1);
-    expect(h.proxyRequests).toEqual([
-      { method: 'GET', suffix: `/v1/fs/memories/private/${OWNER_USER_ID}/fast-mem/a.md` },
-    ]);
+    expect(fastRead.tags).toEqual(['t1']);
+    expect(fastRead.description).toBe('中文描述');
+    expect(h.proxyRequests.some((req) => req.method === 'HEAD')).toBe(false);
 
-    // 3. listHistory serves from HEAD.json inline recentCommits in 1 RTT (0 commit-file GETs).
+    // listHistory serves from HEAD.json inline recentCommits in 1 RTT (0 commit-file GETs).
     h.proxyRequests.length = 0;
     const history = await backend.listHistory({ limit: 10 });
     expect(history).toHaveLength(1);
     expect(history[0]!.message).toBe('Initialize fast repo');
     expect(h.proxyRequests).toEqual([
-      { method: 'GET', suffix: `/v1/fs/_history/memories/private/${OWNER_USER_ID}/fast-mem/HEAD.json` },
+      {
+        method: 'GET',
+        suffix: `/v1/fs/_history/memories/private/${OWNER_USER_ID}/fast-mem/HEAD.json`,
+      },
     ]);
 
-    // 4. move() reuses existing blob hash from HEAD.json without re-downloading or re-uploading content.
-    h.proxyRequests.length = 0;
-    await backend.move('b.md', 'b-moved.md');
-    expect(
-      h.proxyRequests.some((req) => req.method === 'GET' && req.suffix.endsWith('/b-moved.md'))
-    ).toBe(false);
-    expect(
-      h.proxyRequests.some((req) => req.method === 'PUT' && req.suffix.includes('/blobs/'))
-    ).toBe(false);
-
-    // 5. History depth > 30 still resolves seamlessly by walking commit files past the inline window.
+    // History depth > 30 resolves seamlessly by walking commit files past the inline window.
     for (let i = 0; i < 31; i += 1) {
       await backend.write('counter.md', `v${i}\n`);
     }
     const deepHistory = await backend.listHistory({ limit: 35 });
-    expect(deepHistory).toHaveLength(33);
+    expect(deepHistory).toHaveLength(32);
     expect(deepHistory.at(-1)!.message).toBe('Initialize fast repo');
 
-    // 6. O(1) direct revertCommit restores the oldest commit directly without walking the chain.
+    // O(1) direct revertCommit restores the oldest commit directly without walking the chain.
     const oldestSha = deepHistory.at(-1)!.sha;
     h.proxyRequests.length = 0;
     await backend.revertCommit(oldestSha);

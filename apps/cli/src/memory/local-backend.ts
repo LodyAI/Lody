@@ -25,6 +25,7 @@ import {
   validateMemoryRelativePath,
   type MemoryRepoCommit,
   type MemoryRepoId,
+  type WorkspaceId,
 } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
@@ -119,12 +120,27 @@ export function getMemoriesRootDir(dataDir?: string): string {
   return path.join(dataDir ?? getLodyDataDir(), MEMORIES_DIR_NAME);
 }
 
-/** Returns the validated directory path for a single local Lody Memory repository. */
-export function getMemoryRepoDir(memoryId: MemoryRepoId, dataDir?: string): string {
+const SAFE_WORKSPACE_DIR_SEGMENT_PATTERN = /^[^\s/\\:\x00-\x1f\x7f]{1,128}$/;
+
+/** Returns the validated directory path for a single local Lody Memory repository isolated by workspace. */
+export function getMemoryRepoDir(
+  workspaceId: WorkspaceId | string,
+  memoryId: MemoryRepoId,
+  dataDir?: string
+): string {
+  const trimmedWorkspaceId = typeof workspaceId === 'string' ? workspaceId.trim() : '';
+  if (
+    !trimmedWorkspaceId ||
+    trimmedWorkspaceId === '.' ||
+    trimmedWorkspaceId === '..' ||
+    !SAFE_WORKSPACE_DIR_SEGMENT_PATTERN.test(trimmedWorkspaceId)
+  ) {
+    throw new MemoryRepoError('invalid_path', `Invalid workspace ID: ${String(workspaceId)}`);
+  }
   if (!isValidMemoryRepoId(memoryId)) {
     throw new MemoryRepoError('invalid_path', `Invalid memory repository ID: ${String(memoryId)}`);
   }
-  return path.join(getMemoriesRootDir(dataDir), memoryId);
+  return path.join(getMemoriesRootDir(dataDir), trimmedWorkspaceId, memoryId);
 }
 
 function throwIfAborted(signal?: AbortSignal): void {

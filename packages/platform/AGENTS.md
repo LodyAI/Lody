@@ -49,15 +49,13 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 - Local OSS (`createLocalCloudPort`, `createLocalPlatformProvider`) and E2EE
   compositions keep `memoryStorage` / `cloudMemory` strictly `null`; never mint
   workspace-root write tokens or probe cloud reachability on local startup.
-- `createCloudFsMemoryStoragePort` routes all Memory operations through the
-  workspace CloudFS proxy (`/api/workspaces/:id/cloudfs/proxy/*`) via
-  `drive9-proxy-client.ts`, rejects non-HTTPS remote origins and
-  `https://api.drive9.ai`, pairs revisions with bodies via `GET`-first reads
-  (falling back to `HEAD -> GET -> HEAD` when GET omits `X-Dat9-Revision`),
-  uploads payloads `>= inlineThresholdBytes` (and `202 Accepted` fallbacks) via
-  `/v2/uploads/*` without sending Lody auth to presigned S3 URLs, orders
-  snapshots through CAS on `HEAD.json` (inlining recent commit summaries for
-  1-RTT history), and surfaces rollback errors rather than swallowing them.
+- `createCloudFsMemoryStoragePort` routes all Memory operations (including
+  `/v2/uploads/:id/parts/:n` multipart relays) through the workspace CloudFS
+  proxy via `drive9-proxy-client.ts`, rejects non-HTTPS remote origins and
+  `https://api.drive9.ai`, pairs revisions via `GET`-first reads (with
+  `HEAD -> GET -> HEAD` fallback), stores UTF-8 `tags`/`description` and
+  monotonic per-file revisions in CAS-ordered `HEAD.json` snapshots, and
+  surfaces rollback errors rather than swallowing them.
 - `executeMemoryContentAction` enforces `isMemoryRepoAccessibleToUser`,
   `MEMORY.md` protection, and `MEMORY_FILE_MAX_BYTES` across both CLI and UI.
 

@@ -7,6 +7,7 @@ import {
   buildCloudMemoryContentPrefix,
   buildCloudMemoryHistoryPrefix,
   cloudFsPaths,
+  type CloudFsFileMeta,
   type CloudFsHistoryCommitSummary,
   type CloudFsHistoryHeadDoc,
   type CloudFsSnapshotCommitDoc,
@@ -131,19 +132,47 @@ function toPublicCommit(summary: CloudFsHistoryCommitSummary): MemoryStorageComm
   };
 }
 
+function mergeFileMeta(
+  existing: CloudFsFileMeta | undefined,
+  update: { readonly tags?: readonly string[]; readonly description?: string } | undefined
+): CloudFsFileMeta | undefined {
+  const nextTags =
+    update?.tags !== undefined
+      ? update.tags.length > 0
+        ? [...update.tags]
+        : undefined
+      : existing?.tags;
+  const nextDescription =
+    update?.description !== undefined
+      ? update.description.length > 0
+        ? update.description
+        : undefined
+      : existing?.description;
+  if (!nextTags && nextDescription === undefined) return undefined;
+  return {
+    ...(nextTags ? { tags: nextTags } : {}),
+    ...(nextDescription !== undefined ? { description: nextDescription } : {}),
+  };
+}
+
 type HistoryHeadState = {
   readonly head: CloudFsHistoryHeadDoc;
   readonly revision: number;
 };
 
+type MutableHeadState = {
+  readonly tree: Record<string, string>;
+  readonly treeRevisions: Record<string, number>;
+  readonly fileMeta: Record<string, CloudFsFileMeta>;
+};
+
 /**
  * Open-source Lody Memory CloudFS storage adapter built on `createDrive9ProxyClient`.
  *
- * Enforces `MEMORY.md` protection, `GET`-first consistent CAS reads, tiered `/v2/uploads/*`
- * uploads, ordered CAS `/_history/memories/<scope>/<owner>/<id>/HEAD.json` snapshots with
- * inlined recent commit summaries (1-RTT `listHistory`), O(1) direct commit lookup for
- * forward-commit restore, batched multi-file writes (`writeBatch`), and `.git`/`.history`
- * filtering without requiring business tables in Convex.
+ * Enforces `MEMORY.md` protection, `GET`-first consistent CAS reads, server-relayed
+ * `/v2/uploads/*` uploads, revision-ordered CAS `/_history/.../HEAD.json` snapshots (with
+ * inlined recent commits and UTF-8 `tags`/`description` metadata), O(1) direct commit lookup
+ * for forward-commit restore, batched writes (`writeBatch`), and `.git`/`.history` filtering.
  */
 export function createCloudFsMemoryStoragePort(
   options: CloudFsMemoryStoragePortOptions
@@ -314,8 +343,11 @@ export function createCloudFsMemoryStoragePort(
         input: {
           readonly message: string;
           readonly touchedPaths: readonly string[];
-          readonly applyTree: (tree: Record<string, string>) => void;
-          /** Optional prefetched HEAD used on attempt 0 to save a round-trip. */
+          /**
+           * Applies state changes onto a mutable copy of HEAD. Return `false` if every target
+           * file already has a newer recorded revision in `treeRevisions`, skipping a stale commit.
+           */
+          readonly apply: (state: MutableHeadState) => boolean;
           readonly prefetchedHead?: HistoryHeadState | null;
         },
         signal?: AbortSignal
@@ -326,8 +358,13 @@ export function createCloudFsMemoryStoragePort(
               ? input.prefetchedHead
               : await readHistoryHeadDoc(signal);
           const expectedHeadRevision = current?.revision ?? 0;
-          const nextTree: Record<string, string> = { ...(current?.head.tree ?? {}) };
-          input.applyTree(nextTree);
+          const nextState: MutableHeadState = {
+            tree: { ...(current?.head.tree ?? {}) },
+            treeRevisions: { ...(current?.head.treeRevisions ?? {}) },
+            fileMeta: { ...(current?.head.fileMeta ?? {}) },
+          };
+          if (!input.apply(nextState)) return;
+
           const ts = client.now();
           const sha = generateSnapshotId(ts);
           const summary: CloudFsHistoryCommitSummary = {
@@ -343,7 +380,7 @@ export function createCloudFsMemoryStoragePort(
           const commitDoc: CloudFsSnapshotCommitDoc = {
             v: 1,
             ...summary,
-            tree: nextTree,
+            tree: nextState.tree,
           };
           await client.putText(
             workspaceId,
@@ -359,7 +396,9 @@ export function createCloudFsMemoryStoragePort(
           const nextHead: CloudFsHistoryHeadDoc = {
             v: 1,
             headSha: sha,
-            tree: nextTree,
+            tree: nextState.tree,
+            treeRevisions: nextState.treeRevisions,
+            fileMeta: nextState.fileMeta,
             recentCommits,
           };
           try {
@@ -443,10 +482,14 @@ export function createCloudFsMemoryStoragePort(
         signal?: AbortSignal
       ): Promise<MemoryStorageReadResult> {
         const relPath = assertValidMemoryPath(filePath);
-        const result = await client.readConsistent(workspaceId, remoteFile(relPath), relPath, signal);
+        const [result, headState] = await Promise.all([
+          client.readConsistent(workspaceId, remoteFile(relPath), relPath, signal),
+          readHistoryHeadDoc(signal),
+        ]);
         if (!result) {
           throw new CloudMemoryHttpError('not_found', `Memory file not found: ${relPath}`);
         }
+        const meta = headState?.head.fileMeta[relPath];
         return {
           path: relPath,
           content: result.content,
@@ -454,6 +497,8 @@ export function createCloudFsMemoryStoragePort(
           revision: result.revision,
           updatedAt: result.updatedAt,
           sha256: await sha256Hex(result.content),
+          ...(meta?.tags ? { tags: [...meta.tags] } : {}),
+          ...(meta?.description !== undefined ? { description: meta.description } : {}),
         };
       }
 
@@ -524,13 +569,7 @@ export function createCloudFsMemoryStoragePort(
               workspaceId,
               remoteFile(relPath),
               finalContent,
-              {
-                ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-                ...(writeOptions?.tags ? { tags: writeOptions.tags } : {}),
-                ...(writeOptions?.description !== undefined
-                  ? { description: writeOptions.description }
-                  : {}),
-              },
+              expectedRevision !== undefined ? { expectedRevision } : undefined,
               signal
             ),
             sha256Hex(finalContent),
@@ -545,8 +584,16 @@ export function createCloudFsMemoryStoragePort(
               message: `Update ${relPath}`,
               touchedPaths: [relPath],
               prefetchedHead,
-              applyTree: (tree) => {
+              apply: ({ tree, treeRevisions, fileMeta }) => {
+                // Never overwrite a newer Drive9 revision recorded by a concurrent writer.
+                const recordedRev = treeRevisions[relPath] ?? 0;
+                if (putResult.revision < recordedRev) return false;
                 tree[relPath] = blobHash;
+                treeRevisions[relPath] = putResult.revision;
+                const nextMeta = mergeFileMeta(fileMeta[relPath], writeOptions);
+                if (nextMeta) fileMeta[relPath] = nextMeta;
+                else delete fileMeta[relPath];
+                return true;
               },
             },
             signal
@@ -583,7 +630,6 @@ export function createCloudFsMemoryStoragePort(
             }
           }
 
-          // Upload file contents, deduplicated immutable blobs, and initial HEAD concurrently.
           const [writeResults, , prefetchedHead] = await Promise.all([
             runBoundedPool(
               prepared,
@@ -593,10 +639,7 @@ export function createCloudFsMemoryStoragePort(
                   workspaceId,
                   remoteFile(item.relPath),
                   item.content,
-                  {
-                    ...(item.tags ? { tags: item.tags } : {}),
-                    ...(item.description !== undefined ? { description: item.description } : {}),
-                  },
+                  undefined,
                   signal
                 );
                 return {
@@ -623,10 +666,21 @@ export function createCloudFsMemoryStoragePort(
               message: batchOptions?.snapshotMessage ?? `Update ${prepared.length} files`,
               touchedPaths: prepared.map((item) => item.relPath),
               prefetchedHead,
-              applyTree: (tree) => {
-                for (const item of prepared) {
+              apply: ({ tree, treeRevisions, fileMeta }) => {
+                let changed = false;
+                for (let i = 0; i < prepared.length; i += 1) {
+                  const item = prepared[i]!;
+                  const written = writeResults[i]!;
+                  const recordedRev = treeRevisions[item.relPath] ?? 0;
+                  if (written.revision < recordedRev) continue;
                   tree[item.relPath] = item.blobHash;
+                  treeRevisions[item.relPath] = written.revision;
+                  const nextMeta = mergeFileMeta(fileMeta[item.relPath], item);
+                  if (nextMeta) fileMeta[item.relPath] = nextMeta;
+                  else delete fileMeta[item.relPath];
+                  changed = true;
                 }
+                return changed;
               },
             },
             signal
@@ -675,29 +729,37 @@ export function createCloudFsMemoryStoragePort(
 
           await client.rename(workspaceId, remoteFile(fromRel), remoteFile(toRel), { signal });
 
-          const [prefetchedHead, dstMeta] = await Promise.all([
+          // Always hash the live moved file so a prior failed HEAD update can never persist a stale blob.
+          const [movedFile, prefetchedHead] = await Promise.all([
+            client.readConsistent(workspaceId, remoteFile(toRel), toRel, signal),
             readHistoryHeadDoc(signal),
-            client.head(workspaceId, remoteFile(toRel), signal),
           ]);
-
-          let blobHash: string | null = prefetchedHead?.head.tree[fromRel] ?? null;
-          if (!blobHash) {
-            const movedContent = await client.readText(workspaceId, remoteFile(toRel), signal);
-            if (movedContent !== null) {
-              blobHash = await sha256Hex(movedContent);
-              await writeBlobImmutable(blobHash, movedContent, signal);
-            }
+          if (!movedFile) {
+            throw new CloudMemoryHttpError(
+              'unavailable',
+              `Moved memory file disappeared after rename: ${toRel}`
+            );
           }
+          const blobHash = await sha256Hex(movedFile.content);
+          await writeBlobImmutable(blobHash, movedFile.content, signal);
 
           await appendSnapshot(
             {
               message: `Move ${fromRel} -> ${toRel}`,
               touchedPaths: [fromRel, toRel],
               prefetchedHead,
-              applyTree: (tree) => {
-                const existingHash = blobHash ?? tree[fromRel];
+              apply: ({ tree, treeRevisions, fileMeta }) => {
+                const movedMeta = fileMeta[fromRel];
                 delete tree[fromRel];
-                if (existingHash) tree[toRel] = existingHash;
+                delete treeRevisions[fromRel];
+                delete fileMeta[fromRel];
+                const recordedDstRev = treeRevisions[toRel] ?? 0;
+                if (movedFile.revision >= recordedDstRev) {
+                  tree[toRel] = blobHash;
+                  treeRevisions[toRel] = movedFile.revision;
+                  if (movedMeta) fileMeta[toRel] = movedMeta;
+                }
+                return true;
               },
             },
             signal
@@ -705,8 +767,8 @@ export function createCloudFsMemoryStoragePort(
 
           return {
             path: toRel,
-            sizeBytes: dstMeta?.sizeBytes ?? srcMeta.sizeBytes,
-            revision: Math.max(1, dstMeta?.revision ?? (srcMeta.revision ?? 0) + 1),
+            sizeBytes: UTF8_ENCODER.encode(movedFile.content).byteLength,
+            revision: movedFile.revision,
             updatedAt: client.now(),
             changed: true,
           };
@@ -739,8 +801,11 @@ export function createCloudFsMemoryStoragePort(
             {
               message: `Delete ${relPath}`,
               touchedPaths: [relPath],
-              applyTree: (tree) => {
+              apply: ({ tree, treeRevisions, fileMeta }) => {
                 delete tree[relPath];
+                delete treeRevisions[relPath];
+                delete fileMeta[relPath];
+                return true;
               },
             },
             signal
@@ -788,7 +853,6 @@ export function createCloudFsMemoryStoragePort(
           const visited = new Set<string>();
           let nextWalkSha: string | undefined = headState.head.headSha;
 
-          // Fast path: serve from HEAD.json inline recentCommits in 1 RTT.
           for (const summary of headState.head.recentCommits) {
             visited.add(summary.sha);
             nextWalkSha = summary.parentSha;
@@ -818,7 +882,6 @@ export function createCloudFsMemoryStoragePort(
               ? assertValidMemoryPath(revertOptions.path)
               : undefined;
 
-          // O(1) direct commit fetch alongside HEAD prefetch.
           const [commitText, prefetchedHead] = await Promise.all([
             client.readText(workspaceId, `${commitsDir}/${sha}.json`, signal),
             readHistoryHeadDoc(signal),
@@ -857,7 +920,10 @@ export function createCloudFsMemoryStoragePort(
           }
 
           const touched: string[] = [];
-          const nextTreePatch: Record<string, string | null> = {};
+          const nextTreePatch: Record<
+            string,
+            { readonly hash: string; readonly revision: number } | null
+          > = {};
 
           await runBoundedPool(
             restoreTargets,
@@ -868,8 +934,14 @@ export function createCloudFsMemoryStoragePort(
                 throw new CloudMemoryHttpError('not_found', `Snapshot blob missing for ${rel}`);
               }
               assertWithinMaxBytes(content, rel);
-              await client.putText(workspaceId, remoteFile(rel), content, undefined, signal);
-              nextTreePatch[rel] = blobHash;
+              const { revision } = await client.putText(
+                workspaceId,
+                remoteFile(rel),
+                content,
+                undefined,
+                signal
+              );
+              nextTreePatch[rel] = { hash: blobHash, revision };
               touched.push(rel);
             },
             signal
@@ -899,11 +971,21 @@ export function createCloudFsMemoryStoragePort(
                   : `Restore snapshot ${snapshot.shortSha}`,
                 touchedPaths: touched,
                 prefetchedHead,
-                applyTree: (tree) => {
-                  for (const [rel, hash] of Object.entries(nextTreePatch)) {
-                    if (hash === null) delete tree[rel];
-                    else tree[rel] = hash;
+                apply: ({ tree, treeRevisions, fileMeta }) => {
+                  let changed = false;
+                  for (const [rel, entry] of Object.entries(nextTreePatch)) {
+                    if (entry === null) {
+                      delete tree[rel];
+                      delete treeRevisions[rel];
+                      delete fileMeta[rel];
+                      changed = true;
+                    } else if (entry.revision >= (treeRevisions[rel] ?? 0)) {
+                      tree[rel] = entry.hash;
+                      treeRevisions[rel] = entry.revision;
+                      changed = true;
+                    }
                   }
+                  return changed;
                 },
               },
               signal

@@ -212,7 +212,6 @@ describe('memory-repo contracts', () => {
     for (const validSha of [
       'a1b2c3d',
       '0123456789abcdefABCDEF0123456789abcdef01',
-      'snap_01JXYZ1234567890',
       '20261224T110000Z-01JXYZ1234567890',
     ]) {
       expect(

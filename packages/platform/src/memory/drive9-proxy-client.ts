@@ -1,14 +1,12 @@
 import {
   CloudFsWireErrorBodySchema,
   CloudFsWireListResponseSchema,
-  CloudFsWirePresignBatchResponseSchema,
-  CloudFsWirePresignedPartSchema,
+  CloudFsWirePartUploadResponseSchema,
   CloudFsWireSearchListSchema,
   CloudFsWireUploadPlanV2Schema,
   CloudFsWireWriteResponseSchema,
   CloudMemoryHttpError,
   cloudFsPaths,
-  type CloudFsWirePresignedPart,
   type MemoryStorageErrorCode,
 } from '@lody/cloud-api';
 
@@ -56,25 +54,13 @@ export type Drive9DirEntry = {
 
 export type Drive9PutOptions = {
   readonly expectedRevision?: number;
-  readonly tags?: readonly string[];
-  readonly description?: string;
 };
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_INLINE_THRESHOLD_BYTES = 50_000;
-const PRESIGN_BATCH_WINDOW = 8;
 const MAX_CONSISTENT_READ_ATTEMPTS = 3;
 const LIST_PAGE_LIMIT = 10_000;
 const UTF8_ENCODER = new TextEncoder();
-
-export function sanitizeUrlForError(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    return `${parsed.origin}${parsed.pathname}`;
-  } catch {
-    return '<redacted-url>';
-  }
-}
 
 export function combineSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
@@ -278,9 +264,9 @@ export async function runBoundedPool<T, R>(
 /**
  * Reusable Drive9 / TiDB Cloud Filesystem proxy transport (`/cloudfs/{status,token,proxy/*}`).
  *
- * Encapsulates control-plane calls, `GET`-first consistent CAS reads (falling back to
- * `HEAD -> GET -> HEAD` only when GET omits `X-Dat9-Revision`), tiered inline vs `/v2/uploads/*`
- * presigned multipart uploads (`202 Accepted` on initiate), and safe abort cleanup.
+ * Keeps all traffic on the workspace CloudFS proxy origin (including `/v2/uploads/:id/parts/:n`
+ * multipart part relays so Electron CSP and browser CORS never require direct S3 connections),
+ * uses `GET`-first consistent CAS reads, and rejects write responses missing a valid revision.
  */
 export function createDrive9ProxyClient(options: Drive9ProxyClientOptions) {
   const baseOrigin = assertSecureOrigin(options.apiBaseUrl, 'CloudFS API base');
@@ -418,7 +404,14 @@ export function createDrive9ProxyClient(options: Drive9ProxyClientOptions) {
       await response.json().catch(() => null)
     );
     const bodyRev = parsedBody.success ? parsedBody.data.revision : undefined;
-    return Math.max(1, bodyRev ?? headerRev ?? 1);
+    const revision = bodyRev ?? headerRev;
+    if (revision === undefined || revision < 1) {
+      throw new CloudMemoryHttpError(
+        'unavailable',
+        'Cloud storage write response omitted valid revision'
+      );
+    }
+    return revision;
   }
 
   async function abortUploadV2BestEffort(workspaceId: string, uploadId: string): Promise<void> {
@@ -429,61 +422,6 @@ export function createDrive9ProxyClient(options: Drive9ProxyClientOptions) {
     } catch {
       // Best-effort abort so server-side upload reservations are released.
     }
-  }
-
-  async function putPresignedPartV2(
-    workspaceId: string,
-    uploadId: string,
-    part: CloudFsWirePresignedPart,
-    data: Uint8Array,
-    signal?: AbortSignal
-  ): Promise<string> {
-    const sendPut = async (target: CloudFsWirePresignedPart): Promise<Response> => {
-      const headers: Record<string, string> = {};
-      if (target.headers) {
-        for (const [key, value] of Object.entries(target.headers)) {
-          if (key.toLowerCase() !== 'host' && typeof value === 'string') {
-            headers[key] = value;
-          }
-        }
-      }
-      try {
-        return await runFetch(target.url, {
-          method: 'PUT',
-          headers,
-          body: data as BodyInit,
-          signal: combineSignal(signal, timeoutMs),
-        });
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : 'network error';
-        throw new CloudMemoryHttpError(
-          'unavailable',
-          `Presigned part ${target.number} upload failed (${sanitizeUrlForError(target.url)}): ${msg}`
-        );
-      }
-    };
-
-    let response = await sendPut(part);
-    if (response.status === 403) {
-      await response.arrayBuffer().catch(() => {});
-      const refreshed = await fetchProxyJson(
-        workspaceId,
-        `/v2/uploads/${encodeURIComponent(uploadId)}/presign`,
-        { method: 'POST', body: { part_number: part.number }, signal },
-        CloudFsWirePresignedPartSchema,
-        'Drive9 v2 presign response'
-      );
-      response = await sendPut(refreshed);
-    }
-    if (!response.ok) {
-      await response.arrayBuffer().catch(() => {});
-      throw new CloudMemoryHttpError(
-        'unavailable',
-        `Presigned part ${part.number} upload failed with HTTP ${response.status} (${sanitizeUrlForError(part.url)})`,
-        { status: response.status }
-      );
-    }
-    return response.headers.get('etag') ?? '';
   }
 
   async function uploadMultipartV2(
@@ -499,7 +437,6 @@ export function createDrive9ProxyClient(options: Drive9ProxyClientOptions) {
       ...(putOptions?.expectedRevision !== undefined && putOptions.expectedRevision >= 0
         ? { expected_revision: putOptions.expectedRevision }
         : {}),
-      ...(putOptions?.description !== undefined ? { description: putOptions.description } : {}),
     };
     const plan = await fetchProxyJson(
       workspaceId,
@@ -512,42 +449,34 @@ export function createDrive9ProxyClient(options: Drive9ProxyClientOptions) {
     const completedParts: Array<{ readonly number: number; readonly etag: string }> = [];
     try {
       let offset = 0;
-      let nextBatchStart = 1;
-      let presignedQueue: CloudFsWirePresignedPart[] = [];
-
       for (let partNumber = 1; partNumber <= plan.total_parts; partNumber += 1) {
         signal?.throwIfAborted();
-        if (presignedQueue.length === 0 && nextBatchStart <= plan.total_parts) {
-          const end = Math.min(plan.total_parts, nextBatchStart + PRESIGN_BATCH_WINDOW - 1);
-          const parts: Array<{ readonly part_number: number }> = [];
-          for (let n = nextBatchStart; n <= end; n += 1) parts.push({ part_number: n });
-          const batch = await fetchProxyJson(
-            workspaceId,
-            `/v2/uploads/${encodeURIComponent(plan.upload_id)}/presign-batch`,
-            { method: 'POST', body: { parts }, signal },
-            CloudFsWirePresignBatchResponseSchema,
-            'Drive9 v2 presign-batch response'
-          );
-          presignedQueue = [...batch.parts].sort((a, b) => a.number - b.number);
-          nextBatchStart = end + 1;
-        }
-
-        const partSpec = presignedQueue.shift();
-        if (!partSpec || partSpec.number !== partNumber) {
-          throw new CloudMemoryHttpError(
-            'unavailable',
-            `Missing Drive9 presigned part URL for part ${partNumber}`
-          );
-        }
         const remaining = bytes.byteLength - offset;
-        const targetLen =
-          partSpec.size > 0
-            ? Math.min(partSpec.size, remaining)
-            : Math.min(plan.part_size, remaining);
+        const targetLen = Math.min(plan.part_size, remaining);
         const slice = bytes.subarray(offset, offset + targetLen);
         offset += targetLen;
-        const etag = await putPresignedPartV2(workspaceId, plan.upload_id, partSpec, slice, signal);
-        completedParts.push({ number: partSpec.number, etag });
+
+        const partRes = await fetchProxy(
+          workspaceId,
+          `/v2/uploads/${encodeURIComponent(plan.upload_id)}/parts/${partNumber}`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: slice,
+            signal,
+          }
+        );
+        await ensureOk(partRes, true);
+        const parsedPart = CloudFsWirePartUploadResponseSchema.safeParse(
+          await partRes.json().catch(() => null)
+        );
+        if (!parsedPart.success || parsedPart.data.number !== partNumber) {
+          throw new CloudMemoryHttpError(
+            'unavailable',
+            `Malformed CloudFS upload part ${partNumber} response`
+          );
+        }
+        completedParts.push({ number: partNumber, etag: parsedPart.data.etag });
       }
 
       if (offset !== bytes.byteLength) {
@@ -561,17 +490,13 @@ export function createDrive9ProxyClient(options: Drive9ProxyClientOptions) {
       throw error;
     }
 
-    const completePayload: Record<string, unknown> = {
-      parts: completedParts,
-      ...(putOptions?.tags && putOptions.tags.length > 0 ? { tags: [...putOptions.tags] } : {}),
-    };
     const completeResponse = await fetchProxy(
       workspaceId,
       `/v2/uploads/${encodeURIComponent(plan.upload_id)}/complete`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(completePayload),
+        body: JSON.stringify({ parts: completedParts }),
         signal,
       }
     );
@@ -729,20 +654,12 @@ export function createDrive9ProxyClient(options: Drive9ProxyClientOptions) {
     if (putOptions?.expectedRevision !== undefined && putOptions.expectedRevision >= 0) {
       headers['X-Dat9-Expected-Revision'] = String(putOptions.expectedRevision);
     }
-    if (putOptions?.description) headers['X-Dat9-Description'] = putOptions.description;
-    if (putOptions?.tags && putOptions.tags.length > 0) {
-      headers['X-Dat9-Tag'] = putOptions.tags.join(',');
-    }
     const response = await fetchProxy(workspaceId, `/v1/fs${encodeRemotePath(absolutePath)}`, {
       method: 'PUT',
       headers,
       body: content,
       signal,
     });
-    if (response.status === 202) {
-      await response.arrayBuffer().catch(() => {});
-      return await uploadMultipartV2(workspaceId, absolutePath, bytes, putOptions, signal);
-    }
     await ensureOk(response, true);
     return { revision: await parseWriteRevision(response) };
   }

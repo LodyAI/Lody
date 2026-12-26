@@ -1653,8 +1653,8 @@ it('browses, edits, and views snapshot history on cloud memory repos without any
           directCalls.push('history');
           return [
             {
-              sha: 'snap_01JCLOUD0001',
-              shortSha: 'snap_01J',
+              sha: '20261224T110000Z-01JCLOUD0001',
+              shortSha: '20261224T110000Z',
               message: 'Updated SOUL.md',
               authorName: 'Lody Memory',
               authorEmail: 'memory@lody.local',

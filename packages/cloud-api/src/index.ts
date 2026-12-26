@@ -88,6 +88,7 @@ export type * from './e2ee-machine-sharing';
 export type * from './cloud-machines';
 export {
   CLOUDFS_API_PREFIX,
+  CloudFsFileMetaSchema,
   CloudFsHistoryCommitSummarySchema,
   CloudFsHistoryHeadDocSchema,
   CloudFsSnapshotCommitDocSchema,
@@ -96,8 +97,7 @@ export {
   CloudFsWireErrorBodySchema,
   CloudFsWireListEntrySchema,
   CloudFsWireListResponseSchema,
-  CloudFsWirePresignBatchResponseSchema,
-  CloudFsWirePresignedPartSchema,
+  CloudFsWirePartUploadResponseSchema,
   CloudFsWireSearchItemSchema,
   CloudFsWireSearchListSchema,
   CloudFsWireUploadPlanV2Schema,

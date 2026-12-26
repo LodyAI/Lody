@@ -234,17 +234,16 @@ export const CloudFsWireUploadPlanV2Schema = z.object({
   total_parts: z.number().int().positive(),
 });
 
-export const CloudFsWirePresignedPartSchema = z.object({
+export const CloudFsWirePartUploadResponseSchema = z.object({
   number: z.number().int().positive(),
-  url: z.string().min(1),
-  size: z.number().int().nonnegative(),
-  headers: z.record(z.string(), z.unknown()).optional(),
+  etag: z.string(),
 });
-export type CloudFsWirePresignedPart = z.infer<typeof CloudFsWirePresignedPartSchema>;
 
-export const CloudFsWirePresignBatchResponseSchema = z.object({
-  parts: z.array(CloudFsWirePresignedPartSchema).default([]),
+export const CloudFsFileMetaSchema = z.object({
+  tags: z.array(z.string()).optional(),
+  description: z.string().optional(),
 });
+export type CloudFsFileMeta = z.infer<typeof CloudFsFileMetaSchema>;
 
 export const CloudFsHistoryCommitSummarySchema = z.object({
   sha: z.string().regex(MEMORY_REPO_COMMIT_ID_PATTERN),
@@ -268,6 +267,10 @@ export const CloudFsHistoryHeadDocSchema = z.object({
   v: z.literal(1),
   headSha: z.string().regex(MEMORY_REPO_COMMIT_ID_PATTERN),
   tree: z.record(z.string(), z.string()).default({}),
+  /** Highest recorded Drive9 file revision per path; prevents out-of-order writers regressing HEAD. */
+  treeRevisions: z.record(z.string(), z.number().int().nonnegative()).default({}),
+  /** Memory business metadata (`tags`, `description`) stored per path independently of Drive9 headers. */
+  fileMeta: z.record(z.string(), CloudFsFileMetaSchema).default({}),
   /** Most recent commit summaries inlined newest-first so `listHistory` resolves in 1 RTT. */
   recentCommits: z.array(CloudFsHistoryCommitSummarySchema).default([]),
 });

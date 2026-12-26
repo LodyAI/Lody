@@ -10,7 +10,7 @@ export const MEMORY_SOUL_FILE = 'SOUL.md' as const;
 export const MEMORY_INDEX_FILE = 'MEMORY.md' as const;
 export const MEMORY_HISTORY_DIR = '.history' as const;
 export const MEMORY_REPO_COMMIT_ID_PATTERN =
-  /^(?:[0-9a-fA-F]{7,40}|snap_[a-zA-Z0-9][a-zA-Z0-9._-]{5,95}|[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9]{8,40})$/;
+  /^(?:[0-9a-fA-F]{7,40}|[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9]{8,40})$/;
 export const MEMORY_SOUL_MAX_BYTES = 16_384;
 export const MEMORY_INDEX_MAX_BYTES = 8_192;
 export const MEMORY_FILE_MAX_BYTES = 512 * 1024;

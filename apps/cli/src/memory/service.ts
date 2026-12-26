@@ -887,37 +887,99 @@ export class MemoryRepoService {
         ),
       ]);
 
-      const updatedDoc = await this.withFlockStrict((flock) => {
-        const latest = readOwnedDocOrThrow(flock, doc.id, requesterUserId, 'migrate');
-        if (
-          latest.revision !== doc.revision ||
-          latest.storage.kind !== doc.storage.kind ||
-          latest.visibility !== doc.visibility ||
-          latest.isArchived !== doc.isArchived
-        ) {
-          throw new MemoryRepoError(
-            'conflict',
-            'Memory repository metadata changed during migration; retry'
+      // Before cutting over Cloud -> Local, revoke shared-prefix visibility if the repo was workspace-shared.
+      let quarantinedSharedCloud = false;
+      if (targetKind === 'local' && this.cloudMemory && resolveMemoryRepoScope(doc) === 'shared') {
+        const cloudMemory = this.cloudMemory;
+        await this.runBackendOp(() =>
+          cloudMemory.moveRepoScope(
+            {
+              workspaceId: this.workspaceId,
+              memoryId: doc.id,
+              ownerUserId: doc.ownerUserId,
+              fromScope: 'shared',
+              toScope: 'private',
+            },
+            signal
+          )
+        );
+        quarantinedSharedCloud = true;
+      }
+
+      let updatedDoc: MemoryRepoDoc;
+      try {
+        updatedDoc = await this.withFlockStrict((flock) => {
+          const latest = readOwnedDocOrThrow(flock, doc.id, requesterUserId, 'migrate');
+          if (
+            latest.revision !== doc.revision ||
+            latest.storage.kind !== doc.storage.kind ||
+            latest.visibility !== doc.visibility ||
+            latest.isArchived !== doc.isArchived
+          ) {
+            throw new MemoryRepoError(
+              'conflict',
+              'Memory repository metadata changed during migration; retry'
+            );
+          }
+          const next = createMemoryRepoDoc({
+            id: latest.id,
+            name: latest.name,
+            description: latest.description,
+            ownerUserId: latest.ownerUserId,
+            visibility: latest.visibility,
+            storage:
+              targetKind === 'cloud'
+                ? { kind: 'cloud' }
+                : { kind: 'local', machineId: this.machineId },
+            isArchived: latest.isArchived,
+            createdAt: latest.createdAt,
+            updatedAt: this.now(),
+            revision: latest.revision + 1,
+          });
+          writeMemoryRepoToFlock(flock, next);
+          return next;
+        });
+      } catch (commitError) {
+        if (quarantinedSharedCloud && this.cloudMemory) {
+          try {
+            await this.cloudMemory.moveRepoScope(
+              {
+                workspaceId: this.workspaceId,
+                memoryId: doc.id,
+                ownerUserId: doc.ownerUserId,
+                fromScope: 'private',
+                toScope: 'shared',
+              },
+              AbortSignal.timeout(SCOPE_ROLLBACK_TIMEOUT_MS)
+            );
+          } catch (rollbackError) {
+            this.logger.warn(
+              { err: rollbackError, memoryId: doc.id },
+              'Failed to roll back cloud memory scope after Cloud -> Local cutover failure'
+            );
+          }
+        }
+        throw commitError;
+      }
+
+      // After cutting over Cloud -> Local, remove the old cloud copy so stale data and permissions do not persist.
+      if (targetKind === 'local' && this.cloudMemory) {
+        const cloudMemory = this.cloudMemory;
+        const oldCloudRef = {
+          workspaceId: this.workspaceId,
+          memoryId: doc.id,
+          ownerUserId: doc.ownerUserId,
+          scope: quarantinedSharedCloud ? ('private' as const) : resolveMemoryRepoScope(doc),
+        };
+        try {
+          await cloudMemory.deleteRepo(oldCloudRef, AbortSignal.timeout(SCOPE_ROLLBACK_TIMEOUT_MS));
+        } catch (cleanupError) {
+          this.logger.warn(
+            { err: cleanupError, memoryId: doc.id },
+            'Cloud -> Local cutover succeeded but failed to delete old cloud copy'
           );
         }
-        const next = createMemoryRepoDoc({
-          id: latest.id,
-          name: latest.name,
-          description: latest.description,
-          ownerUserId: latest.ownerUserId,
-          visibility: latest.visibility,
-          storage:
-            targetKind === 'cloud'
-              ? { kind: 'cloud' }
-              : { kind: 'local', machineId: this.machineId },
-          isArchived: latest.isArchived,
-          createdAt: latest.createdAt,
-          updatedAt: this.now(),
-          revision: latest.revision + 1,
-        });
-        writeMemoryRepoToFlock(flock, next);
-        return next;
-      });
+      }
 
       return { repo: updatedDoc, migratedFiles: filesToCopy.length };
     });
@@ -1095,7 +1157,7 @@ export class MemoryRepoService {
 
   private openLocalBackend(memoryId: MemoryRepoId): LocalFsMemoryBackend {
     return new LocalFsMemoryBackend({
-      repoDir: getMemoryRepoDir(memoryId, this.dataDir),
+      repoDir: getMemoryRepoDir(this.workspaceId, memoryId, this.dataDir),
       now: this.now,
       runGit: this.runGit,
       logger: this.logger,
