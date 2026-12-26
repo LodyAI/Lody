@@ -498,6 +498,77 @@ describe('local encrypted agent approval', () => {
 });
 
 describe('remote encrypted machine approval', () => {
+  it.each(['lody-ec', 'lody-e2ee-content', null])(
+    'only offers the Rust installer with a compatible encrypted workspace grant (%s)',
+    async (bucketId) => {
+      const { E2eeRemoteMachinePairing } =
+        await import('../src/components/pages/e2ee-remote-machine-pairing');
+      const { createStore, Provider } = await import('jotai');
+      const { developerModeEnabledAtom, rustDaemonBetaEnabledAtom } =
+        await import('../src/atoms/settings');
+      const store = createStore();
+      Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+      const container = document.createElement('div');
+      const root = createRoot(container);
+      const view = {
+        pairingSessionId: '11'.repeat(16),
+        status: 'pending' as const,
+        material: null,
+        location: null,
+        expiresAt: Date.now() + 600_000,
+        summary: null,
+      };
+      const runtime = {
+        beginRemoteMachinePairing: async () => ({
+          ...view,
+          command: 'lody machine pair --offer synthetic-command',
+          payload: 'synthetic-command',
+        }),
+        contentStreamsToken: async (workspace: string) => {
+          if (!bucketId || workspace !== 'workspace') throw new Error('missing key');
+          return {
+            bucketId,
+            token: 'private-grant',
+            gatewayBaseUrl: 'https://example.invalid',
+            expiresAt: 1,
+            expiresIn: 1,
+          };
+        },
+        inspectRemoteMachinePairing: async () => view,
+        approveRemoteMachinePairing: async () => ({ admitted: true as const, ready: false }),
+        cancelRemoteMachinePairing: async () => ({ ...view, status: 'cancelled' as const }),
+      };
+      try {
+        store.set(developerModeEnabledAtom, true);
+        store.set(rustDaemonBetaEnabledAtom, true);
+        await act(async () =>
+          root.render(
+            withTestI18n(
+              <Provider store={store}>
+                <E2eeRemoteMachinePairing workspaceId="workspace" runtime={runtime} />
+              </Provider>,
+              testI18n
+            )
+          )
+        );
+        await act(async () => container.querySelector('button')!.click());
+        const command = container.querySelector(
+          '[aria-label="e2ee.remoteMachine.command"]'
+        )?.textContent;
+        expect(command).toContain("--e2ee-offer 'synthetic-command'");
+        expect(command?.includes("--runtime 'rust'")).toBe(bucketId === 'lody-ec');
+        expect(container.textContent?.includes('e2ee.remoteMachine.useTypeScript')).toBe(
+          bucketId !== 'lody-ec'
+        );
+        expect(container.textContent).not.toContain('private-grant');
+      } finally {
+        await act(async () => root.unmount());
+        store.set(rustDaemonBetaEnabledAtom, false);
+        store.set(developerModeEnabledAtom, false);
+      }
+    }
+  );
+
   it('shows the exact summary and file protection before separate approval, then preserves pending installation', async () => {
     const { E2eeRemoteMachinePairing } =
       await import('../src/components/pages/e2ee-remote-machine-pairing');

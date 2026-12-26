@@ -7517,6 +7517,7 @@
   "e2ee.remoteMachine.commandHelp": "Expires in 30 minutes. You can resume by running the same command. Never send it to an untrusted machine.",
   "e2ee.remoteMachine.expiresIn": "Expires in {{time}}.",
   "e2ee.remoteMachine.commandReuse": "You can resume by running the same command. Never send it to an untrusted machine.",
+  "e2ee.remoteMachine.useTypeScript": "Rust storage compatibility could not be confirmed. Use the TypeScript CLI. If it is already paired, restart it without approving a replacement.",
   "e2ee.remoteMachine.alreadyInstalled": "Lody already installed",
   "e2ee.remoteMachine.installHint": "Installs Lody and pairs this machine. Once paired, Lody runs in the background and starts with the machine.",
   "e2ee.remoteMachine.installedHint": "For a machine that already has Lody. Once paired, Lody runs in the background and starts with the machine.",

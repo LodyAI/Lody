@@ -326,20 +326,20 @@ pub enum PairingEvent<'a> {
     Admitted,
 }
 
-pub(super) struct ClaimAdmissionOutcome {
-    pub summary: String,
+pub(super) struct PairingRoute<'a> {
+    claim_base: &'a str,
     pub described: Option<RemoteMachineDescribeResponse>,
 }
 
 impl E2eeMachineLifecycleController {
-    pub(super) async fn claim_until_admitted(
-        &self,
-        command: &RemoteMachineCommandV2,
-        claim_req: &E2eeMachinePairingClaimRequest,
-        mut on_event: impl FnMut(PairingEvent<'_>) -> PortResult<()> + Send,
-    ) -> PortResult<ClaimAdmissionOutcome> {
+    /// Check the destination before preparing custody or publishing a claim.
+    /// The first claim can immediately replace the TS device on approval.
+    pub(super) async fn pairing_route<'a>(
+        &'a self,
+        command: &'a RemoteMachineCommandV2,
+        has_ts_device: bool,
+    ) -> PortResult<PairingRoute<'a>> {
         let offer = &command.offer;
-        let material = &claim_req.material;
         let control_url = self.cfg.profile.discovery.control_api_url.trim();
         let is_loopback_http = reqwest::Url::parse(control_url).is_ok_and(|u| {
             u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost"))
@@ -382,19 +382,49 @@ impl E2eeMachineLifecycleController {
                 &offer.ingress_url
             }
         };
-        let summary = offer.summary(material)?;
-        on_event(PairingEvent::Connecting)?;
-
         let describe_req = E2eeMachinePairingDescribeRequest {
             workspace_id: offer.workspace_id.clone(),
             pairing_session_id: offer.pairing_session_id,
             token: offer.token,
         };
-        let described = self
+        let preflight = self
             .machine_backend
-            .pairing_describe(claim_base, &describe_req)
+            .pairing_preflight(claim_base, &describe_req)
             .await;
+        match preflight.as_ref().and_then(|p| p.compatible_storage) {
+            Some(false) => {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "e2ee_pairing_storage_incompatible",
+                ));
+            }
+            // Older relays can still pair new installations. A retained TS device
+            // must stay usable if this relay cannot confirm the Rust route.
+            None if has_ts_device => {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "e2ee_pairing_storage_unconfirmed",
+                ));
+            }
+            _ => {}
+        }
+        Ok(PairingRoute {
+            claim_base,
+            described: preflight.map(|p| p.display),
+        })
+    }
 
+    pub(super) async fn claim_until_admitted(
+        &self,
+        command: &RemoteMachineCommandV2,
+        route: &PairingRoute<'_>,
+        claim_req: &E2eeMachinePairingClaimRequest,
+        mut on_event: impl FnMut(PairingEvent<'_>) -> PortResult<()> + Send,
+    ) -> PortResult<String> {
+        let offer = &command.offer;
+        let material = &claim_req.material;
+        let summary = offer.summary(material)?;
+        let described = &route.described;
         let confirmation = PairingConfirmation {
             account_id: &offer.account_id,
             workspace_id: &offer.workspace_id,
@@ -418,7 +448,7 @@ impl E2eeMachineLifecycleController {
                 claim_req,
                 claimed,
                 timeout_backoff,
-                |req| self.machine_backend.pairing_claim(claim_base, req),
+                |req| self.machine_backend.pairing_claim(route.claim_base, req),
                 || on_event(PairingEvent::Retrying(confirmation)),
             )
             .await?;
@@ -436,7 +466,7 @@ impl E2eeMachineLifecycleController {
             match status.status {
                 RemoteMachinePairingState::Admitted | RemoteMachinePairingState::Ready => {
                     on_event(PairingEvent::Admitted)?;
-                    return Ok(ClaimAdmissionOutcome { summary, described });
+                    return Ok(summary);
                 }
                 RemoteMachinePairingState::Cancelled => {
                     return Err(PortError::new(

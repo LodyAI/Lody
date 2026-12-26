@@ -1502,7 +1502,7 @@ fn main() -> ExitCode {
                         )
                         .map_err(|err| {
                             pairing_unavailable = err.disposition().is_auth_revoked();
-                            format!("failed to start paired machine sync: {err}. Check the pairing or pair again.")
+                            format!("failed to start paired machine sync: {err}. If this profile was paired with the TypeScript CLI, restart it with that CLI and the same --paired-workspace reference. Only pair again with Rust after confirming the workspace uses lody-ec. Approval replaces the old device.")
                         })?;
                     cloud_bridge = Some(bridge);
                 }

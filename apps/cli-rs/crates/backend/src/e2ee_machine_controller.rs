@@ -1530,7 +1530,7 @@ impl E2eeMachineLifecycleController {
     pub async fn pair_remote_offer_with_events(
         &self,
         offer_token: &str,
-        on_event: impl FnMut(PairingEvent<'_>) -> PortResult<()> + Send,
+        mut on_event: impl FnMut(PairingEvent<'_>) -> PortResult<()> + Send,
     ) -> PortResult<Value> {
         let command = RemoteMachineCommandV2::decode_payload(offer_token)?;
         let offer = &command.offer;
@@ -1583,6 +1583,13 @@ impl E2eeMachineLifecycleController {
 
         let id_dir =
             identity_directory(&self.cfg.data_dir, &offer.account_id, &offer.workspace_id)?;
+        on_event(PairingEvent::Connecting)?;
+        let route = self
+            .pairing_route(
+                &command,
+                recovery::has_ts_device(&id_dir).map_err(map_io_err)?,
+            )
+            .await?;
         if recovery::requires_os_custody(&id_dir) {
             return Err(PortError::new(
                 PortErrorKind::Conflict,
@@ -1611,11 +1618,10 @@ impl E2eeMachineLifecycleController {
         let claim_req =
             E2eeMachinePairingClaimRequest::from_command(&command, material)?.with_details();
         let material = &claim_req.material;
-        let outcome = self
-            .claim_until_admitted(&command, &claim_req, on_event)
+        let summary = self
+            .claim_until_admitted(&command, &route, &claim_req, on_event)
             .await?;
-        let summary = outcome.summary;
-        let described = outcome.described;
+        let described = route.described;
 
         let cred_hex = Zeroizing::new(hex::encode(*device_credential));
         let access = E2eeDeviceAccessArgs::new(
@@ -2682,6 +2688,12 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
             .machine_backend
             .content_streams_token(&access, None, false)
             .await?;
+        if token.bucket_id != crate::loro_streams::LORO_STREAMS_E2EE_BUCKET_ID {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "e2ee_pairing_storage_incompatible",
+            ));
+        }
         Ok(LoroStreamsAuthToken {
             token: token.token.expose_secret().to_string(),
             gateway_base_url: token.gateway_base_url,
