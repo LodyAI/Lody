@@ -528,4 +528,148 @@ mod unix_tests {
 
         cloud_srv.abort();
     }
+
+    fn sign_offer_for_endpoints(deployment_url: &str, ingress_url: &str) -> String {
+        let now_ms = SystemClock::new().now_epoch_ms().as_u64();
+        let owner = OwnerGroupFixture::new("acct_conflict_e2e");
+        let owner_seed = SignatureSeed::from_bytes(owner.owner_secrets.signature_seed);
+        let owner_identity = owner
+            .owner_secrets
+            .derive_identity(&ProtocolProfile::LODY_V1)
+            .expect("owner identity");
+        let owner_signing_pk: [u8; P384_PK_LEN] = owner_identity
+            .signing_public_key
+            .as_slice()
+            .try_into()
+            .expect("owner p384 pk");
+        let offer = RemoteMachineOfferV2::sign(
+            UnsignedRemoteMachineOfferV2 {
+                version: REMOTE_MACHINE_OFFER_V2_VERSION,
+                account_id: "acct_conflict_e2e".to_string(),
+                workspace_id: "ws_conflict_e2e".to_string(),
+                genesis_hash: owner.genesis_hash,
+                membership_id: owner.membership_id,
+                approver_device_id: owner.owner_device_id,
+                approver_signing_public_key: owner_signing_pk,
+                checkpoint_position: 0,
+                checkpoint_hash: owner.genesis_hash,
+                pairing_session_id: [0x91u8; 16],
+                deployment_url: deployment_url.to_string(),
+                ingress_url: ingress_url.to_string(),
+                expires_at: now_ms + 600_000,
+                token: [0x92u8; 32],
+            },
+            &owner_seed,
+            &ProtocolProfile::LODY_V1,
+        )
+        .expect("sign offer");
+        RemoteMachineCommandV2 {
+            offer,
+            claim_secret: Some([0x93u8; 32]),
+        }
+        .encode_payload()
+        .expect("encode offer")
+    }
+
+    #[test]
+    fn lody_pair_cli_rejects_foreign_offer_against_persisted_profile_and_env_overrides() {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&home_dir).expect("create home dir");
+        let offer_b =
+            sign_offer_for_endpoints("https://server-b.example", "https://server-b.example");
+
+        // 1. Pre-existing server-profile.json for Server A rejects Server B via arg and stdin.
+        let seeded_data = tmp.path().join("seeded");
+        std::fs::create_dir_all(&seeded_data).expect("create seeded dir");
+        let profile_a_doc = json!({
+            "schemaVersion": 1,
+            "instanceId": "inst-server-a-cli",
+            "controlApiUrl": "https://server-a.example",
+            "authIssuerUrl": "https://server-a.example",
+            "siteOrigin": "https://server-a.example",
+            "streamsSyncUrl": "https://server-a.example",
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        })
+        .to_string();
+        let profile_a = ServerProfile::from_discovery_json(
+            "https://server-a.example",
+            &profile_a_doc,
+            BackendNetworkPolicy::default(),
+        )
+        .expect("server a profile");
+        save_server_profile(&seeded_data, &profile_a).expect("save server a");
+
+        let arg_out = lody_cmd(&seeded_data, &home_dir)
+            .args(["pair", "--offer", &offer_b, "--json"])
+            .output()
+            .expect("run lody pair with foreign offer");
+        assert!(!arg_out.status.success());
+        assert!(
+            String::from_utf8_lossy(&arg_out.stderr)
+                .contains("e2ee_pairing_conflict_create_new_command"),
+            "stderr={}",
+            String::from_utf8_lossy(&arg_out.stderr)
+        );
+
+        let mut child = lody_cmd(&seeded_data, &home_dir)
+            .args(["pair", "--offer", "-", "--json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn lody pair --offer -");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(offer_b.as_bytes())
+            .expect("write offer to stdin");
+        let stdin_out = child.wait_with_output().expect("wait stdin pair");
+        assert!(!stdin_out.status.success());
+        assert!(
+            String::from_utf8_lossy(&stdin_out.stderr)
+                .contains("e2ee_pairing_conflict_create_new_command"),
+            "stderr={}",
+            String::from_utf8_lossy(&stdin_out.stderr)
+        );
+        assert_eq!(
+            lody_backend::load_server_profile(&seeded_data)
+                .expect("reload profile")
+                .expect("profile remains")
+                .server_origin,
+            "https://server-a.example"
+        );
+
+        // 2. Explicit env override for Server A rejects Server B in both cloud and local modes.
+        for (label, set_cloud) in [("cloud", true), ("local", false)] {
+            let env_data = tmp.path().join(format!("env-{label}"));
+            std::fs::create_dir_all(&env_data).expect("create env data dir");
+            let mut cmd = lody_cmd(&env_data, &home_dir);
+            cmd.env("LODY_SERVER_URL", "https://server-a.example");
+            if set_cloud {
+                cmd.env("LODY_PLATFORM", "cloud");
+            }
+            let out = cmd
+                .args(["pair", "--offer", &offer_b, "--json"])
+                .output()
+                .expect("run lody pair with env override");
+            assert!(!out.status.success(), "{label} mode must fail");
+            assert!(
+                String::from_utf8_lossy(&out.stderr)
+                    .contains("e2ee_pairing_conflict_create_new_command"),
+                "{label} stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                lody_backend::load_server_profile(&env_data)
+                    .expect("load profile")
+                    .is_none(),
+                "{label} mode must not write server-profile.json"
+            );
+        }
+    }
 }

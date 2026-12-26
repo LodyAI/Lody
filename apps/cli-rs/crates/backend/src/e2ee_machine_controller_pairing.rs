@@ -151,33 +151,14 @@ impl E2eeMachineLifecycleController {
                 .as_deref()
                 .unwrap_or(self.machine_backend.convex_base_url())
         } else {
-            if !matches_deployment(
+            validate_offer_endpoints_against_profile(
                 &offer.deployment_url,
-                control_url,
-                &self.cfg.profile.server_origin,
-            ) {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "e2ee_pairing_conflict_create_new_command",
-                ));
-            }
+                &offer.ingress_url,
+                &self.cfg.profile,
+            )?;
             if offer.ingress_url.trim().is_empty() {
                 &offer.deployment_url
             } else {
-                if !matches_ingress_origin(
-                    &offer.ingress_url,
-                    &offer.deployment_url,
-                    control_url,
-                    &self.cfg.profile.server_origin,
-                    self.cfg.profile.discovery.blob_service_url.as_deref(),
-                    self.cfg.profile.discovery.streams_sync_url.as_deref(),
-                    Some(self.cfg.profile.discovery.auth_issuer_url.as_str()),
-                ) {
-                    return Err(PortError::new(
-                        PortErrorKind::Conflict,
-                        "e2ee_pairing_conflict_create_new_command",
-                    ));
-                }
                 &offer.ingress_url
             }
         };
@@ -668,6 +649,93 @@ fn verify_claim_status_mac(
     );
     if requires_claim_mac || status.claim_mac.is_some() {
         status.verify_claim_mac(secret, genesis_hash)?;
+    }
+    Ok(())
+}
+
+fn is_loopback_http_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let normalized = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    if normalized.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    normalized
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Returns `true` when `raw` parses as an `http://` URL targeting `localhost` or a loopback IP.
+pub fn is_loopback_http_url_str(raw: &str) -> bool {
+    reqwest::Url::parse(raw.trim()).is_ok_and(|url| is_loopback_http_url(&url))
+}
+
+/// Validates and normalizes a pairing origin, allowing only `https://` or loopback `http://`.
+pub fn validate_pairing_origin_transport(raw: &str) -> PortResult<String> {
+    let invalid = || PortError::new(PortErrorKind::InvalidInput, "e2ee_pairing_invalid_command");
+    let normalized = lody_core::normalize_server_origin(raw).map_err(|_| invalid())?;
+    let parsed = reqwest::Url::parse(&normalized).map_err(|_| invalid())?;
+    if parsed.scheme() == "https" || is_loopback_http_url(&parsed) {
+        Ok(normalized)
+    } else {
+        Err(invalid())
+    }
+}
+
+/// Validates a pairing endpoint URL (which may include a path), allowing only `https://` or
+/// loopback `http://` with no userinfo credentials.
+pub fn validate_pairing_endpoint_transport(raw: &str) -> PortResult<()> {
+    let invalid = || PortError::new(PortErrorKind::InvalidInput, "e2ee_pairing_invalid_command");
+    let parsed = reqwest::Url::parse(raw.trim()).map_err(|_| invalid())?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str().is_none_or(str::is_empty)
+    {
+        return Err(invalid());
+    }
+    if parsed.scheme() == "https" || is_loopback_http_url(&parsed) {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
+/// Verifies that an offer's deployment and optional ingress origins match `profile` without any
+/// loopback bypass, rejecting mismatches with `Conflict: e2ee_pairing_conflict_create_new_command`.
+pub fn validate_offer_endpoints_against_profile(
+    deployment_url: &str,
+    ingress_url: &str,
+    profile: &crate::ServerProfile,
+) -> PortResult<()> {
+    let control_url = profile.discovery.control_api_url.trim();
+    if !matches_deployment(deployment_url, control_url, &profile.server_origin) {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "e2ee_pairing_conflict_create_new_command",
+        ));
+    }
+    if !ingress_url.trim().is_empty()
+        && !matches_ingress_origin(
+            ingress_url,
+            deployment_url,
+            control_url,
+            &profile.server_origin,
+            profile.discovery.blob_service_url.as_deref(),
+            profile.discovery.streams_sync_url.as_deref(),
+            Some(profile.discovery.auth_issuer_url.as_str()),
+        )
+    {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "e2ee_pairing_conflict_create_new_command",
+        ));
     }
     Ok(())
 }
