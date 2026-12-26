@@ -2,28 +2,46 @@ import { z } from 'zod';
 import { escapeJsonForXmlTag, formatJsonTagEnvelope } from './bot-envelope';
 import type { MachineId, SessionId } from './ids';
 
-const CONNECTOR_PLUGIN_IDS = [
-  'schedule',
-  'github',
-  'feishu',
-  'linear',
-  'slack',
-  'gmail',
-  'webhook',
-] as const;
+const CONNECTOR_PLUGIN_ID_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
 
-export const ConnectorPluginIdSchema = z.enum(CONNECTOR_PLUGIN_IDS);
+export const ConnectorPluginIdSchema = z
+  .string()
+  .trim()
+  .regex(CONNECTOR_PLUGIN_ID_PATTERN, 'Invalid connector plugin ID');
 export type ConnectorPluginId = z.infer<typeof ConnectorPluginIdSchema>;
 
 const CONNECTOR_CAPABILITIES = ['channel', 'trigger', 'tool'] as const;
-export type ConnectorCapability = (typeof CONNECTOR_CAPABILITIES)[number];
+const ConnectorCapabilitySchema = z.enum(CONNECTOR_CAPABILITIES);
+export type ConnectorCapability = z.infer<typeof ConnectorCapabilitySchema>;
+
+const CONNECTOR_PLUGIN_CATEGORIES = [
+  'builtin',
+  'code',
+  'project',
+  'communication',
+  'mail',
+] as const;
+const ConnectorPluginCategorySchema = z.enum(CONNECTOR_PLUGIN_CATEGORIES);
+export type ConnectorPluginCategory = z.infer<typeof ConnectorPluginCategorySchema>;
+
+const CONNECTOR_DELIVERY_MODES = ['poll', 'push', 'hybrid'] as const;
+const ConnectorDeliveryModeSchema = z.enum(CONNECTOR_DELIVERY_MODES);
+export type ConnectorDeliveryMode = z.infer<typeof ConnectorDeliveryModeSchema>;
+
+const CONNECTOR_AUTH_KINDS = ['none', 'github', 'oauth', 'secret'] as const;
+const ConnectorAuthKindSchema = z.enum(CONNECTOR_AUTH_KINDS);
+export type ConnectorAuthKind = z.infer<typeof ConnectorAuthKindSchema>;
 
 const BOT_CHANNEL_ACCESS_POLICIES = ['owner_only', 'workspace_members'] as const;
 const BotChannelAccessPolicySchema = z.enum(BOT_CHANNEL_ACCESS_POLICIES);
 
+const BOT_CHANNEL_GROUP_SESSION_SCOPES = ['per_chat', 'per_thread', 'per_user'] as const;
+const BotChannelGroupSessionScopeSchema = z.enum(BOT_CHANNEL_GROUP_SESSION_SCOPES);
+export type BotChannelGroupSessionScope = z.infer<typeof BotChannelGroupSessionScopeSchema>;
+
 /**
  * Shared bidirectional IM channel routing and access-control settings common to
- * all channel-capable connectors (Feishu, Slack, Telegram, Discord, etc.).
+ * all channel-capable connector plugins.
  */
 const BotChannelSettingsSchema = z
   .object({
@@ -31,11 +49,214 @@ const BotChannelSettingsSchema = z
     enableGroupAt: z.boolean().default(false),
     replyToMessage: z.boolean().default(true),
     accessPolicy: BotChannelAccessPolicySchema.default('owner_only'),
-    /** External group chat IDs explicitly authorized by the Bot owner for all group members to @mention the Bot. */
+    /** Conversation isolation granularity for group/channel chats. */
+    groupSessionScope: BotChannelGroupSessionScopeSchema.default('per_chat'),
+    /** External group/channel IDs explicitly authorized by the Bot owner for all members to @mention the Bot. */
     allowedGroupIds: z.array(z.string().trim().min(1).max(160)).max(200).default([]),
   })
   .strict();
 export type BotChannelSettings = z.infer<typeof BotChannelSettingsSchema>;
+
+export const DEFAULT_BOT_CHANNEL_SETTINGS: Readonly<BotChannelSettings> = Object.freeze({
+  enableDm: true,
+  enableGroupAt: false,
+  replyToMessage: true,
+  accessPolicy: 'owner_only',
+  groupSessionScope: 'per_chat',
+  allowedGroupIds: [],
+});
+
+export function createDefaultBotChannelSettings(
+  overrides?: Partial<BotChannelSettings>
+): BotChannelSettings {
+  return {
+    ...DEFAULT_BOT_CHANNEL_SETTINGS,
+    allowedGroupIds: [...DEFAULT_BOT_CHANNEL_SETTINGS.allowedGroupIds],
+    ...overrides,
+  };
+}
+
+const ConnectorPluginFieldOptionSchema = z
+  .object({
+    value: z.string().trim().min(1).max(64),
+    label: z.string().trim().min(1).max(120),
+    labelKey: z.string().trim().min(1).max(120).optional(),
+  })
+  .strict();
+export type ConnectorPluginFieldOption = z.infer<typeof ConnectorPluginFieldOptionSchema>;
+
+const ConnectorTextFieldSchema = z
+  .object({
+    key: z.string().trim().min(1).max(64),
+    kind: z.literal('text'),
+    label: z.string().trim().min(1).max(120),
+    labelKey: z.string().trim().min(1).max(120).optional(),
+    placeholder: z.string().trim().max(160).optional(),
+    placeholderKey: z.string().trim().min(1).max(120).optional(),
+    hint: z.string().trim().max(320).optional(),
+    hintKey: z.string().trim().min(1).max(120).optional(),
+    required: z.boolean().default(false),
+    defaultValue: z.string().max(512).optional(),
+  })
+  .strict();
+
+const ConnectorSelectFieldSchema = z
+  .object({
+    key: z.string().trim().min(1).max(64),
+    kind: z.literal('select'),
+    label: z.string().trim().min(1).max(120),
+    labelKey: z.string().trim().min(1).max(120).optional(),
+    hint: z.string().trim().max(320).optional(),
+    hintKey: z.string().trim().min(1).max(120).optional(),
+    required: z.boolean().default(false),
+    options: z.array(ConnectorPluginFieldOptionSchema).min(1).max(16),
+    defaultValue: z.string().max(64).optional(),
+  })
+  .strict()
+  .refine(
+    (field) =>
+      field.defaultValue === undefined ||
+      field.options.some((opt) => opt.value === field.defaultValue),
+    {
+      message: 'select field defaultValue must match one of its options',
+    }
+  );
+
+const ConnectorBooleanFieldSchema = z
+  .object({
+    key: z.string().trim().min(1).max(64),
+    kind: z.literal('boolean'),
+    label: z.string().trim().min(1).max(120),
+    labelKey: z.string().trim().min(1).max(120).optional(),
+    hint: z.string().trim().max(320).optional(),
+    hintKey: z.string().trim().min(1).max(120).optional(),
+    defaultValue: z.boolean().default(false),
+  })
+  .strict();
+
+/**
+ * Discriminated non-secret configuration field schema for schema-driven channel forms.
+ * Secrets are strictly separated into `ConnectorSecretFieldSchema` so sensitive
+ * credentials can never accidentally land in plaintext `config.settings`.
+ */
+const ConnectorConfigFieldSchema = z.discriminatedUnion('kind', [
+  ConnectorTextFieldSchema,
+  ConnectorSelectFieldSchema,
+  ConnectorBooleanFieldSchema,
+]);
+export type ConnectorConfigField = z.infer<typeof ConnectorConfigFieldSchema>;
+
+/** Dedicated secret credential field schema rendered as masked password inputs and sent only in `secrets`. */
+const ConnectorSecretFieldSchema = z
+  .object({
+    key: z.string().trim().min(1).max(64),
+    label: z.string().trim().min(1).max(120),
+    labelKey: z.string().trim().min(1).max(120).optional(),
+    placeholder: z.string().trim().max(160).optional(),
+    hint: z.string().trim().max(320).optional(),
+    hintKey: z.string().trim().min(1).max(120).optional(),
+    required: z.boolean().default(true),
+  })
+  .strict();
+export type ConnectorSecretField = z.infer<typeof ConnectorSecretFieldSchema>;
+
+const ConnectorPluginSetupStepSchema = z
+  .object({
+    text: z.string().trim().min(1).max(400),
+    textKey: z.string().trim().min(1).max(120).optional(),
+    codes: z.array(z.string().trim().min(1).max(120)).max(16).optional(),
+  })
+  .strict();
+export type ConnectorPluginSetupStep = z.infer<typeof ConnectorPluginSetupStepSchema>;
+
+const ChannelPluginUiDescriptorSchema = z
+  .object({
+    accountFieldLabel: z.string().trim().min(1).max(64).optional(),
+    connectSubtitle: z.string().trim().min(1).max(240).optional(),
+    connectSubtitleKey: z.string().trim().min(1).max(120).optional(),
+    defaultEnableGroupAt: z.boolean().default(true),
+    defaultGroupSessionScope: BotChannelGroupSessionScopeSchema.default('per_chat'),
+    supportsThreads: z.boolean().default(false),
+    configFields: z.array(ConnectorConfigFieldSchema).max(16).default([]),
+    secretFields: z.array(ConnectorSecretFieldSchema).max(8).default([]),
+    setupTitle: z.string().trim().min(1).max(120).optional(),
+    setupTitleKey: z.string().trim().min(1).max(120).optional(),
+    setupSteps: z.array(ConnectorPluginSetupStepSchema).max(8).default([]),
+  })
+  .strict()
+  .refine((ui) => ui.supportsThreads || ui.defaultGroupSessionScope !== 'per_thread', {
+    message: 'defaultGroupSessionScope cannot be per_thread when supportsThreads is false',
+  });
+export type ChannelPluginUiDescriptor = z.infer<typeof ChannelPluginUiDescriptorSchema>;
+
+export const ConnectorPluginManifestSchema = z
+  .object({
+    id: ConnectorPluginIdSchema,
+    category: ConnectorPluginCategorySchema,
+    deliveryMode: ConnectorDeliveryModeSchema,
+    capabilities: z.array(ConnectorCapabilitySchema).min(1).max(8),
+    status: z.enum(['available', 'coming_soon']),
+    authKind: ConnectorAuthKindSchema,
+    titleKey: z.string().trim().min(1).max(120),
+    defaultTitle: z.string().trim().min(1).max(120),
+    descriptionKey: z.string().trim().min(1).max(120),
+    defaultDescription: z.string().trim().min(1).max(320),
+    channelUi: ChannelPluginUiDescriptorSchema.optional(),
+  })
+  .strict()
+  .superRefine((manifest, ctx) => {
+    const isChannel = manifest.capabilities.includes('channel');
+    if (manifest.status === 'available' && isChannel && !manifest.channelUi) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['channelUi'],
+        message: 'available channel plugin manifests must define channelUi',
+      });
+    }
+    if (!isChannel && manifest.channelUi !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['channelUi'],
+        message: 'non-channel plugin manifests must not define channelUi',
+      });
+    }
+  });
+export type ConnectorPluginManifest = Readonly<z.infer<typeof ConnectorPluginManifestSchema>>;
+
+export type ChannelConnectorPluginManifest = ConnectorPluginManifest & {
+  readonly channelUi: ChannelPluginUiDescriptor;
+};
+
+export function isChannelConnectorManifest(
+  manifest: ConnectorPluginManifest | undefined
+): manifest is ChannelConnectorPluginManifest {
+  return Boolean(manifest && manifest.capabilities.includes('channel') && manifest.channelUi);
+}
+
+/**
+ * Merges live plugin manifests with a static catalog fallback without duplicating IDs,
+ * preserving primary ordering first and appending unseen fallback entries (such as
+ * `coming_soon` items).
+ */
+export function mergeConnectorPluginManifests(
+  primary: readonly ConnectorPluginManifest[] | undefined,
+  fallback: readonly ConnectorPluginManifest[]
+): readonly ConnectorPluginManifest[] {
+  if (!primary || primary.length === 0) return fallback;
+  const out: ConnectorPluginManifest[] = [];
+  const seen = new Set<string>();
+  for (const manifest of primary) {
+    if (seen.has(manifest.id)) continue;
+    seen.add(manifest.id);
+    out.push(manifest);
+  }
+  for (const manifest of fallback) {
+    if (seen.has(manifest.id)) continue;
+    seen.add(manifest.id);
+    out.push(manifest);
+  }
+  return out;
+}
 
 const BotConnectionSettingValueSchema = z.union([
   z.string().max(512),
@@ -56,13 +277,7 @@ export const BotConnectionConfigSchema = z
     settings: z
       .record(z.string().trim().min(1).max(64), BotConnectionSettingValueSchema)
       .default({}),
-    channel: BotChannelSettingsSchema.default({
-      enableDm: true,
-      enableGroupAt: false,
-      replyToMessage: true,
-      accessPolicy: 'owner_only',
-      allowedGroupIds: [],
-    }),
+    channel: BotChannelSettingsSchema.default(() => createDefaultBotChannelSettings()),
   })
   .strict();
 export type BotConnectionConfig = z.infer<typeof BotConnectionConfigSchema>;
@@ -192,19 +407,64 @@ export const BotConnectionGroupSummarySchema = z
   .strict();
 export type BotConnectionGroupSummary = z.infer<typeof BotConnectionGroupSummarySchema>;
 
-interface ExternalConversationRef {
+interface ExternalConversationRefBase {
   readonly pluginId: ConnectorPluginId;
   readonly connectionId: string;
   readonly conversationKey: string;
   readonly tenantKey: string;
   readonly chatId: string;
-  readonly chatType: 'p2p' | 'group';
   readonly senderId: string;
   readonly senderName?: string;
-  readonly threadId?: string;
   readonly rootMessageId?: string;
   readonly parentMessageId?: string;
   readonly messageId: string;
+}
+
+/**
+ * Discriminated inbound conversation reference.
+ * Group-only routing and allowlist scope fields are unrepresentable on DMs (`p2p`).
+ */
+export type ExternalConversationRef =
+  | (ExternalConversationRefBase & {
+      readonly chatType: 'p2p';
+    })
+  | (ExternalConversationRefBase & {
+      readonly chatType: 'group';
+      readonly threadId?: string;
+      /**
+       * Ordered external group/channel scope IDs checked against `allowedGroupIds`
+       * (e.g. `[threadId, parentChannelId]` for Discord threads so allowing the parent
+       * channel authorizes its child threads). Defaults to `[chatId]`.
+       */
+      readonly authScopeIds?: readonly string[];
+      /**
+       * Canonical group/channel ID recorded in `knownGroups` for owner authorization UI
+       * (e.g. parent channel ID for Discord threads). Defaults to `chatId`.
+       */
+      readonly groupScopeId?: string;
+      /** Optional provider-cached human-readable group/channel title. */
+      readonly groupScopeTitle?: string;
+    });
+
+export function buildChannelConversationKey(args: {
+  readonly chatType: 'p2p' | 'group';
+  readonly tenantKey: string;
+  readonly chatId: string;
+  readonly senderId: string;
+  readonly threadId?: string;
+  readonly groupSessionScope?: BotChannelGroupSessionScope;
+}): string {
+  if (args.chatType === 'p2p') {
+    return `p2p:${args.tenantKey}:${args.senderId}`;
+  }
+  const scope = args.groupSessionScope ?? 'per_chat';
+  if (scope === 'per_user') {
+    return `group:${args.tenantKey}:${args.chatId}:user:${args.senderId}`;
+  }
+  if (scope === 'per_thread' && args.threadId) {
+    return `thread:${args.tenantKey}:${args.threadId}`;
+  }
+  return `group:${args.tenantKey}:${args.chatId}`;
 }
 
 export type ExternalMessageFileKind = 'file' | 'video' | 'audio';

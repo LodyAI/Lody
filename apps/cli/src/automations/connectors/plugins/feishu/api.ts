@@ -1,12 +1,24 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import {
-  inspectSessionImageBytes,
   SESSION_FILE_MAX_SIZE_BYTES,
   SESSION_IMAGE_MAX_SIZE_BYTES,
   type ExternalMessageAttachmentRef,
   type ExternalQuotedMessage,
 } from '@lody/shared';
+import {
+  ConnectorMediaError,
+  type ConnectorDeliveryTarget,
+  type ConnectorDownloadedMedia,
+  type ConnectorMessenger,
+  type ConnectorOutboundRichCard,
+} from '../../types';
+import {
+  BoundedTtlCache,
+  fetchWithAbortAndTimeout,
+  inspectDownloadedImage,
+  readResponseBytesWithLimit,
+} from '../shared/http-media';
 import {
   buildFeishuCardJson2Payloads,
   classifyFeishuOutboundMedia,
@@ -23,13 +35,7 @@ import {
   type FeishuDomain,
   type FeishuMessageApiItem,
   type FeishuUploadFileType,
-} from './feishu-format';
-import {
-  ConnectorMediaError,
-  type ConnectorDeliveryTarget,
-  type ConnectorDownloadedMedia,
-  type ConnectorOutboundRichCard,
-} from './types';
+} from './format';
 
 export { FEISHU_UPLOAD_FILE_MAX_BYTES, FEISHU_UPLOAD_IMAGE_MAX_BYTES };
 
@@ -71,43 +77,6 @@ export class FeishuApiError extends Error {
     this.name = 'FeishuApiError';
     this.httpStatus = httpStatus;
     this.apiCode = apiCode;
-  }
-}
-
-class BoundedTtlCache<K, V> {
-  private readonly entries = new Map<K, { readonly value: V; readonly expiresAt: number }>();
-
-  constructor(
-    private readonly maxEntries: number,
-    private readonly now: () => number
-  ) {}
-
-  get(key: K): V | undefined {
-    const entry = this.entries.get(key);
-    if (!entry) return undefined;
-    if (entry.expiresAt <= this.now()) {
-      this.entries.delete(key);
-      return undefined;
-    }
-    return entry.value;
-  }
-
-  set(key: K, value: V, ttlMs: number): void {
-    const now = this.now();
-    if (!this.entries.has(key) && this.entries.size >= this.maxEntries) {
-      for (const [k, entry] of this.entries) {
-        if (entry.expiresAt <= now) this.entries.delete(k);
-      }
-      if (this.entries.size >= this.maxEntries) {
-        const oldest = this.entries.keys().next().value;
-        if (oldest !== undefined) this.entries.delete(oldest);
-      }
-    }
-    this.entries.set(key, { value, expiresAt: now + ttlMs });
-  }
-
-  clear(): void {
-    this.entries.clear();
   }
 }
 
@@ -209,55 +178,6 @@ function sanitizeFileName(
   return `feishu-${kindPrefix}-${safeStem}.${extension || 'bin'}`;
 }
 
-async function readResponseBytesWithLimit(
-  response: Response,
-  maxBytes: number,
-  label: string
-): Promise<Buffer> {
-  const headerLength = Number(response.headers.get('content-length'));
-  if (Number.isFinite(headerLength) && headerLength > maxBytes) {
-    await response.body?.cancel().catch(() => {});
-    throw new ConnectorMediaError(
-      'too_large',
-      `${label} exceeds maximum size of ${maxBytes} bytes (Content-Length: ${headerLength})`
-    );
-  }
-
-  const reader = response.body?.getReader();
-  if (!reader) {
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.length > maxBytes) {
-      throw new ConnectorMediaError(
-        'too_large',
-        `${label} exceeds maximum size of ${maxBytes} bytes`
-      );
-    }
-    return buffer;
-  }
-
-  const chunks: Buffer[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new ConnectorMediaError(
-          'too_large',
-          `${label} exceeds maximum size of ${maxBytes} bytes`
-        );
-      }
-      chunks.push(Buffer.from(value));
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
-}
-
 /** Reads at most `ERROR_JSON_MAX_BYTES` from an error response body and parses JSON if valid. */
 async function readBoundedErrorJson(response: Response): Promise<Record<string, unknown> | null> {
   try {
@@ -323,8 +243,9 @@ export interface FeishuApiClientOptions {
  * Handles `tenant_access_token` caching, expiry retry, lifecycle disposal abort,
  * bot discovery, IM replies, and binary image/video/audio/file transfers.
  */
-export class FeishuApiClient {
+export class FeishuApiClient implements ConnectorMessenger {
   readonly baseUrl: string;
+  readonly maxOutboundMediaBytes = FEISHU_UPLOAD_FILE_MAX_BYTES;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
   private readonly requestTimeoutMs: number;
@@ -370,24 +291,14 @@ export class FeishuApiClient {
     init: RequestInit,
     timeoutMs: number = this.requestTimeoutMs
   ): Promise<Response> {
-    if (this.disposeController.signal.aborted) {
-      throw new Error('Feishu API client disposed');
-    }
-    const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
-    const signal = timeoutSignal
-      ? AbortSignal.any([this.disposeController.signal, timeoutSignal])
-      : this.disposeController.signal;
-    try {
-      return await this.fetchImpl(url, { ...init, signal });
-    } catch (error) {
-      if (this.disposeController.signal.aborted) {
-        throw new Error('Feishu HTTP request aborted on client disposal', { cause: error });
-      }
-      if (timeoutSignal?.aborted) {
-        throw new Error(`Feishu HTTP request timed out after ${timeoutMs}ms`, { cause: error });
-      }
-      throw error;
-    }
+    return await fetchWithAbortAndTimeout({
+      fetchImpl: this.fetchImpl,
+      url,
+      init,
+      disposeSignal: this.disposeController.signal,
+      timeoutMs,
+      providerLabel: 'Feishu',
+    });
   }
 
   private timeoutAtLeast(floorMs: number): number {
@@ -653,7 +564,7 @@ export class FeishuApiClient {
     };
   }
 
-  async getChatName(chatId: string): Promise<string | undefined> {
+  async getChatTitle(chatId: string): Promise<string | undefined> {
     const cleanId = chatId.trim();
     if (!cleanId) return undefined;
     const cached = this.chatNameCache.get(cleanId);
@@ -705,26 +616,13 @@ export class FeishuApiClient {
     }
   }
 
-  async sendMessage(args: {
-    chatId: string;
-    text: string;
-    card?: ConnectorOutboundRichCard;
-    idempotencyKey?: string;
+  async send(args: {
+    readonly target: ConnectorDeliveryTarget;
+    readonly text: string;
+    readonly card?: ConnectorOutboundRichCard;
+    readonly idempotencyKey?: string;
   }): Promise<{ messageId?: string }> {
-    return await this.deliverMessage({ kind: 'chat', chatId: args.chatId }, args);
-  }
-
-  async replyMessage(args: {
-    messageId: string;
-    text: string;
-    card?: ConnectorOutboundRichCard;
-    replyInThread?: boolean;
-    idempotencyKey?: string;
-  }): Promise<{ messageId?: string }> {
-    return await this.deliverMessage(
-      { kind: 'reply', messageId: args.messageId, replyInThread: args.replyInThread },
-      args
-    );
+    return await this.deliverMessage(args.target, args);
   }
 
   /**
@@ -829,28 +727,18 @@ export class FeishuApiClient {
         label: 'image',
         timeoutMs: this.timeoutAtLeast(IMAGE_HTTP_TIMEOUT_MS),
       });
-      const sniffed = inspectSessionImageBytes(res.bytes);
-      if (sniffed.kind !== 'allowed') {
-        throw new ConnectorMediaError(
-          'unsupported_format',
-          'Unsupported Feishu image format (only PNG, JPG, WebP, GIF are supported)'
-        );
-      }
       const headerName = parseContentDispositionFileName(res.contentDisposition);
-      const fileName = sanitizeFileName(
-        args.ref.fileName ?? headerName,
-        resourceKey,
-        extensionForSessionImageMime(sniffed.mimeType),
-        'image'
-      );
-      return {
-        kind: 'image',
+      return inspectDownloadedImage({
         bytes: res.bytes,
-        mimeType: sniffed.mimeType,
-        fileName,
-        ...(sniffed.width !== undefined ? { width: sniffed.width } : {}),
-        ...(sniffed.height !== undefined ? { height: sniffed.height } : {}),
-      };
+        providerLabel: 'Feishu',
+        resolveFileName: (mimeType) =>
+          sanitizeFileName(
+            args.ref.fileName ?? headerName,
+            resourceKey,
+            extensionForSessionImageMime(mimeType),
+            'image'
+          ),
+      });
     }
 
     const maxBytes = Math.max(1, args.maxBytes ?? SESSION_FILE_MAX_SIZE_BYTES);
@@ -1089,7 +977,11 @@ export class FeishuApiClient {
     }
   }
 
-  async addReaction(args: { messageId: string; emoji: string }): Promise<{ reactionId?: string }> {
+  async addReaction(args: {
+    chatId?: string;
+    messageId: string;
+    emoji: string;
+  }): Promise<{ reactionId?: string }> {
     const cleanMessageId = args.messageId.trim();
     const cleanEmoji = args.emoji.trim();
     if (!cleanMessageId || !cleanEmoji) return {};
@@ -1103,8 +995,10 @@ export class FeishuApiClient {
     return { ...(res.data?.reaction_id ? { reactionId: res.data.reaction_id } : {}) };
   }
 
-  async getMessage(messageId: string): Promise<ExternalQuotedMessage | undefined> {
-    const cleanId = messageId.trim();
+  async getMessage(
+    input: string | { readonly chatId?: string; readonly messageId: string }
+  ): Promise<ExternalQuotedMessage | undefined> {
+    const cleanId = (typeof input === 'string' ? input : input.messageId).trim();
     if (!cleanId) return undefined;
     const cached = this.messageCache.get(cleanId);
     if (cached) return cached;

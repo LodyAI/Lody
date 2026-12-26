@@ -1,6 +1,11 @@
 import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
 import {
+  CONNECTOR_PLUGIN_CATALOG,
+  ConnectorPluginManifestSchema,
+  DISCORD_CONNECTOR_MANIFEST,
+} from '../src/index';
+import {
   LocalSessionControlRequestSchema,
   LocalSessionControlResponseSchema,
 } from '../src/message-schemas';
@@ -453,6 +458,7 @@ it('validates coordinator triggers requests and responses across both IPC guards
         sessionId: 'coord-1',
         ok: true,
         triggerId: 'trg_1',
+        pluginManifests: CONNECTOR_PLUGIN_CATALOG,
       })
     ).toBe(true);
     expect(
@@ -462,6 +468,44 @@ it('validates coordinator triggers requests and responses across both IPC guards
       })
     ).toBe(false);
   }
+  for (const manifest of CONNECTOR_PLUGIN_CATALOG) {
+    expect(ConnectorPluginManifestSchema.safeParse(manifest).success).toBe(true);
+  }
+  // Available channel manifest must declare channelUi; configFields must reject secret kinds and empty select options.
+  expect(
+    ConnectorPluginManifestSchema.safeParse({
+      ...DISCORD_CONNECTOR_MANIFEST,
+      channelUi: undefined,
+    }).success
+  ).toBe(false);
+  expect(
+    ConnectorPluginManifestSchema.safeParse({
+      ...DISCORD_CONNECTOR_MANIFEST,
+      channelUi: {
+        ...DISCORD_CONNECTOR_MANIFEST.channelUi,
+        configFields: [{ key: 'leak', kind: 'secret', label: 'Leak' }],
+      },
+    }).success
+  ).toBe(false);
+  expect(
+    ConnectorPluginManifestSchema.safeParse({
+      ...DISCORD_CONNECTOR_MANIFEST,
+      channelUi: {
+        ...DISCORD_CONNECTOR_MANIFEST.channelUi,
+        configFields: [{ key: 'region', kind: 'select', label: 'Region', options: [] }],
+      },
+    }).success
+  ).toBe(false);
+  expect(
+    ConnectorPluginManifestSchema.safeParse({
+      ...DISCORD_CONNECTOR_MANIFEST,
+      channelUi: {
+        ...DISCORD_CONNECTOR_MANIFEST.channelUi,
+        supportsThreads: false,
+        defaultGroupSessionScope: 'per_thread',
+      },
+    }).success
+  ).toBe(false);
 });
 
 it('validates bot collaboration request IPC messages across both guards', () => {

@@ -30,17 +30,17 @@ import {
 import { InMemoryConnectorSecretStore } from './secret-store';
 import { BotTriggerService, type BotTriggerTurnOutcomeInput } from './service';
 import type {
-  BotChannelMediaStore,
+  ChannelConnectorPlugin,
   ConnectorConnectionTestResult,
-  ConnectorCredentialProvider,
   ConnectorInput,
   ConnectorMessenger,
   ConnectorOutboundRichCard,
   ExternalCardActionEvent,
   ExternalCardActionResponse,
+  TriggerConnectorPlugin,
 } from './types';
 
-export const DEFAULT_HARNESS_NOW_MS = Date.parse('2026-11-26T02:00:00.000Z');
+const DEFAULT_HARNESS_NOW_MS = Date.parse('2026-11-26T02:00:00.000Z');
 
 export const SAMPLE_GITHUB_TRIGGER_CONFIG = {
   pluginId: 'github' as const,
@@ -52,7 +52,7 @@ export const SAMPLE_GITHUB_TRIGGER_CONFIG = {
 
 const trackedServices: BotTriggerService[] = [];
 
-export function trackTriggerService(service: BotTriggerService): BotTriggerService {
+function trackTriggerService(service: BotTriggerService): BotTriggerService {
   trackedServices.push(service);
   return service;
 }
@@ -62,7 +62,7 @@ export async function disposeTrackedServices(): Promise<void> {
   await Promise.all(pending.map((service) => service.dispose()));
 }
 
-export function createNoopLogger(): Logger {
+function createNoopLogger(): Logger {
   const noop = () => {};
   const logger: Logger = {
     debug: noop,
@@ -90,10 +90,12 @@ export function createDeferred<T = void>(): {
   return { promise, resolve };
 }
 
-export function createQueuedGitHubPollPlugin() {
+function createQueuedGitHubPollPlugin() {
   const queued: NormalizedTriggerEvent[] = [];
-  const plugin: AnyConnectorPluginRuntime = {
+  const plugin: TriggerConnectorPlugin = {
+    kind: 'trigger',
     pluginId: 'github',
+    displayName: 'GitHub',
     deliveryMode: 'poll',
     getPollIntervalMs: () => 60_000,
     checkAuth: async () => ({ status: 'connected' }),
@@ -154,11 +156,10 @@ export interface RecordedOutboundMessage {
   idempotencyKey?: string;
 }
 
-export interface FakeFeishuPluginOptions {
+interface FakeFeishuPluginOptions {
   validSecret?: string;
   remoteBotName?: string | ((config: BotConnectionConfig) => string);
   remoteBotId?: string;
-  useKnownRemoteBot?: boolean;
   ackReactionEmoji?: string;
   emitConnectedStatus?: boolean;
   testConnection?: (
@@ -171,24 +172,22 @@ export interface FakeFeishuPluginOptions {
   listChats?: ConnectorMessenger['listChats'];
 }
 
-export interface FakeFeishuHarness {
-  readonly plugin: AnyConnectorPluginRuntime;
+interface FakeFeishuHarness {
+  readonly plugin: ChannelConnectorPlugin;
   readonly sent: RecordedOutboundMessage[];
-  readonly addedReactions: Array<{ messageId: string; emoji: string }>;
-  readonly seenKnownRemoteBots: Array<{ name?: string; id?: string } | undefined>;
+  readonly addedReactions: Array<{ chatId: string; messageId: string; emoji: string }>;
   testCallCount: number;
   startCallCount: number;
   disposedCount: number;
   emit: (input: ConnectorInput) => Promise<ExternalCardActionResponse | void>;
 }
 
-export function createFakeFeishuPlugin(
+function createFakeFeishuPlugin(
   now: () => number,
   options: FakeFeishuPluginOptions = {}
 ): FakeFeishuHarness {
   const sent: RecordedOutboundMessage[] = [];
-  const addedReactions: Array<{ messageId: string; emoji: string }> = [];
-  const seenKnownRemoteBots: Array<{ name?: string; id?: string } | undefined> = [];
+  const addedReactions: Array<{ chatId: string; messageId: string; emoji: string }> = [];
   let onInput: ((input: ConnectorInput) => Promise<ExternalCardActionResponse | void>) | null =
     null;
 
@@ -201,7 +200,6 @@ export function createFakeFeishuPlugin(
   const harness: FakeFeishuHarness = {
     sent,
     addedReactions,
-    seenKnownRemoteBots,
     testCallCount: 0,
     startCallCount: 0,
     disposedCount: 0,
@@ -210,12 +208,17 @@ export function createFakeFeishuPlugin(
       return await onInput(input);
     },
     plugin: {
+      kind: 'channel',
       pluginId: 'feishu',
       displayName: 'Feishu',
       deliveryMode: 'push',
       capabilities: ['channel'],
       requiredSecretKeys: ['appSecret'],
       ...(options.ackReactionEmoji ? { ackReactionEmoji: options.ackReactionEmoji } : {}),
+      formatMediaPermissionHint() {
+        return 'Missing media permission';
+      },
+      validateConnectionConfig() {},
       formatConnectionSummary(config) {
         return typeof config.settings?.appId === 'string' ? config.settings.appId : undefined;
       },
@@ -224,12 +227,6 @@ export function createFakeFeishuPlugin(
           typeof config.settings?.domain === 'string' ? config.settings.domain : 'feishu';
         const appId = typeof config.settings?.appId === 'string' ? config.settings.appId : '';
         return appId ? `${domain}:${appId}` : undefined;
-      },
-      async checkAuth() {
-        return { status: 'needs_auth' };
-      },
-      seedCursor() {
-        return {};
       },
       async testConnection(_ctx, config, secrets) {
         harness.testCallCount += 1;
@@ -244,7 +241,6 @@ export function createFakeFeishuPlugin(
       async startConnection(args) {
         harness.startCallCount += 1;
         onInput = args.onInput;
-        seenKnownRemoteBots.push(args.knownRemoteBot);
         if (options.emitConnectedStatus !== false) {
           args.onStatusChange?.({
             connectionId: args.connectionId,
@@ -252,26 +248,24 @@ export function createFakeFeishuPlugin(
             lastConnectedAt: now(),
           });
         }
-        const remoteBotName = options.useKnownRemoteBot
-          ? args.knownRemoteBot?.name
-          : resolveBotName(args.config);
-        const remoteBotId = options.useKnownRemoteBot ? args.knownRemoteBot?.id : defaultBotId;
+        const remoteBotName = resolveBotName(args.config);
+        const remoteBotId = defaultBotId;
         const messenger: ConnectorMessenger = {
-          async replyMessage(msg) {
-            sent.push({
-              kind: 'reply',
-              target: msg.messageId,
-              text: msg.text,
-              ...(msg.replyInThread ? { replyInThread: true } : {}),
-              ...(msg.card ? { card: msg.card } : {}),
-              ...(msg.idempotencyKey ? { idempotencyKey: msg.idempotencyKey } : {}),
-            });
-            return { messageId: `om_reply_${sent.length}` };
-          },
-          async sendMessage(msg) {
+          async send(msg) {
+            if (msg.target.kind === 'reply') {
+              sent.push({
+                kind: 'reply',
+                target: msg.target.messageId,
+                text: msg.text,
+                ...(msg.target.replyInThread ? { replyInThread: true } : {}),
+                ...(msg.card ? { card: msg.card } : {}),
+                ...(msg.idempotencyKey ? { idempotencyKey: msg.idempotencyKey } : {}),
+              });
+              return { messageId: `om_reply_${sent.length}` };
+            }
             sent.push({
               kind: 'send',
-              target: msg.chatId,
+              target: msg.target.chatId,
               text: msg.text,
               ...(msg.card ? { card: msg.card } : {}),
               ...(msg.idempotencyKey ? { idempotencyKey: msg.idempotencyKey } : {}),
@@ -336,7 +330,6 @@ export interface CreateTriggerHarnessOptions {
   botVisibility?: 'workspace' | 'private';
   agentType?: string;
   project?: SessionMeta['project'];
-  withFlock?: boolean;
   trackFlockWrites?: boolean;
   initialNowMs?: number;
   extraBots?: readonly ExtraBotSpec[];
@@ -344,9 +337,7 @@ export interface CreateTriggerHarnessOptions {
   withGitHubFeed?: boolean;
   registry?: ConnectorPluginRegistry;
   fetchImpl?: typeof fetch;
-  credentialProviders?: readonly ConnectorCredentialProvider[];
   secretStore?: InMemoryConnectorSecretStore;
-  mediaStore?: BotChannelMediaStore;
   start?: boolean;
   maxConcurrentContextsPerTrigger?: number;
   triggerContextMaxTurns?: number;
@@ -381,7 +372,6 @@ export async function createTriggerHarness(options: CreateTriggerHarnessOptions 
   const userId = options.userId ?? 'user-owner';
   const botName = options.botName ?? 'Chief';
   const botVisibility = options.botVisibility ?? 'workspace';
-  const withFlock = options.withFlock ?? true;
   const botId = derivePrimaryBotId(workspaceId, userId);
   let now = options.initialNowMs ?? DEFAULT_HARNESS_NOW_MS;
   let primaryRevision = 1;
@@ -389,13 +379,10 @@ export async function createTriggerHarness(options: CreateTriggerHarnessOptions 
   let flockWriteCount = 0;
 
   const logger = createNoopLogger();
-  const loroRepo = withFlock ? await LoroRepo.create({}) : null;
-  const flockHandle = loroRepo
-    ? await loroRepo.openFlockDoc(getWorkspaceFlockDocId(workspaceId))
-    : null;
+  const loroRepo = await LoroRepo.create({});
+  const flockHandle = await loroRepo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
 
   const writePrimaryBot = (sessionId: SessionId, revision: number, updatedAt: number) => {
-    if (!flockHandle) return;
     writeWorkspaceBotToFlock(flockHandle.flock, {
       v: WORKSPACE_BOT_VERSION,
       id: botId,
@@ -426,25 +413,23 @@ export async function createTriggerHarness(options: CreateTriggerHarnessOptions 
     }) as SessionMeta;
 
   const metaMap = new Map<SessionId, SessionMeta>([
-    [coordinatorId, makePrimaryMeta(coordinatorId, withFlock ? botId : undefined)],
+    [coordinatorId, makePrimaryMeta(coordinatorId, botId)],
   ]);
 
   for (const extra of options.extraBots ?? []) {
-    if (flockHandle) {
-      writeWorkspaceBotToFlock(flockHandle.flock, {
-        v: WORKSPACE_BOT_VERSION,
-        id: extra.id,
-        kind: extra.kind ?? 'specialist',
-        ownerUserId: userId,
-        visibility: botVisibility,
-        name: extra.name,
-        machineId,
-        activeSessionId: extra.sessionId,
-        createdAt: now,
-        updatedAt: now,
-        revision: 1,
-      });
-    }
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      v: WORKSPACE_BOT_VERSION,
+      id: extra.id,
+      kind: extra.kind ?? 'specialist',
+      ownerUserId: userId,
+      visibility: botVisibility,
+      name: extra.name,
+      machineId,
+      activeSessionId: extra.sessionId,
+      createdAt: now,
+      updatedAt: now,
+      revision: 1,
+    });
     metaMap.set(extra.sessionId, makePrimaryMeta(extra.sessionId, extra.id));
   }
 
@@ -453,28 +438,24 @@ export async function createTriggerHarness(options: CreateTriggerHarnessOptions 
     [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
 
   const repo: FakeTriggerRepo = {
-    ...(loroRepo
-      ? {
-          openFlockDoc: async (docId: string) => {
-            const handle = await loroRepo.openFlockDoc(docId);
-            if (!options.trackFlockWrites) return handle;
-            const origPut = handle.flock.put.bind(handle.flock);
-            return {
-              flock: new Proxy(handle.flock, {
-                get(target, prop, receiver) {
-                  if (prop === 'put') {
-                    return (...args: Parameters<typeof origPut>) => {
-                      flockWriteCount += 1;
-                      return origPut(...args);
-                    };
-                  }
-                  return Reflect.get(target, prop, receiver);
-                },
-              }),
-            };
+    openFlockDoc: async (docId: string) => {
+      const handle = await loroRepo.openFlockDoc(docId);
+      if (!options.trackFlockWrites) return handle;
+      const origPut = handle.flock.put.bind(handle.flock);
+      return {
+        flock: new Proxy(handle.flock, {
+          get(target, prop, receiver) {
+            if (prop === 'put') {
+              return (...args: Parameters<typeof origPut>) => {
+                flockWriteCount += 1;
+                return origPut(...args);
+              };
+            }
+            return Reflect.get(target, prop, receiver);
           },
-        }
-      : {}),
+        }),
+      };
+    },
     getMeta: () => ({
       scan: async () =>
         [...metaMap.values()].map((meta) => ({
@@ -551,7 +532,6 @@ export async function createTriggerHarness(options: CreateTriggerHarnessOptions 
       fetchImpl,
       registry,
       ...(secretStore ? { secretStore } : {}),
-      ...(options.mediaStore ? { mediaStore: options.mediaStore } : {}),
       enqueueSessionCheck: (sid) => enqueuedSessions.push(sid),
       ...(options.maxConcurrentContextsPerTrigger !== undefined
         ? { maxConcurrentContextsPerTrigger: options.maxConcurrentContextsPerTrigger }
@@ -565,7 +545,7 @@ export async function createTriggerHarness(options: CreateTriggerHarnessOptions 
       ...(options.triggerWorkItemRetentionLimit !== undefined
         ? { triggerWorkItemRetentionLimit: options.triggerWorkItemRetentionLimit }
         : {}),
-      credentialProviders: options.credentialProviders ?? [
+      credentialProviders: [
         {
           authKind: 'github',
           resolve: async () => ({ source: 'managed', token: 'ghs_test_token' }),
@@ -592,12 +572,7 @@ export async function createTriggerHarness(options: CreateTriggerHarnessOptions 
     secretStore,
     feishu,
     githubFeed,
-    get flock(): TriggerFlock {
-      if (!flockHandle) throw new Error('Trigger harness was created with withFlock: false');
-      return flockHandle.flock;
-    },
     async getBotStateFlock(targetBotId: BotId = botId): Promise<TriggerFlock> {
-      if (!loroRepo) throw new Error('Trigger harness was created with withFlock: false');
       return (await loroRepo.openFlockDoc(getBotStateFlockDocId(workspaceId, targetBotId))).flock;
     },
     getFlockWriteCount: () => flockWriteCount,
@@ -643,7 +618,7 @@ export async function createTriggerHarness(options: CreateTriggerHarnessOptions 
     resetPrimarySession(newSessionId: SessionId, updatedAt = now) {
       const prev = metaMap.get(activePrimarySessionId);
       if (prev) metaMap.set(activePrimarySessionId, { ...prev, isArchived: true });
-      metaMap.set(newSessionId, makePrimaryMeta(newSessionId, withFlock ? botId : undefined));
+      metaMap.set(newSessionId, makePrimaryMeta(newSessionId, botId));
       activePrimarySessionId = newSessionId;
       primaryRevision += 1;
       writePrimaryBot(newSessionId, primaryRevision, updatedAt);
@@ -754,19 +729,28 @@ export function makeFeishuMessageInput(args: {
   const conversationKey =
     args.conversationKey ??
     (chatType === 'p2p' ? `p2p:${tenantKey}:${senderId}` : `group:${tenantKey}:${chatId}`);
+  const baseRef = {
+    pluginId: 'feishu' as const,
+    connectionId: args.connectionId,
+    conversationKey,
+    tenantKey,
+    chatId,
+    senderId,
+    messageId: args.messageId,
+    ...(args.parentMessageId ? { parentMessageId: args.parentMessageId } : {}),
+  };
   const message: ExternalConversationMessage = {
-    ref: {
-      pluginId: 'feishu',
-      connectionId: args.connectionId,
-      conversationKey,
-      tenantKey,
-      chatId,
-      chatType,
-      senderId,
-      messageId: args.messageId,
-      ...(args.threadId ? { threadId: args.threadId } : {}),
-      ...(args.parentMessageId ? { parentMessageId: args.parentMessageId } : {}),
-    },
+    ref:
+      chatType === 'group'
+        ? {
+            ...baseRef,
+            chatType: 'group',
+            ...(args.threadId ? { threadId: args.threadId } : {}),
+          }
+        : {
+            ...baseRef,
+            chatType: 'p2p',
+          },
     ...(args.eventId ? { eventId: args.eventId } : {}),
     occurredAt: args.occurredAt,
     text: args.text,

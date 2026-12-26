@@ -66,9 +66,11 @@ import {
 } from './dispatch';
 import {
   createDefaultConnectorRegistry,
-  type AnyConnectorPluginRuntime,
+  getTriggerPlugin,
+  listPluginManifests,
   type ConnectorPluginRegistry,
 } from './registry';
+import { pluginDisplayName } from './pairing';
 import {
   initBotConnectorSchema,
   type StoredTriggerContextRow,
@@ -80,14 +82,16 @@ import {
   SystemConnectorSecretStore,
   type ConnectorSecretStore,
 } from './secret-store';
-import type {
-  BotChannelMediaStore,
-  ConnectorAuthKind,
-  ConnectorCredentialProvider,
-  ConnectorHostContext,
-  ConnectorOutboundCardTone,
-  ConnectorOutboundLink,
-  ConnectorOutboundRichCard,
+import {
+  isTriggerConnectorPlugin,
+  type AnyTriggerConnectorPlugin,
+  type BotChannelMediaStore,
+  type ConnectorAuthKind,
+  type ConnectorCredentialProvider,
+  type ConnectorHostContext,
+  type ConnectorOutboundCardTone,
+  type ConnectorOutboundLink,
+  type ConnectorOutboundRichCard,
 } from './types';
 
 const COALESCE_WINDOW_MS = 10_000;
@@ -193,6 +197,7 @@ function formatTriggerChannelDeliveryText(args: {
 
 function buildTriggerChannelDeliveryCard(args: {
   pluginId: ConnectorPluginId;
+  pluginLabel?: string;
   triggerTitle: string;
   outcome: BotTriggerReceiptMeta['outcome'];
   eventCount: number;
@@ -245,12 +250,7 @@ function buildTriggerChannelDeliveryCard(args: {
       : args.card?.title?.trim() && args.card.title.trim() !== args.triggerTitle.trim()
         ? args.card.title.trim()
         : undefined;
-  const pluginLabel =
-    args.pluginId === 'github'
-      ? 'GitHub'
-      : args.pluginId === 'schedule'
-        ? '定时任务'
-        : args.pluginId;
+  const pluginLabel = args.pluginId === 'schedule' ? '定时任务' : args.pluginLabel || args.pluginId;
   const footerParts = ['Lody Bot', pluginLabel];
   if (args.eventCount > 1) {
     footerParts.push(`${args.eventCount} 条动态`);
@@ -331,6 +331,15 @@ export interface BotTriggerServiceDeps {
   maxIdleContextsPerTrigger?: number;
 }
 
+type TickSchedulerState =
+  | { readonly _tag: 'idle' }
+  | {
+      readonly _tag: 'scheduled';
+      readonly timer: ReturnType<typeof setTimeout>;
+      readonly targetAt: number;
+    }
+  | { readonly _tag: 'running'; dirty: boolean };
+
 export class BotTriggerService {
   private readonly connection: OrchestrationConnection;
   private readonly now: () => number;
@@ -344,10 +353,7 @@ export class BotTriggerService {
   private readonly triggerWorkItemRetentionLimit: number;
   private readonly maxConcurrentContextsPerTrigger: number;
   private readonly maxIdleContextsPerTrigger: number;
-  private timer: ReturnType<typeof setTimeout> | null = null;
-  private nextTickAt: number | null = null;
-  private runningPass = false;
-  private dirty = false;
+  private tickState: TickSchedulerState = { _tag: 'idle' };
 
   constructor(private readonly deps: BotTriggerServiceDeps) {
     this.now = deps.nowMs ?? getServerNow;
@@ -440,12 +446,10 @@ export class BotTriggerService {
 
   dispose(): Promise<void> {
     return this.lifecycle.dispose(async () => {
-      if (this.timer) {
-        clearTimeout(this.timer);
-        this.timer = null;
+      if (this.tickState._tag === 'scheduled') {
+        clearTimeout(this.tickState.timer);
       }
-      this.nextTickAt = null;
-      this.dirty = false;
+      this.tickState = { _tag: 'idle' };
 
       const connDispose = this.connectionRuntime.dispose();
       await Promise.allSettled([connDispose]);
@@ -537,7 +541,7 @@ export class BotTriggerService {
   }
 
   private computeNextPollAt(
-    runtime: AnyConnectorPluginRuntime,
+    runtime: AnyTriggerConnectorPlugin,
     config: ConnectorTriggerConfig,
     cursor: unknown,
     now: number
@@ -546,11 +550,8 @@ export class BotTriggerService {
       const dueAt = runtime.getNextPollAt(config, cursor, now);
       return typeof dueAt === 'number' && Number.isFinite(dueAt) && dueAt > 0 ? dueAt : 0;
     }
-    if (typeof runtime.pollDelta === 'function') {
-      const pollMs = runtime.getPollIntervalMs?.(config) ?? DEFAULT_POLL_INTERVAL_MS;
-      return now + pollMs;
-    }
-    return 0;
+    const pollMs = runtime.getPollIntervalMs?.(config) ?? DEFAULT_POLL_INTERVAL_MS;
+    return now + pollMs;
   }
 
   async handleAction(
@@ -610,6 +611,7 @@ export class BotTriggerService {
                 sessionId: botSessionId,
                 ok: true,
                 connectors,
+                pluginManifests: listPluginManifests(this.registry),
                 lastCheckAtByTriggerId,
                 triggers,
                 connections: connSnapshot.connections,
@@ -622,7 +624,7 @@ export class BotTriggerService {
 
             case 'upsert': {
               const { payload } = action;
-              const runtime = this.registry.get(payload.config.pluginId);
+              const runtime = getTriggerPlugin(this.registry, payload.config.pluginId);
               if (!runtime) {
                 throw new Error(`Unsupported connector plugin: ${payload.config.pluginId}`);
               }
@@ -644,7 +646,7 @@ export class BotTriggerService {
                 existing && !configChanged
                   ? parseCursorJson(existing.cursor_json, this.deps.logger, triggerId)
                   : null;
-              const cursor = parsedCursor ?? runtime.seedCursor?.(payload.config, now) ?? {};
+              const cursor = parsedCursor ?? runtime.seedCursor(payload.config, now);
               const nextPollAt = payload.enabled
                 ? this.computeNextPollAt(runtime, payload.config, cursor, now)
                 : 0;
@@ -700,21 +702,18 @@ export class BotTriggerService {
                 existing.id
               );
               if (parsedConfig) {
-                const runtime = this.registry.get(parsedConfig.pluginId);
+                const runtime = getTriggerPlugin(this.registry, parsedConfig.pluginId);
                 if (action.enabled && runtime) {
                   const cursor =
                     typeof runtime.getNextPollAt === 'function'
-                      ? (runtime.seedCursor?.(parsedConfig, now) ?? {})
+                      ? runtime.seedCursor(parsedConfig, now)
                       : (parseCursorJson(cursorJson, this.deps.logger, existing.id) ??
-                        runtime.seedCursor?.(parsedConfig, now) ??
-                        {});
+                        runtime.seedCursor(parsedConfig, now));
                   cursorJson = JSON.stringify(cursor);
                   nextPollAt =
                     typeof runtime.getNextPollAt === 'function'
                       ? this.computeNextPollAt(runtime, parsedConfig, cursor, now)
-                      : typeof runtime.pollDelta === 'function'
-                        ? now + 5_000
-                        : 0;
+                      : now + 5_000;
                 }
               }
               this.connection.withImmediate(() => {
@@ -968,6 +967,10 @@ export class BotTriggerService {
       schedule: { status: 'builtin' },
     };
     for (const plugin of this.registry.values()) {
+      if (!isTriggerConnectorPlugin(plugin)) {
+        plugins[plugin.pluginId] = { status: 'needs_auth' };
+        continue;
+      }
       try {
         plugins[plugin.pluginId] = await plugin.checkAuth(ctx, hints);
       } catch {
@@ -979,9 +982,9 @@ export class BotTriggerService {
 
   private scheduleNextTick(delayMs?: number): void {
     if (!this.lifecycle.isRunning) return;
-    if (this.runningPass) {
+    if (this.tickState._tag === 'running') {
       if (delayMs !== undefined && delayMs < TICK_MIN_SLEEP_MS) {
-        this.dirty = true;
+        this.tickState.dirty = true;
       }
       return;
     }
@@ -1008,17 +1011,16 @@ export class BotTriggerService {
     }
     const clampedDelay = Math.min(TICK_IDLE_SLEEP_MS, Math.max(250, computedDelay));
     const targetAt = now + clampedDelay;
-    if (this.timer && this.nextTickAt !== null && this.nextTickAt <= targetAt) {
+    if (this.tickState._tag === 'scheduled' && this.tickState.targetAt <= targetAt) {
       return;
     }
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
+    if (this.tickState._tag === 'scheduled') {
+      clearTimeout(this.tickState.timer);
     }
-    this.nextTickAt = targetAt;
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      this.nextTickAt = null;
+    const timer = setTimeout(() => {
+      if (this.tickState._tag === 'scheduled' && this.tickState.timer === timer) {
+        this.tickState = { _tag: 'idle' };
+      }
       this.lifecycle.track(
         this.runPass().catch((error) => {
           this.deps.logger.debug(
@@ -1027,21 +1029,29 @@ export class BotTriggerService {
         })
       );
     }, clampedDelay);
-    this.timer.unref?.();
+    timer.unref?.();
+    this.tickState = { _tag: 'scheduled', timer, targetAt };
   }
 
   async runPass(): Promise<void> {
     if (this.lifecycle.isDisposingOrDisposed) return;
-    if (this.runningPass) {
-      this.dirty = true;
+    if (this.tickState._tag === 'running') {
+      this.tickState.dirty = true;
       return;
     }
-    this.runningPass = true;
+    if (this.tickState._tag === 'scheduled') {
+      clearTimeout(this.tickState.timer);
+    }
+    const runState: Extract<TickSchedulerState, { _tag: 'running' }> = {
+      _tag: 'running',
+      dirty: false,
+    };
+    this.tickState = runState;
     await this.lifecycle.track(
       (async () => {
         try {
           for (let pass = 0; pass < 2; pass += 1) {
-            this.dirty = false;
+            runState.dirty = false;
             const now = this.now();
             const duePolls = this.connection.raw
               .prepare(
@@ -1079,12 +1089,13 @@ export class BotTriggerService {
               }
             }
 
-            if (!this.dirty || this.lifecycle.isDisposingOrDisposed) break;
+            if (!runState.dirty || this.lifecycle.isDisposingOrDisposed) break;
           }
         } finally {
-          const remainingDirty = this.dirty;
-          this.runningPass = false;
-          this.dirty = false;
+          const remainingDirty = runState.dirty;
+          if (this.tickState === runState) {
+            this.tickState = { _tag: 'idle' };
+          }
           if (this.lifecycle.isRunning) {
             this.scheduleNextTick(remainingDirty ? 250 : undefined);
           }
@@ -1099,8 +1110,8 @@ export class BotTriggerService {
   ): Promise<number> {
     const config = parseTriggerConfig(row.config_json, this.deps.logger, row.id);
     if (!config) return 0;
-    const runtime = this.registry.get(config.pluginId);
-    if (!runtime?.pollDelta) return 0;
+    const runtime = getTriggerPlugin(this.registry, config.pluginId);
+    if (!runtime) return 0;
 
     const now = this.now();
     const backoffPollMs = runtime.getPollIntervalMs?.(config) ?? DEFAULT_POLL_INTERVAL_MS;
@@ -1447,7 +1458,7 @@ export class BotTriggerService {
     const config = parseTriggerConfig(row.config_json, this.deps.logger, row.id);
     const summary = config ? formatConnectorTriggerSummary(config) : undefined;
     const pluginId = row.plugin_id as ConnectorPluginId;
-    const runtime = this.registry.get(pluginId);
+    const runtime = getTriggerPlugin(this.registry, pluginId);
     const ephemeral = Boolean(runtime?.ephemeralContext);
 
     const groupedBySubject = new Map<string, NormalizedTriggerEvent[]>();
@@ -1810,6 +1821,7 @@ export class BotTriggerService {
             });
             const deliveryCard = buildTriggerChannelDeliveryCard({
               pluginId,
+              pluginLabel: pluginDisplayName(this.registry, pluginId),
               triggerTitle,
               outcome,
               eventCount: turnRow.event_count,

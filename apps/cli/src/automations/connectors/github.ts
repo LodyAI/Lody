@@ -4,7 +4,7 @@ import {
   type GitHubTriggerEventKind,
   type NormalizedTriggerEvent,
 } from '@lody/shared';
-import type { ConnectorHostContext, ConnectorPluginRuntime } from './types';
+import type { ConnectorHostContext, TriggerConnectorPlugin } from './types';
 
 export interface GitHubConnectorCursor {
   seededAt: number;
@@ -145,11 +145,13 @@ async function fetchGitHubJson<T>(args: {
   return { notModified: false, data, ...(nextEtag ? { etag: nextEtag } : {}) };
 }
 
-export const githubConnectorPlugin: ConnectorPluginRuntime<
+export const githubConnectorPlugin: TriggerConnectorPlugin<
   GitHubTriggerConfig,
   GitHubConnectorCursor
 > = {
+  kind: 'trigger',
   pluginId: 'github',
+  displayName: 'GitHub',
   deliveryMode: 'poll',
 
   getPollIntervalMs(config) {

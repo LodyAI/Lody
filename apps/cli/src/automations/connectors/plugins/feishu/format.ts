@@ -8,7 +8,7 @@ import {
   type ExternalMessageAttachmentRef,
   type ExternalMessageFileKind,
 } from '@lody/shared';
-import type { ConnectorOutboundCardTone, ConnectorOutboundRichCard } from './types';
+import type { ConnectorOutboundCardTone, ConnectorOutboundRichCard } from '../../types';
 
 export type FeishuDomain = 'feishu' | 'lark';
 export type FeishuUploadFileType = 'opus' | 'mp4' | 'pdf' | 'doc' | 'xls' | 'ppt' | 'stream';

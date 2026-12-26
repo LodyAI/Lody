@@ -1,27 +1,28 @@
 import { z } from 'zod';
-import type {
-  BotConnectionConfig,
-  ConnectorTriggerConfig,
-  ExternalConversationMessage,
+import {
+  buildChannelConversationKey,
+  FEISHU_CONNECTOR_MANIFEST,
+  type BotConnectionConfig,
+  type ExternalConversationMessage,
+  type ExternalConversationRef,
 } from '@lody/shared';
 import { formatErrorMessage } from '@/utils/format-error';
-import { FEISHU_UPLOAD_FILE_MAX_BYTES, FeishuApiClient } from './feishu-api';
+import { FeishuApiClient } from './api';
 import {
   buildFeishuCardJson2Payloads,
   extractFeishuMessageAttachments,
   extractFeishuReadableMessageText,
   type FeishuDomain,
-} from './feishu-format';
-import { FeishuWsClient, type FeishuWsFactory } from './feishu-ws';
+} from './format';
+import { FeishuWsClient, type FeishuWsFactory } from './ws';
 import type {
+  ChannelConnectorPlugin,
   ConnectorConnectionHandle,
   ConnectorConnectionStartArgs,
   ConnectorConnectionTestResult,
   ConnectorHostContext,
-  ConnectorMessenger,
-  ConnectorPluginRuntime,
   ExternalCardActionEvent,
-} from './types';
+} from '../../types';
 
 export const FeishuConnectionSettingsSchema = z.object({
   appId: z
@@ -185,26 +186,43 @@ export function parseFeishuInboundMessage(args: {
   const occurredAt =
     Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : (args.now ?? Date.now)();
 
-  const threadId = message.thread_id?.trim() || undefined;
+  const threadId = chatType === 'group' ? message.thread_id?.trim() || undefined : undefined;
   const rootMessageId = message.root_id?.trim() || undefined;
   const parentMessageId = message.parent_id?.trim() || undefined;
-  const conversationKey =
-    chatType === 'p2p' ? `p2p:${tenantKey}:${senderOpenId}` : `group:${tenantKey}:${chatId}`;
+  const conversationKey = buildChannelConversationKey({
+    chatType,
+    tenantKey,
+    chatId,
+    senderId: senderOpenId,
+    threadId,
+    groupSessionScope: args.config.channel.groupSessionScope,
+  });
+
+  const baseRef = {
+    pluginId: 'feishu' as const,
+    connectionId: args.connectionId,
+    conversationKey,
+    tenantKey,
+    chatId,
+    senderId: senderOpenId,
+    ...(rootMessageId ? { rootMessageId } : {}),
+    ...(parentMessageId ? { parentMessageId } : {}),
+    messageId,
+  };
+  const ref: ExternalConversationRef =
+    chatType === 'group'
+      ? {
+          ...baseRef,
+          chatType: 'group',
+          ...(threadId ? { threadId } : {}),
+        }
+      : {
+          ...baseRef,
+          chatType: 'p2p',
+        };
 
   return {
-    ref: {
-      pluginId: 'feishu',
-      connectionId: args.connectionId,
-      conversationKey,
-      tenantKey,
-      chatId,
-      chatType,
-      senderId: senderOpenId,
-      ...(threadId ? { threadId } : {}),
-      ...(rootMessageId ? { rootMessageId } : {}),
-      ...(parentMessageId ? { parentMessageId } : {}),
-      messageId,
-    },
+    ref,
     ...(payload.header?.event_id ? { eventId: payload.header.event_id } : {}),
     occurredAt,
     text,
@@ -302,14 +320,24 @@ export function parseFeishuCardActionEvent(args: {
 export function createFeishuConnectorPlugin(options?: {
   createWebSocket?: FeishuWsFactory;
   now?: () => number;
-}): ConnectorPluginRuntime<ConnectorTriggerConfig, Record<string, never>, BotConnectionConfig> {
+}): ChannelConnectorPlugin<BotConnectionConfig> {
   return {
+    kind: 'channel',
     pluginId: 'feishu',
+    manifest: FEISHU_CONNECTOR_MANIFEST,
     displayName: 'Feishu',
     deliveryMode: 'push',
     capabilities: ['channel'],
     requiredSecretKeys: ['appSecret'],
     ackReactionEmoji: 'OnIt',
+
+    formatMediaPermissionHint({ direction, bucket }) {
+      const noun = bucket === 'image' ? '图片' : '文件或媒体';
+      if (direction === 'outbound') {
+        return '附件发送失败，请在飞书开放平台为应用开启 im:resource（获取与上传图片或文件资源）权限并重新发布应用版本后重试。';
+      }
+      return `无法下载飞书${noun}，请在飞书开放平台为应用开启 im:resource（获取与上传图片或文件资源）权限并重新发布应用版本后重试。`;
+    },
 
     validateConnectionConfig(config) {
       parseFeishuConnectionSettings(config);
@@ -327,14 +355,6 @@ export function createFeishuConnectorPlugin(options?: {
       return `${parsed.data.domain}:${parsed.data.appId}`;
     },
 
-    async checkAuth(): Promise<{ status: 'needs_auth' | 'connected' }> {
-      return { status: 'needs_auth' };
-    },
-
-    seedCursor(): Record<string, never> {
-      return {};
-    },
-
     async testConnection(
       ctx: ConnectorHostContext,
       config: BotConnectionConfig,
@@ -345,14 +365,14 @@ export function createFeishuConnectorPlugin(options?: {
       if (!appSecret) {
         return { ok: false, error: 'Feishu App Secret is required' };
       }
+      const api = new FeishuApiClient({
+        appId: settings.appId,
+        appSecret,
+        domain: settings.domain as FeishuDomain,
+        fetchImpl: ctx.fetchImpl,
+        now: options?.now,
+      });
       try {
-        const api = new FeishuApiClient({
-          appId: settings.appId,
-          appSecret,
-          domain: settings.domain as FeishuDomain,
-          fetchImpl: ctx.fetchImpl,
-          now: options?.now,
-        });
         const info = await api.getBotInfo();
         return {
           ok: true,
@@ -364,6 +384,8 @@ export function createFeishuConnectorPlugin(options?: {
           ok: false,
           error: formatErrorMessage(error),
         };
+      } finally {
+        api.dispose();
       }
     },
 
@@ -397,18 +419,6 @@ export function createFeishuConnectorPlugin(options?: {
           })
           .catch(() => {});
       }
-
-      const messenger: ConnectorMessenger = {
-        maxOutboundMediaBytes: FEISHU_UPLOAD_FILE_MAX_BYTES,
-        sendMessage: api.sendMessage.bind(api),
-        replyMessage: api.replyMessage.bind(api),
-        getChatTitle: api.getChatName.bind(api),
-        listChats: api.listChats.bind(api),
-        getMessage: api.getMessage.bind(api),
-        downloadMedia: api.downloadMedia.bind(api),
-        sendMedia: api.sendMedia.bind(api),
-        addReaction: api.addReaction.bind(api),
-      };
 
       const wsClient = new FeishuWsClient({
         connectionId: args.connectionId,
@@ -463,7 +473,7 @@ export function createFeishuConnectorPlugin(options?: {
       void wsClient.start().catch(() => {});
 
       return {
-        messenger,
+        messenger: api,
         get remoteBotName() {
           return remoteBotName;
         },
