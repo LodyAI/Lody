@@ -900,6 +900,10 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             "lock" => self.handle_lock(workspace_id, &payload).await?,
             "unlock" => self.handle_unlock(workspace_id, &payload).await?,
             "complete_pending_wipe" => self.handle_complete_pending_wipe(workspace_id).await?,
+            "reset_revoked_identity" => {
+                self.handle_reset_revoked_identity(workspace_id, &payload)
+                    .await?
+            }
             "security_code" => self.handle_security_code(workspace_id, &payload).await?,
             other if other.starts_with("desktop_") => {
                 self.handle_desktop_e2ee_action(workspace_id, other, &payload)

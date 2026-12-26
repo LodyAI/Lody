@@ -2185,6 +2185,7 @@ fn is_e2ee_control_or_read_action(action: &str) -> bool {
             | "lock"
             | "unlock"
             | "complete_pending_wipe"
+            | "reset_revoked_identity"
             | "security_code"
             | "desktop_prepare_creation"
             | "desktop_record_created"
