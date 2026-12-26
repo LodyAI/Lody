@@ -116,14 +116,26 @@ fn exe_relative_dist_dirs(exe: &Path, include_dist_dev: bool) -> Vec<PathBuf> {
         dirs.push(p1.to_path_buf());
         dirs.push(p1.join("dist"));
     }
-    // Walk up to 6 parents above exe.parent() so nested CARGO_TARGET_DIR layouts
-    // (e.g. apps/cli-rs/target/e2ee-local/debug/lody), target-triple subdirs, and
-    // deps/ test binaries all discover apps/cli/dist{,-dev}.
-    for ancestor in dir.ancestors().skip(2).take(5) {
-        dirs.push(ancestor.join("cli").join("dist"));
+    let push_cli_dirs = |dirs: &mut Vec<PathBuf>, base: &Path| {
+        dirs.push(base.join("cli").join("dist"));
         if include_dist_dev {
-            dirs.push(ancestor.join("cli").join("dist-dev"));
+            dirs.push(base.join("cli").join("dist-dev"));
         }
+    };
+    // The resolved script is executed with Node, so installed binaries must not
+    // probe arbitrary higher ancestors (e.g. C:\cli\dist or ~/cli/dist). Keep the
+    // two generic levels from main, and only walk deeper when anchored inside a
+    // `cli-rs` source checkout (covering nested CARGO_TARGET_DIR, target-triple,
+    // and deps/ test layouts).
+    for ancestor in dir.ancestors().skip(2).take(2) {
+        push_cli_dirs(&mut dirs, ancestor);
+    }
+    if let Some(apps_dir) = dir
+        .ancestors()
+        .find(|a| a.file_name().is_some_and(|name| name == "cli-rs"))
+        .and_then(Path::parent)
+    {
+        push_cli_dirs(&mut dirs, apps_dir);
     }
     dirs
 }
@@ -1615,6 +1627,28 @@ mod tests {
             )
             .unwrap(),
             override_entry
+        );
+
+        let installed_root = tempfile::tempdir().unwrap();
+        let installed_exe = installed_root
+            .path()
+            .join("Program Files/Lody/resources/bin/lody");
+        let planted_dist = installed_root.path().join("cli/dist");
+        fs::create_dir_all(installed_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(&planted_dist).unwrap();
+        fs::write(planted_dist.join("sorbet-control.js"), "// planted\n").unwrap();
+        let err = find_js_adapter_entry_with_exe(
+            "sorbet-control.js",
+            None,
+            &empty_env,
+            Some(&installed_exe),
+        )
+        .expect_err("installed binary must not probe arbitrary ancestor cli/dist");
+        assert_eq!(
+            err,
+            AcpFailure::RuntimeMissing(MissingRuntime::BundledAdapter {
+                file: "sorbet-control.js".to_string(),
+            })
         );
     }
 
