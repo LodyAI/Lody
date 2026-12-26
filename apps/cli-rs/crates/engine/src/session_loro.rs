@@ -505,11 +505,28 @@ pub(crate) fn read_loro_session_history_entries(
     workspace_id: &WorkspaceId,
     session_id: &str,
 ) -> PortResult<Vec<Value>> {
+    Ok(read_loro_session_rows(hub, workspace_id, session_id)?.history)
+}
+
+struct SessionRows {
+    history: Vec<Value>,
+    queue: Vec<Value>,
+}
+
+fn read_loro_session_rows(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<SessionRows> {
     let (_, doc) = load_session_doc(hub, workspace_id, session_id)?;
     let mut root = loro_to_json(&doc.get_deep_value());
-    Ok(match root.get_mut("history").map(Value::take) {
+    let mut rows = |key: &str| match root.get_mut(key).map(Value::take) {
         Some(Value::Array(entries)) => entries,
         _ => Vec::new(),
+    };
+    Ok(SessionRows {
+        history: rows("history"),
+        queue: rows("mq"),
     })
 }
 

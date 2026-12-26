@@ -7,6 +7,8 @@ mod cases {
 
     #[test]
     fn drain_finds_legacy_and_prepared_turns_and_does_not_advance_empty_queues() {
+        use lody_ports::RpcTurnState;
+
         let hub = LoroEngineHub::in_memory(MachineId("m_drain".into()));
         let ws = WorkspaceId("ws".into());
         let sid = "drain";
@@ -66,15 +68,22 @@ mod cases {
         )
         .unwrap();
         let mq = doc.get_movable_list("mq");
-        mq.push(json_to_loro_value(&json!({"task": "hold", "paused": true})))
-            .unwrap();
+        mq.push(json_to_loro_value(
+            &json!({"task": "hold", "userTurnId": "draft", "paused": true}),
+        ))
+        .unwrap();
         mq.push(json_to_loro_value(
             &json!({"task": "go", "userTurnId": "queued"}),
         ))
         .unwrap();
         commit_session_doc_delta(&hub, &ws, &room, &doc, &before).unwrap();
         assert_eq!(pending(), ["legacy", "seen", "prepared"]);
+        let state = |id| rpc_turn_state(&hub, &ws, sid, id).unwrap();
+        assert_eq!(state("unrelated"), RpcTurnState::AwaitingHistory);
+        assert_eq!(state("queued"), RpcTurnState::Queued);
         assert_eq!(promote().as_deref(), Some("queued"));
+        assert_eq!(state("queued"), RpcTurnState::InHistory);
+        assert_eq!(state("draft"), RpcTurnState::Queued);
         assert_eq!(pending(), ["legacy", "seen", "prepared", "queued"]);
         assert_eq!(promote(), None);
     }
