@@ -16025,6 +16025,11 @@ export class MessageHandler {
         this.hasSessionActivePresence(sessionId) ||
         this.pendingPermissionRequests.has(sessionId) ||
         this.sessionDispatchWatcher.hasPendingDispatch(sessionId),
+      hasOtherWorkExcluding: (sessionId, turnId) =>
+        this.operationCoordinator.hasPendingWorkForRequester(sessionId) ||
+        this.hasSessionActivePresence(sessionId) ||
+        this.pendingPermissionRequests.has(sessionId) ||
+        this.sessionDispatchWatcher.hasPendingDispatchOtherThan(sessionId, turnId),
       hasGoal: (sessionId) => this.hasActiveGoal(sessionId),
       nativeActivity: (sessionId) => {
         const work = this.getNativeWork(sessionId);

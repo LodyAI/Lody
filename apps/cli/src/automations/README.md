@@ -303,15 +303,34 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   the agent merges with `gh`. The session UI does not offer it in encrypted workspaces yet,
   although the daemon accepts the setting there and its local PR poller supplies the observations.
 - **Idle compact:** context occupancy must reach the configured threshold. The same
-  idle turn must still be current. The provider preview gates preparation. Before
+  idle turn and its finished assistant boundary must still be current. The finalized
+  observation freezes a versioned whitelist of model, mode, Role, memory, MCP and
+  option selections before Inbox release; prompt content, attachments, provenance and
+  launch overrides never enter the maintenance receipt. New receipts prepare from that
+  snapshot, while receipts written by older builds retain their source-turn read path.
+  Goal and Inbox turns inherit missing selections from their preceding execution
+  context and mounted MCP/memory configuration; explicit empty selections still clear
+  them. Unprovable inheritance omits this maintenance boundary with a diagnostic.
+  The provider preview gates preparation. Before
   sending, the CLI checks the live native Session's commands, waiting up to two
   seconds within the deadline for the first advertisement. An empty list or a
   skill named `compact` prevents automatic submission.
-  New input or the deadline invalidates maintenance. `cacheTtlMs` is an operator
+  A passive unmatched condition may keep observing the Session without blocking
+  compaction; an active check, matched continuation or managed run still blocks it.
+  Admission rechecks the boundary before queueing and again when execution starts;
+  the latter ignores only this compact input's exact queue/dispatch slot, not later
+  input, active Goals, native work or other Automation work. New input, a newer
+  assistant, runtime drift or the deadline invalidates maintenance. A temporarily
+  unreadable assistant boundary waits within the existing deadline. `cacheTtlMs` is an operator
   estimate, not provider cache evidence or a guaranteed discount. Agents that
   publish cache facts take precedence: Sorbet reports the real expiry deadline in
   its usage metadata, and that deadline replaces the estimate for both the
   schedule and the admission guard.
+  If later input arrives after compact has been promoted to history, admission
+  supersedes and cancels that unstarted compact so the later input can advance.
+  New builds read legacy receipts, including empty source configurations. Downgrading
+  while a new receipt is unfinished is unsupported: older builds' strict action
+  schema cannot read its `idleBoundary` field.
 
 Action deadlines remain in the accepted receipt across restart. A persisted action deadline writes
 a deduplicated `timer.due` fact when due; it does not create a second invocation or establish

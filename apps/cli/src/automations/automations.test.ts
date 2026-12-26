@@ -196,6 +196,11 @@ describe('Automation durability', () => {
     assistantTurnId: `assistant-${index}`,
     userId: 'user',
     inputConfig: {},
+    compactRuntime: { cliType: 'builtin', agentType: 'codex', agentConfigId: 'agent-1' },
+    inputPointers: {
+      latestUserMsgId: `input-${index}`,
+      lastHandledUserMsgId: `input-${index}`,
+    },
     outcome: 'completed',
     released,
     finalized: true,
@@ -204,6 +209,88 @@ describe('Automation durability', () => {
   const manager = {
     repo: { getDocMeta: async () => ({ meta: { machineId: 'machine', userId: 'user' } }) },
   } as unknown as LoroDocumentManager;
+
+  it('freezes only the compact input whitelist and never persists prompt content', async () => {
+    const { ledger } = fixture();
+    const observation = {
+      ...fact(7),
+      inputConfig: {
+        prompt: 'private prompt marker',
+        inputBlocks: [{ type: 'text' as const, text: 'private block marker' }],
+        modelId: 'model-1',
+        modeId: 'mode-1',
+        mcpServerIds: ['server-1' as never],
+        configOptionValues: { reasoning: 'high', fast: true },
+        resume: 'private-native-session' as never,
+        chainDepth: 4,
+        _lodyStandaloneCreate: true as const,
+      },
+    };
+    ledger.stageTurn(observation);
+    await reconcileSessionTurnsLegacy(
+      ledger,
+      manager,
+      () => 'normal',
+      () => {},
+      101
+    );
+    const observed = required(ledger.sessionEvents('session', -1, 200)[0]);
+    expect(observed.data.idleBoundary).toMatchObject({
+      version: 1,
+      assistantTurnId: 'assistant-7',
+      inputConfig: {
+        modelId: 'model-1',
+        modeId: 'mode-1',
+        mcpServerIds: ['server-1'],
+        configOptionValues: { reasoning: 'high', fast: true },
+      },
+    });
+    expect(JSON.stringify(observed)).not.toContain('private prompt marker');
+    expect(JSON.stringify(observed)).not.toContain('private block marker');
+    expect(JSON.stringify(observed)).not.toContain('private-native-session');
+  });
+
+  it('reports invalid maintenance selections without dropping the finalized observation', async () => {
+    const { ledger } = fixture();
+    const failures: unknown[] = [];
+    ledger.stageTurn({ ...fact(8), inputConfig: { mcpServerIds: [123] } as never });
+    await reconcileSessionTurnsLegacy(
+      ledger,
+      manager,
+      () => 'normal',
+      (cause) => failures.push(cause),
+      100
+    );
+    expect(failures).toEqual([new Error('AUTOMATION_COMPACT_BOUNDARY_INVALID')]);
+    expect(ledger.sessionEvents('session', -1, 200)).toMatchObject([
+      { type: 'session.turn.finalized', subject: 'input-8' },
+    ]);
+    expect(ledger.sessionEvents('session', -1, 200)[0]?.data.idleBoundary).toBeUndefined();
+    expect(ledger.stagedTurns(100)).toEqual([]);
+  });
+
+  it('captures an inbox turn boundary from the last handled user pointers', async () => {
+    const { ledger } = fixture();
+    ledger.stageTurn({
+      ...fact(7),
+      turnId: 'inbox:completion:7',
+    });
+    await reconcileSessionTurnsLegacy(
+      ledger,
+      manager,
+      () => 'normal',
+      () => {},
+      101
+    );
+    const observed = required(ledger.sessionEvents('session', -1, 200)[0]);
+    expect(observed.data.idleBoundary).toMatchObject({
+      assistantTurnId: 'assistant-7',
+      inputPointers: {
+        latestUserMsgId: 'input-7',
+        lastHandledUserMsgId: 'input-7',
+      },
+    });
+  });
 
   it('consumes later observations with smaller hashes without restarting or an empty scan', async () => {
     const { ledger } = fixture();
@@ -1296,6 +1383,72 @@ it('cancels a claimed work intent even when input preparation has not finished',
   expect(ledger.work('unfinished')?.state).toBe('cancelled');
   expect(ledger.hasSessionWork('session')).toBe(false);
   expect(ledger.claimWork('unfinished', 'other')).toBe(false);
+});
+
+it('lets idle compaction ignore passive conditions without ignoring active automation work', () => {
+  const { ledger } = fixture();
+  const { wait } = ledger.registerWait(
+    { program: '() => false', intervalMs: 1000 },
+    'session',
+    'user',
+    100
+  );
+  expect(ledger.hasSessionWork('session')).toBe(true);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+  const keyed = ledger.registerWait(
+    { program: '() => false', key: 'ci', intervalMs: 1000 },
+    'session',
+    'user',
+    100
+  ).wait;
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+  ledger.cancelWait(keyed.id, 100);
+
+  const checking = required(
+    ledger.updateWait(wait.id, 'waiting', { state: 'checking', checks: 1 }, 101)
+  );
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(true);
+  ledger.finishWait(checking, false, 102);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+
+  const matching = required(
+    ledger.updateWait(wait.id, 'waiting', { state: 'checking', checks: 2 }, 103)
+  );
+  const matched = required(ledger.finishWait(matching, { resumeText: 'Continue' }, 104));
+  const continuationId = required(matched.invocationId);
+  expect(ledger.hasSessionCompactionBlocker('session', continuationId)).toBe(false);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(true);
+  const continuation = required(ledger.receipt(continuationId));
+  ledger.update(continuationId, continuation.state, { state: 'settled' }, 105);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+
+  const run = ledger.registerRun({ command: 'node' }, 'session', 'user', os.tmpdir(), 106);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(true);
+  ledger.cancelWait(run.id, 107);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+
+  ledger.putWork({
+    id: 'capacity-work',
+    ownerUserId: 'user',
+    updatedAt: 108,
+    sessionId: 'session',
+    turnId: 'turn',
+    nativeSessionId: 'native',
+    bindingId: 'binding',
+    fingerprint: 'config',
+    inputRef: 'turn',
+    confirmedBoundary: 'assistant',
+    unresolvedEffects: false,
+    release: 'released',
+    state: 'blocked_on_capacity',
+    attempts: 0,
+    invocationId: 'compact',
+  });
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+  ledger.putWork({ ...required(ledger.work('capacity-work')), invocationId: 'recovery' });
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(true);
+  ledger.putWork({ ...required(ledger.work('capacity-work')), state: 'settled' });
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
 });
 
 it('cancels an invocation without waiting for an unrelated capacity adapter', async () => {

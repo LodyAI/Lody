@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AutomationEvent, AutomationRule } from '@lody/shared/automations';
 import { internalPolicy } from './policies/session';
+import { projectCompactIdleInputConfig } from './compact-idle-boundary';
 
 function compactIdleDelivery(data: Record<string, unknown>) {
   const rule = {
@@ -36,6 +37,16 @@ function compactIdleDelivery(data: Record<string, unknown>) {
       released: true,
       finalized: true,
       context: { size: 1_000_000, used: 400_000 },
+      idleBoundary: {
+        version: 1,
+        assistantTurnId: 'assistant-1',
+        inputConfig: {},
+        runtime: { cliType: 'builtin', agentType: 'codex', agentConfigId: 'agent-1' },
+        inputPointers: {
+          latestUserMsgId: 'turn-1',
+          lastHandledUserMsgId: 'turn-1',
+        },
+      },
       ...data,
     },
     provenance: 'callback',
@@ -52,6 +63,90 @@ function compactIdleDelivery(data: Record<string, unknown>) {
 }
 
 describe('compact-idle policy cache deadline', () => {
+  it('does not create a new compact receipt without a versioned source boundary', () => {
+    expect(internalPolicy(compactIdleDelivery({ idleBoundary: undefined }))).toEqual([]);
+  });
+
+  it('creates a compact receipt for an inbox turn with an older user pointer boundary', () => {
+    const [continuation] = internalPolicy(
+      compactIdleDelivery({
+        turnId: 'inbox:completion:1',
+        idleBoundary: {
+          version: 1,
+          assistantTurnId: 'assistant-1',
+          inputConfig: {},
+          runtime: { cliType: 'builtin', agentType: 'codex', agentConfigId: 'agent-1' },
+          inputPointers: {
+            latestUserMsgId: 'user-turn-1',
+            lastHandledUserMsgId: 'user-turn-1',
+          },
+        },
+      })
+    );
+    expect(continuation?.action).toMatchObject({
+      kind: 'session.compact',
+      parameters: {
+        idleTurnId: 'inbox:completion:1',
+        idleBoundary: {
+          assistantTurnId: 'assistant-1',
+          inputPointers: {
+            latestUserMsgId: 'user-turn-1',
+            lastHandledUserMsgId: 'user-turn-1',
+          },
+        },
+      },
+    });
+  });
+
+  it('rejects invalid allowed fields while excluding prompt and provenance fields', () => {
+    expect(projectCompactIdleInputConfig({ mcpServerIds: [123] } as never)).toBeUndefined();
+    expect(
+      projectCompactIdleInputConfig({
+        prompt: 'private',
+        inputBlocks: [{ type: 'text', text: 'private' }],
+        resume: 'native' as never,
+        chainDepth: 9,
+        _lodyStandaloneCreate: true,
+        modelId: 'model-1',
+      })
+    ).toEqual({ modelId: 'model-1' });
+  });
+
+  it('drops a role snapshot that does not match the frozen role identity', () => {
+    expect(
+      projectCompactIdleInputConfig({
+        agentRoleId: 'role-1' as never,
+        agentRoleRevision: 2,
+        agentRoleSnapshot: { id: 'role-2', revision: 2, name: 'Other', emoji: '' },
+      })
+    ).toEqual({ agentRoleId: 'role-1', agentRoleRevision: 2 });
+  });
+
+  it('normalizes legal selections without accepting malformed allowed fields', () => {
+    expect(
+      projectCompactIdleInputConfig({
+        modelId: ' model ',
+        modeId: ' mode ',
+        agentRoleId: '   ' as never,
+        mcpServerIds: [' server ', 'server', ''] as never,
+        configOptionValues: { $cid: 'container', fast: false },
+      })
+    ).toEqual({
+      modelId: 'model',
+      modeId: 'mode',
+      agentRoleId: undefined,
+      mcpServerIds: ['server'],
+      configOptionValues: { fast: false },
+    });
+    expect(
+      projectCompactIdleInputConfig({ configOptionValues: { fast: 7 } } as never)
+    ).toBeUndefined();
+    expect(projectCompactIdleInputConfig({ agentRoleId: null, mcpServerIds: [] })).toEqual({
+      agentRoleId: null,
+      mcpServerIds: [],
+    });
+  });
+
   it('schedules compaction from the configured TTL estimate without agent cache facts', () => {
     const [continuation] = internalPolicy(compactIdleDelivery({}));
     expect(continuation).toBeDefined();

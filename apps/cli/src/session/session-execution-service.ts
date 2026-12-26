@@ -1,4 +1,6 @@
 import { machineTurnInterruptionReason, reserveMachineTurn } from './machine-turn-admission';
+import { projectCompactIdleInputConfig } from '@/automations/compact-idle-boundary';
+import { getAcpRuntimeConfigPatchFromOptions } from '@/lib/acp/runtime-config';
 import {
   isBotSession,
   isMissingHistoryUserTurn,
@@ -494,6 +496,7 @@ type TurnInvocation = {
   sourceTurnId: string;
   requesterUserId?: string;
   inputConfig: SessionTurnInputConfig;
+  compactInputConfig?: SessionTurnInputConfig | null;
   /** Strictly author-derived causal sender (never overridden by `_lodyStandaloneCreate`). */
   notificationAudience?: TurnResultAudience;
   /** True when the persisted turn carries `_lodyStandaloneCreate: true`. */
@@ -6540,6 +6543,35 @@ export class SessionExecutionService {
     const { sessionId, sessionDoc, runtime, inbox, inboxInput, inboxBatch, outcome } = options;
     const invocation = runtime.invocation;
     const client = runtime.session?.agentClient;
+    let compactInputConfig = invocation?.compactInputConfig;
+    if (compactInputConfig && client && runtime.session?.acpSessionId) {
+      const live = getAcpRuntimeConfigPatchFromOptions(
+        runtime.session.acpSessionId,
+        client.getConfigOptions?.() ?? []
+      );
+      compactInputConfig = {
+        ...compactInputConfig,
+        ...(client.currentModel?.modelId ? { modelId: client.currentModel.modelId } : {}),
+        ...(live.modeId ? { modeId: live.modeId } : {}),
+        configOptionValues: {
+          ...compactInputConfig.configOptionValues,
+          ...live.configOptionValues,
+        },
+      };
+    }
+    let compactBoundaryMeta:
+      | Pick<
+          SessionMeta,
+          'cliType' | 'agentType' | 'agentConfigId' | 'latestUserMsgId' | 'lastHandledUserMsgId'
+        >
+      | undefined;
+    if (invocation?.requesterUserId && this.automationObservations) {
+      try {
+        compactBoundaryMeta = await sessionDoc.getMetaState();
+      } catch (cause) {
+        this.deps.logger.warn('Automation compact boundary could not be captured', cause);
+      }
+    }
     const observation: SessionAutomationObservation | undefined =
       invocation?.requesterUserId && this.automationObservations
         ? {
@@ -6559,6 +6591,22 @@ export class SessionExecutionService {
                   : 'failed',
             capacityFailure: runtime.capacityFailure,
             inputConfig: invocation.inputConfig,
+            ...(compactInputConfig ? { compactInputConfig } : {}),
+            ...(compactBoundaryMeta && compactInputConfig !== null
+              ? {
+                  compactRuntime: {
+                    cliType: compactBoundaryMeta.cliType,
+                    agentType: compactBoundaryMeta.agentType,
+                    ...(compactBoundaryMeta.agentConfigId
+                      ? { agentConfigId: compactBoundaryMeta.agentConfigId }
+                      : {}),
+                  },
+                  inputPointers: {
+                    latestUserMsgId: compactBoundaryMeta.latestUserMsgId ?? null,
+                    lastHandledUserMsgId: compactBoundaryMeta.lastHandledUserMsgId ?? null,
+                  },
+                }
+              : {}),
             released: false,
             finalized: runtime.finalizeCompleted || runtime.failureFinalized === true,
             observedAt: Date.now(),
@@ -7912,7 +7960,8 @@ export class SessionExecutionService {
     dispatchOptions?: SessionDispatchOptions,
     prepareOptions?: { sessionDoc?: SessionDocument }
   ): Promise<VisibleSessionTurnPlan> {
-    const { sessionId, acpSessionConfig, userId, userName, userEmail, userTurnId } = message;
+    const { sessionId, userId, userName, userEmail, userTurnId } = message;
+    let acpSessionConfig = message.acpSessionConfig;
     const requiredNativeSessionId =
       normalizeSessionTurnInputConfig(acpSessionConfig)?._lodyAutomation?.nativeSessionId;
     // System-caused turns own an assistant entry, not a user dispatch pointer.
@@ -7931,6 +7980,42 @@ export class SessionExecutionService {
     const incomingProjectBranch =
       message.project?.kind === 'local' ? undefined : message.project?.branch?.trim();
     let session = this.deps.sessionManager.getSession(sessionId);
+    let compactInputConfig: SessionTurnInputConfig | null | undefined;
+    if (dispatchOptions?.dispatchSource === 'goal' || dispatchOptions?.dispatchSource === 'inbox') {
+      // System turns inherit selections, while explicit empty selections still clear them.
+      const inherited = this.getActiveInvocationContext(sessionId)?.inputConfig;
+      const priorBoundary = this.readInvokingRuntime(sessionId)?.invocation?.compactInputConfig;
+      const prior = inherited && (priorBoundary === undefined ? inherited : priorBoundary);
+      const selections = prior && projectCompactIdleInputConfig(prior);
+      if (!selections)
+        this.deps.logger.debug(
+          'Automation compact boundary omitted: inherited_config_unavailable',
+          { sessionId }
+        );
+      acpSessionConfig = {
+        ...acpSessionConfig,
+        ...(session?.getMcpServerIds ? { mcpServerIds: [...session.getMcpServerIds()] } : {}),
+        ...(session?.getMemoryBinding ? { memory: session.getMemoryBinding() } : {}),
+        ...Object.fromEntries(
+          Object.entries(acpSessionConfig).filter(([, value]) => value !== undefined)
+        ),
+        prompt: acpSessionConfig.prompt,
+        cliType: acpSessionConfig.cliType,
+        agentType: acpSessionConfig.agentType,
+      };
+      const provided = projectCompactIdleInputConfig(acpSessionConfig);
+      compactInputConfig =
+        selections && provided
+          ? {
+              ...normalizeSessionTurnInputConfig(selections),
+              ...normalizeSessionTurnInputConfig(provided),
+            }
+          : null;
+      if (!provided)
+        this.deps.logger.warn('Automation compact boundary omitted: input_config_invalid', {
+          sessionId,
+        });
+    }
     let project: ProjectRef | undefined = message.project;
     // Encrypted turns start from the metadata they were authorized with, never a later read.
     let authorized: { ids: readonly LocalProjectId[]; meta: SessionMeta | undefined } | undefined;
@@ -8855,6 +8940,7 @@ export class SessionExecutionService {
           sourceTurnId: userTurnId,
           requesterUserId: userId,
           inputConfig: acpSessionConfig,
+          compactInputConfig,
           notificationAudience: dispatchOptions?.notificationAudience,
         },
         ...(dispatchOptions?.dispatchSource === 'inbox'

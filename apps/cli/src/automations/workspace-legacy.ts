@@ -327,7 +327,11 @@ export async function createAutomationWorkspaceLegacy(options: {
     ) => !closing && canSubmitAutomationInput(ledger, sessionId, turnId, origin, binding);
 
     authority.setPendingWork(
-      (sessionId, excludingId) => !closing && ledger.hasSessionWork(sessionId, excludingId)
+      (sessionId, excludingId, boundary) =>
+        !closing &&
+        (boundary === 'compaction' && excludingId
+          ? ledger.hasSessionCompactionBlocker(sessionId, excludingId)
+          : ledger.hasSessionWork(sessionId, excludingId))
     );
     const invalidateCoordinatorWorkItemWatches = async (
       childSessionId: SessionId,

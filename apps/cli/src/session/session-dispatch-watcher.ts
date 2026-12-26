@@ -861,6 +861,15 @@ export class SessionDispatchWatcher {
     return (this.rpcTurnStash.get(sessionId)?.size ?? 0) > 0 || this.accessFibers.has(sessionId);
   }
 
+  /** True when dispatch work exists beyond one precisely identified admitted input. */
+  hasPendingDispatchOtherThan(sessionId: SessionId, turnId: string): boolean {
+    this.sweepExpiredRpcTurns();
+    const stash = this.rpcTurnStash.get(sessionId);
+    if (stash && [...stash.keys()].some((candidate) => candidate !== turnId)) return true;
+    const access = this.accessFibers.get(sessionId);
+    return access !== undefined && access.turnId !== turnId;
+  }
+
   /** Drop expired stashed RPC turns across all sessions (bounded cleanup). */
   private sweepExpiredRpcTurns(): void {
     const now = Date.now();

@@ -35,6 +35,7 @@ import { InboxExecutionRejected } from '../src/orchestration/inbox/admission-fai
 import { LodyOperationStore } from '../src/orchestration/operation-store';
 import { findNextDispatchableUserTurn } from '../src/session/session-dispatch-logic';
 import { SessionExecutionService } from '../src/session/session-execution-service';
+import type { SessionAutomationObservation } from '../src/session/automation-observations';
 import {
   jitterSessionStartRetryDelay,
   takeSessionStartRetry,
@@ -56,6 +57,93 @@ vi.hoisted(() => {
   process.env.LODY_E2E = '1';
 });
 describe('Operation Inbox execution boundary', () => {
+  it('inherits mounted selections through a goal turn and freezes them for compact', async () => {
+    const inboxFinished = createDeferred<void>();
+    const f = inboxExecutionFixture(
+      async () => ({ stopReason: 'end_turn' }),
+      undefined,
+      () => inboxFinished.resolve(),
+      undefined,
+      undefined,
+      {}
+    );
+    const observations: SessionAutomationObservation[] = [];
+    const memory = { providerId: 'synthetic-memory', memoryId: 'memory-1' };
+    const selections = {
+      mcpServerIds: ['server-1'] as never,
+      memory,
+      agentRoleId: 'role-1' as never,
+      agentRoleRevision: 2,
+      agentRoleSnapshot: { id: 'role-1', revision: 2, name: 'Synthetic', emoji: '' },
+      modelId: 'configured-model',
+      modeId: 'configured-mode',
+      configOptionValues: { reasoning: 'high' },
+    };
+    Object.assign(f.message.acpSessionConfig, selections);
+    Object.assign(f.session, {
+      getMcpServerIds: () => ['server-1'],
+      getMemoryBinding: () => memory,
+    });
+    f.service.setAutomationObservations({
+      stage: () => {},
+      turn: async (fact) => {
+        observations.push(fact);
+      },
+      capacity: async () => {},
+    });
+    try {
+      await (await createSessionBackend(f.doc)).publishUserTurnActivation('human-input');
+      await f.accept();
+      await f.service.continueSession(f.message);
+      Object.assign(f.client, { currentModel: { modelId: 'actual-model' } });
+      await f.service.continueSession(
+        {
+          ...f.message,
+          userTurnId: 'goal:continue:synthetic',
+          acpSessionConfig: { prompt: 'Continue goal', cliType: 'builtin', agentType: 'codex' },
+        },
+        { dispatchSource: 'goal' }
+      );
+      const goal = observations.find((fact) => fact.turnId === 'goal:continue:synthetic');
+      expect(goal?.inputConfig.modelId).toBeUndefined();
+      expect(goal?.inputConfig.modeId).toBeUndefined();
+      expect(goal?.inputConfig.configOptionValues).toBeUndefined();
+      expect(goal?.compactInputConfig).toMatchObject({ ...selections, modelId: 'actual-model' });
+      expect(goal?.inputPointers).toEqual({
+        latestUserMsgId: 'human-input',
+        lastHandledUserMsgId: 'human-input',
+      });
+      expect(goal?.compactRuntime).toBeDefined();
+      expect(f.deps.sessionManager.getSession(f.message.sessionId)).toBe(f.session);
+      const backend = await createSessionBackend(f.doc);
+      expect((await backend.readTurn('goal:continue:synthetic')).state).not.toBe('ready');
+      f.add('goal-delegated-result');
+      await f.wake();
+      await inboxFinished.promise;
+      const inbox = observations.find((fact) => fact.turnId.startsWith('inbox:'));
+      expect(inbox?.compactInputConfig).toMatchObject({ ...selections, modelId: 'actual-model' });
+      expect(inbox?.inputConfig.modelId).toBeUndefined();
+      expect(inbox?.inputPointers).toEqual(goal?.inputPointers);
+      // A compact carrying the frozen selections reuses the same mounted ACP.
+      await f.service.continueSession({
+        ...f.message,
+        userTurnId: 'compact-after-goal',
+        acpSessionConfig: {
+          ...f.message.acpSessionConfig,
+          ...inbox?.compactInputConfig,
+          prompt: '/compact',
+        },
+      });
+      expect(f.deps.sessionManager.getSession(f.message.sessionId)).toBe(f.session);
+      expect(f.service.getActiveInvocationContext(f.message.sessionId)?.inputConfig).toMatchObject({
+        ...selections,
+        modelId: 'actual-model',
+      });
+    } finally {
+      await f.close();
+    }
+  });
+
   it('lets the Agent continuing after its turn act for that turn until Stop', async () => {
     const f = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
     const sessionId = f.message.sessionId;
