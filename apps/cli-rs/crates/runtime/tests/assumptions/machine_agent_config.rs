@@ -2070,3 +2070,309 @@ async fn listing_shared_stdio_mcp_tools_in_an_encrypted_workspace_needs_owner_ap
     );
     assert!(!marker.exists(), "the shared command ran without approval");
 }
+
+#[test]
+fn non_local_owner_check_never_falls_back_to_local_identity_and_preserves_owner_guards() {
+    use sha2::{Digest, Sha256};
+
+    let write_bootstrap =
+        |dir: &std::path::Path, dir_account: &str, account: &str, ws: &str, mid: &str| {
+            let ws_dir = dir
+                .join("e2ee")
+                .join(hex::encode(Sha256::digest(dir_account.as_bytes())))
+                .join(ws);
+            fs::create_dir_all(&ws_dir).expect("create e2ee bootstrap dir");
+            fs::write(
+                ws_dir.join("remote-bootstrap.json"),
+                serde_json::to_vec(&json!({
+                    "accountId": account,
+                    "workspaceId": ws,
+                    "machineId": mid,
+                }))
+                .expect("serialize bootstrap"),
+            )
+            .expect("write bootstrap");
+        };
+    let write_local_identity = |dir: &std::path::Path, uid: &str| {
+        fs::write(
+            dir.join("local-identity.json"),
+            serde_json::to_vec(&json!({ "userId": uid })).expect("serialize local identity"),
+        )
+        .expect("write local identity");
+    };
+    let caller = |uid: &str| VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId(uid.to_string())),
+    };
+    let save_op = |id: &str, op_id: &str, mid: &str| {
+        json!({
+            "action": "save",
+            "operationId": op_id,
+            "expectedRevision": null,
+            "config": {
+                "id": id,
+                "machineId": mid,
+                "name": "Agent",
+                "cliType": "custom",
+                "agentType": "scripted-acp",
+                "customAcp": { "command": "/opt/synthetic/acp", "args": [] },
+                "env": {}
+            }
+        })
+    };
+
+    let mid = "m-owner-check";
+    let cloud_uid = "j63w8m5s0vf2p4hk91rzaytd7c6nq3gx";
+    let other_cloud_uid = "otherclouduser00000000000000000";
+    let local_uid = "local:machine-owner-1";
+
+    // 1. Freshly paired E2EE workspace (no workspace-catalog.json, local-identity.json present).
+    {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path();
+        let ws = WorkspaceId("ws_paired_fresh".to_string());
+        write_local_identity(dir, local_uid);
+        write_bootstrap(dir, cloud_uid, cloud_uid, &ws.0, mid);
+
+        let (rt, hub) = open_runtime_with_hub(dir, mid);
+        hub.configure_workspace_e2ee(&ws, [0x41; 32], [0x42; 32], &[])
+            .expect("configure e2ee");
+
+        let saved = rt
+            .control_machine_agent_config(
+                &caller(cloud_uid),
+                &ws,
+                save_op("cfg-paired", "00000000-0000-4000-8000-000000000701", mid),
+            )
+            .expect("paired cloud owner must succeed");
+        assert_eq!(saved["ok"], json!(true), "{saved}");
+        let listed = rt
+            .control_machine_agent_config(&caller(cloud_uid), &ws, json!({ "action": "list" }))
+            .expect("paired cloud owner list must succeed");
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        assert_eq!(listed["configs"][0]["id"], json!("cfg-paired"));
+
+        for denied in [other_cloud_uid, local_uid] {
+            let err = rt
+                .control_machine_agent_config(&caller(denied), &ws, json!({ "action": "list" }))
+                .expect_err("non-owner caller must be rejected on paired E2EE workspace");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "caller={denied}");
+        }
+    }
+
+    // 2. Previously-local machine later paired to E2EE (catalog holds local:* identity + lw_* row).
+    {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path();
+        let e2ee_ws = WorkspaceId("ws_paired_after_local".to_string());
+        let local_ws = WorkspaceId("lw_existing".to_string());
+        write_local_identity(dir, local_uid);
+        write_bootstrap(dir, cloud_uid, cloud_uid, &e2ee_ws.0, mid);
+        fs::write(
+            dir.join("workspace-catalog.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "identity": { "userId": local_uid },
+                "workspaces": [
+                    { "workspaceId": local_ws.0, "slug": "local", "contentMode": "plaintext", "state": "active" }
+                ]
+            }))
+            .expect("serialize catalog"),
+        )
+        .expect("write catalog");
+
+        let (rt, hub) = open_runtime_with_hub(dir, mid);
+        hub.configure_workspace_e2ee(&e2ee_ws, [0x43; 32], [0x44; 32], &[])
+            .expect("configure e2ee");
+
+        let e2ee_listed = rt
+            .control_machine_agent_config(&caller(cloud_uid), &e2ee_ws, json!({ "action": "list" }))
+            .expect("paired cloud owner must ignore stale local:* catalog identity");
+        assert_eq!(e2ee_listed["ok"], json!(true), "{e2ee_listed}");
+        for denied in [other_cloud_uid, local_uid] {
+            let err = rt
+                .control_machine_agent_config(
+                    &caller(denied),
+                    &e2ee_ws,
+                    json!({ "action": "list" }),
+                )
+                .expect_err("non-owner caller must be rejected on paired workspace");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "caller={denied}");
+        }
+
+        let local_listed = rt
+            .control_machine_agent_config(
+                &caller(local_uid),
+                &local_ws,
+                json!({ "action": "list" }),
+            )
+            .expect("local:* owner must succeed on local lw_* workspace");
+        assert_eq!(local_listed["ok"], json!(true), "{local_listed}");
+        for denied in ["local:intruder", cloud_uid] {
+            let err = rt
+                .control_machine_agent_config(
+                    &caller(denied),
+                    &local_ws,
+                    json!({ "action": "list" }),
+                )
+                .expect_err("non-local owner must be rejected on lw_* workspace");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "caller={denied}");
+        }
+    }
+
+    // 3. Cloud workspace without workspace-catalog.json when local-identity.json + credentials.json exist.
+    {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path();
+        let ws = WorkspaceId("ws_cloud_creds_only".to_string());
+        write_local_identity(dir, local_uid);
+        fs::write(
+            dir.join("credentials.json"),
+            serde_json::to_vec(&json!({
+                "token": "synthetic-tok",
+                "user": { "id": cloud_uid },
+                "machine": { "machineId": mid }
+            }))
+            .expect("serialize creds"),
+        )
+        .expect("write creds");
+
+        let (rt, _hub) = open_runtime_with_hub(dir, mid);
+        rt.attach_workspace(&ws, None).expect("attach cloud ws");
+
+        let listed = rt
+            .control_machine_agent_config(&caller(cloud_uid), &ws, json!({ "action": "list" }))
+            .expect("credentials.json cloud owner must succeed");
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        for denied in [other_cloud_uid, local_uid] {
+            let err = rt
+                .control_machine_agent_config(&caller(denied), &ws, json!({ "action": "list" }))
+                .expect_err("mismatched caller must be rejected against credentials.json");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "caller={denied}");
+        }
+    }
+
+    // 4. Cloud/E2EE workspace with only local-identity.json (no catalog/credentials/bootstrap):
+    //    never rejects cloud caller against local-identity.json, still enforces meta_owner.
+    {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path();
+        let ws = WorkspaceId("ws_only_local_id".to_string());
+        write_local_identity(dir, local_uid);
+
+        let (rt, hub) = open_runtime_with_hub(dir, mid);
+        hub.configure_workspace_e2ee(&ws, [0x45; 32], [0x46; 32], &[])
+            .expect("configure e2ee");
+
+        let listed = rt
+            .control_machine_agent_config(&caller(cloud_uid), &ws, json!({ "action": "list" }))
+            .expect("cloud caller must not be compared against local-identity.json");
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[(
+                &["m", &format!("machine-{mid}"), "ownerUserId"],
+                &json!(cloud_uid),
+            )],
+        )
+        .expect("set meta owner");
+        let err = rt
+            .control_machine_agent_config(
+                &caller(other_cloud_uid),
+                &ws,
+                json!({ "action": "list" }),
+            )
+            .expect_err("meta owner must still reject mismatched cloud caller");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+    }
+
+    // 5. Local lw_* workspace with local-identity.json and cloud workspace-catalog.json (and no catalog).
+    for with_cloud_catalog in [true, false] {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path();
+        let local_ws = WorkspaceId("lw_owned_local".to_string());
+        write_local_identity(dir, local_uid);
+        if with_cloud_catalog {
+            fs::write(
+                dir.join("workspace-catalog.json"),
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "identity": { "userId": cloud_uid },
+                    "workspaces": [
+                        { "workspaceId": local_ws.0, "slug": "local", "contentMode": "plaintext", "state": "active" }
+                    ]
+                }))
+                .expect("serialize catalog"),
+            )
+            .expect("write catalog");
+        }
+
+        let (rt, _hub) = open_runtime_with_hub(dir, mid);
+        rt.attach_workspace(&local_ws, None)
+            .expect("attach local ws");
+
+        let listed = rt
+            .control_machine_agent_config(
+                &caller(local_uid),
+                &local_ws,
+                json!({ "action": "list" }),
+            )
+            .expect("local:* owner must succeed on lw_* workspace");
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        for denied in ["local:intruder", cloud_uid] {
+            let err = rt
+                .control_machine_agent_config(
+                    &caller(denied),
+                    &local_ws,
+                    json!({ "action": "list" }),
+                )
+                .expect_err("non-owner must be rejected on lw_* workspace");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "caller={denied}");
+        }
+    }
+
+    // 6. Misplaced remote-bootstrap.json (wrong account hash dir or wrong machineId) is ignored.
+    {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path();
+        let ws = WorkspaceId("ws_misplaced_boot".to_string());
+        write_local_identity(dir, local_uid);
+        write_bootstrap(dir, "wrong-dir-account", other_cloud_uid, &ws.0, mid);
+        write_bootstrap(
+            dir,
+            other_cloud_uid,
+            other_cloud_uid,
+            &ws.0,
+            "other-machine",
+        );
+        fs::write(
+            dir.join("credentials.json"),
+            serde_json::to_vec(&json!({
+                "token": "synthetic-tok",
+                "user": { "id": cloud_uid },
+                "machine": { "machineId": mid }
+            }))
+            .expect("serialize creds"),
+        )
+        .expect("write creds");
+
+        let (rt, hub) = open_runtime_with_hub(dir, mid);
+        hub.configure_workspace_e2ee(&ws, [0x47; 32], [0x48; 32], &[])
+            .expect("configure e2ee");
+
+        let listed = rt
+            .control_machine_agent_config(&caller(cloud_uid), &ws, json!({ "action": "list" }))
+            .expect("misplaced bootstraps must not override credentials.json owner");
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        let err = rt
+            .control_machine_agent_config(
+                &caller(other_cloud_uid),
+                &ws,
+                json!({ "action": "list" }),
+            )
+            .expect_err("spoofed bootstrap account must still be rejected");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+    }
+}
