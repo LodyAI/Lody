@@ -110,6 +110,12 @@ custom providers. An empty model selector overrides any legacy model array.
 The timestamp can predate a successful check that returned unchanged data.
 It describes the previous list even if the refresh replaced it with an empty one.
 
+In ordinary workspaces, Rust CLI 0.121.0 only probes built-in Agents over remote
+RPC. **Test command** saves the custom configuration before requesting the same
+probe as model refresh. When this CLI rejects the probe, both surfaces suggest
+using the TypeScript CLI on the target machine. The editor drops the Retry prompt
+and keeps **Test command** available for a fresh check after the switch.
+
 ## Built-in runtime status
 
 The Provider list shows the launchable version by the name and the download
