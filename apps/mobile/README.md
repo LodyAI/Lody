@@ -144,7 +144,14 @@ permitted exactly as its HTTP request would be.
 Use your local stack's public TLS endpoints and configure device trust for its
 CA; certificate verification is not bypassed. The host must be reachable from
 the selected simulator/device. A limited Worker ingress relay does not replace
-Worker upload/R2 routes. Streams endpoints still come from backend grants.
+Worker upload/R2 routes.
+
+For iOS Rust builds with a separate Streams gateway, set all three self-host
+origins above and set `LODY_MOBILE_STREAMS_URL` to the gateway's HTTPS origin.
+Keep `CF_WORKER_URL` pointed at the Worker for pairing and attachments.
+Omit the gateway when the Worker serves Streams too. A separate gateway
+selects an isolated storage namespace. Clients using the grant's Streams
+endpoint continue to use that endpoint.
 
 After changes, regenerate/build iOS (`pnpm prebuild` from `ios/`) or rebuild
 Android with Gradle. Endpoint tuples select separate credential/cache namespaces;
