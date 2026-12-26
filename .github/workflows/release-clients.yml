@@ -341,13 +341,17 @@ jobs:
           npm --version
           pnpm exec npm --version
           pnpm publish --access public --no-git-checks --tag "${NPM_DIST_TAG}"
+  # Staggered after verify-daemon-installation so macOS Electron builds do not compete with
+  # publish-daemon SEA macOS runners (bounding macOS concurrency to at most two jobs).
   build-electron:
     needs:
       - release
+      - verify-daemon-installation
     permissions:
       contents: read
     if: |-
       ${{ !cancelled() && needs.release.result == 'success' &&
+        needs.verify-daemon-installation.result == 'success' &&
         (
           (
             needs.release.outputs.publish_requested == 'true' &&
@@ -534,11 +538,6 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/zig-toolchain"
           "$RUNNER_TEMP/zig-toolchain/bin/pip" install --require-hashes -r apps/electron/scripts/linux-zig-toolchain.txt
           echo "$RUNNER_TEMP/zig-toolchain/bin" >> "$GITHUB_PATH"
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: apps/cli-rs
-          key: electron-rust-cli-${{ matrix.target }}-${{ matrix.build_script }}
       - name: Build and stage Rust lody CLI (--features connected)
         shell: bash
         run: |
@@ -959,120 +958,7 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         shell: bash
-        run: |
-          set -euo pipefail
-
-          endpoint_url="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-          prefix="${R2_ELECTRON_UPDATE_PREFIX#/}"
-          prefix="${prefix%/}"
-
-          # Extract version from whichever metadata YAML is present
-          metadata_file=""
-          for f in electron-release-assets/latest-mac.yml \
-                   electron-release-assets/latest.yml \
-                   electron-release-assets/next-mac.yml \
-                   electron-release-assets/next.yml; do
-            if [[ -f "$f" ]]; then
-              metadata_file="$f"
-              break
-            fi
-          done
-
-          if [[ -z "$metadata_file" ]]; then
-            echo "No metadata file found – skipping download aliases"
-            exit 0
-          fi
-
-          version=$(grep '^version:' "$metadata_file" | head -1 | sed 's/^version: *//')
-          release_date=$(grep '^releaseDate:' "$metadata_file" | head -1 \
-            | sed "s/^releaseDate: *//" | sed "s/^'//" | sed "s/'$//")
-
-          echo "Creating download aliases for v${version} (${release_date})"
-
-          mkdir -p download-aliases
-
-          # Create fixed-name copies by replacing the version segment, and
-          # record alias -> versioned filename so the download page can link
-          # directly to the immutable versioned objects (the aliases are only
-          # a fallback and can be served stale by HTTP caches).
-          shopt -s nullglob
-          downloads_json=""
-          for file in electron-release-assets/Lody-*.{dmg,exe,AppImage,deb,snap}; do
-            filename=$(basename "$file")
-            alias_name="${filename/Lody-${version}-/Lody-latest-}"
-            cp "$file" "download-aliases/${alias_name}"
-            if [[ "$alias_name" != "$filename" ]]; then
-              if [[ -n "$downloads_json" ]]; then
-                downloads_json+=","
-              fi
-              downloads_json+="\"${alias_name}\":\"${filename}\""
-            fi
-          done
-
-          # Generate version.json
-          files_json="["
-          first=true
-          for f in download-aliases/Lody-*; do
-            fname=$(basename "$f")
-            if [[ "$first" == "true" ]]; then
-              first=false
-            else
-              files_json+=","
-            fi
-            files_json+="\"${fname}\""
-          done
-          files_json+="]"
-
-          cat > download-aliases/version.json <<VEOF
-          {
-            "version": "${version}",
-            "releaseDate": "${release_date}",
-            "files": ${files_json},
-            "downloads": {${downloads_json}}
-          }
-          VEOF
-
-          echo "Download aliases:"
-          ls -la download-aliases/
-
-          s3_cp_with_retry() {
-            local attempt=1
-            local max_attempts=3
-            while true; do
-              if aws s3 cp "$@"; then
-                return 0
-              fi
-              local status=$?
-              if (( attempt >= max_attempts )); then
-                return "${status}"
-              fi
-              local delay=$(( attempt * 5 ))
-              echo "aws s3 cp failed (attempt ${attempt}/${max_attempts}, exit ${status}); retrying in ${delay}s..." >&2
-              sleep "${delay}"
-              attempt=$(( attempt + 1 ))
-            done
-          }
-
-          # Upload aliases and version.json. All of these objects are mutable
-          # pointers overwritten on every release, so they must always
-          # revalidate (no-cache) instead of relying on heuristic caching.
-          for file in download-aliases/*; do
-            filename=$(basename "$file")
-            if [[ -n "${prefix}" ]]; then
-              object_key="${prefix}/${filename}"
-            else
-              object_key="${filename}"
-            fi
-            extra_args=()
-            if [[ "$filename" == "version.json" ]]; then
-              extra_args=(--content-type application/json)
-            fi
-            s3_cp_with_retry "$file" "s3://${R2_BUCKET}/${object_key}" \
-              --endpoint-url "${endpoint_url}" \
-              --no-progress \
-              --cache-control "no-cache" \
-              "${extra_args[@]}"
-          done
+        run: bash .github/scripts/upload-electron-download-aliases.sh
   build-mobile-android:
     needs:
       - release
@@ -1405,16 +1291,20 @@ jobs:
           GOOGLE_PLAY_CHANGES_NOT_SENT_FOR_REVIEW: ${{ vars.GOOGLE_PLAY_CHANGES_NOT_SENT_FOR_REVIEW || 'false' }}
           GOOGLE_PLAY_IN_REVIEW_BEHAVIOR: ${{ vars.GOOGLE_PLAY_IN_REVIEW_BEHAVIOR || 'CANCEL_IN_REVIEW_AND_SUBMIT' }}
         run: node .github/scripts/publish-google-play.mjs
+  # Staggered after build-electron so iOS does not compete with Electron macOS runners, while
+  # still running when build-electron is skipped (e.g. iOS-only recovery) or fails.
   upload-mobile-ios-to-app-store-connect:
     needs:
       - release
       - verify-daemon-installation
+      - build-electron
     permissions:
       contents: read
       actions: read
     if: |-
       ${{ !cancelled() && needs.release.result == 'success' &&
         needs.verify-daemon-installation.result == 'success' &&
+        needs.build-electron.result != 'cancelled' &&
           ((github.event_name == 'push' || inputs.component == 'ios') &&
         needs.release.outputs.publish_requested == 'true' &&
         contains(fromJSON(needs.release.outputs.paths_released), 'apps/mobile-capacitor') &&

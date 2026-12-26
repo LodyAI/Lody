@@ -11,10 +11,12 @@ import {
   buildChildSessionsByParent,
   buildSessionListRows,
   getLatestPullRequestInfo,
+  partitionRepoSessionsByMachine,
   planSidebarMarkAllRead,
   selectSidebarTaskSessions,
   getEffectiveSessionActivitySummary,
 } from '../src/components/sessions/session-list-rows';
+import { buildGroups, type SessionListRow } from '../src/components/session-list';
 
 const machineId = 'machine-1' as MachineId;
 
@@ -656,5 +658,115 @@ describe('buildSessionListRows machine filter', () => {
         all
       ).map((row) => row.sessionId)
     ).toEqual(['parent-a']);
+  });
+});
+
+describe('partitionRepoSessionsByMachine', () => {
+  const cloud = 'cloud-machine' as MachineId;
+  const laptop = 'laptop' as MachineId;
+  const repoRow = (
+    sessionId: string,
+    rowMachineId: MachineId | undefined,
+    openedByRowSessionId: string | null = null
+  ): SessionListRow =>
+    ({
+      sessionId,
+      title: sessionId,
+      branchName: 'main',
+      repoFullName: 'fe/ai-canvas',
+      machineId: rowMachineId,
+      openedByRowSessionId,
+    }) as SessionListRow;
+  const groupedMachines = new Set<MachineId>([cloud]);
+  const ids = (rows: readonly SessionListRow[] | undefined) =>
+    (rows ?? []).map((row) => row.sessionId);
+
+  test('files a session under the group of the machine it runs on', () => {
+    const { byMachine, rest } = partitionRepoSessionsByMachine(
+      [repoRow('on-cloud', cloud), repoRow('on-laptop', laptop), repoRow('unknown', undefined)],
+      (id) => groupedMachines.has(id)
+    );
+    expect([...byMachine.keys()]).toEqual([cloud]);
+    expect(ids(byMachine.get(cloud))).toEqual(['on-cloud']);
+    expect(ids(rest)).toEqual(['on-laptop', 'unknown']);
+  });
+
+  test('keeps an opened session in the group of its opener tree', () => {
+    const { byMachine, rest } = partitionRepoSessionsByMachine(
+      [
+        repoRow('cloud-opener', cloud),
+        repoRow('laptop-child', laptop, 'cloud-opener'),
+        repoRow('laptop-opener', laptop),
+        repoRow('cloud-child', cloud, 'laptop-opener'),
+        repoRow('cloud-grandchild', laptop, 'laptop-child'),
+      ],
+      (id) => groupedMachines.has(id)
+    );
+    expect(ids(byMachine.get(cloud))).toEqual([
+      'cloud-opener',
+      'laptop-child',
+      'cloud-grandchild',
+    ]);
+    expect(ids(rest)).toEqual(['laptop-opener', 'cloud-child']);
+  });
+
+  test('ends an opener cycle at the row itself', () => {
+    const { byMachine, rest } = partitionRepoSessionsByMachine(
+      [repoRow('a', cloud, 'b'), repoRow('b', laptop, 'a')],
+      (id) => groupedMachines.has(id)
+    );
+    expect(ids(byMachine.get(cloud)).length + ids(rest).length).toBe(2);
+  });
+});
+
+describe('GitLab sidebar repo group navigation target', () => {
+  test('derives GitLab host and machineId from the latest-activity session in a multi-machine group', () => {
+    const olderSession = makeSession({
+      id: 'gl-old',
+      machineId: 'old-machine' as MachineId,
+      lastMessageAt: 1_000,
+      project: {
+        kind: 'gitlab',
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://old.corp.internal',
+          repoPath: 'platform/web',
+        },
+        branch: 'main',
+      },
+      isWorktree: true,
+    });
+    const newerSession = makeSession({
+      id: 'gl-new',
+      machineId: 'new-machine' as MachineId,
+      lastMessageAt: 5_000,
+      project: {
+        kind: 'gitlab',
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://git.corp.internal/gitlab',
+          repoPath: 'platform/web',
+        },
+        branch: 'main',
+      },
+      isWorktree: true,
+    });
+    const rows = buildSessionListRows([olderSession, newerSession], {
+      scope: 'my',
+      currentUserId: 'user-1',
+      defaultTitle: 'Untitled',
+    });
+
+    const groups = buildGroups(rows, [], false);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.repoNavigationTarget).toEqual({
+      provider: 'gitlab',
+      remoteRepo: {
+        provider: 'gitlab',
+        baseUrl: 'https://git.corp.internal/gitlab',
+        repoPath: 'platform/web',
+      },
+      machineId: 'new-machine',
+    });
   });
 });

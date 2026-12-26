@@ -2,14 +2,15 @@
 use super::{
     CustodyProtection, DEFAULT_BASE_KEY_ID, E2eeMachineLifecycleController, MachineKeyProtection,
     PREPARED_DIR_NAME, PREPARED_KEK_ID_PREFIX, SealedPreparedMaterial, generate_prepare_material,
-    identity_directory, open_device_credential, open_device_secrets, prepare_contexts_match,
-    random_32, seal_device_credential, seal_device_secrets,
+    identity_directory, open_device_credential, open_device_secrets, random_32,
+    seal_device_credential, seal_device_secrets,
 };
 use crate::convex_client::RemotePairingExpired;
 use lody_core::e2ee::machine_custody::{MachineKekCustody, WrappedKekBlob as CoreWrappedKekBlob};
 use lody_core::e2ee::machine_pairing::{
-    E2eeMachinePairingClaimRequest, LocalE2eePrepareRequestV2, LocalE2eePrepareResponseV2,
-    RemoteMachineCommandV2, RemoteMachinePairingState, RemoteMachineStatusV2,
+    E2eeMachinePairingClaimRequest, E2eeMachinePairingDescribeRequest, LocalE2eePrepareRequestV2,
+    LocalE2eePrepareResponseV2, RemoteMachineCommandV2, RemoteMachineDescribeResponse,
+    RemoteMachineLocation, RemoteMachinePairingState, RemoteMachineStatusV2,
 };
 use lody_ports::{ErrorCode, PortError, PortErrorKind, PortResult};
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
@@ -24,19 +25,51 @@ use zeroize::Zeroizing;
 /// after the server accepted the claim does not regenerate device keys and conflict.
 const PAIRING_CLAIM_TIMEOUT_RETRIES: u32 = 3;
 
+pub(super) fn prepare_contexts_match(
+    a: &LocalE2eePrepareRequestV2,
+    b: &LocalE2eePrepareRequestV2,
+) -> bool {
+    a.machine_id == b.machine_id
+        && a.account_id == b.account_id
+        && a.workspace_id == b.workspace_id
+        && a.genesis_hash == b.genesis_hash
+        && a.approver_device_id == b.approver_device_id
+        && a.approver_signing_public_key == b.approver_signing_public_key
+        && a.checkpoint_position == b.checkpoint_position
+        && a.checkpoint_hash == b.checkpoint_hash
+        && a.membership_id == b.membership_id
+        && a.pairing_session_id == b.pairing_session_id
+}
+
 fn is_transient_pairing_timeout(err: &PortError) -> bool {
     !RemotePairingExpired::is_error(err) && err.code == ErrorCode::Timeout
 }
 
+#[cfg(test)]
 async fn claim_with_timeout_retries<'a, R: ?Sized, T, F, Fut>(
     claim_req: &'a R,
     claimed: bool,
     backoff: std::time::Duration,
-    mut submit: F,
+    submit: F,
 ) -> PortResult<T>
 where
     F: FnMut(&'a R) -> Fut,
     Fut: std::future::Future<Output = PortResult<T>>,
+{
+    claim_with_timeout_retries_hook(claim_req, claimed, backoff, submit, || Ok(())).await
+}
+
+async fn claim_with_timeout_retries_hook<'a, R: ?Sized, T, F, Fut, H>(
+    claim_req: &'a R,
+    claimed: bool,
+    backoff: std::time::Duration,
+    mut submit: F,
+    mut on_retry: H,
+) -> PortResult<T>
+where
+    F: FnMut(&'a R) -> Fut,
+    Fut: std::future::Future<Output = PortResult<T>>,
+    H: FnMut() -> PortResult<()>,
 {
     let mut retries = 0u32;
     loop {
@@ -47,6 +80,7 @@ where
                     && retries < PAIRING_CLAIM_TIMEOUT_RETRIES =>
             {
                 retries += 1;
+                on_retry()?;
                 if !backoff.is_zero() {
                     tokio::time::sleep(backoff.saturating_mul(retries)).await;
                 }
@@ -57,11 +91,43 @@ where
 }
 
 /// Public fields the claimant can compare with the approving device before admission.
+#[derive(Debug, Clone, Copy)]
 pub struct PairingConfirmation<'a> {
+    pub account_id: &'a str,
     pub workspace_id: &'a str,
+    pub workspace_name: Option<&'a str>,
+    pub account_email: Option<&'a str>,
     pub machine_id: &'a str,
     pub protection: &'static str,
     pub confirmation_summary: &'a str,
+    pub expires_at: u64,
+}
+
+/// Progressive status events emitted during remote machine pairing.
+#[derive(Debug)]
+pub enum PairingEvent<'a> {
+    /// Initial contact with Lody before the claim completes.
+    Connecting,
+    /// Pre-claim confirmation details computed locally (and enriched via best-effort describe).
+    Prepared(PairingConfirmation<'a>),
+    /// Transient transport retry during claim.
+    Retrying(PairingConfirmation<'a>),
+    /// Claim accepted by relay; waiting for approval in the authorizing Lody app.
+    Claimed {
+        confirmation: PairingConfirmation<'a>,
+        location: Option<&'a RemoteMachineLocation>,
+        expires_at: u64,
+        now_ms: u64,
+    },
+    /// Authorizing device is recording approval.
+    Admitting,
+    /// Approved by authorizing device; installing the workspace key next.
+    Admitted,
+}
+
+pub(super) struct ClaimAdmissionOutcome {
+    pub summary: String,
+    pub described: Option<RemoteMachineDescribeResponse>,
 }
 
 impl E2eeMachineLifecycleController {
@@ -69,8 +135,8 @@ impl E2eeMachineLifecycleController {
         &self,
         command: &RemoteMachineCommandV2,
         claim_req: &E2eeMachinePairingClaimRequest,
-        show: impl FnOnce(PairingConfirmation<'_>) -> PortResult<()> + Send,
-    ) -> PortResult<String> {
+        mut on_event: impl FnMut(PairingEvent<'_>) -> PortResult<()> + Send,
+    ) -> PortResult<ClaimAdmissionOutcome> {
         let offer = &command.offer;
         let material = &claim_req.material;
         let control_url = self.cfg.profile.discovery.control_api_url.trim();
@@ -116,22 +182,44 @@ impl E2eeMachineLifecycleController {
             }
         };
         let summary = offer.summary(material)?;
-        show(PairingConfirmation {
+        on_event(PairingEvent::Connecting)?;
+
+        let describe_req = E2eeMachinePairingDescribeRequest {
+            workspace_id: offer.workspace_id.clone(),
+            pairing_session_id: offer.pairing_session_id,
+            token: offer.token,
+        };
+        let described = self
+            .machine_backend
+            .pairing_describe(claim_base, &describe_req)
+            .await;
+
+        let confirmation = PairingConfirmation {
+            account_id: &offer.account_id,
             workspace_id: &offer.workspace_id,
+            workspace_name: described.as_ref().and_then(|d| d.workspace_name.as_deref()),
+            account_email: described.as_ref().and_then(|d| d.account_email.as_deref()),
             machine_id: &material.machine_id,
             protection: CustodyProtection::from(material.protection).as_str(),
             confirmation_summary: &summary,
-        })?;
+            expires_at: offer.expires_at,
+        };
+        on_event(PairingEvent::Prepared(confirmation))?;
 
         // Re-submit the identical signed claim until admission, checking every reply.
         let max_polls = self.cfg.remote_pair_max_polls.max(1);
         let timeout_backoff =
             std::time::Duration::from_millis(self.cfg.remote_pair_poll_interval_ms.min(500));
         let mut claimed = false;
+        let mut emitted_admitting = false;
         for attempt in 0..max_polls {
-            let status = claim_with_timeout_retries(claim_req, claimed, timeout_backoff, |req| {
-                self.machine_backend.pairing_claim(claim_base, req)
-            })
+            let status = claim_with_timeout_retries_hook(
+                claim_req,
+                claimed,
+                timeout_backoff,
+                |req| self.machine_backend.pairing_claim(claim_base, req),
+                || on_event(PairingEvent::Retrying(confirmation)),
+            )
             .await?;
             if status
                 .material
@@ -146,7 +234,8 @@ impl E2eeMachineLifecycleController {
             verify_claim_status_mac(&status, command.claim_secret.as_ref(), &offer.genesis_hash)?;
             match status.status {
                 RemoteMachinePairingState::Admitted | RemoteMachinePairingState::Ready => {
-                    return Ok(summary);
+                    on_event(PairingEvent::Admitted)?;
+                    return Ok(ClaimAdmissionOutcome { summary, described });
                 }
                 RemoteMachinePairingState::Cancelled => {
                     return Err(PortError::new(
@@ -176,8 +265,27 @@ impl E2eeMachineLifecycleController {
                         .await;
                     }
                 }
-                RemoteMachinePairingState::Claimed | RemoteMachinePairingState::Admitting => {
+                RemoteMachinePairingState::Claimed => {
                     claimed = true;
+                    on_event(PairingEvent::Claimed {
+                        confirmation,
+                        location: status.location.as_ref(),
+                        expires_at: status.expires_at,
+                        now_ms: self.cfg.clock.now_epoch_ms().as_u64(),
+                    })?;
+                    if attempt + 1 < max_polls && self.cfg.remote_pair_poll_interval_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            self.cfg.remote_pair_poll_interval_ms,
+                        ))
+                        .await;
+                    }
+                }
+                RemoteMachinePairingState::Admitting => {
+                    claimed = true;
+                    if !emitted_admitting {
+                        emitted_admitting = true;
+                        on_event(PairingEvent::Admitting)?;
+                    }
                     if attempt + 1 < max_polls && self.cfg.remote_pair_poll_interval_ms > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(
                             self.cfg.remote_pair_poll_interval_ms,
@@ -196,6 +304,105 @@ impl E2eeMachineLifecycleController {
                 "e2ee_pairing_unavailable_retry_same_command"
             },
         ))
+    }
+
+    /// Bind the daemon identity to the restored custody record, never to the CLI argument alone.
+    pub fn paired_sync_bridge(
+        self: &Arc<Self>,
+        env: crate::CloudEnvConfig,
+        account: &str,
+        workspace: &str,
+    ) -> PortResult<Arc<crate::CloudSyncBridge>> {
+        if self
+            .workspaces
+            .read()
+            .get(workspace)
+            .is_none_or(|slot| slot.lock().account_id != account)
+        {
+            return Err(PortError::auth_revoked(
+                "paired machine identity is not mounted",
+            ));
+        }
+        let bridge = crate::CloudSyncBridge::for_paired_machine(
+            env,
+            &self.cfg.profile,
+            &self.cfg.data_dir,
+            account,
+            workspace,
+        )?;
+        bridge.set_e2ee_provider(Some(self.clone()));
+        Ok(bridge)
+    }
+
+    /// Encrypted mounts have already obtained a credential-scoped Streams grant.
+    /// A remote host also needs a live service binding to this machine and genesis.
+    pub(super) async fn verify_paired_machine(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+    ) -> PortResult<()> {
+        use super::{
+            ACTIVATION_FILE, E2eeWorkspaceAccessProvider, REMOTE_BOOTSTRAP_FILE, SecretString,
+        };
+        if machine_id != self.cfg.machine_id || !self.allows_remote_pulls(workspace_id)? {
+            return Err(PortError::auth_revoked(
+                "encrypted machine binding is not active",
+            ));
+        }
+        let slot = self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .cloned()
+            .ok_or_else(|| PortError::auth_revoked("encrypted machine is not mounted"))?;
+        let (account, genesis, device, credential) = {
+            let w = slot.lock();
+            (
+                w.account_id.clone(),
+                w.genesis_hash,
+                w.device_id,
+                SecretString::new(hex::encode(*w.device_credential)),
+            )
+        };
+        let dir = identity_directory(&self.cfg.data_dir, &account, workspace_id)?;
+        if dir.join(REMOTE_BOOTSTRAP_FILE).try_exists().map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Unavailable,
+                "cannot inspect machine bootstrap",
+                e,
+            )
+        })? {
+            self.machine_backend
+                .pairing_bootstrap(workspace_id, &credential, machine_id)
+                .await?
+                .verify_workspace_scope(Some(&account), workspace_id, Some(genesis))?;
+        } else {
+            // A locally paired host has an activation receipt instead of a remote
+            // service bootstrap. Require it to match the mounted device that
+            // obtained the workspace grant, even if a bootstrap file disappeared.
+            let activation: serde_json::Value = fs::read(dir.join(ACTIVATION_FILE))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .ok_or_else(|| PortError::auth_revoked("missing machine activation"))?;
+            if activation["accountId"] != account
+                || activation["workspaceId"] != workspace_id
+                || activation["machineId"] != machine_id
+                || activation["deviceId"] != hex::encode(device)
+                || activation["genesisHash"] != hex::encode(genesis)
+            {
+                return Err(PortError::auth_revoked("machine activation mismatch"));
+            }
+        }
+        if !self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .is_some_and(|s| Arc::ptr_eq(s, &slot))
+            || !self.allows_remote_pulls(workspace_id)?
+        {
+            return Err(PortError::auth_revoked("encrypted machine binding changed"));
+        }
+        Ok(())
     }
 
     pub(super) async fn load_or_prepare_remote_material(
@@ -778,6 +985,47 @@ mod custody_prepare_tests {
         assert_eq!(
             std::fs::read_to_string(&protection_file).expect("read protection"),
             "os-keystore"
+        );
+    }
+
+    #[tokio::test]
+    async fn erasure_on_removal_wipes_identity_plugins_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ctrl = test_controller(tmp.path().to_path_buf());
+        let id_dir = identity_directory(tmp.path(), "acct-1", "ws-wipe").expect("id dir");
+        let genesis = "a".repeat(64);
+        let signing_pk = "b".repeat(64);
+        let plugins_dir = id_dir
+            .join("content")
+            .join(&genesis)
+            .join(&signing_pk)
+            .join("plugins");
+        std::fs::create_dir_all(&plugins_dir).expect("create plugins dir");
+        std::fs::write(plugins_dir.join("catalog.json"), r#"{"v":1}"#).expect("write catalog");
+
+        ctrl.cfg
+            .wipe_fence
+            .mark_pending_wipe(
+                "acct-1",
+                "ws-wipe",
+                "member_removed",
+                Some(&genesis),
+                Some(&signing_pk),
+                None,
+                1_000,
+            )
+            .await
+            .expect("record pending wipe");
+
+        let wiped = ctrl
+            .resume_pending_wipes()
+            .await
+            .expect("resume pending wipes");
+        assert_eq!(wiped, vec!["ws-wipe".to_string()]);
+        assert!(
+            !plugins_dir.exists(),
+            "identity plugins directory must be erased on workspace removal: {}",
+            plugins_dir.display()
         );
     }
 }

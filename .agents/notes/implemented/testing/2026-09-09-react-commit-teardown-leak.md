@@ -55,5 +55,5 @@ instrument it — so the barrier is what covers it. Dozens of other suites commi
 through `flushSync` and remain latent; they are green today only because their
 queued callbacks normally run before teardown.
 
-Related: [Mermaid diagram gestures](../bug-fix/2026-09-09-mermaid-diagram-gestures.md),
+Related: [Mermaid diagram gestures](../../archived/bug-fix/2026-09-09-mermaid-diagram-gestures.md),
 whose pull request surfaced this by shifting test timing.

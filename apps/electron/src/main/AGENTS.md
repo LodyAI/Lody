@@ -3,9 +3,16 @@
 `CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
 Parent [module rules](../AGENTS.md) apply.
 
-Main authentication uses `auth-fetch.ts` with Electron Chromium networking after
-app readiness. Preserve Better Auth cookie hooks and cancellation; never bypass
-certificate verification. Behavior: [login Spec](../../../../specs/desktop-browser-login.md).
+Main authentication uses `electronClient` as the sole cookie owner (no `crossDomainClient`)
+with `auth-fetch.ts` over Electron Chromium networking after app readiness. Preserve Better
+Auth cookie hooks and cancellation; never bypass certificate verification. `auth-fetch.ts`
+moves non-empty `Cookie` headers into `Better-Auth-Cookie` (stripping `Cookie`) because
+Electron `net.fetch` rewrites custom-scheme `Origin` to `Origin: null` on POST and Better
+Auth rejects `Cookie`-bearing non-GET requests with `403 MISSING_OR_NULL_ORIGIN`. It also
+mirrors `Set-Better-Auth-Cookie` into `Set-Cookie` when no session `Set-Cookie` is present.
+`auth-storage.ts` migrates legacy `better-auth_cookie` (percent-decoding Better Auth 1.5.x
+values) into `safeStorage`-encrypted `better-auth.cookie` once ready and cleans legacy keys
+on adoption, write, or sign-out. Behavior: [login Spec](../../../../specs/desktop-browser-login.md).
 
 When `AuthService.getSession` retries a rejected renderer bearer using its durable
 cookie, preserve the fallback's error/result. A network failure or 5xx must never
@@ -24,6 +31,10 @@ access or ledger authority. A matching supplied bearer can seed the in-memory to
 for subsequent E2EE calls. Identity observers run only after confirmed auth changes;
 transport uncertainty neither clears the binding nor publishes sign-out. Ordinary
 renderer bootstrap snapshots retain their existing seven-day lifetime.
+
+User-facing main text (menus, tray, dialogs, file filters) uses `app-language.ts`
+over `locales/*.json`; `check-i18n` scans it. It stays free of stores so `index.ts`
+startup dialogs can use the persisted renderer choice.
 
 ## Diagnostics
 
@@ -110,8 +121,8 @@ The owning test uses synthetic safeStorage with real crypto, filesystem, and sub
 
 `e2ee.readIdentity` is an account-bound local read granting no renderer capability; preserve existing readers, release cold hosts before replying, and require a reader for `status`.
 
-The recovery vault (`services/e2ee-recovery-vault.mts`) is enabled by default unless
-main starts with `LODY_E2EE_RECOVERY_VAULT=off`. Main owns recovery file dialogs/bytes,
+The recovery vault (`services/e2ee-recovery-vault.mts`) is enabled while
+`LODY_E2EE_RECOVERY_VAULT` is unset or `on`; any other value disables it. Main owns recovery file dialogs/bytes,
 passkey ceremonies and Argon2id password derivation, writing files only to user-chosen
 paths and returning outcomes or `e2ee_recovery_*` codes, never keys or file bytes.
 Its account journal holds pins, summaries and intents only. Spec: [recovery vault](../../../../specs/e2ee/recovery-vault.md).
@@ -119,13 +130,13 @@ Its account journal holds pins, summaries and intents only. Spec: [recovery vaul
 Team-member joining uses `services/e2ee-member-join.mts`: retain exact KeyPackages
 and every signed admission before I/O. Unknown outcomes cannot replace them;
 verify competing ledger bytes or a terminal server reservation before retirement.
-New accounts replay genuine history from their independently retained genesis;
-server labels never establish native identity. [Decision](../../../../.agents/notes/proposed/feature/2026-10-28-e2ee-team-joining-native.md).
+New accounts join from the link's retained checkpoint, or from its genesis for email;
+server labels never establish native identity. [Decision](../../../../.agents/notes/implemented/feature/2026-10-28-e2ee-team-joining-native.md).
 Approval never awaits a key round; account pairing alone waits, bounded, on `firstPass`: `services/e2ee-key-delivery.mts`
-owns later delivery and retries it on the shared backoff from a bounded main-owned due timer and due polls ([delivery](../../../../.agents/notes/proposed/feature/2026-10-28-e2ee-team-joining-native.md#key-delivery-after-admission)).
+owns later delivery and retries it on the shared backoff from a bounded main-owned due timer and due polls ([delivery](../../../../.agents/notes/implemented/feature/2026-10-28-e2ee-team-joining-native.md#key-delivery-after-admission)).
 
-Removal erases `member_joins` and `personal_join_histories`. All three join installs
-clear the removed marker only after verifying a different retained signing key.
+Removal erases both join tables, retained histories and checkpoints. Every join install
+clears the removed marker only after verifying a different retained signing key.
 Access-loss classification, refusal codes and dispatch confirmation follow the
 [IPC rules](ipc/AGENTS.md#e2ee-access-loss).
 

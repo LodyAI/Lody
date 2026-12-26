@@ -144,6 +144,7 @@ const scalarNames = [
   'acpTurnId',
   'startedAt',
   'permissionWaitMs',
+  'threadRoots',
   'userId',
 ] as const;
 export const roostInspectionShape: Shape = {

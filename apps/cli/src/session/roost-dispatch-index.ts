@@ -90,6 +90,7 @@ const inspectionSchema = z
         acpTurnId: z.string().optional(),
         startedAt: z.number().optional(),
         permissionWaitMs: z.number().optional(),
+        threadRoots: z.string().optional(),
       })
       .strict(),
     userId: z.string().optional(),

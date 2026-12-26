@@ -44,6 +44,14 @@ const billingOverviewSchema: z.ZodType<BillingOverviewData> = z.object({
   giftStackingSupported: z.boolean().catch(false),
   billingDetailsPortalSupported: z.boolean().catch(false),
   referralRewardsSupported: z.boolean().catch(false),
+  pendingUpdate: z
+    .object({
+      expiresAt: z.number(),
+      targetInterval: z.enum(['month', 'year']).optional(),
+      invoiceId: z.string().optional(),
+    })
+    .nullable()
+    .optional(),
   monthlyDiscount: z
     .object({
       startsAt: z.number(),
@@ -72,6 +80,7 @@ const billingOverviewSchema: z.ZodType<BillingOverviewData> = z.object({
   scheduleManaged: z.boolean().catch(false),
   subscriptionSetupPending: z.boolean().catch(false),
   checkoutPending: z.boolean(),
+  hasOpenCheckout: z.boolean().optional(),
   checkoutInterval: z.enum(['month', 'year']).nullable(),
   subscriptionStatus: z.string().nullable(),
   billingInterval: z.enum(['month', 'year']).nullable(),
@@ -184,7 +193,9 @@ export function areBillingOverviewsEqual(
     left.scheduleManaged === right.scheduleManaged &&
     left.subscriptionSetupPending === right.subscriptionSetupPending &&
     left.checkoutPending === right.checkoutPending &&
+    Boolean(left.hasOpenCheckout) === Boolean(right.hasOpenCheckout) &&
     left.checkoutInterval === right.checkoutInterval &&
+    JSON.stringify(left.pendingUpdate ?? null) === JSON.stringify(right.pendingUpdate ?? null) &&
     left.subscriptionStatus === right.subscriptionStatus &&
     left.billingInterval === right.billingInterval &&
     left.cancelAtPeriodEnd === right.cancelAtPeriodEnd &&

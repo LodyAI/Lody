@@ -168,7 +168,7 @@ export function createAuthQueryStore<TData, TError = unknown>(
     const requestGeneration = generation.capture()
     setSnapshot({
       data: previous.data,
-      isPending: !hasLoaded && !isRefetch,
+      isPending: previous.data === null,
       isRefetching: hasLoaded || isRefetch,
       error: null
     })
@@ -225,15 +225,17 @@ export function createAuthQueryStore<TData, TError = unknown>(
     void run(false)
   }
 
-  const reset = (data: TData | null = null) => {
+  const reset = (data: TData | null = null, options?: { pending?: boolean }) => {
+    const pending = options?.pending === true
     generation.advance()
     held = false
-    hasLoaded = true
+    beforePending = null
+    hasLoaded = !pending
     inFlight = null
     pendingRefetch = false
     setSnapshot({
       data,
-      isPending: false,
+      isPending: pending,
       isRefetching: false,
       error: null
     })

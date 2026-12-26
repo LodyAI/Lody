@@ -143,7 +143,8 @@ export function BugReportDialog({
   const [selectedMachineId, setSelectedMachineId] = useState<MachineId | null>(null);
 
   useEffect(() => {
-    if (open) {
+    // Reopening a report that is still on its way, or failed, keeps what was typed.
+    if (open && state.status !== 'submitting' && state.status !== 'error') {
       setDescription('');
       setSelectedMachineId(initialMachineId ?? null);
     }
@@ -193,9 +194,7 @@ export function BugReportDialog({
   const handleOpenChange = (nextOpen: boolean) => {
     // Closing is always an explicit user action; the success panel stays up
     // until then. Optional client diagnostics never block dismissal.
-    if (!nextOpen && !submitting) {
-      onClose();
-    }
+    if (!nextOpen) onClose();
   };
 
   return (
@@ -214,11 +213,11 @@ export function BugReportDialog({
                 {state.withLogs
                   ? t(
                       'bugReport.successDescription',
-                      'The machine logs and your description were uploaded. Share this bug report ID with the Lody team:'
+                      'The machine logs and your description were uploaded. You can track its status in Settings → Feedback, or share this ID with the Lody team:'
                     )
                   : t(
                       'bugReport.successDescriptionNoLogs',
-                      'Your description was uploaded. Share this bug report ID with the Lody team:'
+                      'Your description was uploaded. You can track its status in Settings → Feedback, or share this ID with the Lody team:'
                     )}
               </Dialog.Description>
             </Dialog.Header>
@@ -397,7 +396,7 @@ export function BugReportDialog({
               ) : null}
             </div>
             <Dialog.Footer>
-              <Button variant="secondary" disabled={submitting} onClick={onClose}>
+              <Button variant="secondary" onClick={onClose}>
                 {t('common.cancel', 'Cancel')}
               </Button>
               <Button

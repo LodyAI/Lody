@@ -6,6 +6,10 @@ import {
   installAttachmentWorkspaceAccess,
   type AttachmentWorkspaceAccessOptions,
 } from '../src/lib/attachment-workspace-access';
+import {
+  compressSessionImage,
+  type CanonicalSessionImageFile,
+} from '../src/lib/session-image-compression';
 import { uploadSessionImage } from '../src/lib/session-image-upload';
 import { uploadSessionFile } from '../src/lib/session-file-upload';
 import {
@@ -111,7 +115,9 @@ const upload = (kind: 'image' | 'file', accountId?: string) =>
         workspaceId,
         sessionId,
         token: 'token',
-        file: new File(['secret'], 'secret.png', { type: 'image/png' }),
+        file: new File(['secret'], 'secret.png', {
+          type: 'image/png',
+        }) as CanonicalSessionImageFile,
       })
     : uploadSessionFile({
         accountId,
@@ -281,7 +287,11 @@ it('waits for a loading session to authenticate before describing an unknown wor
 });
 
 it.each([
-  ['unauthenticated', { status: 'unauthenticated' } as PlatformSessionState, 'attachment_workspace_mode_unverified'],
+  [
+    'unauthenticated',
+    { status: 'unauthenticated' } as PlatformSessionState,
+    'attachment_workspace_mode_unverified',
+  ],
   ['other-account', authenticated('other-account'), 'attachment_account_changed'],
 ] as const)(
   'aborts an unknown-workspace wait without sending bytes when a loading session resolves to %s',
@@ -375,10 +385,43 @@ it('aborts an uncertain unauthenticated wait immediately on confirmed sign-out',
   expect(f.bodies).toEqual([]);
 });
 
+it('canonicalizes mislabeled JPEG-as-PNG bytes in FormData and rejects disguised non-images before upload', async () => {
+  const f = fixture();
+  const jpegBytes = new Uint8Array([
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+  ]);
+  const prepared = await compressSessionImage(
+    new File([jpegBytes], 'qq.png', { type: 'image/png' })
+  );
+  expect(prepared.kind).toBe('kept');
+  if (prepared.kind !== 'kept') throw new Error('expected kept');
+  await uploadSessionImage({
+    content: { mode: 'plaintext' },
+    workspaceId,
+    sessionId,
+    token: 'token',
+    file: prepared.file,
+  });
+  expect(f.bodies).toHaveLength(1);
+  const sent = (f.bodies[0] as FormData).get('file') as File;
+  expect(sent.name).toBe('qq.jpg');
+  expect(sent.type).toBe('image/jpeg');
+
+  f.bodies.length = 0;
+  const disguised = await compressSessionImage(
+    new File(['%PDF-1.7 fake'], 'evil.png', { type: 'image/png' })
+  );
+  expect(disguised).toMatchObject({ kind: 'fallback-file', reason: 'unsupported-type' });
+  expect(f.bodies).toEqual([]);
+});
+
 it('maps attachment workspace access failures to localized copy without leaking raw codes', () => {
   const translate = (key: string) => `translated:${key}`;
   expect(
-    formatAttachmentWorkspaceAccessError(new Error('attachment_workspace_mode_unverified'), translate)
+    formatAttachmentWorkspaceAccessError(
+      new Error('attachment_workspace_mode_unverified'),
+      translate
+    )
   ).toBe('translated:sessions.sendError.attachmentConnectionRequired');
   expect(
     formatAttachmentWorkspaceAccessError(new WorkspaceModeAdmissionTimeoutError(), translate)

@@ -10,7 +10,9 @@ or UI-cache snapshots), and restrict `readWarmArchiveTreeTargets` to status-view
 Exact deletion bypasses discovery: [relations](../../specs/session-relations.md),
 [parent/unread contracts](src/AGENTS.md#session-relations-and-unread).
 
-Snapshot compression is available only through `@lody/shared/streams-snapshot-codec`. Keep its runtime imports out of the shared root so Convex isolate bundles can use protocol helpers without loading Node compression dependencies.
+Import snapshot compression only through `@lody/shared/streams-snapshot-codec`. Keep Node compression out of the shared root for Convex isolates.
+
+[Peer leases](../../.agents/docs/meta-peer-lease.md) require one writer per room and peer. Reuse only after exclusive handoff and verified history. Otherwise mint a fresh ID.
 
 Meta/Flock catch-up keeps replica-bound checkpoints and merges into the live replica.
 [Streams catch-up](../../.agents/docs/workspace-catalog-durability.md#streams-catch-up)
@@ -103,6 +105,7 @@ Stopped queue rows retain paused drafts; explicit resends use new input identiti
 - Session automation readers require `sessionAutomations` locally or `remoteAutomationControl` remotely; unsupported machines expose no controls, polling or connection warning.
 - Before changing Code Collab diff methods or generation rows, read the
   [file-index contracts](src/AGENTS.md#code-collab).
+- Starting a Bot session requires `canStartBotSession` (both `MachineMeta.protocolCapabilities.botSessions` and cached ACP `systemPrompt === true`).
 - Daemon workflows gate on `MachineMeta.protocolCapabilities`, never CLI version.
   Missing means unsupported. Full-message schedules require v3 and `messageVersion: 1`;
   explicit per-schedule `definition.mcpServerIds` requires v4; nested `definition.agent.agentRole`

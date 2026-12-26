@@ -96,6 +96,40 @@ pre {
     color: HighlightText;
   }
 
+  /* Passages quoted in the current draft, in the Markdown link hue. */
+  ::highlight(lody-quote-draft) {
+    background-color: hsl(200 80% 50% / 0.18);
+  }
+  .dark ::highlight(lody-quote-draft) {
+    background-color: hsl(200 75% 60% / 0.26);
+  }
+  /* A formula is one box: inline ones need inline-block for fractions to fit in it.
+     One that wraps is painted by its unbreakable pieces so that nothing moves. */
+  .katex[data-quote-draft-formula='box'],
+  .katex[data-quote-draft-formula='pieces'] .base {
+    background-color: hsl(200 80% 50% / 0.18);
+  }
+  .dark .katex[data-quote-draft-formula='box'],
+  .dark .katex[data-quote-draft-formula='pieces'] .base {
+    background-color: hsl(200 75% 60% / 0.26);
+  }
+  .katex[data-quote-draft-formula='box'] {
+    display: inline-block;
+    border-radius: 2px;
+  }
+  /* Equation tags sit at the column edge, so a tagged formula keeps the full width. */
+  .katex-display > .katex[data-quote-draft-formula='box'] {
+    display: block;
+  }
+  .katex-display > .katex[data-quote-draft-formula='box']:not(:has(.tag)) {
+    width: fit-content;
+    margin-inline: auto;
+  }
+  /* Jumping to a quote flashes its formulas as the same boxes. */
+  .katex[data-quote-draft-formula='box'][data-quote-target-formula],
+  .katex[data-quote-draft-formula='pieces'][data-quote-target-formula] .base {
+    background-color: rgba(251, 191, 36, 0.34);
+  }
   ::highlight(lody-quote-target) {
     background-color: rgba(251, 191, 36, 0.34);
   }
@@ -331,6 +365,17 @@ pre {
     --markdown-diff-hunk-bg: color-mix(
       in oklab,
       hsl(var(--modified-file)) 9%,
+      var(--markdown-code-block-bg)
+    );
+  }
+
+  .markdown-renderer
+    [data-markdown-diff-block='true']:where(.dark, .dark *, .dark-scope, .dark-scope *):not(
+      :where(.light-scope, .light-scope *)
+    ) {
+    --markdown-diff-deletion-bg: color-mix(
+      in oklab,
+      hsl(var(--code-removed)) 20%,
       var(--markdown-code-block-bg)
     );
   }
@@ -729,14 +774,14 @@ pre {
     --terminal-ansi-bright-magenta: var(--vscode-terminal-ansiBrightMagenta, #bc05bc);
     --terminal-ansi-bright-cyan: var(--vscode-terminal-ansiBrightCyan, #0598bc);
     --terminal-ansi-bright-white: var(--vscode-terminal-ansiBrightWhite, #a5a5a5);
-    /* macOS draws Latin runs in SF Pro Display; it has no CJK glyphs, so Chinese
-       falls through per glyph to PingFang SC (macOS / iOS, Apple's system font,
-       which cannot be bundled) or Microsoft YaHei on Windows. Where SF Pro is
-       absent (other platforms, unpatched macOS) the self-hosted Inter Variable
-       takes over, then the remaining system faces. PingFang first rendered Latin
-       too, with wide hyphens in file and repo names. */
+    /* Put macOS / iOS optical system sizing (-apple-system / BlinkMacSystemFont)
+       first so macOS automatically selects SF Pro Text below 20px and SF Pro
+       Display at 20px+ instead of forcing Display metrics on small UI copy. On
+       other platforms the self-hosted Inter face takes over, then PingFang SC /
+       Microsoft YaHei per glyph for CJK (keeping PingFang after Latin faces so
+       file and repo names do not inherit wide Latin hyphens). */
     --font-sans-default:
-      'SF Pro Display', 'Inter Variable', 'PingFang SC', -apple-system, BlinkMacSystemFont,
+      -apple-system, BlinkMacSystemFont, 'Inter Variable', 'Inter', 'PingFang SC',
       'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', 'Helvetica Neue', Arial,
       'Apple Color Emoji', 'Segoe UI Emoji', sans-serif;
     --font-sans: var(

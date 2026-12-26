@@ -37,6 +37,7 @@ import { SessionFileRootIdSchema } from './project-path';
 import { FileDownloadRequestSchema, FileDownloadResponseSchema } from './file-download';
 import { ProjectLocalMemberProbeSchema } from './workspace-project';
 import { MemoryProviderRequestSchema, MemoryProviderResponseSchema } from './memory-provider';
+import { MachineMemoryRepoRequestSchema, MachineMemoryRepoResponseSchema } from './memory-repo';
 import { AgentConfigRpcParamsSchema, AgentConfigRpcResultSchema } from './agent-config-control';
 import {
   MachineGitHostControlOperationSchema,
@@ -60,11 +61,7 @@ import {
   MachineAcpBinaryInstallResponseSchema,
   MachineProviderRateLimitsRefreshResponseSchema,
 } from './message-schemas';
-import {
-  createRpcSecretEnvelopeV2Schema,
-  RpcSecretEnvelopeV2Schema,
-  RpcSecretPublicKeyV2Schema,
-} from './rpc-secret';
+import { RpcSecretEnvelopeV2Schema, RpcSecretPublicKeyV2Schema } from './rpc-secret';
 import { McpAuthenticationResultSchema, McpLocalAuthenticationSchema } from './mcp-authentication';
 import { SESSION_GOAL_ACTIONS } from './goal';
 import {
@@ -232,6 +229,8 @@ export const SorbetCustomProviderProtocolSchema = z.enum([
   'openai-responses',
   'openai-completions',
 ]);
+export const SorbetCustomProviderAuthModeSchema = z.enum(['api_key', 'optional', 'none']);
+export const SorbetCustomProviderKindSchema = z.enum(['custom', 'local']);
 export const SORBET_CUSTOM_PROVIDER_MODELS_MAX_COUNT = 10_000;
 const SorbetCustomProviderModelSchema = z
   .object({
@@ -244,6 +243,9 @@ export const SorbetCustomProviderInputSchema = z
     name: z.string().trim().min(1).max(200),
     protocol: SorbetCustomProviderProtocolSchema,
     baseUrl: z.string().trim().min(1).max(2048),
+    authMode: SorbetCustomProviderAuthModeSchema.optional(),
+    kind: SorbetCustomProviderKindSchema.optional(),
+    presetId: z.string().trim().min(1).max(64).optional(),
     models: z.array(SorbetCustomProviderModelSchema).max(SORBET_CUSTOM_PROVIDER_MODELS_MAX_COUNT),
   })
   .strict();
@@ -257,6 +259,46 @@ export const SorbetCustomProviderEditSchema = SorbetCustomProviderInputSchema.om
 export const SorbetCustomProviderSchema = SorbetCustomProviderInputSchema.extend({
   id: SorbetProviderIdSchema,
 }).strict();
+
+export const SorbetProviderEndpointConfigSchema = z
+  .object({
+    apiType: z.string().trim().min(1).max(128),
+    baseUrl: z.string().trim().min(1).max(2048),
+  })
+  .strict();
+
+export const SorbetConfigurableProviderSchema = z
+  .object({
+    providerId: SorbetProviderIdSchema,
+    supported: z.array(z.string().trim().min(1).max(128)).min(1).max(16),
+    required: z.boolean(),
+    current: SorbetProviderEndpointConfigSchema.nullable(),
+    defaultConfiguration: SorbetProviderEndpointConfigSchema.optional(),
+    overridden: z.boolean().optional(),
+  })
+  .strict();
+
+export const SorbetLocalGatewayProtocolOptionSchema = z
+  .object({
+    protocol: SorbetCustomProviderProtocolSchema,
+    baseUrl: z.string().trim().min(1).max(2048),
+  })
+  .strict();
+
+export const SorbetLocalGatewayProbeResultSchema = z
+  .object({
+    presetId: z.string().trim().min(1).max(64),
+    name: z.string().trim().min(1).max(200),
+    category: z.enum(['runtime', 'gateway']),
+    defaultProtocol: SorbetCustomProviderProtocolSchema,
+    defaultBaseUrl: z.string().trim().min(1).max(2048),
+    protocolOptions: z.array(SorbetLocalGatewayProtocolOptionSchema).min(1).max(8),
+    defaultAuthMode: SorbetCustomProviderAuthModeSchema,
+    status: z.enum(['online', 'requires_auth', 'offline']),
+    discoveredModelCount: z.number().int().min(0).max(10_000).optional(),
+    sampleModels: z.array(z.string().trim().min(1).max(1024)).max(16).optional(),
+  })
+  .strict();
 
 export const SorbetAvailableModelSchema = z
   .object({
@@ -288,11 +330,33 @@ export const SorbetProvidersResultSchema = z.discriminatedUnion('type', [
       models: z.array(SorbetAvailableModelSchema).max(10_000),
     })
     .strict(),
+  z
+    .object({
+      type: z.literal('sorbet/provider-endpoints-list'),
+      endpoints: z.array(SorbetConfigurableProviderSchema).max(SORBET_CREDENTIALS_MAX_COUNT),
+    })
+    .strict(),
+  z.object({ type: z.literal('sorbet/provider-endpoints-set') }).strict(),
+  z.object({ type: z.literal('sorbet/provider-endpoints-reset') }).strict(),
+  z
+    .object({
+      type: z.literal('sorbet/local-providers-probe'),
+      results: z.array(SorbetLocalGatewayProbeResultSchema).max(64),
+    })
+    .strict(),
 ]);
 
+export type SorbetCustomProviderAuthMode = z.infer<typeof SorbetCustomProviderAuthModeSchema>;
+export type SorbetCustomProviderKind = z.infer<typeof SorbetCustomProviderKindSchema>;
 export type SorbetCustomProviderInput = z.infer<typeof SorbetCustomProviderInputSchema>;
 export type SorbetCustomProviderEdit = z.infer<typeof SorbetCustomProviderEditSchema>;
 export type SorbetCustomProvider = z.infer<typeof SorbetCustomProviderSchema>;
+export type SorbetProviderEndpointConfig = z.infer<typeof SorbetProviderEndpointConfigSchema>;
+export type SorbetConfigurableProvider = z.infer<typeof SorbetConfigurableProviderSchema>;
+export type SorbetLocalGatewayProtocolOption = z.infer<
+  typeof SorbetLocalGatewayProtocolOptionSchema
+>;
+export type SorbetLocalGatewayProbeResult = z.infer<typeof SorbetLocalGatewayProbeResultSchema>;
 export type SorbetProvidersResult = z.infer<typeof SorbetProvidersResultSchema>;
 
 /**
@@ -450,14 +514,14 @@ export const SorbetConfigurePluginEntryInputSchema = z
     clearConfig: z.boolean().optional(),
   })
   .strict();
-export type SorbetConfigurePluginEntryInput = z.infer<
-  typeof SorbetConfigurePluginEntryInputSchema
->;
+export type SorbetConfigurePluginEntryInput = z.infer<typeof SorbetConfigurePluginEntryInputSchema>;
 
 export const SorbetPluginScanOptionsSchema = z
   .object({
     workspace: z.string().trim().min(1).max(4096).optional(),
     skipPiPreflight: z.boolean().optional(),
+    includeCompatibility: z.boolean().optional(),
+    locale: z.string().trim().min(1).max(64).optional(),
   })
   .strict();
 export type SorbetPluginScanOptions = z.infer<typeof SorbetPluginScanOptionsSchema>;
@@ -489,6 +553,27 @@ export const SorbetPluginScanSourceSchema = z
   .strict();
 export type SorbetPluginScanSource = z.infer<typeof SorbetPluginScanSourceSchema>;
 
+export const SorbetPluginDegradedSurfaceSchema = z
+  .object({
+    namespace: z.string().min(1).max(120),
+    member: z.string().min(1).max(200),
+    surface: z.string().min(1).max(240),
+    code: z.string().min(1).max(200),
+    message: z.string().max(4096),
+    filePath: z.string().max(4096).optional(),
+  })
+  .strict();
+export type SorbetPluginDegradedSurface = z.infer<typeof SorbetPluginDegradedSurfaceSchema>;
+
+export const SorbetPluginCompatibilityReportSchema = z
+  .object({
+    source: z.enum(['static', 'observed']),
+    degradedSurfaces: z.array(SorbetPluginDegradedSurfaceSchema).max(256),
+    unverifiedReasons: z.array(z.string().max(1024)).max(64),
+  })
+  .strict();
+export type SorbetPluginCompatibilityReport = z.infer<typeof SorbetPluginCompatibilityReportSchema>;
+
 export const SorbetScannedPluginEntrySchema = z
   .object({
     entryId: z.string().min(1).max(200),
@@ -511,7 +596,8 @@ export const SorbetScannedPluginEntrySchema = z
     configuredEnabled: z.boolean().optional(),
     effectiveEnabled: z.boolean(),
     config: SorbetPluginJsonValueSchema.optional(),
-    status: z.enum(['ready', 'invalid']),
+    status: z.enum(['ready', 'degraded', 'invalid']),
+    compatibility: SorbetPluginCompatibilityReportSchema.optional(),
     diagnostics: z.array(SorbetPluginScanDiagnosticSchema).max(512),
   })
   .strict();
@@ -625,6 +711,42 @@ export const SorbetRemoteControlOperationSchema = z.discriminatedUnion('method',
     .strict(),
   z
     .object({
+      method: z.literal('sorbet/provider-endpoints-list'),
+      params: z.object({ configId: AgentConfigIdSchema.optional() }).strict(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/provider-endpoints-set'),
+      params: z
+        .object({
+          configId: AgentConfigIdSchema.optional(),
+          providerId: SorbetProviderIdSchema,
+          apiType: z.string().trim().min(1).max(128),
+          baseUrl: z.string().trim().min(1).max(2048),
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/provider-endpoints-reset'),
+      params: z
+        .object({
+          configId: AgentConfigIdSchema.optional(),
+          providerId: SorbetProviderIdSchema,
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/local-providers-probe'),
+      params: z.object({}).strict(),
+    })
+    .strict(),
+  z
+    .object({
       method: z.literal('sorbet/host-settings-get'),
       params: SorbetHostSettingsGetParamsSchema,
     })
@@ -669,7 +791,7 @@ export const SorbetRemoteControlResultSchema = z.union([
 ]);
 export type SorbetRemoteControlResult = z.infer<typeof SorbetRemoteControlResultSchema>;
 
-export const SorbetRemoteResultEnvelopeSchema = createRpcSecretEnvelopeV2Schema(524_288);
+export const SorbetRemoteResultEnvelopeSchema = RpcSecretEnvelopeV2Schema;
 
 function createSealedControlResponseSchema<TType extends string, TEnvelope extends z.ZodTypeAny>(
   type: TType,
@@ -862,6 +984,34 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: z
       .object({ configId: AgentConfigIdSchema, providerId: SorbetProviderIdSchema.optional() })
       .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('sorbet/provider-endpoints-list'),
+    params: z.object({ configId: AgentConfigIdSchema.optional() }).strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('sorbet/provider-endpoints-set'),
+    params: z
+      .object({
+        configId: AgentConfigIdSchema.optional(),
+        providerId: SorbetProviderIdSchema,
+        apiType: z.string().trim().min(1).max(128),
+        baseUrl: z.string().trim().min(1).max(2048),
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('sorbet/provider-endpoints-reset'),
+    params: z
+      .object({
+        configId: AgentConfigIdSchema.optional(),
+        providerId: SorbetProviderIdSchema,
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('sorbet/local-providers-probe'),
+    params: z.object({}).strict(),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/host-settings-get'),
@@ -1273,6 +1423,10 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: MemoryProviderRequestSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/memory-repo'),
+    params: MachineMemoryRepoRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/git-host-control'),
     params: MachineGitHostControlOperationSchema,
   }).strict(),
@@ -1456,6 +1610,7 @@ export const LocalMachineRpcResultSchema = z.union([
   ProjectProbeLocalMemberResultSchema,
   LocalProjectListBranchesRpcResponseSchema,
   MemoryProviderResponseSchema,
+  MachineMemoryRepoResponseSchema,
   MachineGitHostControlResultSchema,
   IosSimulatorResponseSchema,
   AndroidEmulatorResponseSchema,

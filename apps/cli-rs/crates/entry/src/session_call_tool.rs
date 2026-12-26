@@ -279,16 +279,18 @@ pub(crate) async fn handle_machine_rpc_session_call_tool(
     // Never allow `params.userId` or stale machine registration owner to replace the active
     // connected login account. In connected mode, bind strictly to `Authenticated(login_uid)`.
     let svc_for_account = Arc::clone(&st.service);
-    let binding =
-        tokio::task::spawn_blocking(move || svc_for_account.resolve_session_tool_account_binding())
-            .await
-            .map_err(|e| {
-                PortError::from_source(
-                    PortErrorKind::Internal,
-                    "session tool account binding task failed",
-                    e,
-                )
-            })??;
+    let ws_for_account = workspace_id.clone();
+    let binding = tokio::task::spawn_blocking(move || {
+        svc_for_account.resolve_session_tool_account_binding(&ws_for_account)
+    })
+    .await
+    .map_err(|e| {
+        PortError::from_source(
+            PortErrorKind::Internal,
+            "session tool account binding task failed",
+            e,
+        )
+    })??;
     let bound_uid = match binding {
         SessionToolAccountBinding::Authenticated(uid) => uid,
         SessionToolAccountBinding::Unauthenticated => {
@@ -298,7 +300,8 @@ pub(crate) async fn handle_machine_rpc_session_call_tool(
             ));
         }
         SessionToolAccountBinding::LocalOnly => {
-            let trimmed_local_uid = st.local_user_id.trim();
+            let local_uid = st.user_id_in(&workspace_id.0);
+            let trimmed_local_uid = local_uid.trim();
             if trimmed_local_uid.is_empty() {
                 return Err(PortError::new(
                     PortErrorKind::Unauthorized,

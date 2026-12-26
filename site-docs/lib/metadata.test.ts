@@ -95,11 +95,17 @@ await test('versioned changelog metadata uses final directory URLs and og:locale
       { rel: 'canonical', href: canonical },
       ...SITE_LOCALES.map((altLocale) => ({
         rel: 'alternate',
-        hrefLang: localeCode(altLocale),
+        hrefLang: htmlLangForLocale(altLocale),
         href: `https://lody.ai${localizeSitePath(enPath, altLocale)}/`,
       })),
       { rel: 'alternate', hrefLang: 'x-default', href: `https://lody.ai${enPath}/` },
     ]);
+    assert.equal(
+      head.links.find(
+        (link) => link.href === `https://lody.ai${enPath}/` && link.rel === 'alternate'
+      )?.hrefLang,
+      'en'
+    );
     assert.equal(head.meta.find((entry) => entry.property === 'og:url')?.content, canonical);
     assert.equal(
       head.meta.find((entry) => entry.property === 'og:locale')?.content,
@@ -192,7 +198,10 @@ await test('landing SEO maps localized primary keywords, titles, descriptions, a
     const keywords = landingSeoKeywords(locale);
     const title = landingPageTitle(locale);
     const description = landingMetaDescription(locale);
-    const [jsonLd, website] = landingJsonLd(locale)['@graph'];
+    const graph = landingJsonLd(locale)['@graph'];
+    const jsonLd = graph.find((node) => node['@type'] === 'SoftwareApplication');
+    const website = graph.find((node) => node['@type'] === 'WebSite');
+    const organization = graph.find((node) => node['@type'] === 'Organization');
 
     assert.ok(title.startsWith('Lody'), `Landing title must lead with brand for ${locale}`);
     assert.equal(brandTitle(title), title, `Landing title must not double-brand for ${locale}`);
@@ -211,6 +220,9 @@ await test('landing SEO maps localized primary keywords, titles, descriptions, a
       assert.equal(website.url, 'https://lody.ai/');
       assert.equal(website.about['@id'], jsonLd['@id']);
     }
+    assert.equal(organization?.['@type'], 'Organization');
+    assert.equal(organization?.name, 'Lody');
+    assert.equal(organization?.url, 'https://lody.ai/');
     assert.equal(jsonLd['@type'], 'SoftwareApplication');
     assert.equal(jsonLd.inLanguage, localeCode(locale));
     assert.equal(jsonLd.description, description);

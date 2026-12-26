@@ -639,7 +639,9 @@ it.each(['chromium', 'webkit'] as const)(
             owned: Uint8Array[] = [];
           let allocations = 0,
             failed = false;
-          Crypto.prototype.getRandomValues = function <T extends ArrayBufferView>(array: T): T {
+          Crypto.prototype.getRandomValues = function <T extends ArrayBufferView<ArrayBuffer>>(
+            array: T
+          ): T {
             if (array?.byteLength === 32 && ++allocations === failedAllocation)
               throw new DOMException('synthetic random source failure', 'OperationError');
             const generated = original.call(this, array) as T;

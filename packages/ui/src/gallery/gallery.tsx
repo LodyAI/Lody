@@ -54,6 +54,7 @@ import { Menubar } from '../menu/menubar';
 import { Input } from '../field/input';
 import { NumberField, type NumberFieldSize } from '../field/number-field';
 import { PasswordInput, type PasswordInputSize } from '../field/password-input';
+import { Slider } from '../field/slider';
 import { Radio, RadioGroup } from '../field/radio';
 import { Select } from '../field/select';
 import { Separator } from '../separator/separator';
@@ -1445,6 +1446,30 @@ const PASSWORD_SIZES: { name: string; size: PasswordInputSize }[] = [
   { name: 'password \u00b7 large \u00b7 36', size: 'large' },
 ];
 
+const SLIDER_STOPS = [0, 25, 50, 60, 70, 80, 90, 100];
+const SLIDER_MARKS = [
+  { value: 0, label: '1 hour' },
+  { value: 50, label: '1 day' },
+  { value: 100, label: '1 week' },
+];
+
+/** An uneven scale: the thumb lands on the stops and nowhere between them. */
+function SliderRow({ legend, disabled }: { legend: string; disabled?: boolean }) {
+  const [position, setPosition] = useState(50);
+  return (
+    <FieldRow legend={legend} readout={String(position)}>
+      <Slider
+        aria-label="Send after"
+        value={position}
+        onValueChange={setPosition}
+        stops={SLIDER_STOPS}
+        marks={SLIDER_MARKS}
+        disabled={disabled}
+      />
+    </FieldRow>
+  );
+}
+
 /** The number, with the steppers a person nudges it with. */
 function NumberStepperRow({ name, size }: { name: string; size: NumberFieldSize }) {
   const { ref, value } = useMeasured<HTMLDivElement>('height');
@@ -1757,10 +1782,11 @@ function PopupReplica() {
         </div>
       </div>
       {/*
-        A popup starts and ends 4px below at opacity 0. StyleX cannot express
-        `[data-starting-style]`, so the primitives read Base UI's transition
-        status in JS and apply this class; the board applies the same class here
-        and reports what it resolves to as `popup.rise`.
+        A popup starts and ends 4px closer to its anchor at scale(0.97) and
+        opacity 0. StyleX cannot express `[data-starting-style]`, so the
+        primitives read Base UI's transition status in JS and apply this class;
+        the board applies the same class here and reports what it resolves to as
+        `popup.rise`.
       */}
       <div
         ref={rise.ref}
@@ -2013,12 +2039,13 @@ function CompactMenu({ bounded = false }: { bounded?: boolean }) {
           <Menu.CheckboxItem indicatorSide="end" indicator="checkbox" defaultChecked>
             Online
           </Menu.CheckboxItem>
-          <Menu.CheckboxItem indicatorSide="end" indicator="checkbox">My machines</Menu.CheckboxItem>
+          <Menu.CheckboxItem indicatorSide="end" indicator="checkbox">
+            My machines
+          </Menu.CheckboxItem>
         </Menu.Content>
       </Menu.Root>
       {bounded ? <span {...stylex.props(styles.readout)}>{readout}</span> : null}
     </div>
-
   );
 }
 
@@ -4457,15 +4484,15 @@ export function UiGallery({ palettes = 'both' }: UiGalleryProps) {
 
       <Section
         title="Motion"
-        rule="The distance a thing travels picks its step. Press translates 1px and drops the ink edge at duration.fast. A popup rises 4px at duration.regular. A drawer crosses the window at duration.slow, because 180ms over 600px reads as a snap rather than a slide. One easing throughout. Hover a chip to see its duration."
+        rule="The distance a thing travels picks its step. Press translates 1px and drops the ink edge at duration.fast, and floating popups emerge 4px from their trigger at duration.fast (closing in half that time). Dialogs rise 4px at duration.regular. A drawer crosses the window at duration.slow, because 180ms over 600px reads as a snap rather than a slide. One easing throughout. Hover a chip to see its duration."
       >
         <PaletteSplit palettes={palettes}>
           <Cluster>
             <div {...stylex.props(styles.motionChip, dyn.transition(duration.fast))}>
-              duration.fast · press, cross-fade
+              duration.fast · press, cross-fade, popups
             </div>
             <div {...stylex.props(styles.motionChip, dyn.transition(duration.regular))}>
-              duration.regular · rise
+              duration.regular · dialog rise
             </div>
             <div {...stylex.props(styles.motionChip, dyn.transition(duration.slow))}>
               duration.slow · a drawer crossing the window
@@ -4843,6 +4870,17 @@ export function UiGallery({ palettes = 'both' }: UiGalleryProps) {
               note="the light falling off the thumb"
             />
           </Grid>
+        </PaletteSplit>
+      </Section>
+      <Section
+        title="Slider · a value picked by feel"
+        rule="A Slider is for choosing roughly and quickly, so whoever uses one keeps an exact field beside it. Its stops are the only values a person can land on; spacing them unevenly is how a scale becomes non-linear, and the value is then a position on the track. Every stop has a tick and a named one has a label that moves the thumb when pressed. The arrow keys walk stop by stop and the page keys mark by mark."
+      >
+        <PaletteSplit palettes={palettes}>
+          <Rows>
+            <SliderRow legend="stops and marks" />
+            <SliderRow legend="disabled" disabled />
+          </Rows>
         </PaletteSplit>
       </Section>
       <Section

@@ -1,6 +1,7 @@
 import * as stylex from '@stylexjs/stylex';
 import { useMemo, type ComponentProps, type ReactNode } from 'react';
 import { Checkbox } from '../field/checkbox';
+import { useUiLabels } from '../labels/labels';
 import { columnWidth, tableSurface as surface } from './surface';
 import {
   TableBody,
@@ -81,8 +82,6 @@ export interface TableLabels {
   /** The name of a row's own box, where the table cannot name the record. */
   select: string;
 }
-
-const DEFAULT_LABELS: TableLabels = { selectAll: 'Select all', select: 'Select row' };
 
 export interface TableProps<Row> extends Omit<
   ComponentProps<'table'>,
@@ -169,7 +168,7 @@ function TableView<Row>({
   containerClassName,
   ...rest
 }: TableProps<Row>) {
-  const words = { ...DEFAULT_LABELS, ...labels };
+  const words = { ...useUiLabels().table, ...labels };
   const selectable = selected != null && onSelectedChange != null;
   const picked = useMemo(() => new Set(selected ?? []), [selected]);
   const keys = rows.map((row) => rowKey(row));

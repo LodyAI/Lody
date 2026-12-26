@@ -40,9 +40,7 @@ well、Button、Toggle、disclosure 的行/标签/面板——改用 `corner.rou
 
 `corner.round` 落在 `field/well.ts`（`base`/`shell`/`box`）、`button`、
 `toggle/surface.ts`、`disclosure/surface.ts`（`tab`/`tabPanel`/`row`），以及 gallery
-里两块演示带环态的 focus replica。不变量写进 `packages/ui/AGENTS.md`，
-`test/toggles.test.tsx` 断言 round 类抵达渲染出的 Checkbox、Input 和 PasswordInput
-shell。验证方式：在 Storybook 里对聚焦字段做像素测量，环到边的间隙沿角恒定。
+里两块演示带环态的 focus replica。不变量写进 `packages/ui/AGENTS.md`。验证方式：在 Storybook 里对聚焦字段做像素测量，环到边的间隙沿角恒定。
 
 限制：这是 Chromium 渲染器的简化实现；未来若有真正的平行偏移实现，squircle 环会重新
 贴合，但目前 CSS 无法强制。非 Chromium 引擎忽略 `corner-shape`，本来就走 round 回退。

@@ -1,16 +1,17 @@
 use crate::convex_client::LoroStreamsAuthToken;
-use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult};
+use lody_core::{EngineRooms, WorkspaceRooms, WorkspaceToken, WorkspaceTokens};
+use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId};
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const CLOUD_SYNC_TOKEN_REFRESH_LEAD_MS: u64 = 60_000;
 pub const STREAM_BACKOFF_BASE_MS: u64 = 500;
@@ -108,24 +109,8 @@ impl WorkspaceStreamMode {
     }
 }
 
-/// Streams target identity for `lody-ec` LSCE v2 payload protection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum E2eeStreamsTarget {
-    Meta,
-    Doc { doc_id: String },
-    Flock { flock_doc_id: String },
-    Roost { session_id: String },
-}
-
-/// LSCE v2 payload frame kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum E2eeStreamsPayloadKind {
-    UpdateBatch,
-    Snapshot,
-}
-
 /// Coordinates E2EE bucket routing, `e2eeContent:contentStreamsToken` minting, and mount-state pull/write gating
-/// for [`crate::cloud_bridge::CloudSyncBridge`] and [`crate::roost_transport::RoostTransportCoordinator`].
+/// for [`crate::cloud_bridge::CloudSyncBridge`] and [`crate::roost_watchers::RoostWatchers`].
 #[async_trait::async_trait]
 pub trait E2eeWorkspaceAccessProvider: Send + Sync {
     fn workspace_stream_mode(&self, workspace_id: &str) -> WorkspaceStreamMode;
@@ -135,40 +120,29 @@ pub trait E2eeWorkspaceAccessProvider: Send + Sync {
     /// `downgrade_blocked`, `revoked_wiping`, `Removed`, or `LocalDataIncompatible`.
     fn allows_remote_pulls(&self, workspace_id: &str) -> PortResult<bool>;
 
-    /// Returns `Ok(true)` only when outbound sealed writes are allowed (`Unlocked` with `!sealing_held`).
-    fn allows_remote_writes(&self, workspace_id: &str) -> PortResult<bool>;
+    /// Check the admitted machine before publishing its encrypted workspace presence.
+    async fn verify_machine_registration(
+        &self,
+        _workspace_id: &str,
+        _machine_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable(
+            "encrypted machine authorization unavailable",
+        ))
+    }
+
+    /// Monotonic timestamp (ms) of the last confirmed encrypted ledger/authority check for
+    /// `workspace_id`, if tracked by the provider. Used during a prolonged control-plane
+    /// outage to enforce the 24-hour encrypted authority limit.
+    fn last_authority_confirmed_monotonic_ms(&self, _workspace_id: &str) -> Option<u64> {
+        None
+    }
 
     /// Mints an E2EE `lody-ec` streams token via `e2eeContent:contentStreamsToken`.
     async fn fetch_e2ee_content_streams_token(
         &self,
         workspace_id: &str,
     ) -> PortResult<LoroStreamsAuthToken>;
-
-    /// Seals one or more plaintext CRDT/Roost items into an LSCE v2 `update_batch` envelope.
-    fn seal_streams_payload(
-        &self,
-        _workspace_id: &str,
-        _target: &E2eeStreamsTarget,
-        _items: &[Vec<u8>],
-    ) -> PortResult<Vec<u8>> {
-        Err(PortError::capability_unavailable(
-            "e2ee stream payload sealing is not configured",
-        ))
-    }
-
-    /// Opens an inbound LSCE v2 `lody-ec` envelope (refusing plaintext payloads fail-closed).
-    fn open_streams_payload(
-        &self,
-        _workspace_id: &str,
-        _target: &E2eeStreamsTarget,
-        _kind: E2eeStreamsPayloadKind,
-        _snapshot_offset: Option<&str>,
-        _wire: &[u8],
-    ) -> PortResult<Vec<Vec<u8>>> {
-        Err(PortError::capability_unavailable(
-            "e2ee stream payload opening is not configured",
-        ))
-    }
 
     /// Optional reactive watch notified whenever any workspace's mount state or pull gate changes.
     fn subscribe_state_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
@@ -178,6 +152,11 @@ pub trait E2eeWorkspaceAccessProvider: Send + Sync {
     /// Returns all currently unlocked E2EE workspace IDs so CloudCoordinator mounts their streams.
     fn list_unlocked_e2ee_workspace_ids(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Returns the currently admitted local device ID for an unlocked E2EE workspace, if any.
+    fn workspace_device_id(&self, _workspace_id: &str) -> Option<[u8; 32]> {
+        None
     }
 
     /// Returns true if an E2EE workspace has reached terminal `Removed` / wiped state.
@@ -306,7 +285,7 @@ impl AuthCell {
                 None,
             )));
         }
-        let issued_at = self.clock.now_epoch_ms().as_u64();
+        let issued_at = self.clock.now_server_epoch_ms().as_u64();
         let exp_ms = issued_at.saturating_add(fresh.expires_in_secs.saturating_mul(1_000));
         let next_token = SecretString::new(trimmed_token);
         let mut guard = self.inner.write();
@@ -378,7 +357,7 @@ impl AuthCell {
         refresher: &dyn WorkspaceTokenRefresher,
     ) -> PortResult<TokenSnapshot> {
         let snap = self.current()?;
-        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let now_ms = self.clock.now_server_epoch_ms().as_u64();
         if now_ms.saturating_add(CLOUD_SYNC_TOKEN_REFRESH_LEAD_MS) < snap.exp_ms {
             return Ok(snap);
         }
@@ -392,7 +371,7 @@ impl AuthCell {
 
         let _gate = self.refresh_gate.lock().await;
         let current = self.current()?;
-        let now_after = self.clock.now_epoch_ms().as_u64();
+        let now_after = self.clock.now_server_epoch_ms().as_u64();
         if (current.generation != snap.generation && now_after < current.exp_ms)
             || now_after.saturating_add(CLOUD_SYNC_TOKEN_REFRESH_LEAD_MS) < current.exp_ms
         {
@@ -654,16 +633,59 @@ impl StreamBackoff {
     }
 }
 
+/// Lets the engine use the same token, refresh and revocation rules as this link's own requests.
+struct LinkTokens {
+    auth: Arc<AuthCell>,
+    refresher: Weak<dyn WorkspaceTokenRefresher>,
+}
+
+#[async_trait::async_trait]
+impl WorkspaceTokens for LinkTokens {
+    async fn token(&self, replaces: Option<&str>) -> PortResult<WorkspaceToken> {
+        let refresher = self
+            .refresher
+            .upgrade()
+            .ok_or_else(|| PortError::new(PortErrorKind::Unavailable, "cloud sync stopped"))?;
+        let mut snap = self
+            .auth
+            .current_or_proactive_refresh(refresher.as_ref())
+            .await?;
+        // Checked after the refresh: the engine also replaces tokens that merely expire soon,
+        // and counting those as refused would revoke the workspace.
+        if replaces == Some(snap.token.expose_secret()) {
+            snap = self
+                .auth
+                .on_gateway_unauthorized(
+                    snap.generation,
+                    "workspace sync token refused",
+                    refresher.as_ref(),
+                )
+                .await?;
+        }
+        let now_ms = self.auth.clock.now_server_epoch_ms().as_u64();
+        Ok(WorkspaceToken {
+            token: Zeroizing::new(snap.token.expose_secret().to_string()),
+            gateway_base_url: snap.gateway_base_url,
+            expires_in_ms: snap.exp_ms.saturating_sub(now_ms),
+        })
+    }
+}
+
 static NEXT_WORKSPACE_LINK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Per-workspace cloud link owning one shared [`AuthCell`] and a child [`CancellationToken`]
-/// plus [`TaskTracker`] for all workspace background loops (CRDT, presence, monitor).
+/// plus [`TaskTracker`] for all workspace background loops (rooms, presence, monitor).
 pub struct WorkspaceCloudLink {
     pub workspace_id: String,
     pub link_id: u64,
     pub auth: Arc<AuthCell>,
     pub cancel: CancellationToken,
+    /// Open exactly as long as `cancel` is not cancelled.
+    pub rooms: Arc<dyn WorkspaceRooms>,
     tasks: TaskTracker,
+    // A queue marker covers one successful control-document pull on this link.
+    pub(crate) queue_bootstraps: RwLock<std::collections::BTreeMap<String, u64>>,
+    pub(crate) queue_pulls: tokio::sync::Semaphore,
 }
 
 impl WorkspaceCloudLink {
@@ -672,17 +694,35 @@ impl WorkspaceCloudLink {
         initial: TokenSnapshot,
         clock: Arc<dyn ClockPort>,
         parent_cancel: &CancellationToken,
+        engine: &dyn EngineRooms,
+        refresher: Weak<dyn WorkspaceTokenRefresher>,
     ) -> Arc<Self> {
         let ws = workspace_id.into();
         let link_id = NEXT_WORKSPACE_LINK_ID.fetch_add(1, Ordering::Relaxed);
         let cancel = parent_cancel.child_token();
         let auth = AuthCell::new(ws.clone(), initial, clock, cancel.clone());
+        let rooms = engine.open(
+            &WorkspaceId(ws.clone()),
+            Arc::new(LinkTokens {
+                auth: Arc::clone(&auth),
+                refresher,
+            }),
+        );
+        // Shutdown, a revoked login and daemon exit all cancel the link; each must end the sync.
+        let (ended, open_rooms) = (cancel.clone(), Arc::clone(&rooms));
+        drop(tokio::spawn(async move {
+            ended.cancelled().await;
+            open_rooms.close();
+        }));
         Arc::new(Self {
             workspace_id: ws,
             link_id,
             auth,
             cancel,
+            rooms,
             tasks: TaskTracker::new(),
+            queue_bootstraps: RwLock::default(),
+            queue_pulls: tokio::sync::Semaphore::new(4),
         })
     }
 
@@ -705,6 +745,21 @@ impl WorkspaceCloudLink {
         self.tasks.close();
         self.tasks.wait().await;
     }
+}
+
+/// For links whose tokens never need replacing.
+#[cfg(test)]
+pub(crate) fn no_refresher() -> Weak<dyn WorkspaceTokenRefresher> {
+    struct Never;
+    #[async_trait::async_trait]
+    impl WorkspaceTokenRefresher for Never {
+        async fn fetch_workspace_token(&self, _: &str) -> PortResult<LoroStreamsAuthToken> {
+            Err(PortError::capability_unavailable(
+                "no refresher in this test",
+            ))
+        }
+    }
+    Weak::<Never>::new()
 }
 
 #[cfg(test)]

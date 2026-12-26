@@ -40,7 +40,8 @@ import { CachedAvatarImg } from '@/components/cached-avatar-img';
 
 import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 import { summarizePrCiRuns, type PrCiRun } from '@/components/sessions/session-info-chips';
-import { GitHubOwnerIcon, type SidebarRowKind } from '@/components/sidebar-row-shared';
+import { RemoteRepoIcon, type SidebarRowKind } from '@/components/sidebar-row-shared';
+import type { SessionRepoIdentity } from '@/lib/session-repo';
 import { WorktreeIcon } from '@/components/icons/worktree-icon';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime, type RelativeTimeValue } from '@/lib/format-relative-time';
@@ -111,6 +112,13 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
     fontVariantNumeric: 'tabular-nums',
     color: colors.tertiaryLabel,
+  },
+  /** Belongs to the title: closer to it than the card's own rhythm. */
+  note: {
+    marginBlockStart: `calc(-1 * ${space[2]})`,
+    fontSize: text.footnoteSize,
+    lineHeight: '18px',
+    color: colors.secondaryLabel,
   },
   /**
    * The facts, one kind per row, each behind a 14px mark in one column so a
@@ -363,10 +371,13 @@ export type SessionInfoCardProps = {
   author?: { name?: string | null; image?: string | null } | null;
   /** Optional session title shown as the card header. */
   title?: string;
+  /** One quiet line under the title, for what the row itself cannot say. */
+  note?: string;
   isWorktree?: boolean;
   latestMessageAt: RelativeTimeValue;
   now: Date;
-  repoFullName?: string | null;
+  /** Remote repository identity (path + host), including local projects linked to a remote. */
+  repo?: SessionRepoIdentity | null;
   /** Local project folder name (shown as "Folder" for local-project sessions). */
   folderName?: string | null;
   /** Name of the machine the session runs on. */
@@ -410,10 +421,11 @@ export function SessionInfoCard({
   kind,
   author,
   title,
+  note,
   isWorktree,
   latestMessageAt,
   now,
-  repoFullName,
+  repo,
   folderName,
   machineName,
   historyBackend,
@@ -459,20 +471,25 @@ export function SessionInfoCard({
   const BranchIcon = isWorktree ? WorktreeIcon : GitBranch;
   const glyph = stylex.props(styles.glyph);
 
+  const repoFullName = repo?.fullName.trim() || null;
+
   // Where the work lives, then on which branch, then whose it is and on which
   // machine, then its history backend, then who may open it.
   const rows: { key: string; mark: ReactNode; label: string; value: ReactNode }[] = [];
   if (repoFullName || folderName) {
     rows.push({
       key: 'place',
-      mark: repoFullName ? (
-        <GitHubOwnerIcon
-          repoFullName={repoFullName}
-          className={stylex.props(styles.avatar).className}
-        />
-      ) : (
-        <Folder {...glyph} aria-hidden="true" />
-      ),
+      mark:
+        repo && repoFullName ? (
+          <RemoteRepoIcon
+            repoFullName={repoFullName}
+            provider={repo.provider}
+            className={glyph.className}
+            avatarClassName={stylex.props(styles.avatar).className}
+          />
+        ) : (
+          <Folder {...glyph} aria-hidden="true" />
+        ),
       label: repoFullName
         ? t('sessions.infoCard.repository', 'Repository')
         : t('sessions.infoCard.folder', 'Folder'),
@@ -601,6 +618,7 @@ export function SessionInfoCard({
         ) : null}
         <span {...stylex.props(styles.time)}>{relative}</span>
       </div>
+      {note ? <div {...stylex.props(styles.note)}>{note}</div> : null}
 
       {rows.length > 0 ? (
         <div {...stylex.props(styles.facts)}>

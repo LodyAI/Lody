@@ -1,7 +1,11 @@
 import * as recoveryHistory from './e2ee-recovery-history.mts'
 import * as identityStorage from '@lody/shared/node/e2ee-identity'
 
-import { E2eeDeviceRevokedError, E2eeMemberRemovedError } from './e2ee-cloud-errors.mts'
+import {
+  E2eeDeviceRevokedError,
+  E2eeMemberRemovedError,
+  E2eeStreamGcError
+} from './e2ee-cloud-errors.mts'
 
 import { KEY_DELIVERY_READER } from './e2ee-key-delivery.mts'
 
@@ -229,7 +233,7 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
                     ? memberJoining
                     : id === '../../services/e2ee-cloud-errors.mjs' ||
                         id === './e2ee-cloud-errors.mjs'
-                      ? { E2eeMemberRemovedError, E2eeDeviceRevokedError }
+                      ? { E2eeMemberRemovedError, E2eeDeviceRevokedError, E2eeStreamGcError }
                       : id === '../../services/e2ee-personal-pairing.mjs'
                         ? { PersonalPairingOfferSchema }
                         : id === '../../services/e2ee-account-pairing-host.mjs'
@@ -294,7 +298,9 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
                                                     )
                                                   : id === '../../services/e2ee-open-key-round.mjs'
                                                     ? { makeDesktopOpenKeyRound }
-                                                    : requireFromSource(id)
+                                                    : id === '../../app-language'
+                                                      ? { translateAppText: (key) => key }
+                                                      : requireFromSource(id)
   })
   return exports
 }
@@ -344,7 +350,8 @@ async function account(options = {}) {
       },
       '../ipc/ipc-service-deps': {
         getIpcServiceDeps: () => ({
-          authService: auth
+          authService: auth,
+          ...(options.appServerRuntime ? { appServerRuntime: options.appServerRuntime } : {})
         })
       },
       ...(options.nativeWorkspaces
@@ -468,6 +475,19 @@ async function personalJoinFixture(t) {
         : relay.deviceRevoked
           ? Effect.fail(new E2eeDeviceRevokedError())
           : Effect.fail(new Error('e2ee_device_revoked')),
+    contentStreamGcToken: (args) => {
+      relay.lastGcTokenArgs = args
+      if (relay.memberRemoved) return Effect.fail(new E2eeMemberRemovedError())
+      if (relay.deviceRevoked) return Effect.fail(new E2eeDeviceRevokedError())
+      if (relay.gcTokenError) return Effect.fail(relay.gcTokenError)
+      return Effect.succeed({
+        token: 'gc-jwt',
+        bucketId: 'lody-ec',
+        gatewayBaseUrl: 'https://streams.example.test',
+        expiresIn: 300,
+        expiresAt: 300_000
+      })
+    },
     memberCreateInvitation: () => Effect.fail(new E2eeMemberRemovedError()),
     memberPending: () => Effect.fail(new E2eeMemberRemovedError()),
     memberRead: () => Effect.fail(new E2eeMemberRemovedError()),
@@ -1603,7 +1623,7 @@ async function twoDeviceMemberJoin(
   const memberCloudFor = (accountId, mailboxPort) => ({
     accountId,
     client: {
-      memberSubmit: ({ token, keyPackageHex }) =>
+      memberSubmit: ({ token, keyPackageHex, requestMac }) =>
         relayed('member', 'memberSubmit', () => {
           const proof = memberJoining.decodeMemberKeyPackage(keyPackageHex)
           const requestId = hexOf(proof.request.requestId.toBytes())
@@ -1617,7 +1637,8 @@ async function twoDeviceMemberJoin(
             source: 'email',
             state: 'pending',
             expiresAt: 9_000_000_000_000,
-            offer: offers.get(token)
+            offer: offers.get(token),
+            ...(requestMac === undefined ? {} : { requestMac })
           }
           requests.set(requestId, request)
           return { ...request }
@@ -1930,7 +1951,12 @@ async function rotatedTeam(t, latency, { beforeRotate } = {}) {
   await f.approver.open('team')
   const joined = async (joiner, submitted, accountId) => {
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
+    await f.approver.approveMemberJoin(
+      'team',
+      submitted.requestId,
+      'explicit',
+      submitted.keyPackageHex
+    )
     await f.approver.keyDeliveryIdle('acc1', 'team')
     let claimed = await joiner.claimMemberJoin('team', submitted.requestId)
     for (let attempt = 0; !claimed.ready && attempt < 3; attempt++)

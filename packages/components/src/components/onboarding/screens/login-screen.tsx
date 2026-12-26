@@ -14,6 +14,7 @@ import {
   electronLoginErrorDetailAtom,
   electronLoginPhaseAtom,
 } from '@/atoms';
+import { signInRequestStore } from '@/lib/app-composition';
 import { OnboardingBackButton, OnboardingShell } from '../onboarding-shell';
 import { useOnboardingAnalytics } from '../onboarding-analytics';
 import { onboardingSurface as surface } from './surface';
@@ -55,7 +56,16 @@ type ElectronBrowserSignInClient = {
 /** Bounds the session-loading lock so a hung check cannot freeze the screen. */
 const SESSION_CHECK_STALE_MS = 10_000;
 
-export function LoginScreen({ onBack, onNext }: { onBack: () => void; onNext: () => void }) {
+export function LoginScreen({
+  onBack,
+  onNext,
+  onUseLocally,
+}: {
+  onBack: () => void;
+  onNext: () => void;
+  /** Continues without an account, where the app has local workspaces. */
+  onUseLocally?: () => void;
+}) {
   const { t } = useTranslation();
   const { authClient } = useRouter().options.context;
   const session = usePlatformSession();
@@ -181,6 +191,14 @@ export function LoginScreen({ onBack, onNext }: { onBack: () => void; onNext: ()
       });
   }, [analytics, authClient]);
 
+  // The choice screen before this one already asked; do not ask again.
+  useEffect(() => {
+    if (locked || session.status === 'authenticated') return;
+    if (signInRequestStore.get() !== 'requested') return;
+    signInRequestStore.set('started');
+    handleSignIn();
+  }, [handleSignIn, locked, session.status]);
+
   return (
     <OnboardingShell
       stepKey="login"
@@ -191,13 +209,20 @@ export function LoginScreen({ onBack, onNext }: { onBack: () => void; onNext: ()
       )}
       secondaryAction={<OnboardingBackButton onClick={onBack} disabled={locked} />}
       primaryAction={
-        <Button size="large" onClick={handleSignIn} disabled={locked}>
-          {locked ? <Spinner size="small" /> : <LogIn {...stylex.props(surface.icon16)} />}
-          {showBrowserWaiting
-            ? t('onboarding.login.openBrowserAgain', 'Open browser again')
-            : t('onboarding.login.openBrowser', 'Continue in browser')}
-          {!locked ? <ExternalLink {...stylex.props(surface.icon16)} /> : null}
-        </Button>
+        <>
+          {onUseLocally ? (
+            <Button size="large" variant="ghost" onClick={onUseLocally} disabled={isExchanging}>
+              {t('onboarding.start.useLocally')}
+            </Button>
+          ) : null}
+          <Button size="large" onClick={handleSignIn} disabled={locked}>
+            {locked ? <Spinner size="small" /> : <LogIn {...stylex.props(surface.icon16)} />}
+            {showBrowserWaiting
+              ? t('onboarding.login.openBrowserAgain', 'Open browser again')
+              : t('onboarding.login.openBrowser', 'Continue in browser')}
+            {!locked ? <ExternalLink {...stylex.props(surface.icon16)} /> : null}
+          </Button>
+        </>
       }
     >
       <div {...stylex.props(surface.card, styles.panel)}>

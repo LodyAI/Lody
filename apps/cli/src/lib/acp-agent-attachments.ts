@@ -16,12 +16,17 @@ import type {
   WorkspaceId,
 } from '@lody/shared';
 import {
+  inspectSessionImageBytes,
   isTextPreviewable,
+  parseAllowedSessionImageMimeType,
   SESSION_FILE_MAX_SIZE_BYTES,
   SESSION_FILE_PREVIEW_SNIFF_BYTES,
-  SESSION_IMAGE_ALLOWED_MIME_TYPES,
+  SESSION_IMAGE_CANONICAL_EXTENSION_BY_MIME,
   SESSION_IMAGE_MAX_SIZE_BYTES,
+  SESSION_IMAGE_MIME_TYPE_BY_EXTENSION,
+  type AllowedSessionImageMimeType,
 } from '@lody/shared';
+import type { UploadableImageFile } from './session-attachment-transfer';
 import { v4 as uuidV4 } from 'uuid';
 
 import { formatErrorMessage } from '@/utils/format-error';
@@ -30,14 +35,6 @@ import { sanitizeAttachmentFileName } from '@/lib/session-file-attachments';
 
 type UploadedACPAgentSessionImage = NonNullable<SessionImageUploadResponse['images']>[number];
 type UploadedACPAgentSessionFile = SessionFilePayload & { downloadUrl: string };
-
-export type ACPAgentUploadableImageFile = {
-  absolutePath: string;
-  fileName: string;
-  mimeType: string;
-  sizeBytes: number;
-  bytes: Buffer;
-};
 
 export type ACPAgentValidatedUploadFile = {
   absolutePath: string;
@@ -55,11 +52,11 @@ type MaterializeACPAgentRichContentOptions = {
   logger: Pick<Logger, 'debug' | 'warn'>;
   resolveSessionFileRoots?: (sessionId: SessionId) => Promise<readonly SessionFileRoot[]>;
   resolveSessionWorkspaceRoot: (sessionId: SessionId) => string | null;
-  validateSessionImageUploadPath: (filePath: string) => Promise<ACPAgentUploadableImageFile>;
+  validateSessionImageUploadPath: (filePath: string) => Promise<UploadableImageFile>;
   uploadSessionImageFile: (args: {
     workspaceId: WorkspaceId;
     sessionId: SessionId;
-    file: ACPAgentUploadableImageFile;
+    file: UploadableImageFile;
   }) => Promise<UploadedACPAgentSessionImage>;
   validateSessionFileUploadPath: (
     filePath: string,
@@ -73,24 +70,6 @@ type MaterializeACPAgentRichContentOptions = {
 };
 
 const DEFAULT_ACP_FILE_MIME_TYPE = 'application/octet-stream';
-
-const SESSION_IMAGE_MIME_TYPE_BY_EXTENSION: Record<
-  string,
-  (typeof SESSION_IMAGE_ALLOWED_MIME_TYPES)[number]
-> = {
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  webp: 'image/webp',
-  gif: 'image/gif',
-};
-
-const SESSION_IMAGE_EXTENSION_BY_MIME_TYPE: Record<string, string> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
-};
 
 const ACP_FALLBACK_EXTENSION_BY_MIME_TYPE: Record<string, string> = {
   'text/plain': 'txt',
@@ -123,11 +102,21 @@ const normalizeACPMimeType = (mimeType: string | null | undefined): string => {
 
 const isSupportedSessionImageMimeType = (
   mimeType: string
-): mimeType is (typeof SESSION_IMAGE_ALLOWED_MIME_TYPES)[number] =>
-  (SESSION_IMAGE_ALLOWED_MIME_TYPES as readonly string[]).includes(mimeType);
+): mimeType is AllowedSessionImageMimeType => parseAllowedSessionImageMimeType(mimeType) !== null;
 
-const shouldUploadACPBytesAsImage = (mimeType: string, sizeBytes: number): boolean =>
-  isSupportedSessionImageMimeType(mimeType) && sizeBytes <= SESSION_IMAGE_MAX_SIZE_BYTES;
+const classifyACPImageBytes = (
+  bytes: Buffer,
+  declaredMime: string
+): AllowedSessionImageMimeType | null => {
+  const inspection = inspectSessionImageBytes(bytes);
+  if (inspection.kind === 'non-image' || inspection.kind === 'unsupported-image') {
+    return null;
+  }
+  if (inspection.kind === 'allowed') {
+    return inspection.mimeType;
+  }
+  return parseAllowedSessionImageMimeType(declaredMime);
+};
 
 const getACPFileNameFromUri = (uri: string | null | undefined): string | null => {
   const trimmed = uri?.trim();
@@ -165,9 +154,10 @@ const buildACPContentFileName = (args: {
   mimeType?: string | null;
 }): string => {
   const mimeType = normalizeACPMimeType(args.mimeType);
+  const allowedMime = parseAllowedSessionImageMimeType(mimeType);
   const fallbackExtension =
     ACP_FALLBACK_EXTENSION_BY_MIME_TYPE[mimeType] ??
-    SESSION_IMAGE_EXTENSION_BY_MIME_TYPE[mimeType] ??
+    (allowedMime ? SESSION_IMAGE_CANONICAL_EXTENSION_BY_MIME[allowedMime] : null) ??
     null;
   const rawName = args.preferredName?.trim() || getACPFileNameFromUri(args.uri);
   const safeName = sanitizeAttachmentFileName(rawName || args.fallbackStem);
@@ -213,14 +203,10 @@ const uploadACPBytesAsSessionImage = async (
   options: MaterializeACPAgentRichContentOptions,
   args: {
     fileName: string;
-    mimeType: string;
+    mimeType: AllowedSessionImageMimeType;
     bytes: Buffer;
   }
 ): Promise<UploadedACPAgentSessionImage> => {
-  const mimeType = normalizeACPMimeType(args.mimeType);
-  if (!isSupportedSessionImageMimeType(mimeType)) {
-    throw new Error(`Unsupported image MIME type: ${mimeType}`);
-  }
   if (args.bytes.byteLength <= 0) {
     throw new Error('Image is empty');
   }
@@ -236,7 +222,7 @@ const uploadACPBytesAsSessionImage = async (
     file: {
       absolutePath: '',
       fileName: args.fileName,
-      mimeType,
+      mimeType: args.mimeType,
       sizeBytes: args.bytes.byteLength,
       bytes: args.bytes,
     },
@@ -311,18 +297,20 @@ const materializeACPImageContent = async (
   options: MaterializeACPAgentRichContentOptions,
   content: Extract<ContentBlock, { type: 'image' }>
 ): Promise<MessageContent[]> => {
-  const mimeType = normalizeACPMimeType(content.mimeType);
   const bytes = decodeACPBase64Data(content.data, 'ACP image');
+  const declaredMime = normalizeACPMimeType(content.mimeType);
+  const imageMime = classifyACPImageBytes(bytes, declaredMime);
+  const mimeType = imageMime ?? declaredMime;
   const fileName = buildACPContentFileName({
     uri: content.uri,
     fallbackStem: `agent-image-${uuidV4()}`,
     mimeType,
   });
 
-  if (shouldUploadACPBytesAsImage(mimeType, bytes.byteLength)) {
+  if (imageMime && bytes.byteLength <= SESSION_IMAGE_MAX_SIZE_BYTES) {
     const uploaded = await uploadACPBytesAsSessionImage(options, {
       fileName,
-      mimeType,
+      mimeType: imageMime,
       bytes,
     });
     return [toImageGroupContent(uploaded)];
@@ -461,18 +449,20 @@ const materializeACPEmbeddedResourceContent = async (
     return [toFileMessageContent(uploaded)];
   }
 
-  const mimeType = normalizeACPMimeType(resource.mimeType);
+  const declaredMime = normalizeACPMimeType(resource.mimeType);
   const bytes = decodeACPBase64Data(resource.blob, 'ACP resource');
+  const imageMime = classifyACPImageBytes(bytes, declaredMime);
+  const mimeType = imageMime ?? declaredMime;
   const fileName = buildACPContentFileName({
     uri: resource.uri,
     fallbackStem: `agent-resource-${uuidV4()}`,
     mimeType,
   });
 
-  if (shouldUploadACPBytesAsImage(mimeType, bytes.byteLength)) {
+  if (imageMime && bytes.byteLength <= SESSION_IMAGE_MAX_SIZE_BYTES) {
     const uploaded = await uploadACPBytesAsSessionImage(options, {
       fileName,
-      mimeType,
+      mimeType: imageMime,
       bytes,
     });
     return [toImageGroupContent(uploaded)];

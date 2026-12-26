@@ -33,7 +33,9 @@ export const sidebarNavItemsAtom = atom<SidebarNavItem[]>([]);
  */
 export type SidebarNavCallbacks = {
   onNavigateToSession: (sessionId: string) => void;
-  onNavigateToNewSession: (repoFullName?: string) => void;
+  onNavigateToNewSession: (
+    target?: import('@/lib/session-repo').SessionRepoNavigationTarget
+  ) => void;
   onToggleRepoCollapsed: (repoFullName: string) => void;
   onToggleChatsCollapsed: () => void;
   onToggleLocalProjectCollapsed?: (machineId: string, localProjectId: string) => void;

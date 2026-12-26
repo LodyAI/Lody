@@ -7,8 +7,9 @@ use lody_app_protocol::{
     ClientStatusDto, DaemonStartParams, DaemonStatusResult, DaemonStopParams, DaemonStopResult,
     E2eeStateDto, FileResolveLocalParams, FileResolveLocalResult, HostAuthTokenParams,
     HostAuthTokenResult, HostKekUnwrapParams, HostKekUnwrapResult, HostKekWrapParams,
-    HostKekWrapResult, HostPasskeyAssertParams, HostPasskeyAssertResult, MachineRpcParams,
-    MachineRpcResult, McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
+    HostKekWrapResult, HostPasskeyAssertParams, HostPasskeyAssertResult,
+    HostRecoveryFileDialogParams, HostRecoveryFileDialogResult, MachineRpcParams, MachineRpcResult,
+    McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
     McpToolDescriptor, PreviewEndpointInfo, PreviewEndpointReportParams,
     PreviewEndpointReportResult, PreviewEndpointRevokeParams, PreviewEndpointRevokeResult,
     PreviewEndpointStatusParams, PreviewEndpointStatusResult, ProfileSwitchParams,
@@ -18,16 +19,17 @@ use lody_app_protocol::{
 use lody_client::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientHostBridge, ClientReply,
     ClientStartConfig, ClientStatus, E2eeState, ExternalDocBridgePort, KekCustodyPort,
-    LodyClientPort, PasskeyAssertionPort, SessionEvent,
+    LodyClientPort, PasskeyAssertionOutcome, PasskeyAssertionPort, PasskeyRegistrationOutcome,
+    RecoveryFileDialogPort, SessionEvent,
 };
 use lody_core::{
     BackendCapabilities, BackendNetworkPolicy, OFFICIAL_CLOUD_SERVER_ID, ServerId, ServerProfile,
     WellKnownDiscoveryDoc,
 };
 use lody_ports::{ClockPort, IdGeneratorPort, PortError, PortErrorKind, PortResult, WorkspaceId};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,16 +37,97 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
+struct SwappableRemoteMachineRpc {
+    inner: RwLock<Option<Arc<dyn lody_client::RemoteMachineRpcPort>>>,
+}
+
+impl SwappableRemoteMachineRpc {
+    fn new() -> Self {
+        Self {
+            inner: RwLock::new(None),
+        }
+    }
+
+    fn set(&self, rpc: Option<Arc<dyn lody_client::RemoteMachineRpcPort>>) {
+        *self.inner.write() = rpc;
+    }
+
+    fn is_configured(&self) -> bool {
+        self.inner.read().is_some()
+    }
+}
+
+#[async_trait]
+impl lody_client::RemoteMachineRpcPort for SwappableRemoteMachineRpc {
+    async fn send_feature_rpc(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &lody_ports::MachineId,
+        request_id: &str,
+        method: &str,
+        params: serde_json::Value,
+        e2ee_intent: Option<String>,
+    ) -> PortResult<lody_client::RemoteFeatureRpcReply> {
+        let rpc = self
+            .inner
+            .read()
+            .clone()
+            .ok_or_else(|| PortError::capability_unavailable("e2eeRemoteMachineRpc"))?;
+        rpc.send_feature_rpc(
+            workspace_id,
+            machine_id,
+            request_id,
+            method,
+            params,
+            e2ee_intent,
+        )
+        .await
+    }
+}
+
 /// Remote [`ClientHostBridge`], [`KekCustodyPort`], and [`PasskeyAssertionPort`]
 /// backed by reverse JSON-RPC requests to the active `DesktopHost` connection.
 pub struct RemoteDesktopHostBridge {
     coordinator: Arc<DesktopHostCoordinator>,
+    default_target_origin: RwLock<Option<String>>,
+    rpc_streams_http: RwLock<Option<Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>>>,
+    remote_machine_rpc: SwappableRemoteMachineRpc,
 }
 
 impl RemoteDesktopHostBridge {
     /// Constructs a host bridge routing custody/passkey/auth requests to `coordinator`.
     pub fn new(coordinator: Arc<DesktopHostCoordinator>) -> Self {
-        Self { coordinator }
+        Self {
+            coordinator,
+            default_target_origin: RwLock::new(None),
+            rpc_streams_http: RwLock::new(None),
+            remote_machine_rpc: SwappableRemoteMachineRpc::new(),
+        }
+    }
+
+    /// Attaches, replaces, or clears the profile-configured HTTP client for Durable Streams JSON RPCs.
+    pub fn set_rpc_streams_http(
+        &self,
+        http: Option<Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>>,
+    ) {
+        *self.rpc_streams_http.write() = http;
+    }
+
+    /// Attaches, replaces, or clears the remote machine RPC port backed by `StreamsRemoteMachineRpc`.
+    pub fn set_remote_machine_rpc(&self, rpc: Option<Arc<dyn lody_client::RemoteMachineRpcPort>>) {
+        self.remote_machine_rpc.set(rpc);
+    }
+
+    /// Sets the default canonical origin attached to `host/auth-token` requests that do not pass
+    /// an explicit `target_origin`.
+    pub fn with_default_target_origin(self, origin: Option<String>) -> Self {
+        *self.default_target_origin.write() = origin;
+        self
+    }
+
+    /// Updates the default target origin (e.g. after `profile/switch`).
+    pub fn set_default_target_origin(&self, origin: Option<String>) {
+        *self.default_target_origin.write() = origin;
     }
 
     /// Sends a direct `host/kek-wrap` reverse request to `DesktopHost`.
@@ -80,20 +163,55 @@ impl RemoteDesktopHostBridge {
     }
 
     /// Sends a direct `host/passkey-assert` reverse request to `DesktopHost`.
+    /// Interactive prompts (Touch ID, phone QR) wait without a fixed timeout;
+    /// non-interactive availability probes keep the default reverse-RPC timeout.
     pub async fn passkey_assert(
         &self,
         params: HostPasskeyAssertParams,
     ) -> PortResult<HostPasskeyAssertResult> {
+        let is_probe = params.mode.as_deref() == Some("available");
         let value = serde_json::to_value(params)
             .map_err(|e| PortError::new(PortErrorKind::InvalidInput, e.to_string()))?;
-        let res = self
-            .coordinator
-            .send_reverse_request(lody_app_protocol::METHOD_HOST_PASSKEY_ASSERT, value)
-            .await?;
+        let res = if is_probe {
+            self.coordinator
+                .send_reverse_request(lody_app_protocol::METHOD_HOST_PASSKEY_ASSERT, value)
+                .await?
+        } else {
+            self.coordinator
+                .send_reverse_request_with_timeout(
+                    lody_app_protocol::METHOD_HOST_PASSKEY_ASSERT,
+                    value,
+                    None,
+                )
+                .await?
+        };
         serde_json::from_value(res).map_err(|e| {
             PortError::new(
                 PortErrorKind::Internal,
                 format!("invalid host/passkey-assert response: {e}"),
+            )
+        })
+    }
+
+    /// Sends a direct `host/recovery-file-dialog` reverse request to `DesktopHost`.
+    pub async fn recovery_file_dialog(
+        &self,
+        params: HostRecoveryFileDialogParams,
+    ) -> PortResult<HostRecoveryFileDialogResult> {
+        let value = serde_json::to_value(params)
+            .map_err(|e| PortError::new(PortErrorKind::InvalidInput, e.to_string()))?;
+        let res = self
+            .coordinator
+            .send_reverse_request_with_timeout(
+                lody_app_protocol::METHOD_HOST_RECOVERY_FILE_DIALOG,
+                value,
+                None,
+            )
+            .await?;
+        serde_json::from_value(res).map_err(|e| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("invalid host/recovery-file-dialog response: {e}"),
             )
         })
     }
@@ -233,6 +351,7 @@ impl PasskeyAssertionPort for RemoteDesktopHostBridge {
                     .iter()
                     .map(|id| BASE64_STANDARD.encode(id))
                     .collect(),
+                ..Default::default()
             })
             .await?;
         BASE64_STANDARD
@@ -244,18 +363,269 @@ impl PasskeyAssertionPort for RemoteDesktopHostBridge {
                 )
             })
     }
+
+    async fn is_available(&self) -> PortResult<bool> {
+        let res = self
+            .passkey_assert(HostPasskeyAssertParams {
+                mode: Some("available".to_string()),
+                ..Default::default()
+            })
+            .await?;
+        Ok(res.available.unwrap_or(false))
+    }
+
+    async fn default_label(&self) -> PortResult<String> {
+        let res = self
+            .passkey_assert(HostPasskeyAssertParams {
+                mode: Some("available".to_string()),
+                ..Default::default()
+            })
+            .await?;
+        Ok(res
+            .default_label
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "This device".to_string()))
+    }
+
+    async fn register_vault_passkey(
+        &self,
+        rp_id: &str,
+        user_handle: &[u8],
+        user_name: &str,
+        prf_input: &[u8],
+        exclude_credential_ids: &[Vec<u8>],
+    ) -> PortResult<Option<PasskeyRegistrationOutcome>> {
+        let res = self
+            .passkey_assert(HostPasskeyAssertParams {
+                rp_id: rp_id.to_string(),
+                mode: Some("register".to_string()),
+                user_handle_b64: Some(BASE64_STANDARD.encode(user_handle)),
+                user_name: Some(user_name.to_string()),
+                prf_input_b64: Some(BASE64_STANDARD.encode(prf_input)),
+                exclude_credential_ids_b64: Some(
+                    exclude_credential_ids
+                        .iter()
+                        .map(|id| BASE64_STANDARD.encode(id))
+                        .collect(),
+                ),
+                ..Default::default()
+            })
+            .await?;
+        if res.cancelled == Some(true) {
+            return Ok(None);
+        }
+        let cred_b64 = res.credential_id_b64.ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Internal,
+                "missing credentialIdB64 in host/passkey-assert register response",
+            )
+        })?;
+        let credential_id = BASE64_STANDARD.decode(cred_b64.as_bytes()).map_err(|e| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("invalid credentialIdB64 in host/passkey-assert response: {e}"),
+            )
+        })?;
+        let prf_output = match res.prf_output_b64 {
+            Some(b64) => {
+                let raw = Zeroizing::new(BASE64_STANDARD.decode(b64.as_bytes()).map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        format!("invalid prfOutputB64 in host/passkey-assert response: {e}"),
+                    )
+                })?);
+                let arr: [u8; 32] = raw.as_slice().try_into().map_err(|_| {
+                    PortError::new(PortErrorKind::Internal, "prfOutputB64 must be 32 bytes")
+                })?;
+                Some(arr)
+            }
+            None => None,
+        };
+        Ok(Some(PasskeyRegistrationOutcome {
+            credential_id,
+            user_verified: res.user_verified.unwrap_or(true),
+            prf_enabled: res.prf_enabled.unwrap_or(false),
+            prf_output,
+            attestation_object: None,
+            client_data_json: None,
+        }))
+    }
+
+    async fn authenticate_vault_passkey(
+        &self,
+        rp_id: &str,
+        prf_input: &[u8],
+        allow_credential_ids: &[Vec<u8>],
+    ) -> PortResult<Option<PasskeyAssertionOutcome>> {
+        let res = self
+            .passkey_assert(HostPasskeyAssertParams {
+                rp_id: rp_id.to_string(),
+                mode: Some("authenticate".to_string()),
+                prf_input_b64: Some(BASE64_STANDARD.encode(prf_input)),
+                allow_credential_ids_b64: allow_credential_ids
+                    .iter()
+                    .map(|id| BASE64_STANDARD.encode(id))
+                    .collect(),
+                ..Default::default()
+            })
+            .await?;
+        if res.cancelled == Some(true) {
+            return Ok(None);
+        }
+        let cred_b64 = res.credential_id_b64.ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Internal,
+                "missing credentialIdB64 in host/passkey-assert authenticate response",
+            )
+        })?;
+        let credential_id = BASE64_STANDARD.decode(cred_b64.as_bytes()).map_err(|e| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("invalid credentialIdB64 in host/passkey-assert response: {e}"),
+            )
+        })?;
+        let user_handle = match res.user_handle_b64 {
+            Some(b64) if !b64.is_empty() => {
+                Some(BASE64_STANDARD.decode(b64.as_bytes()).map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        format!("invalid userHandleB64 in host/passkey-assert response: {e}"),
+                    )
+                })?)
+            }
+            _ => None,
+        };
+        let prf_output = match res.prf_output_b64 {
+            Some(b64) => {
+                let raw = Zeroizing::new(BASE64_STANDARD.decode(b64.as_bytes()).map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        format!("invalid prfOutputB64 in host/passkey-assert response: {e}"),
+                    )
+                })?);
+                let arr: [u8; 32] = raw.as_slice().try_into().map_err(|_| {
+                    PortError::new(PortErrorKind::Internal, "prfOutputB64 must be 32 bytes")
+                })?;
+                Some(arr)
+            }
+            None => None,
+        };
+        Ok(Some(PasskeyAssertionOutcome {
+            credential_id,
+            user_handle,
+            user_verified: res.user_verified.unwrap_or(false),
+            prf_enabled: res.prf_enabled.unwrap_or(prf_output.is_some()),
+            prf_output,
+            authenticator_data: None,
+            client_data_json: None,
+            signature: None,
+        }))
+    }
+}
+
+#[async_trait]
+impl RecoveryFileDialogPort for RemoteDesktopHostBridge {
+    async fn choose_save_path(&self, default_path: &str) -> PortResult<Option<String>> {
+        let res = self
+            .recovery_file_dialog(HostRecoveryFileDialogParams {
+                mode: "save".to_string(),
+                default_path: Some(default_path.to_string()),
+            })
+            .await?;
+        if res.canceled {
+            return Ok(None);
+        }
+        Ok(res.file_path.filter(|p| !p.trim().is_empty()))
+    }
+
+    async fn choose_open_path(&self) -> PortResult<Option<String>> {
+        let res = self
+            .recovery_file_dialog(HostRecoveryFileDialogParams {
+                mode: "open".to_string(),
+                default_path: None,
+            })
+            .await?;
+        if res.canceled {
+            return Ok(None);
+        }
+        Ok(res.file_path.filter(|p| !p.trim().is_empty()))
+    }
 }
 
 #[async_trait]
 impl ClientHostBridge for RemoteDesktopHostBridge {
     async fn current_auth_token(&self, server_id: &ServerId) -> PortResult<Option<String>> {
+        let fallback_origin = self.default_target_origin.read().clone();
+        self.current_auth_token_for_origin(server_id, fallback_origin.as_deref())
+            .await
+    }
+
+    async fn current_auth_token_for_origin(
+        &self,
+        server_id: &ServerId,
+        target_origin: Option<&str>,
+    ) -> PortResult<Option<String>> {
+        let resolved_origin = target_origin
+            .map(str::to_string)
+            .or_else(|| self.default_target_origin.read().clone());
         let res = self
             .auth_token(HostAuthTokenParams {
                 server_id: server_id.as_str().to_string(),
                 force_refresh: false,
+                target_origin: resolved_origin,
+                credential_kind: None,
             })
             .await?;
         Ok(res.token)
+    }
+
+    async fn current_daemon_cli_credential(
+        &self,
+        server_id: &ServerId,
+        target_origin: &str,
+        force_refresh: bool,
+    ) -> PortResult<Option<(String, Option<String>)>> {
+        let res = self
+            .auth_token(HostAuthTokenParams {
+                server_id: server_id.as_str().to_string(),
+                force_refresh,
+                target_origin: Some(target_origin.to_string()),
+                credential_kind: Some("cli_api_key".to_string()),
+            })
+            .await?;
+        Ok(res
+            .token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .map(|token| (token, res.user_id)))
+    }
+
+    async fn current_account_identity(
+        &self,
+        server_id: &ServerId,
+        target_origin: Option<&str>,
+    ) -> PortResult<Option<String>> {
+        let resolved_origin = target_origin
+            .map(str::to_string)
+            .or_else(|| self.default_target_origin.read().clone());
+        let res = self
+            .auth_token(HostAuthTokenParams {
+                server_id: server_id.as_str().to_string(),
+                force_refresh: false,
+                target_origin: resolved_origin,
+                credential_kind: None,
+            })
+            .await?;
+        // Only reuse the client when DesktopHost confirms a verified userId;
+        // an unverified fallback token (no userId) must fail closed.
+        if let Some(uid) = res
+            .user_id
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+        {
+            return Ok(Some(format!("user:{uid}")));
+        }
+        Ok(None)
     }
 
     fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
@@ -264,6 +634,20 @@ impl ClientHostBridge for RemoteDesktopHostBridge {
 
     fn passkey(&self) -> Option<&dyn PasskeyAssertionPort> {
         Some(self)
+    }
+
+    fn recovery_file_dialog(&self) -> Option<&dyn RecoveryFileDialogPort> {
+        Some(self)
+    }
+
+    fn rpc_streams_http(&self) -> Option<Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>> {
+        self.rpc_streams_http.read().clone()
+    }
+
+    fn remote_machine_rpc(&self) -> Option<&dyn lody_client::RemoteMachineRpcPort> {
+        self.remote_machine_rpc
+            .is_configured()
+            .then_some(&self.remote_machine_rpc as &dyn lody_client::RemoteMachineRpcPort)
     }
 }
 
@@ -395,6 +779,7 @@ pub struct StubLodyClientPort {
     events_tx: broadcast::Sender<ClientEvent>,
     seq: AtomicU64,
     active_workspace: Mutex<Option<WorkspaceId>>,
+    attached_workspaces: Mutex<BTreeSet<WorkspaceId>>,
     started: Mutex<bool>,
 }
 
@@ -408,6 +793,7 @@ impl StubLodyClientPort {
             events_tx,
             seq: AtomicU64::new(1),
             active_workspace: Mutex::new(None),
+            attached_workspaces: Mutex::new(BTreeSet::new()),
             started: Mutex::new(false),
         }
     }
@@ -436,6 +822,12 @@ impl LodyClientPort for StubLodyClientPort {
     async fn start(&self, config: ClientStartConfig) -> PortResult<()> {
         *self.started.lock() = true;
         *self.active_workspace.lock() = config.initial_workspace_id.clone();
+        let mut attached = self.attached_workspaces.lock();
+        attached.clear();
+        if let Some(ws) = &config.initial_workspace_id {
+            attached.insert(ws.clone());
+        }
+        drop(attached);
         self.push_event(ClientEventKind::Status(ClientStatus::Ready {
             active_workspace: config.initial_workspace_id,
         }));
@@ -444,6 +836,9 @@ impl LodyClientPort for StubLodyClientPort {
 
     async fn set_active(&self, workspace_id: Option<WorkspaceId>) -> PortResult<()> {
         *self.active_workspace.lock() = workspace_id.clone();
+        if let Some(ws) = &workspace_id {
+            self.attached_workspaces.lock().insert(ws.clone());
+        }
         self.push_event(ClientEventKind::Status(ClientStatus::Ready {
             active_workspace: workspace_id,
         }));
@@ -452,6 +847,7 @@ impl LodyClientPort for StubLodyClientPort {
 
     async fn stop(&self) -> PortResult<()> {
         *self.started.lock() = false;
+        self.attached_workspaces.lock().clear();
         self.push_event(ClientEventKind::Status(ClientStatus::Stopped));
         Ok(())
     }
@@ -467,12 +863,31 @@ impl LodyClientPort for StubLodyClientPort {
                 action,
                 workspace_id,
                 ..
-            } => json!({
-                "domain": "workspace",
-                "action": action,
-                "workspaceId": workspace_id,
-                "activeWorkspace": *self.active_workspace.lock(),
-            }),
+            } => {
+                let mut attached_set = self.attached_workspaces.lock();
+                if action == "attach"
+                    && let Some(ws) = &workspace_id
+                {
+                    attached_set.insert(ws.clone());
+                } else if (action == "detach" || action == "close")
+                    && let Some(ws) = &workspace_id
+                {
+                    attached_set.remove(ws);
+                }
+                let is_attached = workspace_id
+                    .as_ref()
+                    .is_some_and(|ws| attached_set.contains(ws));
+                let attached_list: Vec<WorkspaceId> = attached_set.iter().cloned().collect();
+                drop(attached_set);
+                json!({
+                    "domain": "workspace",
+                    "action": action,
+                    "workspaceId": workspace_id,
+                    "attached": is_attached,
+                    "attachedWorkspaces": attached_list,
+                    "activeWorkspace": *self.active_workspace.lock(),
+                })
+            }
             ClientCommand::Session {
                 action,
                 workspace_id,
@@ -596,15 +1011,25 @@ pub trait HostControlPort: Send + Sync {
 pub struct DefaultHostControlPort {
     base_data_dir: PathBuf,
     client_port: Arc<dyn LodyClientPort>,
+    host_bridge: Option<Arc<dyn ClientHostBridge>>,
+    default_network: BackendNetworkPolicy,
     state: Mutex<HostControlState>,
     transition_lock: tokio::sync::Mutex<()>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActiveAccountKey {
+    Local,
+    Known(String),
 }
 
 struct HostControlState {
     profile: Option<ServerProfile>,
     running: bool,
+    read_only_offline: bool,
     active_server_id: String,
     active_workspace_id: Option<WorkspaceId>,
+    active_account_key: Option<ActiveAccountKey>,
 }
 
 impl DefaultHostControlPort {
@@ -613,11 +1038,15 @@ impl DefaultHostControlPort {
         Self {
             base_data_dir,
             client_port,
+            host_bridge: None,
+            default_network: BackendNetworkPolicy::default(),
             state: Mutex::new(HostControlState {
                 profile: None,
                 running: false,
+                read_only_offline: false,
                 active_server_id: OFFICIAL_CLOUD_SERVER_ID.to_string(),
                 active_workspace_id: None,
+                active_account_key: None,
             }),
             transition_lock: tokio::sync::Mutex::new(()),
         }
@@ -632,12 +1061,42 @@ impl DefaultHostControlPort {
         self
     }
 
+    pub(crate) fn with_host_bridge(
+        mut self,
+        host_bridge: Option<Arc<dyn ClientHostBridge>>,
+    ) -> Self {
+        self.host_bridge = host_bridge;
+        self
+    }
+
+    pub(crate) fn with_network_policy(mut self, network: BackendNetworkPolicy) -> Self {
+        self.default_network = network;
+        self
+    }
+
+    async fn resolve_account_key(&self, profile: &ServerProfile) -> Option<ActiveAccountKey> {
+        if !profile.supports(lody_ports::PlatformCapability::CloudSync) {
+            return Some(ActiveAccountKey::Local);
+        }
+        let Some(bridge) = &self.host_bridge else {
+            return Some(ActiveAccountKey::Local);
+        };
+        let target_origin = profile.auth_target_origin();
+        match bridge
+            .current_account_identity(&profile.server_id, target_origin.as_deref())
+            .await
+        {
+            Ok(Some(id)) if !id.trim().is_empty() => Some(ActiveAccountKey::Known(id)),
+            Ok(_) | Err(_) => None,
+        }
+    }
+
     fn build_profile(&self, params: &ProfileSwitchParams) -> PortResult<ServerProfile> {
         if let (Some(origin), Some(raw_json)) = (&params.server_origin, &params.discovery_json) {
             return ServerProfile::from_discovery_json(
                 origin,
                 raw_json,
-                BackendNetworkPolicy::default(),
+                self.default_network.clone(),
             );
         }
         let server_id = ServerId::new(&params.server_id)?;
@@ -666,7 +1125,7 @@ impl DefaultHostControlPort {
             server_id,
             server_origin: origin,
             discovery,
-            network: BackendNetworkPolicy::default(),
+            network: self.default_network.clone(),
         })
     }
 }
@@ -679,6 +1138,7 @@ impl HostControlPort for DefaultHostControlPort {
         let scoped_dir = profile.scoped_data_dir(&self.base_data_dir);
         let server_id_str = profile.server_id.as_str().to_string();
         let initial_ws = params.initial_workspace_id.clone();
+        let current_account_key = self.resolve_account_key(&profile).await;
 
         self.client_port
             .start(ClientStartConfig {
@@ -692,9 +1152,11 @@ impl HostControlPort for DefaultHostControlPort {
         {
             let mut guard = self.state.lock();
             guard.running = true;
+            guard.read_only_offline = params.read_only_offline;
             guard.active_server_id = server_id_str.clone();
             guard.profile = Some(profile);
             guard.active_workspace_id = initial_ws.clone();
+            guard.active_account_key = current_account_key;
         }
 
         Ok(ProfileSwitchResult {
@@ -710,32 +1172,73 @@ impl HostControlPort for DefaultHostControlPort {
         epoch: u64,
     ) -> PortResult<DaemonStatusResult> {
         let _guard = self.transition_lock.lock().await;
-        let profile = match self.state.lock().profile.clone() {
-            Some(profile) => profile,
-            None => self.build_profile(&ProfileSwitchParams {
-                server_id: OFFICIAL_CLOUD_SERVER_ID.to_string(),
-                server_origin: None,
-                discovery_json: None,
-                initial_workspace_id: params.workspace_id.clone(),
-                read_only_offline: params.read_only_offline,
-            })?,
+        let profile = {
+            let guard = self.state.lock();
+            match guard.profile.clone() {
+                Some(profile) => profile,
+                None => self.build_profile(&ProfileSwitchParams {
+                    server_id: OFFICIAL_CLOUD_SERVER_ID.to_string(),
+                    server_origin: None,
+                    discovery_json: None,
+                    initial_workspace_id: params.workspace_id.clone(),
+                    read_only_offline: params.read_only_offline,
+                })?,
+            }
         };
-        self.client_port
-            .start(ClientStartConfig {
-                server_profile: profile,
-                base_data_dir: self.base_data_dir.clone(),
-                initial_workspace_id: params.workspace_id.clone(),
-                read_only_offline: params.read_only_offline,
-            })
-            .await?;
+        let current_account_key = if !profile.supports(lody_ports::PlatformCapability::CloudSync) {
+            Some(ActiveAccountKey::Local)
+        } else if let Some(raw_account_id) = params.account_id.as_deref() {
+            let trimmed = raw_account_id.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(ActiveAccountKey::Known(format!("user:{trimmed}")))
+            }
+        } else {
+            self.resolve_account_key(&profile).await
+        };
+        let already_running_same_config = {
+            let guard = self.state.lock();
+            let same_account = matches!(
+                (&guard.active_account_key, &current_account_key),
+                (Some(prev), Some(curr)) if prev == curr
+            );
+            guard.running
+                && same_account
+                && guard.profile.as_ref() == Some(&profile)
+                && guard.read_only_offline == params.read_only_offline
+                && (params.workspace_id.is_none()
+                    || guard.active_workspace_id == params.workspace_id)
+        };
+        // Keep `daemon/start` idempotent when `lody-client` is already running with the same
+        // profile, account, and mode so same-account agent toggles never tear down open doc
+        // subscriptions via `doc_bridge.close_all()`.
+        if !already_running_same_config {
+            self.client_port
+                .start(ClientStartConfig {
+                    server_profile: profile.clone(),
+                    base_data_dir: self.base_data_dir.clone(),
+                    initial_workspace_id: params.workspace_id.clone(),
+                    read_only_offline: params.read_only_offline,
+                })
+                .await?;
+        }
 
-        let active_server_id = {
+        let (active_server_id, active_workspace_id) = {
             let mut guard = self.state.lock();
             guard.running = true;
-            if params.workspace_id.is_some() {
+            guard.read_only_offline = params.read_only_offline;
+            guard.active_account_key = current_account_key;
+            if guard.profile.is_none() {
+                guard.profile = Some(profile);
+            }
+            if !already_running_same_config || params.workspace_id.is_some() {
                 guard.active_workspace_id = params.workspace_id.clone();
             }
-            guard.active_server_id.clone()
+            (
+                guard.active_server_id.clone(),
+                guard.active_workspace_id.clone(),
+            )
         };
 
         Ok(DaemonStatusResult {
@@ -743,7 +1246,7 @@ impl HostControlPort for DefaultHostControlPort {
             state: "running".to_string(),
             connection_epoch: epoch,
             active_server_id: Some(active_server_id),
-            active_workspace_id: params.workspace_id,
+            active_workspace_id,
             pid: Some(std::process::id()),
             active_agent_turns: 0,
             server_version: crate::APP_SERVER_VERSION.to_string(),
@@ -754,7 +1257,12 @@ impl HostControlPort for DefaultHostControlPort {
     async fn stop_daemon(&self, _params: DaemonStopParams) -> PortResult<DaemonStopResult> {
         let _guard = self.transition_lock.lock().await;
         self.client_port.stop().await?;
-        self.state.lock().running = false;
+        {
+            let mut guard = self.state.lock();
+            guard.running = false;
+            guard.active_workspace_id = None;
+            guard.active_account_key = None;
+        }
         Ok(DaemonStopResult {
             stopped: true,
             message: Some("stopped".to_string()),
@@ -812,6 +1320,12 @@ pub trait AgentRunnerPort: Send + Sync {
         &self,
         params: PreviewEndpointRevokeParams,
     ) -> PortResult<PreviewEndpointRevokeResult>;
+    #[cfg(test)]
+    async fn resolve_active_runner_user_id_for_test(&self) -> PortResult<lody_ports::UserId> {
+        Err(PortError::capability_unavailable(
+            "resolve_active_runner_user_id_for_test",
+        ))
+    }
 }
 
 /// Default [`AgentRunnerPort`] stub validating loopback preview hosts, path traversal,

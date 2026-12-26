@@ -4,6 +4,7 @@ import { getLatestPullRequestInfo } from '@/components/sessions/session-list-row
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import { useRouter } from '@tanstack/react-router';
 import { toast } from '@/lib/toast';
 import {
@@ -47,6 +48,10 @@ import {
   isArchivedLocalProjectRestoreUnavailableError,
   useSessionActions,
 } from '@/hooks/use-session-actions';
+import {
+  isSessionDeleteDeniedError,
+  useCanPermanentlyDeleteSession,
+} from '@/hooks/use-session-delete-guard';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useOrganization } from '@/hooks/useOrganization';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
@@ -97,7 +102,7 @@ export type ArchivedSessionGroup = {
 type PrStatusMeta = {
   icon: PrStatusIcon;
   tone: PrDisplayStatus;
-  label: string;
+  label: (t: TFunction) => string;
 };
 
 const WIDE = '@media (min-width: 640px)';
@@ -495,7 +500,7 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     flexShrink: 0,
     width: '100%',
-    paddingTop: space[4],
+    paddingTop: { default: space[3], [WIDE]: space[1.5] },
     paddingInline: { default: space[4], [WIDE]: space[6] },
   },
   toolbar: {
@@ -587,27 +592,27 @@ const PR_STATUS_META: Record<PrDisplayStatus, PrStatusMeta> = {
   open: {
     icon: GitPullRequest,
     tone: 'open',
-    label: 'Open',
+    label: (t) => t('archive.prStatus.open', 'Open'),
   },
   merged: {
     icon: GitMerge,
     tone: 'merged',
-    label: 'Merged',
+    label: (t) => t('archive.prStatus.merged', 'Merged'),
   },
   closed: {
     icon: GitPullRequestClosed,
     tone: 'closed',
-    label: 'Closed',
+    label: (t) => t('archive.prStatus.closed', 'Closed'),
   },
   draft: {
     icon: GitPullRequestDraft,
     tone: 'draft',
-    label: 'Draft',
+    label: (t) => t('archive.prStatus.draft', 'Draft'),
   },
   queued: {
     icon: GitMergeQueueIcon,
     tone: 'queued',
-    label: 'Queued',
+    label: (t) => t('archive.prStatus.queued', 'Queued'),
   },
 };
 
@@ -670,6 +675,7 @@ function groupSessionsForArchive({
   groupMode,
   sortMode,
   flatLabel,
+  localProjectFallbackLabel,
 }: {
   sessions: SessionMeta[];
   localProjectLabelByKey: Map<
@@ -679,6 +685,7 @@ function groupSessionsForArchive({
   groupMode: ArchiveGroupMode;
   sortMode: ArchiveSortMode;
   flatLabel: string;
+  localProjectFallbackLabel: string;
 }): Omit<ArchivedSessionGroup, 'collapsed'>[] {
   if (groupMode === 'flat') {
     return [
@@ -730,8 +737,8 @@ function groupSessionsForArchive({
     result.push({
       key,
       kind: 'local',
-      label: localLabel?.path?.trim() || localLabel?.name || 'Local project',
-      local: localLabel ?? { name: 'Local project', available: false },
+      label: localLabel?.path?.trim() || localLabel?.name || localProjectFallbackLabel,
+      local: localLabel ?? { name: localProjectFallbackLabel, available: false },
       sessions: sortArchivedSessions(groupSessions, sortMode),
     });
   }
@@ -774,7 +781,8 @@ type ArchivedSessionItemViewModel = {
 
 function getArchivedSessionItemViewModel(
   session: SessionMeta,
-  now: Date
+  now: Date,
+  t: TFunction
 ): ArchivedSessionItemViewModel {
   const title = sessionTitle(session);
   const relativeTime = formatCompactRelativeTime(session.lastMessageAt, now);
@@ -788,10 +796,14 @@ function getArchivedSessionItemViewModel(
   const prNumber = latestPr.number;
   const prStatusMeta = prUrl ? PR_STATUS_META[prStatus] : null;
   const PrIcon = prStatusMeta?.icon ?? null;
+  const prStatusLabel = prStatusMeta ? prStatusMeta.label(t) : '';
   const prTooltipLabel = prNumber
-    ? `${prStatusMeta?.label} PR #${prNumber}`
-    : prStatusMeta?.label
-      ? `${prStatusMeta.label} PR`
+    ? t('archive.prTooltipNumbered', '{{status}} PR #{{number}}', {
+        status: prStatusLabel,
+        number: prNumber,
+      })
+    : prStatusLabel
+      ? t('archive.prTooltip', '{{status}} PR', { status: prStatusLabel })
       : '';
 
   return {
@@ -818,6 +830,7 @@ type ArchivedSessionItemBaseProps = {
   restoreAvailable: boolean;
   restoreUnavailableLabel: string;
   removedProjectLabel: string;
+  deleteAvailable: boolean;
   deleteLabel: string;
   isMultiSelectMode: boolean;
   isSelected: boolean;
@@ -848,6 +861,7 @@ function DesktopArchivedSessionItem({
   restoreLabel,
   restoreAvailable,
   restoreUnavailableLabel,
+  deleteAvailable,
   deleteLabel,
   isMultiSelectMode,
   isSelected,
@@ -857,6 +871,7 @@ function DesktopArchivedSessionItem({
   isFirstInGroup,
   isLastInGroup,
 }: DesktopArchivedSessionItemProps) {
+  const { t } = useTranslation();
   const {
     title,
     relativeTime,
@@ -867,7 +882,7 @@ function DesktopArchivedSessionItem({
     prStatusMeta,
     PrIcon,
     prTooltipLabel,
-  } = getArchivedSessionItemViewModel(session, now);
+  } = getArchivedSessionItemViewModel(session, now, t);
 
   const handleRowClick = useCallback(() => {
     if (isMultiSelectMode) {
@@ -900,7 +915,7 @@ function DesktopArchivedSessionItem({
             checked={isSelected}
             onCheckedChange={() => onToggleSelect(session.id)}
             onClick={(e) => e.stopPropagation()}
-            aria-label={`Select ${title}`}
+            aria-label={t('archive.selectSession', 'Select {{title}}', { title })}
           />
         </div>
       ) : (
@@ -909,7 +924,7 @@ function DesktopArchivedSessionItem({
             checked={false}
             onCheckedChange={() => onEnterMultiSelect(session.id)}
             onClick={(e) => e.stopPropagation()}
-            aria-label={`Select ${title}`}
+            aria-label={t('archive.selectSession', 'Select {{title}}', { title })}
           />
         </div>
       )}
@@ -1035,29 +1050,31 @@ function DesktopArchivedSessionItem({
           <Tooltip.Content side="top">{restoreText}</Tooltip.Content>
         </Tooltip.Root>
 
-        <Tooltip.Root>
-          <Tooltip.Trigger
-            delay={300}
-            render={
-              <Button
-                type="button"
-                variant="ghost"
-                size="mini"
-                icon
-                tone="destructive"
-                aria-label={deleteLabel}
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onDelete(session);
-                }}
-              >
-                <Trash2 {...stylex.props(styles.glyph)} />
-              </Button>
-            }
-          />
-          <Tooltip.Content side="top">{deleteLabel}</Tooltip.Content>
-        </Tooltip.Root>
+        {deleteAvailable ? (
+          <Tooltip.Root>
+            <Tooltip.Trigger
+              delay={300}
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="mini"
+                  icon
+                  tone="destructive"
+                  aria-label={deleteLabel}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onDelete(session);
+                  }}
+                >
+                  <Trash2 {...stylex.props(styles.glyph)} />
+                </Button>
+              }
+            />
+            <Tooltip.Content side="top">{deleteLabel}</Tooltip.Content>
+          </Tooltip.Root>
+        ) : null}
       </div>
     </div>
   );
@@ -1074,6 +1091,7 @@ function MobileArchivedSessionItem({
   restoreAvailable,
   removedProjectLabel,
   restoreActionLabel,
+  deleteAvailable,
   deleteLabel,
   deleteActionLabel,
   hideActionLabels,
@@ -1083,6 +1101,7 @@ function MobileArchivedSessionItem({
   onEnterMultiSelect,
   owner,
 }: MobileArchivedSessionItemProps) {
+  const { t } = useTranslation();
   const {
     title,
     relativeTime,
@@ -1093,7 +1112,7 @@ function MobileArchivedSessionItem({
     prStatusMeta,
     PrIcon,
     prTooltipLabel,
-  } = getArchivedSessionItemViewModel(session, now);
+  } = getArchivedSessionItemViewModel(session, now, t);
 
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressFiredRef = useRef(false);
@@ -1143,7 +1162,7 @@ function MobileArchivedSessionItem({
             checked={isSelected}
             onCheckedChange={() => onToggleSelect(session.id)}
             onClick={(e) => e.stopPropagation()}
-            aria-label={`Select ${title}`}
+            aria-label={t('archive.selectSession', 'Select {{title}}', { title })}
           />
         </div>
       )}
@@ -1261,15 +1280,19 @@ function MobileArchivedSessionItem({
               },
             ]
           : []),
-        {
-          key: 'delete',
-          label: deleteActionLabel,
-          ariaLabel: deleteLabel,
-          icon: <Trash2 {...stylex.props(styles.glyph)} />,
-          hideLabel: hideActionLabels,
-          className: stylex.props(styles.swipeDelete).className,
-          onClick: () => onDelete(session),
-        },
+        ...(deleteAvailable
+          ? [
+              {
+                key: 'delete',
+                label: deleteActionLabel,
+                ariaLabel: deleteLabel,
+                icon: <Trash2 {...stylex.props(styles.glyph)} />,
+                hideLabel: hideActionLabels,
+                className: stylex.props(styles.swipeDelete).className,
+                onClick: () => onDelete(session),
+              },
+            ]
+          : []),
       ]}
     >
       {row}
@@ -1296,6 +1319,7 @@ function ArchivedSessionGroupHeader({
   onToggleCollapse,
   onToggleGroupSelect,
 }: ArchivedSessionGroupHeaderProps) {
+  const { t } = useTranslation();
   const isChat = group.kind === 'chat';
   const isLocal = group.kind === 'local';
   const restoreAvailable = !isLocal || group.local?.available === true;
@@ -1331,7 +1355,7 @@ function ArchivedSessionGroupHeader({
               checked={allSelected}
               indeterminate={someSelected}
               onCheckedChange={() => onToggleGroupSelect(groupKey, groupSessionIds)}
-              aria-label={`Select all in ${label}`}
+              aria-label={t('archive.selectAllInGroup', 'Select all in {{label}}', { label })}
             />
           </div>
         )}
@@ -1389,6 +1413,7 @@ export type ArchivedSessionGroupSectionProps = {
   restoreActionLabel: string;
   deleteLabel: string;
   deleteActionLabel: string;
+  canDeleteSession?: (session: SessionMeta) => boolean;
   chatLabel: string;
   isMobile: boolean;
   isMultiSelectMode: boolean;
@@ -1414,6 +1439,7 @@ export function ArchivedSessionGroupSection({
   restoreActionLabel,
   deleteLabel,
   deleteActionLabel,
+  canDeleteSession,
   chatLabel,
   isMobile,
   isMultiSelectMode,
@@ -1461,6 +1487,7 @@ export function ArchivedSessionGroupSection({
               restoreUnavailableLabel={restoreUnavailableLabel}
               removedProjectLabel={removedProjectLabel}
               restoreActionLabel={restoreActionLabel}
+              deleteAvailable={canDeleteSession ? canDeleteSession(session) : true}
               deleteLabel={deleteLabel}
               deleteActionLabel={deleteActionLabel}
               isMultiSelectMode={isMultiSelectMode}
@@ -1491,6 +1518,7 @@ function ArchivedSessionRow({
   restoreUnavailableLabel,
   removedProjectLabel,
   restoreActionLabel,
+  deleteAvailable,
   deleteLabel,
   deleteActionLabel,
   isMultiSelectMode,
@@ -1513,6 +1541,7 @@ function ArchivedSessionRow({
   restoreUnavailableLabel: string;
   removedProjectLabel: string;
   restoreActionLabel: string;
+  deleteAvailable: boolean;
   deleteLabel: string;
   deleteActionLabel: string;
   isMultiSelectMode: boolean;
@@ -1536,6 +1565,7 @@ function ArchivedSessionRow({
         restoreUnavailableLabel={restoreUnavailableLabel}
         removedProjectLabel={removedProjectLabel}
         restoreActionLabel={restoreActionLabel}
+        deleteAvailable={deleteAvailable}
         deleteLabel={deleteLabel}
         deleteActionLabel={deleteActionLabel}
         hideActionLabels={group.kind !== 'repo'}
@@ -1559,6 +1589,7 @@ function ArchivedSessionRow({
       restoreAvailable={restoreAvailable}
       restoreUnavailableLabel={restoreUnavailableLabel}
       removedProjectLabel={removedProjectLabel}
+      deleteAvailable={deleteAvailable}
       deleteLabel={deleteLabel}
       isMultiSelectMode={isMultiSelectMode}
       isSelected={isSelected}
@@ -1595,6 +1626,7 @@ export function ArchiveSessionList({
   restoreActionLabel,
   deleteLabel,
   deleteActionLabel,
+  canDeleteSession,
   chatLabel,
   isMobile,
   isMultiSelectMode,
@@ -1669,6 +1701,7 @@ export function ArchiveSessionList({
           restoreUnavailableLabel={restoreUnavailableLabel}
           removedProjectLabel={removedProjectLabel}
           restoreActionLabel={restoreActionLabel}
+          deleteAvailable={canDeleteSession ? canDeleteSession(session) : true}
           deleteLabel={deleteLabel}
           deleteActionLabel={deleteActionLabel}
           isMultiSelectMode={isMultiSelectMode}
@@ -1680,6 +1713,7 @@ export function ArchiveSessionList({
       );
     },
     [
+      canDeleteSession,
       chatLabel,
       deleteActionLabel,
       deleteLabel,
@@ -1723,6 +1757,20 @@ export function ArchiveView() {
   const isMobile = useIsMobile();
   const user = useAtomValue(userAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const handleBack = () => {
+    if (router.history.canGoBack()) {
+      router.history.back();
+      return;
+    }
+    if (workspaceSlug) {
+      void router.navigate({
+        to: '/$workspaceName/chat',
+        params: { workspaceName: workspaceSlug },
+      });
+    } else {
+      void router.navigate({ to: '/' });
+    }
+  };
   const {
     archivedSessions,
     workspaceHistoryReadable,
@@ -1739,7 +1787,15 @@ export function ArchiveView() {
     },
     [historyOnlySessionIds, workspaceHistoryReadable, t]
   );
-  const { restoreSession, deleteArchivedSession } = useSessionActions();
+  const { restoreSession, deleteArchivedSession, deleteArchivedSessions } = useSessionActions();
+  const canDeleteSession = useCanPermanentlyDeleteSession();
+  const canDeleteArchiveSession = useCallback(
+    (session: SessionMeta) =>
+      canDeleteSession(session, null, {
+        hasMachineAccess: !historyOnlySessionIds.has(session.id),
+      }),
+    [canDeleteSession, historyOnlySessionIds]
+  );
   const openMobileDrawer = useSetAtom(setMobileDrawerOpenAtom);
   const [deleteConfirmSession, setDeleteConfirmSession] = useState<SessionMeta | null>(null);
   const [archiveScope, setArchiveScope] = useAtom(archiveScopeAtom);
@@ -1933,6 +1989,7 @@ export function ArchiveView() {
       groupMode,
       sortMode,
       flatLabel: t('archive.allSessions', 'All sessions'),
+      localProjectFallbackLabel: t('archive.localProject.fallback', 'Local project'),
     }).map((group) => {
       if (groupMode === 'flat') return group;
       if (group.kind !== 'chat') return group;
@@ -1982,14 +2039,22 @@ export function ArchiveView() {
   };
 
   const handleDelete = (session: SessionMeta) => {
-    if (rejectHistoryWrite([session.id])) return;
+    if (!canDeleteArchiveSession(session)) {
+      toast.error(
+        t(
+          'archive.deletePermissionDenied',
+          'Only the conversation owner or a workspace admin can permanently delete this conversation.'
+        )
+      );
+      return;
+    }
     setDeleteConfirmSession(session);
   };
 
   const showPermanentDeleteError = useCallback(
     (error: unknown) => {
       console.error('Failed to permanently delete session', error);
-      toast.error(t('archive.deleteFailed'));
+      toast.error(isSessionDeleteDeniedError(error) ? error.message : t('archive.deleteFailed'));
     },
     [t]
   );
@@ -1998,18 +2063,12 @@ export function ArchiveView() {
     const sessionId = deleteConfirmSession?.id;
     setDeleteConfirmSession(null);
     if (!sessionId) return;
-    if (rejectHistoryWrite([sessionId])) return;
     try {
       await deleteArchivedSession(sessionId);
     } catch (error) {
       showPermanentDeleteError(error);
     }
-  }, [
-    deleteArchivedSession,
-    deleteConfirmSession?.id,
-    rejectHistoryWrite,
-    showPermanentDeleteError,
-  ]);
+  }, [deleteArchivedSession, deleteConfirmSession?.id, showPermanentDeleteError]);
 
   const handleNavigateToSession = useCallback(
     (sessionId: SessionId) => {
@@ -2043,6 +2102,16 @@ export function ArchiveView() {
       (session) => selectedIds.has(session.id) && !canRestoreArchivedSession(session)
     );
   }, [canRestoreArchivedSession, scopedArchivedSessions, selectedCount, selectedIds]);
+  const hasUndeletableSessionInSelection = useMemo(() => {
+    if (selectedCount === 0) return false;
+    return scopedArchivedSessions.some(
+      (session) => selectedIds.has(session.id) && !canDeleteArchiveSession(session)
+    );
+  }, [canDeleteArchiveSession, scopedArchivedSessions, selectedCount, selectedIds]);
+  const bulkDeleteUnavailableLabel = t(
+    'archive.bulkDeletePermissionDenied',
+    'Some selected conversations can only be permanently deleted by their owner or a workspace admin.'
+  );
 
   const exitMultiSelect = useCallback(() => {
     setIsMultiSelectMode(false);
@@ -2148,40 +2217,24 @@ export function ArchiveView() {
     if (isBulkActionBusy) return;
     const sessionIds = Array.from(selectedIds);
     if (sessionIds.length === 0) return;
-    if (rejectHistoryWrite(sessionIds)) return;
 
+    setBulkDeleteConfirmOpen(false);
+    exitMultiSelect();
     setBulkActionInFlight('delete');
     try {
-      const failedSessionIds: SessionId[] = [];
-      let firstError: unknown;
-      // Serialize queue updates to avoid overwriting machine queue entries.
-      for (const sessionId of sessionIds) {
-        try {
-          await deleteArchivedSession(sessionId);
-        } catch (error) {
-          firstError ??= error;
-          failedSessionIds.push(sessionId);
-        }
-      }
-
-      if (failedSessionIds.length > 0) {
-        showPermanentDeleteError(firstError);
-        setSelectedIds(new Set(failedSessionIds));
-        setIsMultiSelectMode(true);
-        setBulkDeleteConfirmOpen(false);
-        return;
-      }
-
-      setBulkDeleteConfirmOpen(false);
-      exitMultiSelect();
+      await deleteArchivedSessions(sessionIds);
+    } catch (error) {
+      showPermanentDeleteError(error);
+      // Offer the selection again, unless a new selection is already being made.
+      setSelectedIds((current) => (current.size > 0 ? current : new Set(sessionIds)));
+      setIsMultiSelectMode(true);
     } finally {
       setBulkActionInFlight(null);
     }
   }, [
     isBulkActionBusy,
     selectedIds,
-    deleteArchivedSession,
-    rejectHistoryWrite,
+    deleteArchivedSessions,
     exitMultiSelect,
     showPermanentDeleteError,
   ]);
@@ -2368,6 +2421,7 @@ export function ArchiveView() {
           restoreActionLabel={restoreActionLabel}
           deleteLabel={deleteLabel}
           deleteActionLabel={deleteActionLabel}
+          canDeleteSession={canDeleteArchiveSession}
           chatLabel={chatLabel}
           isMobile={isMobile}
           isMultiSelectMode={isMultiSelectMode}
@@ -2398,11 +2452,11 @@ export function ArchiveView() {
               {deleteConfirmSession?.repoFullName
                 ? t(
                     'archive.deleteConfirm.description.codeSession',
-                    "This will delete the session and remove the session branch's worktree directory on your machine."
+                    'This conversation will disappear from all devices and cannot be restored, and the worktree directory on the computer it ran on will be removed. Images in it are not removed.'
                   )
                 : t(
                     'archive.deleteConfirm.description.chatSession',
-                    'This will permanently delete the chat session.'
+                    'This conversation will disappear from all devices and cannot be restored. Images in it are not removed.'
                   )}
             </Dialog.Description>
           </Dialog.Header>
@@ -2423,13 +2477,7 @@ export function ArchiveView() {
       </Dialog.Root>
 
       {/* Bulk delete confirm dialog */}
-      <Dialog.Root
-        open={bulkDeleteConfirmOpen}
-        onOpenChange={(open) => {
-          if (bulkActionInFlight === 'delete') return;
-          setBulkDeleteConfirmOpen(open);
-        }}
-      >
+      <Dialog.Root open={bulkDeleteConfirmOpen} onOpenChange={setBulkDeleteConfirmOpen}>
         <Dialog.Content>
           <Dialog.Header>
             <Dialog.Title>
@@ -2441,20 +2489,16 @@ export function ArchiveView() {
               {hasCodeSessionInSelection
                 ? t(
                     'archive.bulkDeleteConfirm.description.mixed',
-                    'This will delete the selected sessions. Code sessions will also have their worktree directories removed from your machine.'
+                    'The selected conversations will disappear from all devices and cannot be restored, and code sessions will have the worktree directories on the computers they ran on removed. Images in them are not removed.'
                   )
                 : t(
                     'archive.bulkDeleteConfirm.description.chatOnly',
-                    'This will permanently delete the selected sessions.'
+                    'The selected conversations will disappear from all devices and cannot be restored. Images in them are not removed.'
                   )}
             </Dialog.Description>
           </Dialog.Header>
           <Dialog.Footer>
-            <Button
-              variant="secondary"
-              disabled={bulkActionInFlight === 'delete'}
-              onClick={() => setBulkDeleteConfirmOpen(false)}
-            >
+            <Button variant="secondary" onClick={() => setBulkDeleteConfirmOpen(false)}>
               {t('common.cancel', 'Cancel')}
             </Button>
             <Button
@@ -2480,6 +2524,8 @@ export function ArchiveView() {
         isBulkActionBusy={isBulkActionBusy}
         bulkRestoreDisabled={hasUnrestorableSessionInSelection}
         bulkRestoreDisabledReason={restoreUnavailableLabel}
+        bulkDeleteDisabled={hasUndeletableSessionInSelection}
+        bulkDeleteDisabledReason={bulkDeleteUnavailableLabel}
         onExitMultiSelect={exitMultiSelect}
         onBulkRestore={() => {
           void handleBulkRestore();
@@ -2501,7 +2547,10 @@ export function ArchiveView() {
       isBulkActionBusy={isBulkActionBusy}
       bulkRestoreDisabled={hasUnrestorableSessionInSelection}
       bulkRestoreDisabledReason={restoreUnavailableLabel}
+      bulkDeleteDisabled={hasUndeletableSessionInSelection}
+      bulkDeleteDisabledReason={bulkDeleteUnavailableLabel}
       onArchiveScopeChange={setArchiveScope}
+      onBack={handleBack}
       onExitMultiSelect={exitMultiSelect}
       onBulkRestore={() => {
         void handleBulkRestore();

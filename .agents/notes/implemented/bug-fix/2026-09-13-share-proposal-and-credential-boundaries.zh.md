@@ -11,7 +11,7 @@ Translation: current
 现在冻结时排除任务提议显示块，读取器拒绝这类数据。新发布在上传和提交前可靠保存并验证读者凭据，
 服务端完成不再依赖窗口仍挂载。存储失败会停止发布，不再静默依赖组件临时状态。
 
-[静态分享设计](../../proposed/architecture/2026-09-12-static-session-sharing.md)的其他部分保持不变。
+[静态分享设计](../architecture/2026-09-12-static-session-sharing.md)的其他部分保持不变。
 只排除 `system_notice/task_proposal`，保留子 Agent 记录、文本和不透明工具数据作为参考资料。
 投影与读取校验共用显示容器遍历，绝不修改原历史。已有包含提议的分享包需重新部署才能读取；
 本功能未发布，不提供兼容路径。

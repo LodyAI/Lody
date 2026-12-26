@@ -38,6 +38,23 @@ const entry = (turnId = 'turn'): SessionHistory => ({
 const open = (doc: Loro) =>
   createSessionMirror({ doc, initialState: { session: { id }, history: [] } });
 
+/** What history keeps in place of a tool image it could not keep as a reference. */
+const omittedToolImage = (mimeType: string) => ({
+  type: 'content',
+  content: { type: 'image', data: '', mimeType, _meta: { lody: { imageOmitted: true } } },
+});
+const savedToolImage = { imageId: 'tool-image', mimeType: 'image/png' as const, sizeBytes: 3 };
+/** A tool image the daemon already saved as a session image. */
+const savedToolImageBlock = {
+  type: 'content',
+  content: {
+    type: 'image',
+    data: '',
+    mimeType: 'image/png',
+    _meta: { lody: { sessionImage: savedToolImage } },
+  },
+};
+
 describe('single history writer', () => {
   it('persists ACP phases in Loro history across reopening', () => {
     const doc = new Loro();
@@ -234,7 +251,12 @@ describe('single history writer', () => {
         ],
       });
       expect(writer.read('first')?.items).toMatchObject([
-        { type: 'tool_call', toolCallId: 'media', status: 'completed', content: text },
+        {
+          type: 'tool_call',
+          toolCallId: 'media',
+          status: 'completed',
+          content: [text[0], omittedToolImage('image/png'), text[1]],
+        },
       ]);
       expect(JSON.stringify(doc.toJSON())).not.toContain(data);
     } finally {
@@ -243,7 +265,7 @@ describe('single history writer', () => {
   });
 
   it.each(['other', 'execute', 'search', 'fetch', undefined] as const)(
-    'drops unused tool bytes for kind %s while preserving audio and download references',
+    'drops unused tool bytes for kind %s while preserving audio, download and image references',
     (kind) => {
       const doc = new Loro();
       const writer = open(doc).historyWriter;
@@ -299,6 +321,7 @@ describe('single history writer', () => {
           },
         },
         { type: 'content', content: { type: 'resource_link', uri: '', name: 'Binary label' } },
+        savedToolImageBlock,
       ];
       const binary = 'QUJD'.repeat(128 * 1024);
       const incoming = retained.map((block) => {
@@ -341,7 +364,13 @@ describe('single history writer', () => {
           toolCallId: 'tool',
           title: 'Screenshot tool',
           status: 'completed',
-          content: retained,
+          content: [
+            omittedToolImage('image/png'),
+            retained[0],
+            omittedToolImage('image/svg+xml'),
+            omittedToolImage('image/png'),
+            ...retained.slice(1),
+          ],
         },
       ]);
       expect(JSON.stringify(doc.toJSON())).not.toContain('DROP_');
@@ -351,13 +380,19 @@ describe('single history writer', () => {
       fork.copyFrom(snapshot, snapshot.history);
       expect(fork.read('first')).toEqual(stored);
 
-      // An image-only replacement still clears earlier tool output.
+      // An image-only replacement still clears earlier tool output, and says
+      // where each image was.
       emit({ sessionUpdate: 'tool_call_update', toolCallId: 'tool', content: images });
       const replaced = writer.read('first')!;
       expect(replaced.items[0]).toMatchObject(attachment);
       expect(replaced.items[1]).toMatchObject({ toolCallId: 'tool', status: 'completed' });
       const tool = replaced.items[1] as Extract<MessageContent, { type: 'tool_call' }>;
-      expect(tool.content ?? []).toEqual([]);
+      expect(tool.content).toEqual([
+        omittedToolImage('image/png'),
+        omittedToolImage('image/svg+xml'),
+        omittedToolImage('image/png'),
+      ]);
+      expect(JSON.stringify(doc.toJSON())).not.toContain('DROP_');
     }
   );
 
@@ -455,7 +490,12 @@ describe('single history writer', () => {
       { type: 'subagent_task' }
     >;
     expect(task.run?.items).toMatchObject([
-      { toolCallId: 'child-tool', kind: 'other', status: 'completed', content: retained },
+      {
+        toolCallId: 'child-tool',
+        kind: 'other',
+        status: 'completed',
+        content: [...retained, omittedToolImage('image/png'), omittedToolImage('image/png')],
+      },
     ]);
     expect(JSON.stringify(doc.toJSON())).not.toContain('DROP_CHILD');
     expect(task.run?.items[0]).not.toHaveProperty('rawInput');
@@ -468,7 +508,11 @@ describe('single history writer', () => {
       { type: 'subagent_task' }
     >;
     expect(replaced.run?.items).toMatchObject([
-      { toolCallId: 'child-tool', status: 'completed', content: [] },
+      {
+        toolCallId: 'child-tool',
+        status: 'completed',
+        content: [omittedToolImage('image/png'), omittedToolImage('image/png')],
+      },
     ]);
     // Claude forwards a child Read's raw tool_result array as rawOutput. Its image
     // entries must not reach history through the readable output copy.

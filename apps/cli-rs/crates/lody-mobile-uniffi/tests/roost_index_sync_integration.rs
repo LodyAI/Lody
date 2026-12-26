@@ -9,22 +9,22 @@
 //!   and reporting `billableTurnCount: None` while `hasMore: true`.
 //! - `MobileLodyClient::set_workspace_read_only_for` per-workspace isolation and `start()` replay.
 
+mod support;
+
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2, VerifiedNamespaceEncryption};
+use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2};
 use lody_client::host_bridge::ClientHostBridge;
 use lody_client::{ClientEventKind, ClientStartConfig, LodyClientPort, LodyClientRuntime};
 use lody_core::{
-    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, ExecutionIntentSubject,
-    IntentKind, LodyControlBackend, ServerId, ServerProfile, StreamsTokenPort,
-    WellKnownDiscoveryDoc, canonical_intent_digest,
+    AuthAndAccessPort, ExecutionIntentSubject, IntentKind, LodyControlBackend, ServerId,
+    ServerProfile, StreamsTokenPort, canonical_intent_digest,
 };
-use lody_mobile_projection::{CheckTurnQuotaResult, EditSessionResult, QuotaReason};
+use lody_mobile_projection::{CheckTurnQuotaResult, EditSessionResult};
 use lody_mobile_uniffi::{
     MobileAuthBridge, MobileClientStatus, MobileEventListener, MobileProductionConfig,
     open_mobile_lody_client_production,
@@ -36,76 +36,15 @@ use lody_ports::{
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{
-    DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp, RoostBatchWrite,
-    RoostIndexKey, RoostParentRef, RoostQuery, WirePatternSeg, WireValue,
+    FlockKey, FlockOp, RoostBatchWrite, RoostIndexKey, RoostParentRef, RoostQuery, WireValue,
 };
-use loro_repo_client::{ClientOptions, Namespace, NamespaceConfig, ReadMode, RoostWriteBatchOpts};
+use loro_repo_client::{ClientOptions, NamespaceConfig, ReadMode, RoostWriteBatchOpts};
 use loro_repo_engine::RepoEngine;
 use serde_json::{Value, json};
-
-static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn shared_test_runtime() -> &'static tokio::runtime::Runtime {
-    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("build shared tokio test runtime")
-    })
-}
-
-fn make_temp_dir(label: &str) -> std::path::PathBuf {
-    let seq = DIR_SEQ.fetch_add(1, Ordering::SeqCst);
-    let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("lody-pr2-stage1-{label}-{pid}-{seq}"));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
-
-fn wire_val(value: &Value) -> WireValue {
-    serde_json::from_value(value.clone()).expect("encode WireValue")
-}
-
-fn session_doc_id(sid: &SessionId) -> String {
-    format!("session-{}", sid.0)
-}
-
-fn session_roost_id(ws: &WorkspaceId, sid: &SessionId) -> String {
-    format!("{}:sh:{}", ws.0, sid.0)
-}
-
-fn encrypted_ns_config(ws: &WorkspaceId) -> NamespaceConfig {
-    VerifiedNamespaceEncryption::from_security_mode(
-        ws,
-        &WorkspaceSecurityMode::Encrypted {
-            genesis_hash: "aa".repeat(32),
-        },
-    )
-    .expect("encrypted namespace config")
-    .into_namespace_config(None)
-}
-
-fn session_doc(ns: &Namespace, sid: &SessionId) -> loro_repo_client::DocHandle {
-    let schema = DocSchema {
-        roots: BTreeMap::from([
-            ("session".to_string(), DocRootContainerKind::Map),
-            ("history".to_string(), DocRootContainerKind::List),
-            ("mq".to_string(), DocRootContainerKind::MovableList),
-            ("meta".to_string(), DocRootContainerKind::Map),
-            ("control".to_string(), DocRootContainerKind::Map),
-            ("humanInputReceipts".to_string(), DocRootContainerKind::Map),
-        ]),
-        rules: Vec::new(),
-        default_object: Some(DocNodeKind::Map),
-        default_array: Some(DocNodeKind::List),
-        default_string: Some(DocNodeKind::Value),
-        cid_patterns: vec![vec![WirePatternSeg::Key("mq".into()), WirePatternSeg::Any]],
-    };
-    let roots = schema.roots.clone();
-    ns.doc(session_doc_id(sid), Some(schema))
-        .with_root_containers(roots)
-}
+use support::{
+    encrypted_ns_config, make_temp_dir, session_doc_base as session_doc, session_doc_id,
+    session_roost_id, shared_test_runtime, wire_val,
+};
 
 struct TestBackend {
     profile: ServerProfile,
@@ -182,15 +121,15 @@ impl ClientHostBridge for TestHostBridge {
 struct StaticE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     states: Mutex<BTreeMap<WorkspaceId, E2eeStateV2>>,
-    writer_seed: [u8; 32],
+    owner: [u8; 32],
 }
 
 impl StaticE2eeEngine {
-    fn new(writer_seed: [u8; 32]) -> Self {
+    fn new(owner: [u8; 32]) -> Self {
         Self {
             modes: Mutex::new(BTreeMap::new()),
             states: Mutex::new(BTreeMap::new()),
-            writer_seed,
+            owner,
         }
     }
 
@@ -262,47 +201,29 @@ impl ClientE2eeEngine for StaticE2eeEngine {
         action: &str,
         _payload: Value,
     ) -> PortResult<lody_client::ClientReply> {
-        if action == "lodyInternal/roostWriterSeed" {
+        if action == "lodyInternal/roostWriterOwner" {
             return Ok(lody_client::ClientReply::Json {
                 schema_version: 1,
-                data: json!({ "seedB64": STANDARD.encode(self.writer_seed) }),
+                data: json!({ "ownerB64": STANDARD.encode(self.owner) }),
             });
         }
         Err(PortError::capability_unavailable(action))
     }
     async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
-        if method == "lodyInternal/roostWriterSeed" {
-            return Ok(json!({ "seedB64": STANDARD.encode(self.writer_seed) }));
+        if method == "lodyInternal/roostWriterOwner" {
+            return Ok(json!({ "ownerB64": STANDARD.encode(self.owner) }));
         }
         Err(PortError::capability_unavailable(method))
     }
 }
 
 fn test_profile() -> ServerProfile {
-    ServerProfile {
-        server_id: ServerId::official_cloud(),
-        server_origin: "https://api.lody.ai".to_string(),
-        discovery: WellKnownDiscoveryDoc {
-            schema_version: 1,
-            instance_id: "inst-stage1-int".to_string(),
-            control_api_url: "https://api.lody.ai/api".to_string(),
-            auth_issuer_url: "https://api.lody.ai".to_string(),
-            site_origin: None,
-            auth_methods: Vec::new(),
-            streams_sync_url: None,
-            blob_service_url: None,
-            artifact_mirror_url: None,
-            preview_tunnel_url: None,
-            iroh_relays: None,
-            capabilities: BackendCapabilities::local_only(),
-        },
-        network: BackendNetworkPolicy::default(),
-    }
+    support::test_profile("inst-stage1-int", None)
 }
 
 async fn seal_roost_turn(
     roost: &loro_repo_client::RoostHandle,
-    seed: [u8; 32],
+    owner: [u8; 32],
     kind: &str,
     business_id: &str,
     segment_id: &str,
@@ -333,7 +254,7 @@ async fn seal_roost_turn(
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -362,6 +283,17 @@ async fn wait_for_session_event(
     rx: &mut tokio::sync::broadcast::Receiver<lody_client::ClientEvent>,
     target_sid: &str,
 ) -> Value {
+    wait_for_matching_session(rx, target_sid, |snap| {
+        snap["status"].as_str() == Some("live") && snap["historyLoading"] != json!(true)
+    })
+    .await
+}
+
+async fn wait_for_matching_session(
+    rx: &mut tokio::sync::broadcast::Receiver<lody_client::ClientEvent>,
+    target_sid: &str,
+    matches: impl Fn(&Value) -> bool,
+) -> Value {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let ev = rx.recv().await.expect("broadcast event");
@@ -373,9 +305,7 @@ async fn wait_for_session_event(
                 {
                     let snap: Value =
                         serde_json::from_str(session_str).expect("session snapshot json");
-                    if snap["status"].as_str() == Some("live")
-                        && snap["historyLoading"] != json!(true)
-                    {
+                    if matches(&snap) {
                         return snap;
                     }
                 }
@@ -384,6 +314,243 @@ async fn wait_for_session_event(
     })
     .await
     .expect("timed out waiting for session event")
+}
+
+/// Deliver the first page of headers only after a second connection has committed an
+/// approval. The page is now stale and the subscription's initial snapshot is the
+/// only notification the reader will get. All reads and writes go to the real engine.
+#[tokio::test]
+async fn opening_session_delivers_permission_committed_after_first_roost_headers() {
+    check_opening_permission(false).await;
+}
+
+/// A local observer can finish while the opening refresh is still assembling
+/// presence. Publishing that older page must not roll back the permission.
+#[tokio::test]
+async fn opening_session_keeps_permission_observed_before_refresh_commits() {
+    check_opening_permission(true).await;
+}
+
+async fn check_opening_permission(observer_first: bool) {
+    use loro_repo_client::loro_repo_types::{
+        ClientEnvelope, ClientRequest, KeyringSecretEnvelope, RoostBatchWriteOp, RoostPathSegment,
+        ServerMessage,
+    };
+    use loro_repo_client::{ClientError, FramedStreamTransport, RepoClient, RepoTransport};
+
+    struct Interleave {
+        inner: FramedStreamTransport<tokio::io::DuplexStream>,
+        subscribe: Arc<tokio::sync::Notify>,
+        resume: Option<Arc<tokio::sync::Notify>>,
+        session_doc: String,
+        page_read: Arc<tokio::sync::Notify>,
+        headers: Mutex<Option<u64>>,
+        writer: Mutex<Option<loro_repo_client::RoostHandle>>,
+    }
+
+    #[async_trait]
+    impl RepoTransport for Interleave {
+        async fn send_request(&self, env: &ClientEnvelope) -> Result<(), ClientError> {
+            if matches!(&env.request, ClientRequest::EphemeralRead { room, .. } if room.id == self.session_doc)
+                && let Some(resume) = &self.resume
+            {
+                self.page_read.notify_one();
+                resume.notified().await;
+            }
+            if matches!(env.request, ClientRequest::RoostSubscribe { .. }) {
+                self.subscribe.notified().await;
+            }
+            if matches!(
+                env.request,
+                ClientRequest::RoostRead {
+                    query: RoostQuery::Headers { .. },
+                    ..
+                }
+            ) {
+                *self.headers.lock().unwrap() = Some(env.req_id);
+            }
+            self.inner.send_request(env).await
+        }
+
+        async fn recv(&self) -> Result<Option<ServerMessage>, ClientError> {
+            let frame = self.inner.recv().await?;
+            let writer = match &frame {
+                Some(ServerMessage::Ok { req_id, .. })
+                    if Some(*req_id) == *self.headers.lock().unwrap() =>
+                {
+                    self.writer.lock().unwrap().take()
+                }
+                _ => None,
+            };
+            if let Some(writer) = writer {
+                seal_roost_turn(&writer, [0x11; 32], "message", "a-1", "primary", json!({
+                    "id": "a-1", "role": "assistant", "userTurnId": "u-1",
+                    "status": "processing", "finished": false, "timestamp":"2026-12-18T00:00:02Z", "items": [{
+                        "type": "permission_request", "requestId": "during-open",
+                        "toolCallId": "tc-1", "title": "Run command",
+                        "options": [{"optionId":"allow","name":"Allow","kind":"allow_once"}]
+                    }]
+                })).await;
+            }
+            Ok(frame)
+        }
+
+        async fn send_keyring_secret(
+            &self,
+            env: &KeyringSecretEnvelope,
+            secret: &[u8],
+        ) -> Result<(), ClientError> {
+            self.inner.send_keyring_secret(env, secret).await
+        }
+
+        async fn close(&self) -> Result<(), ClientError> {
+            self.inner.close().await
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_path_buf();
+    let engine = RepoEngine::open_dir(&dir).unwrap();
+    let ws = WorkspaceId("ws-open".into());
+    let sid = SessionId("sess-open".into());
+    let peer = engine.connect_in_process(ClientOptions::default());
+    let ns = peer.namespace(&ws.0, encrypted_ns_config(&ws));
+    ns.meta()
+        .batch(
+            vec![
+                set_doc_meta_field(
+                    session_doc_id(&sid),
+                    "historyBackend",
+                    wire_val(&json!("roost")),
+                ),
+                set_doc_meta_field(session_doc_id(&sid), "machineId", wire_val(&json!("m-1"))),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let writer = ns.roost(session_roost_id(&ws, &sid));
+    seal_roost_turn(&writer, [0x11; 32], "message", "u-1", "primary", json!({
+        "id":"u-1","role":"user","status":"handled","timestamp":"2026-12-18T00:00:01Z","items":[{"type":"text","text":"hello"}]
+    })).await;
+
+    let key = STANDARD.encode(br#"["message","a-1","primary"]"#);
+    let opts = || RoostWriteBatchOpts {
+        owner_b64: STANDARD.encode([0x11; 32]),
+        ..RoostWriteBatchOpts::default()
+    };
+    if observer_first {
+        let content = json!({
+            "lodyHistory": {"version":"1","kind":"message","businessId":"a-1","segmentId":"primary"},
+            "content": {
+                "id":"a-1", "role":"assistant", "userTurnId":"u-1",
+                "status":"processing", "finished":false, "timestamp":"2026-12-18T00:00:02Z",
+                "items":[]
+            }
+        });
+        let start = RoostBatchWrite::CreateOnce {
+            key_b64: key.clone(),
+            parents: Vec::new(),
+            content_json: content.to_string(),
+        };
+        writer.write_batch(vec![start], opts()).await.unwrap();
+    }
+    let (reader, server) = tokio::io::duplex(256 * 1024);
+    let server = tokio::spawn(async move { engine.serve_stream(server).await });
+    let subscribe = Arc::new(tokio::sync::Notify::new());
+    let page_read = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let client = RepoClient::new(
+        Box::new(Interleave {
+            subscribe: subscribe.clone(),
+            inner: FramedStreamTransport::new(reader),
+            headers: Mutex::new(None),
+            page_read: page_read.clone(),
+            session_doc: session_doc_id(&sid),
+            resume: observer_first.then(|| resume.clone()),
+            writer: Mutex::new((!observer_first).then(|| writer.clone())),
+        }),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(StaticE2eeEngine::new([0x33; 32]));
+    e2ee.set_encrypted(&ws);
+    let profile = test_profile();
+    let runtime = LodyClientRuntime::new(
+        client.clone(),
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestHostBridge),
+        e2ee,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        })
+        .await
+        .unwrap();
+    let mobile = client.namespace(&ws.0, encrypted_ns_config(&ws));
+    let _doc = session_doc(&mobile, &sid);
+    let mut rx = runtime.subscribe_events().await.unwrap();
+    let opening = Box::pin(runtime.runtime_call(
+        Some(&ws),
+        "openSession",
+        json!({"workspaceId":ws.0, "sessionId":sid.0}),
+    ));
+    let next = if observer_first {
+        let observe = async {
+            // The refresh has read the old page. Make the observer publish the edit
+            // before allowing the refresh to commit.
+            page_read.notified().await;
+            let items = json!([{
+                "type":"permission_request", "requestId":"during-open",
+                "toolCallId":"tc-1", "title":"Run command",
+                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]
+            }]);
+            let edit = RoostBatchWrite::EditOnce {
+                key_b64: key,
+                expected_next_seq: 1,
+                ops: vec![RoostBatchWriteOp::Set {
+                    path: vec![
+                        RoostPathSegment::Key("content".into()),
+                        RoostPathSegment::Key("items".into()),
+                    ],
+                    value_json: items.to_string(),
+                }],
+            };
+            writer.write_batch(vec![edit], opts()).await.unwrap();
+            subscribe.notify_one();
+            wait_for_matching_session(&mut rx, &sid.0, |snap| {
+                snap["entries"][1]["items"][0]["permission"]["requestId"] == "during-open"
+            })
+            .await;
+            resume.notify_one();
+        };
+        let (opened, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(opening, Box::pin(observe))
+        })
+        .await
+        .expect("observer did not publish the permission");
+        opened.unwrap();
+        wait_for_session_event(&mut rx, &sid.0).await
+    } else {
+        opening.await.unwrap();
+        let first = wait_for_session_event(&mut rx, &sid.0).await;
+        subscribe.notify_one();
+        assert_eq!(first["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(first["entries"][0]["id"], "u-1");
+        wait_for_session_event(&mut rx, &sid.0).await
+    };
+    let item = &next["entries"][1]["items"][0];
+    assert_eq!(item["permission"]["requestId"], "during-open");
+    assert_eq!(item["permission"]["pending"], true);
+    drop(runtime.stop().await);
+    peer.close().await.unwrap();
+    server.abort();
 }
 
 #[test]
@@ -750,9 +917,9 @@ fn real_repo_engine_deep_non_user_tail_preserves_composer_mcp_and_withholds_trun
         let client = engine.connect_in_process(ClientOptions::default());
         let ws = WorkspaceId("ws-deep-mcp".to_string());
         let sid = SessionId("sess-deep-mcp".to_string());
-        let seed = [0x44u8; 32];
+        let owner = [0x44u8; 32];
 
-        let e2ee = Arc::new(StaticE2eeEngine::new(seed));
+        let e2ee = Arc::new(StaticE2eeEngine::new(owner));
         e2ee.set_plaintext(&ws);
         let profile = test_profile();
         let runtime = Arc::new(LodyClientRuntime::new(
@@ -795,7 +962,7 @@ fn real_repo_engine_deep_non_user_tail_preserves_composer_mcp_and_withholds_trun
         // 1 user turn carrying `mcpServerIds: ["mcp-alpha", "mcp-beta"]`, followed by 45 assistant turns!
         let _ = seal_roost_turn(
             &roost,
-            seed,
+            owner,
             "message",
             "u-deep-1",
             "primary",
@@ -813,7 +980,7 @@ fn real_repo_engine_deep_non_user_tail_preserves_composer_mcp_and_withholds_trun
             let biz = format!("a-tail-{idx:02}");
             let _ = seal_roost_turn(
                 &roost,
-                seed,
+                owner,
                 "message",
                 &biz,
                 "primary",
@@ -1071,7 +1238,7 @@ fn mobile_lody_client_legacy_set_workspace_read_only_tracks_switched_active_work
 
 async fn write_unsealed_roost_turn(
     roost: &loro_repo_client::RoostHandle,
-    seed: [u8; 32],
+    owner: [u8; 32],
     kind: &str,
     business_id: &str,
     segment_id: &str,
@@ -1096,7 +1263,7 @@ async fn write_unsealed_roost_turn(
                 content_json: serde_json::to_string(&envelope).expect("envelope json"),
             }],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -1361,8 +1528,7 @@ fn encrypted_roost_unsealed_foreign_turns_visible_in_edit_quota_and_latest_user(
         assert_eq!(prec_err.kind, lody_ports::PortErrorKind::NotFound);
         assert_eq!(prec_err.message, "turn_not_editable");
 
-        // (c) Unsealed foreign user turn IS counted by `count_roost_billable_user_turns` (30-turn
-        //     quota) AND IS seen by `find_latest_roost_user_turn` (composer.mcpServerIds fallback
+        // (c) Unsealed foreign user turn IS seen by `find_latest_roost_user_turn` (composer.mcpServerIds fallback
         //     when >40 non-user tail turns push user turns out of the 40-turn UI window)!
         let roost_user = ns.roost(session_roost_id(&ws, &sid_user));
         for i in 1..=29u32 {
@@ -1421,7 +1587,7 @@ fn encrypted_roost_unsealed_foreign_turns_visible_in_edit_quota_and_latest_user(
             .await;
         }
 
-        // Verify `count_roost_billable_user_turns` counts the 30th unsealed foreign user turn!
+        // Verify free-tier `checkTurnQuota` has no per-session 30-turn cap.
         let quota_val = runtime
             .runtime_call(
                 Some(&ws),
@@ -1440,10 +1606,8 @@ fn encrypted_roost_unsealed_foreign_turns_visible_in_edit_quota_and_latest_user(
         let quota: CheckTurnQuotaResult = serde_json::from_value(quota_val).expect("decode quota");
         assert_eq!(
             quota,
-            CheckTurnQuotaResult::NotSent {
-                reason: QuotaReason::FreeSessionTurnLimitReached,
-            },
-            "29 sealed + 1 unsealed foreign user turn must hit 30-turn free quota"
+            CheckTurnQuotaResult::Allowed,
+            "free-tier sessions have no 30-turn cap"
         );
 
         // Verify `find_latest_roost_user_turn` (via `openSession` >40 non-user tail fallback)
@@ -1492,7 +1656,7 @@ async fn read_mc_index_meta_json(roost: &loro_repo_client::RoostHandle) -> Optio
 
 async fn seed_n_sealed_other_turns(
     roost: &loro_repo_client::RoostHandle,
-    seed: [u8; 32],
+    owner: [u8; 32],
     prefix: &str,
     count: usize,
 ) -> Vec<(String, String)> {
@@ -1516,7 +1680,7 @@ async fn seed_n_sealed_other_turns(
         .write_batch(
             writes,
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -1564,7 +1728,7 @@ async fn seed_n_sealed_other_turns(
 
 async fn seal_supersession_for_targets(
     roost: &loro_repo_client::RoostHandle,
-    seed: [u8; 32],
+    owner: [u8; 32],
     business_id: &str,
     targets: &[(String, String)],
 ) {
@@ -1607,7 +1771,7 @@ async fn seal_supersession_for_targets(
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -1624,9 +1788,9 @@ fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multi
         let ws = WorkspaceId("ws-cas-500".to_string());
         let sid_tail = SessionId("sess-cas-500-tail".to_string());
         let sid_multi = SessionId("sess-cas-500-multi".to_string());
-        let seed = [0x61u8; 32];
+        let owner = [0x61u8; 32];
 
-        let e2ee = Arc::new(StaticE2eeEngine::new(seed));
+        let e2ee = Arc::new(StaticE2eeEngine::new(owner));
         e2ee.set_plaintext(&ws);
         let profile = test_profile();
         let runtime = Arc::new(LodyClientRuntime::new(
@@ -1670,18 +1834,15 @@ fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multi
         // Case 1 (`!has_more`): seed 499 sealed turns, catch up index, then append a single
         // 499-target supersession -> 1 turn + 499 superseded flips = EXACTLY 500 data keys!
         let roost_tail = ns.roost(session_roost_id(&ws, &sid_tail));
-        let tail_targets = seed_n_sealed_other_turns(&roost_tail, seed, "tail", 499).await;
+        let tail_targets = seed_n_sealed_other_turns(&roost_tail, owner, "tail", 499).await;
         let _ = runtime
             .runtime_call(
                 Some(&ws),
-                "checkTurnQuota",
+                "conversationMarkdown",
                 json!({
                     "workspaceId": ws.0,
                     "sessionId": sid_tail.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
+                    "incompleteNotice": ""
                 }),
             )
             .await
@@ -1696,23 +1857,20 @@ fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multi
             .as_u64()
             .expect("baseline generation");
 
-        seal_supersession_for_targets(&roost_tail, seed, "sup-tail-499", &tail_targets).await;
+        seal_supersession_for_targets(&roost_tail, owner, "sup-tail-499", &tail_targets).await;
 
         let _ = runtime
             .runtime_call(
                 Some(&ws),
-                "checkTurnQuota",
+                "conversationMarkdown",
                 json!({
                     "workspaceId": ws.0,
                     "sessionId": sid_tail.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
+                    "incompleteNotice": ""
                 }),
             )
             .await
-            .expect("checkTurnQuota on 499-target tail supersession");
+            .expect("conversationMarkdown on 499-target tail supersession");
 
         let meta_tail_after = read_mc_index_meta_json(&roost_tail)
             .await
@@ -1737,19 +1895,16 @@ fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multi
         // 30 user turns before catching up so `has_more == true` runs consecutive exact-500 and
         // exact-1000 chunked CAS batches without CAS retry exhaustion!
         let roost_multi = ns.roost(session_roost_id(&ws, &sid_multi));
-        let multi_targets_499 = seed_n_sealed_other_turns(&roost_multi, seed, "multi-a", 499).await;
-        let multi_targets_999 = seed_n_sealed_other_turns(&roost_multi, seed, "multi-b", 999).await;
+        let multi_targets_499 = seed_n_sealed_other_turns(&roost_multi, owner, "multi-a", 499).await;
+        let multi_targets_999 = seed_n_sealed_other_turns(&roost_multi, owner, "multi-b", 999).await;
         let _ = runtime
             .runtime_call(
                 Some(&ws),
-                "checkTurnQuota",
+                "conversationMarkdown",
                 json!({
                     "workspaceId": ws.0,
                     "sessionId": sid_multi.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
+                    "incompleteNotice": ""
                 }),
             )
             .await
@@ -1764,14 +1919,14 @@ fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multi
             .as_u64()
             .expect("baseline multi gen");
 
-        seal_supersession_for_targets(&roost_multi, seed, "sup-multi-499", &multi_targets_499)
+        seal_supersession_for_targets(&roost_multi, owner, "sup-multi-499", &multi_targets_499)
             .await;
-        seal_supersession_for_targets(&roost_multi, seed, "sup-multi-999", &multi_targets_999)
+        seal_supersession_for_targets(&roost_multi, owner, "sup-multi-999", &multi_targets_999)
             .await;
         for i in 1..=30u32 {
             let _ = seal_roost_turn(
                 &roost_multi,
-                seed,
+                owner,
                 "message",
                 &format!("u-after-mega-{i:02}"),
                 "primary",
@@ -1786,29 +1941,22 @@ fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multi
             .await;
         }
 
-        let quota_multi: CheckTurnQuotaResult = serde_json::from_value(
-            runtime
-                .runtime_call(
-                    Some(&ws),
-                    "checkTurnQuota",
-                    json!({
-                        "workspaceId": ws.0,
-                        "sessionId": sid_multi.0,
-                        "billingEntitlement": {
-                            "effectivePlanTier": "free",
-                            "checkoutPending": false
-                        }
-                    }),
-                )
-                .await
-                .expect("checkTurnQuota across has_more exact-500 & exact-1000 CAS batches"),
-        )
-        .expect("decode quota_multi");
-        assert_eq!(
-            quota_multi,
-            CheckTurnQuotaResult::NotSent {
-                reason: QuotaReason::FreeSessionTurnLimitReached,
-            },
+        let md_multi = runtime
+            .runtime_call(
+                Some(&ws),
+                "conversationMarkdown",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_multi.0,
+                    "incompleteNotice": ""
+                }),
+            )
+            .await
+            .expect("conversationMarkdown across has_more exact-500 & exact-1000 CAS batches");
+        assert!(
+            md_multi["markdown"]
+                .as_str()
+                .is_some_and(|s| s.contains("after mega 30")),
             "all 30 post-supersession user turns must be indexed after has_more 500/1000 CAS batches"
         );
         let meta_multi_after = read_mc_index_meta_json(&roost_multi)

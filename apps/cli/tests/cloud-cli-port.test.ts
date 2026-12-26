@@ -449,12 +449,8 @@ describe('shared Streams kernel after a failed response-body release', () => {
 it('applies the shared session and turn quotas on a paired machine from its device credential', async () => {
   const { createCloudE2eeMachinePort } = await import('../src/lib/cloud-cli-port');
   const { CloudE2eeDeviceRevoked } = await import('../src/lib/cloud-e2ee-errors');
-  const {
-    evaluateSessionCreateQuota,
-    evaluateBillingQuota,
-    isBillingQuotaExempt,
-    FREE_SESSION_TURN_LIMIT,
-  } = await import('@lody/shared');
+  const { evaluateSessionCreateQuota, evaluateSessionTurnQuota, isBillingQuotaExempt } =
+    await import('@lody/shared');
   type Client = NonNullable<Parameters<typeof createCloudE2eeMachinePort>[0]['client']>;
   vi.stubEnv('LODY_PLATFORM', 'cloud');
   const workspaceId = 'synthetic-workspace',
@@ -493,10 +489,11 @@ it('applies the shared session and turn quotas on a paired machine from its devi
       allowed: false,
       reason: 'limit_reached',
     });
-    const turns = (current: number) =>
-      evaluateBillingQuota({ ...free, current, limit: FREE_SESSION_TURN_LIMIT });
-    expect(turns(29).allowed).toBe(true);
-    expect(turns(30)).toMatchObject({ allowed: false, reason: 'limit_reached' });
+    expect(evaluateSessionTurnQuota(free).allowed).toBe(true);
+    expect(evaluateSessionTurnQuota({ ...free, checkoutPending: true })).toMatchObject({
+      allowed: false,
+      reason: 'checkout_pending',
+    });
     answer = { valid: true, effectivePlanTier: 'plus', checkoutPending: false };
     expect(isBillingQuotaExempt(await billing.getWorkspaceEntitlement(workspaceId))).toBe(true);
     // A revoked device credential gets no plan.
@@ -919,6 +916,80 @@ it('reads retained execution originals from the admitted encrypted stream with i
     ).toEqual({ messages: [message], before: '00000000000000000000', atStart: true });
     expect(grants).toEqual([{ workspaceId: 'workspace', credential: 'device-credential' }]);
   } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it('an execution original read is never routed beyond its own grant, even while another grant offers Tokyo', async () => {
+  vi.stubEnv('LODY_HTTP_TRANSPORT', 'default');
+  const pilot = (await import(
+    /* @vite-ignore */ new URL(
+      '../node_modules/@loro-dev/streams-client/dist/lody-pilot.js',
+      import.meta.url
+    ).href
+  )) as {
+    streamsRoutes: {
+      measure: (base: string) => Promise<number>;
+      refresh(): Promise<void> | undefined;
+      reset(): void;
+    };
+    managedGatewayFor: (origin: string) => string;
+    configureLodyStreamsRoutes: (grant: object, owner: object) => unknown;
+    releaseLodyStreamsRoutes: (owner: object) => void;
+  };
+  const gateway = pilot.managedGatewayFor('https://write-a.streams-api-x.loro.dev');
+  const tokyo = 'https://tokyo-streams.lody.ai';
+  pilot.streamsRoutes.measure = async (base) => (base === tokyo ? 40 : 400);
+  const logger = { child: () => logger } as unknown as Logger;
+  for (const method of ['debug', 'info', 'warn', 'error', 'trace', 'success', 'setLevel'])
+    (logger as unknown as Record<string, () => void>)[method] = () => {};
+  const reads: string[] = [];
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    const url = new URL(input);
+    if (url.hostname === 'execution-routes.convex.cloud') {
+      return Response.json({
+        status: 'success',
+        value: {
+          token: 'content-token',
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: gateway,
+          expiresIn: 300,
+          expiresAt: 2000000000000,
+        },
+      });
+    }
+    reads.push(url.origin);
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer content-token');
+    return new Response(Uint8Array.from([1, 0, 3, 9, 8, 7]), {
+      headers: {
+        'Content-Type': 'application/vnd.loro-streams.frames',
+        'Stream-Prev-Offset': '00000000000000000000',
+        'Stream-End-Offset': '00000000000000000003',
+        'Stream-At-Start': 'true',
+        'Stream-At-Retained-Start': 'true',
+      },
+    });
+  });
+  // Another workspace in this process holds a grant that offers Tokyo.
+  const other = {};
+  pilot.configureLodyStreamsRoutes(
+    { gatewayBaseUrl: gateway, routeCandidates: ['tokyo'], expiresAtMs: Date.now() + 3_600_000 },
+    other
+  );
+  await pilot.streamsRoutes.refresh();
+  try {
+    const port = createCloudE2eePort({
+      authBaseUrl: 'https://execution-routes.convex.cloud',
+      logger,
+    });
+    await port.readExecutionOriginPage!(
+      { workspaceId: 'workspace', credential: 'device-credential', docId: 'session-session' },
+      new AbortController().signal
+    );
+    expect(reads).toEqual([gateway]);
+  } finally {
+    pilot.releaseLodyStreamsRoutes(other);
+    pilot.streamsRoutes.reset();
     vi.unstubAllEnvs();
   }
 });
@@ -1702,6 +1773,7 @@ it('createCloudE2eePort.createContentTokenProvider parses shardHostSuffix and ne
           bucketId: 'lody-ec',
           gatewayBaseUrl: 'https://streams.example.test',
           shardHostSuffix: 'streams.example.test',
+          routeCandidates: ['tokyo'],
           expiresIn: 480,
           expiresAt: Date.now() + 480_000,
         },
@@ -1743,6 +1815,9 @@ it('createCloudE2eePort.createContentTokenProvider parses shardHostSuffix and ne
     });
     expect(requestedScopes).toEqual([true, undefined]);
     expect(storageMap.size).toBe(0);
+    // The server route switch survives the CLI's content grant parser.
+    const grant = await e2eePort.getContentToken!({ workspaceId: 'ws-e2ee', credential: 'cred-1' });
+    expect(grant.routeCandidates).toEqual(['tokyo']);
   } finally {
     globalThis.fetch = originalFetch;
     if (hadLocalStorage && previousDescriptor) {

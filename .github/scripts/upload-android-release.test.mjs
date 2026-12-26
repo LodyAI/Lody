@@ -11,13 +11,19 @@ const scriptPath = path.join(
   'upload-android-release.sh'
 );
 
+const ALIAS_CACHE_CONTROL = 'public, max-age=300, stale-while-revalidate=86400';
+
 const fakeAws = String.raw`#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
 
 const args = process.argv.slice(2);
 const store = process.env.MOCK_R2_STORE;
-const valueAfter = (flag) => args[args.indexOf(flag) + 1];
+const logPath = process.env.MOCK_R2_LOG;
+const valueAfter = (flag) => {
+  const index = args.indexOf(flag);
+  return index === -1 ? null : args[index + 1];
+};
 const objectPath = (key) => path.join(store, key);
 const s3Key = (value) => value.replace(/^s3:\/\/[^/]+\//, '');
 
@@ -40,6 +46,16 @@ if (args[0] === 's3' && args[1] === 'cp') {
     const target = objectPath(key);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.copyFileSync(source, target);
+    if (logPath) {
+      fs.appendFileSync(
+        logPath,
+        JSON.stringify({
+          key,
+          cacheControl: valueAfter('--cache-control'),
+          contentType: valueAfter('--content-type'),
+        }) + '\n'
+      );
+    }
   } else {
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     fs.copyFileSync(objectPath(s3Key(source)), destination);
@@ -68,7 +84,16 @@ async function createFixture() {
   const awsPath = path.join(bin, 'aws');
   await writeFile(awsPath, fakeAws);
   await chmod(awsPath, 0o755);
-  return { root, bin, store, runnerTemp };
+  return { root, bin, store, runnerTemp, logPath: path.join(root, 'uploads.jsonl') };
+}
+
+async function readUploadLog(logPath) {
+  const raw = await readFile(logPath, 'utf8');
+  return raw
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
 }
 
 function runUpload(fixture, overrides = {}) {
@@ -79,6 +104,7 @@ function runUpload(fixture, overrides = {}) {
       ...process.env,
       PATH: `${fixture.bin}:${process.env.PATH}`,
       MOCK_R2_STORE: fixture.store,
+      MOCK_R2_LOG: fixture.logPath,
       RUNNER_TEMP: fixture.runnerTemp,
       R2_ACCOUNT_ID: 'account',
       R2_BUCKET: 'bucket',
@@ -107,6 +133,25 @@ void test('publishes a new immutable APK and matching mutable pointers', async (
   assert.equal(metadata.version, '0.77.2');
   assert.equal(metadata.buildNumber, '3243');
   assert.match(metadata.versionDownloadUrl, /lody-android-v0\.77\.2\+3243\.apk$/u);
+
+  const uploads = await readUploadLog(fixture.logPath);
+  assert.deepEqual(uploads, [
+    {
+      key: 'mobile/production/lody-android-v0.77.2+3243.apk',
+      cacheControl: 'public, max-age=31536000, immutable',
+      contentType: 'application/vnd.android.package-archive',
+    },
+    {
+      key: 'mobile/production/lody-android-latest.apk',
+      cacheControl: ALIAS_CACHE_CONTROL,
+      contentType: 'application/vnd.android.package-archive',
+    },
+    {
+      key: 'mobile/production/version.json',
+      cacheControl: 'no-cache',
+      contentType: 'application/json',
+    },
+  ]);
 });
 
 void test('refuses to replace an immutable URL with different bytes', async () => {
@@ -138,4 +183,11 @@ void test('restores the previous alias when metadata publication fails', async (
   assert.notEqual(result.status, 0);
   assert.equal(await readFile(alias, 'utf8'), 'old-apk');
   assert.equal(await readFile(metadata, 'utf8'), '{"version":"0.74.0"}\n');
+
+  const uploads = await readUploadLog(fixture.logPath);
+  assert.deepEqual(uploads.at(-1), {
+    key: 'mobile/production/lody-android-latest.apk',
+    cacheControl: ALIAS_CACHE_CONTROL,
+    contentType: 'application/vnd.android.package-archive',
+  });
 });

@@ -36,7 +36,7 @@ import { TERMINAL_WORK_STATES } from '../storage/schema';
 import type { ActionAuthorization } from '../runtime/engine';
 import { evaluateCapacity } from '../runtime/capacity';
 import { isQuotaRecoveryReceipt, quotaRecoveryRetryAt } from '../policies/session';
-import { deliveryStepCurrent, resolveDeliveryMeta } from '../policies/delivery';
+import { deliveryStepCurrent } from '../policies/delivery';
 import { pullRequestCheckpointId } from '../sources/pull-requests';
 import { checkWorkflowEvidence } from '../sources/workflows';
 import {
@@ -361,17 +361,10 @@ export async function evaluateAutomationCondition(
         reason: 'turn_finalization',
       };
     }
-    case 'session.delivery.current': {
+    case 'session.delivery.current':
       if (typeof parameters.sessionId !== 'string' || typeof parameters.eventId !== 'string')
         throw new Error('AUTOMATION_CONDITION_INVALID');
-      const sessionRead = await readSessionMeta(manager, parameters.sessionId as SessionId);
-      if (sessionRead.status !== 'ok') return { value: 'unknown', reason: 'target_unavailable' };
-      const effectiveMeta = await resolveDeliveryMeta(manager, sessionRead.meta);
-      return deliveryStepCurrent(ledger, parameters.sessionId, parameters.eventId, {
-        workspacePending:
-          effectiveMeta.workspaceDirty === true || effectiveMeta.workspaceUnpushed === true,
-      });
-    }
+      return deliveryStepCurrent(ledger, parameters.sessionId, parameters.eventId);
     case 'github.pr.is_merged':
       if (typeof parameters.prUrl !== 'string') throw new Error('AUTOMATION_CONDITION_INVALID');
       return observeCurrentPr({ manager, ledger }, receipt, parameters.prUrl);

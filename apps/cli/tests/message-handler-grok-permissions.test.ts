@@ -1,5 +1,7 @@
 import { withHistoryPort } from './history-port-fixture';
 import { describe, expect, it, vi } from 'vitest';
+import { Effect } from 'effect';
+import type { TurnHandle } from '../src/session/turn-control';
 import type { RequestPermissionRequest, RequestPermissionResponse } from '@agentclientprotocol/sdk';
 import {
   SessionStatusFactory,
@@ -14,10 +16,10 @@ import {
   findPermissionOutcomeInHistory,
   updatePermissionOutcomeInHistory,
 } from '../src/lib/acp/history';
-import type { LoroDocumentManager } from '../src/lib/loro/doc';
-import type { SessionDoc } from '../src/lib/loro/session-doc';
+import type { LoroDocumentManager, SessionDocument } from '../src/lib/loro/doc';
 import type { SessionManager } from '../src/session/session-manager';
 import type { Logger } from '../src/utils/logger';
+import { deferred } from '../src/utils/managed-runtime';
 import { createTestCloudPort } from './test-cloud-port';
 import { fakeSessionData } from './session-data-test-double';
 
@@ -41,7 +43,7 @@ const request = (id: string): RequestPermissionRequest => ({
   ],
 });
 
-function fixture(initialMode = 'ask') {
+function fixture(initialMode = 'ask', encrypted = false) {
   const logger: Logger = {
     info: vi.fn(),
     warn: vi.fn(),
@@ -50,6 +52,7 @@ function fixture(initialMode = 'ask') {
     debug: vi.fn(),
     trace: vi.fn(),
     setLevel: vi.fn(),
+    setDebug: vi.fn(),
     child: () => logger,
     close: async () => {},
   };
@@ -105,6 +108,7 @@ function fixture(initialMode = 'ask') {
   Object.assign(doc, { agentWrites: (doc as any).sessionData.agentWrites });
   withHistoryPort(doc);
   const workspace = {
+    isEncryptedWorkspace: () => encrypted,
     sessions: new Map(),
     repo: {
       watch: () => ({ unsubscribe: () => {} }),
@@ -126,6 +130,8 @@ function fixture(initialMode = 'ask') {
     workspace as unknown as LoroDocumentManager,
     logger,
     {
+      token: 'test',
+      machineName: 'test',
       workspaceId: 'workspace' as WorkspaceId,
       userId: 'user',
       machineId: 'machine',
@@ -165,6 +171,27 @@ function fixture(initialMode = 'ask') {
   ).startSessionActivePresence(sessionId);
   return {
     doc,
+    startTurn: (turnId: string) => {
+      type Runtime = { handle: TurnHandle<unknown> };
+      const { executionService } = handler as unknown as {
+        executionService: {
+          registerTurnRuntime(options: { sessionId: SessionId; turnId: string }): Runtime;
+          releaseTurnRuntime(runtime: Runtime): void;
+        };
+      };
+      const runtime = executionService.registerTurnRuntime({ sessionId, turnId });
+      return {
+        stop: () =>
+          Effect.runSync(
+            runtime.handle.stop(turnId, {
+              _tag: 'UserStop',
+              pendingInput: 'preserve',
+              prePromptSession: 'discard',
+            })
+          ),
+        release: () => executionService.releaseTurnRuntime(runtime),
+      };
+    },
     invoke: (req: RequestPermissionRequest) => {
       if (!permissionHandler) throw new Error('Permission handler was not registered');
       return permissionHandler(sessionId, req.toolCall.toolCallId, req, client as AgentClient);
@@ -187,7 +214,7 @@ function fixture(initialMode = 'ask') {
           }),
     outcome: (id: string) => findPermissionOutcomeInHistory(history as SessionHistoryInput[], id),
     answer: (id: string, outcome: Outcome) =>
-      updatePermissionOutcomeInHistory(doc as unknown as SessionDoc, id, outcome, logger),
+      updatePermissionOutcomeInHistory(doc as unknown as SessionDocument, id, outcome, logger),
     state: () => ({
       awaitingUser,
       historySubscriptions: historyListeners.size,
@@ -195,6 +222,75 @@ function fixture(initialMode = 'ask') {
     }),
   };
 }
+
+describe('Turn-owned permission requests', () => {
+  it('clears encrypted permission waits on Stop even when the provider never aborts the RPC', async () => {
+    const f = fixture('ask', true);
+    const turn = f.startTurn('assistant-turn');
+    const pending = f.invoke(request('tool'));
+    await f.waitForPending();
+    expect(f.state().awaitingUser).toBe(true);
+    turn.stop();
+    await expect(pending).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+    expect(f.outcome('tool')).toEqual({ outcome: 'cancelled' });
+    expect(f.state()).toEqual({
+      awaitingUser: false,
+      historySubscriptions: 0,
+      configSubscriptions: 0,
+    });
+    turn.release();
+  });
+
+  it('does not send an approval to the agent when Stop arrives during the decision write', async () => {
+    const f = fixture();
+    const turn = f.startTurn('assistant-turn');
+    const pending = f.invoke(request('tool'));
+    await f.waitForPending();
+    const write = f.doc.updateHistory.getMockImplementation()!;
+    f.doc.updateHistory.mockImplementationOnce(async (update) => {
+      await write(update);
+      turn.stop();
+    });
+    f.setMode('always-approve');
+    await expect(pending).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+    expect(f.state().awaitingUser).toBe(false);
+    turn.release();
+  });
+
+  it('keeps the next turn waiting when cancellation of the previous request finishes late', async () => {
+    const f = fixture();
+    const previous = f.startTurn('assistant-turn');
+    const oldRequest = f.invoke(request('previous'));
+    await f.waitForPending();
+
+    const writing = deferred<void>();
+    const resume = deferred<void>();
+    const write = f.doc.updateHistory.getMockImplementation()!;
+    f.doc.updateHistory.mockImplementationOnce(async (update) => {
+      writing.resolve();
+      await resume.promise;
+      await write(update);
+    });
+    previous.stop();
+    await writing.promise;
+    previous.release();
+    await f.doc.updateHistory((history) => [
+      ...history,
+      { id: 'next-turn', role: 'assistant', timestamp: '2026-01-01T00:01:00.000Z', items: [] },
+    ]);
+    const next = f.startTurn('next-turn');
+    const nextRequest = f.invoke(request('next'));
+    await f.waitForPending(2);
+    resume.resolve();
+    await expect(oldRequest).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+    expect(f.state().awaitingUser).toBe(true);
+    expect(f.outcome('next')).toBeUndefined();
+    await f.answer('next', once);
+    await expect(nextRequest).resolves.toEqual({ outcome: once });
+    expect(f.state().awaitingUser).toBe(false);
+    next.release();
+  });
+});
 
 describe('Grok Always Approve in the durable permission flow', () => {
   it('answers once without entering the waiting UI, and records the outcome', async () => {

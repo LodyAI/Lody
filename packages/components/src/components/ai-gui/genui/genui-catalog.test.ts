@@ -201,19 +201,19 @@ describe('GenuiSurface JSX ergonomics and skill contract', () => {
     { query: '?raw', import: 'default', eager: true }
   );
 
-  it('keeps the §5 catalog index in sync with GENUI_CATALOG', () => {
+  it('keeps the Catalog Index in sync with GENUI_CATALOG', () => {
     const skill = Object.entries(skillDocs).find(([file]) => file.endsWith('/genui/SKILL.md'))?.[1];
     expect(skill).toBeDefined();
-    const index = /## 5\.[\s\S]*?(?=\n## |$)/.exec(skill ?? '')?.[0] ?? '';
+    const index = /## \d+\. Catalog Index[\s\S]*?(?=\n## |$)/.exec(skill ?? '')?.[0] ?? '';
     expect(index).toContain('| Tag |');
     const tokens = new Set([...index.matchAll(/`([^`]+)`/g)].map((match) => match[1]));
     const pascal = new Set([...tokens].filter((token) => /^[A-Z][A-Za-z]*$/.test(token)));
     for (const tag of Object.keys(GENUI_CATALOG)) {
       const documented = /^[A-Z][A-Za-z]*$/.test(tag) ? pascal.has(tag) : tokens.has(tag);
-      expect(documented, `§5 index omits <${tag}>`).toBe(true);
+      expect(documented, `Catalog index omits <${tag}>`).toBe(true);
     }
     for (const token of pascal) {
-      expect(GENUI_CATALOG[token], `§5 index lists unknown tag <${token}>`).toBeDefined();
+      expect(GENUI_CATALOG[token], `Catalog index lists unknown tag <${token}>`).toBeDefined();
     }
   });
 
@@ -273,7 +273,7 @@ describe('Explanatory visual and layout primitives', () => {
   <Stat span={2} label="Release Gate" value="1 / 20" progress={25} max={20} progressTone="warning" caption="ACP only" />
 </Grid>`;
     const html = renderToStaticMarkup(createElement(GenuiSurface, { code }));
-    expect(html).toContain('grid-template-columns:repeat(2, minmax(0, 1fr))');
+    expect(html).toContain('--genui-grid-cols:2');
     expect(html).toContain('grid-column:span 2');
     expect(html).toContain('E2E Journeys');
     expect(html).toContain('20 / 20');
@@ -400,5 +400,211 @@ describe('Explanatory visual and layout primitives', () => {
     expect(html).toContain('Step 1');
     expect(html).not.toContain('Step 2');
     expect(html).not.toContain('role="alert"');
+  });
+
+  it('renders Chart (bar, line, pie) with nice ticks, legends, and tooltips', () => {
+    const code = `<Column gap={12}>
+  <Chart
+    type="line"
+    title="Revenue Trend"
+    xKey="day"
+    series={[
+      { dataKey: 'rev', label: 'Revenue', valuePrefix: '$' },
+      { dataKey: 'cost', label: 'Cost', valuePrefix: '$' },
+    ]}
+    data={[{ day: 'Mon', rev: 1200, cost: 400 }, { day: 'Tue', rev: 1500, cost: 500 }]}
+  />
+  <Chart
+    type="bar"
+    xKey="name"
+    series={[{ dataKey: 'v', label: 'Units' }]}
+    data={[{ name: 'A', v: 40 }, { name: 'B', v: 90 }]}
+  />
+  <Chart
+    type="pie"
+    title="Share"
+    xKey="ch"
+    series={[{ dataKey: 'pct', valueSuffix: '%' }]}
+    data={[{ ch: 'Web', pct: 60 }, { ch: 'iOS', pct: 40 }]}
+  />
+</Column>`;
+    const html = renderToStaticMarkup(createElement(GenuiSurface, { code }));
+    expect(html).toContain('data-genui-chart="line"');
+    expect(html).toContain('data-genui-chart="bar"');
+    expect(html).toContain('data-genui-chart="pie"');
+    expect(html).toContain('Revenue Trend');
+    expect(html).toContain('Mon · Revenue: $1,200');
+    expect(html).toContain('Web: 60% (60%)');
+    expect(html).not.toContain('data-genui-error');
+  });
+
+  it('renders SegmentedControl, RadioGroup, Textarea, Table, Accordion, and labeled Slider/Checkbox/Switch', () => {
+    const code = `const OPTIONS = [{ value: 'a', label: 'Alpha' }, { value: 'b', label: 'Beta' }]
+const [seg, setSeg] = useState('a')
+const [rad, setRad] = useState('a')
+const [val, setVal] = useState(40)
+const [on, setOn] = useState(true)
+const [txt, setTxt] = useState('notes')
+<Column gap={10}>
+  <SegmentedControl block value={seg} onChange={setSeg} options={OPTIONS} />
+  <RadioGroup label="Choice" value={rad} onChange={setRad} options={OPTIONS} />
+  <Slider label="Quota" value={val} min={0} max={100} unit="%" onChange={setVal} />
+  <Checkbox checked={on} onChange={setOn}>Enable check</Checkbox>
+  <Switch checked={on} onChange={setOn}>Enable switch</Switch>
+  <Textarea label="Notes" value={txt} onChange={setTxt} rows={4} />
+  <Table compact caption="Summary">
+    <Table:Row header><Table:Cell>Item</Table:Cell><Table:Cell align="end">Score</Table:Cell></Table:Row>
+    <Table:Row selected><Table:Cell>Alpha</Table:Cell><Table:Cell align="end">40%</Table:Cell></Table:Row>
+  </Table>
+  <Accordion defaultValue="one">
+    <Accordion:Item value="one" title="Section One"><Text>Details here</Text></Accordion:Item>
+  </Accordion>
+</Column>`;
+    const html = renderToStaticMarkup(createElement(GenuiSurface, { code }));
+    expect(html).toContain('Alpha');
+    expect(html).toContain('Beta');
+    expect(html).toContain('Quota');
+    expect(html).toContain('40%');
+    expect(html).toContain('Enable check');
+    expect(html).toContain('Enable switch');
+    expect(html).toContain('Notes');
+    expect(html).toContain('<table');
+    expect(html).toContain('<thead');
+    expect(html).toContain('Summary');
+    expect(html).toContain('Section One');
+    expect(html).toContain('Details here');
+    expect(html).not.toContain('data-genui-error');
+  });
+
+  it('supports composable Box geometry/surfaces, local function components, expressive SVG gradients/markers, and CodeBlock/Diff/Link', () => {
+    const code = `function MetricTile({ label, pct, children }) {
+  return (
+    <Box border="subtle" radius="lg" padding={10} gap={6}>
+      <Row justify="between"><Text weight="semibold">{label}</Text>{children}</Row>
+      <Box background="surface-tertiary" height={6} padding={0} radius="full" clip>
+        <Box background="accent-solid" width={\`\${pct}%\`} height="100%" padding={0} radius="full" />
+      </Box>
+    </Box>
+  )
+}
+<Column gap={10}>
+  <MetricTile label="Coverage" pct={84}><Badge tone="success">84%</Badge></MetricTile>
+  <svg viewBox="0 0 120 40" width="120" height="40">
+    <defs>
+      <linearGradient id="g1" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0%" stop-color="#16A085" />
+        <stop offset="100%" stop-color="#2980B9" />
+      </linearGradient>
+    </defs>
+    <rect x="4" y="4" width="112" height="32" rx="6" fill="url(#g1)" />
+    <rect x="4" y="4" width="10" height="10" fill="url(https://evil.example/x#a)" />
+  </svg>
+  <Diff title="Draft" before="Beta opens Tuesday." after="Beta opens Thursday." />
+  <CodeBlock title="example.ts" language="ts" code="const x = 1;" />
+  <Link href="https://openai.com">OpenAI</Link>
+  <Link href="javascript:alert(1)">Unsafe</Link>
+</Column>`;
+    const html = renderToStaticMarkup(createElement(GenuiSurface, { code }));
+    expect(html).toContain('Coverage');
+    expect(html).toContain('width:84%');
+    expect(html).toContain('overflow:hidden');
+    expect(html).toContain('linearGradient');
+    expect(html).toContain('fill="url(#g1)"');
+    expect(html).not.toContain('evil.example');
+    expect(html).toContain('Tuesday.');
+    expect(html).toContain('Thursday.');
+    expect(html).toContain('const x = 1;');
+    expect(html).toContain('href="https://openai.com"');
+    expect(html).not.toContain('javascript:alert');
+    expect(html).not.toContain('data-genui-error');
+  });
+
+  it('renders inline Text/Span runs, native List/List:Item, NumberField, and allowlisted transforms & transitions', () => {
+    const code = `const [count, setCount] = useState(7)
+<Column gap={8}>
+  <Text><Span weight="semibold">Summary:</Span> scaled to <Text inline tone="success" tabular>{count}</Text> bagels.</Text>
+  <List marker="number" gap={4}>
+    <List:Item>Mix <Span italic>bread flour</Span></List:Item>
+    <List:Item>Proof dough</List:Item>
+  </List>
+  <List marker="bullet">
+    <List:Item>Item A</List:Item>
+  </List>
+  <NumberField label="Bagels" value={count} min={1} max={24} step={1} onChange={setCount} />
+  <Box transform="translateX(12px) rotate(15deg)" transformOrigin="center" transition="fast" />
+  <Box transform="url(https://evil.example/x)" />
+  <svg viewBox="0 0 100 40">
+    <rect x="4" y="4" width="40" height="20" transition />
+  </svg>
+</Column>`;
+    const html = renderToStaticMarkup(createElement(GenuiSurface, { code }));
+    expect(html).toContain('<span');
+    expect(html).toContain('Summary:');
+    expect(html).toContain('<ol');
+    expect(html).toContain('<ul');
+    expect(html).toContain('<li');
+    expect(html).toContain('Bagels');
+    expect(html).toContain('value="7"');
+    expect(html).toContain('transform:translateX(12px) rotate(15deg)');
+    expect(html).toContain('transition-duration:120ms');
+    expect(html).toContain('transition-duration:200ms');
+    expect(html).not.toContain('evil.example');
+    expect(html).not.toContain('data-genui-error');
+  });
+
+  it('maps named and numeric Text/Span sizes without collapsing invalid values to 0px', () => {
+    const smallEl = GENUI_CATALOG.Text?.({ size: 'small', children: 'Footnote' }) as ReactElement<{
+      style?: { fontSize?: unknown; lineHeight?: unknown };
+    }>;
+    const inlineSmallEl = GENUI_CATALOG.Text?.({
+      inline: true,
+      size: 'small',
+      children: 'Inline footnote',
+    }) as ReactElement<{ style?: { fontSize?: unknown; lineHeight?: unknown } }>;
+    const spanXsEl = GENUI_CATALOG.Span?.({ size: 'xs', children: 'Caption' }) as ReactElement<{
+      style?: { fontSize?: unknown };
+    }>;
+    const invalidEl = GENUI_CATALOG.Text?.({ size: 'bogus', children: 'Bad' }) as ReactElement<{
+      style?: { fontSize?: unknown; lineHeight?: unknown };
+    }>;
+    const zeroEl = GENUI_CATALOG.Text?.({ size: 0, children: 'Zero' }) as ReactElement<{
+      style?: { fontSize?: unknown };
+    }>;
+    const negativeSpanEl = GENUI_CATALOG.Span?.({ size: -4, children: 'Neg' }) as ReactElement<{
+      style?: { fontSize?: unknown };
+    }>;
+
+    expect(smallEl.props.style?.fontSize).toBeTruthy();
+    expect(smallEl.props.style?.lineHeight).toBeTruthy();
+    expect(inlineSmallEl.props.style?.fontSize).toBe(smallEl.props.style?.fontSize);
+    expect(inlineSmallEl.props.style?.lineHeight).toBeUndefined();
+    expect(spanXsEl.props.style?.fontSize).toBeTruthy();
+    expect(spanXsEl.props.style?.fontSize).not.toBe(smallEl.props.style?.fontSize);
+    expect(invalidEl.props.style?.fontSize).toBeUndefined();
+    expect(invalidEl.props.style?.lineHeight).toBeUndefined();
+    expect(zeroEl.props.style?.fontSize).toBeUndefined();
+    expect(negativeSpanEl.props.style?.fontSize).toBeUndefined();
+
+    const code = `<Column gap={4}>
+  <Text size="small">Footnote copy</Text>
+  <Text size="large">Headline copy</Text>
+  <Text size={15}>Numeric px</Text>
+  <Text size="bogus">Invalid keyword</Text>
+  <Text size={0}>Zero px</Text>
+  <Text size={-4}>Negative px</Text>
+  <Text><Span size="xs">Caption run</Span> <Span size="bogus">Fallback run</Span></Text>
+</Column>`;
+    const html = renderToStaticMarkup(createElement(GenuiSurface, { code }));
+    expect(html).toContain('Footnote copy');
+    expect(html).toContain('Headline copy');
+    expect(html).toContain('font-size:15px');
+    expect(html).toContain('Invalid keyword');
+    expect(html).toContain('Zero px');
+    expect(html).toContain('Negative px');
+    expect(html).toContain('Caption run');
+    expect(html).toContain('Fallback run');
+    expect(html).not.toContain('font-size:0');
+    expect(html).not.toContain('font-size:-4');
+    expect(html).not.toContain('data-genui-error');
   });
 });

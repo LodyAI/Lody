@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-import { collectSitePaths } from './site-paths.mjs';
+import { collectSitePaths, stripLocalePrefix, localePrefix } from './site-paths.mjs';
 import { createStaticHost } from './static-host.mjs';
 
 // Run against the real production build, never a dev server or synthetic page.
@@ -21,6 +21,7 @@ const browser = await chromium.launch({
 });
 const results = [];
 const baselines = new Map();
+const switchGuide = '/blog/guides/switch-claude-code-codex-antigravity';
 const LOCALE_HTML_LANG = [
   ['/zh-hant', 'zh-Hant'],
   ['/zh', 'zh-CN'],
@@ -217,7 +218,22 @@ async function scan() {
             }
             assert.ok(await page.locator('h1').first().isVisible());
             assert.ok(data.text.length > 80);
-            if (
+            const { basePath, locale } = stripLocalePrefix(urlPath);
+            if (basePath === '/blog' || basePath === '/blog/guides') {
+              const guideTab = basePath === '/blog/guides';
+              const blog = `${localePrefix(locale)}/blog/`;
+              assert.equal(
+                await page.locator('main nav a[aria-current="page"]').getAttribute('href'),
+                directoryPath(urlPath)
+              );
+              assert.ok(data.links.includes(guideTab ? blog : `${blog}guides/`));
+              assert.equal(data.links.includes(`${blog}handoff-claude-code-session/`), guideTab);
+              assert.equal(
+                data.links.includes(`${localePrefix(locale)}${directoryPath(switchGuide)}`),
+                guideTab
+              );
+              assert.equal(data.links.includes(`${blog}1k-stars-remotion-video/`), !guideTab);
+            } else if (
               /^\/(?:(?:zh-hant|zh|ja|ko|es|fr|ru)\/)?docs(?:\/|$)/u.test(urlPath) ||
               /^\/(?:(?:zh-hant|zh|ja|ko|es|fr|ru)\/)?blog\//u.test(urlPath)
             ) {
@@ -352,6 +368,9 @@ async function faults() {
     '/zh/docs/compare/share-link-vs-live-handoff',
     '/blog',
     '/zh/blog',
+    '/blog/guides',
+    '/blog/handoff-claude-code-session',
+    switchGuide,
     '/blog/introducing-lody',
     '/zh/blog/introducing-lody',
   ]) {
@@ -421,11 +440,14 @@ async function faults() {
       }
     }
     assert.ok(routeScript, `No route chunk found for ${urlPath}`);
-    const articleScript = scripts.find((s) =>
-      /\/(quickstart|introducing-lody|share-link-vs-live-handoff)-/u.test(s)
-    );
-    if (/quickstart|introducing-lody|share-link-vs-live-handoff/u.test(urlPath))
-      assert.ok(articleScript);
+    const { basePath } = stripLocalePrefix(urlPath);
+    const isArticle =
+      basePath.startsWith('/docs/') ||
+      (basePath.startsWith('/blog/') && basePath !== '/blog/guides');
+    const articleScript = isArticle
+      ? scripts.find((script) => script.includes(`/${urlPath.split('/').at(-1)}-`))
+      : undefined;
+    if (isArticle) assert.ok(articleScript, `Missing article chunk for ${urlPath}`);
     const cases = [['route', (url) => url.pathname === routeScript]];
     if (articleScript) cases.push(['article', (url) => url.pathname === articleScript]);
     if (urlPath.includes('/docs') || urlPath.includes('/blog/'))
@@ -627,6 +649,55 @@ const navName = (prefix, mobile) =>
       : 'Primary';
 
 async function navigation() {
+  for (const [prefix, region] of [
+    ['', 'eea'],
+    ['/zh', 'other'],
+  ]) {
+    const context = await newContext({ mobile: Boolean(prefix) });
+    try {
+      await run(`change analytics consent from the homepage footer (${region})`, async () => {
+        await context.addCookies([{ name: 'lody-consent-region', value: region, url: origin }]);
+        const page = await context.newPage();
+        await page.goto(origin + prefix + '/');
+        await settled(page);
+        if (region === 'eea') {
+          await page.getByRole('button', { name: 'Accept analytics cookies' }).click();
+        }
+        const link = page.locator('footer a[href$="#cookie-preferences"]');
+        await clickTo(page, link, prefix + '/privacy');
+        assert.equal(new URL(page.url()).hash, '#cookie-preferences');
+        const controls = page.locator('#cookie-preferences');
+        const granted = controls.locator('input[value="granted"]');
+        const denied = controls.locator('input[value="denied"]');
+        await controls.locator('input:enabled').first().waitFor();
+        assert.equal(await granted.isChecked(), region === 'eea');
+        assert.equal(await denied.isChecked(), false);
+        for (const choice of ['denied', 'granted']) {
+          const radio = choice === 'denied' ? denied : granted;
+          await radio.check();
+          const consent = await page.evaluate(() => {
+            const update = window.dataLayer.findLast(
+              (entry) => entry[0] === 'consent' && entry[1] === 'update'
+            );
+            return update?.[2];
+          });
+          assert.deepEqual(consent, {
+            ad_storage: 'denied',
+            ad_user_data: 'denied',
+            ad_personalization: 'denied',
+            analytics_storage: choice,
+          });
+          await page.reload();
+          await settled(page);
+          await controls.locator('input:enabled').first().waitFor();
+          assert.equal(await radio.isChecked(), true);
+        }
+      });
+    } finally {
+      await context.close();
+    }
+  }
+
   const releaseContext = await newContext({ js: false, mobile: true });
   try {
     await run('All releases remain reachable on a phone without JavaScript', async () => {
@@ -774,6 +845,11 @@ async function navigation() {
             await clickTo(page, nav.locator(`a[href="${prefix}/docs/"]`), `${prefix}/docs`);
             await clickTo(
               page,
+              page.locator(`#nd-page a[href="${prefix}/docs/team/"]`).first(),
+              `${prefix}/docs/team`
+            );
+            await clickTo(
+              page,
               page.locator(`#nd-page a[href="${prefix}/docs/session-handoff/"]`).first(),
               `${prefix}/docs/session-handoff`
             );
@@ -789,9 +865,20 @@ async function navigation() {
             assert.ok(await page.locator('h1').first().isVisible());
             assert.equal(new URL(page.url()).pathname, `${prefix}/download/nightly/`);
             await page.goto(origin + prefix + '/blog');
-            const article = page
-              .locator(`main a[href^="${prefix}/blog/"]:not([href="${prefix}/blog/"])`)
-              .first();
+            await clickTo(
+              page,
+              page.locator(`main a[href="${prefix}/blog/guides/"]`),
+              `${prefix}/blog/guides`
+            );
+            const handoff = `${prefix}/blog/handoff-claude-code-session`;
+            await clickTo(page, page.locator(`main a[href="${handoff}/"]`), handoff);
+            await clickTo(
+              page,
+              page.locator(`article a[href="${prefix}/blog/guides/"]`),
+              `${prefix}/blog/guides`
+            );
+            await clickTo(page, page.locator(`main a[href="${prefix}/blog/"]`), `${prefix}/blog`);
+            const article = page.locator('main .blog-lead');
             const target = normalize(new URL(await article.getAttribute('href'), origin).pathname);
             await clickTo(page, article, target);
             await page.screenshot({
@@ -939,7 +1026,7 @@ async function anchors() {
         }
         for (const [source, label, destination, id] of [
           ['/docs/', 'Daemon Mode', '/docs/cli', 'daemon-mode'],
-          ['/zh/docs/local-project/', 'CLI 命令', '/zh/docs/cli', 'project-命令'],
+          ['/zh/docs/', 'Daemon 模式', '/zh/docs/cli', 'daemon-模式'],
           [
             '/es/docs/compare/share-link-vs-live-handoff/',
             'Bifurcar una sesión',
@@ -976,7 +1063,7 @@ async function anchors() {
                 await page
                   .locator('#nd-page table')
                   .getByRole('link', {
-                    name: source === '/docs/' ? 'Daemon mode' : 'Project 命令',
+                    name: source === '/docs/' ? 'Daemon Mode' : 'Daemon 模式',
                     exact: true,
                   })
                   .click();
@@ -998,9 +1085,9 @@ async function anchors() {
       const context = await newContext({ mobile });
       const query = '?from=docs&next=a%2Fb&label=%E4%B8%AD%E6%96%87';
       const href = `${prefix}/docs/cli${query}#${id}`;
-      const source = prefix ? '/zh/docs/local-project/' : '/docs/';
+      const source = prefix ? '/zh/docs/' : '/docs/';
       const originalHref = prefix
-        ? '/zh/docs/cli/#project-%E5%91%BD%E4%BB%A4'
+        ? '/zh/docs/cli#daemon-%E6%A8%A1%E5%BC%8F'
         : '/docs/cli#daemon-mode';
       // Vary only the MDX link input; production MDX, adapter and router still render it.
       await context.route('**/assets/*.js', async (route) => {
@@ -1024,7 +1111,7 @@ async function anchors() {
           await clickTo(page, sidebarLink, normalize(source));
           const expectedHref = `${prefix}/docs/cli/${query}#${encodeURI(id)}`;
           const link = page.locator('#nd-page').getByRole('link', {
-            name: prefix ? 'CLI 命令' : 'Daemon Mode',
+            name: prefix ? 'Daemon 模式' : 'Daemon Mode',
             exact: true,
           });
           await link.waitFor();

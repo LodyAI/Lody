@@ -1,3 +1,4 @@
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import {
   createContext,
   useContext,
@@ -33,8 +34,8 @@ interface SecretRequest {
 const SecretEditor = createContext<((r: SecretRequest) => void) | null>(null);
 
 const styles = stylex.create({
-  /** A field's well inside a row: the row's control column hugs its content. */
-  field: { width: '240px', maxWidth: '100%' },
+  /** A field's well inside a row: full width on narrow screens, aligned 240px on desktop. */
+  field: { width: { default: '100%', '@media (min-width: 640px)': '240px' }, maxWidth: '100%' },
   dialogForm: { display: 'flex', flexDirection: 'column', gap: space[3] },
   /** A message is a line of the group, so it keeps the rows' own inset. */
   messageLine: { paddingInline: space[4], paddingBlock: space[2] },
@@ -120,8 +121,6 @@ export function PluginSecretEditorProvider({ children }: { children: ReactNode }
 // Keep password inputs outside the plugin's DOM and React event ancestry.
 function SecretEditorDialog({ request, close }: { request: SecretRequest; close: () => void }) {
   const { t } = useTranslation();
-  const [busy, setBusy] = useState(false),
-    [error, setError] = useState(false);
   useEffect(() => {
     if (request.signal.aborted) {
       close();
@@ -134,36 +133,38 @@ function SecretEditorDialog({ request, close }: { request: SecretRequest; close:
     <Dialog.Root
       open
       onOpenChange={(open) => {
-        if (!open && !busy) close();
+        if (!open) close();
       }}
     >
       <Dialog.Content>
         <Dialog.Title>{request.label}</Dialog.Title>
         <form
           {...stylex.props(styles.dialogForm)}
-          onSubmit={async (e) => {
+          onSubmit={(e) => {
             e.preventDefault();
             const form = e.currentTarget;
-            setBusy(true);
-            setError(false);
-            try {
-              request.signal.throwIfAborted();
-              await request.save(String(new FormData(form).get('value')));
-              form.reset();
-              close();
-            } catch {
-              setError(true);
-            } finally {
-              setBusy(false);
-            }
+            const value = String(new FormData(form).get('value'));
+            form.reset();
+            close();
+            void runConfirmedAction(
+              t,
+              async () => {
+                // Its plugin page is gone; there is no field left to save.
+                if (request.signal.aborted) return;
+                await request.save(value);
+              },
+              {
+                pendingTitle: t('common.saving'),
+                failureTitle: t('common.saveNamedFailed', { name: request.label }),
+              }
+            );
           }}
         >
           <Field label={request.label}>
             <Input name="value" type="password" autoComplete="new-password" required />
           </Field>
-          {error ? <FormMessage tone="error">{t('settings.plugins.failed')}</FormMessage> : null}
           <div>
-            <Button type="submit" variant="primary" disabled={busy}>
+            <Button type="submit" variant="primary">
               {t('common.save')}
             </Button>
           </div>
@@ -173,13 +174,18 @@ function SecretEditorDialog({ request, close }: { request: SecretRequest; close:
   );
 }
 
+type MachineUnavailableReason = 'machine_offline' | 'local_only' | 'unavailable';
+
 type MachineLookupResult =
   | { readonly status: 'ready'; readonly installation: ClientCatalogInstallation }
   | { readonly status: 'aborted' }
-  | { readonly status: 'unavailable'; readonly reason: 'machine_offline' | 'unavailable' };
+  | { readonly status: 'unavailable'; readonly reason: MachineUnavailableReason };
 
 function lookupErrorCode(error: unknown): string | undefined {
-  return typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+  return typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof error.code === 'string'
     ? error.code
     : undefined;
 }
@@ -204,24 +210,34 @@ export function settingsFields(
       if (code === 'forbidden') throw error;
       return {
         status: 'unavailable',
-        reason: code === 'machine_offline' ? 'machine_offline' : 'unavailable',
+        reason:
+          code === 'machine_offline'
+            ? 'machine_offline'
+            : code === 'local_only'
+              ? 'local_only'
+              : 'unavailable',
       };
     }
   };
 
   const describeUnavailable = (
     t: ReturnType<typeof useTranslation>['t'],
-    reason: 'machine_offline' | 'unavailable'
+    reason: MachineUnavailableReason
   ) =>
     reason === 'machine_offline'
       ? t(
           'settings.plugins.machineOffline',
           'This machine is offline. Connect it to view or edit settings.'
         )
-      : t(
-          'settings.plugins.machineUnavailable',
-          'This extension is not available on the selected machine.'
-        );
+      : reason === 'local_only'
+        ? t(
+            'settings.plugins.machineLocalOnly',
+            'Configure this extension directly on the selected machine.'
+          )
+        : t(
+            'settings.plugins.machineUnavailable',
+            'This extension is not available on the selected machine.'
+          );
 
   /**
    * One declared secret, as a settings row that opens the host's password

@@ -2098,12 +2098,19 @@ function StoryComposer({
       queueEdit={
         editing && queueEdit
           ? {
+              cid: editing.$cid,
               position: queueEdit.items.indexOf(editing) + 1,
               keptBlocks: [],
               onRemoveKeptBlock: () => undefined,
             }
           : null
       }
+      onQueueEditDelete={async () => {
+        if (!editing || !queueEdit) return;
+        queueEdit.setItems((rows) => rows.filter((row) => row.$cid !== editing.$cid));
+        queueEdit.end();
+        queueEdit.composerRef.current?.finishQueueEdit('restore');
+      }}
       onQueueEditCancel={queueEdit?.end}
       claimNavigationFocus={claimNavigationFocus}
       // The info bar above owns this gap, as on the session page.
@@ -2302,6 +2309,7 @@ function ReadingReviewDiffLayout({
       secondaryPanel={
         <div {...stylex.props(mergedStoryLayout.part1)}>
           <SessionSidePanelTabBar
+            scopeKey="story-conversation-page"
             tabs={[
               { id: 'reading-panel', label, kind: isPreview ? 'browser' : 'diff', closeable: true },
             ]}

@@ -43,9 +43,11 @@ it('keeps the selected block and its local input alive through 20 transcript del
         <TranscriptMarkdown
           target={{ session: session as never }}
           turnId="turn"
-          ordinal={0}
+          ordinal={() => 2}
           streaming={!closed}
-          text={'```report\n' + 'x'.repeat(i) + (closed ? '\n```' : '')}
+          text={
+            '~~~unsupported\nignored\n~~~\n```report\n' + 'x'.repeat(i) + (closed ? '\n```' : '')
+          }
           render={(s) => s}
         />
       )
@@ -56,7 +58,7 @@ it('keeps the selected block and its local input alive through 20 transcript del
     act(() => button.click());
     for (let i = 1; i <= 20; i++) {
       draw(i);
-      expect(button.textContent).toBe(`turn:block:0|true|true|${'x'.repeat(i)}`);
+      expect(button.textContent).toBe(`turn:block:3|true|true|${'x'.repeat(i)}`);
     }
     draw(20, true);
     expect(container.querySelector('[data-report]')).toBe(button);
@@ -393,7 +395,8 @@ it('renders inline unavailable state instead of crashing when switching PluginCo
   };
   const { PluginConfigForm } = settingsFields(entry as never, signal.signal, (id) => {
     if (id === 'online') return onlineMachine as never;
-    if (id === 'offline') throw Object.assign(Error('Machine offline'), { code: 'machine_offline' });
+    if (id === 'offline')
+      throw Object.assign(Error('Machine offline'), { code: 'machine_offline' });
     throw Object.assign(Error('Extension unavailable on machine'), { code: 'not_found' });
   });
   const container = document.body.appendChild(document.createElement('div'));
@@ -455,12 +458,20 @@ it('renders inline unavailable state instead of crashing when switching PluginCo
 });
 
 it('shows a visible error fallback instead of going blank when a settings page throws during render', async () => {
-  const { scopedSlots, PluginInstallationSettings } =
-    await import('../src/plugins/shell-surfaces');
+  const { scopedSlots, PluginInstallationSettings } = await import('../src/plugins/shell-surfaces');
   const scope = new AbortController();
   const source = JSON.stringify(['broken', 'workspace', 'v1']);
   const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-  scopedSlots('ws', source, {} as never, scope.signal, 'workspace', undefined, 'broken', '1.0')(
+  scopedSlots(
+    'ws',
+    source,
+    {} as never,
+    scope.signal,
+    'workspace',
+    undefined,
+    'broken',
+    '1.0'
+  )(
     'workspaceSettings',
     'broken-page',
     () => {
@@ -572,7 +583,8 @@ it('keeps the InstaBox settings page usable when switching to an offline, disabl
         machineId: 'm-disabled',
       },
     };
-    owner.setOnlineMachines(['m-online', 'm-disabled', 'm-no-ext']);
+    owner.setOnlineMachines(['m-online', 'm-disabled', 'm-no-ext', 'm-remote-local-only']);
+    owner.setLocalOnlyMachines(['m-remote-local-only']);
     await owner.update([...builtins, onlineMachineHalf as never, disabledMachineHalf as never]);
     reads.publish({
       machines: [
@@ -591,6 +603,12 @@ it('keeps the InstaBox settings page usable when switching to an offline, disabl
         {
           machine: { workspaceId: workspace, machineId: 'm-no-ext' } as never,
           name: 'ONLINE-NO-EXT',
+          presence: 'online',
+          agentConfigs: [],
+        },
+        {
+          machine: { workspaceId: workspace, machineId: 'm-remote-local-only' } as never,
+          name: 'ONLINE-REMOTE',
           presence: 'online',
           agentConfigs: [],
         },
@@ -623,13 +641,20 @@ it('keeps the InstaBox settings page usable when switching to an offline, disabl
       ],
     });
 
-    const entry = owner.installations().find(
-      (item) => item.pluginId === 'instabox' && item.sourceKey === 'workspace'
-    )!;
+    const entry = owner
+      .installations()
+      .find((item) => item.pluginId === 'instabox' && item.sourceKey === 'workspace')!;
     await act(async () =>
       root.render(withTestI18n(<PluginInstallationSettings entry={entry} />, i18n))
     );
     expect(container.textContent).toContain('DESKTOP-ONLINE');
+    const advancedToggle = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (btn) => btn.textContent?.includes('Advanced options')
+    )!;
+    expect(advancedToggle).toBeDefined();
+    await act(async () => {
+      advancedToggle.click();
+    });
     expect(
       container.querySelector<HTMLInputElement>(
         'input[aria-labelledby="plugin-config-instabox-templateId"]'
@@ -656,7 +681,502 @@ it('keeps the InstaBox settings page usable when switching to an offline, disabl
     await openSelectAndChoose('ONLINE-NO-EXT');
     expect(container.querySelector('button[aria-label="Machine"]')).not.toBeNull();
     expect(container.textContent).toContain('not available on the selected machine');
+
+    // Switch to a remote machine in a non-E2EE workspace: tells the user to configure locally.
+    await openSelectAndChoose('ONLINE-REMOTE');
+    expect(container.querySelector('button[aria-label="Machine"]')).not.toBeNull();
+    expect(container.textContent).toContain(
+      'Configure this extension directly on the selected machine.'
+    );
   } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+  }
+});
+
+it('deduplicates InstaBox templates and adopts m_ sandbox ids with immediate status update', async () => {
+  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { PluginInstallationSettings } = await import('../src/plugins/shell-surfaces');
+  const { createTestI18n, withTestI18n } = await import('./test-i18n');
+
+  const workspace = 'ws-instabox-ui-test';
+  setBuiltinClientPluginEnabled(workspace, 'instabox', true);
+  const owner = new WorkspaceClientPlugins(workspace, 'instabox-ui');
+  const reads = new WorkspacePluginReads(workspace);
+  const i18n = createTestI18n();
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean })
+    .IS_REACT_ACT_ENVIRONMENT;
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const adoptInputs: unknown[] = [];
+  let adopted: { sandboxId: string; name: string; state: 'running' } | null = null;
+  try {
+    const builtins = builtinClientCatalog(workspace, 'm-online', (entry) =>
+      createWorkspacePluginRegistry(entry, reads, owner)
+    );
+    const instaboxManifest = builtins.find((item) => item.pluginId === 'instabox')!.dev.manifest;
+    const onlineMachineHalf = {
+      workspaceId: workspace,
+      sourceKey: 'machine:m-online' as const,
+      machineId: 'm-online',
+      pluginId: 'instabox',
+      digest: '',
+      enabled: true,
+      inspection: { preferences: { templateId: 'agent-browser' }, configured: ['apiKey'] },
+      setSecret: async () => {},
+      control: async () => {},
+      machinePort: {
+        call: async (_method: string, descriptorId: string, _target: unknown, input: unknown) => {
+          if (descriptorId === 'templates') {
+            return {
+              configured: true,
+              configuredTemplateId: 'agent-browser',
+              templates: [
+                { id: 'agent-browser', creatable: false },
+                { id: 'agent-browser', creatable: true, default: true },
+                { id: 'agent-browser', creatable: true },
+                { id: 'android', creatable: false },
+                { id: 'android', creatable: true },
+              ],
+            };
+          }
+          if (descriptorId === 'adopt') {
+            adoptInputs.push(input);
+            adopted = {
+              sandboxId: 'm_0123456789abcdefghjkmnpqrs',
+              name: 'lody-ddd034',
+              state: 'running',
+            };
+            return { configured: true, sandbox: adopted };
+          }
+          return { configured: true, sandbox: adopted };
+        },
+      },
+      dev: {
+        workspaceId: workspace,
+        machineId: 'm-online',
+        owner: true,
+        manifest: instaboxManifest,
+      },
+      registry: () => ({}) as never,
+    };
+    owner.setOnlineMachines(['m-online']);
+    await owner.update([...builtins, onlineMachineHalf as never]);
+    reads.publish({
+      machines: [
+        {
+          machine: { workspaceId: workspace, machineId: 'm-online' } as never,
+          name: 'DESKTOP-ONLINE',
+          presence: 'online',
+          agentConfigs: [],
+        },
+      ],
+      plugins: [
+        {
+          pluginId: 'instabox',
+          title: 'InstaBox sandboxes',
+          version: '0.1.1',
+          enabled: true,
+          state: 'running',
+          clientDigest: '',
+          machine: { workspaceId: workspace, machineId: 'm-online' } as never,
+        },
+      ],
+    });
+
+    const entry = owner
+      .installations()
+      .find((item) => item.pluginId === 'instabox' && item.sourceKey === 'workspace')!;
+    await act(async () =>
+      root.render(withTestI18n(<PluginInstallationSettings entry={entry} />, i18n))
+    );
+
+    const templateTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Template"]'
+    )!;
+    expect(templateTrigger).not.toBeNull();
+    await act(async () => {
+      templateTrigger.click();
+    });
+    const optionTexts = [...document.querySelectorAll<HTMLElement>('[role="option"]')].map((el) =>
+      el.textContent?.trim()
+    );
+    expect(optionTexts).toEqual(['agent-browser', 'android']);
+    await act(async () => {
+      templateTrigger.click();
+    });
+
+    const adoptInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="sandbox id or name"]'
+    )!;
+    expect(adoptInput).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(adoptInput, 'm_0123456789abcdefghjkmnpqrs');
+      adoptInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const confirmButton = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (btn) => btn.textContent?.trim() === 'Attach'
+    )!;
+    expect(confirmButton).toBeDefined();
+    await act(async () => {
+      confirmButton.click();
+    });
+    expect(adoptInputs).toEqual([{ sandboxId: 'm_0123456789abcdefghjkmnpqrs' }]);
+    expect(container.textContent).toContain('lody-ddd034');
+    expect(container.textContent).toContain('Running');
+
+    // Open the record menu and click Delete: opens a confirmation AlertDialog.
+    const menuTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="lody-ddd034"]'
+    )!;
+    expect(menuTrigger).not.toBeNull();
+    await act(async () => {
+      menuTrigger.click();
+    });
+    const deleteItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (el) => el.textContent?.trim() === 'Delete'
+    )!;
+    expect(deleteItem).toBeDefined();
+    await act(async () => {
+      deleteItem.click();
+    });
+    expect(document.body.textContent).toContain('Delete sandbox lody-ddd034?');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+  }
+});
+
+it('wakes an InstaBox sandbox after idle auto-suspend when its Lody machine is offline', async () => {
+  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { PluginSidebar } = await import('../src/plugins/shell-surfaces');
+  const { messageSubmitted } = await import('../src/plugins/session-events');
+  const { createTestI18n, withTestI18n } = await import('./test-i18n');
+
+  const workspace = 'ws-instabox-wake-test';
+  setBuiltinClientPluginEnabled(workspace, 'instabox', true);
+  const owner = new WorkspaceClientPlugins(workspace, 'instabox-wake');
+  const reads = new WorkspacePluginReads(workspace);
+  const i18n = createTestI18n();
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean })
+    .IS_REACT_ACT_ENVIRONMENT;
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  let wakeCalls = 0;
+  try {
+    const builtins = builtinClientCatalog(workspace, 'm-host', (entry) =>
+      createWorkspacePluginRegistry(entry, reads, owner)
+    );
+    const instaboxManifest = builtins.find((item) => item.pluginId === 'instabox')!.dev.manifest;
+    const hostMachineHalf = {
+      workspaceId: workspace,
+      sourceKey: 'machine:m-host' as const,
+      machineId: 'm-host',
+      pluginId: 'instabox',
+      digest: '',
+      enabled: true,
+      inspection: { preferences: {}, configured: ['apiKey'] },
+      setSecret: async () => {},
+      control: async () => {},
+      machinePort: {
+        call: async (_method: string, descriptorId: string) => {
+          if (descriptorId === 'ensureAwake') {
+            wakeCalls += 1;
+            return {
+              sandbox: { sandboxId: 'm_sbx', name: 'lody-wake01', state: 'running', ready: true },
+              daemonRestarted: false,
+            };
+          }
+          // Simulates stale cached status still saying `running` after server-side idle suspend.
+          return {
+            configured: true,
+            sandbox: { sandboxId: 'm_sbx', name: 'lody-wake01', state: 'running', ready: true },
+          };
+        },
+      },
+      dev: {
+        workspaceId: workspace,
+        machineId: 'm-host',
+        owner: true,
+        manifest: instaboxManifest,
+      },
+      registry: () => ({}) as never,
+    };
+    owner.setOnlineMachines(['m-host']);
+    await owner.update([...builtins, hostMachineHalf as never]);
+    reads.publish({
+      machines: [
+        {
+          machine: { workspaceId: workspace, machineId: 'm-host' } as never,
+          name: 'DESKTOP-HOST',
+          presence: 'online',
+          agentConfigs: [],
+        },
+        {
+          machine: { workspaceId: workspace, machineId: 'm-sandbox' } as never,
+          name: 'instabox-lody-wake01',
+          presence: 'offline',
+          agentConfigs: [],
+        },
+        {
+          machine: { workspaceId: workspace, machineId: 'm-other' } as never,
+          name: 'OTHER-BOX',
+          presence: 'offline',
+          agentConfigs: [],
+        },
+      ],
+      plugins: [
+        {
+          pluginId: 'instabox',
+          title: 'InstaBox sandboxes',
+          version: '0.1.2',
+          enabled: true,
+          state: 'running',
+          clientDigest: '',
+          machine: { workspaceId: workspace, machineId: 'm-host' } as never,
+        },
+      ],
+    });
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <PluginSidebar workspaceId={workspace}>
+            <div />
+          </PluginSidebar>,
+          i18n
+        )
+      )
+    );
+    await act(async () => {
+      messageSubmitted(workspace, {
+        id: 's-other' as never,
+        machineId: 'm-other' as never,
+        project: undefined,
+      });
+      await Promise.resolve();
+    });
+    expect(wakeCalls).toBe(0);
+
+    await act(async () => {
+      messageSubmitted(workspace, {
+        id: 's-sbx' as never,
+        machineId: 'm-sandbox' as never,
+        project: undefined,
+      });
+      await Promise.resolve();
+    });
+    expect(wakeCalls).toBe(1);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+  }
+});
+
+it('auto-mints a pairing token on InstaBox create and reconnect without asking for a stored token', async () => {
+  const { createStore, Provider: JotaiProvider } = await import('jotai');
+  const { createLocalPlatformProvider, createStaticStore } = await import('@lody/platform');
+  const { PlatformContext } = await import('@lody/platform/react');
+  const { authTokenAtom } = await import('../src/atoms/runtime');
+  const { installCloudHttpPort } = await import('../src/lib/cloud-http-port');
+  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { PluginInstallationSettings } = await import('../src/plugins/shell-surfaces');
+  const { createTestI18n, withTestI18n } = await import('./test-i18n');
+
+  const workspace = 'ws-instabox-autopair-test';
+  setBuiltinClientPluginEnabled(workspace, 'instabox', true);
+  const owner = new WorkspaceClientPlugins(workspace, 'instabox-autopair');
+  const reads = new WorkspacePluginReads(workspace);
+  const i18n = createTestI18n();
+  const store = createStore();
+  store.set(authTokenAtom, 'session-token-test');
+  const basePlatform = createLocalPlatformProvider({
+    session: createStaticStore({ status: 'authenticated', user: { id: 'u1', name: 'User' } }),
+    workspaces: createStaticStore({
+      status: 'ready',
+      workspaces: [{ id: workspace, name: 'Test', slug: 'test', role: 'owner' }],
+      activeWorkspaceId: workspace,
+    }),
+  });
+  const cloudPlatform = {
+    ...basePlatform,
+    capabilities: {
+      has: (cap: Parameters<typeof basePlatform.capabilities.has>[0]) =>
+        cap === 'remoteMachines' || basePlatform.capabilities.has(cap),
+    },
+    cloudHttp: {
+      authSiteUrl: () => 'https://auth.example.test',
+      webSiteUrl: () => 'https://app.example.test',
+      mcpGatewayUrl: () => null,
+    },
+  };
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean })
+    .IS_REACT_ACT_ENVIRONMENT;
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const uninstallCloudHttp = installCloudHttpPort({
+    authBaseUrl: 'https://auth.example.test',
+    serverBaseUrl: 'https://app.example.test',
+  });
+  const originalFetch = globalThis.fetch;
+  let pairSeq = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith('/api/cli/machine-pairing/create')) {
+      pairSeq += 1;
+      return new Response(
+        JSON.stringify({
+          request: { id: `req-${pairSeq}`, status: 'pending', expiresAt: Date.now() + 60_000 },
+          token: `lody_pair_auto_${pairSeq}`,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    throw new Error('unexpected fetch ' + url);
+  }) as typeof fetch;
+
+  const provisionInputs: unknown[] = [];
+  const installInputs: unknown[] = [];
+  let sandbox: { sandboxId: string; name: string; state: 'running'; ready: boolean } | null = null;
+  try {
+    const builtins = builtinClientCatalog(workspace, 'm-online', (entry) =>
+      createWorkspacePluginRegistry(entry, reads, owner)
+    );
+    const instaboxManifest = builtins.find((item) => item.pluginId === 'instabox')!.dev.manifest;
+    const onlineMachineHalf = {
+      workspaceId: workspace,
+      sourceKey: 'machine:m-online' as const,
+      machineId: 'm-online',
+      pluginId: 'instabox',
+      digest: '',
+      enabled: true,
+      inspection: { preferences: { templateId: 'agent-browser' }, configured: ['apiKey'] },
+      setSecret: async () => {},
+      control: async () => {},
+      machinePort: {
+        call: async (_method: string, descriptorId: string, _target: unknown, input: unknown) => {
+          if (descriptorId === 'templates') {
+            return {
+              configured: true,
+              configuredTemplateId: 'agent-browser',
+              templates: [{ id: 'agent-browser', creatable: true, default: true }],
+            };
+          }
+          if (descriptorId === 'provision') {
+            provisionInputs.push(input);
+            sandbox = {
+              sandboxId: 'm_auto1',
+              name: 'lody-auto01',
+              state: 'running',
+              ready: true,
+            };
+            return { configured: true, sandbox };
+          }
+          if (descriptorId === 'installDaemon') {
+            installInputs.push(input);
+            return { exitCode: 0, output: 'Installed and connected.' };
+          }
+          return { configured: true, sandbox };
+        },
+      },
+      dev: {
+        workspaceId: workspace,
+        machineId: 'm-online',
+        owner: true,
+        manifest: instaboxManifest,
+      },
+      registry: () => ({}) as never,
+    };
+    owner.setOnlineMachines(['m-online']);
+    await owner.update([...builtins, onlineMachineHalf as never]);
+    reads.publish({
+      machines: [
+        {
+          machine: { workspaceId: workspace, machineId: 'm-online' } as never,
+          name: 'DESKTOP-ONLINE',
+          presence: 'online',
+          agentConfigs: [],
+        },
+      ],
+      plugins: [
+        {
+          pluginId: 'instabox',
+          title: 'InstaBox sandboxes',
+          version: '0.1.2',
+          enabled: true,
+          state: 'running',
+          clientDigest: '',
+          machine: { workspaceId: workspace, machineId: 'm-online' } as never,
+        },
+      ],
+    });
+    const entry = owner
+      .installations()
+      .find((item) => item.pluginId === 'instabox' && item.sourceKey === 'workspace')!;
+    await act(async () =>
+      root.render(
+        <PlatformContext.Provider value={cloudPlatform as never}>
+          <JotaiProvider store={store}>
+            {withTestI18n(<PluginInstallationSettings entry={entry} />, i18n)}
+          </JotaiProvider>
+        </PlatformContext.Provider>
+      )
+    );
+
+    // Primary config should not clutter the user with a one-time pairing token input.
+    expect(container.textContent).not.toContain('Machine pairing token');
+
+    const createButton = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (btn) => btn.textContent?.trim() === 'Create'
+    )!;
+    expect(createButton).toBeDefined();
+    await act(async () => {
+      createButton.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(provisionInputs).toEqual([
+      { templateId: 'agent-browser', registrationToken: 'lody_pair_auto_1' },
+    ]);
+    // After creation, the sandbox is running but not online in machines yet -> Connect Lody is directly visible.
+    const connectButton = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (btn) => btn.textContent?.trim() === 'Connect Lody'
+    )!;
+    expect(connectButton).toBeDefined();
+    await act(async () => {
+      connectButton.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(installInputs).toContainEqual({ registrationToken: 'lody_pair_auto_2' });
+  } finally {
+    uninstallCloudHttp();
+    globalThis.fetch = originalFetch;
     await act(async () => root.unmount());
     container.remove();
     await owner.close();
@@ -1400,9 +1920,8 @@ it('replaces router history when opening or closing a plugin panel on the active
     RouterProvider,
     useRouter,
   } = await import('@tanstack/react-router');
-  const { buildPluginPanelCloseNavigation, usePluginNavigation } = await import(
-    '../src/plugins/routed-navigation'
-  );
+  const { buildPluginPanelCloseNavigation, usePluginNavigation } =
+    await import('../src/plugins/routed-navigation');
 
   let openPlugin: ReturnType<typeof usePluginNavigation> | null = null;
   let closeActivePanel: (() => void) | null = null;
@@ -1451,10 +1970,16 @@ it('replaces router history when opening or closing a plugin panel on the active
 
     // Opening a panel on the SAME session replaces history instead of pushing.
     await act(async () => {
-      openPlugin!('demo', 'inspector', 'panel', { tab: 'logs' }, {
-        machineId: 'm1',
-        sessionId: 'sess-2',
-      });
+      openPlugin!(
+        'demo',
+        'inspector',
+        'panel',
+        { tab: 'logs' },
+        {
+          machineId: 'm1',
+          sessionId: 'sess-2',
+        }
+      );
       await router.load();
     });
     expect(history.length).toBe(2);

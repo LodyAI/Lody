@@ -54,8 +54,8 @@ Follow the package [boundary](../../../AGENTS.md) and [record/replay contract](R
   persist exact snapshot/suffix/position together. No SQL-chosen endorser, unknown
   prefix skipping or implied snapshot-only submission authorization.
 - Retained state (`exportVerifiedState`/`restoreVerifiedState`) restores only the
-  caller's own export: no signature or curve-point recheck, no acceptance from
-  another party, no unretained fact invented. A supplied `stateDigest` is
+  caller's own export: no record-signature recheck (active device and cloud-machine
+  keys are still validated), no acceptance from another party, no unretained fact invented. A supplied `stateDigest` is
   recomputed from the bytes after decoding. Restore results equal full replay.
 - State formats are versioned and current-only. Local retained v7 preserves existing
   verified hashes and publication originals through compaction; it never invents
@@ -86,9 +86,8 @@ it never clears pins or workflow journals. Verification provenance is never upgr
   Current-only, no legacy
   machine record reader. Snapshot/retained/digest v7 preserve every historical binding.
 
-- Capability 2 enables Owner-personal tag11 abandonment and per-membership 32-active/128-lifetime device limits; a Guest may then admit personal and recovery devices, never machines. Preserve earlier replay rules; retain abandoned keys and author history, but refuse new seals in abandoned epochs. Snapshot/retained/digest v7 retain every explicit base-epoch link.
-- Until device-signed objects move to deviceIds (phase 4), current devices are keyed by
-  their Ed25519 transport key and records by deviceId; map a record signer to its
+- Capability 2 enables Owner-personal tag11 abandonment and the per-membership 32-active device limit (admissions over time are unlimited); a Guest may then admit personal and recovery devices, never machines. Preserve earlier replay rules; retain abandoned keys and author history, but refuse new seals in abandoned epochs. Snapshot/retained/digest v7 retain every explicit base-epoch link.
+- `LedgerState.devices` and records are keyed by deviceId; map a record signer to its
   envelope key only through `deviceTransportKey` on a genuine view. Restored states keep
   only the digest of a retired device's transport key, so a caller already holding a
   key binds it with `deviceHasTransportKey`, and identity-only checks look the signer up

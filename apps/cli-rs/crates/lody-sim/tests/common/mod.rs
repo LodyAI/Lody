@@ -1,8 +1,6 @@
 #![allow(dead_code)]
 
 use async_trait::async_trait;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lody_client::today::{TodayManager, TodayOutline};
 use lody_client::{
     AtRestKeyRing, ClientCommand, ClientE2eeEngine, ClientHostBridge, ClientReply,
@@ -20,31 +18,30 @@ use lody_ports::{
     UserId, WorkspaceId,
 };
 use lody_sim::SimClock;
-use loro::{ExportMode, LoroDoc};
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
-use loro_e2ee::loro_e2ee_core::content::{
-    CONTENT_NONCE_BYTES, ContentError, ContentErrorKind, ContentKeyring, ContentPurpose,
-    P384_PUBLIC_KEY_BYTES, inspect_content_frame,
-};
 use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::UserId as E2eeUserId;
 use loro_e2ee::{
-    CoreLedgerVerifier, CustodyContainer, CustodyScope, E2eeStore, GroupLocalState, KekCustody,
-    OsCryptoRng, SafetyFlags, SimControlCloud, SqliteE2eeStore,
+    CoreLedgerVerifier, CustodyContainer, CustodyScope, E2eeBackend, E2eeStore, GroupLocalState,
+    KekCustody, OsCryptoRng, SafetyFlags, SqliteE2eeStore,
 };
-use loro_repo_client::loro_repo_types::{
-    ClientEnvelope, ClientRequest, KEYRING_SECRET_FRAME_TAG, KeyringSecretRequest,
-    ProtectFailureKind, RepoError, RpcResult, ServerMessage, TxId, WireValue, decode_json_body,
-    decode_keyring_secret_frame, encode_length_prefixed,
+use loro_repo_client::loro_repo_types::RoomKey;
+use loro_repo_client::{ClientError, ClientOptions, NamespaceConfig, RepoClient, SyncReport};
+use loro_repo_engine::crypto::unpack_open_request;
+use loro_repo_engine::{
+    AtRestKey, AtRestKeyProvider, LodyKeyringProtector, OpenDirOptions, RepoEngine, SimFault,
+    SimOp, SimStreamsCloud, StreamsBackend, SuspendOptions,
 };
-use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::Mutex;
-use rusqlite::{Connection, params};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+/// Address of the in-memory cloud. Nothing listens there.
+const STREAMS_URL: &str = "https://streams.invalid";
+/// No test moves its clock this far, so tokens never expire.
+const TOKEN_EXPIRES_AT_MS: u64 = 1_900_000_000_000;
 
 #[derive(Default)]
 pub struct InMemoryKekCustody {
@@ -174,6 +171,7 @@ impl PasskeyAssertionPort for MockPasskeyPort {
             .unwrap_or_else(|| challenge.to_vec());
         Ok(PasskeyAssertionOutcome {
             credential_id,
+            user_handle: None,
             user_verified: true,
             prf_enabled: true,
             prf_output: Some([0x7Au8; 32]),
@@ -241,8 +239,8 @@ impl StreamsTokenPort for MockStreamsTokens {
     ) -> PortResult<StreamsSyncToken> {
         Ok(StreamsSyncToken {
             token: "streams-tok".to_string(),
-            sync_url: "https://streams.invalid".to_string(),
-            expires_at_epoch_ms: 1_760_000_060_000,
+            sync_url: STREAMS_URL.to_string(),
+            expires_at_epoch_ms: TOKEN_EXPIRES_AT_MS,
         })
     }
 }
@@ -260,8 +258,8 @@ impl E2eeControlPort for MockE2eeControl {
     ) -> PortResult<StreamsSyncToken> {
         Ok(StreamsSyncToken {
             token: format!("enc-tok:{}:{credential}", workspace_id.0),
-            sync_url: "https://streams.invalid".to_string(),
-            expires_at_epoch_ms: 1_760_000_120_000,
+            sync_url: STREAMS_URL.to_string(),
+            expires_at_epoch_ms: TOKEN_EXPIRES_AT_MS,
         })
     }
 
@@ -324,8 +322,12 @@ pub fn test_profile() -> ServerProfile {
 }
 
 pub fn make_backend(user_id: &str) -> Arc<SimControlBackend> {
+    make_backend_with_profile(user_id, test_profile())
+}
+
+fn make_backend_with_profile(user_id: &str, profile: ServerProfile) -> Arc<SimControlBackend> {
     Arc::new(SimControlBackend {
-        profile: test_profile(),
+        profile,
         auth: MockAuthAccess {
             user_id: user_id.to_string(),
         },
@@ -339,704 +341,245 @@ pub fn make_backend(user_id: &str) -> Arc<SimControlBackend> {
     })
 }
 
-#[derive(Default)]
-pub struct SimRepoNodeLog {
-    pub tx: u64,
-    pub next_sub_id: u64,
-    pub data_partitioned: bool,
-    pub keyring_ops: Vec<String>,
-    pub dropped_namespaces: Vec<String>,
-    pub keyring: ContentKeyring,
-    pub nonce_counter: u64,
-    pub active_writer: BTreeMap<String, String>,
+/// Key epochs of the updates the cloud stores for `doc_id` (`today-<user>-<date>`), oldest first.
+/// Fails if any of them is not a sealed `content-v1` frame.
+pub async fn stored_doc_epochs(streams: &SimStreamsCloud, doc_id: &str) -> Vec<u32> {
+    let date = &doc_id[doc_id.len() - "yyyy-mm-dd".len()..];
+    let (_, url) = streams
+        .recorded_requests()
+        .await
+        .into_iter()
+        .find(|(op, url)| op == "append_batch" && url.contains(date))
+        .expect("doc was uploaded");
+    let stored = streams.bootstrap(&url, None).await.expect("stored doc");
+    assert!(stored.snapshot.is_none(), "test docs stay below compaction");
+    stored
+        .updates
+        .iter()
+        .flat_map(|body| sealed_epochs(body))
+        .collect()
 }
 
-/// Shared blind content-frame repository persisted in SQLite on disk.
-///
-/// The repository stores ONLY authenticated, encrypted `content-v1` frames produced by
-/// per-client [`ContentKeyring`] instances. It possesses zero epoch keys or signing keys.
-pub struct SharedBlindRepo {
-    db_path: PathBuf,
-    conn: Mutex<Connection>,
-}
-
-impl SharedBlindRepo {
-    pub fn open(dir: &Path) -> Self {
-        let db_path = dir.join("blind_repo.sqlite");
-        let conn = Connection::open(&db_path).expect("open blind_repo.sqlite");
-        conn.execute_batch(
-            "PRAGMA journal_mode = DELETE;
-             PRAGMA synchronous = FULL;
-             CREATE TABLE IF NOT EXISTS encrypted_frames (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 namespace TEXT NOT NULL,
-                 doc_id TEXT NOT NULL,
-                 epoch INTEGER NOT NULL,
-                 frame BLOB NOT NULL
-             );",
-        )
-        .expect("init blind_repo schema");
-        Self {
-            db_path,
-            conn: Mutex::new(conn),
-        }
-    }
-
-    pub fn db_path(&self) -> &Path {
-        &self.db_path
-    }
-
-    pub fn append_frame(&self, namespace: &str, doc_id: &str, epoch: u32, frame: &[u8]) {
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO encrypted_frames (namespace, doc_id, epoch, frame) VALUES (?1, ?2, ?3, ?4)",
-            params![namespace, doc_id, i64::from(epoch), frame],
-        )
-        .expect("insert encrypted frame");
-    }
-
-    pub fn frames_for_doc(&self, namespace: &str, doc_id: &str) -> Vec<(u32, Vec<u8>)> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT epoch, frame FROM encrypted_frames
-                 WHERE namespace = ?1 AND doc_id = ?2 ORDER BY id ASC",
-            )
-            .expect("prepare frames query");
-        let rows = stmt
-            .query_map(params![namespace, doc_id], |row| {
-                let epoch: i64 = row.get(0)?;
-                let frame: Vec<u8> = row.get(1)?;
-                Ok((u32::try_from(epoch).unwrap_or(0), frame))
-            })
-            .expect("query frames");
-        rows.map(|r| r.expect("frame row")).collect()
-    }
-
-    pub fn raw_disk_bytes(&self) -> Vec<u8> {
-        let _guard = self.conn.lock();
-        std::fs::read(&self.db_path).expect("read blind_repo.sqlite")
-    }
-
-    pub fn spawn_node(self: &Arc<Self>) -> (Arc<RepoClient>, Arc<Mutex<SimRepoNodeLog>>) {
-        let (client_io, server_io) = duplex(512 * 1024);
-        let log = Arc::new(Mutex::new(SimRepoNodeLog::default()));
-        let log_bg = Arc::clone(&log);
-        let repo_bg = Arc::clone(self);
-
-        tokio::spawn(async move {
-            let (mut reader, mut writer) = tokio::io::split(server_io);
-            let mut len_buf = [0u8; 4];
-            while reader.read_exact(&mut len_buf).await.is_ok() {
-                let len = u32::from_be_bytes(len_buf) as usize;
-                let mut body = vec![0u8; len];
-                if reader.read_exact(&mut body).await.is_err() {
-                    break;
-                }
-                if body.first() == Some(&KEYRING_SECRET_FRAME_TAG) {
-                    let Ok((k_env, secret)) = decode_keyring_secret_frame(&body) else {
-                        continue;
-                    };
-                    let reply = {
-                        let mut g = log_bg.lock();
-                        g.tx += 1;
-                        let tx = TxId(g.tx);
-                        let res = handle_keyring_secret(&mut g, &k_env.request, secret);
-                        match res {
-                            Ok(label) => {
-                                g.keyring_ops.push(label);
-                                ServerMessage::Ok {
-                                    req_id: k_env.req_id,
-                                    data: RpcResult::Ack {
-                                        tx_id: tx,
-                                        room_tx_id: tx,
-                                    },
-                                }
-                            }
-                            Err(err) => ServerMessage::Err {
-                                req_id: k_env.req_id,
-                                error: err,
-                            },
-                        }
-                    };
-                    if let Ok(frame) = encode_length_prefixed(&reply)
-                        && (writer.write_all(&frame).await.is_err()
-                            || writer.flush().await.is_err())
-                    {
-                        break;
-                    }
-                    continue;
-                }
-
-                let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
-                    continue;
-                };
-                let req_id = env.req_id;
-                let reply = {
-                    let mut g = log_bg.lock();
-                    g.tx += 1;
-                    let tx = TxId(g.tx);
-                    match handle_client_request(&mut g, &repo_bg, env.request, tx) {
-                        Ok(data) => ServerMessage::Ok { req_id, data },
-                        Err(error) => ServerMessage::Err { req_id, error },
-                    }
-                };
-                if let Ok(frame) = encode_length_prefixed(&reply)
-                    && (writer.write_all(&frame).await.is_err() || writer.flush().await.is_err())
-                {
-                    break;
-                }
-            }
-        });
-
-        let repo_client = RepoClient::new(
-            Box::new(FramedStreamTransport::new(client_io)),
-            ClientOptions::default(),
-        );
-        (repo_client, log)
-    }
-}
-
-fn map_content_error(err: ContentError) -> RepoError {
-    let kind = match err.kind {
-        ContentErrorKind::MissingProvider => ProtectFailureKind::MissingProvider,
-        ContentErrorKind::UnknownKey => ProtectFailureKind::UnknownKey,
-        ContentErrorKind::Unauthorized => ProtectFailureKind::Unauthorized,
-        ContentErrorKind::PolicyMismatch
-        | ContentErrorKind::Unsupported
-        | ContentErrorKind::Protocol
-        | ContentErrorKind::CryptoAuthFailed => ProtectFailureKind::InvalidFrame,
-    };
-    RepoError::ProtectionBlocked {
-        kind,
-        message: err.message,
-    }
-}
-
-fn handle_keyring_secret(
-    g: &mut SimRepoNodeLog,
-    req: &KeyringSecretRequest,
-    secret: &[u8],
-) -> Result<String, RepoError> {
-    match req {
-        KeyringSecretRequest::KeyringInstallEpoch { namespace, epoch } => {
-            let key: [u8; 32] = secret
-                .try_into()
-                .map_err(|_| RepoError::ProtectionBlocked {
-                    kind: ProtectFailureKind::InvalidFrame,
-                    message: "epoch key must be 32 bytes".to_string(),
-                })?;
-            g.keyring
-                .install_epoch_key(namespace, *epoch, key)
-                .map_err(map_content_error)?;
-            Ok(format!("install_epoch:{namespace}:{epoch}"))
-        }
-        KeyringSecretRequest::KeyringSetDeviceSigner {
-            namespace,
-            writer,
-            device_id_b64,
-        } => {
-            let dev_bytes = BASE64_STANDARD
-                .decode(device_id_b64)
-                .map_err(|e| RepoError::InvalidPatch(e.to_string()))?;
-            let device_id: [u8; 32] =
-                dev_bytes
-                    .try_into()
-                    .map_err(|_| RepoError::ProtectionBlocked {
-                        kind: ProtectFailureKind::InvalidFrame,
-                        message: "device_id must be 32 bytes".to_string(),
-                    })?;
-            g.keyring
-                .configure_writer_device_signer(namespace, writer, device_id, secret)
-                .map_err(map_content_error)?;
-            g.active_writer.insert(namespace.clone(), writer.clone());
-            Ok(format!("set_device_signer:{namespace}:{writer}"))
-        }
-        KeyringSecretRequest::KeyringSetSigner { namespace, writer } => {
-            let seed: [u8; 32] = secret
-                .try_into()
-                .map_err(|_| RepoError::ProtectionBlocked {
-                    kind: ProtectFailureKind::InvalidFrame,
-                    message: "signer seed must be 32 bytes".to_string(),
-                })?;
-            g.keyring
-                .configure_writer_signer(namespace, writer, seed)
-                .map_err(map_content_error)?;
-            g.active_writer.insert(namespace.clone(), writer.clone());
-            Ok(format!("set_signer:{namespace}:{writer}"))
+/// Asserts that the cloud holds something, that all of it is sealed, and that none of `secrets`
+/// is readable in it.
+pub async fn assert_cloud_stores_only_ciphertext(streams: &SimStreamsCloud, secrets: &[&str]) {
+    let bodies = streams.stored_bodies().await;
+    assert!(!bodies.is_empty(), "nothing reached the cloud");
+    for body in &bodies {
+        assert!(!sealed_epochs(body).is_empty());
+        for secret in secrets {
+            assert_bytes_absent(body, secret, "cloud");
         }
     }
 }
 
-fn handle_client_request(
-    g: &mut SimRepoNodeLog,
-    repo: &SharedBlindRepo,
-    req: ClientRequest,
-    tx: TxId,
-) -> Result<RpcResult, RepoError> {
-    match req {
-        ClientRequest::KeyringConfigure {
-            namespace,
-            genesis_b64,
-            content_version,
-        } => {
-            let genesis_vec = BASE64_STANDARD
-                .decode(&genesis_b64)
-                .map_err(|e| RepoError::InvalidPatch(e.to_string()))?;
-            let genesis: [u8; 32] =
-                genesis_vec
-                    .try_into()
-                    .map_err(|_| RepoError::ProtectionBlocked {
-                        kind: ProtectFailureKind::InvalidFrame,
-                        message: "genesis must be 32 bytes".to_string(),
-                    })?;
-            if content_version == Some(1) {
-                g.keyring
-                    .configure_namespace_v1(&namespace, genesis)
-                    .map_err(map_content_error)?;
-            } else {
-                g.keyring
-                    .configure_namespace(&namespace, genesis, None)
-                    .map_err(map_content_error)?;
-            }
-            g.keyring_ops.push(format!("configure:{namespace}"));
-            Ok(RpcResult::Ack {
-                tx_id: tx,
-                room_tx_id: tx,
-            })
-        }
-        ClientRequest::KeyringAdmitDevices { namespace, devices } => {
-            let count = devices.len();
-            for dev in devices {
-                let did_vec = BASE64_STANDARD
-                    .decode(&dev.device_id_b64)
-                    .map_err(|e| RepoError::InvalidPatch(e.to_string()))?;
-                let did: [u8; 32] = did_vec
-                    .try_into()
-                    .map_err(|_| RepoError::InvalidPatch("device_id must be 32 bytes".into()))?;
-                let pk_vec = BASE64_STANDARD
-                    .decode(&dev.public_key_b64)
-                    .map_err(|e| RepoError::InvalidPatch(e.to_string()))?;
-                let pk: [u8; P384_PUBLIC_KEY_BYTES] = pk_vec
-                    .try_into()
-                    .map_err(|_| RepoError::InvalidPatch("P-384 pubkey must be 97 bytes".into()))?;
-                g.keyring
-                    .admit_device_pubkey(&namespace, did, pk)
-                    .map_err(map_content_error)?;
-            }
-            g.keyring_ops
-                .push(format!("admit_devices:{namespace}:{count}"));
-            Ok(RpcResult::Ack {
-                tx_id: tx,
-                room_tx_id: tx,
-            })
-        }
-        ClientRequest::KeyringSetSealEpoch { namespace, epoch } => {
-            g.keyring
-                .set_seal_epoch(&namespace, epoch)
-                .map_err(map_content_error)?;
-            g.keyring_ops
-                .push(format!("seal_epoch:{namespace}:{epoch}"));
-            Ok(RpcResult::Ack {
-                tx_id: tx,
-                room_tx_id: tx,
-            })
-        }
-        ClientRequest::KeyringHoldSealing { namespace, writer } => {
-            g.keyring
-                .hold_sealing(&namespace, writer.as_deref())
-                .map_err(map_content_error)?;
-            g.keyring_ops.push(format!("hold_sealing:{namespace}"));
-            Ok(RpcResult::Ack {
-                tx_id: tx,
-                room_tx_id: tx,
-            })
-        }
-        ClientRequest::KeyringReleaseSealing { namespace, writer } => {
-            g.keyring
-                .release_sealing(&namespace, writer.as_deref())
-                .map_err(map_content_error)?;
-            g.keyring_ops.push(format!("release_sealing:{namespace}"));
-            Ok(RpcResult::Ack {
-                tx_id: tx,
-                room_tx_id: tx,
-            })
-        }
-        ClientRequest::KeyringHoldReceiving { namespace, .. } => {
-            g.keyring.set_receiving_held(&namespace, true);
-            g.keyring_ops.push(format!("hold_receiving:{namespace}"));
-            Ok(RpcResult::Ack {
-                tx_id: tx,
-                room_tx_id: tx,
-            })
-        }
-        ClientRequest::KeyringReleaseReceiving { namespace, .. } => {
-            g.keyring.set_receiving_held(&namespace, false);
-            g.keyring_ops.push(format!("release_receiving:{namespace}"));
-            Ok(RpcResult::Ack {
-                tx_id: tx,
-                room_tx_id: tx,
-            })
-        }
-        ClientRequest::KeyringRemoveSigner { namespace, writer } => {
-            g.keyring
-                .remove_writer_signer(&namespace, writer.as_deref())
-                .map_err(map_content_error)?;
-            g.keyring_ops.push(format!("remove_signer:{namespace}"));
-            Ok(RpcResult::Ack {
-                tx_id: tx,
-                room_tx_id: tx,
-            })
-        }
-        ClientRequest::KeyringClear { namespace } => {
-            if g.keyring.is_receiving_held(&namespace) {
-                g.keyring.clear_namespace_keys(&namespace);
-            } else {
-                g.keyring.clear_namespace(&namespace);
-            }
-            g.active_writer.remove(&namespace);
-            g.keyring_ops.push(format!("clear:{namespace}"));
-            Ok(RpcResult::Ack {
-                tx_id: tx,
-                room_tx_id: tx,
-            })
-        }
-        ClientRequest::DropNamespace { namespace } => {
-            g.keyring.clear_namespace(&namespace);
-            g.active_writer.remove(&namespace);
-            g.dropped_namespaces.push(namespace);
-            Ok(RpcResult::Ack {
-                tx_id: tx,
-                room_tx_id: tx,
-            })
-        }
-        ClientRequest::LoroImportRaw {
-            namespace,
-            room,
-            bytes_b64,
-            ..
-        } => {
-            if g.data_partitioned {
-                return Err(RepoError::Cancelled("simulated network partition".into()));
-            }
-            let plaintext = BASE64_STANDARD
-                .decode(&bytes_b64)
-                .map_err(|e| RepoError::InvalidPatch(e.to_string()))?;
-            if g.keyring.has_namespace(&namespace) {
-                g.nonce_counter += 1;
-                let mut nonce = [0u8; CONTENT_NONCE_BYTES];
-                nonce[..8].copy_from_slice(&tx.0.to_be_bytes());
-                nonce[8..16].copy_from_slice(&g.nonce_counter.to_be_bytes());
-                let writer = g
-                    .active_writer
-                    .get(&namespace)
-                    .map(String::as_str)
-                    .unwrap_or("default");
-                let sealed = g
-                    .keyring
-                    .seal_with_nonce(
-                        &namespace,
-                        &room.id,
-                        ContentPurpose::DocUpdate,
-                        Some(writer),
-                        None,
-                        b"",
-                        &plaintext,
-                        &nonce,
-                    )
-                    .map_err(map_content_error)?;
-                let meta = inspect_content_frame(&sealed, ContentPurpose::DocUpdate)
-                    .map_err(map_content_error)?;
-                repo.append_frame(&namespace, &room.id, meta.epoch, &sealed);
-            } else {
-                repo.append_frame(&namespace, &room.id, 0, &plaintext);
-            }
-            Ok(RpcResult::Ack {
-                tx_id: tx,
-                room_tx_id: tx,
-            })
-        }
-        ClientRequest::LoroExportRaw { namespace, room } => {
-            if g.keyring.is_receiving_held(&namespace) {
-                return Err(RepoError::ReceiveHalted { namespace });
-            }
-            let frames = repo.frames_for_doc(&namespace, &room.id);
-            if frames.is_empty() {
-                return Ok(RpcResult::RawBytes {
-                    tx_id: tx,
-                    room_tx_id: tx,
-                    bytes_b64: String::new(),
-                });
-            }
-            let mut plaintexts = Vec::with_capacity(frames.len());
-            for (_ep, frame) in frames {
-                let pt = if g.keyring.has_namespace(&namespace) {
-                    let (pt, _meta) = g
-                        .keyring
-                        .open(
-                            &namespace,
-                            &room.id,
-                            ContentPurpose::DocUpdate,
-                            None,
-                            b"",
-                            &frame,
-                        )
-                        .map_err(map_content_error)?;
-                    pt
-                } else {
-                    frame
-                };
-                plaintexts.push(pt);
-            }
-
-            let merged = merge_loro_or_latest(&plaintexts);
-            Ok(RpcResult::RawBytes {
-                tx_id: tx,
-                room_tx_id: tx,
-                bytes_b64: BASE64_STANDARD.encode(merged),
-            })
-        }
-        ClientRequest::DocSubscribeUpdates { .. }
-        | ClientRequest::DocSubscribePaths { .. }
-        | ClientRequest::DocSubscribe { .. } => {
-            g.next_sub_id += 1;
-            Ok(RpcResult::Subscribed {
-                sub_id: g.next_sub_id,
-                tx_id: tx,
-                room_tx_id: tx,
-                snapshot: WireValue::default(),
-            })
-        }
-        _ => Ok(RpcResult::Ack {
-            tx_id: tx,
-            room_tx_id: tx,
-        }),
-    }
+pub fn assert_bytes_absent(haystack: &[u8], secret: &str, place: &str) {
+    assert!(
+        !haystack
+            .windows(secret.len())
+            .any(|window| window == secret.as_bytes()),
+        "plaintext {secret:?} leaked to {place}"
+    );
 }
 
-fn merge_loro_or_latest(plaintexts: &[Vec<u8>]) -> Vec<u8> {
-    if plaintexts.is_empty() {
-        return Vec::new();
+/// Key epoch of each length-prefixed item in an uploaded batch.
+fn sealed_epochs(mut body: &[u8]) -> Vec<u32> {
+    let mut epochs = Vec::new();
+    while let Some((prefix, _)) = body.split_first_chunk::<4>() {
+        let (item, rest) = body.split_at(4 + u32::from_be_bytes(*prefix) as usize);
+        let (_, meta) = [RoomKey::doc("any"), RoomKey::flock("any")]
+            .iter()
+            .find_map(|room| unpack_open_request("any", room, None, item).ok())
+            .expect("cloud body is a sealed frame");
+        assert_eq!(meta.version, 1);
+        epochs.push(meta.epoch);
+        body = rest;
     }
-    let merged = LoroDoc::new();
-    for pt in plaintexts {
-        if merged.import(pt).is_err() {
-            return plaintexts.last().cloned().unwrap_or_default();
-        }
-    }
-    merged
-        .export(ExportMode::Snapshot)
-        .unwrap_or_else(|_| plaintexts.last().cloned().unwrap_or_default())
+    epochs
 }
 
-pub struct SimClientNode {
+/// What a client keeps across a restart: its disk, its key custody, its clock and its clouds.
+#[derive(Clone)]
+pub struct SimDevice {
     pub name: String,
-    pub data_dir: PathBuf,
-    pub store_path: PathBuf,
+    pub dir: PathBuf,
+    pub user_id: String,
+    pub backend: Arc<dyn E2eeBackend>,
+    pub streams: Arc<SimStreamsCloud>,
+    pub clock: Arc<SimClock>,
+    pub kek: Arc<InMemoryKekCustody>,
+}
+
+/// One running client, assembled like the mobile app: `LodyClientRuntime` over its own on-disk
+/// `RepoEngine`. Clients share document data only through `SimStreamsCloud`.
+pub struct SimClientNode {
+    pub device: SimDevice,
     pub runtime: Arc<LodyClientRuntime>,
     pub engine: Arc<LoroE2eeRuntimeEngine>,
     pub at_rest_keys: Arc<AtRestKeyRing>,
     pub store: Arc<SqliteE2eeStore>,
-    pub kek: Arc<InMemoryKekCustody>,
-    pub repo_log: Arc<Mutex<SimRepoNodeLog>>,
     pub today: TodayManager,
-    pub clock: Arc<SimClock>,
-    pub cloud: Arc<SimControlCloud>,
-    pub blind_backend: Arc<dyn loro_e2ee::E2eeBackend>,
-    pub user_id: String,
-    pub use_native_wrap: bool,
+    repo_engine: Arc<RepoEngine>,
+    repo_client: Arc<RepoClient>,
 }
 
 impl SimClientNode {
-    #[allow(clippy::too_many_arguments)]
     pub async fn create(
         name: &str,
         dir: &Path,
         user_id: &str,
-        cloud: Arc<SimControlCloud>,
-        repo: &Arc<SharedBlindRepo>,
+        backend: Arc<dyn E2eeBackend>,
+        streams: &Arc<SimStreamsCloud>,
         clock: Arc<SimClock>,
         use_native_wrap: bool,
-        supported_capabilities: Option<Vec<u32>>,
     ) -> Self {
-        let blind_backend = Arc::clone(&cloud) as Arc<dyn loro_e2ee::E2eeBackend>;
-        Self::create_with_backend(
-            name,
-            dir,
-            user_id,
-            cloud,
-            blind_backend,
-            repo,
+        let device = SimDevice {
+            name: name.to_string(),
+            dir: dir.join(name),
+            user_id: user_id.to_string(),
+            backend,
+            streams: Arc::clone(streams),
             clock,
-            use_native_wrap,
-            supported_capabilities,
-        )
-        .await
+            kek: Arc::new(InMemoryKekCustody {
+                use_native_wrap,
+                ..Default::default()
+            }),
+        };
+        Self::open(device, None).await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_with_backend(
-        name: &str,
-        dir: &Path,
-        user_id: &str,
-        cloud: Arc<SimControlCloud>,
-        blind_backend: Arc<dyn loro_e2ee::E2eeBackend>,
-        repo: &Arc<SharedBlindRepo>,
-        clock: Arc<SimClock>,
-        use_native_wrap: bool,
-        supported_capabilities: Option<Vec<u32>>,
-    ) -> Self {
-        let store_path = dir.join(format!("e2ee_{name}.sqlite"));
-        let data_dir = dir.join(format!("data_{name}"));
-        let kek = Arc::new(InMemoryKekCustody {
-            use_native_wrap,
-            ..Default::default()
-        });
-        Self::open_with_backend(
-            name.to_string(),
-            data_dir,
-            store_path,
-            user_id.to_string(),
-            cloud,
-            blind_backend,
-            repo,
-            clock,
-            kek,
-            use_native_wrap,
-            supported_capabilities,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn open_with_parts(
-        name: String,
-        data_dir: PathBuf,
-        store_path: PathBuf,
-        user_id: String,
-        cloud: Arc<SimControlCloud>,
-        repo: &Arc<SharedBlindRepo>,
-        clock: Arc<SimClock>,
-        kek: Arc<InMemoryKekCustody>,
-        use_native_wrap: bool,
-        supported_capabilities: Option<Vec<u32>>,
-    ) -> Self {
-        let blind_backend = Arc::clone(&cloud) as Arc<dyn loro_e2ee::E2eeBackend>;
-        Self::open_with_backend(
-            name,
-            data_dir,
-            store_path,
-            user_id,
-            cloud,
-            blind_backend,
-            repo,
-            clock,
-            kek,
-            use_native_wrap,
-            supported_capabilities,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn open_with_backend(
-        name: String,
-        data_dir: PathBuf,
-        store_path: PathBuf,
-        user_id: String,
-        cloud: Arc<SimControlCloud>,
-        blind_backend: Arc<dyn loro_e2ee::E2eeBackend>,
-        repo: &Arc<SharedBlindRepo>,
-        clock: Arc<SimClock>,
-        kek: Arc<InMemoryKekCustody>,
-        use_native_wrap: bool,
-        supported_capabilities: Option<Vec<u32>>,
-    ) -> Self {
-        let (repo_client, repo_log) = repo.spawn_node();
-        let backend = make_backend(&user_id);
-        let host_bridge = Arc::new(SimHostBridge {
-            token: Some(format!("auth-token-{name}")),
-            kek: Arc::clone(&kek),
-            passkey: MockPasskeyPort,
-        });
-        let store = Arc::new(SqliteE2eeStore::open(&store_path).expect("open SqliteE2eeStore"));
+    async fn open(device: SimDevice, supported_capabilities: Option<Vec<u32>>) -> Self {
+        let repo_dir = device.repo_dir();
+        std::fs::create_dir_all(&repo_dir).expect("create repo dir");
         let at_rest_keys = AtRestKeyRing::new();
-        let mut engine_builder = LoroE2eeRuntimeEngine::new(
+        let ring = Arc::clone(&at_rest_keys);
+        let migration_keys: Arc<dyn AtRestKeyProvider> = Arc::new(move |namespace: &str| {
+            Ok(ring.key_for(namespace).map(AtRestKey::from_zeroizing))
+        });
+        let repo_engine = RepoEngine::open_dir_with_at_rest_migration_keys(
+            &repo_dir,
+            OpenDirOptions {
+                lock_directory: true,
+                protector: Some(Arc::new(LodyKeyringProtector::new())),
+                default_streams_url: None,
+            },
+            migration_keys,
+        )
+        .expect("open RepoEngine");
+        repo_engine.set_streams_backend(device.streams.clone());
+        let repo_client = repo_engine.connect_in_process(ClientOptions::default());
+
+        let mut profile = test_profile();
+        profile.discovery.streams_sync_url = Some(STREAMS_URL.to_string());
+        let backend = make_backend_with_profile(&device.user_id, profile.clone());
+        let host_bridge = device.host_bridge();
+        let clock = Arc::clone(&device.clock) as Arc<dyn ClockPort>;
+        let store =
+            Arc::new(SqliteE2eeStore::open(device.store_path()).expect("open SqliteE2eeStore"));
+        let mut engine = LoroE2eeRuntimeEngine::new(
             Arc::clone(&repo_client),
             Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
-            Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>,
+            Arc::clone(&host_bridge),
             Arc::clone(&store) as Arc<dyn E2eeStore>,
-            Arc::clone(&clock) as Arc<dyn ClockPort>,
+            Arc::clone(&clock),
         )
-        .with_blind_backend(Arc::clone(&blind_backend))
+        .with_blind_backend(Arc::clone(&device.backend))
         .with_at_rest_key_ring(Arc::clone(&at_rest_keys));
-        if let Some(caps) = supported_capabilities {
-            engine_builder = engine_builder.with_verifier(Arc::new(CoreLedgerVerifier {
-                supported_capabilities: Some(caps),
+        if supported_capabilities.is_some() {
+            engine = engine.with_verifier(Arc::new(CoreLedgerVerifier {
+                supported_capabilities,
             }));
         }
-        let engine = Arc::new(engine_builder);
+        let engine = Arc::new(engine);
         let runtime = Arc::new(LodyClientRuntime::new(
-            repo_client,
+            Arc::clone(&repo_client),
             backend,
             host_bridge,
             Arc::clone(&engine) as Arc<dyn ClientE2eeEngine>,
-            Arc::clone(&clock) as Arc<dyn ClockPort>,
+            Arc::clone(&clock),
         ));
         runtime
             .start(ClientStartConfig {
-                server_profile: test_profile(),
-                base_data_dir: data_dir.clone(),
+                server_profile: profile,
+                base_data_dir: device.dir.clone(),
                 initial_workspace_id: None,
                 read_only_offline: false,
             })
             .await
             .expect("start SimClientNode runtime");
-        let today = TodayManager::new(Arc::clone(&clock) as Arc<dyn ClockPort>);
         Self {
-            name,
-            data_dir,
-            store_path,
+            device,
             runtime,
             engine,
             at_rest_keys,
             store,
-            kek,
-            repo_log,
-            today,
-            clock,
-            cloud,
-            blind_backend,
-            user_id,
-            use_native_wrap,
+            today: TodayManager::new(clock),
+            repo_engine,
+            repo_client,
         }
     }
 
-    /// Shuts down the current runtime and reopens a fresh `LodyClientRuntime` + `LoroE2eeRuntimeEngine`
-    /// backed by the same on-disk `SqliteE2eeStore` path and `InMemoryKekCustody` (simulating restart/upgrade).
-    pub async fn restart(
-        &self,
-        repo: &Arc<SharedBlindRepo>,
-        supported_capabilities: Option<Vec<u32>>,
-    ) -> Self {
-        self.runtime
-            .stop()
+    /// Stops this process and starts another one on the same device.
+    pub async fn restart(self, supported_capabilities: Option<Vec<u32>>) -> Self {
+        self.runtime.stop().await.expect("stop runtime");
+        let suspended = self
+            .repo_engine
+            .suspend(SuspendOptions::default())
             .await
-            .expect("stop SimClientNode runtime");
-        Self::open_with_backend(
-            self.name.clone(),
-            self.data_dir.clone(),
-            self.store_path.clone(),
-            self.user_id.clone(),
-            Arc::clone(&self.cloud),
-            Arc::clone(&self.blind_backend),
-            repo,
-            Arc::clone(&self.clock),
-            Arc::clone(&self.kek),
-            self.use_native_wrap,
-            supported_capabilities,
-        )
-        .await
+            .expect("suspend RepoEngine");
+        assert!(suspended.directory_lock_released, "{suspended:?}");
+        Self::open(self.device, supported_capabilities).await
+    }
+
+    /// Cuts this client alone off from the document cloud.
+    pub async fn disconnect_streams(&self) {
+        let unreachable = SimStreamsCloud::new();
+        unreachable
+            .set_sticky_fault(SimOp::Any, "", Some(SimFault::Drop))
+            .await;
+        self.repo_engine.set_streams_backend(unreachable);
+    }
+
+    pub fn reconnect_streams(&self) {
+        self.repo_engine
+            .set_streams_backend(self.device.streams.clone());
+    }
+
+    /// One sync round: uploads everything this client still has to send, then pulls `doc_id`.
+    pub async fn sync_doc(
+        &self,
+        ws: &WorkspaceId,
+        doc_id: &str,
+    ) -> Result<SyncReport, ClientError> {
+        self.repo_client
+            .namespace(&ws.0, NamespaceConfig::default())
+            .sync_rooms(
+                vec![RoomKey::doc(doc_id)],
+                Some(lody_client::runtime::DEFAULT_REMOTE_ID),
+                false,
+            )
+            .await
+    }
+
+    /// Writes `update` and uploads it.
+    pub async fn push_doc(&self, ws: &WorkspaceId, doc_id: &str, update: Vec<u8>) {
+        self.runtime
+            .doc_bridge()
+            .apply_local_update(doc_id, update)
+            .await
+            .expect("write doc");
+        let report = self.sync_doc(ws, doc_id).await.expect("upload doc");
+        assert_eq!(report.blocked_rooms, 0);
+    }
+
+    /// Syncs `doc_id` and returns what this client then reads.
+    pub async fn pull_doc(&self, ws: &WorkspaceId, doc_id: &str) -> Vec<u8> {
+        let bridge = self.runtime.doc_bridge();
+        // A sync round only pulls documents this client already knows.
+        drop(bridge.open_doc(doc_id).await.expect("open doc"));
+        let report = self.sync_doc(ws, doc_id).await.expect("sync doc");
+        assert_eq!(report.blocked_rooms, 0);
+        bridge.open_doc(doc_id).await.expect("read synced doc")
     }
 
     pub async fn exec_e2ee(
@@ -1060,16 +603,34 @@ impl SimClientNode {
     }
 
     pub fn is_receiving_held(&self, ws: &WorkspaceId) -> bool {
-        self.repo_log.lock().keyring.is_receiving_held(&ws.0)
+        self.repo_engine.keyring_is_receiving_held(&ws.0)
     }
 
-    pub fn has_namespace(&self, ws: &WorkspaceId) -> bool {
-        self.repo_log.lock().keyring.has_namespace(&ws.0)
+    /// Whether the engine can still open anything sealed for `ws`. No test goes past epoch 15.
+    pub fn holds_epoch_key(&self, ws: &WorkspaceId) -> bool {
+        (0..16).any(|epoch| self.repo_engine.keyring_has_epoch_key(&ws.0, epoch))
+    }
+
+    /// The engine's files for `ws` on this device: rooms, outbox and history.
+    pub fn workspace_files(&self, ws: &WorkspaceId) -> Vec<String> {
+        let prefix = format!("ns_{}.", hex::encode(&ws.0));
+        std::fs::read_dir(self.device.repo_dir().join("namespaces"))
+            .expect("list namespaces")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("name")
+            })
+            .filter(|name| name.starts_with(&prefix))
+            .collect()
     }
 
     pub fn raw_store_bytes(&self) -> Vec<u8> {
-        let mut out = std::fs::read(&self.store_path).expect("read SqliteE2eeStore file");
-        let wal = PathBuf::from(format!("{}-wal", self.store_path.display()));
+        let path = self.device.store_path();
+        let mut out = std::fs::read(&path).expect("read SqliteE2eeStore file");
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
         if wal.exists() {
             out.extend_from_slice(&std::fs::read(&wal).expect("read SqliteE2eeStore wal"));
         }
@@ -1087,12 +648,8 @@ impl SimClientNode {
         user_id: E2eeUserId,
         secrets: &NodeDeviceSecrets,
     ) {
-        let host_bridge: Arc<dyn ClientHostBridge> = Arc::new(SimHostBridge {
-            token: Some(format!("auth-token-{}", self.name)),
-            kek: Arc::clone(&self.kek),
-            passkey: MockPasskeyPort,
-        });
-        let kek_adapter = HostBridgeKekAdapter::new(host_bridge, ws.0.clone(), "lody-host-kek");
+        let kek_adapter =
+            HostBridgeKekAdapter::new(self.device.host_bridge(), ws.0.clone(), "lody-host-kek");
         let scope = CustodyScope {
             server_id: ServerId::official_cloud().as_str().to_string(),
             group_id: genesis,
@@ -1108,6 +665,14 @@ impl SimClientNode {
             &mut rng,
         )
         .expect("seal_device_secrets");
+        let encrypted_credential_blob = loro_e2ee::custody::seal_device_credential(
+            &dek,
+            &genesis,
+            &identity.device_id,
+            &loro_e2ee::clock::random_bytes::<32>().expect("credential csprng"),
+            &mut rng,
+        )
+        .expect("seal_device_credential");
         let aad = loro_e2ee::custody_kek_aad(&scope, &identity.device_id).expect("aad");
         let wrapped_dek = kek_adapter
             .wrap_kek("e2ee-dek-v1", &aad, &dek)
@@ -1123,7 +688,7 @@ impl SimClientNode {
             member_id: membership_id,
             user_id,
             encrypted_device_blob,
-            encrypted_credential_blob: None,
+            encrypted_credential_blob: Some(encrypted_credential_blob),
             installed_epochs: Vec::new(),
         };
         let custody_blob = container.encode().expect("encode CustodyContainer");
@@ -1147,6 +712,24 @@ impl SimClientNode {
                 },
             )
             .expect("seed pin");
+    }
+}
+
+impl SimDevice {
+    fn repo_dir(&self) -> PathBuf {
+        self.dir.join("repo")
+    }
+
+    fn store_path(&self) -> PathBuf {
+        self.dir.join("e2ee.sqlite3")
+    }
+
+    fn host_bridge(&self) -> Arc<dyn ClientHostBridge> {
+        Arc::new(SimHostBridge {
+            token: Some(format!("auth-token-{}", self.name)),
+            kek: Arc::clone(&self.kek),
+            passkey: MockPasskeyPort,
+        })
     }
 }
 

@@ -18,6 +18,7 @@ import {
 } from '@/components/sidebar-updated-session-list';
 import { SidebarRowEndSlot, sidebarIdleSessionIdsAtom } from '@/components/sidebar-row-shared';
 import { sidebarIdleSessionIds } from '@/lib/sidebar-status-group';
+import { pinnedDropBeforeId } from '@/lib/status-view-state';
 import { buildOpenedBySessionTree } from '@/lib/session-opened-by-tree';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import { initI18n } from '@/i18n';
@@ -134,7 +135,7 @@ describe('sidebar Status tiers come from the shared layout', () => {
 // Tier rules and their order are the shared golden vectors
 // (packages/shared/src/status-view/vectors); these cover the sidebar adapter.
 describe('sidebar Status buckets', () => {
-  it('classifies opened-by child sessions independently, nests them when in the same group, and indexes Focus moves over roots only', () => {
+  it('keeps opened-by child sessions under their parent and indexes Focus moves over roots only', () => {
     const mk = (id: string, extra: Partial<SidebarUpdatedItem> = {}): SidebarUpdatedItem => ({
       id,
       kind: 'chat',
@@ -146,6 +147,7 @@ describe('sidebar Status buckets', () => {
     const items: SidebarUpdatedItem[] = [
       mk('root-a', { orderKey: '80' }),
       mk('child-a1', { openedBySessionId: 'root-a', openedByRowSessionId: 'root-a' }),
+      // Its own Later was stored before the parent placed it.
       mk('child-a2-snoozed', {
         openedBySessionId: 'root-a',
         openedByRowSessionId: 'root-a',
@@ -156,18 +158,8 @@ describe('sidebar Status buckets', () => {
 
     const buckets = buildSidebarUpdatedBuckets(items, 'status', NOW);
     const focus = buckets.find((b) => b.key === 'focus')!;
-    const later = buckets.find((b) => b.key === 'later')!;
+    expect(buckets.find((b) => b.key === 'later')).toBeUndefined();
 
-    // Snoozed child moves to Later on its own as a top-level row while its parent stays in Focus.
-    const laterTree = buildOpenedBySessionTree(
-      later.items,
-      SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS
-    );
-    expect(laterTree.map((n) => ({ id: n.item.id, depth: n.depth }))).toEqual([
-      { id: 'child-a2-snoozed', depth: 0 },
-    ]);
-
-    // Child in the same group stays indented under root-a; Focus DnD indexes over roots only.
     const focusTree = buildOpenedBySessionTree(
       focus.items,
       SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS
@@ -175,22 +167,9 @@ describe('sidebar Status buckets', () => {
     expect(focusTree.map((n) => ({ id: n.item.id, depth: n.depth }))).toEqual([
       { id: 'root-a', depth: 0 },
       { id: 'child-a1', depth: 1 },
+      { id: 'child-a2-snoozed', depth: 1 },
       { id: 'root-b', depth: 0 },
     ]);
-
-    // When child-a2 returns to Focus, indentation under root-a is restored automatically.
-    const restoredBuckets = buildSidebarUpdatedBuckets(
-      items.map((item) =>
-        item.id === 'child-a2-snoozed' ? { ...item, snoozedUntil: null } : item
-      ),
-      'status',
-      NOW
-    );
-    const restoredFocusTree = buildOpenedBySessionTree(
-      restoredBuckets.find((b) => b.key === 'focus')!.items,
-      SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS
-    );
-    expect(restoredFocusTree.find((n) => n.item.id === 'child-a2-snoozed')?.depth).toBe(1);
 
     const focusRoots = focusTree.filter((node) => node.depth === 0).map((node) => node.item);
     expect(focusRoots.map((r) => r.id)).toEqual(['root-a', 'root-b']);
@@ -205,6 +184,27 @@ describe('sidebar Status buckets', () => {
       (r) => ({ id: r.id, orderKey: r.orderKey ?? null, recency: NOW })
     );
     expect(reordered.map((r) => r.id)).toEqual(['root-b', 'root-a']);
+  });
+
+  it('indexes a drop into a section over its top-level rows, not the children nested in it', () => {
+    const layout = buildStatusViewLayout({
+      sessions: [
+        { id: 'parent', orderKey: '80' },
+        { id: 'child', orderKey: '8080', openedById: 'parent' },
+        { id: 'next', orderKey: '8180' },
+      ].map((row) => ({
+        ...toStatusViewSession(chatItem(row.id)),
+        ...row,
+        isPinned: true,
+        pinSectionId: 'work',
+      })),
+      sections: [{ id: 'work', name: 'Work', orderKey: '80' }],
+      sectionsLoaded: true,
+      canManageSections: true,
+      nowMs: NOW,
+    });
+    expect(pinnedDropBeforeId(layout, 'work', 'dragged', 1)).toBe('next');
+    expect(pinnedDropBeforeId(layout, 'work', 'dragged', 2)).toBeNull();
   });
 
   it('defaults later and settled to collapsed while focus starts expanded', () => {
@@ -426,7 +426,7 @@ describe('Status view row actions', () => {
     expect(rowOf('settled-row').querySelector('[data-session-unread-dot]')).not.toBeNull();
   });
 
-  it('dismisses the session info card while the row menu is open', () => {
+  it('dismisses the session info card while the row menu is open', async () => {
     vi.useFakeTimers();
     renderList({ onSnoozeItem: vi.fn() });
     const row = rowOf('focus-row');
@@ -436,8 +436,13 @@ describe('Status view row actions', () => {
         new MouseEvent('pointerover', { bubbles: true, relatedTarget: document.body })
       );
 
-    flushSync(hoverRow);
-    flushSync(() => vi.advanceTimersByTime(700));
+    // `act` also commits a card that opens at once because another was just shown.
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    await act(async () => {
+      hoverRow();
+      vi.advanceTimersByTime(700);
+    });
+    vi.unstubAllGlobals();
     expect(infoCardTitle()).not.toBeNull();
 
     flushSync(() => {
@@ -452,6 +457,36 @@ describe('Status view row actions', () => {
     flushSync(hoverRow);
     flushSync(() => vi.advanceTimersByTime(700));
     expect(infoCardTitle()).toBeNull();
+  });
+
+  it('offers a row its parent places no Pin, Later or section of its own', () => {
+    const menuOf = (followsParent: boolean) => {
+      renderList({
+        items: statusItems.map((item) =>
+          item.id === 'focus-row' ? { ...item, followsParent } : item
+        ),
+        onSnoozeItem: vi.fn(),
+        onTogglePinItem: vi.fn(),
+        pinSectionMenu: {
+          sections: [{ id: null, name: 'Pinned' }],
+          currentSectionId: undefined,
+          onMove: vi.fn(),
+          labels: { moveToSection: 'Move to Section', newSection: 'New Section…' },
+        },
+      });
+      flushSync(() => {
+        rowOf('focus-row').dispatchEvent(
+          new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 })
+        );
+      });
+      const text = document.body.querySelector('[role="menu"]')?.textContent ?? '';
+      flushSync(() => root?.render(null));
+      return ['Pin Session', 'Later', 'Move to Section', 'Settle'].filter((label) =>
+        text.includes(label)
+      );
+    };
+    expect(menuOf(false)).toEqual(['Pin Session', 'Later', 'Move to Section', 'Settle']);
+    expect(menuOf(true)).toEqual(['Settle']);
   });
 
   it('shows a one-click settle button on Focus and Later rows and keeps Archive on Settled rows', () => {
@@ -479,12 +514,18 @@ describe('Status view row actions', () => {
     expect(onArchiveItem).not.toHaveBeenCalled();
   });
 
-  it('keeps the Archive hover button outside the Status view', () => {
-    renderList({ grouping: 'recency', collapsedBuckets: undefined });
-
+  it('offers one-click Settle in the Updated view', () => {
+    const onSettleItem = vi.fn();
+    renderList({
+      grouping: 'recency',
+      collapsedBuckets: undefined,
+      onSettleItem,
+      onArchiveItem: vi.fn(),
+    });
     const row = rowOf('focus-row');
-    expect(row.querySelector('button[aria-label="Archive session"]')).not.toBeNull();
-    expect(row.querySelector('button[aria-label="Settle"]')).toBeNull();
+    expect(row.querySelector('button[aria-label="Archive session"]')).toBeNull();
+    row.querySelector<HTMLButtonElement>('button[aria-label="Settle"]')!.click();
+    expect(onSettleItem).toHaveBeenCalledWith('focus-row');
   });
 
   it('gives the Updated list a collapsed Settled section with the Settled row actions', () => {

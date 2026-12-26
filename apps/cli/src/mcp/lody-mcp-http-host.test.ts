@@ -2,14 +2,26 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type http from 'node:http';
+import type { ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import type { ProcessHandleLegacy } from '@lody/shared/node/process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Logger } from '@/utils/logger';
 import * as scheduleCommands from '@/lib/schedules/schedule-command-client';
 import { __lodyMcpServerInternals } from './lody-mcp-server';
-import { createMcpHttpServer } from './lody-mcp-http-host';
+import { createMcpHttpServer, runLodyMcpHttpHost } from './lody-mcp-http-host';
 import {
+  getLodyMcpHttpEndpoint,
+  McpHttpHostSupervisor,
+  startLodyMcpHttpServer,
+  stopLodyMcpHttpServer,
+} from './lody-mcp-http-server';
+import {
+  buildLodyMcpHttpHeaders,
   MCP_HTTP_MACHINE_ID_HEADER,
   MCP_HTTP_SESSION_ID_HEADER,
+  MCP_HTTP_TOKEN_ENV,
   MCP_HTTP_WORKDIR_B64_HEADER,
   MCP_HTTP_WORKSPACE_ID_HEADER,
 } from './lody-mcp-http-protocol';
@@ -512,5 +524,287 @@ describe('MCP HTTP host wire behavior', () => {
     expect(response.status).toBe(401);
     const payload = (await response.json()) as { error?: { message?: string } };
     expect(payload.error?.message).toBe('Unauthorized');
+  });
+
+  it('accepts a session-bound token for its own context and rejects cross-session header spoofing with 401', async () => {
+    const rawHeaders = buildLodyMcpHttpHeaders(
+      { url: `${baseUrl}/mcp`, token: TOKEN },
+      {
+        sessionId: 'session-a',
+        workspaceId: 'workspace-a',
+        machineId: 'machine-a',
+        workdir: '/tmp/workdir-a',
+      }
+    );
+    const sessionAHeaders = Object.fromEntries(
+      rawHeaders.map((header) => [header.name.toLowerCase(), header.value])
+    );
+
+    const okResponse = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        accept: ACCEPT,
+        'content-type': 'application/json',
+        ...sessionAHeaders,
+      },
+      body: INITIALIZE_BODY,
+    });
+    expect(okResponse.status).toBe(200);
+
+    for (const spoofedHeader of [
+      { [MCP_HTTP_SESSION_ID_HEADER]: 'session-b' },
+      { [MCP_HTTP_WORKSPACE_ID_HEADER]: 'workspace-b' },
+      { [MCP_HTTP_MACHINE_ID_HEADER]: 'machine-b' },
+      {
+        [MCP_HTTP_WORKDIR_B64_HEADER]: Buffer.from('/tmp/workdir-b', 'utf8').toString('base64url'),
+      },
+    ]) {
+      const spoofed = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          accept: ACCEPT,
+          'content-type': 'application/json',
+          ...sessionAHeaders,
+          ...spoofedHeader,
+        },
+        body: INITIALIZE_BODY,
+      });
+      expect(spoofed.status).toBe(401);
+    }
+  });
+});
+
+function createFakeHostHandle(pid: number) {
+  const child = new EventEmitter() as EventEmitter & {
+    pid: number;
+    exitCode: number | null;
+    signalCode: NodeJS.Signals | null;
+    stdio: [null, null, null, PassThrough];
+  };
+  const handshakePipe = new PassThrough();
+  child.pid = pid;
+  child.exitCode = null;
+  child.signalCode = null;
+  child.stdio = [null, null, null, handshakePipe];
+
+  let resolveExited!: (result: { code: number | null; signal: NodeJS.Signals | null }) => void;
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    resolveExited = resolve;
+  });
+  let finished = false;
+  const finish = (code: number | null, signal: NodeJS.Signals | null = null) => {
+    if (finished) return;
+    finished = true;
+    child.exitCode = code;
+    child.signalCode = signal;
+    handshakePipe.end();
+    child.emit('exit', code, signal);
+    resolveExited({ code, signal });
+  };
+
+  const handle: ProcessHandleLegacy = {
+    child: child as unknown as ChildProcess,
+    exited,
+    terminate: async () => {
+      finish(0, 'SIGTERM');
+      return { code: 0, signal: 'SIGTERM' };
+    },
+  };
+  return { handle, handshakePipe, finish };
+}
+
+describe('MCP HTTP host supervisor & orphan-exit lifecycle', () => {
+  afterEach(async () => {
+    vi.useRealTimers();
+    await stopLodyMcpHttpServer();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('restarts with the same token and port when a host exits immediately after handshake', async () => {
+    vi.useFakeTimers();
+    const spawned: Array<{
+      token: string;
+      preferredPort: number;
+      host: ReturnType<typeof createFakeHostHandle>;
+    }> = [];
+    const secondSpawned = signal();
+    let nowMs = 1_000;
+
+    const supervisor = new McpHttpHostSupervisor({
+      logger: NOOP_LOGGER,
+      cliEntrypoint: '/synthetic/lody.js',
+      backoffBaseMs: 500,
+      backoffMaxMs: 2_000,
+      stableUptimeMs: 30_000,
+      now: () => nowMs,
+      spawnHost: (_entry, env) => {
+        const host = createFakeHostHandle(1000 + spawned.length);
+        spawned.push({ token: env.token, preferredPort: env.preferredPort, host });
+        if (spawned.length === 1) {
+          // Once `readHandshake` attaches its pipe listener, write the handshake
+          // line and exit in the same synchronous turn — before the microtask
+          // resuming after `await this.readHandshake(child)` can attach an exit listener.
+          queueMicrotask(() => {
+            host.handshakePipe.write(
+              `${JSON.stringify({ type: 'lody-mcp-http-listening', port: 45123 })}\n`
+            );
+            host.finish(1, null);
+          });
+        } else if (spawned.length === 2) {
+          queueMicrotask(() => {
+            host.handshakePipe.write(
+              `${JSON.stringify({ type: 'lody-mcp-http-listening', port: 45123 })}\n`
+            );
+            secondSpawned.resolve();
+          });
+        }
+        return host.handle;
+      },
+    });
+
+    const loop = supervisor.run();
+    await vi.advanceTimersByTimeAsync(500);
+    await secondSpawned.promise;
+    await Promise.resolve();
+
+    expect(spawned).toHaveLength(2);
+    expect(spawned[1]!.preferredPort).toBe(45123);
+    expect(spawned[1]!.token).toBe(spawned[0]!.token);
+    expect(supervisor.getEndpoint()).toEqual({
+      url: 'http://127.0.0.1:45123/mcp',
+      token: spawned[0]!.token,
+    });
+
+    await supervisor.stop();
+    await loop;
+    expect(supervisor.getEndpoint()).toBeNull();
+  });
+
+  it('recovers after exhausting consecutive restart attempts via cooldown instead of giving up permanently', async () => {
+    vi.useFakeTimers();
+    const recovered = signal();
+    let spawnCount = 0;
+
+    const supervisor = new McpHttpHostSupervisor({
+      logger: NOOP_LOGGER,
+      cliEntrypoint: '/synthetic/lody.js',
+      maxRestartAttempts: 2,
+      backoffBaseMs: 100,
+      backoffMaxMs: 200,
+      restartCooldownMs: 5_000,
+      now: () => Date.now(),
+      spawnHost: () => {
+        spawnCount += 1;
+        const host = createFakeHostHandle(2000 + spawnCount);
+        if (spawnCount <= 3) {
+          // 3 failures (> maxRestartAttempts=2) push the supervisor into cooldown.
+          host.finish(1, null);
+        } else {
+          host.handshakePipe.write(
+            `${JSON.stringify({ type: 'lody-mcp-http-listening', port: 46200 })}\n`
+          );
+          recovered.resolve();
+        }
+        return host.handle;
+      },
+    });
+
+    const loop = supervisor.run();
+    // Advance through the 2 short backoffs (100ms + 200ms); supervisor enters 5000ms cooldown.
+    await vi.advanceTimersByTimeAsync(400);
+    expect(spawnCount).toBe(3);
+    expect(supervisor.getEndpoint()).toBeNull();
+
+    // Advance past cooldown and verify the host restarts and publishes its endpoint.
+    await vi.advanceTimersByTimeAsync(5_000);
+    await recovered.promise;
+    await Promise.resolve();
+    expect(spawnCount).toBe(4);
+    expect(supervisor.getEndpoint()?.url).toBe('http://127.0.0.1:46200/mcp');
+
+    await supervisor.stop();
+    await loop;
+  });
+
+  it('clears the module singleton when the supervisor exits so a subsequent start can recover', async () => {
+    const firstDone = signal();
+    const secondReady = signal();
+    let phase = 1;
+
+    await startLodyMcpHttpServer({
+      logger: NOOP_LOGGER,
+      cliEntrypoint: '/synthetic/lody.js',
+      spawnHost: () => {
+        const host = createFakeHostHandle(3001);
+        if (phase === 1) {
+          // Permanent exit code 3 stops the supervisor loop.
+          queueMicrotask(() => {
+            host.finish(3, null);
+            firstDone.resolve();
+          });
+        }
+        return host.handle;
+      },
+    });
+    await firstDone.promise;
+    // Allow supervisor.run().finally() to clear the singleton.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(getLodyMcpHttpEndpoint()).toBeNull();
+
+    phase = 2;
+    await startLodyMcpHttpServer({
+      logger: NOOP_LOGGER,
+      cliEntrypoint: '/synthetic/lody.js',
+      spawnHost: () => {
+        const host = createFakeHostHandle(3002);
+        queueMicrotask(() => {
+          host.handshakePipe.write(
+            `${JSON.stringify({ type: 'lody-mcp-http-listening', port: 47300 })}\n`
+          );
+          secondReady.resolve();
+        });
+        return host.handle;
+      },
+    });
+    await secondReady.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(getLodyMcpHttpEndpoint()?.url).toBe('http://127.0.0.1:47300/mcp');
+
+    await stopLodyMcpHttpServer();
+    expect(getLodyMcpHttpEndpoint()).toBeNull();
+  });
+
+  it('shuts down immediately on an already-ended stdin and arms a forced-exit backstop', async () => {
+    vi.useFakeTimers();
+    vi.stubEnv(MCP_HTTP_TOKEN_ENV, TOKEN);
+    const stdin = new PassThrough();
+    stdin.end();
+    stdin.resume();
+    // Drain so readableEnded is already true before runLodyMcpHttpHost attaches listeners.
+    await Promise.resolve();
+
+    const signals = new EventEmitter();
+    const handshakes: string[] = [];
+    const forcedExitCodes: number[] = [];
+
+    await runLodyMcpHttpHost({
+      logger: NOOP_LOGGER,
+      stdin,
+      signals: signals as unknown as Pick<NodeJS.Process, 'on' | 'off'>,
+      writeHandshake: (line) => handshakes.push(line),
+      exitBackstopMs: 250,
+      onForcedExit: (code) => forcedExitCodes.push(code),
+    });
+
+    expect(handshakes).toHaveLength(1);
+    expect(JSON.parse(handshakes[0]!)).toMatchObject({
+      type: 'lody-mcp-http-listening',
+      port: expect.any(Number),
+    });
+    expect(forcedExitCodes).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(250);
+    expect(forcedExitCodes).toEqual([0]);
   });
 });

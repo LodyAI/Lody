@@ -224,6 +224,7 @@ export interface ReplayLegacyRoostBacklogInput {
     readonly version: Readonly<Record<string, number>>;
     readonly deleted?: boolean;
   }>;
+  readonly isSessionDoc?: (docId: string) => boolean;
   readonly onlySessions?: ReadonlySet<string>;
   readonly deferredMetaDocs?: ReadonlySet<string>;
   readonly databaseExists?: (name: string) => Promise<boolean | undefined>;
@@ -296,6 +297,7 @@ export async function replayLegacyRoostBacklog(
       if (!streamId) continue;
       const parsed = parseLoroSessionHistoryStreamId(streamId);
       if (!parsed || parsed.workspaceId !== input.workspaceId) continue;
+      if (input.isSessionDoc && !input.isSessionDoc(`session-${parsed.sessionId}`)) continue;
       if (input.onlySessions && !input.onlySessions.has(parsed.sessionId)) continue;
       sessionStreams.set(parsed.sessionId, streamId);
     }

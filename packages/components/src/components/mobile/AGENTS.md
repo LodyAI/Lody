@@ -45,10 +45,12 @@ before touching gestures.
 - Inbox requires `showInboxTab`. Keep chat/projects mounted for pull-to-refresh
   and scroll position across tabs. `../chat/chat-landing.tsx` owns the default;
   the workspace stack keeps `/chat` base context mounted under drawers.
-- The sticky home header is ONE chrome row (workspace | search |
-  archive/settings): search fades out over `HEADER_SEARCH_EXIT_MS` before the
-  connection/pull pill may mount, and the two never overlap. The filter chip
-  sits on the first group heading's trailing edge (`firstGroupTrailing`).
+- The sticky home header is ONE row (workspace | search/status | today/settings):
+  search fades over `HEADER_SEARCH_EXIT_MS` before the status/pull pill mounts
+  inside that middle slot, never overlapping controls. Scan-to-join lives in the
+  workspace switcher, Archive in the Chat filter bar (`firstGroupTrailing`), Add
+  project on the Projects sub-tab row, and Schedules creation on the compose
+  button.
 - `capGroupPreviews` caps each bucket at `MOBILE_CHAT_PREVIEW_MAX_ROOTS` with a
   Show more/Show less stepper; workspace home passes it, the in-project list
   does
@@ -97,7 +99,7 @@ before touching gestures.
   Markdown-only). Keep contents mounted across closes. Both Markdown modes keep
   native long-press selection; source mode must not expose Monaco's menu.
 - The frosted header is an absolute overlay: session-detail sets
-  `--conversation-top-inset`, the ai-gui `VList` adds it to paddingTop, and
+  `--conversation-top-inset`, the ai-gui conversation list adds it to paddingTop, and
   viewer tabs pad by it. Header buttons are `GlassIconButton` (canvas, no CSS
   filters/SVG; CSS-only press).
 

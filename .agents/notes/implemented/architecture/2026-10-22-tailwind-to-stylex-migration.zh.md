@@ -15,7 +15,7 @@ PR: [#1875](https://github.com/LodyAI/Lody/pull/1875)
 
 ## 所有权与组合
 
-[产品样式层](../../../../packages/components/src/style/README.md)拥有应用颜色和尺度；[迁移指南](../../../../packages/components/src/style/MIGRATION.md)拥有具体组合及采集规则。样式位于组件本地 `stylex.create`，只有区域内重复结构才提取到相邻 surface。语义化 primitive 参数仍是常规设计 API。
+[产品样式层](../../../../packages/components/src/style/README.md)拥有应用颜色、尺度和组合规则。样式位于组件本地 `stylex.create`，只有区域内重复结构才提取到相邻 surface。语义化 primitive 参数仍是常规设计 API。
 
 需要物理覆盖的实际调用方使用 typed `xstyle` 或明确的 part 参数。primitive 在自身一处 StyleX 表达式中组合默认值，并转发动态变量和原有 style callback；省略参数时保持原行为。原生集成 marker、第三方样式表及字体可以保留普通 CSS，但不应成为替代 utility 引擎。
 

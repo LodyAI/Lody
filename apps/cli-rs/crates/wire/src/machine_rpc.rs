@@ -150,6 +150,8 @@ pub struct MachineStatusParams {
 #[serde(rename_all = "camelCase")]
 pub struct MachineAcpBinaryStatusParams {
     pub agent_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_runtime_update: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,17 +345,33 @@ pub struct SessionToolResultResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalProjectGitStatePayloadWire {
-    pub git: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub branches: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub current_branch: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_branch: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub github_repo_full_name: Option<String>,
+#[serde(untagged)]
+pub enum LocalProjectGitStatePayloadWire {
+    Git {
+        git: bool,
+        branches: Vec<String>,
+        #[serde(rename = "currentBranch")]
+        current_branch: Option<String>,
+        #[serde(rename = "defaultBranch")]
+        default_branch: Option<String>,
+        #[serde(rename = "githubRepoFullName")]
+        github_repo_full_name: Option<String>,
+        #[serde(
+            rename = "remoteRepo",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        remote_repo: Option<lody_ports::RemoteRepoRef>,
+        #[serde(
+            rename = "unmatchedRemoteHost",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        unmatched_remote_host: Option<String>,
+    },
+    NonGit {
+        git: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

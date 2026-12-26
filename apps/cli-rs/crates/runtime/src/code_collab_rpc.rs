@@ -1,6 +1,8 @@
 use crate::DaemonRuntime;
 use crate::loro_workdir::ts_local_repo_keys;
+use crate::project_group::ProjectRun;
 use crate::project_ops;
+use crate::text::non_empty_str;
 use lody_app::{
     CODE_COLLAB_V3_CAPABILITY_GENERATION, CodeCollabCallContext, CodeCollabCheckPathsOk,
     CodeCollabCheckPathsRequest, CodeCollabErrorCode, CodeCollabFileIndexSnapshot,
@@ -20,6 +22,7 @@ use lody_ports::{CodeCollabAllChangesScope, CodeCollabFilesPort, SessionRunStatu
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 impl DaemonRuntime {
     pub fn code_collab_v3_host_instance(&self) -> &str {
@@ -32,7 +35,12 @@ impl DaemonRuntime {
         lody_ports::E2eeCodeCollabV3ContextSnapshot {
             host_instance: self.code_collab_v3_host_instance.clone(),
             capability_generation: CODE_COLLAB_V3_CAPABILITY_GENERATION,
-            capabilities: lody_ports::CodeCollabV3Capabilities::e2ee_body_read_plane(),
+            capabilities: if self.realtime_journal().is_some() && self.ready_save_ledger().is_some()
+            {
+                lody_ports::CodeCollabV3Capabilities::e2ee_save_plane()
+            } else {
+                lody_ports::CodeCollabV3Capabilities::e2ee_body_read_plane()
+            },
         }
     }
 }
@@ -45,15 +53,20 @@ mod diff;
 mod diff_detail_v3;
 mod diff_list_v3;
 mod file_and_diff;
+mod file_links_and_attachments;
 mod files_v3;
 #[cfg(test)]
 #[path = "code_collab_rpc/tests/files_v3_tests.rs"]
 mod files_v3_tests;
+mod project_group;
 mod remote_sensitive_path;
 
 pub(crate) use browse_v3::BrowseV3Registry;
 pub(crate) use diff_detail_v3::DiffDetailV3Registry;
 pub(crate) use diff_list_v3::DiffV3Registry;
+pub(crate) use file_links_and_attachments::{
+    encrypted_markdown_link_error, parse_local_attachment,
+};
 pub(crate) use files_v3::FilesV3Registry;
 
 /// Authorized session + root context shared by v3 Browse (`browse_v3`) and v3 Diff (`diff_list_v3`).
@@ -66,8 +79,17 @@ pub(crate) struct ResolvedV3Session {
     pub(crate) root_id: String,
     pub(crate) root: PathBuf,
     pub(crate) default_scope: CodeCollabAllChangesScope,
+    group: Option<Arc<[project_group::GroupRepository]>>,
     pub(crate) is_remote: bool,
     pub(crate) e2ee_requires_exclusive_current: bool,
+}
+
+impl ResolvedV3Session {
+    /// Uploads, receipts and their conflict handles belong to one machine admission.
+    fn bind_e2ee_save_authority(&mut self, genesis: &[u8; 32], generation: &str) {
+        self.principal_key
+            .push_str(&format!(":{}:{}", hex::encode(genesis), generation));
+    }
 }
 
 /// An authorized session file root.
@@ -76,10 +98,18 @@ pub(super) struct ResolvedCodeCollabSession {
     root: PathBuf,
     /// `Branch` for worktree and repository sessions, `Uncommitted` otherwise.
     default_scope: CodeCollabAllChangesScope,
+    group: Option<Arc<[project_group::GroupRepository]>>,
 }
 
 pub(crate) struct RuntimeCodeCollabRpc {
     runtime: DaemonRuntime,
+}
+
+#[derive(Clone, Copy)]
+enum CallerAccess {
+    LocalOnly,
+    ConnectedMember,
+    RemoteMember,
 }
 
 impl RuntimeCodeCollabRpc {
@@ -94,6 +124,7 @@ impl RuntimeCodeCollabRpc {
         session_id: &SessionId,
         owner_session_id_hint: Option<&str>,
         root_id: Option<&str>,
+        access: CallerAccess,
     ) -> PortResult<CodeCollabRpcResult<(String, PathBuf)>> {
         Ok(self
             .resolve_session_with_policy(
@@ -102,7 +133,7 @@ impl RuntimeCodeCollabRpc {
                 session_id,
                 owner_session_id_hint,
                 root_id,
-                false,
+                access,
             )?
             .map(|r| (r.owner_session_id, r.root)))
     }
@@ -121,7 +152,7 @@ impl RuntimeCodeCollabRpc {
             session_id,
             owner_session_id_hint,
             root_id,
-            true,
+            CallerAccess::RemoteMember,
         )
     }
 
@@ -132,6 +163,7 @@ impl RuntimeCodeCollabRpc {
         session_id: &SessionId,
         owner_session_id_hint: Option<&str>,
         root_id: Option<&str>,
+        access: CallerAccess,
     ) -> PortResult<CodeCollabRpcResult<ResolvedCodeCollabSession>> {
         self.resolve_session_with_policy(
             caller,
@@ -139,7 +171,7 @@ impl RuntimeCodeCollabRpc {
             session_id,
             owner_session_id_hint,
             root_id,
-            false,
+            access,
         )
     }
 
@@ -150,9 +182,9 @@ impl RuntimeCodeCollabRpc {
         session_id: &SessionId,
         owner_session_id_hint: Option<&str>,
         root_id: Option<&str>,
-        allow_remote_member: bool,
+        access: CallerAccess,
     ) -> PortResult<CodeCollabRpcResult<ResolvedCodeCollabSession>> {
-        if let Err(err) = authorize_caller(caller, workspace_id, allow_remote_member) {
+        if let Err(err) = authorize_caller(caller, workspace_id, access) {
             return Ok(Err(err));
         }
 
@@ -219,6 +251,7 @@ impl RuntimeCodeCollabRpc {
         let default_scope = if rid_is_main(&root_id)
             && (owner_meta.use_worktree
                 || owner_meta.is_worktree
+                || owner_meta.project_group.is_some()
                 || owner_meta.repo_full_name.is_some())
         {
             CodeCollabAllChangesScope::Branch
@@ -236,6 +269,7 @@ impl RuntimeCodeCollabRpc {
                         owner_session_id,
                         root,
                         default_scope,
+                        group: None,
                     })),
                     Err(err) => Ok(Err(err)),
                 };
@@ -250,6 +284,7 @@ impl RuntimeCodeCollabRpc {
                 owner_session_id,
                 root,
                 default_scope,
+                group: owner_meta.project_group.map(|group| group.repositories),
             })),
             Err(err) => Ok(Err(err)),
         }
@@ -270,7 +305,9 @@ impl RuntimeCodeCollabRpc {
             lody_app::CodeCollabV3ErrorResponse::context_mismatch(
                 self.host_instance(),
                 CODE_COLLAB_V3_CAPABILITY_GENERATION,
-                lody_app::CodeCollabV3Capabilities::e2ee_body_read_plane(),
+                self.runtime
+                    .e2ee_code_collab_v3_context_snapshot()
+                    .capabilities,
             )
         } else {
             lody_app::CodeCollabV3ErrorResponse::new(code)
@@ -434,6 +471,7 @@ impl RuntimeCodeCollabRpc {
         let default_scope = if root_id == "main"
             && (owner_meta.use_worktree
                 || owner_meta.is_worktree
+                || owner_meta.project_group.is_some()
                 || owner_meta.repo_full_name.is_some())
         {
             CodeCollabAllChangesScope::Branch
@@ -466,6 +504,10 @@ impl RuntimeCodeCollabRpc {
                     Err(_) => return Ok(Err(CodeCollabV3ErrorCode::Unavailable)),
                 },
                 default_scope,
+                group: owner_meta
+                    .project_group
+                    .filter(|_| root_id == "main")
+                    .map(|group| group.repositories),
                 is_remote,
                 e2ee_requires_exclusive_current: false,
             })),
@@ -699,6 +741,11 @@ impl RuntimeCodeCollabRpc {
     ) -> PortResult<bool> {
         let wants_worktree = owner_meta.use_worktree || owner_meta.is_worktree;
         let owner_sid = SessionId(owner_session_id.to_string());
+        if let Some(group) = &owner_meta.project_group {
+            return Ok(self
+                .project_group_dir(group, &owner_sid)
+                .is_some_and(|dir| dir == canonical_root));
+        }
 
         if owner_meta.project_kind.as_deref() == Some("local")
             || owner_meta.local_project_id.is_some()
@@ -833,6 +880,7 @@ impl RuntimeCodeCollabRpc {
             &sid,
             ctx.owner_session_id_hint,
             root_id,
+            CallerAccess::ConnectedMember,
         )? {
             Ok(resolved) => resolved,
             Err(err) => return Ok(Err(err)),
@@ -858,6 +906,7 @@ impl RuntimeCodeCollabRpc {
             session_id,
             owner_session_id: &resolved.owner_session_id,
             root: &resolved.root,
+            group: resolved.group.as_deref(),
             default_scope: resolved.default_scope,
             now_ms: self.runtime.deps.clock.now_epoch_ms().as_i64(),
         }
@@ -901,6 +950,7 @@ impl RuntimeCodeCollabRpc {
             is_worktree: snap.base_branch.is_some(),
             repo_full_name: None,
             project_run_members: BTreeMap::new(),
+            project_group: None,
         }))
     }
 
@@ -937,6 +987,15 @@ impl RuntimeCodeCollabRpc {
         Ok(())
     }
 
+    fn project_group_dir(&self, group: &ProjectGroupMeta, owner: &SessionId) -> Option<PathBuf> {
+        self.runtime
+            .deps
+            .worktree
+            .project_group_dir(group.root.as_deref()?, owner, false)
+            .ok()
+            .flatten()
+    }
+
     fn resolve_owner_workspace_root(
         &self,
         workspace_id: &WorkspaceId,
@@ -945,6 +1004,14 @@ impl RuntimeCodeCollabRpc {
     ) -> PortResult<CodeCollabRpcResult<PathBuf>> {
         let wants_worktree = owner_meta.use_worktree || owner_meta.is_worktree;
         let owner_sid = SessionId(owner_session_id.to_string());
+        if let Some(group) = &owner_meta.project_group {
+            return Ok(self.project_group_dir(group, &owner_sid).ok_or_else(|| {
+                CodeCollabRpcError::new(
+                    CodeCollabErrorCode::WorkspaceRootUnavailable,
+                    "Project group directory is unavailable.",
+                )
+            }));
+        }
 
         if owner_meta.project_kind.as_deref() == Some("local")
             || owner_meta.local_project_id.is_some()
@@ -1095,6 +1162,7 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
             session_id,
             owner_session_id_hint,
             root_id,
+            CallerAccess::LocalOnly,
         )? {
             Ok(resolved) => resolved,
             Err(err) => return Ok(Err(err)),
@@ -1124,6 +1192,7 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
             session_id,
             owner_session_id_hint,
             root_id,
+            CallerAccess::ConnectedMember,
         )? {
             Ok(resolved) => resolved,
             Err(err) => return Ok(Err(err)),
@@ -1151,6 +1220,7 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
             session_id,
             owner_session_id_hint,
             root_id,
+            CallerAccess::ConnectedMember,
         )? {
             Ok(resolved) => resolved,
             Err(err) => return Ok(Err(err)),
@@ -1177,6 +1247,7 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
             session_id,
             owner_session_id_hint,
             root_id,
+            CallerAccess::ConnectedMember,
         )? {
             Ok(resolved) => resolved,
             Err(err) => return Ok(Err(err)),
@@ -1443,7 +1514,7 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
     }
 
     fn v3_streams_save_ready(&self) -> bool {
-        self.is_v3_local_save_ready()
+        self.runtime.ready_save_ledger().is_some()
     }
 
     fn v3_streams_save(
@@ -1553,6 +1624,67 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
         self.v3_streams_read_impl(caller, req, budget)
     }
 
+    fn v3_e2ee_save(
+        &self,
+        ctx: CodeCollabCallContext<'_>,
+        req: &CodeCollabV3SaveRequest,
+        genesis: &[u8; 32],
+        generation: &str,
+    ) -> PortResult<CodeCollabV3SaveResponse> {
+        use CodeCollabV3ErrorCode::{InvalidRequest, PermissionDenied};
+        if !lody_ports::validate_v3_save_request(req) {
+            return Ok(CodeCollabV3SaveResponse::error(InvalidRequest));
+        }
+        let VerifiedPrincipal::EncryptedMember {
+            account_id,
+            device_pubkey_hex,
+            ..
+        } = ctx.caller
+        else {
+            return Ok(CodeCollabV3SaveResponse::error(PermissionDenied));
+        };
+        let mut device_id = [0; 32];
+        if hex::decode_to_slice(device_pubkey_hex, &mut device_id).is_err() {
+            return Ok(CodeCollabV3SaveResponse::error(PermissionDenied));
+        }
+        let authorized = || {
+            let trust = self.runtime.e2ee_gateway().trust_port();
+            let Ok(Some(state)) = trust.workspace_trust(ctx.workspace_id) else {
+                return false;
+            };
+            state.genesis == *genesis
+                && state.generation == generation
+                && self.runtime.e2ee_gateway().owner_write_still_admitted(
+                    ctx.workspace_id,
+                    *genesis,
+                    &device_id,
+                )
+                && matches!(trust.resolve_device(ctx.workspace_id, &device_id), Ok(Some(device))
+                    if device.is_owner && !device.revoked && !device.is_recovery &&
+                       device.membership_id == state.owner_membership_id && device.user_id == *account_id)
+        };
+        if !authorized() {
+            return Ok(CodeCollabV3SaveResponse::error(PermissionDenied));
+        }
+        let (session, root, host, capability, _) = req.routing();
+        let mut resolved =
+            match self.authorize_and_resolve_v3(ctx, session, root, host, capability)? {
+                Ok(value) => value,
+                Err(code) => {
+                    return Ok(CodeCollabV3SaveResponse::Error(
+                        self.make_v3_error_for_caller(ctx.caller, code),
+                    ));
+                }
+            };
+        resolved.bind_e2ee_save_authority(genesis, generation);
+        self.execute_remote_save(
+            resolved,
+            req,
+            CodeCollabV3MessageBudget::E2EE_FEATURE_RPC,
+            &authorized,
+        )
+    }
+
     fn v3_save(
         &self,
         ctx: CodeCollabCallContext<'_>,
@@ -1657,14 +1789,13 @@ struct ReadonlySessionMeta {
     is_worktree: bool,
     repo_full_name: Option<String>,
     project_run_members: BTreeMap<String, ProjectRunMemberSpec>,
+    project_group: Option<ProjectGroupMeta>,
 }
 
-fn non_empty_trimmed_str(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+/// `root` is `None` for a group this version cannot read.
+struct ProjectGroupMeta {
+    root: Option<String>,
+    repositories: Arc<[project_group::GroupRepository]>,
 }
 
 fn parse_readonly_meta(fields: serde_json::Map<String, Value>) -> ReadonlySessionMeta {
@@ -1689,11 +1820,11 @@ fn parse_readonly_meta(fields: serde_json::Map<String, Value>) -> ReadonlySessio
         .unwrap_or(false);
     let project_obj = fields.get("project");
     let project_kind =
-        non_empty_trimmed_str(project_obj.and_then(|p| p.get("kind").or_else(|| p.get("type"))));
+        non_empty_str(project_obj.and_then(|p| p.get("kind").or_else(|| p.get("type"))))
+            .map(ToOwned::to_owned);
     let local_project_id = if project_kind.as_deref() == Some("local") {
-        non_empty_trimmed_str(
-            project_obj.and_then(|p| p.get("localProjectId").or_else(|| p.get("id"))),
-        )
+        non_empty_str(project_obj.and_then(|p| p.get("localProjectId").or_else(|| p.get("id"))))
+            .map(ToOwned::to_owned)
     } else {
         None
     };
@@ -1705,13 +1836,14 @@ fn parse_readonly_meta(fields: serde_json::Map<String, Value>) -> ReadonlySessio
         .get("isWorktree")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let parent_session_id = non_empty_trimmed_str(fields.get("parentSessionId"));
-    let repo_full_name = non_empty_trimmed_str(fields.get("repoFullName").or_else(|| {
+    let parent_session_id = non_empty_str(fields.get("parentSessionId")).map(ToOwned::to_owned);
+    let repo_full_name = non_empty_str(fields.get("repoFullName").or_else(|| {
         project_obj.and_then(|p| {
             p.get("repoFullName")
                 .or_else(|| p.get("githubRepoFullName"))
         })
-    }));
+    }))
+    .map(ToOwned::to_owned);
     let mut project_run_members = BTreeMap::new();
     if let Some(members) = fields
         .get("projectRun")
@@ -1733,12 +1865,13 @@ fn parse_readonly_meta(fields: serde_json::Map<String, Value>) -> ReadonlySessio
             {
                 continue;
             }
-            let Some(m_machine_id) = non_empty_trimmed_str(src.and_then(|s| s.get("machineId")))
+            let Some(m_machine_id) =
+                non_empty_str(src.and_then(|s| s.get("machineId"))).map(ToOwned::to_owned)
             else {
                 continue;
             };
             let Some(m_local_project_id) =
-                non_empty_trimmed_str(src.and_then(|s| s.get("localProjectId")))
+                non_empty_str(src.and_then(|s| s.get("localProjectId"))).map(ToOwned::to_owned)
             else {
                 continue;
             };
@@ -1752,6 +1885,18 @@ fn parse_readonly_meta(fields: serde_json::Map<String, Value>) -> ReadonlySessio
         }
     }
 
+    let project_group = match ProjectRun::from_fields(&fields) {
+        Ok(None) => None,
+        Ok(Some(run)) => Some(ProjectGroupMeta {
+            repositories: project_group::repositories(&run),
+            root: Some(run.root),
+        }),
+        Err(_) => Some(ProjectGroupMeta {
+            root: None,
+            repositories: Arc::new([]),
+        }),
+    };
+
     ReadonlySessionMeta {
         machine_id,
         is_archived,
@@ -1763,6 +1908,7 @@ fn parse_readonly_meta(fields: serde_json::Map<String, Value>) -> ReadonlySessio
         is_worktree,
         repo_full_name,
         project_run_members,
+        project_group,
     }
 }
 
@@ -1851,7 +1997,7 @@ fn v3_principal_key(
 fn authorize_caller(
     caller: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
-    allow_remote_member: bool,
+    access: CallerAccess,
 ) -> CodeCollabRpcResult<()> {
     match caller {
         VerifiedPrincipal::LocalHost { .. } => Ok(()),
@@ -1869,8 +2015,22 @@ fn authorize_caller(
                 .with_retryable(false))
             }
         }
-        VerifiedPrincipal::ConnectedMember { .. } | VerifiedPrincipal::EncryptedMember { .. } => {
-            if allow_remote_member {
+        VerifiedPrincipal::ConnectedMember { .. } => {
+            if matches!(
+                access,
+                CallerAccess::ConnectedMember | CallerAccess::RemoteMember
+            ) {
+                Ok(())
+            } else {
+                Err(CodeCollabRpcError::new(
+                    CodeCollabErrorCode::PermissionDenied,
+                    "Remote principal is not permitted on local Code Collab RPC.",
+                )
+                .with_retryable(false))
+            }
+        }
+        VerifiedPrincipal::EncryptedMember { .. } => {
+            if matches!(access, CallerAccess::RemoteMember) {
                 Ok(())
             } else {
                 Err(CodeCollabRpcError::new(

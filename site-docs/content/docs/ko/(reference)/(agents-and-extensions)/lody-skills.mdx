@@ -1,0 +1,144 @@
+---
+title: Lody Skills
+description: LodyAI/skills의 공식 Agent Skills(lody, lody-cli)를 설치해 Grok Bot, Muse, Claude Code, Codex 같은 외부 에이전트와 봇이 Lody를 이해하고 Lody CLI로 작업을 위임·모니터링하게 합니다.
+---
+
+# Lody Skills
+
+Lody는 [`github.com/LodyAI/skills`](https://github.com/LodyAI/skills)에서 설치 가능한 공식 Agent Skills를 제공합니다. **Grok Bot**, **Muse**, Claude Code, Codex, 커스텀 오케스트레이터 같은 **외부 에이전트·챗봇·코딩 도우미**에 설치하면 Lody 워크플로를 정확히 이해하고 `lody` CLI로 작업을 안정적으로 위임·후속 지시·추적할 수 있습니다.
+
+<Callout type="info" title="Lody 세션 기본 내장 vs. 외부 에이전트 설치">
+
+- **Lody 세션 내부**: Lody는 기본 내장 `lody` MCP 서버를 통해 내장 스킬(`lody`, `lody-automations`, `genui`)을 자동 제공합니다. Lody 안에서 "Lody로 무엇을 할 수 있나요?"라고 묻기 위해 별도로 설치할 필요는 없습니다.
+- **Lody 외부(외부 봇 및 에이전트)**: 외부 에이전트나 머신에 `LodyAI/skills`를 설치하면 Lody 질문 답변과 정확한 `lody` CLI 실행이 모두 가능합니다.
+- Lody가 *내 저장소*의 `SKILL.md` 파일을 스캔하는 방법은 [스킬](/ko/docs/skills)을 참고하세요.
+
+</Callout>
+
+## 제공되는 공식 스킬
+
+| 스킬 | 적합한 용도 | 에이전트에게 제공하는 역량 |
+| --- | --- | --- |
+| **`lody`** | 제품 안내 및 워크플로 조언 | 워크스페이스, 세션, 탭, 워크트리, AI 프로바이더, 에이전트 역할, MCP 서버, 프리뷰, Today 노트, 예약 작업, 자동화, 팀 협업, 문제 해결 및 공식 문서·오픈소스 코드 참조. |
+| **`lody-cli`** | 외부 에이전트·봇에서 CLI로 작업 위임 및 추적 | `lody`(또는 무설치 `npx -y lody`) 전체 제어: 안전한 인증 확인, 워크스페이스·머신·프로젝트·프로바이더·역할 탐색, `session create` / `chat` / `status` / `observe` / `history` 실행, Today·예약 작업·자동화 관리, 파괴적 명령 실행 전 사용자 확인. |
+
+## 설치
+
+공식 스킬 전체를 한 번에 설치하거나, 해당 머신의 외부 에이전트가 로드할 수 있도록 원하는 스킬만 전역으로 추가할 수 있습니다:
+
+<Tabs items={['전체 설치(권장)', 'lody-cli 전역 설치', 'lody 전역 설치']}>
+<Tab value="전체 설치(권장)">
+
+```bash
+npx skills add LodyAI/skills
+```
+
+</Tab>
+<Tab value="lody-cli 전역 설치">
+
+```bash
+npx skills add LodyAI/skills --skill lody-cli -g
+```
+
+</Tab>
+<Tab value="lody 전역 설치">
+
+```bash
+npx skills add LodyAI/skills --skill lody -g
+```
+
+</Tab>
+</Tabs>
+
+`lody-cli` 스킬은 공식 설치 프로그램(`lody …`), npm 전역 설치(`npm install -g lody`), 즉시 실행(`npx -y lody …`) 모두에서 동작합니다. 설치 방법과 Node.js 버전 요구 사항은 [CLI 레퍼런스](/ko/docs/cli#설치)를 참고하세요.
+
+## `lody-cli`로 외부 에이전트(Grok Bot, Muse 등)에서 작업 위임하기
+
+개인 비서, 챗봇, 외부 에이전트(**Grok Bot**, **Muse**, 독립 터미널 에이전트 등)를 작업 창구로 두고, 실제 코딩 작업은 Lody에 연결된 머신과 격리된 워크트리에서 실행하도록 위임할 수 있습니다.
+
+<Steps>
+<Step>
+
+### 외부 에이전트가 실행되는 호스트에서 한 번 로그인
+
+외부 에이전트를 실행하는 머신에서 Lody 계정을 인증합니다:
+
+```bash
+# 대화형 브라우저 로그인(직접 터미널에서 실행)
+lody login
+
+# 헤드리스 로그인(봇 호스트, SSH 서버, 컨테이너용)
+lody login --auth <cli-token>
+```
+
+CLI Token은 **설정 → 계정 → CLI Token**에서 발급합니다. 로컬 Lody 데몬은 작업을 **같은 머신**에서 실행할 때만 필요하며, 워크스페이스의 *다른 온라인 머신*으로 위임할 때는 로그인만 되어 있으면 됩니다.
+
+</Step>
+<Step>
+
+### 해당 에이전트에 `lody-cli` 스킬 설치
+
+`npx skills add LodyAI/skills --skill lody-cli -g`를 실행하거나 해당 에이전트가 읽는 스킬 디렉터리에 설치해, Lody 작업 위임 요청 시 공식 `lody-cli` 지침을 자동으로 불러오게 합니다.
+
+</Step>
+<Step>
+
+### 자연어로 작업 위임 요청
+
+예를 들어 Grok Bot, Muse 또는 다른 에이전트에게 다음과 같이 요청할 수 있습니다:
+
+> "Lody CLI로 `acme/web-app`의 PR #142를 내 `Reviewer` 역할에 맡겨 회귀 검토를 돌리고, 끝나면 P0/P1 이슈만 여기 요약해 줘."
+
+외부 에이전트는 Lody 밖에서 실행되므로(`LODY_SESSION_ID`, `LODY_WORKSPACE_ID` 환경 변수 없음) `lody-cli` 스킬이 명시적인 탐색 → 위임·대기 → 후속 지시·검증 흐름을 안내합니다:
+
+```bash
+# 1. 워크스페이스와 사용 가능한 역할(또는 온라인 머신 및 프로바이더) 조회
+lody workspace list --json
+lody agent-role list --json
+
+# 2. 작업 위임 후 응답 완료까지 대기
+lody session create \
+  --workspace my-team \
+  --agent-role Reviewer \
+  --repo acme/web-app \
+  --wait --json \
+  "PR #142의 회귀 위험을 검토하고 P0/P1 이슈를 요약해 주세요."
+
+# 3. 후속 지시 전송 또는 진행 상황·대화 기록 조회
+lody session chat <sessionId> --wait "방금 찾은 엣지 케이스에 대한 회귀 테스트를 추가해 주세요."
+lody session status <sessionId>
+lody session history <sessionId> --json
+```
+
+</Step>
+</Steps>
+
+<Callout type="idea" title="에이전트 역할로 플래그 하나로 위임하기">
+재사용 가능한 [에이전트 역할](/ko/docs/agent-roles)(예: `Reviewer`, `Frontend`, `Release`)을 미리 만들어 두면, 외부 에이전트가 매번 `--machine`, `--agent-config`, `--model`, `--mode`를 조합하지 않고 `--agent-role <이름>` 하나로 작업을 보낼 수 있습니다.
+</Callout>
+
+## 안전 기본값
+
+공식 `lody-cli` 스킬을 설치하면 외부 에이전트가 CLI 플래그를 임의로 추측할 때 자주 발생하는 오류를 방지합니다:
+
+- **브라우저 로그인 멈춤 방지**: 비대화형 셸에서 단독 `lody login`을 실행하지 않고, `lody workspace list --json`으로 인증 상태를 확인한 뒤 터미널 로그인이나 `--auth`가 필요할 때만 안내합니다.
+- **무분별한 중복 재전송 방지**: `session create`와 `session chat`은 자동 중복 제거를 수행하지 않습니다. `--wait`가 시간 초과되거나 연결이 끊겨도 반환된 세션 ID를 유지하고 `session status`, `session history`, `session observe --jsonl --follow`로 먼저 상태를 확인합니다.
+- **파괴적 명령 사전 확인**: `session delete`, `agent-config delete` / `update`, `mcp remove` / `set`, `schedule delete` / `edit`, `today rm`, `workspace export` / `import`, `logout`, `daemon stop` / `restart` 실행 전 반드시 사용자 승인을 요청합니다.
+- **Lody 내부·외부 환경 구분**: Lody 세션 내부에서는 일괄 오케스트레이션과 확인 카드를 위해 내장 MCP 도구를 우선 사용하고, Lody 외부에서는 명시적 `--workspace`, `--machine`, `--agent-config` / `--agent-role`과 `--json` 출력을 사용합니다.
+
+## 다음 단계
+
+<Cards>
+  <Card href="/ko/docs/skills" title="스킬">
+    Lody가 프로젝트와 머신 전역 `SKILL.md` 디렉터리를 스캔하고 `@` 또는 `$`로 호출하는 방법을 알아봅니다.
+  </Card>
+  <Card href="/ko/docs/cli" title="CLI 레퍼런스">
+    `lody` CLI 설치, 헤드리스 `--auth` 토큰, 데몬 관리 및 28개 전체 명령어를 확인합니다.
+  </Card>
+  <Card href="/ko/docs/cli-sessions" title="CLI: 세션, 프로젝트 및 Git">
+    `lody session create`, `chat`, `observe`, `history`, `project`, `machine` 전체 옵션을 살펴봅니다.
+  </Card>
+  <Card href="/ko/docs/agent-roles" title="에이전트 역할">
+    외부 에이전트가 `--agent-role`로 바로 위임할 수 있는 머신·프로바이더·모델 프리셋을 구성합니다.
+  </Card>
+</Cards>

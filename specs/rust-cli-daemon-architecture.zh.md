@@ -132,7 +132,7 @@ Idle（保留上一个已释放回合、可选的预热 Agent）
 
 CLI 现在混用了构建期内联端点（`vite.config.ts`）与运行时环境变量读取（`const.ts`），且认证站点地址由 `.convex.cloud` 替换推导而来；后端配置一并取代这三者，站点地址改为显式下发。
 
-端口保持与厂商无关，现在定下的有六个：控制面（含 OIDC 登录、自定义 CA 和代理）、协商式对象上传、制品源（公网、内网镜像、离线包）、代码托管、预览隧道、授权状态。授权到期只拒绝新建远端协作派发，本地历史读取、本地恢复和工作区导出始终可用。
+端口保持与厂商无关，现在定下的有六个：控制面（含 OIDC 登录、自定义 CA 和代理）、协商式对象上传、制品源（公网、内网镜像、离线包）、代码托管、预览隧道、授权状态。套餐是否允许新的远端协作由控制面判断，守护进程执行一轮对话前不检查套餐。本地历史读取、本地恢复和工作区导出始终可用。
 
 ## 独立进程的边界
 
@@ -180,5 +180,5 @@ Web、手机和 Electron 继续使用 TypeScript，`@lody/shared`、`@lody/e2ee-
   [`apps/electron/src/main/services/cli-service.ts`](../apps/electron/src/main/services/cli-service.ts) 和
   [`apps/cli/vite.config.ts`](../apps/cli/vite.config.ts)。
 - 规模：`apps/cli/src` 非测试代码 604 个文件、约 19.5 万行，测试 352 个文件、约 18 万行；CLI 对 `@lody/shared` 有 939 处引用。
-- 未验证：本变更只有设计，没有 Rust 代码，也没有内存或性能测量。本仓库目前没有 native 引擎的接入代码，数据平面的描述只依据已批准的 Spec。`@opencode/codemode` 的内部实现未核查。
+- 未验证：本 Spec 没有记录内存或性能测量。`@opencode/codemode` 的内部实现未核查。
 - 配套的 `.ryugi/artifacts/` 文档、白板和 Crate 沙盘是早期方案的记录；与本文不一致处以本文为准。

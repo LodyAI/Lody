@@ -585,6 +585,26 @@ describe('vault replacement resilience under per-workspace access loss', () => {
     expect(abandonCalledOn503).toBe(0);
   });
 
+  it('admits workspace directory snapshots above 16 MiB in runtime-input', () => {
+    const context = {
+      protocol: 'loro-streams-crdt-payload-protection' as const,
+      version: 2 as const,
+      kind: 'snapshot' as const,
+      continuationOffset: '0_1',
+    };
+    const large = new Uint8Array(16 * 1024 * 1024 + 4097);
+    const additionalData = Uint8Array.of(4);
+    const room = { kind: 'meta' as const };
+    expect(
+      Result.isSuccess(captureSeal({ epoch: 0, room, context, plaintext: large, additionalData }))
+    ).toBe(true);
+    expect(
+      Result.isSuccess(
+        captureOpen({ room, context, header: Uint8Array.of(4), sealed: large, additionalData })
+      )
+    ).toBe(true);
+  });
+
   it('admits roost update_batch rooms and rejects roost snapshot contexts in runtime-input', () => {
     const updateContext = {
       protocol: 'loro-streams-crdt-payload-protection' as const,

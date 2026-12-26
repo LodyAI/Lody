@@ -1,59 +1,98 @@
 ---
-title: "Lody Review"
-description: "使用 lody review 將 Agent 產生的程式碼審查轉換為可互動、可分享的 HTML 報告，無需登入 Lody。"
+title: Lody Review
+description: 使用 npx lody review 將任意 Coding Agent 產生的程式碼審查轉為自包含互動式 HTML 報告——本機唯讀解析、無需登入 Lody 帳號。
 ---
 
 # Lody Review
 
-`lody review` 會將結構化的程式碼審查轉換為自包含的 HTML 報告。它會在本地端針對你的 Git 儲存庫執行，
-不需要 Lody 帳號，也無需啟動伺服器，直接透過 `file://` URL 開啟結果。
+`lody review` 將結構化程式碼審查轉換為**單一自包含 HTML 檔案**，無需啟動伺服器、無需登入 Lody 帳號，直接以 `file://` 在任意瀏覽器中開啟，並以唯讀方式結合本機 Git 儲存庫解析差異。
 
-## 建立審查報告
+## 產生互動式審查報告
 
-最簡單的工作流程是請 Coding Agent 執行整個過程：
+最快捷的用法是直接告訴任意 Coding Agent（在 Lody 內或其他終端機均可）：
 
 ```text
 使用 `npx lody review` 幫我審查 <pull-request-url>。
 ```
 
-底層步驟如下：
+底層包含三個標準步驟：
 
-1. 輸出權威的審查格式：
+<Steps>
+<Step>
 
-   ```bash
-   npx lody review prompt
-   ```
-
-2. 請 Agent 檢查目標分支或 Pull Request，並依照輸出的格式撰寫 `.review.md` 檔案。
-3. 渲染並開啟報告：
-
-   ```bash
-   npx lody review <name>.review.md
-   ```
-
-預設情況下，產生的 `.review.html` 會寫入系統暫存目錄，避免意外成為儲存庫的一部分。CLI 會輸出其絕對路徑，方便你重新開啟、移動或分享該檔案。
-
-## 報告內容
-
-報告會將相關的變更分組、渲染檔案 Diff、將審查發現連結至對應的程式碼行，並支援嚴重等級與審查清單。你也可以在閱讀報告時新增評論，並將其複製為 Markdown。
-
-## 使用需求
-
-- 在要審查的 Git 工作樹內執行此指令，或透過 `--repo <dir>` 指定目錄。
-- 審查中所引用的 Commit 必須存在於本地端。渲染 Pull Request 前，請先執行 Fetch 或 Checkout 取得對應分支。
-- `.review.md` 檔案會以唯讀模式依據本地儲存庫進行解析。
-- 先前匯出的 `.review.json`、`.review.json.gz` 或 `.review.json.br` 快照檔為自包含格式，無需 Git 即可渲染。
-
-首次渲染時可能會下載對應版本的 Review Viewer。Lody 會進行驗證並快取於本地端，以供後續使用。
-
-## 選項
+### 1. 輸出權威審查格式說明
 
 ```bash
-npx lody review <file> --repo <dir>
-npx lody review <file> --output <report.html>
+npx lody review prompt
+```
+
+該指令會輸出完整的 `.review.md` 編寫規範（依主題分組的 Diff、P0/P1/P2 嚴重等級標註、程式碼行引用與核對清單），供 Agent 嚴格遵循。
+
+</Step>
+<Step>
+
+### 2. 讓 Agent 產生 `.review.md` 檔案
+
+讓 Agent 檢查目標分支或 Pull Request，並將 `<name>.review.md` 寫到儲存庫外部（例如系統暫存目錄），避免誤提交進程式碼儲存庫。
+
+</Step>
+<Step>
+
+### 3. 算繪並開啟獨立 HTML 報告
+
+```bash
+npx lody review <name>.review.md
+```
+
+預設情況下，Lody 會將 `<name>.review.html` 寫入系統暫存目錄、印出絕對路徑並自動在瀏覽器開啟。你可以在報告中依主題瀏覽 Diff、勾選檢查項、新增行內評論，並將評論一鍵複製為 Markdown。
+
+</Step>
+</Steps>
+
+## CLI 參數與使用前提
+
+```bash
+npx lody review <file> -r <dir>      # 或 --repo <dir>
+npx lody review <file> -o <out.html> # 或 --output <out.html>
 npx lody review <file> --no-open
 ```
 
-- `--repo` 指定用於解析 `.review.md` 的儲存庫。
-- `--output` 覆寫產生的 HTML 檔案路徑。
-- `--no-open` 只寫入報告檔案，不自動開啟瀏覽器。
+| 參數 | 預設值 | 說明 |
+| --- | --- | --- |
+| `-r`, `--repo <dir>` | 目前目錄 | 指定以唯讀方式解析 `.review.md` 行引用的本機 Git 儲存庫。 |
+| `-o`, `--output <path>` | 系統暫存目錄（`lody-review/<name>.review.html`） | 自訂產生的自包含 HTML 報告輸出路徑。 |
+| `--no-open` | 自動開啟瀏覽器 | 僅產生 HTML 檔案，不自動喚起瀏覽器。 |
+
+- 審查引用的 Commit 必須存在於本機儲存庫（算繪 PR 前請先 `fetch` 或檢出對應分支）。
+- 之前匯出的 `.review.json`、`.review.json.gz` 或 `.review.json.br` 快照是完全自包含的，無需本機 Git 儲存庫即可直接算繪。
+
+<Callout type="warn" title="使用注意：瀏覽器評論持久化與首次執行聯網下載">
+  - **關閉或移動檔案前務必複製評論（`file://` `localStorage` 限制）：** 在 `file://` 開啟的報告中新增的評論儲存在瀏覽器 `localStorage` 中，切換瀏覽器、移動/重新命名檔案或清理瀏覽器資料時**可能無法持久化**。關閉或移動報告前，請務必點擊頁面內的 **Copy as Markdown** 儲存評論。
+  - **首次執行需要聯網下載檢視器：** 首次算繪會聯網下載、校驗並快取對應版本的獨立 Review Viewer 資源包；快取完成後後續算繪即可離線執行。
+</Callout>
+
+## Lody Review vs. 應用程式內 Diff 與 PR 審查
+
+| 對比維度 | `lody review`（獨立 HTML） | 應用程式內 [Diff 檢視器](/zh-hant/docs/diff-viewer) 與 [GitHub](/zh-hant/docs/github) / [GitLab](/zh-hant/docs/gitlab) |
+| --- | --- | --- |
+| **是否需要 Lody 帳號** | 不需要，任意終端機或 Agent 均可使用 | 需要（本機或雲端 Lody 工作區） |
+| **最佳場景** | 產生結構化、可離線傳閱的單檔審查報告 | Agent 邊寫程式碼邊逐輪互動審查與糾偏 |
+| **把意見發回給 Agent** | 點擊複製為 Markdown 後貼進對話 | 游標懸停在行號點 `+` 留評論，直接點擊**傳送到聊天** |
+| **PR / MR 與 CI 同步** | 僅靜態離線快照 | 即時追蹤 PR/MR 檢查、審查串與[自動交付](/zh-hant/docs/automations) |
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/diff-viewer" title="Diff 檢視器與行評論">
+    在 Lody 工作階段內逐輪檢視檔案變更，直接把行評論發回給 Agent 修復。
+  </Card>
+  <Card href="/zh-hant/docs/github" title="GitHub 整合">
+    在工作階段中直接關聯 PR、程式碼審查與 CI 狀態。
+  </Card>
+  <Card href="/zh-hant/docs/gitlab" title="GitLab 整合">
+    接入 GitLab 儲存庫，啟用 MR 審查與管線追蹤。
+  </Card>
+  <Card href="/zh-hant/docs/cli" title="Lody CLI">
+    了解完整的 `lody` 指令列工具、Daemon 模式與無頭伺服器用法。
+  </Card>
+</Cards>

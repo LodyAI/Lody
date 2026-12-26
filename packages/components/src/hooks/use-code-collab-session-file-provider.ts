@@ -50,6 +50,7 @@ import {
   toSessionFileDisplayPath,
   type SessionFileRootMounts,
 } from '@/lib/session-file-root-mounts';
+import { jsonValueEqual } from '@/lib/json-value-equal';
 import {
   checkMultiRootSessionPaths,
   listMultiRootSessionDir,
@@ -71,10 +72,7 @@ import {
   type CodeCollabSessionFileProviderTextState,
 } from '@/lib/code-collab-session-file-provider';
 import { CodeCollabV3ContextClient, type CodeCollabV3ContextOk } from '@/lib/code-collab-v3';
-import {
-  parseTrustedE2eeCodeCollabV3SnapshotFromMachineMeta,
-  restrictCodeCollabV3E2eeReadSnapshot,
-} from '@lody/shared/e2ee-rpc';
+import { parseTrustedE2eeCodeCollabV3SnapshotFromMachineMeta } from '@lody/shared/e2ee-rpc';
 import type { SessionFileProvider, SessionFileProviderEntry } from '@/lib/session-file-provider';
 
 export type CodeCollabSessionFileProviderStatus =
@@ -445,10 +443,10 @@ export function useCodeCollabSessionFileProvider(
             a?.id === b?.id &&
             a?.machineId === b?.machineId &&
             a?.parentSessionId === b?.parentSessionId &&
-            a?.project === b?.project &&
+            jsonValueEqual(a?.project, b?.project) &&
             a?.isWorktree === b?.isWorktree &&
             a?.repoFullName === b?.repoFullName &&
-            a?.projectRun === b?.projectRun
+            jsonValueEqual(a?.projectRun, b?.projectRun)
         ),
       [ownerSessionId]
     )
@@ -457,7 +455,16 @@ export function useCodeCollabSessionFileProvider(
   // link) are separate roots; they are shown, searched and opened at their
   // directory name and split back into `rootId` at the transport.
   const ownerProjectRun = ownerMeta?.projectRun;
-  const mounts = useMemo(() => buildSessionFileRootMounts(ownerProjectRun), [ownerProjectRun]);
+  const mountsRef = useRef<{
+    readonly key: string;
+    readonly mounts: SessionFileRootMounts;
+  }>({ key: '', mounts: EMPTY_SESSION_FILE_ROOT_MOUNTS });
+  const nextMounts = useMemo(() => buildSessionFileRootMounts(ownerProjectRun), [ownerProjectRun]);
+  const nextMountsKey = getSessionFileRootMountsKey(nextMounts);
+  if (mountsRef.current.key !== nextMountsKey) {
+    mountsRef.current = { key: nextMountsKey, mounts: nextMounts };
+  }
+  const mounts = mountsRef.current.mounts;
   const desktopPreview = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
   const workspaceRoot = useSessionWorkspacePath(desktopPreview ? ownerMeta : null);
   const workspaceId = options.workspaceId ?? runtime?.workspaceId ?? null;
@@ -553,13 +560,11 @@ export function useCodeCollabSessionFileProvider(
         selectAtom(
           machineMetaAtomFamily(machineId ? getMachineRoomId(machineId as MachineId) : '__none__'),
           (meta) => {
-            const snap = restrictCodeCollabV3E2eeReadSnapshot(
-              parseTrustedE2eeCodeCollabV3SnapshotFromMachineMeta(meta, {
-                saveExecutionReady: false,
-              })
-            );
+            const snap = parseTrustedE2eeCodeCollabV3SnapshotFromMachineMeta(meta, {
+              saveExecutionReady: true,
+            });
             if (!snap) return '';
-            return `${snap.hostInstance}:${snap.capabilityGeneration}:${snap.capabilities.codeCollabV3E2eeBrowse ?? 0}:${snap.capabilities.codeCollabV3E2eeFiles ?? 0}:${snap.capabilities.codeCollabV3E2eeDiffList ?? 0}:${snap.capabilities.codeCollabV3E2eeDiff ?? 0}`;
+            return `${snap.hostInstance}:${snap.capabilityGeneration}:${snap.capabilities.codeCollabV3E2eeBrowse ?? 0}:${snap.capabilities.codeCollabV3E2eeFiles ?? 0}:${snap.capabilities.codeCollabV3E2eeDiffList ?? 0}:${snap.capabilities.codeCollabV3E2eeDiff ?? 0}:${snap.capabilities.codeCollabV3E2eeSave ?? 0}`;
           }
         ),
       [machineId]
@@ -789,9 +794,9 @@ export function useCodeCollabSessionFileProvider(
     v3FilesReady &&
     (v3Plane === 'local'
       ? machineSupportsCodeCollabV3LocalSave(v3CapCarrier) && runtime?.requestLocalCodeCollabV3Save
-      : ordinaryStreams &&
+      : (ordinaryStreams || protectedMemberRole === 'owner') &&
         (options.requestedRole === 'write' || options.requestedRole === 'host') &&
-        machineSupportsCodeCollabV3Feature(v3CapCarrier, 'streams', 'save') &&
+        machineSupportsCodeCollabV3Feature(v3CapCarrier, v3Plane, 'save') &&
         runtime?.requestCodeCollabV3Save)
   );
   const role = ordinaryStreams && !v3SaveReady ? 'read' : (options.requestedRole ?? 'write');
@@ -813,7 +818,7 @@ export function useCodeCollabSessionFileProvider(
     readonly runtime: typeof runtime;
     readonly plane: CodeCollabV3Plane;
     readonly client: CodeCollabV3ContextClient;
-    readonly streamsSave: boolean;
+    readonly remoteSave: boolean;
   } | null>(null);
   if (
     runtime &&
@@ -821,14 +826,14 @@ export function useCodeCollabSessionFileProvider(
     supportsV3ContextProbe &&
     (v3ClientRef.current?.key !== handshakeKey ||
       v3ClientRef.current.runtime !== runtime ||
-      v3ClientRef.current.streamsSave !== (ordinaryStreams && v3SaveReady) ||
+      v3ClientRef.current.remoteSave !== (v3Plane !== 'local' && v3SaveReady) ||
       v3ClientRef.current.plane !== v3Plane)
   ) {
     v3ClientRef.current = {
       key: handshakeKey,
       runtime,
       plane: v3Plane,
-      streamsSave: ordinaryStreams && v3SaveReady,
+      remoteSave: v3Plane !== 'local' && v3SaveReady,
       client: new CodeCollabV3ContextClient({
         plane: v3Plane,
         sessionId,
@@ -854,22 +859,22 @@ export function useCodeCollabSessionFileProvider(
                   (await runtime.requestCodeCollabV3Diff?.(v3Plane, machineId, params, {
                     ownerSessionId,
                   })) ?? null,
-                save:
-                  ordinaryStreams && v3SaveReady
-                    ? async (params) => {
-                        if (streamsAccess?.getEpoch(machineId) !== streamsEpoch)
-                          return { status: 'error', code: 'permission_denied' };
-                        const result = await runtime.requestCodeCollabV3Save?.(
-                          'streams',
-                          machineId,
-                          params,
-                          { ownerSessionId }
-                        );
-                        return streamsAccess?.getEpoch(machineId) === streamsEpoch
-                          ? (result ?? null)
-                          : { status: 'error', code: 'permission_denied' };
-                      }
-                    : undefined,
+                save: v3SaveReady
+                  ? async (params) => {
+                      const accessCurrent = () =>
+                        !ordinaryStreams || streamsAccess?.getEpoch(machineId) === streamsEpoch;
+                      if (!accessCurrent()) return { status: 'error', code: 'permission_denied' };
+                      const result = await runtime.requestCodeCollabV3Save?.(
+                        v3Plane,
+                        machineId,
+                        params,
+                        { ownerSessionId }
+                      );
+                      return accessCurrent()
+                        ? (result ?? null)
+                        : { status: 'error', code: 'permission_denied' };
+                    }
+                  : undefined,
                 diffRead: runtime.requestCodeCollabV3DiffRead
                   ? async (params) =>
                       (await runtime.requestCodeCollabV3DiffRead?.(v3Plane, machineId, params, {

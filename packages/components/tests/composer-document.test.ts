@@ -1,5 +1,13 @@
 // @vitest-environment jsdom
-import { $getRoot, createEditor, type LexicalEditor } from 'lexical';
+import { createEmptyHistoryState, registerHistory } from '@lexical/history';
+import {
+  $getRoot,
+  $setCompositionKey,
+  createEditor,
+  REDO_COMMAND,
+  UNDO_COMMAND,
+  type LexicalEditor,
+} from 'lexical';
 import { describe, expect, it } from 'vitest';
 import {
   $domPointToOffset,
@@ -7,6 +15,10 @@ import {
   $readSelectionOffsets,
   $setSelectionOffsets,
   $writeComposerValue,
+  anchorComposerHistory,
+  applyComposerTransaction,
+  COMPOSER_HISTORY_MAX_DEPTH,
+  rebaseComposerTransaction,
   type ComposerMentionRange,
 } from '../src/ui/mention/composer-document';
 import { MentionDecoratorNode } from '../src/ui/mention/mention-node';
@@ -164,5 +176,385 @@ describe('composer DOM caret mapping', () => {
     expect(map(document.body, 0)).toBeNull();
     editor.setRootElement(null);
     root.remove();
+  });
+});
+
+describe('composer transactions and single Lexical history', () => {
+  function setupWithHistory(
+    initialText = '',
+    initialMentions: ComposerMentionRange[] = [],
+    maxDepth = COMPOSER_HISTORY_MAX_DEPTH
+  ) {
+    const editor = headlessEditor();
+    const history = createEmptyHistoryState();
+    // Mirror `mountRoot`: initial content is written before `registerHistory` attaches.
+    write(editor, initialText, initialMentions);
+    registerHistory(editor, history, 300, Date.now, undefined, maxDepth);
+    anchorComposerHistory(editor, history);
+    const undo = async () => {
+      editor.dispatchCommand(UNDO_COMMAND, undefined);
+      await Promise.resolve();
+    };
+    const redo = async () => {
+      editor.dispatchCommand(REDO_COMMAND, undefined);
+      await Promise.resolve();
+    };
+    return { editor, history, undo, redo };
+  }
+
+  it('anchors initial state so the very first edit after mount is undoable and redoable', async () => {
+    const { editor, history, undo, redo } = setupWithHistory('');
+    applyComposerTransaction(editor, history, {
+      kind: 'splice',
+      replaceStart: 0,
+      replaceEnd: 0,
+      text: 'first burst',
+      history: 'push',
+    });
+    expect(read(editor)).toEqual({ text: 'first burst', mentions: [] });
+
+    await undo();
+    expect(read(editor)).toEqual({ text: '', mentions: [] });
+
+    await redo();
+    expect(read(editor)).toEqual({ text: 'first burst', mentions: [] });
+  });
+
+  it('keeps subsequent mention offsets exact and undoable across trailing-space and forward-delete splices', async () => {
+    const { editor, history, undo } = setupWithHistory('');
+    applyComposerTransaction(editor, history, {
+      kind: 'batch-splice',
+      history: 'push',
+      splices: [
+        {
+          text: '@a',
+          suffix: ' ',
+          commitMention: { value: 'a', kind: 'file' },
+        },
+        {
+          text: '@b',
+          suffix: ' ',
+          commitMention: { value: 'b', kind: 'file' },
+        },
+      ],
+    });
+    expect(read(editor)).toEqual({
+      text: '@a @b ',
+      mentions: [
+        { start: 0, end: 2, value: 'a', kind: 'file' },
+        { start: 3, end: 5, value: 'b', kind: 'file' },
+      ],
+    });
+
+    // Delete only the trailing space after `@a`: `@b` must shift left by 1.
+    applyComposerTransaction(editor, history, {
+      kind: 'splice',
+      replaceStart: 2,
+      replaceEnd: 3,
+      text: '',
+      history: 'push',
+    });
+    expect(read(editor)).toEqual({
+      text: '@a@b ',
+      mentions: [
+        { start: 0, end: 2, value: 'a', kind: 'file' },
+        { start: 2, end: 4, value: 'b', kind: 'file' },
+      ],
+    });
+
+    // Undo restores the space and `@b`'s offsets; now forward-delete `@a` alone.
+    await undo();
+    expect(read(editor).mentions).toEqual([
+      { start: 0, end: 2, value: 'a', kind: 'file' },
+      { start: 3, end: 5, value: 'b', kind: 'file' },
+    ]);
+
+    applyComposerTransaction(editor, history, {
+      kind: 'splice',
+      replaceStart: 0,
+      replaceEnd: 2,
+      text: '',
+      history: 'push',
+    });
+    expect(read(editor)).toEqual({
+      text: ' @b ',
+      mentions: [{ start: 1, end: 3, value: 'b', kind: 'file' }],
+    });
+
+    await undo();
+    expect(read(editor)).toEqual({
+      text: '@a @b ',
+      mentions: [
+        { start: 0, end: 2, value: 'a', kind: 'file' },
+        { start: 3, end: 5, value: 'b', kind: 'file' },
+      ],
+    });
+  });
+
+  it('retains immutable node meta payload across deletion and undo/redo without an external archive', async () => {
+    const { editor, history, undo } = setupWithHistory('');
+    const payload = {
+      text: 'full quoted body\nline 2',
+      displayText: '[Quote]',
+      kind: 'message_quote' as const,
+    };
+    applyComposerTransaction(editor, history, {
+      kind: 'splice',
+      replaceStart: 0,
+      replaceEnd: 0,
+      text: '[Quote]',
+      commitMention: { value: 'q-1', kind: 'pasted_text', meta: payload },
+      history: 'push',
+    });
+    expect(read(editor).mentions).toEqual([
+      { start: 0, end: 7, value: 'q-1', kind: 'pasted_text', meta: payload },
+    ]);
+
+    // Delete entire chip.
+    applyComposerTransaction(editor, history, {
+      kind: 'splice',
+      replaceStart: 0,
+      replaceEnd: 7,
+      text: '',
+      history: 'push',
+    });
+    expect(read(editor)).toEqual({ text: '', mentions: [] });
+
+    // Undo resurrects chip AND immutable meta intact.
+    await undo();
+    expect(read(editor)).toEqual({
+      text: '[Quote]',
+      mentions: [{ start: 0, end: 7, value: 'q-1', kind: 'pasted_text', meta: payload }],
+    });
+  });
+
+  it('clears history on reset and still allows undoing edits made after the reset', async () => {
+    const { editor, history, undo } = setupWithHistory('');
+    applyComposerTransaction(editor, history, {
+      kind: 'splice',
+      replaceStart: 0,
+      replaceEnd: 0,
+      text: 'sent draft',
+      history: 'push',
+    });
+    applyComposerTransaction(editor, history, {
+      kind: 'reset',
+      text: '',
+      mentions: [],
+    });
+    await undo();
+    expect(read(editor)).toEqual({ text: '', mentions: [] });
+
+    applyComposerTransaction(editor, history, {
+      kind: 'splice',
+      replaceStart: 0,
+      replaceEnd: 0,
+      text: 'next draft',
+      history: 'push',
+    });
+    await undo();
+    expect(read(editor)).toEqual({ text: '', mentions: [] });
+  });
+
+  it('hydrates matching tokens without clearing undo history and ignores stale text', async () => {
+    const { editor, history, undo, redo } = setupWithHistory('');
+    applyComposerTransaction(editor, history, {
+      kind: 'splice',
+      replaceStart: 0,
+      replaceEnd: 0,
+      text: 'check @a.ts',
+      history: 'push',
+    });
+
+    // Stale hydration is ignored.
+    expect(
+      applyComposerTransaction(editor, history, {
+        kind: 'hydrate-mentions',
+        expectedText: 'different text',
+        mentions: [{ start: 0, end: 4, value: 'x', kind: 'file' }],
+      })
+    ).toBe(false);
+
+    // Matching hydration upgrades the token in place, preserving undo to empty.
+    expect(
+      applyComposerTransaction(editor, history, {
+        kind: 'hydrate-mentions',
+        expectedText: 'check @a.ts',
+        mentions: [{ start: 6, end: 11, value: 'a.ts', kind: 'file' }],
+      })
+    ).toBe(true);
+    expect(read(editor).mentions).toEqual([{ start: 6, end: 11, value: 'a.ts', kind: 'file' }]);
+
+    // Re-hydrating the same mention is already satisfied and adds no undo entry.
+    expect(
+      applyComposerTransaction(editor, history, {
+        kind: 'hydrate-mentions',
+        expectedText: 'check @a.ts',
+        mentions: [{ start: 6, end: 11, value: 'a.ts', kind: 'file' }],
+      })
+    ).toBe(true);
+
+    await undo();
+    expect(read(editor)).toEqual({ text: '', mentions: [] });
+
+    await redo();
+    expect(read(editor)).toEqual({
+      text: 'check @a.ts',
+      mentions: [{ start: 6, end: 11, value: 'a.ts', kind: 'file' }],
+    });
+  });
+
+  it('refuses splice, batch-splice and hydrate-mentions while IME composition is active', () => {
+    const { editor, history } = setupWithHistory('ab ');
+    editor.update(() => $setCompositionKey('ime-key'), { discrete: true });
+    expect(editor.isComposing()).toBe(true);
+
+    expect(
+      applyComposerTransaction(editor, history, {
+        kind: 'splice',
+        replaceStart: 0,
+        replaceEnd: 0,
+        text: '[img]',
+        suffix: ' ',
+        commitMention: { value: 'img-1', kind: 'attachment' },
+        history: 'push',
+      })
+    ).toBe(false);
+    expect(
+      applyComposerTransaction(editor, history, {
+        kind: 'batch-splice',
+        history: 'push',
+        splices: [{ text: '@a', suffix: ' ', commitMention: { value: 'a', kind: 'file' } }],
+      })
+    ).toBe(false);
+    expect(
+      applyComposerTransaction(editor, history, {
+        kind: 'hydrate-mentions',
+        expectedText: 'ab ',
+        mentions: [{ start: 0, end: 2, value: 'ab', kind: 'file' }],
+      })
+    ).toBe(false);
+    expect(read(editor)).toEqual({ text: 'ab ', mentions: [] });
+
+    editor.update(() => $setCompositionKey(null), { discrete: true });
+    expect(
+      applyComposerTransaction(editor, history, {
+        kind: 'splice',
+        replaceStart: 0,
+        replaceEnd: 0,
+        text: '[img]',
+        suffix: ' ',
+        commitMention: { value: 'img-1', kind: 'attachment' },
+        history: 'push',
+      })
+    ).toBe(true);
+    expect(read(editor)).toEqual({
+      text: '[img] ab ',
+      mentions: [{ start: 0, end: 5, value: 'img-1', kind: 'attachment' }],
+    });
+  });
+
+  it('bounds undo history via maxDepth FIFO eviction', async () => {
+    const { editor, history, undo } = setupWithHistory('', [], 2);
+    for (const token of ['1', '2', '3', '4']) {
+      applyComposerTransaction(editor, history, {
+        kind: 'splice',
+        text: token,
+        history: 'push',
+      });
+    }
+    expect(read(editor).text).toBe('1234');
+    await undo();
+    expect(read(editor).text).toBe('123');
+    await undo();
+    expect(read(editor).text).toBe('12');
+    // Only 2 undo entries were retained.
+    await undo();
+    expect(read(editor).text).toBe('12');
+  });
+
+  it('rebases mid-composition queued inserts, deletes, and duplicate deletes cleanly', () => {
+    // 1. Caret insert in `ab ▮tail` while composing `nihao` -> `你好`
+    const caretInsert = rebaseComposerTransaction(
+      {
+        kind: 'splice',
+        replaceStart: 8,
+        replaceEnd: 8,
+        separate: true,
+        text: '[img]',
+        suffix: ' ',
+        commitMention: { value: 'img-1', kind: 'attachment' },
+        history: 'push',
+      },
+      { preCompositionText: 'ab tail', liveText: 'ab nihaotail' },
+      'ab 你好tail'
+    );
+    expect(caretInsert).toMatchObject({ replaceStart: 5, replaceEnd: 5 });
+    const { editor: e1, history: h1 } = setupWithHistory('ab 你好tail');
+    expect(applyComposerTransaction(e1, h1, caretInsert!)).toBe(true);
+    expect(read(e1).text).toBe('ab 你好 [img] tail');
+
+    // 2. Delete `[img] ` in `ab ▮[img] tail` while composing `nihao` -> `你好`
+    const chipDelete = rebaseComposerTransaction(
+      {
+        kind: 'splice',
+        replaceStart: 3,
+        replaceEnd: 9,
+        text: '',
+        history: 'merge',
+      },
+      { preCompositionText: 'ab [img] tail', liveText: 'ab nihao[img] tail' },
+      'ab 你好[img] tail'
+    );
+    expect(chipDelete).toMatchObject({ replaceStart: 5, replaceEnd: 11 });
+    const { editor: e2, history: h2 } = setupWithHistory('ab 你好[img] tail', [
+      { start: 5, end: 10, value: 'img-1', kind: 'attachment' },
+    ]);
+    expect(applyComposerTransaction(e2, h2, chipDelete!)).toBe(true);
+    expect(read(e2)).toEqual({ text: 'ab 你好tail', mentions: [] });
+
+    // 3. Duplicate delete of `[img] ` in `[img] important tail `: first removes chip, second drops
+    const firstDelete = rebaseComposerTransaction(
+      { kind: 'splice', replaceStart: 0, replaceEnd: 6, text: '', history: 'merge' },
+      { preCompositionText: '[img] important tail ', liveText: '[img] important tail nihao' },
+      '[img] important tail 你好'
+    );
+    const { editor: e3, history: h3 } = setupWithHistory('[img] important tail 你好', [
+      { start: 0, end: 5, value: 'img-1', kind: 'attachment' },
+    ]);
+    expect(applyComposerTransaction(e3, h3, firstDelete!)).toBe(true);
+    expect(read(e3).text).toBe('important tail 你好');
+
+    const secondStage1 = rebaseComposerTransaction(
+      { kind: 'splice', replaceStart: 0, replaceEnd: 6, text: '', history: 'merge' },
+      { preCompositionText: '[img] important tail ', liveText: '[img] important tail nihao' },
+      '[img] important tail 你好'
+    );
+    const secondStage2 = rebaseComposerTransaction(
+      secondStage1!,
+      { preCompositionText: '[img] important tail 你好', liveText: '[img] important tail 你好' },
+      read(e3).text
+    );
+    expect(secondStage2).toBeNull();
+    expect(read(e3).text).toBe('important tail 你好');
+
+    // 4. Prefix insert at 0 while composing at end of `ab `
+    const prefixInsert = rebaseComposerTransaction(
+      {
+        kind: 'splice',
+        replaceStart: 0,
+        replaceEnd: 0,
+        text: '[img]',
+        suffix: ' ',
+        commitMention: { value: 'img-1', kind: 'attachment' },
+        history: 'push',
+      },
+      { preCompositionText: 'ab ', liveText: 'ab nihao' },
+      'ab 你好'
+    );
+    expect(prefixInsert).toMatchObject({ replaceStart: 0, replaceEnd: 0 });
+    const { editor: e4, history: h4 } = setupWithHistory('ab 你好');
+    expect(applyComposerTransaction(e4, h4, prefixInsert!)).toBe(true);
+    expect(read(e4).text).toBe('[img] ab 你好');
   });
 });

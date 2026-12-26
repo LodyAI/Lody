@@ -28,6 +28,7 @@ export function appendSessionUserTurn(
     configOptionValues?: Record<string, unknown>;
     extraItems?: Array<Record<string, unknown>>;
     inputBlocks?: Array<Record<string, unknown>>;
+    e2eeIntent?: string;
   } = {}
 ) {
   const sessionMap = doc.getMap('session');
@@ -40,6 +41,7 @@ export function appendSessionUserTurn(
   turnMap.set('timestamp', new Date().toISOString());
   turnMap.set('status', 'pending');
   turnMap.set('finished', true);
+  if (opts.e2eeIntent) turnMap.set('e2eeIntent', opts.e2eeIntent);
 
   const itemsList = turnMap.setContainer('items', new LoroList());
   const textItem = itemsList.pushContainer(new LoroMap());
@@ -193,11 +195,13 @@ export class DataPlaneTestClient {
   private buf = '';
   public readonly messages: DataPlaneMessage[] = [];
   private closed = false;
+  private readonly socketPath: string;
+  private readonly token: string;
 
-  constructor(
-    private readonly socketPath: string,
-    private readonly token: string
-  ) {}
+  constructor(socketPath: string, token: string) {
+    this.socketPath = socketPath;
+    this.token = token;
+  }
 
   async connect(): Promise<void> {
     await new Promise<void>((resolve, reject) => {
@@ -395,6 +399,8 @@ export interface StartDaemonOptions {
   startupTimeoutMs?: number;
   /** Explicit TS CLI entry (for example an external `dist-dev/index.js`); overrides the in-tree build. */
   nodeEntry?: string;
+  /** Start using the machine credential installed by the pairing protocol. */
+  pairedWorkspace?: string;
   /** Explicit Rust `lody` executable; overrides `LODY_PARITY_RUST_BIN` and `target/`. */
   rustBin?: string;
 }
@@ -430,9 +436,10 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
 
     hostPort = await getFreePort();
     env = {};
+    const preservedLodyEnv = new Set(['LODY_ACP_DIST_DIR', 'LODY_CLI_DIST_DIR']);
     for (const [k, v] of Object.entries(process.env)) {
       if (v === undefined) continue;
-      if (k.startsWith('LODY_') || k.startsWith('VITE_')) continue;
+      if ((k.startsWith('LODY_') && !preservedLodyEnv.has(k)) || k.startsWith('VITE_')) continue;
       env[k] = v;
     }
     env.HOME = homeDir;
@@ -463,6 +470,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
       command = rustBin;
       args = ['start'];
     }
+    if (options.pairedWorkspace) args.push('--paired-workspace', options.pairedWorkspace);
   } catch (preSpawnErr) {
     if (ownsTmpRoot) {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -1015,7 +1023,7 @@ export async function registerMockAcpV2(
     customAcp: { command: process.execPath, args },
   }));
 
-  const useRpc = options.mode === 'rpc' && daemon.target === 'rust';
+  const useRpc = options.mode === 'rpc';
   if (useRpc) {
     for (const config of configs) {
       const saved = await daemon.machineRpc({

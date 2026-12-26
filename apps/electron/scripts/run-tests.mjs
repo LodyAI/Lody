@@ -36,6 +36,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/auth-fetch.test.mjs',
       'src/main/auth-storage.test.mjs',
       'src/main/renderer-process-gone.test.mjs',
+      'src/main/app-language-core.test.mjs',
       'src/main/desktop-log-core.test.mjs',
       'src/main/renderer-hang-watchdog.test.mjs',
       'src/main/close-focused-tab-or-window.test.mjs',
@@ -45,6 +46,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/embed-frames.test.mjs',
       'src/main/context-menu-template.test.mjs',
       'src/main/window-persistence-core.test.mjs',
+      'src/main/onboarding-launch-policy.test.mjs',
       'src/main/window-runtime-policy.test.mjs',
       'src/main/window-theme.test.mjs',
       'src/main/desktop-channel.test.mjs',
@@ -73,7 +75,11 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/services/app-server-bridge-manager.test.mjs',
       'src/main/services/app-server-runtime.test.mjs',
       'src/main/services/sync-logs-export.test.mjs',
+      'src/renderer/src/native-tab-behavior.test.mjs',
       'src/renderer/src/app-server-doc-bridge.test.mjs',
+      'src/renderer/src/app-server-recovery-banner.test.mjs',
+      'src/renderer/src/app-server-workspace.test.mjs',
+      'src/renderer/src/app-server-terminal-files.test.mjs',
       'src/renderer/renderer-csp.test.mjs',
       'src/renderer/src/auth-callback-transaction.test.mjs',
       'src/renderer/src/local-e2ee-repair-wizard.test.mjs',
@@ -115,7 +121,11 @@ export const ELECTRON_TEST_GROUPS = [
       '--import',
       './scripts/node-test-ts-resolve.mjs'
     ],
-    files: ['scripts/cli-native-deps.test.mjs', 'scripts/rust-cli-packaging.test.mjs']
+    files: [
+      'scripts/app-server-packaging.test.mjs',
+      'scripts/cli-native-deps.test.mjs',
+      'scripts/rust-cli-packaging.test.mjs'
+    ]
   },
   {
     id: 'e2ee-account-runtime',

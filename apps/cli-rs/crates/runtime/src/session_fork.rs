@@ -9,11 +9,13 @@
 
 use crate::DaemonRuntime;
 use crate::loro_workdir::resolve_loro_session_workdir;
+use crate::text::non_empty_str;
 use lody_ports::{
-    AcpForkRequest, DataPlaneSyncPort, LocalProjectId, LoroMetaSessionInfo, LoroSessionDocMutation,
-    PortError, PortErrorKind, PortResult, SessionForkErrorCode, SessionForkPort,
-    SessionForkResponse, SessionForkSpec, SessionForkTargetContext, SessionForkWarning,
-    SessionForkWarningCode, SessionId, VerifiedPrincipal, WorkspaceId, format_iso_millis,
+    AcpForkRequest, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, LoroMetaSessionInfo,
+    LoroSessionDocMutation, PortError, PortErrorKind, PortResult, SessionForkErrorCode,
+    SessionForkPort, SessionForkResponse, SessionForkSpec, SessionForkTargetContext,
+    SessionForkWarning, SessionForkWarningCode, SessionId, VerifiedPrincipal, WorkspaceId,
+    format_iso_millis,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -57,7 +59,7 @@ fn rewrite_attachment_namespace(item: &Value, source_session_id: &str) -> Value 
     item
 }
 
-fn is_agent_switched_entry(entry: &Value) -> bool {
+pub(crate) fn is_agent_switched_entry(entry: &Value) -> bool {
     if entry.get("role").and_then(Value::as_str) != Some("system") {
         return false;
     }
@@ -83,13 +85,26 @@ fn is_assistant(entry: &Value) -> bool {
     entry.get("role").and_then(Value::as_str) == Some("assistant")
 }
 
-fn non_empty_str(value: Option<&Value>) -> Option<&str> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+fn is_worktree_backed_source(info: &LoroMetaSessionInfo, fields: &Map<String, Value>) -> bool {
+    if fields.get("projectRun").is_some_and(|run| !run.is_null()) {
+        return true;
+    }
+    if info.is_worktree || info.use_worktree {
+        return true;
+    }
+    if matches!(info.project_kind.as_deref(), Some("github" | "gitlab")) {
+        return true;
+    }
+    if info.project_kind.is_none()
+        && info
+            .repo_full_name
+            .as_deref()
+            .is_some_and(|repo| !repo.trim().is_empty())
+    {
+        return true;
+    }
+    false
 }
-
 /// Port of TS `cloneHistoryThroughTurn`: returns `None` when `source_turn_id` is not a
 /// finished assistant turn, or when it is an older turn without a persisted `acpTurnId`
 /// (only an exact provider boundary may fork before later assistant turns).
@@ -228,26 +243,73 @@ pub(crate) fn read_pending_acp_fork(
     })
 }
 
+/// Whether a failed pending fork continues in a fresh agent with replayed history: an
+/// edited message must not leave its Session unable to start.
+pub(crate) fn pending_fork_replays_on_failure(
+    data_plane: &dyn DataPlaneSyncPort,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> bool {
+    data_plane
+        .read_session_meta_fields_map(workspace_id, session_id)
+        .ok()
+        .flatten()
+        .and_then(|fields| {
+            fields
+                .get("pendingAcpFork")?
+                .get("replayOnFailure")?
+                .as_bool()
+        })
+        == Some(true)
+}
+
 /// Launches the target's agent with native `session/fork`, mirroring
 /// `launch_loro_acp_session_port_with_policy` for the fresh/resume paths.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn launch_pending_fork_port(
     deps: Arc<crate::DaemonDependencies>,
     cfg: lody_ports::AgentConfigRecord,
+    managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
     cwd: std::path::PathBuf,
     mcp_mounts: Vec<lody_ports::McpServerMount>,
     fork: AcpForkRequest,
     session_config: Option<lody_ports::AcpSessionStartupConfig>,
     sink: Arc<dyn lody_ports::AcpEventSink>,
+    gitlab_config_entries: Vec<(String, String)>,
+    git_identity_patch: crate::git_identity::GitIdentityEnvPatch,
+    github_cred_launch: Option<crate::gh_shim::GithubSessionEnvLaunch>,
 ) -> PortResult<Arc<dyn lody_ports::AcpSessionPort>> {
     let launched = tokio::task::spawn_blocking(move || {
-        let mut spec = deps
-            .artifacts
-            .resolve_acp_launch_spec(&cfg, &cwd, mcp_mounts)?;
-        let host_env = (deps.agent_env_builder)(&spec.command);
-        spec.env = crate::acp_helpers::merge_agent_spawn_env(&cfg, host_env, spec.env);
-        spec.resume_session_id = None;
-        spec.session_config = session_config;
-        deps.acp.launch_session_fork(&spec, &fork, sink)
+        crate::managed_profile::launch_acp_session_with_profile(
+            &deps,
+            &cfg,
+            &cwd,
+            mcp_mounts,
+            managed_profile.as_ref(),
+            |spec| {
+                git_identity_patch.apply_to_map(&mut spec.env);
+                if let Some(gh) = &github_cred_launch {
+                    gh.apply(&mut spec.env).map_err(|e| {
+                        lody_ports::PortError::from_source(
+                            lody_ports::PortErrorKind::Internal,
+                            format!("non-owner shell isolation failed: {e}"),
+                            e,
+                        )
+                    })?;
+                }
+                if !gitlab_config_entries.is_empty() {
+                    let overlay =
+                        lody_env::append_git_config_env_overlay(&spec.env, &gitlab_config_entries);
+                    spec.env.extend(overlay);
+                    spec.env
+                        .insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+                }
+                spec.resume_session_id = None;
+                spec.session_config = session_config;
+                Ok(())
+            },
+            |spec| deps.acp.launch_session_fork(spec, &fork, sink),
+        )
     })
     .await
     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
@@ -325,6 +387,12 @@ impl RuntimeSessionFork {
         let deps = Arc::clone(&self.runtime.deps);
         let src = spec.source_session_id.as_str();
         let target = spec.target_session_id.as_str();
+        if src.starts_with("ps1_") || target.starts_with("ps1_") {
+            return Err(ForkFailure::new(
+                E::ForkUnavailable,
+                "Private conversations cannot be forked.",
+            ));
+        }
         let read_fields = |sid: &str| {
             dp.read_session_meta_fields_map(workspace_id, sid)
                 .map_err(|e| ForkFailure::new(E::InternalError, e.message().to_string()))
@@ -379,12 +447,8 @@ impl RuntimeSessionFork {
 
         let source_is_roost = source.history_backend.as_deref() == Some("roost");
         let read_history = |sid: &str, roost: bool| {
-            if roost {
-                dp.roost_read_raw_entries(workspace_id, sid)
-            } else {
-                dp.read_loro_session_history_entries(workspace_id, sid)
-            }
-            .map_err(|e| ForkFailure::new(E::HistoryCloneFailed, e.message().to_string()))
+            dp.read_history_entries(workspace_id, sid, roost)
+                .map_err(|e| ForkFailure::new(E::HistoryCloneFailed, e.message().to_string()))
         };
 
         if let Some(existing) = read_fields(target)? {
@@ -508,8 +572,62 @@ impl RuntimeSessionFork {
                 )
                 .await?,
             )
+        } else if spec.is_new_session() {
+            if spec.side_panel_placement {
+                return Err(ForkFailure::new(
+                    E::ForkUnavailable,
+                    "A standalone fork cannot use child-session placement.",
+                ));
+            }
+            let parent_fields = if let Some(parent_id) = source.parent_session_id.as_deref() {
+                let parent_info = dp
+                    .read_session_meta_entry(workspace_id, parent_id)
+                    .map_err(|e| ForkFailure::new(E::InternalError, e.message().to_string()))?
+                    .filter(|p| !p.is_deleted)
+                    .ok_or_else(|| {
+                        ForkFailure::new(
+                            E::ForkUnavailable,
+                            "The parent session is unavailable for a standalone fork.",
+                        )
+                    })?;
+                let fields = read_fields(parent_id)?.ok_or_else(|| {
+                    ForkFailure::new(
+                        E::ForkUnavailable,
+                        "The parent session is unavailable for a standalone fork.",
+                    )
+                })?;
+                if is_worktree_backed_source(&parent_info, &fields) {
+                    return Err(ForkFailure::new(
+                        E::ForkUnavailable,
+                        "Worktree-backed sessions must fork into a new worktree rather than a standalone session.",
+                    ));
+                }
+                Some(fields)
+            } else {
+                None
+            };
+            if is_worktree_backed_source(&source, &source_fields) {
+                return Err(ForkFailure::new(
+                    E::ForkUnavailable,
+                    "Worktree-backed sessions must fork into a new worktree rather than a standalone session.",
+                ));
+            }
+            if let Some(project) = parent_fields
+                .as_ref()
+                .and_then(|f| f.get("project"))
+                .filter(|v| !v.is_null())
+                .or_else(|| source_fields.get("project").filter(|v| !v.is_null()))
+            {
+                meta.insert("project".to_string(), project.clone());
+            }
+            for key in ["baseBranch", "branchName", "bot"] {
+                if let Some(v) = source_fields.get(key) {
+                    meta.insert(key.to_string(), v.clone());
+                }
+            }
+            None
         } else {
-            for key in ["project", "baseBranch", "branchName", "isWorktree"] {
+            for key in ["project", "baseBranch", "branchName", "isWorktree", "bot"] {
                 if let Some(v) = source_fields.get(key) {
                     meta.insert(key.to_string(), v.clone());
                 }
@@ -587,7 +705,17 @@ impl RuntimeSessionFork {
             }),
         );
         dp.create_loro_session_meta(workspace_id, target, &meta)
-            .map_err(write_err)
+            .map_err(write_err)?;
+        // The client joins the child's rooms as it asks for the fork, and those rooms
+        // receive only announced writes. Roost history announces itself.
+        if let Some(runner) = &self.runtime.loro_runner {
+            if !is_roost {
+                let doc_id = format!("session-{target}");
+                runner.notify_room_public(&workspace_id.0, DataPlaneRoom::Doc { doc_id });
+            }
+            runner.notify_room_public(&workspace_id.0, DataPlaneRoom::Meta);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -603,14 +731,32 @@ impl RuntimeSessionFork {
     ) -> ForkStep<lody_ports::WorktreeLease> {
         use SessionForkErrorCode as E;
         let not_capable = |msg: &str| ForkFailure::new(E::SourceProjectNotWorktreeCapable, msg);
-        let (Some("local"), Some(project_id), Some(project)) = (
-            source.project_kind.as_deref(),
-            source.local_project_id.clone(),
-            source_fields.get("project").and_then(Value::as_object),
-        ) else {
+        if source_fields
+            .get("projectRun")
+            .is_some_and(|run| !run.is_null())
+        {
             return Err(not_capable(
-                "This session is not attached to a local Git worktree-capable project.",
+                "Project group sessions cannot be forked into a new worktree.",
             ));
+        }
+        let Some(project) = source_fields.get("project").and_then(Value::as_object) else {
+            return Err(not_capable(
+                "This session is not attached to a Git worktree-capable project.",
+            ));
+        };
+        let is_gitlab = source.project_kind.as_deref() == Some("gitlab");
+        let is_github = source.project_kind.as_deref() == Some("github");
+        if !is_gitlab && !is_github && source.project_kind.as_deref() != Some("local") {
+            return Err(not_capable(
+                "This session is not attached to a local, GitHub, or GitLab Git worktree-capable project.",
+            ));
+        }
+        let local_project_id = if is_gitlab || is_github {
+            None
+        } else {
+            Some(source.local_project_id.clone().ok_or_else(|| {
+                not_capable("This session is not attached to a local Git worktree-capable project.")
+            })?)
         };
         let deps = &self.runtime.deps;
         if !deps.worktree.supports_git_worktree() {
@@ -657,26 +803,83 @@ impl RuntimeSessionFork {
             .current_branch
             .or_else(|| source.branch_name.clone())
             .or_else(|| source.base_branch.clone());
-        let root = match source.local_project_path.clone() {
-            Some(path) => std::path::PathBuf::from(path),
-            None => dp
-                .read_local_project_root(workspace_id, &deps.machine_id.0, &project_id)
-                .ok()
-                .flatten()
-                .ok_or_else(|| {
-                    not_capable("The local project root is unavailable on this machine.")
-                })?,
+        let lease = if is_gitlab {
+            let (Some(base_url), Some(repo_path)) = (
+                source.gitlab_base_url.as_deref(),
+                source.gitlab_repo_path.as_deref(),
+            ) else {
+                return Err(not_capable(
+                    "GitLab fork source is missing remoteRepo baseUrl or repoPath.",
+                ));
+            };
+            let git_host_dir = data_dir
+                .clone()
+                .ok_or_else(|| not_capable("GitLab host configuration unavailable."))?;
+            let service =
+                crate::app_service::git_host_service_for_dir(git_host_dir, Arc::clone(&deps.clock));
+            let transport = service
+                .resolve_gitlab_git_transport(base_url, repo_path)
+                .await
+                .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e))?;
+            let checkout = lody_ports::execution::GitLabCheckout {
+                repo_id: transport.repo_id,
+                clone_url: transport.clone_url,
+                environment: lody_env::gitlab_checkout_env(&transport.config_entries),
+                local_fork_source: base.clone(),
+            };
+            let wt = Arc::clone(&deps.worktree);
+            let sid = SessionId(target.to_string());
+            let base_for_wt = base.clone();
+            tokio::task::spawn_blocking(move || {
+                wt.checkout_gitlab(checkout, &sid, base_for_wt.as_deref(), None)
+            })
+            .await
+            .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.to_string()))?
+            .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message().to_string()))?
+        } else if is_github {
+            let repo = source.repo_full_name.as_deref().ok_or_else(|| {
+                not_capable("GitHub fork source is missing repository full name.")
+            })?;
+            let credential =
+                crate::loro_workdir::authorize_github_checkout(deps, workspace_id, source, repo)
+                    .await
+                    .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message()))?;
+            crate::loro_workdir::prepare_github_worktree_with_fork(
+                Arc::clone(&deps.worktree),
+                SessionId(target.to_string()),
+                repo,
+                base.as_deref(),
+                None,
+                credential,
+                base.as_deref(),
+            )
+            .await
+            .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message()))?
+        } else {
+            let project_id = local_project_id.ok_or_else(|| {
+                not_capable("This session is not attached to a local Git worktree-capable project.")
+            })?;
+            let root = match source.local_project_path.clone() {
+                Some(path) => std::path::PathBuf::from(path),
+                None => dp
+                    .read_local_project_root(workspace_id, &deps.machine_id.0, &project_id)
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| {
+                        not_capable("The local project root is unavailable on this machine.")
+                    })?,
+            };
+            let wt = Arc::clone(&deps.worktree);
+            let sid = SessionId(target.to_string());
+            let pid = LocalProjectId(project_id);
+            let base_for_wt = base.clone();
+            tokio::task::spawn_blocking(move || {
+                wt.acquire_or_restore_worktree(&pid, &root, &sid, base_for_wt.as_deref(), None)
+            })
+            .await
+            .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.to_string()))?
+            .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message().to_string()))?
         };
-        let wt = Arc::clone(&deps.worktree);
-        let sid = SessionId(target.to_string());
-        let pid = LocalProjectId(project_id);
-        let base_for_wt = base.clone();
-        let lease = tokio::task::spawn_blocking(move || {
-            wt.acquire_or_restore_worktree(&pid, &root, &sid, base_for_wt.as_deref(), None)
-        })
-        .await
-        .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.to_string()))?
-        .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message().to_string()))?;
 
         let mut project = project.clone();
         project.insert("useWorktree".to_string(), json!(true));

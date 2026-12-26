@@ -1,3 +1,4 @@
+import { PrivateSessions } from '@lody/e2ee-core';
 import { cliStreamsHost } from '@/utils/streams-attribution';
 import { deviceByTransportKey, transportKeyHex } from '@lody/e2ee-core/protocol';
 import { E2EE_HISTORY_MAX_PAGE_RECORDS } from '@lody/cloud-api';
@@ -124,12 +125,15 @@ import {
 import { makeCliE2eeCustody } from './custody';
 import {
   eraseRemovedWorkspace,
+  eraseReplacedMachineIdentities,
   readRemoval,
   readRevokedDevice,
   recordRemovalReceipt,
   repositoryDirectory,
+  revokedMachineDevicePath,
   roostDirectoryExists,
   wipeRevokedRoost,
+  wipeRevokedRuntime,
 } from './removal-erasure';
 import { CLI_E2EE_REMOTE_ACTIVATION_FILE, cliE2eeIdentityDirectory } from './retained-binding';
 export { cliE2eeIdentityDirectory };
@@ -170,8 +174,9 @@ const machineDevicePath = (directory: string, genesisHash: string) =>
  * readmits them. Before a new offer, retire this workspace's identity when it is
  * known revoked: a device-bound receipt from the daemon, or the service's exact
  * `e2ee_device_revoked` answer to this identity's own credential. Any other outcome
- * is unknown and keeps the identity. The original is archived for historical
- * evidence, never deleted or reused; other workspaces and membership are untouched.
+ * is unknown and keeps the identity. The original is set aside in one rename, never
+ * reused, and deleted once the replacement is active (`eraseReplacedMachineIdentities`);
+ * other workspaces and membership are untouched.
  */
 const roostWipeRequiresExclusiveLease = Symbol();
 async function retireRevokedMachineIdentity(
@@ -200,7 +205,8 @@ async function retireRevokedMachineIdentity(
         const genesis = yield* Effect.fromResult(Bytes.genesisHash(bytes(options.genesisHash)));
         const current = yield* custody.openDevice(genesis);
         const key = hex(current.publicKey.toBytes());
-        if (matchingReceipt?.signingPublicKey === key) return key;
+        const identity = { key, deviceId: hex(current.deviceId) };
+        if (matchingReceipt?.signingPublicKey === key) return identity;
         if (!cloud) return undefined;
         const credential = yield* custody.deviceCredential(genesis, current.deviceId);
         const exact = yield* Effect.tryPromise({
@@ -212,22 +218,22 @@ async function retireRevokedMachineIdentity(
             onFailure: (cause) => isCloudE2eeDeviceRevoked(cause),
           })
         );
-        return exact ? key : undefined;
+        return exact ? identity : undefined;
       })
     ).pipe(Effect.catch(() => Effect.succeed(undefined)))
   );
   if (!revoked) return;
-  const roost = join(repositoryDirectory(directory, options.genesisHash, revoked), 'roost');
+  const roost = join(repositoryDirectory(directory, options.genesisHash, revoked.key), 'roost');
   if (await roostDirectoryExists(roost)) {
     if (!exclusive) return roostWipeRequiresExclusiveLease;
     await rm(roost, { recursive: true, force: true });
   }
   await eraseIdentityPluginCustody(
-    join(repositoryDirectory(directory, options.genesisHash, revoked), 'plugins')
+    join(repositoryDirectory(directory, options.genesisHash, revoked.key), 'plugins')
   );
   await rename(
     device,
-    join(directory, 'custody', `${options.genesisHash}-${revoked}.machine-revoked.device`)
+    revokedMachineDevicePath(directory, options.genesisHash, revoked.key, revoked.deviceId)
   );
   return undefined;
 }
@@ -613,6 +619,10 @@ export const activateCliE2eeWorkspace = Effect.fnUntraced(function* (options: Ac
           }
           assertCanCommit(activeSignal);
           await publishActivation(options, marker, () => assertCanCommit(activeSignal));
+          await eraseReplacedMachineIdentities(
+            cliE2eeIdentityDirectory(options.accountId, options.workspaceId),
+            marker
+          );
           if (options.remotePairing !== false) {
             assertCanCommit(activeSignal);
             await pending.completeRemotePairing(options.pairingSessionId, activeSignal);
@@ -673,6 +683,52 @@ const pairingIntent = (options: ActivationOptions): PairingIntent => ({
   ...(options.checkpointHash !== undefined ? { checkpointHash: options.checkpointHash } : {}),
 });
 type PairingOwner = Awaited<ReturnType<typeof openWorkspace>>;
+
+/**
+ * Whether `confirmedAt` proves a ledger refresh round that started at or after
+ * `requestedAt` (so an earlier in-flight round finishing cannot mask a failure
+ * of the round requested by this call).
+ */
+export function isAuthorityConfirmedSince(
+  confirmedAt: AuthorityStamp | undefined,
+  requestedAt: AuthorityStamp
+): boolean {
+  return confirmedAt !== undefined && confirmedAt.monotonic >= requestedAt.monotonic;
+}
+
+/**
+ * Resolves a verified member role from an encrypted workspace's ledger after a
+ * confirmed fresh catch-up. Returns `null` in every uncertain case: closed,
+ * refresh not confirmed, upgrade required, no current key, or missing member.
+ */
+export async function resolveVerifiedEncryptedMemberRole(input: {
+  isClosed: () => boolean;
+  refreshAndConfirm: () => Promise<boolean>;
+  readStatus: () => Promise<{
+    upgradeRequired: number | null;
+    hasCurrentKey: boolean;
+    membershipId: string | null;
+  }>;
+  readLedgerRole: (membershipId: string) => Promise<'owner' | 'admin' | 'member' | 'guest' | null>;
+}): Promise<'owner' | 'admin' | 'member' | 'guest' | null> {
+  if (input.isClosed()) return null;
+  try {
+    const confirmed = await input.refreshAndConfirm();
+    if (!confirmed || input.isClosed()) return null;
+    const status = await input.readStatus();
+    if (
+      input.isClosed() ||
+      status.upgradeRequired !== null ||
+      !status.hasCurrentKey ||
+      !status.membershipId
+    ) {
+      return null;
+    }
+    return (await input.readLedgerRole(status.membershipId)) ?? null;
+  } catch {
+    return null;
+  }
+}
 
 /** Core's verified ledger must show this exact device admitted and its current key installed. */
 async function verifiedActivation(pending: PairingOwner, options: ActivationOptions) {
@@ -739,7 +795,12 @@ export async function activateAndPromoteCliE2eeWorkspaceLegacy(
       confirmed = false;
     }
     if (!confirmed || !first.hasCurrentKey) await pending.refresh();
-    await publishActivation(options, await verifiedActivation(pending, options));
+    const marker = await verifiedActivation(pending, options);
+    await publishActivation(options, marker);
+    await eraseReplacedMachineIdentities(
+      cliE2eeIdentityDirectory(options.accountId, options.workspaceId),
+      marker
+    );
     pending.promote();
     return pending;
   } catch (error) {
@@ -884,11 +945,21 @@ async function openWorkspace(
   }
   const directory = cliE2eeIdentityDirectory(options.accountId, options.workspaceId);
   const revoked = await readRevokedDevice(directory);
-  if (revoked) await wipeRevokedRoost(directory, revoked);
+  if (revoked) {
+    await wipeRevokedRoost(directory, revoked);
+    await wipeRevokedRuntime(directory, revoked);
+  }
   const scope = Effect.runSync(Scope.make());
   try {
     await Effect.runPromise(leaseE2eeIdentity(directory).pipe(Scope.provide(scope)));
-    return await openWorkspaceOwned(scope, options, requireActivation, pairing);
+    const owner = await openWorkspaceOwned(scope, options, requireActivation, pairing);
+    // An activated open has matched `activation.json` to its own identity.
+    if (requireActivation)
+      await eraseReplacedMachineIdentities(directory, {
+        genesisHash: options.genesisHash,
+        signingPublicKey: owner.signingPublicKey,
+      });
+    return owner;
   } catch (error) {
     await Effect.runPromise(Scope.close(scope, Exit.void));
     throw error;
@@ -1484,7 +1555,25 @@ async function openWorkspaceOwned(
           throw new Error('e2ee_binding_conflict');
       }
       const readEpochGroup = options.cloud.readEpochGroup?.bind(options.cloud);
+      const readDirectory = options.cloud.readPrivateDirectory?.bind(options.cloud);
+      const readPolicy = options.cloud.readPrivatePolicy?.bind(options.cloud);
+      const readBranch = options.cloud.readPrivateBranch?.bind(options.cloud);
       const runtime = yield* makeCliE2eeRuntime({
+        readDirectory: readDirectory
+          ? (after) =>
+              readDirectory({ workspaceId: options.workspaceId, credential, after }, options.signal)
+          : undefined,
+        readPolicy: readPolicy
+          ? (session) =>
+              readPolicy({ workspaceId: options.workspaceId, credential, session }, options.signal)
+          : undefined,
+        readBranch: readBranch
+          ? (membershipId, version) =>
+              readBranch(
+                { workspaceId: options.workspaceId, credential, membershipId, version },
+                options.signal
+              )
+          : undefined,
         directory: runtimeDirectory,
         workspaceId: options.workspaceId,
         custody,
@@ -2403,12 +2492,14 @@ async function openWorkspaceOwned(
         await epochTransition.close().catch(() => undefined);
       }
       if (failures.length === 0 && deviceRevoked && recorded) {
+        const receipt = {
+          kind: 'device-revoked',
+          genesisHash: options.genesisHash,
+          signingPublicKey: opened.signingPublicKey,
+        } as const;
         try {
-          await wipeRevokedRoost(directory, {
-            kind: 'device-revoked',
-            genesisHash: options.genesisHash,
-            signingPublicKey: opened.signingPublicKey,
-          });
+          await wipeRevokedRuntime(directory, receipt);
+          await wipeRevokedRoost(directory, receipt);
         } catch (cause) {
           failures.push(cause);
         }
@@ -3050,6 +3141,22 @@ async function openWorkspaceOwned(
             executionAuthoritySignal: () => opened.runtime.executionAuthoritySignal(),
             resolveHistoryTarget,
             resolveSessionExecutionScope,
+            privateAccess: (session, requester) =>
+              opened.runtime.executionLedger().pipe(
+                Effect.map((view) => {
+                  const state = view.inspectState(),
+                    signer = deviceByTransportKey(state, requester),
+                    local = deviceByTransportKey(state, opened.signingPublicKey);
+                  const parsed = PrivateSessions.parseSessionId(session);
+                  return (
+                    Result.isSuccess(parsed) &&
+                    signer?.kind === 'personal' &&
+                    hex(signer.membershipId.toBytes()) === parsed.success.member &&
+                    local?.kind === 'machine' &&
+                    hex(local.deviceId.toBytes()) === parsed.success.machine
+                  );
+                })
+              ),
             requesterIdentity: (requesterDevice) =>
               opened.runtime.executionLedger().pipe(
                 Effect.map((view) => {
@@ -3114,11 +3221,54 @@ async function openWorkspaceOwned(
                   client,
                 });
                 let failureReported = false;
+                let lastStreamFailureKey = '';
+                let lastStreamFailureLogAt = 0;
+                const STREAM_FAILURE_LOG_INTERVAL_MS = 60_000;
                 yield* makeEncryptedRpcListener({
                   workspaceId: options.workspaceId,
                   machineId,
                   client,
                   trace,
+                  onStreamEvent: (event) => {
+                    const log = getLogger('e2ee');
+                    if (event.kind === 'read-recovery') {
+                      log.warn('[e2ee] rpc stream recovery', {
+                        stream: event.stream,
+                        recovery: event.recovery,
+                        previousOffset: event.previousOffset,
+                        status: event.status,
+                        message: event.message,
+                        retryMs: event.retryMs,
+                      });
+                      return;
+                    }
+                    if (event.kind === 'recovered') {
+                      lastStreamFailureKey = '';
+                      lastStreamFailureLogAt = 0;
+                      log.info('[e2ee] rpc stream recovered', {
+                        stream: event.stream,
+                        failures: event.failures,
+                      });
+                      return;
+                    }
+                    const key = `${event.kind}:${event.stream}:${event.status ?? ''}:${event.message}`;
+                    const now = Date.now();
+                    if (
+                      key === lastStreamFailureKey &&
+                      now - lastStreamFailureLogAt < STREAM_FAILURE_LOG_INTERVAL_MS
+                    ) {
+                      return;
+                    }
+                    lastStreamFailureKey = key;
+                    lastStreamFailureLogAt = now;
+                    log.warn(`[e2ee] rpc stream ${event.kind}`, {
+                      stream: event.stream,
+                      status: event.status,
+                      message: event.message,
+                      attempt: event.attempt,
+                      retryMs: event.retryMs,
+                    });
+                  },
                   receive: (envelope) =>
                     Effect.gen(function* () {
                       if (receiveFeature && (yield* receiveFeature(envelope))) return;
@@ -3350,7 +3500,31 @@ async function openWorkspaceOwned(
         : run(opened.runtime.status()).then((status) => ({
             ...status,
             epochPhase: epochTransition.phase(),
+            memberRole:
+              status.upgradeRequired === null && status.hasCurrentKey && status.membershipId
+                ? (latestVerifiedLedgerState?.members.get(status.membershipId)?.role ?? null)
+                : null,
           })),
+    readVerifiedMemberRole: () =>
+      resolveVerifiedEncryptedMemberRole({
+        isClosed: () => closed || memberRemoved || deviceRevoked,
+        refreshAndConfirm: async () => {
+          skipInitialHistoryFetch = false;
+          const requestedAt = authorityStamp();
+          await refreshInBackground(false);
+          return (
+            !closed &&
+            !memberRemoved &&
+            !deviceRevoked &&
+            isAuthorityConfirmedSince(authorityConfirmedAt, requestedAt)
+          );
+        },
+        readStatus: () => run(opened.runtime.status()),
+        readLedgerRole: async (membershipId) => {
+          const state = (await run(opened.runtime.executionLedger())).inspectState();
+          return state.members.get(membershipId)?.role ?? null;
+        },
+      }),
     refresh: () => refreshInBackground(),
     verifyEncryptedUserPrimary: (input: {
       readonly sessionId: string;

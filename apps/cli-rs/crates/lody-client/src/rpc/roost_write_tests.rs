@@ -15,8 +15,9 @@ use lody_ports::{
 };
 use loro_repo_client::loro_repo_types::{
     BlockedDirection, BlockedRoomStatus, ClientEnvelope, ClientRequest, ProtectFailureKind,
-    RemoteHealthState, RemoteStatus, RepoError, RoomKey, RoomKind, RpcResult, ServerMessage, TxId,
-    decode_json_body, encode_length_prefixed,
+    RemoteHealthState, RemoteStatus, RepoError, RoomKey, RoomKind, RoomUploadFailure,
+    RoomUploadFailureKind, RpcResult, ServerMessage, TxId, decode_json_body,
+    encode_length_prefixed,
 };
 use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::Mutex;
@@ -25,7 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 use crate::ClientStartConfig;
 use crate::e2ee::{ClientE2eeEngine, E2eeStateV2, PlaintextStubE2eeEngine};
-use crate::e2ee_runtime::{ROOST_WRITER_SEED, SIGN_MEMBER_TURN, turn_execution_content};
+use crate::e2ee_runtime::{ROOST_WRITER_OWNER, SIGN_MEMBER_TURN, turn_execution_content};
 use crate::host_bridge::ClientHostBridge;
 use crate::port::LodyClientPort;
 use crate::rooms::{DEFAULT_REMOTE_ID, session_roost_id};
@@ -106,7 +107,7 @@ impl ClientHostBridge for TestHostBridge {
 struct ConfigurableE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     states: Mutex<BTreeMap<WorkspaceId, E2eeStateV2>>,
-    writer_seed_b64: String,
+    owner_b64: String,
     refresh_calls: AtomicUsize,
 }
 
@@ -115,7 +116,7 @@ impl ConfigurableE2eeEngine {
         Self {
             modes: Mutex::new(BTreeMap::new()),
             states: Mutex::new(BTreeMap::new()),
-            writer_seed_b64: STANDARD.encode([0x42u8; 32]),
+            owner_b64: STANDARD.encode([0x42u8; 32]),
             refresh_calls: AtomicUsize::new(0),
         }
     }
@@ -186,7 +187,7 @@ impl ClientE2eeEngine for ConfigurableE2eeEngine {
 
     async fn execute_s5_rpc(&self, method: &str, params: Value) -> PortResult<Value> {
         match method {
-            ROOST_WRITER_SEED => Ok(json!({ "seedB64": self.writer_seed_b64 })),
+            ROOST_WRITER_OWNER => Ok(json!({ "ownerB64": self.owner_b64 })),
             SIGN_MEMBER_TURN => {
                 let ws = WorkspaceId(
                     params["workspaceId"]
@@ -204,6 +205,13 @@ impl ClientE2eeEngine for ConfigurableE2eeEngine {
             }
             "e2eeRefresh" => {
                 self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(ws_id) = params.get("workspaceId").and_then(Value::as_str) {
+                    let ws = WorkspaceId(ws_id.to_string());
+                    let mut states = self.states.lock();
+                    if matches!(states.get(&ws), Some(E2eeStateV2::AwaitingKeys { .. })) {
+                        states.insert(ws.clone(), unlocked_state(&ws));
+                    }
+                }
                 Ok(json!({ "ok": true }))
             }
             _ => Err(PortError::capability_unavailable("e2ee_engine")),
@@ -254,6 +262,7 @@ fn make_temp_dir(label: &str) -> std::path::PathBuf {
 #[derive(Clone)]
 enum WireSyncScenario {
     ConfirmedClean,
+    UnretiredPrimary,
     PendingOutbox,
     PausedWithUnrelatedBlockedRoom,
     WriteDenied403,
@@ -270,6 +279,10 @@ enum WireSyncScenario {
     UnattributedBlockedRooms,
     DirectProtectionBlockedUnknownKey,
     DirectCryptoAuthFailedWhileRetrying,
+    /// The engine isolated the target room's upload while a sibling room is key-blocked.
+    TargetUploadFailedPlusUnrelatedBlock(RoomUploadFailureKind),
+    /// Only another room was refused; the target room uploaded.
+    UnrelatedUploadRefused,
 }
 
 #[tokio::test]
@@ -307,11 +320,39 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                 };
                 let req_id = env.req_id;
                 let reply = match env.request {
+                    ClientRequest::RoostRead {
+                        query: RoostQuery::IndexScan { .. },
+                        ..
+                    } => {
+                        let mut rows = Vec::new();
+                        if matches!(scenario_clone, WireSyncScenario::UnretiredPrimary) {
+                            let record = json!({
+                                "logical_turn_id": "rejected",
+                                "physical_turn_id": "11".repeat(16),
+                                "sealed_hash": "22".repeat(32),
+                                "supersession_sealed": false
+                            });
+                            rows.push(json!({
+                                "key_b64": STANDARD.encode(b"burn:rejected"),
+                                "value_b64": STANDARD.encode(record.to_string()),
+                            }));
+                        }
+                        ServerMessage::Ok {
+                            req_id,
+                            data: RpcResult::DocSnapshot {
+                                tx_id: TxId(tx),
+                                room_tx_id: TxId(tx),
+                                value: serde_json::from_value(json!({"data":{"rows":rows}}))
+                                    .unwrap(),
+                            },
+                        }
+                    }
                     ClientRequest::SyncRooms { .. } => {
                         sync_calls += 1;
                         tx += 1;
                         match &scenario_clone {
                             WireSyncScenario::ConfirmedClean
+                            | WireSyncScenario::UnretiredPrimary
                             | WireSyncScenario::PendingOutbox
                             | WireSyncScenario::Unauthorized401
                             | WireSyncScenario::Retrying5xx
@@ -328,6 +369,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                         pushed_frames: 1,
                                         pulled_frames: 0,
                                         blocked_rooms: 0,
+                                        receiving_held: false,
                                     },
                                 }
                             }
@@ -340,8 +382,31 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                     pushed_frames: 0,
                                     pulled_frames: 0,
                                     blocked_rooms: 1,
+                                    receiving_held: false,
                                 },
                             },
+                            WireSyncScenario::UnrelatedUploadRefused => ServerMessage::Ok {
+                                req_id,
+                                data: RpcResult::SyncReport {
+                                    tx_id: TxId(tx),
+                                    pushed_frames: 1,
+                                    pulled_frames: 0,
+                                    blocked_rooms: 1,
+                                    receiving_held: false,
+                                },
+                            },
+                            WireSyncScenario::TargetUploadFailedPlusUnrelatedBlock(_) => {
+                                ServerMessage::Ok {
+                                    req_id,
+                                    data: RpcResult::SyncReport {
+                                        tx_id: TxId(tx),
+                                        pushed_frames: 0,
+                                        pulled_frames: 0,
+                                        blocked_rooms: 2,
+                                        receiving_held: false,
+                                    },
+                                }
+                            }
                             WireSyncScenario::ReceiveHalted => ServerMessage::Err {
                                 req_id,
                                 error: RepoError::ReceiveHalted {
@@ -372,24 +437,27 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                     pushed_frames: if sync_calls >= 2 { 1 } else { 0 },
                                     pulled_frames: 0,
                                     blocked_rooms: if sync_calls >= 2 { 0 } else { 1 },
+                                    receiving_held: false,
                                 },
                             },
                         }
                     }
-                    ClientRequest::GetRemoteStatus { .. } => match &scenario_clone {
-                        WireSyncScenario::RemoteStatusError => ServerMessage::Err {
-                            req_id,
-                            error: RepoError::Storage("remote status read failed".to_string()),
-                        },
-                        WireSyncScenario::RemoteStatusMissing => ServerMessage::Ok {
-                            req_id,
-                            data: RpcResult::RemoteStatusSnapshot {
-                                statuses: Vec::new(),
+                    ClientRequest::GetRemoteStatus { .. } => {
+                        match &scenario_clone {
+                            WireSyncScenario::RemoteStatusError => ServerMessage::Err {
+                                req_id,
+                                error: RepoError::Storage("remote status read failed".to_string()),
                             },
-                        },
-                        _ => {
-                            let status = match &scenario_clone {
+                            WireSyncScenario::RemoteStatusMissing => ServerMessage::Ok {
+                                req_id,
+                                data: RpcResult::RemoteStatusSnapshot {
+                                    statuses: Vec::new(),
+                                },
+                            },
+                            _ => {
+                                let status = match &scenario_clone {
                                 WireSyncScenario::ConfirmedClean
+                                | WireSyncScenario::UnretiredPrimary
                                 | WireSyncScenario::UnattributedBlockedRooms
                                 | WireSyncScenario::DirectProtectionBlockedUnknownKey => {
                                     RemoteStatus {
@@ -402,6 +470,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                         health: RemoteHealthState::Current,
                                         last_error: None,
                                         blocked_rooms: Vec::new(),
+                                        upload_failures: Vec::new(),
                                     }
                                 }
                                 WireSyncScenario::PendingOutbox => RemoteStatus {
@@ -414,6 +483,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                     health: RemoteHealthState::Idle,
                                     last_error: Some("offline_paused".to_string()),
                                     blocked_rooms: Vec::new(),
+                                    upload_failures: Vec::new(),
                                 },
                                 WireSyncScenario::PausedWithUnrelatedBlockedRoom => RemoteStatus {
                                     namespace: ws_name.clone(),
@@ -435,6 +505,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                         message: "other session key pending".to_string(),
                                         open_failures: 0,
                                     }],
+                                    upload_failures: Vec::new(),
                                 },
                                 WireSyncScenario::WriteDenied403 => RemoteStatus {
                                     namespace: ws_name.clone(),
@@ -453,6 +524,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                         message: "HTTP 403 write denied".to_string(),
                                         open_failures: 0,
                                     }],
+                                    upload_failures: Vec::new(),
                                 },
                                 WireSyncScenario::Unauthorized401 => RemoteStatus {
                                     namespace: ws_name.clone(),
@@ -464,6 +536,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                     health: RemoteHealthState::AuthRequired,
                                     last_error: Some("HTTP 401 unauthorized".to_string()),
                                     blocked_rooms: Vec::new(),
+                                    upload_failures: Vec::new(),
                                 },
                                 WireSyncScenario::Retrying5xx
                                 | WireSyncScenario::DirectCryptoAuthFailedWhileRetrying => {
@@ -477,6 +550,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                         health: RemoteHealthState::Retrying,
                                         last_error: Some("HTTP 503 retrying".to_string()),
                                         blocked_rooms: Vec::new(),
+                                        upload_failures: Vec::new(),
                                     }
                                 }
                                 WireSyncScenario::UnrelatedRoomBlockedSeal => RemoteStatus {
@@ -498,6 +572,53 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                         kind: ProtectFailureKind::UnknownKey,
                                         message: "other session key pending".to_string(),
                                         open_failures: 0,
+                                    }],
+                                    upload_failures: Vec::new(),
+                                },
+                                WireSyncScenario::UnrelatedUploadRefused => RemoteStatus {
+                                    namespace: ws_name.clone(),
+                                    remote_id: DEFAULT_REMOTE_ID.to_string(),
+                                    paused: false,
+                                    pending_outbox: 1,
+                                    unsealed_outbox: 0,
+                                    sealed_outbox: 0,
+                                    health: RemoteHealthState::Current,
+                                    last_error: None,
+                                    blocked_rooms: Vec::new(),
+                                    upload_failures: vec![RoomUploadFailure {
+                                        room: RoomKey::meta(),
+                                        kind: RoomUploadFailureKind::Forbidden,
+                                        terminal: false,
+                                        message: "injected failure".to_string(),
+                                        failures: 1,
+                                    }],
+                                },
+                                WireSyncScenario::TargetUploadFailedPlusUnrelatedBlock(kind) => RemoteStatus {
+                                    namespace: ws_name.clone(),
+                                    remote_id: DEFAULT_REMOTE_ID.to_string(),
+                                    paused: false,
+                                    pending_outbox: 1,
+                                    unsealed_outbox: 1,
+                                    sealed_outbox: 0,
+                                    health: RemoteHealthState::ProtectionBlocked,
+                                    last_error: Some("other session missing seal key".to_string()),
+                                    blocked_rooms: vec![BlockedRoomStatus {
+                                        room: RoomKey::new(
+                                            RoomKind::RoostStream,
+                                            format!("{ws_name}:sh:other-session"),
+                                        ),
+                                        direction: BlockedDirection::Seal,
+                                        writer: None,
+                                        kind: ProtectFailureKind::UnknownKey,
+                                        message: "other session key pending".to_string(),
+                                        open_failures: 0,
+                                    }],
+                                    upload_failures: vec![RoomUploadFailure {
+                                        room: room_clone.clone(),
+                                        kind: *kind,
+                                        terminal: false,
+                                        message: "injected failure".to_string(),
+                                        failures: 1,
                                     }],
                                 },
                                 WireSyncScenario::UnrelatedRoomBlockedPlusWorkspaceWriteDenied => {
@@ -523,6 +644,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                             message: "other session key pending".to_string(),
                                             open_failures: 1,
                                         }],
+                                        upload_failures: Vec::new(),
                                     }
                                 }
                                 WireSyncScenario::ReceiveHalted => RemoteStatus {
@@ -535,6 +657,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                     health: RemoteHealthState::Retrying,
                                     last_error: Some("receive_halted".to_string()),
                                     blocked_rooms: Vec::new(),
+                                    upload_failures: Vec::new(),
                                 },
                                 WireSyncScenario::ProtectionBlockedEmptyNoRefresh => RemoteStatus {
                                     namespace: ws_name.clone(),
@@ -546,6 +669,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                     health: RemoteHealthState::ProtectionBlocked,
                                     last_error: Some("protection blocked empty".to_string()),
                                     blocked_rooms: Vec::new(),
+                                    upload_failures: Vec::new(),
                                 },
                                 WireSyncScenario::ProtectionBlockedEmptyAwaitingKeysThenHeals => {
                                     if sync_calls >= 2 {
@@ -559,6 +683,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                             health: RemoteHealthState::Current,
                                             last_error: None,
                                             blocked_rooms: Vec::new(),
+                                            upload_failures: Vec::new(),
                                         }
                                     } else {
                                         RemoteStatus {
@@ -571,6 +696,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                             health: RemoteHealthState::ProtectionBlocked,
                                             last_error: Some("awaiting keys".to_string()),
                                             blocked_rooms: Vec::new(),
+                                            upload_failures: Vec::new(),
                                         }
                                     }
                                 }
@@ -586,6 +712,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                             health: RemoteHealthState::Current,
                                             last_error: None,
                                             blocked_rooms: Vec::new(),
+                                            upload_failures: Vec::new(),
                                         }
                                     } else {
                                         RemoteStatus {
@@ -607,20 +734,22 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                                 message: "missing read key".to_string(),
                                                 open_failures: 1,
                                             }],
+                                            upload_failures: Vec::new(),
                                         }
                                     }
                                 }
                                 WireSyncScenario::RemoteStatusError
                                 | WireSyncScenario::RemoteStatusMissing => unreachable!(),
                             };
-                            ServerMessage::Ok {
-                                req_id,
-                                data: RpcResult::RemoteStatusSnapshot {
-                                    statuses: vec![status],
-                                },
+                                ServerMessage::Ok {
+                                    req_id,
+                                    data: RpcResult::RemoteStatusSnapshot {
+                                        statuses: vec![status],
+                                    },
+                                }
                             }
                         }
-                    },
+                    }
                     _ => {
                         tx += 1;
                         ServerMessage::Ok {
@@ -628,6 +757,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                             data: RpcResult::Ack {
                                 tx_id: TxId(tx),
                                 room_tx_id: TxId(tx),
+                                receiving_held: false,
                             },
                         }
                     }
@@ -690,6 +820,17 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
     )
     .await;
     assert_eq!(confirmed, RoostUploadOutcome::Confirmed);
+
+    let (held, _) = run_scenario(
+        &ws,
+        &sid,
+        &roost_room,
+        WireSyncScenario::UnretiredPrimary,
+        false,
+        None,
+    )
+    .await;
+    assert!(matches!(held, RoostUploadOutcome::OfflineOrTimeout { .. }));
 
     let (pending, _) = run_scenario(
         &ws,
@@ -768,6 +909,21 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
         "unrelated room ProtectionBlocked must not block healthy session upload"
     );
 
+    let (unrelated_refused, _) = run_scenario(
+        &ws,
+        &sid,
+        &roost_room,
+        WireSyncScenario::UnrelatedUploadRefused,
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(
+        unrelated_refused,
+        RoostUploadOutcome::Confirmed,
+        "another room's refused upload must not hide that this one succeeded"
+    );
+
     let (unrelated_plus_403, _) = run_scenario(
         &ws,
         &sid,
@@ -786,6 +942,43 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
             }
         ),
         "workspace-wide WriteDenied must not be masked by an unrelated blocked room: {unrelated_plus_403:?}"
+    );
+
+    let (target_refused, _) = run_scenario(
+        &ws,
+        &sid,
+        &roost_room,
+        WireSyncScenario::TargetUploadFailedPlusUnrelatedBlock(RoomUploadFailureKind::Forbidden),
+        true,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(
+            target_refused,
+            RoostUploadOutcome::WriteBlocked {
+                http_status: Some(403),
+                ..
+            }
+        ),
+        "a refused target upload must stay a 403 beside an unrelated blocked room: {target_refused:?}"
+    );
+
+    let (target_timed_out, _) = run_scenario(
+        &ws,
+        &sid,
+        &roost_room,
+        WireSyncScenario::TargetUploadFailedPlusUnrelatedBlock(RoomUploadFailureKind::Timeout),
+        true,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(
+            target_timed_out,
+            RoostUploadOutcome::OfflineOrTimeout { .. }
+        ),
+        "a timed-out target upload must never be reported as confirmed: {target_timed_out:?}"
     );
 
     let (paused_other, _) = run_scenario(
@@ -950,18 +1143,18 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
         "RepoError::CryptoAuthFailed must return WriteBlocked(403) even if remote_status is Retrying: {crypto_auth_err:?}"
     );
 
-    // Plaintext stub engine must also provide a stable Roost writer seed across calls.
+    // Plaintext stub engine must also provide a stable Roost owner across calls.
     let stub = PlaintextStubE2eeEngine::new();
     let s1 = stub
-        .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+        .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
         .await
-        .expect("seed 1");
+        .expect("owner 1");
     let s2 = stub
-        .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+        .execute_s5_rpc(ROOST_WRITER_OWNER, json!({}))
         .await
-        .expect("seed 2");
-    assert_eq!(s1["seedB64"], s2["seedB64"]);
-    let owner = derive_owner_hex_from_seed(s1["seedB64"].as_str().expect("str")).expect("owner");
+        .expect("owner 2");
+    assert_eq!(s1["ownerB64"], s2["ownerB64"]);
+    let owner = roost_owner_hex(s1["ownerB64"].as_str().expect("str")).expect("owner");
     assert_eq!(owner.len(), 64);
 }
 
@@ -1562,6 +1755,7 @@ async fn atomic_write_and_seal_roost_turn_extracts_sealed_hash_fresh_replay_and_
                             data: RpcResult::Ack {
                                 tx_id: TxId(tx),
                                 room_tx_id: TxId(tx),
+                                receiving_held: false,
                             },
                         }
                     }
@@ -1579,10 +1773,10 @@ async fn atomic_write_and_seal_roost_turn_extracts_sealed_hash_fresh_replay_and_
             ClientOptions::default(),
         );
         let ns = repo_client.namespace(&ws.0, loro_repo_client::NamespaceConfig::default());
-        let seed_b64 = STANDARD.encode([0x42u8; 32]);
+        let owner_b64 = STANDARD.encode([0x42u8; 32]);
         let key_b64 = roost_binding_key_b64("message", "u-1", "primary");
         let env = build_lody_message_envelope("u-1", "primary", &json!({ "id": "u-1" }));
-        let res = atomic_write_and_seal_roost_turn(&ns, ws, sid, &seed_b64, &key_b64, &env).await;
+        let res = atomic_write_and_seal_roost_turn(&ns, ws, sid, &owner_b64, &key_b64, &env).await;
         srv.abort();
         res
     }
@@ -1739,6 +1933,7 @@ async fn publish_roost_latest_user_msg_cas_exhausts_8_retries_and_preserves_unkn
                                 data: RpcResult::Ack {
                                     tx_id: TxId(tx),
                                     room_tx_id: TxId(tx),
+                                    receiving_held: false,
                                 },
                             }
                         }
@@ -1782,6 +1977,7 @@ async fn publish_roost_latest_user_msg_cas_exhausts_8_retries_and_preserves_unkn
                                 health: RemoteHealthState::Retrying,
                                 last_error: Some("503".to_string()),
                                 blocked_rooms: Vec::new(),
+                                upload_failures: Vec::new(),
                             }],
                         },
                     },
@@ -1792,6 +1988,7 @@ async fn publish_roost_latest_user_msg_cas_exhausts_8_retries_and_preserves_unkn
                             data: RpcResult::Ack {
                                 tx_id: TxId(tx),
                                 room_tx_id: TxId(tx),
+                                receiving_held: false,
                             },
                         }
                     }
@@ -1883,4 +2080,108 @@ async fn publish_roost_latest_user_msg_cas_exhausts_8_retries_and_preserves_unkn
         ops_str.contains("5000"),
         "lastUserActivityAt must keep monotonic max(5000, 2000): {ops_str}"
     );
+}
+
+/// Regression: `confirm_room_upload_bounded(..., remote_configured = false, ...)` MUST evaluate
+/// `ReceiveHalted`, `Stopped`, `OfflineLocalOnly`, live E2EE custody, and `ReadOnlyRole` strictly
+/// BEFORE `!runtime.remote_streams_configured()` so stopped/offline/read-only/halted states fail
+/// closed instead of falsely returning `Confirmed`.
+#[tokio::test]
+async fn pr3b1_p1_1_confirm_room_upload_bounded_fails_closed_on_offline_stopped_readonly_and_halted()
+ {
+    let ws = WorkspaceId("ws-upload-local-gates".to_string());
+    let sid = SessionId("sid-upload-local-gates".to_string());
+    let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(&ws, &sid));
+    let target_rooms = [roost_room];
+    let dir = make_temp_dir("upload-local-gates");
+
+    let (client_io, _server_io) = duplex(16 * 1024);
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ConfigurableE2eeEngine::new());
+    e2ee.verify_and_pin_mode(&ws, &WorkspaceSecurityMode::Plaintext)
+        .expect("pin plaintext");
+    let runtime = LodyClientRuntime::new(
+        Arc::clone(&repo_client),
+        Arc::new(TestBackend {
+            profile: test_profile(false),
+        }),
+        Arc::new(TestHostBridge),
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    let ns = repo_client.namespace(&ws.0, loro_repo_client::NamespaceConfig::default());
+
+    // 1. Stopped runtime (not started yet) -> fails closed (`client_stopped`), NOT Confirmed.
+    let stopped =
+        confirm_room_upload_bounded(&runtime, &ns, &ws, &sid, &target_rooms, false, 500).await;
+    assert_eq!(
+        stopped,
+        RoostUploadOutcome::OfflineOrTimeout {
+            reason: Some("client_stopped".to_string())
+        }
+    );
+
+    // 2. OfflineLocalOnly runtime -> fails closed (`offline`), NOT Confirmed.
+    runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(false),
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        })
+        .await
+        .expect("start offline");
+    let offline =
+        confirm_room_upload_bounded(&runtime, &ns, &ws, &sid, &target_rooms, false, 500).await;
+    assert_eq!(
+        offline,
+        RoostUploadOutcome::OfflineOrTimeout {
+            reason: Some("offline".to_string())
+        }
+    );
+
+    // 3. Running local-only writable runtime with ReadOnlyRole -> WriteBlocked(workspace_read_only).
+    runtime.stop().await.expect("stop offline");
+    runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(false),
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start local-only");
+    runtime.set_workspace_read_only_for(&ws, true);
+    let ro = confirm_room_upload_bounded(&runtime, &ns, &ws, &sid, &target_rooms, false, 500).await;
+    assert_eq!(
+        ro,
+        RoostUploadOutcome::WriteBlocked {
+            reason: "workspace_read_only".to_string(),
+            http_status: Some(403),
+        }
+    );
+
+    // 4. ReceiveHalted outranks ReadOnlyRole and local-only -> Terminal(e2ee_upgrade_required).
+    ns.set_receive_halted(true);
+    let halted =
+        confirm_room_upload_bounded(&runtime, &ns, &ws, &sid, &target_rooms, false, 500).await;
+    assert_eq!(
+        halted,
+        RoostUploadOutcome::Terminal {
+            reason: "e2ee_upgrade_required".to_string()
+        }
+    );
+    ns.set_receive_halted(false);
+
+    // 5. Running local-only writable runtime with no remote configured -> Confirmed.
+    runtime.set_workspace_read_only_for(&ws, false);
+    let local_ok =
+        confirm_room_upload_bounded(&runtime, &ns, &ws, &sid, &target_rooms, false, 500).await;
+    assert_eq!(local_ok, RoostUploadOutcome::Confirmed);
+
+    runtime.stop().await.expect("stop");
+    drop(std::fs::remove_dir_all(&dir));
 }

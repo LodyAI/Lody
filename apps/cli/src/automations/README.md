@@ -69,8 +69,9 @@ pass `--session SESSION_ID --workspace WORKSPACE_ID`. MCP `lody_automation` acce
 current Session by default. Pass `sessionId` to target another owned Session on the
 same machine; continuations return to the target Session. CLI and MCP share the same local control endpoint. The Electron Session
 UI uses that endpoint for local-machine waits and settings, and the remote machine
-control bridge for eligible remote Sessions. Encrypted workspaces have local-machine controls only; Web remains unsupported.
-The [general availability decision](../../../../.agents/notes/implemented/feature/2026-10-30-session-continuation-general-availability.md) explains the UI gate removal; the [UI design](../../../../.agents/notes/proposed/feature/2026-10-27-session-continuation-note-ui.md) records its presentation trade-offs.
+control bridge for eligible remote Sessions. Encrypted workspaces have local-machine controls only; Web Sessions always use the
+remote bridge.
+The [general availability decision](../../../../.agents/notes/implemented/feature/2026-10-30-session-continuation-general-availability.md) explains the UI gate removal; the [UI design](../../../../.agents/notes/implemented/feature/2026-10-27-session-continuation-note-ui.md) records its presentation trade-offs.
 
 Optional `reason`, `intervalMs` (default 30 seconds, minimum 1 second) and
 `expiresAt` (absolute epoch milliseconds) describe the wait. CLI exposes
@@ -97,22 +98,23 @@ Session ownership and active registration for every call. CodeMode combines thes
 observations into predicates using its supported JavaScript subset. Resources describe available data, not a
 catalog of business conditions.
 
-| Resource              | Observation                                                                         |
-| --------------------- | ----------------------------------------------------------------------------------- |
-| `session`             | Bound Session's input identifiers and stopped/archived flags                        |
-| `session.group`       | Authoritative group settlement (`yes`, `no` or `unknown`), excluding this wait      |
-| `github.pullRequests` | Associated PR lifecycle and timestamped poll observations                           |
-| `github.workflowRuns` | Current PR HEAD's trusted Run/Attempt observations, or `status: "unknown"`          |
-| `provider.capacity`   | Current binding's sanitized quota windows and eligibility; no active provider query |
-| `events`              | Bound Session's persisted facts; optional `since` timestamp and `limit` (1–100)     |
+| Resource                | Observation                                                                         |
+| ----------------------- | ----------------------------------------------------------------------------------- |
+| `session`               | Bound Session's input identifiers and stopped/archived flags                        |
+| `session.group`         | Authoritative group settlement (`yes`, `no` or `unknown`), excluding this wait      |
+| `bot.workItems` | Coordinator Session's managed `WorkItem`s, member `SessionMeta`, PRs and view focus |
+| `github.pullRequests`   | Associated PR lifecycle and timestamped poll observations                           |
+| `github.workflowRuns`   | Current PR HEAD's trusted Run/Attempt observations, or `status: "unknown"`          |
+| `provider.capacity`     | Current binding's sanitized quota windows and eligibility; no active provider query |
+| `events`                | Bound Session's persisted facts; optional `since` timestamp and `limit` (1–100)     |
 
 All other resources/parameters are rejected. A new resource adapter belongs beside
 its existing owner and must define its scope, freshness and admission evidence.
-Programs cannot select another Session or directly access Node or the daemon environment. Credentials stay with existing source owners. `ctx.fetch(url, options?)` performs an HTTP or HTTPS GET or HEAD and returns `ok`, `status`, `url`, selected `headers`, and repeatable `text()` and `json()` methods. Only `accept` and `accept-language` request headers are accepted. URL credentials and redirects are rejected. A response body is limited to 64 KiB; HTTP error statuses are returned, while transport failures fail the check. Requests can reach services accessible to the Host, including local services, and may repeat. Do not put secrets in program text or use endpoints with side effects. Await every operation. The [interpreter decision](../../../../.agents/notes/proposed/architecture/2026-10-28-codemode-automation-interpreter.md) records the CodeMode trade-offs. See [CI](examples/wait-for-ci.js) and
+Programs cannot select another Session or directly access Node or the daemon environment. Credentials stay with existing source owners. `ctx.fetch(url, options?)` performs an HTTP or HTTPS GET or HEAD and returns `ok`, `status`, `url`, selected `headers`, and repeatable `text()` and `json()` methods. Only `accept` and `accept-language` request headers are accepted. URL credentials and redirects are rejected. A response body is limited to 64 KiB; HTTP error statuses are returned, while transport failures fail the check. Requests can reach services accessible to the Host, including local services, and may repeat. Do not put secrets in program text or use endpoints with side effects. Await every operation. The [interpreter decision](../../../../.agents/notes/implemented/architecture/2026-10-28-codemode-automation-interpreter.md) records the CodeMode trade-offs. See [CI](examples/wait-for-ci.js) and
 [event composition](examples/wait-for-event.js); an event example requires an
 installed source that publishes that fact.
 
-`ctx.exec({ command, args?, cwd? })` runs a local executable without shell interpolation in the Session workdir; `cwd` is relative to that directory. It returns `exitCode`, `signal`, `stdout` and `stderr`, including nonzero exits. Commands run with the local OS user's authority and can access files and the network. The Host supplies a limited environment (`PATH`, home/temp directories, and host proxy variables `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` in either case, which may carry proxy URL credentials, while excluding unrelated host or Agent credentials). Use only checks that are safe to repeat: interruption and Host restart may cause another execution, and a Host crash can leave a process running.
+`ctx.exec({ command, args?, cwd? })` runs a local executable without shell interpolation in the Session workdir; `cwd` is relative to that directory. It returns `exitCode`, `signal`, `stdout` and `stderr`, including nonzero exits. Commands run with the local OS user's authority and can access files and the network. The Host supplies a limited environment (`PATH`, home/temp directories, and host proxy variables `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` in either case, which may carry proxy URL credentials, while excluding unrelated host or Agent credentials). Use only checks that are safe to repeat: interruption and Host restart may cause another execution, and a Host crash can leave a process running. The [external-check decision](../../../../.agents/notes/implemented/architecture/2026-10-28-automation-external-checks.md) records why Host commands and requests are allowed, and which safeguards are not implemented.
 
 Each check has a 30-second deadline, at most 32 read, fetch or exec calls, four concurrent calls
 and a 128-KiB bound per operation. Cancellation interrupts the interpreter and
@@ -190,7 +192,7 @@ captured source evidence before submitting the same continuation. Cancel revokes
 A lost submission acknowledgement triggers reconciliation of the same turn, not
 another prompt. Automation queue admission publishes the control document frontier with its
 wake signal; reconciliation re-publishes the signal for an existing queued input after
-an interrupted handoff ([queue activation decision](../../../../.agents/notes/proposed/bug-fix/2026-11-02-automation-idle-queue.md)). `matched` means the condition finished; the nested `continuation`
+an interrupted handoff ([queue activation decision](../../../../.agents/notes/implemented/bug-fix/2026-11-02-automation-idle-queue.md)). `matched` means the condition finished; the nested `continuation`
 reports whether delivery is queued, running, blocked or settled. Cancel first
 revokes future admission, interrupts an active check and joins cleanup. If a result
 already created work, it cancels that exact input through its owner. Completed work
@@ -261,7 +263,7 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   and 20 seconds; the Host persists the work and applies the same admission checks.
   New Claude scheduled continuations identify the failed Turn and share Session
   admission with this policy. Unassociated unprepared old shortcuts are skipped;
-  prepared or dispatched legacy work retains its Schedule owner. The [overload design](../../../../.agents/notes/proposed/feature/2026-10-27-codex-overload-automation.md) and [unassociated reservation cleanup](../../../../.agents/notes/implemented/bug-fix/2026-10-30-discard-unassociated-quota-reservations.md) record recovery trade-offs. The Claude failure banner enables this Session policy rather than creating a Schedule; the [shortcut history](../../../../.agents/notes/implemented/feature/2026-10-30-restore-quota-continue-shortcut.md) records the earlier decision.
+  prepared or dispatched legacy work retains its Schedule owner. The [overload design](../../../../.agents/notes/implemented/feature/2026-10-27-codex-overload-automation.md) and [unassociated reservation cleanup](../../../../.agents/notes/implemented/bug-fix/2026-10-30-discard-unassociated-quota-reservations.md) record recovery trade-offs. The Claude failure banner enables this Session policy rather than creating a Schedule; the [shortcut history](../../../../.agents/notes/implemented/feature/2026-10-30-restore-quota-continue-shortcut.md) records the earlier decision.
 - **Merge archive:** enabling the policy checks whether the currently linked PR has
   already merged, using the stored provider observation rather than replaying past merge events. Whether the merge is found
   at enablement or observed later, archive waits for the entire Session group,
@@ -292,12 +294,14 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   `SessionMeta.autoDelivery` at transitions only, under a `Semaphore` that `configure`
   also holds, so a pass never republishes a status the user cleared. Only an open or
   draft current PR binds an enablement; a head with no reported check waits out
-  `DELIVERY_CI_REPORT_GRACE_MS` before it counts as having no CI, and uncommitted or
-  unpushed work stops with `workspace_unpushed`. Turning it off cancels a request that
+  `DELIVERY_CI_REPORT_GRACE_MS` before it counts as having no CI, and local workspace
+  dirty/unpushed flags never block delivery (they may reflect submodule updates or a
+  different checkout than the linked PR); legacy workspace-blocked merge requests still
+  wait for a post-block PR observation before dispatch. Turning it off cancels a request that
   has not reached the Session queue, since a disabled rule's receipt would stay
   `blocked` and keep the group from settling. The daemon never mutates GitHub;
-  the agent merges with `gh`. Encrypted workspaces refuse it because no PR poller runs
-  there.
+  the agent merges with `gh`. The session UI does not offer it in encrypted workspaces yet,
+  although the daemon accepts the setting there and its local PR poller supplies the observations.
 - **Idle compact:** context occupancy must reach the configured threshold. The same
   idle turn and its finished assistant boundary must still be current. The finalized
   observation freezes a versioned whitelist of model, mode, Role, memory, MCP and
@@ -340,6 +344,6 @@ existing rows in place with an initially due deadline.
 
 Existing recurring Schedules retain timezone, overlap, misfire and run-ledger
 semantics. They do not need another DSL or a replacement scheduler. The
-[decision note](../../../../.agents/notes/proposed/architecture/2026-10-25-session-automation-coordinator.md)
+[decision note](../../../../.agents/notes/implemented/architecture/2026-10-25-session-automation-coordinator.md)
 records alternatives and verification limits. Synthetic tests exercise local
 storage and execution boundaries without accessing provider accounts.

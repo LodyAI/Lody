@@ -114,17 +114,6 @@ impl From<MobileClientError> for PortError {
     }
 }
 
-/// Configuration record passed from native mobile shells when creating a client handle.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct MobileClientConfig {
-    pub server_id: String,
-    pub base_data_dir: String,
-    #[uniffi(default = None)]
-    pub initial_workspace_id: Option<String>,
-    #[uniffi(default = false)]
-    pub read_only_offline: bool,
-}
-
 /// Configuration record passed when opening a production-backed mobile client with
 /// local `RepoEngine` + `SqliteE2eeStore` + `LodyClientRuntime`.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

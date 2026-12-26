@@ -2,7 +2,8 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { I18nextProvider } from 'react-i18next';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { toastManager } from '../src/lib/toast';
 import {
   WorkspaceDataSettingContent,
   type WorkspaceBundleApi,
@@ -138,6 +139,40 @@ describe('workspace data settings', () => {
     await click('workspace-bundle-confirm');
     expect(byTestId('workspace-bundle-review')).toBeNull();
     expect(byTestId('workspace-bundle-import-result')?.textContent).toContain('3');
+  });
+
+  it('reports a refused import on the page, or as a toast once the page was left', async () => {
+    const reported = vi.spyOn(toastManager, 'add');
+    try {
+      let refuse!: () => void;
+      const api = () =>
+        fakeApi({
+          importWorkspace: () =>
+            new Promise((resolve) => {
+              refuse = () => resolve({ status: 'error', message: 'disk is full' });
+            }),
+        });
+      const start = async () => {
+        render(api());
+        await click('workspace-bundle-choose');
+        await click('workspace-bundle-confirm');
+      };
+      await start();
+      await act(async () => refuse());
+      expect(byTestId('workspace-bundle-error')?.textContent).toBe('disk is full');
+      expect(reported).not.toHaveBeenCalled();
+      act(() => root!.unmount());
+      host!.remove();
+
+      await start();
+      act(() => root!.unmount());
+      await act(async () => refuse());
+      expect(reported).toHaveBeenCalledWith(
+        expect.objectContaining({ description: 'disk is full' })
+      );
+    } finally {
+      reported.mockRestore();
+    }
   });
 
   it('keeps nothing when the person cancels the review', async () => {

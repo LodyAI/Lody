@@ -107,5 +107,5 @@ stories 与测试使用的都是合成 fixture。
 `packages/components/src/components/sharing/AGENTS.md` 现为 8185 字节，而门限是 8192 字节。
 它在本次改动之前就已越过 7000 字节的分流警告，下一位贡献者在新增规则前必须先把一个主题移出去。
 
-本文取代[读取页布局笔记](2026-09-09-session-share-dialog-and-reader-layout.zh.md)中描述的面板底部；
+本文取代[读取页布局笔记](../../archived/feature/2026-09-09-session-share-dialog-and-reader-layout.zh.md)中描述的面板底部；
 该笔记关于对话框的决策不变。

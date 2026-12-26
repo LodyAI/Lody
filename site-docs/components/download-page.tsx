@@ -5,6 +5,13 @@ import { localizeSitePath, SITE_LOCALE_META, type SiteLocale } from '@site/src/s
 
 import { ArrowRight, Download, ExternalLink, FlaskConical } from 'lucide-react';
 import { GOOGLE_PLAY_URL } from './landing-platform-download';
+import {
+  resolveStableDesktopDownloadUrl,
+  resolveStableLinuxX64AppImageAlias,
+  resolveStableLinuxX64DebAlias,
+  stableAndroidRelease,
+  stableDesktopRelease,
+} from '../lib/stable-downloads';
 import { PlatformIcon } from './platform-icon';
 import { useEffect, useMemo, useState } from 'react';
 
@@ -27,23 +34,6 @@ type Platform = {
   description: string;
   downloads: DownloadItem[];
 };
-
-type VersionMetadata = {
-  version?: string;
-  releaseDate?: string;
-  // Maps each stable "Lody-latest-*" filename to its version-pinned counterpart
-  // (e.g. "Lody-latest-arm64.dmg" -> "Lody-0.62.0-arm64.dmg").
-  downloads?: Record<string, string>;
-};
-
-type AndroidReleaseMetadata = {
-  downloadUrl?: string;
-  versionDownloadUrl?: string;
-};
-
-const DOWNLOAD_BASE = 'https://updates.lody.ai/production';
-const MOBILE_ANDROID_DOWNLOAD_BASE = 'https://updates.lody.ai/mobile/production';
-const MOBILE_ANDROID_FALLBACK_DOWNLOAD_URL = `${MOBILE_ANDROID_DOWNLOAD_BASE}/lody-android-latest.apk`;
 
 /** App Store product page — CN vs US storefront (main branch DownloadPage.vue). */
 const APP_STORE_HREF_EN = 'https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528';
@@ -91,7 +81,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: 'Browser',
     openApp: 'Open app',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · Native',
+    iosNativeLabel: 'TestFlight',
     nightly: {
       eyebrow: 'Early access',
       title: 'Lody Nightly',
@@ -119,7 +109,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: '浏览器',
     openApp: '打开应用',
     appStoreHref: APP_STORE_HREF_ZH,
-    iosNativeLabel: 'TestFlight · 原生版',
+    iosNativeLabel: 'TestFlight',
     nightly: {
       eyebrow: '早期预览版',
       title: 'Lody Nightly',
@@ -146,7 +136,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: '瀏覽器',
     openApp: '開啟應用程式',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · 原生版',
+    iosNativeLabel: 'TestFlight',
     nightly: {
       eyebrow: '搶先體驗版',
       title: 'Lody Nightly',
@@ -173,7 +163,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: 'ブラウザー',
     openApp: 'アプリを開く',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · ネイティブ版',
+    iosNativeLabel: 'TestFlight',
     nightly: {
       eyebrow: 'アーリーアクセス',
       title: 'Lody Nightly',
@@ -201,7 +191,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: '브라우저',
     openApp: '앱 열기',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · 네이티브 버전',
+    iosNativeLabel: 'TestFlight',
     nightly: {
       eyebrow: '얼리 액세스',
       title: 'Lody Nightly',
@@ -229,7 +219,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: 'Navegador',
     openApp: 'Abrir aplicación',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · Versión nativa',
+    iosNativeLabel: 'TestFlight',
     nightly: {
       eyebrow: 'Acceso anticipado',
       title: 'Lody Nightly',
@@ -257,7 +247,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: 'Navigateur',
     openApp: "Ouvrir l'application",
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · Version native',
+    iosNativeLabel: 'TestFlight',
     nightly: {
       eyebrow: 'Accès anticipé',
       title: 'Lody Nightly',
@@ -285,7 +275,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: 'Браузер',
     openApp: 'Открыть приложение',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · Нативная версия',
+    iosNativeLabel: 'TestFlight',
     nightly: {
       eyebrow: 'Ранний доступ',
       title: 'Lody Nightly',
@@ -304,43 +294,12 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
   },
 };
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
-function parseDownloadsMap(value: unknown): Record<string, string> {
-  if (!isObject(value)) return {};
-  const map: Record<string, string> = {};
-  for (const [key, mapped] of Object.entries(value)) {
-    if (typeof mapped === 'string' && mapped.length > 0) map[key] = mapped;
-  }
-  return map;
-}
-
-function parseVersionMetadata(value: unknown): VersionMetadata {
-  if (!isObject(value)) return {};
-  return {
-    version: typeof value.version === 'string' ? value.version : undefined,
-    releaseDate: typeof value.releaseDate === 'string' ? value.releaseDate : undefined,
-    downloads: parseDownloadsMap(value.downloads),
-  };
-}
-
-function parseAndroidReleaseMetadata(value: unknown): AndroidReleaseMetadata {
-  if (!isObject(value)) return {};
-  return {
-    downloadUrl: typeof value.downloadUrl === 'string' ? value.downloadUrl : undefined,
-    versionDownloadUrl:
-      typeof value.versionDownloadUrl === 'string' ? value.versionDownloadUrl : undefined,
-  };
-}
-
 // Prefer the version-pinned asset so the URL reflects the exact release; fall back to the
 // stable "latest" filename when the metadata hasn't loaded or lacks a mapping.
 function getDownloadUrl(item: DownloadItem, downloads: Record<string, string>) {
   if (item.href) return item.href;
   if (!item.file) return '#';
-  return `${DOWNLOAD_BASE}/${downloads[item.file] ?? item.file}`;
+  return resolveStableDesktopDownloadUrl(item.file, downloads);
 }
 
 function getItemKey(item: DownloadItem) {
@@ -368,66 +327,27 @@ function formatDate(value: string, locale: DownloadLocale) {
   }
 }
 
-// Reuse in-flight reads and recent results across route changes. A failed refresh
-// keeps the last usable version and retries on the next visit.
-function manifest<T>(url: string, parse: (value: unknown) => T, initial: T) {
-  let current = initial;
-  let updated = 0;
-  let pending: Promise<T> | undefined;
-  return {
-    read: () => current,
-    refresh() {
-      if (Date.now() - updated < 60_000) return Promise.resolve(current);
-      pending ??= fetch(url)
-        .then(async (response) => {
-          if (!response.ok) return current;
-          const next = parse(await response.json());
-          current = next;
-          updated = Date.now();
-          return current;
-        })
-        .catch(() => current)
-        .finally(() => {
-          pending = undefined;
-        });
-      return pending;
-    },
-  };
-}
-const desktopRelease = manifest<VersionMetadata>(
-  `${DOWNLOAD_BASE}/version.json`,
-  (value) => {
-    const data = parseVersionMetadata(value);
-    if (!data.version || !data.releaseDate) throw new Error('Missing release information');
-    return data;
-  },
-  parseVersionMetadata(import.meta.env.LODY_STABLE_RELEASE)
-);
-const androidRelease = manifest(
-  `${MOBILE_ANDROID_DOWNLOAD_BASE}/version.json`,
-  (value) => {
-    const data = parseAndroidReleaseMetadata(value);
-    return (
-      data.versionDownloadUrl?.trim() ||
-      data.downloadUrl?.trim() ||
-      MOBILE_ANDROID_FALLBACK_DOWNLOAD_URL
-    );
-  },
-  MOBILE_ANDROID_FALLBACK_DOWNLOAD_URL
-);
 const emptyDownloads: Record<string, string> = {};
 
 export function DownloadPage({ locale }: { locale: DownloadLocale }) {
   const t = copy[locale];
   const [{ version, releaseDate, downloads = emptyDownloads }, setDesktop] = useState(
-    desktopRelease.read
+    stableDesktopRelease.read
   );
   const [detected, setDetected] = useState<PlatformKey | ''>('');
-  const [androidDownloadUrl, setAndroidDownloadUrl] = useState(androidRelease.read);
+  const [androidDownloadUrl, setAndroidDownloadUrl] = useState(stableAndroidRelease.read);
   useEffect(() => {
+    let active = true;
     setDetected(detectPlatform(window.navigator.userAgent));
-    void desktopRelease.refresh().then(setDesktop);
-    void androidRelease.refresh().then(setAndroidDownloadUrl);
+    void stableDesktopRelease.refresh().then((next) => {
+      if (active) setDesktop(next);
+    });
+    void stableAndroidRelease.refresh().then((next) => {
+      if (active) setAndroidDownloadUrl(next);
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const platformGroups = useMemo<Platform[][]>(() => {
@@ -454,15 +374,11 @@ export function DownloadPage({ locale }: { locale: DownloadLocale }) {
         downloads: [
           {
             label: 'AppImage · x86-64',
-            file: downloads['Lody-latest-x64.AppImage']
-              ? 'Lody-latest-x64.AppImage'
-              : 'Lody-latest-x86_64.AppImage',
+            file: resolveStableLinuxX64AppImageAlias(downloads),
           },
           {
             label: 'Debian / Ubuntu · x86-64',
-            file: downloads['Lody-latest-x64.deb']
-              ? 'Lody-latest-x64.deb'
-              : 'Lody-latest-amd64.deb',
+            file: resolveStableLinuxX64DebAlias(downloads),
           },
           ...[
             { label: 'AppImage · ARM64', file: 'Lody-latest-arm64.AppImage' },

@@ -1,7 +1,12 @@
 import { useCallback } from 'react';
 import { useAtomValue, useStore } from 'jotai';
 import type { SessionId } from '@lody/shared';
-import { chatLandingDraftSessionIdAtomFamily } from '@/atoms/chat-landing-draft';
+import {
+  chatLandingDraftSessionIdAtomFamily,
+  chatLandingPendingImagesAtomFamily,
+  chatLandingPendingFilesAtomFamily,
+  privateDraftAtomFamily,
+} from '@/atoms/chat-landing-draft';
 
 function createDraftSessionId(): SessionId {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -33,5 +38,22 @@ export function useChatLandingDraftSession(draftKey: string) {
     store.set(sessionIdAtom, null);
   }, [sessionIdAtom, store]);
 
-  return { sessionId, ensureSessionId, resetSessionId };
+  // Never rebind an attachment that was uploaded while key setup was in flight.
+  const reserveSessionId = useCallback(
+    (id: SessionId, machine: string, expected: SessionId | null = null) => {
+      if (
+        !id.startsWith('ps1_') ||
+        store.get(sessionIdAtom) !== expected ||
+        !store.get(privateDraftAtomFamily(draftKey)) ||
+        store.get(chatLandingPendingImagesAtomFamily(draftKey)).length ||
+        store.get(chatLandingPendingFilesAtomFamily(draftKey)).length
+      )
+        return false;
+      store.set(privateDraftAtomFamily(draftKey), machine);
+      store.set(sessionIdAtom, id);
+      return true;
+    },
+    [store, sessionIdAtom, draftKey]
+  );
+  return { sessionId, ensureSessionId, resetSessionId, reserveSessionId };
 }

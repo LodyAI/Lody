@@ -2,10 +2,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { deriveRepoIdFromLocalProjectPath } from '@lody/shared/node/worktree-paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   encodeProjectPreparationProgress,
+  SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
   type ACPSessionId,
   type AgentConfigId,
   type AgentConfigMeta,
@@ -110,7 +123,7 @@ describe('SessionManager agent archive (#1537)', () => {
       workspace,
       { cloudPort: createTestCloudPort(), syncAgentSessionArchive: sync }
     );
-    return { manager, meta, provider, cleaned: () => clean };
+    return { manager, meta, provider, workspace, cleaned: () => clean };
   }
 
   it('does not archive the parent native session when archiving an unmaterialized deferred fork', async () => {
@@ -377,6 +390,186 @@ describe('SessionManager agent archive (#1537)', () => {
       ).resolves.toBeUndefined();
     }
   );
+
+  it('bounds concurrent native archive syncs, prioritizes restores, and aborts queued jobs on shutdown', async () => {
+    const metas = new Map<SessionId, SessionMeta>();
+    const makeMeta = (id: SessionId, isArchived: boolean): SessionMeta => ({
+      id,
+      machineId: 'machine-1' as MachineId,
+      userId: 'user-1',
+      agentConfigId: 'codex-provider' as AgentConfigId,
+      acpSessionId: `native-${id}` as ACPSessionId,
+      isArchived,
+      createdAt: '2026-07-21T00:00:00.000Z',
+    });
+    for (let i = 0; i < 8; i++) {
+      const id = `bulk-${i}` as SessionId;
+      metas.set(id, makeMeta(id, true));
+    }
+    const restoreId = 'restore-priority' as SessionId;
+    metas.set(restoreId, makeMeta(restoreId, false));
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const startedOrder: string[] = [];
+    const gates = new Map<string, ReturnType<typeof deferred<void>>>();
+
+    const state = fixture(async (input) => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      startedOrder.push(`${input.archived ? 'archive' : 'restore'}:${input.nativeSessionId}`);
+      const gate = deferred<void>();
+      gates.set(input.nativeSessionId, gate);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          if (input.signal?.aborted) {
+            reject(input.signal.reason ?? new Error('aborted'));
+            return;
+          }
+          const onAbort = () => reject(input.signal?.reason ?? new Error('aborted'));
+          input.signal?.addEventListener('abort', onAbort, { once: true });
+          void gate.promise.then(() => {
+            input.signal?.removeEventListener('abort', onAbort);
+            resolve();
+          });
+        });
+        return 'native';
+      } finally {
+        inFlight -= 1;
+      }
+    });
+
+    const restoreRead = deferred<void>();
+    vi.spyOn(state.workspace.repo, 'getDocMeta').mockImplementation(async (roomId) => {
+      const id = roomId.replace(/^session-/, '') as SessionId;
+      if (id === restoreId) restoreRead.resolve();
+      const meta = metas.get(id);
+      return meta ? { meta, deleted: false } : undefined;
+    });
+
+    // Launch 6 bulk archives simultaneously: only 4 should enter syncAgentSessionArchive.
+    const archives = Array.from({ length: 6 }, (_, i) =>
+      state.manager.archiveSession(`bulk-${i}` as SessionId)
+    );
+    await vi.waitFor(() => {
+      expect(startedOrder).toHaveLength(4);
+    });
+    expect(peakInFlight).toBe(4);
+
+    // Queue a restore behind the 2 waiting bulk archives; wait until it has entered the queue.
+    const restore = state.manager.syncNativeSessionArchive(restoreId, false);
+    await restoreRead.promise;
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    gates.get('native-bulk-0')!.resolve();
+    await vi.waitFor(() => {
+      expect(startedOrder).toHaveLength(5);
+    });
+    expect(startedOrder[4]).toBe(`restore:native-${restoreId}`);
+    expect(peakInFlight).toBe(4);
+
+    // Release the remaining active syncs, and verify shutdown aborts queued archives without starting them.
+    gates.get(`native-${restoreId}`)!.resolve();
+    await restore;
+    // Queue 2 more archives, then trigger shutdown while slots are full.
+    const extraArchives = [
+      state.manager.archiveSession('bulk-6' as SessionId),
+      state.manager.archiveSession('bulk-7' as SessionId),
+    ];
+    await state.manager.cleanUp({ keepWorkspaceDocumentOpen: true });
+    await Promise.all([...archives, ...extraArchives]);
+    // Queued bulk-6 and bulk-7 were aborted before ever spawning a native sync.
+    expect(startedOrder).not.toContain('archive:native-bulk-6');
+    expect(startedOrder).not.toContain('archive:native-bulk-7');
+  });
+
+  it('supersedes a queued archive for the same session when a restore arrives via observeArchiveChange', async () => {
+    const metas = new Map<SessionId, SessionMeta>();
+    for (let i = 0; i < 7; i++) {
+      const id = `same-${i}` as SessionId;
+      metas.set(id, {
+        id,
+        machineId: 'machine-1' as MachineId,
+        userId: 'user-1',
+        agentConfigId: 'codex-provider' as AgentConfigId,
+        acpSessionId: `native-${id}` as ACPSessionId,
+        isArchived: true,
+        createdAt: '2026-07-21T00:00:00.000Z',
+      });
+    }
+
+    const startedOrder: string[] = [];
+    const gates = new Map<string, ReturnType<typeof deferred<void>>>();
+
+    const state = fixture(async (input) => {
+      const key = `${input.archived ? 'archive' : 'restore'}:${input.nativeSessionId}`;
+      startedOrder.push(key);
+      const gate = deferred<void>();
+      gates.set(key, gate);
+      await new Promise<void>((resolve, reject) => {
+        if (input.signal?.aborted) {
+          reject(input.signal.reason ?? new Error('aborted'));
+          return;
+        }
+        const onAbort = () => reject(input.signal?.reason ?? new Error('aborted'));
+        input.signal?.addEventListener('abort', onAbort, { once: true });
+        void gate.promise.then(() => {
+          input.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        });
+      });
+      return 'native';
+    });
+
+    let restoreMetaReads = 0;
+    const restoreEnteringSync = deferred<void>();
+    vi.spyOn(state.workspace.repo, 'getDocMeta').mockImplementation(async (roomId) => {
+      const id = roomId.replace(/^session-/, '') as SessionId;
+      const meta = metas.get(id);
+      if (id === 'same-6' && meta && !meta.isArchived) {
+        restoreMetaReads += 1;
+        // 1st read: cleanArchivedSessionDoc; 2nd read: applyNativeSessionArchive(same-6, false).
+        if (restoreMetaReads >= 2) restoreEnteringSync.resolve();
+      }
+      return meta ? { meta, deleted: false } : undefined;
+    });
+
+    const reconcile = (id: SessionId) => async () => {
+      const meta = metas.get(id);
+      if (!meta) return;
+      if (meta.isArchived) await state.manager.archiveSession(id);
+      else await state.manager.syncNativeSessionArchive(id, false);
+    };
+
+    // Enqueue 7 archives via observeArchiveChange: 0..3 start, 4..6 queue.
+    const observations = Array.from({ length: 7 }, (_, i) => {
+      const id = `same-${i}` as SessionId;
+      return state.manager.observeArchiveChange(id, reconcile(id));
+    });
+    await vi.waitFor(() => {
+      expect(startedOrder).toHaveLength(4);
+    });
+
+    // Immediately restore same-6 while its archive is still queued at the back.
+    const targetId = 'same-6' as SessionId;
+    metas.get(targetId)!.isArchived = false;
+    const restoreObservation = state.manager.observeArchiveChange(targetId, reconcile(targetId));
+    await restoreEnteringSync.promise;
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+
+    // Free one slot: restore of same-6 must jump ahead of same-4 and same-5,
+    // and same-6's superseded archive must never spawn.
+    gates.get('archive:native-same-0')!.resolve();
+    await vi.waitFor(() => {
+      expect(startedOrder).toHaveLength(5);
+    });
+    expect(startedOrder[4]).toBe('restore:native-same-6');
+    expect(startedOrder).not.toContain('archive:native-same-6');
+
+    gates.get('restore:native-same-6')!.resolve();
+    await restoreObservation;
+    await state.manager.cleanUp({ keepWorkspaceDocumentOpen: true });
+    await Promise.allSettled(observations);
+  });
 });
 
 type FakeSessionDoc = {
@@ -439,7 +632,7 @@ const createLocalRepo = (rootDir: string): string => {
     '-m',
     'init',
   ]);
-  return sourceDir;
+  return realpathSync.native(sourceDir);
 };
 
 const createSessionConfig = (
@@ -632,6 +825,123 @@ describe('SessionManager ACP project identity', () => {
       });
     }
   );
+});
+
+describe('SessionManager resume with unavailable project directories', () => {
+  let tempHome: string;
+
+  beforeEach(() => {
+    tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-resume-acp-'));
+    useTestDataDirectory(tempHome);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(tempHome, { recursive: true, force: true });
+  });
+
+  const buildCallbacks = (manager: SessionManager, config: SessionConfig, workdir: string) =>
+    (
+      manager as unknown as {
+        buildCreateAgentConfig(
+          session: Session,
+          config: SessionConfig,
+          launch: { command: string; args: string[] }
+        ): import('./session-manager').CreateAgentConfig;
+      }
+    ).buildCreateAgentConfig(new Session(config, createLogger(), workdir), config, {
+      command: 'agent',
+      args: [],
+    });
+
+  it('omits the project identity of a resumed local project whose folder moved', async () => {
+    const manager = new SessionManager(
+      createLogger(),
+      'test-token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const localProjectId = 'local-project' as LocalProjectId;
+    vi.spyOn(manager, 'resolveLocalProjectRootPath').mockResolvedValue(
+      path.join(tempHome, 'moved-away')
+    );
+    const config = createSessionConfig({
+      sessionId: 'resume-identity' as SessionId,
+      project: { kind: 'local', localProjectId, useWorktree: true },
+      resume: true,
+    });
+
+    expect(await buildCallbacks(manager, config, tempHome).resolveWorktreeProject?.()).toBe(
+      undefined
+    );
+  });
+
+  it('continues without a Project group directory member that moved away', async () => {
+    const projectRun = {
+      id: '12345678-1234-4234-8234-123456789012' as never,
+      name: 'Group',
+      root: 'project-group-12345678-1234-4234-8234-123456789012',
+      members: {
+        ['web' as keyof NonNullable<SessionConfig['projectRun']>['members']]: {
+          o: 0,
+          src: { kind: 'github' as const, repoFullName: 'example/web' },
+          placement: { kind: 'root' as const, dir: 'web' },
+          path: 'web',
+          base: 'main',
+        },
+        ['notes' as keyof NonNullable<SessionConfig['projectRun']>['members']]: {
+          o: 1,
+          access: 'additional' as const,
+          src: {
+            kind: 'local' as const,
+            machineId: 'machine-1' as MachineId,
+            localProjectId: 'notes' as LocalProjectId,
+          },
+          placement: { kind: 'root' as const, dir: 'notes' },
+          path: 'notes',
+          base: 'HEAD',
+        },
+      },
+    } satisfies NonNullable<SessionConfig['projectRun']>;
+    const workspaceDocument = createWorkspaceDocument(new Map());
+    vi.spyOn(workspaceDocument, 'getOrCreateSessionDoc').mockResolvedValue({
+      getMetaState: async () => ({ projectRun }),
+      setProjectRun: async () => {},
+    } as never);
+    const manager = new SessionManager(
+      createLogger(),
+      'test-token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      workspaceDocument,
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    vi.spyOn(manager, 'resolveLocalProjectRootPath').mockResolvedValue(
+      path.join(tempHome, 'notes-moved-away')
+    );
+    const warnings: Array<{ message: string; source?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+    const config = (resume: boolean) =>
+      createSessionConfig({ sessionId: 'resume-directories' as SessionId, projectRun, resume });
+
+    await expect(
+      buildCallbacks(manager, config(false), tempHome).resolveAdditionalDirectories?.(true)
+    ).rejects.toThrow();
+    expect(
+      await buildCallbacks(manager, config(true), tempHome).resolveAdditionalDirectories?.(true)
+    ).toEqual([]);
+    expect(warnings).toEqual([
+      expect.objectContaining({ source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE }),
+    ]);
+  });
 });
 
 describe('SessionManager Codex provider binding', () => {
@@ -1383,6 +1693,365 @@ describe('SessionManager worktree setup', () => {
     expect(warnings).toHaveLength(1);
     expect(runGit(workdir, ['symbolic-ref', '--short', 'HEAD'])).toBe('user/switched-worktree');
     expect(runGit(workdir, ['status', '--porcelain'])).toContain('?? dirty.txt');
+  });
+
+  it('resumes in the last workdir with a warning when its repository can no longer be prepared', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const sessionId = 'resume-degraded-session' as SessionId;
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map<SessionId, FakeSessionDoc>()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const config = createSessionConfig({
+      sessionId,
+      branch: 'main',
+      workdir: sourceDir,
+      project: {
+        kind: 'local',
+        localProjectId: 'local-project-1' as LocalProjectId,
+        branch: 'main',
+        useWorktree: true,
+      },
+    });
+    const workdir = (await createSessionInner(manager, config)).getWorkdir();
+    writeFileSync(path.join(workdir, 'work.txt'), 'keep me\n', 'utf8');
+    // The user moved the project away: its Git storage is gone, the worktree files remain.
+    renameSync(sourceDir, `${sourceDir}-moved`);
+    const warnings: Array<{ message: string; source?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+
+    const resumed = await createSessionInner(manager, { ...config, resume: true });
+
+    expect(resumed.getWorkdir()).toBe(workdir);
+    expect(readFileSync(path.join(workdir, 'work.txt'), 'utf8')).toBe('keep me\n');
+    expect(warnings).toEqual([
+      expect.objectContaining({ source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE }),
+    ]);
+    expect(warnings[0]!.message).not.toBe('');
+
+    // A fresh start of the same broken project still fails instead of degrading.
+    await expect(
+      createSessionInner(manager, { ...config, sessionId: 'fresh-broken' as SessionId })
+    ).rejects.toThrow();
+  });
+
+  it('restores a reclaimed worktree for every kind of start, or fails instead of running elsewhere', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    writeFileSync(path.join(sourceDir, '.git', 'info', 'exclude'), '.env\n');
+    const sessionId = 'reclaimed-session' as SessionId;
+    const project = {
+      kind: 'local',
+      localProjectId: 'local-project-1' as LocalProjectId,
+      branch: 'main',
+      useWorktree: true,
+    } as const;
+    const rootDoc = createSessionDoc({
+      id: sessionId,
+      machineId: 'machine-1' as MachineId,
+      userId: 'user-1',
+      createdAt: '2026-06-20T00:00:00.000Z',
+      cliType: 'builtin',
+      agentType: 'codex',
+      project,
+      baseBranch: 'refs/heads/main',
+      isWorktree: true,
+    });
+    const createManager = () => {
+      const manager = new SessionManager(
+        createLogger(),
+        'token',
+        'machine-1' as MachineId,
+        'workspace-1' as WorkspaceId,
+        createWorkspaceDocument(new Map([[sessionId, rootDoc]])),
+        {
+          sessionSandboxFactory: async () => createNoopSessionSandbox(),
+          cloudPort: createTestCloudPort(),
+        }
+      );
+      vi.spyOn(manager, 'resolveLocalProjectRootPath').mockResolvedValue(sourceDir);
+      return manager;
+    };
+    const config = createSessionConfig({ sessionId, branch: 'main', workdir: sourceDir, project });
+    await createSessionInner(createManager(), config);
+    const worktrees = getWorktreeManager({
+      repoId: deriveRepoIdFromLocalProjectPath(sourceDir),
+      source: { kind: 'local-shared', originalRootPath: sourceDir },
+      logger: createLogger(),
+    });
+    const worktreePath = worktrees.getWorktreeHostPath(sessionId);
+    const env = path.join(worktreePath, '.env');
+    writeFileSync(env, 'mine');
+
+    // Edit & Resend starts without a project directory; a child Tab names only its root.
+    const starts: Partial<SessionConfig>[] = [
+      { resume: true },
+      { resume: true, workdir: undefined },
+      { sessionId: 'reclaimed-child' as SessionId, parentSessionId: sessionId },
+    ];
+    for (const start of starts) {
+      const outcome = await worktrees.reclaimDormantWorktree(sessionId, {
+        prepareRemoval: async () => {},
+        recordBranch: async (branchName) => rootDoc.setBranchName(branchName),
+        isStillDormant: async () => true,
+        isInUse: () => false,
+      });
+      expect(outcome.kind).toBe('reclaimed');
+
+      renameSync(sourceDir, `${sourceDir}-moved`);
+      await expect(createSessionInner(createManager(), { ...config, ...start })).rejects.toThrow();
+      renameSync(`${sourceDir}-moved`, sourceDir);
+
+      vi.mocked(runWorktreeSetup).mockImplementationOnce(async () => writeFileSync(env, 'example'));
+      const session = await createSessionInner(createManager(), { ...config, ...start });
+      expect(session.getWorkdir()).toBe(worktreePath);
+      expect(readFileSync(env, 'utf8')).toBe('mine');
+    }
+  });
+
+  it('never degrades a worktree resume into the original project directory', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const sessionId = 'resume-worktree-gone' as SessionId;
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map<SessionId, FakeSessionDoc>()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const warnings: Array<{ message: string; source?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+
+    // Archived: the worktree and its session branch are gone, the user's checkout remains.
+    const resumed = await createSessionInner(
+      manager,
+      createSessionConfig({
+        sessionId,
+        branch: 'main',
+        restoreBranchName: 'session/archived-and-gone',
+        workdir: sourceDir,
+        resume: true,
+        project: {
+          kind: 'local',
+          localProjectId: 'local-project-1' as LocalProjectId,
+          branch: 'main',
+          useWorktree: true,
+        },
+      })
+    );
+
+    expect(warnings).toEqual([
+      expect.objectContaining({ source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE }),
+    ]);
+    expect(resumed.getWorkdir()).toBe(getDefaultSessionWorkdir(sessionId));
+  });
+
+  it('resumes a direct folder conversation with a warning after the folder moved', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const sessionId = 'resume-direct-moved' as SessionId;
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map<SessionId, FakeSessionDoc>()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const config = createSessionConfig({
+      sessionId,
+      workdir: sourceDir,
+      project: { kind: 'local', localProjectId: 'local-project-1' as LocalProjectId },
+    });
+    expect((await createSessionInner(manager, config)).getWorkdir()).toBe(sourceDir);
+    renameSync(sourceDir, `${sourceDir}-moved`);
+    const warnings: Array<{ message: string; source?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+
+    const resumed = await createSessionInner(manager, { ...config, resume: true });
+
+    expect(warnings).toEqual([
+      expect.objectContaining({ source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE }),
+    ]);
+    expect(resumed.getWorkdir()).toBe(getDefaultSessionWorkdir(sessionId));
+  });
+
+  it('resumes with a warning when its local project is no longer registered', async () => {
+    const sessionId = 'resume-unregistered' as SessionId;
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map<SessionId, FakeSessionDoc>()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const warnings: Array<{ message: string; source?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+
+    // The execution service found no registration, so no project directory is given.
+    const resumed = await createSessionInner(
+      manager,
+      createSessionConfig({
+        sessionId,
+        resume: true,
+        project: { kind: 'local', localProjectId: 'removed-project' as LocalProjectId },
+      })
+    );
+
+    expect(warnings).toEqual([
+      {
+        source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
+        message: 'Local project not found in workspace: removed-project',
+      },
+    ]);
+    expect(resumed.getWorkdir()).toBe(getDefaultSessionWorkdir(sessionId));
+  });
+
+  it.each([
+    ['its own Project group directory', false],
+    ['the default directory when that directory escapes storage', true],
+  ])('resumes a Project group whose local member is gone in %s', async (_label, escaped) => {
+    const sessionId = 'resume-group-member-gone' as SessionId;
+    const projectRun = {
+      id: '12345678-1234-4234-8234-123456789012' as never,
+      name: 'Group',
+      root: 'project-group-12345678-1234-4234-8234-123456789012',
+      members: {
+        ['docs' as keyof NonNullable<SessionConfig['projectRun']>['members']]: {
+          o: 0,
+          src: {
+            kind: 'local' as const,
+            machineId: 'machine-1' as MachineId,
+            localProjectId: 'docs' as LocalProjectId,
+          },
+          placement: { kind: 'root' as const, dir: 'docs' },
+          path: 'docs',
+          base: 'HEAD',
+          branch: 'session/resume-g',
+        },
+        ['web' as keyof NonNullable<SessionConfig['projectRun']>['members']]: {
+          o: 1,
+          src: {
+            kind: 'local' as const,
+            machineId: 'machine-1' as MachineId,
+            localProjectId: 'web' as LocalProjectId,
+          },
+          placement: { kind: 'root' as const, dir: 'web' },
+          path: 'web',
+          base: 'HEAD',
+          branch: 'session/resume-g',
+        },
+      },
+    } satisfies NonNullable<SessionConfig['projectRun']>;
+    const groupWorkdir = path.join(
+      getLodyDataDir(),
+      'repos',
+      projectRun.root,
+      'worktrees',
+      sessionId
+    );
+    if (escaped) {
+      const outside = path.join(tempHome, 'outside');
+      mkdirSync(outside, { recursive: true });
+      mkdirSync(path.dirname(groupWorkdir), { recursive: true });
+      symlinkSync(outside, groupWorkdir);
+    } else mkdirSync(groupWorkdir, { recursive: true });
+    const workspaceDocument = createWorkspaceDocument(new Map());
+    vi.spyOn(workspaceDocument, 'getOrCreateSessionDoc').mockResolvedValue({
+      getMetaState: async () => ({ projectRun }),
+      setProjectRun: async () => {},
+    } as never);
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      workspaceDocument,
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    // The member's local project was removed from this machine.
+    vi.spyOn(manager, 'resolveLocalProjectRootPath').mockResolvedValue(null);
+    const warnings: Array<{ message: string; source?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+    const prepareCredentials = (config: SessionConfig) =>
+      (
+        manager as unknown as {
+          prepareGitHubRepoSessionConfig(
+            config: SessionConfig
+          ): Promise<import('./session-credentials').SessionCredentials>;
+        }
+      ).prepareGitHubRepoSessionConfig(config);
+    // Credential preparation resolves the same members; only a fresh start fails on them.
+    await expect(
+      prepareCredentials(createSessionConfig({ sessionId, projectRun }))
+    ).rejects.toThrow('Project group member is unavailable');
+    const config = createSessionConfig({ sessionId, projectRun, resume: true });
+    const credentials = await prepareCredentials(config);
+
+    const resumed = await createSessionInner(manager, config);
+    await credentials.release();
+
+    expect(warnings).toEqual([
+      expect.objectContaining({ source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE }),
+    ]);
+    expect(resumed.getWorkdir()).toBe(
+      escaped ? getDefaultSessionWorkdir(sessionId) : realpathSync(groupWorkdir)
+    );
+  });
+
+  it('still refuses a resume whose execution inputs are not authorized', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map<SessionId, FakeSessionDoc>()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const denied = new Error('project access denied');
+    const warnings: unknown[] = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+    const config = createSessionConfig({
+      sessionId: 'resume-denied-session' as SessionId,
+      parentSessionId: 'resume-denied-parent' as SessionId,
+      workdir: sourceDir,
+      resume: true,
+      project: {
+        kind: 'local',
+        localProjectId: 'local-project-1' as LocalProjectId,
+        branch: 'main',
+        useWorktree: true,
+      },
+    });
+    config.authorizeExecutionInputs = async () => {
+      throw denied;
+    };
+
+    await expect(createSessionInner(manager, config)).rejects.toBe(denied);
+    expect(warnings).toEqual([]);
   });
 });
 

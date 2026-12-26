@@ -38,5 +38,5 @@ For mutable machine settings (`useSorbetHostSettingsQuery` in `packages/componen
 
 - [Harness reachability and optimistic mutation tests](../../../../packages/components/tests/harness-sorbet-reachability.test.tsx) cover frame-0 optimistic Host settings updates, FIFO rapid-click serialization without flicker or store RPC storms, failed-write rollback with targeted single-RPC revalidation, multi-machine cache isolation, stale-while-revalidate remounts, and read-only Flock mirror isolation.
 - [Harness surface tests](../../../../packages/components/tests/harness-surface.test.tsx) cover frame-0 optimistic Autonomy selection and refusal rollback alongside Models, Providers, and Permissions behavior.
-- [Harness store tests](../../../../packages/components/tests/harness-store.test.ts) cover pure local preference persistence, `reconcileProfileModels`, and `applySorbetHostSettingsPatch` merge/clear semantics.
+- [Harness store tests](../../../../packages/components/tests/harness-store.test.ts) cover pure local preference persistence and `applySorbetHostSettingsPatch` merge/clear semantics.
 - Live multi-window Electron E2EE latency and follow-up migrations outside `harness/` are not exercised by these unit suites.

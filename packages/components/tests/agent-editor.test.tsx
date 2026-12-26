@@ -27,6 +27,7 @@ import type { AgentConfigDialogMode } from '../src/components/settings/agent-con
 import { useAgentEditor } from '../src/components/settings/use-agent-editor';
 import { useAgentPermissionDefault } from '../src/hooks/use-agent-permission-default';
 import { initI18n } from '../src/i18n';
+import { toastManager } from '../src/lib/toast';
 
 const SECRET = 'SYNTHETIC_AGENT_KEY';
 const machineId = 'machine-1' as MachineId;
@@ -145,14 +146,21 @@ it('shows what an old Agent runs before its owner keeps it, and asks for new key
   expect(document.querySelector('[data-testid="machine-agent-review"]')).toBeNull();
 });
 
-it('stays open and says why when the decision was not stored', async () => {
+it('closes at once and offers the same decision again when it was not stored', async () => {
   reviewOutcome = { ok: false, code: 'unavailable', error: 'timeout' };
   await render({ ...displayed, needsReview: true });
   await press('Open');
+  const addToast = vi.spyOn(toastManager, 'add');
   await press('Remove');
-  expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-    'The machine did not answer'
-  );
+  expect(document.querySelector('[data-testid="machine-agent-review"]')).toBeNull();
+  const failure = addToast.mock.lastCall?.[0];
+  addToast.mockRestore();
+  expect(failure?.description).toContain('The machine did not answer');
+  reviewOutcome = { ok: true, id: held.id };
+  await act(async () => failure?.actionProps?.onClick?.({} as never));
+  const decisions = operations.filter((operation) => operation.action === 'review');
+  expect(decisions).toHaveLength(2);
+  expect(decisions[1]).toMatchObject({ id: held.id, expectedRevision: 7, decision: 'remove' });
 });
 
 it("does not ask another member's machine to change a default permission", async () => {

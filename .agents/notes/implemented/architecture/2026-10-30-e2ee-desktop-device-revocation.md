@@ -22,7 +22,7 @@ unaffected, and the user can pair the device again.
 - **Classification.** Only the exact code becomes `E2eeDeviceRevokedError`. It still
   extends `BackendError` with reason `unauthorized`, so every other caller keeps its
   previous behavior. The rejected alternative in
-  [member controls and local removal](../../proposed/architecture/2026-10-28-e2ee-member-controls-and-local-removal.md)
+  [member controls and local removal](2026-10-28-e2ee-member-controls-and-local-removal.md)
   still holds: a generic unauthorized response, an unclassified message, a network
   failure or an account problem never authorizes deletion.
 - **Same receipt, same cleanup.** Every IPC site that handled member removal now

@@ -33,7 +33,10 @@ use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use zeroize::Zeroizing;
@@ -126,11 +129,22 @@ fn remote_error(code: Option<&str>) -> PortError {
         "invalid_params" | "invalid_request" => PortErrorKind::InvalidInput,
         "not_found" => PortErrorKind::NotFound,
         "unsupported_method" | "method_not_found" => PortErrorKind::CapabilityUnavailable,
-        "timeout" | "rpc_timeout" => PortErrorKind::Timeout,
+        "timeout" | "rpc_timeout" | "rpc_pre_send_timeout" => PortErrorKind::Timeout,
         "conflict" => PortErrorKind::Conflict,
         _ => PortErrorKind::Unavailable,
     };
     PortError::new(kind, code)
+}
+
+fn map_post_send_transport_err(err: PortError) -> PortError {
+    if matches!(
+        err.kind,
+        PortErrorKind::Timeout | PortErrorKind::Unavailable
+    ) {
+        remote_error(Some("rpc_timeout"))
+    } else {
+        err
+    }
 }
 
 struct Call<'a> {
@@ -192,7 +206,7 @@ fn encode_envelope(envelope: &Value, v3: bool) -> PortResult<Vec<u8>> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum ResponseBatchItem {
+pub(crate) enum ResponseBatchItem {
     Record(Value),
     BadMatchingV3,
 }
@@ -288,7 +302,10 @@ impl<'de> serde::de::Visitor<'de> for DefensiveObjectBatch {
     }
 }
 
-fn response_batch(bytes: &[u8], v3_id: Option<&str>) -> PortResult<Vec<ResponseBatchItem>> {
+pub(crate) fn response_batch(
+    bytes: &[u8],
+    v3_id: Option<&str>,
+) -> PortResult<Vec<ResponseBatchItem>> {
     use serde::Deserializer;
     if bytes.is_empty() {
         return Ok(Vec::new());
@@ -343,6 +360,7 @@ impl StreamsRemoteMachineRpc {
         &self,
         call: Call<'_>,
         encrypted_only: bool,
+        append_started: &AtomicBool,
     ) -> PortResult<RemoteFeatureRpcReply> {
         let engine = self.engine.upgrade().ok_or_else(rejected)?;
         let ws = call.ws;
@@ -350,7 +368,7 @@ impl StreamsRemoteMachineRpc {
         let (grant, bucket) = match &mode {
             WorkspaceSecurityMode::Plaintext if !encrypted_only => (
                 engine
-                    .control_backend
+                    .control_backend()
                     .streams_tokens()
                     .mint_streams_sync_token(ws)
                     .await?,
@@ -427,11 +445,19 @@ impl StreamsRemoteMachineRpc {
             if let Some(c) = &crypto {
                 c.recheck(&engine, ws).await?;
             }
-            self.http.append(&req, token, frame).await?;
+            append_started.store(true, Ordering::Release);
+            self.http
+                .append(&req, token, frame)
+                .await
+                .map_err(map_post_send_transport_err)?;
         }
         let mut skipped_bad_frames: usize = 0;
         loop {
-            let (next, batch) = self.http.read(&res, token, &offset).await?;
+            let (next, batch) = self
+                .http
+                .read(&res, token, &offset)
+                .await
+                .map_err(map_post_send_transport_err)?;
             if engine.workspace_security_mode(ws) != mode {
                 return Err(rejected());
             }
@@ -572,9 +598,95 @@ impl RemoteMachineRpcPort for StreamsRemoteMachineRpc {
         // An ordinary Streams v3 call needs a verified grant and proof signer. A
         // missing intent or a stale capability hint cannot authorize that lane.
         let encrypted_only = intent.is_some() || is_code_collab_v3_e2ee_method(method);
-        tokio::time::timeout(timeout, Box::pin(self.send(call, encrypted_only)))
-            .await
-            .map_err(|_| remote_error(Some("rpc_timeout")))?
+        let append_started = AtomicBool::new(false);
+        match tokio::time::timeout(
+            timeout,
+            Box::pin(self.send(call, encrypted_only, &append_started)),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(err)) => {
+                if !append_started.load(Ordering::Acquire) {
+                    match err.kind {
+                        PortErrorKind::Timeout => Err(remote_error(Some("rpc_pre_send_timeout"))),
+                        PortErrorKind::Unavailable => {
+                            if let Some(engine) = self.engine.upgrade() {
+                                match engine.workspace_security_mode(ws) {
+                                    WorkspaceSecurityMode::Unknown => {
+                                        return Err(PortError::new(
+                                            PortErrorKind::Forbidden,
+                                            "e2ee_workspace_locked",
+                                        ));
+                                    }
+                                    WorkspaceSecurityMode::Encrypted { .. } => {
+                                        match crate::rpc::roost_access::resolve_e2ee_custody_state(
+                                            engine.as_ref(),
+                                            ws,
+                                        )
+                                        .await
+                                        {
+                                            crate::rpc::roost_access::CustodyVerdict::Terminal {
+                                                reason,
+                                                ..
+                                            } => {
+                                                return Err(PortError::new(
+                                                    PortErrorKind::Forbidden,
+                                                    reason,
+                                                ));
+                                            }
+                                            crate::rpc::roost_access::CustodyVerdict::Active(
+                                                crate::e2ee::E2eeStateV2::AwaitingKeys { .. },
+                                            ) => {
+                                                return Err(PortError::new(
+                                                    PortErrorKind::Forbidden,
+                                                    "e2ee_workspace_locked",
+                                                ));
+                                            }
+                                            crate::rpc::roost_access::CustodyVerdict::Active(
+                                                crate::e2ee::E2eeStateV2::SealingHeld { .. }
+                                                | crate::e2ee::E2eeStateV2::Unlocked {
+                                                    can_seal_writes: false,
+                                                    ..
+                                                },
+                                            ) if !method_allows_guest_read(method) => {
+                                                return Err(PortError::new(
+                                                    PortErrorKind::Forbidden,
+                                                    "e2ee_sealing_held",
+                                                ));
+                                            }
+                                            crate::rpc::roost_access::CustodyVerdict::Plaintext
+                                            | crate::rpc::roost_access::CustodyVerdict::Active(
+                                                _,
+                                            ) => {}
+                                        }
+                                    }
+                                    WorkspaceSecurityMode::Plaintext => {}
+                                }
+                            }
+                            let msg = match err.message.as_str() {
+                                "machine_unavailable"
+                                | "machine_offline"
+                                | "e2ee_peer_missing"
+                                | "rpc_unavailable" => err.message,
+                                _ => "rpc_unavailable".to_string(),
+                            };
+                            Err(PortError::new(PortErrorKind::Unavailable, msg))
+                        }
+                        _ => Err(err),
+                    }
+                } else {
+                    Err(err)
+                }
+            }
+            Err(_elapsed) => {
+                if !append_started.load(Ordering::Acquire) {
+                    Err(remote_error(Some("rpc_pre_send_timeout")))
+                } else {
+                    Err(remote_error(Some("rpc_timeout")))
+                }
+            }
+        }
     }
 }
 
@@ -1701,5 +1813,354 @@ mod tests {
             .filter(|it| matches!(it, ResponseBatchItem::BadMatchingV3))
             .count();
         assert_eq!(bad_count, MAX_SKIPPED_BAD_FRAMES_PER_CALL + 1);
+    }
+
+    #[tokio::test]
+    async fn send_feature_rpc_distinguishes_pre_send_vs_post_send_timeouts_and_errors() {
+        use crate::e2ee::ClientE2eeEngine;
+        use crate::host_bridge::ClientHostBridge;
+        use lody_core::{
+            AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend,
+            ServerId, ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+        };
+        use lody_ports::{
+            MachineAccessCheck, MachineAccessDecision, StreamsSyncToken, UserId, VirtualClock,
+        };
+        use loro_e2ee::MemE2eeStore;
+        use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
+
+        struct StubBackend;
+        #[async_trait]
+        impl AuthAndAccessPort for StubBackend {
+            async fn verify_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn verify_delegated_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+                Ok(())
+            }
+            async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+                Ok(Some(UserId("u-1".to_string())))
+            }
+        }
+        #[async_trait]
+        impl StreamsTokenPort for StubBackend {
+            async fn mint_streams_sync_token(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<StreamsSyncToken> {
+                Ok(StreamsSyncToken {
+                    token: "tok-1".to_string(),
+                    sync_url: "http://127.0.0.1:9999".to_string(),
+                    expires_at_epoch_ms: 9_999_999_999_999,
+                })
+            }
+            async fn mint_streams_sync_token_with_host_auth(
+                &self,
+                ws: &WorkspaceId,
+                _: &str,
+            ) -> PortResult<StreamsSyncToken> {
+                self.mint_streams_sync_token(ws).await
+            }
+        }
+        impl LodyControlBackend for StubBackend {
+            fn profile(&self) -> &ServerProfile {
+                static PROFILE: std::sync::OnceLock<ServerProfile> = std::sync::OnceLock::new();
+                PROFILE.get_or_init(|| ServerProfile {
+                    server_id: ServerId::official_cloud(),
+                    server_origin: "https://api.lody.ai".to_string(),
+                    discovery: WellKnownDiscoveryDoc {
+                        schema_version: 1,
+                        instance_id: "inst-test".to_string(),
+                        control_api_url: "https://api.lody.ai/api".to_string(),
+                        auth_issuer_url: "https://api.lody.ai".to_string(),
+                        site_origin: None,
+                        auth_methods: Vec::new(),
+                        streams_sync_url: Some("http://127.0.0.1:9999".to_string()),
+                        blob_service_url: None,
+                        artifact_mirror_url: None,
+                        preview_tunnel_url: None,
+                        iroh_relays: None,
+                        capabilities: BackendCapabilities::local_only(),
+                    },
+                    network: BackendNetworkPolicy::default(),
+                })
+            }
+            fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+                self
+            }
+            fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+                self
+            }
+        }
+        #[derive(Default)]
+        struct StubKek(std::sync::Mutex<std::collections::BTreeMap<(String, String), Vec<u8>>>);
+        #[async_trait]
+        impl crate::host_bridge::KekCustodyPort for StubKek {
+            async fn load_kek(&self, ns: &str, key_id: &str) -> PortResult<Option<Vec<u8>>> {
+                Ok(self
+                    .0
+                    .lock()
+                    .expect("lock")
+                    .get(&(ns.to_string(), key_id.to_string()))
+                    .cloned())
+            }
+            async fn store_kek(&self, ns: &str, key_id: &str, kek: &[u8]) -> PortResult<()> {
+                self.0
+                    .lock()
+                    .expect("lock")
+                    .insert((ns.to_string(), key_id.to_string()), kek.to_vec());
+                Ok(())
+            }
+            async fn delete_kek(&self, ns: &str, key_id: &str) -> PortResult<()> {
+                self.0
+                    .lock()
+                    .expect("lock")
+                    .remove(&(ns.to_string(), key_id.to_string()));
+                Ok(())
+            }
+            async fn wrap_kek(
+                &self,
+                _: &str,
+                _: &str,
+                plaintext: &[u8],
+            ) -> PortResult<Option<Vec<u8>>> {
+                let mut out = Vec::with_capacity(1 + plaintext.len());
+                out.push(0x5A);
+                out.extend_from_slice(plaintext);
+                Ok(Some(out))
+            }
+            async fn unwrap_kek(
+                &self,
+                _: &str,
+                _: &str,
+                wrapped: &[u8],
+            ) -> PortResult<Option<Vec<u8>>> {
+                Ok(wrapped.strip_prefix(&[0x5Au8]).map(ToOwned::to_owned))
+            }
+        }
+        #[derive(Default)]
+        struct StubBridge {
+            kek: StubKek,
+        }
+        #[async_trait]
+        impl ClientHostBridge for StubBridge {
+            async fn current_auth_token(&self, _: &ServerId) -> PortResult<Option<String>> {
+                Ok(Some("tok-auth".to_string()))
+            }
+            fn kek_custody(&self) -> Option<&dyn crate::host_bridge::KekCustodyPort> {
+                Some(&self.kek)
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum FaultMode {
+            PreSendHang,
+            PreSend503,
+            PostSendAppendFail,
+            PostSendReadHang,
+        }
+        struct FaultHttp(FaultMode);
+        #[async_trait]
+        impl RpcStreamsHttp for FaultHttp {
+            async fn ensure(&self, _: &str, _: &str) -> PortResult<()> {
+                match self.0 {
+                    FaultMode::PreSendHang => {
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    }
+                    FaultMode::PreSend503 => {
+                        Err(PortError::new(PortErrorKind::Unavailable, "http_503"))
+                    }
+                    _ => Ok(()),
+                }
+            }
+            async fn tail(&self, _: &str, _: &str) -> PortResult<String> {
+                Ok("-1".to_string())
+            }
+            async fn append(&self, _: &str, _: &str, _: Vec<u8>) -> PortResult<()> {
+                match self.0 {
+                    FaultMode::PostSendAppendFail => Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "connection_reset_mid_post",
+                    )),
+                    _ => Ok(()),
+                }
+            }
+            async fn read(&self, _: &str, _: &str, _: &str) -> PortResult<(String, Vec<u8>)> {
+                match self.0 {
+                    FaultMode::PostSendReadHang => {
+                        std::future::pending::<()>().await;
+                        Ok((String::new(), Vec::new()))
+                    }
+                    _ => Ok((String::new(), Vec::new())),
+                }
+            }
+        }
+
+        let (client_io, _server_io) = tokio::io::duplex(4096);
+        let repo_client = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let engine = Arc::new(LoroE2eeRuntimeEngine::new(
+            repo_client,
+            Arc::new(StubBackend),
+            Arc::new(StubBridge::default()),
+            Arc::new(MemE2eeStore::default()),
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        ));
+        let ws = WorkspaceId("ws-rpc-cls".to_string());
+        engine
+            .verify_and_pin_mode(&ws, &WorkspaceSecurityMode::Plaintext)
+            .expect("pin plaintext");
+        let mid = MachineId("m-1".to_string());
+        let steer_params = json!({
+            "sessionId": "s-1",
+            "expectedTurnId": "asst-1",
+            "userTurnId": "u-1",
+            "userId": "u-1",
+            "timestamp": "2026-12-18T00:00:00.000Z",
+            "inputConfig": { "prompt": "go" }
+        });
+
+        let cases = [
+            (
+                FaultMode::PreSendHang,
+                PortErrorKind::Timeout,
+                "rpc_pre_send_timeout",
+            ),
+            (
+                FaultMode::PreSend503,
+                PortErrorKind::Unavailable,
+                "rpc_unavailable",
+            ),
+            (
+                FaultMode::PostSendAppendFail,
+                PortErrorKind::Timeout,
+                "rpc_timeout",
+            ),
+            (
+                FaultMode::PostSendReadHang,
+                PortErrorKind::Timeout,
+                "rpc_timeout",
+            ),
+        ];
+        for (mode, expected_kind, expected_msg) in cases {
+            let rpc = StreamsRemoteMachineRpc::new(&engine, Arc::new(FaultHttp(mode)))
+                .with_timeout(Duration::from_millis(25));
+            let err = rpc
+                .send_feature_rpc(
+                    &ws,
+                    &mid,
+                    "req-1",
+                    "session/steer",
+                    steer_params.clone(),
+                    None,
+                )
+                .await
+                .expect_err("expected fault error");
+            assert_eq!(err.kind, expected_kind);
+            assert_eq!(err.message, expected_msg);
+        }
+
+        // Locked encrypted workspace MUST NOT collapse pre-send `Unavailable` into
+        // `rpc_unavailable`; it MUST fail closed with `Forbidden("e2ee_workspace_locked")`.
+        let enc_ws = WorkspaceId("ws-rpc-e2ee-locked".to_string());
+        let store = Arc::new(MemE2eeStore::default());
+        let sim_cloud = Arc::new(loro_e2ee::SimControlCloud::new(ProtocolProfile::LODY_V1));
+        let (enc_io, enc_srv) = tokio::io::duplex(64 * 1024);
+        let wire_srv = tokio::spawn(async move {
+            use loro_repo_client::loro_repo_types::{
+                ClientEnvelope, KEYRING_SECRET_FRAME_TAG, RpcResult, ServerMessage, TxId,
+                decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
+            };
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (mut reader, mut writer) = tokio::io::split(enc_srv);
+            let mut len_buf = [0u8; 4];
+            while reader.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                if reader.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                let req_id = if payload.first() == Some(&KEYRING_SECRET_FRAME_TAG) {
+                    decode_keyring_secret_frame(&payload)
+                        .ok()
+                        .map(|(env, _)| env.req_id)
+                } else {
+                    decode_json_body::<ClientEnvelope>(&payload)
+                        .ok()
+                        .map(|env| env.req_id)
+                };
+                if let Some(req_id) = req_id {
+                    let reply = ServerMessage::Ok {
+                        req_id,
+                        data: RpcResult::Ack {
+                            tx_id: TxId(0),
+                            room_tx_id: TxId(0),
+                            receiving_held: false,
+                        },
+                    };
+                    if let Ok(frame) = encode_length_prefixed(&reply)
+                        && (writer.write_all(&frame).await.is_err()
+                            || writer.flush().await.is_err())
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+        let enc_repo = RepoClient::new(
+            Box::new(FramedStreamTransport::new(enc_io)),
+            ClientOptions::default(),
+        );
+        let enc_engine = Arc::new(
+            LoroE2eeRuntimeEngine::new(
+                enc_repo,
+                Arc::new(StubBackend),
+                Arc::new(StubBridge::default()),
+                store,
+                Arc::new(VirtualClock::new(1_700_000_000_000)),
+            )
+            .with_blind_backend(sim_cloud),
+        );
+        let _ = enc_engine
+            .execute_e2ee_command(
+                &enc_ws,
+                "create_group",
+                json!({ "userId": "u-1", "membershipId": hex::encode([0x41u8; 16]) }),
+            )
+            .await
+            .expect("create encrypted group");
+        let _ = enc_engine
+            .execute_e2ee_command(&enc_ws, "lock", json!({}))
+            .await
+            .expect("lock encrypted workspace");
+        let locked_rpc =
+            StreamsRemoteMachineRpc::new(&enc_engine, Arc::new(FaultHttp(FaultMode::PreSend503)))
+                .with_timeout(Duration::from_millis(250));
+        let locked_err = locked_rpc
+            .send_feature_rpc(
+                &enc_ws,
+                &mid,
+                "req-locked",
+                "session/steer",
+                steer_params.clone(),
+                None,
+            )
+            .await
+            .expect_err("locked encrypted workspace must fail closed");
+        assert_eq!(locked_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(locked_err.message, "e2ee_workspace_locked");
+        wire_srv.abort();
     }
 }

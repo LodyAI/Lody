@@ -1,0 +1,63 @@
+---
+title: GenUI y respuestas visuales
+description: Convierte arquitecturas complejas, estimaciones de coste, tableros de lanzamiento y listas de comprobación en paneles interactivos dentro del chat — sin aprender ninguna sintaxis.
+---
+
+# GenUI y respuestas visuales
+
+GenUI permite que los agentes respondan con paneles interactivos, gráficos, diagramas y listas dentro de la conversación, adaptándose al tema claro u oscuro.
+
+<GenUiPreview locale="es" />
+
+## Cómo usar GenUI
+
+El agente genera GenUI automáticamente con la skill integrada **`genui`**:
+
+1. **Describe la vista que quieres:** Pide un estimador, una comparativa, un recorrido de arquitectura o un panel de lanzamiento.
+2. **Usa `$genui` para forzarlo:** Si el agente responde en texto plano, escribe `$` y añade **`$genui`**.
+3. **Interactúa desde la respuesta:** Ajusta controles, cambia de pestaña o explora cifras. Los botones copian comandos, abren archivos, saltan a [Today](/es/docs/today-notes) o prellenan el compositor.
+
+<Callout type="info" title="Plataformas compatibles y seguridad">
+GenUI se renderiza de forma segura en el sandbox de Lody (sin HTML sin procesar ni scripts arbitrarios) en la **app de escritorio**, la **app web** y las **apps nativas de iOS y Android** (renderizadas con controles nativos de UIKit/SwiftUI y Jetpack Compose).
+</Callout>
+
+## Cuándo usar GenUI
+
+| Escenario | Prompt de ejemplo |
+| --- | --- |
+| **Calculadoras de capacidad y costes** | *"Crea un estimador de capacidad y coste para nuestro clúster de caché — shards, réplicas y memoria."* |
+| **Recorridos de arquitectura** | *"Traza cómo viaja una petición desde el API gateway hasta los workers."* |
+| **Preparación de lanzamiento** | *"Resume esta rama: tests, cambios de latencia y fases de despliegue."* |
+| **Comparativa de propuestas** | *"Compara Redis Streams vs. SQS en coste, latencia y mantenimiento."* |
+| **Listas de auditoría** | *"Convierte esta auditoría en una lista con etiquetas de prioridad y enlaces a archivos."* |
+
+## Prompts de ejemplo
+
+```text
+$genui Crea un estimador de capacidad y coste mensual para nuestro clúster de caché —
+shards, réplicas y nivel de memoria.
+```
+
+```text
+$genui Traza cómo llegan los webhooks desde el API gateway hasta los workers,
+con reintentos y cola de fallos, y botones para abrir los archivos clave.
+```
+
+```text
+$genui Dashboard de lanzamiento de esta rama: tasa de tests,
+latencia antes/después, fases de despliegue, riesgos pendientes.
+```
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/skills" title="Skills ($)">
+    Descubre cómo funcionan `$genui` y tus propias skills en cualquier agente.
+  </Card>
+  <Card href="/es/docs/preview" title="Vista previa de navegador y simulador">
+    Inspecciona servidores web locales y simuladores iOS/Android junto al chat.
+  </Card>
+  <Card href="/es/docs/file-attachments" title="Archivos e imágenes adjuntas">
+    Envía capturas al agente o recibe imágenes y archivos generados en el chat.
+  </Card>
+</Cards>

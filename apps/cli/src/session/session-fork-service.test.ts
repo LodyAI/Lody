@@ -446,6 +446,17 @@ const importedHistory: NonNullable<SessionMeta['externalHistory']> = {
 };
 
 describe('SessionForkService durability boundary', () => {
+  it('never copies a private source into a team conversation', async () => {
+    const h = createForkHarness();
+    expect(
+      await h.service.fork({ ...forkSpec, sourceSessionId: 'ps1_private' as SessionId })
+    ).toMatchObject({
+      success: false,
+      error: { code: 'FORK_UNAVAILABLE' },
+    });
+    expect(h.repo.upsertDocMeta).not.toHaveBeenCalled();
+  });
+
   it('refuses a conflicted imported source before creating a target', async () => {
     const h = createForkHarness(undefined, {
       sourceMeta: {
@@ -1791,4 +1802,108 @@ it('guards pendingAgentSwitchHandover before notice write without blocking later
     },
   });
   expect(await staleAllowed.service.fork(forkSpec)).toMatchObject({ success: true });
+});
+
+it('forks non-worktree chat and local-directory sessions into standalone root sessions without parentSessionId or isWorktree', async () => {
+  const chatHarness = createForkHarness(undefined, {
+    sourceMeta: {
+      project: undefined,
+      repoFullName: undefined,
+      isWorktree: undefined,
+    },
+  });
+  const chatResult = await chatHarness.service.fork({
+    ...forkSpec,
+    targetContext: { kind: 'new-session' },
+  });
+  expect(chatResult).toMatchObject({ success: true, disposition: 'completed' });
+  const chatMeta = (await chatHarness.repo.getDocMeta(getSessionRoomId(targetSessionId))) as
+    | Record<string, unknown>
+    | undefined;
+  expect(chatMeta).toBeDefined();
+  expect(chatMeta?.id).toBe(targetSessionId);
+  expect(chatMeta?.project).toBeUndefined();
+  expect(chatMeta?.parentSessionId).toBeUndefined();
+  expect(chatMeta?.isWorktree).toBeUndefined();
+  expect(chatMeta?.childSessionPlacement).toBeUndefined();
+
+  const localProject = {
+    kind: 'local' as const,
+    localProjectId: 'proj-local-shared' as never,
+    name: 'Shared Local Dir',
+    useWorktree: false,
+  };
+  const localHarness = createForkHarness(undefined, {
+    sourceMeta: {
+      project: localProject,
+      repoFullName: undefined,
+      isWorktree: false,
+    },
+  });
+  const localResult = await localHarness.service.fork({
+    ...forkSpec,
+    targetContext: { kind: 'new-session' },
+  });
+  expect(localResult).toMatchObject({ success: true, disposition: 'completed' });
+  const localMeta = (await localHarness.repo.getDocMeta(getSessionRoomId(targetSessionId))) as
+    | Record<string, unknown>
+    | undefined;
+  expect(localMeta).toMatchObject({
+    id: targetSessionId,
+    project: localProject,
+  });
+  expect(localMeta?.parentSessionId).toBeUndefined();
+  expect(localMeta?.isWorktree).toBeUndefined();
+  expect(localMeta?.childSessionPlacement).toBeUndefined();
+});
+
+it('rejects a standalone new-session fork when the source or its root parent is worktree-backed', async () => {
+  const worktreeHarness = createForkHarness(undefined, {
+    sourceMeta: {
+      project: { kind: 'github', repoFullName: 'acme/demo', branch: 'main' },
+      repoFullName: 'acme/demo',
+      isWorktree: true,
+    },
+  });
+  expect(
+    await worktreeHarness.service.fork({
+      ...forkSpec,
+      targetContext: { kind: 'new-session' },
+    })
+  ).toMatchObject({
+    success: false,
+    error: { code: 'FORK_UNAVAILABLE' },
+  });
+
+  const rootId = 'root-worktree' as SessionId;
+  const childOfWorktree = createForkHarness(undefined, {
+    sourceMeta: {
+      parentSessionId: rootId,
+      project: {
+        kind: 'local',
+        localProjectId: 'proj-1' as never,
+        name: 'Demo',
+        useWorktree: false,
+      },
+      repoFullName: undefined,
+      isWorktree: false,
+    },
+  });
+  await childOfWorktree.repo.upsertDocMeta(getSessionRoomId(rootId), {
+    meta: {
+      id: rootId,
+      machineId: 'machine-1',
+      isWorktree: true,
+      project: { kind: 'local', localProjectId: 'proj-1', name: 'Demo', useWorktree: true },
+    },
+  } as never);
+  expect(
+    await childOfWorktree.service.fork({
+      ...forkSpec,
+      targetContext: { kind: 'new-session' },
+    })
+  ).toMatchObject({
+    success: false,
+    error: { code: 'FORK_UNAVAILABLE' },
+  });
 });

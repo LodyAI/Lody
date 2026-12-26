@@ -5,7 +5,7 @@ import type { CodeCollabAllChangesScope, MachineId, SupportedLanguage } from '@l
 import type { AppActionLink } from '@lody/shared/session-link';
 import type { MobileKeyboardAction } from '@/lib/mobile-keyboard-action';
 import { isSymbolFontFamily } from '@/lib/local-fonts';
-import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tabs';
+import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tab-ids';
 
 /** Automatically load external HTTPS images in GitHub review content on this device. */
 export const prRemoteImagesEnabledAtom = atomWithStorage<boolean>(
@@ -13,6 +13,29 @@ export const prRemoteImagesEnabledAtom = atomWithStorage<boolean>(
   false,
   undefined,
   { getOnInit: true }
+);
+
+export const PR_LINK_OPEN_DESTINATION_VALUES = ['built-in', 'browser'] as const;
+export type PrLinkOpenDestination = (typeof PR_LINK_OPEN_DESTINATION_VALUES)[number];
+
+export function normalizePrLinkOpenDestination(value: unknown): PrLinkOpenDestination {
+  return value === 'browser' ? 'browser' : 'built-in';
+}
+
+const prLinkOpenDestinationStorageAtom = atomWithStorage<unknown>(
+  'lody-pr-link-open-destination',
+  'built-in',
+  undefined,
+  { getOnInit: true }
+);
+
+/** Where pull request / merge request links open by default on this device. */
+export const prLinkOpenDestinationAtom = atom(
+  (get): PrLinkOpenDestination =>
+    normalizePrLinkOpenDestination(get(prLinkOpenDestinationStorageAtom)),
+  (_get, set, nextValue: PrLinkOpenDestination) => {
+    set(prLinkOpenDestinationStorageAtom, normalizePrLinkOpenDestination(nextValue));
+  }
 );
 
 export const languageAtom = atomWithStorage<SupportedLanguage>('lody-language', 'en');
@@ -262,8 +285,8 @@ export const electronSessionCompletionNotificationsEnabledAtom = atomWithStorage
   true
 );
 
-// Desktop app, per computer: while this window is focused, the Host that finishes
-// one of your turns skips the mobile push (published as `desktop-foreground` presence).
+// Desktop app, per computer: while the app is open (computer awake and unlocked), Hosts
+// skip your mobile pushes (published as `desktop-foreground` presence).
 export const electronSuppressMobilePushWhenFocusedAtom = atomWithStorage<boolean>(
   'lody-electron-suppress-mobile-push-when-focused',
   true
@@ -291,6 +314,61 @@ export const iosLiveActivitiesEnabledAtom = atomWithStorage<boolean>(
 export const sessionSidebarCodeChangesOnlyAtom = atomWithStorage<boolean>(
   'lody-session-sidebar-code-changes-only',
   false
+);
+
+export const CUSTOMIZABLE_SIDEBAR_NAV_ITEMS = ['bot', 'today', 'prs', 'schedules'] as const;
+export type CustomizableSidebarNavItem = (typeof CUSTOMIZABLE_SIDEBAR_NAV_ITEMS)[number];
+
+const CUSTOMIZABLE_SIDEBAR_NAV_ITEM_SET: ReadonlySet<string> = new Set(
+  CUSTOMIZABLE_SIDEBAR_NAV_ITEMS
+);
+
+export const SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY = 'lody-sidebar-hidden-nav-items';
+
+export function normalizeHiddenSidebarNavItems(value: unknown): CustomizableSidebarNavItem[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<CustomizableSidebarNavItem>();
+  const result: CustomizableSidebarNavItem[] = [];
+  for (const entry of value) {
+    if (
+      typeof entry === 'string' &&
+      CUSTOMIZABLE_SIDEBAR_NAV_ITEM_SET.has(entry) &&
+      !seen.has(entry as CustomizableSidebarNavItem)
+    ) {
+      const typed = entry as CustomizableSidebarNavItem;
+      seen.add(typed);
+      result.push(typed);
+    }
+  }
+  return result;
+}
+
+export function setSidebarNavItemVisibility(
+  hiddenItems: readonly CustomizableSidebarNavItem[],
+  item: CustomizableSidebarNavItem,
+  visible: boolean
+): CustomizableSidebarNavItem[] {
+  const normalized = normalizeHiddenSidebarNavItems(hiddenItems);
+  if (visible) {
+    return normalized.filter((entry) => entry !== item);
+  }
+  return normalized.includes(item) ? normalized : [...normalized, item];
+}
+
+const hiddenSidebarNavItemsStorageAtom = atomWithStorage<unknown>(
+  SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY,
+  [],
+  undefined,
+  { getOnInit: true }
+);
+
+/** Optional sidebar navigation entries hidden by the user on this device. */
+export const hiddenSidebarNavItemsAtom = atom(
+  (get): CustomizableSidebarNavItem[] =>
+    normalizeHiddenSidebarNavItems(get(hiddenSidebarNavItemsStorageAtom)),
+  (_get, set, nextValue: readonly CustomizableSidebarNavItem[]) => {
+    set(hiddenSidebarNavItemsStorageAtom, normalizeHiddenSidebarNavItems(nextValue));
+  }
 );
 
 // All Changes workspace diff: branch cumulative (merge-base -> disk) vs uncommitted
@@ -432,6 +510,24 @@ export const lodyAgentFeatureEnabledAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
 );
 
+export const BOT_MODE_BETA_STORAGE_KEY = 'lody-bot-mode-beta-enabled';
+
+/**
+ * Developer-only opt-in for Bot mode (Bots, connectors, Bot Memory, `@Bot`
+ * mentions, and the floating Inbox island). Defaults to off and requires
+ * Developer mode + this switch together, matching every other hidden beta.
+ */
+export const botModeBetaEnabledAtom = atomWithStorage<boolean>(
+  BOT_MODE_BETA_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const botModeFeatureEnabledAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(botModeBetaEnabledAtom)
+);
+
 /**
  * The Lody Agent Spotlight modal is strictly an opt-in Beta announcement.
  * Requiring both the feature gate and the explicit Beta opt-in guarantees that
@@ -450,7 +546,6 @@ export const lodyAgentSpotlightSeenAtom = atomWithStorage<boolean>(
   undefined,
   { getOnInit: true }
 );
-
 export const internalExtensionsBetaEnabledAtom = atomWithStorage<boolean>(
   'lody-internal-extensions-beta-enabled',
   false,
@@ -473,6 +568,20 @@ export const cloudMachinesBetaEnabledAtom = atomWithStorage<boolean>(
 
 export const cloudMachinesDeveloperGateAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(cloudMachinesBetaEnabledAtom)
+);
+
+export const RUST_DAEMON_BETA_STORAGE_KEY = 'lody-rust-daemon-beta-enabled';
+
+/** Install commands for new machines use the experimental Rust daemon while this is on. */
+export const rustDaemonBetaEnabledAtom = atomWithStorage<boolean>(
+  RUST_DAEMON_BETA_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const rustDaemonDeveloperGateAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(rustDaemonBetaEnabledAtom)
 );
 
 export type MachinePairingDialogRequest =

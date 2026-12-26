@@ -347,6 +347,13 @@ async function resolveRustBinaryOrBuild(
     return p;
   }
 
+  // A binary already under target/ may have been built without the features this server needs
+  // (`cargo test` leaves a `lody` without `connected`), so when building is allowed, build it:
+  // cargo does nothing if it is up to date.
+  if (buildIfMissing) {
+    return await resolveRustDevBinary(name, undefined, signal);
+  }
+
   const candidates = [
     join(repoRoot, 'apps/cli-rs/target/e2ee-local/debug', name),
     join(repoRoot, 'apps/cli-rs/target/debug', name),
@@ -526,6 +533,8 @@ export interface MobileSelfhostServerOptions {
   enableDaemonStreamsWs?: boolean;
   enableCodeCollabWrites?: boolean;
   seedE2ee?: boolean;
+  /** Strip Set-Cookie on auth responses and emit only Set-Better-Auth-Cookie (crossDomain mirror). */
+  mirrorCrossDomainCookiesOnly?: boolean;
   email?: string;
   password?: string;
   signal?: AbortSignal;
@@ -581,6 +590,14 @@ const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp
 function isAllowedOrigin(origin: string): boolean {
   return /^(?:null|capacitor:\/\/localhost|lody:\/\/\S*|https?:\/\/(?:127\.0\.0\.1|(?:[a-z0-9-]+\.)*localhost)(?::\d+)?)$/i.test(
     origin
+  );
+}
+
+function isTrustedAuthOrigin(origin: string | undefined): boolean {
+  const trimmed = origin?.trim();
+  if (!trimmed || trimmed === 'null') return false;
+  return /^(?:capacitor:\/\/localhost|(?:lody|ai\.lody\.(?:stable|nightly)):\/(?:\S*)?|https?:\/\/(?:127\.0\.0\.1|(?:[a-z0-9-]+\.)*localhost)(?::\d+)?)$/i.test(
+    trimmed
   );
 }
 
@@ -794,6 +811,7 @@ export async function startMobileSelfhostServer(
     const authSessions = new Map<string, StoredSession>();
     const organizations = new Map<string, StoredOrg>();
     const cliTokens = new Map<string, { userId: string }>([[cliToken, { userId }]]);
+    const cliApiKeysById = new Map<string, { apiKey: string; userId: string }>();
     const orgInvitations = new Map<string, StoredOrgInvitation>();
     const deviceCodes = new Map<string, StoredDeviceCode>();
     const securityEventsByAccount = new Map<
@@ -1532,6 +1550,10 @@ export async function startMobileSelfhostServer(
             promotionalEntitlementEndsAt: null,
             checkoutPending: false,
           };
+        }
+
+        if (path === 'billing:getWorkspaceCreationAvailability') {
+          return { canCreateFree: true, current: 1, limit: 2, pendingWorkspace: null };
         }
 
         if (path === 'pushSubscriptions:configuration') {
@@ -2874,6 +2896,22 @@ export async function startMobileSelfhostServer(
           return;
         }
 
+        if (
+          pathname.startsWith('/api/auth/') &&
+          method !== 'GET' &&
+          method !== 'HEAD' &&
+          method !== 'OPTIONS' &&
+          typeof req.headers.cookie === 'string' &&
+          req.headers.cookie.trim().length > 0 &&
+          !isTrustedAuthOrigin(req.headers.origin)
+        ) {
+          sendJson(res, 403, {
+            code: 'MISSING_OR_NULL_ORIGIN',
+            message: 'Missing or null origin',
+          });
+          return;
+        }
+
         if (pathname === '/api/auth/sign-in/email' && method === 'POST') {
           const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
             email?: string;
@@ -2904,7 +2942,9 @@ export async function startMobileSelfhostServer(
           };
           authSessions.set(token, session);
           const cookieVal = `better-auth.session_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`;
-          res.setHeader('Set-Cookie', cookieVal);
+          if (!options.mirrorCrossDomainCookiesOnly) {
+            res.setHeader('Set-Cookie', cookieVal);
+          }
           res.setHeader('Set-Better-Auth-Cookie', cookieVal);
           const { password: _, ...safeUser } = user;
           sendJson(res, 200, {
@@ -2977,7 +3017,9 @@ export async function startMobileSelfhostServer(
           };
           authSessions.set(token, session);
           const cookieVal = `better-auth.session_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`;
-          res.setHeader('Set-Cookie', cookieVal);
+          if (!options.mirrorCrossDomainCookiesOnly) {
+            res.setHeader('Set-Cookie', cookieVal);
+          }
           res.setHeader('Set-Better-Auth-Cookie', cookieVal);
           const { password: _, ...safeUser } = newUser;
           sendJson(res, 200, { token, user: safeUser, session });
@@ -2989,7 +3031,9 @@ export async function startMobileSelfhostServer(
           const resolved = resolveSessionFromRequest(req);
           if (resolved) authSessions.delete(resolved.session.token);
           const clearCookie = 'better-auth.session_token=; Path=/; HttpOnly; Max-Age=0';
-          res.setHeader('Set-Cookie', clearCookie);
+          if (!options.mirrorCrossDomainCookiesOnly) {
+            res.setHeader('Set-Cookie', clearCookie);
+          }
           res.setHeader('Set-Better-Auth-Cookie', clearCookie);
           sendJson(res, 200, { success: true });
           return;
@@ -3309,6 +3353,41 @@ export async function startMobileSelfhostServer(
           return;
         }
 
+        if (pathname === '/api/cli/api-key/create' && method === 'POST') {
+          fakeE2eeCloud.scanHttp(req, url);
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { error: 'Unauthorized' });
+            return;
+          }
+          const apiKeyId = `key_${randomBytes(12).toString('hex')}`;
+          const apiKey = `lody_cli_${randomBytes(24).toString('hex')}`;
+          cliTokens.set(apiKey, { userId: resolved.user.id });
+          cliApiKeysById.set(apiKeyId, { apiKey, userId: resolved.user.id });
+          sendJson(res, 200, { apiKey, apiKeyId });
+          return;
+        }
+
+        if (pathname === '/api/cli/api-key/revoke' && method === 'POST') {
+          fakeE2eeCloud.scanHttp(req, url);
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { error: 'Unauthorized' });
+            return;
+          }
+          const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
+            keyId?: string;
+          };
+          const keyId = String(body.keyId ?? '').trim();
+          const entry = keyId ? cliApiKeysById.get(keyId) : undefined;
+          if (entry && entry.userId === resolved.user.id) {
+            cliApiKeysById.delete(keyId);
+            cliTokens.delete(entry.apiKey);
+          }
+          sendJson(res, 200, { success: true });
+          return;
+        }
+
         if (pathname === '/api/cli/machine-pairing/exchange' && method === 'POST') {
           const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
             token?: string;
@@ -3337,6 +3416,39 @@ export async function startMobileSelfhostServer(
             ensureMachineRegistered(entry.workspaceId, String(body.machineId).trim(), entry.userId);
           }
           sendJson(res, 200, { apiKey });
+          return;
+        }
+
+        if (pathname === '/api/auth/organization/get-active-member-role' && method === 'GET') {
+          fakeE2eeCloud.scanHttp(req, url);
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
+            return;
+          }
+          const queryOrgId =
+            url.searchParams.get('organizationId') ?? resolved.session.activeOrganizationId;
+          const org = queryOrgId ? organizations.get(queryOrgId) : undefined;
+          const callerMember = org?.members.find((m) => m.userId === resolved.user.id);
+          if (!org || !callerMember) {
+            sendJson(res, 403, {
+              code: 'YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION',
+              message: 'You are not a member of this organization',
+            });
+            return;
+          }
+          const requestedUserId = url.searchParams.get('userId');
+          const targetMember = requestedUserId
+            ? org.members.find((m) => m.userId === requestedUserId)
+            : callerMember;
+          if (!targetMember) {
+            sendJson(res, 403, {
+              code: 'YOU_ARE_NOT_A_MEMBER_OF_THIS_ORGANIZATION',
+              message: 'You are not a member of this organization',
+            });
+            return;
+          }
+          sendJson(res, 200, { role: targetMember.role });
           return;
         }
 
@@ -4342,6 +4454,7 @@ export async function startMobileSelfhostServer(
       dataDir: sandbox.dataDir,
       reset: resetServerState,
       getState: getDiagnosticState,
+      uploadedFiles: () => [...files.values()],
       close,
     };
   } catch (err) {

@@ -226,6 +226,8 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
         resumeRotation: () => call(raw.resumeRotation()),
         contentToken: (...args: Parameters<RawSession['contentToken']>) =>
           call(raw.contentToken(...args)),
+        contentStreamGcToken: (...args: Parameters<RawSession['contentStreamGcToken']>) =>
+          call(raw.contentStreamGcToken(...args)),
         managementState: () => call(raw.managementState()),
         readMachineSharing: (...args: Parameters<RawSession['readMachineSharing']>) =>
           call(raw.readMachineSharing(...args)),
@@ -275,6 +277,13 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
         }),
         acknowledgeRotation: (...args: Parameters<RawSession['acknowledgeRotation']>) =>
           call(raw.acknowledgeRotation(...args)),
+        privateRole: (session: string) => call(raw.privateRole(session)),
+        privateDirectory: () => call(raw.privateDirectory()),
+        privateSharing: (session: string) => call(raw.privateSharing(session)),
+        setPrivateSharing: (...args: Parameters<RawSession['setPrivateSharing']>) =>
+          call(raw.setPrivateSharing(...args)),
+        preparePrivateConversation: (machineId: string) =>
+          call(raw.preparePrivateConversation(machineId)),
         prepareDispatch: (...args: Parameters<RawSession['prepareDispatch']>) =>
           call(raw.prepareDispatch(...args)),
         signScheduleDeclaration: (...args: Parameters<RawSession['signScheduleDeclaration']>) =>
@@ -330,6 +339,7 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
             evidence: platform.evidence.bind(platform),
             rpc: platform.rpc?.bind(platform),
             contentToken: platform.contentToken?.bind(platform),
+            contentStreamGcToken: platform.contentStreamGcToken?.bind(platform),
             machineSharing: platform.machineSharing?.bind(platform),
             drainOld: Effect.fnUntraced(function* (binding: Parameters<typeof externalDrain>[0]) {
               const matching = [...sessions].filter((session) =>

@@ -385,7 +385,7 @@ describe('resolveBuiltinACPSetting', () => {
           SORBET_OBSERVABILITY_CONFIG: '',
         },
         // The delivered connector remains fixed even with an empty npm cache.
-        capabilitySourceVersion: 'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.48+auth-discovery:1',
+        capabilitySourceVersion: 'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.53+auth-discovery:1',
       });
       expect(
         await resolveExpectedAcpCapabilitySourceVersion({ cliType: 'builtin', agentType: 'sorbet' })
@@ -401,7 +401,7 @@ describe('resolveBuiltinACPSetting', () => {
         agentType: 'sorbet',
       });
       expect(launch.capabilitySourceVersion).toBe(
-        'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.48+auth-discovery:1'
+        'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.53+auth-discovery:1'
       );
       // A compatible running service may differ; always probe its capabilities.
       expect(
@@ -420,7 +420,7 @@ describe('resolveBuiltinACPSetting', () => {
     try {
       await expect(
         resolveACPProcessLaunchAsync({ cliType: 'builtin', agentType: 'sorbet' })
-      ).rejects.toThrow('Bundled Lody Agent runtime is missing (@sorbetai/acp@0.1.0-alpha.48).');
+      ).rejects.toThrow('Bundled Lody Agent runtime is missing (@sorbetai/acp@0.1.0-alpha.53).');
     } finally {
       probe.mockRestore();
     }
@@ -1420,7 +1420,7 @@ describe('managed Antigravity', () => {
         await resolveACPProcessLaunchAsync({ cliType: 'builtin', agentType: 'antigravity' })
       ).toEqual({
         command: '/managed/agy',
-        args: ['acp', '--process-per-session', '--disable-telemetry'],
+        args: ['acp', '--disable-telemetry'],
         env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
         capabilitySourceVersion: 'builtin-antigravity:1.5.9',
       });
@@ -1440,12 +1440,7 @@ describe('managed Antigravity', () => {
         })
       ).toEqual({
         command: '/managed/agy',
-        args: [
-          'acp',
-          '--process-per-session',
-          '--disable-telemetry',
-          '--dangerously-skip-permissions',
-        ],
+        args: ['acp', '--disable-telemetry', '--dangerously-skip-permissions'],
         env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
         capabilitySourceVersion: 'builtin-antigravity:1.5.9',
       });
@@ -1457,11 +1452,8 @@ describe('managed Antigravity', () => {
             runtimeOverrides: { antigravitySkipPermissions: false },
           })
         ).args
-      ).toEqual(['acp', '--process-per-session', '--disable-telemetry']);
+      ).toEqual(['acp', '--disable-telemetry']);
       expect(REGISTRY_ACP_AGENTS.some((a) => a.id === 'antigravity-acp')).toBe(false);
-      expect(
-        getAcpCapabilitySourceVersion({ cliType: 'registry', agentType: 'antigravity-acp' })
-      ).toBe('antigravity-acp@1.5.0');
     } finally {
       manager.mockRestore();
     }

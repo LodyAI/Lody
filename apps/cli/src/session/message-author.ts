@@ -4,9 +4,8 @@ import {
   getStaticBuiltinAcpCapabilities,
   resolveAgentBrandId,
   getWorkspaceFlockDocId,
-  listWorkspaceAgentRoles,
+  readWorkspaceAgentRolesFromFlock,
   snapshotAgentRole,
-  readWorkspaceFlockRowsFromFlock,
   type AgentConfigMeta,
   type AgentMessageAuthor,
   type ModelInfo,
@@ -73,7 +72,7 @@ export async function resolveSessionMessageAuthor(
       : undefined;
   if (!role && roleId && workspaceId) {
     const handle = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
-    const matchedRole = listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(handle.flock)).find(
+    const matchedRole = readWorkspaceAgentRolesFromFlock(handle.flock).find(
       (candidate) =>
         candidate.id === roleId &&
         candidate.revision === inputConfig?.agentRoleRevision &&

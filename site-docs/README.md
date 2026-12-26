@@ -41,7 +41,7 @@ builds to `site-docs/out/client`. Binding rules live in
 - `content/docs/` — public docs grouped by reader path; only parenthesized virtual
   groups move, so published URLs stay stable
   ([decision](../.agents/notes/implemented/feature/2026-10-01-docs-information-architecture.md)).
-  `(migrating)/acp-feature-support` is a maintainer-checked capability snapshot, not
+  `(reference)/(agents-and-extensions)/acp-feature-support` is a maintainer-checked capability snapshot, not
   runtime probing ([decision](../.agents/notes/implemented/feature/2026-10-06-docs-acp-feature-support.md)).
 - `components/docs-replica/` — display-only previews embedded in docs pages. The
   original sidebar session list and home composer repo/branch pickers share the
@@ -74,7 +74,58 @@ matching `app-store.svg`, `app-store-cn.svg` or `google-play.svg` with
 The 135 px display size gives each module three pixels. Decode screenshots in
 Chromium and WebKit and compare the results with the links, including `/zh/`.
 
+## Publishing to the blog
+
+Team posts stay directly in `content/blog/<locale>/`. The English blog leads
+with the post marked `featured: true`, falling back to the latest team post.
+The remaining posts and older/newer links follow publication dates.
+
+The two tabs are ordinary links. `/blog/` lists team posts and `/blog/guides/`
+lists practical guides. Each has a localized archive and separate older/newer
+navigation. Only team posts appear in RSS.
+
+Write a new guide in `content/blog/<locale>/guides/<slug>.mdx`. To reclassify
+an existing article without changing its published URL, move its translations
+into `(guides)/` instead. The language menu links to the translated article
+when available and to that language's Guides tab otherwise.
+
+Use `draft: true` for unpublished work.
+
 ## Updating screenshots and blog covers
+
+For guide screenshots and screen recordings, prefer the desktop app with
+isolated sample data. Run `pnpm demo --scenario switch-agents` from the public
+repository root to open the build notification example. Let the demo rebuild
+the renderer so the agent menu, message box and tab use the provider icons.
+Switch to Antigravity and ask for a failing test. Switch to Codex, open Model,
+select Persistent under Reasoning, then ask for the fix. The demo uses local
+ACP fixtures in `demos/agent-options.mjs`. Agents write real files, but replies
+and usage are simulated. Mention that in the caption.
+
+Keep local recordings in the ignored `review-assets/` directory. Export a
+silent H.264 MP4 with `yuv420p` and `+faststart`. Check small labels in the
+export. Every object in the `lody-site-media` R2 bucket is public. Upload only
+the approved export, using a URL of the form
+`https://media.lody.ai/guides/<first 12 SHA-256 hex digits>/<name>.mp4`.
+Use `Content-Type: video/mp4` and `Cache-Control: public, max-age=31536000, immutable`.
+Give each revision its own URL so older articles and caches keep working.
+
+Reference the public URL directly in a native `<video>` with `controls`,
+`playsInline`, `preload="none"`, dimensions and a local WebP poster.
+For silent demos, add `muted` and `ref={playGuideWhenVisible}` from
+`@site/components/guide-video`. Check that playback starts when half the video
+is visible, pauses offscreen, and respects a manual pause. Verify that reduced
+motion and data saving leave playback manual and that seeking works. A request
+with `Range: bytes=0-1` should return HTTP 206 and two bytes. The site build
+needs only the poster and the URL.
+
+To refresh the demo menus, compare an empty local ACP session's
+`session/options` (when supported) and `session/new` responses with
+`demos/agent-options.mjs`. Check which controls change after
+`session/set_config_option` switches models. Copy only public menu fields,
+never account data or raw session logs. From the public repository root,
+run `node --test demos/agent-options.test.mjs` and
+`pnpm demo --scenario switch-agents --seed-only` before recording.
 
 Keep original images under `public/_docs-assets`. To add a responsive blog
 cover, list its original path and dimensions in `scripts/blog-covers.json`.

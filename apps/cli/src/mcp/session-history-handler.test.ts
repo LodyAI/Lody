@@ -611,4 +611,37 @@ describe('MCP session_history by turnId', () => {
     expect(tokenCapped.items.map((item) => item.id)).toEqual(['a-long-2']);
     expect(typeof tokenCapped.nextCursor).toBe('string');
   });
+
+  it('extracts bot_message bodies, card fallback, and attachments for Operation completion previews', () => {
+    const turn = {
+      items: [
+        {
+          type: 'bot_message' as const,
+          id: 'bubble-1',
+          body: 'Release v2.4.0 tagged and verified.',
+          images: [{ imageId: 'img-rel-1', mimeType: 'image/png', fileName: 'release-check.png' }],
+          files: [{ fileId: 'file-rel-1', mimeType: 'text/markdown', fileName: 'CHANGELOG.md' }],
+        },
+        {
+          type: 'bot_message' as const,
+          id: 'bubble-card',
+          body: '',
+          card: {
+            kind: 'handoff' as const,
+            title: 'Ready to publish',
+            summary: 'Confirm npm publish on tag v2.4.0.',
+            actions: [],
+          },
+        },
+      ],
+    };
+
+    expect(assistantOutputPreview(turn, { sessionId, turnId: 'assistant:bot-1' })).toMatchObject({
+      text: 'Release v2.4.0 tagged and verified.\n\nReady to publish\nConfirm npm publish on tag v2.4.0.',
+      attachments: [
+        { kind: 'image', ref: 'image:img-rel-1', fileName: 'release-check.png' },
+        { kind: 'file', ref: 'file:file-rel-1', fileName: 'CHANGELOG.md' },
+      ],
+    });
+  });
 });

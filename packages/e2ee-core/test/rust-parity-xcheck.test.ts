@@ -192,7 +192,6 @@ interface SharedBundles {
     RPC_SECRET_PUBLIC_KEY_V2_TYPE: string;
     RPC_SECRET_ENVELOPE_V2_TYPE: string;
     RPC_SECRET_V2_ALGORITHM: string;
-    RPC_SECRET_V2_MAX_SEALED_CHARS: number;
     RpcSecretPublicKeyV2Schema: {
       parse: (v: unknown) => unknown;
       safeParse: (v: unknown) => { success: boolean };
@@ -654,7 +653,6 @@ describe.skipIf(skipXcheck)('e2ee-xcheck live TS <-> Rust cryptographic parity',
           rpcSecretV2Algorithm: string;
           rpcSecretV2Info: string;
           rpcSecretV2MinSealedChars: number;
-          rpcSecretV2MaxSealedChars: number;
           xwingPublicKeyBase64UrlLength: number;
           xwingSealedBoxOverheadBytes: number;
           contentOverheadBytesV1: number;
@@ -708,9 +706,6 @@ describe.skipIf(skipXcheck)('e2ee-xcheck live TS <-> Rust cryptographic parity',
       );
       expect(manifest.constants.rpcSecretV2Info).toBe('lody-machine-rpc-secret/v2\0');
       expect(manifest.constants.rpcSecretV2MinSealedChars).toBe(1579);
-      expect(manifest.constants.rpcSecretV2MaxSealedChars).toBe(
-        shared.rpcSecretShared.RPC_SECRET_V2_MAX_SEALED_CHARS
-      );
       expect(manifest.constants.xwingPublicKeyBase64UrlLength).toBe(1622);
       expect(manifest.constants.xwingSealedBoxOverheadBytes).toBe(
         P.XWING_SEALED_BOX_OVERHEAD_BYTES
@@ -1565,32 +1560,15 @@ describe.skipIf(skipXcheck)('e2ee-xcheck live TS <-> Rust cryptographic parity',
         action: 'update',
         apiKey: 'sk-synthetic-' + 'x'.repeat(20_000),
       });
-      await expect(
-        shared.rpcSecretClient.encryptRpcSecret(
-          rustRecipient.publicKey,
-          largeAgentConfigSecret,
-          agentConfigCtx
-        )
-      ).rejects.toThrow();
-
       const rustRecipientLarge = await client.call<{
         seedHex: string;
         publicKey: { type: string; algorithm: string; keyId: string; publicKey: string };
       }>('rpc_secret_v2_keygen', {});
-      const largeSealedByTsRaw = ok(
-        P.sealXWingSealedBox(
-          Buffer.from(rustRecipientLarge.publicKey.publicKey, 'base64url'),
-          utf8('lody-machine-rpc-secret/v2\0'),
-          utf8(`rpc-secret-envelope-v2\0${rustRecipientLarge.publicKey.keyId}\0${agentConfigCtx}`),
-          utf8(largeAgentConfigSecret)
-        )
+      const largeEnv = await shared.rpcSecretClient.encryptRpcSecret(
+        rustRecipientLarge.publicKey,
+        largeAgentConfigSecret,
+        agentConfigCtx
       );
-      const largeEnv = {
-        type: shared.rpcSecretShared.RPC_SECRET_ENVELOPE_V2_TYPE,
-        algorithm: shared.rpcSecretShared.RPC_SECRET_V2_ALGORITHM,
-        keyId: rustRecipientLarge.publicKey.keyId,
-        sealed: Buffer.from(largeSealedByTsRaw).toString('base64url'),
-      };
       const rustOpenedAgentCfg = await client.call<{ plaintext: string; context: string }>(
         'rpc_secret_v2_open',
         {
@@ -1605,7 +1583,6 @@ describe.skipIf(skipXcheck)('e2ee-xcheck live TS <-> Rust cryptographic parity',
             requesterDevice: 'dev-req-1',
             exchangeId: 'exch-1',
           },
-          maxSealedChars: 8 * 1024 * 1024,
         }
       );
       expect(rustOpenedAgentCfg.plaintext).toBe(largeAgentConfigSecret);
@@ -1633,7 +1610,6 @@ describe.skipIf(skipXcheck)('e2ee-xcheck live TS <-> Rust cryptographic parity',
             requesterDevice: 'dev-req-1',
             exchangeId: 'exch-1',
           },
-          maxSealedChars: 8 * 1024 * 1024,
         });
         const expectedOutcomeCtx = JSON.stringify([
           'lody-e2ee-agent-config-outcome-v1',

@@ -6,6 +6,10 @@ import {
   requestLocalCliHostUpgrade,
   type LocalCliHostRecord,
 } from '@lody/shared/node/local-cli-host-lease';
+import {
+  detectRunningRustDaemon,
+  formatRustDaemonOwnershipMessage,
+} from '@/lib/rust-daemon-detect';
 import { createInterface } from 'node:readline/promises';
 import { statSync } from 'node:fs';
 import path from 'node:path';
@@ -289,6 +293,10 @@ export async function installManagedDaemon(
   } catch (error) {
     throw new InstallActionRequiredError(error instanceof Error ? error.message : String(error));
   }
+  const rustDaemon = await detectRunningRustDaemon();
+  if (rustDaemon) {
+    throw new InstallActionRequiredError(formatRustDaemonOwnershipMessage(rustDaemon));
+  }
   const host = await inspectLocalCliHost();
   if (host) await releaseExistingHost(host, options, ports);
   {
@@ -298,8 +306,12 @@ export async function installManagedDaemon(
       digest: null,
     });
     await publishManagedInstallation(context.metadata.product, service);
-    console.log(`Installed Lody ${context.metadata.version}: ${service}`);
+    const isE2eeOffer = e2eeOffer !== undefined;
+    if (!isE2eeOffer) {
+      console.log(`Installed Lody ${context.metadata.version}: ${service}`);
+    }
     let shimPath: string | null = null;
+    let pathHint: string | undefined;
     let autostart = 'not registered';
     try {
       const shim = await installCommandShim(service, { noModifyPath: options.noModifyPath });
@@ -309,24 +321,39 @@ export async function installManagedDaemon(
           pathModified: shim.pathModified,
         });
         shimPath = shim.path;
-        console.log(`Installed command shim: ${shim.path}`);
-        if (shim.pathOnPath) console.log("Run 'lody --help' to get started.");
-        else if (shim.pathModified)
-          console.log(
+        if (shim.pathOnPath) {
+          if (!isE2eeOffer) {
+            console.log(`Installed command shim: ${shim.path}`);
+            console.log("Run 'lody --help' to get started.");
+          }
+        } else if (shim.pathModified) {
+          pathHint =
             process.platform === 'win32'
               ? 'Open a new terminal to use `lody`.'
-              : 'Open a new terminal (or run `exec $SHELL`) to use `lody`.'
-          );
-        else if (process.platform === 'win32')
-          console.log(`Manually add ${shim.binDir} to your user PATH.`);
-        else console.log(`Add this line to your shell profile: export PATH="${shim.binDir}:$PATH"`);
+              : 'Open a new terminal (or run `exec $SHELL`) to use `lody`.';
+          if (!isE2eeOffer) {
+            console.log(`Installed command shim: ${shim.path}`);
+            console.log(pathHint);
+          }
+        } else {
+          pathHint =
+            process.platform === 'win32'
+              ? `Manually add ${shim.binDir} to your user PATH.`
+              : `Add this line to your shell profile: export PATH="${shim.binDir}:$PATH"`;
+          if (!isE2eeOffer) {
+            console.log(`Installed command shim: ${shim.path}`);
+            console.log(pathHint);
+          }
+        }
       }
     } catch (error) {
       console.warn(`Could not install the lody command shim or update PATH: ${String(error)}`);
     }
     if (e2eeOffer !== undefined) {
       const { pairMachineWithOffer } = await import('./machine-pair');
-      return pairMachineWithOffer(e2eeOffer);
+      return pathHint
+        ? pairMachineWithOffer(e2eeOffer, { pathHint })
+        : pairMachineWithOffer(e2eeOffer);
     }
     if (options.auth || (options.start && !pairedService && getCliPlatformKind() === 'cloud')) {
       const logger = getLogger('daemon-install');

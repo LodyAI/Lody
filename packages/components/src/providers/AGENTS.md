@@ -17,9 +17,7 @@ Replacement contract: [shared rules](../../../shared/AGENTS.md#session-history).
 ## Streams connection cardinality
 
 - WebSocket defaults off; enabling it must retain HTTP shards and HTTP-only prefetch.
-- Discovery/refresh reuse existing workspace Machine Flock/RPC transports, with no
-  subscription per request. Connections follow workspace/machine topology; more configs
-  add serialized RPCs only. Release unowned handles and subscriptions.
+- Discovery/refresh reuse workspace Machine Flock/RPC transports. Connections follow workspace/machine topology. Additional configs add only serialized RPCs, never subscriptions. Release unowned handles and subscriptions.
 - Discover startup capabilities once per config/runtime, tracked in `refreshedConfigKeys`.
   Re-arm aborted passes after presence recovers; never re-probe answered configs. Probes launch real agents. Refresh defaults to machine
   cache; only user or setup/authentication actions set `force`.
@@ -73,8 +71,7 @@ Replacement contract: [shared rules](../../../shared/AGENTS.md#session-history).
 - Keep one Repo view and recovery owner across auth refresh, adapter replacement
   and unrelated mode-cache changes. `WorkspaceTargetRouter` owns target/transport selection.
   Never restore proxy-authoring/write-intent mirrors or additional writers.
-- Runtime close retries recoverable cleanup, retaining fencing until confirmed Repo destruction.
-  Failed startup shares this close path.
+- Close and failed startup retry recoverable cleanup, fencing until confirmed Repo destruction. Only then return [Meta peer leases](../../../../.agents/docs/meta-peer-lease.md).
 - Local-only bootstrap exchanges CRDT snapshots only from already owned documents
   in the same workspace. Merge into the receiving Repo; peer state is not authoritative,
   and requests must not open stores. Check disk first; Web Locks bound requests to live
@@ -135,13 +132,13 @@ the sender uses its receipt, without history readback or second dispatch RPC.
 Guide handoff needs an owner receipt. Archive/delete cancel durable work beyond local
 snapshots and join leases (archive after committing; restore retries unconfirmed cleanup).
 Unready Blobs stay in memory; uncertain steers never replay.
-[Decision](../../../../.agents/notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.md).
+[Decision](../../../../.agents/notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md).
 
 - Protected leases retain the captured account/reader through confirmed close. Preallocate leases
   to fence cold opens. Start native fencing with renderer cleanup. Retain incomplete owners
   in full. Only overlapping custody bindings or Repo namespaces wait. Device replacement
   shares its account/workspace/genesis writer.
 
-- Initial encrypted admission awaits a usable epoch. Recheck 1s, 2s and 4s after
-  completed checks. Access loss or account/workspace retirement cancels automatic rechecks.
-  The original route’s waiting notice offers a manual check after exhaustion.
+- Initial encrypted admission awaits a usable epoch. Recheck 1/1.5/2/3/5/8s
+  after completed checks, then every 10s. Access loss or account/workspace
+  retirement cancels automatic rechecks. The original route’s waiting notice offers a manual check.

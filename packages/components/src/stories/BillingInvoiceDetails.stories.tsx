@@ -74,6 +74,42 @@ export const PaymentCompleted: Story = {
 };
 export const CancellationFailed: Story = { args: { cancelError: true } };
 
+const pastDueInvoice = {
+  ...invoice,
+  id: 'in_past_due_renewal',
+  number: 'PLUS-0008',
+  status: 'open',
+  reason: 'subscription_renewed' as const,
+  seatChange: null,
+  amountPaid: 0,
+  amountDue: 3000,
+  amountRemaining: 3000,
+  total: 3000,
+  periodEnd: invoice.periodStart + 30 * 24 * 60 * 60 * 1000,
+};
+
+export const PastDueRenewalCancel: Story = {
+  args: {
+    invoice: pastDueInvoice,
+    detail: {
+      invoice: pastDueInvoice,
+      canCancel: false,
+      canCancelWithSubscriptionTermination: true,
+      cancelKind: 'past_due_renewal',
+      lines: [
+        {
+          id: 'line_renewal',
+          description: 'Plus — 3 seats (Monthly)',
+          amount: 3000,
+          quantity: 3,
+          periodStart: pastDueInvoice.periodStart,
+          periodEnd: pastDueInvoice.periodEnd,
+        },
+      ],
+    },
+  },
+};
+
 export const ScheduledAnnualSeats: Story = {
   args: {
     invoice: { ...invoice, status: 'draft', hostedInvoiceUrl: null },

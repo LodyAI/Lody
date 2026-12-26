@@ -7,9 +7,8 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 
 ## Composition and capabilities
 
-- Settings must represent real platform support: local hides cloud usage and
-  the legacy PR-driven auto-archive setting, and omits machine selection when `remoteMachines` is
-  absent. Gate entries and their background work through capabilities rather
+- Settings must represent real platform support: local hides cloud usage
+  and omits machine selection when `remoteMachines` is absent. Gate entries and their background work through capabilities rather
   than build-kind or environment checks. Explicitly granted local Automations may
   request ordinary Session archive through the local Host authority; this requires
   no product-cloud port. [Contract](../../apps/cli/src/automations/README.md).
@@ -18,6 +17,11 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
   roots may inject `cloud` without forking those shared packages.
 - The default desktop entry is local-only and must not make authenticated product-cloud requests;
   public managed-runtime artifact downloads are the explicit exception.
+- A cloud desktop on the Rust engine also carries local workspaces. The open page's
+  workspace picks the provider tree, so ask `useIsLocalComposition()` whether a page is
+  local, not the build-time platform or `usePlatform().kind` (product tours nest a fake
+  one). Signed out, such a build sends no authenticated product-cloud request and no
+  telemetry. [Spec](../../specs/local-workspaces.zh.md).
 - An absent platform selector resolves to `local`; cloud builds require an explicit platform selector and deployment values; local builds must
   not accept or discover staging/production deployment presets.
 - Local CLI, renderer, and Electron-main telemetry is hard-disabled even when
@@ -45,6 +49,14 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
   close. A failed token release retains its owner/Cause and blocks handoff until
   explicit recovery. Contract: [token ownership](../shared/src/loro-streams-token/AGENTS.md).
 
+## Cloud Memory data plane
+
+- Local OSS (`createLocalCloudPort`, `createLocalPlatformProvider`) and E2EE
+  compositions keep `memoryStorage` / `cloudMemory` strictly `null` and never
+  probe cloud reachability on local startup. Cloud transport, proxy relay,
+  CAS-ordered history, and domain enforcement rules live in
+  [memory contracts](src/memory/AGENTS.md).
+
 ## Managed runtime channel
 
 - Managed runtime downloads default to the public R2-backed channel owned by
@@ -56,7 +68,7 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 - `./host-keys` is host-only and remains unconnected until the crypto and host
   adapters are reviewed. CLI assembly receives machine identity only; never grant
   it personal management operations. No generic private export or arbitrary signing.
-- Credential-confirmed member removal, and credential-confirmed revocation of this device, are the explicit retention exceptions: match the originating identity, drain only that workspace and erase that identity's local content/keys. Device revocation keeps membership and allows re-pairing. Ordinary failures never authorize deletion.
+- Credential-confirmed member removal, and credential-confirmed revocation of this device, are the explicit retention exceptions: match the originating identity, drain only that workspace and erase that identity's local content/keys. Device revocation keeps membership and allows re-pairing; on a CLI machine it erases Roost history and plugin custody, wipes the native engine store when no other local identity is current, and archives the revoked identity when the machine is paired again. Ordinary failures never authorize deletion.
 - Failure, scope close, logout and ordinary cache cleanup must not delete identity
   keys. Preserve uncertain failure reasons and writes. Personal devices never use file protection; machine-only custody may select file protection at first creation under the owner-approved M1 policy, never on reopen.
 - Native fixtures use random UUIDs and isolated test keychains only. Verify exact

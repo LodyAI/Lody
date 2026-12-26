@@ -1,0 +1,80 @@
+---
+title: 키보드 단축키 및 명령 팔레트
+description: 명령 팔레트, 사이드바 세션 이동, 탭 전환, 작성기 입력 기록, 전역 데스크톱 단축키 등 macOS·Windows·Linux용 Lody 키보드 단축키 대화형 안내입니다.
+---
+
+# 키보드 단축키 및 명령 팔레트
+
+아래 실시간 레퍼런스에서 카테고리별로 필터링하거나 **macOS**와 **Windows / Linux**를 전환할 수 있습니다.
+
+<KeyboardShortcutsPreview locale="ko" />
+
+## 명령 팔레트 (`Cmd/Ctrl+K`)
+
+`Cmd/Ctrl+K` 또는 `Cmd/Ctrl+Shift+P`를 누르거나 왼쪽 사이드바의 **Search**를 클릭해 명령 팔레트를 엽니다.
+
+- 현재 화면에서 실행할 수 있는 모든 명령과 활성 단축키를 검색합니다.
+- 제목, 프로젝트/저장소 라벨, 브랜치 이름으로 원하는 세션에 바로 이동합니다.
+- `↑` / `↓`로 이동, `Enter`로 실행, `Escape`로 닫기를 지원합니다.
+
+세션을 전환하는 대신 현재 열린 대화 *내부*의 메시지 텍스트를 검색하려면 데스크톱에서 `Cmd/Ctrl+F`(웹에서는 `Cmd/Ctrl+Alt+F`)를 누르세요.
+
+## 세션 및 탭 전환
+
+데스크톱에서는 사이드바 세션 이동과 탭 전환이 의도적으로 분리되어 있습니다.
+
+- **표시된 사이드바 세션 1~9로 바로 이동:** `Cmd/Ctrl+1`부터 `Cmd/Ctrl+9`까지 눌러 펼쳐진 섹션 기준으로 **왼쪽 사이드바에 표시된 상위 9개 세션**으로 즉시 이동합니다(`Cmd/Ctrl+9`는 마지막 탭이 아니라 9번째 표시 세션을 선택합니다). 웹 브라우저가 `Cmd/Ctrl+<숫자>`를 브라우저 탭용으로 예약하므로 데스크톱 전용입니다.
+- **표시된 세션 간 순차 이동:** 데스크톱에서 `Cmd/Ctrl+Shift+[`(이전) 및 `Cmd/Ctrl+Shift+]`(다음).
+- **현재 세션 내 탭 전환:** 데스크톱에서 `Cmd/Ctrl+Shift+,`(이전 탭) 및 `Cmd/Ctrl+Shift+.`(다음 탭).
+- **새 탭 열기:** `Alt+N`(데스크톱에서는 `Cmd/Ctrl+T`도 지원). 내장 터미널에 포커스가 있을 때는 `Alt+N`이 새 터미널 탭을 엽니다.
+
+## 보낸 메시지 다시 불러오기
+
+작성기가 **비어 있을 때** `↑`를 누르면 해당 대화에서 마지막으로 보낸 메시지가 불려옵니다. `↑`를 계속 눌러 이전 메시지로 거슬러 올라가고 `↓`로 앞으로 이동할 수 있으며, 가장 최신 항목에서 `↓`를 한 번 더 누르면 작성기가 다시 비워집니다.
+
+- 메시지 텍스트만 불러옵니다(첨부 파일이나 인용 코멘트 제외).
+- 글자를 입력하거나 `←` / `→`를 누르거나 초안 내부를 클릭하면 일반 편집 모드로 전환됩니다. 작성기에 이미 텍스트가 있으면 `↑`와 `↓`는 평소처럼 커서를 이동합니다.
+
+## 단축키 사용자 지정 및 미지정 순환 명령
+
+<SettingsSpotlightPreview locale="ko" target="shortcuts" />
+
+**Settings → Preferences → Keyboard shortcuts**에서 단축키를 확인하고 변경할 수 있습니다.
+
+- 모든 명령의 단축키를 다시 지정하거나 해제하고, 전체 앱 단축키를 기본값으로 초기화할 수 있습니다.
+- 충돌하는 단축키는 저장 전에 감지되어 거부됩니다.
+- 사용자 지정 설정은 **기기별**로 저장되며 머신 간 동기화되지 않습니다. 웹 앱에서는 브라우저가 예약한 일부 조합(`Cmd/Ctrl+N`, `Cmd/Ctrl+T`, `Cmd/Ctrl+W` 등)을 가로챌 수 없습니다.
+
+### 직접 바인딩할 수 있는 순환(Cycler) 명령
+
+**Cycle agent mode**는 작성기 안에서 `Shift+Tab`으로 기본 지정되어 있으며, 아래 네 가지 순환 명령은 **Settings → Preferences → Keyboard shortcuts**에서 원하는 단축키를 할당할 수 있도록 기본 **미지정** 상태로 제공됩니다.
+
+- **Cycle ACP Provider**
+- **Cycle Model**
+- **Cycle Thinking Effort**
+- **Cycle Theme**
+
+## 전역 데스크톱 단축키
+
+데스크톱 앱은 Lody가 백그라운드에 있을 때도 작동하는 두 가지 OS 전역 단축키를 등록합니다. **Settings → Preferences → Keyboard shortcuts**의 **Global shortcuts** 섹션에서 관리할 수 있습니다.
+
+| 전역 작업 | macOS | Windows / Linux | 동작 설명 |
+| --- | --- | --- | --- |
+| **Bring Lody to Front** | `⌘⇧L` | `Ctrl+Shift+L` | 어느 화면에서나 메인 Lody 데스크톱 창을 앞으로 가져와 포커스합니다. |
+| **Toggle Today Window** | `⌥⇧N` | `Alt+Shift+N` | 독립형 [Today](/ko/docs/today-notes) 창을 표시하거나 숨깁니다. |
+
+전역 단축키에는 `Command`, `Control` 또는 `Alt`가 반드시 포함되어야 합니다. 운영체제나 다른 앱이 해당 조합을 이미 사용 중이면 Lody가 이전 바인딩을 유지하고 충돌을 알립니다.
+
+## 다음 단계
+
+<Cards>
+  <Card href="/ko/docs/slash-commands" title="슬래시 명령어 허브 (/)">
+    작성기 키보드 메뉴에서 모델, 역할, 권한을 바꾸고 세션 작업을 실행합니다.
+  </Card>
+  <Card href="/ko/docs/today-notes" title="Today">
+    독립형 Today 창에 일일 계획을 기록하고 항목을 세션으로 전환합니다.
+  </Card>
+  <Card href="/ko/docs/terminal" title="내장 터미널">
+    Ctrl+` 또는 Cmd/Ctrl+J로 데스크톱 터미널 탭을 열고 닫습니다.
+  </Card>
+</Cards>

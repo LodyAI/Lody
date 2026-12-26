@@ -8,7 +8,7 @@ Translation: current
 A user remembers something said in an earlier conversation, such as a decision,
 an error message or a phrase, but not which Session it was in. Conversation
 search finds it across the Sessions of the current workspace and opens the
-Session at that message. Today the sidebar and command palette match only titles
+Session at that message. Without it, the sidebar and command palette match only titles
 and metadata, and in-session search covers one Session at a time.
 
 The owner made the product decisions below on 2026-12-05 in the coordination
@@ -104,6 +104,7 @@ excluded, per the owner's 2026-12-06 decision in
   [#378](https://github.com/loro-dev/loro-repo/pull/378)
   (`rust/docs/text-index.md`, roadmap M4.11). The measurements were run locally
   by the author and have not been re-run independently.
-- Not implemented. Existing search: `packages/components/src/components/commands/command-palette.tsx`
-  and `packages/components/src/hooks/use-incremental-search-blocks.ts`. Read
-  authorization: `apps/electron/src/main/services/native-session-read.ts`.
+- Implementation: `packages/shared/src/node/native-conversation-search.ts`,
+  `packages/components/src/lib/conversation-search-native.ts` and
+  `packages/components/src/components/commands/command-palette.tsx`. In-session search:
+  `packages/components/src/hooks/use-incremental-search-blocks.ts`. Read authorization: `apps/electron/src/main/services/native-session-read.ts`.

@@ -743,6 +743,8 @@ export type MobileConversationItem = {
   contextLabel?: string | null;
   /** The latest turn ended in failure; counted when the row is folded under its opener. */
   hasFailedTurn?: boolean;
+  /** Whether the current user may permanently delete this conversation when archived. */
+  canPermanentDelete?: boolean;
   readOnly?: boolean;
   /** Machine id the conversation lives on. Powers the machine filter. */
   machineId?: string | null;
@@ -1311,7 +1313,10 @@ export function ConversationRow({
         </span>
       ) : null}
       {conversation.isWorktree ? (
-        <WorktreeIcon {...stylex.props(styles.rowWorktree)} aria-label="Worktree" />
+        <WorktreeIcon
+          {...stylex.props(styles.rowWorktree)}
+          aria-label={t('sessions.infoCard.worktree', 'Worktree')}
+        />
       ) : null}
       {isPrMergeFailed ? (
         <span data-session-pr-merge-phase="failed" {...stylex.props(styles.prMergeMark)}>

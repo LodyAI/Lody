@@ -126,7 +126,7 @@ void test(
   async () => {
     // keyRound never settles until keyGate opens: the approval must not wait for it.
     const f = await memberApprovalFixture()
-    const approved = await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit')
+    const approved = await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit', 'abcd')
     assert.deepEqual(plain(approved), {
       admitted: true,
       keyPending: true,
@@ -417,7 +417,7 @@ void test(
     const f = await memberApprovalFixture(() => outcomes.shift() ?? Effect.die('unexpected round'))
     let now = 1_000
     f.ipc.keyDeliveryNow = () => now
-    const approved = await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit')
+    const approved = await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit', 'abcd')
     assert.equal(approved.admitted, true)
     await f.ipc.keyDeliveryIdle('A', 'team')
     const failed = [{ requestId: approvalRequest, state: 'failed', code: 'e2ee_management_retry' }]
@@ -454,7 +454,7 @@ void test(
     )
     let now = 1_000
     f.ipc.keyDeliveryNow = () => now
-    const approved = await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit')
+    const approved = await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit', 'abcd')
     assert.equal(approved.admitted, true)
     await f.ipc.keyDeliveryIdle('A', 'team')
     const lagging = plain((await f.ipc.memberKeyDeliveries('team')).items)
@@ -502,7 +502,7 @@ for (const [name, nested] of [
       )
       let now = 1_000
       f.ipc.keyDeliveryNow = () => now
-      await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit')
+      await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit', 'abcd')
       await f.ipc.keyDeliveryIdle('A', 'team')
       assert.deepEqual(plain((await f.ipc.memberKeyDeliveries('team')).items), [])
       now += 10 * 60_000
@@ -521,7 +521,7 @@ void test(
     const f = await memberApprovalFixture(() => Effect.void, ledger)
     let now = 1_000
     f.ipc.keyDeliveryNow = () => now
-    await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit')
+    await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit', 'abcd')
     await f.ipc.keyDeliveryIdle('A', 'team')
     assert.deepEqual(plain((await f.ipc.memberKeyDeliveries('team')).items), [
       { requestId: approvalRequest, state: 'failed', code: 'e2ee_key_not_sent' }
@@ -554,7 +554,7 @@ void test(
     const f = await memberApprovalFixture(() => outcomes.shift() ?? Effect.die('unexpected round'))
     let now = 1_000
     f.ipc.keyDeliveryNow = () => now
-    await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit')
+    await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit', 'abcd')
     await f.ipc.keyDeliveryIdle('A', 'team')
     const [closed] = plain((await f.ipc.memberKeyDeliveries('team')).items)
     assert.equal(closed.state, 'failed')
@@ -586,7 +586,7 @@ void test(
         throw new Error('synthetic log sink failure')
       }
     }
-    await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit')
+    await f.ipc.approveMemberJoin('team', approvalRequest, 'explicit', 'abcd')
     await f.ipc.keyDeliveryIdle('A', 'team')
     assert.deepEqual(plain((await f.ipc.memberKeyDeliveries('team')).items), [
       { requestId: approvalRequest, state: 'failed', code: 'e2ee_key_delivery_interrupted' }
@@ -1229,7 +1229,12 @@ void test(
     await f.approver.open('team')
     const submitted = await f.submit()
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
+    await f.approver.approveMemberJoin(
+      'team',
+      submitted.requestId,
+      'explicit',
+      submitted.keyPackageHex
+    )
     await f.approver.keyDeliveryIdle('acc1', 'team')
     assert.equal((await f.joiner.claimMemberJoin('team', submitted.requestId)).ready, true)
     const trail = f.logs.map(([event, fields]) => `${event}:${fields.state}:${fields.phase ?? ''}`)
@@ -1264,7 +1269,12 @@ void test(
     ]) {
       stored.offer = candidate
       await assert.rejects(
-        f.approver.approveMemberJoin('team', submitted.requestId, 'automatic'),
+        f.approver.approveMemberJoin(
+          'team',
+          submitted.requestId,
+          'automatic',
+          submitted.keyPackageHex
+        ),
         /e2ee_invalid-input/
       )
       assert.equal(f.records.length, before)
@@ -1277,7 +1287,14 @@ void test(
       JSON.stringify([submitted.requestId])
     )
     assert.equal(
-      (await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')).admitted,
+      (
+        await f.approver.approveMemberJoin(
+          'team',
+          submitted.requestId,
+          'explicit',
+          submitted.keyPackageHex
+        )
+      ).admitted,
       true
     )
     await f.approver.keyDeliveryIdle('acc1', 'team')
@@ -1292,18 +1309,28 @@ void test(
     await f.approver.open('team')
     const first = await f.submit()
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', first.requestId, 'explicit')
+    await f.approver.approveMemberJoin('team', first.requestId, 'explicit', first.keyPackageHex)
     await f.approver.keyDeliveryIdle('acc1', 'team')
     const before = f.records.length
     // The relay replays the same invitation for another account's keys.
     const other = await f.addMember('thr', 3, f.offer)
     assert.equal(other.submitted.requestId, first.requestId)
     await assert.rejects(
-      f.approver.approveMemberJoin('team', other.submitted.requestId, 'automatic'),
+      f.approver.approveMemberJoin(
+        'team',
+        other.submitted.requestId,
+        'automatic',
+        other.submitted.keyPackageHex
+      ),
       /e2ee_invalid-input/
     )
     await assert.rejects(
-      f.approver.approveMemberJoin('team', other.submitted.requestId, 'explicit'),
+      f.approver.approveMemberJoin(
+        'team',
+        other.submitted.requestId,
+        'explicit',
+        other.submitted.keyPackageHex
+      ),
       /e2ee_conflict/
     )
     assert.equal(f.records.length, before)
@@ -1535,7 +1562,12 @@ void test(
     held = deferredMember()
     reachedPut = deferredMember()
     const approvalStart = calls.owner.length
-    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
+    await f.approver.approveMemberJoin(
+      'team',
+      submitted.requestId,
+      'explicit',
+      submitted.keyPackageHex
+    )
     await reachedPut.promise
     const approval = calls.owner.slice(approvalStart)
     const toPut = approval.length - approval.lastIndexOf('memberRead') - 1
@@ -1659,8 +1691,9 @@ async function teamWithKeylessDevice(t) {
   f.approver.keyDeliveryTimers = fakeKeyDeliveryTimers().timers
   await f.approver.open('team')
   const approve = async (requestId) => {
-    await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', requestId, 'explicit')
+    const { items } = await f.approver.memberJoinRequests('team')
+    const reviewed = items.find((item) => item.requestId === requestId).keyPackageHex
+    await f.approver.approveMemberJoin('team', requestId, 'explicit', reviewed)
     await f.approver.keyDeliveryIdle('acc1', 'team')
   }
   const join = async (ipc, { requestId }, accountId) => {
@@ -1791,7 +1824,12 @@ void test(
     const submitted = await f.submit()
     await f.approver.memberJoinRequests('team')
     held = deferredMember()
-    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
+    await f.approver.approveMemberJoin(
+      'team',
+      submitted.requestId,
+      'explicit',
+      submitted.keyPackageHex
+    )
     // Accepted locally while the epoch 0 envelope is still on its way.
     assert.equal((await f.joiner.claimMemberJoin('team', submitted.requestId)).ready, false)
     const release = held
@@ -1802,7 +1840,12 @@ void test(
     // required rotation publishes epoch 1.
     const other = await f.addMember('thr', 3)
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', other.submitted.requestId, 'explicit')
+    await f.approver.approveMemberJoin(
+      'team',
+      other.submitted.requestId,
+      'explicit',
+      other.submitted.keyPackageHex
+    )
     await f.approver.keyDeliveryIdle('acc1', 'team')
     await f.approver.removeMember('team', other.submitted.requestId)
     await f.approver.updateKeys('team')
@@ -1864,7 +1907,12 @@ void test(
     const submitted = await f.submit()
     await f.approver.memberJoinRequests('team')
     held = deferredMember()
-    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
+    await f.approver.approveMemberJoin(
+      'team',
+      submitted.requestId,
+      'explicit',
+      submitted.keyPackageHex
+    )
     assert.equal((await f.joiner.claimMemberJoin('team', submitted.requestId)).ready, false)
     held.resolve()
     held = undefined
@@ -1888,7 +1936,12 @@ void test(
     await f.approver.open('team')
     const submitted = await f.submit()
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
+    await f.approver.approveMemberJoin(
+      'team',
+      submitted.requestId,
+      'explicit',
+      submitted.keyPackageHex
+    )
     await f.approver.keyDeliveryIdle('acc1', 'team')
     const find = async (directory) => {
       for (const entry of await readdir(directory, { withFileTypes: true, recursive: true }))
@@ -1977,7 +2030,12 @@ void test(
     await f.approver.open('team')
     const submitted = await f.submit()
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
+    await f.approver.approveMemberJoin(
+      'team',
+      submitted.requestId,
+      'explicit',
+      submitted.keyPackageHex
+    )
     await f.approver.keyDeliveryIdle('acc1', 'team')
     assert.equal((await f.joiner.claimMemberJoin('team', submitted.requestId)).ready, true)
     await f.joiner.memberSettleIdle('member', 'team')
@@ -2025,7 +2083,7 @@ void test(
     await f.approver.open('team')
     const first = await f.submit()
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', first.requestId, 'explicit')
+    await f.approver.approveMemberJoin('team', first.requestId, 'explicit', first.keyPackageHex)
     await f.approver.keyDeliveryIdle('acc1', 'team')
     assert.equal((await f.joiner.claimMemberJoin('team', first.requestId)).ready, true)
     await f.joiner.memberSettleIdle('member', 'team')
@@ -2058,7 +2116,7 @@ void test(
     await f.approver.open('team')
     const first = await f.submit()
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', first.requestId, 'explicit')
+    await f.approver.approveMemberJoin('team', first.requestId, 'explicit', first.keyPackageHex)
     await f.approver.keyDeliveryIdle('acc1', 'team')
     assert.equal((await f.joiner.claimMemberJoin('team', first.requestId)).ready, true)
     await f.joiner.memberSettleIdle('member', 'team')
@@ -2094,7 +2152,7 @@ void test(
     await f.approver.open('team')
     const first = await f.submit()
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', first.requestId, 'explicit')
+    await f.approver.approveMemberJoin('team', first.requestId, 'explicit', first.keyPackageHex)
     await f.approver.keyDeliveryIdle('acc1', 'team')
     assert.equal((await f.joiner.claimMemberJoin('team', first.requestId)).ready, true)
     await f.joiner.memberSettleIdle('member', 'team')
@@ -2124,7 +2182,7 @@ void test(
     await f.approver.open('team')
     const first = await f.submit()
     await f.approver.memberJoinRequests('team')
-    await f.approver.approveMemberJoin('team', first.requestId, 'explicit')
+    await f.approver.approveMemberJoin('team', first.requestId, 'explicit', first.keyPackageHex)
     await f.approver.keyDeliveryIdle('acc1', 'team')
     assert.equal((await f.joiner.claimMemberJoin('team', first.requestId)).ready, true)
     await f.joiner.memberSettleIdle('member', 'team')
@@ -2261,6 +2319,35 @@ void test('after workspace creation (length 1, no prior cursor), ingesting inlin
   assert.deepEqual(ingestedPages, [1, 2, 0, 0])
 })
 
+void test('an approval admits only the package that was reviewed', async () => {
+  let prepared = 0
+  const f = await memberIpcFixture({
+    client: {
+      memberRead: () =>
+        Effect.succeed({
+          workspaceId: 'team',
+          requestId: approvalRequest,
+          state: 'pending',
+          keyPackageHex: 'abcd'
+        })
+    },
+    host: {
+      prepareWriterPrefix: () => Effect.succeed(null),
+      prepareMemberAdmission: () =>
+        Effect.sync(() => {
+          prepared++
+          return { workspaceId: 'team', requestId: approvalRequest, recordHex: 'bb' }
+        })
+    }
+  })
+  for (const reviewed of ['abce', undefined])
+    await assert.rejects(
+      f.ipc.approveMemberJoin('team', approvalRequest, 'explicit', reviewed),
+      /^Error: e2ee_conflict$/
+    )
+  assert.equal(prepared, 0)
+})
+
 void test('approveMemberJoin surfaces allowlisted errors and masks unallowlisted ones when join is uncommitted', async () => {
   let appendFailure = new BackendError({ service: 'E2eeCloud', reason: 'conflict' })
   const f = await memberIpcFixture({
@@ -2270,7 +2357,7 @@ void test('approveMemberJoin surfaces allowlisted errors and masks unallowlisted
           workspaceId: 'team',
           requestId: approvalRequest,
           state: 'pending',
-          keyPackageHex: 'aa'
+          keyPackageHex: 'abcd'
         }),
       appendRecord: () => Effect.fail(appendFailure)
     },
@@ -2281,12 +2368,12 @@ void test('approveMemberJoin surfaces allowlisted errors and masks unallowlisted
     }
   })
   await assert.rejects(
-    f.ipc.approveMemberJoin('team', approvalRequest, 'explicit'),
+    f.ipc.approveMemberJoin('team', approvalRequest, 'explicit', 'abcd'),
     /^Error: e2ee_conflict$/
   )
   appendFailure = new Error('e2ee_internal_secret_detail')
   await assert.rejects(
-    f.ipc.approveMemberJoin('team', approvalRequest, 'explicit'),
+    f.ipc.approveMemberJoin('team', approvalRequest, 'explicit', 'abcd'),
     /^Error: e2ee_member_approval_failed$/
   )
 })
@@ -3004,3 +3091,44 @@ void test('makeSqliteDesktopKeyDeliveryStore.close closes handles and track evic
   assert.equal(persisted.includes(evictedId), false)
   store.close()
 })
+
+void test(
+  'a failed initial memberSubmit marks pendingMemberJoin unsubmitted and retries idempotently',
+  { timeout: 30_000 },
+  async (t) => {
+    let failSubmit = true
+    const f = await twoDeviceMemberJoin(t, {
+      latency: (name) =>
+        failSubmit && name === 'memberSubmit' ? Effect.fail(new Error('e2ee_network')) : Effect.void
+    })
+    await f.approver.open('team')
+    const linkSecret = Buffer.alloc(16, 0xaa).toString('base64url')
+    await assert.rejects(f.joiner.prepareMemberJoin(f.offer, { linkSecret }), /e2ee_network/)
+    const unsubmitted = await f.joiner.pendingMemberJoin('team')
+    assert.ok(unsubmitted?.requestId)
+    assert.equal(unsubmitted.submitted, false)
+
+    // Network recovers and the link is reopened without #s= (linkSecret omitted):
+    // retrying prepareMemberJoin must reuse the persisted requestMac and exact saved request.
+    failSubmit = false
+    const submitted = await f.submit()
+    assert.equal(submitted.requestId, unsubmitted.requestId)
+    assert.match(submitted.requestMac ?? '', /^[0-9a-f]{64}$/)
+    const afterSubmit = await f.joiner.pendingMemberJoin('team')
+    assert.equal(afterSubmit?.requestId, unsubmitted.requestId)
+    assert.equal(afterSubmit?.submitted, undefined)
+
+    await f.approver.memberJoinRequests('team')
+    await f.approver.approveMemberJoin(
+      'team',
+      submitted.requestId,
+      'explicit',
+      submitted.keyPackageHex
+    )
+    await f.approver.keyDeliveryIdle('acc1', 'team')
+    let claimed = await f.joiner.claimMemberJoin('team', submitted.requestId)
+    for (let attempt = 0; !claimed.ready && attempt < 3; attempt++)
+      claimed = await f.joiner.claimMemberJoin('team', submitted.requestId)
+    assert.equal(claimed.ready, true)
+  }
+)

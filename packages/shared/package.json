@@ -23,6 +23,7 @@
     "./e2ee-device-notes": "./src/e2ee-device-notes.ts",
     "./e2ee-ipc-error": "./src/e2ee-ipc-error.ts",
     "./e2ee-local-pairing": "./src/e2ee-local-pairing.ts",
+    "./meta-peer-lease": "./src/meta-peer-lease.ts",
     "./workspace-streams-persistence": "./src/workspace-streams-persistence.ts",
     "./streams-attribution": "./src/streams-attribution.ts",
     "./streams-crdt-factory": "./src/streams-crdt-factory.ts",
@@ -110,6 +111,7 @@
       "import": "./src/visual-annotation-inspector-global.ts"
     },
     "./path-launchers": "./src/path-launchers.ts",
+    "./local-workspaces": "./src/local-workspaces.ts",
     "./workspace-bundle-control": {
       "types": "./src/workspace-bundle-control.ts",
       "import": "./src/workspace-bundle-control.ts",
@@ -305,10 +307,14 @@
     "./prompt-suggestions": {
       "types": "./src/prompt-suggestions.ts",
       "import": "./src/prompt-suggestions.ts"
+    },
+    "./session-stream-gc": {
+      "types": "./src/session-stream-gc.ts",
+      "import": "./src/session-stream-gc.ts"
     }
   },
   "scripts": {
-    "typecheck": "tsgo --noEmit",
+    "typecheck": "tsrs --noEmit --fast",
     "test": "vitest run",
     "test:watch": "vitest"
   },

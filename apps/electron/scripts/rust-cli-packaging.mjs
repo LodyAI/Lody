@@ -143,6 +143,17 @@ function isNonEmptyRegularFile(filePath, fsImpl = fs) {
 }
 
 /**
+ * Drops DWARF from a Linux `lody` in place (unstripped it is ~340 MiB, ~270 MiB of it debug
+ * info), keeping symbol names for backtraces. Returns why it failed, if it did: size is not
+ * worth blocking a release, so the caller ships the binary as it is.
+ */
+function stripLinuxRustCli(binaryPath, spawn) {
+  const res = spawn('strip', ['--strip-debug', binaryPath], { encoding: 'utf8' })
+  if (!res.error && res.status === 0) return undefined
+  return res.error?.message ?? (res.stderr?.trim() || `exit ${String(res.status)}`)
+}
+
+/**
  * Resolves the source Rust `lody` binary for `{ platform, arch }` using deterministic precedence.
  */
 export function resolveRustCliBinarySource({
@@ -191,7 +202,9 @@ export function resolveRustCliBinarySource({
 
 /**
  * Stages the target Rust `lody` binary into `resources/cli/` (clears stale binaries first)
- * and enforces Unix `0o755` executable mode.
+ * and enforces Unix `0o755` executable mode. A Linux binary is stripped of DWARF in the staged
+ * copy (`stripDebug`, on by default because this is the packaging path); the source file keeps
+ * its bytes.
  */
 export function stageRustCliBinaryForTarget({
   platform,
@@ -203,6 +216,8 @@ export function stageRustCliBinaryForTarget({
   hostArch = process.arch,
   required = isRustCliPackagingRequired(env),
   allowDebugFallback = false,
+  stripDebug = true,
+  spawn = spawnSync,
   fsImpl = fs
 }) {
   const normalized = normalizeTargetPlatform(platform)
@@ -247,12 +262,15 @@ export function stageRustCliBinaryForTarget({
   if (normalized !== 'win32') {
     fsImpl.chmodSync(destPath, 0o755)
   }
+  const stripError =
+    stripDebug && normalized === 'linux' ? stripLinuxRustCli(destPath, spawn) : undefined
 
   return {
     staged: true,
     binaryName: binName,
     sourcePath: resolution.found,
-    destPath
+    destPath,
+    stripError
   }
 }
 

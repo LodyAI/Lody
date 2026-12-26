@@ -3,6 +3,7 @@ import { authClient, offlineAuthIdentity } from '../auth'
 import { captureElectronMainException } from '../posthog-error-reporting'
 import { DesktopLogin, DesktopLoginFailure } from './desktop-login'
 import { isLocalPlatform, desktopInstallationProfile } from '../platform'
+import { localWorkspacesAvailable } from '../app-server-cutover-switch'
 import {
   decodeBetterAuthActiveOrganization,
   decodeBetterAuthOrganizations,
@@ -356,6 +357,25 @@ function readResponseErrorStatus(response: unknown): number | null {
 // resolved session and either a clean empty body or an auth-shaped rejection.
 // 5xx/status-0 error bodies are NOT definitive — the server (or the path to
 // it) is broken, which must not be conflated with being logged out.
+const SIGNED_OUT_RESPONSE = {
+  data: null,
+  error: { status: 401, code: 'UNAUTHORIZED', message: 'Not signed in' }
+}
+
+/**
+ * Nobody signed in, so there is nothing to ask the server. An app with local workspaces
+ * promises no contact with it before that.
+ */
+function signedOutLocally(options: unknown): boolean {
+  if (!localWorkspacesAvailable() || readBearerTokenFromInput(options)) return false
+  try {
+    return readSessionTokenFromCookieHeader(getElectronAuthCookieHeader()) === null
+  } catch {
+    // Unreadable storage is no proof of being signed out.
+    return false
+  }
+}
+
 function isDefinitiveUnauthenticatedResponse(response: unknown): boolean {
   if (hasResolvedSession(response)) {
     return false
@@ -623,6 +643,25 @@ export class AuthService {
       console.warn('[Auth] e2ee_offline_identity_read_failed')
       return { userId: null, generation: this.authGeneration, source: null }
     }
+  }
+
+  /**
+   * Returns a verified account id only when paired with the currently verified
+   * session or directly bound to the persisted auth cookie. Never borrows a
+   * cached renderer bearer's identity when an unrecognized cookie is present.
+   */
+  getVerifiedSessionAccountId(): string | null {
+    const resolved = readSessionFromResponse(this.lastResolvedSessionResponse)
+    if (resolved.token && resolved.userId) return resolved.userId
+    try {
+      const cookie = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader())
+      if (cookie) {
+        return offlineAuthIdentity.read(cookie)
+      }
+    } catch {
+      console.warn('[Auth] e2ee_identity_cookie_unavailable')
+    }
+    return null
   }
 
   private retainOfflineIdentity(token: string | null, userId: string | null): void {
@@ -949,6 +988,10 @@ export class AuthService {
     parsedOptions: SessionQueryOptions | undefined,
     signal: AbortSignal
   ) {
+    if (signedOutLocally(options)) {
+      if (generation === this.authGeneration) this.commitDefinitiveRejection()
+      return { data: null, error: null }
+    }
     const answerRevision = this.sessionAnswerRevision
     const onLateResult = (late: unknown) => {
       let cookie: string | null = null
@@ -1069,6 +1112,7 @@ export class AuthService {
   }
 
   async listOrganizations(options?: unknown) {
+    if (signedOutLocally(options)) return SIGNED_OUT_RESPONSE
     const sessionToken = await this.getSessionToken(options)
     const response = await authClient.organization.list(withAuthorization({}, sessionToken))
     return sanitizeOrganizationsResponse('electron.main.listOrganizations', response)
@@ -1078,6 +1122,7 @@ export class AuthService {
     options?: unknown,
     query?: { organizationId?: string; organizationSlug?: string }
   ) {
+    if (signedOutLocally(options)) return SIGNED_OUT_RESPONSE
     if (query) {
       const token = await this.getSessionToken(options)
       const response = await authClient.organization.getFullOrganization(
@@ -1232,7 +1277,10 @@ export class AuthService {
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        const response = await authClient.crossDomain.oneTimeToken.verify({ token })
+        const response = await authClient.$fetch('/cross-domain/one-time-token/verify', {
+          method: 'POST',
+          body: { token }
+        })
         const sessionToken = readSessionTokenFromResponse(response)
         if (sessionToken) {
           console.info('[Auth] One-time token verified, hydrating session with bearer token')

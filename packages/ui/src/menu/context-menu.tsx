@@ -4,7 +4,7 @@ import * as stylex from '@stylexjs/stylex';
 import { forwardRef, type ComponentProps, type ReactNode } from 'react';
 import { appendClassName } from '../internal/class-name';
 import { portalClassName, usePopupContainer, type PopupContainer } from '../popup/portal-container';
-import { hiddenSurfaceForSide, surface } from '../popup/surface';
+import { popupTransition, surface } from '../popup/surface';
 import { useForcedThemeClassNames } from '../theme/theme';
 import {
   MenuContent,
@@ -110,15 +110,15 @@ export const ContextMenuContent = forwardRef<HTMLDivElement, ContextMenuContentP
             finalFocus={finalFocus}
             style={stylex.props(...bounds).style}
             className={(state) => {
-              const hidden =
-                state.transitionStatus === 'starting' || state.transitionStatus === 'ending';
+              const { ending, hidden } = popupTransition(state);
               return appendClassName(
                 stylex.props(
                   surface.popup,
                   nativeScrollbar,
                   surface.popupMenu,
                   ...bounds,
-                  hidden && hiddenSurfaceForSide(state.side)
+                  ending,
+                  hidden
                 ).className,
                 className
               );

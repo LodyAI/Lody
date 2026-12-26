@@ -16,6 +16,7 @@ import { basename, dirname, join, resolve as resolvePath } from 'node:path'
 import { app, powerSaveBlocker, type WebContents } from 'electron'
 import { Effect, Layer, Logger, LogLevel, References } from 'effect'
 import type { AutomationControlRequest } from '@lody/shared/automations'
+import type { LocalWorkspaceControlRequest } from '@lody/shared/local-workspaces'
 import {
   signalChildTreeNowLegacy,
   startProcessLegacy,
@@ -93,13 +94,11 @@ import {
 import type { BootstrapSession } from './auth-service'
 import { desktopInstallationProfile, isLocalPlatform, mainPlatformKind } from '../platform'
 import { getDesktopLog } from '../desktop-log'
+import { appServerCutoverChildEnv } from '../app-server-cutover-switch'
 import { nativeEngineDaemonEnv } from '../native-engine-switch'
 import { desktopIrohConfig } from './e2ee-iroh-config'
 import { createCliProbeTrace } from '../desktop-log-core'
-import {
-  DESKTOP_HOST_ACCESS_DENIED_MESSAGE,
-  type DesktopExecutionHost
-} from './desktop-execution-host'
+import { desktopHostAccessDeniedMessage, type DesktopExecutionHost } from './desktop-execution-host'
 import { getUserShellEnvCachedLegacy, shouldUseWindowsShell } from './shell-env'
 import { applyProxyEnvFallback, hasProxyEnv, resolveSystemProxyEnvCached } from './system-proxy-env'
 import type { CliOutputEvent, CliRunResult } from '../types'
@@ -1231,7 +1230,6 @@ function buildCliRuntimeEnvOverrides(dataDir: string = LODY_DATA_DIR): NodeJS.Pr
   assignEnvIfPresent(env, 'LODY_LORO_STREAMS_BASE_URL', import.meta.env.VITE_LORO_STREAMS_BASE_URL)
   assignEnvIfPresent(env, 'LODY_POSTHOG_KEY', import.meta.env.VITE_PUBLIC_POSTHOG_KEY)
   assignEnvIfPresent(env, 'POSTHOG_HOST', import.meta.env.VITE_PUBLIC_POSTHOG_HOST)
-  env.LODY_STREAMS_PILOT = import.meta.env.VITE_LODY_STREAMS_PILOT === '1' ? '1' : '0'
   env.LODY_LORO_STREAMS_WS_ENABLED = import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
   // The embedded CLI serves encrypted RPC over iroh only with the same relays and
   // a native module that exists on this host; otherwise it keeps Streams RPC.
@@ -1265,6 +1263,24 @@ function buildSystemProxyProbeUrls(): string[] {
     }
   }
   return [...urls]
+}
+
+/** This process's environment plus the login shell's and the system proxy, for lody-app-server. */
+export async function resolveUserProcessEnv(): Promise<NodeJS.ProcessEnv> {
+  const [shellEnv, proxyEnv] = await Promise.all([
+    getUserShellEnvCachedLegacy().catch((error: unknown) => {
+      getDesktopLog().warn('app-server', `login-shell env failed: ${formatUnknownError(error)}`)
+      return null
+    }),
+    hasProxyEnv(process.env) ? {} : resolveSystemProxyEnvCached(buildSystemProxyProbeUrls())
+  ])
+  const env = { ...process.env, ...shellEnv }
+  if (shellEnv !== null && env.LODY_DISABLE_SHELL_ENV === undefined) {
+    // Electron already merged the login-shell environment; prevent a second probe in lody-app-server.
+    env.LODY_DISABLE_SHELL_ENV = '1'
+  }
+  applyProxyEnvFallback(env, proxyEnv)
+  return env
 }
 
 function readElectronSettings(): Record<string, unknown> {
@@ -1368,6 +1384,12 @@ export class CliService {
   private lastLoggedGuardFallbackReason: string | null = null
   private latestProbedRuntime: CliRuntimeState | null = null
   private bindingConflictWorkspaces?: Map<string, IncompatibleE2eeWorkspace>
+  private externalCliStateProvider:
+    | ((options: {
+        readonly localAgentEnabled: boolean
+        readonly preventSleepEnabled: boolean
+      }) => ElectronCliState | null)
+    | null = null
   private readonly cliProbeTrace = createCliProbeTrace({
     getLog: getDesktopLog,
     getChildPid: () => this.supervisor?.getActiveChild()?.pid
@@ -1450,7 +1472,7 @@ export class CliService {
           if (this.hostAccessDenied) {
             return {
               status: 'inaccessible' as const,
-              description: DESKTOP_HOST_ACCESS_DENIED_MESSAGE
+              description: desktopHostAccessDeniedMessage()
             }
           }
           if (result.status === 'occupied') {
@@ -1626,8 +1648,29 @@ export class CliService {
     }
   }
 
+  setExternalCliStateProvider(
+    provider:
+      | ((options: {
+          readonly localAgentEnabled: boolean
+          readonly preventSleepEnabled: boolean
+        }) => ElectronCliState | null)
+      | null
+  ): void {
+    this.externalCliStateProvider = provider
+    this.publishCliState()
+  }
+
+  syncExternalCliState(): void {
+    this.publishCliState()
+  }
+
   getCliState(): ElectronCliState {
-    return this.cliState
+    return (
+      this.externalCliStateProvider?.({
+        localAgentEnabled: this.cliAutoStartEnabled,
+        preventSleepEnabled: this.preventSleepEnabled
+      }) ?? this.cliState
+    )
   }
 
   getActiveLaunchTarget(): BundledCliLaunchTarget | null {
@@ -1658,7 +1701,7 @@ export class CliService {
       }
     }
 
-    this.deliverCliState(sender, this.cliState)
+    this.deliverCliState(sender, this.getCliState())
   }
 
   private detachCliStateSender(sender: WebContents): void {
@@ -1851,6 +1894,12 @@ export class CliService {
     return denied
   }
 
+  async sendLocalWorkspaceControl(message: LocalWorkspaceControlRequest) {
+    return await Effect.runPromise(
+      this.localControlClient.localWorkspaceControl(message, { timeoutMs: 30_000 })
+    )
+  }
+
   async sendLocalAutomationControl(message: AutomationControlRequest) {
     return await Effect.runPromise(this.localControlClient.automationControl(message))
   }
@@ -1885,6 +1934,17 @@ export class CliService {
 
   getIncompatibleE2eeWorkspaces(): IncompatibleE2eeWorkspace[] {
     return extractIncompatibleE2eeWorkspaces(this.cliState)
+  }
+
+  async probeLocalDaemonState(): Promise<CliRuntimeState | null> {
+    if (!this.localProbeClient) return null
+    try {
+      return await Effect.runPromise(
+        this.localProbeClient.state({ timeoutMs: LOCAL_PROBE_TIMEOUT_MS })
+      )
+    } catch {
+      return null
+    }
   }
 
   async refreshRuntimeState(): Promise<CliRuntimeState | null> {
@@ -2457,6 +2517,7 @@ export class CliService {
       ...process.env,
       ...(shellEnv ?? {}),
       ...nativeEngineDaemonEnv(),
+      ...appServerCutoverChildEnv(),
       ...(options?.envOverrides ?? {}),
       ...(target.kind === 'node' ? { ELECTRON_RUN_AS_NODE: '1' } : {})
     }
@@ -2660,6 +2721,13 @@ export class CliService {
   }
 
   private buildCliState(): ElectronCliState {
+    const external = this.externalCliStateProvider?.({
+      localAgentEnabled: this.cliAutoStartEnabled,
+      preventSleepEnabled: this.preventSleepEnabled
+    })
+    if (external) {
+      return external
+    }
     if (!this.supervisor) {
       const runtime = this.attachBindingConflicts(this.latestProbedRuntime ?? undefined)
       return {

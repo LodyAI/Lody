@@ -16,11 +16,13 @@ import { DatabaseSync } from 'node:sqlite'
 import { app, BrowserWindow, dialog } from 'electron'
 import {
   E2eeDeviceRevokedError,
-  E2eeMemberRemovedError
+  E2eeMemberRemovedError,
+  E2eeStreamGcError
 } from '../../services/e2ee-cloud-errors.mjs'
 import { Effect, Exit, Layer, Result } from 'effect'
 import { z } from 'zod'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
+import { translateAppText } from '../../app-language'
 import type { E2eeRefreshKeyMode, E2eeRefreshOptions, E2eeWorkspaceRuntime } from '@lody/platform'
 import { LedgerJoinSource, LedgerLogError, type RecoveryVaultStore } from '@lody/e2ee-core/services'
 import { Bytes, deviceIdOf, type JoinAnchor } from '@lody/e2ee-core/protocol'
@@ -103,9 +105,15 @@ import {
   type VaultReplacementUnlock
 } from '../../services/e2ee-recovery-vault.mjs'
 
-const RECOVERY_OPEN_FILE_FILTERS = [
-  { name: 'Lody recovery file', extensions: ['lodyrecovery', 'lodykey', 'json'] }
-]
+// Built when the dialog opens so the filter name follows the current language.
+function recoveryOpenFileFilters() {
+  return [
+    {
+      name: translateAppText('desktop.fileFilter.recoveryFile'),
+      extensions: ['lodyrecovery', 'lodykey', 'json']
+    }
+  ]
+}
 type RecoveryUnlockMethod = 'file' | 'passkey' | 'password'
 type RecoveryUnlockOptions = { readonly password?: string }
 import { desktopPasskeyPort } from '../../services/e2ee-passkey-macos.mjs'
@@ -944,6 +952,7 @@ export class E2eeIpc extends ProductWindowIpcService {
                   decodeMemberKeyPackage(pending.keyPackageHex).request.requestId.toBytes()
                 ).toString('hex')
               : null,
+            ...(pending.submitted ? {} : { submitted: false }),
             ...(upgradeHalted ? { upgradeRequired: true } : {})
           }
         }
@@ -1099,7 +1108,19 @@ export class E2eeIpc extends ProductWindowIpcService {
         ? owner.bootstrap.prepareMemberJoin(offer)
         : Effect.fail(new Error('e2ee_account_mismatch'))
     )
-    const requestMac =
+    const persistedPending = await joining((owner) =>
+      owner.accountId === cloud.accountId
+        ? owner.bootstrap.pendingMemberJoin(offer.workspaceId)
+        : Effect.fail(new Error('e2ee_account_mismatch'))
+    )
+    const persistedRequestMac =
+      persistedPending &&
+      !persistedPending.legacy &&
+      persistedPending.offer.token === offer.token &&
+      persistedPending.keyPackageHex === original.keyPackageHex
+        ? persistedPending.requestMac
+        : undefined
+    const computedRequestMac =
       linkSecret === undefined
         ? undefined
         : computeMemberJoinRequestMac({
@@ -1109,6 +1130,18 @@ export class E2eeIpc extends ProductWindowIpcService {
             token: offer.token,
             keyPackageHex: original.keyPackageHex
           })
+    const requestMac = persistedRequestMac ?? computedRequestMac
+    if (requestMac !== undefined && persistedRequestMac === undefined) {
+      await joining((owner) =>
+        owner.accountId === cloud.accountId
+          ? owner.bootstrap.recordMemberJoinRequestMac(
+              offer.workspaceId,
+              original.keyPackageHex,
+              requestMac
+            )
+          : Effect.fail(new Error('e2ee_account_mismatch'))
+      )
+    }
     const result = await Effect.runPromise(
       cloud.client.memberSubmit({
         token: offer.token,
@@ -1126,6 +1159,11 @@ export class E2eeIpc extends ProductWindowIpcService {
       result.keyPackageHex !== original.keyPackageHex
     )
       throw new Error('e2ee_conflict')
+    await joining((owner) =>
+      owner.accountId === cloud.accountId
+        ? owner.bootstrap.markMemberJoinSubmitted(offer.workspaceId, original.keyPackageHex)
+        : Effect.fail(new Error('e2ee_account_mismatch'))
+    )
     return result
   }
   @IpcMethod()
@@ -1156,7 +1194,12 @@ export class E2eeIpc extends ProductWindowIpcService {
     return { ...result, items }
   }
   @IpcMethod()
-  async approveMemberJoin(workspaceId: string, requestId: string, mode: 'automatic' | 'explicit') {
+  async approveMemberJoin(
+    workspaceId: string,
+    requestId: string,
+    mode: 'automatic' | 'explicit',
+    keyPackageHex: string
+  ) {
     const id = sender()
     const scope = this.memberScope(workspaceId)
     if (mode !== 'explicit') throw new Error('e2ee_invalid-input')
@@ -1167,7 +1210,12 @@ export class E2eeIpc extends ProductWindowIpcService {
       access,
       cloud.client.memberRead({ ...access, requestId })
     )
-    if (material.workspaceId !== workspaceId || material.requestId !== requestId)
+    // The administrator approved one reviewed package; the relay may now return another.
+    if (
+      material.workspaceId !== workspaceId ||
+      material.requestId !== requestId ||
+      material.keyPackageHex !== keyPackageHex
+    )
       throw new Error('e2ee_conflict')
     await this.appendWriterPrefix(workspaceId, cloud, () =>
       scope((owner) =>
@@ -1307,13 +1355,53 @@ export class E2eeIpc extends ProductWindowIpcService {
     )
     if (accepted === requestId)
       return this.readyMemberJoin(workspaceId, requestId, reader, scope, cloud, [], true)
-    const result = await Effect.runPromise(cloud.client.memberClaim({ workspaceId, requestId }))
+    const pendingBeforeClaim = await scope((owner) =>
+      owner.accountId === cloud.accountId
+        ? owner.bootstrap.pendingMemberJoin(workspaceId)
+        : Effect.fail(new Error('e2ee_account_mismatch'))
+    ).catch((error) => {
+      if (error instanceof Error && error.message === 'e2ee_missing-binding') return null
+      throw error
+    })
+    const unsubmittedMatch =
+      pendingBeforeClaim &&
+      !pendingBeforeClaim.legacy &&
+      !pendingBeforeClaim.submitted &&
+      pendingBeforeClaim.keyPackageHex &&
+      Buffer.from(
+        decodeMemberKeyPackage(pendingBeforeClaim.keyPackageHex).request.requestId.toBytes()
+      ).toString('hex') === requestId
+        ? {
+            token: pendingBeforeClaim.offer.token,
+            keyPackageHex: pendingBeforeClaim.keyPackageHex,
+            requestMac: pendingBeforeClaim.requestMac
+          }
+        : null
+    const result = unsubmittedMatch
+      ? await Effect.runPromise(
+          cloud.client.memberSubmit({
+            token: unsubmittedMatch.token,
+            keyPackageHex: unsubmittedMatch.keyPackageHex,
+            ...(unsubmittedMatch.requestMac === undefined
+              ? {}
+              : { requestMac: unsubmittedMatch.requestMac })
+          })
+        )
+      : await Effect.runPromise(cloud.client.memberClaim({ workspaceId, requestId }))
     if (
       result.accountId !== cloud.accountId ||
       result.workspaceId !== workspaceId ||
-      result.requestId !== requestId
+      result.requestId !== requestId ||
+      (unsubmittedMatch && result.keyPackageHex !== unsubmittedMatch.keyPackageHex)
     )
       throw new Error('e2ee_conflict')
+    if (unsubmittedMatch) {
+      await scope((owner) =>
+        owner.accountId === cloud.accountId
+          ? owner.bootstrap.markMemberJoinSubmitted(workspaceId, unsubmittedMatch.keyPackageHex)
+          : Effect.fail(new Error('e2ee_account_mismatch'))
+      )
+    }
     if (result.state !== 'committed') {
       logMemberKeys('member-claim', requestId, { phase: 'relay', state: result.state })
       return { ready: false, state: result.state }
@@ -2611,6 +2699,52 @@ export class E2eeIpc extends ProductWindowIpcService {
     return result
   }
   @IpcMethod()
+  async contentStreamGcToken(workspaceId: string, rejectedToken?: string) {
+    const id = sender()
+    return observeClientLossOperation('token', workspaceId, id, () =>
+      this.contentStreamGcTokenFor(id, workspaceId, rejectedToken)
+    )
+  }
+  private async contentStreamGcTokenFor(id: number, workspaceId: string, rejectedToken?: string) {
+    if (
+      rejectedToken !== undefined &&
+      (typeof rejectedToken !== 'string' || rejectedToken.length > 16384)
+    )
+      throw new Error('e2ee_invalid-input')
+    const access = await withDesktopE2eeAccount(
+      (owner) =>
+        owner.readers.get(workspaceId)?.has(id)
+          ? Effect.gen(function* () {
+              return {
+                accountId: owner.accountId,
+                credential: yield* owner.bootstrap.deviceCredential(workspaceId),
+                status: yield* owner.host.status(workspaceId)
+              }
+            })
+          : refuseUnopened(owner, workspaceId),
+      workspaceId,
+      false
+    )
+    const cloud = await desktopE2eeCloudClient()
+    if (cloud.accountId !== access.accountId) throw new Error('e2ee_account_mismatch')
+    const result = await Effect.runPromise(
+      cloud.client.contentStreamGcToken({
+        workspaceId,
+        credential: access.credential,
+        ...(rejectedToken ? { rejectedToken } : {})
+      })
+    ).catch((error) => {
+      if (accessLoss(error)) return this.removeLocalWorkspace(access, accessLoss(error)!)
+      if (error instanceof E2eeStreamGcError) {
+        throw new Error(error.code)
+      }
+      throw error
+    })
+    if (getIpcServiceDeps().authService.getCachedSessionIdentity().userId !== access.accountId)
+      throw new Error('e2ee_account_mismatch')
+    return result
+  }
+  @IpcMethod()
   async seal(workspaceId: string, input: Parameters<E2eeWorkspaceRuntime['seal']>[1]) {
     const id = sender()
     return observeClientLossOperation('seal', workspaceId, id, () =>
@@ -3071,17 +3205,29 @@ export class E2eeIpc extends ProductWindowIpcService {
     await this.agentPairing.resetLocalAgentIdentity(input, id)
   }
   @IpcMethod()
-  async resetIdentity(input: { workspaceId?: string; resetId: string; confirm: true }) {
+  async resetIdentity(input: {
+    workspaceId?: string
+    resetId: string
+    confirm: true
+    expectedAccountId?: string
+  }) {
     sender()
     if (
       !input ||
       input.confirm !== true ||
       !/^[a-f0-9-]{36}$/.test(input.resetId) ||
-      (input.workspaceId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(input.workspaceId))
+      (input.workspaceId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(input.workspaceId)) ||
+      (input.expectedAccountId !== undefined &&
+        (typeof input.expectedAccountId !== 'string' ||
+          input.expectedAccountId.trim().length === 0 ||
+          input.expectedAccountId.length > 256))
     )
       throw new Error('e2ee_invalid-input')
     const { userId: accountId } = getIpcServiceDeps().authService.getCachedSessionIdentity()
     if (!accountId) throw new Error('e2ee_account_unavailable')
+    if (input.expectedAccountId !== undefined && input.expectedAccountId.trim() !== accountId) {
+      throw new Error('e2ee_account_mismatch')
+    }
     // A reset identity cannot deliver; its pending deliveries end and never reopen it.
     this.dropKeyDeliveryWorkspace(input.workspaceId, accountId)
     if (input.workspaceId === undefined) this.keyDeliveryStore.close()
@@ -3581,6 +3727,10 @@ export class E2eeIpc extends ProductWindowIpcService {
     method?: RecoveryUnlockMethod
     password?: string
     label?: string
+    allowOtherDevice?: true
+    /** Passkey only: also back up this workspace with the vault just opened, so the
+     * person sees two passkey prompts (register, then the PRF assertion) instead of three. */
+    backupWorkspaceId?: string
   }) {
     sender()
     if (!recoveryVaultEnabled()) throw new Error('e2ee_recovery_disabled')
@@ -3596,18 +3746,62 @@ export class E2eeIpc extends ProductWindowIpcService {
             systemVersion: process.getSystemVersion()
           })
       )
-      const port = this.passkeyPort()
-      const created = await this.recoveryOperation(({ store, journalPath, exists }) =>
-        createAccountRecoveryVaultWithPasskey({
-          store,
-          journalPath,
-          exists,
-          locator,
-          port,
-          label
-        })
+      const port = this.passkeyPort(input?.allowOtherDevice === true ? 'standard' : 'preferLocal')
+      const backupWorkspaceId = input?.backupWorkspaceId
+      if (
+        backupWorkspaceId !== undefined &&
+        (typeof backupWorkspaceId !== 'string' ||
+          backupWorkspaceId.length === 0 ||
+          backupWorkspaceId.length > 128)
       )
-      return { outcome: 'created' as const, vaultId: created.vaultId }
+        throw new Error('e2ee_recovery_invalid-input')
+      if (backupWorkspaceId === undefined) {
+        const created = await this.recoveryOperation(({ store, journalPath, exists }) =>
+          createAccountRecoveryVaultWithPasskey({
+            store,
+            journalPath,
+            exists,
+            locator,
+            port,
+            label
+          })
+        )
+        return { outcome: 'created' as const, vaultId: created.vaultId }
+      }
+      let vaultId: string | undefined
+      const results = await this.recoveryOperation(
+        ({ accountId, client, store, journalPath, exists, accountWorkspaces }) =>
+          this.recoverySetupTargets(
+            accountId,
+            client,
+            // The passkey vault is still created when the workspace list cannot be read;
+            // This workspace then stays unbacked and the section offers it again.
+            Effect.catch(accountWorkspaces, () => Effect.succeed([])),
+            new Set([backupWorkspaceId]),
+            (targets) =>
+              Effect.map(
+                createAccountRecoveryVaultWithPasskey({
+                  store,
+                  journalPath,
+                  exists,
+                  locator,
+                  port,
+                  label,
+                  targets
+                }),
+                (created) => {
+                  vaultId = created.vaultId
+                  return created.results ?? []
+                }
+              )
+          )
+      )
+      if (vaultId === undefined) throw new Error('e2ee_recovery_failed')
+      return {
+        outcome: 'created' as const,
+        vaultId,
+        backup: { outcome: 'settled' as const, results }
+      }
     }
     if (method === 'password') {
       if (typeof input?.password !== 'string') throw new Error('e2ee_recovery_invalid-input')
@@ -3627,7 +3821,9 @@ export class E2eeIpc extends ProductWindowIpcService {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const options = {
       defaultPath: 'lody-recovery.lodyrecovery',
-      filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
+      filters: [
+        { name: translateAppText('desktop.fileFilter.recoveryFile'), extensions: ['lodyrecovery'] }
+      ]
     }
     const target = owner
       ? await dialog.showSaveDialog(owner, options)
@@ -3665,7 +3861,9 @@ export class E2eeIpc extends ProductWindowIpcService {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const dialogOptions = {
       defaultPath: 'lody-recovery.lodyrecovery',
-      filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
+      filters: [
+        { name: translateAppText('desktop.fileFilter.recoveryFile'), extensions: ['lodyrecovery'] }
+      ]
     }
     const target = owner
       ? await dialog.showSaveDialog(owner, dialogOptions)
@@ -3811,7 +4009,9 @@ export class E2eeIpc extends ProductWindowIpcService {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const options = {
       defaultPath: 'lody-recovery.lodyrecovery',
-      filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
+      filters: [
+        { name: translateAppText('desktop.fileFilter.recoveryFile'), extensions: ['lodyrecovery'] }
+      ]
     }
     const target = owner
       ? await dialog.showSaveDialog(owner, options)
@@ -3833,9 +4033,10 @@ export class E2eeIpc extends ProductWindowIpcService {
     )
     return { outcome: 'begun' as const, vaultId: begun.vaultId }
   }
-  private passkeyPort() {
+  private passkeyPort(registration: 'standard' | 'preferLocal' = 'standard') {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     return desktopPasskeyPort({
+      preferLocalRegistration: registration === 'preferLocal',
       packaged: app.isPackaged,
       resourcesPath: process.resourcesPath,
       appPath: app.getAppPath(),
@@ -3844,6 +4045,49 @@ export class E2eeIpc extends ProductWindowIpcService {
         return owner.getNativeWindowHandle()
       }
     })
+  }
+  /** Build each wanted workspace's recovery targets and run `setup` over them. A workspace
+   * whose target cannot be built is reported as failed, never fatal to the rest. */
+  private recoverySetupTargets<E, R, SE, SR>(
+    accountId: string,
+    client: Awaited<ReturnType<typeof desktopE2eeCloudClient>>['client'],
+    accountWorkspaces: Effect.Effect<
+      readonly { readonly id: string; readonly name: string }[],
+      E,
+      R
+    >,
+    wanted: ReadonlySet<string>,
+    setup: (
+      targets: RecoveryWorkspaceTarget[]
+    ) => Effect.Effect<
+      readonly { workspaceId: string; outcome: string; recoverable: boolean }[],
+      SE,
+      SR
+    >
+  ) {
+    return Effect.flatMap(accountWorkspaces, (rows) =>
+      Effect.flatMap(
+        Effect.forEach(
+          rows.filter((row) => wanted.has(row.id)),
+          (row) =>
+            Effect.map(
+              Effect.exit(Effect.tryPromise(() => this.recoveryTargets(accountId, client, [row]))),
+              (exit) => ({ row, targets: Exit.isSuccess(exit) ? exit.value : null })
+            )
+        ),
+        (built) =>
+          Effect.map(setup(built.flatMap((entry) => entry.targets ?? [])), (settled) => [
+            ...settled,
+            ...built
+              .filter((entry) => entry.targets === null)
+              .map((entry) => ({
+                workspaceId: entry.row.id,
+                outcome: 'Failed' as const,
+                recoverable: false
+              }))
+          ])
+      )
+    )
   }
   /** How the user chose to open the vault, or null when they cancel the file dialog. */
   private async recoveryUnlock(
@@ -3871,7 +4115,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const options = {
       properties: ['openFile' as const],
-      filters: RECOVERY_OPEN_FILE_FILTERS
+      filters: recoveryOpenFileFilters()
     }
     const chosen = owner
       ? await dialog.showOpenDialog(owner, options)
@@ -3968,7 +4212,12 @@ export class E2eeIpc extends ProductWindowIpcService {
       const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
       const options = {
         defaultPath: 'lody-recovery.lodyrecovery',
-        filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
+        filters: [
+          {
+            name: translateAppText('desktop.fileFilter.recoveryFile'),
+            extensions: ['lodyrecovery']
+          }
+        ]
       }
       const target = owner
         ? await dialog.showSaveDialog(owner, options)
@@ -4120,40 +4369,14 @@ export class E2eeIpc extends ProductWindowIpcService {
     try {
       const results = await this.recoveryOperation(
         ({ accountId, client, store, journalPath, replacement, accountWorkspaces }) =>
-          Effect.flatMap(accountWorkspaces, (rows) =>
-            Effect.flatMap(
-              // A workspace whose target cannot be built is reported, not fatal to the rest.
-              Effect.forEach(
-                rows.filter((row) => wanted.has(row.id)),
-                (row) =>
-                  Effect.map(
-                    Effect.exit(
-                      Effect.tryPromise(() => this.recoveryTargets(accountId, client, [row]))
-                    ),
-                    (exit) => ({ row, targets: Exit.isSuccess(exit) ? exit.value : null })
-                  )
-              ),
-              (built) =>
-                Effect.map(
-                  setupWorkspacesRecovery({
-                    store,
-                    journalPath,
-                    replacement,
-                    unlock: this.bindRecoveryUnlock(unlock, replacement),
-                    targets: built.flatMap((entry) => entry.targets ?? [])
-                  }),
-                  (settled) => [
-                    ...settled,
-                    ...built
-                      .filter((entry) => entry.targets === null)
-                      .map((entry) => ({
-                        workspaceId: entry.row.id,
-                        outcome: 'Failed' as const,
-                        recoverable: false
-                      }))
-                  ]
-                )
-            )
+          this.recoverySetupTargets(accountId, client, accountWorkspaces, wanted, (targets) =>
+            setupWorkspacesRecovery({
+              store,
+              journalPath,
+              replacement,
+              unlock: this.bindRecoveryUnlock(unlock, replacement),
+              targets
+            })
           )
       )
       return { outcome: 'settled' as const, results }
@@ -4390,7 +4613,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const options = {
       properties: ['openFile' as const],
-      filters: RECOVERY_OPEN_FILE_FILTERS
+      filters: recoveryOpenFileFilters()
     }
     const chosen = owner
       ? await dialog.showOpenDialog(owner, options)

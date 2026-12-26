@@ -38,5 +38,5 @@ Lody 前端状态遵循三层边界：
 
 - [Harness 可达性与乐观写入测试](../../../../packages/components/tests/harness-sorbet-reachability.test.tsx)覆盖 Host settings 帧 0 乐观更新、快速连点 FIFO 串行不闪回且不触发无关 store RPC、写失败回滚并仅重读 host-settings、多机缓存隔离、remount SWR 保留以及只读 Flock 镜像隔离。
 - [Harness 面板测试](../../../../packages/components/tests/harness-surface.test.tsx)覆盖 Autonomy 卡片帧 0 乐观选中与拒绝回滚，以及 Models/Providers/Permissions 既有契约。
-- [Harness 本地 store 测试](../../../../packages/components/tests/harness-store.test.ts)覆盖纯本地偏好持久化、`reconcileProfileModels` 与 `applySorbetHostSettingsPatch` 合并/清除语义。
+- [Harness 本地 store 测试](../../../../packages/components/tests/harness-store.test.ts)覆盖纯本地偏好持久化与 `applySorbetHostSettingsPatch` 合并/清除语义。
 - 以上单测不覆盖真实 Electron 多窗口 E2EE 网络延迟及 `harness/` 之外的后续迁移模块。

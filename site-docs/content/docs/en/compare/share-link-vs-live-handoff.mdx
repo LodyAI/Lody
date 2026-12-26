@@ -1,95 +1,93 @@
 ---
 title: Share Link vs Live Handoff
-description: A screenshot, transcript, share link, or archive is a record. A live handoff invites a teammate into the same coding-agent session — conversation, diffs, and worktree.
+description: A screenshot, Markdown export, or read-only share link is a static record. A live handoff invites a teammate into the same coding-agent session — live chat, diffs, and worktree.
 ---
 
-# Share link vs live handoff
+# Share Link vs Live Handoff
 
-Two common meanings of “share my session” are easy to mix up:
+“Share my coding-agent session” means two very different things depending on whether the other person only needs to **read** what happened or needs to **take over the running task**:
 
-- A **share link** (or screenshot, Markdown export, or archive) is a **record**. Someone can read what happened; some tools can start a *new* agent run from that context.
-- A **live handoff** invites a teammate into the **same** coding-agent session so they can keep chatting, reviewing diffs, and working in the same worktree.
+- **Read-only share links & transcripts** (screenshots, **Copy as Markdown**, **Public link…** snapshots, or session archives) create a **static record**. Anyone with the export can read the history, and some workflows let you paste that text into a *brand-new* chat — but nobody joins the running session or its working tree.
+- **Live session handoff** (**Share with team…** in a Lody team workspace) brings a teammate into the **same** live [session](/docs/session) so they can inspect live [diffs](/docs/diff-viewer), send the next prompt, and keep working in the exact same [worktree](/docs/worktrees).
 
-A record is not an invite into the live conversation, the live diffs, or the original working directory.
+Step-by-step setup: [Share a Coding Agent Session](/docs/session-handoff). Team setup: [Team Features](/docs/team).
 
-How-to and access rules: [Share a Coding Agent Session](/docs/session-handoff). Team workspace: [Team Features](/docs/team).
 
-<Callout title="Definition">
-A screenshot, transcript, share link, or session archive is not a live handoff. Viewers do not join your running session, and they do not inherit the original worktree. Handoff needs workspace membership plus the machine / project sharing rules on the session-handoff page — it is not a public URL anyone can open.
-</Callout>
+## Side-by-side comparison
 
-## Two different jobs
-
-| Job | What the recipient can do | Same live session? |
+| Method | What the recipient gets | Same live session & worktree? |
 | --- | --- | --- |
-| Screenshot | See a picture of the chat | No |
-| Markdown / transcript export | Paste static text into a new chat | No — they start over |
-| ChatGPT-style share link | Read a snapshot of the conversation | No |
-| Share-link / archive tools (for example [Lore](https://lore.link/share) or [SpecStory](https://docs.specstory.com/cloud/session-sharing)) | View a rendered thread or saved history, or fork that context into a **new** agent run | No — viewers do not join the running session or the original worktree |
-| **Live handoff** | Open the existing [session](/docs/session), keep chatting, review live [diffs](/docs/diff-viewer), and keep working in the same [worktree](/docs/worktrees) | **Yes** |
+| **Screenshot** | A static image of selected messages | No |
+| **Copy as Markdown / transcript export** | Plain Markdown text for docs, issues, or pasting into a new chat | No — any follow-up starts over |
+| **Read-only share link (`Public link…` / snapshot)** | A read-only rendered view of the conversation at share time | No — viewers cannot steer the agent or inspect the live worktree |
+| **Live session handoff (`Share with team…`)** | Direct access to the running [session](/docs/session), live [diffs](/docs/diff-viewer), branch, and [worktree](/docs/worktrees) | **Yes** |
 
-Lody can still [copy a conversation as Markdown](/docs/copy-md) when you only need a record. Copying a session URL without sharing the session also does not grant team access — the link still works for the owner.
+Copying a session URL without sharing the session does **not** grant team access — the URL stays private to the owner until the session is team-visible.
 
-This page does not review any share-link product. Lore and SpecStory appear only as examples of the record / archive category already named on the handoff page.
+## What a live handoff gives a teammate
 
-## What a live handoff actually is
+When a workspace member opens a handed-off session in Lody, they continue straight from the live state:
 
-In Lody, a teammate who can open the session continues it from the same context:
+- the active conversation history the agent already holds
+- the current per-round and full-session file [diffs](/docs/diff-viewer) and line comments
+- the exact [worktree](/docs/worktrees) and Git branch
+- the session's active [AI Provider](/docs/ai-providers) and run configuration so they can send the next prompt immediately
 
-- the live conversation the agent already has
-- the file diffs the agent produced
-- the session worktree and branch
-- the same [agent config](/docs/quickstart), so they can send the next prompt
-
-They open **that** session — not a fork, and not a brand-new chat. Forking copies history into a **new** session; use it when you want a private branch of the conversation. See [Fork a Session](/docs/session#fork-a-session).
-
-Handoff is a team-workspace action. The other person must already be a member, and the session is team-visible only when the machine (and local project, if any) is shared. Steps and edge cases: [Share a Coding Agent Session](/docs/session-handoff).
+They join **that** session rather than reconstructing context from a pasted transcript. If you instead want a separate branch of the conversation for yourself, use [Fork a Session](/docs/session#fork-a-session) (which creates a new session rather than adding a teammate to the current one).
 
 ## When to use which
 
-| Goal | Prefer |
+| Goal | Best choice |
 | --- | --- |
-| Someone only needs to *read* what happened | Screenshot, transcript, share link, or archive |
-| You want a record outside the workspace | Screenshot, transcript, share link, or archive |
-| You are seeding a *new* agent run from exported context | Screenshot, transcript, share link, or archive |
-| A teammate should continue the **same** coding-agent session | **Live handoff** |
-| They need the current diffs and the same worktree (not a reconstructed prompt) | **Live handoff** |
-| They are already (or can be) a [workspace](/docs/team) member | **Live handoff** |
+| Share a quick summary in Slack, an issue, or a postmortem | **Copy as Markdown** or **Public link…** |
+| Give someone outside your workspace a read-only snapshot | **Public link…** or Markdown export |
+| Hand off an in-progress bugfix or feature so a teammate finishes it | **Live session handoff** (**Share with team…**) |
+| Pair-review live diffs, line comments, and previews in the same worktree | **Live session handoff** |
 
-To run several isolated sessions as a team — mixed models, separate worktrees — see [Parallel Coding Agents](/docs/parallel-agents). That starts more work; it does not hand off one session.
+Looking to run several isolated tasks in parallel rather than handing off one conversation? See [Recommended Workflow](/docs/workflow).
 
-## Permissions
+## Permissions and visibility
 
-Handoff follows the same rules as the product guide. This page does not add a public share-link permission model.
+Live handoff follows your workspace's existing access rules — it never turns a workspace session into a public write link:
 
-| Control | Effect |
+| Control | Behavior |
 | --- | --- |
-| Workspace membership | Required before anyone can open team sessions |
-| Member role | Owners and admins manage who can invite, edit, or remove people — see [Change Member Permissions](/docs/team#change-member-permissions) |
-| Machine sharing | Sessions on an unshared machine do not appear in other members’ sidebars. Only the device owner can share. |
-| Local project sharing | For a local project, teammates need the project grant as well as the machine grant |
-| Session URL | Owner always; teammates only after the session is team-visible. Copying the URL is not the same as **Share with team…** |
+| **Workspace membership** | Recipients must belong to the workspace before opening any team session. |
+| **Member roles** | Owners and admins manage invitations and roles — see [Change Member Permissions](/docs/team#roles--permissions). |
+| **Machine sharing** | Devices remain private until explicitly shared by their owner. Unshared machines never appear in teammates' sidebars. |
+| **Local project sharing** | Sessions tied to a local folder require sharing both the machine and that local project. |
+| **Session URL** | Always works for the owner; works for teammates only after the session is shared with the team. |
 
-Joining a workspace does **not** expose your laptop. Machines stay private until you share them. Sharing a session may share its machine and/or local project with everyone in the workspace; other conversations on that device can become visible too. See [Team Machine Visibility](/docs/team#team-machine-visibility).
+Sharing a session can make its underlying machine (and local project, if applicable) visible to workspace members. Review the scope before confirming — see [Team Machine Visibility](/docs/team#team-machine-visibility).
 
 ## FAQ
 
-### Is a share link the same as handing off a coding agent session?
+### Can a teammate continue my coding-agent session from a read-only share link or Markdown export?
 
-No. A share link, screenshot, transcript, or archive is a **viewable record**. Someone can read it, and some flows can start a *new* agent run from that context. They do not join the original live session, and they do not get the original worktree. A live handoff opens the existing workspace session so a teammate continues it.
+No. A read-only share link (**Public link…**), screenshot, or **Copy as Markdown** export only carries a static snapshot of the text. To let a teammate keep chatting with the agent in the same worktree, invite them to the workspace and use **Share with team…** as described in [Share a Coding Agent Session](/docs/session-handoff).
 
-### Can a teammate continue my Claude Code session from a share link?
+### Why can't my teammate open the session URL I sent them?
 
-Not from a transcript, ChatGPT-style snapshot, or archive viewer. If the session runs in a Lody workspace, invite them, share the session (and the machine or local project it needs), then have them open **that** session. Details: [Share a Coding Agent Session](/docs/session-handoff).
+Copying a session URL does not share the session. Make sure the recipient is a member of the workspace, that the session (along with its machine and local project, if any) has been shared via **Share with team…**, and that they switch their sidebar filter to **All Tasks** instead of **My Tasks**.
 
-### What is the difference between sharing a transcript and collaborating live?
+### When should I fork a session instead of handing it off?
 
-Sharing a transcript is sending a record. Collaborating live means a teammate is in the same session: same chat, same diffs, same worktree. Exporting Markdown or copying a URL does not grant that access.
+Use [Fork a Session](/docs/session#fork-a-session) when you want to branch off an existing conversation into a *new* independent thread (for example, to try an alternative approach without changing the original session). Use a **live handoff** when a teammate should continue the *same* session, diffs, and worktree.
 
-### What if I only want to send a transcript?
+### What if I only want to send a readable transcript without granting access?
 
-Copy a message or **Copy as Markdown** from the session menu. That does not grant live access. See [Copy Conversations](/docs/copy-md).
+Open the session's `⋯` menu (or search `copy` / `share` in the [Slash Command Hub](/docs/slash-commands)) and choose **Copy as Markdown** or **Public link…**. Neither option grants live access to your session, machine, or worktree.
 
-### Why can’t my teammate open the session URL I sent?
+## Next
 
-Copying a session URL does not share the session. They must be a workspace member, the machine (and local project, if any) must be shared, and they should look at **All Tasks** rather than **My Tasks**. Unshared machines never sync those conversations into other members’ sidebars.
+<Cards>
+  <Card href="/docs/session-handoff" title="Share a Coding Agent Session">
+    Follow the step-by-step guide to hand off a live session in a team workspace.
+  </Card>
+  <Card href="/docs/team" title="Team Features">
+    Understand workspace membership, roles, and machine visibility controls.
+  </Card>
+  <Card href="/docs/session" title="Sessions">
+    Learn about session tabs, forking, side chats, and archiving.
+  </Card>
+</Cards>

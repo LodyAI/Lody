@@ -38,12 +38,14 @@ import {
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import { settingsActionIntentAtom, userAtom } from '@/atoms';
+import { useConfirmedForm } from '@/hooks/use-confirmed-form';
 import { useDialogExitSnapshot } from '@/hooks/use-dialog-exit-snapshot';
 import {
   useWorkspaceMcpCatalog,
   useWorkspaceMcpCatalogActions,
 } from '@/hooks/use-workspace-mcp-catalog';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { openExternalUrl } from '@/lib/native-browser';
 import { MCP_TRANSPORT_LABELS, McpTransportIcon } from '@/components/shared/mcp-transport';
 import { AlertDialog } from '@/ui/dialog';
@@ -53,7 +55,11 @@ import { Dialog } from '@/ui/dialog';
 import { Switch } from '@lody/ui/switch';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
-import { McpConnectionForm, type McpConnectionFormValue } from './mcp-connection-form';
+import {
+  McpConnectionForm,
+  type McpConnectionFormDraft,
+  type McpConnectionFormValue,
+} from './mcp-connection-form';
 import { McpAuthenticationPanel } from './mcp-authentication-panel';
 import { LocalAction, OfficialMcpGallery } from './mcp-official-catalog';
 import { McpAvailabilityDot, McpHereStatus, McpMachineDetail } from './mcp-machine-access';
@@ -174,10 +180,17 @@ const MCP_ADD_DIALOG_WIDTH = '860px';
  * `pick` is the add dialog's tabs, whose Custom tab is a blank editor; `add`
  * configures an official service before it is saved; `edit` an existing entry.
  */
-type EditorState =
-  | { mode: 'pick'; tab: AddTab }
+type EditorState = (
+  | { mode: 'pick'; tab: AddTab; draftId: McpServerId }
   | { mode: 'add'; template: OfficialMcpTemplate; draft: WorkspaceMcpServerMeta }
-  | { mode: 'edit'; entry: WorkspaceMcpServerMeta };
+  | { mode: 'edit'; entry: WorkspaceMcpServerMeta }
+) & {
+  /** What the user typed before a save that failed. */
+  typed?: McpConnectionFormDraft;
+};
+
+const editorServerId = (state: EditorState): McpServerId =>
+  state.mode === 'edit' ? state.entry.id : state.mode === 'add' ? state.draft.id : state.draftId;
 
 export function McpSetting() {
   const { t, i18n } = useTranslation();
@@ -205,8 +218,9 @@ export function McpSetting() {
   const [error, setError] = useState<string>();
   const [defaultError, setDefaultError] = useState<string>();
   const [pendingRemoval, setPendingRemoval] = useState<WorkspaceMcpServerMeta | null>(null);
-  const [removing, setRemoving] = useState(false);
-  const draftId = useRef<McpServerId | undefined>(undefined);
+  const saveForm = useConfirmedForm();
+  const editorRef = useRef(editor);
+  editorRef.current = editor;
 
   /** The first entry made from each official template shows as that service. */
   const { cardEntries, officialByServerId } = useMemo(() => {
@@ -323,10 +337,11 @@ export function McpSetting() {
   }, [runtime, localMachineId, user?.id]);
 
   const openEditor = (next: EditorState) => {
-    draftId.current = next.mode === 'pick' ? (crypto.randomUUID() as McpServerId) : undefined;
     setError(undefined);
     setEditor(next);
   };
+  const openAddDialog = (tab: AddTab = 'integrations') =>
+    openEditor({ mode: 'pick', tab, draftId: crypto.randomUUID() as McpServerId });
 
   const [actionIntent, setActionIntent] = useAtom(settingsActionIntentAtom);
   useEffect(() => {
@@ -338,7 +353,7 @@ export function McpSetting() {
     }
     if (act.create) {
       setActionIntent(null);
-      openEditor({ mode: 'pick', tab: 'integrations' });
+      openAddDialog('integrations');
       return;
     }
     if (act.serverId) {
@@ -349,7 +364,7 @@ export function McpSetting() {
     }
   });
 
-  const save = async (value: McpConnectionFormValue) => {
+  const save = async (value: McpConnectionFormValue, typed: McpConnectionFormDraft) => {
     const requestScope = scope.current;
     const duplicate = servers.find(
       (server) =>
@@ -361,15 +376,13 @@ export function McpSetting() {
       return;
     }
 
-    setSubmitting(true);
-    setError(undefined);
     const now = getServerNow();
     const createdEditor = editor && editor.mode !== 'edit' ? editor : null;
     const existing = editor?.mode === 'edit' ? editor.entry : undefined;
     const entry: WorkspaceMcpServerMeta = {
       id:
         existing?.id ??
-        (editor?.mode === 'add' ? editor.draft.id : draftId.current) ??
+        (editor ? editorServerId(editor) : undefined) ??
         (crypto.randomUUID() as McpServerId),
       name: value.name,
       transport: value.transport,
@@ -384,20 +397,25 @@ export function McpSetting() {
       updatedAt: now,
       ...(existing?.createdBy || user?.id ? { createdBy: existing?.createdBy ?? user?.id } : {}),
     };
-    try {
-      // Resolves on durability: the row exists, so switch the editor to edit
-      // mode immediately so a retry after a later failure updates this entry.
+    // Sign-in continues in this dialog, on the row this write creates.
+    const continuesToSignIn =
+      createdEditor?.mode === 'add' &&
+      createdEditor.template.authentication === 'oauth' &&
+      entry.connection?.authentication === 'local';
+    const wasDefault = existing ? scopedDefaults.isDefaultEnabled(entry.id) : false;
+    // Set once the row exists, so a retry after a later failure updates it.
+    let saved = false;
+    const write = async () => {
       await upsert(entry);
+      saved = true;
       if (requestScope !== scope.current) return;
-      if (createdEditor) setEditor({ mode: 'edit', entry });
       await scopedDefaults.syncMachineDefaultForServer(
         entry.id,
         value.enabledByDefault,
-        existing ? scopedDefaults.isDefaultEnabled(entry.id) : false
+        wasDefault
       );
       if (requestScope !== scope.current) return;
       if (value.localAuthentication) {
-        setEditor({ mode: 'edit', entry });
         if (!runtime || !localMachineId)
           throw new Error(t('settings.mcp.authentication.localRequired'));
         const result = await runtime.requestLocalMcpAuthentication(localMachineId, {
@@ -417,23 +435,52 @@ export function McpSetting() {
           enabled_by_default: value.enabledByDefault,
           has_description: Boolean(entry.description),
         });
-        if (
-          createdEditor.mode === 'add' &&
-          createdEditor.template.authentication === 'oauth' &&
-          entry.connection?.authentication === 'local'
-        ) {
-          setEditor({ mode: 'edit', entry });
-          return;
-        }
       }
-      setEditor(null);
-      if (entry.connection) void probes.check(entry);
-    } catch (cause) {
-      if (requestScope === scope.current)
+      if (entry.connection && !continuesToSignIn) void probes.check(entry);
+    };
+
+    setError(undefined);
+    if (continuesToSignIn) {
+      setSubmitting(true);
+      try {
+        await write();
+        // Closed while the write ran: the user left, so nothing reopens.
+        if (requestScope === scope.current && editorRef.current === editor)
+          setEditor({ mode: 'edit', entry });
+      } catch (cause) {
+        if (requestScope !== scope.current || editorRef.current !== editor) return;
+        if (saved) setEditor({ mode: 'edit', entry, typed });
         setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      if (requestScope === scope.current) setSubmitting(false);
+      } finally {
+        if (requestScope === scope.current) setSubmitting(false);
+      }
+      return;
     }
+    setEditor(null);
+    await saveForm(
+      async () => {
+        try {
+          await write();
+        } catch (cause) {
+          if (requestScope === scope.current) throw cause;
+        }
+      },
+      {
+        failureTitle: t('common.saveNamedFailed', { name: entry.name }),
+        reopen: (message) => {
+          if (!editor || editorRef.current || requestScope !== scope.current) return false;
+          setError(message);
+          setEditor(
+            saved
+              ? { mode: 'edit', entry, typed }
+              : editor.mode === 'pick'
+                ? { ...editor, tab: 'custom', typed }
+                : { ...editor, typed }
+          );
+          return true;
+        },
+      }
+    );
   };
 
   const toggleDefault = async (entry: WorkspaceMcpServerMeta, enabledByDefault: boolean) => {
@@ -446,17 +493,13 @@ export function McpSetting() {
     }
   };
 
-  const confirmRemoval = async () => {
+  const confirmRemoval = () => {
     if (!pendingRemoval) return;
-    setRemoving(true);
-    try {
-      await remove(pendingRemoval.id);
-    } catch (cause) {
-      console.error('Failed to remove MCP server', cause);
-    } finally {
-      setRemoving(false);
-      setPendingRemoval(null);
-    }
+    const server = pendingRemoval;
+    setPendingRemoval(null);
+    void runConfirmedAction(t, () => remove(server.id), {
+      failureTitle: t('common.removeNamedFailed', { name: server.name }),
+    });
   };
 
   const rowState = (entry: WorkspaceMcpServerMeta) => {
@@ -550,11 +593,7 @@ export function McpSetting() {
   const editorState = shownEditor?.mode === 'edit' ? rowState(shownEditor.entry) : undefined;
   const addLabel = t('settings.mcp.add');
   const addButton = (
-    <Button
-      size="small"
-      variant="secondary"
-      onClick={() => openEditor({ mode: 'pick', tab: 'integrations' })}
-    >
+    <Button size="small" variant="secondary" onClick={() => openAddDialog('integrations')}>
       <Plus {...stylex.props(catalog.icon)} />
       {addLabel}
     </Button>
@@ -777,11 +816,7 @@ export function McpSetting() {
             </div>
           ) : shownEditor ? (
             <McpConnectionForm
-              key={
-                shownEditor.mode === 'edit'
-                  ? shownEditor.entry.id
-                  : `new:${shownEditor.mode === 'add' ? shownEditor.template.id : ''}`
-              }
+              key={`${shownEditor.mode}:${editorServerId(shownEditor)}`}
               {...(shownEditor.mode === 'edit'
                 ? {
                     initialEntry: shownEditor.entry,
@@ -793,6 +828,7 @@ export function McpSetting() {
               {...(selectedMachine && machinePills.length > 1
                 ? { defaultMachineName: selectedMachine.name || selectedMachine.id }
                 : {})}
+              {...(shownEditor.typed ? { initialDraft: shownEditor.typed } : {})}
               defaultDisabled={defaultSwitchDisabled}
               machineFirst={shownEditor.mode === 'edit'}
               {...(shownOfficial ? { official: shownOfficial } : {})}
@@ -854,7 +890,7 @@ export function McpSetting() {
       <AlertDialog.Root
         open={pendingRemoval !== null}
         onOpenChange={(open) => {
-          if (!open && !removing) setPendingRemoval(null);
+          if (!open) setPendingRemoval(null);
         }}
       >
         <AlertDialog.Content>
@@ -865,15 +901,8 @@ export function McpSetting() {
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={removing}>{t('common.cancel')}</AlertDialog.Cancel>
-            <Button
-              disabled={removing}
-              variant="destructive"
-              onClick={() => {
-                void confirmRemoval();
-              }}
-            >
-              {removing ? <Spinner size="small" /> : null}
+            <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
+            <Button variant="destructive" onClick={confirmRemoval}>
               {t('common.remove')}
             </Button>
           </AlertDialog.Footer>

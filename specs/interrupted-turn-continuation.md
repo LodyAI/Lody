@@ -7,7 +7,7 @@ Translation: pending
 
 A user asks an Agent for long work and Lody stops while the Turn is running: the desktop
 installs an update and restarts, the machine reboots, or Lody and its Agents are killed.
-Today the next start retires the interrupted input with an unknown result and logs
+Without continuation, the next start retires the interrupted input with an unknown result and logs
 "not retried" (`apps/cli/src/orchestration/inbox/sqlite.ts`). The Session stays idle
 with half-finished output until the user sends "continue" to each Session by hand.
 
@@ -89,6 +89,6 @@ delay); `LODY-TURN-005` guards it.
   of a running prompt and clears that of a finished one) and
   `apps/cli/tests/session-execution-service-turns-part-2.test.ts` (restart dispatch settles
   as stopped and appends one continuation); desktop journeys
-  `e2e/src/features/turn-lifecycle.feature` `LODY-TURN-001`..`005` pass, and `LODY-TURN-003`
+  `e2e/src/specs/turn-lifecycle.spec.ts` `LODY-TURN-001`..`005` pass, and `LODY-TURN-003`
   (orderly restart) and `LODY-TURN-004` (process-tree SIGKILL) fail with the continuation
   hook disabled.

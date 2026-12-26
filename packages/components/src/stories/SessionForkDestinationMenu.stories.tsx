@@ -39,12 +39,14 @@ const storyLayout = stylex.create({
 
 function ForkTrigger({
   worktreeAvailability,
+  newSessionAvailable = false,
   nativeForkAvailable = true,
   spacingScope,
 }: {
   spacingScope?: 'root' | 'subtree';
   nativeForkAvailable?: boolean;
   worktreeAvailability: SessionForkWorktreeAvailability;
+  newSessionAvailable?: boolean;
 }) {
   useLayoutEffect(() => {
     if (!spacingScope) return undefined;
@@ -65,7 +67,9 @@ function ForkTrigger({
         open={open}
         onOpenChange={setOpen}
         worktreeAvailability={worktreeAvailability}
+        newSessionAvailable={newSessionAvailable}
         nativeForkAvailable={nativeForkAvailable}
+        onForkAsText={() => setLastChoice('forked as text')}
         onCopyContext={() => setLastChoice('copied')}
         onSelect={(destination) => setLastChoice(destination)}
       >
@@ -92,11 +96,20 @@ type Story = StoryObj<typeof meta>;
 
 export const Available: Story = {};
 
+export const NonWorktreeNewSession: Story = {
+  args: { worktreeAvailability: 'hidden', newSessionAvailable: true },
+};
+
+export const LocalNonWorktreeGit: Story = {
+  args: { worktreeAvailability: 'available', newSessionAvailable: true },
+};
+
 export const CheckingGit: Story = {
   args: { worktreeAvailability: 'checking' },
 };
 
-export const CopyOnly: Story = {
+/** An agent without a native fork still offers the two text forms. */
+export const TextOnly: Story = {
   args: { nativeForkAvailable: false, worktreeAvailability: 'hidden' },
 };
 

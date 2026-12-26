@@ -40,7 +40,7 @@ Agent 启动的进程一起停掉 Agent，工作结束时也没有任何东西�
   原生活动保护只覆盖会报告它的 Agent，内存压力或重启仍会杀掉这些进程
   （[GC 与原生工作](../bug-fix/2026-10-18-gc-respects-native-agent-work.zh.md)）。
 - 在条件里用 `ctx.exec` 运行命令：被否决。检查有 30 秒期限和 128 KiB 输出上限，且中断后
-  可能再次运行（[外部检查](../../proposed/architecture/2026-10-28-automation-external-checks.zh.md)）。
+  可能再次运行（[外部检查](../architecture/2026-10-28-automation-external-checks.zh.md)）。
 - 继承会话完整的 shell 环境会把为 Agent 配置的提供商凭据一并传入，因此保留显式白名单。
 - 重启被中断的 run：因上述副作用原因被否决。
 

@@ -219,26 +219,41 @@ async function pairMachine(
     workspaceId,
     operation: 'create',
     deploymentUrl: info.convexUrl,
-    ingressUrl: info.workerUrl
+    ingressUrl: info.siteUrl
   })
   const proc = h.superviseChild(
     spawn(rustBin, ['machine', 'pair', '--e2ee-offer', '-', '--json'], { env, stdio: 'pipe' })
   )
   box.own(proc.stop)
   const lines = createInterface({ input: proc.child.stderr! })
+  const stderrLines: string[] = []
   let stdout = ''
   proc.child.stdout!.on('data', (chunk) => (stdout += chunk))
   proc.child.stdin!.end(offer + '\n')
   let confirmationSummary: string | undefined
   for await (const line of lines) {
+    stderrLines.push(line)
     if (!line.startsWith('{')) continue
-    const value = JSON.parse(line)
+    let value: any
+    try {
+      value = JSON.parse(line)
+    } catch {
+      continue
+    }
     if (value.status === 'waitingForApproval') {
       expect(value).toMatchObject({ workspaceId, machineId })
       confirmationSummary = value.confirmationSummary
       break
     }
   }
+  if (!confirmationSummary) {
+    const { code, signal } = await proc.exited
+    throw new Error(
+      `lody machine pair exited before waitingForApproval (code=${code}, signal=${signal}):\nstderr:\n${stderrLines.join('\n')}\nstdout:\n${stdout}`
+    )
+  }
+  let stderrTail = ''
+  proc.child.stderr!.on('data', (chunk) => (stderrTail += chunk))
   expect(confirmationSummary).toMatch(/^[a-f0-9]{8}( [a-f0-9]{8}){7}$/)
   const params = { workspaceId, offerId }
   await expect
@@ -252,7 +267,12 @@ async function pairMachine(
       confirmationSummary
     })
   ).toMatchObject({ status: 'approved', machineId })
-  expect((await proc.exited).code).toBe(0)
+  const exit = await proc.exited
+  const stderr = [...stderrLines, stderrTail].filter(Boolean).join('\n')
+  expect(
+    exit.code,
+    `lody machine pair exited with code=${exit.code} signal=${exit.signal}\nstderr:\n${stderr}\nstdout:\n${stdout}`
+  ).toBe(0)
   expect(JSON.parse(stdout)).toMatchObject({
     ok: true,
     workspaceId,

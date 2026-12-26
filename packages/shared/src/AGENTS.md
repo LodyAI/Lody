@@ -73,7 +73,7 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 ## Code Collab
 
 - [Code Collab v3](../../../specs/code-collab-v3.md) requires per-plane negotiation.
-  Keep context local. Gate E2EE reads by capability. Reject E2EE v3 Save.
+  Keep context local. E2EE Save requires Files, Save and journaled machine-owner writes.
   Cap envelopes at 256 KiB. Only confirmed pre-dispatch incompatibility permits
   fallback. Reconcile writes by save ID.
 - `codeCollabDiffBlobs` v1 gates manifest/blob RPCs and opaque `[path, 'v']` siblings.
@@ -118,6 +118,15 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 - Wire schemas are strict: unknown fields fail validation, never pass through.
   `.brand()` marks branded id types; transport-local DTOs stay separate from
   durable history shapes.
+- `planSessionImageCompression` keeps screenshots, PNG, WebP, transparent,
+  animated, and long (`>= 3:1`) images lossless at original dimensions (`supportsTrueLossless`
+  only for verified bit-exact encoders, never browser Canvas WebP) and routes
+  oversized protected or animated inputs above `SESSION_IMAGE_PROMPT_MAX_RAW_BYTES`
+  (`3.75 MiB` raw / `5 MiB` Base64) to `fallback-file`, while keeping
+  `SESSION_IMAGE_MAX_SIZE_BYTES` at `5 MiB` for storage/wire compatibility.
+  Keep `image-sniff.ts` and Rust `lody-ports::image_sniff` aligned: bytes win
+  over declared MIME, non-images/disallowed rasters fail or degrade, and
+  unrecognized bytes preserve normalized hints.
 - ACP extension dictionaries retain declared `_meta`/extension keys; closed
   execution configuration still selects declared fields.
 - `resolveSessionAcpTargetId` never returns `pendingAcpFork` (prevents resume/archive hijacking parent threads); use `resolveForkableAcpOrigin` for native fork and `resolveSessionAcpIdentity` for dispatch mode.
@@ -152,6 +161,13 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 - `computeActivityWatermarkPatch` in `status-view/meta.ts` is the sole monotonic
   patch planner for `lastMessageAt`, `unreadMessageAt`, `settledAt`, and
   `snoozedUntil`.
+
+## Bots
+
+- Update `SessionMeta.bot` with `patchSessionBotMarker` (`bot-session.ts`) to preserve `botId`, `contextKind`, and `contextKey` (`null` clears pending-decision fields; `undefined` retains them).
+- Verify Workspace Flock `WorkspaceBot` rows with `verifyWorkspaceBot` (`workspace-bot.ts`, returning branded `VerifiedWorkspaceBot`) before trusting `kind`, `ownerUserId`, or primary `workspaceId`.
+- Normalize persisted MCP selections with `normalizeMcpServerIdSelection` (`workspace-mcp.ts`) so absent (`undefined`) stays distinct from empty (`[]`).
+- Serialize JSON inside XML prompt envelopes with `escapeJsonForXmlTag` or `formatJsonTagEnvelope` (`bot-envelope.ts`), escaping `<` as `\u003c`.
 
 ## ACP history application
 

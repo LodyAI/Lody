@@ -328,6 +328,8 @@ export function useConversationTextSelection<T>({
     reconcile.current?.();
   }, [view, rows]);
 
+  if (!retained.current.size)
+    return { activeRef, keepMounted: [], holds: new Map<string, T>(), version };
   for (const row of rows) {
     const turn = retained.current.get(row.turnId);
     if (turn && turn.snapshot === undefined && row.ready && !row.local)

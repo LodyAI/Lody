@@ -1,0 +1,101 @@
+---
+title: 進階工作階段能力
+description: 深入使用執行中 Steer 引導、AskUserQuestion 結構化提問、Fast / Ultrafast 加速檔位、持久 Goal 目標、背景與排程任務面板及後續建議。
+---
+
+# 進階工作階段能力
+
+Lody 會在工作階段初始化時自動偵測目前執行環境的能力宣告，並把對應的進階互動直接呈現在對話介面中。這些能力由 **Claude Code** 與 **Codex** 率先支援，同時也有多項已被 Kimi Code、DeepSeek Harness、Grok、Pi、Dimcode、MiniMax Code 等內建 Provider 實作；完整支援對照請見 [ACP 能力支援矩陣](/zh-hant/docs/acp-feature-support)。
+
+<Callout type="idea" title="升級後看不到某項新能力？">
+開啟 **設定 → AI Providers** 對該設定點擊 **Refresh（重新整理）**，或在所屬機器終端機執行 `lody agent-config refresh-capabilities <idOrName>`。
+</Callout>
+
+## Steer 執行中的任務
+
+當 Agent 正在執行且方向跑偏，或者你臨時想起要補充一條約束時，使用 **Steer（引導）** 可以在不取消目前進度的前提下，把新指令直接注入到執行中的這一輪：
+
+- **自動引導**：在 **設定 → 偏好設定 → 排隊訊息行為** 中選擇 **引導（Steer）**，Agent 忙碌時傳送的新訊息會自動嘗試引導目前輪次。
+- **按需引導**：預設使用 **Queue（排隊）** 時，可對佇列中的第一條訊息點擊 **Steer** 立即切入引導。
+- **確認前保持 Pending**：Lody 會將引導訊息標記為 **Pending**，直到 Provider 確認已吸收新指令後，才在同一輪中依新方向繼續串流輸出。
+- **不支援引導或參數變更時的保底機制**：可在 **設定 → 偏好設定** 中開啟 **不支援引導時強制中斷並傳送（Force interrupt and send when steering isn't supported）**，在不支援 Steer 的 Provider 上自動改為中斷後傳送。即便在支援 Steer 的 Provider 上，如果排隊訊息切換了模型、模式或執行參數，Lody 也會保留它為排隊狀態，方便你透過 **立即傳送** 讓新設定生效。
+- **保留背景任務**：在 Claude Code 中 Steer 主任務不會自動取消正在跑的背景任務，由 Claude Code 自行判斷是否繼續保留這些並行進度。
+
+## AskUserQuestion 結構化提問
+
+當 Agent 在執行途中需要你做決策時，不再只在純文字裡列一堆編號問題，而是彈出互動式 **AskUserQuestion** 卡片，支援單選、多選與自由填寫答案。提交後，目前輪次會立刻帶著你的結構化回答繼續執行。
+
+<AskQuestionPreview locale="zh-hant" />
+
+## Fast 與 Ultrafast 加速模式
+
+當所選 Provider 與模型宣告了加速推理檔位時，輸入框下方的執行設定列會出現閃電圖示（⚡），點擊可在三檔之間循環切換：
+
+**`關閉（Off）` → `Fast` → `Ultrafast（2.5×）`**
+
+- 更高檔位顯著降低單輪回應延遲，同時單位 Token 消耗更高。
+- 所選檔位會依工作階段記住，並套用到你傳送的下一條訊息。
+- 僅當目前設定宣告支援加速檔位時才會顯示該按鈕。
+
+<FastModePreview locale="zh-hant" />
+
+## Goal 持久目標模式
+
+**Goal 模式** 會在工作階段頂部固定展示一個跨輪次的持久目標橫幅，持續追蹤已用時間與 Token 預算，幫助 Agent 圍繞清晰目標多輪推進：
+
+- 隨時在橫幅上點擊 **暫停（Pause）**、**繼續（Resume）** 或 **清除（Clear）** 控制目標狀態。
+- 支援 Claude Code、Codex、DeepSeek Harness、Dimcode 與 MiniMax Code。
+- 使用 **Codex** 時，如本機尚未開啟 Goals 功能，請先在終端機啟用：
+
+```bash
+codex features enable goals
+```
+
+<GoalPreview locale="zh-hant" />
+
+## 背景任務與後續建議
+
+### 背景任務面板與排程任務面板
+
+Lody 會根據各 Provider 在 ACP 中宣告的任務類型，在對話中展示對應的唯讀進度面板（每個內建 Provider 僅宣告其中一種）：
+
+| 面板類型 | 支援的 Provider | 介面展示內容 |
+| --- | --- | --- |
+| **背景任務（Background tasks）** | Claude Code、Codex、Kimi Code、DeepSeek Harness | 對話內展開面板（`Waiting on N background tasks`），列出執行中的子 Agent 或背景 Shell 指令、目前工具；完成後折疊為摘要，可展開檢視各任務的 Token 與工具呼叫統計。 |
+| **排程任務（Scheduled tasks）** | Grok | 輸入框上方橫幅（`Session will continue · N scheduled tasks pending`），展示倒數計時、**Wakeup** / **Scheduled** / **Recurring** 徽章及任務摘要。 |
+
+這兩個面板均為唯讀進度檢視，不提供單個子任務的取消操作。
+
+### 後續建議（Codex）
+
+在非 Plan 模式下完成一輪正常回覆後，Codex 可在空白輸入框中預測你的下一條指令：
+
+- 桌面端按 **Tab**、行動端點擊 **套用（Apply）**，即可將建議填入輸入框並編輯後傳送。
+- 後續建議預設開啟，每次產生會額外呼叫一次目前工作階段模型並計入用量。
+- 如需關閉，開啟 **設定 → AI Providers → [Codex] → 環境變數**，新增：
+
+```text
+CODEX_ACP_PROMPT_SUGGESTIONS=false
+```
+
+## Slash 指令、附件與產生圖片
+
+- **Slash 指令**（包括 `/review`、`/compact`、`/model`、`/mcp` 與各 Agent 提供的 ACP 指令）統一收口在 [Slash Command Hub](/zh-hant/docs/slash-commands)。
+- **檔案與圖片附件**（以及 Codex 產生圖片自動回傳對話的能力）詳見 [檔案與圖片附件](/zh-hant/docs/file-attachments)。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/acp-feature-support" title="ACP 能力支援矩陣">
+    並排勾選並對比全部內建 Provider 的標準 ACP 與擴充能力。
+  </Card>
+  <Card href="/zh-hant/docs/slash-commands" title="Slash Command Hub">
+    用 `/` 統一調度模型、角色、MCP 伺服器、Prompt 與 Agent 指令。
+  </Card>
+  <Card href="/zh-hant/docs/file-attachments" title="檔案與圖片附件">
+    了解截圖、表格附件上傳及 Agent 產生圖片回傳展示。
+  </Card>
+  <Card href="/zh-hant/docs/ai-providers" title="AI Providers">
+    設定環境變數、重新整理執行環境能力並管理多帳號 Profile。
+  </Card>
+</Cards>

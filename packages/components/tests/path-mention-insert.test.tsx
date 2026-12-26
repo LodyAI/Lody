@@ -118,6 +118,35 @@ describe('inserting a path mention from outside the composer', () => {
     expect(ranges).toContainEqual({ value: 'quote-1', start: 0, end: 7, kind: 'pasted_text' });
   });
 
+  it("keeps a prepared Prompt body's Agent Role range when it replaces a slash trigger", async () => {
+    await render('please /review');
+    await insert('src');
+    await act(async () => {
+      expect(
+        handle?.insertPreparedMentions({
+          prepared: {
+            text: 'Ask @Reviewer to check',
+            mentions: [{ start: 4, end: 13, kind: 'agent_role', value: 'role_reviewer' }],
+          },
+          at: 7,
+          replaceEnd: 14,
+        })
+      ).toBe(true);
+    });
+    await render(value);
+    expect(value).toBe('please Ask @Reviewer to check @src ');
+    expect(
+      ranges.map((range) => ({
+        text: value.slice(range.start, range.end),
+        value: range.value,
+        kind: range.kind,
+      }))
+    ).toEqual([
+      { text: '@Reviewer', value: 'role_reviewer', kind: 'agent_role' },
+      { text: '@src', value: 'src/', kind: 'dir' },
+    ]);
+  });
+
   it.each(['/', 'C:/'])('preserves the absolute root %s', async (path) => {
     await render('look at');
     expect(await insert(path)).toBe(true);

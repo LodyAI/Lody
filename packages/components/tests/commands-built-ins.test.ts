@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { commands, registerBuiltInCommands, unregisterBuiltInCommands } from '../src/lib/commands';
+import { COMMAND_ICONS } from '../src/components/commands/command-icons';
 import { __resetPlatformCacheForTests } from '../src/lib/commands/platform';
 import {
   loadUserBindings,
@@ -97,6 +98,36 @@ describe('commands-built-ins', () => {
       expect(commands.getDefaultKeybindingsFor('workspace.openSettings')).toEqual(['Mod+,']);
       expect(commands.getDefaultKeybindingsFor('layout.toggleZenMode')).toEqual(['Mod+.']);
       expect(commands.getDefaultKeybindingsFor('today.open')).toEqual(['Mod+Shift+d']);
+    });
+
+    it('keeps palette.toggle and session slot shortcuts rebindable while preventing default-palette clutter', () => {
+      vi.stubGlobal('window', {
+        __LODY_ELECTRON__: true,
+        __LODY_PLATFORM__: { os: 'darwin' },
+      });
+      __resetPlatformCacheForTests();
+      registerBuiltInCommands();
+
+      const toggle = commands.get('palette.toggle');
+      expect(toggle?.hidden).not.toBe(true);
+      expect(toggle?.paletteVisibility).toBe('never');
+      expect(commands.getDefaultKeybindingsFor('palette.toggle')).toEqual(['Mod+k', 'Mod+Shift+p']);
+
+      for (let slot = 1; slot <= 9; slot += 1) {
+        const id = `session.switchToVisible${slot}` as const;
+        const cmd = commands.get(id);
+        expect(cmd?.hidden).not.toBe(true);
+        expect(cmd?.paletteVisibility).toBe('searchOnly');
+        expect(commands.getDefaultKeybindingsFor(id)).toEqual([`Mod+${slot}`]);
+        expect(COMMAND_ICONS[id]).toBeDefined();
+      }
+
+      // Workspace, Schedule, and Plan actions carry aligned glyphs in the palette.
+      expect(COMMAND_ICONS['schedules.open']).toBeDefined();
+      expect(COMMAND_ICONS['schedules.new']).toBeDefined();
+      expect(COMMAND_ICONS['schedules.pause']).toBeDefined();
+      expect(COMMAND_ICONS['workspace.openSettings']).toBeDefined();
+      expect(COMMAND_ICONS['session.togglePlan']).toBeDefined();
     });
   });
 });

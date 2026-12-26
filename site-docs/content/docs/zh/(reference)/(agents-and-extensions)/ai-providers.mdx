@@ -1,0 +1,135 @@
+---
+title: AI Providers
+description: 在每台机器上配置全部 11 个内置 AI Provider、3 个 Claude 兼容预设、多账号隔离 Profile、ACP Registry 运行时与自定义 ACP 命令。
+---
+
+# AI Providers
+
+前往 **设置 → AI Providers** 并选择目标机器，即可管理该机器上可用的编程 Agent。所有 Provider 配置、登录凭据与环境变量都仅保存在实际执行它的那台机器上。
+
+<CliRuntimePreview locale="zh" />
+
+## 内置 Provider（11 个）
+
+Lody 原生支持 11 个内置 Provider，分为「Lody 自动托管」与「内置 / 本机运行时」两类：
+
+| Provider | 运行时管理方式 | 说明 |
+| --- | --- | --- |
+| **Codex** | Lody 托管 | 自动下载与更新；支持多账号隔离 Profile |
+| **Claude Code** | Lody 托管 | 自动下载与更新；支持多账号隔离 Profile |
+| **Antigravity** | Lody 托管 | 自动下载与更新；仅使用本机默认登录 |
+| **Grok** | Lody 托管 | 自动下载与更新；支持多账号隔离 Profile |
+| **Pi** | Lody 托管 | 自动下载与更新 |
+| **Kimi Code** | Lody 托管 | 自动下载与更新；仅使用本机默认登录 |
+| **Devin** | Lody 托管 | 自动下载与更新 |
+| **DeepSeek Harness** | 内置 / 本机（`lody dsh`） | 通过 `lody dsh` 运行，可用 [`lody dsh plugin`](/zh/docs/cli-automation#lody-dsh) 管理插件 |
+| **Bub** | 本机 CLI（`bub acp`） | 调用目标机器上已安装的 `bub` CLI 与 ACP 插件 |
+| **Dimcode** | 本机 CLI（`dimcode acp`） | 调用目标机器上已安装的 `dimcode` 可执行文件 |
+| **MiniMax Code** | 本机 CLI（`mcode`） | 通过 Lody 兼容代理运行本机安装的 `mcode` CLI；支持多账号隔离 |
+
+### 更新 Lody 托管运行时
+
+对于 7 个 Lody 托管的 Provider，**设置 → AI Providers** 会在条目旁显示当前已安装版本：
+
+- 首次使用点击 **Download**（下载），有新版本时点击 **Update to**（更新至），下载失败可点击 **Retry download** 重试。
+- 同一台机器上复用同一托管运行时的多个配置会共享一份已校验的下载包。
+- 正在运行中的会话会继续使用原版本，下一次启动会话时自动切换到新版本。
+- 若你指定了自定义可执行文件路径，则需自行维护其更新。
+
+## 3 个内置 Claude Code 兼容预设
+
+无需手动拼写环境变量，Lody 在 **设置 → AI Providers** 中内置了 3 个基于托管 Claude Code 运行时的一键预设：
+
+| 预设名称 | 端点与 Key 说明 |
+| --- | --- |
+| **GLM over Claude Code** | 接入 `bigmodel.cn` 或 `z.ai` 端点，填入智谱 / Z.AI API Key 即可 |
+| **MiMo over Claude Code** | 同时支持按量付费（`sk-…`）与 Token Plan（`tp-…`）两种 Key |
+| **MiniMax over Claude Code** | 直接接入 MiniMax 的 Anthropic 兼容端点 |
+
+选择对应预设、填入 API Key 后点击 **测试**，验证模型列表拉取正常即可保存使用。
+
+## 多账号隔离 Profile
+
+如果你在同一台机器上同时使用工作账号与个人账号，或混用 OAuth 订阅与 API Key，可以创建彼此隔离的 Profile，避免登录状态与本地缓存互相覆盖：
+
+- **Codex**：支持 **Machine default（机器默认）**、独立隔离的 **ChatGPT** OAuth Profile，以及独立隔离的 **Custom API** Profile。
+- **Claude**、**Grok**、**MiniMax Code**：均支持在同一台机器上创建多个隔离账号 Profile。
+- **共享宿主机资产（Shared host assets）**：可按需开启，在保持登录凭据严格隔离的前提下复用宿主机上的公共指令或 Skills。
+- **复制链接登录**：支持复制 OAuth 登录链接，方便你在指定的浏览器 Profile 或无痕窗口中完成授权，避免串号。
+
+<Callout type="info" title="为什么 Antigravity 与 Kimi Code 仅支持机器默认登录">
+受厂商服务条款（Terms of Service）限制，Antigravity 与 Kimi Code 不允许进行多账号隔离，Lody 会固定使用目标机器上的单一默认登录态。
+</Callout>
+
+## 自定义环境变量、测试与刷新
+
+<SettingsSpotlightPreview locale="zh" target="ai-providers" />
+
+- **自定义环境变量**：可在任意 Provider 配置中添加键值对（例如自定义网关地址、API Key，或适配器开关如 `CODEX_ACP_PROMPT_SUGGESTIONS=false`）。所有已保存的值均为**只写（write-only）**且仅留存在所属机器上，保存后无法回显，但随时可以覆盖或删除。
+- **测试（Test）**：在保存前于目标机器上试启动该 Provider，校验连接、模式与模型列表是否正常。
+- **刷新（Refresh）**：当本机升级了 CLI、更新了托管运行时或切换了账号权限后，点击 **Refresh** 重新探测最新模型与能力。也可在目标机器终端运行 `lody agent-config refresh-capabilities <idOrName>`。
+
+## ACP Registry
+
+Lody 直接对接上游 [ACP Registry](https://agentclientprotocol.com/get-started/registry)（当前包含 **39 个可见 Agent**），你可以在 **设置 → AI Providers → 添加** 中直接选用社区与厂商发布的 ACP Agent。
+
+启动 Registry Agent 时，Lody 按以下固定优先级解析可执行入口：
+
+```text
+local > npx > uvx > binary
+```
+
+使用前，请按对应 Agent 的官方文档在目标机器上准备好所需依赖（如 `npx` 所需的 Node.js、`uvx` 所需的 `uv`）与登录凭据。
+
+## 自定义 ACP Agent
+
+如果你的 Agent 支持通过 `stdio` 运行 ACP 协议，但尚未发布到 Registry：
+
+<Steps>
+<Step>
+
+打开 **设置 → AI Providers**，选择目标机器，点击 **添加** 并选择 **自定义命令**。
+
+</Step>
+<Step>
+
+填写名称，并在 **Launch command（启动命令）** 中填入直接的可执行文件与参数，例如：
+
+```bash
+npx -y my-acp-agent --stdio
+```
+
+</Step>
+<Step>
+
+在 **环境变量** 中补充所需的 Key 或参数，点击 **测试** 验证能力探测通过后保存。
+
+</Step>
+</Steps>
+
+<Callout type="warn" title="启动命令不经过 Shell 解析">
+Lody 会直接将 **Launch command** 拆分为可执行程序与参数列表并启动进程。支持用引号包裹含空格的参数，但**不会**解析管道（`|`）、重定向（`>`）、通配符（`*`）或 `$VAR` 变量展开。请将环境变量统一配置在 Provider 的 **环境变量** 区域中。
+</Callout>
+
+## 团队共享与凭据边界
+
+- **机器所有者管理**：只有机器的所有者可以添加、编辑、登录或删除该机器上的 Provider 配置，且操作时机器需在线并运行最新版本的 Lody。
+- **团队成员可见范围**：把机器共享给工作区后，同事可以直接选用该机器上已配置的 Provider 发起会话，并看到其名称、类型、模型列表与默认设置。
+- **密钥永不离开本机**：API Key、OAuth 令牌和自定义环境变量始终仅保存在执行 Agent 的机器本地。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/acp-feature-support" title="ACP 能力支持矩阵">
+    并排对比各内置 Provider 的标准 ACP 与 Lody 扩展能力。
+  </Card>
+  <Card href="/zh/docs/agent-roles" title="Agent 角色">
+    把常用的机器 + Provider + 模型 + 权限保存为可复用的 `@角色` 预设。
+  </Card>
+  <Card href="/zh/docs/magpie" title="连接 Magpie">
+    通过 Magpie 本地网关一次性导入多个 Provider 配置。
+  </Card>
+  <Card href="/zh/docs/mcp" title="MCP 服务器">
+    一键接入官方 MCP 集成或自定义 stdio / Streamable HTTP 服务器。
+  </Card>
+</Cards>

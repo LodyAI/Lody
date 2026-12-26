@@ -1,4 +1,5 @@
 import { remoteMachineStore } from './remote-machine-store';
+import { privateKeyStore } from './private-key-store';
 import { Context, Effect, Layer } from 'effect';
 import {
   personalLedgerControl,
@@ -45,6 +46,9 @@ import {
 import { browserClientWriter } from '@lody/e2ee-core/adapters/browser-custody';
 import { makePersonalCloudNetwork, hex, raw, type PersonalCloudConnection } from './network';
 
+/** The feed's own record bound: a lower one would stop key delivery and sharing in long-lived workspaces. */
+const MAX_FEED_RECORDS = 1_000_000;
+
 /** Stable, disjoint durable names, outside the ordinary replica/cursor cache families. */
 export type PersonalCloudPlatformNamespace = 'web' | 'mobile';
 export function personalCloudDatabases(
@@ -59,6 +63,8 @@ export function personalCloudDatabases(
   return Object.freeze({
     ledger: root + ':ledger',
     custody: root + ':custody',
+    privateKeys: (binding: ClientCustodyBinding) =>
+      root + ':private-keys:' + binding.installationId,
     submission: (binding: ClientCustodyBinding) => root + ':submission:' + binding.installationId,
     /** Remote command and approval originals, isolated from replacement installations. */
     remoteMachine: (binding: ClientCustodyBinding) =>
@@ -152,6 +158,27 @@ export function personalCloudHostPorts(
       const platform = PersonalHostPlatform.of({
         scope,
         protection,
+        privateKeys: (binding, credential) => {
+          const local = privateKeyStore(names.privateKeys(binding));
+          const remote = network.privateKeys(hex(credential));
+          return {
+            directory: (after) => guard(binding).pipe(Effect.andThen(remote.directory(after))),
+            retainedSessions: () => guard(binding).pipe(Effect.andThen(local.retainedSessions!())),
+            localState: (session, next) =>
+              guard(binding).pipe(Effect.andThen(local.localState!(session, next))),
+            policy: (session) => guard(binding).pipe(Effect.andThen(remote.policy(session))),
+            change: (session, policy) =>
+              guard(binding).pipe(Effect.andThen(remote.change(session, policy))),
+            release: (session, request, recipient, frames) =>
+              guard(binding).pipe(
+                Effect.andThen(remote.release(session, request, recipient, frames))
+              ),
+            readLocal: (slot) => guard(binding).pipe(Effect.andThen(local.readLocal(slot))),
+            retain: (slot, row) => guard(binding).pipe(Effect.andThen(local.retain(slot, row))),
+            read: (member) => guard(binding).pipe(Effect.andThen(remote.read(member))),
+            put: (input) => guard(binding).pipe(Effect.andThen(remote.put(input))),
+          };
+        },
         // Native shells only; the port receives the seed once per session.
         ...(adapters.iroh ? { iroh: adapters.iroh } : {}),
         custody: (binding, candidateRequest) =>
@@ -210,7 +237,7 @@ export function personalCloudHostPorts(
                           });
                         const epoch = verified.inspectState().epoch.number;
                         if (epoch === 0) return raw(options.offer.genesisRecordHex);
-                        const stored = yield* feed.load(16384);
+                        const stored = yield* feed.load(MAX_FEED_RECORDS);
                         if (!stored) return null;
                         for (let i = stored.records.length - 1; i >= 0; i--) {
                           if (stored.originCount + i >= verified.length) continue;
@@ -265,6 +292,10 @@ export function personalCloudHostPorts(
           ),
         contentToken: (binding, credential, request) =>
           guard(binding).pipe(Effect.andThen(network.contentToken(hex(credential), request))),
+        contentStreamGcToken: (binding, credential, request) =>
+          guard(binding).pipe(
+            Effect.andThen(network.contentStreamGcToken(hex(credential), request))
+          ),
         members: network.members,
         ...(options.remoteMachineEndpoints
           ? {
@@ -274,7 +305,7 @@ export function personalCloudHostPorts(
                 relay: network.remoteMachine,
                 records: (view: import('@lody/e2ee-core/protocol').LedgerView) =>
                   Effect.map(
-                    feed.load(16384),
+                    feed.load(MAX_FEED_RECORDS),
                     (stored) =>
                       stored?.records
                         .filter((_, index) => stored.originCount + index < view.length)
@@ -307,7 +338,7 @@ export function personalCloudHostPorts(
                 // verified view. A missing admission refuses sharing, never execution.
                 admissionHistory: (view) =>
                   Effect.map(
-                    feed.load(16384),
+                    feed.load(MAX_FEED_RECORDS),
                     (stored) =>
                       stored?.records
                         .map((record, index) => ({

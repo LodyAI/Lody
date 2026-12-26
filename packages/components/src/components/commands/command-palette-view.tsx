@@ -1,17 +1,38 @@
-import { useEffect, useState, type ComponentType, type CSSProperties, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentType,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react';
 import { Command as Cmdk } from 'cmdk';
 import * as stylex from '@stylexjs/stylex';
-import { ChevronDown, ChevronUp, MessageSquare, Search } from 'lucide-react';
+import { ChevronDown, ChevronUp, MessageSquare, Search, X } from 'lucide-react';
+import { Button } from '@lody/ui/button';
+import { Kbd as KbdCap } from '@lody/ui/kbd';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { corner, duration, radius, space } from '@lody/ui/tokens/scales.stylex';
+import { control, corner, duration, ease, radius, space } from '@lody/ui/tokens/scales.stylex';
 import type {
   ConversationSearchHit,
   ConversationSearchSource,
   ConversationSearchStatus,
 } from '@/lib/conversation-search-native';
 import { Dialog } from '@/ui/dialog';
-import { formatKeyParts } from '@/lib/commands';
+import { formatKeyParts, readFocusedReturnElement } from '@/lib/commands';
 import { isImeComposingNativeKeyboardEvent } from '@/lib/ime';
+import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
+import {
+  buildScrollEdgeFadeMask,
+  NO_SCROLL_EDGE_OVERFLOW,
+  readScrollEdgeOverflow,
+  scrollEdgeOverflowEquals,
+  type ScrollEdgeOverflow,
+} from '@/lib/scroll-edge-fade';
+import { fuzzyMatchRanges } from './fuzzy-match';
 import type { ConversationSearchOrder } from './use-conversation-search';
 
 export type PaletteIcon = ComponentType<{ className?: string; strokeWidth?: number }>;
@@ -39,6 +60,9 @@ export type PaletteResult = {
 export type CommandPaletteLabels = {
   placeholder: string;
   empty: string;
+  emptyTitle?: string;
+  emptyForQuery?: (query: string) => string;
+  clearSearch?: string;
   navigate: string;
   select: string;
   close: string;
@@ -101,17 +125,22 @@ export type CommandPaletteViewProps = {
   results: PaletteResult[];
   labels: CommandPaletteLabels;
   conversationSearch?: ConversationSearchViewProps;
+  /** Element that held focus before the palette opened, to restore on dismiss. */
+  getReturnFocusElement?: () => HTMLElement | null;
+  /** Called once a close transition finishes reading the return-focus target. */
+  onReturnFocusHandled?: () => void;
 };
 
 /**
- * The panel hangs from a fixed top edge instead of being centred, so the input
- * stays put while the list below it grows and shrinks with the query — the
- * reason the old panel had a fixed height and a mostly empty body.
+ * The panel hangs from a fixed top edge at a locked vertical frame so the input
+ * and footer stay rock-steady across default, filtered, and zero-result states
+ * instead of collapsing by ~330px on every empty query.
  */
 const PANEL_STYLE: CSSProperties = {
-  insetBlockStart: '14vh',
+  insetBlockStart: '13vh',
   transform: 'translate(-50%, 0)',
   width: 'min(640px, calc(100vw - 32px))',
+  height: 'min(520px, 74vh)',
   maxHeight: 'min(560px, 76vh)',
   padding: 0,
   gap: 0,
@@ -119,16 +148,25 @@ const PANEL_STYLE: CSSProperties = {
   zIndex: 'var(--z-command-palette, 85)',
 };
 
+const MAX_ECHO_QUERY_LENGTH = 64;
+const LIST_EDGE_FADE_PX = 24;
+
 const WASH = (percent: number) => `color-mix(in oklab, transparent, ${colors.label} ${percent}%)`;
 
 const styles = stylex.create({
-  backdrop: { backgroundColor: 'oklab(0 0 0 / 0.3)' },
+  backdrop: { backgroundColor: 'oklab(0 0 0 / 0.28)' },
   backdropBrowsing: { backgroundColor: 'oklab(0 0 0 / 0.1)' },
-  root: { display: 'flex', flexDirection: 'column', minHeight: 0, color: colors.label },
+  root: {
+    display: 'flex',
+    flexDirection: 'column',
+    height: '100%',
+    minHeight: 0,
+    color: colors.label,
+  },
   field: {
     display: 'flex',
     alignItems: 'center',
-    gap: space[3],
+    gap: '10px',
     flexShrink: 0,
     height: '52px',
     paddingInline: space[4],
@@ -136,7 +174,18 @@ const styles = stylex.create({
     borderBottomStyle: 'solid',
     borderBottomColor: colors.separator,
   },
-  fieldIcon: { flexShrink: 0, width: '16px', height: '16px', color: colors.tertiaryLabel },
+  fieldIcon: {
+    flexShrink: 0,
+    width: '16px',
+    height: '16px',
+    color: colors.tertiaryLabel,
+    transitionProperty: 'color',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
+  },
+  fieldIconActive: {
+    color: colors.secondaryLabel,
+  },
   input: {
     flexGrow: 1,
     minWidth: 0,
@@ -150,7 +199,18 @@ const styles = stylex.create({
     color: colors.label,
     fontFamily: 'inherit',
     fontSize: '15px',
+    lineHeight: '22px',
     '::placeholder': { color: colors.tertiaryLabel },
+  },
+  clearButton: {
+    color: {
+      default: colors.tertiaryLabel,
+      ':hover': colors.label,
+    },
+  },
+  clearIcon: {
+    width: '14px',
+    height: '14px',
   },
   searchToolbar: {
     display: 'flex',
@@ -208,19 +268,40 @@ const styles = stylex.create({
   },
   stepperIcon: { width: '14px', height: '14px' },
   list: {
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 0,
     minHeight: 0,
     overflowY: 'auto',
     overscrollBehavior: 'contain',
-    padding: space[1.5],
-    scrollPaddingBlock: space[1.5],
+    // 6px inline padding pairs with the 14px dialog radius for concentric 8px rows.
+    paddingInline: space[1.5],
+    paddingBlockStart: space[1.5],
+    paddingBlockEnd: '18px',
+    scrollPaddingBlockStart: '18px',
+    scrollPaddingBlockEnd: '28px',
+  },
+  // Keep Cmdk.List mounted in empty states so Cmdk.Input's aria-controls IDREF stays valid.
+  listCollapsed: {
+    flexGrow: 0,
+    flexShrink: 0,
+    flexBasis: 0,
+    height: 0,
+    padding: 0,
+    overflow: 'hidden',
+  },
+  listContent: {
+    display: 'flex',
+    flexDirection: 'column',
   },
   group: { paddingBlockEnd: space[1] },
+  groupSpaced: { paddingBlockStart: space[1.5] },
   heading: {
     margin: 0,
-    paddingInline: space[2],
-    paddingBlockStart: space[2],
-    paddingBlockEnd: space[1],
-    fontSize: '11px',
+    paddingInline: '10px',
+    paddingBlockStart: '4px',
+    paddingBlockEnd: '4px',
+    fontSize: '11.5px',
     fontWeight: 500,
     lineHeight: '16px',
     color: colors.tertiaryLabel,
@@ -232,17 +313,20 @@ const styles = stylex.create({
     gap: '10px',
     minWidth: 0,
     height: '36px',
-    paddingInline: space[2],
-    borderRadius: radius.medium,
+    paddingInline: '10px',
+    borderRadius: radius.small,
     cornerShape: corner.shape,
     fontSize: '13.5px',
+    fontWeight: 400,
+    lineHeight: '20px',
     color: colors.label,
     cursor: 'default',
     userSelect: 'none',
-    transitionProperty: 'background-color',
-    transitionDuration: duration.fast,
+    outlineStyle: 'none',
+    boxShadow: 'none',
   },
-  rowActive: { backgroundColor: WASH(7) },
+  // Instant highlight (no transition) so keyboard arrows and pointer track crisply.
+  rowActive: { backgroundColor: WASH(8) },
   glyphSlot: {
     display: 'inline-flex',
     flexShrink: 0,
@@ -261,23 +345,45 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
+  titleMatch: {
+    fontWeight: 600,
+    color: colors.label,
+  },
   trailing: {
     display: 'flex',
     flexShrink: 0,
     alignItems: 'center',
-    gap: space[2],
-    maxWidth: '45%',
+    gap: '6px',
+    maxWidth: '46%',
     fontSize: '12px',
     color: colors.tertiaryLabel,
   },
-  subtitle: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-  time: { flexShrink: 0, fontVariantNumeric: 'tabular-nums' },
-  /** A shortcut is trailing metadata, as in a menu: the keys in text, spaced like caps. */
+  trailingActive: {
+    color: colors.secondaryLabel,
+  },
+  subtitle: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  metaDot: {
+    flexShrink: 0,
+    opacity: 0.45,
+  },
+  time: {
+    flexShrink: 0,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  /** Trailing shortcut metadata in plain spaced glyphs, matching Lody menu rules. */
   keys: {
     display: 'inline-flex',
-    gap: '3px',
+    alignItems: 'center',
+    gap: '4px',
+    fontSize: '12px',
+    fontWeight: 500,
     fontVariantNumeric: 'tabular-nums',
-    letterSpacing: '0.02em',
+    letterSpacing: '0.01em',
   },
   contentGroup: {
     paddingBlockEnd: space[1.5],
@@ -286,7 +392,7 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
-    paddingInline: space[2],
+    paddingInline: '10px',
     paddingBlockStart: space[1.5],
     paddingBlockEnd: '4px',
     fontSize: '12px',
@@ -316,17 +422,15 @@ const styles = stylex.create({
     alignItems: 'baseline',
     gap: space[2],
     minWidth: 0,
-    paddingInline: space[2],
+    paddingInline: '10px',
     paddingBlock: '6px',
-    borderRadius: radius.medium,
+    borderRadius: radius.small,
     cornerShape: corner.shape,
     fontSize: '12.5px',
     lineHeight: '18px',
     color: colors.secondaryLabel,
     cursor: 'pointer',
     userSelect: 'none',
-    transitionProperty: 'background-color',
-    transitionDuration: duration.fast,
   },
   snippetRowSelected: {
     backgroundColor: WASH(10),
@@ -336,8 +440,8 @@ const styles = stylex.create({
     flexShrink: 0,
     paddingInline: '5px',
     paddingBlock: '1px',
-    borderRadius: radius.small,
-    backgroundColor: WASH(8),
+    borderRadius: radius.mini,
+    backgroundColor: WASH(7),
     fontSize: '10.5px',
     fontWeight: 500,
     color: colors.secondaryLabel,
@@ -350,7 +454,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
   },
   snippetMark: {
-    backgroundColor: 'color-mix(in oklab, transparent, var(--color-accent, #f59e0b) 28%)',
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.accent} 24%)`,
     color: colors.label,
     borderRadius: '2px',
     paddingInline: '1px',
@@ -367,7 +471,7 @@ const styles = stylex.create({
     borderWidth: '1px',
     borderStyle: 'solid',
     borderColor: colors.separator,
-    borderRadius: radius.medium,
+    borderRadius: radius.small,
     backgroundColor: { default: 'transparent', ':hover': WASH(6) },
     color: colors.secondaryLabel,
     fontFamily: 'inherit',
@@ -394,22 +498,53 @@ const styles = stylex.create({
     opacity: 0.6,
   },
   empty: {
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 0,
+    minHeight: 0,
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'center',
-    gap: space[2],
-    paddingBlock: '36px',
-    paddingInline: space[4],
-    fontSize: '13px',
-    color: colors.secondaryLabel,
+    justifyContent: 'center',
+    gap: space[3],
+    // Subtle optical lift (8px) so the empty cluster sits balanced above the footer.
+    paddingBlockStart: space[4],
+    paddingBlockEnd: space[6],
+    paddingInline: space[6],
+    textAlign: 'center',
   },
-  emptyIcon: { width: '20px', height: '20px', color: colors.tertiaryLabel },
+  emptyIcon: {
+    width: '20px',
+    height: '20px',
+    color: colors.tertiaryLabel,
+  },
+  emptyCopy: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: space[1],
+    maxWidth: '360px',
+  },
+  emptyTitle: {
+    margin: 0,
+    fontSize: '14px',
+    fontWeight: 500,
+    lineHeight: '20px',
+    color: colors.label,
+  },
+  emptyMessage: {
+    margin: 0,
+    fontSize: '12.5px',
+    lineHeight: '18px',
+    color: colors.secondaryLabel,
+    overflowWrap: 'anywhere',
+  },
   footer: {
     display: 'flex',
     alignItems: 'center',
     gap: space[4],
     flexShrink: 0,
-    height: '34px',
+    height: '36px',
     paddingInline: space[4],
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
@@ -418,8 +553,14 @@ const styles = stylex.create({
     color: colors.tertiaryLabel,
     userSelect: 'none',
   },
-  footerHint: { display: 'inline-flex', alignItems: 'center', gap: '5px' },
-  footerKey: { color: colors.secondaryLabel },
+  footerHint: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+  },
+  footerHintMuted: {
+    opacity: control.disabledOpacity,
+  },
   footerEnd: { marginInlineStart: 'auto' },
 });
 
@@ -436,6 +577,30 @@ function sourceLabel(source: ConversationSearchSource, labels: ConversationSearc
     default:
       return labels.sourceAssistant;
   }
+}
+
+function truncateEchoQuery(query: string): string {
+  if (query.length <= MAX_ECHO_QUERY_LENGTH) return query;
+  return `${query.slice(0, MAX_ECHO_QUERY_LENGTH - 1).trimEnd()}…`;
+}
+
+function renderHighlightedTitle(text: string, query: string): ReactNode {
+  if (!query) return text;
+  const ranges = fuzzyMatchRanges(query, text);
+  if (!ranges || ranges.length === 0) return text;
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  ranges.forEach(([start, end], index) => {
+    if (start > cursor) parts.push(text.slice(cursor, start));
+    parts.push(
+      <span key={`m-${index}-${start}`} {...stylex.props(styles.titleMatch)}>
+        {text.slice(start, end)}
+      </span>
+    );
+    cursor = end;
+  });
+  if (cursor < text.length) parts.push(text.slice(cursor));
+  return parts;
 }
 
 function renderHighlightedSnippet(
@@ -466,10 +631,39 @@ function renderHighlightedSnippet(
   return parts;
 }
 
+function isConnectedEnabledTarget(target: HTMLElement): boolean {
+  if (!target.isConnected) return false;
+  if (target.matches('[disabled], [aria-disabled="true"]')) return false;
+  if (target.closest('[hidden]')) return false;
+  return true;
+}
+
+function isFocusableReturnTarget(target: HTMLElement): boolean {
+  if (!isConnectedEnabledTarget(target)) return false;
+  if (target.closest('[inert], [aria-hidden="true"]')) return false;
+  if (
+    typeof target.checkVisibility === 'function' &&
+    !target.checkVisibility({ checkVisibilityCSS: true })
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Prevent Cmdk's bubble-phase Enter handler from hijacking native button activation
+ * when keyboard focus is on a button inside the palette (e.g. Clear search).
+ */
+function stopCommandButtonKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>): void {
+  if (event.key === 'Enter' || event.key === ' ') {
+    event.stopPropagation();
+  }
+}
+
 /**
  * Presentational shell for the ⌘K palette. Pure (no atoms/router), so it
  * renders in Storybook with mock results; the container (`command-palette.tsx`)
- * wires the data. With no query the commands are grouped under their category;
+ * wires the data. With no query it surfaces recent chats and curated command groups;
  * with one the results merge commands, title matches, and conversation content hits.
  */
 export function CommandPaletteView({
@@ -480,7 +674,115 @@ export function CommandPaletteView({
   results,
   labels,
   conversationSearch,
+  getReturnFocusElement,
+  onReturnFocusHandled,
 }: CommandPaletteViewProps) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  // Callback-ref state so Base UI's async DialogPortal mount triggers overflow measurement
+  // and ResizeObserver attachment as soon as Cmdk.List actually enters the DOM.
+  const [listNode, setListNode] = useState<HTMLDivElement | null>(null);
+  const [listContentNode, setListContentNode] = useState<HTMLDivElement | null>(null);
+  const [overflow, setOverflow] = useState<ScrollEdgeOverflow>(NO_SCROLL_EDGE_OVERFLOW);
+
+  const getReturnFocusRef = useRef(getReturnFocusElement);
+  getReturnFocusRef.current = getReturnFocusElement;
+  const onReturnFocusHandledRef = useRef(onReturnFocusHandled);
+  onReturnFocusHandledRef.current = onReturnFocusHandled;
+
+  // Capture focus synchronously on the closed -> open transition before Dialog mounts
+  // and steals focus, so standalone callers (tests/Storybook) restore focus too.
+  const prevOpenRenderRef = useRef(false);
+  const activeReturnFocusRef = useRef<HTMLElement | null>(null);
+  const selectedResultRef = useRef(false);
+  if (open && !prevOpenRenderRef.current) {
+    selectedResultRef.current = false;
+    activeReturnFocusRef.current = getReturnFocusElement?.() ?? readFocusedReturnElement();
+  }
+  prevOpenRenderRef.current = open;
+
+  const getReturnTarget = useCallback(
+    () => activeReturnFocusRef.current ?? getReturnFocusRef.current?.() ?? null,
+    []
+  );
+
+  const wasOpenEffectRef = useRef(open);
+  useEffect(() => {
+    const wasOpen = wasOpenEffectRef.current;
+    wasOpenEffectRef.current = open;
+    if (!wasOpen || open) return undefined;
+
+    const target = selectedResultRef.current ? null : getReturnTarget();
+    if (!target) {
+      activeReturnFocusRef.current = null;
+      onReturnFocusHandledRef.current?.();
+      return undefined;
+    }
+
+    let cancelled = false;
+    let rafId: number | null = null;
+
+    const finish = () => {
+      activeReturnFocusRef.current = null;
+      onReturnFocusHandledRef.current?.();
+    };
+
+    const tryRestore = (retriesLeft: number) => {
+      if (cancelled) return;
+      const current = document.activeElement;
+      if (current === target) {
+        finish();
+        return;
+      }
+      const focusStillInClosingDialog =
+        current instanceof HTMLElement && current.closest('[data-lody-dialog-content]') !== null;
+      const focusDroppedToDocument =
+        current === null || current === document.body || current === document.documentElement;
+
+      // Another destination outside the palette already claimed focus; respect it.
+      if (!focusDroppedToDocument && !focusStillInClosingDialog) {
+        finish();
+        return;
+      }
+
+      if (!focusStillInClosingDialog && isFocusableReturnTarget(target)) {
+        target.focus({ preventScroll: true });
+        finish();
+        return;
+      }
+
+      // Base UI removes inert/aria-hidden and unmounts the popup during its close cycle;
+      // wait a frame without clearing activeReturnFocusRef so finalFocus still reads it.
+      if (
+        retriesLeft > 0 &&
+        isConnectedEnabledTarget(target) &&
+        typeof requestAnimationFrame === 'function'
+      ) {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          tryRestore(retriesLeft - 1);
+        });
+        return;
+      }
+      finish();
+    };
+
+    queueMicrotask(() => tryRestore(2));
+
+    return () => {
+      cancelled = true;
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+    };
+  }, [getReturnTarget, open]);
+
+  const resolveFinalFocus = useCallback(() => {
+    if (selectedResultRef.current) return false;
+    const target = getReturnTarget();
+    if (!target || !isConnectedEnabledTarget(target)) return false;
+    return target;
+  }, [getReturnTarget]);
+
   const contentKeys = conversationSearch?.enabled
     ? conversationSearch.groups.flatMap((group) =>
         group.hits.slice(0, 2).map((hit, idx) => snippetKey(group.sessionId, hit.messageId, idx))
@@ -502,7 +804,9 @@ export function CommandPaletteView({
     const matchKey =
       activeHit.hitIndex !== undefined
         ? snippetKey(activeHit.sessionId, activeHit.messageId, activeHit.hitIndex)
-        : contentKeys.find((k) => k.startsWith(`content:${activeHit.sessionId}:${activeHit.messageId}:`));
+        : contentKeys.find((k) =>
+            k.startsWith(`content:${activeHit.sessionId}:${activeHit.messageId}:`)
+          );
     if (matchKey && contentKeys.includes(matchKey)) {
       setActive(matchKey);
     }
@@ -512,13 +816,67 @@ export function CommandPaletteView({
     conversationSearch?.enabled && conversationSearch.groups.length > 0
   );
   const showEmpty =
-    results.length === 0 && !hasContentGroups && !(conversationSearch?.enabled && conversationSearch.loading);
+    results.length === 0 &&
+    !hasContentGroups &&
+    !(conversationSearch?.enabled && conversationSearch.loading);
+
+  const trimmedQuery = query.trim();
+
+  // Reset scroll to the top whenever the search query changes so new results start cleanly.
+  useLayoutEffect(() => {
+    if (open && listNode) {
+      listNode.scrollTop = 0;
+    }
+  }, [listNode, open, trimmedQuery]);
+
+  const updateListOverflow = useCallback(() => {
+    const next =
+      open && !showEmpty && listNode ? readScrollEdgeOverflow(listNode) : NO_SCROLL_EDGE_OVERFLOW;
+    setOverflow((prev) => (scrollEdgeOverflowEquals(prev, next) ? prev : next));
+  }, [listNode, open, showEmpty]);
+
+  useLayoutEffect(() => {
+    updateListOverflow();
+    if (!open || showEmpty || !listNode) return undefined;
+    const unobserveList = observeResizeOnAnimationFrame(listNode, updateListOverflow);
+    const unobserveContent = listContentNode
+      ? observeResizeOnAnimationFrame(listContentNode, updateListOverflow)
+      : undefined;
+    return () => {
+      unobserveList();
+      unobserveContent?.();
+    };
+  }, [
+    listContentNode,
+    listNode,
+    open,
+    results.length,
+    contentKeys.length,
+    showEmpty,
+    updateListOverflow,
+  ]);
+
+  const handleClearSearch = useCallback(() => {
+    onQueryChange('');
+    inputRef.current?.focus();
+  }, [onQueryChange]);
+
+  const handleSelectResult = useCallback((run: () => void) => {
+    selectedResultRef.current = true;
+    run();
+  }, []);
+
+  const listMaskImage = showEmpty
+    ? undefined
+    : buildScrollEdgeFadeMask(overflow, LIST_EDGE_FADE_PX);
+  const listProps = stylex.props(styles.list, showEmpty && styles.listCollapsed);
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content
         closeButton={false}
         noAnimation
+        finalFocus={resolveFinalFocus}
         style={PANEL_STYLE}
         backdropXstyle={activeHit ? styles.backdropBrowsing : styles.backdrop}
         backdropStyle={{ zIndex: 'var(--z-command-palette,85)' }}
@@ -541,13 +899,34 @@ export function CommandPaletteView({
           {...stylex.props(styles.root)}
         >
           <div {...stylex.props(styles.field)}>
-            <Search {...stylex.props(styles.fieldIcon)} aria-hidden="true" />
+            <Search
+              {...stylex.props(styles.fieldIcon, trimmedQuery.length > 0 && styles.fieldIconActive)}
+              strokeWidth={1.5}
+              aria-hidden="true"
+            />
             <Cmdk.Input
+              ref={inputRef}
               value={query}
               onValueChange={onQueryChange}
               placeholder={labels.placeholder}
               {...stylex.props(styles.input)}
             />
+            {query.length > 0 ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="mini"
+                shape="pill"
+                icon
+                aria-label={labels.clearSearch ?? 'Clear search'}
+                data-testid="command-palette-input-clear"
+                onClick={handleClearSearch}
+                onKeyDown={stopCommandButtonKeyDown}
+                xstyle={styles.clearButton}
+              >
+                <X {...stylex.props(styles.clearIcon)} strokeWidth={1.5} aria-hidden="true" />
+              </Button>
+            ) : null}
           </div>
 
           {conversationSearch?.enabled && conversationSearch.isSearching ? (
@@ -557,6 +936,7 @@ export function CommandPaletteView({
                   type="button"
                   aria-pressed={conversationSearch.order === 'recent'}
                   onClick={() => conversationSearch.onOrderChange('recent')}
+                  onKeyDown={stopCommandButtonKeyDown}
                   {...stylex.props(
                     styles.orderButton,
                     conversationSearch.order === 'recent' && styles.orderButtonActive
@@ -568,6 +948,7 @@ export function CommandPaletteView({
                   type="button"
                   aria-pressed={conversationSearch.order === 'relevant'}
                   onClick={() => conversationSearch.onOrderChange('relevant')}
+                  onKeyDown={stopCommandButtonKeyDown}
                   {...stylex.props(
                     styles.orderButton,
                     conversationSearch.order === 'relevant' && styles.orderButtonActive
@@ -589,18 +970,20 @@ export function CommandPaletteView({
                     aria-label={conversationSearch.labels.previousMatch}
                     title={conversationSearch.labels.previousMatch}
                     onClick={conversationSearch.onStepPrev}
+                    onKeyDown={stopCommandButtonKeyDown}
                     {...stylex.props(styles.stepperButton)}
                   >
-                    <ChevronUp {...stylex.props(styles.stepperIcon)} />
+                    <ChevronUp {...stylex.props(styles.stepperIcon)} strokeWidth={1.5} />
                   </button>
                   <button
                     type="button"
                     aria-label={conversationSearch.labels.nextMatch}
                     title={conversationSearch.labels.nextMatch}
                     onClick={conversationSearch.onStepNext}
+                    onKeyDown={stopCommandButtonKeyDown}
                     {...stylex.props(styles.stepperButton)}
                   >
-                    <ChevronDown {...stylex.props(styles.stepperIcon)} />
+                    <ChevronDown {...stylex.props(styles.stepperIcon)} strokeWidth={1.5} />
                   </button>
                 </div>
               ) : conversationSearch.loading ? (
@@ -609,29 +992,88 @@ export function CommandPaletteView({
             </div>
           ) : null}
 
-          <Cmdk.List {...stylex.props(styles.list)}>
-            {showEmpty ? (
-              <div {...stylex.props(styles.empty)}>
-                <Search {...stylex.props(styles.emptyIcon)} aria-hidden="true" />
-                {labels.empty}
+          {showEmpty ? (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="command-palette-empty"
+              {...stylex.props(styles.empty)}
+            >
+              <Search {...stylex.props(styles.emptyIcon)} strokeWidth={1.5} aria-hidden="true" />
+              <div {...stylex.props(styles.emptyCopy)}>
+                <p {...stylex.props(styles.emptyTitle)}>
+                  {trimmedQuery.length > 0
+                    ? (labels.emptyTitle ?? 'No matching results')
+                    : labels.empty}
+                </p>
+                {trimmedQuery.length > 0 ? (
+                  <p {...stylex.props(styles.emptyMessage)}>
+                    {labels.emptyForQuery
+                      ? labels.emptyForQuery(truncateEchoQuery(trimmedQuery))
+                      : labels.empty}
+                  </p>
+                ) : null}
               </div>
-            ) : (
-              <>
-                {groupRuns(results).map((run) => (
-                  <div key={run.key} {...stylex.props(run.heading ? styles.group : null)}>
+              {trimmedQuery.length > 0 ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="small"
+                  data-testid="command-palette-clear-search"
+                  onClick={handleClearSearch}
+                  onKeyDown={stopCommandButtonKeyDown}
+                >
+                  {labels.clearSearch ?? 'Clear search'}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+
+          <Cmdk.List
+            ref={setListNode}
+            onScroll={updateListOverflow}
+            data-overflow-above={overflow.top || undefined}
+            data-overflow-below={overflow.bottom || undefined}
+            className={listProps.className}
+            style={
+              listMaskImage
+                ? {
+                    ...listProps.style,
+                    maskImage: listMaskImage,
+                    WebkitMaskImage: listMaskImage,
+                  }
+                : listProps.style
+            }
+          >
+            {showEmpty ? null : (
+              <div ref={setListContentNode} {...stylex.props(styles.listContent)}>
+                {groupRuns(results).map((run, runIndex) => (
+                  <div
+                    key={run.key}
+                    {...stylex.props(
+                      run.heading ? styles.group : null,
+                      run.heading && runIndex > 0 ? styles.groupSpaced : null
+                    )}
+                  >
                     {run.heading ? (
                       <p {...stylex.props(styles.heading)} aria-hidden="true">
                         {run.heading}
                       </p>
                     ) : null}
                     {run.results.map((result) => (
-                      <ResultRow key={result.key} result={result} active={result.key === active} />
+                      <ResultRow
+                        key={result.key}
+                        result={result}
+                        active={result.key === active}
+                        highlightQuery={trimmedQuery}
+                        onSelectResult={handleSelectResult}
+                      />
                     ))}
                   </div>
                 ))}
 
                 {hasContentGroups && conversationSearch ? (
-                  <div {...stylex.props(styles.group)}>
+                  <div {...stylex.props(styles.group, results.length > 0 && styles.groupSpaced)}>
                     <p {...stylex.props(styles.heading)} aria-hidden="true">
                       {conversationSearch.labels.sectionHeading}
                     </p>
@@ -642,7 +1084,7 @@ export function CommandPaletteView({
                         {...stylex.props(styles.contentGroup)}
                       >
                         <div {...stylex.props(styles.contentGroupHeader)}>
-                          <MessageSquare {...stylex.props(styles.glyph)} strokeWidth={1.75} />
+                          <MessageSquare {...stylex.props(styles.glyph)} strokeWidth={1.5} />
                           <span {...stylex.props(styles.contentGroupTitle)}>{group.title}</span>
                           <span {...stylex.props(styles.contentGroupMeta)}>
                             <span>
@@ -702,6 +1144,7 @@ export function CommandPaletteView({
                           type="button"
                           disabled={conversationSearch.loadingMore}
                           onClick={conversationSearch.onLoadMore}
+                          onKeyDown={stopCommandButtonKeyDown}
                           {...stylex.props(styles.loadMoreButton)}
                         >
                           {conversationSearch.loadingMore
@@ -712,17 +1155,15 @@ export function CommandPaletteView({
                     ) : null}
                   </div>
                 ) : null}
-              </>
+              </div>
             )}
           </Cmdk.List>
 
           {conversationSearch?.enabled && conversationSearch.status ? (
-            <div
-              data-testid="conversation-search-coverage"
-              {...stylex.props(styles.coverageBar)}
-            >
+            <div data-testid="conversation-search-coverage" {...stylex.props(styles.coverageBar)}>
               <span>{conversationSearch.labels.coverage(conversationSearch.status)}</span>
-              {conversationSearch.status.building || conversationSearch.status.pendingSessions > 0 ? (
+              {conversationSearch.status.building ||
+              conversationSearch.status.pendingSessions > 0 ? (
                 <>
                   <span {...stylex.props(styles.coverageDot)}>·</span>
                   <span>{conversationSearch.labels.indexingNewContent}</span>
@@ -742,16 +1183,16 @@ export function CommandPaletteView({
           ) : null}
 
           <footer {...stylex.props(styles.footer)}>
-            <span {...stylex.props(styles.footerHint)}>
-              <span {...stylex.props(styles.footerKey)}>↑↓</span>
+            <span {...stylex.props(styles.footerHint, showEmpty && styles.footerHintMuted)}>
+              <KbdCap size="small">↑↓</KbdCap>
               {labels.navigate}
             </span>
-            <span {...stylex.props(styles.footerHint)}>
-              <span {...stylex.props(styles.footerKey)}>↵</span>
+            <span {...stylex.props(styles.footerHint, showEmpty && styles.footerHintMuted)}>
+              <KbdCap size="small">↵</KbdCap>
               {labels.select}
             </span>
             <span {...stylex.props(styles.footerHint, styles.footerEnd)}>
-              <span {...stylex.props(styles.footerKey)}>esc</span>
+              <KbdCap size="small">esc</KbdCap>
               {labels.close}
             </span>
           </footer>
@@ -761,20 +1202,36 @@ export function CommandPaletteView({
   );
 }
 
-function ResultRow({ result, active }: { result: PaletteResult; active: boolean }) {
+function ResultRow({
+  result,
+  active,
+  highlightQuery,
+  onSelectResult,
+}: {
+  result: PaletteResult;
+  active: boolean;
+  highlightQuery: string;
+  onSelectResult: (run: () => void) => void;
+}) {
   const Icon = result.kind === 'session' ? MessageSquare : result.icon;
+  const handleSelect = useCallback(() => {
+    onSelectResult(result.run);
+  }, [onSelectResult, result.run]);
+
   return (
     <Cmdk.Item
       value={result.key}
-      onSelect={result.run}
+      onSelect={handleSelect}
       {...stylex.props(styles.row, active && styles.rowActive)}
     >
       <span {...stylex.props(styles.glyphSlot, active && styles.glyphSlotActive)}>
-        {Icon ? <Icon {...stylex.props(styles.glyph)} strokeWidth={1.75} /> : null}
+        {Icon ? <Icon {...stylex.props(styles.glyph)} strokeWidth={1.5} /> : null}
       </span>
-      <span {...stylex.props(styles.title)}>{result.title}</span>
+      <span {...stylex.props(styles.title)}>
+        {renderHighlightedTitle(result.title, highlightQuery)}
+      </span>
       {result.shortcut ? (
-        <span {...stylex.props(styles.trailing)}>
+        <span {...stylex.props(styles.trailing, active && styles.trailingActive)}>
           <span {...stylex.props(styles.keys)}>
             {formatKeyParts(result.shortcut).map((key, index) => (
               <span key={`${key}-${index}`}>{key}</span>
@@ -782,9 +1239,14 @@ function ResultRow({ result, active }: { result: PaletteResult; active: boolean 
           </span>
         </span>
       ) : result.subtitle || result.trailing ? (
-        <span {...stylex.props(styles.trailing)}>
+        <span {...stylex.props(styles.trailing, active && styles.trailingActive)}>
           {result.subtitle ? (
             <span {...stylex.props(styles.subtitle)}>{result.subtitle}</span>
+          ) : null}
+          {result.subtitle && result.trailing ? (
+            <span {...stylex.props(styles.metaDot)} aria-hidden="true">
+              ·
+            </span>
           ) : null}
           {result.trailing ? <span {...stylex.props(styles.time)}>{result.trailing}</span> : null}
         </span>

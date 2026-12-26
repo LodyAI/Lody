@@ -130,9 +130,160 @@ fn remote_refresh_merges_plain_rows_without_erasing_sessions_or_e2ee_state() {
     );
 }
 
+#[test]
+fn read_cached_remote_workspace_catalog_accepts_ts_omitted_mode_and_gates_e2ee() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let catalog_path = dir.path().join("workspace-catalog.json");
+    let bound_dir = dir.path().join("e2ee/acc-hash/ws-bound");
+    fs::create_dir_all(&bound_dir).expect("mkdir bound");
+    fs::write(bound_dir.join("binding.json"), "{}").expect("write binding");
+    fs::write(dir.path().join("e2ee/controller-index.json"), "{}").expect("write sibling");
+
+    let catalog = json!({
+        "version": 1,
+        "identity": {"userId": "user-1"},
+        "machine": {"machineId": "machine-1", "machineName": "Mac"},
+        "e2ee": {"ws-map-e2ee": {"genesisHash": "aa".repeat(32)}},
+        "workspaces": [
+            {"workspaceId": "ws-ts-plain", "name": "TS Plain", "slug": "ts-plain", "role": "owner", "state": "active"},
+            {"workspaceId": "ws-explicit", "name": "Explicit", "slug": "explicit", "role": "owner", "contentMode": "plaintext", "state": "active"},
+            {"workspaceId": "ws-e2ee-mode", "name": "E2EE Mode", "slug": "e2ee-mode", "role": "owner", "contentMode": "e2ee", "state": "active"},
+            {"workspaceId": "ws-unknown-mode", "name": "Unknown", "slug": "unknown", "role": "owner", "contentMode": "future_v2", "state": "active"},
+            {"workspaceId": "ws-num-mode", "name": "Num", "slug": "num", "role": "owner", "contentMode": 123, "state": "active"},
+            {"workspaceId": "ws-genesis", "name": "Genesis", "slug": "gen", "role": "owner", "genesisHash": "bb".repeat(32), "state": "active"},
+            {"workspaceId": "ws-binding-field", "name": "Binding Field", "slug": "bf", "role": "owner", "e2eeBinding": {"v": 1}, "state": "active"},
+            {"workspaceId": "ws-crypto-org", "name": "Crypto Org", "slug": "co", "role": "owner", "cryptoOrgId": "org-1", "state": "active"},
+            {"workspaceId": "ws-map-e2ee", "name": "Map E2EE", "slug": "map", "role": "owner", "state": "active"},
+            {"workspaceId": "ws-bound", "name": "Bound Disk", "slug": "bound", "role": "owner", "state": "active"}
+        ]
+    });
+    fs::write(&catalog_path, serde_json::to_vec(&catalog).expect("encode")).expect("write catalog");
+
+    let cached = read_cached_remote_workspace_catalog(&catalog_path).expect("cached catalog");
+    assert_eq!(
+        cached
+            .workspaces
+            .iter()
+            .map(|w| w.workspace_id.as_str())
+            .collect::<Vec<_>>(),
+        ["ws-ts-plain", "ws-explicit"]
+    );
+
+    fs::write(
+        dir.path().join("workspace-catalog.json.e2ee"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "workspaces": [{"workspaceId": "ws-ts-plain", "contentMode": "e2ee"}]
+        }))
+        .expect("encode e2ee sidecar"),
+    )
+    .expect("write e2ee sidecar");
+    let cached_with_sidecar =
+        read_cached_remote_workspace_catalog(&catalog_path).expect("cached with sidecar");
+    assert_eq!(
+        cached_with_sidecar
+            .workspaces
+            .iter()
+            .map(|w| w.workspace_id.as_str())
+            .collect::<Vec<_>>(),
+        ["ws-explicit"]
+    );
+}
+
+#[test]
+fn read_cached_remote_workspace_catalog_separates_machine_wide_from_workspace_evidence() {
+    // 1. .e2ee-invalid keeps explicit plaintext and legacy slug=local, rejects omitted cloud,
+    //    and still rejects explicit plaintext listed in .e2ee or backed by binding.json.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let catalog_path = dir.path().join("workspace-catalog.json");
+    let bound_spoof = dir.path().join("e2ee/acc-hash/ws-spoof-local");
+    fs::create_dir_all(&bound_spoof).expect("mkdir spoof");
+    fs::write(bound_spoof.join("binding.json"), "{}").expect("write spoof binding");
+    let bound_explicit = dir.path().join("e2ee/acc-hash/ws-explicit-bound");
+    fs::create_dir_all(&bound_explicit).expect("mkdir explicit");
+    fs::write(bound_explicit.join("binding.json"), "{}").expect("write explicit binding");
+    fs::write(dir.path().join("workspace-catalog.json.e2ee-invalid"), "{}").expect("invalid");
+    fs::write(
+        dir.path().join("workspace-catalog.json.e2ee"),
+        json!({"workspaces": [{"workspaceId": "ws-explicit-sidecar"}]}).to_string(),
+    )
+    .expect("sidecar");
+
+    let write_catalog = |e2ee_field: Value| {
+        let mut doc = json!({
+            "version": 1,
+            "identity": {"userId": "user-1"},
+            "machine": {"machineId": "machine-1", "machineName": "Mac"},
+            "workspaces": [
+                {"workspaceId": "ws-omitted", "name": "Omitted", "slug": "omitted", "role": "owner", "state": "active"},
+                {"workspaceId": "ws-explicit", "name": "Explicit", "slug": "explicit", "role": "owner", "contentMode": "plaintext", "state": "active"},
+                {"workspaceId": "ws-explicit-bound", "name": "Bound", "slug": "bound", "role": "owner", "contentMode": "plaintext", "state": "active"},
+                {"workspaceId": "ws-explicit-sidecar", "name": "Sidecar", "slug": "sidecar", "role": "owner", "contentMode": "plaintext", "state": "active"},
+                {"workspaceId": "ws-spoof-local", "name": "Spoof", "slug": "local", "role": "owner", "state": "active"},
+                {"workspaceId": "ws-encrypted-str", "name": "EncStr", "slug": "enc-str", "role": "owner", "encrypted": "true", "state": "active"},
+                {"workspaceId": "ws-encrypted-num", "name": "EncNum", "slug": "enc-num", "role": "owner", "encrypted": 1, "state": "active"},
+                {"workspaceId": "ws-encrypted-obj", "name": "EncObj", "slug": "enc-obj", "role": "owner", "encrypted": {}, "state": "active"}
+            ]
+        });
+        if !e2ee_field.is_null() {
+            doc["e2ee"] = e2ee_field;
+        }
+        fs::write(&catalog_path, serde_json::to_vec(&doc).expect("encode")).expect("write catalog");
+    };
+
+    write_catalog(Value::Null);
+    let cached = read_cached_remote_workspace_catalog(&catalog_path).expect("cached");
+    assert_eq!(
+        cached
+            .workspaces
+            .iter()
+            .map(|w| w.workspace_id.as_str())
+            .collect::<Vec<_>>(),
+        ["ws-explicit"]
+    );
+
+    // 2. Malformed .e2ee (corrupt JSON, and non-string workspaceId) keeps explicit plaintext and
+    //    rejects omitted cloud rows.
+    fs::remove_file(dir.path().join("workspace-catalog.json.e2ee-invalid")).expect("rm invalid");
+    for bad_sidecar in [
+        "{bad".to_string(),
+        json!({"workspaces": [{"workspaceId": 123}]}).to_string(),
+    ] {
+        fs::write(dir.path().join("workspace-catalog.json.e2ee"), &bad_sidecar)
+            .expect("write bad sidecar");
+        let cached = read_cached_remote_workspace_catalog(&catalog_path).expect("cached");
+        assert_eq!(
+            cached
+                .workspaces
+                .iter()
+                .map(|w| w.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            ["ws-explicit", "ws-explicit-sidecar"],
+            "bad_sidecar={bad_sidecar}"
+        );
+    }
+
+    // 3. Non-object top-level e2ee keeps explicit plaintext and rejects omitted cloud rows.
+    fs::remove_file(dir.path().join("workspace-catalog.json.e2ee")).expect("rm sidecar");
+    for corrupt_e2ee in [json!(true), json!([])] {
+        write_catalog(corrupt_e2ee.clone());
+        let cached = read_cached_remote_workspace_catalog(&catalog_path).expect("cached");
+        assert_eq!(
+            cached
+                .workspaces
+                .iter()
+                .map(|w| w.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            ["ws-explicit", "ws-explicit-sidecar"],
+            "corrupt_e2ee={corrupt_e2ee}"
+        );
+    }
+}
+
 struct StubDataPlaneSync {
     imports: Mutex<Vec<DataPlaneDelta>>,
     next_export: Mutex<Option<String>>,
+    next_custom_export: Mutex<Option<lody_app::DataPlaneSyncResult>>,
     export_seq: AtomicU64,
 }
 
@@ -141,6 +292,7 @@ impl StubDataPlaneSync {
         Self {
             imports: Mutex::new(Vec::new()),
             next_export: Mutex::new(None),
+            next_custom_export: Mutex::new(None),
             export_seq: AtomicU64::new(1),
         }
     }
@@ -153,6 +305,9 @@ impl DataPlaneSyncPort for StubDataPlaneSync {
         _room: &DataPlaneRoom,
         _have_version: Option<&str>,
     ) -> PortResult<lody_app::DataPlaneSyncResult> {
+        if let Some(custom) = self.next_custom_export.lock().clone() {
+            return Ok(custom);
+        }
         let payload = self
             .next_export
             .lock()
@@ -561,6 +716,154 @@ async fn ephemeral_monitor_burst_is_bounded_and_preserves_ordered_room_sync() {
     server_task.await.expect("dp server join");
 }
 
+#[tokio::test]
+async fn flock_join_with_large_server_version_stays_within_max_frame_bytes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sync_port = Arc::new(StubDataPlaneSync::new());
+
+    let mut entries = Map::new();
+    let mut version_map = Map::new();
+    for idx in 0..40 {
+        let peer_id = format!("ephemeral-peer-{idx:04}");
+        version_map.insert(
+            peer_id.clone(),
+            json!({ "physicalTime": 1_700_000_000_000u64 + idx as u64, "logicalCounter": 1 }),
+        );
+        entries.insert(
+            format!("[\"m\",\"session-{idx}\",\"title\"]"),
+            json!({
+                "c": format!("{},1,{peer_id}", 1_700_000_000_000u64 + idx as u64),
+                "d": format!("工作区同步-{}-{}", "字".repeat(20), idx),
+            }),
+        );
+    }
+    let server_version = serde_json::to_string(&Value::Object(version_map)).expect("sv json");
+    *sync_port.next_custom_export.lock() = Some(lody_app::DataPlaneSyncResult {
+        payload: Some(DataPlaneDelta::FlockJson {
+            bundle: json!({ "version": 0, "entries": entries }),
+        }),
+        server_version: Some(server_version.clone()),
+    });
+
+    let max_frame_bytes = 4096usize;
+    let limits = DataPlaneLimits {
+        max_frame_bytes,
+        max_payload_bytes: max_frame_bytes - 256,
+        max_assembled_bytes: 64 * 1024,
+        max_chunk_count: 64,
+        max_chunk_assemblies_per_conn: 4,
+        max_queued_frames: 64,
+        max_queued_bytes: 128 * 1024,
+        max_ephemeral_frames: 16,
+        max_ephemeral_bytes: 16 * 1024,
+    };
+    let shutdown = CancellationToken::new();
+    let (sock_path, _broadcaster, server_task) = start_local_loro_data_plane_server_with_limits(
+        dir.path(),
+        "test-large-sv",
+        "tok-dp-large-sv".to_string(),
+        Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+        None,
+        limits,
+        shutdown.clone(),
+    )
+    .await
+    .expect("start dp");
+
+    let (mut reader, mut writer) = connect_and_auth_dp(&sock_path, "tok-dp-large-sv").await;
+    let join = json!({
+        "type": "join",
+        "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        "workspaceId": "ws-large-sv",
+        "peerId": "peer-large-sv",
+        "requestId": "req-large-sv",
+        "room": { "scope": "meta" },
+    });
+    writer
+        .write_all(format!("{join}\n").as_bytes())
+        .await
+        .expect("write join");
+
+    let ping = format!(
+        "{}\n",
+        json!({ "type": "ping", "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION })
+    );
+    writer.write_all(ping.as_bytes()).await.expect("write ping");
+
+    let mut saw_joined = false;
+    let mut advertised_catch_up_chunks: Option<usize> = None;
+    let mut update_chunk_count = 0usize;
+    let mut collected_entries = Map::new();
+    loop {
+        let mut raw_line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut raw_line))
+            .await
+            .expect("read timeout")
+            .expect("read ok");
+        assert!(n > 0, "unexpected EOF");
+        assert!(
+            raw_line.len() <= max_frame_bytes,
+            "outbound frame {} bytes exceeded max_frame_bytes {}",
+            raw_line.len(),
+            max_frame_bytes
+        );
+        let msg: Value = serde_json::from_str(raw_line.trim()).expect("valid json");
+        match msg["type"].as_str() {
+            Some("joined") => {
+                saw_joined = true;
+                assert_eq!(msg["serverVersion"], server_version);
+                assert!(msg.get("payload").is_none());
+                advertised_catch_up_chunks = msg["catchUpChunks"].as_u64().map(|n| n as usize);
+            }
+            Some("update") => {
+                update_chunk_count += 1;
+                assert!(
+                    msg.get("serverVersion").is_none(),
+                    "chunked join updates should not repeat serverVersion"
+                );
+                assert_eq!(msg["requestId"], "req-large-sv");
+                if let Some(map) = msg["payload"]["bundle"]["entries"].as_object() {
+                    for (k, v) in map {
+                        collected_entries.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Some("pong") => break,
+            Some("room-status") => {}
+            other => panic!("unexpected data-plane message: {other:?} -> {msg}"),
+        }
+    }
+
+    assert!(saw_joined, "client must receive joined reply");
+    assert!(update_chunk_count > 1);
+    assert_eq!(advertised_catch_up_chunks, Some(update_chunk_count));
+    assert_eq!(collected_entries.len(), 40);
+
+    shutdown.cancel();
+    server_task.await.expect("dp server join");
+}
+
+#[test]
+fn chunk_flock_bundle_orders_entries_by_clock_ascending_not_key() {
+    // Key "a" has a NEWER clock (2000) than key "z" (1000) from the same peer.
+    // Chunk 0 must carry the older clock ("z") so a mid-stream disconnect never
+    // advances the client's peer frontier past an undelivered older record.
+    let bundle = json!({
+        "version": 0,
+        "entries": {
+            "[\"a\",\"newer\"]": { "c": "2000,0,peer-same", "d": "X".repeat(80) },
+            "[\"z\",\"older\"]": { "c": "1000,0,peer-same", "d": "Y".repeat(80) },
+        }
+    });
+    let chunks = chunk_flock_bundle(&bundle, 190).expect("chunkable bundle");
+    assert_eq!(chunks.len(), 2);
+    let chunk0_entries = chunks[0]["entries"].as_object().expect("chunk0 entries");
+    let chunk1_entries = chunks[1]["entries"].as_object().expect("chunk1 entries");
+    assert!(chunk0_entries.contains_key("[\"z\",\"older\"]"));
+    assert!(!chunk0_entries.contains_key("[\"a\",\"newer\"]"));
+    assert!(chunk1_entries.contains_key("[\"a\",\"newer\"]"));
+}
+
 #[cfg(unix)]
 #[test]
 fn long_path_data_plane_uds_enforces_s1_and_rejects_shared_tmp() {
@@ -654,4 +957,41 @@ fn long_path_data_plane_uds_enforces_s1_and_rejects_shared_tmp() {
             .is_none(),
         "fail-closed path must not touch shared tmp"
     );
+}
+
+#[tokio::test]
+async fn window_without_a_joined_room_can_subscribe_to_workspace_updates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shutdown = CancellationToken::new();
+    let (sock_path, server_task) = start_local_loro_data_plane_server(
+        dir.path(),
+        "test-subscribe",
+        "tok-dp-sub".to_string(),
+        Arc::new(StubDataPlaneSync::new()),
+        shutdown.clone(),
+    )
+    .await
+    .expect("start dp");
+    let (mut reader, mut writer) = connect_and_auth_dp(&sock_path, "tok-dp-sub").await;
+    for message in [
+        json!({
+            "type": "subscribe",
+            "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+            "workspaceId": "ws-sub",
+            "peerId": "peer-sub",
+        }),
+        json!({
+            "type": "ping",
+            "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        }),
+    ] {
+        writer
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .expect("write message");
+    }
+    let reply = read_dp_json(&mut reader).await;
+    assert_eq!(reply["type"], "pong", "subscribe was refused: {reply}");
+    shutdown.cancel();
+    server_task.await.expect("server stops");
 }

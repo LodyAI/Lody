@@ -141,7 +141,7 @@ low-frequency families are action tools
   `lody_help({command, action})` one of them. The families are `lody_session_manage`
   (rename, archive, share, `set_parent`, `settle`, `pr_link`, `pr_unlink`, `pr_list`), `lody_schedule` (propose,
   propose_edit, pause), `lody_agent_role` (create, update), `lody_operation` (get, batch, list) and
-  `lody_catalog` (machines, projects, mcp_servers, agent_configs, agent_roles, schedules).
+  `lody_catalog` (machines, projects, mcp_servers, agent_configs, agent_roles, schedules, members).
 - Reads never share a tool with writes, so clients that auto-approve `readOnlyHint` tools
   keep doing so: `lody_catalog`, `lody_operation` and `lody_help` are read-only, which is
   why Role and Schedule reads live in the catalog and `lody_operation_cancel` stays apart.
@@ -301,6 +301,7 @@ behavior, code bases, file visibility and context transfer before dispatch.
 | `false`, `workContext.kind=local`, `worktree` omitted/false | Uses the registered project's original directory on the target machine. It does not select a session-owned worktree; an explicit branch can switch the original directory.                           |
 | `false`, `workContext.kind=local`, `worktree=true`          | Creates a separate worktree from the selected committed base; it does not copy uncommitted files.                                                                                                    |
 | `false`, `workContext.kind=github`                          | Creates a separate repository worktree on the target machine. Its base defaults to the repo default; an explicit non-`main`/`master` `branch` must exist on `origin` (otherwise `BRANCH_NOT_FOUND`). |
+| `false`, `workContext.kind=gitlab`                          | Creates a separate GitLab repository worktree on a target machine with `gitHostControl >= 2` and the host configured (`baseUrl` defaults to `https://gitlab.com`).                                   |
 | `false`, `workContext.kind=chat`                            | Uses a separate chat directory without a project.                                                                                                                                                    |
 
 Omitting `workContext` starts a plain chat for non-Role independent creation.
@@ -608,7 +609,7 @@ These metadata operations do not require machine presence or start execution.
 `SESSION_MANAGEMENT_DENIED` is nonretryable. A session-only read grant permits history
 reading, not these management operations.
 
-## Hierarchy, standalone creates, and proactive settle
+## Hierarchy, standalone creates, and explicit settle
 
 `lody_session_create` maps `standalone: true`, `parentConversationId`, and
 `useCurrentSessionAsParent: true` onto a mutually exclusive `SessionCreatePlacement`
@@ -630,8 +631,12 @@ running turn). After `upsertDocMeta` succeeds, `settle` best-effort records a
 (coalescing consecutive calls from the same invoking turn at the tail and recording
 `deferred: true` when a non-self target has an active local turn) and a
 `sourceSession`-attributed `session_settled` notice in each settled child
-conversation without modifying `lastMessageAt` or `unreadMessageAt`. Product-owner-approved one-sentence standing guidance in
-`lody-mcp-server.ts` (`SESSION_CREATE_EFFECTS_GUIDANCE`,
-`SESSION_COLLABORATION_GUIDANCE`) notes preferring native subagents for quick read-only
-research and settling finished sub-conversations
+conversation without modifying `lastMessageAt` or `unreadMessageAt`.
+MCP instructions (`SESSION_COLLABORATION_GUIDANCE`), `lody_session_manage`
+tool discovery/help, and the Rust parity mirrors in
+`apps/cli-rs/crates/entry/src/{mcp_http.rs,mcp_skills.rs}` (serving both the
+CLI-rs daemon and the Rust engine `lody-app-server`) instruct Agents not to
+automatically settle completed sub-conversations and to call
+`lody_session_manage(action: "settle")` only when the user explicitly asks,
+keeping finished work visible in Focus
 ([decision](../../../../.agents/notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.md)).

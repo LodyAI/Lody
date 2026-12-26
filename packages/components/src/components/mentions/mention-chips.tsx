@@ -2,7 +2,7 @@ import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import * as React from 'react';
 
-import { ClipboardList, MessagesSquare, Paperclip, UserRoundCog, Quote } from 'lucide-react';
+import { Bot, ClipboardList, MessagesSquare, Paperclip, UserRoundCog, Quote } from 'lucide-react';
 
 import { MonochromeFileIcon, MonochromeFolderIcon } from '@/components/icons/file-icons';
 import type { Mention, MentionChip, MentionChipResolver } from '@/ui/mention/index';
@@ -67,6 +67,7 @@ const CHIP_KINDS: ReadonlySet<string> = new Set([
   'command',
   'prompt_shortcut',
   'agent_role',
+  'bot',
   'issue',
   'pr',
   'mention',
@@ -95,6 +96,7 @@ export function getMentionKindIcon(
   // Same reason as a session: the committed text is a bare `@<slug>`, so
   // nothing in it says the token is a Role rather than a path.
   if (kind === 'agent_role') return <UserRoundCog className={className} />;
+  if (kind === 'bot') return <Bot className={className} />;
   if (kind === 'pasted_text') return <ClipboardList className={className} aria-hidden="true" />;
   if (kind === 'message_quote') return <Quote className={className} aria-hidden="true" />;
   if (kind === 'attachment') return <Paperclip className={className} aria-hidden="true" />;

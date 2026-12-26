@@ -1,0 +1,87 @@
+---
+title: "Notificaciones"
+description: "Configura notificaciones de escritorio, navegador y push móvil en Lody para turnos finalizados, aprobaciones, preguntas y errores, además de la pausa automática de alertas en el teléfono mientras Lody está abierto en el ordenador."
+---
+
+# Notificaciones
+
+Lody te avisa en escritorio, navegador y móvil cuando un agente de programación termina un turno, solicita permiso o entrada del usuario o encuentra un error.
+
+## Configurar notificaciones en Lody
+
+<SettingsSpotlightPreview locale="es" target="notifications" />
+
+Tanto en la **App de escritorio** como en el **Navegador de escritorio**, abre **Configuración → Preferencias → Conversaciones**:
+
+- **Activar notificaciones:** Activa alertas de escritorio o navegador para actualizaciones de sesiones.
+- **Pausar notificaciones en el teléfono mientras Lody esté abierto en este equipo:** Cuando está activada en escritorio, tu teléfono no recibe notificaciones push mientras la app de escritorio de Lody esté abierta, incluidas las solicitudes de aprobación y las preguntas. Se reanudan cuando el equipo entra en reposo, se bloquea o cierras Lody.
+
+En la **App móvil**, [instala Lody en iOS o Android](/es/docs/mobile) y activa las notificaciones push en **Configuración → Preferencias**.
+
+## Matriz de disparo de notificaciones
+
+| Evento | Escritorio enfocado | Escritorio en segundo plano | Push móvil |
+| --- | --- | --- | --- |
+| **Turno finalizado** | Silencioso (visible en la ventana) | Notificación de escritorio / navegador | Alerta push |
+| **Aprobación necesaria** | Aviso de aprobación en la app | Notificación de escritorio / navegador | Alerta push |
+| **Pregunta del agente** | Aviso de pregunta en la app | Notificación de escritorio / navegador | Alerta push |
+| **Fallo / error** | Aviso de error en la app | Notificación de escritorio / navegador | Alerta push |
+
+## Configuración de permisos por plataforma
+
+Si las notificaciones no aparecen tras activarlas en Lody, verifica los permisos del sistema operativo o del navegador para tu plataforma:
+
+<Tabs items={['macOS', 'Windows / Linux', 'Navegador', 'iOS / Android']}>
+<Tab value="macOS">
+
+1. En Lody, abre **Configuración → Preferencias → Conversaciones** y activa las notificaciones de escritorio.
+2. Si rechazaste anteriormente el aviso del sistema, macOS no volverá a preguntar automáticamente. Abre **Ajustes del Sistema → Notificaciones**, selecciona **Lody** o **Lody Nightly** y activa **Permitir notificaciones**.
+3. **Lody** y **Lody Nightly** mantienen permisos de notificación separados en macOS: activa el que utilices.
+
+</Tab>
+<Tab value="Windows / Linux">
+
+1. En Lody, abre **Configuración → Preferencias → Conversaciones** y activa las notificaciones de escritorio.
+2. En **Windows**, abre **Configuración → Sistema → Notificaciones**, asegúrate de que las notificaciones estén activadas y permite **Lody** (y comprueba que **No molestar** / Asistente de concentración no oculte los banners).
+3. En **Linux**, asegúrate de que el servicio de notificaciones de tu entorno de escritorio esté activo y no silenciado en modo No molestar.
+
+</Tab>
+<Tab value="Navegador">
+
+1. Abre **Configuración → Preferencias → Conversaciones** y activa las notificaciones.
+2. Cuando el navegador muestre el aviso de permiso, haz clic en **Permitir**.
+3. Si las notificaciones se bloquearon anteriormente para el sitio, haz clic en el icono de configuración del sitio en la barra de direcciones del navegador y cambia **Notificaciones** a **Permitir**.
+
+</Tab>
+<Tab value="iOS / Android">
+
+1. Instala la [App móvil de Lody](/es/docs/mobile) e inicia sesión en tu espacio de trabajo.
+2. Abre **Configuración → Preferencias** dentro de la app y activa las notificaciones push.
+3. Confirma que las notificaciones estén permitidas para **Lody** en **Ajustes → Notificaciones** de iOS o **Información de la app → Notificaciones** en Android.
+
+</Tab>
+</Tabs>
+
+## Cómo se ven las notificaciones
+
+### Aviso en navegador de escritorio
+
+<NotificationPreview locale="es" variant="browser" />
+
+### Banner push en móvil
+
+<NotificationPreview locale="es" variant="mobile" />
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/mobile" title="App móvil">
+    Aprueba acciones, revisa diffs y responde preguntas de agentes desde iOS y Android.
+  </Card>
+  <Card href="/es/docs/automations" title="Automatizaciones">
+    Deja que Auto Delivery gestione PRs en borrador y correcciones de CI mientras te alejas del teclado.
+  </Card>
+  <Card href="/es/docs/scheduled-tasks" title="Tareas programadas">
+    Ejecuta trabajos recurrentes de agentes según un horario y recibe avisos cuando lleguen los resultados.
+  </Card>
+</Cards>

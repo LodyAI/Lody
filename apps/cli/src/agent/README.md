@@ -5,10 +5,9 @@ them, resolving their runtimes, and authenticating them. Binding rules for this 
 live in [AGENTS.md](AGENTS.md); this file is the responsibility index and the background a
 reader needs to place a change.
 
-Protocol reference: context/acp-protocol.md. Per-agent edit-payload quirks:
-context/acp-agent-edit-evidence.md. Adapter source repositories and builtin provenance:
+Adapter source repositories and builtin provenance:
 [apps/cli/AGENTS.md](../../AGENTS.md). Where updates go after they arrive:
-context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stream Valve negotiation, P1 > P2 > P3 capability routing, and out-of-process `mcp/message` bridging: [ACP v2 dual-driver architecture](../../../../.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.md).
+[ACP update handling](../lib/acp/AGENTS.md). V2-native domain core, 1-RTT Detachable Stream Valve negotiation, P1 > P2 > P3 capability routing, and out-of-process `mcp/message` bridging: [ACP v2 dual-driver architecture](../../../../.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.md).
 
 | Boundary           | Owner                                                                    | Responsibility                                                                             |
 | ------------------ | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
@@ -19,6 +18,14 @@ context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stre
 | Runtime resolution | [Managed runtimes](managed-agent-runtime.ts)                             | Resolves pinned distributions and verifies their artifacts.                                |
 | Codex credentials  | [Profiles](codex-profile-store.ts), [vault](codex-credential-vault.ts), [broker](codex-credential-broker.ts) | Host-bound homes, owner-only private file vault generations, and redirect-denying user-side API requests. |
 | Managed profiles   | [Facade](managed-profile.ts), [storage](profile-storage.ts), [leases](profile-process-usage.ts), [agent store](agent-profile-store.ts), [shared assets](agent-profile-shared-assets.ts) | Unified profile resolution, session freeze, isolated env/assets (`claude`, `grok`, `minimax`, `codex`), and durable two-file process leases. |
+
+### ACP v2 terminal history
+
+An agent can announce a terminal before the tool call that owns it. The entity
+store retains the command and working directory. The [history projection](drivers/v2/v2-legacy-compat.ts)
+waits for the tool call to create the command row and routes output through its
+explicit terminal reference. A terminal with no owner gets a separate row on
+its first output or exit.
 
 ## Files
 
@@ -271,7 +278,7 @@ See the [Windows command-length fix](../../../../.agents/notes/implemented/bug-f
 ### Claude upstream 0.84.0 source synchronization
 
 The bundled Claude gitlink includes upstream 0.84.0 while the fork package remains
-0.79.0. Lody builds that source directly, with SDK 0.3.316 / Claude Code 2.1.316;
+0.79.0. Lody builds that source directly, with SDK 0.3.354 / Claude Code 2.1.354;
 no npm adapter release is required. Lody advertises Core extensions and standard
 ACP capabilities, without AIR, terminal-output deltas or session notices. Standard
 tool fields and text fallback remain authoritative. Consumer audit and limits:
@@ -279,8 +286,15 @@ tool fields and text fallback remain authoritative. Consumer audit and limits:
 
 ### Managed Antigravity
 
-Builtin Antigravity launches the pinned official `agy acp --process-per-session
---disable-telemetry` directly, with `AGY_CLI_DISABLE_AUTO_UPDATE=true`. Its only
+Builtin Antigravity launches the pinned official `agy acp --disable-telemetry`
+directly, with `AGY_CLI_DISABLE_AUTO_UPDATE=true`. It intentionally omits
+`--process-per-session`: Lody already owns one `agy` process per session, and
+pinned `agy` supports HTTP MCP (`mcpCapabilities.http`) in single-process mode
+with per-conversation `TurnOverlay` mounting. Under `--process-per-session`,
+a worker booted with a session overlay skips `TurnOverlay`, leaving the injected
+`lody` MCP server only in the global `McpManager` where a mid-session backend
+rebind or global MCP reload drops it (`server name lody not found`) while
+keeping local `mcp_config.json` servers. Its only
 version/archive pins are in `antigravity-runtime-manifest.json`; downloads use the
 same public runtime channel, cache and verification as other managed agents.
 `runtimeOverrides.antigravityPath` selects a user-managed binary.
@@ -308,21 +322,16 @@ re-authenticating does not clear Google's account requirement. Lody does not
 read or persist provider verification URLs/tokens: the failure notice is
 code-only, never saved as assistant text, and never used as the session title.
 
-New Provider discovery omits `registry/antigravity-acp`. Persisted Providers retain
-the old fixed binary launch definition and show a Legacy label; neither Provider
-identity nor native session IDs are rewritten. Create a builtin Provider for new
-work. Compatibility of old server sessions with agy is not assumed.
+New Provider discovery omits `registry/antigravity-acp`; use the builtin
+Antigravity provider instead.
 
 Quota refresh runs the selected agy executable with `--print /usage
 --output-format json` and its launch environment. This command reports zero model
 turns; its model-group weekly and five-hour fractions become the existing Provider
-quota windows. The ACP `/usage` prompt belongs only to the legacy server reader:
-agy does not advertise it and would send that text to the model. The legacy reader
-deletes its scratch `/usage` session when the server advertises `session/delete`, within
-three seconds and without affecting the reading.
+quota windows.
 
 Capability probes and real new/load/resume session snapshots use the same
-normalizer to project the builtin and legacy Antigravity quota readers. Session
+normalizer to project the builtin Antigravity quota reader. Session
 startup must not erase that declaration while updating the Provider cache;
 native Core declarations remain authoritative. Builtin quota display accepts
 only audited proxy and locale environment overrides. Credential/home overrides,
@@ -389,7 +398,9 @@ Codex version/archive pins come from `codex-runtime-manifest.json`, which the ou
 Release when the adapter's `@openai/codex` dependency changes. Claude SDK/runtime archive
 pins come from `claude-runtime-manifest.json`; the mirror derives sources and integrity from
 the adapter lockfile, regenerates all eight zstd archives after a version change, verifies
-the canonical production objects, and then atomically updates the manifest.
+the canonical production objects, and then atomically updates the manifest. The CLI checks
+the Claude pin against the adapter's SDK metadata, not its own development SDK
+([decision](../../../../.agents/notes/implemented/bug-fix/2026-10-13-managed-runtime-sdk-owner.md)).
 
 Grok launches the pinned `acp-extension-grok` compatibility adapter with an official,
 unmodified R2-managed runtime in `GROK_PATH`. Archive, executable, and source integrity
@@ -400,8 +411,9 @@ production upload/readback. The CLI rejects adapter/manifest version drift. See 
 The submodule owns the private-wire contract
 and minimum official version. Kimi is different: `packages/acp-extension-kimi` owns the
 Lody-maintained runtime source and implements the shared `acp-extension-core` contract.
-The [Kimi media-output fix](../../../../.agents/notes/proposed/bug-fix/2026-11-04-kimi-media-output.md)
-requires a new published and verified runtime before the manifest can advance.
+The pinned Kimi runtime includes the
+[media-output conversion](../../../../.agents/notes/implemented/bug-fix/2026-11-04-kimi-media-output.md);
+the manifest advances only to a published and verified runtime.
 
 Corrupt caches are reported absent with a warning; launch never executes them. Installation
 publishes a verified successor in a sibling `<arch>.gen-<uuid>` directory and leaves existing
@@ -454,6 +466,15 @@ Failures propagate the original error and attempt credential deletion; inactive
 generation records remain available to the existing cleanup reconciler. The
 [recovery decision and ablations](../../../../.agents/notes/implemented/bug-fix/2026-10-07-codex-credential-failure-recovery.md)
 explain why failure handling does not restore the entire metadata snapshot.
+
+[`codex-credential-broker.ts`](codex-credential-broker.ts) owns the entire host-side
+Codex API-key HTTP boundary (`startCodexCredentialBroker` and `verifyCodexApiKeyEndpoint`).
+Its non-type-enforceable invariants must stay intact:
+
+- **Dual undici dispatchers**: Upstream forwarding uses `fetchWithUndiciDispatcher(..., getGlobalDispatcher())` rather than `globalThis.fetch`, preserving daemon proxy routing without `withCliUserAgent` rewriting Codex's `User-Agent`. Conversely, `verifyCodexApiKeyEndpoint` uses a dedicated direct `undici` `Agent` for its `127.0.0.1` loopback hop so proxy environment variables cannot intercept it.
+- **Credential & redirect containment**: Upstream requests enforce `redirect: 'error'` and timing-safe capability checks (`timingSafeEqual`), and never echo upstream error bodies, `Location`, `Set-Cookie`, API keys, or untrusted `/models` IDs into responses or logs.
+- **Codex Responses wire & retry contract**: Verification runs after the probe's ACP child shuts down (avoiding overlapping brokers) and sends a tools-free synthetic `POST /responses` (`tools: []`, `store: false`, `stream: true`, structured `input` list, `instructions`, Codex headers, no `max_output_tokens`). Optional `GET /models` discovery has an independent 4 s timeout combined with caller `signal`; only model rejections (`400`/`404`/`422`) or semantic failure responses retry subsequent candidates, while auth/redirect/rate-limit/5xx errors fast-fail.
+- **SSE/JSON acceptance & body bounds**: Explicit `failed`/`cancelled` status or non-null `error` rejects (`error: null` is valid); SSE streams closing before `response.completed`/`done`/`incomplete` fail; minimal `response.completed` (only `id`) requires a prior completed output event; `text/plain` SSE fallback is accepted; verification reads cap at 256 KiB and always cancel/release their readers in `finally`.
 
 Grok and Codex authentication requirements come from ACP session creation because
 `codex login status` cannot account for custom model providers with
@@ -544,6 +565,11 @@ Builtin Codex always uses `title-generator.ts`, including with an old title capa
 cache. Its Provider settings expose title configuration; absent a non-empty override,
 the isolated session selects `gpt-5.6-luna`, low reasoning, and full access. Unsupported
 requested options fail to the existing prompt-derived fallback. The bundled adapter
+has no automatic generator, so neither the main nor title session starts an extra
+naming turn. Main conversation settings and Provider authentication are preserved.
+After startup, Codex title configuration and prompting have a five-minute deadline;
+expiry aborts the request, attempts to terminate its isolated process tree and uses the existing
+prompt-derived fallback. [Ownership and limits](../../../../.agents/notes/implemented/architecture/2026-10-10-codex-client-titles.md).
 
 On-demand title regeneration (`session/generate-title`) reuses the same isolated scratch ACP
 session path for every provider, even when the provider owns built-in first-turn titles. It
@@ -552,11 +578,7 @@ internal instructions, redacts token-like values, forwards `userExplicitEnv`, ab
 caller cancellation or RPC deadline expiry, returns the candidate title without writing
 `SessionMeta` or touching `SessionManager`, and returns a structured failure rather than falling
 back to raw history text.
-has no automatic generator, so neither the main nor title session starts an extra
-naming turn. Main conversation settings and Provider authentication are preserved.
-After startup, Codex title configuration and prompting have a five-minute deadline;
-expiry aborts the request, attempts to terminate its isolated process tree and uses the existing
-prompt-derived fallback. [Ownership and limits](../../../../.agents/notes/implemented/architecture/2026-10-10-codex-client-titles.md).
+
 When a Provider loses its account reference, session startup and isolated titles use
 `CodexProfileStore.isAccountBound`: the durable binding marker precedes the legacy
 profile scan. Bound titles skip with a debug message, preserving the draft without
@@ -605,6 +627,50 @@ be a security boundary. Naming refs after user text needs a source provably isol
 prompt, and no such source exists at session-ready: the ACP title has not arrived yet, and the
 isolated generator's own fallback is the raw prompt.
 
+### Client system prompts (Bot conversations)
+
+Bot conversations (`SessionMeta.bot: { version: 1 }`) always send a client system
+prompt; ordinary non-Bot sessions do not mount Lody Memory.
+`AgentClient` receives it as the `systemPrompt` option and puts the unstable ACP field
+`systemPrompt: { mode: 'append', content: [{ type: 'text', text }] }` on every
+`session/new`, `session/load`, `session/resume` and `session/fork`, including
+edit-and-resend replacements, because adapters persist it only on some paths. Append
+keeps the provider's own instructions, tools and permissions. `resolveBotSystemPrompt`
+in [`bot/bot-system-prompt.ts`](../bot/bot-system-prompt.ts) assembles a layered prompt
+from Identity (configured `name`, falling back to `DEFAULT_BOT_NAME`), Soul (`SOUL.md`
+truncated to `MEMORY_SOUL_MAX_BYTES`, falling back to `buildDefaultSoulMarkdown` with
+`DEFAULT_BOT_SOUL_TONE`), optional Bot Scope & Capabilities, optional Mounted Memory
+(`MEMORY.md` bounded and escaped inside `<memory_context untrusted_data="true">` as
+reference data), and the context-specific runtime protocol —
+[`bot-system-prompt.md`](../bot/bot-system-prompt.md) for interactive `chat`,
+[`bot-trigger-system-prompt.md`](../bot/bot-trigger-system-prompt.md) for `trigger`,
+[`bot-collab-request-system-prompt.md`](../bot/bot-collab-request-system-prompt.md)
+for `collab_request`, and [`bot-channel-system-prompt.md`](../bot/bot-channel-system-prompt.md)
+for `channel`. When a Bot mounts Lody Memory, Mounted Memory includes one sentence of
+owner-approved standing guidance (writable for `chat`/`trigger`/`channel`, read-only
+for `collab_request`), and the bootstrapped `SOUL.md` / `MEMORY.md` snapshot stays
+frozen for the lifetime of the resident ACP session to preserve prompt caching.
+
+Support is read from `initialize`: an object at
+`agentCapabilities.sessionCapabilities.systemPrompt` means the agent accepts append mode.
+Without it, startup fails with `[ACP_SYSTEM_PROMPT_UNSUPPORTED]` before any session
+exists; the prompt is never moved into a user message the way a Role's `promptPrefix`
+is. Probes and real session starts record the result as `systemPrompt` on the
+capability entry, and the renderer offers only configurations whose entry says `true`
+on a machine advertising the `botSessions` protocol capability. Entries written
+before this field have no value and count as unsupported until the configuration starts
+a conversation or is refreshed. A marker version this build does not know fails with
+`[BOT_SESSION_UNSUPPORTED]` instead of running without the prompt.
+
+Adapter source at the pinned submodule commits (2026-11-12) advertises the capability
+for Claude (append and override), Codex (append only), DeepSeek Harness, Pi, and Kimi
+when its session runtime is bound. The Grok and Devin proxies forward the upstream
+CLI's capabilities, and the Lody Agent (Sorbet) ships outside this repository, so for
+them only the runtime probe decides. While multiple adapters implement ACP
+`systemPrompt`, production Bot execution is restricted to Lody Agent (`builtin:sorbet`;
+see [Bot runtime contracts](../bot/AGENTS.md)). Rationale and scope:
+[project coordinator note](../../../../.agents/notes/proposed/feature/2026-11-11-project-coordinator-mode.md).
+
 ### Local project identity
 
 For local project sessions, `SessionManager` supplies a resolver for the original
@@ -636,7 +702,7 @@ five seconds. Unconfirmed process release retains its owner and prevents a secon
 
 [Ownership decision](../../../../.agents/notes/implemented/architecture/2026-10-10-effect-login-shell-probe.md).
 
-Provider quota refresh uses `queryLocalAcpRateLimits`: initialize a separately owned ACP process, verify Core `rateLimits.query`, query without a session, and await process-tree cleanup. The official registry Antigravity server uses `antigravity-quota.ts` instead when Core query support is absent: create a scratch session with no MCP servers, wait for its advertised `usage` command, and parse the official `/usage` reply into named weekly and five-hour windows. Its existing launcher and account environment are preserved; no separate CLI or credential reader is used. Missing commands, unavailable/malformed quota, cancellation and timeout preserve cached quota. The session execution service owns Provider coalescing and guarded Flock publication. See the [quota refresh decision](../../../../.agents/notes/implemented/architecture/2026-10-13-provider-quota-refresh.md).
+Provider quota refresh uses `queryLocalAcpRateLimits`: initialize a separately owned ACP process, verify Core `rateLimits.query`, query without a session, and await process-tree cleanup; builtin Antigravity instead runs `agy --print /usage --output-format json` with its launch environment. Missing commands, unavailable/malformed quota, cancellation and timeout preserve cached quota. The session execution service owns Provider coalescing and guarded Flock publication. See the [quota refresh decision](../../../../.agents/notes/implemented/architecture/2026-10-13-provider-quota-refresh.md).
 
 Account eligibility for both renderer display and daemon refresh lives in
 [`subscription-quota.ts`](../../../../packages/shared/src/subscription-quota.ts).

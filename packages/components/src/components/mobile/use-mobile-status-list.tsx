@@ -215,11 +215,10 @@ export function useMobileStatusList({
   const frozen = useRef<StatusViewLayout | null>(null);
   const drag = useStatusListDrag({
     enabled: (statusMode || rowMenus) && Boolean(commands) && (writable || preferable),
-    // A nested row drags on its own, like the desktop sidebar's child rows.
     canDrag: (sessionId) => {
       if (!statusMode) return false;
       const entry = findStatusViewEntry(frozen.current ?? heldLayout, sessionId);
-      if (!entry) return false;
+      if (!entry || entry.row.followsParent) return false;
       return entry.place.area.area === 'pinned' ? entry.row.canPrefer : entry.row.canManage;
     },
     layout: frozen.current ?? heldLayout,
@@ -242,29 +241,24 @@ export function useMobileStatusList({
     const { place, row, nested } = entry;
     const actions: MobileSessionMenuAction[] = [];
     const area = place.area.area;
-    if (row.canManage && area !== 'pinned') {
-      if (area !== 'focus')
+    const defaultPin = place.area.area === 'pinned' && place.area.sectionId === null;
+    if (row.canManage && !defaultPin) {
+      if (row.followsParent ? area === 'settled' : area !== 'focus')
         actions.push({
           id: 'move-to-focus',
           icon: icon(Focus),
           label: t('sessions.contextMenu.moveToFocus', 'Move to Focus'),
           onClick: () => commands?.moveToFocus(sessionId),
         });
-      actions.push({
-        id: 'later',
-        icon: icon(Clock),
-        label: t('sessions.contextMenu.snooze', 'Later'),
-        onClick: () => setLaterFor(sessionId),
-      });
-      if (area !== 'settled')
+      if (!row.followsParent)
         actions.push({
-          id: 'settle',
-          icon: icon(CircleCheck),
-          label: t('sessions.contextMenu.settle', 'Settle'),
-          onClick: () => commands?.settle(sessionId),
+          id: 'later',
+          icon: icon(Clock),
+          label: t('sessions.contextMenu.snooze', 'Later'),
+          onClick: () => setLaterFor(sessionId),
         });
-    } else if (row.canManage && chat.isPinned === true) {
-      // Settling a pinned conversation unpins it into Settled (the planner's rule).
+    }
+    if (row.canManage && area !== 'settled') {
       actions.push({
         id: 'settle',
         icon: icon(CircleCheck),
@@ -272,8 +266,8 @@ export function useMobileStatusList({
         onClick: () => commands?.settle(sessionId),
       });
     }
-    if (row.canPrefer && rowActions?.onTogglePin) {
-      const pinned = chat.isPinned === true;
+    if (row.canPrefer && !row.followsParent && rowActions?.onTogglePin) {
+      const pinned = defaultPin;
       actions.push({
         id: 'pin',
         icon: icon(pinned ? PinOff : Pin),
@@ -283,7 +277,10 @@ export function useMobileStatusList({
         onClick: () => rowActions.onTogglePin!(sessionId, !pinned),
         separatorBefore: actions.length > 0,
       });
-      if ((namedSections.length > 0 || layout.canManageSections) && (pinned || area !== 'pinned'))
+      if (
+        (namedSections.length > 0 || layout.canManageSections) &&
+        (row.canManage || (area !== 'later' && area !== 'settled'))
+      )
         actions.push({
           id: 'move-to-section',
           icon: icon(FolderInput),
@@ -292,7 +289,9 @@ export function useMobileStatusList({
         });
     }
     const reorderable =
-      !nested && ((area === 'focus' && row.canManage) || (area === 'pinned' && row.canPrefer));
+      !nested &&
+      !row.followsParent &&
+      ((area === 'focus' && row.canManage) || (area === 'pinned' && row.canPrefer));
     if (reorderable) {
       const to = place.area as MoveCommand['to'];
       const move = (
@@ -372,31 +371,38 @@ export function useMobileStatusList({
     });
   };
 
-  const sectionPickerActions = (sessionId: string): MobileSessionMenuAction[] => [
-    {
-      id: 'section:default',
-      icon: icon(Pin),
-      label: t('chat.mobileHome.groupLabels.pinned', 'Pinned'),
-      onClick: () => moveToSection(sessionId, null),
-    },
-    ...namedSections.map((section) => ({
-      id: `section:${section.sectionId}`,
-      icon: icon(FolderInput),
-      label: section.name ?? '',
-      onClick: () => moveToSection(sessionId, section.sectionId),
-    })),
-    ...(layout.canManageSections
-      ? [
-          {
-            id: 'section:new',
-            icon: icon(Plus),
-            label: t('sidebar.pinSections.newSection', 'New Section…'),
-            onClick: () => setNameSheet({ kind: 'create', moveSessionId: sessionId }),
-            separatorBefore: true,
-          },
-        ]
-      : []),
-  ];
+  const sectionPickerActions = (sessionId: string): MobileSessionMenuAction[] => {
+    const entry = findStatusViewEntry(layout, sessionId);
+    const currentSectionId =
+      entry?.place.area.area === 'pinned' ? entry.place.area.sectionId : undefined;
+    return [
+      {
+        id: 'section:default',
+        icon: icon(Pin),
+        label: t('chat.mobileHome.groupLabels.pinned', 'Pinned'),
+        disabled: currentSectionId === null,
+        onClick: () => moveToSection(sessionId, null),
+      },
+      ...namedSections.map((section) => ({
+        id: `section:${section.sectionId}`,
+        icon: icon(FolderInput),
+        label: section.name ?? '',
+        disabled: currentSectionId === section.sectionId,
+        onClick: () => moveToSection(sessionId, section.sectionId),
+      })),
+      ...(layout.canManageSections
+        ? [
+            {
+              id: 'section:new',
+              icon: icon(Plus),
+              label: t('sidebar.pinSections.newSection', 'New Section…'),
+              onClick: () => setNameSheet({ kind: 'create', moveSessionId: sessionId }),
+              separatorBefore: true,
+            },
+          ]
+        : []),
+    ];
+  };
 
   const sectionMenuActions = (sectionId: string | null): MobileSessionMenuAction[] => {
     const actions: MobileSessionMenuAction[] = [
@@ -502,7 +508,7 @@ export function useMobileStatusList({
             <AlertDialog.Description>
               {t(
                 'chat.mobileHome.status.deleteSectionDescription',
-                'Delete “{{name}}”? Its conversations stay pinned and move to Pinned.',
+                'Delete “{{name}}”? Its conversations return to Focus.',
                 { name: deleteSection?.name ?? '' }
               )}
             </AlertDialog.Description>
@@ -577,14 +583,22 @@ export function useMobileStatusList({
   const canManage = (sessionId: string) =>
     findStatusViewEntry(layout, sessionId)?.row.canManage ?? false;
   /** Whether a rendered row may be pinned, unpinned or placed. */
-  const canPrefer = (sessionId: string) =>
-    findStatusViewEntry(layout, sessionId)?.row.canPrefer ?? false;
+  const canPrefer = (sessionId: string) => {
+    const row = findStatusViewEntry(layout, sessionId)?.row;
+    return row !== undefined && row.canPrefer && !row.followsParent;
+  };
+  /** Whether Later may be offered on a rendered row; a sub-conversation waits with its parent. */
+  const canSnooze = (sessionId: string) => {
+    const row = findStatusViewEntry(layout, sessionId)?.row;
+    return row !== undefined && row.canManage && !row.followsParent;
+  };
 
   return {
     layout,
     drag,
     canManage,
     canPrefer,
+    canSnooze,
     openMenu: setMenuFor,
     dropTarget,
     openLater: setLaterFor,

@@ -89,7 +89,8 @@ It reconciles the directory tree it created against Session state:
   plus no-project chat workdirs at `<data>/chats/<session>`.
   Each directory names the root Session that owns it. Nothing outside these managed trees is ever
   cleaned; a Session running directly in a user directory owns no worktree.
-- A worktree directory is removed when its root Session is archived or deleted. Child Tabs share
+- A worktree directory is removed when its root Session is archived or deleted, or reclaimed
+  after staying settled ([below](#settled-worktree-reclaim)). Child Tabs share
   the root's worktree and never decide its fate; archiving a Tab alone removes nothing.
 - Chat workdirs also belong to the root Session and are shared by child Tabs. A deleted
   root removes its chat workdir recursively; an archived root removes it only if empty,
@@ -124,6 +125,63 @@ It reconciles the directory tree it created against Session state:
   metadata, when a Session's archived or deleted state changes, and periodically. A
   directory that fails to clean is retried later with backoff; no attempt is the last one.
 
+## Settled worktree reclaim
+
+Settled conversations are effectively archived but keep their full checkouts, which is what
+fills a machine's disk. A root Session that stays settled (or idle, per the Status view) for
+three days has its worktree reclaimed: the directory is removed, and the next turn recreates
+it from the preserved branch exactly as restore does. Reclaim is not archive; nothing about
+the conversation changes, and there is no backup commit because only clean worktrees qualify.
+
+- The worktree is reclaimed only when nothing in it exists solely on this disk: no
+  uncommitted or untracked changes (submodules included), no tracked file marked
+  skip-worktree or assume-unchanged, no merge, rebase or similar operation in progress, a
+  named branch checked out, no files in an uninitialized submodule's directory, and
+  everything
+  local refs or HEAD's reflog reach in every submodule Git directory, deinitialized ones included,
+  already on one of its remotes (submodule Git data is removed with the worktree). A
+  repository anywhere in the worktree, inside
+  build-artifact directories too, keeps it, and so do a `git worktree lock` and an ignored
+  SQLite database that is in use. Unpushed commits of the worktree's own branch
+  are fine: the branch is kept.
+- Settled artifact cleanup has removed build output by then. Every other gitignored file (for
+  example `.env`, design artifacts, attachments, generated files) is copied beside the
+  repository data first and put back when the next turn sets the recreated worktree up. If
+  those files exceed 20 MB, or a submodule holds any (they would be restored before the
+  submodule is checked out again), the worktree is not reclaimed.
+- The configured cleanup script runs before removal; setup runs again on recreation, also when
+  a child Tab's turn recreates its root's worktree. If the conversation wakes up after the
+  cleanup script ran, the worktree stays and its next turn reruns setup.
+- Whenever setup runs again in a single-repository worktree, after a reclaim or after artifact
+  cleanup, the conversation's gitignored files win: they are copied first (up to 20 MB), are in
+  place while the script runs, and are put back afterwards, so a script that writes a default
+  `.env` does not replace the user's. Symbolic links are taken out while it runs, so it cannot
+  write through one to a file elsewhere. Only a file Git now tracks and a database in use stay as
+  they are. The version that loses is set aside beside the repository data, not dropped. An
+  interrupted run keeps the copy for the next one, and the worktree is not reclaimed until then.
+- The branch name Git reports is written back before removal; a failed write keeps the worktree.
+- Pinned, child-Tab, running and project-group worktrees, and worktrees with an open terminal,
+  are never reclaimed. A worktree found ineligible is inspected again later.
+- The directory is moved away whole, immediately after a final check, and deleted afterwards. A
+  turn, child Tab or terminal therefore either keeps the worktree or finds it gone and
+  recreates it, and a failed deletion leaves disk to reclaim later, never a partial checkout.
+  Before deletion, any file change since the clean check, such as a save from the file viewer
+  or an external editor, moves the directory back and keeps the worktree. The copy of the
+  gitignored files is what commits a reclaim: a directory moved away without one is moved back,
+  also after a restart.
+- When recreation fails, including restoring the kept files into a recreated checkout, the
+  turn fails instead of running the agent in another directory; the next turn retries.
+  Reading files or opening a terminal before the next turn reports that the workspace was
+  reclaimed and that sending a message restores it.
+- Archiving or deleting a reclaimed conversation discards its kept files, matching the archive
+  rule for ignored files.
+- Reclaim is deferrable housekeeping and yields to real work. A sweep reclaims nothing while
+  any turn is running on the machine, the one-minute load average exceeds 70% of the CPU
+  count, or memory pressure would trigger idle-session collection. Otherwise it handles the
+  longest-settled worktrees first, inspecting at most 10 and reclaiming at most 3 per sweep,
+  so a backlog drains over hours instead of in one burst. Archive removal and artifact
+  cleanup are not limited this way.
+
 ## Operations
 
 | Operation                                | Effect on disk                                                                                                                                  | Effect on branch |
@@ -132,6 +190,7 @@ It reconciles the directory tree it created against Session state:
 | Restore an archived Session              | Worktree recreated from the branch                                                                                                              | Kept             |
 | Delete an archived Session               | Nothing beyond archive; the deletion marker keeps the directory eligible for removal if archive cleanup had not converged                       | Kept             |
 | Remove a local project                   | Its Sessions are archived, so their worktrees follow the archive rule; the optional immediate cleanup in the removal dialog only changes timing | Kept             |
+| Settled root Session, three days         | Clean worktree removed; ignored non-artifact files kept aside; recreated on the next turn                                                       | Kept             |
 | Archive/delete a no-project root Session | Archive removes only an empty chat workdir; delete removes it recursively                                                                       | None             |
 
 Archiving still releases the Session's runtime promptly: the agent process, terminals,
@@ -158,6 +217,9 @@ deletes its conversation, but does not delete its local Git branch or backup com
 
 An archived state can trigger worktree cleanup on the owning machine, including when
 archive was initiated on another device.
+
+Public documentation must also say that an idle settled conversation's clean worktree can be
+reclaimed and is restored by its next message, and which ignored files survive that.
 
 ## What this replaces
 
@@ -188,8 +250,11 @@ their Sessions are covered by the archived or deleted state those clients also w
 
 - Reported behavior: [#377](https://github.com/LodyAI/Lody/issues/377).
 - Intended target set for archive, restore, and delete: [session relations](session-relations.md).
+- Settled reclaim: [`worktree-reclaim.ts`](../apps/cli/src/session/worktree/worktree-reclaim.ts);
+  local files across a rebuild: [`worktree-local-files.ts`](../apps/cli/src/session/worktree/worktree-local-files.ts).
 - Reconciliation: [`worktree-gc.ts`](../apps/cli/src/session/worktree/worktree-gc.ts) and
   its wiring in [`message-handler.ts`](../apps/cli/src/lib/message-handler.ts).
 - Removal with backup commit and preserved branch: [`worktree-manager.ts`](../apps/cli/src/session/worktree/worktree-manager.ts).
 - Behavioral coverage: [`worktree-gc.test.ts`](../apps/cli/tests/worktree-gc.test.ts) and
-  [`message-handler-terminal-cleanup.test.ts`](../apps/cli/tests/message-handler-terminal-cleanup.test.ts).
+  [`message-handler-terminal-cleanup.test.ts`](../apps/cli/tests/message-handler-terminal-cleanup.test.ts);
+  reclaimed resume failure in [`session-manager.test.ts`](../apps/cli/src/session/session-manager.test.ts).

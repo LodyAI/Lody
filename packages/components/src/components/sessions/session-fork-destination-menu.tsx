@@ -2,7 +2,7 @@ import { type ComponentProps, type ReactElement, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { tooltip as tooltipTokens } from '@lody/ui/tooltip/tooltip.tokens.stylex';
-import { Copy, Folder, PencilLine } from 'lucide-react';
+import { Copy, Folder, MessageSquarePlus, MessageSquareShare, PencilLine } from 'lucide-react';
 
 import { WorktreeIcon } from '@/components/icons/worktree-icon';
 import { Menu } from '@/ui/menu';
@@ -21,9 +21,9 @@ const styles = stylex.create({
   },
 });
 
-export type SessionForkDestination = 'shared' | 'new-worktree';
+export type SessionForkDestination = 'shared' | 'new-session' | 'new-worktree';
 
-/** `hidden` means the project cannot offer a worktree fork — callers one-click shared. */
+/** `hidden` means the project cannot offer a worktree fork. */
 export type SessionForkWorktreeAvailability = 'hidden' | 'available' | 'checking';
 
 type Translate = (key: string, fallback: string) => string;
@@ -42,7 +42,8 @@ export type SessionForkDestinationOption = {
 // same-directory destination is named for what it creates: a new tab.
 export function getSessionForkDestinationOptions(
   t: Translate,
-  worktreeAvailability: SessionForkWorktreeAvailability
+  worktreeAvailability: SessionForkWorktreeAvailability,
+  destinationOptions?: { newSessionAvailable?: boolean }
 ): SessionForkDestinationOption[] {
   const options: SessionForkDestinationOption[] = [
     {
@@ -55,6 +56,17 @@ export function getSessionForkDestinationOptions(
       disabled: false,
     },
   ];
+  if (destinationOptions?.newSessionAvailable) {
+    options.push({
+      id: 'new-session',
+      label: t('sessions.forkDestination.newSession', 'Fork to new session'),
+      description: t(
+        'sessions.forkDestination.newSessionHint',
+        'Starts a separate top-level session with the conversation history up to this point.'
+      ),
+      disabled: false,
+    });
+  }
   if (worktreeAvailability === 'hidden') return options;
   const checking = worktreeAvailability === 'checking';
   options.push({
@@ -140,19 +152,25 @@ function DestinationRow({
 
 export function SessionForkDestinationList({
   worktreeAvailability,
+  newSessionAvailable = false,
   onSelect,
+  onForkAsText,
   onCopyContext,
   onEditInFork,
   nativeForkAvailable = true,
 }: {
+  onForkAsText?: () => void;
   onCopyContext?: () => void;
   onEditInFork?: () => void;
   nativeForkAvailable?: boolean;
   worktreeAvailability: SessionForkWorktreeAvailability;
+  newSessionAvailable?: boolean;
   onSelect: (destination: SessionForkDestination) => void;
 }) {
   const { t } = useTranslation();
-  const options = getSessionForkDestinationOptions(t, worktreeAvailability);
+  const options = getSessionForkDestinationOptions(t, worktreeAvailability, {
+    newSessionAvailable,
+  });
   return (
     <>
       {nativeForkAvailable &&
@@ -160,7 +178,13 @@ export function SessionForkDestinationList({
           <DestinationRow
             key={option.id}
             testId={`fork-destination-${option.id}`}
-            icon={option.id === 'new-worktree' ? WorktreeIcon : Folder}
+            icon={
+              option.id === 'new-worktree'
+                ? WorktreeIcon
+                : option.id === 'new-session'
+                  ? MessageSquarePlus
+                  : Folder
+            }
             label={option.label}
             description={option.description}
             status={option.status}
@@ -181,21 +205,34 @@ export function SessionForkDestinationList({
           onSelect={onEditInFork}
         />
       )}
+      {(onForkAsText || onCopyContext) && (nativeForkAvailable || onEditInFork) && (
+        <Menu.Separator />
+      )}
+      {onForkAsText && (
+        <DestinationRow
+          testId="fork-as-text"
+          icon={MessageSquareShare}
+          label={t('sessions.forkAsText.action', 'Fork conversation as text')}
+          description={t(
+            'sessions.forkAsText.hint',
+            'Starts a new conversation with the history through this message attached as text. You can switch project and agent. File changes aren’t carried over.'
+          )}
+          disabled={false}
+          onSelect={onForkAsText}
+        />
+      )}
       {onCopyContext && (
-        <>
-          {(nativeForkAvailable || onEditInFork) && <Menu.Separator />}
-          <DestinationRow
-            testId="fork-copy-context"
-            icon={Copy}
-            label={t('sessions.copyContextMarkdown', 'Copy context as Markdown')}
-            description={t(
-              'sessions.copyContextMarkdownHint',
-              'Copy the conversation through this message'
-            )}
-            disabled={false}
-            onSelect={onCopyContext}
-          />
-        </>
+        <DestinationRow
+          testId="fork-copy-context"
+          icon={Copy}
+          label={t('sessions.copyContextMarkdown', 'Copy context as Markdown')}
+          description={t(
+            'sessions.copyContextMarkdownHint',
+            'Copy the conversation through this message'
+          )}
+          disabled={false}
+          onSelect={onCopyContext}
+        />
       )}
     </>
   );
@@ -206,9 +243,11 @@ export function SessionForkDestinationMenu({
   open,
   onOpenChange,
   worktreeAvailability,
+  newSessionAvailable = false,
   disabled = false,
   onSelect,
   tooltip,
+  onForkAsText,
   onCopyContext,
   onEditInFork,
   nativeForkAvailable,
@@ -216,12 +255,14 @@ export function SessionForkDestinationMenu({
   align = 'start',
 }: {
   children: ReactElement;
+  onForkAsText?: () => void;
   onCopyContext?: () => void;
   onEditInFork?: () => void;
   nativeForkAvailable?: boolean;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   worktreeAvailability: SessionForkWorktreeAvailability;
+  newSessionAvailable?: boolean;
   disabled?: boolean;
   onSelect: (destination: SessionForkDestination) => void;
   tooltip?: string;
@@ -254,7 +295,9 @@ export function SessionForkDestinationMenu({
       <Menu.Content align={align} side={side} sideOffset={6}>
         <SessionForkDestinationList
           worktreeAvailability={worktreeAvailability}
+          newSessionAvailable={newSessionAvailable}
           nativeForkAvailable={nativeForkAvailable}
+          onForkAsText={onForkAsText}
           onCopyContext={onCopyContext}
           onEditInFork={onEditInFork}
           onSelect={onSelect}

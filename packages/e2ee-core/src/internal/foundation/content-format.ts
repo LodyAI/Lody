@@ -59,7 +59,6 @@ export interface ParsedContentFrame {
   /** 96-byte device P-384 signature (`r || s`). */
   readonly signature: Uint8Array;
 }
-export const MAX_CONTENT_BYTES = 16 * 1024 * 1024;
 export const CONTENT_NONCE_BYTES = 24;
 export const CONTENT_TAG_BYTES = 16;
 export const CONTENT_SIGNATURE_BYTES = 96;
@@ -262,11 +261,9 @@ export function parseContentFrame(
 ): Result.Result<ParsedContentFrame, ContentError> {
   return Result.gen(function* () {
     const snapshot = isSnapshotPurpose(purpose);
-    const maximumExtra = snapshot ? 2 + MAX_SNAPSHOT_OFFSET_BYTES : 0;
     if (
       !(frame instanceof Uint8Array) ||
-      frame.byteLength < CONTENT_OVERHEAD_BYTES + (snapshot ? 3 : 0) ||
-      frame.byteLength > MAX_CONTENT_BYTES + CONTENT_OVERHEAD_BYTES + maximumExtra
+      frame.byteLength < CONTENT_OVERHEAD_BYTES + (snapshot ? 3 : 0)
     )
       return yield* fail('invalid-content-frame');
     if (frame[0] !== CONTENT_VERSION) return yield* fail('unsupported-content-version');
@@ -286,11 +283,6 @@ export function parseContentFrame(
       continuationOffset = new TextDecoder().decode(raw);
       yield* encodeSnapshotContinuationOffset(continuationOffset);
     }
-    if (
-      wire.length - CONTENT_OVERHEAD_BYTES - (prefixBytes - CONTENT_PREFIX_BYTES) >
-      MAX_CONTENT_BYTES
-    )
-      return yield* fail('invalid-content-frame');
     return {
       header: Object.freeze({
         version: CONTENT_VERSION,

@@ -1012,13 +1012,7 @@ describe('owner-signed complete machine sharing policies', () => {
 
   it('bounds project identities, rejects duplicates and preserves strict UTF-8 without normalization', async () => {
     const f = await fixture();
-    for (const projects of [
-      ['same', 'same'],
-      [''],
-      ['\ud800'],
-      ['x'.repeat(257)],
-      Array.from({ length: 4097 }, (_, n) => String(n)),
-    ])
+    for (const projects of [['same', 'same'], [''], ['\ud800'], ['x'.repeat(257)]])
       expect(Result.isFailure(P.encodeMachineSharingPolicy({ ...f.policy, projects }))).toBe(true);
     const policy = {
       ...f.policy,
@@ -1031,21 +1025,14 @@ describe('owner-signed complete machine sharing policies', () => {
     expect(ok(P.machineSharingContentScope(policy, 0)).resource).toBe(
       `machine-access:${Buffer.from(policy.machineId).toString('base64url')}:${policy.ownerMembershipId}:${policy.generation}`
     );
-    const many = { ...f.policy, projects: Array.from({ length: 100 }, (_, n) => `project-${n}`) };
+    // Neither the number of shared projects nor the encoded size is capped.
+    const many = {
+      ...f.policy,
+      projects: Array.from({ length: 5000 }, (_, n) => `${n}`.padEnd(256, 'x')),
+    };
     expect(
       ok(P.decodeMachineSharingPolicy(ok(P.encodeMachineSharingPolicy(many)))).projects
-    ).toHaveLength(100);
-    expect(
-      Result.isFailure(
-        P.encodeMachineSharingPolicy({
-          ...f.policy,
-          projects: Array.from({ length: 4096 }, (_, n) => `${n}`.padEnd(256, 'x')),
-        })
-      )
-    ).toBe(true);
-    expect(Result.isFailure(P.decodeMachineSharingPolicy(new Uint8Array(256 * 1024 + 1)))).toBe(
-      true
-    );
+    ).toHaveLength(5000);
   });
 
   it('captures policy before native signing waits and rechecks current ownership afterwards', async () => {

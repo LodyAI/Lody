@@ -27,7 +27,7 @@ when it was taken. A refresh a person asks for on a built-in agent switches the
 probe session to every model and stores each model's own options in
 `acpModelConfigOptions` rows, one stored list shared by every model that reported it; selectors and CLI/MCP validation compose the selected
 model's options from them, falling back to the snapshot for an unrecorded model
-([design](../notes/proposed/architecture/2026-11-11-observed-model-config-options.md)).
+([design](../notes/implemented/architecture/2026-11-11-observed-model-config-options.md)).
 Live ACP model switches and `config_option_update` events passively record the active
 model's options into the same rows, Role authoring skips borrowed model-dependent
 defaults, and session defaults and composer drafts scope effort and multi-tier speed
@@ -95,14 +95,11 @@ this page is the full text of the rules summarised there.
   Viewport collision handling and the cap still apply after a resize.
   `Menu.Content`'s `style` prop reaches the positioner, so putting the
   height cap there would let the popup outgrow its measured anchor geometry.
-  A search field inside a Radix menu must be
-  `DropdownMenuSearchInput`, which owns the fight with the menu's typeahead and
-  roving focus (its jsdoc has the details). `DropdownMenuSubTrigger` preserves
+  A search field inside a menu must be
+  `MenuSearchInput` (`src/ui/menu.tsx`), which owns the fight with the menu's typeahead and
+  roving focus (its jsdoc has the details). `Menu.SubmenuTrigger` preserves
   that field's focus when a precise pointer keeps moving or clicks over the
   parent row after opening; touch still requires explicit field activation.
-  The same tasks-side Model submenu
-  (`tasks/task-agent-run-config-menu.tsx`) is still an unsearchable clone and
-  should adopt it.
   `DesktopRunConfigMenu` gains a **Role** row when the caller passes
   `agentRoles`. It sits ABOVE Agent, since a Role answers every row under it at
   once. The callers split by whether a Session exists yet, and that difference
@@ -139,9 +136,9 @@ this page is the full text of the rules summarised there.
   (`readAgentStartDefaults` via `resolveSessionAgentSwitchPreferences`, avoiding
   premature fallback before document hydration) so higher
   source permissions never carry over, omits `agentConfigId` from turn inputs
-  when targeting daemons without `sessionAgentSwitch`, surfaces an explicit
-  warning banner about prompt cache reset and bounded text replay with quick
-  revert, retires any live ACP process on execution, starts a fresh native session
+  when targeting daemons without `sessionAgentSwitch`, shows the next message's
+  target with an inline Revert action above the prompt, retires any live ACP
+  process on execution, starts a fresh native session
   without passing the old `acpSessionId`, atomically commits `SessionMeta`, and
   records an `agent_switched` notice divider that bounds `Edit & Resend` and
   `Fork` to subsequent turns. Keep the Role's real
@@ -374,12 +371,13 @@ this page is the full text of the rules summarised there.
   [#2211](https://github.com/LodyAI/Lody/pull/2211) fixes the demonstrated Plan hydration
   case through indexed Turn identity while retaining legacy behavior.
   `DesktopMachineMenu` is the matching elevated machine picker used by chat landing.
-  Both render on the app-wide DropdownMenu surface (color-mix bg + layered
+  Both render on the app-wide `Menu` surface (color-mix bg + layered
   float shadow). The old bottom bar row is gone: machine name + workdir badge moved to
   `SessionHeaderMenu` (`machineName` prop). Mobile keeps the single
   `MobileSessionRunConfig` button + sheet.
-  Images and files stay as local drafts until Send. Oversize images (>5 MiB)
-  degrade to files using the existing validation. On Send the composer hands the
+  Images and files stay as local drafts until Send. Oversize images
+  (>5 MiB; JPEG photos up to 50 MiB stay images and are compressed at Send)
+  degrade to files. On Send the composer hands the
   complete input to the shared send admission and clears. A send with unready
   attachments is held in the workspace runtime's memory, and its pending row owns
   progress, retry, and cancellation. Existing-session direct/queue/guide and new

@@ -1,0 +1,64 @@
+---
+title: "Contexto, uso de tokens y cuotas"
+description: "Supervisa las ventanas de contexto en sesión y el progreso en línea de /compact, inspecciona el consumo de tokens y costes estimados, y haz seguimiento de las cuotas de suscripción entre proveedores."
+---
+
+# Contexto, uso de tokens y cuotas
+
+Lody realiza el seguimiento de tres dimensiones complementarias de uso en tus sesiones, máquinas y espacio de trabajo: **capacidad de la ventana de contexto en sesión**, **analítica histórica de tokens y coste estimado**, y **cuotas de suscripción de proveedores**.
+
+## 1. Ventana de contexto en sesión e indicador de doble anillo
+
+Dentro de cada sesión activa, el **indicador de doble anillo** del compositor muestra dos medidores en vivo lado a lado siempre que tu proveedor los reporte:
+
+- **Anillo de contexto:** cuánto de la ventana de contexto del modelo activo se ha consumido hasta ahora. Haz clic o pasa el cursor sobre el indicador para abrir el **panel emergente de uso en sesión** con conteos exactos de tokens y detalles de cuota.
+- **Anillo de cuota:** uso actual frente a la ventana de suscripción de tu proveedor activo (por ejemplo, límites móviles de 5 horas o 7 días).
+
+### Progreso en línea de `/compact`
+
+Cuando el contexto se llena en una sesión larga, ejecuta `/compact` (o deja que el entorno dispare la compactación automática). En proveedores que declaran compactación de contexto —incluidos Claude Code, Codex, Kimi Code, Devin, Pi, DeepSeek Harness, Dimcode y MiniMax Code— Lody muestra el **progreso en línea y el estado de finalización de la compactación** directamente en la línea temporal de la conversación para que sepas cuándo empieza y termina.
+
+## 2. Uso de tokens y coste estimado
+
+Abre **Configuración → Uso y facturación → Uso de IA** para inspeccionar el consumo de tokens y el gasto estimado de tu espacio de trabajo:
+
+- Cambia entre **24 horas**, **7 días**, **30 días** y **Todo el historial**.
+- Explora el **mapa de calor interactivo del calendario**, genera una **tarjeta de uso compartible** y desglosa el consumo **por modelo** y **por miembro** (haz clic en cualquier elemento de la leyenda para aislar esa serie).
+
+<UsagePreview locale="es" />
+
+### Cómo funciona `Coste parcial (USD)`
+
+Los tokens de modelos sin precio conocido siguen sumándose al total de tokens:
+
+- Si algunos modelos del rango seleccionado tienen precio conocido y otros no, Lody muestra el subtotal conocido etiquetado como **Coste parcial (USD)**.
+- Si no hay tokens con precio conocido en ese rango (el subtotal es cero), la estimación muestra `-` porque el total real es desconocido.
+
+## 3. Cuotas de suscripción
+
+Lody muestra las ventanas de cuota de suscripción restantes (como ventanas de 5 horas y 7 días) y las cuentas atrás de reinicio de forma dinámica para cualquier proveedor que anuncie telemetría de límites de tasa —incluidos **Claude Code**, **Codex**, **Antigravity**, **Grok**, **Kimi Code**, **Dimcode** y adaptadores ACP personalizados compatibles.
+
+Puedes consultar las cuotas de suscripción en tres lugares:
+
+1. **Configuración → Máquinas:** consulta barras de cuota por máquina para tus propias máquinas y las compartidas del equipo.
+2. **Configuración → Proveedores de IA:** inspecciona ventanas de cuota a nivel de proveedor y haz clic en **Actualizar** para obtener una instantánea fresca bajo demanda.
+3. **Panel emergente de uso en sesión:** haz clic en el indicador de doble anillo del compositor sin salir de tu conversación.
+
+<QuotaPreview locale="es" />
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/acp-feature-support" title="Matriz de soporte de funciones ACP">
+    Comprueba qué proveedores anuncian uso de tokens, cuotas de límite de tasa y compactación de contexto.
+  </Card>
+  <Card href="/es/docs/device-resource-monitoring" title="Supervisión de recursos del dispositivo">
+    Inspecciona el uso en vivo de CPU y memoria de los procesos de agente residentes en cualquier máquina.
+  </Card>
+  <Card href="/es/docs/ai-providers" title="Proveedores de IA">
+    Gestiona cuentas de proveedores, perfiles aislados y actualizaciones manuales de capacidades.
+  </Card>
+  <Card href="/es/docs/slash-commands" title="Centro de comandos /">
+    Ejecuta `/compact` y cambia de modelo en línea desde el compositor.
+  </Card>
+</Cards>

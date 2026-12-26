@@ -103,13 +103,6 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Cache Rust dependencies and build
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: apps/cli-rs
-          key: ios-mobile-uniffi
-          cache-on-failure: 'true'
-
       - name: Package iOS staticlib XCFramework and dSYMs
         shell: bash
         run: |
@@ -233,13 +226,6 @@ jobs:
           rustc --version
           cargo --version
           cargo ndk --version
-
-      - name: Cache Rust dependencies and build
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: apps/cli-rs
-          key: android-mobile-uniffi
-          cache-on-failure: 'true'
 
       - name: Package Android jniLibs, unstripped symbols, and Kotlin bindings
         shell: bash
@@ -392,6 +378,7 @@ jobs:
           gh release create "$TAG" \
             "${TAG_FLAG[@]}" \
             --draft \
+            --prerelease \
             --title "lody-mobile-uniffi ${TAG}" \
             --notes-file "$NOTES_FILE" \
             "${ARCHIVE_DIR}/lody-mobile-uniffi-ios-${TAG}.tar.gz" \
@@ -418,4 +405,4 @@ jobs:
             assert.ok(byName.has("manifest.json"), "Missing uploaded manifest.json");
           ' "${ARCHIVE_DIR}/manifest.json" "$RUNNER_TEMP/release-assets.json"
 
-          gh release edit "$TAG" --draft=false
+          gh release edit "$TAG" --draft=false --prerelease --latest=false

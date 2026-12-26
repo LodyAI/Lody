@@ -8,8 +8,8 @@ are conceptual; the rules that govern them are in
 Authors of a pull request: apply this in `## Visual explanation`. Nothing needs
 to be installed.
 
-Every pull request fills `## Visual explanation`. Agents invoke `$show-me` before
-writing it. A change is complex when it crosses component, runtime, or authority
+Every pull request fills `## Visual explanation`. Agents with a `$show-me` skill
+installed invoke it before writing the section; this repository does not ship one. A change is complex when it crosses component, runtime, or authority
 boundaries; changes multi-step control or data flow; or exceeds 200 changed lines.
 Complex changes include one of the structural views below. For a simple change,
 write `Simple change: <why a visual would not help review>` instead. The PR policy

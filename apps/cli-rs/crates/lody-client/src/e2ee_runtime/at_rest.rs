@@ -45,6 +45,11 @@ impl AtRestKeyRing {
     pub(super) fn forget(&self, namespace: &str) {
         self.keys.write().remove(namespace);
     }
+
+    /// Clears all cached namespace at-rest keys (e.g. on client teardown or stop).
+    pub fn forget_all(&self) {
+        self.keys.write().clear();
+    }
 }
 
 impl std::fmt::Debug for AtRestKeyRing {
@@ -107,13 +112,9 @@ impl LoroE2eeRuntimeEngine {
                 "at-rest key requires an encrypted workspace pin",
             ));
         };
+        let backend = self.control_backend();
         let scope = CustodyScope {
-            server_id: self
-                .control_backend
-                .profile()
-                .server_id
-                .as_str()
-                .to_string(),
+            server_id: backend.profile().server_id.as_str().to_string(),
             group_id: GenesisHash::parse_lowercase_hex(&genesis_hash)?.into_bytes(),
         };
         let loaded = self

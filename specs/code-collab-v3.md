@@ -1,15 +1,15 @@
-# Code Collab v3 protocol proposal
+# Code Collab v3 protocol
 
 Status: draft
 Translation: current
 
-[中文](code-collab-v3.zh.md) · [Five design questions, 42 primary references and sizing](../.agents/notes/proposed/architecture/2026-12-14-code-collab-v3.md)
+[中文](code-collab-v3.zh.md) · [Five design questions, 42 primary references and sizing](../.agents/notes/implemented/architecture/2026-12-14-code-collab-v3.md)
 
 Expanding a directory with 100,000 entries fetches the first screen. Opening a file fetches the visible bytes. Browse a Turn by paths or open a known file directly with its small patch. On a save conflict the editor keeps the draft and fetches the disk version only when the user asks to compare. Each request and each response independently fits **262,144 bytes**.
 
 Add five strictly typed data methods and a local handshake over existing Machine RPC routing, identity and encryption. Old protocols keep operating independently. The bound applies to negotiated v3 calls. A legacy whole-body API cannot guarantee both its existing behavior and this limit. This is a draft for review.
 
-**Scope.** Rust and Node/TS Hosts can serve v3 reads. Node retains legacy protocols and opts in to read-only v3 for local access and ordinary Streams. Remote reads require a paired machine and its owner. Desktop, Web and mobile clients and shared contracts negotiate both generations. Turn Diff uses these same v3 methods and the existing LTD1 store without a separate Turn Diff v2 protocol.
+**Scope.** Rust and Node/TS Hosts can serve v3 reads. Node retains legacy protocols and opts in to read-only v3 for local access and ordinary Streams. Node serves a remote read only on a paired machine and only to its owner, and serves no v3 method in an E2EE workspace. In an E2EE workspace only the optional Rust daemon serves v3: `query`, `read` and `save` are reserved for the machine owner, and `diff` and `diff-read` follow the sessionRead grant. The machine-owner guarantee does not cover that daemon yet; the rule remains its requirement. Desktop, Web and mobile clients and shared contracts negotiate both generations. Turn Diff uses these same v3 methods and the existing LTD1 store without a separate Turn Diff v2 protocol.
 
 ## 1. From user actions to RPC
 
@@ -68,7 +68,7 @@ List first pages also accept `ifRevision` as specified in section 4 and can retu
 
 **Ordinary workspaces.** Everyone with Session read access, including Guests, may browse, search, check and read files in the Session’s registered roots and view live and historical Turn diffs. No additional machine read grant or exclusive directory is required. Explain when sharing that live views of shared directories include uncommitted work by other Sessions or users. This grants no access to other Sessions’ histories, paths outside those roots or other machine methods.
 
-**E2EE workspaces.** Reuse the signed Feature RPC request frame. The Host verifies the signature, resolves the signing device and member in the current verified ledger and checks applicable grants. Omit duplicate application signatures and ignore self-asserted users or roles. File queries and reads retain machineRead. The sessionRead grant covers that Session’s Turn evidence and live diffs on roots proven exclusive to it. Shared or uncertain roots additionally require machineRead for live diffs. Verify each root independently of the worktree flag.
+**E2EE workspaces.** Reuse the signed Feature RPC request frame. The Host verifies the signature, resolves the signing device and member in the current verified ledger and checks applicable grants. Omit duplicate application signatures and ignore self-asserted users or roles. File queries and reads retain machineRead, and v3 reserves them for the machine owner. The sessionRead grant covers that Session’s Turn evidence and live diffs on roots proven exclusive to it. Shared or uncertain roots additionally require machineRead for live diffs. Verify each root independently of the worktree flag.
 
 **Common checks.** Reads require no execution claims. Authorize and register every save operation separately. Guests cannot write. Preserve remote sensitive-path denial and apply the same access checks to lists, totals, details, inlining, reference reads and replay. Single-path diffs require membership in the change set or historical evidence. Never retry denials through legacy methods.
 
@@ -191,7 +191,7 @@ Both daemons stop writing FI and FIS. Existing rooms retain their TTL. TS retain
 
 **Rollout**
 
-1. Implement the v3 Host only in apps/cli-rs. Freeze apps/cli at legacy protocols with compatibility and necessary fixes only. It never advertises v3. Shared TS types, transport adapters and clients still support v3 negotiation per target and plane.
+1. apps/cli-rs implements the v3 Host. apps/cli keeps its legacy protocols and serves read-only v3 through `CodeCollabV3Reader`, advertising it for local access and ordinary Streams. Shared TS types, transport adapters and clients still support v3 negotiation per target and plane.
 2. [#4430](https://github.com/LodyAI/Lody/pull/4430) expanded Rust local Code Collab IPC from four to ten entries, the first four groups above, including save-text, check-paths, open-diff-manifest and read-blob. Keep these and v1 support. The inspected [#4454](https://github.com/LodyAI/Lody/pull/4454) also includes E2EE dispatch branches. Check actual advertisement, authorization, final encoding size and end-to-end behavior separately per plane.
 3. Put contracts in wire, validation and routing in entry, interfaces in ports, authorization, comparisons and concurrency in runtime and LTD1 reads in worktree. Share underlying services with v1 while preserving distinct envelopes and policies. Start with read-only descriptors and range reconstruction. Lists must avoid per-file two-sided reads. Keep storage chunking independent of transport and preserve schema, snapshots, retention and GC.
 4. Target the 1.0 Rust daemon rollout. Verify Files, Diff and Save per plane in Nightly or Beta with independent enablement and rollback. In compatibility mode retain verified legacy paths for unready combinations without blocking others. Clients requiring legacy whole diffs stay on compatible TS Hosts or need adapters before cutover. Use one writer per machine. Never resubmit uncertain saves to TS on rollback.

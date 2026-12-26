@@ -13,6 +13,7 @@ const meta = {
     onRetry: () => {},
     onPaymentMethod: () => {},
     onViewInvoices: () => {},
+    onCancelSwitch: () => {},
     preview: {
       quoteId: 'quote_example',
       currency: 'usd',
@@ -33,6 +34,44 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 export const Quote: Story = {};
+export const QuoteMonthlyToYearly: Story = {
+  args: {
+    interval: 'year',
+    preview: {
+      quoteId: 'quote_yearly_example',
+      currency: 'usd',
+      interval: 'year',
+      quantity: 3,
+      unitAmount: 9600,
+      subtotalAmount: 28800,
+      promoDiscountAmount: 0,
+      creditAmount: -1450,
+      deferredToBalanceAmount: 0,
+      amountDueNow: 27350,
+      remainingCredit: 0,
+      nextRenewalAt: Date.UTC(2027, 11, 24),
+      promoApplied: false,
+    },
+  },
+};
+export const PendingSwitchPayment: Story = {
+  args: {
+    interval: 'year',
+    result: {
+      billingInterval: 'month',
+      effectiveAt: null,
+      pending: true,
+      pendingTargetInterval: 'year',
+      pendingInvoiceId: 'in_pending_switch',
+      payment: {
+        status: 'required',
+        amountRemaining: 27350,
+        currency: 'usd',
+        invoiceUrl: 'https://invoice.stripe.com/i/example-switch',
+      },
+    },
+  },
+};
 export const QuoteFailed: Story = { args: { preview: null } };
 export const PaymentMethodRequired: Story = {
   args: { errorCode: 'billing_payment_method_required' },

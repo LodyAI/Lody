@@ -1,0 +1,87 @@
+---
+title: 通知
+description: ターン完了、承認待ち、質問、エラーに対する Lody のデスクトップ・ブラウザー・モバイルプッシュ通知を設定します。PC で Lody を開いている間はスマートフォンの通知を自動一時停止する機能も解説します。
+---
+
+# 通知
+
+Lody はコーディングエージェントがターンを完了したとき、権限承認や入力を求めたとき、あるいはエラーが発生したときに、デスクトップ・ブラウザー・モバイルへ通知します。
+
+## Lody での通知設定
+
+<SettingsSpotlightPreview locale="ja" target="notifications" />
+
+**デスクトップアプリ**および**デスクトップブラウザー**の双方で **Settings → Preferences → Conversations** を開きます。
+
+- **Enable notifications：** セッション更新のデスクトップ通知またはブラウザー通知を有効にします。
+- **Pause phone notifications while Lody is open on this computer：** デスクトップでこの設定をオンにすると、Lody デスクトップアプリを開いている間は、承認リクエストや質問を含め、スマートフォンへのプッシュ通知を送信しません。コンピューターのスリープ、画面ロック、または Lody の終了で通知が再開されます。
+
+**モバイルアプリ**では [iOS または Android に Lody をインストール](/ja/docs/mobile)し、**Settings → Preferences** からプッシュ通知を有効にしてください。
+
+## 通知トリガー一覧
+
+| イベント | デスクトップ操作中（フォーカスあり） | デスクトップ非フォーカス時 | モバイルプッシュ |
+| --- | --- | --- | --- |
+| **ターン完了** | サイレント（ウィンドウ内で確認可能） | デスクトップ / ブラウザー通知 | プッシュ通知 |
+| **承認が必要** | アプリ内の承認プロンプト | デスクトップ / ブラウザー通知 | プッシュ通知 |
+| **エージェントからの質問** | アプリ内の質問プロンプト | デスクトップ / ブラウザー通知 | プッシュ通知 |
+| **失敗 / エラー** | アプリ内のエラー通知 | デスクトップ / ブラウザー通知 | プッシュ通知 |
+
+## プラットフォーム別の通知権限設定
+
+Lody 内で有効にしても通知が届かない場合は、OS やブラウザー側の通知権限を確認してください。
+
+<Tabs items={['macOS', 'Windows / Linux', 'ブラウザー', 'iOS / Android']}>
+<Tab value="macOS">
+
+1. Lody で **Settings → Preferences → Conversations** を開き、デスクトップ通知を有効にします。
+2. 以前にシステム許可ダイアログを拒否していた場合、macOS は自動で再確認しません。**システム設定 → 通知**を開き、**Lody** または **Lody Nightly** を選択して **通知を許可** をオンにしてください。
+3. **Lody** と **Lody Nightly** は macOS 上で別々の通知権限として管理されます。利用している方のアプリを有効にしてください。
+
+</Tab>
+<Tab value="Windows / Linux">
+
+1. Lody で **Settings → Preferences → Conversations** を開き、デスクトップ通知を有効にします。
+2. **Windows** では **設定 → システム → 通知** を開き、通知全体がオンで **Lody** が許可されていること（また応答不可 / 集中モードでバナーが隠されていないこと）を確認してください。
+3. **Linux** では、デスクトップ環境の通知サービスが稼働しており、おやすみモードでミュートされていないことを確認してください。
+
+</Tab>
+<Tab value="ブラウザー">
+
+1. **Settings → Preferences → Conversations** を開き、通知を有効にします。
+2. ブラウザーの権限確認プロンプトが表示されたら **許可** をクリックします。
+3. 以前このサイトの通知をブロックしていた場合は、ブラウザーのアドレスバーにあるサイト設定アイコンをクリックし、**通知**を **許可** に変更してください。
+
+</Tab>
+<Tab value="iOS / Android">
+
+1. [Lody モバイルアプリ](/ja/docs/mobile)をインストールし、ワークスペースにサインインします。
+2. アプリ内の **Settings → Preferences** を開き、プッシュ通知をオンにします。
+3. iOS の **設定 → 通知** または Android の **アプリ情報 → 通知** で **Lody** の通知が許可されていることを確認してください。
+
+</Tab>
+</Tabs>
+
+## 通知の表示イメージ
+
+### デスクトップブラウザーの通知
+
+<NotificationPreview locale="ja" variant="browser" />
+
+### モバイルプッシュバナー
+
+<NotificationPreview locale="ja" variant="mobile" />
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/mobile" title="モバイルアクセス">
+    iOS・Android から操作承認、差分レビュー、エージェントの質問への回答を行います。
+  </Card>
+  <Card href="/ja/docs/automations" title="オートメーション">
+    席を離れている間も Auto Delivery にドラフト PR 進行や CI 修復を任せます。
+  </Card>
+  <Card href="/ja/docs/scheduled-tasks" title="スケジュールタスク">
+    定期エージェントジョブをスケジュール実行し、結果が届いたタイミングで通知を受け取ります。
+  </Card>
+</Cards>

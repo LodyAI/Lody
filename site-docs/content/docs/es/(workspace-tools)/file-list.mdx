@@ -1,0 +1,67 @@
+---
+title: "Archivos y editor en vivo"
+description: "Explora archivos de proyectos y sesiones, busca y abre código rápidamente, previsualiza Markdown, SVG, CSV, PDF, documentos Office y multimedia, envía selecciones de documentos al chat y edita en vivo."
+---
+
+# Archivos y editor en vivo
+
+Lody ofrece dos superficies de archivos:
+
+- **Archivos de sesión** muestra el worktree o directorio de proyecto de la sesión activa, resaltando los archivos modificados en la sesión.
+- **Archivos de proyecto** te permite explorar un proyecto local o un repositorio conectado directamente (también desde el móvil) sin necesidad de iniciar primero una sesión.
+
+## Explorar Archivos y Cambios
+
+Pulsa `Cmd/Ctrl+Alt+B` (o haz clic en el botón de la barra lateral en la esquina superior derecha de una sesión) para abrir la barra lateral derecha del explorador:
+
+- **Archivos:** Explora el árbol completo de directorios de la sesión. Los archivos tocados durante la sesión aparecen resaltados para identificarlos al instante.
+- **Cambios:** Salta directamente a la lista de archivos modificados y abre sus diffs (consulta [Visor de diffs y comentarios en línea](/es/docs/diff-viewer)).
+
+<SessionFilesPreview locale="es" />
+
+## Apertura rápida y búsqueda
+
+- **Apertura rápida (Quick Open):** Usa el cuadro de búsqueda de archivos en el visor de archivos de la sesión para localizar por búsqueda difusa archivos indexados por nombre o ruta sin desplegar carpetas manualmente.
+- **Búsqueda dentro del archivo:** Con un archivo de texto abierto, haz clic en el icono de búsqueda en la barra del archivo para buscar en su interior. Las líneas largas se ajustan automáticamente para que los logs y paquetes compactos sigan siendo legibles.
+
+## Vistas previas renderizadas y selección de documentos
+
+Lody renderiza tipos de archivo enriquecidos en línea dentro de la pestaña de la sesión:
+
+- **Markdown y SVG:** Se abren en modo código fuente por defecto. Haz clic en el **icono del ojo** en la barra del archivo para alternar entre la vista previa renderizada y el código fuente.
+- **CSV y TSV:** Se renderizan automáticamente en una vista de tabla estructurada para revisar fácilmente conjuntos de datos amplios.
+- **PDF, Office y Multimedia:** Abre archivos PDF, documentos Office (`DOCX`, `XLSX`, `PPTX`), imágenes, grabaciones de audio y videos directamente desde el árbol de archivos de la sesión.
+- **Selección de documento:** Mientras previsualizas un **PDF, documento Office o Imagen**, selecciona un fragmento de texto o arrastra una región para enviar ese extracto exacto directamente al compositor del chat como contexto para el agente.
+
+### Límites de tamaño para vista previa remota de binarios
+
+| Categoría de archivo / Plan | Tamaño máximo de vista previa | Notas |
+| --- | --- | --- |
+| Binario remoto en espacio de trabajo Free | **2 MiB** | Se aplica a vistas previas remotas de archivos binarios en planes gratuitos. |
+| Umbral de descarga por fragmentos | **5 MiB** | Los archivos mayores de 5 MiB requieren un host con una versión de CLI compatible con descargas por fragmentos. |
+| Documentos Office (`DOCX`, `XLSX`, `PPTX`) | **25 MiB** | Compatible en Web y escritorio. |
+| Multimedia y PDF en espacio de trabajo de pago (Imagen, Audio, Video, PDF) | **100 MiB** | Espera a que termine la transferencia antes de reproducir audio o video; cerrar la vista previa cancela una transferencia en curso. |
+
+## Edición en tiempo real
+
+Cuando abres un archivo de texto dentro de una sesión activa y tu rol del espacio de trabajo tiene acceso de escritura mientras la máquina propietaria está en línea, el visor pasa a ser un editor en vivo:
+
+- Pulsa `Cmd/Ctrl+S` para guardar los cambios directamente en el worktree de la sesión.
+- Las ediciones se sincronizan en tiempo real con los colaboradores que estén viendo el mismo archivo de sesión.
+- Los archivos de solo lectura, históricos, de gran tamaño o binarios —y los archivos cuya máquina anfitriona está desconectada— permanecen de forma segura en solo lectura mostrando su estado actual en la barra de estado del archivo.
+
+En sesiones locales de escritorio, también puedes hacer clic en **Abrir en** en el encabezado de la sesión para abrir el worktree en VS Code, Zed, Xcode, Sublime Text o un editor personalizado configurado en **Configuración → Preferencias**.
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/diff-viewer" title="Visor de diffs y comentarios en línea">
+    Inspecciona diffs por ronda y de toda la sesión y sincroniza comentarios en línea con GitHub o GitLab.
+  </Card>
+  <Card href="/es/docs/terminal" title="Terminal integrada">
+    Ejecuta pruebas, comandos Git y herramientas de compilación dentro del worktree de la sesión en escritorio.
+  </Card>
+  <Card href="/es/docs/mention" title="Menciones (@ y $)">
+    Inyecta rutas exactas de archivos en los prompts con menciones @.
+  </Card>
+</Cards>

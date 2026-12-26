@@ -1,0 +1,96 @@
+---
+title: Slash Command Hub（/）
+description: 使用桌面端 Slash Command Hub（/）在句中快捷调整运行配置、通过中英文或拼音执行会话操作、插入 Prompt 快捷指令，并调用 Agent 暴露的 ACP 命令。
+---
+
+# Slash Command Hub（/）
+
+在输入框中键入 `/` 或中文顿号 `、`，即可打开 Lody 统一的 **Slash Command Hub**。在一个纯键盘面板里，你可以在句中随时切换模型与 Agent 角色、执行 `⋯` 菜单里的全部会话操作、插入 Prompt 快捷指令，以及调用 Agent 提供的 ACP 命令。
+
+<SlashCommandsPreview locale="zh" />
+
+## 触发方式
+
+- **输入框内触发**：在行首或空格后输入 `/` 或中文 `、`。
+- **会话内快捷唤起**：焦点不在可编辑输入框时，直接按 `/` 会立即聚焦输入框并打开 Hub。
+- **键盘导航**：使用 `↑` / `↓` 移动高亮，`Enter` 确认或进入分组，`Escape` 关闭菜单。
+
+## Hub 包含的四类能力
+
+Hub 聚合了 21 个内置分组、当前运行时声明的动态 ACP `config:<id>` 配置项，以及根目录直达开关（**Attach / 添加附件**、**Plan**、**Fast**、**Schedule / 定时发送**），在根 `/` 下即可全局搜索。
+
+### 1. 运行配置控制
+
+无需动鼠标即可就地修改下一轮执行的配置：
+
+| 分组 | 作用 |
+| --- | --- |
+| `/model` | 切换当前模型（如 `/model:opus`） |
+| `/role` | 应用 [Agent 角色](/zh/docs/agent-roles) 预设，或将其作为 `@mention` 插入 |
+| `/agent` | 切换当前会话使用的 AI Provider / Agent 配置 |
+| `/reasoning` | 调整推理 / 思考强度 |
+| `/permission` | 切换会话权限模式 |
+| `/mcp` | 为当前会话启用或停用 [MCP 服务器](/zh/docs/mcp) |
+| `/usage` | 查看当前订阅额度与用量状态 |
+| `/machine` | 切换目标执行[机器](/zh/docs/machines) |
+| `/project` | 选择或切换关联的项目 / 仓库 |
+| `/branch` | 选择或切换会话分支 |
+| `config:<id>` | 当前运行时通过 ACP 暴露的动态配置选项 |
+
+在根 `/` 视图下，还可直接触发 **Attach（附件）**、**Plan（规划模式）**、**Fast（快速模式，视运行时支持）** 与 **Schedule（[定时发送此消息](/zh/docs/scheduled-tasks)）** 开关。
+
+<Callout type="idea" title="高效键盘组合">
+- **句中冒号语法**：在空格后任意位置输入 `/model:opus` 或 `/role:reviewer`，选中后 Lody 会生效该配置并自动清理正文中的命令片段。
+- **连续串联修改（`⇧Enter`）**：按 `Shift+Enter` 应用当前项后自动回到根 `/` 面板，方便连续调整多项配置。
+- **插入角色提及而非切换（`⌥Enter`）**：在 `/role` 中高亮某个角色后按 `Alt/Option+Enter`，会插入 `@提及` 而不改变当前会话的角色配置。
+- **MCP 多选确认（`⌘Enter`）**：在 `/mcp` 列表中勾选多个服务器后，按 `Cmd/Ctrl+Enter` 完成多选。
+- **撤销上次配置更改（`⌘Z`）**：通过 Hub 修改配置后立即按 `Cmd/Ctrl+Z`，即可撤销刚刚的运行配置变更。
+</Callout>
+
+### 2. 全部 `⋯` 会话操作
+
+会话右上角 `⋯` 菜单中的全部操作都可以在根 `/` 下直接搜索，或进入 `/session-actions`、`/status`、`/snooze`、`/fork`、`/automation`、`/share`、`/copy`、`/open` 子分组。
+
+搜索同时支持 **英文、中文与拼音**：
+
+| 操作 | 示例搜索词 |
+| --- | --- |
+| 标记完成（Settle） | `settle`、`wancheng`、`完成` |
+| 稍后处理（Snooze） | `snooze`、`shaohou`、`稍后` |
+| 分叉会话（Fork） | `fork`、`fencha`、`分叉` |
+| 开关自动交付（Auto Delivery） | `auto-delivery`、`zidongjiaofu`、`自动交付` |
+| 共享、复制、打开、归档、置顶 | `share`、`copy`、`open`、`archive`、`pin` |
+
+### 3. Prompt 快捷指令
+
+<SettingsSpotlightPreview locale="zh" target="prompts" />
+
+在 **设置 → Prompt** 中管理工作区可复用的 [Prompt 快捷指令](/zh/docs/prompt-shortcuts)（`/prompts`），在根 `/` 搜索或输入 `/slug` 即可展开正文并完整保留内嵌的 [`@提及`、`$技能` 与 `#Issue`](/zh/docs/mention)，自动按项目、机器与 Agent 作用域过滤。
+
+### 4. Agent ACP 命令
+
+当输入框为空时，`/commands`（及根 `/` 搜索）会列出当前 AI Provider 通过 ACP 声明的命令（例如 `/review`、`/compact`、`/undo`，具体取决于 CLI 类型和安装版本）。
+
+命令列表按机器上的 AI Provider 缓存。升级 CLI 或调整环境后，可通过以下任一方式刷新：
+
+- **界面刷新**：进入 **设置 → AI Providers**，在对应 Provider 行点击刷新按钮。
+- **CLI 刷新**：在所属机器上运行 `lody agent-config refresh-capabilities <idOrName>`。
+
+详见 [AI Providers](/zh/docs/ai-providers) 与 [CLI：Agent、MCP、Today 与自动化](/zh/docs/cli-automation)。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/prompt-shortcuts" title="Prompt 快捷指令">
+    创建带项目/机器/Agent 作用域和内嵌引用的可复用 `/命令` 提示词模板。
+  </Card>
+  <Card href="/zh/docs/mention" title="引用与提及（@ 与 $）">
+    在对话中精准引用文件、会话、Agent 角色、Issue、PR 与技能。
+  </Card>
+  <Card href="/zh/docs/keyboard-shortcuts" title="快捷键与命令面板">
+    掌握命令面板、会话切换与系统级全局快捷键。
+  </Card>
+  <Card href="/zh/docs/agent-roles" title="Agent 角色">
+    把常用的机器、模型、权限与指令固化成可用 /role 或 @role 调用的角色。
+  </Card>
+</Cards>

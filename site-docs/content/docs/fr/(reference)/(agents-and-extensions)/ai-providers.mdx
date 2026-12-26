@@ -1,0 +1,135 @@
+---
+title: Fournisseurs d'IA
+description: Configurez les 11 fournisseurs d'IA intégrés, les 3 préréglages compatibles Claude, les profils multi-comptes isolés, les runtimes de l'ACP Registry et les commandes ACP personnalisées sur chaque machine.
+---
+
+# Fournisseurs d'IA
+
+Ouvrez **Paramètres → Fournisseurs d'IA** et sélectionnez une machine pour configurer quels agents de code peuvent y tourner. Chaque configuration de fournisseur — ainsi que ses identifiants de connexion et ses variables d'environnement — reste exclusivement sur la machine qui l'exécute.
+
+<CliRuntimePreview locale="fr" />
+
+## Fournisseurs intégrés (11)
+
+Lody propose une prise en charge de premier plan pour 11 fournisseurs intégrés répartis selon deux modèles d'exécution :
+
+| Fournisseur | Gestion du runtime | Remarques |
+| --- | --- | --- |
+| **Codex** | Géré par Lody | Téléchargé et mis à jour automatiquement par Lody ; prend en charge les profils multi-comptes isolés |
+| **Claude Code** | Géré par Lody | Téléchargé et mis à jour automatiquement par Lody ; prend en charge les profils multi-comptes isolés |
+| **Antigravity** | Géré par Lody | Téléchargé et mis à jour automatiquement par Lody ; connexion unique par défaut de la machine |
+| **Grok** | Géré par Lody | Téléchargé et mis à jour automatiquement par Lody ; prend en charge les profils multi-comptes isolés |
+| **Pi** | Géré par Lody | Téléchargé et mis à jour automatiquement par Lody |
+| **Kimi Code** | Géré par Lody | Téléchargé et mis à jour automatiquement par Lody ; connexion unique par défaut de la machine |
+| **Devin** | Géré par Lody | Téléchargé et mis à jour automatiquement par Lody |
+| **DeepSeek Harness** | Embarqué / local (`lody dsh`) | S'exécute via `lody dsh` ; gérez les plugins avec [`lody dsh plugin`](/fr/docs/cli-automation#lody-dsh) |
+| **Bub** | CLI locale (`bub acp`) | Utilise la CLI `bub` et le plugin ACP installés sur la machine hôte |
+| **Dimcode** | CLI locale (`dimcode acp`) | Utilise le binaire `dimcode` installé sur la machine hôte |
+| **MiniMax Code** | CLI locale (`mcode`) | Utilise la CLI `mcode` installée par l'utilisateur derrière le proxy de compatibilité Lody ; prend en charge les profils isolés |
+
+### Mettre à jour les runtimes gérés par Lody
+
+Pour les 7 fournisseurs gérés par Lody, **Paramètres → Fournisseurs d'IA** affiche la version installée à côté de chaque entrée :
+
+- Cliquez sur **Télécharger** pour une première installation, **Mettre à jour vers** lorsqu'une nouvelle version prise en charge est disponible, ou **Réessayer le téléchargement** après une erreur réseau.
+- Plusieurs configurations utilisant le même runtime géré sur une même machine partagent un unique téléchargement vérifié.
+- Les sessions déjà en cours conservent leur version de runtime courante ; le lancement suivant bascule automatiquement sur la version mise à jour.
+- Si vous configurez un chemin d'exécutable personnalisé, vous restez responsable de la mise à jour de ce binaire.
+
+## Préréglages intégrés via Claude Code
+
+Lody inclut 3 préréglages en un clic qui exécutent des points de terminaison tiers compatibles Anthropic à travers le runtime géré Claude Code sans composer de variables d'environnement à la main :
+
+| Préréglage | Point de terminaison / Format de clé |
+| --- | --- |
+| **GLM via Claude Code** | Se connecte à `bigmodel.cn` ou `z.ai` avec votre clé API Zhipu / Z.AI |
+| **MiMo via Claude Code** | Prend en charge les clés Pay-as-you-go (`sk-…`) et Token Plan (`tp-…`) |
+| **MiniMax via Claude Code** | Se connecte directement au point de terminaison compatible Anthropic de MiniMax |
+
+Choisissez un préréglage lors de l'ajout d'un fournisseur dans **Paramètres → Fournisseurs d'IA**, collez votre clé API et cliquez sur **Tester** pour vérifier la découverte des modèles.
+
+## Profils multi-comptes isolés
+
+Lorsque vous maintenez des comptes professionnels et personnels séparés — ou combinez abonnements OAuth et clés API — Lody vous permet de créer des profils isolés sur une même machine afin que les identifiants et l'état du runtime n'entrent jamais en collision :
+
+- **Codex** : choisissez **Par défaut de la machine**, un profil OAuth **ChatGPT** isolé ou un profil **API personnalisée** isolé.
+- **Claude Code**, **Grok** et **MiniMax Code** : prennent en charge plusieurs profils d'identifiants isolés sur la même machine.
+- **Ressources hôte partagées** (facultatif) : choisissez de réutiliser les instructions ou skills au niveau de l'hôte tout en gardant les identifiants de connexion isolés.
+- **Connexion par lien copié** : copiez l'URL OAuth au lieu d'ouvrir votre navigateur par défaut afin de finaliser la connexion dans un autre profil navigateur ou un onglet conteneur.
+
+<Callout type="info" title="Pourquoi Antigravity et Kimi Code utilisent uniquement la connexion par défaut de la machine">
+Antigravity et Kimi Code restreignent l'isolation multi-comptes dans les conditions d'utilisation de leurs éditeurs. Lody utilise donc volontairement la connexion unique par défaut de la machine pour ces deux fournisseurs.
+</Callout>
+
+## Variables d'environnement, Test et Actualisation
+
+<SettingsSpotlightPreview locale="fr" target="ai-providers" />
+
+- **Variables d'environnement personnalisées :** ajoutez des paires clé-valeur (telles que des URL de base personnalisées, des clés API ou des options d'adaptateur comme `CODEX_ACP_PROMPT_SUGGESTIONS=false`) dans toute configuration de fournisseur. Les valeurs enregistrées sont en **écriture seule** et restent sur la machine propriétaire — Lody ne réaffiche jamais un secret enregistré, même si vous pouvez le remplacer ou le supprimer à tout moment.
+- **Tester :** lance le fournisseur sur la machine cible et vérifie que Lody parvient à négocier les capacités, modes et modèles avant l'enregistrement.
+- **Actualiser :** réinterroge les modèles disponibles, modes de runtime et métadonnées des runtimes gérés après une mise à jour CLI ou un changement d'identifiants. Depuis le terminal, exécutez `lody agent-config refresh-capabilities <idOrName>` sur la machine propriétaire.
+
+## ACP Registry
+
+Lody lit l'[ACP Registry](https://agentclientprotocol.com/get-started/registry) officiel (actuellement **39 agents visibles**) afin de vous permettre d'ajouter des agents ACP communautaires ou éditeurs directement depuis **Paramètres → Fournisseurs d'IA → Ajouter**.
+
+Au lancement d'un agent du registre, Lody résout l'exécutable dans un ordre déterministe :
+
+```text
+local > npx > uvx > binary
+```
+
+Vérifiez que la machine cible dispose des identifiants de connexion requis et des prérequis de runtime (comme Node.js pour `npx` ou `uv` pour `uvx`) documentés par cet agent.
+
+## Agents ACP personnalisés
+
+Si votre agent de code parle ACP sur `stdio` mais n'est pas publié dans le registre :
+
+<Steps>
+<Step>
+
+Ouvrez **Paramètres → Fournisseurs d'IA**, sélectionnez votre machine, cliquez sur **Ajouter** et choisissez **Commande personnalisée**.
+
+</Step>
+<Step>
+
+Saisissez un nom et définissez **Commande de lancement** avec l'exécutable direct et ses arguments, par exemple :
+
+```bash
+npx -y my-acp-agent --stdio
+```
+
+</Step>
+<Step>
+
+Ajoutez les jetons ou options nécessaires sous **Variables d'environnement**, cliquez sur **Tester** pour vérifier la découverte des capacités, puis enregistrez.
+
+</Step>
+</Steps>
+
+<Callout type="warn" title="Aucune évaluation shell dans les commandes de lancement">
+Lody découpe **Commande de lancement** en un binaire et une liste d'arguments puis le lance directement. Les arguments entre guillemets contenant des espaces sont pris en charge, mais la syntaxe shell — pipes (`|`), redirections (`>`), jokers glob (`*`) et expansion `$VAR` — n'est **pas** évaluée. Transmettez vos secrets et variables via la section **Variables d'environnement** du fournisseur.
+</Callout>
+
+## Partage en équipe et frontière des secrets
+
+- **Configurations propres à la machine :** seul le propriétaire de la machine peut ajouter, modifier, connecter ou supprimer des fournisseurs sur cette machine, qui doit être en ligne et exécuter une version récente de Lody.
+- **Partage avec les coéquipiers :** lorsque vous partagez une machine avec votre espace de travail, vos coéquipiers peuvent sélectionner ses fournisseurs configurés pour démarrer des sessions — ils voient le nom du fournisseur, son type, les modèles disponibles et les réglages par défaut.
+- **Les secrets restent locaux :** les clés API, jetons OAuth et variables d'environnement personnalisées ne quittent jamais la machine qui exécute l'agent.
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/acp-feature-support" title="Matrice de prise en charge ACP">
+    Comparez les capacités ACP standard et les extensions Lody entre fournisseurs intégrés.
+  </Card>
+  <Card href="/fr/docs/agent-roles" title="Rôles d'agent">
+    Enregistrez des préréglages réutilisables machine + fournisseur + modèle + permissions pour les mentions `@role`.
+  </Card>
+  <Card href="/fr/docs/magpie" title="Connecter Magpie">
+    Importez des points de terminaison de passerelle locale Magpie dans plusieurs fournisseurs d'un coup.
+  </Card>
+  <Card href="/fr/docs/mcp" title="Serveurs MCP">
+    Connectez des intégrations MCP officielles en un clic ou des serveurs stdio / Streamable HTTP personnalisés.
+  </Card>
+</Cards>

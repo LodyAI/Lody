@@ -12,6 +12,7 @@ import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { sessionMetaAtomFamily, sessionMetaCacheSettledAtomFamily } from '@/atoms/doc-meta';
 import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
+import { StaticWorkingMark } from '@/ui/working-status-mark';
 import { useTodayEditor } from './editor/today-editor-context';
 import { TodayMobileContext, todayOutline } from './outline.stylex';
 import {
@@ -247,6 +248,7 @@ export function todayStatusLabel(
 
 function StatusGlyph(props: { status: TodaySessionState }) {
   const { status } = props;
+  if (status === 'running') return <StaticWorkingMark />;
   const style = stylex.props(styles.mark, status === 'done' && styles.markDone);
   // Waiting for you: the sidebar's hand, at the family's size and stroke.
   if (status === 'waiting') return <Hand size={12} strokeWidth={1.75} aria-hidden {...style} />;
@@ -272,14 +274,8 @@ const STROKE = {
   strokeLinecap: 'round',
   strokeLinejoin: 'round',
 } as const;
-const STATUS_SHAPES: Record<Exclude<TodaySessionState, 'waiting'>, React.ReactNode> = {
+const STATUS_SHAPES: Record<Exclude<TodaySessionState, 'waiting' | 'running'>, React.ReactNode> = {
   idle: <circle {...RING} strokeDasharray="2.2 1.8" />,
-  running: (
-    <>
-      <circle {...RING} />
-      <path d="M6 2.5 A3.5 3.5 0 0 1 6 9.5 Z" fill="currentColor" />
-    </>
-  ),
   // A ring like every other state, with a dot inside: a bare dot beside the
   // bullet of a line that starts with the mention read as a second bullet.
   unread: (

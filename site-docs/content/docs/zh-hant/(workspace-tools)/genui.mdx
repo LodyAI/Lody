@@ -1,0 +1,63 @@
+---
+title: GenUI 與對話視覺化
+description: 讓 Agent 在對話中直接輸出可互動的試算面板、架構圖示、對比看板與檢查清單——無需學習任何語法，用自然語言即可使用。
+---
+
+# GenUI 與對話視覺化
+
+GenUI 讓 Agent 在對話中直接回覆可互動面板、圖表、流程圖和檢查清單，自動適配淺色與深色主題。
+
+<GenUiPreview locale="zh-hant" />
+
+## 怎麼使用 GenUI
+
+Agent 透過內建的 **`genui`** Skill 自動產生視覺化結果：
+
+1. **描述你想要的檢視方式：** 要求製作估算器、方案對比、架構梳理或發布看板。
+2. **需要時用 `$genui` 指定：** 若 Agent 回覆了純文字，在提示詞輸入 `$` 選擇 **`$genui`**。
+3. **直接在回覆中互動：** 拖動滑桿、切換分頁、即時查看變化。操作按鈕可複製指令、開啟檔案、跳轉 [Today](/zh-hant/docs/today-notes)，或把配置填入輸入框。
+
+<Callout type="info" title="平台支援與安全性">
+GenUI 在 Lody 的安全沙箱中渲染（不執行任意原始 HTML 或腳本），已支援**桌面端**、**Web 端**以及**原生 iOS 與 Android 應用程式**（在行動端由原生 UIKit/SwiftUI 與 Jetpack Compose 控制項直接渲染）。
+</Callout>
+
+## 適用場景
+
+| 場景 | 範例提示詞 |
+| --- | --- |
+| **容量與成本試算** | 「幫我做一個快取叢集的容量與月成本估算器——分片數、副本、記憶體規格。」 |
+| **架構與流程梳理** | 「梳理請求從 API 閘道到背景佇列的流轉與重試邏輯。」 |
+| **發布就緒** | 「彙整目前分支：測試、延遲變化與灰度步驟。」 |
+| **方案對比** | 「視覺化比較 Redis Streams 與 SQS 的差異。」 |
+| **檢查清單** | 「把安全排查整理成帶嚴重程度標記和檔案連結的清單。」 |
+
+## 範例提示詞
+
+```text
+$genui 幫我做一個快取叢集的容量與月成本估算器——
+分片數、副本開關、記憶體規格。
+```
+
+```text
+$genui 梳理 Webhook 從 API 閘道到背景 Worker 的流程，
+展示重試和死信路徑，附上開啟核心檔案的按鈕。
+```
+
+```text
+$genui 目前分支發布就緒看板：測試通過率、
+延遲前後對比、灰度階段、待確認風險。
+```
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/skills" title="Skills（$）">
+    了解內建 `$genui` 與專案自訂 Skill 如何在各 Agent 中統一呼叫。
+  </Card>
+  <Card href="/zh-hant/docs/preview" title="Browser 與模擬器預覽">
+    在對話旁即時預覽 Web 開發伺服器以及 iOS / Android 模擬器。
+  </Card>
+  <Card href="/zh-hant/docs/file-attachments" title="檔案與圖片附件">
+    上傳截圖給 Agent，或接收 Agent 回傳的截圖與產生檔案。
+  </Card>
+</Cards>

@@ -2,11 +2,9 @@ import { createStore, createStaticStore, type MutableStore } from '@lody/platfor
 import { useStoreValue } from '@lody/platform/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
-import { useTranslation } from 'react-i18next';
 import {
   getEffectiveDefaultMcpIds,
   getProjectMcpKey,
-  type AgentConfigMeta,
   type MachineId,
   type McpServerId,
   type ProjectRef,
@@ -99,17 +97,16 @@ function recoveryStore(runtime: WorkspaceRuntime) {
 export function useSessionMcpSelection(
   persistedIds: readonly McpServerId[] | undefined,
   options: {
-    agent?: Pick<AgentConfigMeta, 'cliType' | 'agentType'>;
     existingSession?: boolean;
     disabled?: boolean;
     /** The draft/session the composer edits; a different one starts clean. */
     scopeKey?: string;
     defaultsTarget?: SessionMcpDefaultsTarget;
+    /** Bot-level default MCP servers; ignored if the target project explicitly disables MCP (`[]`). */
+    botDefaultMcpIds?: readonly McpServerId[];
   } = {}
 ): SessionMcpSelection {
-  const { agent, existingSession, disabled, scopeKey, defaultsTarget } = options;
-  const { t } = useTranslation();
-  const isAntigravity = agent?.cliType === 'builtin' && agent.agentType === 'antigravity';
+  const { existingSession, disabled, scopeKey, defaultsTarget, botDefaultMcpIds } = options;
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const { openSettings } = useOpenSettings();
   const recoveryGeneration = useRef(0);
@@ -136,12 +133,14 @@ export function useSessionMcpSelection(
   const machinePreference =
     machineDefault.status === 'ready' ? machineDefault.preference : undefined;
   const persistedKey = persistedIds ? `ids:${persistedIds.join('\0')}` : 'none';
+  const botDefaultKey = botDefaultMcpIds?.length ? `bot:${botDefaultMcpIds.join('\0')}` : 'none';
   const scope = [
     runtime?.workspaceId ?? '',
     scopeKey ?? '',
     projectKey ?? '',
     targetMachineId ?? '',
     persistedKey,
+    botDefaultKey,
   ].join('\u0001');
   const [override, setOverride] = useState<{ scope: string; ids: McpServerId[] }>();
   const scopedOverride = override?.scope === scope ? override.ids : undefined;
@@ -152,13 +151,22 @@ export function useSessionMcpSelection(
   // Memoized so a caller with no persisted ids (a fresh draft/landing composer)
   // gets an identity-stable selection; a fresh array here would invalidate
   // every send-payload/menu memo built on `selectedIds` each render.
-  const defaultSelectedIds = useMemo(
-    () =>
-      inheritDefaults
-        ? getEffectiveDefaultMcpIds(servers, { project: preference, machine: machinePreference })
-        : NO_IDS,
-    [inheritDefaults, machinePreference, preference, servers]
-  );
+  const projectExplicitlyDisabledMcp = preference !== undefined && preference.ids.length === 0;
+  const defaultSelectedIds = useMemo(() => {
+    if (botDefaultMcpIds && botDefaultMcpIds.length > 0 && !projectExplicitlyDisabledMcp) {
+      return [...botDefaultMcpIds];
+    }
+    return inheritDefaults
+      ? getEffectiveDefaultMcpIds(servers, { project: preference, machine: machinePreference })
+      : NO_IDS;
+  }, [
+    botDefaultMcpIds,
+    inheritDefaults,
+    machinePreference,
+    preference,
+    projectExplicitlyDisabledMcp,
+    servers,
+  ]);
   const baseline = resumeDefaults ? undefined : persistedIds;
   const baseSelection = scopedOverride ?? baseline ?? defaultSelectedIds;
   const selectedIds = useMemo(() => {
@@ -202,21 +210,6 @@ export function useSessionMcpSelection(
      is a per-turn attachment-shaped choice, not a run knob. */
   const menu = useMemo<AttachmentAddMenuMcp | undefined>(() => {
     if (!servers.length) return;
-    // A large combined catalog can hide Lody tools in Antigravity. Only an explicit
-    // choice clears the workspace list. The CLI mounts built-in Lody independently.
-    const disableAll = isAntigravity
-      ? {
-          active: selectedIds.length === 0,
-          label: t('session.mcp.noWorkspace', 'No workspace MCP servers'),
-          hint: selectedIds.length
-            ? t(
-                'session.mcp.antigravityHint',
-                'Missing Lody tools in Antigravity? Try this option to keep Lody enabled without workspace servers.'
-              )
-            : undefined,
-          onSelect: () => setSelectedIds([]),
-        }
-      : undefined;
     return {
       servers,
       selectedIds,
@@ -225,8 +218,6 @@ export function useSessionMcpSelection(
       disabled: disabled ?? false,
       onManageMcp: () => openMcpSettings(),
       onOpenServer: openMcpSettings,
-      disableAll,
-      menuLabel: disableAll?.active ? disableAll.label : undefined,
       ...(target
         ? {
             target: {
@@ -240,12 +231,10 @@ export function useSessionMcpSelection(
     target,
     disabled,
     existingSession,
-    isAntigravity,
     openMcpSettings,
     selectedIds,
     servers,
     setSelectedIds,
-    t,
   ]);
 
   const retryDefaults = useCallback(() => {

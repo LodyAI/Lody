@@ -1,0 +1,116 @@
+---
+title: Codex・Claude Code からの移行
+description: 既存の Codex や Claude Code のサブスクリプションと CLI の習慣をそのまま活かしながら、ローカル履歴の取り込み、独立した並列 Worktree、ビジュアル差分レビュー、マルチデバイス操作を手に入れられます。
+---
+
+# Codex・Claude Code からの移行
+
+<Callout type="info" title="要点">
+既存の Codex / Claude Code サブスクリプション、API キー、MCP サーバー、スキル、リポジトリファイルはすべてそのまま使えます。Lody はお使いのマシン上でそれらのランタイムをそのまま実行し、デスクトップ・ブラウザー・スマートフォンから操作・レビューできる独立 Worktree ワークスペースを提供します。
+</Callout>
+
+## 変わらないもの
+
+- **サブスクリプションと API キー：** ご自身の Claude や OpenAI アカウント（またはカスタムエンドポイント）でお使いのマシンから直接サインインします。プロキシによる上乗せ料金はありません。
+- **ローカル実行：** コードはお使いのコンピューターやサーバーに留まり、エージェントはローカルの Lody デーモン経由で動作します。
+- **ターミナルのワークフロー：** これまで通りターミナルで `claude` や `codex` をいつでも使えます。任意のリポジトリで `lody app .` を実行すると、そのディレクトリを Lody デスクトップで直接開け、既存の CLI チャット履歴も Lody に取り込めます。
+- **リポジトリの指示ファイルとスキル：** `CLAUDE.md`、`AGENTS.md`、ローカルのスキルフォルダー（`.agents/skills`、`.claude/skills`、`.codex/skills`）もそのまま自動で機能します。
+
+## メンタルモデルの対応表
+
+| 現在の CLI での操作 | Lody での仕組み |
+| --- | --- |
+| ターミナルタブを開いて `claude` / `codex` を実行する | [セッション](/ja/docs/session)を開始する（またはターミナルから `lody app .` を実行） |
+| 同じリポジトリで 2〜3 個のターミナルを開き、ファイル競合を気にする | GitHub と GitLab のセッションには独立した [Worktree](/ja/docs/worktrees) とブランチが自動で割り当てられる。ローカルプロジェクトでは **Worktree** を選択する |
+| ターミナル出力を遡って変更点を探す | ラウンドごとに整理された[差分と行コメント](/ja/docs/diff-viewer)を確認する |
+| ターミナルログやスクリーンショットをチームメンバーに貼り付ける | [ライブセッションを引き継ぎ](/ja/docs/session-handoff)、相手が同じスレッドと Worktree で続行する |
+| `/model` を入力したり、プロジェクトごとのフラグを覚えたりする | [`/` スラッシュコマンドハブ](/ja/docs/slash-commands)を開くか、プリセットを [Agent Roles](/ja/docs/agent-roles) に保存する |
+| 長時間の実行や権限確認のためにデスクの前で待つ | [iOS / Android](/ja/docs/mobile) から権限承認、差分確認、ターンへのステア（割り込み指示）を行う |
+
+## Lody で加わるビジュアル体験
+
+生のターミナル出力を追い続ける代わりに、ラウンドが完了するたびにインタラクティブな変更ファイル一覧と差分レビュー画面が表示されます。
+
+<ConversationDiffPreview locale="ja" />
+
+## 6 ステップの移行チェックリスト
+
+<Steps>
+<Step>
+
+### 1. Lody デスクトップ（または開発サーバー用 CLI）をインストールする
+
+[クイックスタート](/ja/docs/quickstart)に沿ってセットアップします。デスクトップアプリはローカルデーモンを自動で同梱・起動します。
+
+</Step>
+<Step>
+
+### 2. AI Providers で Claude Code と Codex を接続する
+
+**Settings → AI Providers** を開き、**Claude Code** や **Codex**（どちらも Lody が自動管理・更新）を追加してサインインし、**Test** をクリックします。分離された複数アカウントのプロファイルも構成できます。詳しくは [AI Providers](/ja/docs/ai-providers) をご覧ください。
+
+</Step>
+<Step>
+
+### 3. プロジェクトを追加し、既存の CLI 履歴を同期する
+
+リポジトリ内で `lody app .` を実行する（または **Settings → Projects** から追加する）と、マシン上にある既存の Codex や Claude Code のローカルセッション履歴を Lody に取り込めるため、進行中のスレッドを失わずに済みます。詳しくは[ローカルプロジェクト](/ja/docs/local-project#既存のエージェント履歴を同期する)をご覧ください。
+
+具体的な手順は [Claude Code・Codex・Antigravity を切り替える方法](/ja/blog/guides/switch-claude-code-codex-antigravity/) を参照してください。
+
+</Step>
+<Step>
+
+### 4. ラウンド単位のレビューで実タスクを 1 つ完了する
+
+[最初のセッション](/ja/docs/first-session)に沿って、ライブの **Steer**、ラウンド差分、行コメント、`/` スラッシュコマンドハブを体験します。
+
+</Step>
+<Step>
+
+### 5. GitHub または GitLab を連携して並列 Worktree を使う
+
+[GitHub](/ja/docs/github) または [GitLab](/ja/docs/gitlab) を連携すると、新しいセッションごとに独立した Worktree が自動作成され、CI 追跡や [Auto Delivery](/ja/docs/automations) が利用できるようになります。
+
+</Step>
+<Step>
+
+### 6. よく使う構成を Agent Roles として保存する
+
+繰り返し使う組み合わせ（例：Opus Reviewer、Fast Codex Fixer）を再利用可能な [Agent Roles](/ja/docs/agent-roles) として保存しておけば、`@role` でいつでも呼び出せます。
+
+</Step>
+</Steps>
+
+## 通常のターミナル CLI の方が向いているケース
+
+- ちょっとした 1 行のシェル問い合わせや、Unix スクリプトでの標準入出力パイプ処理（`cat err.log | claude -p ...`）。
+- バックグラウンドデーモンをインストールしたくない最小構成の SSH 環境。
+
+## よくある質問
+
+### Lody は Claude Code や Codex の機能を制限したりラップしたりしますか？
+
+いいえ。Lody は Claude Code と Codex の両方に対してファーストクラスの ACP アダプターを維持しており、ライブステア、`AskUserQuestion`、Fast / Ultrafast モード、バックグラウンドタスク、Goals、コンテキスト圧縮をフルサポートしています。詳しくは[高度なセッション機能](/ja/docs/claude-codex-capabilities)および [ACP 機能サポート](/ja/docs/acp-feature-support)をご覧ください。
+
+### 同じワークスペース内で Claude Code、Codex、その他のエージェントを併用できますか？
+
+はい。Claude Code、Codex、Antigravity、Kimi Code、Pi、DeepSeek Harness、または任意の ACP Registry ランタイムを並べて実行でき、さらにセッションの途中でコンテキストを自動引き継ぎしながらエージェントを切り替えることもできます。
+
+### Lody を入れると既存の `claude` や `codex` CLI 環境が壊れませんか？
+
+壊れません。Lody は独自の分離されたランタイムと Worktree を `~/.lody/` 配下で管理するため、グローバルのターミナルバイナリや既存の Git チェックアウトを変更することはありません。
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/quickstart" title="クイックスタート">
+    3 分で Lody をインストールし、最初のプロバイダーを接続します。
+  </Card>
+  <Card href="/ja/docs/ai-providers" title="AI Providers">
+    組み込みプロバイダー、マルチアカウントプロファイル、Custom ACP コマンドを管理します。
+  </Card>
+  <Card href="/ja/docs/acp-feature-support" title="ACP 機能サポート一覧">
+    すべての組み込みプロバイダーの対応機能を一覧で比較します。
+  </Card>
+</Cards>

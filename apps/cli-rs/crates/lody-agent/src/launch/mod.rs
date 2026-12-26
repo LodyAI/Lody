@@ -107,12 +107,44 @@ fn resolve_data_dir(req: &LaunchRequest<'_>, home_dir: Option<&Path>) -> PathBuf
     }
 }
 
-/// Resolves a bundled JS ACP adapter strictly from explicit env/dist overrides
-/// or executable-relative layout. Never searches `std::env::current_dir()`.
-pub(crate) fn find_js_adapter_entry(
+fn exe_relative_dist_dirs(exe: &Path, include_dist_dev: bool) -> Vec<PathBuf> {
+    let Some(dir) = exe.parent() else {
+        return Vec::new();
+    };
+    let mut dirs = vec![dir.to_path_buf(), dir.join("dist")];
+    if let Some(p1) = dir.parent() {
+        dirs.push(p1.to_path_buf());
+        dirs.push(p1.join("dist"));
+    }
+    let push_cli_dirs = |dirs: &mut Vec<PathBuf>, base: &Path| {
+        dirs.push(base.join("cli").join("dist"));
+        if include_dist_dev {
+            dirs.push(base.join("cli").join("dist-dev"));
+        }
+    };
+    // The resolved script is executed with Node, so installed binaries must not
+    // probe arbitrary higher ancestors (e.g. C:\cli\dist or ~/cli/dist). Keep the
+    // two generic levels from main, and only walk deeper when anchored inside a
+    // `cli-rs` source checkout (covering nested CARGO_TARGET_DIR, target-triple,
+    // and deps/ test layouts).
+    for ancestor in dir.ancestors().skip(2).take(2) {
+        push_cli_dirs(&mut dirs, ancestor);
+    }
+    if let Some(apps_dir) = dir
+        .ancestors()
+        .find(|a| a.file_name().is_some_and(|name| name == "cli-rs"))
+        .and_then(Path::parent)
+    {
+        push_cli_dirs(&mut dirs, apps_dir);
+    }
+    dirs
+}
+
+fn find_js_adapter_entry_with_exe(
     adapter_file: &str,
     bundled_dist_dir: Option<&Path>,
     base_env: &BTreeMap<String, String>,
+    exe: Option<&Path>,
 ) -> Result<PathBuf, AcpFailure> {
     let mut candidates = Vec::new();
     if let Some(dist) = bundled_dist_dir {
@@ -127,22 +159,9 @@ pub(crate) fn find_js_adapter_entry(
             candidates.push(Path::new(dir).join(adapter_file));
         }
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join(adapter_file));
-        candidates.push(dir.join("dist").join(adapter_file));
-        if let Some(p1) = dir.parent() {
-            candidates.push(p1.join(adapter_file));
-            candidates.push(p1.join("dist").join(adapter_file));
-            if let Some(p2) = p1.parent() {
-                candidates.push(p2.join("cli").join("dist").join(adapter_file));
-                candidates.push(p2.join("cli").join("dist-dev").join(adapter_file));
-                if let Some(p3) = p2.parent() {
-                    candidates.push(p3.join("cli").join("dist").join(adapter_file));
-                    candidates.push(p3.join("cli").join("dist-dev").join(adapter_file));
-                }
-            }
+    if let Some(exe) = exe {
+        for dir in exe_relative_dist_dirs(exe, true) {
+            candidates.push(dir.join(adapter_file));
         }
     }
     candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
@@ -152,9 +171,25 @@ pub(crate) fn find_js_adapter_entry(
     })
 }
 
-pub(crate) fn find_sorbet_stdio_entry(
+/// Resolves a bundled JS ACP adapter strictly from explicit env/dist overrides
+/// or executable-relative layout. Never searches `std::env::current_dir()`.
+pub(crate) fn find_js_adapter_entry(
+    adapter_file: &str,
     bundled_dist_dir: Option<&Path>,
     base_env: &BTreeMap<String, String>,
+) -> Result<PathBuf, AcpFailure> {
+    find_js_adapter_entry_with_exe(
+        adapter_file,
+        bundled_dist_dir,
+        base_env,
+        std::env::current_exe().ok().as_deref(),
+    )
+}
+
+fn find_sorbet_stdio_entry_with_exe(
+    bundled_dist_dir: Option<&Path>,
+    base_env: &BTreeMap<String, String>,
+    exe: Option<&Path>,
 ) -> Result<PathBuf, AcpFailure> {
     if let Some(explicit) = base_env
         .get("LODY_SORBET_STDIO_ENTRY")
@@ -179,21 +214,8 @@ pub(crate) fn find_sorbet_stdio_entry(
             dirs.push(PathBuf::from(dir));
         }
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        dirs.push(dir.to_path_buf());
-        dirs.push(dir.join("dist"));
-        if let Some(p1) = dir.parent() {
-            dirs.push(p1.to_path_buf());
-            dirs.push(p1.join("dist"));
-            if let Some(p2) = p1.parent() {
-                dirs.push(p2.join("cli").join("dist"));
-                if let Some(p3) = p2.parent() {
-                    dirs.push(p3.join("cli").join("dist"));
-                }
-            }
-        }
+    if let Some(exe) = exe {
+        dirs.extend(exe_relative_dist_dirs(exe, false));
     }
     for dir in dirs {
         for rel in [
@@ -211,6 +233,17 @@ pub(crate) fn find_sorbet_stdio_entry(
     Err(AcpFailure::RuntimeMissing(MissingRuntime::BundledAdapter {
         file: "@sorbetai/acp/stdio-cli.js".to_string(),
     }))
+}
+
+pub(crate) fn find_sorbet_stdio_entry(
+    bundled_dist_dir: Option<&Path>,
+    base_env: &BTreeMap<String, String>,
+) -> Result<PathBuf, AcpFailure> {
+    find_sorbet_stdio_entry_with_exe(
+        bundled_dist_dir,
+        base_env,
+        std::env::current_exe().ok().as_deref(),
+    )
 }
 
 fn effective_magpie_gateway(req: &LaunchRequest<'_>) -> Option<String> {
@@ -373,6 +406,12 @@ pub fn resolve(req: &LaunchRequest<'_>) -> Result<ResolvedLaunch, AcpFailure> {
     } else {
         None
     };
+    let cached_login_shell_env = req
+        .login_shell_env
+        .is_none()
+        .then(crate::login_shell_env::get_cached_login_shell_env)
+        .flatten();
+    let effective_login_shell_env = req.login_shell_env.or(cached_login_shell_env.as_ref());
     let mut env = env_pipeline::apply_env_pipeline(&env_pipeline::EnvPipelineInput {
         cli_type: &req.config.cli_type,
         agent_type: &req.config.agent_type,
@@ -381,7 +420,7 @@ pub fn resolve(req: &LaunchRequest<'_>) -> Result<ResolvedLaunch, AcpFailure> {
         data_dir: &data_dir,
         host_env: req.base_env,
         user_explicit_env: &req.config.env,
-        login_shell_env: req.login_shell_env,
+        login_shell_env: effective_login_shell_env,
         launch_env: &launch_env,
         gh_shim_session_bin_root: req.gh_shim_session_bin_root,
         dsh_node_resolver: req.dsh_node_resolver,
@@ -701,7 +740,7 @@ mod tests {
                     assert!(resolved.source_version.contains("@sorbetai/acp@"));
                     assert_eq!(
                         resolved.source_version,
-                        "builtin-sorbet:@sorbetai/acp@0.1.0-alpha.48+auth-discovery:1"
+                        "builtin-sorbet:@sorbetai/acp@0.1.0-alpha.53+auth-discovery:1"
                     );
                 }
                 _ => {}
@@ -1210,6 +1249,7 @@ mod tests {
                         AcpFailure::ProcessSpawn {
                             command: "npx".to_string(),
                             detail: "EAI_AGAIN registry unavailable".to_string(),
+                            os_errno: None,
                         },
                         "npm ERR! network EAI_AGAIN".to_string(),
                     ))
@@ -1503,5 +1543,130 @@ mod tests {
                 expected_node.parent()
             );
         }
+    }
+
+    #[test]
+    fn find_js_adapter_entry_resolves_nested_cargo_target_dir_and_env_overrides() {
+        let temp = tempfile::tempdir().unwrap();
+        let apps = temp.path().join("apps");
+        let dist = apps.join("cli/dist");
+        let dist_dev = apps.join("cli/dist-dev");
+        let override_dir = temp.path().join("override-dist");
+        let nested_exe = apps.join("cli-rs/target/e2ee-local/debug/lody");
+        let triple_exe = apps.join("cli-rs/target/e2ee-local/aarch64-apple-darwin/debug/lody");
+
+        fs::create_dir_all(&dist_dev).unwrap();
+        fs::create_dir_all(&override_dir).unwrap();
+        fs::create_dir_all(nested_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(triple_exe.parent().unwrap()).unwrap();
+
+        let empty_env = BTreeMap::new();
+        let err = find_js_adapter_entry_with_exe(
+            "sorbet-control.js",
+            None,
+            &empty_env,
+            Some(&nested_exe),
+        )
+        .expect_err("missing adapter must return BundledAdapter");
+        assert_eq!(
+            err,
+            AcpFailure::RuntimeMissing(MissingRuntime::BundledAdapter {
+                file: "sorbet-control.js".to_string(),
+            })
+        );
+
+        let dev_entry = dist_dev.join("sorbet-control.js");
+        fs::write(&dev_entry, "// dev\n").unwrap();
+        assert_eq!(
+            find_js_adapter_entry_with_exe(
+                "sorbet-control.js",
+                None,
+                &empty_env,
+                Some(&nested_exe)
+            )
+            .unwrap(),
+            dev_entry
+        );
+
+        fs::create_dir_all(&dist).unwrap();
+        let dist_entry = dist.join("sorbet-control.js");
+        fs::write(&dist_entry, "// dist\n").unwrap();
+        assert_eq!(
+            find_js_adapter_entry_with_exe(
+                "sorbet-control.js",
+                None,
+                &empty_env,
+                Some(&nested_exe)
+            )
+            .unwrap(),
+            dist_entry
+        );
+        assert_eq!(
+            find_js_adapter_entry_with_exe(
+                "sorbet-control.js",
+                None,
+                &empty_env,
+                Some(&triple_exe)
+            )
+            .unwrap(),
+            dist_entry
+        );
+
+        let override_entry = override_dir.join("sorbet-control.js");
+        fs::write(&override_entry, "// override\n").unwrap();
+        let override_env = BTreeMap::from([(
+            "LODY_ACP_DIST_DIR".to_string(),
+            override_dir.to_string_lossy().into_owned(),
+        )]);
+        assert_eq!(
+            find_js_adapter_entry_with_exe(
+                "sorbet-control.js",
+                None,
+                &override_env,
+                Some(&nested_exe)
+            )
+            .unwrap(),
+            override_entry
+        );
+
+        let installed_root = tempfile::tempdir().unwrap();
+        let installed_exe = installed_root
+            .path()
+            .join("Program Files/Lody/resources/bin/lody");
+        let planted_dist = installed_root.path().join("cli/dist");
+        fs::create_dir_all(installed_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(&planted_dist).unwrap();
+        fs::write(planted_dist.join("sorbet-control.js"), "// planted\n").unwrap();
+        let err = find_js_adapter_entry_with_exe(
+            "sorbet-control.js",
+            None,
+            &empty_env,
+            Some(&installed_exe),
+        )
+        .expect_err("installed binary must not probe arbitrary ancestor cli/dist");
+        assert_eq!(
+            err,
+            AcpFailure::RuntimeMissing(MissingRuntime::BundledAdapter {
+                file: "sorbet-control.js".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn find_sorbet_stdio_entry_resolves_nested_cargo_target_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let apps = temp.path().join("apps");
+        let stdio_dir = apps.join("cli/dist/node_modules/@sorbetai/acp/dist");
+        let nested_exe = apps.join("cli-rs/target/e2ee-local/debug/lody");
+        fs::create_dir_all(&stdio_dir).unwrap();
+        fs::create_dir_all(nested_exe.parent().unwrap()).unwrap();
+        let stdio_entry = stdio_dir.join("stdio-cli.js");
+        fs::write(&stdio_entry, "// stdio\n").unwrap();
+
+        let empty_env = BTreeMap::new();
+        assert_eq!(
+            find_sorbet_stdio_entry_with_exe(None, &empty_env, Some(&nested_exe)).unwrap(),
+            stdio_entry
+        );
     }
 }

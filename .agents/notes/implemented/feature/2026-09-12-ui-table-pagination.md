@@ -179,7 +179,7 @@ would take is recorded rather than guessed at.
 
 **No `Table.Empty` part, and no loading state.** The empty row is a prop because
 only the table can count the columns; a *loading* table is the same row with
-different words, which is what `review-policy-setting.tsx` passes. A spinner
+different words. A spinner
 inside a table would be this package deciding what waiting looks like in a place
 `Spinner` already answers.
 

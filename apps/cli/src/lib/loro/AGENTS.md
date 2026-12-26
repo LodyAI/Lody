@@ -54,6 +54,9 @@ wrappers. Use it for observation in an isolated command manager, never to change
 a cached execution wrapper's policy. Read-only release must preserve status;
 see [observe scopes](../../commands/session-observe-runtime.ts).
 
+Lease legacy Meta peers through `cliMetaPeers` before transport attachment. Only
+confirmed Repo destruction may return a peer. Never copy the [pool](../../../../../.agents/docs/meta-peer-lease.md) with a workspace.
+
 ## Streams cursors are replica-bound
 
 Each identity shares SQLite. Meta/Flock use `createRepoStreamsPersistence`.
@@ -110,7 +113,7 @@ production. CLI owns registry/token Scopes; workspace token users share one kern
 
 ## Device resources use `machine-monitor.ts`
 
-Local renderer observer/snapshot state crosses protocol-v6 `machine-monitor` frames
+Local renderer observer/snapshot state crosses protocol-v7 `machine-monitor` frames
 and MUST sample without a cloud transport. Cloud observers/snapshots attach only after
 the authorized remote bridge attaches, and detach on offline/revocation. Sampling is
 observer-lease driven; never start OS probes permanently or persist snapshots.

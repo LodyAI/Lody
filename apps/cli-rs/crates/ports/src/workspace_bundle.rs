@@ -87,6 +87,31 @@ pub trait WorkspaceBundlePort: Send + Sync {
         self.export_bundle(workspace_id, out_path)
     }
 
+    /// Exports a workspace bundle to `out_path`, optionally skipping pre-export room sync (`offline`).
+    fn export_bundle_with_options(
+        &self,
+        workspace_id: &WorkspaceId,
+        out_path: &Path,
+        actor_user_id: &str,
+        _offline: bool,
+    ) -> PortResult<WorkspaceBundleExportSummary> {
+        self.export_bundle_with_actor(workspace_id, out_path, actor_user_id)
+    }
+
+    /// Authorizes `actor_user_id` for a workspace bundle operation.
+    ///
+    /// Returns `Ok(true)` when an encrypted workspace's verified ledger authorizes the caller as
+    /// owner/admin, `Ok(false)` for plaintext workspaces (caller checks `workspace-catalog.json`),
+    /// and `Err(Forbidden)` when encrypted/unknown state denies or cannot verify the caller's role.
+    fn verify_bundle_role(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _actor_user_id: &str,
+        _operation: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
     /// Imports (or dry-run plans) a workspace bundle from `file_path` using the default local actor.
     fn import_bundle(
         &self,
@@ -340,7 +365,18 @@ pub fn classify_bundle_room(room_id: &str, workspace_id: &str) -> BundleRoomClas
     if let Some(rest) = room_id.strip_prefix(workspace_id)
         && let Some(suffix) = rest.strip_prefix(':')
     {
-        if suffix.starts_with("fi:") || suffix.starts_with("fis:") || suffix == "dn" {
+        if suffix.starts_with("fi:")
+            || suffix.starts_with("fis:")
+            || suffix == "dn"
+            || suffix == "br"
+            || suffix == "ba"
+            || suffix.strip_prefix("bot:").is_some_and(|key| {
+                !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+        {
             return BundleRoomClass::Excluded;
         }
         if let Some(machine) = suffix.strip_prefix("mf:")

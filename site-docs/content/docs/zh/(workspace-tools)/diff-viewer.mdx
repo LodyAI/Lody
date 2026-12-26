@@ -1,0 +1,87 @@
+---
+title: 代码差异与行级评论
+description: 通过单轮差异与整会话「变更」面板审阅代码，支持 Unified 与 Split 视图、Markdown 行级评论、发送到聊天，以及与 GitHub PR / GitLab MR 同步。
+---
+
+# 代码差异与行级评论
+
+查看每轮和整场会话的代码差异，留下行级评论，并同步到 GitHub PR 和 GitLab MR。
+
+## 单轮差异
+
+每当 Agent 在一轮对话中修改了代码，Lody 会对比该轮前后的文件状态，并在回复气泡下方列出所有变动文件及增删行数。
+
+<ConversationDiffPreview locale="zh" />
+
+点击任意文件即可打开 Diff 标签页并直达改动片段；点击面板中的展开按钮，可以随时展开查看未改动的上下文代码。
+
+## 整会话「变更」面板
+
+如果想查看整场会话累计的所有文件改动，按 `Cmd/Ctrl+Alt+B`（或点击界面右上角侧栏展开按钮）打开右侧栏，切换到 **变更** 标签页。
+
+在 Diff 查看器工具栏中，可以自由切换 **Unified（合并视图）** 与 **Split（分栏对比视图）**，按需审阅长改动或逐行对照。
+
+<DiffViewerPreview locale="zh" />
+
+## 行级评论
+
+行级评论让你把评审意见直接锚定到具体代码行——既适合团队协作审查，也方便把某段改动直接发回对话让 Agent 解释或修复。
+
+<Steps>
+<Step>
+
+### 1. 打开评论框
+
+将鼠标悬停在可评论的代码行号上，点击行号旁的 `+`（移动端直接轻点对应代码行）。
+
+</Step>
+<Step>
+
+### 2. 编写并发表
+
+输入评审意见（支持 Markdown），点击 **评论** 或按 `Cmd/Ctrl+Enter` 提交。
+
+</Step>
+<Step>
+
+### 3. 回复、解决或发送到聊天
+
+每条行级评论都以折叠式讨论串呈现，支持：
+
+- 在同一讨论串内继续回复，以及编辑或删除自己发表的评论
+- 处理完成后点击 **解决**，需要重新讨论时点击 **取消解决**
+- 点击 **发送到聊天**，将该讨论串（含文件路径、行号上下文与意见）直接引用到输入框，交给 Agent 修改或解答
+
+</Step>
+</Steps>
+
+### 「已过期」评论
+
+当后续轮次重写或移动了被评论的代码行时，Lody 不会静默删除原讨论，而是将对应讨论串标记为 **已过期**。你仍然可以回看原始上下文、确认是否已改妥并标记解决。
+
+## 同步 GitHub PR 与 GitLab MR 评审
+
+- **GitHub Pull Request**：在关联了 GitHub PR 的会话中开启 **同步到 GitHub**，新建的行级评论会直接作为 GitHub PR Review 行评论发布；PR 上原有的评审讨论也会同步显示在 Lody Diff 中，可直接原地回复。详见 [GitHub 集成](/zh/docs/github)。
+- **GitLab Merge Request**：关联了 GitLab MR 的会话同样具备完整的行级评论与 MR 讨论同步能力。详见 [GitLab 集成](/zh/docs/gitlab)。
+- **离线独立评审报告**：如需在不登录 Lody 的情况下生成可分享的本地 HTML 代码评审报告，参见 [Lody Review](/zh/docs/lody-review)。
+
+## 远程审阅
+
+只要会话所属机器在线，桌面端、Web 端与移动端都可按需加载最新文件与差异。若差异仍在同步或宿主机离线，Lody 会明确显示加载或不可用状态，而不会展示陈旧快照。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/file-list" title="文件浏览与实时编辑">
+    浏览完整工作树文件、预览 Markdown/SVG/PDF/Office 文件并实时协作编辑。
+  </Card>
+  <Card href="/zh/docs/lody-review" title="Lody Review">
+    把 .review.md 渲染成可独立打开的本地 HTML 评审报告。
+  </Card>
+  <Card href="/zh/docs/github" title="GitHub 集成">
+    连接 GitHub 仓库，自动使用工作树并同步 PR 与 CI 状态。
+  </Card>
+  <Card href="/zh/docs/gitlab" title="GitLab 集成">
+    接入 GitLab.com 或自托管 GitLab，完整同步 MR 行级评审。
+  </Card>
+</Cards>

@@ -32,6 +32,7 @@ alias_name="lody-android-latest.apk"
 immutable_key="${prefix}/${immutable_name}"
 alias_key="${prefix}/${alias_name}"
 metadata_key="${prefix}/version.json"
+alias_cache_control="public, max-age=300, stale-while-revalidate=86400"
 
 file_sha256() {
   local path="$1"
@@ -143,7 +144,7 @@ rollback_alias() {
         --endpoint-url "${endpoint_url}" \
         --no-progress \
         --content-type application/vnd.android.package-archive \
-        --cache-control "no-cache"
+        --cache-control "${alias_cache_control}"
     else
       aws s3 rm "s3://${R2_BUCKET}/${alias_key}" \
         --endpoint-url "${endpoint_url}" \
@@ -164,7 +165,7 @@ aws s3 cp "${apk_path}" "s3://${R2_BUCKET}/${alias_key}" \
   --endpoint-url "${endpoint_url}" \
   --no-progress \
   --content-type application/vnd.android.package-archive \
-  --cache-control "no-cache"
+  --cache-control "${alias_cache_control}"
 
 aws s3 cp mobile-android-release/version.json "s3://${R2_BUCKET}/${metadata_key}" \
   --endpoint-url "${endpoint_url}" \

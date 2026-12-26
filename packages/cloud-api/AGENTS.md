@@ -21,3 +21,15 @@ configuration, or business-rule implementations.
 - Machine identity restoration requires server-verified ownership of both registrations
   and an exact retained request. An installation ID is neither an encrypted device
   identity nor permission to transfer encrypted custody.
+
+- `referrals.getCheckoutOffer` keeps `discount`, `sendCode`, and `bound` as
+  server-authoritative fields and treats `status`, `referrer`, and
+  `ignoredDifferentCode` as optional for older backends. `referrer` carries only
+  server-masked display fields, and `status: 'unavailable'` can arrive without a
+  referral; clients must parse this DTO at the boundary and never infer discounts
+  from local referral hints alone.
+
+- `./memory-storage` owns only the CloudFS control-plane/proxy route builders,
+  canonical namespace prefix builders (`/memories/<scope>/<owner>/<id>`,
+  `/_history/memories/<scope>/<owner>/<id>`), error class, and Drive9 wire DTO
+  schemas; never place `fetch` calls, retry loops, or Memory business logic here.

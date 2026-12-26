@@ -23,11 +23,12 @@ use lody_core::e2ee::encrypted_attachment::{
 };
 use lody_core::e2ee::machine_pairing::{
     E2eeMachineBootstrapReply, E2eeMachinePairingClaimRequest, E2eeMachinePairingCompleteReply,
-    RemoteMachineOfferV2, RemoteMachineStatusV2,
+    E2eeMachinePairingDescribeRequest, RemoteMachineDescribeResponse, RemoteMachineOfferV2,
+    RemoteMachineStatusV2,
 };
 use lody_core::e2ee::machine_sharing::{
-    MACHINE_SHARING_OUTER_CBOR_MAX_BYTES, MACHINE_SHARING_V4_VERSION, MachineSharingHead,
-    MachineSharingHeadStatus, MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4,
+    MACHINE_SHARING_V4_VERSION, MachineSharingHead, MachineSharingHeadStatus,
+    MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4,
 };
 use lody_ports::{
     ErrorCode, ErrorDisposition, MachineId, PortError, PortErrorKind, PortResult, WorkspaceId,
@@ -707,6 +708,37 @@ impl E2eeMachineBackend {
         .await
     }
 
+    /// Best-effort `POST {ingress_url}/api/e2ee/machine-pairing/describe` for display metadata
+    /// (workspace name & account email). Returns `None` on any error or unsupported relay.
+    pub async fn pairing_describe(
+        &self,
+        ingress_url: &str,
+        request: &E2eeMachinePairingDescribeRequest,
+    ) -> Option<RemoteMachineDescribeResponse> {
+        let base = ingress_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return None;
+        }
+        let url = format!("{base}/api/e2ee/machine-pairing/describe");
+        let resp = self
+            .http_no_redirect
+            .post(&url)
+            .timeout(std::time::Duration::from_secs(5))
+            .json(request)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let raw_body = resp.text().await.ok()?;
+        let parsed: RemoteMachineDescribeResponse = serde_json::from_str(&raw_body).ok()?;
+        if parsed.pairing_session_id != request.pairing_session_id {
+            return None;
+        }
+        Some(parsed)
+    }
+
     /// `POST {ingress_url}/api/e2ee/machine-pairing/claim` with `redirect: Policy::none()`.
     pub async fn pairing_claim(
         &self,
@@ -821,6 +853,87 @@ impl E2eeMachineBackend {
                 e,
             )
         })
+    }
+
+    pub(super) async fn private_query(
+        &self,
+        access: &E2eeDeviceAccessArgs,
+        after_or_session: &str,
+        directory: bool,
+    ) -> PortResult<Value> {
+        let (name, extra) = if directory {
+            (
+                "e2eePrivateKeys:directory",
+                json!({"after":after_or_session}),
+            )
+        } else {
+            (
+                "e2eePrivateKeys:policy",
+                json!({"session":after_or_session}),
+            )
+        };
+        let args = self.build_access_args(access, extra)?;
+        self.call_convex_typed("query", name, args, &[access.credential.expose_secret()])
+            .await
+    }
+    /// Fetch one encrypted branch for an independently selected membership and
+    /// version. The controller must verify the original against its local ledger.
+    pub async fn private_branch_original(
+        &self,
+        access: &E2eeDeviceAccessArgs,
+        member: &[u8; 16],
+        version: &[u8; 16],
+    ) -> PortResult<Option<Vec<u8>>> {
+        use lody_core::e2ee::private_session::BRANCH_ENVELOPE_BYTES;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields, rename_all = "camelCase")]
+        struct Delivery {
+            sender: String,
+            frame_hex: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reply {
+            version: String,
+            delivery: Delivery,
+        }
+        let version = hex::encode(version);
+        let args = self.build_access_args(
+            access,
+            json!({"membershipId":hex::encode(member),"version":version}),
+        )?;
+        let reply: Option<Reply> = self
+            .call_convex_typed(
+                "query",
+                "e2eePrivateKeys:read",
+                args,
+                &[access.credential.expose_secret()],
+            )
+            .await?;
+        let Some(Reply {
+            version: received,
+            delivery,
+        }) = reply
+        else {
+            return Ok(None);
+        };
+        let invalid = || PortError::new(PortErrorKind::Conflict, "private envelope route mismatch");
+        if received != version
+            || delivery.frame_hex.len() != 2 * BRANCH_ENVELOPE_BYTES
+            || delivery.sender.len() != 64
+            || !delivery
+                .frame_hex
+                .starts_with(&format!("02{}", delivery.sender))
+            || !delivery
+                .frame_hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(invalid());
+        }
+        Ok(Some(
+            hex::decode(delivery.frame_hex).map_err(|_| invalid())?,
+        ))
     }
 
     /// `query` `e2eeMachinePairing:bootstrap`: queries device-authenticated workspace authorization.
@@ -1069,7 +1182,6 @@ impl E2eeMachineBackend {
         validate_hex32_id(&req.request_id, "requestId")?;
         if req.frame_hex.is_empty()
             || !req.frame_hex.len().is_multiple_of(2)
-            || req.frame_hex.len() > MACHINE_SHARING_OUTER_CBOR_MAX_BYTES * 2
             || !req
                 .frame_hex
                 .bytes()
@@ -1077,7 +1189,7 @@ impl E2eeMachineBackend {
         {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
-                "machine sharing frameHex must be non-empty even lowercase hex within outer CBOR budget",
+                "machine sharing frameHex must be non-empty even lowercase hex",
             ));
         }
         let expected_head_val = match &req.expected_head {

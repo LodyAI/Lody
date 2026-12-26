@@ -33,6 +33,8 @@ export interface ConversationListHandle {
   getItemSize(index: number): number;
   /** Put row `index` (a list index, leading row included) at the viewport's top edge. */
   scrollRowToTop(index: number, options: { smooth: boolean; offset: number }): void;
+  /** Bring the first line of rendered row content into view, if it is not yet. */
+  revealContent(content: Range | Element, options: { smooth: boolean }): void;
   /** Force the bottom and re-enable follow. */
   scrollToBottom(): void;
   /** Hold a just-sent row at the top with the reply room reserved below it. */
@@ -54,8 +56,8 @@ export interface ConversationScrollerState {
 export interface ConversationScrollerProps {
   sessionId: SessionId;
   /** Keyed row elements in list order: leading row, conversation rows, activity row. */
-  rows: readonly ReactElement[];
-  /** What the engine knows about each row, aligned with `rows`. */
+  renderRow: (index: number) => ReactElement | null;
+  /** What the engine knows about each row, aligned with `renderRow`. */
   rowMeta: readonly EngineRow[];
   item: ConversationRowComponent;
   /** List indexes native selection needs mounted; must commit synchronously. */

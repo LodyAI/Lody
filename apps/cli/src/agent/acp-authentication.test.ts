@@ -1995,4 +1995,104 @@ describe('MiniMax Code bridged ACP authentication', () => {
     expect(capturedHelperEnv?.MCODE_PROVIDER_API_KEY).toBe('sk-minimax-secret');
     expect(upstreamAuthMethods).toEqual(['minimax-code-login']);
   });
+
+  it('recognizes Claude-magpie as authenticated without native OAuth credentials, withholds raw stdout from retained progress, and holds the agent slot until childless cancel cleanup completes', async () => {
+    await expect(
+      probeBuiltinAuthentication({
+        cliType: 'builtin',
+        agentType: 'claude',
+        env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425' },
+        magpieGatewayUrl: 'http://127.0.0.1:3425',
+        logger: createSilentLogger(),
+      })
+    ).resolves.toEqual({ status: 'authenticated' });
+
+    // Childless Sorbet control authentication holds the running slot until async close finishes,
+    // and never emits raw unredacted status: 'output' events to retained onProgress.
+    let releaseClose!: () => void;
+    let markAuthEntered!: () => void;
+    const authEntered = new Promise<void>((resolve) => {
+      markAuthEntered = resolve;
+    });
+    const closeGate = new Promise<void>((resolve) => {
+      releaseClose = resolve;
+    });
+    sorbetControl.open.mockImplementationOnce(async () => ({
+      authentication: {
+        methods: async () => [
+          {
+            providerId: 'anthropic',
+            providerName: 'Anthropic',
+            type: 'oauth',
+            name: 'OAuth',
+          },
+        ],
+        login: async ({
+          interaction,
+          signal,
+        }: {
+          interaction: { notify: (e: { type: 'info'; message: string }) => void };
+          signal?: AbortSignal;
+        }) => {
+          interaction.notify({ type: 'info', message: 'Bearer sk-live-secret-token-value' });
+          markAuthEntered();
+          await new Promise<void>((_resolve, reject) => {
+            signal?.addEventListener(
+              'abort',
+              () => reject(new DOMException('aborted', 'AbortError')),
+              {
+                once: true,
+              }
+            );
+          });
+        },
+      },
+      providers: {
+        listCustom: async () => [],
+      },
+      close: async () => {
+        await closeGate;
+      },
+    }));
+
+    const progressEvents: Array<{ status: string; message?: string }> = [];
+    const manager = new AcpAuthenticationManager(createSilentLogger(), {
+      resolveLoginShellEnv: async () => ({}),
+    });
+    const firstRun = manager.authenticate({
+      requestId: 'sorbet-slot-1',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      methodId: 'sorbet:anthropic:oauth',
+      onProgress: (event) =>
+        progressEvents.push({
+          status: event.status,
+          message: 'message' in event ? event.message : undefined,
+        }),
+    });
+    await authEntered;
+
+    expect(manager.cancel('sorbet-slot-1')).toEqual({
+      success: true,
+      disposition: 'cancelled',
+    });
+    // While closeGate is still pending, a second run on the same agent slot must be rejected!
+    await expect(
+      manager.authenticate({
+        requestId: 'sorbet-slot-2',
+        cliType: 'builtin',
+        agentType: 'sorbet',
+        methodId: 'sorbet:anthropic:oauth',
+      })
+    ).resolves.toEqual({
+      success: false,
+      disposition: 'error',
+      error: expect.stringContaining('already running'),
+    });
+
+    releaseClose();
+    await expect(firstRun).resolves.toMatchObject({ disposition: 'cancelled' });
+    expect(progressEvents.some((e) => e.status === 'output')).toBe(false);
+    expect(JSON.stringify(progressEvents)).not.toContain('sk-live-secret-token-value');
+  });
 });

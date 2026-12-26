@@ -1,5 +1,11 @@
 import { Clock, Effect, Layer, ManagedRuntime, Queue } from 'effect';
 import { ChildProcessSpawner } from 'effect/process';
+import {
+  BOT_WAKE_DEBOUNCE_MS,
+  BOT_WORK_ITEMS_RESOURCE,
+  evaluateBotWakeGate,
+  type ObservedBotWorkItem,
+} from './context/bot-watch-gate';
 import path from 'node:path';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
@@ -9,12 +15,20 @@ import {
   type AutomationOrigin,
   type AutomationWait,
 } from '@lody/shared/automations';
-import type { SessionId } from '@lody/shared';
+import {
+  getSessionRoomId,
+  readSessionBotId,
+  type SessionId,
+  type SessionMeta,
+  type WorkspaceId,
+} from '@lody/shared';
+import { readMergedBotWorkItems } from '@/bot/bot-catalog';
 import { platformLayer } from '@/platform/process-options';
 import type { Lody } from '@/lib/lody';
 import type { AuthContext } from '@/lib/command-runtime';
 import type { WorkspaceSummary } from '@/lib/workspace';
 import type { Logger } from '@/utils/logger';
+import type { TonboHoldHandle } from '@/lib/tonbo-hold';
 import type { ProviderBinding } from '@/session/automation-observations';
 import type { PrPollerWorkspaceHandle } from '@/lib/pr-poller/pr-poller-workspace';
 import type { ScheduleRun } from '@/lib/schedules/schedule-store';
@@ -54,6 +68,7 @@ export async function createAutomationWorkspaceLegacy(options: {
   workspace: WorkspaceSummary;
   logger: Logger;
   verifyRemoteControl?: RemoteAutomationVerifier;
+  tonboHold?: TonboHoldHandle;
 }) {
   const { lody, auth, workspace, logger } = options;
   const ledger = new AutomationLedger(
@@ -131,7 +146,6 @@ export async function createAutomationWorkspaceLegacy(options: {
     'runs',
     automationIdentity(auth.machineId, workspace.id)
   );
-
   const reportRun = (cause: unknown) =>
     Effect.sync(() => logger.warn('Managed automation run did not settle', cause));
 
@@ -168,8 +182,9 @@ export async function createAutomationWorkspaceLegacy(options: {
               Effect.uninterruptible,
               Effect.flatMap(({ context }) =>
                 Clock.currentTimeMillis.pipe(
-                  Effect.flatMap((now) =>
-                    evaluateAutomationProgram(
+                  Effect.flatMap((now) => {
+                    const observedSnapshots: ObservedBotWorkItem[] = [];
+                    return evaluateAutomationProgram(
                       wait.program ?? '',
                       { ...context, now },
                       (input) =>
@@ -183,6 +198,9 @@ export async function createAutomationWorkspaceLegacy(options: {
                                 wait,
                                 input,
                                 now: readNow,
+                                onBotWorkItemsObserved: (items) => {
+                                  observedSnapshots.push(...items);
+                                },
                               })
                             ).pipe(Effect.uninterruptible)
                           )
@@ -208,8 +226,18 @@ export async function createAutomationWorkspaceLegacy(options: {
                               : Effect.fail(new Error('AUTOMATION_EXEC_WORKSPACE_UNAVAILABLE'))
                           )
                         )
-                    )
-                  )
+                    ).pipe(
+                      Effect.map((result) => {
+                        const verdict = evaluateBotWakeGate({
+                          result,
+                          observedSnapshots,
+                        });
+                        return verdict.kind === 'suppress'
+                          ? { suppressed: true as const, retryDelayMs: verdict.retryDelayMs }
+                          : verdict.result;
+                      })
+                    );
+                  })
                 )
               )
             );
@@ -256,6 +284,7 @@ export async function createAutomationWorkspaceLegacy(options: {
               Effect.catchCause((cause) => reportRun(cause))
             ),
           report: (cause) => reportRun(cause),
+          tonboHold: options.tonboHold,
         })
       );
 
@@ -304,6 +333,64 @@ export async function createAutomationWorkspaceLegacy(options: {
           ? ledger.hasSessionCompactionBlocker(sessionId, excludingId)
           : ledger.hasSessionWork(sessionId, excludingId))
     );
+    const invalidateCoordinatorWorkItemWatches = async (
+      childSessionId: SessionId,
+      knownMeta?: SessionMeta,
+      observedAt = Date.now()
+    ) => {
+      const watchers = ledger.wantsReadSessions(BOT_WORK_ITEMS_RESOURCE);
+      if (watchers.size === 0) return;
+      const record = knownMeta
+        ? undefined
+        : await lody.documentManager.repo
+            .getDocMeta(getSessionRoomId(childSessionId))
+            .catch(() => undefined);
+      const meta = knownMeta ?? (record?.meta as SessionMeta | undefined);
+      if (!meta) return;
+      const wakeAt = observedAt + BOT_WAKE_DEBOUNCE_MS;
+      if (meta.openedBySessionId && watchers.has(meta.openedBySessionId)) {
+        ledger.invalidateReads(BOT_WORK_ITEMS_RESOURCE, meta.openedBySessionId, wakeAt);
+      }
+      const explicitWid = meta.workItemId?.trim();
+      const childBotId = meta.openedByBotId;
+      if (explicitWid || childBotId) {
+        for (const coordinatorId of watchers) {
+          if (coordinatorId === meta.openedBySessionId) continue;
+          const coordMetaRow = await lody.documentManager.repo
+            .getDocMeta(getSessionRoomId(coordinatorId as SessionId))
+            .catch(() => undefined);
+          const coordMeta = coordMetaRow?.meta as SessionMeta | undefined;
+          if (childBotId && readSessionBotId(coordMeta) === childBotId) {
+            ledger.invalidateReads(BOT_WORK_ITEMS_RESOURCE, coordinatorId, wakeAt);
+            continue;
+          }
+          if (!explicitWid) continue;
+          const doc = await lody.documentManager
+            .getOrCreateSessionDoc(coordinatorId as SessionId)
+            .catch(() => undefined);
+          const state = await doc?.getDocState().catch(() => undefined);
+          let mergedWorkItems: Awaited<ReturnType<typeof readMergedBotWorkItems>>;
+          try {
+            mergedWorkItems = await readMergedBotWorkItems({
+              repo: lody.documentManager.repo,
+              workspaceId: ledger.workspaceId as WorkspaceId,
+              meta: coordMeta,
+              sessionWorkItems: state?.workItems,
+            });
+          } catch (cause) {
+            logger.debug(
+              `[automations] Failed to read merged bot work items for coordinator ${coordinatorId}`,
+              cause
+            );
+            continue;
+          }
+          if (explicitWid in mergedWorkItems) {
+            ledger.invalidateReads(BOT_WORK_ITEMS_RESOURCE, coordinatorId, wakeAt);
+          }
+        }
+      }
+    };
+
     authority.setObservations({
       stage: (fact) => {
         if (!closing) ledger.stageTurn(fact);
@@ -311,6 +398,7 @@ export async function createAutomationWorkspaceLegacy(options: {
       turn: (fact) =>
         guardedCall(undefined, async () => {
           ledger.stageTurn(fact);
+          await invalidateCoordinatorWorkItemWatches(fact.sessionId, undefined, fact.observedAt);
           await runtime.runPromise(service.wake);
         }),
       capacity: (binding, snapshot, source) =>
@@ -398,11 +486,13 @@ export async function createAutomationWorkspaceLegacy(options: {
       recordWorkflowObservations: ((meta, repository, headSha, runs, gap, observedAt) =>
         guardedCall(undefined, async () => {
           observeWorkflows(ledger, meta, repository, headSha, runs, gap, observedAt);
+          await invalidateCoordinatorWorkItemWatches(meta.id, meta, observedAt);
           await runtime.runPromise(service.wake);
         })) satisfies NonNullable<PrPollerWorkspaceHandle['recordWorkflowObservations']>,
       recordObservations: ((meta, repoFullName, observations, observedAt, members) =>
         guardedCall(undefined, async () => {
           observePullRequests(ledger, meta, repoFullName, observations, observedAt, members);
+          await invalidateCoordinatorWorkItemWatches(meta.id, meta, observedAt);
           await runtime.runPromise(service.wake);
         })) satisfies NonNullable<PrPollerWorkspaceHandle['recordObservations']>,
       publish: (event: AutomationEvent) =>

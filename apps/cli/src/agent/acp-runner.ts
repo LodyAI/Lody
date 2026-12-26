@@ -1,8 +1,4 @@
-import {
-  parseAntigravityCliQuota,
-  isAntigravityBuiltinAgent,
-  isAntigravityRegistryAgent,
-} from './antigravity-quota';
+import { parseAntigravityCliQuota, isAntigravityBuiltinAgent } from './antigravity-quota';
 import {
   initializeAndQueryAcpRateLimits,
   initializeAndSetStandaloneSessionArchived,
@@ -123,6 +119,9 @@ export type CreateAcpClientOptions = {
   };
   modelId?: AgentClientOptions['modelId'];
   configOptionValues?: AgentClientOptions['configOptionValues'];
+  systemPrompt?: AgentClientOptions['systemPrompt'];
+  botTools?: AgentClientOptions['botTools'];
+  memoryTools?: AgentClientOptions['memoryTools'];
   /** Launcher family (npx/uvx/local) for ACP startup analytics; non-PII. */
   launcher?: AcpLauncher;
   resumeSessionId?: ACPSessionId;
@@ -178,6 +177,9 @@ export const createAcpClient = async (options: CreateAcpClientOptions) => {
     agentConfig: options.agentConfig,
     modelId: options.modelId,
     configOptionValues: options.configOptionValues,
+    systemPrompt: options.systemPrompt,
+    botTools: options.botTools,
+    memoryTools: options.memoryTools,
     resolveWorktreeProject: options.resolveWorktreeProject,
     resolveAdditionalDirectories: options.resolveAdditionalDirectories,
     launcher: options.launcher,
@@ -453,20 +455,16 @@ export class AcpQuotaCleanupError extends Error {
 
 export async function initializeAndReadAcpRateLimits(
   stream: Stream,
-  agent?: { cliType: AgentConfigCliType; agentType: string; workdir: string },
   signal?: AbortSignal,
   cache?: {
     versionCache: ProtocolVersionCacheStore;
     cacheKey: ProtocolVersionCacheKey;
   }
 ) {
-  return await initializeAndQueryAcpRateLimits(stream, signal, {
-    ...cache,
-    ...(agent ? { agent } : {}),
-  });
+  return await initializeAndQueryAcpRateLimits(stream, signal, cache);
 }
 
-/** Core queries need no session; official Antigravity /usage needs an isolated scratch session. */
+/** Core queries need no session; builtin Antigravity reads quota via `agy --print /usage`. */
 export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions) {
   if (isAntigravityBuiltinAgent(options)) {
     // Never drop account-selecting ACP arguments and accidentally read another account.
@@ -508,67 +506,45 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
     return parseAntigravityCliQuota(JSON.parse(output.stdout.toString('utf8')));
   }
   const effectiveVersionCache = options.versionCache ?? daemonProtocolVersionCache;
-  const workdir = isAntigravityRegistryAgent(options)
-    ? fs.mkdtempSync(path.join(os.tmpdir(), 'lody-antigravity-quota-'))
-    : undefined;
-  let retainWorkdir = false;
-  try {
-    const started = await startLocalAcpProtocol(
-      workdir ? { ...options, workdir } : options,
-      async ({ stream, startupAbort, capabilitySourceVersion }) => {
-        const timeoutController = new AbortController();
-        const timer = setTimeout(
-          () => timeoutController.abort(new Error('Rate-limit query timed out')),
-          20_000
-        );
-        try {
-          const cache = capabilitySourceVersion
-            ? {
-                versionCache: effectiveVersionCache,
-                cacheKey: {
-                  agentIdentityKey: `${options.cliType}:${options.agentType}`,
-                  versionKey: capabilitySourceVersion,
-                },
-              }
-            : undefined;
-          const snapshot = await Promise.race([
-            initializeAndReadAcpRateLimits(
-              stream,
-              { ...options, workdir: workdir ?? options.workdir },
-              timeoutController.signal,
-              cache
-            ),
-            ...(startupAbort ? [startupAbort] : []),
-          ]);
-          return { snapshot };
-        } finally {
-          clearTimeout(timer);
-        }
-      },
-      true
-    );
-    try {
-      await terminateAcpProcessTree(started.agentProcess, {
-        logger: options.logger,
-        sessionLabel: 'provider-rate-limits',
-        exitTimeoutMs: 3000,
-      });
-    } catch (cause) {
-      throw new AcpQuotaCleanupError(started.agentProcess, cause);
-    }
-    return started.snapshot;
-  } catch (cause) {
-    retainWorkdir = cause instanceof AcpQuotaCleanupError;
-    throw cause;
-  } finally {
-    if (workdir && !retainWorkdir) {
+  const started = await startLocalAcpProtocol(
+    options,
+    async ({ stream, startupAbort, capabilitySourceVersion }) => {
+      const timeoutController = new AbortController();
+      const timer = setTimeout(
+        () => timeoutController.abort(new Error('Rate-limit query timed out')),
+        20_000
+      );
       try {
-        fs.rmSync(workdir, { recursive: true, force: true });
-      } catch {
-        /* best effort */
+        const cache = capabilitySourceVersion
+          ? {
+              versionCache: effectiveVersionCache,
+              cacheKey: {
+                agentIdentityKey: `${options.cliType}:${options.agentType}`,
+                versionKey: capabilitySourceVersion,
+              },
+            }
+          : undefined;
+        const snapshot = await Promise.race([
+          initializeAndReadAcpRateLimits(stream, timeoutController.signal, cache),
+          ...(startupAbort ? [startupAbort] : []),
+        ]);
+        return { snapshot };
+      } finally {
+        clearTimeout(timer);
       }
-    }
+    },
+    true
+  );
+  try {
+    await terminateAcpProcessTree(started.agentProcess, {
+      logger: options.logger,
+      sessionLabel: 'provider-rate-limits',
+      exitTimeoutMs: 3000,
+    });
+  } catch (cause) {
+    throw new AcpQuotaCleanupError(started.agentProcess, cause);
   }
+  return started.snapshot;
 }
 
 // The connector can start a shared service on a cold launch. EOF disconnects it;

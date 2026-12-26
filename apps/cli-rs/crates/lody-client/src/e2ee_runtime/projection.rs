@@ -13,9 +13,8 @@ use crate::util::{
     require_str,
 };
 use lody_core::{
-    RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RPC_SECRET_PUBLIC_KEY_V2_TYPE, RpcSecretPublicKeyV2,
-    RpcSecretRecipientV2, agent_config_exchange_context, encrypt_rpc_secret_v2,
-    encrypt_rpc_secret_v2_with_max_chars,
+    RPC_SECRET_PUBLIC_KEY_V2_TYPE, RpcSecretPublicKeyV2, RpcSecretRecipientV2,
+    agent_config_exchange_context, encrypt_rpc_secret_v2,
 };
 use lody_mobile_projection::{E2eeStateEvent, E2eeWorkspaceStateKind};
 use lody_ports::{
@@ -194,6 +193,74 @@ pub(super) fn safety_number_from_hex(hex_str: &str) -> Option<String> {
         return None;
     }
     Some(format_safety_number_from_bytes(&bytes))
+}
+
+pub(super) async fn verified_encrypted_member_role(
+    engine: &LoroE2eeRuntimeEngine,
+    workspace_id: &WorkspaceId,
+) -> Option<crate::e2ee::VerifiedWorkspaceRole> {
+    let mode = engine.workspace_security_mode(workspace_id);
+    let pinned_gid = match &mode {
+        WorkspaceSecurityMode::Encrypted { genesis_hash } => {
+            decode_hex_32(genesis_hash, "genesis_hash").ok()?
+        }
+        _ => return None,
+    };
+
+    let (runtime_opt, entry_revoked_reason) = {
+        let guard = engine.workspaces.read();
+        match guard.get(workspace_id) {
+            Some(WorkspaceE2eeSlot::Encrypted(slot)) => {
+                (Some(Arc::clone(&slot.runtime)), slot.revoked_reason)
+            }
+            _ => (None, None),
+        }
+    };
+    if entry_revoked_reason.is_some() {
+        return None;
+    }
+
+    let rt = match runtime_opt {
+        Some(rt) => rt,
+        None => engine
+            .resolve_runtime_for_command(workspace_id, Some(pinned_gid))
+            .await
+            .ok()?,
+    };
+
+    let snap = rt.status_snapshot().await.ok()?;
+    if snap.locked
+        || !snap.can_seal_writes
+        || snap.upgrade_required.is_some()
+        || snap.pending_wipe.is_some()
+        || snap.wiped_reason.is_some()
+        || engine.local_data_incompatible(workspace_id, &snap)
+    {
+        return None;
+    }
+
+    if let Some(ref sc) = snap.scope
+        && let Ok(Some(stored)) = engine.store.load(sc).await
+        && (stored.safety_flags.effective_wipe_reason().is_some()
+            || stored.upgrade_required
+            || !stored.safety_flags.upgrade_halts.is_empty())
+    {
+        return None;
+    }
+
+    let ledger_snap = rt.inspect_verified_ledger().await.ok()?;
+    if !snap.installed_epochs.contains(&ledger_snap.epoch) {
+        return None;
+    }
+    let device_id = rt.device_id().await?;
+    let own_device = ledger_snap.devices.get(&device_id)?;
+    let member = ledger_snap.members.get(&own_device.membership_id)?;
+    Some(match member.role {
+        Role::Owner => crate::e2ee::VerifiedWorkspaceRole::Owner,
+        Role::Admin => crate::e2ee::VerifiedWorkspaceRole::Admin,
+        Role::Member => crate::e2ee::VerifiedWorkspaceRole::Member,
+        Role::Guest => crate::e2ee::VerifiedWorkspaceRole::Guest,
+    })
 }
 
 async fn sample_runtime_and_project(
@@ -715,6 +782,32 @@ async fn sample_runtime_and_project(
         None
     };
 
+    let own_device = device_id
+        .as_deref()
+        .and_then(|hex_id| decode_hex_32(hex_id, "deviceId").ok())
+        .and_then(|did| ledger_snap.as_ref().and_then(|s| s.devices.get(&did)));
+    let signing_public_key = own_device
+        .map(|d| hex::encode(d.key_bundle.transport_public_key()))
+        .filter(|s| s.len() == 64);
+    let own_membership_id = own_device
+        .map(|d| hex::encode(d.membership_id))
+        .or_else(|| member_id.clone());
+    let own_member_role = own_device.and_then(|d| {
+        ledger_snap
+            .as_ref()
+            .and_then(|s| s.members.get(&d.membership_id))
+            .map(|m| match m.role {
+                Role::Owner => "owner",
+                Role::Admin => "admin",
+                Role::Member => "member",
+                Role::Guest => "guest",
+            })
+    });
+    let own_device_kind = own_device.map(|d| d.kind.as_str());
+    let has_current_key = ledger_epoch.is_some_and(|e| snap.installed_epochs.contains(&e));
+    let rotation_required = ledger_snap.as_ref().is_some_and(|s| s.rotation_required);
+    let upgrade_required_at = snap.upgrade_required.as_ref().map(|h| h.position);
+
     let mut json_state = json!({
         "workspaceId": workspace_id.0,
         "e2eeMode": "loro_e2ee",
@@ -724,6 +817,7 @@ async fn sample_runtime_and_project(
         "locked": phase == "locked" || phase == LEGACY_PHASE || snap.locked,
         "upgradeRequired": snap.upgrade_required.is_some(),
         "upgradeDetail": upgrade_detail,
+        "upgradeRequiredAt": upgrade_required_at,
         "pendingWipe": snap.pending_wipe.is_some(),
         "wipeReason": snap.pending_wipe.or(effective_revoked).map(WipeReason::as_str),
         "revoked": snap.pending_wipe.is_some() || effective_revoked.is_some(),
@@ -738,13 +832,24 @@ async fn sample_runtime_and_project(
         "persistedRevision": snap.persisted_revision,
         "genesisHash": genesis_hash,
         "deviceId": device_id,
+        "signingPublicKey": signing_public_key,
         "memberId": member_id,
+        "membershipId": own_membership_id,
+        "memberRole": own_member_role,
+        "deviceKind": own_device_kind,
         "keyId": key_id,
         "epoch": snap.active_epoch,
         "activeEpoch": snap.active_epoch,
         "ledgerEpoch": ledger_epoch,
         "sealEpoch": seal_epoch,
+        "writeEpoch": seal_epoch,
+        "hasCurrentKey": has_current_key,
+        "rotationRequired": rotation_required,
+        "continuityPending": false,
         "installedEpochs": snap.installed_epochs,
+        "length": persisted_ckpt.as_ref().map(|c| c.length),
+        "headHash": persisted_ckpt.as_ref().map(|c| hex::encode(c.head)),
+        "stateDigest": persisted_ckpt.as_ref().map(|c| hex::encode(c.state_digest)),
         "ledgerLength": persisted_ckpt.as_ref().map(|c| c.length),
         "ledgerHead": persisted_ckpt.as_ref().map(|c| hex::encode(c.head)),
         "pendingRotations": pending_rotations,
@@ -1055,7 +1160,7 @@ impl LoroE2eeRuntimeEngine {
                 .has_content_remote(workspace_id)
                 .then(|| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
             VerifiedNamespaceEncryption::Plaintext => self
-                .control_backend
+                .control_backend()
                 .profile()
                 .typed_streams_sync_url()?
                 .map(|_| crate::rooms::DEFAULT_REMOTE_ID.to_string()),
@@ -1102,7 +1207,7 @@ impl LoroE2eeRuntimeEngine {
 
     fn ensure_v2_peer_supported(&self, payload: &Value) -> PortResult<()> {
         if !self
-            .control_backend
+            .control_backend()
             .profile()
             .discovery
             .capabilities
@@ -1275,7 +1380,7 @@ impl LoroE2eeRuntimeEngine {
 
         if let Some(block) = resolve_agent_block(
             is_owner,
-            self.control_backend
+            self.control_backend()
                 .profile()
                 .discovery
                 .capabilities
@@ -1408,12 +1513,7 @@ impl LoroE2eeRuntimeEngine {
             serde_json::to_string(operation)
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
         );
-        let op_envelope = encrypt_rpc_secret_v2_with_max_chars(
-            &op_key,
-            &op_json,
-            &op_context,
-            RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-        )?;
+        let op_envelope = encrypt_rpc_secret_v2(&op_key, &op_json, &op_context)?;
 
         let mut recipient = RpcSecretRecipientV2::generate()?;
         let res = remote_rpc
@@ -1472,11 +1572,7 @@ impl LoroE2eeRuntimeEngine {
             &prepare_reply.responder_device_id,
             &exchange_id,
         )?;
-        let opened = recipient.decrypt_with_max_chars(
-            &outcome_env,
-            &out_context,
-            RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-        );
+        let opened = recipient.decrypt(&outcome_env, &out_context);
         recipient.dispose();
         let outcome_str = opened?;
         let outcome: Value = serde_json::from_str(&outcome_str).map_err(|e| {

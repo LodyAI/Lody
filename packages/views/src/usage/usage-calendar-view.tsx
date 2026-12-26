@@ -380,7 +380,9 @@ export function UsageCalendarView({
               : `${day.date}: ${
                   metric === 'cost'
                     ? formatUsdAmount(day.costUSD, intlLocale)
-                    : `${formatCompactNumber(day.tokens, intlLocale)} tokens`
+                    : t('workspace.usage.tokensValue', '{{value}} tokens', {
+                        value: formatCompactNumber(day.tokens, intlLocale),
+                      })
                 }`;
             return (
               <button

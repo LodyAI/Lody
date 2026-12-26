@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   statSync,
   writeFileSync
@@ -132,6 +133,79 @@ void test('stageRustCliBinaryForTarget cleans stale binaries, enforces 0o755, an
         }),
       /Missing Rust CLI binary \(lody\.exe\) for win32-x64/
     )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+void test('a Linux package ships a stripped copy of lody, and a failing strip does not block it', () => {
+  const root = makeTempDir('lody-rust-strip-')
+  try {
+    const source = writeBinaryFile(path.join(root, 'build', 'lody'), 'lody-with-dwarf')
+    const stage = (spawn) =>
+      stageRustCliBinaryForTarget({
+        platform: 'linux',
+        arch: 'x64',
+        destDir: path.join(root, 'resources-cli'),
+        env: { LODY_RUST_CLI_BIN: source },
+        spawn
+      })
+
+    const stripped = stage((command, args) => {
+      assert.deepEqual([command, args[0]], ['strip', '--strip-debug'])
+      writeFileSync(args.at(-1), 'stripped')
+      return { status: 0 }
+    })
+    assert.equal(stripped.stripError, undefined)
+    assert.equal(readFileSync(stripped.destPath, 'utf8'), 'stripped')
+    // The CI stage directory (and a developer's cargo target) keep their original bytes.
+    assert.equal(readFileSync(source, 'utf8'), 'lody-with-dwarf')
+
+    const failed = stage(() => ({ status: 1, stderr: 'strip: file format not recognized' }))
+    assert.equal(failed.staged, true)
+    assert.match(failed.stripError, /file format not recognized/)
+    assert.equal(readFileSync(failed.destPath, 'utf8'), 'lody-with-dwarf')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+void test('stripping is Linux-only: macOS and Windows lody are staged and verified byte for byte', () => {
+  const root = makeTempDir('lody-rust-strip-other-')
+  try {
+    for (const [platform, arch, name] of [
+      ['darwin', 'arm64', 'lody'],
+      ['win32', 'x64', 'lody.exe']
+    ]) {
+      const stageDir = path.join(root, platform, 'stage')
+      const destDir = path.join(root, platform, 'resources-cli')
+      writeBinaryFile(path.join(stageDir, `${platform}-${arch}`, name), `${platform}-binary`)
+      const staged = stageRustCliBinaryForTarget({
+        platform,
+        arch,
+        destDir,
+        env: { LODY_RUST_CLI_STAGE_DIR: stageDir, LODY_REQUIRE_RUST_CLI: '1' },
+        spawn: () => {
+          throw new Error(`strip must not run for ${platform}`)
+        }
+      })
+      assert.equal(readFileSync(staged.destPath, 'utf8'), `${platform}-binary`)
+
+      const resourcesDir = path.join(root, platform, 'resources')
+      const packedCliDir = path.join(resourcesDir, 'app.asar.unpacked', 'resources', 'cli')
+      writeBinaryFile(path.join(packedCliDir, name), `${platform}-binary`)
+      assert.equal(
+        assertPackagedRustCliBinary({
+          packedCliDir,
+          resourcesDir,
+          platform,
+          arch,
+          required: true,
+          hostPlatform: 'linux'
+        }).present,
+        true
+      )
+    }
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

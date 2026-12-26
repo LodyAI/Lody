@@ -25,7 +25,7 @@ describes the part of the strip left to the page. The caption inset is
 which shares the Chromium implementation) returned height 36 and an 887px
 title-bar area in a 1000px window. In fullscreen, `windowControlsOverlay.visible`
 was `false` and the variables were undefined, so the 0 fallbacks apply without
-any JS gating. Headers keep `useWindowsCaptionPadClass` and add a 0.5rem gap
+any JS gating. Headers keep `useWindowsCaptionPadStyle` and add a 0.5rem gap
 to the measured width. The image viewer keeps its in-strip bar and now reads
 the same variables.
 

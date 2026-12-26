@@ -1,0 +1,125 @@
+---
+title: Agent 会话控制
+description: Lody 23 个公开内置 MCP 工具的完整参考：消息投递模式（queue / steer / interrupt）、父子层级与 standalone、人工确认规则及 16 跳委派上限。
+---
+
+# Agent 会话控制
+
+在普通会话中，Agent 可以使用**内置 Lody MCP 工具**，用于编排会话、读取工作区上下文、提议角色与定时任务、运行后台自动化、编辑 Today 笔记、上传对话附件及管理预览。
+
+<Callout type="info" title="我应该看哪一页？">
+
+- 自己手动并行开启多个独立会话 → [推荐工作流](/zh/docs/workflow)
+- 多 Agent 协作实战（主控会话 + `@session` 引用 + 跨机器角色）→ [多 Agent 协作](/zh/docs/agent-collaboration)
+- 将进行中的会话交给人类同事 → [会话交接](/zh/docs/session-handoff)
+- Lody 内置 MCP 工具、投递模式、层级与限制的完整参考 → **本页**
+
+</Callout>
+
+<Callout type="idea" title="MCP 工具由 Agent 调用，无需手动输入">
+  你不需要在输入框里输入 `lody_session_create` 或 `lody_session_chat`。用自然语言说明分工即可，协调
+  Agent 会替你调用下面的工具。
+</Callout>
+
+## 内置 MCP 工具（23 个公开工具）
+
+### 会话创建与消息
+
+| MCP 工具                      | 操作与用途                                                                                                                                                                      |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_session_create_options` | 创建会话前查看当前会话/工作树模式，以及可用的机器、项目、模式、模型与配置项                                                                                                     |
+| `lody_session_create`         | 在已授权的机器/项目上创建单个或批量子会话、嵌套会话（`parentConversationId`）、共享目录标签页（`useCurrentSessionAsParent: true`）或独立即发即忘会话（`standalone: true`）      |
+| `lody_session_chat`           | 向现有会话发送单条或批量消息，支持 `queue`（默认）、`steer`、`interrupt` 投递模式                                                                                               |
+| `lody_session_queue`          | 在不取消当前轮次的前提下管理自己尚未开始的排队输入：`list`、`withdraw`、`replace`（尽力而为）                                                                                   |
+| `lody_session_cancel`         | 请求停止单个会话当前运行中的轮次；保留排队输入，不会取消其他会话或撤销已做的文件修改                                                                                            |
+| `lody_session_manage`         | `rename`、`archive`、`settle`（仅在用户明确要求时）、`set_parent`（重新挂载或传 `null` 脱离为 standalone）、`share`（经用户确认的静态链接），以及仅限当前调用会话的 `pr_link`、`pr_unlink`、`pr_list` |
+
+### 检查与异步 Operation
+
+| MCP 工具                   | 操作与用途                                                                                                                                                                                                                                                                   |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_session_list`        | 按项目、Agent、创建者 `openedBy`、逻辑父会话 `parentConversation`、包含的标签页 `parent`、归档或执行状态列出并筛选会话（默认 20 条，最多 100 条，`nextCursor` 分页）                                                                                                         |
+| `lody_session_status_many` | 一次查询多个会话的执行状态、机器在线状态、近期失败与未认领的已完成 Operation                                                                                                                                                                                                 |
+| `lody_session_history`     | 分页读取单个会话或标签页的可见消息（每页从旧到新，支持前/后向游标，或按 `turnId` + `offset` 读单条）。完整读取未认领委派 Operation 的全部成功 assistant 轮次会自动确认其 Inbox 通知                                                                                          |
+| `lody_operation`           | 只读查询当前会话/用户拥有的异步 Operation：`get`（读取单条快照；读已完成项会确认未认领的 Inbox 通知）、`batch`（按 `batchId` 分页读取完成批次）、`list`（摘要列表）。也可通过 [`lody operation list`](/zh/docs/cli-automation#lody-operation) 查看。不会等待、恢复或重发任务 |
+| `lody_operation_cancel`    | 取消一个当前会话拥有的活跃 Operation（`completion.type=cancelled`）。会尽力停止已落地的目标轮次，但不会递归取消其他排队输入、Operation 或子委派                                                                                                                              |
+
+### 资源发现与 Schema 帮助
+
+| MCP 工具       | 操作与用途                                                                                                                                                                                                                                  |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_catalog` | 只读列出工作区资源：`machines`、`projects`、`mcp_servers`、`agent_configs`、`agent_roles`、`schedules`、`members`。其中 `agent_configs`、`agent_roles`、`schedules` 支持按 `id` 读单项；使用 `nextCursor` 分页（`schedules` 使用 `offset`） |
+| `lody_help`    | 按需查看精确的命令/操作 schema、参数规则与重试说明（`detail: "full"` 返回完整签名）。Agent 在首次调用 `lody_session_create` 或 `lody_automation` 前应先读取帮助                                                                             |
+
+### 角色、定时任务与自动化
+
+| MCP 工具          | 操作与用途                                                                                                                                                                                                                                    |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_agent_role` | `create` 或 `update` Agent 角色提议；需用户在 Lody 中点击 **Save** 后才会生效                                                                                                                                                                 |
+| `lody_schedule`   | `propose`（用户点击 **Create**）、`propose_edit`（用户点击 **Apply**）或 `pause` 自己拥有的定时任务（恢复需要人工操作）。查询定时任务请用 `lody_catalog` → `schedules`                                                                        |
+| `lody_automation` | `register`（通过 `ctx.exec({ command, args })` 注册持久化 JS 条件检查）、`run`（超出当前轮次并在退出后唤醒会话的后台命令），以及 `list`、`show`、`activities`、`cancel`、`settings`、`configure`。后续唤醒沿用当前会话权限并消耗 1 跳委派深度 |
+
+### Today 大纲笔记
+
+| MCP 工具          | 操作与用途                                                                                                                                                                            |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_today`      | 只读访问工作区成员的 Today 笔记：`read`、`list`、`search`（关键词及/或待办状态）、`getImage`                                                                                          |
+| `lody_today_edit` | 编辑 Today 笔记：`add`、`edit`、`todo`（`toggle`/`open`/`done`/`clear`）、`move`（仅限同页）、`rm`（非空子树需 `recursive: true`）、`uploadImage`、`cell`、`editImage`、`removeImage` |
+
+### 附件、预览、MCP 配置与反馈
+
+| MCP 工具                        | 操作与用途                                                                                                                                                                                                                                 |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `lody_upload`                   | 在用户明确要求展示或分享时，将 1–8 张本地图片内联发到当前对话（`kind="images"`，PNG/JPG/JPEG/WEBP/GIF，单张 ≤ 5 MB），或附加 1–8 个可下载文件（`kind="files"`，单个 ≤ 100 MB；纯文本支持内联预览）。不返回可复用 URL，也不写入工作区文件区 |
+| `lody_report_preview_candidate` | 上报正在运行的 Web 开发服务器（`protocol`、`host`、`port`，可选 `path`/元信息），让 Lody 显示浏览器预览按钮                                                                                                                                |
+| `lody_simulator_preview`        | `list`、`start`、`status`、`stop` 原生设备预览（macOS 支持 `ios` 和 `android`，其他系统支持 `android`）。不会构建或安装应用                                                                                                                |
+| `lody_mcp_configure`            | 仅在用户明确要求时，向工作区共享目录添加一个 stdio 或 Streamable HTTP MCP 服务器。默认不勾选，需在受信任的 UI/CLI 中审阅并启用；仅对后续轮次或新会话生效，不会热加载进当前运行中的 Agent                                                   |
+| `lody_feedback`                 | 提交简短的 Lody 产品反馈，不要包含密钥、提示词、对话内容、文件路径或日志                                                                                                                                                                   |
+
+<Callout type="info" title="可用条件与公开范围">
+  标准会话公开上述 23 个工具。`lody_simulator_preview` 的 `ios` 仅在 macOS 主机上可用（`android`
+  适用于所有受支持主机）。
+</Callout>
+
+## 消息投递模式（`lody_session_chat`）
+
+向其他会话发消息时，`deliveryMode` 决定目标会话正忙时的处理方式：
+
+| 模式                   | 目标会话正忙时的行为                                                       | 确认与顺序                                                                       |
+| ---------------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| **`queue`** _（默认）_ | 将消息追加到目标会话队列，待当前轮次结束后执行                             | 返回 `queued`，无停止确认；保持队列顺序                                          |
+| **`steer`**            | 请求运行中的 Agent 在当前轮次中途调整方向                                  | 若被当前轮次接受则返回 `steered`；不支持或配置不一致时回退为 `queue`             |
+| **`interrupt`**        | 先将消息入队，再请求停止**仅**当前观察到的那一轮（需要停止目标会话的权限） | 返回 `interrupt_requested`（该轮次可能仍在收尾）；更早的排队消息仍排在新消息之前 |
+
+## 父子层级、`standalone: true` 与 `settle`
+
+- **结果自动回传**：委派的子会话会保存完成结果，并在下一个允许的输入边界（当前轮次正常结束后，或随下一条用户消息）自动回传给协调 Agent。不要轮询 `lody_operation` 或 `lody_session_status_many` 等待结果。
+- **静默完成**：子会话正常完成时会将回执送回协调 Agent，**不会**点亮人类未读红点；权限确认与失败仍会立即提醒你。
+- **共享目录标签页（`useCurrentSessionAsParent: true`）**：在同一台机器上创建共享实际目录/工作树与未提交文件的子标签页；共享工作目录不会复制对话历史。不可与 `workContext`、`standalone: true` 或 `parentConversationId` 同时使用。
+- **即发即忘（`standalone: true`）**：创建不需要回执的独立顶层会话（不会自动唤醒调用方）；不可与 `useCurrentSessionAsParent: true` 或 `parentConversationId` 同时使用。
+- **灵活挂载（`set_parent`）**：你（侧边栏 `⋯` 菜单、对话标题栏或信息栏关系面板）和 Agent（`lody_session_manage` → `set_parent`）都可以将未归档的根会话挂到父会话下，或传 `null` 脱离为 standalone，同时保留创建来源（`openedBySessionId`）。共享目录子标签页不可重新挂载。
+- **折叠父行提示与 `settle`**：折叠父行会把隐藏子会话的关注状态（`waiting`、`working`、`failed`、`unread`）汇总到父行。子会话完成后默认保留在「进行中（Focus）」供你查看，Agent 不会自动将其标为完成；你可以在侧栏手动标记为 **`settle`（已完成）** 或归档，也可以在需要清理时明确要求 Agent 调用 `lody_session_manage` → `settle`。
+
+## 权限、限制与护栏
+
+- **敏感操作需人工确认**：`lody_agent_role` 提议需点击 **Save**；`lody_schedule` 提议需点击 **Create** / **Apply**（恢复已暂停的定时任务需人工操作）；`lody_session_manage` → `share` 会弹出确认卡片后再发布静态链接；`lody_mcp_configure` 仅在用户明确要求时执行，且新增服务默认未选中，需在受信任的 UI/CLI 中审阅启用。
+- **16 跳委派链上限**：每次委派轮次消耗 1 跳（上限 **16 跳**）。从第 **8** 跳起，Lody 会在 Operation 快照中附加 `chainBudget` 预警。到达第 **16** 跳的轮次会收到 `CHAIN_DEPTH_EXCEEDED`，无法再创建会话或发送聊天，但仍可读取已完成结果并汇报；你发送的新消息会开启全新链条。
+- **权限边界**：Agent 只能访问其获授权的工作区目录与 Lody 托管的会话记录。`lody_session_manage` 的 PR 操作（`pr_link`、`pr_unlink`、`pr_list`）仅作用于当前调用会话。
+- **重试规则**：重试 `lody_session_create` 或 `lody_session_chat` 时请复用相同的 `operationId` 与完全一致的输入。周期性任务或条件等待请使用[定时任务](/zh/docs/scheduled-tasks)与[自动化](/zh/docs/automations)。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/agent-collaboration" title="多 Agent 协作">
+    主控、跨仓库与审查修复的多 Agent 实战剧本。
+  </Card>
+  <Card href="/zh/docs/agent-roles" title="Agent 角色">
+    定义可复用的机器 + 提供商 + 模型 + 提示词预设供协调 Agent 委派。
+  </Card>
+  <Card href="/zh/docs/automations" title="自动化">
+    注册 JavaScript 条件、长耗时命令与自动投递规则。
+  </Card>
+  <Card href="/zh/docs/mcp" title="MCP 服务器">
+    在 Lody 内置工具之外接入外部官方与自定义 MCP 服务器。
+  </Card>
+</Cards>

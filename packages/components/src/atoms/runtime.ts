@@ -24,6 +24,8 @@ import type {
 } from '@lody/shared';
 import type { FileDownloadRequest, FileDownloadResponse } from '@lody/shared';
 import type {
+  MachineMemoryRepoRequest,
+  MachineMemoryRepoResponse,
   MemoryProviderRequest,
   MemoryProviderResponse,
   ProjectProbeLocalMemberResult,
@@ -57,6 +59,7 @@ import type {
   SessionId,
   SessionMeta,
   SessionHistoryBackendKind,
+  SessionArchiveTargetIndex,
   SessionOperation,
   MachineId,
   AgentConfigId,
@@ -321,6 +324,13 @@ export type WorkspaceRuntime = {
     sessionId: SessionId,
     operation: SessionOperation
   ) => Promise<[SessionMeta, ...SessionMeta[]]>;
+  /**
+   * Opens a live containment-target index over the ready metadata source for
+   * chunked bulk archiving (`O(N)` scan once + `O(B)` fresh reads per chunk).
+   */
+  openSessionArchiveTargetIndex?: (options?: {
+    yieldSlice?: () => Promise<void>;
+  }) => Promise<SessionArchiveTargetIndex>;
   /** Workspace-owned, scoped LRU for owner-session file-index Flock resources. */
   readonly codeCollabFileIndexCache: CodeCollabFileIndexCache;
   /**
@@ -337,6 +347,13 @@ export type WorkspaceRuntime = {
     sessionId: SessionId,
     machineId?: MachineId | null
   ) => Promise<'local' | 'cloud'>;
+  /**
+   * Room-scoped sync retry for an already-open session store: resolves target
+   * ownership first, then rejoins only this session's readiness binding (or
+   * pre-empts join backoff) without cold-opening an unleased store or touching
+   * other rooms.
+   */
+  retrySessionSync?: (sessionId: SessionId, machineId?: MachineId | null) => Promise<void>;
   setLocalMachineId: (machineId: MachineId | null) => void;
   setEagerSyncVisibleSessionIds: (
     sourceId: string,
@@ -851,6 +868,34 @@ export type WorkspaceRuntime = {
           Extract<import('@lody/shared').LocalMachineRpcRequest, { method: 'sorbet/models-list' }>,
           'method' | 'params'
         >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/provider-endpoints-list' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/provider-endpoints-set' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/provider-endpoints-reset' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/local-providers-probe' }
+          >,
+          'method' | 'params'
+        >
   ) => Promise<import('@lody/shared/local-machine-rpc').SorbetProvidersResult>;
   /** Machine-wide Sorbet Host settings; machine-scoped, no configId. */
   requestLocalSorbetHostSettings: (
@@ -876,10 +921,7 @@ export type WorkspaceRuntime = {
     machineId: MachineId,
     request:
       | Pick<
-          Extract<
-            import('@lody/shared').LocalMachineRpcRequest,
-            { method: 'sorbet/plugins-scan' }
-          >,
+          Extract<import('@lody/shared').LocalMachineRpcRequest, { method: 'sorbet/plugins-scan' }>,
           'method' | 'params'
         >
       | Pick<
@@ -926,6 +968,10 @@ export type WorkspaceRuntime = {
     machineId: MachineId,
     request: MemoryProviderRequest
   ) => Promise<MemoryProviderResponse>;
+  requestMemoryRepo: (
+    machineId: MachineId,
+    request: MachineMemoryRepoRequest
+  ) => Promise<MachineMemoryRepoResponse>;
   requestMachineAgentConfig: (
     machineId: MachineId,
     operation: import('@lody/shared').AgentConfigControlOperation

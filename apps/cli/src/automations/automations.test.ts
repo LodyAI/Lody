@@ -30,7 +30,9 @@ import {
   sessionPolicySettings,
 } from './policies/session';
 import {
+  DeliveryCoordinator,
   advanceDelivery,
+  deliveryCheckpointId,
   deliveryStepCurrent,
   reconcileDeliveryProgressOnConfigure,
   readDeliveryProgress,
@@ -2045,14 +2047,12 @@ describe('Auto delivery', () => {
     expect(
       advanceDelivery({
         ledger,
-        meta: { ...linked, workspaceUnpushed: true },
+        meta: { ...linked, workspaceDirty: true, workspaceUnpushed: true },
         options,
         now: 103,
-      }).status
-    ).toEqual({ state: 'stalled', reason: 'workspace_unpushed', prUrl });
-    expect(deliver(ledger, 103)).toEqual([]);
-    expect(advanceDelivery({ ledger, meta: linked, options, now: 104 }).status.state).toBe('merge');
-    const receipts = deliver(ledger, 104);
+      }).status.state
+    ).toBe('merge');
+    const receipts = deliver(ledger, 103);
     expect(requested(receipts)).toEqual(['delivery:merge']);
     const merge = required(receipts[0]);
     expect(deliveryStepCurrent(ledger, 'session', merge.event.id).value).toBe('yes');
@@ -2514,7 +2514,6 @@ describe('Auto delivery', () => {
               expect(++epoch.create).toBe(1);
               continue;
             }
-            expect(current.workspaceDirty || current.workspaceUnpushed).toBe(false);
             if (data.step === 'mark_ready') {
               expect(pr).toMatchObject({ status: 'draft' });
               const readyUrl = String(data.prUrl);
@@ -2904,7 +2903,7 @@ describe('Auto delivery', () => {
     }
   });
 
-  it('defers an unsent mark_ready step when workspace becomes unpushed and resumes without burning the attempt', () => {
+  it('does not stall on dirty or unpushed local workspaces and wakes legacy workspace-blocked receipts', () => {
     const opts = { fixCi: true, resolveConflicts: true, merge: true };
     const ledger = enabled(opts);
     try {
@@ -2916,15 +2915,19 @@ describe('Auto delivery', () => {
         [{ ...pr(head, 'p', 'u'), status: 'draft' }],
         100
       );
-      const first = advanceDelivery({ ledger, meta: linked, options: opts, now: 101 });
+      const dirtyMeta = { ...linked, workspaceDirty: true, workspaceUnpushed: true };
+      const first = advanceDelivery({ ledger, meta: dirtyMeta, options: opts, now: 101 });
       expect(first.step?.step).toBe('mark_ready');
       const receipt = required(deliver(ledger, 102)[0]);
 
-      // Admission guard defers while workspace has unpublished local changes.
-      expect(
-        deliveryStepCurrent(ledger, 'session', receipt.event.id, { workspacePending: true })
-      ).toEqual({ value: 'unknown', reason: 'delivery_workspace_unpushed' });
+      // Admission guard remains current regardless of local workspace dirty/unpushed flags.
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'yes',
+        reason: 'delivery_current',
+      });
 
+      // Legacy receipt persisted as blocked on guard:delivery_workspace_unpushed before upgrade
+      // wakes immediately instead of stalling as workspace_unpushed or request_blocked.
       ledger.update(
         receipt.id,
         'accepted',
@@ -2932,20 +2935,193 @@ describe('Auto delivery', () => {
         103
       );
 
-      const unpushedMeta = { ...linked, workspaceUnpushed: true };
-      const paused = advanceDelivery({ ledger, meta: unpushedMeta, options: opts, now: 104 });
-      expect(paused.step).toBeUndefined();
-      expect(paused.status).toMatchObject({ state: 'stalled', reason: 'workspace_unpushed' });
-      expect(ledger.receipt(receipt.id)?.retryAt).toBe(20_000);
-
-      // Once pushed, retryAt wakes immediately and the original mark_ready receipt is eligible again.
-      const resumed = advanceDelivery({ ledger, meta: linked, options: opts, now: 105 });
+      const resumed = advanceDelivery({ ledger, meta: dirtyMeta, options: opts, now: 104 });
       expect(resumed.step).toBeUndefined();
       expect(resumed.status).toMatchObject({ state: 'pr', prUrl });
-      expect(ledger.receipt(receipt.id)?.retryAt).toBe(105);
-      expect(
-        deliveryStepCurrent(ledger, 'session', receipt.event.id, { workspacePending: false })
-      ).toEqual({ value: 'yes', reason: 'delivery_current' });
+      expect(ledger.receipt(receipt.id)?.retryAt).toBe(104);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('keeps a legacy workspace-blocked merge waiting for a fresh observation across guard retries', () => {
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const head = 'e'.repeat(40);
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 100);
+      const first = advanceDelivery({ ledger, meta: linked, options: opts, now: 101 });
+      expect(first.step?.step).toBe('merge');
+      const receipt = required(deliver(ledger, 102)[0]);
+      ledger.update(
+        receipt.id,
+        'accepted',
+        { state: 'blocked', reason: 'guard:delivery_workspace_unpushed', retryAt: 20_000 },
+        105
+      );
+
+      // The guard persists the legacy block timestamp before the engine can replace the receipt reason.
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
+      expect(readDeliveryProgress(ledger, 'session')?.lastStep).toMatchObject({
+        workspacePendingAt: 105,
+      });
+
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'guard:delivery_ci_pending', retryAt: 20_000 },
+        106
+      );
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
+
+      // A later legacy receipt timestamp wins over the older persisted progress timestamp.
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'guard:delivery_workspace_unpushed', retryAt: 20_000 },
+        110
+      );
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
+      expect(readDeliveryProgress(ledger, 'session')?.lastStep).toMatchObject({
+        workspacePendingAt: 110,
+      });
+
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'guard:delivery_ci_pending', retryAt: 20_000 },
+        111
+      );
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 106);
+      const stale = advanceDelivery({ ledger, meta: linked, options: opts, now: 112 });
+      expect(stale.status).toEqual({ state: 'ci', prUrl });
+      expect(ledger.receipt(receipt.id)?.retryAt).toBe(20_000);
+
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 110);
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 111);
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'yes',
+        reason: 'delivery_current',
+      });
+      advanceDelivery({ ledger, meta: linked, options: opts, now: 114 });
+      expect(ledger.receipt(receipt.id)?.retryAt).toBe(114);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('persists legacy merge freshness before a due receipt reason is replaced', () => {
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const head = 'f'.repeat(40);
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 100);
+      const first = advanceDelivery({ ledger, meta: linked, options: opts, now: 101 });
+      expect(first.step?.step).toBe('merge');
+      const receipt = required(deliver(ledger, 102)[0]);
+      ledger.update(
+        receipt.id,
+        'accepted',
+        { state: 'blocked', reason: 'guard:delivery_workspace_unpushed', retryAt: 100 },
+        105
+      );
+
+      advanceDelivery({ ledger, meta: linked, options: opts, now: 106 });
+      expect(readDeliveryProgress(ledger, 'session')?.lastStep).toMatchObject({
+        workspacePendingAt: 105,
+      });
+
+      // Authorization replaces the due receipt's reason before the guard can run.
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'target_stopped', retryAt: 0 },
+        107
+      );
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'guard:delivery_ci_pending', retryAt: 0 },
+        108
+      );
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
+
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 110);
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'yes',
+        reason: 'delivery_current',
+      });
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('persists legacy merge freshness when session metadata is unavailable', async () => {
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const head = 'a'.repeat(40);
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 100);
+      const first = advanceDelivery({ ledger, meta: linked, options: opts, now: 101 });
+      expect(first.step?.step).toBe('merge');
+      const receipt = required(deliver(ledger, 102)[0]);
+      ledger.update(
+        receipt.id,
+        'accepted',
+        { state: 'blocked', reason: 'guard:delivery_workspace_unpushed', retryAt: 100 },
+        105
+      );
+
+      const coordinator = new DeliveryCoordinator({
+        ledger,
+        manager: {
+          repo: {
+            getDocMeta: async () => {
+              throw new Error('metadata unavailable');
+            },
+          },
+        } as never,
+        machineId: 'machine' as never,
+        logger: { debug: () => {}, warn: () => {} } as never,
+      });
+      await Effect.runPromise(coordinator.advanceAll());
+      expect(readDeliveryProgress(ledger, 'session')?.lastStep).toMatchObject({
+        workspacePendingAt: 105,
+      });
+
+      // Authorization replaces the receipt reason while metadata was unavailable.
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'target_unavailable', retryAt: 0 },
+        106
+      );
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'guard:delivery_ci_pending', retryAt: 0 },
+        107
+      );
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
     } finally {
       ledger.close();
     }
@@ -3823,6 +3999,203 @@ describe('Engine scheduling', () => {
       )
     );
     vi.useRealTimers();
+  });
+
+  it('exposes bot.workItems only to coordinator sessions, reports active viewing, and debounces recent bursts before passing', async () => {
+    const { readAutomationContext } = await import('./context/reads-legacy');
+    const { evaluateBotWakeGate } = await import('./context/bot-watch-gate');
+    const { getSessionRoomId } = await import('@lody/shared');
+    const { ledger } = fixture();
+
+    const { wait: ordinaryWait } = ledger.registerWait(
+      { program: '() => false', intervalMs: 30_000 },
+      'ordinary-session',
+      'user',
+      1_000
+    );
+    ledger.updateWait(ordinaryWait.id, 'waiting', { state: 'checking' }, 1_000);
+
+    const coordinatorId = 'coord-session';
+    const childImplId = 'child-impl-1';
+    const childForeignId = 'child-foreign-1';
+    const childLastMessageAt = 8_500;
+    const baseMeta = {
+      machineId: 'machine',
+      userId: 'user',
+      cliType: 'builtin',
+      agentType: 'claude',
+    };
+
+    const docsByRoom = new Map<string, { meta: Record<string, unknown> }>([
+      [
+        getSessionRoomId('ordinary-session' as never),
+        { meta: { ...baseMeta, id: 'ordinary-session' } },
+      ],
+      [
+        getSessionRoomId(coordinatorId as never),
+        { meta: { ...baseMeta, id: coordinatorId, userId: 'user', bot: { version: 1 } } },
+      ],
+      [
+        getSessionRoomId(childImplId as never),
+        {
+          meta: {
+            ...baseMeta,
+            id: childImplId,
+            userId: 'user',
+            openedBySessionId: coordinatorId,
+            workItemId: childImplId,
+            workItemRole: 'implement',
+            createdAt: '2026-11-24T00:01:00.000Z',
+            lastMessageAt: childLastMessageAt,
+            latestUserMsgId: 'u-direct-3',
+            pullRequests: [{ url: 'https://github.com/LodyAI/lody/pull/120', status: 'open' }],
+            pullRequestState: {
+              'https://github.com/LodyAI/lody/pull/120': { s: 's', m: 'c', t: 8_500 },
+            },
+          },
+        },
+      ],
+      [
+        getSessionRoomId(childForeignId as never),
+        {
+          meta: {
+            ...baseMeta,
+            id: childForeignId,
+            userId: 'other-user',
+            openedBySessionId: coordinatorId,
+            createdAt: '2026-11-24T00:02:00.000Z',
+            lastMessageAt: 8_000,
+          },
+        },
+      ],
+    ]);
+
+    const mockManager = {
+      repo: {
+        getDocMeta: async (room: string) => docsByRoom.get(room),
+        getMeta: () => ({
+          scan: async () =>
+            [...docsByRoom.keys()].map((room) => ({ key: ['e', room], value: true })),
+        }),
+      },
+      getOrCreateSessionDoc: async () => ({
+        getDocState: async () => ({
+          workItems: {
+            [childImplId]: {
+              id: childImplId,
+              title: 'Interactive UI co-work',
+              mode: 'direct',
+              createdAt: 1_000,
+              updatedAt: 8_500,
+            },
+          },
+        }),
+      }),
+      getPresenceStates: () => ({
+        viewer1: {
+          kind: 'session-viewing' as const,
+          userId: 'user',
+          instanceId: 'inst-1' as never,
+          sessionId: childImplId as never,
+          since: 5_000,
+          updatedAt: 9_500,
+        },
+      }),
+    } as unknown as import('@/lib/loro/doc').LoroDocumentManager;
+
+    const authority = {
+      canEdit: async () => 'yes' as const,
+    } as unknown as import('@/session/session-automation-authority').SessionAutomationAuthority;
+
+    await expect(
+      readAutomationContext({
+        ledger,
+        manager: mockManager,
+        authority,
+        wait: ordinaryWait,
+        input: { resource: 'bot.workItems', parameters: {} },
+        now: 10_000,
+      })
+    ).rejects.toThrow('AUTOMATION_READ_UNAVAILABLE');
+
+    const { wait: coordWait } = ledger.registerWait(
+      { program: '() => false', intervalMs: 30_000 },
+      coordinatorId,
+      'user',
+      10_000
+    );
+    ledger.updateWait(coordWait.id, 'waiting', { state: 'checking' }, 10_000);
+
+    const observedWhileViewing: import('./context/bot-watch-gate').ObservedBotWorkItem[] = [];
+    const response1 = await readAutomationContext({
+      ledger,
+      manager: mockManager,
+      authority,
+      wait: coordWait,
+      input: { resource: 'bot.workItems', parameters: { workItemId: childImplId } },
+      now: 10_000,
+      onBotWorkItemsObserved: (items) => observedWhileViewing.push(...items),
+    });
+
+    expect(ledger.wantsRead('bot.workItems', coordinatorId)).toBe(true);
+    expect(response1.value).toMatchObject([
+      {
+        workItemId: childImplId,
+        title: 'Interactive UI co-work',
+        mode: 'direct',
+        userViewingAnyMember: true,
+        quietForMs: 1_500,
+        pullRequests: [
+          expect.objectContaining({
+            url: 'https://github.com/LodyAI/lody/pull/120',
+            status: 'open',
+            readiness: 'y',
+          }),
+        ],
+      },
+    ]);
+
+    const matchCandidate = {
+      resumeText: 'Direct session opened PR #120.',
+      payload: { workItemId: childImplId },
+    };
+
+    const debouncedWhileViewing = evaluateBotWakeGate({
+      result: matchCandidate,
+      observedSnapshots: observedWhileViewing,
+    });
+    expect(debouncedWhileViewing).toEqual({
+      kind: 'suppress',
+      reason: 'debounce',
+      retryDelayMs: 2_500,
+    });
+
+    const parkedAfterDebounce = ledger.finishWait(coordWait, false, 10_000, 2_500);
+    expect(parkedAfterDebounce).toMatchObject({
+      state: 'waiting',
+      nextCheckAt: 12_500,
+    });
+
+    ledger.updateWait(coordWait.id, 'waiting', { state: 'checking' }, 13_000);
+    const observedAfterQuietWhileStillViewing: import('./context/bot-watch-gate').ObservedBotWorkItem[] =
+      [];
+    await readAutomationContext({
+      ledger,
+      manager: mockManager,
+      authority,
+      wait: coordWait,
+      input: { resource: 'bot.workItems', parameters: { workItemId: childImplId } },
+      now: 13_000,
+      onBotWorkItemsObserved: (items) => observedAfterQuietWhileStillViewing.push(...items),
+    });
+    expect(observedAfterQuietWhileStillViewing[0]?.userViewingAnyMember).toBe(true);
+    const passedGate = evaluateBotWakeGate({
+      result: matchCandidate,
+      observedSnapshots: observedAfterQuietWhileStillViewing,
+    });
+    expect(passedGate).toEqual({ kind: 'pass', result: matchCandidate });
+    const matched = ledger.finishWait(coordWait, matchCandidate, 13_000);
+    expect(matched?.state).toBe('matched');
   });
 });
 

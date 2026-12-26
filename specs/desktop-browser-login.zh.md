@@ -65,7 +65,7 @@ attempt 不得再次交换，也不得注销有效身份。新 attempt 可以替
 工作区数据未就绪时仍由现有工作区守卫阻止访问。CLI 重启是认证成功后的尽力操作，不是登录前提。
 
 浏览器仍需确认要转交的账号。自动回跳和手动打开应用可以安全地发送相同回调。桌面重新发起登录时生成新的 state 和 verifier。
-继续使用已固定的 Better Auth 1.6.33 的 `/electron/token` 契约及 cookie/session 插件；桌面接管 PKCE 记录，不再使用 SDK 另一个内存 attempt 表。
+继续使用已固定的 Better Auth 1.7.29 的 `/electron/token` 契约及 cookie/session 插件；桌面接管 PKCE 记录，不再使用 SDK 另一个内存 attempt 表。
 浏览器回调仍携带 base64url 编码的 `{ identifier, state }`。
 
 ## 证据与限制

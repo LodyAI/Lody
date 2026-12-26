@@ -202,6 +202,327 @@ async function tryReadSessionOperationTargetsFromFlock(
   return [root, ...descendants];
 }
 
+function normalizeContainmentParent(value: unknown): SessionId | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed ? (trimmed as SessionId) : undefined;
+}
+
+function readContainmentParentFromFlock(
+  scanner: MetaFlockTargetScanner,
+  docId: string
+): SessionId | undefined {
+  const direct = scanner.get(['m', docId, 'parentSessionId']);
+  if (direct !== undefined) return normalizeContainmentParent(direct);
+  const rawLegacy = scanner.get(['m', docId]);
+  if (!isPlainRecord(rawLegacy) || !('parentSessionId' in rawLegacy)) return undefined;
+  const entry = scanner.getEntry?.(['m', docId, 'parentSessionId']);
+  if (entry && entry.data === undefined) return undefined;
+  return normalizeContainmentParent(rawLegacy.parentSessionId);
+}
+
+type OperationTargetBatchRepo = OperationTargetRepo &
+  Pick<LoroRepo, 'getDocMeta'> & {
+    getDocMetaMany?: LoroRepo['getDocMetaMany'];
+    watch?: LoroRepo['watch'];
+  };
+
+export type SessionArchiveTargetBatchResult = {
+  readonly targetsByRoot: Map<SessionId, [SessionMeta, ...SessionMeta[]]>;
+  readonly errorsByRoot: Map<SessionId, Error>;
+};
+
+/**
+ * Live containment-target index for chunked bulk archiving.
+ *
+ * Scans the Repo's session containment edges once and keeps them current via
+ * `repo.watch` across chunk yields, so each chunk only reads fresh metadata
+ * for its own roots and contained Tabs (`O(B)` per chunk instead of `O(N)` per
+ * session). Always call `close()` in `finally` to release the watch handle.
+ */
+export type SessionArchiveTargetIndex = {
+  readTargetsForRoots(rootIds: readonly SessionId[]): Promise<SessionArchiveTargetBatchResult>;
+  close(): void;
+};
+
+const INDEX_SCAN_SLICE_ROWS = 512;
+const INDEX_SCAN_SLICE_BUDGET_MS = 4;
+
+async function readFreshSessionMetas(
+  repo: OperationTargetBatchRepo,
+  scanner: MetaFlockTargetScanner | null,
+  ids: readonly SessionId[]
+): Promise<Map<SessionId, SessionMeta>> {
+  const out = new Map<SessionId, SessionMeta>();
+  if (ids.length === 0) return out;
+  if (scanner) {
+    for (const id of ids) {
+      const meta = readFullSessionMetaFromFlock(scanner, id);
+      if (meta) out.set(id, meta);
+    }
+    return out;
+  }
+  const roomIdBySessionId = ids.map((id) => ({ id, roomId: `${SESSION_DOC_PREFIX}${id}` }));
+  if (typeof repo.getDocMetaMany === 'function') {
+    const snapshots = await repo.getDocMetaMany(roomIdBySessionId.map((entry) => entry.roomId));
+    for (const { id, roomId } of roomIdBySessionId) {
+      const snapshot = snapshots.get(roomId);
+      if (!snapshot || isLoroRepoDocDeleted(snapshot)) continue;
+      out.set(id, { ...snapshot.meta, id } as SessionMeta);
+    }
+    return out;
+  }
+  const entries = await Promise.all(
+    roomIdBySessionId.map(async ({ id, roomId }) => ({
+      id,
+      snapshot: await repo.getDocMeta(roomId),
+    }))
+  );
+  for (const { id, snapshot } of entries) {
+    if (!snapshot || isLoroRepoDocDeleted(snapshot)) continue;
+    out.set(id, { ...snapshot.meta, id } as SessionMeta);
+  }
+  return out;
+}
+
+function getFlockTargetScanner(repo: OperationTargetRepo): MetaFlockTargetScanner | null {
+  if (repo.metadataMode === 'external') return null;
+  const rawMeta = repo.getMeta?.() as Partial<MetaFlockTargetScanner> | null | undefined;
+  if (!rawMeta || typeof rawMeta.get !== 'function' || typeof rawMeta.scanValues !== 'function') {
+    return null;
+  }
+  return rawMeta as MetaFlockTargetScanner;
+}
+
+/**
+ * Opens a live containment index over `repo` for chunked bulk archive operations.
+ * Caller establishes source readiness before opening and before mutating.
+ */
+export async function openSessionArchiveTargetIndex(
+  repo: OperationTargetBatchRepo,
+  options?: {
+    yieldSlice?: () => Promise<void>;
+  }
+): Promise<SessionArchiveTargetIndex> {
+  const parentByChild = new Map<SessionId, SessionId>();
+  const childrenByParent = new Map<SessionId, Set<SessionId>>();
+  const pendingLookupIds = new Set<SessionId>();
+  const watchedDuringScan = new Set<SessionId>();
+  let scanning = true;
+  let closed = false;
+
+  const setParentEdge = (childId: SessionId, nextParent: SessionId | undefined) => {
+    const previousParent = parentByChild.get(childId);
+    if (previousParent === nextParent) return;
+    if (previousParent !== undefined) {
+      const siblings = childrenByParent.get(previousParent);
+      if (siblings) {
+        siblings.delete(childId);
+        if (siblings.size === 0) childrenByParent.delete(previousParent);
+      }
+    }
+    if (nextParent !== undefined) {
+      parentByChild.set(childId, nextParent);
+      let siblings = childrenByParent.get(nextParent);
+      if (!siblings) {
+        siblings = new Set<SessionId>();
+        childrenByParent.set(nextParent, siblings);
+      }
+      siblings.add(childId);
+    } else {
+      parentByChild.delete(childId);
+    }
+  };
+
+  const removeSessionNode = (sessionId: SessionId) => {
+    setParentEdge(sessionId, undefined);
+    pendingLookupIds.delete(sessionId);
+  };
+
+  const watchHandle =
+    typeof repo.watch === 'function'
+      ? repo.watch(
+          (event) => {
+            if (closed) return;
+            if (event.kind === 'doc-metadata') {
+              const id = getSessionIdFromRoomId(event.docId);
+              if (!id) return;
+              const patch = event.patch as Record<string, unknown>;
+              if (!Object.prototype.hasOwnProperty.call(patch, 'parentSessionId')) return;
+              if (scanning) watchedDuringScan.add(id);
+              pendingLookupIds.delete(id);
+              setParentEdge(id, normalizeContainmentParent(patch.parentSessionId));
+              return;
+            }
+            if ((event as { kind: string }).kind === 'doc-existence-changed') {
+              const existence = event as unknown as { docId: string; to: string };
+              const id = getSessionIdFromRoomId(existence.docId);
+              if (!id) return;
+              if (scanning) watchedDuringScan.add(id);
+              if (existence.to === 'deleted' || existence.to === 'missing') {
+                removeSessionNode(id);
+              } else if (existence.to === 'active') {
+                pendingLookupIds.add(id);
+              }
+            }
+          },
+          { kinds: ['doc-metadata', 'doc-existence-changed'] as string[] as never }
+        )
+      : undefined;
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    watchHandle?.unsubscribe();
+    parentByChild.clear();
+    childrenByParent.clear();
+    pendingLookupIds.clear();
+  };
+
+  const scanner = getFlockTargetScanner(repo);
+  try {
+    const yieldSlice = options?.yieldSlice;
+    if (scanner) {
+      const existenceRows = scanner.scanValues({
+        prefix: ['e'],
+        start: { kind: 'inclusive', key: ['e', SESSION_DOC_PREFIX] },
+        end: { kind: 'exclusive', key: ['e', 'session.'] },
+      });
+      let sliceStarted = performance.now();
+      for (let i = 0; i < existenceRows.length; i++) {
+        if (
+          yieldSlice &&
+          i > 0 &&
+          i % INDEX_SCAN_SLICE_ROWS === 0 &&
+          performance.now() - sliceStarted >= INDEX_SCAN_SLICE_BUDGET_MS
+        ) {
+          await yieldSlice();
+          if (closed)
+            return {
+              readTargetsForRoots: async () => ({
+                targetsByRoot: new Map(),
+                errorsByRoot: new Map(),
+              }),
+              close,
+            };
+          sliceStarted = performance.now();
+        }
+        const row = existenceRows[i]!;
+        if (row.value !== true || !Array.isArray(row.key) || typeof row.key[1] !== 'string') {
+          continue;
+        }
+        const docId = row.key[1];
+        const id = getSessionIdFromRoomId(docId);
+        if (id === null || watchedDuringScan.has(id)) continue;
+        const parent = readContainmentParentFromFlock(scanner, docId);
+        if (parent) setParentEdge(id, parent);
+      }
+    } else {
+      const entries = await repo.listDoc({ prefix: SESSION_DOC_PREFIX });
+      let sliceStarted = performance.now();
+      for (let i = 0; i < entries.length; i++) {
+        if (
+          yieldSlice &&
+          i > 0 &&
+          i % INDEX_SCAN_SLICE_ROWS === 0 &&
+          performance.now() - sliceStarted >= INDEX_SCAN_SLICE_BUDGET_MS
+        ) {
+          await yieldSlice();
+          if (closed)
+            return {
+              readTargetsForRoots: async () => ({
+                targetsByRoot: new Map(),
+                errorsByRoot: new Map(),
+              }),
+              close,
+            };
+          sliceStarted = performance.now();
+        }
+        const entry = entries[i]!;
+        if (isLoroRepoDocDeleted(entry)) continue;
+        const id = getSessionIdFromRoomId(entry.docId);
+        if (id === null || watchedDuringScan.has(id)) continue;
+        const parent = normalizeContainmentParent(
+          (entry.meta as Partial<SessionMeta> | undefined)?.parentSessionId
+        );
+        if (parent) setParentEdge(id, parent);
+      }
+    }
+    scanning = false;
+    watchedDuringScan.clear();
+  } catch (error) {
+    close();
+    throw error;
+  }
+
+  const drainPendingLookups = async () => {
+    if (pendingLookupIds.size === 0) return;
+    const ids = [...pendingLookupIds];
+    pendingLookupIds.clear();
+    const metas = await readFreshSessionMetas(repo, scanner, ids);
+    for (const id of ids) {
+      const meta = metas.get(id);
+      if (!meta) {
+        removeSessionNode(id);
+        continue;
+      }
+      setParentEdge(id, normalizeContainmentParent(meta.parentSessionId));
+    }
+  };
+
+  return {
+    async readTargetsForRoots(rootIds) {
+      if (closed) throw new Error('Session archive target index is closed');
+      await drainPendingLookups();
+
+      const uniqueRootIds = [...new Set(rootIds)];
+      const candidateIdsByRoot = new Map<SessionId, SessionId[]>();
+      const neededIds = new Set<SessionId>();
+
+      for (const rootId of uniqueRootIds) {
+        const visited = new Set<SessionId>([rootId]);
+        for (const parentId of visited) {
+          for (const childId of childrenByParent.get(parentId) ?? []) {
+            if (!visited.has(childId)) visited.add(childId);
+          }
+        }
+        const groupIds = [...visited];
+        candidateIdsByRoot.set(rootId, groupIds);
+        for (const id of groupIds) neededIds.add(id);
+      }
+
+      const freshMetas = await readFreshSessionMetas(repo, scanner, [...neededIds]);
+      const targetsByRoot = new Map<SessionId, [SessionMeta, ...SessionMeta[]]>();
+      const errorsByRoot = new Map<SessionId, Error>();
+
+      for (const rootId of uniqueRootIds) {
+        const rootMeta = freshMetas.get(rootId);
+        if (!rootMeta) {
+          errorsByRoot.set(rootId, new Error(`Session metadata missing for ${rootId}`));
+          continue;
+        }
+        const groupIds = candidateIdsByRoot.get(rootId) ?? [rootId];
+        const groupMetas: SessionMeta[] = [];
+        for (const id of groupIds) {
+          const meta = freshMetas.get(id);
+          if (meta) groupMetas.push(meta);
+        }
+        try {
+          targetsByRoot.set(
+            rootId,
+            resolveSessionOperationTargetsFromMetas(groupMetas, rootId, 'archive')
+          );
+        } catch (error) {
+          errorsByRoot.set(rootId, error instanceof Error ? error : new Error(String(error)));
+        }
+      }
+
+      return { targetsByRoot, errorsByRoot };
+    },
+    close,
+  };
+}
+
 /**
  * Caller establishes source readiness before this read. Root and descendants
  * come from one Repo snapshot; later creations and UI projections are excluded.

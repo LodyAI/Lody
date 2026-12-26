@@ -26,11 +26,41 @@ pub struct LoroStreamsAuthToken {
     pub expires_in_secs: u64,
 }
 
+/// Convex has one JSON number type and emits integral floats even for timestamps
+/// and ledger positions. Restore the representation a JS client would re-encode
+/// before handing them to strict integer decoders. Never round a fractional value.
+fn deserialize_convex_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    fn visit(value: &mut Value) {
+        match value {
+            Value::Number(n) if n.is_f64() => {
+                if let Some(f) = n.as_f64()
+                    && f.abs() <= 9_007_199_254_740_991.0
+                    && f.fract() == 0.0
+                {
+                    *n = (f as i64).into();
+                }
+            }
+            Value::Array(values) => values.iter_mut().for_each(visit),
+            Value::Object(fields) => fields.values_mut().for_each(visit),
+            _ => {}
+        }
+    }
+
+    let mut value = Option::<Value>::deserialize(deserializer)?;
+    if let Some(v) = &mut value {
+        visit(v);
+    }
+    Ok(value)
+}
+
 /// Convex HTTP API response envelope shared by every Convex RPC caller in this crate.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ConvexEnvelope {
     #[serde(default)]
     pub(crate) status: String,
+    #[serde(default, deserialize_with = "deserialize_convex_value")]
     pub(crate) value: Option<Value>,
     #[serde(rename = "errorMessage")]
     pub(crate) error_message: Option<String>,
@@ -146,6 +176,7 @@ fn classify_e2ee_structured_code(
 ) -> Option<PortError> {
     match code {
         "e2ee_device_revoked"
+        | "e2ee_device_unauthorized"
         | "e2ee_member_removed"
         | "e2ee_unauthorized"
         | "e2ee_account_mismatch"
@@ -154,6 +185,9 @@ fn classify_e2ee_structured_code(
         | "e2ee_pairing_key_revoked"
         | "e2ee_pairing_mac_invalid" => Some(PortError::auth_revoked(msg)),
         "e2ee_pairing_forbidden" | "e2ee_pairing_unavailable" => {
+            Some(PortError::with_code(ErrorCode::Forbidden, msg))
+        }
+        _ if lody_core::e2ee::is_e2ee_domain_authorization_refusal(code) => {
             Some(PortError::with_code(ErrorCode::Forbidden, msg))
         }
         "e2ee_conflict"
@@ -273,7 +307,7 @@ pub(crate) fn classify_convex_envelope_error(
     let status = http_status
         .map(|status| status.as_u16())
         .or_else(|| extract_convex_http_status(env));
-    let msg = status
+    let mut msg = status
         .filter(|status| *status != 200)
         .map(|status| format!("{context} HTTP {status}: {reason}"))
         .unwrap_or_else(|| {
@@ -288,13 +322,16 @@ pub(crate) fn classify_convex_envelope_error(
     {
         return PortError::from_source(PortErrorKind::InvalidInput, msg, refusal);
     }
+    // Production redacts `errorMessage`, so an unlisted code survives only if every
+    // message below still names it. Classification keeps reading `reason`.
+    let mut status_detail = reason.clone();
     if let Some(code) = extract_convex_error_code(env) {
-        let code_msg = if msg.contains(code) {
-            msg.clone()
-        } else {
-            format!("{msg} ({code})")
-        };
-        if let Some(err) = classify_structured_convex_code(code, &code_msg, retry_after_ms) {
+        if !msg.contains(code) {
+            msg = format!("{msg} ({code})");
+            // Leads the detail, which the status classifier truncates.
+            status_detail = format!("({code}) {reason}");
+        }
+        if let Some(err) = classify_structured_convex_code(code, &msg, retry_after_ms) {
             return err;
         }
     }
@@ -302,7 +339,7 @@ pub(crate) fn classify_convex_envelope_error(
         && status_u16 != 200
         && let Ok(status) = StatusCode::from_u16(status_u16)
     {
-        return classify_http_status_error(context, status, &reason, retry_after_ms);
+        return classify_http_status_error(context, status, &status_detail, retry_after_ms);
     }
     let lower = reason.to_ascii_lowercase();
     if lower.contains("expired") && (lower.contains("token") || lower.contains("auth")) {
@@ -1195,6 +1232,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn convex_machine_status_accepts_integral_timestamps_only() {
+        use lody_core::e2ee::machine_pairing::RemoteMachineStatusV2;
+
+        for (timestamp, accepted) in [
+            ("1798056033406.0", true),
+            ("1798056033406", true),
+            ("1798056033406.5", false),
+            ("9007199254740992.0", false),
+            ("-1.0", false),
+            ("0.0", false),
+        ] {
+            let raw = format!(
+                r#"{{"status":"success","value":{{"pairingSessionId":"00000000000000000000000000000001","status":"pending","expiresAt":{timestamp},"material":null,"location":null}}}}"#
+            );
+            let env: ConvexEnvelope = serde_json::from_str(&raw).expect("Convex envelope");
+            let result = serde_json::from_value::<RemoteMachineStatusV2>(env.value.unwrap());
+            assert_eq!(result.is_ok(), accepted, "{timestamp}: {result:?}");
+        }
+    }
+
+    #[test]
     fn convex_error_classification_prefers_structured_code_and_http_status() {
         let expired = classify_non_success_convex_response(
             "convex query test",
@@ -1262,6 +1320,37 @@ mod tests {
             ErrorCode::UpstreamUnavailable,
         );
         assert_eq!(fallback_expired.code, ErrorCode::AuthExpired);
+    }
+
+    #[test]
+    fn refusal_codes_survive_a_redacted_production_error() {
+        // Production Convex redacts `errorMessage`; only `errorData` names the refusal, and
+        // the desktop UI reads that name out of the error message.
+        for code in ["already_member", "e2ee_member_invitation_request_pending"] {
+            let body = json!({
+                "status": "error",
+                "errorMessage": "[Request ID: abc] Server Error",
+                "errorData": { "code": code }
+            })
+            .to_string();
+            let answered_ok = classify_convex_envelope_error(
+                "convex e2eeMembers:submit",
+                None,
+                None,
+                &serde_json::from_str::<ConvexEnvelope>(&body).expect("envelope"),
+                ErrorCode::Internal,
+            );
+            assert_eq!(answered_ok.code, ErrorCode::Internal);
+            assert!(answered_ok.message.contains(code), "{answered_ok:?}");
+
+            let udf_failed = classify_non_success_convex_response(
+                "convex e2eeMembers:submit",
+                StatusCode::from_u16(560).expect("status"),
+                &body,
+                None,
+            );
+            assert!(udf_failed.message.contains(code), "{udf_failed:?}");
+        }
     }
 
     #[test]
@@ -1374,7 +1463,7 @@ mod tests {
         use axum::routing::post;
         use axum::{Json, Router};
         use lody_core::{LodyControlBackend as _, ServerProfile};
-        use lody_ports::{MachineId, RemoteSyncBridge as _, VirtualClock, WorkspaceId};
+        use lody_ports::{MachineId, VirtualClock, WorkspaceId};
         use std::sync::Arc;
         use tokio::net::TcpListener;
 
@@ -1744,5 +1833,25 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
         assert_eq!(err.disposition(), ErrorDisposition::ClientInvalid);
         assert_eq!(err.message(), "e2ee_pairing_expired_create_new_command");
         assert!(RemotePairingExpired::is_error(&err));
+    }
+
+    #[test]
+    fn staging_and_transition_unauthorized_classify_as_forbidden() {
+        for code in ["e2ee_staging_unauthorized", "e2ee_unauthorized_transition"] {
+            let err = classify_e2ee_structured_code(code, "refused", None)
+                .expect("unauthorized code should classify");
+            assert_eq!(err.code, ErrorCode::Forbidden, "{code}");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "{code}");
+            assert_ne!(err.code, ErrorCode::Unauthorized, "{code}");
+            assert!(!err.disposition.is_retryable(), "{code}");
+        }
+    }
+
+    #[test]
+    fn e2ee_device_unauthorized_classifies_as_auth_revoked() {
+        let err = classify_e2ee_structured_code("e2ee_device_unauthorized", "device kicked", None)
+            .expect("e2ee_device_unauthorized should classify");
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+        assert_eq!(err.disposition(), ErrorDisposition::AuthRevoked);
     }
 }

@@ -399,3 +399,31 @@ parameters never select the workspace or a desktop target. Anonymous returns use
 the existing login flow; retry capabilities are never placed in its redirect query.
 
 Ordinary and encrypted ownership-transfer dialogs map active auto-renewing subscriptions and unpaid balances to localized Billing advice. Native adapters retain only the two allowlisted billing refusal codes; unknown submission outcomes keep their original signed record for reconciliation.
+
+## Checkout referral offers
+
+Both checkout confirmation surfaces — workspace upgrade (`billing-setting.tsx` /
+`billing-setting-pure.tsx`) and paid workspace creation (`routes/workspace/create.tsx` /
+`create-workspace-page.tsx`) — share `useCheckoutReferralOffer`, `checkout-offer.ts`,
+and `CheckoutOfferNotice` (`ReferralOfferNotice` / `PromoOfferNotice`).
+
+- **Wire boundary & backward compatibility**: Parse `referrals.getCheckoutOffer`
+  once through `normalizeCheckoutReferralOffer` into the `CheckoutReferralOffer`
+  discriminated union. Server `discount === true` is the sole authority for
+  applying a referral discount; local storage codes are hints only. Older
+  backends may omit `status`, `referrer`, and `ignoredDifferentCode`. Suppress
+  `status: 'unavailable'` when there is no local referral hint, bound claim, or
+  referrer identity so non-referred users are never disturbed.
+- **Type-enforced vs. surface precedence invariants**: `CheckoutReferralOffer`
+  forbids `onRemove` on bound offers and isolates `retained` /
+  `ignoredDifferentCode` to `'bound'` discounts. Across surfaces,
+  `resolveCheckoutOffer` owns the precedence rule: `monthlyDiscount`,
+  `selectedOfferKey`, and `canScheduleAfterGift` block referral discounts;
+  promotional discounts win only when strictly greater than the referral
+  discount (or when referral discounts are blocked); non-discount statuses never
+  strike through prices or suppress `ReferralCreditNotice`.
+- **Privacy, security & boundaries**: Render only server-masked referrer emails
+  and restrict `referrer.avatarUrl` to `http:` / `https:` with
+  `referrerPolicy="no-referrer"`, falling back to the masked email's first
+  alphanumeric character and then a generic user icon. Do not duplicate landing
+  click feedback in the public repository or alter attribution/payment rules.

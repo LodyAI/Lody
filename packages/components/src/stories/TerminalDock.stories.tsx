@@ -83,20 +83,46 @@ const GREEN = '\x1b[32m';
 const BLUE = '\x1b[34m';
 const DIM = '\x1b[2m';
 
+type StoryInitialTerminal = {
+  terminalId: string;
+  title: string;
+  cwd?: string;
+  output?: string;
+};
+
 class StoryTerminalChannel implements TerminalChannel {
   private seq = 0;
-  private readonly terminals = new Map<string, { terminalId: string; cwd: string; line: string }>();
   private readonly dataHandlers = new Set<(event: TerminalDataEvent) => void>();
   private readonly exitHandlers = new Set<(event: TerminalExitEvent) => void>();
   private readonly titleHandlers = new Set<(event: TerminalTitleEvent) => void>();
 
-  constructor(private readonly defaultCwd = '~/Documents/Codex/2026') {}
+  constructor(
+    private readonly defaultCwd = '~/Documents/Codex/2026',
+    initialTerminals?: StoryInitialTerminal[]
+  ) {
+    if (initialTerminals) {
+      for (const item of initialTerminals) {
+        this.terminals.set(item.terminalId, {
+          terminalId: item.terminalId,
+          cwd: item.cwd ?? defaultCwd,
+          title: item.title,
+          output: item.output,
+          line: '',
+        });
+      }
+    }
+  }
+
+  private readonly terminals = new Map<
+    string,
+    { terminalId: string; cwd: string; title?: string; output?: string; line: string }
+  >();
 
   list() {
     return Promise.resolve(
       [...this.terminals.values()].map((terminal) => ({
         terminalId: terminal.terminalId,
-        title: this.titleFor(terminal.cwd),
+        title: terminal.title ?? this.titleFor(terminal.cwd),
         cwd: terminal.cwd,
       }))
     );
@@ -113,10 +139,11 @@ class StoryTerminalChannel implements TerminalChannel {
     const terminal = this.terminals.get(terminalId);
     if (!terminal) return;
     queueMicrotask(() => {
-      this.emitTitle(terminalId, this.titleFor(terminal.cwd));
+      this.emitTitle(terminalId, terminal.title ?? this.titleFor(terminal.cwd));
       this.emitData(
         terminalId,
-        `${DIM}(storybook shell - no backend)${RESET}\r\n${this.prompt(terminal.cwd)}`
+        terminal.output ??
+          `${DIM}(storybook shell - no backend)${RESET}\r\n${this.prompt(terminal.cwd)}`
       );
     });
   }
@@ -214,8 +241,16 @@ class StoryTerminalChannel implements TerminalChannel {
   }
 }
 
-function DockHarness(props: Partial<TerminalDockProps>) {
-  const channel = useMemo(() => new StoryTerminalChannel(), []);
+function DockHarness({
+  initialTerminals,
+  ...props
+}: Partial<TerminalDockProps> & {
+  initialTerminals?: StoryInitialTerminal[];
+}) {
+  const channel = useMemo(
+    () => new StoryTerminalChannel('~/Documents/Codex/2026', initialTerminals),
+    [initialTerminals]
+  );
   // Mirrors the session header's dock toggle: the dock is hidden until opened.
   const controller = useAtomValue(terminalControllerAtom);
   return (
@@ -252,6 +287,39 @@ const meta = {
 
 export default meta;
 type Story = StoryObj<typeof meta>;
+
+const WORKTREE_INITIAL_TERMINALS: StoryInitialTerminal[] = [
+  {
+    terminalId: 'wt-1',
+    title: '3cf80b7a-40f3-4274-b9d1-8a4f2c1e9012',
+    cwd: '~/.lody/worktrees/lody/3cf80b7a-40f3-4274-b9d1-8a4f2c1e9012',
+    output:
+      `${GREEN}dev${RESET} ${DIM}in${RESET} ${BLUE}lody${RESET} ${DIM}on${RESET} ${GREEN}fix/terminal-tab-material${RESET}\r\n` +
+      `$ pnpm --filter @lody/components test tests/terminal-dock.test.tsx\r\n` +
+      `${DIM}RUN  v5.0.2 /Users/dev/.lody/worktrees/lody/3cf80b7a-40f3-4274-b9d1-8a4f2c1e9012${RESET}\r\n` +
+      `${GREEN}✓${RESET} tests/terminal-dock.test.tsx (12 tests) 418ms\r\n\r\n` +
+      `${GREEN}dev${RESET} ${DIM}in${RESET} ${BLUE}lody${RESET} ${DIM}on${RESET} ${GREEN}fix/terminal-tab-material${RESET}\r\n$ `,
+  },
+  {
+    terminalId: 'wt-2',
+    title: 'shell',
+  },
+  {
+    terminalId: 'wt-3',
+    title: 'vitest --watch',
+  },
+];
+
+export const WorktreeSession: Story = {
+  render: () => (
+    <DockHarness
+      sessionId="3cf80b7a-40f3-4274-b9d1-8a4f2c1e9012"
+      defaultTitle="lody · fix/terminal-tab-material"
+      defaultView="terminal"
+      initialTerminals={WORKTREE_INITIAL_TERMINALS}
+    />
+  ),
+};
 
 export const InLocalSession: Story = {
   render: () => <DockHarness sessionId="sess-1" defaultView="terminal" autoOpenFirstTerminal />,

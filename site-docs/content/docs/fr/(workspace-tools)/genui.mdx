@@ -1,0 +1,63 @@
+---
+title: GenUI et réponses visuelles
+description: Transformez architectures complexes, estimations de coûts, tableaux de mise en production et checklists en panneaux interactifs dans le chat — sans aucune syntaxe à apprendre.
+---
+
+# GenUI et réponses visuelles
+
+GenUI permet aux agents de répondre avec des panneaux interactifs, graphiques, schémas et checklists dans la conversation, adaptés au thème clair ou sombre.
+
+<GenUiPreview locale="fr" />
+
+## Comment utiliser GenUI
+
+L'agent génère GenUI automatiquement avec la skill intégrée **`genui`** :
+
+1. **Décrivez la vue souhaitée :** estimateur, comparatif, schéma d'architecture ou tableau de bord de release.
+2. **Invoquez `$genui` si besoin :** si l'agent répond en texte, tapez `$` et ajoutez **`$genui`**.
+3. **Interagissez depuis la réponse :** déplacez des curseurs, changez d'onglet, observez les chiffres. Les boutons copient des commandes, ouvrent des fichiers, naviguent vers [Today](/fr/docs/today-notes) ou pré-remplissent le compositeur.
+
+<Callout type="info" title="Plateformes prises en charge et sécurité">
+GenUI s'exécute dans le bac à sable sécurisé de Lody (sans HTML brut ni script arbitraire) sur l'**application de bureau**, l'**application web** et les **applications natives iOS et Android** (affichées avec des composants natifs UIKit/SwiftUI et Jetpack Compose).
+</Callout>
+
+## Quand utiliser GenUI
+
+| Scénario | Exemple de prompt |
+| --- | --- |
+| **Estimateurs de capacité et coûts** | *« Crée un estimateur pour notre cluster de cache — shards, réplicas et mémoire. »* |
+| **Découverte d'architecture** | *« Trace le parcours d'une requête de l'API gateway aux workers. »* |
+| **Préparation de release** | *« Résume cette branche : tests, latences et étapes de déploiement. »* |
+| **Comparaison d'options** | *« Compare Redis Streams et SQS en coût, latence et maintenance. »* |
+| **Checklists et audits** | *« Transforme cet audit en checklist avec priorités et liens fichiers. »* |
+
+## Exemples de prompts
+
+```text
+$genui Crée un estimateur de capacité et coût mensuel pour notre cluster de cache —
+shards, réplicas et niveau de mémoire.
+```
+
+```text
+$genui Trace le parcours des webhooks de l'API gateway aux workers,
+avec retries et dead-letter, et boutons pour ouvrir les fichiers clés.
+```
+
+```text
+$genui Dashboard de release de cette branche : taux de tests,
+latence avant/après, phases de déploiement, risques restants.
+```
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/skills" title="Skills ($)">
+    Découvrez comment utiliser `$genui` et vos propres skills sur tous les agents.
+  </Card>
+  <Card href="/fr/docs/preview" title="Aperçu navigateur et simulateur">
+    Prévisualisez serveurs web locaux et simulateurs iOS/Android à côté du chat.
+  </Card>
+  <Card href="/fr/docs/file-attachments" title="Fichiers et images joints">
+    Partagez des captures avec l'agent ou recevez ses images et fichiers générés.
+  </Card>
+</Cards>

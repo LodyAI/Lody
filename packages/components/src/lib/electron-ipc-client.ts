@@ -22,7 +22,9 @@ import type { ElectronIpcServices } from '../../../../apps/electron/src/main/ipc
 export type IpcServices = ElectronIpcServices;
 
 export type LodyIpcInvokeBridge = {
+  privateSessions?: boolean;
   nativeWorkspaceMeta?: boolean;
+  appServerStreams?: boolean;
   invoke: (channel: string, ...args: unknown[]) => Promise<unknown>;
   on?: (channel: string, listener: (payload: unknown) => void) => () => void;
   send?: (channel: string, payload?: unknown) => void;

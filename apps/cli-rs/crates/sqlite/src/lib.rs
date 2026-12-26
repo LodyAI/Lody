@@ -1041,10 +1041,6 @@ fn admit_batch_for_input_tx(
 }
 
 impl InboxStorePort for SqliteStore {
-    fn store_name(&self) -> &'static str {
-        "operations.sqlite3"
-    }
-
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
         let mut conn = self.conn.lock();
         let tx = conn
@@ -1343,14 +1339,49 @@ impl InboxStorePort for SqliteStore {
         paused: bool,
     ) -> PortResult<()> {
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO inbox_sessions (workspace_id, session_id, user_id, paused)
-             VALUES (?1, ?2, 'host', ?3)
-             ON CONFLICT(workspace_id, session_id, user_id) DO UPDATE SET paused = excluded.paused",
-            params![&workspace_id.0, &session_id.0, i64::from(paused)],
-        )
-        .map_err(map_sql_err)?;
+        if paused {
+            conn.execute(
+                "INSERT INTO inbox_sessions (workspace_id, session_id, user_id, paused)
+                 VALUES (?1, ?2, 'host', 1)
+                 ON CONFLICT(workspace_id, session_id, user_id) DO UPDATE SET paused = 1",
+                params![&workspace_id.0, &session_id.0],
+            )
+            .map_err(map_sql_err)?;
+        } else {
+            conn.execute(
+                "UPDATE inbox_sessions SET paused = 0
+                 WHERE workspace_id = ?1 AND session_id = ?2",
+                params![&workspace_id.0, &session_id.0],
+            )
+            .map_err(map_sql_err)?;
+            conn.execute(
+                "INSERT INTO inbox_sessions (workspace_id, session_id, user_id, paused)
+                 VALUES (?1, ?2, 'host', 0)
+                 ON CONFLICT(workspace_id, session_id, user_id) DO UPDATE SET paused = 0",
+                params![&workspace_id.0, &session_id.0],
+            )
+            .map_err(map_sql_err)?;
+        }
         Ok(())
+    }
+
+    fn is_inbox_paused(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<bool> {
+        let conn = self.conn.lock();
+        let paused: Option<i64> = conn
+            .query_row(
+                "SELECT paused FROM inbox_sessions
+                 WHERE workspace_id = ?1 AND session_id = ?2 AND paused != 0
+                 LIMIT 1",
+                params![&workspace_id.0, &session_id.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        Ok(paused.is_some())
     }
 
     fn is_input_ended(
@@ -1753,50 +1784,6 @@ impl InboxStorePort for SqliteStore {
             }
         }
         Ok(out)
-    }
-
-    fn get_delegated_result_by_operation(
-        &self,
-        workspace_id: &WorkspaceId,
-        operation_id: &str,
-    ) -> PortResult<Option<DelegatedResultRecord>> {
-        let conn = self.conn.lock();
-        let row = conn
-            .query_row(
-                "SELECT workspace_id, session_id, user_id, operation_id, source_turn_id, chain_depth, completion_json
-                 FROM inbox_results
-                 WHERE workspace_id = ?1 AND operation_id = ?2
-                   AND operation_id NOT LIKE '__lody_turn:%'
-                 ORDER BY rowid DESC LIMIT 1",
-                params![&workspace_id.0, operation_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, i64>(5)?,
-                        r.get::<_, String>(6)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(map_sql_err)?;
-        Ok(row.map(|(ws, ps, u, op, st, d, cj)| {
-            let (child_sid, succeeded, summary_preview) = decode_delegated_completion_json(&cj);
-            DelegatedResultRecord {
-                workspace_id: WorkspaceId(ws),
-                parent_session_id: SessionId(ps),
-                user_id: UserId(u),
-                operation_id: op,
-                child_session_id: SessionId(child_sid),
-                source_turn_id: st.map(TurnId),
-                chain_depth: u8::try_from(d.max(0)).unwrap_or(u8::MAX),
-                succeeded,
-                summary_preview,
-            }
-        }))
     }
 
     fn is_unbatched_automation_orphan_candidate(
@@ -2292,6 +2279,11 @@ impl InboxStorePort for SqliteStore {
     fn list_active_operations(&self) -> PortResult<Vec<lody_ports::StoredOperationRecord>> {
         let conn = self.conn.lock();
         operations::list_active_operations(&conn)
+    }
+
+    fn delete_requester_session_operations(&self, requester_session_id: &str) -> PortResult<usize> {
+        let mut conn = self.conn.lock();
+        operations::delete_requester_session_operations(&mut conn, requester_session_id)
     }
 
     fn find_session_workspace(&self, session_id: &SessionId) -> PortResult<Option<WorkspaceId>> {

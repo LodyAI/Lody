@@ -5,7 +5,7 @@ agent, and the sagas around them (fork, edit-and-resend, worktrees). Binding
 rules live in [AGENTS.md](AGENTS.md) and [worktree/AGENTS.md](worktree/AGENTS.md); this file
 is the responsibility index and background.
 
-Dispatch architecture: context/message-flow.md — user turns arrive by being written into the
+Dispatch architecture: user turns arrive by being written into the
 session doc (meta pointers), not via a message bus. The WS/DO path is DEPRECATED. The
 CLI/MCP orchestration contract is specs/session-orchestration.md.
 
@@ -44,7 +44,7 @@ binding rules remain complete.
 
 ## Automation ownership
 
-Agent archive and restore observations synchronize the exact saved native session after runtime release through optional Core capabilities. The Codex and Claude adapters preserve native history. Kimi and Sorbet require runtime versions that advertise the same native capability. A cold resume waits for an observed transition on the same Session. Unsupported agents, title marking and native failures have distinct notices. Account ownership, ordering and limits are recorded in the [native archive decision](../../../../.agents/notes/proposed/feature/2026-11-03-agent-session-archive.md).
+Agent archive and restore observations synchronize the exact saved native session after runtime release through optional Core capabilities. The Codex and Claude adapters preserve native history. Kimi and Sorbet require runtime versions that advertise the same native capability. A cold resume waits for an observed transition on the same Session. Unsupported agents, title marking and native failures have distinct notices. Account ownership, ordering and limits are recorded in the [native archive decision](../../../../.agents/notes/implemented/feature/2026-11-03-agent-session-archive.md).
 
 [Session authority](session-automation-authority.ts) admits actions requested by
 [Automations](../automations/README.md). Execution stages typed outcomes before
@@ -78,7 +78,7 @@ Kill/release do not terminate a tree once its direct command has exited. Active
 commands retain sandbox termination semantics; session sandbox shutdown still owns
 its processes. Resource inspection and its callback retain their existing async
 contract and can delay completion independently of stdio. See the
-[exit/drain decision](../../../../.agents/notes/proposed/bug-fix/2026-10-26-acp-terminal-exit-drain.md).
+[exit/drain decision](../../../../.agents/notes/implemented/bug-fix/2026-10-26-acp-terminal-exit-drain.md).
 
 ## Terminal notification facts
 
@@ -86,7 +86,7 @@ Execution publishes typed terminal facts using the frozen invocation requester a
 input turn identity. Input author provenance determines result audience; Session
 containment does not. `onTurnOutcome` is attempted once, even on failure; its consumer
 publishes the latest desktop projection and submits mobile independently (skipped while the
-recipient has a focused desktop). Installing
+recipient has a Lody desktop app open). Installing
 this consumer disables the legacy execution completion sender. Older embedders retain
 that callback. No notification journal, retry or replay. See [notification ownership rules](../lib/notifications/AGENTS.md).
 A notification failure cannot replay Agent execution.
@@ -113,7 +113,7 @@ A notification failure cannot replay Agent execution.
   `allowMissingStream: true`, on-demand backward paging, same-turn sequence-gap backfill, LRU
   room cap, idle sweep, terminal 401/403/410 cache purge) in an isolated disposable SQLite cache
   (`roost-remote-cache.sqlite3`, canonical stream ID `{workspaceId}:sh:{sessionId}`) so
-  remote partial cursors never collide with owned full replicas while matching peer Ed25519 seals.
+  remote partial cursors never collide with owned full replicas while verifying peer seals.
 - `roost-remote-session.ts` — hybrid Stage 1 daemon backend for remote-owned plaintext Roost
   sessions: routes all reads and live `observe()` through `RoostRemoteReadSync` (working even
   when the executing machine is offline) while lazily delegating writes to owner Machine RPC.
@@ -121,8 +121,10 @@ A notification failure cannot replay Agent execution.
   tail-item split; `roost-message-state.ts` preserves an unchanged large patch
   when its array position changes. Both stage and compare the exact final JSON
   before using cheaper existing ContentOps, otherwise retaining the ordinary diff.
-- `roost-writer-identity.ts` — persists the replica's signing identity in private
-  application data, independent of login credentials and the system credential store.
+- `roost-writer-identity.ts` — persists the replica's writer identity in private
+  application data, independent of login credentials and the system credential store. It
+  stores the seed that wire v1 signed with and returns only the public owner derived from it
+  ([decision](../../../../.agents/notes/implemented/architecture/2026-12-22-roost-unsigned-writer-ids.md)).
 - `roost-history-generation.ts` — stages structural replacements privately and
   atomically activates them, fencing writes through superseded handles.
 - `roost-history-changes.ts` — durable semantic receipts over verified native event intervals;
@@ -134,9 +136,9 @@ A notification failure cannot replay Agent execution.
 - `session-history-owner.ts` — native Effect readiness barrier for history RPC; waits
   for this session's owner/backend metadata and releases its observer on every exit.
 - `roost-rpc-session.ts` — Cloud CLI history services backed by owner RPC;
-  `lib/command-runtime.ts` supplies this composition for standalone commands, Stage 1
-  encrypted daemon remote sessions, and the lazy write fallback inside
-  `roost-remote-session.ts` for plaintext daemon remote sessions.
+  `lib/command-runtime.ts` supplies this composition for standalone commands in ordinary
+  workspaces and for the lazy write fallback inside `roost-remote-session.ts` for plaintext
+  daemon remote sessions. Encrypted workspaces never use it.
 - `turn-history-gate.ts` — ordering barrier for RPC fast-path turns. Created in
   message-handler's `beginConversationTurn`, stored/disposed via `SessionTransientStore` turn
   state; it creates the assistant entry when it opens.
@@ -190,6 +192,9 @@ A notification failure cannot replay Agent execution.
   [specs/session-worktree-lifecycle.md](../../../../specs/session-worktree-lifecycle.md).
   It also cleans `<data>/chats/<rootSessionId>`: deleted roots remove recursively,
   archived roots remove only empty directories, with no scripts or Git operations.
+  `worktree-reclaim.ts` decides whether a long-settled worktree may go and removes it;
+  `worktree-local-files.ts` carries the conversation's gitignored files across that, and
+  across every setup rerun. Both state their invariants at the top of the file.
 
 ## Background
 
@@ -212,8 +217,7 @@ retired into `settledActivationUserMsgId`. Both slots retire an activation while
 leaving `latestUserMsgId` and `lastHandledUserMsgId` unequal, so a consumer that compares the
 two pointers itself sees pending work forever: GC
 never reclaims it, MCP reports a phantom queued turn. That is why
-`hasPendingUserTurnActivation` in `@lody/shared` is the single answer, and why
-`packages/shared/tests/dispatch-activation-predicate.test.ts` fails on any new comparison.
+`hasPendingUserTurnActivation` in `@lody/shared` is the single answer.
 
 There is no CAS against the LWW map, so rewriting `latestUserMsgId` to retire an activation
 would let a send published between the read and the write lose its activation and go unwatched
@@ -240,8 +244,7 @@ per-trigger scan is not acceptable because `onMetaRoomSynced` fires on Streams r
 misread transport edge would turn into an O(rooms) scan every few seconds. Coalescing bounds
 the work per trigger, not the trigger rate; keeping that rate sane is the connection recovery
 boundary's job, and `onMetaRoomSynced` is rate-limited in `../lib/loro/connection-recovery.ts`
-while the cheap "back online" edge moved to `onStreamsOnline`
-(context/code-collab-flow.md).
+while the cheap "back online" edge moved to `onStreamsOnline`.
 
 ### Per-session check chain cost
 
@@ -571,6 +574,23 @@ are described. Classifiers keep using `formatErrorMessage`, whose output does no
 See the
 [decision](../../../../.agents/notes/implemented/bug-fix/2026-10-16-session-start-failure-attribution.md).
 
+A resume never stops on its repositories. When the working directory of an existing
+conversation cannot be prepared (a missing branch, submodule, project folder or failed setup
+script) or no longer exists, `prepareSessionWorkdir` emits a `sessionWorkspaceResumeDegraded`
+agent warning and continues in a directory the conversation verifiably owned: its Project
+group or worktree directory only while it still resolves to exactly its managed path under
+`<data dir>/repos`, and the user's project folder only for a conversation that worked there
+directly, never for a worktree conversation. Otherwise it uses the Session's default
+directory. A local project no longer registered on this machine reaches the same path instead
+of halting the turn. Credential preparation tolerates the same unresolved Project group members
+on a resume and enrolls managed credentials, ACP initialization skips (with the same warning)
+a Project group directory Member that is unavailable, and the optional `worktreeProject`
+identity is omitted when the local project folder is gone, so the native thread keeps the
+identity it recorded. Group observation skips a member directory whose Git
+top level is not that directory, so an unmaterialized member never records its parent's
+branch. Authorization failures, cancellation and temporary OS errors still fail the start,
+and a new Session still fails on any preparation error.
+
 `startWithTransientRetry` in the execution service starts again after a temporary OS
 failure (`EAGAIN`, `EMFILE`, `ENFILE` or `ENOMEM` anywhere in the cause chain), up to three
 attempts with 1- and 3-second delays from `SESSION_START_RETRY_DELAYS_MS`, each jittered
@@ -608,16 +628,16 @@ The owner keeps SQLite history (`history.sqlite3`), its remote-read replica
 (`remote-read.sqlite3`), sidecars, and writer identity in the retained device's content
 directory under `roost/`. Owned and remote-read Roost streams sync over bucket `lody-ec`
 using `LSCE v2` (`roost-update`, purpose code `10`, update batches only — never snapshots),
-with independent Roost author signing keys. Member removal and device revocation drain the
+with independent Roost writer identities. Member removal and device revocation drain the
 owner and erase `roost/`. A durable identity receipt retries cleanup before reopen. Other
 devices and workspaces keep their own files.
 
 Encrypted daemons advertise `e2eeRoostStreams: 1`. Remote browsers and desktops
 sync directly over `lody-ec` via `RoostHistoryReplica` and write signed user turns
 carrying `entry.e2eeIntent`. Daemon-hosted cross-machine writes sync over `lody-ec`
-from isolated ephemeral `remote-write-*.sqlite3` stores under `roost/`. Standalone
-CLI commands use local `history.sqlite3` for sessions owned by the current
-machine, including offline exports. Trusted same-machine IPC supports
+from isolated ephemeral `remote-write-*.sqlite3` stores under `roost/`. Online standalone
+CLI commands also read and write over `lody-ec`. Offline commands and exports use the
+local `history.sqlite3`, only for sessions owned by the current machine. Trusted same-machine IPC supports
 `session/history-read` for those sessions. The owner verifies stored input and
 `e2eeIntent` against the workspace ledger at execution. Fork, steer, and
 edit-and-resend remain on encrypted feature RPC. Attachment manifests retain
@@ -630,10 +650,10 @@ Failures with unconfirmed release continue to fence reuse and erasure.
 
 The CLI uses the pinned `@loro-dev/roost-node` npm runtime for SQLite history in a
 Worker. Electron stages that complete package with one target native binding.
-The shared renderer uses the existing local IPC or remote history RPC bridge;
-Web/iOS clients need no Node addon. The owning machine must be available for RPC
-reads; browser-local IndexedDB replicas and offline sync are separate work.
-Runtime packaging and verification: [native runtime note](../../../../.agents/notes/proposed/architecture/2026-10-09-roost-native-runtime.md).
+The desktop renderer uses local IPC; remote browsers sync an IndexedDB
+[`RoostHistoryReplica`](../../../../.agents/docs/components-package.md#published-roost-history)
+over workspace Streams and need neither a Node addon nor the owning machine to read.
+Runtime packaging and verification: [native runtime note](../../../../.agents/notes/implemented/architecture/2026-10-09-roost-native-runtime.md).
 
 The owner retains decoded bodies for its installed physical message snapshots.
 Content refresh converts changed rows and reuses unchanged snapshots; identity
@@ -646,7 +666,7 @@ projection; public reads return detached values. Incremental text analysis retai
 bounded suffix context, and complex tags keep the established full parser.
 Confirmed SDK directory transitions advance local tail membership without reloading
 unchanged rows. Foreign work and uncertain results retain authoritative recovery.
-See the [incremental projection investigation](../../../../.agents/notes/proposed/architecture/2026-10-22-roost-owner-incremental-projection.md).
+See the [incremental projection investigation](../../../../.agents/notes/implemented/architecture/2026-10-22-roost-owner-incremental-projection.md).
 
 Guarded batch writes compare the bound generation pointer/epoch in the same
 transaction as content and receipts. Exact locally certified content checkpoints
@@ -683,7 +703,7 @@ and body hydration share that observation. Loro captures its shallow directory
 and selected body synchronously. Missing or invalid Native indexes are repaired
 once from bounded coherent pages; valid persisted indexes do not scan old bodies
 on reopen. Explicit replay/export retain full history reads. See the
-[dispatch projection note](../../../../.agents/notes/proposed/architecture/2026-10-22-roost-dispatch-scalar-projection.md).
+[dispatch projection note](../../../../.agents/notes/implemented/architecture/2026-10-22-roost-dispatch-scalar-projection.md).
 
 Positional range reads use the same certified projection's position-to-business-ID
 mapping and hydrate only the selected rows' ordered physical segments. The version-2
@@ -693,13 +713,13 @@ event cursor and resolved history generation, including index-only activation.
 An absent or damaged projection retains existing page traversal and diagnostics;
 a range read never initiates a full index rebuild or fills a partial replica.
 The body cache remains bounded. See the
-[position paging experiment](../../../../.agents/notes/proposed/architecture/2026-10-24-roost-position-paging.md).
+[position paging experiment](../../../../.agents/notes/implemented/architecture/2026-10-24-roost-position-paging.md).
 
 Latest-turn queries share `readLatestTurn` from session-data. It scans the latest
 40-row page first and reads older pages only when no readable match is present.
 The `accept_input_and_dispatch` activation guard uses this path too: a newly
 accepted tail input must not wait for unrelated old history bodies before its
-receipt. The [input acceptance lookup note](../../../../.agents/notes/proposed/bug-fix/2026-10-19-roost-input-acceptance-paging.md)
+receipt. The [input acceptance lookup note](../../../../.agents/notes/implemented/bug-fix/2026-10-19-roost-input-acceptance-paging.md)
 records the cold-reopen native regression and its separate rollout from browser recovery.
 The manual [first-input benchmark](../../benchmarks/roost-first-input.mts) reopens
 identical synthetic snapshots, records acceptance timings and page reads, and
@@ -723,7 +743,7 @@ the interval cursors. Reads scan bounded event pages and require complete interv
 an unannotated event is never skipped as evidence. Agent v2 identities/digests keep their
 direct index and compare absence inside the content transaction, including receipt-only
 operations with no event advance. Checkpoint tokens and RPC replies are unchanged.
-Session history protocol v3 uses a current Native published head and owner checkpoint
+Session history protocol v5 uses a current Native published head and owner checkpoint
 observation. The head binds scope, cursor, revision, count and the latest logical change;
 eligible body edits commit it with content, compact receipts and derived indexes. RPC
 reads compare scoped checkpoints before and after reading, including across generations.
@@ -742,7 +762,8 @@ ends at the planned cursor. Only a confirmed `derivedIndexesApplied` result for 
 host/cursor/value can suppress the later goal index write. Ordinary metadata is not that
 proof. Pending remote events, unknown goals, seals, other commands and lost replies retain
 full catch-up and recovery. No private SDK index formats are copied into Lody.
-See the [atomic metadata decision](../../../../.agents/notes/implemented/architecture/2026-10-21-roost-atomic-commit-metadata.md).
+See the [atomic metadata decision](../../../../.agents/notes/implemented/architecture/2026-10-21-roost-atomic-commit-metadata.md)
+and the [content checkpoint decision](../../../../.agents/notes/implemented/architecture/2026-10-22-roost-atomic-content-checkpoints.md).
 
 Normal repairs request affected bodies with the change interval in one reply, bounded at
 500 changed/suffix bodies. The owner verifies receipts for a fixed checkpoint outside
@@ -863,11 +884,12 @@ application data directory's account ACL. Neither seed nor identity metadata ent
 history streams, exports, RPC or diagnostics. Back up the history database and its
 identity database together, using a consistent SQLite backup while writers are stopped.
 
-The execution replica signs physical Turns, while each input retains the actual
+The execution replica writes physical Turns under its owner ID, while each input retains the actual
 human `userId` and `author`. Multiple users and devices access a shared execution
 machine through the existing authorized history RPC; clients do not copy its seed.
-An independently writable local machine gets its own identity. This change does
-not compose cloud history replicas or enable offline input submission.
+An independently writable local machine gets its own identity, and a browser replica
+writes under its own device identity. Writers are not enrolled or revoked individually. See the
+[writer identity decision](../../../../.agents/notes/implemented/architecture/2026-10-11-roost-writer-identity.md).
 
 Roost never opens the system keyring or reads `LODY_ROOST_SEED_HEX`. Login credentials
 keep their existing protection. Normal logout and renderer cache clearing do not
@@ -881,7 +903,7 @@ daemon and select a new, unused `LODY_ROOST_DB_PATH` on the execution machine. D
 expect old keyring-backed conversations to become available in the fresh database.
 Failures carry `identityMissing`, `identityInvalid`, `identityConflict` or
 `identityStorage` and the existing diagnostic reference. The native identity service
-owns a short-lived SQLite handle; its deprecated `loadRoostOwnerSeedLegacy` facade
+owns a short-lived SQLite handle; its deprecated `loadRoostOwnerLegacy` facade
 remains until the Promise owner pool receives the service from the daemon runtime.
 
 ### Paging and observations
@@ -1112,7 +1134,7 @@ per document manager and owner Session for materialization receipts and observat
 the creation snapshot. `project-worktree-archive.ts` backs up children before parents, persists submodule refs,
 then deinitializes submodules and removes root worktrees. Unresolvable members retain
 the directory for GC retry. See the
-[single-writer decision](../../../../.agents/notes/proposed/architecture/2026-10-16-multi-repo-projects.md#runtime-storage-finding-and-worktree-primitives).
+[single-writer decision](../../../../.agents/notes/implemented/architecture/2026-10-16-multi-repo-projects.md#runtime-storage-finding-and-worktree-primitives).
 
 Non-Git Project group members are registry-backed extra roots. Member probing treats Git
 exit 128 with either parent-directory or mount-boundary discovery exhaustion as non-Git;

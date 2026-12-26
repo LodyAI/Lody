@@ -32,6 +32,9 @@ async fn d04_session_actor_ignores_stale_turn_id_dedups_cancel_id_and_honors_pau
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "run B".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -239,6 +242,9 @@ async fn d04_session_actor_subagent_cancel_validates_parent_turn_without_pausing
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "parent run".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -358,6 +364,8 @@ async fn d04_loro_runner_rpc_meta_and_doc_cancel_target_id_dedup_pause_inbox_and
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
@@ -956,34 +964,18 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
     let engine = Arc::new(ConfigurableEngine::new(vec![ws_enc.clone()]));
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: temp.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine,
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(RecordingInbox::default()),
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(ConfigPreservingArtifacts),
             acp: Arc::new(SwitchAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )
@@ -999,6 +991,108 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
         })
     }));
     runtime.set_data_plane_push_sink(Arc::new(SignalPushSink(Arc::clone(&push_sig))));
+    let enc_genesis = [0x42u8; 32];
+    let enc_ledger_head = [0x33u8; 32];
+    let enc_local_device_id = [0x11u8; 32];
+    let enc_member_device_id = [0x12u8; 32];
+    let enc_owner_mem = hex::encode([0x22u8; 16]);
+    let enc_profile = loro_e2ee_core::ProtocolProfile::lody_v1();
+    let enc_machine_key =
+        loro_e2ee_core::pq_sig::derive_device_p384_key(&[0x55u8; 32], &enc_profile);
+    let enc_member_key =
+        loro_e2ee_core::pq_sig::derive_device_p384_key(&[0x56u8; 32], &enc_profile);
+    let enc_trust = Arc::new(lody_runtime::InMemoryE2eeWorkspaceTrust::new());
+    enc_trust.set_workspace_trust(lody_runtime::E2eeWorkspaceTrustState {
+        workspace_id: ws_enc.clone(),
+        genesis: enc_genesis,
+        owner_membership_id: enc_owner_mem.clone(),
+        generation: hex::encode([0x66u8; 32]),
+        protocol_profile: enc_profile,
+    });
+    enc_trust.set_local_machine_device_id(ws_enc.clone(), enc_local_device_id);
+    enc_trust.insert_ledger_head(ws_enc.clone(), 1, enc_ledger_head);
+    enc_trust.upsert_device(
+        ws_enc.clone(),
+        lody_runtime::E2eeLedgerDeviceRecord {
+            device_id: enc_local_device_id,
+            membership_id: enc_owner_mem.clone(),
+            user_id: UserId("u_host".to_string()),
+            is_owner: true,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: enc_machine_key.public_key().to_vec(),
+        },
+    );
+    enc_trust.upsert_device(
+        ws_enc.clone(),
+        lody_runtime::E2eeLedgerDeviceRecord {
+            device_id: enc_member_device_id,
+            membership_id: enc_owner_mem,
+            user_id: UserId("u_host".to_string()),
+            is_owner: true,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: enc_member_key.public_key().to_vec(),
+        },
+    );
+    runtime
+        .e2ee_gateway()
+        .set_trust_port(Arc::clone(&enc_trust) as Arc<dyn lody_runtime::E2eeWorkspaceTrustPort>);
+    let append_signed_roost_enc_turn = |sid: &str,
+                                        turn_id: &str,
+                                        prompt: &str,
+                                        agent_config_id: Option<&str>,
+                                        mcp_ids: &[&str]| {
+        let mut input_cfg = serde_json::Map::new();
+        input_cfg.insert("prompt".to_string(), json!(prompt));
+        if let Some(cfg_id) = agent_config_id {
+            input_cfg.insert("agentConfigId".to_string(), json!(cfg_id));
+        }
+        if !mcp_ids.is_empty() {
+            input_cfg.insert("mcpServerIds".to_string(), json!(mcp_ids));
+        }
+        let cfg_val = Value::Object(input_cfg);
+        use sha2::Digest as _;
+        let canon = lody_core::turn_execution_content(&cfg_val, None, None).expect("canon");
+        let digest: [u8; 32] = sha2::Sha256::digest(canon.as_bytes()).into();
+        let sig = lody_core::ExecutionIntentSubject {
+            kind: lody_core::IntentKind::MemberMessage,
+            genesis: enc_genesis,
+            workspace_id: ws_enc.0.clone(),
+            target_machine_id: mid.0.clone(),
+            scope: sid.to_string(),
+            message_id: turn_id.to_string(),
+            content_digest: digest,
+            ledger_position: 1,
+            ledger_head: enc_ledger_head,
+        }
+        .sign_with_p384_scalar(enc_member_key.private_scalar())
+        .expect("sign enc roost turn");
+        let intent = lody_core::ExecutionIntentV2::new(
+            lody_core::IntentKind::MemberMessage,
+            enc_member_device_id,
+            1,
+            enc_ledger_head,
+            sig,
+        )
+        .encode_base64url()
+        .expect("encode enc roost intent");
+        hub.roost_upsert_raw_entry(
+            &ws_enc,
+            sid,
+            &json!({
+                "id": turn_id,
+                "role": "user",
+                "userId": "u_host",
+                "status": "pending",
+                "timestamp": "2026-01-01T00:00:00.000Z",
+                "items": [{ "type": "text", "text": prompt }],
+                "inputConfig": cfg_val,
+                "e2eeIntent": intent,
+            }),
+        )
+        .expect("upsert signed enc roost turn");
+    };
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: Some(1),
         account_id: None,
@@ -1527,14 +1621,12 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
         Some("acp-enc-a"),
         Some("t_enc_1"),
     );
-    append_roost_user_turn(&hub, &ws_enc, sid_enc, "t_enc_1", "enc 1", None, &[]);
+    append_signed_roost_enc_turn(sid_enc, "t_enc_1", "enc 1", None, &[]);
     runtime.notify_data_plane_room_changed(&ws_enc, &DataPlaneRoom::Meta);
     complete_prompt_n(&acp_state, 7, "enc reply 1").await;
     wait_for_turn_settled(&hub, &push_sig, &ws_enc, sid_enc, "t_enc_1").await;
 
-    append_roost_user_turn(
-        &hub,
-        &ws_enc,
+    append_signed_roost_enc_turn(
         sid_enc,
         "t_enc_2",
         "enc 2 switch B",
@@ -1660,57 +1752,31 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
+    use crate::support::NoopControlPlane;
     use lody_app::ApplicationService as _;
     use lody_engine::LoroEngineHub;
     use lody_ports::{
         AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
-        ControlPlanePort, DataPlaneRoom, EntitlementPort, EntitlementStatus, MachineAccessCheck,
-        MachineAccessDecision, ProfileId, StreamsSyncToken, WellKnownDiscoveryDocument,
+        ControlPlanePort, DataPlaneRoom, EntitlementPort, EntitlementStatus, ProfileId,
+        WellKnownDiscoveryDocument,
     };
 
-    struct ExpiredEntitlement;
-    impl EntitlementPort for ExpiredEntitlement {
+    struct UnaskedEntitlement;
+    impl EntitlementPort for UnaskedEntitlement {
         fn workspace_entitlement(
             &self,
             _workspace_id: &WorkspaceId,
         ) -> PortResult<EntitlementStatus> {
-            Ok(EntitlementStatus::ExpiredReadOnly {
-                reason: "subscription expired".to_string(),
-            })
+            panic!("a remote dispatch must not ask for the plan")
         }
     }
 
-    struct StubControlPlane;
-    impl ControlPlanePort for StubControlPlane {
-        fn verify_machine_access(
-            &self,
-            _check: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
-            Ok(())
-        }
-        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
-            Err(PortError::new(PortErrorKind::Unavailable, "offline"))
-        }
-        fn verify_session_history_read(
-            &self,
-            _: &WorkspaceId,
-            _: &MachineId,
-            _: &SessionId,
-            _: &str,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-    }
-
-    struct ExpiredBackend {
+    struct BillingBackend {
         profile: BackendProfile,
-        cp: StubControlPlane,
-        ent: ExpiredEntitlement,
+        cp: NoopControlPlane,
+        ent: UnaskedEntitlement,
     }
-    impl BackendPort for ExpiredBackend {
+    impl BackendPort for BillingBackend {
         fn profile(&self) -> &BackendProfile {
             &self.profile
         }
@@ -1799,7 +1865,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
     let inbox = Arc::new(RecordingInbox::default());
     let history = Arc::new(MemoryHistory::default());
     let history_check = Arc::clone(&history);
-    let backend = Arc::new(ExpiredBackend {
+    let backend = Arc::new(BillingBackend {
         profile: BackendProfile {
             profile_id: ProfileId("prof_pol".to_string()),
             server_origin: "https://cloud.example.test".to_string(),
@@ -1819,40 +1885,24 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
             },
             network: BackendNetworkPolicy::default(),
         },
-        cp: StubControlPlane,
-        ent: ExpiredEntitlement,
+        cp: NoopControlPlane,
+        ent: UnaskedEntitlement,
     });
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
-            default_cwd: PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
             history,
             inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(StubArtifacts),
             acp: Arc::new(RecordingAcpLauncher {
                 state: Arc::clone(&acp),
             }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
             backend: Some(backend),
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
     )
@@ -1899,48 +1949,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
     )
     .expect("seed pending_apply guard entry");
 
-    // 1. Remote principals are blocked by ExpiredReadOnly entitlement policy (including wildcard ws).
-    let remote_connected = VerifiedPrincipal::ConnectedMember {
-        profile_id: ProfileId("prof_pol".to_string()),
-        user_id: UserId("u_remote".to_string()),
-    };
-    let err_conn = runtime
-        .steer_session_rpc(
-            &remote_connected,
-            &ws,
-            &sid,
-            None,
-            make_turn(
-                "steer-guard-pending-apply",
-                "must-not-run-when-rejected",
-                Some("u_remote"),
-            ),
-        )
-        .expect_err("expired entitlement must block remote ConnectedMember steer");
-    assert_eq!(err_conn.kind, PortErrorKind::EntitlementReadOnly);
-
-    let remote_encrypted = VerifiedPrincipal::EncryptedMember {
-        profile_id: ProfileId("prof_pol".to_string()),
-        account_id: UserId("u_remote".to_string()),
-        execution_user_id: UserId("e2ee-member:u_remote".to_string()),
-        device_pubkey_hex: "00".to_string(),
-    };
-    let err_enc_wild = runtime
-        .steer_session_rpc(
-            &remote_encrypted,
-            &WorkspaceId("*".to_string()),
-            &sid,
-            None,
-            make_turn(
-                "steer-guard-pending-apply",
-                "must-not-run-when-rejected",
-                Some("u_remote"),
-            ),
-        )
-        .expect_err("expired entitlement must block remote EncryptedMember even via wildcard ws");
-    assert_eq!(err_enc_wild.kind, PortErrorKind::EntitlementReadOnly);
-
-    // 2. Cross-workspace and wrong-machine AgentSession principals are rejected fail-closed.
+    // 1. Cross-workspace and wrong-machine AgentSession principals are rejected fail-closed.
     let agent_wrong_ws = VerifiedPrincipal::AgentSession {
         workspace_id: WorkspaceId("ws_other".to_string()),
         session_id: sid.clone(),
@@ -2026,7 +2035,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
         }
     };
 
-    // 3. LocalHost remains usable on ExpiredReadOnly workspace, preserves legitimate userId, and completes idle pending_apply steer.
+    // 2. LocalHost preserves legitimate userId and completes idle pending_apply steer.
     let p_local_legit = acp.prompt_notify.subscribe_next();
     let local_matching = VerifiedPrincipal::LocalHost {
         caller_pid: Some(1),
@@ -2096,7 +2105,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
         }
     };
 
-    // 4. Same-workspace AgentSession completes idle Roost steer and promotes AwaitingHistory cleanly.
+    // 3. Same-workspace AgentSession completes idle Roost steer and promotes AwaitingHistory cleanly.
     let agent_valid = VerifiedPrincipal::AgentSession {
         workspace_id: ws.clone(),
         session_id: sid.clone(),
@@ -2130,7 +2139,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
     });
     wait_roost_assistant_handled("steer-agent-override").await;
 
-    // 5. Verify requester identity resolution across AgentSession, pinned LocalHost, and unpinned LocalHost
+    // 4. Verify requester identity resolution across AgentSession, pinned LocalHost, and unpinned LocalHost
     //    via persisted HistoryTurnRecord.author_user_id on active SessionActor steers.
     let actor_sid = SessionId("sess_d17_actor_id".to_string());
     let local_unpinned = VerifiedPrincipal::LocalHost {
@@ -2152,6 +2161,9 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "actor base".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -2246,6 +2258,21 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
         "unpinned LocalHost must preserve legitimate original requester userId"
     );
 
+    // 5. A remote member's dispatch goes through without any plan request.
+    let remote_connected = VerifiedPrincipal::ConnectedMember {
+        profile_id: ProfileId("prof_pol".to_string()),
+        user_id: UserId("u_remote".to_string()),
+    };
+    runtime
+        .steer_session_rpc(
+            &remote_connected,
+            &ws,
+            &sid,
+            None,
+            make_turn("steer-remote", "remote prompt", Some("u_remote")),
+        )
+        .expect("remote member steer");
+
     runtime.shutdown().await;
 }
 
@@ -2267,9 +2294,6 @@ mod wave_b_controls {
     }
 
     impl InboxStorePort for WaveBInbox {
-        fn store_name(&self) -> &'static str {
-            "wave-b-memory-inbox"
-        }
         fn admit_turn(
             &self,
             input: &AdmittedTurnInput,
@@ -2476,6 +2500,7 @@ mod wave_b_controls {
                 acknowledged_steer: self.acknowledged_steer,
                 session_title: true,
                 goal_actions: vec!["approve".to_string(), "reject".to_string()],
+                rate_limits_query: false,
                 source_version: "custom-live-1.0".to_string(),
                 auth_methods: Vec::new(),
             })
@@ -2622,6 +2647,7 @@ mod wave_b_controls {
                 session_title: true,
                 acknowledged_steer: self.acknowledged_steer,
                 goal_actions: vec!["approve".to_string(), "reject".to_string()],
+                rate_limits_query: false,
                 error: None,
             })
         }
@@ -2736,24 +2762,11 @@ mod wave_b_controls {
         let engine = Arc::new(ConfigurableEngine::new(vec![]));
         let runtime = DaemonRuntime::with_settling_timeout(
             DaemonDependencies {
-                machine_id: mid.clone(),
-                identity: Arc::new(StaticMachineIdentity(mid.clone())),
                 default_cwd: temp.to_path_buf(),
-                shell_command: ("/bin/sh".to_string(), Vec::new()),
-                agent_env_builder: Arc::new(|_| BTreeMap::new()),
-                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-                storage_lease_mode: StorageLeaseMode::OnlineHost,
-                storage_lease: None,
                 engine,
                 history: Arc::new(MemoryHistory::default()),
                 inbox: Arc::new(WaveBInbox::default()),
                 projects: Arc::new(FixedProjects),
-                schedule_repo: Arc::new(UnavailableScheduleRepo),
-                schedule_ledger: Arc::new(UnavailableScheduleLedger),
-                automation_store: Arc::new(UnavailableAutomationStore),
-                automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-                pr_poller_store: Arc::new(UnavailablePrPollerStore),
-                github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
                 diff_store: Arc::new(RecordingDiff::default()),
                 artifacts: Arc::new(ProbeArtifacts {
                     state: Arc::clone(&acp_state),
@@ -2763,11 +2776,8 @@ mod wave_b_controls {
                     state: Arc::clone(&acp_state),
                     acknowledged_steer,
                 }),
-                pty: Arc::new(lody_ports::UnavailablePtyPort),
                 worktree: Arc::new(RecordingWorktree::default()),
-                backend: None,
-                clock: Arc::new(SystemClock::new()),
-                ids: Arc::new(SystemIdGenerator::new()),
+                ..crate::support::noop_deps(mid.clone())
             },
             Duration::from_millis(50),
         )
@@ -3251,7 +3261,7 @@ mod wave_b_controls {
         let (acp_sid_role_child, sent_child_prompt) = wait_for_prompt_count(&acp_state, 2).await;
         assert_eq!(
             sent_child_prompt,
-            "Provider A system EDITED v2\n\nEDITED role instruction\n\nCheck PR"
+            "[Lody] This message was sent by another agent, not by a human.\nSource Session: s-role-frozen, Agent\n\nProvider A system EDITED v2\n\nEDITED role instruction\n\nCheck PR"
         );
         let child_meta = hub
             .read_session_meta_fields_map(&ws, &role_child_sid)
@@ -3326,7 +3336,10 @@ mod wave_b_controls {
             other => panic!("expected provider B session json, got {other:?}"),
         };
         let (acp_sid_b, sent_b_prompt) = wait_for_prompt_count(&acp_state, 3).await;
-        assert_eq!(sent_b_prompt, "Alternate provider B prompt\n\nTask B");
+        assert_eq!(
+            sent_b_prompt,
+            "[Lody] This message was sent by another agent, not by a human.\nSource Session: s-role-frozen, Agent\n\nAlternate provider B prompt\n\nTask B"
+        );
         finish_prompt(&acp_state, &acp_sid_b, "b done");
         let b_meta = hub
             .read_session_meta_fields_map(&ws, &b_sid)
@@ -3497,4 +3510,45 @@ mod wave_b_controls {
         );
         runtime.shutdown().await;
     }
+}
+
+/// `session/dispatch-turn` can beat the client's own write of the message. A reply written
+/// before the message arrives is concurrent with it and can sort first on every device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_offered_before_its_message_arrives_replies_after_it() {
+    let fx = super::session_fork::Fixture::new();
+    let (offered, other) = ("sess-offered", "sess-other");
+    for sid in [offered, other] {
+        fx.seed_session_meta(sid, "loro", Vec::new());
+    }
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    let turn = serde_json::from_value(json!({
+        "turnId": "u1", "prompt": "u1", "configOptionValues": {}, "status": "pending",
+    }))
+    .expect("turn");
+    let disposition = fx
+        .runtime
+        .dispatch_session_turn(&caller, &fx.ws, &SessionId(offered.to_string()), turn)
+        .expect("offer");
+    assert_eq!(disposition, "accepted");
+    // A whole turn of another Session runs meanwhile: long enough for the offered one.
+    fx.sync_user_message(other, "u-other");
+    fx.wait_roost_turn_handled(other, "u-other").await;
+    let history = || {
+        fx.hub
+            .read_loro_session_history_entries(&fx.ws, offered)
+            .expect("history")
+    };
+    assert!(history().is_empty(), "written too early: {:?}", history());
+
+    fx.sync_user_message(offered, "u1");
+    fx.wait_roost_turn_handled(offered, "u1").await;
+    let roles: Vec<_> = history()
+        .iter()
+        .map(|entry| entry["role"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(roles, ["user", "assistant"]);
 }

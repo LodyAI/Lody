@@ -1,105 +1,141 @@
 ---
-title: "Tâches planifiées"
-description: "Demandez à votre machine de démarrer une discussion avec l'Agent de votre choix selon un calendrier ou à la demande, ou laissez un Agent vous en proposer une depuis la conversation."
+title: Tâches planifiées
+description: Exécutez des tâches d'agent de code récurrentes ou à la demande sur le daemon de votre machine, laissez les agents proposer ou mettre en pause des planifications en toute sécurité et envoyez des messages différés ponctuels.
 ---
 
 # Tâches planifiées
 
-Une **tâche planifiée** envoie un prompt aux heures que vous choisissez, avec l'Agent, le modèle, le mode d'autorisation et le projet que vous avez sélectionnés. Chaque exécution est une discussion ordinaire : ouvrez-la, poursuivez l'échange ou arrêtez-la quand vous le souhaitez.
+Une **Tâche planifiée** envoie un prompt enregistré selon un calendrier — ou à la demande — en utilisant le [Rôle d'agent](/fr/docs/agent-roles), le fournisseur, le modèle, le projet et les serveurs MCP de votre choix. Chaque exécution crée une véritable session Lody ou s'y ajoute, que vous pouvez inspecter, orienter ou arrêter à tout moment.
 
-Utilisations typiques : résumer chaque matin les commits fusionnés la veille, vérifier les avis de sécurité des dépendances chaque jour ouvré, rédiger le rapport hebdomadaire le vendredi — ou conserver une tâche manuelle que vous lancez en un clic lorsque vous en avez besoin.
+Parmi les usages courants : résumer chaque matin les PR fusionnées la veille, auditer les avis de sécurité des dépendances chaque jour ouvré, générer un résumé de release le vendredi ou enregistrer un prompt manuel réutilisable en un clic.
 
-## Où s'exécute-t-elle
+## Où s'exécutent les planifications
 
-Les tâches planifiées ne s'exécutent pas dans le cloud. **L'une de vos propres machines** est responsable de chacune d'elles :
+<Callout type="info" title="Détenues et exécutées par le daemon local de votre machine">
+  - **Aucune exécution dans le cloud :** chaque tâche planifiée appartient à **l'une de vos propres machines** faisant tourner la [CLI Lody](/fr/docs/cli) (démarrée automatiquement par l'application de bureau).
+  - **Fuseau horaire local de la machine :** les horaires sont évalués dans le fuseau horaire local de cette machine (par exemple *« Jours ouvrés à 9 h 00 »* s'exécute à 9 h 00 sur cette machine).
+  - **Les ordinateurs en veille ne se réveillent pas :** si la machine est éteinte, en veille ou déconnectée à l'heure prévue, rien ne tourne à ce moment-là. À sa reconnexion, Lody effectue **un seul** rattrapage pour le créneau manqué le plus récent (et non un par créneau manqué). Si une exécution précédente est encore active lorsque le créneau suivant arrive, au maximum une exécution est mise en file d'attente derrière elle.
+</Callout>
 
-- Cette machine exécute la [Lody CLI](/fr/docs/cli) (l'application de bureau la démarre pour vous), dans une version prenant en charge la planification.
-- Les heures sont interprétées selon le **fuseau horaire local de cette machine** ; il n'y a pas de sélecteur de fuseau. « Tous les jours à 9:00 » signifie 9:00 sur cette machine.
-- Si la machine est éteinte, en veille ou si la CLI ne s'exécute pas, rien ne se lance à ce moment-là. Consultez [exécutions manquées](#exécutions-manquées) pour savoir ce qui se passe ensuite.
+Vous pouvez consulter et gérer vos planifications depuis le bureau, le web ou [mobile](/fr/docs/mobile), tandis que l'exécution reste toujours sur la machine propriétaire.
 
-Vous pouvez consulter et gérer vos tâches planifiées sur le web, sur ordinateur et sur téléphone, mais seule la machine propriétaire les exécute.
+## Créer et gérer des tâches planifiées
 
-## Planifier l'envoi d'un message depuis une conversation
+<Steps>
+<Step>
 
-Dans une conversation existante, sélectionnez **+ → Planifier l'envoi…**, choisissez une date et une heure futures selon l'horloge de la machine cible, puis appuyez sur le bouton d'envoi planifié du composeur. Cette option envoie le message une seule fois et n'est pas disponible sur la page de nouvelle discussion.
+### 1. Ouvrir l'éditeur de planification
 
-Le texte, les images, les fichiers et les références sont enregistrés ensemble une fois la préparation des pièces jointes terminée. La barre d'informations conserve une icône de message planifié. Cliquez dessus pour voir l'heure d'envoi et la pastille Modifier. Modifier ouvre les contrôles de date et d'heure, avec des préréglages de 30 minutes, 1 heure et 5 heures ; Supprimer l'heure revient à un envoi ordinaire sans perdre le brouillon. Les échecs d'enregistrement conservent également le brouillon.
+Ouvrez **Planifications** dans la barre latérale gauche et cliquez sur **Nouvelle planification** (ou recherchez *Nouvelle planification* dans la palette de commandes).
 
-Le résumé des messages en attente au-dessus du composeur ouvre Détails de la planification, où vous pouvez modifier le message et l'heure ou l'annuler. L'annulation attend la confirmation de la machine propriétaire ; si l'envoi a déjà été validé, le message apparaît comme envoyé. « Envoyé » signifie transmis à la conversation, indépendamment du résultat final de l'Agent.
+</Step>
+<Step>
 
-Utilisez votre propre machine équipée d'une CLI prenant en charge les messages complets. Si elle est en veille ou hors ligne à l'heure demandée, elle effectue un seul envoi de rattrapage à son retour. Une conversation occupée termine d'abord son travail en cours. Les paramètres de modèle, d'autorisation, de MCP et de Rôle sont figés au moment de l'acceptation.
+### 2. Configurer le prompt, le rôle, le projet et les serveurs MCP
 
-## Poursuivre après une réinitialisation du quota Claude
+- **Nom et prompt :** ce que l'agent doit faire à chaque exécution.
+- **Rôle d'agent ou configuration d'exécution :** choisissez un [Rôle d'agent](/fr/docs/agent-roles) enregistré ou sélectionnez directement une machine, un fournisseur, un modèle, un niveau de raisonnement et un mode de permission (pour les fournisseurs dotés d'un sélecteur de permission tels que Pi, **Ask** exige une approbation tandis qu'**Accès complet** exécute les outils sans supervision).
+- **Projet et worktree (facultatif) :** associez un dépôt [GitHub](/fr/docs/github), un projet [GitLab](/fr/docs/gitlab) ou un [Projet local](/fr/docs/local-project) (avec isolation worktree facultative), ou laissez vide pour un chat libre.
+- **Serveurs MCP par planification :** choisissez quels [serveurs MCP](/fr/docs/mcp) sont activés spécifiquement pour les exécutions de cette tâche.
 
-Lorsque Claude signale une limite de session et que son quota de 5 heures est épuisé, un raccourci **Envoyer continue après réinitialisation** s'affiche au-dessus du composeur si une heure de réinitialisation future est disponible. Cliquez une fois pour planifier le message littéral `continue` une seconde après cette réinitialisation, dans cette conversation, avec les paramètres d'exécution du tour ayant échoué. Votre brouillon actuel dans le composeur reste intact.
+</Step>
+<Step>
 
-Le raccourci utilise l'horodatage de quota du fournisseur, et non le texte horaire figurant dans l'erreur. Il ne déduit pas de dates et ne traite pas une limite hebdomadaire comme une limite de 5 heures. Un quota plus long toujours épuisé empêche également l'affichage du raccourci. Après l'enregistrement, **Voir le continue planifié** ouvre les détails du message existant pour le modifier ou l'annuler. Aucune reprise n'est planifiée tant que vous n'avez pas cliqué.
+### 3. Choisir un déclencheur et une cible de livraison
 
-## Créer une tâche planifiée
+- **Déclencheurs :**
+  - **Planifié :** quotidien, jours ouvrés, hebdomadaire (jours choisis), mensuel (dates choisies), **toutes les N minutes ou heures**, une fois (date et heure précises) ou une expression **cron** (via la CLI ou une proposition d'agent). L'éditeur prévisualise les **Prochaines exécutions**.
+  - **Manuel :** ne se déclenche jamais automatiquement ; s'exécute uniquement lorsque vous cliquez sur **Exécuter maintenant**.
+- **Cible de livraison (`Envoyer vers`) :**
 
-Ouvrez **Planifications** dans la barre latérale et choisissez **Nouvelle planification** (ou recherchez « Nouvelle planification » dans la palette de commandes). L'éditeur a la même forme que le composeur :
+| Cible | Comportement | Idéal pour |
+| --- | --- | --- |
+| **Nouvelle discussion à chaque exécution** (par défaut) | Démarre une session neuve à chaque déclenchement | Rapports quotidiens propres, audits indépendants, vérifications de PR isolées |
+| **Une discussion dédiée à cette tâche** | Ajoute chaque exécution à une session dédiée (cliquez sur **Démarrer une nouvelle discussion** à tout moment pour tourner) | Journaux continus ou tâches s'appuyant sur le contexte des exécutions précédentes |
+| **Une discussion existante** | Ajoute directement à une session précise de votre choix (utilise l'agent et le projet de cette session) | Points réguliers au sein d'une conversation longue déjà active |
 
-1. **Nom et prompt** — ce que l'Agent doit faire à chaque exécution.
-2. **Agent, modèle et autorisation** — les mêmes contrôles qu'en bas du composeur. Une nouvelle tâche démarre avec la machine et l'Agent que vous avez utilisés en dernier sur la page d'accueil du chat, ainsi que les paramètres mémorisés de cet Agent. Les valeurs par défaut affichées sont prêtes à l'emploi ; aucune sélection d'autorisation supplémentaire n'est requise. Si Pi affiche un sélecteur d’autorisation, le mode par défaut **Ask** demande votre accord avant de modifier des fichiers ou d’exécuter des commandes. **Full Access** permet aux outils de s’exécuter sans approbation. Les fournisseurs sans sélecteur appliquent leur propre politique d’exécution.
-3. **Machine, projet, worktree** — le projet est facultatif ; sans projet, chaque exécution est une discussion simple avec l'Agent et aucun dépôt n'est extrait.
-4. **Envoyer vers** et **Déclencheur** — voir ci-dessous.
+</Step>
+<Step>
 
-Tout élément manquant est signalé par un point d'exclamation à côté du contrôle permettant de le corriger. L'enregistrement vous ramène à la liste.
+### 4. Gérer les exécutions depuis la vue Planifications
 
-## Déclencheurs
+Chaque ligne affiche son nom, sa fréquence, son prochain déclenchement et sa configuration cible :
 
-- **Selon une planification** — choisissez une règle sous **Répéter**, puis l'heure :
-  - tous les jours, tous les jours ouvrés, toutes les semaines (choisissez les jours), tous les mois (choisissez les dates)
-  - toutes les quelques heures, toutes les quelques minutes
-  - une fois (une date et une heure)
-- **Manuel** — ne s'exécute jamais automatiquement ; la tâche ne se lance que lorsque vous appuyez sur **Exécuter maintenant**. Pratique pour un prompt que vous réutilisez.
+- Basculez **Mettre en pause** / **Reprendre** ou cliquez sur **Exécuter maintenant** directement sur la ligne, ou faites un clic droit pour accéder à la **Dernière exécution** ou supprimer.
+- Cliquez sur une ligne pour faire glisser les détails et l'**Historique d'exécution** à droite.
+- Seul le créateur de la planification peut la modifier, la mettre en pause ou la supprimer. La mise en pause arrête les prochains déclenchements sans annuler les sessions déjà en cours.
 
-L'éditeur affiche la liste des **Prochaines exécutions** afin que vous puissiez vérifier la règle. Les heures et les dates sont saisies au clavier.
+</Step>
+</Steps>
 
-## Où vont les exécutions
+## Laisser un agent proposer ou mettre en pause des planifications
 
-- **Nouvelle discussion à chaque exécution** (par défaut) — chaque exécution démarre sa propre discussion.
-- **Une seule discussion pour cette tâche** — chaque exécution est ajoutée à la même discussion, pour les tâches qui s'appuient sur le contexte précédent. La discussion est créée lors de la première exécution ; **Démarrer une nouvelle discussion** déplace les exécutions suivantes vers une nouvelle discussion.
-- **Une discussion existante** — les exécutions sont ajoutées à une discussion que vous choisissez. L'Agent de cette discussion est utilisé, et aucun projet distinct n'est sélectionné.
+Demandez à un agent dans n'importe quelle conversation de préparer ou d'affiner une tâche récurrente — par exemple *« résume les PR fusionnées la veille chaque jour ouvré à 9 h avec `@reviewer` »*.
 
-## Gérer les tâches planifiées
+<ScheduledTaskPreview locale="fr" />
 
-Chaque ligne de la liste indique le nom, la fréquence, la prochaine exécution et la configuration utilisée :
+Lody applique une frontière claire de consentement humain pour `lody_schedule` :
 
-- Les lignes planifiées proposent **Mettre en pause** / **Reprendre** directement sur la ligne ; les lignes manuelles proposent **Exécuter maintenant**.
-- Faites un clic droit sur une ligne pour l'ouvrir, l'exécuter maintenant, la mettre en pause ou la reprendre, ouvrir la **Dernière exécution** ou la supprimer (la suppression demande une confirmation).
-- Cliquer sur une ligne fait glisser ses détails depuis la droite : mettre en pause, exécuter maintenant et supprimer en haut, **Historique des exécutions** en bas. Faites glisser le séparateur pour redimensionner ; cliquez dans un espace vide de la liste pour fermer.
+- **Proposer une création ou des modifications :** les agents peuvent appeler `lody_schedule` (`propose` ou `propose_edit`) pour afficher une carte de confirmation montrant exactement le titre, le diff du prompt, la règle de planification, le rôle/agent et le projet. Cliquez sur **Modifier** pour ajuster les champs sur place, puis **Créer** / **Appliquer** pour enregistrer (ou **Ignorer** pour abandonner).
+- **Mettre en pause une planification existante :** un agent peut **`pause`** une planification existante qui vous appartient (par exemple lorsqu'une migration est terminée et que les vérifications nocturnes ne sont plus utiles).
+- **Intervention humaine obligatoire pour créer, modifier ou reprendre :** un agent ne peut jamais créer, modifier ou reprendre silencieusement une planification en pause — la reprise requiert toujours votre action explicite dans Lody ou via la [CLI](/fr/docs/cli-automation).
 
-Seul le créateur peut modifier, mettre en pause ou supprimer une tâche planifiée. La mise en pause arrête les exécutions futures ; les discussions déjà démarrées doivent être annulées séparément.
+## Messages différés ponctuels et reprise après réinitialisation de quota
 
-## Laisser un Agent la configurer
+Besoin de différer un seul message dans une conversation existante plutôt que de créer une planification récurrente ?
 
-Dites à l'Agent quelque chose comme « vérifie les mises à jour de dépendances chaque jour ouvré à 9 h » et il prépare le nom, le prompt et la règle, puis affiche une carte **Planifier cette tâche ?** dans la discussion.
+<Tabs items={['Planifier un message unique', 'Continuer après réinitialisation du quota Claude']}>
+<Tab value="Planifier un message unique">
 
-- La carte reprend l'Agent, le mode d'autorisation, la machine et le projet de la conversation en cours, et énumère exactement ce qui sera créé.
-- **Modifier** vous permet de changer le nom, le prompt et la règle horaire directement sur la carte.
-- **Créer** la crée ; **Ignorer** l'abandonne. Une fois créée, la carte ne peut plus être modifiée — modifiez la tâche depuis la page Planifications.
+Dans n'importe quelle conversation existante, cliquez sur **`+ → Planifier l'envoi…`**, choisissez une date et une heure futures (ou sélectionnez les préréglages **30 min**, **1 heure** ou **5 heures**), puis envoyez.
 
-Pour réviser une tâche que vous avez déjà, demandez à l'Agent de la modifier, par exemple « ajoute une règle au prompt de revue nocturne ». Il affiche une carte **Mettre à jour cette tâche planifiée ?** avec le nom et la règle horaire actuels et proposés, ainsi que les lignes modifiées du prompt. **Appliquer** enregistre la modification et **Ignorer** l'abandonne ; tout ce que la carte n'affiche pas reste inchangé. Si vous modifiez la tâche après la proposition, la carte ne s'applique plus : demandez une nouvelle proposition à l'Agent.
+- **Brouillon complet conservé :** texte, images, fichiers et mentions `@` sont enregistrés ensemble une fois la préparation des pièces jointes terminée. Les réglages de modèle, permission, Rôle et MCP sont figés à la validation.
+- **Modifier ou annuler à tout moment :** cliquez sur l'icône de message planifié dans la barre d'infos ou la bannière en attente au-dessus du compositeur pour reprogrammer, revenir à un envoi immédiat (**Supprimer l'heure**) ou annuler (l'annulation attend la confirmation de la machine propriétaire).
+- **Livraison sûre :** effectue un rattrapage unique si la machine était hors ligne à l'heure cible, et attend qu'une conversation occupée termine son tour courant au lieu de l'interrompre.
 
-Un Agent peut uniquement proposer une tâche planifiée ou une modification de celle-ci ; il ne peut jamais en créer ou en modifier une lui-même.
+</Tab>
+<Tab value="Continuer après réinitialisation du quota Claude">
 
-## Exécutions manquées
+Lorsque Claude atteint une limite de quota de session sur 5 heures et signale une heure de réinitialisation future vérifiée (sans autre quota plus long encore épuisé), Lody affiche un raccourci **Envoyer « continue » après réinitialisation** au-dessus du compositeur.
 
-Si la machine était hors ligne à l'heure prévue, la tâche s'exécute **une fois** à son retour, pour l'horaire manqué le plus récent — et non une fois par créneau manqué.
+- Un clic planifie un unique message `continue` une seconde après l'horodatage de réinitialisation vérifié du fournisseur, en réutilisant les réglages d'exécution du tour échoué tout en laissant intact votre brouillon actuel dans le compositeur.
+- Rien n'est planifié tant que vous ne cliquez pas ; après enregistrement, **Voir le continue planifié** permet de le modifier ou de l'annuler.
+- Pour une reprise entièrement automatique sur les limites de quota et de surcharge d'une session, activez **Reprendre après limite de capacité** dans les [Automatisations](/fr/docs/automations).
 
-Si l'exécution précédente est encore en cours lorsque la suivante arrive à échéance, la nouvelle exécution patiente et démarre une fois la précédente terminée ; au plus une exécution reste en attente.
+</Tab>
+</Tabs>
 
 ## Questions fréquentes
 
-### Une tâche affiche « Waiting for the schedule configuration to finish syncing » ?
+### Pourquoi une tâche indique-t-elle « En attente de fin de synchronisation de la configuration planifiée » ?
 
-La machine propriétaire n'a pas encore reçu la dernière configuration ; pendant quelques secondes après l'enregistrement, c'est normal. Si le message persiste, vérifiez que la machine est en ligne et que sa CLI est à jour.
+Le daemon de la machine propriétaire n'a pas encore récupéré la dernière mise à jour. Quelques secondes après l'enregistrement sont normales ; si le message persiste, vérifiez que la machine est en ligne et exécute une [CLI Lody](/fr/docs/cli) à jour.
 
-### Pourquoi ne puis-je pas choisir une machine ?
+### Pourquoi ne puis-je pas sélectionner l'une de mes machines ?
 
-Les tâches planifiées ne s'exécutent que sur vos propres machines disposant d'une CLI compatible. Mettez à jour la Lody CLI sur cette machine.
+Les tâches planifiées ne s'exécutent que sur vos propres machines dont la version de la CLI prend en charge les planifications. Mettez à jour la CLI Lody sur cette machine puis actualisez.
 
-### Mon ordinateur sortira-t-il de veille pour exécuter une tâche ?
+### Mon ordinateur portable va-t-il sortir de veille pour exécuter une planification ?
 
-Non. La CLI vérifie et exécute les tâches lorsque la machine est éveillée ; elle ne sort pas un ordinateur de veille. Au réveil, elle effectue un seul rattrapage, comme décrit dans [exécutions manquées](#exécutions-manquées).
+Non. Les planifications ne tournent que lorsque la machine est éveillée et que le daemon est actif. Lorsque la machine se réveille, Lody exécute **un seul** rattrapage pour le créneau manqué le plus récent.
+
+### Dois-je utiliser une Tâche planifiée ou une Automatisation ?
+
+Utilisez une **Tâche planifiée** pour des déclencheurs basés sur l'horloge (quotidien, hebdomadaire, cron ou horodatage futur précis). Utilisez les [Automatisations](/fr/docs/automations) lorsque vous voulez attendre un événement tel que la fin de la CI, la sortie d'un build en arrière-plan ou le retour de capacité.
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/automations" title="Automatisations et Auto Delivery">
+    Réagissez aux vérifications CI, conflits, échecs Merge Queue et longues commandes en arrière-plan.
+  </Card>
+  <Card href="/fr/docs/agent-roles" title="Rôles d'agent">
+    Standardisez prompts, modèles, permissions et Memory pour vos tâches planifiées.
+  </Card>
+  <Card href="/fr/docs/cli-automation" title="CLI : Agents, MCP, Today et Automatisations">
+    Gérez `lody schedule` depuis le terminal ou des scripts avec syntaxe cron et brouillons JSON.
+  </Card>
+  <Card href="/fr/docs/mcp" title="Serveurs MCP">
+    Configurez des serveurs d'outils que vous pouvez associer de manière sélective à chaque tâche planifiée.
+  </Card>
+</Cards>

@@ -12,13 +12,11 @@ use lody_core::e2ee::encrypted_attachment::{
     ENCRYPTED_ATTACHMENT_MAX_BYTES,
 };
 use lody_core::e2ee::rpc_secret::{
-    RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RPC_SECRET_ENVELOPE_V2_TYPE,
-    RPC_SECRET_PUBLIC_KEY_V2_TYPE, RPC_SECRET_V2_ALGORITHM, RPC_SECRET_V2_INFO,
-    RPC_SECRET_V2_MAX_SEALED_CHARS, RPC_SECRET_V2_MIN_SEALED_CHARS,
-    XWING_PUBLIC_KEY_BASE64URL_LENGTH, XWING_SEALED_BOX_OVERHEAD_BYTES,
-    automation_response_secret_context, e2ee_acp_interaction_input_context,
-    e2ee_acp_interaction_response_context, machine_acp_authentication_input_secret_context,
-    machine_acp_authorization_code_secret_context,
+    RPC_SECRET_ENVELOPE_V2_TYPE, RPC_SECRET_PUBLIC_KEY_V2_TYPE, RPC_SECRET_V2_ALGORITHM,
+    RPC_SECRET_V2_INFO, RPC_SECRET_V2_MIN_SEALED_CHARS, XWING_PUBLIC_KEY_BASE64URL_LENGTH,
+    XWING_SEALED_BOX_OVERHEAD_BYTES, automation_response_secret_context,
+    e2ee_acp_interaction_input_context, e2ee_acp_interaction_response_context,
+    machine_acp_authentication_input_secret_context, machine_acp_authorization_code_secret_context,
 };
 use lody_core::{
     AttachmentContext, E2EE_LOCAL_ONLY_METHODS, E2EE_RPC_POLICIES, E2eeRpcLane, E2eeRpcPolicy,
@@ -30,7 +28,7 @@ use lody_core::{
     MachineSharingPolicyBody, MachineSharingScope, MachineSharingSessionGrant,
     MachineSharingSessionLevel, RpcSecretEnvelopeV2, RpcSecretPublicKeyV2, RpcSecretRecipientV2,
     agent_config_exchange_context, canonical_intent_digest, canonical_intent_json,
-    encrypt_rpc_secret_v2_with_max_chars, machine_sharing_resource, open_machine_sharing_frame_v1,
+    encrypt_rpc_secret_v2, machine_sharing_resource, open_machine_sharing_frame_v1,
     seal_machine_sharing_frame_v1_with_nonce,
 };
 use lody_ports::{MachineId, PortError, PortErrorKind, SessionId, UserId, WorkspaceId};
@@ -282,8 +280,6 @@ fn handle_manifest() -> XResult<Value> {
             "rpcSecretV2Algorithm": RPC_SECRET_V2_ALGORITHM,
             "rpcSecretV2Info": String::from_utf8_lossy(RPC_SECRET_V2_INFO),
             "rpcSecretV2MinSealedChars": RPC_SECRET_V2_MIN_SEALED_CHARS,
-            "rpcSecretV2MaxSealedChars": RPC_SECRET_V2_MAX_SEALED_CHARS,
-            "rpcSecretAgentConfigMaxSealedChars": RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
             "xwingPublicKeyBase64UrlLength": XWING_PUBLIC_KEY_BASE64URL_LENGTH,
             "xwingSealedBoxOverheadBytes": XWING_SEALED_BOX_OVERHEAD_BYTES,
             "contentOverheadBytesV1": CONTENT_OVERHEAD_BYTES_V1,
@@ -1082,7 +1078,6 @@ struct RpcSecretSealArgs {
     plaintext: String,
     context: Option<String>,
     context_spec: Option<RpcSecretContextSpec>,
-    max_sealed_chars: Option<usize>,
 }
 
 fn handle_rpc_secret_v2_seal(args: RpcSecretSealArgs) -> XResult<Value> {
@@ -1090,11 +1085,8 @@ fn handle_rpc_secret_v2_seal(args: RpcSecretSealArgs) -> XResult<Value> {
         .map_err(|e| format!("serialize public key failed: {e}"))?;
     let pk = RpcSecretPublicKeyV2::from_json_str(&raw_pk).map_err(|e| e.to_string())?;
     let context = resolve_rpc_secret_context(args.context, args.context_spec)?;
-    let max_chars = args
-        .max_sealed_chars
-        .unwrap_or(RPC_SECRET_V2_MAX_SEALED_CHARS);
-    let envelope = encrypt_rpc_secret_v2_with_max_chars(&pk, &args.plaintext, &context, max_chars)
-        .map_err(|e| e.to_string())?;
+    let envelope =
+        encrypt_rpc_secret_v2(&pk, &args.plaintext, &context).map_err(|e| e.to_string())?;
     Ok(json!({
         "envelope": envelope,
         "context": context,
@@ -1109,24 +1101,18 @@ struct RpcSecretOpenArgs {
     envelope: Value,
     context: Option<String>,
     context_spec: Option<RpcSecretContextSpec>,
-    max_sealed_chars: Option<usize>,
 }
 
 fn handle_rpc_secret_v2_open(args: RpcSecretOpenArgs) -> XResult<Value> {
     let seed: [u8; SEED_LEN] = decode_hex_exact(&args.seed_hex, "seedHex")?;
     let recipient =
         RpcSecretRecipientV2::from_seed_and_key_id(seed, args.key_id).map_err(|e| e.to_string())?;
-    let max_chars = args
-        .max_sealed_chars
-        .unwrap_or(RPC_SECRET_V2_MAX_SEALED_CHARS);
     let envelope: RpcSecretEnvelopeV2 =
         serde_json::from_value(args.envelope).map_err(|e| format!("invalid v2 envelope: {e}"))?;
-    let _ = envelope
-        .validate_with_max_chars(max_chars)
-        .map_err(|e| e.to_string())?;
+    let _ = envelope.validate().map_err(|e| e.to_string())?;
     let context = resolve_rpc_secret_context(args.context, args.context_spec)?;
     let plaintext = recipient
-        .decrypt_with_max_chars(&envelope, &context, max_chars)
+        .decrypt(&envelope, &context)
         .map_err(|e| e.to_string())?;
     Ok(json!({
         "plaintext": plaintext,

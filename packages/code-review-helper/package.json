@@ -41,7 +41,7 @@
     "build:standalone": "vite build --config vite.standalone.config.ts && pnpm run build:prompt-text",
     "storybook": "storybook dev --host 127.0.0.1 -p 6017",
     "build-storybook": "storybook build",
-    "typecheck": "tsgo --noEmit",
+    "typecheck": "tsrs --noEmit --fast",
     "test": "vitest run",
     "test:watch": "vitest"
   },

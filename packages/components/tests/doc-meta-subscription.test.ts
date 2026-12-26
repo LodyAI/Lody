@@ -34,6 +34,7 @@ import {
   sessionMetaCacheAtom,
   sessionMetaCountAtom,
   triggerDocMetaRescanAtom,
+  withBatchedLocalDocMetaEvents,
 } from '../src/atoms/doc-meta';
 import { createWorkspaceIncompleteRecoveryStore } from '../src/providers/workspace-repo-storage';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
@@ -571,6 +572,55 @@ describe('docMetaSubscriptionAtom', () => {
     }
   });
 
+  it('keeps archived and restored conversations in the right lists after a mixed-format sync', async () => {
+    const repo = (await LoroRepo.create({})) as RepoWithSyncRunner;
+    const remote = await LoroRepo.create({});
+    const store = createStore();
+    const unmount = store.sub(docMetaSubscriptionAtom, () => {});
+    try {
+      store.set(runtimeAtom, createRuntime(repo));
+      await waitForDocMetaCache(store, repo);
+      vi.useFakeTimers();
+
+      // Span several projection batches so a delayed metadata patch can follow
+      // the full read triggered by the session's existence event.
+      const flock = remote.getMeta();
+      const sync = async () => {
+        repo.getMeta().importJson(flock.exportJson());
+        await Promise.resolve();
+        await repo.syncRunner.metaHydrationQueue;
+        await vi.runAllTimersAsync();
+      };
+      const restored = 'mixed-0' as SessionId;
+      for (let i = 0; i < 101; i++) {
+        const id = `mixed-${i}` as SessionId;
+        const room = getSessionRoomId(id);
+        flock.put(['e', room], true);
+        flock.put(['m', room], { id, isArchived: id === restored, status: { type: 'idle' } });
+        flock.put(['m', room, 'isArchived'], id !== restored);
+      }
+      await sync();
+
+      const activeIds = () => store.get(sessionListAtom).map((session) => session.id);
+      expect(activeIds()).toEqual([restored]);
+      expect(store.get(archivedSessionListAtom)).toHaveLength(100);
+
+      // A later restore must still move the session back to the active list.
+      const archived = 'mixed-1' as SessionId;
+      flock.put(['m', getSessionRoomId(archived), 'isArchived'], false);
+      await sync();
+      expect(activeIds().sort()).toEqual([restored, archived]);
+
+      await repo.upsertDocMeta(getSessionRoomId(archived), { isArchived: true });
+      await vi.runAllTimersAsync();
+      expect(activeIds()).toEqual([restored]);
+    } finally {
+      vi.useRealTimers();
+      unmount();
+      await Promise.all([repo.destroy(), remote.destroy()]);
+    }
+  });
+
   it('immediately projects same-repo archive and restore writes into session lists', async () => {
     const repo = await LoroRepo.create({});
     const sessionId = 'local-archive-session' as SessionId;
@@ -1021,6 +1071,98 @@ describe('session metadata identity projection', () => {
       expect(store.get(sessionMetaCountAtom)).toBe(2);
     } finally {
       unmount();
+      await repo.destroy();
+    }
+  });
+
+  it('coalesces local doc-metadata bursts inside withBatchedLocalDocMetaEvents into one list update', async () => {
+    const repo = await LoroRepo.create({});
+    const ids = Array.from({ length: 25 }, (_, i) => `batch-session-${i}` as SessionId);
+    for (const id of ids) {
+      await repo.upsertDocMeta(getSessionRoomId(id), {
+        id,
+        title: `Session ${id}`,
+        createdAt: '2026-07-21T00:00:00.000Z',
+        isArchived: false,
+      });
+    }
+
+    const store = createStore();
+    const unmount = store.sub(docMetaSubscriptionAtom, () => {});
+    try {
+      store.set(runtimeAtom, createRuntime(repo));
+      await vi.waitFor(() => {
+        expect(store.get(docMetaCacheReadyAtom)).toBe(true);
+      });
+      expect(store.get(sessionListAtom)).toHaveLength(ids.length);
+
+      let listNotifications = 0;
+      const unsubList = store.sub(sessionListAtom, () => {
+        listNotifications += 1;
+      });
+      try {
+        await withBatchedLocalDocMetaEvents(repo, async () => {
+          for (const id of ids) {
+            await repo.upsertDocMeta(getSessionRoomId(id), { isArchived: true });
+            // Simulate an async boundary between writes (as in external/native IPC commits).
+            await Promise.resolve();
+          }
+          expect(listNotifications).toBe(0);
+        });
+        expect(listNotifications).toBe(1);
+        expect(store.get(sessionListAtom)).toEqual([]);
+        expect(store.get(archivedSessionListAtom)).toHaveLength(ids.length);
+      } finally {
+        unsubList();
+      }
+    } finally {
+      unmount();
+      await repo.destroy();
+    }
+  });
+
+  it('preserves a newer remote restore that arrives while an older local archive is buffered in a batch', async () => {
+    const repo = (await LoroRepo.create({})) as RepoWithSyncRunner;
+    const remote = await LoroRepo.create({});
+    const sessionId = 'race-restore-session' as SessionId;
+    const docId = getSessionRoomId(sessionId);
+
+    await repo.upsertDocMeta(docId, {
+      id: sessionId,
+      title: 'Race Session',
+      createdAt: '2026-07-21T00:00:00.000Z',
+      isArchived: false,
+    });
+    remote.getMeta().importJson(repo.getMeta().exportJson());
+
+    const store = createStore();
+    const unmount = store.sub(docMetaSubscriptionAtom, () => {});
+    try {
+      store.set(runtimeAtom, createRuntime(repo));
+      await vi.waitFor(() => {
+        expect(store.get(docMetaCacheReadyAtom)).toBe(true);
+      });
+      expect(store.get(sessionListAtom).map((s) => s.id)).toContain(sessionId);
+
+      await withBatchedLocalDocMetaEvents(repo, async () => {
+        await repo.upsertDocMeta(docId, { isArchived: true });
+        // Simulate a newer remote restore arriving while the batch is still open,
+        // and let any scheduled remote flush timer tick before the batch exits.
+        await importRemoteMeta(repo, remote, () => {
+          remote.getMeta().importJson(repo.getMeta().exportJson());
+          remote.getMeta().put(['m', docId, 'isArchived'], false);
+        });
+        await flushMetaHydration(repo);
+        await flush();
+      });
+
+      expect((await repo.getDocMeta(docId))?.meta.isArchived).toBe(false);
+      expect(store.get(sessionMetaCacheAtom)[docId]?.isArchived).toBe(false);
+      expect(store.get(sessionListAtom).map((s) => s.id)).toContain(sessionId);
+      expect(store.get(archivedSessionListAtom).map((s) => s.id)).not.toContain(sessionId);
+    } finally {
+      unmount();
+      await remote.destroy();
       await repo.destroy();
     }
   });

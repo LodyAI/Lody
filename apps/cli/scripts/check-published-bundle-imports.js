@@ -44,9 +44,9 @@ const requiredPublishedRuntimeDependencies = [
 const requiredExactPublishedRuntimeDependencies = ['loro-crdt'];
 const requiredPinnedPublishedRuntimeDependencies = new Map([
   ['@lydell/node-pty', '1.2.0-beta.14'],
-  ['@sorbetai/acp', '0.1.0-alpha.48'],
-  ['@sorbetai/control', '0.1.0-alpha.48'],
-  ['@loro-dev/roost-node', '0.4.0'],
+  ['@sorbetai/acp', '0.1.0-alpha.53'],
+  ['@sorbetai/control', '0.1.0-alpha.53'],
+  ['@loro-dev/roost-node', '0.5.0'],
 ]);
 
 for (const block of dependencyBlocks) {

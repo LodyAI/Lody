@@ -1,6 +1,8 @@
 use super::*;
 use crate::rooms::DEFAULT_REMOTE_ID;
+use crate::session_sync_recovery::{RoostWindowMergeOutcome, merge_latest_roost_turns_into};
 use loro_repo_client::loro_repo_types::{RoomKey, RoomKind};
+use std::collections::BTreeSet;
 
 fn plaintext_stub_for(ws: &WorkspaceId) -> Arc<dyn ClientE2eeEngine> {
     let stub = crate::e2ee::PlaintextStubE2eeEngine::new();
@@ -104,6 +106,7 @@ async fn refresh_session_fails_closed_on_blocked_sync_without_clobbering_cache()
                             pushed_frames: 0,
                             pulled_frames: 0,
                             blocked_rooms: 1,
+                            receiving_held: false,
                         },
                     }
                 }
@@ -125,6 +128,7 @@ async fn refresh_session_fails_closed_on_blocked_sync_without_clobbering_cache()
                         data: RpcResult::Ack {
                             tx_id: TxId(tx_seq),
                             room_tx_id: TxId(tx_seq),
+                            receiving_held: false,
                         },
                     }
                 }
@@ -305,6 +309,7 @@ async fn refresh_session_reads_local_history_on_transport_error_and_restore_cont
                         data: RpcResult::Ack {
                             tx_id: TxId(tx_seq),
                             room_tx_id: TxId(tx_seq),
+                            receiving_held: false,
                         },
                     }
                 }
@@ -437,6 +442,7 @@ async fn ensure_workspace_rebinds_session_coordinator_to_promoted_namespace() {
                         pushed_frames: 0,
                         pulled_frames: 0,
                         blocked_rooms: 0,
+                        receiving_held: false,
                     }
                 }
                 ClientRequest::DocRead { .. } | ClientRequest::RoostRead { .. } => {
@@ -450,6 +456,7 @@ async fn ensure_workspace_rebinds_session_coordinator_to_promoted_namespace() {
                 _ => RpcResult::Ack {
                     tx_id: TxId(0),
                     room_tx_id: TxId(0),
+                    receiving_held: false,
                 },
             };
             let msg = ServerMessage::Ok {
@@ -612,6 +619,7 @@ async fn refresh_session_self_heals_transient_unknown_key_and_enforces_upgrade_r
                         pushed_frames: 0,
                         pulled_frames: 1,
                         blocked_rooms: blocked,
+                        receiving_held: false,
                     }
                 }
                 ClientRequest::GetRemoteStatus { .. } => {
@@ -642,6 +650,7 @@ async fn refresh_session_self_heals_transient_unknown_key_and_enforces_upgrade_r
                             sealed_outbox: 0,
                             blocked_rooms,
                             last_error: None,
+                            upload_failures: Vec::new(),
                         }],
                     }
                 }
@@ -662,6 +671,7 @@ async fn refresh_session_self_heals_transient_unknown_key_and_enforces_upgrade_r
                 _ => RpcResult::Ack {
                     tx_id: TxId(1),
                     room_tx_id: TxId(1),
+                    receiving_held: false,
                 },
             };
             let msg = ServerMessage::Ok {
@@ -841,6 +851,7 @@ async fn halt_for_e2ee_fences_inflight_refresh_against_stale_cache_writeback() {
                     pushed_frames: 0,
                     pulled_frames: 1,
                     blocked_rooms: 0,
+                    receiving_held: false,
                 },
                 ClientRequest::DocRead { .. } => RpcResult::DocSnapshot {
                     tx_id: TxId(1),
@@ -884,6 +895,7 @@ async fn halt_for_e2ee_fences_inflight_refresh_against_stale_cache_writeback() {
                 _ => RpcResult::Ack {
                     tx_id: TxId(1),
                     room_tx_id: TxId(1),
+                    receiving_held: false,
                 },
             };
             let msg = ServerMessage::Ok {
@@ -1022,6 +1034,7 @@ async fn receive_halted_on_roost_read_halts_offline_without_local_fallback() {
                         pushed_frames: 0,
                         pulled_frames: 0,
                         blocked_rooms: 0,
+                        receiving_held: false,
                     },
                 },
                 ClientRequest::DocRead { .. } => ServerMessage::Ok {
@@ -1047,6 +1060,7 @@ async fn receive_halted_on_roost_read_halts_offline_without_local_fallback() {
                     data: RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 },
             };
@@ -1264,6 +1278,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                                 sealed_outbox: 0,
                                 blocked_rooms: Vec::new(),
                                 last_error: Some("offline".to_string()),
+                                upload_failures: Vec::new(),
                             }],
                         },
                     }
@@ -1285,6 +1300,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                             sealed_outbox: 0,
                             blocked_rooms: Vec::new(),
                             last_error: None,
+                            upload_failures: Vec::new(),
                         }],
                     },
                 },
@@ -1297,6 +1313,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                                 pushed_frames: 0,
                                 pulled_frames: 0,
                                 blocked_rooms: 0,
+                                receiving_held: false,
                             },
                         }
                     } else {
@@ -1476,6 +1493,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                     data: RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 },
             };
@@ -1553,6 +1571,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                 sealed_outbox: 0,
                 blocked_rooms: Vec::new(),
                 last_error: None,
+                upload_failures: Vec::new(),
             }],
         })
         .expect("push remote status recovery patch");
@@ -1649,6 +1668,7 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                                 sealed_outbox: 0,
                                 blocked_rooms: Vec::new(),
                                 last_error: None,
+                                upload_failures: Vec::new(),
                             }],
                         },
                     }
@@ -1671,6 +1691,7 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                                 sealed_outbox: 0,
                                 blocked_rooms: Vec::new(),
                                 last_error: None,
+                                upload_failures: Vec::new(),
                             }],
                         }));
                     }
@@ -1712,6 +1733,7 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                     data: RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 },
             };
@@ -1772,6 +1794,7 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                     sealed_outbox: 0,
                     blocked_rooms: Vec::new(),
                     last_error: None,
+                    upload_failures: Vec::new(),
                 }],
             })
             .expect("send CatchingUp/Current patch");
@@ -1856,7 +1879,7 @@ async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_lo
     struct SlowSeedE2eeEngine {
         entered: Arc<Notify>,
         release: Arc<Notify>,
-        seed_b64: String,
+        owner_b64: String,
     }
 
     #[async_trait]
@@ -1909,10 +1932,10 @@ async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_lo
             method: &str,
             _: serde_json::Value,
         ) -> lody_ports::PortResult<serde_json::Value> {
-            if method == crate::e2ee_runtime::ROOST_WRITER_SEED {
+            if method == crate::e2ee_runtime::ROOST_WRITER_OWNER {
                 self.entered.notify_one();
                 self.release.notified().await;
-                return Ok(serde_json::json!({ "seedB64": self.seed_b64 }));
+                return Ok(serde_json::json!({ "ownerB64": self.owner_b64 }));
             }
             Ok(serde_json::json!({}))
         }
@@ -1920,11 +1943,11 @@ async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_lo
 
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let seed_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
+    let owner_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
     let e2ee = Arc::new(SlowSeedE2eeEngine {
         entered: Arc::clone(&entered),
         release: Arc::clone(&release),
-        seed_b64,
+        owner_b64,
     });
 
     let ws = WorkspaceId("ws-c35-fence".to_string());
@@ -1941,8 +1964,8 @@ async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_lo
     let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
     let coord = hub.ensure_workspace(&ws, ns, None, true);
 
-    // Start ensure_local_owner_hex in flight, wait until it enters ROOST_WRITER_SEED,
-    // fire halt_all_for_logout() mid-flight, then release ROOST_WRITER_SEED.
+    // Start ensure_local_owner_hex in flight, wait until it enters ROOST_WRITER_OWNER,
+    // fire halt_all_for_logout() mid-flight, then release ROOST_WRITER_OWNER.
     let coord_c = Arc::clone(&coord);
     let task = tokio::spawn(async move {
         coord_c.ensure_local_owner_hex().await;
@@ -2014,6 +2037,7 @@ async fn req_sync_01_foreground_open_session_completes_under_200ms_while_backgro
                             pushed_frames: 0,
                             pulled_frames: 0,
                             blocked_rooms: 0,
+                            receiving_held: false,
                         }
                     }
                     ClientRequest::DocRead { .. } => RpcResult::DocSnapshot {
@@ -2033,6 +2057,7 @@ async fn req_sync_01_foreground_open_session_completes_under_200ms_while_backgro
                     _ => RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 };
                 drop(tx_c.send(ServerMessage::Ok { req_id, data }));
@@ -2181,6 +2206,7 @@ async fn req_sync_02_sibling_protection_blocked_zero_spin_and_degraded_to_health
                                     sealed_outbox: 0,
                                     blocked_rooms: Vec::new(),
                                     last_error: Some("degraded".to_string()),
+                                    upload_failures: Vec::new(),
                                 }],
                             },
                         }
@@ -2203,6 +2229,7 @@ async fn req_sync_02_sibling_protection_blocked_zero_spin_and_degraded_to_health
                                     pushed_frames: 0,
                                     pulled_frames: 0,
                                     blocked_rooms: 0,
+                                    receiving_held: false,
                                 },
                             }
                         }
@@ -2234,6 +2261,7 @@ async fn req_sync_02_sibling_protection_blocked_zero_spin_and_degraded_to_health
                         data: RpcResult::Ack {
                             tx_id: TxId(1),
                             room_tx_id: TxId(1),
+                            receiving_held: false,
                         },
                     },
                 };
@@ -2294,6 +2322,7 @@ async fn req_sync_02_sibling_protection_blocked_zero_spin_and_degraded_to_health
                 sealed_outbox: 0,
                 blocked_rooms: Vec::new(),
                 last_error: None,
+                upload_failures: Vec::new(),
             }],
         })
         .expect("send recovery patch during in-flight failing sync");
@@ -2337,6 +2366,7 @@ async fn req_sync_02_sibling_protection_blocked_zero_spin_and_degraded_to_health
                         open_failures: 0,
                     }],
                     last_error: None,
+                    upload_failures: Vec::new(),
                 }],
             })
             .expect("send sibling ProtectionBlocked");
@@ -2585,6 +2615,7 @@ async fn req_cons_09_load_older_session_guards_cold_roost_against_loro_step_and_
                 _ => RpcResult::Ack {
                     tx_id: TxId(1),
                     room_tx_id: TxId(1),
+                    receiving_held: false,
                 },
             };
             if let Ok(frame) = encode_length_prefixed(&ServerMessage::Ok {
@@ -2741,5 +2772,62 @@ async fn last_heartbeat_expires_without_another_room_event() {
     .await
     .expect("the heartbeat timer must publish even when the agent disappears");
     assert!(session["liveStatus"].is_null());
+    coord.halt_for_logout();
+}
+
+/// Regression: `InFlightUploadGuard` marks MUST be refcounted across overlapping guards on the
+/// same `physical_turn_id` AND MUST NOT be wiped by `prune_session_refresh_gates` when a session
+/// is closed/evicted while an upload is still active.
+#[tokio::test]
+async fn pr3b1_p1_2_in_flight_upload_guards_are_refcounted_and_survive_session_eviction() {
+    use crate::rpc::roost_upload_confirm::InFlightUploadGuard;
+    use lody_ports::VirtualClock;
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+
+    let (io, _silent_peer) = tokio::io::duplex(64 * 1024);
+    let repo = RepoClient::new(
+        Box::new(FramedStreamTransport::new(io)),
+        ClientOptions::default(),
+    );
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let bus = Arc::new(ClientEventBus::new(clock.clone(), 16));
+    let ws = WorkspaceId("ws-inflight-refcount".into());
+    let (roles, default_role) = default_role_policies();
+    let coord = WorkspaceSessionCoordinator::new(
+        ws.clone(),
+        repo.namespace("ws-inflight-refcount", NamespaceConfig::default()),
+        clock,
+        bus,
+        plaintext_stub_for(&ws),
+        roles,
+        default_role,
+        Arc::new(Mutex::new(1)),
+        None,
+        false,
+    );
+    let sid = SessionId("s-inflight".into());
+    let tid = "aa".repeat(16);
+
+    let g1 = InFlightUploadGuard::new(&coord, &sid, Some(&tid));
+    let g2 = InFlightUploadGuard::new(&coord, &sid, Some(&tid.to_ascii_uppercase()));
+    assert!(coord.in_flight_uploads_for(&sid).contains(&tid));
+
+    coord.prune_session_refresh_gates(std::slice::from_ref(&sid));
+    assert!(
+        coord.in_flight_uploads_for(&sid).contains(&tid),
+        "session eviction must not clear active InFlightUploadGuard"
+    );
+
+    drop(g1);
+    assert!(
+        coord.in_flight_uploads_for(&sid).contains(&tid),
+        "dropping 1 of 2 overlapping guards must keep turn protected"
+    );
+
+    g2.finish();
+    assert!(
+        coord.in_flight_uploads_for(&sid).is_empty(),
+        "dropping last guard must release in-flight mark"
+    );
     coord.halt_for_logout();
 }

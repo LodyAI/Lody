@@ -9,17 +9,21 @@ import {
   formatMessageQuoteExcerpt,
   selectedMessageMarkdown,
 } from '../src/components/ai-gui/message-quote-markdown';
+import {
+  captureQuoteSource,
+  highlightQuoteSources,
+} from '../src/components/ai-gui/quote-draft-highlight';
 import { MessageQuoteAction } from '../src/components/ai-gui/message-quote-action';
 import {
   applyQuoteSourceHighlight,
   findQuoteRangesInRoots,
   findQuoteSourceInMessages,
+  resolveQuoteSource,
   resolveQuoteSourceFromView,
 } from '../src/components/ai-gui/message-quote-navigation';
 import { QuoteSourceNavigatorProvider } from '../src/components/ai-gui/quote-source-context';
 import { MessageTextWithChips } from '../src/components/mentions/message-text-chips';
 import { ChatShareCard } from '../src/components/share-card/chat-share-card';
-import 'katex/contrib/copy-tex';
 import { useConversationStreamItems } from '../src/hooks/use-conversation-stream-items';
 import type { ConversationView } from '../src/lib/conversation-view';
 import {
@@ -163,30 +167,6 @@ it('copies and retains local input without inventing history, and releases it on
   await act(async () => root.render(<Probe rows={[]} view={view} />));
   expect(state.keepMounted).toEqual([]);
   expect(document.getSelection()!.isCollapsed).toBe(true);
-});
-
-it('blocks formula clipboard conversion until every selected row is ready', async () => {
-  const rows = [row('a', 0), row('loading', 1, false), row('c', 2)];
-  await act(async () => root.render(<Probe rows={rows} />));
-  viewport.querySelector('span')!.insertAdjacentHTML('beforeend', renderToString('x^2'));
-  await act(async () => select(0, 2));
-  const contents = new Map<string, string>();
-  const copy = () => {
-    const event = new Event('copy', { bubbles: true, cancelable: true });
-    Object.defineProperty(event, 'clipboardData', {
-      value: { setData: (format: string, value: string) => contents.set(format, value) },
-    });
-    viewport.dispatchEvent(event);
-  };
-
-  await act(async () => copy());
-  expect(contents.size).toBe(0);
-  expect(viewport.querySelector('output')!.textContent).toBe('copy incomplete');
-
-  await act(async () => root.render(<Probe rows={rows.map((r) => ({ ...r, ready: true }))} />));
-  await act(async () => copy());
-  expect(contents.get('text/plain')).toContain('$x^2$');
-  expect(contents.get('text/plain')).toContain('loading original prose');
 });
 
 it('releases a cancelled touch candidate when scrolling produces no native selection', async () => {
@@ -737,7 +717,6 @@ it('prevents an inactive or unmounting MessageQuoteAction instance from clearing
   }
 });
 
-
 it('accepts a continuous selection across process chrome rows within one turn', async () => {
   const area = document.createElement('div');
   area.innerHTML = [
@@ -922,11 +901,11 @@ it('finds DOM ranges across formatted blocks and clears transient quote highligh
   expect(fileLinkRanges).toHaveLength(1);
   expect(fileLinkRanges[0]!.toString()).toBe('Check src/router.ts now.');
 
-  const { matchedRange } = applyQuoteSourceHighlight([row1], 'strict validation', {
+  const { matched } = applyQuoteSourceHighlight([row1], 'strict validation', {
     holdMs: 1_000,
     fadeMs: 300,
   });
-  expect(matchedRange?.toString()).toBe('strict validation');
+  expect(matched?.toString()).toBe('strict validation');
   expect(row1.dataset.quoteSourceHighlight).toBe('block');
 
   act(() => {
@@ -938,6 +917,95 @@ it('finds DOM ranges across formatted blocks and clears transient quote highligh
     vi.advanceTimersByTime(300);
   });
   expect(row1.dataset.quoteSourceHighlight).toBeUndefined();
+});
+
+it('keeps draft quote highlights on their exact source through re-renders, and owns only its own', async () => {
+  const highlights = new Map<string, Set<Range>>();
+  vi.stubGlobal('CSS', { highlights, escape: (value: string) => value });
+  vi.stubGlobal('Highlight', class extends Set<Range> {});
+  const painted = () =>
+    Array.from(highlights.get('lody-quote-draft') ?? [], (range) => range.toString());
+  const settle = async () => {
+    await Promise.resolve(); // MutationObserver delivery
+    vi.advanceTimersByTime(32);
+  };
+  const block = (id: string, html: string) =>
+    `<div data-message-quote-text=""><div data-search-block-id="message:${id}:text">${html}</div></div>`;
+  const paragraphText = (text: string) =>
+    [...viewport.querySelector('p')!.childNodes].find((node) => node.nodeValue === text)!;
+  const select = (from: Node, start: number, to: Node, end: number) => {
+    const range = document.createRange();
+    range.setStart(from, start);
+    range.setEnd(to, end);
+    return range;
+  };
+  const capture = (range: Range) => captureQuoteSource(range, viewport)!;
+  const other = document.createElement('div');
+  host.append(other);
+  viewport.innerHTML =
+    block('m:item:0', '<p>same <b>same</b> tail</p>') + block('m:item:1', '<p>same</p>');
+  // An open copy of the same message, such as a fork, in another pane.
+  other.innerHTML = viewport.innerHTML;
+
+  const bold = viewport.querySelector('b')!;
+  const quote = capture(select(bold.firstChild!, 0, bold.nextSibling!, 5));
+  const second = capture(select(bold.firstChild!, 0, bold.firstChild!, 4));
+  const across = capture(
+    select(bold.nextSibling!, 1, viewport.querySelectorAll('p')[1]!.firstChild!, 4)
+  );
+  expect(across).toEqual({
+    messageId: 'm',
+    passages: [
+      { itemIndex: 0, start: 8, text: 'tail' },
+      { itemIndex: 1, start: 0, text: 'same' },
+    ],
+  });
+
+  const clearBoth = highlightQuoteSources(viewport, [quote, second]);
+  expect(painted()).toEqual(['same', ' tail', 'same']);
+  for (const range of highlights.get('lody-quote-draft')!)
+    expect(viewport.contains(range.startContainer)).toBe(true);
+  clearBoth();
+  const clearSecond = highlightQuoteSources(viewport, [second]);
+  expect(painted()).toEqual(['same']);
+
+  // Re-tokenized text keeps the second copy, and streamed text after it is ignored.
+  const paragraph = viewport.querySelector('p')!;
+  paragraph.innerHTML = 'sa<i>me</i>\n<mark>sa</mark>me tail, streamed same';
+  await settle();
+  expect(painted().join('')).toBe('same');
+  expect(paragraph.querySelector('mark')!.firstChild).toBe(
+    [...highlights.get('lody-quote-draft')!][0]!.startContainer
+  );
+  // The position no longer matches and the text is ambiguous: show nothing.
+  paragraph.textContent = 'changed same and same';
+  await settle();
+  expect(painted()).toEqual([]);
+  // The row unmounts and returns.
+  viewport.replaceChildren();
+  await settle();
+  viewport.innerHTML = block('m:item:0', '<p>same <b>same</b> tail</p>');
+  await settle();
+  expect(painted()).toEqual(['same']);
+  clearSecond();
+  expect(highlights.size).toBe(0);
+
+  // A formula is one mark, shared by the quotes that cover it.
+  viewport.innerHTML = block('m:item:0', `<p>so ${renderToString('\\frac{a}{b}')} holds</p>`);
+  const [before, after] = [paragraphText('so '), paragraphText(' holds')];
+  const wide = capture(select(before, 0, after, 6));
+  const narrow = capture(select(before, 3, after, 0));
+  const formula = viewport.querySelector('.katex')!;
+  const marked = () => formula.hasAttribute('data-quote-draft-formula');
+  const clearFormula = highlightQuoteSources(viewport, [wide, narrow]);
+  expect(painted()).toEqual(['so ', ' holds']);
+  expect(marked()).toBe(true);
+  clearFormula();
+  const clearNarrow = highlightQuoteSources(viewport, [narrow]);
+  expect(painted()).toEqual([]);
+  expect(marked()).toBe(true);
+  clearNarrow();
+  expect(marked()).toBe(false);
 });
 
 it('navigates to quote origin on chip click instead of inline expansion, and falls back to a dialog when missing', () => {
@@ -1180,6 +1248,28 @@ it('resolves evicted quote sources in bounded reverse batches respecting loadedF
     status: 'found',
     match: { messageId: 't-94', turnIndex: 94, itemIndices: [0] },
   });
+
+  // The recorded origin wins over a nearer copy of the same text, loaded or not.
+  const request = (messageId: string) => ({
+    snapshot: 'Repeated guidance phrase',
+    source: {
+      messageId,
+      passages: [{ itemIndex: 0, start: 0, text: 'Repeatedguidancephrase' }] as const,
+    },
+  });
+  const originMatch = { messageId: 't-25', turnIndex: 25, itemIndices: [0] };
+  expect(resolveQuoteSource(view, request('t-25'))).toMatchObject({
+    status: 'found',
+    match: originMatch,
+  });
+  hydrated.delete(25);
+  const unread = await resolveQuoteSource(view, request('t-25'));
+  expect(unread).toMatchObject({ status: 'found', match: originMatch });
+  if (unread.status === 'found') unread.lease?.release();
+  // An origin the conversation no longer has leaves the search by text.
+  const gone = await resolveQuoteSource(view, request('deleted'));
+  expect(gone).toMatchObject({ status: 'found', match: { messageId: 't-55' } });
+  if (gone.status === 'found') gone.lease?.release();
 
   for (let i = 20; i < 100; i += 1) hydrated.add(i);
   const syncMissing = resolveQuoteSourceFromView(view, 'Never existed anywhere', {

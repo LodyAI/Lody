@@ -9,16 +9,20 @@ import { execFileSync, spawnSync } from 'node:child_process';
 const scripts = path.dirname(fileURLToPath(import.meta.url));
 const directory = path.resolve(process.argv[2]);
 const manifest = JSON.parse(fs.readFileSync(path.join(directory, 'manifest.json'), 'utf8'));
+// The experimental Rust daemon freezes one `lody.gz`; the Node daemon freezes a capsule and a runtime.
+const rust = manifest.distribution === 'lody-rs-daemon';
+const artifact = rust ? manifest.binary : manifest.capsule;
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-installer-native-'));
 const hash = (b) => createHash('sha256').update(b).digest('hex');
 try {
-  for (const file of ['daemon.gz', 'node.gz'])
+  if (rust && process.platform === 'win32')
+    throw new Error('The Rust daemon is not installed on Windows');
+  for (const file of rust ? [artifact.file] : ['daemon.gz', 'node.gz'])
     fs.copyFileSync(path.join(directory, file), path.join(root, file));
-  const raw = gunzipSync(fs.readFileSync(path.join(root, 'daemon.gz')), {
-    maxOutputLength: manifest.capsule.contentSize,
+  const raw = gunzipSync(fs.readFileSync(path.join(root, artifact.file)), {
+    maxOutputLength: artifact.contentSize,
   });
-  if (hash(raw) !== manifest.capsule.contentSha256)
-    throw new Error('Native acceptance capsule mismatch');
+  if (hash(raw) !== artifact.contentSha256) throw new Error('Native acceptance capsule mismatch');
   const probe = path.join(root, process.platform === 'win32' ? 'probe.exe' : 'probe');
   fs.writeFileSync(probe, raw, { mode: 0o700 });
   fs.writeFileSync(
@@ -30,11 +34,11 @@ try {
       manifest.version,
       manifest.channel,
       manifest.platform,
-      manifest.capsule.file,
-      manifest.capsule.sha256,
-      manifest.capsule.size,
-      manifest.capsule.contentSha256,
-      manifest.capsule.contentSize,
+      artifact.file,
+      artifact.sha256,
+      artifact.size,
+      artifact.contentSha256,
+      artifact.contentSize,
     ].join('\n') + '\n'
   );
   const data = path.join(root, 'isolated data');
@@ -85,7 +89,9 @@ try {
       'chmod',
       'cp',
       'gzip',
+      'mkdir',
       'mktemp',
+      'mv',
       'rm',
       'tr',
       'wc',
@@ -103,29 +109,40 @@ try {
 while [ "$#" -gt 0 ]; do
 case "$1" in -o) out=$2; shift 2;; http*) url=$1; shift;; *) shift;; esac
 done
-case "$url" in */api/install/daemon/*) cp "$LODY_INSTALL_FIXTURE/metadata" "$out";; */daemon.gz) cp "$LODY_INSTALL_FIXTURE/daemon.gz" "$out";; */node.gz) cp "$LODY_INSTALL_FIXTURE/node.gz" "$out";; *) exit 22;; esac
+case "$url" in */api/install/daemon/*) cp "$LODY_INSTALL_FIXTURE/metadata" "$out";; */daemon.gz) cp "$LODY_INSTALL_FIXTURE/daemon.gz" "$out";; */lody.gz) cp "$LODY_INSTALL_FIXTURE/lody.gz" "$out";; */node.gz) cp "$LODY_INSTALL_FIXTURE/node.gz" "$out";; *) exit 22;; esac
 `,
       { mode: 0o700 }
     );
     execFileSync(
       '/bin/sh',
-      [path.join(scripts, 'install.sh'), '--channel', manifest.channel, '--no-start'],
+      [
+        path.join(scripts, 'install.sh'),
+        ...(rust ? ['--runtime', 'rust'] : []),
+        '--channel',
+        manifest.channel,
+        '--no-start',
+      ],
       { env: { ...env, PATH: bin, LODY_INSTALL_FIXTURE: root }, stdio: 'inherit', timeout: 240000 }
     );
   }
-  const service = path.join(
-    data,
-    'daemon-managed',
-    process.platform === 'win32' ? 'service.exe' : 'service'
-  );
-  if (hash(fs.readFileSync(service)) !== manifest.capsule.contentSha256)
+  const service = rust
+    ? path.join(data, 'rust', 'bin', 'lody')
+    : path.join(data, 'daemon-managed', process.platform === 'win32' ? 'service.exe' : 'service');
+  if (hash(fs.readFileSync(service)) !== artifact.contentSha256)
     throw new Error('Installer did not select the exact frozen capsule');
+  if (rust) {
+    if (fs.existsSync(path.join(data, 'daemon-managed')))
+      throw new Error('The Rust installation must not create the Node daemon service');
+    // The installed file must run on this host, not just match its digest.
+    execFileSync(service, ['--version'], { env, stdio: 'inherit', timeout: 60000 });
+  }
   console.log(
     JSON.stringify({
       result: 'PASS',
       platform: manifest.platform,
-      scope:
-        'native standalone installation, offline verified Node, fixed entry; no credential/pairing or live daemon acceptance',
+      scope: rust
+        ? 'native standalone installation of the Rust daemon, --no-start; no credential/pairing or live daemon acceptance'
+        : 'native standalone installation, offline verified Node, fixed entry; no credential/pairing or live daemon acceptance',
     })
   );
 } finally {

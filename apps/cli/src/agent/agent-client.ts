@@ -1,5 +1,5 @@
 import { readAntigravityPromptUsage } from './antigravity-usage';
-import { getCliNodeExecutable } from '@/lib/managed-daemon-release';
+import { getCliEntrypoint, getCliNodeExecutable } from '@/lib/managed-daemon-release';
 import { daemonLossObserver } from '@/lib/e2ee/client-loss-observer';
 import type { LodyClientExtensionCapabilities, LodyWorktreeProject } from 'acp-extension-core';
 import { randomUUID } from 'crypto';
@@ -36,6 +36,7 @@ import {
   SessionContextWindowUsage,
   type SessionPromptCacheObservation,
   SessionId,
+  resolveSessionImageMimeType,
   type WorkspaceId,
   type ModelInfo,
   parseAskUserQuestionElicitationRequest,
@@ -62,7 +63,13 @@ import {
   type SubmissionOutcome,
 } from '@lody/shared/agent-domain';
 import { getLodyMcpHttpEndpoint } from '@/mcp/lody-mcp-http-server';
-import { buildLodyMcpHttpHeaders, type LodyMcpHttpEndpoint } from '@/mcp/lody-mcp-http-protocol';
+import {
+  buildLodyMcpHttpHeaders,
+  encodeBotToolsHeaderValue,
+  encodeMemoryToolsHeaderValue,
+  type BotToolsExposure,
+  type LodyMcpHttpEndpoint,
+} from '@/mcp/lody-mcp-http-protocol';
 import { TerminalManager, TerminalSpawnError } from '@/session/terminal-manager';
 import { reportError } from 'src/utils/telemetry';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -457,6 +464,17 @@ export type ImageGenerationEndEvent = {
 
 const IMAGE_GENERATION_REVISED_PROMPT_PREFIX = 'Revised prompt: ';
 
+/**
+ * Unstable ACP `sessionCapabilities.systemPrompt`: an object (`{}`) means the agent
+ * accepts an `append` client system prompt; omitted or `null` means it does not.
+ * The pinned SDK types predate the field, so it is read structurally.
+ */
+export function readSystemPromptCapability(sessionCapabilities: unknown): boolean {
+  if (!isRecord(sessionCapabilities)) return false;
+  const capability = sessionCapabilities.systemPrompt;
+  return isRecord(capability) && !Array.isArray(capability);
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -557,7 +575,7 @@ function extractImageGenerationContentFields(content: unknown): {
  */
 export interface AgentClientOptions {
   /** Resolve logical project identity only after worktreeProject capability negotiation. */
-  resolveWorktreeProject?: () => Promise<LodyWorktreeProject>;
+  resolveWorktreeProject?: () => Promise<LodyWorktreeProject | undefined>;
   resolveAdditionalDirectories?: (supported: boolean) => Promise<string[]>;
   sessionId: SessionId;
   workspaceId?: WorkspaceId;
@@ -573,6 +591,17 @@ export interface AgentClientOptions {
   configOptionValues?: SessionTurnInputConfig['configOptionValues'];
   /** Launcher family (npx/uvx/local) for ACP startup analytics; non-PII. */
   launcher?: AcpLauncher;
+  /**
+   * Client system prompt sent as standard ACP `systemPrompt` (append mode) on every
+   * session establishment: new, load, resume and fork. Requires the agent to
+   * advertise `sessionCapabilities.systemPrompt`; startup fails otherwise, and the
+   * text is never moved into a user message.
+   */
+  systemPrompt?: string;
+  /** Controls Bot-only MCP tool exposure (`true` = full interactive chat, `'trigger'` = lean headless trigger). */
+  botTools?: BotToolsExposure;
+  /** Exposes built-in `lody_memory_*` MCP tools when the session is bound to a Lody Memory repository. */
+  memoryTools?: boolean;
   /**
    * Overrides terminal capability advertisement. Builtin Grok defaults to false so its
    * adapter uses the native local runner; other agents default to true.
@@ -620,37 +649,45 @@ export interface AgentClientOptions {
 }
 
 /** See {@link AgentClient.getNativeWork}. */
-export type NativeAgentWork = 'running' | 'background' | null;
+export type NativeAgentWork = 'running' | 'requires_action' | 'background' | null;
 
-const hasRunningBackgroundSubagent = (
+const classifyBackgroundSubagents = (
   background: readonly BackgroundEntityRef[],
   childSnapshots: ReadonlyMap<string, SessionActivitySnapshot>,
   visited: Set<string>
-): boolean => {
+): 'running' | 'requires_action' | null => {
+  let requiresAction = false;
   for (const entry of background) {
     if (entry.kind !== 'subagent' || visited.has(entry.id)) continue;
     visited.add(entry.id);
     const child = childSnapshots.get(entry.id);
-    if (!child || child.state === 'running' || child.state === 'requires_action') {
-      return true;
+    if (!child || child.state === 'running') {
+      return 'running';
     }
-    if (hasRunningBackgroundSubagent(child.background, childSnapshots, visited)) {
-      return true;
+    if (child.state === 'requires_action') {
+      requiresAction = true;
+    }
+    const nested = classifyBackgroundSubagents(child.background, childSnapshots, visited);
+    if (nested === 'running') {
+      return 'running';
+    }
+    if (nested === 'requires_action') {
+      requiresAction = true;
     }
   }
-  return false;
+  return requiresAction ? 'requires_action' : null;
 };
 
 const deriveNativeWork = (
   snapshot: SessionActivitySnapshot,
   childSnapshots: ReadonlyMap<string, SessionActivitySnapshot>
 ): NativeAgentWork => {
-  if (
-    snapshot.state === 'running' ||
-    snapshot.state === 'requires_action' ||
-    hasRunningBackgroundSubagent(snapshot.background, childSnapshots, new Set())
-  ) {
+  const subagentState = classifyBackgroundSubagents(snapshot.background, childSnapshots, new Set());
+  if (snapshot.state === 'running' || subagentState === 'running') {
     return 'running';
+  }
+  if (snapshot.state === 'requires_action' || subagentState === 'requires_action') {
+    return 'requires_action';
   }
   return snapshot.background.length > 0 ? 'background' : null;
 };
@@ -660,6 +697,17 @@ export type AcpWriteTextFileEvidence = {
   readonly oldText: string | null;
   readonly newText: string;
 };
+
+// Self-heal legacy/external image blocks before crossing the ACP V1 wire.
+const healWireImageBlocks = (blocks: acp.ContentBlock[]): acp.ContentBlock[] =>
+  blocks.map((block) =>
+    block.type === 'image'
+      ? {
+          ...block,
+          mimeType: resolveSessionImageMimeType({ base64: block.data }, block.mimeType),
+        }
+      : block
+  );
 
 export class AgentClient {
   private transport: ActiveTransport = { kind: 'disconnected' };
@@ -671,6 +719,7 @@ export class AgentClient {
   private readonly terminalManager: TerminalManager;
   private readonly terminalEnabled: boolean;
   private acpSessionId: string | null = null;
+  private systemPromptSupported = false;
   /** `realpath` of the workdir, negotiated with Antigravity as the ACP `cwd`. */
   private antigravitySessionCwd: string | null = null;
   private readonly subagentSnapshots = new Map<string, LodySubagentSnapshot>();
@@ -686,6 +735,10 @@ export class AgentClient {
   private inboundSeq = 0;
   private pendingConfigSeq = 0;
   private configVersionSeq = 0;
+  private readonly inFlightConfigSeqs = new Set<number>();
+  private readonly optionVersionSeq = new Map<string, number>();
+  private readonly categoryVersionSeq = new Map<string, number>();
+  private readonly retainedCategoryValues = new Map<string, AcpConfigOptionValue>();
   private sessionWorkdir: string | null = null;
   /** Session config options returned by the agent; the source of model/mode choices and names. */
   private configOptions: acp.SessionConfigOption[] = [];
@@ -743,6 +796,7 @@ export class AgentClient {
 
   private disposeActiveTransport(): void {
     this.notifiedNativeWork = null;
+    this.inFlightConfigSeqs.clear();
     if (this.transport.kind === 'disconnected') return;
     const prev = this.transport;
     this.transport = { kind: 'disconnected' };
@@ -842,21 +896,27 @@ export class AgentClient {
               workspaceId: this.options.workspaceId,
               machineId: this.options.machineId,
               workdir,
+              botTools: this.options.botTools,
+              memoryTools: this.options.memoryTools,
             }),
           },
         ];
       }
     }
 
-    const cliEntrypoint = process.argv[1];
+    const cliEntrypoint = getCliEntrypoint();
     if (!cliEntrypoint) {
       return [];
     }
+    const botToolsEnvValue = encodeBotToolsHeaderValue(this.options.botTools);
+    const memoryToolsEnvValue = encodeMemoryToolsHeaderValue(this.options.memoryTools);
     const env = [
       { name: 'LODY_MCP_SESSION_ID', value: this.options.sessionId },
       { name: 'LODY_MCP_WORKSPACE_ID', value: this.options.workspaceId },
       { name: 'LODY_MCP_MACHINE_ID', value: this.options.machineId },
       { name: 'LODY_MCP_WORKDIR', value: workdir },
+      ...(botToolsEnvValue ? [{ name: 'LODY_MCP_BOT', value: botToolsEnvValue }] : []),
+      ...(memoryToolsEnvValue ? [{ name: 'LODY_MCP_MEMORY', value: memoryToolsEnvValue }] : []),
     ];
 
     // ACP MCP config is an explicit environment allowlist. The MCP subprocess
@@ -1059,6 +1119,7 @@ export class AgentClient {
       (sessionId === undefined || this.acpSessionId === null || sessionId === this.acpSessionId)
     ) {
       this.pendingConfigSeq = seq;
+      this.inFlightConfigSeqs.add(seq);
     }
     return seq;
   };
@@ -1066,116 +1127,196 @@ export class AgentClient {
   private commitConfigAuthority(): number {
     const seq = ++this.inboundSeq;
     this.configVersionSeq = seq;
+    this.optionVersionSeq.clear();
+    this.categoryVersionSeq.clear();
+    this.retainedCategoryValues.clear();
     return seq;
   }
 
+  private commitPartialOptionAuthority(configId: string, value: AcpConfigOptionValue): number {
+    const seq = ++this.inboundSeq;
+    this.optionVersionSeq.set(configId, seq);
+    const matching = this.configOptions.find((opt) => opt.id === configId);
+    if (matching?.category) {
+      this.categoryVersionSeq.set(matching.category, seq);
+      this.retainedCategoryValues.set(matching.category, value);
+    }
+    return seq;
+  }
+
+  private commitPartialCategoryAuthority(
+    category: string,
+    value: AcpConfigOptionValue,
+    configId?: string
+  ): number {
+    const seq = ++this.inboundSeq;
+    this.categoryVersionSeq.set(category, seq);
+    this.retainedCategoryValues.set(category, value);
+    if (configId) {
+      this.optionVersionSeq.set(configId, seq);
+    }
+    return seq;
+  }
+
+  private optionWatermarkFor(id: string, category?: string | null): number {
+    return Math.max(
+      this.configVersionSeq,
+      this.optionVersionSeq.get(id) ?? 0,
+      category ? (this.categoryVersionSeq.get(category) ?? 0) : 0
+    );
+  }
+
+  private applyInboundConfigOptionsAtSeq(
+    incomingOptions: readonly acp.SessionConfigOption[],
+    seq: number
+  ): void {
+    const merged = incomingOptions.map((option) => {
+      const watermark = this.optionWatermarkFor(option.id, option.category);
+      if (seq >= watermark) {
+        return option;
+      }
+      const retainedValue =
+        this.configOptionValues[option.id] ??
+        (option.category ? this.retainedCategoryValues.get(option.category) : undefined);
+      if (option.type === 'select' && typeof retainedValue === 'string') {
+        return { ...option, currentValue: retainedValue };
+      }
+      if (option.type === 'boolean' && typeof retainedValue === 'boolean') {
+        return { ...option, currentValue: retainedValue };
+      }
+      return option;
+    });
+    this.configVersionSeq = Math.max(this.configVersionSeq, seq);
+    this.applyConfigOptionsState(merged, true);
+  }
+
   hasPendingConfigUpdates(): boolean {
-    return this.pendingConfigSeq > this.configVersionSeq;
+    return this.inFlightConfigSeqs.size > 0 || this.pendingConfigSeq > this.configVersionSeq;
   }
 
   async sessionUpdate(params: acp.SessionNotification, receivedSeq?: number) {
     const seq =
       receivedSeq ??
       this.recordInboundUpdate(params.update.sessionUpdate, params.sessionId as unknown as string);
-    await this.sessionRuntime.awaitSteerBarrier();
-    if (
-      this.acpSessionId !== null &&
-      (params.sessionId as unknown as string) !== this.acpSessionId
-    ) {
-      this.logger.debug(
-        `[${this.options.sessionId}] Dropping update for detached ACP session: ${params.sessionId}`
-      );
-      return;
-    }
-
-    const rawUpdate = params.update as {
-      readonly sessionUpdate: string;
-      readonly toolCallId?: unknown;
-      readonly _meta?: Record<string, unknown> | null;
-    };
-    if (shouldDropV1DevinSubagentInternalUpdate(rawUpdate, this.devinSubagentTaskIds)) {
-      return;
-    }
-
-    if (this.handleUsageUpdate(params.update)) {
-      return;
-    }
-
-    const isAntigravity = this.isAntigravityServer();
-    const normalized = normalizeV1AntigravityToolNotification(
-      parseSessionNotification(params),
-      isAntigravity
-    );
-    if (this.activePromptCompletion !== null) {
-      const verificationMessage = readV1AntigravityVerificationError(normalized, isAntigravity);
-      if (verificationMessage && !this.activePromptCompletion.sawAssistantOutput) {
-        this.activePromptCompletion.antigravityVerificationMessage = verificationMessage;
+    try {
+      await this.sessionRuntime.awaitSteerBarrier();
+      if (
+        this.acpSessionId !== null &&
+        (params.sessionId as unknown as string) !== this.acpSessionId
+      ) {
         this.logger.debug(
-          `[${this.options.sessionId}] Intercepted Antigravity account verification error`
+          `[${this.options.sessionId}] Dropping update for detached ACP session: ${params.sessionId}`
         );
         return;
       }
-      if (isAssistantOutputUpdate(normalized)) {
-        this.activePromptCompletion.sawAssistantOutput = true;
-      }
-    }
-    const planTranslation = this.antigravityPlanTracker.translate(normalized, isAntigravity);
-    if (planTranslation.kind === 'drop') {
-      return;
-    }
-    const notification =
-      planTranslation.kind === 'replace' ? planTranslation.notification : normalized;
-    const isConfigSelection = AgentClient.isConfigSelectionUpdate(
-      notification.update.sessionUpdate
-    );
-    if (isConfigSelection && seq < this.configVersionSeq) {
-      return;
-    }
 
-    if (notification.update.sessionUpdate === 'available_commands_update') {
-      this.availableCommands = notification.update.availableCommands.map(
-        ({ name, description }) => ({
-          name,
-          description: description ?? undefined,
-        })
-      );
-    }
-
-    this.handleGoalSessionInfoUpdate(notification);
-    this.handleCodexWarningSessionInfoUpdate(notification);
-    this.handleAgentSessionTitleUpdate(notification);
-
-    if (this.codexRetryTracker.handleSessionInfoRetry(notification)) {
-      return;
-    }
-    this.codexRetryTracker.checkRecovery(notification);
-
-    if (this.handleImageGenerationNotification(notification)) {
-      return;
-    }
-
-    const uplifted = upliftV1SessionNotification(notification);
-    if (uplifted.length > 0) {
-      await this.sessionRuntime.ingestEvents(uplifted);
-    }
-
-    if (isConfigSelection) {
-      if (seq < this.configVersionSeq) {
+      const rawUpdate = params.update as {
+        readonly sessionUpdate: string;
+        readonly toolCallId?: unknown;
+        readonly _meta?: Record<string, unknown> | null;
+      };
+      if (shouldDropV1DevinSubagentInternalUpdate(rawUpdate, this.devinSubagentTaskIds)) {
         return;
       }
-      this.configVersionSeq = seq;
-      if (notification.update.sessionUpdate === 'config_option_update') {
-        this.applyConfigOptionsState(notification.update.configOptions, true);
-      } else if (notification.update.sessionUpdate === 'current_mode_update') {
-        const modeOption = this.findConfigOptionByCategory('mode');
-        if (modeOption) {
-          this.retainLegacyConfigOptionValue(modeOption.id, notification.update.currentModeId);
+
+      if (this.handleUsageUpdate(params.update)) {
+        return;
+      }
+
+      const isAntigravity = this.isAntigravityServer();
+      const normalized = normalizeV1AntigravityToolNotification(
+        parseSessionNotification(params),
+        isAntigravity
+      );
+      if (this.activePromptCompletion !== null) {
+        const verificationMessage = readV1AntigravityVerificationError(normalized, isAntigravity);
+        if (verificationMessage && !this.activePromptCompletion.sawAssistantOutput) {
+          this.activePromptCompletion.antigravityVerificationMessage = verificationMessage;
+          this.logger.debug(
+            `[${this.options.sessionId}] Intercepted Antigravity account verification error`
+          );
+          return;
+        }
+        if (isAssistantOutputUpdate(normalized)) {
+          this.activePromptCompletion.sawAssistantOutput = true;
         }
       }
-    }
+      const planTranslation = this.antigravityPlanTracker.translate(normalized, isAntigravity);
+      if (planTranslation.kind === 'drop') {
+        return;
+      }
+      const notification =
+        planTranslation.kind === 'replace' ? planTranslation.notification : normalized;
+      const isConfigSelection = AgentClient.isConfigSelectionUpdate(
+        notification.update.sessionUpdate
+      );
+      if (isConfigSelection && seq < this.configVersionSeq) {
+        return;
+      }
 
-    this.options.onUpdateMessage(notification);
-    return;
+      if (notification.update.sessionUpdate === 'available_commands_update') {
+        this.availableCommands = notification.update.availableCommands.map(
+          ({ name, description }) => ({
+            name,
+            description: description ?? undefined,
+          })
+        );
+      }
+
+      this.handleGoalSessionInfoUpdate(notification);
+      this.handleCodexWarningSessionInfoUpdate(notification);
+      this.handleAgentSessionTitleUpdate(notification);
+
+      if (this.codexRetryTracker.handleSessionInfoRetry(notification)) {
+        return;
+      }
+      this.codexRetryTracker.checkRecovery(notification);
+
+      if (this.handleImageGenerationNotification(notification)) {
+        return;
+      }
+
+      const uplifted = upliftV1SessionNotification(notification);
+      if (uplifted.length > 0) {
+        await this.sessionRuntime.ingestEvents(uplifted);
+        if (
+          this.acpSessionId !== null &&
+          (params.sessionId as unknown as string) !== this.acpSessionId
+        ) {
+          this.logger.debug(
+            `[${this.options.sessionId}] Dropping post-ingest update for detached ACP session: ${params.sessionId}`
+          );
+          return;
+        }
+      }
+
+      if (isConfigSelection) {
+        if (seq < this.configVersionSeq) {
+          return;
+        }
+        if (notification.update.sessionUpdate === 'config_option_update') {
+          this.applyInboundConfigOptionsAtSeq(notification.update.configOptions, seq);
+        } else if (notification.update.sessionUpdate === 'current_mode_update') {
+          const modeOption = this.findConfigOptionByCategory('mode');
+          const modeWatermark = modeOption
+            ? this.optionWatermarkFor(modeOption.id, 'mode')
+            : Math.max(this.configVersionSeq, this.categoryVersionSeq.get('mode') ?? 0);
+          if (seq < modeWatermark) {
+            return;
+          }
+          this.configVersionSeq = Math.max(this.configVersionSeq, seq);
+          if (modeOption) {
+            this.optionVersionSeq.set(modeOption.id, seq);
+            this.retainLegacyConfigOptionValue(modeOption.id, notification.update.currentModeId);
+          }
+        }
+      }
+
+      this.options.onUpdateMessage(notification);
+      return;
+    } finally {
+      this.inFlightConfigSeqs.delete(seq);
+    }
   }
 
   private handleGoalSessionInfoUpdate(notification: AcpSessionNotification): void {
@@ -1454,116 +1595,137 @@ export class AgentClient {
   ): Promise<void> {
     const seq =
       receivedSeq ?? this.recordInboundUpdate(params.update.sessionUpdate, params.sessionId);
-    await this.sessionRuntime.awaitSteerBarrier();
-    if (!this.isAcceptedV2SessionId(params.sessionId)) {
-      this.logger.debug(
-        `[${this.options.sessionId}] Dropping V2 update for detached ACP session: ${params.sessionId}`
+    try {
+      await this.sessionRuntime.awaitSteerBarrier();
+      if (!this.isAcceptedV2SessionId(params.sessionId)) {
+        this.logger.debug(
+          `[${this.options.sessionId}] Dropping V2 update for detached ACP session: ${params.sessionId}`
+        );
+        return;
+      }
+
+      const update = asKnownV2(params.update);
+      const isInitialRootSession =
+        this.acpSessionId === null || params.sessionId === this.acpSessionId;
+      if (
+        isInitialRootSession &&
+        update.sessionUpdate === 'config_option_update' &&
+        seq < this.configVersionSeq
+      ) {
+        return;
+      }
+      const resolvedScope = await this.sessionRuntime.resolveSessionScope(
+        asAgentWireSessionId(params.sessionId)
       );
-      return;
-    }
-
-    const rootSessionId = this.acpSessionId ?? params.sessionId;
-    const isRootSession = this.acpSessionId === null || params.sessionId === this.acpSessionId;
-    const update = asKnownV2(params.update);
-    const isRootConfigUpdate = isRootSession && update.sessionUpdate === 'config_option_update';
-    if (isRootConfigUpdate && seq < this.configVersionSeq) {
-      return;
-    }
-    const resolvedScope = await this.sessionRuntime.resolveSessionScope(
-      asAgentWireSessionId(params.sessionId)
-    );
-    if (isRootConfigUpdate && seq < this.configVersionSeq) {
-      return;
-    }
-
-    const domainEvents = mapV2SessionNotification(params, () => resolvedScope);
-    const transitions =
-      domainEvents.length > 0 ? await this.sessionRuntime.ingestEvents(domainEvents) : [];
-    if (isRootConfigUpdate && seq < this.configVersionSeq) {
-      return;
-    }
-
-    if (update.sessionUpdate === 'state_update') {
-      this.syncNativeWorkNotification();
-      return;
-    }
-
-    if (update.sessionUpdate === 'subagent_update' && update.state !== undefined) {
-      this.syncNativeWorkNotification();
-    }
-
-    if (isRootSession) {
-      if (update.sessionUpdate === 'usage_update') {
-        this.handleUsageUpdate(update);
+      if (!this.isAcceptedV2SessionId(params.sessionId)) {
+        return;
+      }
+      if (
+        (this.acpSessionId === null || params.sessionId === this.acpSessionId) &&
+        update.sessionUpdate === 'config_option_update' &&
+        seq < this.configVersionSeq
+      ) {
         return;
       }
 
-      if (update.sessionUpdate === 'notice') {
-        if (update.severity === 'warning' || update.severity === 'error') {
-          const structuredNotice = decodeNoticeFromSessionInfoMeta(
-            update._meta as Record<string, unknown> | null | undefined
+      const domainEvents = mapV2SessionNotification(params, () => resolvedScope);
+      const transitions =
+        domainEvents.length > 0 ? await this.sessionRuntime.ingestEvents(domainEvents) : [];
+      if (!this.isAcceptedV2SessionId(params.sessionId)) {
+        return;
+      }
+      const rootSessionId = this.acpSessionId ?? params.sessionId;
+      const isRootSession = this.acpSessionId === null || params.sessionId === this.acpSessionId;
+      const isRootConfigUpdate = isRootSession && update.sessionUpdate === 'config_option_update';
+      if (isRootConfigUpdate && seq < this.configVersionSeq) {
+        return;
+      }
+
+      if (update.sessionUpdate === 'state_update') {
+        this.syncNativeWorkNotification();
+        return;
+      }
+
+      if (update.sessionUpdate === 'subagent_update' && update.state !== undefined) {
+        this.syncNativeWorkNotification();
+      }
+
+      if (isRootSession) {
+        if (update.sessionUpdate === 'usage_update') {
+          this.handleUsageUpdate(update);
+          return;
+        }
+
+        if (update.sessionUpdate === 'notice') {
+          if (update.severity === 'warning' || update.severity === 'error') {
+            const structuredNotice = decodeNoticeFromSessionInfoMeta(
+              update._meta as Record<string, unknown> | null | undefined
+            );
+            const source = structuredNotice?.source ?? 'agentNotice';
+            const message =
+              structuredNotice?.message ??
+              (update.description ? `${update.title}: ${update.description}` : update.title);
+            this.options.onAgentWarning?.({ message, source });
+          }
+          return;
+        }
+
+        if (update.sessionUpdate === 'prompt_suggestions_update') {
+          const suggestions = update.suggestions
+            .map((s) =>
+              s.prompt
+                .map(asKnownV2)
+                .filter(
+                  (
+                    b
+                  ): b is Extract<
+                    ReturnType<typeof asKnownV2<v2.ContentBlock>>,
+                    { type: 'text' }
+                  > => b.type === 'text'
+                )
+                .map((b) => b.text)
+                .join('')
+                .trim()
+            )
+            .filter((t) => t.length > 0);
+          this.options.onPromptSuggestion?.({
+            sessionId: params.sessionId,
+            result: {
+              type: 'completed',
+              text: suggestions[0] ?? null,
+            },
+          });
+          return;
+        }
+
+        if (update.sessionUpdate === 'available_commands_update') {
+          this.availableCommands = toCommandSummaries(
+            mapV2AvailableCommands(update.availableCommands)
           );
-          const source = structuredNotice?.source ?? 'agentNotice';
-          const message =
-            structuredNotice?.message ??
-            (update.description ? `${update.title}: ${update.description}` : update.title);
-          this.options.onAgentWarning?.({ message, source });
         }
-        return;
-      }
 
-      if (update.sessionUpdate === 'prompt_suggestions_update') {
-        const suggestions = update.suggestions
-          .map((s) =>
-            s.prompt
-              .map(asKnownV2)
-              .filter(
-                (
-                  b
-                ): b is Extract<ReturnType<typeof asKnownV2<v2.ContentBlock>>, { type: 'text' }> =>
-                  b.type === 'text'
-              )
-              .map((b) => b.text)
-              .join('')
-              .trim()
-          )
-          .filter((t) => t.length > 0);
-        this.options.onPromptSuggestion?.({
-          sessionId: params.sessionId,
-          result: {
-            type: 'completed',
-            text: suggestions[0] ?? null,
-          },
-        });
-        return;
-      }
-
-      if (update.sessionUpdate === 'available_commands_update') {
-        this.availableCommands = toCommandSummaries(
-          mapV2AvailableCommands(update.availableCommands)
-        );
-      }
-
-      if (isRootConfigUpdate) {
-        this.configVersionSeq = seq;
-        this.applyConfigOptionsState(
-          toLegacyConfigOptions(update.configOptions) as unknown as acp.SessionConfigOption[],
-          true
-        );
-      }
-    }
-
-    const projected = projectEntityTransitionsToLegacyNotifications(transitions, rootSessionId);
-    for (const notification of projected) {
-      if (isRootSession && notification.update.sessionUpdate !== 'subagent_event') {
-        this.handleGoalSessionInfoUpdate(notification);
-        this.handleCodexWarningSessionInfoUpdate(notification);
-        this.handleAgentSessionTitleUpdate(notification);
-        if (this.handleImageGenerationNotification(notification)) {
-          continue;
+        if (isRootConfigUpdate) {
+          this.applyInboundConfigOptionsAtSeq(
+            toLegacyConfigOptions(update.configOptions) as unknown as acp.SessionConfigOption[],
+            seq
+          );
         }
       }
-      this.options.onUpdateMessage(notification);
+
+      const projected = projectEntityTransitionsToLegacyNotifications(transitions, rootSessionId);
+      for (const notification of projected) {
+        if (isRootSession && notification.update.sessionUpdate !== 'subagent_event') {
+          this.handleGoalSessionInfoUpdate(notification);
+          this.handleCodexWarningSessionInfoUpdate(notification);
+          this.handleAgentSessionTitleUpdate(notification);
+          if (this.handleImageGenerationNotification(notification)) {
+            continue;
+          }
+        }
+        this.options.onUpdateMessage(notification);
+      }
+    } finally {
+      this.inFlightConfigSeqs.delete(seq);
     }
   }
 
@@ -2527,6 +2689,9 @@ export class AgentClient {
         capabilities,
         lodyCapabilities,
         clientIdentifier: grokClientIdentifier,
+        supportsSystemPrompt: readSystemPromptCapability(
+          initResponse.agentCapabilities?.sessionCapabilities
+        ),
       });
       this.transport = {
         kind: 'v1',
@@ -2550,7 +2715,17 @@ export class AgentClient {
       };
     }
 
+    this.systemPromptSupported =
+      handshake.protocolVersion === 2
+        ? handshake.initResponse.capabilities?.session?.systemPrompt != null
+        : readSystemPromptCapability(handshake.initResponse.agentCapabilities?.sessionCapabilities);
+
     const transport = this.transport;
+    if (this.options.agentConfig?.agentType === 'sorbet' && transport.agentInfo) {
+      this.logger.info(
+        `[AgentClient] Sorbet ACP service initialized: ${transport.agentInfo.name}@${transport.agentInfo.version ?? 'unknown'}`
+      );
+    }
     captureAcpProtocolInitCompleted({
       ...startupAnalyticsProps,
       initDurationMs,
@@ -2568,6 +2743,16 @@ export class AgentClient {
       this.additionalDirectories = await withAbort(
         this.options.resolveAdditionalDirectories(transport.supportsAdditionalDirectories),
         startupAbort
+      );
+    }
+    if (this.options.systemPrompt !== undefined && !this.systemPromptSupported) {
+      captureAcpSessionEstablishFailed({
+        ...startupAnalyticsProps,
+        sessionPath: forkSessionId ? 'fork' : resumeSessionId ? 'resume' : 'new',
+        reason: 'protocol_error',
+      });
+      throw new Error(
+        '[ACP_SYSTEM_PROMPT_UNSUPPORTED] This agent does not accept a system prompt, so it cannot run a Bot conversation. Choose an agent that supports system prompts.'
       );
     }
 
@@ -2731,6 +2916,14 @@ export class AgentClient {
       worktreeProject: this.worktreeProject,
       ...(this.additionalDirectories.length > 0
         ? { additionalDirectories: this.additionalDirectories }
+        : {}),
+      ...(this.options.systemPrompt !== undefined
+        ? {
+            systemPrompt: {
+              mode: 'append' as const,
+              content: this.options.systemPrompt,
+            },
+          }
         : {}),
     };
 
@@ -2903,6 +3096,14 @@ export class AgentClient {
       ...(this.additionalDirectories.length > 0
         ? { additionalDirectories: this.additionalDirectories }
         : {}),
+      ...(this.options.systemPrompt !== undefined
+        ? {
+            systemPrompt: {
+              mode: 'append' as const,
+              content: this.options.systemPrompt,
+            },
+          }
+        : {}),
     };
 
     const prepared = (established: EstablishedAgentSession): acp.NewSessionResponse => {
@@ -2967,11 +3168,13 @@ export class AgentClient {
 
   adoptPreparedSession(sessionResponse: acp.NewSessionResponse): void {
     this.availableCommands = undefined;
+    this.inFlightConfigSeqs.clear();
     this.sessionRuntime.setActiveWireSessionSync(asAgentWireSessionId(sessionResponse.sessionId));
-    if (sessionResponse.configOptions !== undefined) {
-      this.commitConfigAuthority();
-    }
-    this.applySessionResponseState(sessionResponse);
+    this.commitConfigAuthority();
+    this.applySessionResponseState(sessionResponse, {
+      preserveExistingConfigOptions:
+        sessionResponse.configOptions === undefined && this.configOptions.length > 0,
+    });
     this.acpSessionId = sessionResponse.sessionId;
     const mount = this.preparedMcpMounts.get(sessionResponse);
     if (mount) this.options.onExternalMcpServersMounted?.(mount);
@@ -2986,6 +3189,11 @@ export class AgentClient {
 
   supportsSessionFork(): boolean {
     return this.transport.kind !== 'disconnected' && this.transport.supportsFork;
+  }
+
+  /** The agent advertised standard ACP `sessionCapabilities.systemPrompt` in `initialize`. */
+  supportsSystemPrompt(): boolean {
+    return this.systemPromptSupported;
   }
 
   supportsActiveTurnFork(): boolean {
@@ -3041,7 +3249,13 @@ export class AgentClient {
       if (!activePrompt || activePrompt.sessionId !== sessionId) {
         this.steerApplicationWaiters.delete(steerId);
         waiter.release();
-        throw new Error('No active ACP prompt completion is available for steer handoff');
+        const err = new AgentSteerNotDeliveredError(
+          `No active ACP turn to steer for session ${sessionId}`
+        );
+        return {
+          completion: Promise.resolve(undefined),
+          outcome: Promise.resolve({ outcome: 'not-applied', error: err }),
+        };
       }
       completion = activePrompt.promise;
       submission = this.requestSteeringExtension(
@@ -3116,7 +3330,7 @@ export class AgentClient {
           prompt: acp.ContentBlock[];
           steerId: string;
         }
-      >(method, { sessionId, prompt, steerId });
+      >(method, { sessionId, prompt: healWireImageBlocks(prompt), steerId });
       this.trackPendingExecution(request);
     } catch (error) {
       // Nothing was written to the agent, so the prompt is provably still ours.
@@ -3433,7 +3647,7 @@ export class AgentClient {
       const usageAccountingId = antigravityModel ? `${sessionId}:scope:${randomUUID()}` : undefined;
       const rawPromptPromise = transport.connection.prompt({
         sessionId,
-        prompt: effectiveBlocks,
+        prompt: healWireImageBlocks(effectiveBlocks),
         ...(promptMeta ? { _meta: promptMeta } : {}),
       });
       if (!rawPromptPromise) {
@@ -3614,8 +3828,8 @@ export class AgentClient {
     );
     if (!outcome) return undefined;
 
-    this.commitConfigAuthority();
     if (outcome.configOptions !== undefined) {
+      this.commitConfigAuthority();
       const legacyOptions = domainConfigOptionsToLegacy(
         outcome.configOptions
       ) as unknown as acp.SessionConfigOption[];
@@ -3633,6 +3847,7 @@ export class AgentClient {
       return legacyOptions;
     }
 
+    this.commitPartialOptionAuthority(configId, value);
     this.retainLegacyConfigOptionValue(configId, value);
     this.logger.debug(
       `[${this.options.sessionId}] ACP session config option set: ${configId}=${value}`
@@ -3783,22 +3998,33 @@ export class AgentClient {
         `[${this.options.sessionId}] Using setSessionConfigOption for mode (configId=${modeConfigOption.id} value=${modeId})`
       );
       if (this.transport.kind !== 'v1') {
-        await this.setSessionConfigOption(sessionId, modeConfigOption.id, modeId);
+        const applied = await this.setSessionConfigOption(sessionId, modeConfigOption.id, modeId);
+        if (!applied) {
+          throw new Error(`[ACP_MODE_SWITCH_FAILED] Failed to apply ACP session mode: ${modeId}`);
+        }
         this.logger.debug(
           `[${this.options.sessionId}] ACP session mode set via configOption: ${modeId}`
         );
         return;
       }
+      let configOptionReturnedUndefined = false;
       try {
-        await this.setSessionConfigOption(sessionId, modeConfigOption.id, modeId);
-        this.logger.debug(
-          `[${this.options.sessionId}] ACP session mode set via configOption: ${modeId}`
-        );
-        return;
+        const applied = await this.setSessionConfigOption(sessionId, modeConfigOption.id, modeId);
+        if (!applied) {
+          configOptionReturnedUndefined = true;
+        } else {
+          this.logger.debug(
+            `[${this.options.sessionId}] ACP session mode set via configOption: ${modeId}`
+          );
+          return;
+        }
       } catch (err) {
         this.logger.debug(
           `[${this.options.sessionId}] setSessionConfigOption failed for mode, falling back to legacy setSessionMode: ${err}`
         );
+      }
+      if (configOptionReturnedUndefined) {
+        throw new Error(`[ACP_MODE_SWITCH_FAILED] Failed to apply ACP session mode: ${modeId}`);
       }
     }
 
@@ -3816,16 +4042,19 @@ export class AgentClient {
       `[${this.options.sessionId}] Calling connection.setSessionMode (modeId=${modeId})`
     );
     const v1Conn = this.transport.connection;
-    await this.sessionRuntime.runTransportRetry(
+    const switched = await this.sessionRuntime.runTransportRetry(
       () =>
-        this.sessionRuntime.runSlowWarning(
-          () => v1Conn.setSessionMode({ sessionId, modeId }),
-          'connection.setSessionMode'
-        ),
+        this.sessionRuntime.runSlowWarning(async () => {
+          await v1Conn.setSessionMode({ sessionId, modeId });
+          return true;
+        }, 'connection.setSessionMode'),
       'setSessionMode'
     );
-    this.commitConfigAuthority();
+    if (!switched) {
+      throw new Error(`[ACP_MODE_SWITCH_FAILED] Failed to apply ACP session mode: ${modeId}`);
+    }
     const legacyModeOption = this.findConfigOptionByCategory('mode');
+    this.commitPartialCategoryAuthority('mode', modeId, legacyModeOption?.id);
     if (legacyModeOption) {
       this.retainLegacyConfigOptionValue(legacyModeOption.id, modeId);
     }
@@ -3906,9 +4135,9 @@ export class AgentClient {
       'setSessionModel'
     );
     if (!switched) return;
-    this.commitConfigAuthority();
-    this.currentModel = this.resolveModelInfo(modelId);
     const legacyModelOption = this.findConfigOptionByCategory('model');
+    this.commitPartialCategoryAuthority('model', modelId, legacyModelOption?.id);
+    this.currentModel = this.resolveModelInfo(modelId);
     if (legacyModelOption) {
       this.retainLegacyConfigOptionValue(legacyModelOption.id, modelId);
     }

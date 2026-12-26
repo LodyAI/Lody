@@ -25,7 +25,18 @@ const styles = stylex.create({
   },
   container: { containerType: 'inline-size' },
   strip: { display: 'flex', width: '100%', alignItems: 'center' },
-  item: { minWidth: 'calc(var(--spacing) * 0)', overflow: 'hidden' },
+  item: {
+    minWidth: 'calc(var(--spacing) * 0)',
+    overflow: 'hidden',
+    paddingBlock: '2px',
+  },
+  // Let the active tab's raised shadow breathe into the strip's gap and gutter
+  // without clipping, while inactive and entering tabs stay clipped.
+  activeItem: {
+    position: 'relative',
+    zIndex: 1,
+    overflow: 'visible',
+  },
   // Pin only when the container can afford the active tab without starving its neighbours.
   activeMinimum: {
     minWidth: {
@@ -256,6 +267,7 @@ type AdaptiveTabStripContextValue = {
    */
   activeMinWidth: number;
   activeItemId: string | null;
+  enteringItemIds: Pick<ReadonlyMap<string, number>, 'has'>;
 };
 
 /**
@@ -292,6 +304,12 @@ function captureStripGeometry(
 const AdaptiveTabStripContext = createContext<AdaptiveTabStripContextValue | null>(null);
 
 export type AdaptiveTabStripProps = Omit<ComponentPropsWithoutRef<'div'>, 'children'> & {
+  /**
+   * Identity of the owning scope (e.g. root session id). Changing `scopeKey`
+   * remounts the strip so captured widths, rapid-close freeze state, and tab
+   * DOM nodes never carry across unrelated scopes.
+   */
+  scopeKey: string;
   itemIds: readonly string[];
   activeItemId: string | null;
   children: ReactNode;
@@ -304,7 +322,11 @@ export type AdaptiveTabStripProps = Omit<ComponentPropsWithoutRef<'div'>, 'child
   activeMinWidth?: number;
 };
 
-export function AdaptiveTabStrip({
+export function AdaptiveTabStrip({ scopeKey, ...props }: AdaptiveTabStripProps) {
+  return <AdaptiveTabStripBody key={scopeKey} {...props} />;
+}
+
+function AdaptiveTabStripBody({
   itemIds,
   activeItemId,
   children,
@@ -318,7 +340,7 @@ export function AdaptiveTabStrip({
   className,
   style,
   ...props
-}: AdaptiveTabStripProps) {
+}: Omit<AdaptiveTabStripProps, 'scopeKey'>) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const stripRef = useRef<HTMLDivElement>(null);
   const armedAtRef = useRef<number | null>(null);
@@ -596,6 +618,7 @@ export function AdaptiveTabStrip({
       fallbackMarginById,
       activeMinWidth,
       activeItemId,
+      enteringItemIds: enteringWidths,
     };
   }, [activeItemId, activeMinWidth, enteringWidths, gap, itemIds, layout, slideMargins]);
 
@@ -668,6 +691,7 @@ export const AdaptiveTabStripItem = forwardRef<HTMLDivElement, AdaptiveTabStripI
 
     const itemLayout = context.itemLayoutById?.get(itemId);
     const isActive = context.activeItemId === itemId;
+    const isEntering = context.enteringItemIds.has(itemId);
     // Frozen layouts own explicit widths; otherwise the browser divides the row
     // (`flex: 1 1 0`) and the active tab keeps its minimum through a container
     // query on the strip, which only fires once the row can afford it.
@@ -693,6 +717,7 @@ export const AdaptiveTabStripItem = forwardRef<HTMLDivElement, AdaptiveTabStripI
     // tabs and container resizes use flex directly, without an opening tween.
     const itemStyles = stylex.props(
       styles.item,
+      isActive && !isEntering && styles.activeItem,
       itemLayout && styles.frozenTransition,
       !itemLayout && isActive && styles.activeMinimum,
       xstyle

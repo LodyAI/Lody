@@ -1201,7 +1201,11 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       isWorktree={item.isWorktree}
       latestMessageAt={item.latestMessageAt}
       now={now}
-      repoFullName={repoFullName}
+      repo={
+        repoFullName
+          ? { fullName: repoFullName, provider: item.kind === 'gitlab' ? 'gitlab' : 'github' }
+          : null
+      }
       // Local items carry the folder name as their subtitle; surface it in the card
       // so a local session in the Updated list isn't left with only title + time.
       folderName={item.kind === 'local' ? (item.subtitle ?? undefined) : undefined}

@@ -1,0 +1,135 @@
+---
+title: AI Providers
+description: Configure all 11 built-in AI Providers, 3 Claude-compatible presets, isolated multi-account profiles, ACP Registry runtimes, and custom ACP launch commands on each machine.
+---
+
+# AI Providers
+
+Open **Settings → AI Providers** and select a machine to configure which coding agents can run on it. Every provider configuration—along with its sign-in credentials and environment variables—lives on the machine that executes it.
+
+<CliRuntimePreview locale="en" />
+
+## Built-in Providers (11)
+
+Lody ships first-class support for 11 built-in providers across two runtime models:
+
+| Provider | Runtime Management | Notes |
+| --- | --- | --- |
+| **Codex** | Lody-managed | Auto-downloaded and updated by Lody; supports isolated multi-account profiles |
+| **Claude Code** | Lody-managed | Auto-downloaded and updated by Lody; supports isolated multi-account profiles |
+| **Antigravity** | Lody-managed | Auto-downloaded and updated by Lody; machine-default login only |
+| **Grok** | Lody-managed | Auto-downloaded and updated by Lody; supports isolated multi-account profiles |
+| **Pi** | Lody-managed | Auto-downloaded and updated by Lody |
+| **Kimi Code** | Lody-managed | Auto-downloaded and updated by Lody; machine-default login only |
+| **Devin** | Lody-managed | Auto-downloaded and updated by Lody |
+| **DeepSeek Harness** | Bundled / local (`lody dsh`) | Runs via `lody dsh`; manage plugins with [`lody dsh plugin`](/docs/cli-automation#lody-dsh) |
+| **Bub** | Local CLI (`bub acp`) | Uses the `bub` CLI and ACP plugin installed on the host machine |
+| **Dimcode** | Local CLI (`dimcode acp`) | Uses the `dimcode` binary installed on the host machine |
+| **MiniMax Code** | Local CLI (`mcode`) | Uses the user-installed `mcode` CLI behind Lody's compatibility proxy; supports isolated profiles |
+
+### Updating Lody-managed runtimes
+
+For the 7 Lody-managed providers, **Settings → AI Providers** displays the installed version alongside each entry:
+
+- Click **Download** for a first install, **Update to** when a newer supported version is available, or **Retry download** after a network error.
+- Multiple configurations using the same managed runtime on the same machine share one verified download.
+- Already-running sessions keep their current runtime version; the next launch switches to the updated version automatically.
+- If you configure a custom executable path, you are responsible for updating that binary yourself.
+
+## Built-in Presets over Claude Code
+
+Lody includes 3 one-click presets that run third-party Anthropic-compatible endpoints through the managed Claude Code runtime without hand-crafting environment variables:
+
+| Preset | Endpoint / Key Format |
+| --- | --- |
+| **GLM over Claude Code** | Connects to `bigmodel.cn` or `z.ai` using your Zhipu / Z.AI API key |
+| **MiMo over Claude Code** | Supports both Pay-as-you-go (`sk-…`) and Token Plan (`tp-…`) keys |
+| **MiniMax over Claude Code** | Connects directly to MiniMax's Anthropic-compatible endpoint |
+
+Pick a preset when adding a provider in **Settings → AI Providers**, paste your API key, and click **Test** to verify model discovery.
+
+## Multi-Account Isolated Profiles
+
+When you maintain separate work and personal accounts—or mix OAuth subscriptions with API keys—Lody lets you create isolated profiles on the same machine so credentials and runtime state never collide:
+
+- **Codex**: choose **Machine default**, an isolated **ChatGPT** OAuth profile, or an isolated **Custom API** profile.
+- **Claude Code**, **Grok**, and **MiniMax Code**: support multiple isolated credential profiles on the same machine.
+- **Shared host assets** (optional): opt in to reuse host-level instructions or skills while keeping sign-in credentials isolated.
+- **Copy-link sign-in**: copy the OAuth URL instead of opening your default browser so you can finish sign-in in a separate browser profile or container tab.
+
+<Callout type="info" title="Why Antigravity and Kimi Code use machine-default login only">
+Antigravity and Kimi Code restrict multi-account credential isolation under their vendor Terms of Service. Lody intentionally uses the machine's single default sign-in for both providers.
+</Callout>
+
+## Environment Variables, Test, and Refresh
+
+<SettingsSpotlightPreview locale="en" target="ai-providers" />
+
+- **Custom Environment Variables**: add key-value pairs (such as custom base URLs, API keys, or adapter flags like `CODEX_ACP_PROMPT_SUGGESTIONS=false`) inside any provider config. Saved values are **write-only** and stay on the owning machine—Lody never displays a saved secret back, though you can replace or delete it anytime.
+- **Test**: launches the provider on the target machine and verifies that Lody can negotiate capabilities, modes, and models before saving.
+- **Refresh**: re-queries available models, runtime modes, and managed-runtime metadata after you upgrade a CLI or change credentials. From the terminal, run `lody agent-config refresh-capabilities <idOrName>` on the owning machine.
+
+## ACP Registry
+
+Lody reads the upstream [ACP Registry](https://agentclientprotocol.com/get-started/registry) (currently **39 visible agents**) so you can add community and vendor ACP agents directly from **Settings → AI Providers → Add**.
+
+When launching a registry agent, Lody resolves the executable in deterministic order:
+
+```text
+local > npx > uvx > binary
+```
+
+Make sure the target machine has the required login credentials and runtime prerequisites (such as Node.js for `npx` or `uv` for `uvx`) documented by that agent.
+
+## Custom ACP Agents
+
+If your coding agent speaks ACP over `stdio` but is not published in the registry:
+
+<Steps>
+<Step>
+
+Open **Settings → AI Providers**, select your machine, click **Add**, and choose **Custom command**.
+
+</Step>
+<Step>
+
+Enter a name and set **Launch command** to the direct executable and arguments, for example:
+
+```bash
+npx -y my-acp-agent --stdio
+```
+
+</Step>
+<Step>
+
+Add any required tokens or flags under **Environment Variables**, click **Test** to verify capability discovery, and save.
+
+</Step>
+</Steps>
+
+<Callout type="warn" title="No shell evaluation in launch commands">
+Lody parses **Launch command** into a binary and argument list and spawns it directly. Quoted arguments with spaces are supported, but shell syntax—pipes (`|`), redirects (`>`), glob wildcards (`*`), and `$VAR` expansion—is **not** evaluated. Pass secrets and variables through the provider's **Environment Variables** section instead.
+</Callout>
+
+## Team Sharing and Secret Boundary
+
+- **Machine-owned configs**: only the machine's owner can add, edit, sign in to, or delete providers on that machine, and the machine must be online running a current Lody version.
+- **Sharing with teammates**: when you share a machine with your workspace, teammates can select its configured providers to start sessions—they see the provider name, type, available models, and default settings.
+- **Secrets stay local**: API keys, OAuth tokens, and custom environment variables never leave the machine that runs the agent.
+
+## Next
+
+<Cards>
+  <Card href="/docs/acp-feature-support" title="ACP Feature Support Matrix">
+    Compare standard ACP and Lody extension capabilities across built-in providers.
+  </Card>
+  <Card href="/docs/agent-roles" title="Agent Roles">
+    Save reusable machine + provider + model + permission presets for `@role` mentions.
+  </Card>
+  <Card href="/docs/magpie" title="Connect Magpie">
+    Import local Magpie model-gateway endpoints into multiple providers at once.
+  </Card>
+  <Card href="/docs/mcp" title="MCP Servers">
+    Connect official one-click MCP integrations or custom stdio / Streamable HTTP servers.
+  </Card>
+</Cards>

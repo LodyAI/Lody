@@ -1,0 +1,60 @@
+---
+title: Fichiers et pièces jointes image
+description: Joignez n'importe quel fichier ou image aux conversations Lody grâce au sélecteur unifié Ajouter une pièce jointe, au glisser-déposer, au collage presse-papiers ou au hub slash, et recevez les images et fichiers générés par les agents directement dans le chat.
+---
+
+# Fichiers et pièces jointes image
+
+## Joindre des fichiers ou des images
+
+Lody propose un flux unifié pour les pièces jointes — sans menus séparés entre images et documents :
+
+- **Menu `+` du compositeur :** Cliquez sur `+` dans le compositeur et choisissez **Ajouter une pièce jointe** pour sélectionner un ou plusieurs fichiers ou images.
+- **Glisser-déposer :** Faites glisser des fichiers ou images depuis votre ordinateur directement sur la fenêtre de session.
+- **Collage presse-papiers :** Appuyez sur `Cmd/Ctrl+V` dans le compositeur pour coller des captures d'écran ou des fichiers copiés.
+- **Hub de commandes slash :** Tapez `/` et déclenchez **Joindre** sans quitter le clavier (voir [Hub de commandes slash](/fr/docs/slash-commands)).
+- **Mentions de brouillon en ligne :** Une fois des fichiers ou images joints à votre brouillon, référencez-les en ligne via les [mentions `@`](/fr/docs/mention) afin que l'agent sache exactement quelle remarque concerne quelle pièce jointe.
+
+<ImageInputPreview locale="fr" />
+
+## Fichiers vs Images vs fichiers de dépôt `@`
+
+| Type | Limites | Comment l'agent le reçoit | Idéal pour |
+| --- | --- | --- | --- |
+| **Fichiers joints** | Jusqu'à **8 fichiers** par message, **100 Mio** chacun ; tout type de fichier | Matérialisés sous `.lody/attachments/` dans l'espace de travail de la session avant le début du tour ; les fichiers stockés sur le relais sont conservés **90 jours** | Journaux, PDF, CSV, archives, spécifications ou images de plus de 5 Mio |
+| **Images jointes** | Jusqu'à **8 images** par message, **5 Mio** par image (les images plus lourdes basculent automatiquement en fichier joint standard) | Transmises directement comme contexte visuel aux modèles dotés de vision | Captures d'écran, bugs UI, schémas et maquettes |
+| **Fichiers de dépôt `@`** | Aucun téléversement nécessaire | Référencés par leur chemin vivant dans l'espace de travail via les [Mentions `@`](/fr/docs/mention) | Fichiers source déjà présents dans votre projet local ou votre dépôt |
+
+<Callout type="warn" title="La prise en charge de la vision dépend du modèle actif">
+L'entrée directe d'images nécessite un modèle capable d'analyser des images. Si une image dépasse 5 Mio, Lody la joint automatiquement comme fichier ordinaire sous `.lody/attachments/` afin que l'agent puisse tout de même l'inspecter avec ses outils.
+</Callout>
+
+### Prévisualiser et télécharger les pièces jointes
+
+- **Fichiers texte et Markdown** s'ouvrent dans une boîte d'aperçu en ligne permettant d'alterner entre Markdown rendu et source brute, de copier le texte ou de télécharger le fichier d'origine.
+- **Les autres types de fichiers** se téléchargent directement sur bureau et web, ou ouvrent la feuille de partage native sur iOS et Android.
+- **Disponibilité :** La machine propriétaire doit pouvoir récupérer les fichiers joints avant que l'agent ne les lise. Si un téléversement échoue, réessayez ou supprimez-le ; les autres pièces jointes déjà prêtes peuvent tout de même être envoyées.
+
+## Images et fichiers renvoyés par l'agent
+
+Les agents peuvent également renvoyer des sorties visuelles et des artefacts directement dans la conversation — soit via l'outil MCP intégré `lody_upload`, soit via les blocs natifs de sortie image/fichier ACP (par exemple des captures issues d'un navigateur headless ou la génération d'images Codex).
+
+<ImageOutputPreview locale="fr" />
+
+- Jusqu'à **8 images** peuvent être affichées en ligne par message.
+- Cliquez sur n'importe quelle image renvoyée pour **zoomer** en plein écran ou la **télécharger**.
+- Les sorties autres que des images apparaissent sous forme de cartes de téléchargement directement dans la réponse de l'assistant, facilitant la revue depuis le bureau, le web ou [mobile](/fr/docs/mobile).
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/file-list" title="Fichiers et éditeur en direct">
+    Parcourez le worktree, prévisualisez PDF/Office/CSV/SVG et envoyez des extraits de documents au chat.
+  </Card>
+  <Card href="/fr/docs/preview" title="Aperçu Navigateur et Simulateur">
+    Prévisualisez des apps web et simulateurs mobiles en direct et joignez des captures au chat.
+  </Card>
+  <Card href="/fr/docs/genui" title="GenUI et sorties visuelles">
+    Demandez aux agents des graphiques interactifs, frises, maquettes et diagrammes Mermaid en ligne.
+  </Card>
+</Cards>

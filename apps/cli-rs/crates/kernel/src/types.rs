@@ -79,6 +79,7 @@ pub enum NativeSessionActivity {
     Unsupported,
     Idle,
     Running,
+    RequiresAction,
     Background,
 }
 

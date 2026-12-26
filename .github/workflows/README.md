@@ -14,7 +14,7 @@ once per ready PR or merge group. Empty plans still report `Tests`, and uncertai
 [Merge admission](../workflow-security.md#merge-admission) uses both required
 checks on each queued commit without cancelling in-flight merge groups. See the
 [queue and test planning decision](../../.agents/notes/implemented/testing/2026-12-05-merge-queue-ci.md).
-Every Lody typecheck uses tsgo ([typecheck decision](../../.agents/notes/implemented/testing/2026-11-23-ci-typecheck-tsgo.md)).
+Every Lody typecheck uses tsrs ([typecheck decision](../../.agents/notes/implemented/testing/2026-12-21-typecheck-tsrs.md)).
 `Tests (components 1/2)` and `Tests (components 2/2)` restore `main`'s content-addressed
 Vitest `fsModuleCache` read-only (populated by [`pnpm-store-cache.yml`](pnpm-store-cache.yml)).
 
@@ -25,10 +25,7 @@ manual dispatch. Main pushes have independent concurrency groups so a later push
 cannot replace a pending run responsible for a different native diff. The advisory E2EE browser job runs on affected non-draft
 PRs, relevant main pushes (including uncertain diffs) and manual dispatch, not merge groups. It reuses matching Chromium
 and WebKit downloads by Playwright version on the same image and architecture.
-`Tests (rest)` restores main-built `e2ee_xcheck` binaries read-only (populated by
-[`rust-lody-rs.yml`](rust-lody-rs.yml) on `main`) when the `lody-core` Rust closure is
-unchanged, and otherwise falls back to reading `main`'s cargo cache without writing
-per-branch Rust caches.
+`Tests (rest)` compiles the `e2ee_xcheck` binaries itself, without a Rust build cache.
 
 [`conversation-acceptance.yml`](conversation-acceptance.yml) runs the Storybook
 hydration, history-header and scrolling browser regressions on manual dispatch.
@@ -60,6 +57,6 @@ Nightly, Stable/Next, and manual mobile recovery all build and publish the pinne
 native mobile submodules (`apps/mobile/ios` and `apps/mobile/android`): Nightly iOS
 calls [`publish-ios-native.yml`](publish-ios-native.yml), while Stable and manual
 recovery build native iOS and Android directly.
-They remain disabled until `CLIENT_RELEASES_ENABLED=true`. See the
-[integration and cutover guide](../client-releases.md) for A/B dependencies,
-environments, npm OIDC, version reservation and rollback.
+They run only while `CLIENT_RELEASES_ENABLED=true`. See the
+[release guide](../client-releases.md) for environments, npm OIDC and version
+reservation.

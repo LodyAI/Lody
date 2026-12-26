@@ -1,0 +1,32 @@
+---
+title: '20261209-0.120.0'
+version: 0.120.0
+date: 2026-12-09
+description: Ajoute le changement d'agent sur place en cours de session, les onglets flexibles et fenêtres détachées, le fournisseur intégré MiniMax Code, les plugins optionnels d'observabilité Pulse et de pièces jointes en ligne, la prise en charge CLI/MCP de Today, la file de fusion des PR, ainsi que des aperçus web plus rapides et de meilleures performances mobiles.
+---
+
+Version 0.120.0
+
+### ✨ Nouveautés
+
+- **Changement d'agent sur place en cours de session** : Passez à un autre Agent Harness directement dans une conversation existante avec transfert automatique du contexte, sans démarrer une nouvelle session.
+- **Onglets flexibles, panneaux multi-instances et fenêtres détachées** : Réorganisez librement les onglets de la barre latérale et de l'espace de travail, ouvrez plusieurs instances d'un même panneau et détachez des panneaux dans des fenêtres indépendantes. Les raccourcis clavier sont désormais transmis aux aperçus de navigateur ancrés comme détachés.
+- **MiniMax Code intégré et nouveautés des fournisseurs d'IA** : Ajout d'un fournisseur ACP MiniMax Code intégré, ajout des icônes de marque pour Kimi, Meta, OpenRouter et xAI, simplification de la création de fournisseurs d'IA et ajout de Ghostty aux lanceurs de chemins sur desktop.
+- **Système de plugins et plugins optionnels** : Refonte de Paramètres → Plugins et ajout de deux plugins optionnels : **Pulse** pour l'observabilité en direct des agents et les temps d'exécution des outils, et **Pièces jointes en ligne dans l'éditeur**.
+- **CLI, MCP et liens profonds pour les notes quotidiennes Today** : Ajout de commandes CLI Today, d'outils MCP routés par le démon et de liens profonds ciblés.
+- **Fusion automatique de PR et orchestration multi-sessions** : Prise en charge de GitHub Merge Queue et de l'option « fusionner dès que prêt » ; ajout d'une hiérarchie parentale mutable, du statut `settle` et d'un état non lu symétrique par accusé de réception pour les sous-sessions ; renvoi des échecs terminaux d'automatisation vers les sessions d'enregistrement ; et mappage des appels `update_steps` d'Antigravity vers des étapes de plan ACP en direct.
+- **Liens vers les entités dans les paramètres** : Les entrées de Paramètres pointent désormais directement vers les entités qu'elles référencent.
+
+### 🛠️ Améliorations
+
+- **Aperçus web et simulateur plus rapides** : Allègement des chemins de code d'aperçu et de simulateur, simplification de l'authentification, accélération du rendu de la première image et possibilité de sélectionner et copier les diagnostics d'erreur de connexion de l'aperçu.
+- **Expérience et performances mobiles** : Amélioration des performances de rendu du chat en streaming sur Android, maintien des menus tactiles de file d'attente et de la sélection de citations en mode paysage, et correction de la marge inférieure sur grand écran iOS ainsi que du décalage du soulignement des liens de citation.
+- **Lody Agent et finitions de l'interface** : Mise à jour de l'icône de Lody Agent avec le symbole méduse, inclusion des captures de chat dans les cartes d'images partagées, suppression des animations superflues au changement d'onglet et reconnaissance des liens `file://` dans les messages Markdown des agents.
+
+### 🐛 Correctifs
+
+- Correction de la connexion distante Antigravity, de la découverte de `~/.agents/skills` et de l'inférence de types CLI intégrée.
+- Correction d'une condition de concurrence à la fin d'un processus enfant ACP où `stdout` n'était pas vidé avant la déconnexion, empêchant le renvoi de tours plantés.
+- Correction de Hooks React conditionnels provoquant l'erreur `#300`, du retour à la ligne des verbes d'outils dans les panneaux étroits, de l'empilement des barres de défilement `ScrollArea` et du chevauchement des bannières flottantes de la barre latérale.
+- Amélioration de la fiabilité d'actualisation de la fenêtre contextuelle de quota d'utilisation et affichage clair des bannières de factures ouvertes lorsque des sièges de facturation sont bloqués.
+- Correction de l'enregistrement paresseux du flux OAuth Pi-AI dans les builds CLI empaquetés et du repli natif sur `gh` pour les sessions hors GitHub.

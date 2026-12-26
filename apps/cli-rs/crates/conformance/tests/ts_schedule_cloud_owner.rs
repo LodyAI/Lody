@@ -1,20 +1,25 @@
 #![forbid(unsafe_code)]
 
+mod support;
+
+use crate::support::DummyProjects;
+use crate::support::DummyWorktree;
+use crate::support::NoopDiff;
+use crate::support::RecordingAcpLauncher;
+use crate::support::StaticBackend;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use lody_agent::{ManagedArtifactInstaller, StdioAcpLauncher};
+use lody_agent::ManagedArtifactInstaller;
 use lody_app::{AppCommand, AppResponse, ApplicationService};
 use lody_engine::{EngineScheduleRepo, LoroEngineHub, RepoEngineClient, RoostHistoryStore};
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AuthMethodDescriptor,
-    BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
-    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DiffCaptureScope, DiffStorePort, EnginePort,
-    LocalProjectId, LocalProjectRecord, MachineAccessCheck, MachineAccessDecision, MachineId,
-    ManagedArtifactSource, PortError, PortErrorKind, PortResult, ProfileId, ProjectStorePort,
-    ScheduleLedgerPort, ScheduleRepoPort, ScheduleRunState, SequentialIdGenerator, SessionId,
-    StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken, TurnDiffSummary, TurnId,
+    AcpLauncherPort, AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile,
+    CapabilitySet, ControlPlanePort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, EnginePort,
+    MachineAccessCheck, MachineAccessDecision, MachineId, ManagedArtifactSource, PortError,
+    PortErrorKind, PortResult, ProfileId, ScheduleLedgerPort, ScheduleRepoPort, ScheduleRunState,
+    SequentialIdGenerator, SessionId, StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken,
     UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
     UnavailablePrPollerStore, UnavailablePtyPort, UserId, VerifiedPrincipal, VirtualClock,
-    WellKnownDiscoveryDocument, WorkspaceId, WorkspaceSecurityMode, WorktreeLease, WorktreePort,
+    WellKnownDiscoveryDocument, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
 use lody_sqlite::{SqliteDataLayout, SqliteScheduleLedgerStore, SqliteStore};
@@ -77,108 +82,29 @@ fn scripted_acp_binary() -> PathBuf {
     .clone()
 }
 
-struct RecordingAcpLauncher {
-    inner: StdioAcpLauncher,
-    launches: Mutex<Vec<AcpSpawnSpec>>,
-}
-
-impl RecordingAcpLauncher {
-    fn new() -> Self {
-        Self {
-            inner: StdioAcpLauncher::new(2),
-            launches: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn launches(&self) -> Vec<AcpSpawnSpec> {
-        self.launches.lock().unwrap().clone()
-    }
-}
-
-impl AcpLauncherPort for RecordingAcpLauncher {
-    fn max_concurrent_starts(&self) -> usize {
-        self.inner.max_concurrent_starts()
-    }
-
-    fn launch_session(
-        &self,
-        spec: &AcpSpawnSpec,
-        sink: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Box<dyn AcpSessionPort>> {
-        self.launches.lock().unwrap().push(spec.clone());
-        self.inner.launch_session(spec, sink)
-    }
-}
-
-struct DummyProjects;
-impl ProjectStorePort for DummyProjects {
-    fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
-        Ok(LocalProjectRecord {
-            project_id: LocalProjectId("p_unused".to_string()),
-            name: name.to_string(),
-            root_path: root.to_path_buf(),
-            git_summary: None,
-        })
-    }
-    fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-        Ok(None)
-    }
-    fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-        Ok(Vec::new())
-    }
-}
-
-struct DummyDiff;
-impl DiffStorePort for DummyDiff {
-    fn capture_turn_snapshot(
-        &self,
-        _: &WorkspaceId,
-        sid: &SessionId,
-        tid: &TurnId,
-        _: &Path,
-        _: &DiffCaptureScope,
-        _: i64,
-    ) -> PortResult<TurnDiffSummary> {
-        Ok(TurnDiffSummary {
-            session_id: sid.clone(),
-            turn_id: tid.clone(),
-            files: Vec::new(),
-        })
-    }
-    fn read_turn_diff(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: i64,
-    ) -> PortResult<Option<TurnDiffSummary>> {
-        Ok(None)
-    }
-}
-
-struct DummyWorktree;
-impl WorktreePort for DummyWorktree {
-    fn supports_git_worktree(&self) -> bool {
-        false
-    }
-    fn acquire_worktree(
-        &self,
-        pid: &LocalProjectId,
-        root: &Path,
-        sid: &SessionId,
-        base_branch: Option<&str>,
-    ) -> PortResult<WorktreeLease> {
-        Ok(WorktreeLease {
-            project_id: pid.clone(),
-            session_id: sid.clone(),
-            worktree_path: root.to_path_buf(),
-            branch_name: format!("branch-{}", sid.0),
-            base_branch: base_branch.map(ToOwned::to_owned),
-        })
-    }
-    fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-        Ok(())
-    }
+fn toggle_backend(cp: Arc<ToggleControlPlane>) -> Arc<StaticBackend<ToggleControlPlane>> {
+    Arc::new(StaticBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("cloud-test".to_string()),
+            server_origin: "https://cloud.invalid".to_string(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "inst_cloud_test".to_string(),
+                control_api_url: "https://cloud.invalid".to_string(),
+                auth_issuer_url: "https://cloud.invalid/auth".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: Some("https://streams.invalid".to_string()),
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
+            },
+            network: BackendNetworkPolicy::default(),
+        },
+        cp,
+    })
 }
 
 struct ToggleControlPlane {
@@ -254,47 +180,6 @@ impl ControlPlanePort for ToggleControlPlane {
         } else {
             Ok(None)
         }
-    }
-}
-
-struct ToggleBackend {
-    profile: BackendProfile,
-    cp: Arc<ToggleControlPlane>,
-}
-
-impl ToggleBackend {
-    fn new(cp: Arc<ToggleControlPlane>) -> Arc<Self> {
-        Arc::new(Self {
-            profile: BackendProfile {
-                profile_id: ProfileId("cloud-test".to_string()),
-                server_origin: "https://cloud.invalid".to_string(),
-                discovery: WellKnownDiscoveryDocument {
-                    schema_version: 1,
-                    instance_id: "inst_cloud_test".to_string(),
-                    control_api_url: "https://cloud.invalid".to_string(),
-                    auth_issuer_url: "https://cloud.invalid/auth".to_string(),
-                    site_origin: None,
-                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
-                    streams_sync_url: Some("https://streams.invalid".to_string()),
-                    blob_service_url: None,
-                    artifact_mirror_url: None,
-                    preview_tunnel_url: None,
-                    iroh_relays: None,
-                    capabilities: CapabilitySet::default(),
-                },
-                network: BackendNetworkPolicy::default(),
-            },
-            cp,
-        })
-    }
-}
-
-impl BackendPort for ToggleBackend {
-    fn profile(&self) -> &BackendProfile {
-        &self.profile
-    }
-    fn control_plane(&self) -> &dyn ControlPlanePort {
-        self.cp.as_ref()
     }
 }
 
@@ -382,7 +267,7 @@ impl CloudScheduleEnv {
                 .with_effects(clock.clone(), Arc::new(SequentialIdGenerator::new(1))),
         );
         let cp = Arc::new(ToggleControlPlane::new(owner, &mid.0));
-        let backend: Arc<dyn BackendPort> = ToggleBackend::new(Arc::clone(&cp));
+        let backend: Arc<dyn BackendPort> = toggle_backend(Arc::clone(&cp));
 
         let deps = DaemonDependencies {
             machine_id: mid.clone(),
@@ -403,7 +288,7 @@ impl CloudScheduleEnv {
             automation_sandbox: Arc::new(UnavailableAutomationSandbox),
             pr_poller_store: Arc::new(UnavailablePrPollerStore),
             github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(DummyDiff),
+            diff_store: Arc::new(NoopDiff),
             artifacts,
             acp: Arc::clone(&acp) as Arc<dyn AcpLauncherPort>,
             pty: Arc::new(UnavailablePtyPort),
@@ -577,7 +462,7 @@ impl CloudScheduleEnv {
             ManagedArtifactInstaller::new(ManagedArtifactSource::Disabled)
                 .with_effects(clock.clone(), Arc::new(SequentialIdGenerator::new(1))),
         );
-        let backend: Arc<dyn BackendPort> = ToggleBackend::new(Arc::clone(&cp));
+        let backend: Arc<dyn BackendPort> = toggle_backend(Arc::clone(&cp));
         let deps = DaemonDependencies {
             machine_id: mid.clone(),
             identity: Arc::new(StaticMachineIdentity(mid.clone())),
@@ -597,7 +482,7 @@ impl CloudScheduleEnv {
             automation_sandbox: Arc::new(UnavailableAutomationSandbox),
             pr_poller_store: Arc::new(UnavailablePrPollerStore),
             github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(DummyDiff),
+            diff_store: Arc::new(NoopDiff),
             artifacts,
             acp: Arc::clone(&acp) as Arc<dyn AcpLauncherPort>,
             pty: Arc::new(UnavailablePtyPort),
@@ -1716,6 +1601,7 @@ async fn cloud_owner_once_schedule_executes_at_due_time_persists_ts_doc_and_rest
 
 mod managed_cloud_wake_tests {
     use super::*;
+    use crate::support::StaticBackend;
     use lody_app::AppQuery;
     use lody_ports::{
         ClockPort, CloudScheduleAlarmDeleteRequest, CloudScheduleAlarmDeleteResult,
@@ -1742,6 +1628,33 @@ mod managed_cloud_wake_tests {
             machine_id: String,
             schedule_id: String,
         },
+    }
+
+    fn cloud_wake_backend(
+        cp: Arc<CloudWakeControlPlane>,
+    ) -> Arc<StaticBackend<CloudWakeControlPlane>> {
+        Arc::new(StaticBackend {
+            profile: BackendProfile {
+                profile_id: ProfileId("prof_cloud_wake".to_string()),
+                server_origin: "https://control.invalid".to_string(),
+                discovery: WellKnownDiscoveryDocument {
+                    schema_version: 1,
+                    instance_id: "inst_cw".to_string(),
+                    auth_issuer_url: "https://auth.invalid".to_string(),
+                    control_api_url: "https://control.invalid".to_string(),
+                    site_origin: Some("https://site.invalid".to_string()),
+                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                    streams_sync_url: Some("https://streams.invalid".to_string()),
+                    blob_service_url: None,
+                    artifact_mirror_url: None,
+                    preview_tunnel_url: None,
+                    iroh_relays: None,
+                    capabilities: CapabilitySet::new([]),
+                },
+                network: BackendNetworkPolicy::default(),
+            },
+            cp,
+        })
     }
 
     struct CloudWakeControlPlane {
@@ -1868,48 +1781,6 @@ mod managed_cloud_wake_tests {
 
         fn has_authenticated_session(&self) -> Option<bool> {
             Some(true)
-        }
-    }
-
-    struct CloudWakeBackend {
-        profile: BackendProfile,
-        cp: Arc<CloudWakeControlPlane>,
-    }
-
-    impl CloudWakeBackend {
-        fn new(cp: Arc<CloudWakeControlPlane>) -> Arc<Self> {
-            Arc::new(Self {
-                profile: BackendProfile {
-                    profile_id: ProfileId("prof_cloud_wake".to_string()),
-                    server_origin: "https://control.invalid".to_string(),
-                    discovery: WellKnownDiscoveryDocument {
-                        schema_version: 1,
-                        instance_id: "inst_cw".to_string(),
-                        auth_issuer_url: "https://auth.invalid".to_string(),
-                        control_api_url: "https://control.invalid".to_string(),
-                        site_origin: Some("https://site.invalid".to_string()),
-                        auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
-                        streams_sync_url: Some("https://streams.invalid".to_string()),
-                        blob_service_url: None,
-                        artifact_mirror_url: None,
-                        preview_tunnel_url: None,
-                        iroh_relays: None,
-                        capabilities: CapabilitySet::new([]),
-                    },
-                    network: BackendNetworkPolicy::default(),
-                },
-                cp,
-            })
-        }
-    }
-
-    impl BackendPort for CloudWakeBackend {
-        fn profile(&self) -> &BackendProfile {
-            &self.profile
-        }
-
-        fn control_plane(&self) -> &dyn ControlPlanePort {
-            self.cp.as_ref()
         }
     }
 
@@ -2115,7 +1986,7 @@ mod managed_cloud_wake_tests {
                 .with_effects(clock.clone(), Arc::new(SequentialIdGenerator::new(1))),
         );
         let cp = Arc::new(CloudWakeControlPlane::new(UserId(owner.to_string())));
-        let backend: Arc<dyn BackendPort> = CloudWakeBackend::new(Arc::clone(&cp));
+        let backend: Arc<dyn BackendPort> = cloud_wake_backend(Arc::clone(&cp));
 
         let deps = DaemonDependencies {
             machine_id: user_mid.clone(),
@@ -2136,7 +2007,7 @@ mod managed_cloud_wake_tests {
             automation_sandbox: Arc::new(UnavailableAutomationSandbox),
             pr_poller_store: Arc::new(UnavailablePrPollerStore),
             github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(DummyDiff),
+            diff_store: Arc::new(NoopDiff),
             artifacts,
             acp: Arc::clone(&acp) as Arc<dyn AcpLauncherPort>,
             pty: Arc::new(UnavailablePtyPort),
@@ -2616,7 +2487,7 @@ mod managed_cloud_wake_tests {
                 .with_effects(clock.clone(), Arc::new(SequentialIdGenerator::new(1))),
         );
         let cp = Arc::new(CloudWakeControlPlane::new(UserId(owner.to_string())));
-        let backend: Arc<dyn BackendPort> = CloudWakeBackend::new(Arc::clone(&cp));
+        let backend: Arc<dyn BackendPort> = cloud_wake_backend(Arc::clone(&cp));
 
         let deps = DaemonDependencies {
             machine_id: cloud_mid.clone(),
@@ -2637,7 +2508,7 @@ mod managed_cloud_wake_tests {
             automation_sandbox: Arc::new(UnavailableAutomationSandbox),
             pr_poller_store: Arc::new(UnavailablePrPollerStore),
             github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(DummyDiff),
+            diff_store: Arc::new(NoopDiff),
             artifacts,
             acp: Arc::clone(&acp) as Arc<dyn AcpLauncherPort>,
             pty: Arc::new(UnavailablePtyPort),

@@ -28,10 +28,12 @@ import {
 import { act, createElement, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
+  FORKED_CONVERSATION_MIME_TYPE,
   formatAgentSwitchedTurnId,
   formatMessageQuote,
   type MachineId,
   type SessionHistory,
+  type SessionHistoryParsed,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
@@ -105,6 +107,61 @@ describe('SessionForkDestinationMenu', () => {
     expect(worktree?.textContent).toContain('Checking Git status…');
   });
 
+  it('offers Fork to new session for non-worktree chats and local Git repos while hiding it when unavailable', async () => {
+    const selected: string[] = [];
+    await renderMenu({
+      worktreeAvailability: 'hidden',
+      newSessionAvailable: true,
+      onSelect: (destination) => {
+        selected.push(destination);
+      },
+    });
+    const chatItems = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+    expect(chatItems.map((item) => item.dataset.testid)).toEqual([
+      'fork-destination-shared',
+      'fork-destination-new-session',
+    ]);
+    await act(async () => chatItems[1]?.click());
+    expect(selected).toEqual(['new-session']);
+
+    // Local Git repo without worktree enabled can offer both new-session and new-worktree.
+    await renderMenu({
+      worktreeAvailability: 'available',
+      newSessionAvailable: true,
+      onSelect: (destination) => {
+        selected.push(destination);
+      },
+    });
+    const localGitItems = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+    expect(localGitItems.map((item) => item.dataset.testid)).toEqual([
+      'fork-destination-shared',
+      'fork-destination-new-session',
+      'fork-destination-new-worktree',
+    ]);
+    await act(async () => localGitItems[1]?.click());
+    expect(selected).toEqual(['new-session', 'new-session']);
+
+    // Worktree-backed sessions or legacy daemons hide new-session while keeping existing options.
+    await renderMenu({
+      worktreeAvailability: 'available',
+      newSessionAvailable: false,
+    });
+    const worktreeOnlyItems = Array.from(
+      document.querySelectorAll<HTMLElement>('[role="menuitem"]')
+    );
+    expect(worktreeOnlyItems.map((item) => item.dataset.testid)).toEqual([
+      'fork-destination-shared',
+      'fork-destination-new-worktree',
+    ]);
+
+    await renderMenu({
+      worktreeAvailability: 'hidden',
+      newSessionAvailable: false,
+    });
+    const legacyChatItems = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+    expect(legacyChatItems.map((item) => item.dataset.testid)).toEqual(['fork-destination-shared']);
+  });
+
   it('offers copying when native fork is unavailable', async () => {
     let copied = false;
     await renderMenu({
@@ -120,6 +177,77 @@ describe('SessionForkDestinationMenu', () => {
     await act(async () => items[0]?.click());
     expect(copied).toBe(true);
   });
+
+  it('offers forking as text above copying, also without a native fork', async () => {
+    let forked = 0;
+    await renderMenu({
+      nativeForkAvailable: false,
+      worktreeAvailability: 'hidden',
+      onForkAsText: () => {
+        forked += 1;
+      },
+      onCopyContext: () => {},
+    });
+    const items = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+    expect(items.map((item) => item.dataset.testid)).toEqual(['fork-as-text', 'fork-copy-context']);
+    await act(async () => items[0]?.click());
+    expect(forked).toBe(1);
+  });
+
+  it.each([
+    ['the forked history', FORKED_CONVERSATION_MIME_TYPE, true],
+    ['an ordinary file', 'text/markdown', false],
+  ])('names the source above a first message carrying %s', async (_label, mimeType, shown) => {
+    const opened: unknown[] = [];
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          createElement(MessageRowView, {
+            sessionId: 'forked' as SessionId,
+            onNavigateSession: (target) => opened.push(target),
+            message: {
+              id: 'first',
+              role: 'user',
+              timestamp: '2026-09-10T00:00:00Z',
+              read: true,
+              items: [
+                {
+                  type: 'local_attachment',
+                  kind: 'file',
+                  machineId: 'machine-1',
+                  path: '/tmp/source.md',
+                  fileName: 'source.md',
+                  mimeType,
+                  sizeBytes: 12,
+                },
+                { type: 'text', text: 'Continue' },
+              ],
+              inputConfig: {
+                prompt: 'Continue',
+                cliType: 'builtin',
+                agentType: 'codex',
+                forkContext: {
+                  v: 1,
+                  sourceSessionId: 'source',
+                  sourceTitle: 'Synthetic source',
+                  estimatedTokens: 38_000,
+                },
+              },
+            } as SessionHistoryParsed,
+          }),
+          testI18n
+        )
+      )
+    );
+    expect(container.textContent?.includes('This conversation was forked from')).toBe(shown);
+    const source = container.querySelector<HTMLElement>('button[title="Synthetic source"]');
+    expect(source !== null).toBe(shown);
+    if (source) {
+      await act(async () => source.click());
+      expect(opened).toEqual([{ sessionId: 'source' }]);
+    }
+  });
+
   it.each([
     ['plain text', true],
     ['no provider boundary', false],
@@ -363,6 +491,75 @@ describe('Optimistic fork preview & Send Gate helpers', () => {
     }
   });
 
+  it('routes a standalone new-session fork with targetContext new-session and standalone root meta', async () => {
+    const source: SessionMeta = {
+      id: 'chat-source' as SessionId,
+      machineId: 'machine-1' as MachineId,
+      createdAt: '2026-10-01T00:00:00.000Z',
+      userId: 'me',
+      cliType: 'builtin',
+      agentType: 'codex',
+    };
+    const navigated: SessionId[] = [];
+    const tabsActivated: SessionId[] = [];
+    const requests: unknown[] = [];
+    const store = createStore();
+    const runtime = {
+      requestSessionFork: async (_machineId: MachineId, request: unknown) => {
+        requests.push(request);
+        return { success: true, partial: false, warnings: [] };
+      },
+    } as unknown as UseSessionForkControllerOptions['runtime'];
+    let controller!: ReturnType<typeof useSessionForkController>;
+    function Fixture() {
+      controller = useSessionForkController({
+        rootSessionId: source.id,
+        hasRealRootMeta: true,
+        realChildAndSideSessionIds: new Set<SessionId>(),
+        runtime,
+        userId: 'me',
+        workspaceSlug: 'demo',
+        canForkSession: () => true,
+        onActivateTab: (id) => tabsActivated.push(id),
+        onActivateSidePanel: () => {},
+        onDismissTab: () => {},
+        onDismissSidePanel: () => {},
+        onNavigateToSession: (id) => navigated.push(id),
+        t: testI18n.t,
+      });
+      return null;
+    }
+    const root = createRoot(document.createElement('div'));
+    try {
+      await act(async () =>
+        root.render(
+          <Provider store={store}>
+            <Fixture />
+          </Provider>
+        )
+      );
+      await act(async () => controller.startFork(source, 'turn-1', 'new-session'));
+      expect(tabsActivated).toEqual([]);
+      expect(navigated).toHaveLength(1);
+      const targetId = navigated[0]!;
+      expect(requests).toEqual([
+        {
+          sourceSessionId: source.id,
+          sourceTurnId: 'turn-1',
+          targetSessionId: targetId,
+          requestedByUserId: 'me',
+          targetContext: { kind: 'new-session' },
+        },
+      ]);
+      const optimistic = store.get(optimisticForkRegistryAtom).active[targetId];
+      expect(optimistic?.placement).toBe('new-session');
+      expect(optimistic?.optimisticMeta.parentSessionId).toBeUndefined();
+      expect(optimistic?.optimisticMeta.isWorktree).toBeUndefined();
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
   it('slices source history through sourceTurnId, appends origin notice, and ignores later source turns', async () => {
     const sourceSessionId = 'source-session' as SessionId;
     const targetSessionId = 'target-session' as SessionId;
@@ -522,6 +719,7 @@ describe('Optimistic fork preview & Send Gate helpers', () => {
       kind: 'awaiting-ready',
       docReady: true,
       metaReady: false,
+      syncError: null,
     });
     store.set(optimisticForkRegistryAtom, (prev) => markOptimisticForkMetaReady(prev, t1));
     expect(store.get(optimisticForkRegistryAtom).active[t1]).toBeUndefined();
@@ -538,6 +736,7 @@ describe('Optimistic fork preview & Send Gate helpers', () => {
       kind: 'awaiting-ready',
       docReady: false,
       metaReady: true,
+      syncError: null,
     });
     store.set(optimisticForkRegistryAtom, (prev) => markOptimisticForkDocReady(prev, t2));
     expect(await wait2).toBe(true);

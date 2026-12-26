@@ -38,16 +38,19 @@ const LINK_SECRETS_FILE: &str = "e2ee_link_secrets.json";
 const PENDING_JOINS_FILE: &str = "e2ee_pending_joins.json";
 const PENDING_ROLE_CHANGES_FILE: &str = "e2ee_pending_role_changes.json";
 const VAULT_STATE_FILE: &str = "e2ee_vault_state.json";
+const MEMBER_KEY_DELIVERIES_FILE: &str = "e2ee_member_key_deliveries.json";
 
 const LINK_SECRETS_NS: &str = "__lody_account_link_secrets__";
 const PENDING_JOINS_NS: &str = "__lody_account_pending_joins__";
 const PENDING_ROLE_CHANGES_NS: &str = "__lody_account_pending_role_changes__";
 const VAULT_STATE_NS: &str = "__lody_account_recovery_vault__";
+const MEMBER_KEY_DELIVERIES_NS: &str = "__lody_account_member_key_deliveries__";
 
 const LINK_SECRETS_AAD: &[u8] = b"lody-e2ee/custody-state/link-secrets/v1";
 const PENDING_JOINS_AAD: &[u8] = b"lody-e2ee/custody-state/pending-joins/v1";
 const PENDING_ROLE_CHANGES_AAD: &[u8] = b"lody-e2ee/custody-state/pending-role-changes/v1";
 const VAULT_STATE_AAD: &[u8] = b"lody-e2ee/custody-state/recovery-vault/v1";
+const MEMBER_KEY_DELIVERIES_AAD: &[u8] = b"lody-e2ee/custody-state/member-key-deliveries/v1";
 
 static STATE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -60,8 +63,8 @@ pub(super) struct UnsealedWorkspaceCustody {
     pub(super) credential_hex: Zeroizing<String>,
     pub(super) secrets: NodeDeviceSecrets,
     pub(super) checkpoint: Option<([u8; 32], u64)>,
-    container: CustodyContainer,
-    dek: Zeroizing<[u8; 32]>,
+    pub(super) container: CustodyContainer,
+    pub(super) dek: Zeroizing<[u8; 32]>,
 }
 
 impl UnsealedWorkspaceCustody {
@@ -148,6 +151,16 @@ pub(super) async fn unseal_custody_blob(
     loaded: &GroupLocalState,
     open_secrets: bool,
 ) -> PortResult<RawUnsealedCustody> {
+    unseal_custody_blob_with_bridge(&engine.host_bridge, kek_ws, scope, loaded, open_secrets).await
+}
+
+pub(super) async fn unseal_custody_blob_with_bridge(
+    host_bridge: &std::sync::Arc<dyn crate::host_bridge::ClientHostBridge>,
+    kek_ws: &WorkspaceId,
+    scope: &CustodyScope,
+    loaded: &GroupLocalState,
+    open_secrets: bool,
+) -> PortResult<RawUnsealedCustody> {
     let container = CustodyContainer::decode(&loaded.custody_blob)
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
     if container.wiped {
@@ -157,11 +170,14 @@ pub(super) async fn unseal_custody_blob(
         ));
     }
     let aad = custody_kek_aad(scope, &container.device_id).map_err(|e| map_runtime_err(&e))?;
-    let dek = engine
-        .kek_adapter(kek_ws, "lody-host-kek")
-        .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
-        .await
-        .map_err(|e| map_runtime_err(&RuntimeError::Kek(e)))?;
+    let dek = crate::e2ee_adapter::HostBridgeKekAdapter::new(
+        std::sync::Arc::clone(host_bridge),
+        kek_ws.0.clone(),
+        "lody-host-kek",
+    )
+    .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
+    .await
+    .map_err(|e| map_runtime_err(&RuntimeError::Kek(e)))?;
 
     let credential_hex = container
         .encrypted_credential_blob
@@ -268,13 +284,9 @@ impl LoroE2eeRuntimeEngine {
             ));
         }
 
+        let backend = self.control_backend();
         let scope = CustodyScope {
-            server_id: self
-                .control_backend
-                .profile()
-                .server_id
-                .as_str()
-                .to_string(),
+            server_id: backend.profile().server_id.as_str().to_string(),
             group_id,
         };
         let loaded = self
@@ -488,7 +500,7 @@ pub(super) struct PersistedPendingRoleChange {
     pub(super) admit_record_hash_hex: Option<String>,
 }
 
-fn write_atomic_0600(target: &Path, encoded: &[u8]) -> PortResult<()> {
+pub(super) fn write_atomic_0600(target: &Path, encoded: &[u8]) -> PortResult<()> {
     let parent = target.parent().ok_or_else(|| {
         PortError::new(
             PortErrorKind::InvalidInput,
@@ -724,6 +736,45 @@ pub(super) async fn save_pending_joins(
         PENDING_JOINS_FILE,
         PENDING_JOINS_NS,
         PENDING_JOINS_AAD,
+        map,
+    )
+    .await
+}
+
+/// An admission this device approved and still owes (or has sent) the current epoch key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PersistedKeyDelivery {
+    pub(super) account_id: String,
+    pub(super) workspace_id: String,
+    pub(super) request_id: String,
+    pub(super) delivered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) code: Option<String>,
+}
+
+pub(super) async fn load_key_deliveries(
+    engine: &LoroE2eeRuntimeEngine,
+) -> PortResult<BTreeMap<String, PersistedKeyDelivery>> {
+    Ok(load_sealed(
+        engine,
+        MEMBER_KEY_DELIVERIES_FILE,
+        MEMBER_KEY_DELIVERIES_NS,
+        MEMBER_KEY_DELIVERIES_AAD,
+    )
+    .await?
+    .unwrap_or_default())
+}
+
+pub(super) async fn save_key_deliveries(
+    engine: &LoroE2eeRuntimeEngine,
+    map: &BTreeMap<String, PersistedKeyDelivery>,
+) -> PortResult<()> {
+    save_sealed(
+        engine,
+        MEMBER_KEY_DELIVERIES_FILE,
+        MEMBER_KEY_DELIVERIES_NS,
+        MEMBER_KEY_DELIVERIES_AAD,
         map,
     )
     .await

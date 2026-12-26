@@ -26,6 +26,8 @@ import {
 import type {
   E2eeContentToken,
   E2eeContentTokenRequest,
+  E2eeContentStreamGcToken,
+  E2eeContentStreamGcTokenRequest,
   E2eeDeviceAccess,
   E2eeMemberOffer,
   E2eeMemberReplies,
@@ -81,6 +83,12 @@ export class PersonalHostPlatform extends Context.Service<
   {
     readonly scope: ClientCustodyScope;
     readonly protection: 'web-crypto' | 'os-keystore';
+    /** Lazy, installation-specific sealed originals and device-authenticated delivery.
+     * Never acquired by ordinary document or workspace-key operations. */
+    privateKeys?(
+      binding: ClientCustodyBinding,
+      credential: Uint8Array
+    ): import('./private-sessions').PrivateKeyPorts;
     /** Captures the full binding. create is only called by explicit preparation under the custody writer. */
     custody(
       binding: ClientCustodyBinding,
@@ -123,6 +131,12 @@ export class PersonalHostPlatform extends Context.Service<
       credential: Uint8Array,
       request: Omit<E2eeContentTokenRequest, 'workspaceId' | 'credential' | 'cliToken'>
     ): Effect.Effect<E2eeContentToken, unknown>;
+    /** Device-authenticated short-lived stream-GC grant for deleted conversations. Credentials stay inside the session. */
+    contentStreamGcToken?(
+      binding: ClientCustodyBinding,
+      credential: Uint8Array,
+      request: Omit<E2eeContentStreamGcTokenRequest, 'workspaceId' | 'credential' | 'cliToken'>
+    ): Effect.Effect<E2eeContentStreamGcToken, unknown>;
     /** Optional device-authenticated member invitation relay. The session supplies its
      * own credential; product callers never see it. Absence does not advertise team
      * management. Replies are untrusted until the session verifies them. */

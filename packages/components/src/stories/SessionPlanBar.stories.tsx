@@ -51,3 +51,32 @@ export const Expanded: Story = {
     </div>
   ),
 };
+
+const completedPlan: SessionPlanEntry[] = [
+  { status: 'completed', content: 'Verify PR heads and merge order', priority: 'high' },
+  { status: 'completed', content: 'Squash-merge ready PRs into main', priority: 'high' },
+  { status: 'completed', content: 'Verify merged main and CI status', priority: 'medium' },
+];
+
+export const AllCompleted: Story = {
+  args: {
+    entries: completedPlan,
+    defaultOpen: true,
+  },
+  render: (args) => (
+    <div {...stylex.props(storyStyles.planFrame)}>
+      <SessionPlanBar {...args} />
+    </div>
+  ),
+};
+
+export const Empty: Story = {
+  args: {
+    entries: [],
+  },
+  render: (args) => (
+    <div {...stylex.props(storyStyles.planFrame)}>
+      <SessionPlanBar {...args} />
+    </div>
+  ),
+};

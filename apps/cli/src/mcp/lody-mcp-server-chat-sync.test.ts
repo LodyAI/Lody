@@ -58,7 +58,8 @@ vi.mock('@/lib/command-runtime', async (importOriginal) => {
           })),
           syncDocOrThrow: async () => undefined,
           getOrCreateSessionDoc: vi.fn(
-            async () => mocks.sessionDoc() ?? { getMetaState: async () => ({}) }
+            async (sessionId?: SessionId) =>
+              mocks.sessionDoc(sessionId) ?? { getMetaState: async () => ({}) }
           ),
         })
     ),
@@ -523,7 +524,7 @@ describe('turn-scoped reverse chat rejection', () => {
           } as never,
           { id: 'workspace-id', name: 'Workspace', slug: 'workspace', role: 'owner' },
           // An ordinary workspace: recovery keeps its existing, unencrypted path.
-          { isEncryptedWorkspace: () => false } as never,
+          { isEncryptedWorkspace: () => false, repo: { getMeta: () => undefined } } as never,
           'Recovered work',
           {
             workspaceMetaPrewriteSatisfied: true,
@@ -1596,6 +1597,362 @@ describe('scoped completed work batch reader', () => {
       expect(store.inbox.members(batch)).toHaveLength(3);
     } finally {
       await server.close();
+      store.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('trigger Role allowlist enforcement on lody_session_chat', () => {
+  it('enforces allowedRoleIds on single durable, single legacy, and batch chat targets including cleared-role sessions', async () => {
+    const { OrchestrationConnection } = await import('@/orchestration/platform/database');
+    const { BotTriggerService } = await import('@/automations/connectors/service');
+    const { InMemoryConnectorSecretStore } = await import('@/automations/connectors/secret-store');
+    const { initBotConnectorSchema } = await import('@/automations/connectors/schema');
+
+    const root = await mkdtemp(path.join(os.tmpdir(), 'lody-trigger-chat-role-'));
+    const actualStore = await vi.importActual<typeof import('@/orchestration/operation-store')>(
+      '@/orchestration/operation-store'
+    );
+    const store = new actualStore.LodyOperationStore(path.join(root, 'operations.sqlite3'));
+    mocks.accept.mockImplementation(store.accept.bind(store));
+    mocks.findMatchingRetry.mockImplementation(store.findMatchingRetry.bind(store));
+    mocks.snapshot.mockImplementation(store.snapshot.bind(store));
+    mocks.get.mockImplementation(store.get.bind(store));
+    mocks.finish.mockImplementation(store.finish.bind(store));
+    mocks.markItemInputDurable.mockImplementation(store.markItemInputDurable.bind(store));
+    mocks.sendSessionChatResult.mockImplementation(
+      async (
+        _auth,
+        _workspace,
+        _manager,
+        sessionId: string,
+        _prompt: string,
+        _config,
+        _output,
+        _wait,
+        options
+      ) => ({
+        sessionId,
+        workspaceId: 'workspace-id',
+        machineId: 'machine-id',
+        userTurnId: options?.userTurnId ?? 'legacy-turn',
+      })
+    );
+
+    const triggerSessionId = 'bot-trigger-session-id' as SessionId;
+    const allowedTargetId = 'target-allowed-role' as SessionId;
+    const disallowedTargetId = 'target-disallowed-role' as SessionId;
+    const noRoleTargetId = 'target-no-role' as SessionId;
+    const clearedRoleTargetId = 'target-cleared-role' as SessionId;
+
+    const triggerSessionMeta = {
+      id: triggerSessionId,
+      machineId: 'machine-id',
+      userId: requesterSession.userId,
+      cliType: 'builtin' as const,
+      agentType: 'codex',
+      bot: { version: 1, botId: 'bot-1', contextKind: 'trigger' as const },
+    };
+    const allowedTargetMeta = {
+      id: allowedTargetId,
+      machineId: 'machine-id',
+      userId: requesterSession.userId,
+      cliType: 'builtin' as const,
+      agentType: 'codex',
+      agentRoleId: 'role-triage',
+    };
+    const disallowedTargetMeta = {
+      id: disallowedTargetId,
+      machineId: 'machine-id',
+      userId: requesterSession.userId,
+      cliType: 'builtin' as const,
+      agentType: 'codex',
+      agentRoleId: 'role-admin',
+    };
+    const noRoleTargetMeta = {
+      id: noRoleTargetId,
+      machineId: 'machine-id',
+      userId: requesterSession.userId,
+      cliType: 'builtin' as const,
+      agentType: 'codex',
+    };
+    const clearedRoleTargetMeta = {
+      id: clearedRoleTargetId,
+      machineId: 'machine-id',
+      userId: requesterSession.userId,
+      cliType: 'builtin' as const,
+      agentType: 'codex',
+      agentRoleId: 'role-triage',
+    };
+
+    const allMetas = [
+      triggerSessionMeta,
+      allowedTargetMeta,
+      disallowedTargetMeta,
+      noRoleTargetMeta,
+      clearedRoleTargetMeta,
+    ];
+    mocks.getDocMeta.mockImplementation(async (roomId: string) => {
+      const found = allMetas.find(
+        (candidate) => getSessionRoomId(candidate.id as SessionId) === roomId
+      );
+      return found ? { meta: found } : undefined;
+    });
+
+    const makeSessionDocWithRoleHistory = (
+      sessionId: SessionId,
+      roleId: string | null | undefined
+    ) => {
+      const doc = new LoroDoc();
+      const historyWriter = createHistoryWriter(doc);
+      if (roleId !== undefined) {
+        historyWriter.append({
+          id: `turn-${sessionId}`,
+          role: 'user',
+          timestamp: '2026-12-24T00:00:00Z',
+          status: 'handled',
+          finished: true,
+          userId: requesterSession.userId,
+          items: [{ type: 'text', text: 'initial turn' }],
+          inputConfig: { prompt: 'initial turn', agentRoleId: roleId as never },
+        });
+      }
+      const data = createLoroSessionData({ sessionId, doc, writer: historyWriter });
+      return {
+        sessionData: data,
+        getMetaState: async () => allMetas.find((candidate) => candidate.id === sessionId) ?? {},
+      };
+    };
+
+    const makeTriggerSessionDoc = () => {
+      const doc = new LoroDoc();
+      const historyWriter = createHistoryWriter(doc);
+      historyWriter.append({
+        id: 'trigger-wake-turn-1',
+        role: 'user',
+        timestamp: '2026-12-24T00:00:00Z',
+        status: 'handled',
+        finished: true,
+        userId: requesterSession.userId,
+        author: { v: 1, kind: 'human', userId: requesterSession.userId },
+        items: [{ type: 'text', text: 'trigger wake prompt' }],
+        inputConfig: { prompt: 'trigger wake prompt' },
+      });
+      const data = createLoroSessionData({
+        sessionId: triggerSessionId,
+        doc,
+        writer: historyWriter,
+      });
+      return {
+        sessionData: data,
+        getMetaState: async () => triggerSessionMeta,
+      };
+    };
+
+    const docsBySessionId = new Map<SessionId, ReturnType<typeof makeSessionDocWithRoleHistory>>([
+      [triggerSessionId, makeTriggerSessionDoc()],
+      [allowedTargetId, makeSessionDocWithRoleHistory(allowedTargetId, 'role-triage')],
+      [disallowedTargetId, makeSessionDocWithRoleHistory(disallowedTargetId, 'role-admin')],
+      [noRoleTargetId, makeSessionDocWithRoleHistory(noRoleTargetId, undefined)],
+      [clearedRoleTargetId, makeSessionDocWithRoleHistory(clearedRoleTargetId, null)],
+    ]);
+    mocks.sessionDoc.mockImplementation((sessionId?: SessionId) =>
+      sessionId ? docsBySessionId.get(sessionId) : undefined
+    );
+
+    const triggerDbPath = path.join(root, 'bot-triggers.sqlite3');
+    const seedConn = new OrchestrationConnection({ kind: 'disk', path: triggerDbPath });
+    initBotConnectorSchema(seedConn);
+    const seedPolicyJson = JSON.stringify({
+      mode: 'auto_delegate',
+      allowedRoleIds: ['role-triage'],
+      maxChildrenPerRun: 3,
+    });
+    const seedNow = Date.parse('2026-12-24T00:00:00Z');
+    seedConn.raw
+      .prepare(
+        `INSERT INTO bot_triggers (
+          id, bot_id, bot_session_id, owner_user_id, plugin_id, title, enabled, instruction, policy_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        'trg_role_restricted',
+        'bot-1',
+        triggerSessionId,
+        requesterSession.userId,
+        'github',
+        'Role Restricted Trigger',
+        1,
+        'Triage issues',
+        seedPolicyJson,
+        seedNow,
+        seedNow
+      );
+    seedConn.raw
+      .prepare(
+        `INSERT INTO bot_trigger_turns (
+          user_turn_id, bot_session_id, trigger_id, policy_json, dispatched_children, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        'trigger-wake-turn-1',
+        triggerSessionId,
+        'trg_role_restricted',
+        seedPolicyJson,
+        0,
+        seedNow
+      );
+    seedConn.close();
+
+    const manager = {
+      repo: { getDocMeta: mocks.getDocMeta },
+      getOrCreateSessionDoc: async (sessionId: SessionId) =>
+        docsBySessionId.get(sessionId) ?? { getMetaState: async () => ({}) },
+    } as unknown as LoroDocumentManager;
+    const triggerService = new BotTriggerService({
+      location: { kind: 'disk', path: triggerDbPath },
+      secretStore: new InMemoryConnectorSecretStore(),
+      manager,
+      workspaceId: 'workspace-id' as WorkspaceId,
+      machineId: 'machine-id' as MachineId,
+      userId: requesterSession.userId,
+      logger: getLogger('test-trigger-chat-role'),
+    });
+
+    mocks.activeInvocation.mockReturnValue({
+      type: 'session/active-invocation-context' as const,
+      sessionId: triggerSessionId,
+      active: true as const,
+      requesterUserId: requesterSession.userId,
+      sourceTurnId: 'trigger-wake-turn-1',
+      inputConfig: {},
+    });
+
+    const handlers: SessionToolHandlers = new Map();
+    const server = buildSessionToolServer(handlers);
+    const chatHandler = handlers.get('lody_session_chat')!;
+    const decode = (result: Awaited<ReturnType<typeof chatHandler>>) =>
+      JSON.parse((result.content[0] as { text: string }).text) as Record<string, unknown>;
+    const callChat = (input: Record<string, unknown>) =>
+      runWithDaemonWorkspace(
+        {
+          workspaceId: 'workspace-id' as WorkspaceId,
+          machineId: 'machine-id' as MachineId,
+          userId: requesterSession.userId,
+          manager,
+          readInvocation: mocks.activeInvocation,
+          botTriggers: triggerService,
+        },
+        () =>
+          runWithMcpSessionContext(
+            {
+              machineId: 'machine-id',
+              workspaceId: 'workspace-id',
+              sessionId: triggerSessionId,
+            },
+            () => chatHandler(input)
+          )
+      );
+
+    try {
+      // 1. Disallowed Role target rejected on single durable chat without consuming budget
+      const disallowedSingle = decode(
+        await callChat({
+          operationId: 'op-chat-disallowed',
+          sessionId: disallowedTargetId,
+          prompt: 'run admin action',
+        })
+      );
+      expect(disallowedSingle.ok).toBe(false);
+      expect(JSON.stringify(disallowedSingle)).toContain('TRIGGER_ROLE_NOT_ALLOWED');
+      expect(mocks.sendSessionChatResult).not.toHaveBeenCalled();
+
+      // 2. Session without a Role rejected
+      const noRoleSingle = decode(
+        await callChat({
+          operationId: 'op-chat-norole',
+          sessionId: noRoleTargetId,
+          prompt: 'run general action',
+        })
+      );
+      expect(noRoleSingle.ok).toBe(false);
+      expect(JSON.stringify(noRoleSingle)).toContain('TRIGGER_ROLE_NOT_ALLOWED');
+
+      // 3. Session originally created with allowed Role but later cleared (agentRoleId: null) rejected
+      const clearedRoleSingle = decode(
+        await callChat({
+          operationId: 'op-chat-cleared',
+          sessionId: clearedRoleTargetId,
+          prompt: 'run overridden session',
+        })
+      );
+      expect(clearedRoleSingle.ok).toBe(false);
+      expect(JSON.stringify(clearedRoleSingle)).toContain('TRIGGER_ROLE_NOT_ALLOWED');
+
+      // 4. Legacy single chat (wait=true, no operationId) also enforces Role allowlist
+      const disallowedLegacy = decode(
+        await callChat({
+          sessionId: disallowedTargetId,
+          prompt: 'legacy bypass attempt',
+          wait: true,
+        })
+      );
+      expect(disallowedLegacy.ok).toBe(false);
+      expect(JSON.stringify(disallowedLegacy)).toContain('TRIGGER_ROLE_NOT_ALLOWED');
+      expect(mocks.sendSessionChatResult).not.toHaveBeenCalled();
+
+      // 5. Batch chat rejects whole batch when any active target has a disallowed Role
+      const disallowedBatch = decode(
+        await callChat({
+          operationId: 'op-chat-batch-mixed',
+          items: [
+            { sessionId: allowedTargetId, prompt: 'triage item' },
+            { sessionId: disallowedTargetId, prompt: 'admin item' },
+          ],
+        })
+      );
+      expect(disallowedBatch.ok).toBe(false);
+      expect(JSON.stringify(disallowedBatch)).toContain('TRIGGER_ROLE_NOT_ALLOWED');
+      expect(mocks.sendSessionChatResult).not.toHaveBeenCalled();
+
+      // 6. Single durable chat to allowed Role succeeds (budget: 1 / 3)
+      const allowedSingle = decode(
+        await callChat({
+          operationId: 'op-chat-allowed-1',
+          sessionId: allowedTargetId,
+          prompt: 'triage single',
+        })
+      );
+      expect(allowedSingle).toMatchObject({ id: 'op-chat-allowed-1', state: 'active' });
+      expect(mocks.sendSessionChatResult).toHaveBeenCalledTimes(1);
+
+      // 7. Batch chat to allowed Role targets succeeds (budget: 3 / 3)
+      const allowedBatch = decode(
+        await callChat({
+          operationId: 'op-chat-batch-allowed',
+          items: [
+            { sessionId: allowedTargetId, prompt: 'triage batch 1' },
+            { sessionId: allowedTargetId, prompt: 'triage batch 2' },
+          ],
+        })
+      );
+      expect(allowedBatch).toMatchObject({ id: 'op-chat-batch-allowed', state: 'active' });
+      expect(mocks.sendSessionChatResult).toHaveBeenCalledTimes(3);
+
+      // 8. Next chat exceeds maxChildrenPerRun (3 / 3 already used)
+      const overBudget = decode(
+        await callChat({
+          operationId: 'op-chat-over-budget',
+          sessionId: allowedTargetId,
+          prompt: 'fourth dispatch',
+        })
+      );
+      expect(overBudget.ok).toBe(false);
+      expect(JSON.stringify(overBudget)).toContain('TRIGGER_BUDGET_EXCEEDED');
+    } finally {
+      await server.close();
+      await triggerService.dispose();
       store.close();
       await rm(root, { recursive: true, force: true });
     }

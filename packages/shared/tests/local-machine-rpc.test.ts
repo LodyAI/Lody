@@ -196,6 +196,39 @@ it('accepts typed memory operations and rejects caller-provided commands', () =>
   ).toBe(false);
 });
 
+it('accepts machine/memory-repo requests and marks them ownerOnly in E2EE policy', () => {
+  const request = {
+    machineId: 'machine',
+    workspaceId: 'workspace',
+    method: 'machine/memory-repo',
+    params: {
+      action: 'readFile',
+      workspaceId: 'workspace',
+      memoryId: 'release-bot',
+      path: 'MEMORY.md',
+    },
+  };
+  expect(LocalMachineRpcRequestSchema.safeParse(request).success).toBe(true);
+  expect(
+    LocalMachineRpcRequestSchema.safeParse({
+      ...request,
+      params: { ...request.params, extra: true },
+    }).success
+  ).toBe(false);
+  expect(
+    LocalMachineRpcResponseSchema.safeParse({
+      ok: true,
+      result: { type: 'machine/memory-repo', ok: false, errorCode: 'unavailable', error: 'none' },
+    }).success
+  ).toBe(true);
+  expect(e2eeRpcPolicy('machine/memory-repo')).toEqual({
+    lane: 'write',
+    scope: 'machine',
+    remoteControl: true,
+    ownerOnly: true,
+  });
+});
+
 it.each(['ios-simulator', 'android-emulator'] as const)(
   'admits signed %s controls while keeping agent-control local',
   (platform) => {
@@ -229,7 +262,7 @@ it.each(['ios-simulator', 'android-emulator'] as const)(
 describe('Code Collab v3 RPC transport contracts', () => {
   const hostInstance = '0123456789abcdef0123456789abcdef';
 
-  it('keeps context local and classifies signed E2EE list requests by scope', () => {
+  it('keeps context local and classifies signed E2EE reads and saves by scope', () => {
     const requests = [
       {
         machineId: 'machine-local',
@@ -312,11 +345,11 @@ describe('Code Collab v3 RPC transport contracts', () => {
       params: { ...common, op: 'status' as const, saveId: 'c'.repeat(32) },
     };
     expect(LocalMachineRpcRequestSchema.safeParse(saveRequest).success).toBe(true);
-    expect(isE2eeFeatureMethod('code-collab/v3-save')).toBe(false);
-    expect(e2eeRpcPolicy('code-collab/v3-save')).toBeUndefined();
+    expect(isE2eeFeatureMethod('code-collab/v3-save')).toBe(true);
+    expect(e2eeRpcPolicy('code-collab/v3-save')).toEqual({ lane: 'write', scope: 'machine' });
     expect(
       E2eeFeatureInputSchema.safeParse({ requestId: 'c'.repeat(32), request: saveRequest }).success
-    ).toBe(false);
+    ).toBe(true);
     expect(e2eeRpcPolicy('code-collab/v3-read')).toEqual({ lane: 'read', scope: 'machine' });
     expect(e2eeRpcPolicy('code-collab/v3-diff-read')).toEqual({
       lane: 'read',

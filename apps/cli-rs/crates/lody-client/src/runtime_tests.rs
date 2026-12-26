@@ -565,6 +565,7 @@ async fn evict_workspace_cleans_all_subsystems_avoids_e2ee_reentrancy_and_retrie
                             data: RpcResult::Ack {
                                 tx_id: TxId(1),
                                 room_tx_id: TxId(1),
+                                receiving_held: false,
                             },
                         }
                     }
@@ -574,6 +575,7 @@ async fn evict_workspace_cleans_all_subsystems_avoids_e2ee_reentrancy_and_retrie
                     data: RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 },
             };
@@ -1345,6 +1347,7 @@ fn spawn_minimal_session_repo_server(
                     data: RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 },
             };
@@ -1659,4 +1662,1200 @@ async fn open_ensure_load_older_session_custody_routing_warm_and_cold_canonical_
     drop(runtime.stop().await);
     srv.abort();
     drop(std::fs::remove_dir_all(&dir));
+}
+
+/// Regression (PR-3B-1 P1-2): `open_namespace` MUST:
+/// 1. Preserve `WorkspaceRemoteState::Degraded` written concurrently while `register_auth_provider`
+///    is awaiting (never overwrite `Degraded` back to `Attached`).
+/// 2. Converge concurrent `open_namespace` callers onto a single shared `Namespace` handle so
+///    `is_receive_halted()` flips in lockstep with zero split-handle wedging.
+#[tokio::test]
+async fn open_namespace_reuses_handle_and_preserves_degraded_remote_state() {
+    let dir = std::env::temp_dir().join(format!("lody-rt-open-ns-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let (client_io, mut server_io) = duplex(64 * 1024);
+
+    let (reg_entered_tx, reg_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (reg_release_tx, reg_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let mut reg_entered = Some(reg_entered_tx);
+        let mut reg_release = Some(reg_release_rx);
+        loop {
+            let mut len_buf = [0u8; 4];
+            if server_io.read_exact(&mut len_buf).await.is_err() {
+                break;
+            }
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if server_io.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                break;
+            };
+            if matches!(env.request, ClientRequest::RegisterAuthProvider { .. }) {
+                if let Some(tx) = reg_entered.take() {
+                    tx.send(()).expect("notify entered RegisterAuthProvider");
+                }
+                if let Some(rx) = reg_release.take() {
+                    drop(rx.await);
+                }
+            }
+            let reply = ServerMessage::Ok {
+                req_id: env.req_id,
+                data: RpcResult::Ack {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    receiving_held: false,
+                },
+            };
+            let Ok(frame) = encode_length_prefixed(&reply) else {
+                break;
+            };
+            if server_io.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ReentrancyCheckedE2eeEngine::new());
+    let ws = WorkspaceId("ws-open-ns-degraded".to_string());
+    e2ee.modes
+        .write()
+        .insert(ws.clone(), WorkspaceSecurityMode::Plaintext);
+
+    let profile = test_profile();
+    let runtime = Arc::new(LodyClientRuntime::new(
+        repo_client,
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        e2ee,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    ));
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    // 1. Task A runs `open_namespace(&ws)` on a cold workspace (inserting placeholder), then
+    //    pauses inside `register_auth_provider().await`.
+    let rt_a = Arc::clone(&runtime);
+    let ws_a = ws.clone();
+    let task_a = tokio::spawn(async move { rt_a.open_namespace(&ws_a).await });
+    reg_entered_rx
+        .await
+        .expect("open_namespace must reach RegisterAuthProvider");
+
+    // Simulate concurrent `attach_workspace` encountering a transient remote failure and marking
+    // `WorkspaceRemoteState::Degraded` while Task A is awaiting `register_auth_provider`.
+    {
+        let mut guard = runtime.state.lock();
+        if let RuntimePhase::Running { workspaces, .. } = &mut *guard
+            && let Some(entry) = workspaces.get_mut(&ws)
+        {
+            entry.remote = WorkspaceRemoteState::Degraded;
+        }
+    }
+    reg_release_tx
+        .send(())
+        .expect("release RegisterAuthProvider");
+    let ns_a = task_a
+        .await
+        .expect("task_a join")
+        .expect("open_namespace succeeds");
+
+    // `w.remote` MUST remain `Degraded` (NOT overwritten to `Attached`)!
+    {
+        let guard = runtime.state.lock();
+        match &*guard {
+            RuntimePhase::Running { workspaces, .. } => {
+                assert_eq!(
+                    workspaces.get(&ws).map(|w| w.remote),
+                    Some(WorkspaceRemoteState::Degraded),
+                    "inserted_placeholder must never clobber Degraded back to Attached"
+                );
+            }
+            RuntimePhase::Stopped => panic!("runtime unexpectedly stopped"),
+        }
+    }
+
+    // 2. Concurrent `open_namespace` calls converge onto the exact same shared `NamespaceState`.
+    let (ns_b, ns_c) = tokio::join!(runtime.open_namespace(&ws), runtime.open_namespace(&ws));
+    let ns_b = ns_b.expect("ns_b");
+    let ns_c = ns_c.expect("ns_c");
+    ns_b.set_receive_halted(true);
+    assert!(ns_a.is_receive_halted());
+    assert!(ns_c.is_receive_halted());
+    assert!(runtime.is_workspace_receive_halted(&ws));
+    ns_c.set_receive_halted(false);
+    assert!(!ns_a.is_receive_halted());
+    assert!(!ns_b.is_receive_halted());
+    assert!(!runtime.is_workspace_receive_halted(&ws));
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn desktop_e2ee_lifecycle_actions_are_exempt_from_workspace_content_write_pregate() {
+    let desktop_actions = [
+        "desktop_prepare_creation",
+        "desktop_record_created",
+        "desktop_open",
+        "desktop_close",
+        "desktop_status",
+        "desktop_refresh",
+        "desktop_read_identity",
+        "desktop_upgrade_halt",
+        "desktop_ingest_ledger_records",
+        "desktop_ledger_view",
+        "desktop_reset_identity",
+    ];
+    for action in desktop_actions {
+        assert!(
+            is_e2ee_control_or_read_action(action),
+            "desktop E2EE lifecycle action '{action}' must not be blocked by workspace write pre-gate"
+        );
+        let cmd = ClientCommand::E2ee {
+            action: action.to_string(),
+            workspace_id: WorkspaceId("ws-unpinned-fresh".to_string()),
+            payload: serde_json::json!({}),
+        };
+        assert!(
+            !is_read_only_blocked_command(&cmd),
+            "desktop E2EE lifecycle action '{action}' must stay callable in read-only/unpinned state"
+        );
+    }
+    // Mutating workspace content / remote RPC actions MUST stay gated.
+    for gated in [
+        "write_device_note",
+        "rpc_secret_send",
+        "agent_config",
+        "unknown_e2ee_op",
+    ] {
+        assert!(
+            !is_e2ee_control_or_read_action(gated),
+            "mutating/unknown action '{gated}' must stay write-gated"
+        );
+    }
+}
+
+#[tokio::test]
+async fn workspace_status_reports_multiple_attached_workspaces_independently_of_active_workspace() {
+    let dir = std::env::temp_dir().join(format!(
+        "lody-client-multi-ws-status-{}",
+        std::process::id()
+    ));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let (client_io, server_io) = duplex(64 * 1024);
+    let srv = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            let reply = ServerMessage::Ok {
+                req_id: env.req_id,
+                data: RpcResult::Ack {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    receiving_held: false,
+                },
+            };
+            if let Ok(encoded) = encode_length_prefixed(&reply) {
+                drop(writer.write_all(&encoded).await);
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ReentrancyCheckedE2eeEngine::new());
+    let ws_a = WorkspaceId("ws-a".to_string());
+    let ws_b = WorkspaceId("ws-b".to_string());
+    let ws_c = WorkspaceId("ws-c".to_string());
+    for ws in [&ws_a, &ws_b, &ws_c] {
+        e2ee.modes
+            .write()
+            .insert(ws.clone(), WorkspaceSecurityMode::Plaintext);
+    }
+
+    let profile = test_profile();
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        e2ee,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: Some(ws_a.clone()),
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    // Attach ws-b without replacing active_workspace (which remains ws-a).
+    let attach_reply = runtime
+        .execute(ClientCommand::Workspace {
+            action: "attach".to_string(),
+            workspace_id: Some(ws_b.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("attach ws-b");
+    assert!(matches!(attach_reply, ClientReply::Json { .. }));
+    assert_eq!(runtime.active_workspace(), Some(ws_a.clone()));
+    assert_eq!(
+        runtime.attached_workspaces(),
+        vec![ws_a.clone(), ws_b.clone()]
+    );
+
+    // Status for ws-b reports attached=true even though activeWorkspace is ws-a.
+    let status_b = runtime
+        .execute(ClientCommand::Workspace {
+            action: "status".to_string(),
+            workspace_id: Some(ws_b.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("status ws-b");
+    let ClientReply::Json { data: data_b, .. } = status_b else {
+        panic!("expected json reply for ws-b status");
+    };
+    assert_eq!(data_b["workspaceId"], "ws-b");
+    assert_eq!(data_b["attached"], true);
+    assert_eq!(data_b["activeWorkspace"], "ws-a");
+    assert_eq!(data_b["attachedWorkspaces"], json!(["ws-a", "ws-b"]));
+
+    // Unattached ws-c reports attached=false while attachedWorkspaces keeps [ws-a, ws-b].
+    let status_c = runtime
+        .execute(ClientCommand::Workspace {
+            action: "status".to_string(),
+            workspace_id: Some(ws_c.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("status ws-c");
+    let ClientReply::Json { data: data_c, .. } = status_c else {
+        panic!("expected json reply for ws-c status");
+    };
+    assert_eq!(data_c["workspaceId"], "ws-c");
+    assert_eq!(data_c["attached"], false);
+    assert_eq!(data_c["attachedWorkspaces"], json!(["ws-a", "ws-b"]));
+
+    // Detaching ws-a removes ws-a while preserving ws-b as attached.
+    drop(
+        runtime
+            .execute(ClientCommand::Workspace {
+                action: "detach".to_string(),
+                workspace_id: Some(ws_a.clone()),
+                payload: json!({}),
+            })
+            .await
+            .expect("detach ws-a"),
+    );
+    assert!(!runtime.is_workspace_attached(&ws_a));
+    assert!(runtime.is_workspace_attached(&ws_b));
+    assert_eq!(runtime.attached_workspaces(), vec![ws_b]);
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn failed_attach_does_not_report_placeholder_as_attached_and_doc_bridge_enforces_doc_guards()
+{
+    let dir = std::env::temp_dir().join(format!(
+        "lody-client-attach-placeholder-and-doc-guard-{}",
+        std::process::id()
+    ));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let (client_io, server_io) = duplex(64 * 1024);
+    let srv = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            let reply = ServerMessage::Ok {
+                req_id: env.req_id,
+                data: RpcResult::Ack {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    receiving_held: false,
+                },
+            };
+            if let Ok(encoded) = encode_length_prefixed(&reply) {
+                drop(writer.write_all(&encoded).await);
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ReentrancyCheckedE2eeEngine::new());
+    let ws_placeholder = WorkspaceId("ws-placeholder".to_string());
+    let ws_offline = WorkspaceId("ws-offline".to_string());
+    for ws in [&ws_placeholder, &ws_offline] {
+        e2ee.modes
+            .write()
+            .insert(ws.clone(), WorkspaceSecurityMode::Plaintext);
+    }
+
+    let profile = test_profile();
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        e2ee,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        })
+        .await
+        .expect("start offline runtime");
+
+    // Calling open_namespace inserts a namespace placeholder in `workspaces`,
+    // which MUST NOT be reported as attached before `attach_workspace` completes.
+    drop(
+        runtime
+            .open_namespace(&ws_placeholder)
+            .await
+            .expect("open_namespace placeholder"),
+    );
+    assert!(!runtime.is_workspace_attached(&ws_placeholder));
+    assert!(runtime.attached_workspaces().is_empty());
+
+    let status_placeholder = runtime
+        .execute(ClientCommand::Workspace {
+            action: "status".to_string(),
+            workspace_id: Some(ws_placeholder.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("status placeholder");
+    let ClientReply::Json {
+        data: placeholder_data,
+        ..
+    } = status_placeholder
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(placeholder_data["attached"], false);
+    assert_eq!(placeholder_data["attachedWorkspaces"], json!([]));
+
+    // Completing attach_workspace in offline/local-only mode marks the workspace attached.
+    drop(
+        runtime
+            .attach_workspace(&ws_offline, None)
+            .await
+            .expect("attach offline workspace"),
+    );
+    assert!(runtime.is_workspace_attached(&ws_offline));
+    assert_eq!(runtime.attached_workspaces(), vec![ws_offline.clone()]);
+
+    // ExternalDocBridgePort rejects session-scoped and preview-comment docs fail-closed.
+    for forbidden_doc in ["session-abc", "preview-comment-abc"] {
+        let scoped = format!("ws::{}::{forbidden_doc}", ws_offline.0);
+        let open_err = runtime
+            .doc_bridge()
+            .open_doc(&scoped)
+            .await
+            .expect_err("session-scoped open must be forbidden");
+        assert_eq!(open_err.kind, PortErrorKind::Forbidden);
+        let sub_err = runtime
+            .doc_bridge()
+            .subscribe_updates(&scoped)
+            .await
+            .expect_err("session-scoped subscribe must be forbidden");
+        assert_eq!(sub_err.kind, PortErrorKind::Forbidden);
+        let write_err = runtime
+            .doc_bridge()
+            .apply_local_update(&scoped, vec![1, 2, 3])
+            .await
+            .expect_err("session-scoped write must be forbidden");
+        assert_eq!(write_err.kind, PortErrorKind::Forbidden);
+    }
+
+    // ExternalDocBridgePort enforces WorkspaceRolePolicy::ReadOnlyRole on writes.
+    runtime.set_workspace_read_only_for(&ws_offline, true);
+    let ro_err = runtime
+        .doc_bridge()
+        .apply_local_update(&format!("ws::{}::today-2026-12-22", ws_offline.0), vec![1])
+        .await
+        .expect_err("read-only workspace write must be forbidden");
+    assert_eq!(ro_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(ro_err.message, "workspace_read_only");
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn doc_bridge_counts_openers_so_closing_one_window_keeps_doc_open_for_other() {
+    use base64::Engine as _;
+
+    let dir = std::env::temp_dir().join(format!(
+        "lody-client-doc-bridge-openers-{}",
+        std::process::id()
+    ));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let (client_io, server_io) = duplex(64 * 1024);
+    let srv = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        let mut tx = 0u64;
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            tx += 1;
+            let data = match env.request {
+                ClientRequest::LoroExportRaw { .. } => RpcResult::RawBytes {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(1),
+                    bytes_b64: base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3]),
+                },
+                ClientRequest::DocSubscribeUpdates { .. } => RpcResult::Subscribed {
+                    sub_id: tx,
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(0),
+                    snapshot: loro_repo_client::loro_repo_types::WireValue::default(),
+                },
+                _ => RpcResult::Ack {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(1),
+                    receiving_held: false,
+                },
+            };
+            let reply = ServerMessage::Ok {
+                req_id: env.req_id,
+                data,
+            };
+            if let Ok(encoded) = encode_length_prefixed(&reply) {
+                drop(writer.write_all(&encoded).await);
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ReentrancyCheckedE2eeEngine::new());
+    let ws = WorkspaceId("ws-shared-doc".to_string());
+    e2ee.modes
+        .write()
+        .insert(ws.clone(), WorkspaceSecurityMode::Plaintext);
+
+    let profile = test_profile();
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        e2ee,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        })
+        .await
+        .expect("start offline runtime");
+    drop(runtime.attach_workspace(&ws, None).await.expect("attach"));
+
+    let scoped = format!("ws::{}::today-shared", ws.0);
+    // Two connections open and subscribe to the same document.
+    let _snap1 = runtime
+        .doc_bridge()
+        .open_doc(&scoped)
+        .await
+        .expect("opener 1 open");
+    let _rx1 = runtime
+        .doc_bridge()
+        .subscribe_updates(&scoped)
+        .await
+        .expect("opener 1 subscribe");
+
+    let snap2 = runtime
+        .doc_bridge()
+        .open_doc(&scoped)
+        .await
+        .expect("opener 2 open");
+    assert_eq!(snap2, vec![1u8, 2, 3]);
+    let mut rx2 = runtime
+        .doc_bridge()
+        .subscribe_updates(&scoped)
+        .await
+        .expect("opener 2 subscribe");
+
+    // Closing opener 1 must NOT close the document or drop opener 2's receiver.
+    runtime
+        .doc_bridge()
+        .close_doc(&scoped)
+        .await
+        .expect("opener 1 close");
+    assert!(
+        runtime.lody_doc_bridge().last_tx_id(&scoped).is_some(),
+        "doc entry must remain open while second opener holds it"
+    );
+    assert!(
+        matches!(
+            rx2.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
+        "second opener's update receiver must stay open"
+    );
+
+    // Closing opener 2 drops the last reference and closes the document and forwarder.
+    runtime
+        .doc_bridge()
+        .close_doc(&scoped)
+        .await
+        .expect("opener 2 close");
+    assert!(
+        runtime.lody_doc_bridge().last_tx_id(&scoped).is_none(),
+        "doc entry must be removed after last opener closes"
+    );
+    assert!(
+        matches!(
+            rx2.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ),
+        "update receiver must close after last opener closes"
+    );
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn a_local_workspace_opens_unverified_and_never_gets_a_remote() {
+    let dir = std::env::temp_dir().join(format!("lody-rt-local-ws-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let (client_io, mut server_io) = duplex(64 * 1024);
+    let remotes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&remotes);
+    let srv = tokio::spawn(async move {
+        let mut len_buf = [0u8; 4];
+        while server_io.read_exact(&mut len_buf).await.is_ok() {
+            let mut body = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+            if server_io.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let env = decode_json_body::<ClientEnvelope>(&body).expect("decode request");
+            if let ClientRequest::ConfigureRemote { namespace, .. } = &env.request {
+                seen.lock().push(namespace.clone());
+            }
+            let frame = encode_length_prefixed(&ServerMessage::Ok {
+                req_id: env.req_id,
+                data: RpcResult::Ack {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    receiving_held: false,
+                },
+            })
+            .expect("encode reply");
+            if server_io.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut profile = test_profile();
+    profile.discovery.streams_sync_url = Some("https://streams.lody.ai".to_string());
+    let e2ee = Arc::new(crate::e2ee::PlaintextStubE2eeEngine::new());
+    let runtime = Arc::new(LodyClientRuntime::new(
+        RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        ),
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    ));
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    let local = WorkspaceId("lw_notes".to_string());
+    let cloud = WorkspaceId("ws-cloud".to_string());
+    runtime
+        .ensure_workspace_connected(&local, None)
+        .await
+        .expect("no server has to vouch for a local workspace");
+    assert!(runtime.is_workspace_connected(&local));
+    assert!(!runtime.namespace_has_remote(&local));
+
+    runtime
+        .ensure_workspace_connected(&cloud, Some(WorkspaceSecurityMode::Plaintext))
+        .await
+        .expect("connect the cloud workspace");
+    assert!(runtime.namespace_has_remote(&cloud));
+    assert_eq!(*remotes.lock(), vec![cloud.0]);
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn profile_switch_swaps_control_backend_auth_provider_and_e2ee_engine_and_preserves_old_on_error()
+ {
+    use loro_repo_client::AuthTokenProvider as _;
+    use std::sync::atomic::AtomicBool;
+
+    struct ProfiledBackend {
+        profile: ServerProfile,
+        user_id: String,
+        streams_token: String,
+    }
+
+    #[async_trait]
+    impl AuthAndAccessPort for ProfiledBackend {
+        async fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+
+        async fn register_machine(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _machine_id: &lody_ports::MachineId,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(Some(UserId(self.user_id.clone())))
+        }
+    }
+
+    #[async_trait]
+    impl StreamsTokenPort for ProfiledBackend {
+        async fn mint_streams_sync_token(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<StreamsSyncToken> {
+            Ok(StreamsSyncToken {
+                token: self.streams_token.clone(),
+                sync_url: "https://selfhost.example".to_string(),
+                expires_at_epoch_ms: 1_760_000_060_000,
+            })
+        }
+    }
+
+    impl LodyControlBackend for ProfiledBackend {
+        fn profile(&self) -> &ServerProfile {
+            &self.profile
+        }
+        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+            self
+        }
+        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+            self
+        }
+    }
+
+    struct ServerScopedBridge {
+        expected: Mutex<ServerId>,
+    }
+
+    #[async_trait]
+    impl ClientHostBridge for ServerScopedBridge {
+        async fn current_auth_token(&self, server_id: &ServerId) -> PortResult<Option<String>> {
+            Ok(
+                (server_id == &*self.expected.lock())
+                    .then(|| format!("tok-{}", server_id.as_str())),
+            )
+        }
+    }
+
+    struct SwitchFactory {
+        fail_next: AtomicBool,
+        applied_server_ids: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ProfileBackendFactory for SwitchFactory {
+        fn build_for_profile(&self, profile: &ServerProfile) -> PortResult<SwappedProfileBackends> {
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "simulated switch failure",
+                ));
+            }
+            let backend: Arc<dyn LodyControlBackend> = Arc::new(ProfiledBackend {
+                profile: profile.clone(),
+                user_id: format!("user-{}", profile.server_id.as_str()),
+                streams_token: format!("streams-{}", profile.server_id.as_str()),
+            });
+            let sid = profile.server_id.as_str().to_string();
+            let applied = Arc::clone(&self.applied_server_ids);
+            Ok(SwappedProfileBackends {
+                control_backend: backend,
+                cloud_rpc: None,
+                blind_backend_factory: None,
+                on_applied: Some(Box::new(move || {
+                    applied.lock().push(sid);
+                })),
+            })
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!("lody-rt-switch-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&tmp));
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let cloud_profile = test_profile();
+    let selfhost_profile = ServerProfile::from_discovery_json(
+        "https://127.0.0.1:9831",
+        r#"{
+            "schemaVersion": 1,
+            "instanceId": "selfhost-switch",
+            "controlApiUrl": "https://127.0.0.1:9831",
+            "authIssuerUrl": "https://127.0.0.1:9830",
+            "siteOrigin": "https://127.0.0.1:9832"
+        }"#,
+        BackendNetworkPolicy::default(),
+    )
+    .expect("selfhost profile");
+    let failing_profile = ServerProfile::from_discovery_json(
+        "https://127.0.0.1:9999",
+        r#"{
+            "schemaVersion": 1,
+            "instanceId": "failing-switch",
+            "controlApiUrl": "https://127.0.0.1:9999",
+            "authIssuerUrl": "https://127.0.0.1:9998"
+        }"#,
+        BackendNetworkPolicy::default(),
+    )
+    .expect("failing profile");
+
+    let (client_io, _server_io) = duplex(1024);
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let initial_backend: Arc<dyn LodyControlBackend> = Arc::new(ProfiledBackend {
+        profile: cloud_profile.clone(),
+        user_id: "user-lody-cloud".to_string(),
+        streams_token: "streams-lody-cloud".to_string(),
+    });
+    let bridge = Arc::new(ServerScopedBridge {
+        expected: Mutex::new(cloud_profile.server_id.clone()),
+    });
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let store: Arc<dyn loro_e2ee::E2eeStore> = Arc::new(loro_e2ee::MemE2eeStore::new());
+    let e2ee = Arc::new(crate::e2ee_runtime::LoroE2eeRuntimeEngine::new(
+        Arc::clone(&repo_client),
+        Arc::clone(&initial_backend),
+        Arc::clone(&bridge) as Arc<dyn ClientHostBridge>,
+        store,
+        Arc::clone(&clock),
+    ));
+    let applied_ids = Arc::new(Mutex::new(Vec::new()));
+    let factory = Arc::new(SwitchFactory {
+        fail_next: AtomicBool::new(false),
+        applied_server_ids: Arc::clone(&applied_ids),
+    });
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        initial_backend,
+        Arc::clone(&bridge) as Arc<dyn ClientHostBridge>,
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        clock,
+    )
+    .with_profile_backend_factory(Arc::clone(&factory) as Arc<dyn ProfileBackendFactory>);
+
+    // Switch to selfhost profile.
+    *bridge.expected.lock() = selfhost_profile.server_id.clone();
+    runtime
+        .start(ClientStartConfig {
+            server_profile: selfhost_profile.clone(),
+            base_data_dir: tmp.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start switched profile");
+
+    let status = runtime
+        .execute(ClientCommand::Auth {
+            action: "current_token_status".to_string(),
+            payload: json!({}),
+        })
+        .await
+        .expect("auth status");
+    let ClientReply::Json {
+        data: status_data, ..
+    } = status
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(status_data["serverId"], selfhost_profile.server_id.as_str());
+    assert_eq!(status_data["authenticated"], true);
+    assert_eq!(
+        status_data["userId"],
+        format!("user-{}", selfhost_profile.server_id.as_str())
+    );
+
+    let prof = runtime
+        .execute(ClientCommand::Auth {
+            action: "profile".to_string(),
+            payload: json!({}),
+        })
+        .await
+        .expect("auth profile");
+    let ClientReply::Json {
+        data: prof_data, ..
+    } = prof
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(prof_data["serverId"], selfhost_profile.server_id.as_str());
+    assert_eq!(prof_data["serverOrigin"], selfhost_profile.server_origin);
+
+    // Confirm LoroE2eeRuntimeEngine swapped its server_id and pin store binds to selfhost server_id.
+    e2ee.verify_and_pin_mode(
+        &WorkspaceId("ws-pin-selfhost".to_string()),
+        &WorkspaceSecurityMode::Plaintext,
+    )
+    .expect("pin plaintext on selfhost");
+    let pin_file = selfhost_profile
+        .scoped_data_dir(&tmp)
+        .join("workspace_mode_pins.json");
+    let pins_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&pin_file).expect("read pins")).expect("parse pins");
+    assert_eq!(pins_json["server_id"], selfhost_profile.server_id.as_str());
+
+    // Confirm auth_provider now mints from the swapped selfhost control backend.
+    let grant = runtime
+        .auth_provider
+        .fetch_token("ws-pin-selfhost", "origin", None)
+        .await
+        .expect("fetch token on swapped backend");
+    assert_eq!(
+        grant.token.as_str(),
+        format!("streams-{}", selfhost_profile.server_id.as_str())
+    );
+    assert_eq!(
+        applied_ids.lock().as_slice(),
+        [selfhost_profile.server_id.as_str()]
+    );
+
+    // Failed build_for_profile must leave the active selfhost backend untouched.
+    factory.fail_next.store(true, Ordering::SeqCst);
+    let err = runtime
+        .start(ClientStartConfig {
+            server_profile: failing_profile,
+            base_data_dir: tmp.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect_err("failing factory must reject switch");
+    assert_eq!(err.kind, PortErrorKind::InvalidInput);
+    assert_eq!(
+        runtime.control_backend().profile().server_id,
+        selfhost_profile.server_id
+    );
+    assert_eq!(
+        e2ee.control_backend().profile().server_id,
+        selfhost_profile.server_id
+    );
+    assert_eq!(
+        applied_ids.lock().as_slice(),
+        [selfhost_profile.server_id.as_str()]
+    );
+
+    drop(runtime.stop().await);
+    drop(std::fs::remove_dir_all(&tmp));
+}
+
+#[tokio::test]
+async fn resolve_unknown_mode_refuses_stale_pin_commit_after_profile_switch() {
+    use crate::e2ee_endpoints::E2eeConvexEndpoint;
+    use serde_json::Value;
+    use tokio::sync::oneshot;
+
+    struct EmptyHostBridge;
+    #[async_trait]
+    impl ClientHostBridge for EmptyHostBridge {
+        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    struct ProfiledBackend {
+        profile: ServerProfile,
+    }
+
+    #[async_trait]
+    impl AuthAndAccessPort for ProfiledBackend {
+        async fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        async fn register_machine(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _machine_id: &lody_ports::MachineId,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(Some(UserId(format!(
+                "user-{}",
+                self.profile.server_id.as_str()
+            ))))
+        }
+    }
+
+    #[async_trait]
+    impl StreamsTokenPort for ProfiledBackend {
+        async fn mint_streams_sync_token(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<StreamsSyncToken> {
+            Ok(StreamsSyncToken {
+                token: format!("streams-{}", self.profile.server_id.as_str()),
+                sync_url: "https://selfhost.example".to_string(),
+                expires_at_epoch_ms: 1_760_000_060_000,
+            })
+        }
+    }
+
+    impl LodyControlBackend for ProfiledBackend {
+        fn profile(&self) -> &ServerProfile {
+            &self.profile
+        }
+        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+            self
+        }
+        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+            self
+        }
+    }
+
+    struct BlockingDescribeRpc {
+        entered_tx: Mutex<Option<oneshot::Sender<()>>>,
+        release_rx: tokio::sync::Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl crate::e2ee::E2eeCloudRpcPort for BlockingDescribeRpc {
+        async fn call_e2ee_endpoint(&self, endpoint: E2eeConvexEndpoint) -> PortResult<Value> {
+            let E2eeConvexEndpoint::E2eeWorkspacesDescribe { workspace_id } = endpoint else {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "unexpected endpoint",
+                ));
+            };
+            if let Some(tx) = self.entered_tx.lock().take() {
+                assert!(tx.send(()).is_ok());
+            }
+            if let Some(rx) = self.release_rx.lock().await.take() {
+                drop(rx.await);
+            }
+            Ok(json!({
+                "workspaceId": workspace_id,
+                "contentMode": "plaintext"
+            }))
+        }
+    }
+
+    struct SwitchFactory;
+
+    impl ProfileBackendFactory for SwitchFactory {
+        fn build_for_profile(&self, profile: &ServerProfile) -> PortResult<SwappedProfileBackends> {
+            Ok(SwappedProfileBackends {
+                control_backend: Arc::new(ProfiledBackend {
+                    profile: profile.clone(),
+                }),
+                cloud_rpc: None,
+                blind_backend_factory: None,
+                on_applied: None,
+            })
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!("lody-rt-pin-race-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&tmp));
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let profile_a = test_profile();
+    let profile_b = ServerProfile::from_discovery_json(
+        "https://127.0.0.1:9841",
+        r#"{
+            "schemaVersion": 1,
+            "instanceId": "selfhost-pin-race-b",
+            "controlApiUrl": "https://127.0.0.1:9841",
+            "authIssuerUrl": "https://127.0.0.1:9840"
+        }"#,
+        BackendNetworkPolicy::default(),
+    )
+    .expect("profile b");
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let blocking_rpc = Arc::new(BlockingDescribeRpc {
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: tokio::sync::Mutex::new(Some(release_rx)),
+    });
+
+    let (client_io, _server_io) = duplex(1024);
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let backend_a: Arc<dyn LodyControlBackend> = Arc::new(ProfiledBackend {
+        profile: profile_a.clone(),
+    });
+    let bridge = Arc::new(EmptyHostBridge);
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let store: Arc<dyn loro_e2ee::E2eeStore> = Arc::new(loro_e2ee::MemE2eeStore::new());
+    let e2ee = Arc::new(
+        crate::e2ee_runtime::LoroE2eeRuntimeEngine::new(
+            Arc::clone(&repo_client),
+            Arc::clone(&backend_a),
+            Arc::clone(&bridge) as Arc<dyn ClientHostBridge>,
+            store,
+            Arc::clone(&clock),
+        )
+        .with_cloud_rpc(blocking_rpc),
+    );
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        backend_a,
+        bridge,
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        clock,
+    )
+    .with_profile_backend_factory(Arc::new(SwitchFactory));
+
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile_a,
+            base_data_dir: tmp.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start on server A");
+
+    let ws_race = WorkspaceId("ws-race-from-a".to_string());
+    let ws_b = WorkspaceId("ws-legit-on-b".to_string());
+
+    let e2ee_task = Arc::clone(&e2ee);
+    let ws_race_task = ws_race.clone();
+    let describe_handle =
+        tokio::spawn(async move { e2ee_task.resolve_unknown_mode(&ws_race_task).await });
+
+    entered_rx.await.expect("describe blocked on server A");
+
+    // Switch A -> B while server A's describe call is still in flight.
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile_b.clone(),
+            base_data_dir: tmp.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("switch to server B");
+    e2ee.verify_and_pin_mode(&ws_b, &WorkspaceSecurityMode::Plaintext)
+        .expect("pin ws_b on server B");
+
+    assert!(release_tx.send(()).is_ok());
+    let err = describe_handle
+        .await
+        .expect("join describe task")
+        .expect_err("stale describe from server A must be refused on server B");
+    assert_eq!(err.kind, PortErrorKind::Conflict);
+    assert_eq!(e2ee.pinned_mode(&ws_race), None);
+
+    let pin_file_b = profile_b
+        .scoped_data_dir(&tmp)
+        .join("workspace_mode_pins.json");
+    let pins_b: Value = serde_json::from_slice(&std::fs::read(&pin_file_b).expect("read B pins"))
+        .expect("parse B pins");
+    assert_eq!(pins_b["server_id"], profile_b.server_id.as_str());
+    assert!(pins_b["pins"].get(&ws_b.0).is_some());
+    assert!(pins_b["pins"].get(&ws_race.0).is_none());
+
+    drop(runtime.stop().await);
+    drop(std::fs::remove_dir_all(&tmp));
 }

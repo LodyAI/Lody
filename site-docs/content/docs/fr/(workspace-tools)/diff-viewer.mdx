@@ -1,0 +1,87 @@
+---
+title: Visionneuse de diffs et commentaires de ligne
+description: Relisez les diffs par tour et sur l'ensemble de la session en vue Unifiée ou Côte à côte, ajoutez des commentaires de ligne en Markdown, renvoyez les fils dans le chat et synchronisez vos revues avec les PR GitHub et MR GitLab.
+---
+
+# Visionneuse de diffs et commentaires de ligne
+
+Consultez les diffs par tour et sur toute la session, ajoutez des commentaires par ligne et synchronisez les revues avec les PR GitHub et les MR GitLab.
+
+## Diffs par tour
+
+À la fin de chaque tour d'agent qui modifie des fichiers, Lody compare l'état avant/après et affiche un résumé compact des fichiers modifiés et des compteurs de lignes juste sous la réponse de l'assistant.
+
+<ConversationDiffPreview locale="fr" />
+
+Cliquez sur n'importe quel fichier du résumé pour ouvrir son onglet diff directement sur les blocs modifiés. Utilisez les contrôles d'expansion du contexte dans le diff pour afficher les lignes inchangées au-dessus ou en dessous d'un bloc.
+
+## Panneau `Modifications` sur toute la session
+
+Pour inspecter toutes les modifications sur l'ensemble de la session — et pas uniquement le dernier tour — ouvrez la barre latérale droite d'exploration (`Cmd/Ctrl+Alt+B`, ou cliquez sur le bouton de barre latérale en haut à droite) et basculez sur l'onglet **Modifications**.
+
+Basculez entre les vues **Unifiée** et **Côte à côte** dans la barre d'outils de la visionneuse selon que vous préférez des blocs empilés ou une comparaison côte à côte.
+
+<DiffViewerPreview locale="fr" />
+
+## Commentaires de ligne
+
+Les commentaires de ligne permettent d'ancrer un retour de revue exactement sur la ligne modifiée — soit pour une revue entre coéquipiers, soit pour demander à l'agent d'expliquer ou de reprendre un bloc précis.
+
+<Steps>
+<Step>
+
+### 1. Ouvrir une boîte de commentaire
+
+Survolez n'importe quel numéro de ligne commentable dans un diff et cliquez sur le bouton `+` (sur mobile, touchez la ligne).
+
+</Step>
+<Step>
+
+### 2. Rédiger et publier
+
+Saisissez votre retour (Markdown pris en charge) et cliquez sur **Commenter**, ou appuyez sur `Cmd/Ctrl+Entrée`.
+
+</Step>
+<Step>
+
+### 3. Répondre, résoudre ou envoyer au chat
+
+Chaque ligne héberge un fil repliable dans lequel vous pouvez :
+
+- répondre dans le même fil, ou modifier et supprimer vos propres commentaires
+- cliquer sur **Résoudre** une fois le point traité, ou **Rouvrir** si nécessaire
+- cliquer sur **Envoyer au chat** pour insérer le fil (avec le chemin du fichier, le contexte de ligne et la discussion) directement dans le compositeur afin que l'agent puisse corriger ou expliquer le code
+
+</Step>
+</Steps>
+
+### Commentaires `Obsolètes` (`Outdated`)
+
+Si des tours ultérieurs modifient ou décalent les lignes sur lesquelles un commentaire était ancré, Lody marque le fil comme **Obsolète** au lieu de le supprimer silencieusement. Vous pouvez toujours lire le contexte d'origine, vérifier le correctif et résoudre le fil.
+
+## Synchronisation des revues PR GitHub et MR GitLab
+
+- **Pull Requests GitHub :** Sur une session liée à une PR GitHub, activez **Synchroniser avec GitHub** pour publier vos commentaires de ligne Lody comme commentaires de revue de PR GitHub. Les fils de revue GitHub existants se chargent aussi directement dans la visionneuse de diffs de Lody pour vous permettre de les lire et d'y répondre sur place. Consultez [Intégration GitHub](/fr/docs/github).
+- **Merge Requests GitLab :** Les sessions liées à une MR GitLab prennent en charge le même workflow de commentaires de ligne, en gardant les discussions MR synchronisées avec votre diff. Consultez [Intégration GitLab](/fr/docs/gitlab).
+- **Rapports HTML autonomes :** Besoin d'un livrable de revue portable consultable hors ligne sans connexion ? Générez un rapport autonome avec [Lody Review](/fr/docs/lody-review).
+
+## Revue à distance
+
+Lorsque la machine propriétaire de la session est en ligne, les clients bureau, web et mobile chargent les fichiers modifiés et les diffs à la demande. Si un diff est encore en cours de synchronisation ou si la machine hôte est hors ligne, Lody affiche précisément l'état de chargement ou d'indisponibilité au lieu de montrer des données obsolètes.
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/file-list" title="Fichiers et éditeur en direct">
+    Parcourez l'arborescence complète de la session, prévisualisez Markdown/SVG/PDF/Office et éditez en direct.
+  </Card>
+  <Card href="/fr/docs/lody-review" title="Lody Review">
+    Générez des rapports de revue de code HTML autonomes hors ligne à partir de fichiers .review.md.
+  </Card>
+  <Card href="/fr/docs/github" title="Intégration GitHub">
+    Connectez vos dépôts pour les worktrees, la synchronisation de PR et la visibilité CI.
+  </Card>
+  <Card href="/fr/docs/gitlab" title="Intégration GitLab">
+    Utilisez GitLab.com ou un GitLab auto-hébergé avec une revue de MR équivalente.
+  </Card>
+</Cards>

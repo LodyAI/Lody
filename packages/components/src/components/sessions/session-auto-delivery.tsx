@@ -289,20 +289,19 @@ export type AutoDeliveryStartPrState =
 type AutoDeliveryDialogBodyProps = {
   onOpenChange: (open: boolean) => void;
   provider?: GitHostKind;
-  busy?: boolean;
 } & (
   | {
       mode: 'manage';
       initialOptions?: AutoDeliverOptions | null;
       openPullRequests?: readonly AutoDeliveryPullRequestChoice[];
-      onSave: (options: AutoDeliverOptions) => void | Promise<boolean | void>;
-      onTurnOff: () => void | Promise<boolean | void>;
+      onSave: (options: AutoDeliverOptions) => void;
+      onTurnOff: () => void;
     }
   | {
       mode: 'start';
       initialOptions?: AutoDeliverOptions | null;
       prState: AutoDeliveryStartPrState;
-      onStart: (options: AutoDeliverOptions) => void | Promise<boolean | void>;
+      onStart: (options: AutoDeliverOptions) => void;
     }
 );
 
@@ -401,7 +400,7 @@ function getAutoDeliveryDialogCopy(
 }
 
 function AutoDeliveryDialogBody(props: AutoDeliveryDialogBodyProps) {
-  const { onOpenChange, provider = 'github', busy } = props;
+  const { onOpenChange, provider = 'github' } = props;
   const { t } = useTranslation();
   const [options, setOptions] = useState<AutoDeliverOptions>(
     () => props.initialOptions ?? DEFAULT_AUTO_DELIVER_OPTIONS
@@ -409,7 +408,6 @@ function AutoDeliveryDialogBody(props: AutoDeliveryDialogBodyProps) {
   const [selectedPrUrls, setSelectedPrUrls] = useState<string[] | null>(
     () => props.initialOptions?.prUrls ?? null
   );
-  const [submitting, setSubmitting] = useState(false);
 
   const dialogMode: AutoDeliveryDialogMode =
     props.mode === 'manage' ? 'manage' : props.prState.kind;
@@ -420,9 +418,7 @@ function AutoDeliveryDialogBody(props: AutoDeliveryDialogBodyProps) {
         ? props.prState.openPullRequests
         : undefined;
 
-  const disabled = Boolean(busy || submitting);
   const blockedWithoutChanges = dialogMode === 'no-pr-no-changes';
-  const optionsDisabled = disabled || blockedWithoutChanges;
 
   const multiPr = (openPullRequests?.length ?? 0) > 1;
   const validOpenUrls = multiPr ? new Set(openPullRequests!.map((pr) => pr.url)) : null;
@@ -431,8 +427,7 @@ function AutoDeliveryDialogBody(props: AutoDeliveryDialogBodyProps) {
       ? openPullRequests!.map((pr) => pr.url)
       : selectedPrUrls.filter((url) => validOpenUrls!.has(url))
     : undefined;
-  const canSubmit =
-    !disabled && !blockedWithoutChanges && (!multiPr || (activePrUrls?.length ?? 0) > 0);
+  const canSubmit = !blockedWithoutChanges && (!multiPr || (activePrUrls?.length ?? 0) > 0);
 
   const copy = getAutoDeliveryDialogCopy(t, provider, dialogMode);
   const CalloutIcon = copy.callout?.icon;
@@ -447,30 +442,23 @@ function AutoDeliveryDialogBody(props: AutoDeliveryDialogBodyProps) {
     setSelectedPrUrls(next);
   };
 
-  const handleSubmit = async () => {
-    setSubmitting(true);
-    try {
-      const { prUrls: _ignoredPrUrls, ...baseOptions } = options;
-      const payload: AutoDeliverOptions =
-        multiPr && activePrUrls && activePrUrls.length < openPullRequests!.length
-          ? { ...baseOptions, prUrls: activePrUrls }
-          : baseOptions;
-      const ok = await (props.mode === 'manage' ? props.onSave(payload) : props.onStart(payload));
-      if (ok !== false) onOpenChange(false);
-    } finally {
-      setSubmitting(false);
-    }
+  // The choice shows in the conversation at once and a failure reports there, so
+  // the dialog never waits for the machine that owns the setting.
+  const handleSubmit = () => {
+    const { prUrls: _ignoredPrUrls, ...baseOptions } = options;
+    const payload: AutoDeliverOptions =
+      multiPr && activePrUrls && activePrUrls.length < openPullRequests!.length
+        ? { ...baseOptions, prUrls: activePrUrls }
+        : baseOptions;
+    onOpenChange(false);
+    if (props.mode === 'manage') props.onSave(payload);
+    else props.onStart(payload);
   };
 
-  const handleTurnOff = async () => {
+  const handleTurnOff = () => {
     if (props.mode !== 'manage') return;
-    setSubmitting(true);
-    try {
-      const ok = await props.onTurnOff();
-      if (ok !== false) onOpenChange(false);
-    } finally {
-      setSubmitting(false);
-    }
+    onOpenChange(false);
+    props.onTurnOff();
   };
 
   const handleCreatePrOnly = () => {
@@ -530,7 +518,7 @@ function AutoDeliveryDialogBody(props: AutoDeliveryDialogBodyProps) {
               icon={row.icon}
               title={t(row.labelKey, row.label)}
               checked={options[row.key]}
-              disabled={optionsDisabled}
+              disabled={blockedWithoutChanges}
               onCheckedChange={(checked) => setOptions({ ...options, [row.key]: checked })}
               dataAttributes={{ 'data-auto-delivery-option': row.key }}
             />
@@ -539,7 +527,7 @@ function AutoDeliveryDialogBody(props: AutoDeliveryDialogBodyProps) {
                 indented
                 size="mini"
                 value={options.mergeMethod ?? 'auto'}
-                disabled={optionsDisabled}
+                disabled={blockedWithoutChanges}
                 onChange={(mergeMethod) => setOptions({ ...options, mergeMethod })}
               />
             ) : null}
@@ -557,7 +545,7 @@ function AutoDeliveryDialogBody(props: AutoDeliveryDialogBodyProps) {
                     size="mini"
                     shape="pill"
                     pressed={pressed}
-                    disabled={optionsDisabled}
+                    disabled={blockedWithoutChanges}
                     onPressedChange={(next) => togglePr(pr.url, next)}
                   >
                     {pressed ? (
@@ -576,19 +564,19 @@ function AutoDeliveryDialogBody(props: AutoDeliveryDialogBodyProps) {
       <Dialog.Footer>
         <Dialog.Close render={<Button variant="ghost" />}>{copy.closeLabel}</Dialog.Close>
         {props.mode === 'manage' ? (
-          <Button variant="secondary" disabled={disabled} onClick={() => void handleTurnOff()}>
+          <Button variant="secondary" onClick={handleTurnOff}>
             {t('sessions.autoDelivery.turnOff', 'Turn off')}
           </Button>
         ) : props.prState.kind === 'no-pr-has-changes' && props.prState.onCreatePrOnly ? (
           <Button
             variant="secondary"
-            disabled={disabled || Boolean(props.prState.createPrDisabled)}
+            disabled={Boolean(props.prState.createPrDisabled)}
             onClick={handleCreatePrOnly}
           >
             {copy.createOnlyLabel}
           </Button>
         ) : null}
-        <Button disabled={!canSubmit} onClick={() => void handleSubmit()}>
+        <Button disabled={!canSubmit} onClick={handleSubmit}>
           {copy.submitLabel}
         </Button>
       </Dialog.Footer>
@@ -712,7 +700,7 @@ export function SessionAutoDeliveryNote({
   onDismiss,
   onResume,
   onOpenTweaks,
-  busy,
+  starting = false,
 }: {
   status: SessionAutoDelivery;
   /** Stable product clock; when provided, shows last update time in the popover. */
@@ -726,7 +714,8 @@ export function SessionAutoDeliveryNote({
   /** Restores collaboration when delivery paused because the Session was stopped. */
   onResume?: () => void;
   onOpenTweaks?: () => void;
-  busy?: boolean;
+  /** Just turned on: the Host has not published a status yet. */
+  starting?: boolean;
 }) {
   const { t } = useTranslation();
   const baseTitle = t('sessions.autoDelivery.title', 'Auto delivery');
@@ -734,7 +723,9 @@ export function SessionAutoDeliveryNote({
     status.prTotal && status.prTotal > 1
       ? `${baseTitle} (${status.prIndex ?? 1}/${status.prTotal})`
       : baseTitle;
-  const detail = autoDeliveryStatusLabel(status, t);
+  const detail = starting
+    ? t('sessions.autoDelivery.starting', 'Starting…')
+    : autoDeliveryStatusLabel(status, t);
   const merged = status.state === 'merged';
 
   if (status.state === 'stalled' && status.reason === 'stopped' && onResume) {
@@ -745,11 +736,11 @@ export function SessionAutoDeliveryNote({
         dataAttributes={{ 'data-auto-delivery-state': status.state }}
         actions={
           <>
-            <Button type="button" variant="primary" size="mini" disabled={busy} onClick={onResume}>
+            <Button type="button" variant="primary" size="mini" onClick={onResume}>
               {t('sessions.continuation.resume', '恢复会话')}
             </Button>
             {onTurnOff ? (
-              <Button type="button" variant="ghost" size="mini" disabled={busy} onClick={onTurnOff}>
+              <Button type="button" variant="ghost" size="mini" onClick={onTurnOff}>
                 {t('sessions.autoDelivery.turnOff', 'Turn off')}
               </Button>
             ) : null}
@@ -761,13 +752,12 @@ export function SessionAutoDeliveryNote({
 
   const primaryAction = merged
     ? onDismiss
-      ? { label: t('common.dismiss', 'Dismiss'), onClick: onDismiss, disabled: busy }
+      ? { label: t('common.dismiss', 'Dismiss'), onClick: onDismiss }
       : null
     : onTurnOff
       ? {
           label: t('sessions.autoDelivery.turnOff', 'Turn off'),
           onClick: onTurnOff,
-          disabled: busy,
         }
       : null;
 
@@ -788,7 +778,7 @@ export function SessionAutoDeliveryNote({
       compact={compact}
       showDetailInCompact
       inlineAction={primaryAction}
-      dataAttributes={{ 'data-auto-delivery-state': status.state }}
+      dataAttributes={{ 'data-auto-delivery-state': starting ? 'starting' : status.state }}
       role="status"
       popoverBody={
         hasPrUrl || hasUpdatedAt || Boolean(blockReason) || showOptions ? (
@@ -818,7 +808,7 @@ export function SessionAutoDeliveryNote({
               <AutoDeliveryOptionsFields
                 size="mini"
                 value={options}
-                disabled={busy}
+
                 onChange={onOptionsChange}
               />
             ) : null}
@@ -829,13 +819,7 @@ export function SessionAutoDeliveryNote({
         primaryAction || onOpenTweaks ? (
           <>
             {primaryAction ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="mini"
-                disabled={primaryAction.disabled}
-                onClick={primaryAction.onClick}
-              >
+              <Button type="button" variant="ghost" size="mini" onClick={primaryAction.onClick}>
                 {primaryAction.label}
               </Button>
             ) : null}
