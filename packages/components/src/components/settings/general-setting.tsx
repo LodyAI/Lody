@@ -446,7 +446,11 @@ function DesktopGeneralSettings() {
                 value={localFileLinkModifierAction}
                 onValueChange={(value) => {
                   if (value === 'default-app' || value === 'editor' || value === 'built-in') {
-                    setLocalFileLinkModifierAction(value);
+                    try {
+                      setLocalFileLinkModifierAction(value);
+                    } catch {
+                      toast.error(t('harness.defaults.saveFailed', 'Could not save this setting.'));
+                    }
                   }
                 }}
               >

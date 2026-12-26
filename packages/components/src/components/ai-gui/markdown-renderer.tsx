@@ -1728,7 +1728,7 @@ const AgentFileLink = ({
 
   const handleClick = useCallback(
     async (event: React.MouseEvent<HTMLButtonElement>) => {
-      if (readonly === null && onModifierClick?.(href, event)) {
+      if (readonly === null && hasOpenAction && onModifierClick?.(href, event)) {
         event.preventDefault();
         return;
       }
@@ -1744,7 +1744,16 @@ const AgentFileLink = ({
       setDidCopy(true);
       toast.success(t('sessions.fileViewer.pathCopied', 'File path copied'));
     },
-    [writeTextToClipboard, copyPath, href, onFilePathClick, onModifierClick, readonly, t]
+    [
+      writeTextToClipboard,
+      copyPath,
+      hasOpenAction,
+      href,
+      onFilePathClick,
+      onModifierClick,
+      readonly,
+      t,
+    ]
   );
 
   const link = fileCard ? (

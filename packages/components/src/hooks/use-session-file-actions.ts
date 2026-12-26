@@ -35,7 +35,15 @@ import {
   type LocalFileLinkModifierClickEvent,
   type SessionFileErrorActions,
 } from '@/lib/session-file-actions';
-import { isAbsoluteFilePath, resolveLocalWorkspaceFilePath } from '@/lib/session-local-file-path';
+import {
+  isAbsoluteFilePath,
+  isNetworkOrDeviceLocalPath,
+  resolveLocalWorkspaceFilePath,
+} from '@/lib/session-local-file-path';
+import {
+  buildSessionFileRootMounts,
+  toSessionFileRequestPath,
+} from '@/lib/session-file-root-mounts';
 import { resolveDirectMarkdownFileOpenTarget } from '@/lib/session-file-open-target';
 import { getMarkdownAgentFileCopyPath } from '@/lib/markdown-agent-file-link';
 import {
@@ -216,6 +224,10 @@ export function useSessionFileActions({
   );
 
   const workspacePath = useSessionWorkspacePath(session, isLocalMachine ? localHomeDir : null);
+  const rootMounts = useMemo(
+    () => buildSessionFileRootMounts(session?.projectRun),
+    [session?.projectRun]
+  );
 
   const resolveHostPath = useCallback(
     (filePath: string) =>
@@ -226,6 +238,15 @@ export function useSessionFileActions({
         isLocalMachine ? localHomeDir : null
       ),
     [isLocalMachine, localHomeDir, workspacePath]
+  );
+
+  const resolveSafeHostPath = useCallback(
+    (filePath: string): string | null => {
+      if (isNetworkOrDeviceLocalPath(filePath)) return null;
+      const hostPath = resolveHostPath(filePath);
+      return hostPath && !isNetworkOrDeviceLocalPath(hostPath) ? hostPath : null;
+    },
+    [resolveHostPath]
   );
 
   // Keep the Markdown menu's "Open in" target aligned with the session-header
@@ -373,7 +394,7 @@ export function useSessionFileActions({
 
   const runEditorAction = useCallback(
     (launcher: PathLauncherOption, filePath: string) => {
-      const path = resolveHostPath(filePath);
+      const path = resolveSafeHostPath(filePath);
       if (!path) {
         reportLocalActionFailure('editor', filePath, null, 'path_unresolved');
         return;
@@ -393,7 +414,7 @@ export function useSessionFileActions({
         }
       })();
     },
-    [platform, reportLocalActionFailure, resolveHostPath]
+    [platform, reportLocalActionFailure, resolveSafeHostPath]
   );
 
   const launcherCandidates = useMemo(() => {
@@ -426,31 +447,58 @@ export function useSessionFileActions({
 
   // Built-ins need an availability probe. Custom launchers stay reachable so
   // their first explicit use can request native approval before main stores them.
-  const [availableLauncherIds, setAvailableLauncherIds] = useState<ReadonlySet<string>>(
-    () => (launcherProbes ? peekAvailablePathLaunchers(launcherProbes) : undefined) ?? new Set()
-  );
+  const [probeState, setProbeState] = useState<{
+    readonly status: 'idle' | 'pending' | 'ready' | 'failed';
+    readonly availableIds: ReadonlySet<string>;
+  }>(() => {
+    if (!launcherProbes) return { status: 'idle', availableIds: new Set() };
+    const cached = peekAvailablePathLaunchers(launcherProbes);
+    return cached
+      ? { status: 'ready', availableIds: cached }
+      : { status: 'pending', availableIds: new Set() };
+  });
   useEffect(() => {
     if (!launcherProbes) {
-      setAvailableLauncherIds((prev) => (prev.size === 0 ? prev : new Set()));
+      setProbeState((prev) =>
+        prev.status === 'idle' && prev.availableIds.size === 0
+          ? prev
+          : { status: 'idle', availableIds: new Set() }
+      );
       return undefined;
     }
     const cached = peekAvailablePathLaunchers(launcherProbes);
     if (cached) {
-      setAvailableLauncherIds((prev) => (prev === cached ? prev : cached));
+      setProbeState((prev) =>
+        prev.status === 'ready' && prev.availableIds === cached
+          ? prev
+          : { status: 'ready', availableIds: cached }
+      );
       return undefined;
     }
     const services = getIpcServices();
-    if (!services) return undefined;
+    if (!services) {
+      setProbeState((prev) =>
+        prev.status === 'failed' && prev.availableIds.size === 0
+          ? prev
+          : { status: 'failed', availableIds: new Set() }
+      );
+      return undefined;
+    }
     let cancelled = false;
+    setProbeState((prev) =>
+      prev.status === 'pending' && prev.availableIds.size === 0
+        ? prev
+        : { status: 'pending', availableIds: new Set() }
+    );
     void probePathLaunchersCached(
       (payload) => services.app.probePathLaunchers(payload),
       launcherProbes
     ).then(
       (availableIds) => {
-        if (!cancelled) setAvailableLauncherIds(availableIds);
+        if (!cancelled) setProbeState({ status: 'ready', availableIds });
       },
       () => {
-        if (!cancelled) setAvailableLauncherIds((prev) => (prev.size === 0 ? prev : new Set()));
+        if (!cancelled) setProbeState({ status: 'failed', availableIds: new Set() });
       }
     );
     return () => {
@@ -462,7 +510,7 @@ export function useSessionFileActions({
     if (!launcherCandidates) return null;
     const options = launcherCandidates.filter(
       (launcher) =>
-        launcher.kind === 'custom' || availableLauncherIds.has(getPathLauncherId(launcher))
+        launcher.kind === 'custom' || probeState.availableIds.has(getPathLauncherId(launcher))
     );
     if (options.length === 0) return null;
     const selected = resolveSelectedPathLauncher(
@@ -475,7 +523,7 @@ export function useSessionFileActions({
         (option) => getPathLauncherId(option) !== getPathLauncherId(selected)
       ),
     };
-  }, [availableLauncherIds, launcherCandidates, pathLauncherPreference.selectedLauncherId]);
+  }, [launcherCandidates, pathLauncherPreference.selectedLauncherId, probeState.availableIds]);
 
   // ONE decision for both halves, and `hasHostPath` is the real thing: an
   // Electron renderer on the owning machine still cannot reach a shell until
@@ -534,6 +582,9 @@ export function useSessionFileActions({
         }),
       openInDefaultApp: (filePath) =>
         runLocalAction('open', filePath, async (services, path) => {
+          if (isNetworkOrDeviceLocalPath(filePath) || isNetworkOrDeviceLocalPath(path)) {
+            return 'unsupported_file_type';
+          }
           const result = await services.app.openLocalPath(path);
           return result.opened ? null : result;
         }),
@@ -714,7 +765,7 @@ export function useSessionFileActions({
       // The exact same local-host gate protects every path handed to Electron.
       // A remote agent's href can still be copied, but must never reach this
       // viewer's shell or advertise actions that will fail.
-      if (!filePath || !localHost || !resolveHostPath(filePath)) return items;
+      if (!filePath || !localHost || !resolveSafeHostPath(filePath)) return items;
 
       items.push({
         kind: 'action',
@@ -777,7 +828,7 @@ export function useSessionFileActions({
       writePathToClipboard,
       availableEditorLaunchers,
       localHost,
-      resolveHostPath,
+      resolveSafeHostPath,
       runEditorAction,
       t,
       trackFileAction,
@@ -796,11 +847,24 @@ export function useSessionFileActions({
       }
       if (localFileLinkModifierAction === 'built-in') return false;
       const filePath = resolveDirectMarkdownFileOpenTarget(href)?.filePath;
-      // The exact same local-host gate protects every path handed to Electron.
-      if (!filePath || !localHost || !resolveHostPath(filePath)) return false;
+      if (!filePath || !localHost) return false;
+      // Multi-repo additional/link member display paths resolve against a separate
+      // machine root rather than the main workspace root; keep them in preview.
+      if (
+        !isAbsoluteFilePath(filePath) &&
+        !/^~(?:[\\/]|$)/u.test(filePath.trim()) &&
+        toSessionFileRequestPath(filePath, rootMounts).rootId !== undefined
+      ) {
+        return false;
+      }
+      // The exact same local-host and non-network/device gate protects Electron IPC.
+      if (!resolveSafeHostPath(filePath)) return false;
 
       if (localFileLinkModifierAction === 'editor') {
-        const editorLauncher = availableEditorLaunchers?.selected ?? selectedEditorLauncher;
+        const editorLauncher =
+          probeState.status === 'ready'
+            ? (availableEditorLaunchers?.selected ?? null)
+            : selectedEditorLauncher;
         if (!editorLauncher) return false;
         trackFileAction('open_in_editor', 'md_link_modifier_click', filePath);
         runEditorAction(editorLauncher, filePath);
@@ -817,7 +881,9 @@ export function useSessionFileActions({
       localFileLinkModifierAction,
       localHost,
       platform,
-      resolveHostPath,
+      probeState.status,
+      resolveSafeHostPath,
+      rootMounts,
       runEditorAction,
       selectedEditorLauncher,
       trackFileAction,

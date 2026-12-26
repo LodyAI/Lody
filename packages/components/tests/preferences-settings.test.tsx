@@ -23,6 +23,7 @@ import {
 import { ForceDesktopLayoutProvider, ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import { initI18n } from '../src/i18n';
 import { setElectronIpcBridgeOverride } from '../src/lib/electron-ipc-client';
+import { toast } from '../src/lib/toast';
 import { settingContainerClass } from '../src/components/settings';
 import { PlatformContext } from '@lody/platform/react';
 import { LOCAL_PLATFORM_CAPABILITIES, type CloudApi, type PlatformProvider } from '@lody/platform';
@@ -417,6 +418,23 @@ describe('Preferences page', () => {
     expect(trigger.textContent).toContain('Built-in preview');
     expect(macStore.get(localFileLinkModifierActionAtom)).toBe('built-in');
     expect(window.localStorage.getItem('lody-local-file-link-modifier-action')).toBe('"built-in"');
+
+    // Storage QuotaExceededError rolls back to the previous persisted selection and reports a toast.
+    const toastErrorSpy = vi.spyOn(toast, 'error').mockImplementation(() => '' as never);
+    const setItemSpy = vi
+      .spyOn(Object.getPrototypeOf(window.localStorage), 'setItem')
+      .mockImplementation(() => {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      });
+    try {
+      await chooseOption('Selected editor');
+      expect(trigger.textContent).toContain('Built-in preview');
+      expect(macStore.get(localFileLinkModifierActionAtom)).toBe('built-in');
+      expect(toastErrorSpy).toHaveBeenCalledWith('Could not save this setting.');
+    } finally {
+      setItemSpy.mockRestore();
+      toastErrorSpy.mockRestore();
+    }
 
     // Windows Electron shows Ctrl+Click label and restores the persisted preference.
     await act(async () => root?.unmount());

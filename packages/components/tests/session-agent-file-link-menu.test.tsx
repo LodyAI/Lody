@@ -1,14 +1,15 @@
 // @vitest-environment jsdom
 import { CodeCollabSessionFileProvider } from '../src/lib/code-collab-session-file-provider';
 
-import { act, createElement } from 'react';
+import { act, createElement, useContext } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { atom, createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 let localMachineId: string | null = 'machine-local';
+let localHomeDir: string | null = '/Users/dev';
 vi.mock('../src/atoms/local-probe', () => ({
-  localHomeDirAtom: atom('/Users/dev'),
+  localHomeDirAtom: atom(() => localHomeDir),
   localMachineIdAtom: atom(() => localMachineId),
 }));
 vi.mock('../src/hooks/use-machine-flock-rows', () => ({
@@ -67,7 +68,14 @@ import { createFakeSessionFileProvider } from '../src/lib/session-file-provider'
 import { toast } from '../src/lib/toast';
 import type { SessionMeta } from '@lody/shared';
 import { localFileLinkModifierActionAtom } from '../src/atoms/settings';
-import { MarkdownRenderer } from '../src/components/ai-gui/markdown-renderer';
+import {
+  AgentFileLinkModifierClickContext,
+  MarkdownRenderer,
+} from '../src/components/ai-gui/markdown-renderer';
+import {
+  DEFAULT_PATH_LAUNCHER_PREFERENCE,
+  writeStoredPathLauncherPreference,
+} from '../src/lib/session-path-launchers';
 import { SessionAgentFileLinkMenuProvider } from '../src/components/sessions/session-agent-file-link-menu';
 import { initI18n } from '../src/i18n';
 
@@ -97,6 +105,7 @@ describe('SessionAgentFileLinkMenuProvider', () => {
   beforeEach(async () => {
     await initI18n('en');
     localMachineId = ROOT_SESSION.machineId;
+    localHomeDir = '/Users/dev';
     revealLocalPath.mockClear();
     openLocalPath.mockClear();
     launchLocalPath.mockClear();
@@ -121,6 +130,7 @@ describe('SessionAgentFileLinkMenuProvider', () => {
     document.querySelectorAll('[role="menu"]').forEach((node) => node.remove());
     delete (window as { __LODY_ELECTRON__?: boolean }).__LODY_ELECTRON__;
     delete (window as { __LODY_PLATFORM__?: { os: string } }).__LODY_PLATFORM__;
+    writeStoredPathLauncherPreference(DEFAULT_PATH_LAUNCHER_PREFERENCE);
     window.localStorage.clear();
   });
 
@@ -317,63 +327,58 @@ describe('SessionAgentFileLinkMenuProvider', () => {
     expect(container?.querySelector('code')?.textContent).toBe('src/a.ts');
   });
 
+  const renderWithStore = async (
+    session: SessionMeta,
+    text: string,
+    options: {
+      store?: ReturnType<typeof createStore>;
+      onAgentFileLinkClick?: (href: string) => void;
+    } = {}
+  ) => {
+    await act(async () => {
+      root?.render(
+        <Provider store={options.store}>
+          <SessionAgentFileLinkMenuProvider session={session}>
+            <MarkdownRenderer text={text} onAgentFileLinkClick={options.onAgentFileLinkClick} />
+          </SessionAgentFileLinkMenuProvider>
+        </Provider>
+      );
+      await Promise.resolve();
+    });
+  };
+
+  const clickLink = async (selector: string, init: MouseEventInit = {}) => {
+    const link = container?.querySelector<HTMLButtonElement>(selector);
+    if (!link) throw new Error(`Link not found: ${selector}`);
+    await act(async () => {
+      link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init }));
+      await Promise.resolve();
+    });
+  };
+
   it('keeps plain left-click in preview while Cmd+Click opens local file:/// links on macOS Electron', async () => {
     const store = createStore();
     const onAgentFileLinkClick = vi.fn();
     const href = 'file:///Users/dev/project/report.pdf';
-    await act(async () => {
-      root?.render(
-        createElement(
-          Provider,
-          { store },
-          createElement(
-            SessionAgentFileLinkMenuProvider,
-            { session: ROOT_SESSION },
-            createElement(MarkdownRenderer, {
-              text: `[report.pdf](${href})`,
-              onAgentFileLinkClick,
-            })
-          )
-        )
-      );
-      await Promise.resolve();
-    });
+    await renderWithStore(ROOT_SESSION, `[report.pdf](${href})`, { store, onAgentFileLinkClick });
 
-    const link = container?.querySelector<HTMLButtonElement>(`button[title="${href}"]`);
-    if (!link) throw new Error('file:/// link did not render');
-
-    // Plain left-click keeps opening Lody's built-in preview.
-    await act(async () => {
-      link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-      await Promise.resolve();
-    });
+    await clickLink(`button[title="${href}"]`);
     expect(onAgentFileLinkClick).toHaveBeenCalledTimes(1);
     expect(onAgentFileLinkClick).toHaveBeenLastCalledWith(href);
     expect(openLocalPath).not.toHaveBeenCalled();
-    expect(launchLocalPath).not.toHaveBeenCalled();
 
-    // Cmd+Click opens in system default app by default without opening preview.
-    await act(async () => {
-      link.dispatchEvent(
-        new MouseEvent('click', { bubbles: true, cancelable: true, metaKey: true })
-      );
-      await Promise.resolve();
-    });
+    await clickLink(`button[title="${href}"]`, { metaKey: true });
     expect(openLocalPath).toHaveBeenCalledTimes(1);
     expect(openLocalPath).toHaveBeenLastCalledWith('/Users/dev/project/report.pdf');
     expect(onAgentFileLinkClick).toHaveBeenCalledTimes(1);
 
-    // Ctrl+Click and extra-modifier combos on macOS do not trigger external open.
     for (const init of [
       { ctrlKey: true },
       { metaKey: true, shiftKey: true },
       { metaKey: true, altKey: true },
       { metaKey: true, ctrlKey: true },
     ]) {
-      await act(async () => {
-        link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init }));
-        await Promise.resolve();
-      });
+      await clickLink(`button[title="${href}"]`, init);
     }
     expect(openLocalPath).toHaveBeenCalledTimes(1);
     expect(launchLocalPath).not.toHaveBeenCalled();
@@ -386,158 +391,193 @@ describe('SessionAgentFileLinkMenuProvider', () => {
       href: 'file:///C:/Users/dev/report.pdf',
       expectedPath: 'C:/Users/dev/report.pdf',
     },
-    {
-      os: 'linux',
-      href: 'file:///home/dev/report.pdf',
-      expectedPath: '/home/dev/report.pdf',
-    },
+    { os: 'linux', href: 'file:///home/dev/report.pdf', expectedPath: '/home/dev/report.pdf' },
   ])(
     'uses Ctrl+Click on $os Electron and honors default-app, editor, and built-in preferences',
     async ({ os, href, expectedPath }) => {
       (window as { __LODY_PLATFORM__?: { os: string } }).__LODY_PLATFORM__ = { os };
       const store = createStore();
       const onAgentFileLinkClick = vi.fn();
-      await act(async () => {
-        root?.render(
-          createElement(
-            Provider,
-            { store },
-            createElement(
-              SessionAgentFileLinkMenuProvider,
-              { session: ROOT_SESSION },
-              createElement(MarkdownRenderer, {
-                text: `[report.pdf](${href})`,
-                onAgentFileLinkClick,
-              })
-            )
-          )
-        );
-        await Promise.resolve();
-      });
+      await renderWithStore(ROOT_SESSION, `[report.pdf](${href})`, { store, onAgentFileLinkClick });
 
-      const link = container?.querySelector<HTMLButtonElement>(`button[title="${href}"]`);
-      if (!link) throw new Error('file:/// link did not render');
-
-      await act(async () => {
-        link.dispatchEvent(
-          new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true })
-        );
-        await Promise.resolve();
-      });
+      await clickLink(`button[title="${href}"]`, { ctrlKey: true });
       expect(openLocalPath).toHaveBeenCalledTimes(1);
       expect(openLocalPath).toHaveBeenLastCalledWith(expectedPath);
       expect(onAgentFileLinkClick).not.toHaveBeenCalled();
 
-      // Meta+Click and Shift/Alt combos do not trigger external open on Windows/Linux.
       for (const init of [
         { metaKey: true },
         { ctrlKey: true, shiftKey: true },
         { ctrlKey: true, altKey: true },
       ]) {
-        await act(async () => {
-          link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init }));
-          await Promise.resolve();
-        });
+        await clickLink(`button[title="${href}"]`, init);
       }
       expect(openLocalPath).toHaveBeenCalledTimes(1);
-      expect(launchLocalPath).not.toHaveBeenCalled();
       expect(onAgentFileLinkClick).toHaveBeenCalledTimes(3);
 
-      // Selected editor preference invokes path launcher instead of default app or preview.
-      await act(async () => {
-        store.set(localFileLinkModifierActionAtom, 'editor');
-      });
-      await act(async () => {
-        link.dispatchEvent(
-          new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true })
-        );
-        await Promise.resolve();
-      });
+      await act(async () => store.set(localFileLinkModifierActionAtom, 'editor'));
+      await clickLink(`button[title="${href}"]`, { ctrlKey: true });
       expect(launchLocalPath).toHaveBeenCalledTimes(1);
       expect(launchLocalPath).toHaveBeenLastCalledWith(
         expect.objectContaining({ targetPath: expectedPath })
       );
-      expect(openLocalPath).toHaveBeenCalledTimes(1);
       expect(onAgentFileLinkClick).toHaveBeenCalledTimes(3);
 
-      // Built-in preview preference disables external open on Ctrl+Click.
-      await act(async () => {
-        store.set(localFileLinkModifierActionAtom, 'built-in');
-      });
-      await act(async () => {
-        link.dispatchEvent(
-          new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true })
-        );
-        await Promise.resolve();
-      });
+      await act(async () => store.set(localFileLinkModifierActionAtom, 'built-in'));
+      await clickLink(`button[title="${href}"]`, { ctrlKey: true });
       expect(openLocalPath).toHaveBeenCalledTimes(1);
       expect(launchLocalPath).toHaveBeenCalledTimes(1);
       expect(onAgentFileLinkClick).toHaveBeenCalledTimes(4);
     }
   );
 
-  it('never opens externally on modifier-click for remote sessions or non-Electron hosts', async () => {
+  it('blocks remote sessions, non-Electron hosts, copy-only links, UNC/device paths, and additional multi-repo mounts', async () => {
     const href = 'file:///Users/dev/project/report.pdf';
-    const onRemoteClick = vi.fn();
-    await act(async () => {
-      root?.render(
-        createElement(
-          Provider,
-          null,
-          createElement(
-            SessionAgentFileLinkMenuProvider,
-            { session: SIDE_SESSION },
-            createElement(MarkdownRenderer, {
-              text: `[report.pdf](${href})`,
-              onAgentFileLinkClick: onRemoteClick,
-            })
-          )
-        )
-      );
-      await Promise.resolve();
+    const onRemote = vi.fn();
+    await renderWithStore(SIDE_SESSION, `[report.pdf](${href})`, {
+      onAgentFileLinkClick: onRemote,
     });
-    const remoteLink = container?.querySelector<HTMLButtonElement>(`button[title="${href}"]`);
-    if (!remoteLink) throw new Error('Remote link did not render');
-    await act(async () => {
-      remoteLink.dispatchEvent(
-        new MouseEvent('click', { bubbles: true, cancelable: true, metaKey: true })
-      );
-      await Promise.resolve();
-    });
-    expect(onRemoteClick).toHaveBeenCalledWith(href);
-    expect(openLocalPath).not.toHaveBeenCalled();
-    expect(launchLocalPath).not.toHaveBeenCalled();
+    await clickLink(`button[title="${href}"]`, { metaKey: true });
+    expect(onRemote).toHaveBeenCalledWith(href);
 
-    // Non-Electron (Web/mobile) host never opens externally even for matching machineId.
+    // Copy-only links (no onAgentFileLinkClick) copy path instead of launching external apps.
+    await renderWithStore(ROOT_SESSION, `[report.pdf](${href})`);
+    await clickLink(`button[title="${href}"]`, { metaKey: true });
+    expect(writeTextToClipboard).toHaveBeenLastCalledWith('/Users/dev/project/report.pdf');
+
+    // Encoded/raw UNC network and Windows device paths never reach Electron IPC.
+    (window as { __LODY_PLATFORM__?: { os: string } }).__LODY_PLATFORM__ = { os: 'win32' };
+    const store = createStore();
+    for (const [mdHref, expected] of [
+      [
+        'file:///%5C%5Cattacker.example%5Cshare%5Creport.pdf',
+        'file:///%5C%5Cattacker.example%5Cshare%5Creport.pdf',
+      ],
+      [
+        'file:///%2F%2Fattacker.example%2Fshare%2Freport.pdf',
+        'file:///%2F%2Fattacker.example%2Fshare%2Freport.pdf',
+      ],
+      [
+        'file:///%5C%5C%3F%5CC:/Users/dev/report.pdf',
+        'file:///%5C%5C%3F%5CC:/Users/dev/report.pdf',
+      ],
+      [
+        '\\\\\\\\attacker.example\\\\share\\\\report.pdf',
+        '%5C%5Cattacker.example%5Cshare%5Creport.pdf',
+      ],
+    ] as const) {
+      const onPreview = vi.fn();
+      await renderWithStore(ROOT_SESSION, `[x](${mdHref})`, {
+        store,
+        onAgentFileLinkClick: onPreview,
+      });
+      await clickLink('button[title]', { ctrlKey: true });
+      expect(onPreview).toHaveBeenCalledWith(expected);
+    }
+
+    // Multi-repo additional member display path stays on built-in preview instead of wrong main-root path.
+    const multiRepoSession = {
+      ...ROOT_SESSION,
+      id: 'root-multi-repo',
+      projectRun: {
+        id: 'run-1',
+        name: 'Shop',
+        root: 'project-shop-run-1',
+        members: {
+          docs: {
+            o: 1,
+            access: 'additional',
+            src: { kind: 'local', machineId: ROOT_SESSION.machineId, localProjectId: 'docs' },
+            placement: { kind: 'root', dir: 'docs' },
+            path: 'docs',
+            base: 'HEAD',
+          },
+        },
+      },
+    } as unknown as SessionMeta;
+    fileSources.set(multiRepoSession.id, {
+      provider: createFakeSessionFileProvider({ files: [file('docs/guide/intro.md')] }),
+      status: 'ready',
+    });
+    const onMultiRepo = vi.fn();
+    await renderWithStore(multiRepoSession, '[intro](docs/guide/intro.md)', {
+      store,
+      onAgentFileLinkClick: onMultiRepo,
+    });
+    await clickLink('button[title="docs/guide/intro.md"]', { ctrlKey: true });
+    expect(onMultiRepo).toHaveBeenCalledWith('docs/guide/intro.md');
+
+    // Non-Electron (Web/mobile) host never opens externally even on matching machineId.
     (window as { __LODY_ELECTRON__?: boolean }).__LODY_ELECTRON__ = false;
-    const onWebClick = vi.fn();
-    await act(async () => {
-      root?.render(
-        createElement(
-          Provider,
-          null,
-          createElement(
-            SessionAgentFileLinkMenuProvider,
-            { session: ROOT_SESSION },
-            createElement(MarkdownRenderer, {
-              text: `[report.pdf](${href})`,
-              onAgentFileLinkClick: onWebClick,
-            })
-          )
-        )
-      );
-      await Promise.resolve();
-    });
-    const webLink = container?.querySelector<HTMLButtonElement>(`button[title="${href}"]`);
-    if (!webLink) throw new Error('Web link did not render');
-    await act(async () => {
-      webLink.dispatchEvent(
-        new MouseEvent('click', { bubbles: true, cancelable: true, metaKey: true })
-      );
-      await Promise.resolve();
-    });
-    expect(onWebClick).toHaveBeenCalledWith(href);
+    const onWeb = vi.fn();
+    await renderWithStore(ROOT_SESSION, `[report.pdf](${href})`, { onAgentFileLinkClick: onWeb });
+    await clickLink(`button[title="${href}"]`, { ctrlKey: true });
+    expect(onWeb).toHaveBeenCalledWith(href);
+
     expect(openLocalPath).not.toHaveBeenCalled();
     expect(launchLocalPath).not.toHaveBeenCalled();
+  });
+
+  it('handles empty/pending editor probes without launching uninstalled or unrelated custom launchers and keeps context identity stable', async () => {
+    const store = createStore();
+    store.set(localFileLinkModifierActionAtom, 'editor');
+    const href = 'file:///C:/Users/dev/report.pdf';
+
+    // (a) Completed empty probe falls back cleanly to built-in preview (0 launchLocalPath calls).
+    localHomeDir = 'C:/Users/dev';
+    (window as { __LODY_PLATFORM__?: { os: string } }).__LODY_PLATFORM__ = { os: 'win32' };
+    probePathLaunchers.mockResolvedValueOnce({ availableIds: [] });
+    const onFallback = vi.fn();
+    await renderWithStore(ROOT_SESSION, `[report.pdf](${href})`, {
+      store,
+      onAgentFileLinkClick: onFallback,
+    });
+    await clickLink(`button[title="${href}"]`, { ctrlKey: true });
+    expect(launchLocalPath).not.toHaveBeenCalled();
+    expect(onFallback).toHaveBeenCalledWith(href);
+
+    // (b) Pending probe with an unselected custom launcher never promotes the unrelated custom launcher.
+    writeStoredPathLauncherPreference({
+      selectedLauncherId: 'vscode',
+      customLaunchers: [{ id: 'phpstorm', label: 'PhpStorm', commandTemplate: 'phpstorm {path}' }],
+    });
+    probePathLaunchers.mockImplementationOnce(() => new Promise(() => {}));
+    const onPending = vi.fn();
+    await renderWithStore(ROOT_SESSION, `[report.pdf](${href})`, {
+      store,
+      onAgentFileLinkClick: onPending,
+    });
+    await clickLink(`button[title="${href}"]`, { ctrlKey: true });
+    expect(launchLocalPath).toHaveBeenCalledTimes(1);
+    expect(launchLocalPath).toHaveBeenLastCalledWith(
+      expect.objectContaining({ launcherId: 'vscode', targetPath: 'C:/Users/dev/report.pdf' })
+    );
+
+    // (c) Context callback identity stays referentially stable when session.title changes.
+    const seen: unknown[] = [];
+    function Capture() {
+      seen.push(useContext(AgentFileLinkModifierClickContext));
+      return null;
+    }
+    await act(async () => {
+      root?.render(
+        <Provider store={store}>
+          <SessionAgentFileLinkMenuProvider session={{ ...ROOT_SESSION, title: 'First' }}>
+            <Capture />
+          </SessionAgentFileLinkMenuProvider>
+        </Provider>
+      );
+    });
+    await act(async () => {
+      root?.render(
+        <Provider store={store}>
+          <SessionAgentFileLinkMenuProvider session={{ ...ROOT_SESSION, title: 'Renamed' }}>
+            <Capture />
+          </SessionAgentFileLinkMenuProvider>
+        </Provider>
+      );
+    });
+    expect(seen.length).toBeGreaterThanOrEqual(2);
+    expect(seen.at(-1)).toBe(seen[0]);
   });
 });

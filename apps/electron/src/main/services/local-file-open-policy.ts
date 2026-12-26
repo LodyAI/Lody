@@ -179,12 +179,20 @@ async function isBundleDirectory(directory: string): Promise<boolean> {
   return false
 }
 
+/** Reject UNC network shares (`\\server\share`, `//server/share`) and Windows device namespaces before touching disk. */
+export function isNetworkOrDevicePath(targetPath: string): boolean {
+  const trimmed = targetPath.trim()
+  return trimmed.length === 0 || /^(?:[\\/]){2}/u.test(trimmed)
+}
+
 /** Return the checked real path, so callers never reopen the original symlink. */
 export async function resolveOpenableLocalPath(
   targetPath: string,
   platform: NodeJS.Platform = process.platform
 ): Promise<string | null> {
+  if (isNetworkOrDevicePath(targetPath)) return null
   const resolved = await realpath(targetPath)
+  if (isNetworkOrDevicePath(resolved)) return null
   const info = await stat(resolved)
   if (info.isDirectory()) {
     // Opening a directory asks the OS to handle that directory, not its ancestors.

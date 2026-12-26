@@ -42,8 +42,9 @@ same-machine Electron session; it is never joined onto the workspace root. The F
 side-panel More menu expose that identity as two copy rows — Copy relative path
 always, and Copy absolute path only once the machine path is known. Remote
 sessions never open a path on the
-viewer's machine. Clicking the assistant link itself only opens the preview;
-opening the OS application requires a separate user click.
+viewer's machine. Plain left-clicking the assistant link opens the preview;
+opening an OS application requires either the binary notice/context menu or the
+desktop modifier-click gesture described below.
 
 Session and mobile project file previews offer native video controls for WebM,
 MP4/M4V, MOV, and OGV when the browser can decode the file. Playback is inline on
@@ -99,6 +100,18 @@ and unresolved-local contexts offer Copy Path only.
 Each rendered conversation surface resolves that capability from its own Session.
 An opened, child, or side Session never inherits its opener's workspace, machine,
 or native file actions.
+
+On an Electron desktop renderer whose session belongs to this machine, Cmd+Click
+(macOS) or Ctrl+Click (Windows/Linux) on an openable assistant file link follows
+the persisted Desktop General preference: open with the OS default app, open in
+the selected editor, or keep the built-in preview (whether default-app or
+built-in preview is the default remains open for maintainer review in #5320).
+Extra modifiers (Shift, Alt, or the other platform modifier), non-Electron
+clients, readonly shares, remote sessions, multi-root additional/link member
+display paths outside the main workspace, and UNC network or Windows device
+paths (`\\...`, `//...`) never invoke an external opener and stay on the built-in
+preview. Default-app opens retain Electron's runnable-file and realpath policy
+and strip Markdown line/column suffixes.
 
 Native mobile offers Share file in the binary notice and file menu. It exports
 the complete authorized preview bytes into an isolated app-cache file and opens

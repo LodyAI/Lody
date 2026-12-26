@@ -14,6 +14,17 @@ export function isAbsoluteFilePath(path: string | null | undefined): boolean {
   return trimmed.startsWith('/') || trimmed.startsWith('\\') || WINDOWS_ABSOLUTE_PATH.test(trimmed);
 }
 
+/**
+ * True for UNC network shares (`\\server\share`, `//server/share`) and Windows
+ * device namespaces (`\\?\...`, `\\.\...`, `//?/...`, `//./...`). Never hand
+ * these to Electron shell or `realpath`.
+ */
+export function isNetworkOrDeviceLocalPath(path: string | null | undefined): boolean {
+  const trimmed = path?.trim();
+  if (!trimmed) return false;
+  return /^(?:[\\/]){2}/u.test(trimmed);
+}
+
 function joinHostPath(root: string, segments: readonly string[]): string {
   // Windows roots arrive as `C:\...`; everything else is posix.
   const separator = WINDOWS_ABSOLUTE_PATH.test(root) && !root.includes('/') ? '\\' : '/';

@@ -255,6 +255,22 @@ void test('default opening allows documents under bundle-like repository directo
   assert.equal(await canOpenLocalPath(join(flatBundle, 'notes.txt'), 'darwin'), false)
 })
 
+void test('local file open policy rejects UNC network and Windows device paths before touching disk', async () => {
+  const { resolveOpenableLocalPath } = await import('./local-file-open-policy.ts')
+  for (const unsafeTarget of [
+    '\\\\attacker.example\\share\\report.pdf',
+    '//attacker.example/share/report.pdf',
+    '///attacker.example/share/report.pdf',
+    '\\\\?\\C:\\Users\\dev\\report.pdf',
+    '\\\\.\\COM1',
+    '//?/C:/Users/dev/report.pdf',
+    '//./pipe/lody'
+  ]) {
+    assert.equal(await resolveOpenableLocalPath(unsafeTarget, 'win32'), null, unsafeTarget)
+    assert.equal(await resolveOpenableLocalPath(unsafeTarget, 'darwin'), null, unsafeTarget)
+  }
+})
+
 void test('default-open IPC opens the checked real document when the original symlink is replaced', async (t) => {
   const { mkdtemp, writeFile, readFile, realpath, symlink, unlink, rm } =
     await import('node:fs/promises')

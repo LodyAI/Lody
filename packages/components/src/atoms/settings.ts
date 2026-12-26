@@ -38,6 +38,7 @@ export const prLinkOpenDestinationAtom = atom(
   }
 );
 
+export const LOCAL_FILE_LINK_MODIFIER_ACTION_STORAGE_KEY = 'lody-local-file-link-modifier-action';
 export const LOCAL_FILE_LINK_MODIFIER_ACTION_VALUES = [
   'default-app',
   'editor',
@@ -51,7 +52,7 @@ export function normalizeLocalFileLinkModifierAction(value: unknown): LocalFileL
 }
 
 const localFileLinkModifierActionStorageAtom = atomWithStorage<unknown>(
-  'lody-local-file-link-modifier-action',
+  LOCAL_FILE_LINK_MODIFIER_ACTION_STORAGE_KEY,
   'default-app',
   undefined,
   { getOnInit: true }
@@ -62,7 +63,14 @@ export const localFileLinkModifierActionAtom = atom(
   (get): LocalFileLinkModifierAction =>
     normalizeLocalFileLinkModifierAction(get(localFileLinkModifierActionStorageAtom)),
   (_get, set, nextValue: LocalFileLinkModifierAction) => {
-    set(localFileLinkModifierActionStorageAtom, normalizeLocalFileLinkModifierAction(nextValue));
+    const normalized = normalizeLocalFileLinkModifierAction(nextValue);
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(
+        LOCAL_FILE_LINK_MODIFIER_ACTION_STORAGE_KEY,
+        JSON.stringify(normalized)
+      );
+    }
+    set(localFileLinkModifierActionStorageAtom, normalized);
   }
 );
 
