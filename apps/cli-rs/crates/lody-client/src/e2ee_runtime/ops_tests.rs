@@ -2678,7 +2678,22 @@ async fn reset_returns_error_and_deletes_nothing_when_archive_custody_load_fails
 #[tokio::test]
 async fn s5_ledger_history_supports_sparse_local_and_verified_audit_without_mutation() {
     use crate::ClientReply;
+    use crate::runtime_rpc_method::RuntimeRpcMethod;
     use std::sync::atomic::AtomicBool;
+
+    assert!(lody_mobile_projection::is_s5_supported_method(
+        "e2eeLedgerHistory"
+    ));
+    assert!(
+        lody_mobile_projection::s5_supported_methods()
+            .iter()
+            .any(|m| m == "e2eeLedgerHistory"),
+        "capabilities must advertise e2eeLedgerHistory"
+    );
+    assert_eq!(
+        RuntimeRpcMethod::parse("e2eeLedgerHistory"),
+        Some(RuntimeRpcMethod::E2eeLedgerHistory)
+    );
 
     struct AuditHistoryCloudRpc {
         records_hex: parking_lot::Mutex<Vec<String>>,
@@ -2749,68 +2764,47 @@ async fn s5_ledger_history_supports_sparse_local_and_verified_audit_without_muta
             Arc::clone(&store) as Arc<dyn loro_e2ee::E2eeStore>,
             clock,
         )
-            .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn E2eeBackend>)
-            .with_cloud_rpc(Arc::clone(&cloud) as Arc<dyn E2eeCloudRpcPort>),
+        .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn E2eeBackend>)
+        .with_cloud_rpc(Arc::clone(&cloud) as Arc<dyn E2eeCloudRpcPort>),
     );
     engine.pins.load_and_bind(&dir, &server_id).unwrap();
 
+    // Create workspace via mobile create_group + sync_ledger path (no manual record stuffing).
     let ws = WorkspaceId("ws-s5-ledger-history".to_string());
-    let account_ws = WorkspaceId("__account__".to_string());
-    let ClientReply::Json { data: prep, .. } = engine
-        .execute_e2ee_command(
-            &account_ws,
-            "desktop_prepare_creation",
-            json!({
-                "accountId": "user-race-owner",
-                "requestId": "req_s5_ledger_history_01",
-                "name": "History Vault",
-                "slug": "history-vault",
-            }),
-        )
+    let ClientReply::Json { data: created, .. } = engine
+        .execute_e2ee_command(&ws, "create_group", json!({}))
         .await
-        .expect("prepare")
+        .expect("create_group")
     else {
         panic!("json");
     };
-    let genesis_hash = prep["genesisHashHex"].as_str().unwrap().to_string();
-    let genesis_record_hex = prep["genesisRecordHex"].as_str().unwrap().to_string();
+    let genesis_hash = created["genesisHash"].as_str().unwrap().to_string();
+    // Clear any cached records, then run mobile `sync_ledger` and confirm records are retained!
+    engine.desktop_ledger_records.write().clear();
     engine
-        .execute_e2ee_command(
-            &ws,
-            "desktop_record_created",
-            json!({
-                "workspaceId": ws.0,
-                "genesisHash": genesis_hash,
-                "requestId": "req_s5_ledger_history_01",
-            }),
-        )
+        .execute_e2ee_command(&ws, "sync_ledger", json!({ "genesisHash": genesis_hash }))
         .await
-        .expect("record created");
-    engine
-        .execute_e2ee_command(&ws, "desktop_open", json!({}))
-        .await
-        .expect("open");
+        .expect("sync_ledger");
 
-    let ClientReply::Json {
-        data: ledger_view, ..
-    } = engine
-        .execute_e2ee_command(&ws, "desktop_ledger_view", json!({}))
+    let synced_local = engine
+        .execute_s5_rpc(
+            "e2eeLedgerHistory",
+            json!({ "workspaceId": ws.0, "mode": "local" }),
+        )
         .await
-        .expect("desktop_ledger_view")
-    else {
-        panic!("json");
-    };
-    let full_records: Vec<String> = ledger_view["recordsHex"]
-        .as_array()
-        .unwrap()
+        .expect("local e2eeLedgerHistory after mobile sync_ledger");
+    let synced_records = synced_local["records"].as_array().unwrap();
+    assert!(
+        !synced_records.is_empty(),
+        "mobile sync_ledger path must retain verified local records"
+    );
+    let full_records: Vec<String> = synced_records
         .iter()
-        .map(|v| v.as_str().unwrap().to_string())
+        .map(|r| r["rawHex"].as_str().unwrap().to_string())
         .collect();
-    assert!(!full_records.is_empty());
-    let head_hash = ledger_view["status"]["headHash"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let head_hash = synced_local["headHash"].as_str().unwrap().to_string();
+    let genesis_record_hex = full_records[0].clone();
+
     *cloud.records_hex.lock() = full_records.clone();
     *cloud.genesis_hash.lock() = genesis_hash.clone();
     *cloud.head_hash.lock() = head_hash.clone();
@@ -2824,7 +2818,7 @@ async fn s5_ledger_history_supports_sparse_local_and_verified_audit_without_muta
         .insert(ws.clone(), sparse_map);
 
     let local = engine
-        .handle_s5_rpc(
+        .execute_s5_rpc(
             "e2eeLedgerHistory",
             json!({ "workspaceId": ws.0, "mode": "local" }),
         )
@@ -2842,7 +2836,7 @@ async fn s5_ledger_history_supports_sparse_local_and_verified_audit_without_muta
     // Audit mode replays from genesis, verifies stateDigest, returns full records,
     // and leaves local sparse records untouched.
     let audited = engine
-        .handle_s5_rpc(
+        .execute_s5_rpc(
             "e2eeLedgerHistory",
             json!({ "workspaceId": ws.0, "mode": "audit" }),
         )
@@ -2862,7 +2856,7 @@ async fn s5_ledger_history_supports_sparse_local_and_verified_audit_without_muta
     // Endpoint conflict is rejected fail-closed.
     cloud.conflict_mode.store(true, Ordering::SeqCst);
     let err = engine
-        .handle_s5_rpc(
+        .execute_s5_rpc(
             "e2eeLedgerHistory",
             json!({ "workspaceId": ws.0, "mode": "audit" }),
         )

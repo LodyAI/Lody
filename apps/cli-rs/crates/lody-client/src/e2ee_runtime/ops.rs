@@ -34,12 +34,12 @@ use lody_mobile_projection::{
     E2eeInviteListPendingResult, E2eeInviteRevokeParams, E2eeInviteRevokeResult, E2eeInviteRole,
     E2eeLedgerHistoryMode, E2eeLedgerHistoryParams, E2eeLedgerHistoryRecord,
     E2eeLedgerHistoryRecordField, E2eeLedgerHistoryResult, E2eeMachineSharingListParams,
-    E2eeMachineSharingListResult, E2eeMachineSharingPolicySummary,
-    E2eeMachineSharingUpdateParams, E2eeMachineSharingUpdateResult, E2eeMailboxDeliverySummary,
-    E2eeManageActionKind, E2eeManageActionParams, E2eeManageActionResult, E2eeManageListParams,
-    E2eeManageListResult, E2eeMemberRetireParams, E2eeMemberRetireResult, E2eeMemberRole,
-    E2eeMemberSummary, E2eePendingJoinRequest, E2eePendingJoinRequestMacStatus,
-    E2eeSeatInvitePreview, E2eeStateEvent, E2eeStatusParams, E2eeWorkspaceStateKind,
+    E2eeMachineSharingListResult, E2eeMachineSharingPolicySummary, E2eeMachineSharingUpdateParams,
+    E2eeMachineSharingUpdateResult, E2eeMailboxDeliverySummary, E2eeManageActionKind,
+    E2eeManageActionParams, E2eeManageActionResult, E2eeManageListParams, E2eeManageListResult,
+    E2eeMemberRetireParams, E2eeMemberRetireResult, E2eeMemberRole, E2eeMemberSummary,
+    E2eePendingJoinRequest, E2eePendingJoinRequestMacStatus, E2eeSeatInvitePreview, E2eeStateEvent,
+    E2eeStatusParams, E2eeWorkspaceStateKind,
 };
 use lody_ports::{
     MachineId, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
@@ -421,6 +421,15 @@ impl LoroE2eeRuntimeEngine {
             real_ws.clone(),
             GenesisHash::from_bytes(gid),
         ))?;
+        let mut created_records = BTreeMap::new();
+        for ev in &ledger_page.events {
+            if ev.seq > 0 {
+                created_records.insert(ev.seq - 1, hex::encode(&ev.signed_event_cbor));
+            }
+        }
+        if !created_records.is_empty() {
+            drop(self.persist_workspace_records(&real_ws, created_records, None));
+        }
         let real_rt = self
             .resolve_runtime_for_command(&real_ws, Some(gid))
             .await?;
@@ -2659,8 +2668,14 @@ fn build_rust_record_fields(
             push("signer", hex::encode(signer));
             push("userId", hex::encode(user_id));
             push("membershipId", hex::encode(membership_id));
-            push("transportPublicKey", hex::encode(key_bundle.transport_public_key()));
-            push("encryptionPublicKey", hex::encode(key_bundle.encryption_public_key()));
+            push(
+                "transportPublicKey",
+                hex::encode(key_bundle.transport_public_key()),
+            );
+            push(
+                "encryptionPublicKey",
+                hex::encode(key_bundle.encryption_public_key()),
+            );
             push("epochCommitment", hex::encode(epoch_commitment));
         }
         RecordBody::Ordinary {
@@ -2677,7 +2692,10 @@ fn build_rust_record_fields(
                 } => {
                     push("membershipId", hex::encode(membership_id));
                     push("userId", hex::encode(request.user_id));
-                    push("deviceId", hex::encode(request.key_bundle.device_id(profile)));
+                    push(
+                        "deviceId",
+                        hex::encode(request.key_bundle.device_id(profile)),
+                    );
                     push(
                         "transportPublicKey",
                         hex::encode(request.key_bundle.transport_public_key()),
@@ -2711,7 +2729,10 @@ fn build_rust_record_fields(
                 } => {
                     push("kind", device_kind_wire_str(*kind).to_string());
                     push("deviceId", hex::encode(key_bundle.device_id(profile)));
-                    push("transportPublicKey", hex::encode(key_bundle.transport_public_key()));
+                    push(
+                        "transportPublicKey",
+                        hex::encode(key_bundle.transport_public_key()),
+                    );
                     push(
                         "encryptionPublicKey",
                         hex::encode(key_bundle.encryption_public_key()),
@@ -2724,7 +2745,10 @@ fn build_rust_record_fields(
                 Operation::TransferOwner {
                     successor_membership_id,
                 } => {
-                    push("successorMembershipId", hex::encode(successor_membership_id));
+                    push(
+                        "successorMembershipId",
+                        hex::encode(successor_membership_id),
+                    );
                 }
                 Operation::AbandonEpoch {
                     epoch,
@@ -2790,7 +2814,10 @@ fn build_rust_record_fields(
                     if let Some(rep) = replaces {
                         push("replaces", hex::encode(rep));
                     }
-                    push("transportPublicKey", hex::encode(key_bundle.transport_public_key()));
+                    push(
+                        "transportPublicKey",
+                        hex::encode(key_bundle.transport_public_key()),
+                    );
                     push("possessionDigest", hex::encode(possession_digest));
                 }
                 Operation::Checkpoint {
@@ -2828,22 +2855,21 @@ fn project_rust_ledger_history_records(
     let mut device_member: BTreeMap<[u8; 32], [u8; 16]> = BTreeMap::new();
     let mut contiguous_prefix = true;
 
-    let label_for_member =
-        |mid: Option<[u8; 16]>,
-         ordinals: &BTreeMap<[u8; 16], usize>,
-         profiles: &BTreeMap<[u8; 16], String>|
-         -> Option<String> {
-            let m = mid?;
-            if let Some(name) = profiles.get(&m) {
-                return Some(name.clone());
-            }
-            if let Some(ord) = ordinals.get(&m) {
-                Some(format!("Member {ord}"))
-            } else {
-                let hex_mid = hex::encode(m);
-                Some(format!("Member {}", &hex_mid[..8.min(hex_mid.len())]))
-            }
-        };
+    let label_for_member = |mid: Option<[u8; 16]>,
+                            ordinals: &BTreeMap<[u8; 16], usize>,
+                            profiles: &BTreeMap<[u8; 16], String>|
+     -> Option<String> {
+        let m = mid?;
+        if let Some(name) = profiles.get(&m) {
+            return Some(name.clone());
+        }
+        if let Some(ord) = ordinals.get(&m) {
+            Some(format!("Member {ord}"))
+        } else {
+            let hex_mid = hex::encode(m);
+            Some(format!("Member {}", &hex_mid[..8.min(hex_mid.len())]))
+        }
+    };
 
     let mut out = Vec::with_capacity(indexed_records.len());
     for (pos_idx, (index, bytes, raw_hex)) in indexed_records.iter().enumerate() {
@@ -2871,9 +2897,7 @@ fn project_rust_ledger_history_records(
                 }
                 device_member.insert(*signer, *membership_id);
                 let signer_hex = hex::encode(signer);
-                let note_label = device_notes
-                    .get(&signer_hex)
-                    .and_then(|(n, _)| n.clone());
+                let note_label = device_notes.get(&signer_hex).and_then(|(n, _)| n.clone());
                 out.push(E2eeLedgerHistoryRecord {
                     index: *index,
                     hash,
@@ -2907,8 +2931,7 @@ fn project_rust_ledger_history_records(
                     .get(signer)
                     .copied()
                     .or_else(|| view.historical_device(signer).map(|d| d.membership_id));
-                let actor_label =
-                    label_for_member(actor_mid, &ordinals, &membership_to_profile);
+                let actor_label = label_for_member(actor_mid, &ordinals, &membership_to_profile);
                 let mut target_label = None;
                 let mut device_id = None;
                 let mut role = None;
@@ -2971,7 +2994,9 @@ fn project_rust_ledger_history_records(
                         target_label = label_for_member(owner, &ordinals, &membership_to_profile);
                         ("revokeDevice", false)
                     }
-                    Operation::RevokeDeviceAndPublishEpoch { target, epoch: ep, .. } => {
+                    Operation::RevokeDeviceAndPublishEpoch {
+                        target, epoch: ep, ..
+                    } => {
                         device_id = Some(hex::encode(target));
                         let owner = device_member
                             .get(target)
@@ -3057,9 +3082,7 @@ fn project_rust_ledger_history_records(
                         ("revokeCloudMachine", false)
                     }
                     Operation::RevokeCloudMachineAndPublishEpoch {
-                        target,
-                        epoch: ep,
-                        ..
+                        target, epoch: ep, ..
                     } => {
                         device_id = Some(hex::encode(target));
                         epoch = Some(*ep);
@@ -3166,10 +3189,9 @@ async fn s5_ledger_history(engine: &LoroE2eeRuntimeEngine, params: Value) -> Por
 
     if p.mode == Some(E2eeLedgerHistoryMode::Audit) {
         let cloud = engine.require_cloud_rpc()?;
-        let credential =
-            super::custody::resolve_active_device_credential_hex(engine, &ws, None)
-                .await
-                .ok();
+        let credential = super::custody::resolve_active_device_credential_hex(engine, &ws, None)
+            .await
+            .ok();
         let mut cursor: Option<String> = None;
         let mut all_records: Vec<(u64, Vec<u8>, String)> = Vec::new();
 
@@ -3198,9 +3220,7 @@ async fn s5_ledger_history(engine: &LoroE2eeRuntimeEngine, params: Value) -> Por
             let batch = reply["recordsHex"]
                 .as_array()
                 .filter(|arr| !arr.is_empty())
-                .ok_or_else(|| {
-                    PortError::new(PortErrorKind::Forbidden, "e2ee_audit_empty_page")
-                })?;
+                .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_audit_empty_page"))?;
             for hex_val in batch {
                 let raw_hex = hex_val.as_str().ok_or_else(|| {
                     PortError::new(PortErrorKind::Forbidden, "e2ee_audit_verify_failed")
