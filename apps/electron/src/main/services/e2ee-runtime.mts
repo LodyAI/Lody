@@ -21,6 +21,7 @@ import {
   type DesktopE2eeManagementCommand,
   type DesktopE2eeManagementRemote
 } from './e2ee-management.mjs'
+import type { E2eeManagementFeed } from './e2ee-cloud-client.mjs'
 import { makeDesktopKeyMaintenance } from './e2ee-key-maintenance.mjs'
 import { rememberDesktopE2eeFailure } from './e2ee-diagnostics.mjs'
 import { randomUUID } from 'node:crypto'
@@ -385,13 +386,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         >
         manage: (
           command: DesktopE2eeManagementCommand,
-          ports: (
-            signal: AbortSignal,
-            feed: {
-              position: () => Effect.Effect<string | undefined, unknown>
-              ingest: (page: E2eeWorkspaceHistoryPage) => Effect.Effect<unknown, unknown>
-            }
-          ) => DesktopE2eeManagementRemote
+          ports: (signal: AbortSignal, feed: E2eeManagementFeed) => DesktopE2eeManagementRemote
         ) => Effect.Effect<unknown, unknown>
         managementState: () => Effect.Effect<import('@lody/platform').E2eeManagementState, unknown>
         ownedMachineSessionView: (
@@ -2044,13 +2039,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           })
         const manage = Effect.fnUntraced(function* (
           command: DesktopE2eeManagementCommand,
-          remote: (
-            signal: AbortSignal,
-            feed: {
-              position: () => Effect.Effect<string | undefined, unknown>
-              ingest: (page: E2eeWorkspaceHistoryPage) => Effect.Effect<unknown, unknown>
-            }
-          ) => DesktopE2eeManagementRemote
+          remote: (signal: AbortSignal, feed: E2eeManagementFeed) => DesktopE2eeManagementRemote
         ) {
           return yield* Effect.uninterruptibleMask((restore) =>
             Effect.gen(function* () {
@@ -2059,7 +2048,15 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               const done = Deferred.makeUnsafe<void, unknown>()
               managing = done
               currentManagementRemote = remote(networkAbort.signal, {
-                position: () => status().pipe(Effect.map((value) => value.position ?? undefined)),
+                // A pending rotation can still refer to the head before a later revocation.
+                positionFor: (base) =>
+                  status().pipe(
+                    Effect.map((value) =>
+                      value.length === base.length && value.headHash === hex(base.head.toBytes())
+                        ? (value.position ?? undefined)
+                        : undefined
+                    )
+                  ),
                 ingest: (page) =>
                   serial.withPermit(
                     Effect.suspend(() => (closing ? Effect.fail(fail('closed')) : ingest(page)))
@@ -2613,13 +2610,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
       manage: (
         workspaceId: string,
         command: DesktopE2eeManagementCommand,
-        ports: (
-          signal: AbortSignal,
-          feed: {
-            position: () => Effect.Effect<string | undefined, unknown>
-            ingest: (page: E2eeWorkspaceHistoryPage) => Effect.Effect<unknown, unknown>
-          }
-        ) => DesktopE2eeManagementRemote
+        ports: (signal: AbortSignal, feed: E2eeManagementFeed) => DesktopE2eeManagementRemote
       ) =>
         Effect.flatMap(run(openWorkspace(workspaceId)), (entry) =>
           entry.manage(command, ports)

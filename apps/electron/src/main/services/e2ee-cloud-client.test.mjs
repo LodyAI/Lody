@@ -1368,7 +1368,7 @@ for (const mode of ['conflict', 'empty', 'misbound', 'paged']) {
             return response(suffix)
           })
           const log = client.ledgerLog(access.workspaceId, undefined, {
-            position: () => Effect.succeed('retained-prefix'),
+            positionFor: () => Effect.succeed('retained-prefix'),
             ingest: (page) =>
               Effect.sync(() => {
                 ingested.push(page)

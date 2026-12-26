@@ -17,7 +17,8 @@ import {
   Bytes,
   PAIRING_MAX_WORKSPACES,
   decodeRecord,
-  hashRecordBytes
+  hashRecordBytes,
+  type LedgerView
 } from '@lody/e2ee-core/protocol'
 import { ConvexHttpClient } from 'convex/browser'
 import {
@@ -416,6 +417,11 @@ function tokenRenewAt(token: string): number {
   } catch {
     return 0
   }
+}
+
+export type E2eeManagementFeed = {
+  positionFor: (base: LedgerView) => Effect.Effect<string | undefined, unknown>
+  ingest: (page: E2eeWorkspaceHistoryPage) => Effect.Effect<unknown, unknown>
 }
 
 /** Only optional cloud E2EE workflows construct this owner. No generic Convex
@@ -1199,10 +1205,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
     ledgerLog: (
       workspaceId: string,
       signal?: AbortSignal,
-      feed?: {
-        position: () => Effect.Effect<string | undefined, unknown>
-        ingest: (page: E2eeWorkspaceHistoryPage) => Effect.Effect<unknown, unknown>
-      }
+      feed?: E2eeManagementFeed
     ): LedgerLog['Service'] & {
       observe: (point: { head: Bytes.RecordHash; length: number }) => Effect.Effect<void>
     } => {
@@ -1215,10 +1218,10 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
           }),
         ...(feed
           ? {
-              readFrom: (anchor: Bytes.GenesisHash, base: import('@lody/e2ee-core').LedgerView) =>
+              readFrom: (anchor: Bytes.GenesisHash, base: LedgerView) =>
                 Effect.gen(function* () {
                   const anchorHex = hex(anchor.toBytes())
-                  const after = yield* feed.position()
+                  const after = yield* feed.positionFor(base)
                   const retained = inline
                   inline = undefined
                   let cursor: string | undefined
