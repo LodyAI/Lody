@@ -155,7 +155,11 @@ In ordinary workspaces, the Rust daemon records each successfully answered human
 input in the same machine's `operations.sqlite3` before publishing idle. The
 TypeScript daemon checks `inbox_inputs.finished` even when a pending history row
 syncs before its reply and a newer turn has replaced `lastHandledUserMsgId`.
-This record contains no prompt and creates no work for either daemon.
+The same transaction records a normal release for the Rust assistant ID in
+`inbox_releases`. This lets [Node reconcile partial history](../cli/src/session/README.md#rust-completion-receipts)
+without treating an answer as an interruption. Older Node versions enforce the
+input fence but may still report a failed send. Neither record contains a prompt
+or starts work.
 
 ## Pairing and starting an encrypted-workspace machine
 

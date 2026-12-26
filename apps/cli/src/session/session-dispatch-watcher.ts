@@ -3453,7 +3453,7 @@ export class SessionDispatchWatcher {
       if (!isActive()) {
         return { turn: null, history };
       }
-      let canceledInput = false;
+      let settledInput = false;
       for (const entry of history) {
         if (
           this.deps.retireEncryptedInput &&
@@ -3490,11 +3490,25 @@ export class SessionDispatchWatcher {
             ),
           });
           entry.status = 'canceled';
-          canceledInput = true;
+          settledInput = true;
         } else if (
-          awaitingStart &&
+          (awaitingStart || (entry.role === 'user' && entry.status === 'processing')) &&
           this.deps.executionService.isInboxInputEnded?.(meta.id, entry.id)
         ) {
+          if (
+            await this.deps.executionService.repairCompletedRustInput?.(
+              meta.id,
+              sessionDoc,
+              entry.id
+            )
+          ) {
+            this.consumeStashedRpcTurn(meta.id, entry.id);
+            if (meta.processingUserMsgId === entry.id) meta.processingUserMsgId = undefined;
+            settledInput = true;
+            continue;
+          }
+          // Unconfirmed processing still belongs to normal crash recovery.
+          if (!awaitingStart) continue;
           const continued =
             (await this.deps.executionService.continueInterruptedTurn?.(
               meta.id,
@@ -3503,7 +3517,7 @@ export class SessionDispatchWatcher {
             )) ?? false;
           if (continued) {
             entry.status = 'canceled';
-            canceledInput = true;
+            settledInput = true;
             if (meta.processingUserMsgId === entry.id) {
               meta.processingUserMsgId = undefined;
             }
@@ -3515,7 +3529,7 @@ export class SessionDispatchWatcher {
               status: 'failed',
             });
             entry.status = 'failed';
-            canceledInput = true;
+            settledInput = true;
             if (meta.processingUserMsgId === entry.id) {
               await this.deps.workspaceDocument.repo.upsertDocMeta?.(getSessionRoomId(meta.id), {
                 lastHandledUserMsgId: entry.id,
@@ -3542,7 +3556,7 @@ export class SessionDispatchWatcher {
         await this.deps.executionService.abandonInboxInput?.(meta.id, preferred);
         preferred = this.deps.executionService.getPreferredInboxHumanInput?.(meta.id);
       }
-      if (canceledInput || preferred !== observedPreferred) {
+      if (settledInput || preferred !== observedPreferred) {
         selection = await backend.readDispatchSelection(requestedIds(), select);
         history = selection.history;
       }

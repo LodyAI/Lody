@@ -539,6 +539,20 @@ fn pebble_node_to_rust_to_node_sqlite_roundtrip_is_lossless_and_schema_strict() 
             .record_completed_human_input(&ws, &sid, &synced, &uid)
             .unwrap();
         assert!(store.is_input_ended(&ws, &sid, &synced).unwrap());
+        let db = Connection::open(layout.operations_db()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_release BEFORE INSERT ON inbox_releases
+             BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;",
+        )
+        .unwrap();
+        let no_receipt = TurnId("no-receipt".into());
+        assert!(
+            store
+                .record_completed_human_input(&ws, &sid, &no_receipt, &uid)
+                .is_err()
+        );
+        assert!(store.is_input_ended(&ws, &sid, &no_receipt).unwrap());
+        db.execute_batch("DROP TRIGGER reject_release").unwrap();
         assert!(
             !store
                 .is_input_ended(&ws, &SessionId("other".into()), &synced)
@@ -796,6 +810,17 @@ fn pebble_node_to_rust_to_node_sqlite_roundtrip_is_lossless_and_schema_strict() 
         )
         .expect("inbox_releases row");
     assert_eq!(release_outcome, "finished");
+    let synced_releases: Vec<String> = conn
+        .prepare(
+            "SELECT execution_id FROM inbox_releases
+             WHERE workspace_id=?1 AND session_id=?2 AND user_id=?3 AND outcome='normal'",
+        )
+        .unwrap()
+        .query_map(params![&ws.0, &sid.0, &uid.0], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(synced_releases, ["assistant-synced"]);
 
     let intent_state: String = conn
         .query_row(

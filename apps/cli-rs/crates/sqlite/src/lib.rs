@@ -1393,8 +1393,11 @@ impl InboxStorePort for SqliteStore {
     ) -> PortResult<()> {
         // Unlike admit_turn, this must not unpause the queue, advance its
         // revision or allocate a batch. Preserve any existing Stop/withdrawal.
-        self.conn
-            .lock()
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let recorded = tx
             .execute(
                 "INSERT INTO inbox_inputs
                  (workspace_id, session_id, input_id, user_id, kind, revision, finished)
@@ -1407,7 +1410,28 @@ impl InboxStorePort for SqliteStore {
                 params![&workspace_id.0, &session_id.0, &turn_id.0, &requester.0],
             )
             .map_err(map_sql_err)?;
-        Ok(())
+        // The input fence alone also describes an interrupted execution. Keep
+        // positive proof under the Rust assistant's actual history identity.
+        if recorded == 0 {
+            return tx.commit().map_err(map_sql_err);
+        }
+        let release = tx.execute(
+            "INSERT INTO inbox_releases
+                 (workspace_id, session_id, user_id, execution_id, outcome, watermark)
+                 SELECT ?1, ?2, ?3, ?4, 'normal', COALESCE(MAX(sequence), 0)
+                 FROM inbox_results WHERE workspace_id=?1 AND session_id=?2 AND user_id=?3
+                 ON CONFLICT(workspace_id, session_id, execution_id) DO NOTHING",
+            params![
+                &workspace_id.0,
+                &session_id.0,
+                &requester.0,
+                format!("assistant-{}", turn_id.0)
+            ],
+        );
+        // A rejected receipt must not undo the no-replay fence. Report the
+        // error after committing any surviving input write, as Node does.
+        tx.commit().map_err(map_sql_err)?;
+        release.map(|_| ()).map_err(map_sql_err)
     }
 
     fn is_input_ended(

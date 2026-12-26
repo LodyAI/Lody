@@ -1169,11 +1169,25 @@ async fn completed_synced_inputs_survive_rust_restart_and_node_rollback() {
                 .iter()
                 .any(|e| e["id"] == tid && e["status"] == "handled")
         );
-        assert!(
-            history
-                .iter()
-                .any(|e| e["userTurnId"] == tid && e["endedAt"].is_number())
-        );
+        let answer = history
+            .iter()
+            .find(|e| e["userTurnId"] == tid && e["endedAt"].is_number())
+            .unwrap();
+        // The exact release must already be readable by another connection at idle.
+        let db = rusqlite::Connection::open(layout.operations_db()).unwrap();
+        let release: String = db
+            .query_row(
+                "SELECT outcome FROM inbox_releases WHERE workspace_id=?1 AND session_id=?2
+                 AND user_id='u_host' AND execution_id=?3",
+                [
+                    ws.0.as_str(),
+                    sid.0.as_str(),
+                    answer["id"].as_str().unwrap(),
+                ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(release, "normal");
         runtime.shutdown().await;
     }
 
