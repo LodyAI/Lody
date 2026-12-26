@@ -127,8 +127,10 @@ Layer with the fixed identity/scope, verified ledger source and installed-key hi
 its real policy owner remains responsible for canonical crypto, durable originals,
 generation pins and freshness. Absence omits both sharing methods. No empty handler
 advertises personal/member/machine approval or other unsupported product channels.
-Ordinary ledger management uses the existing submit/refresh/ACK workflows; member
-removal uses atomic remove-and-publish, and rotation resumes retained candidates.
+Ordinary ledger management uses the existing submit/refresh/ACK workflows.
+Owner removal publishes the next epoch atomically and immediately starts background
+mailbox delivery to remaining devices on the publishing session. Administrator
+removal leaves rotation to a separate key update. Rotation resumes retained candidates.
 
 Each open returns an ephemeral `readerOwner`; releasing it spares other readers.
 The optional `readerLeases: 'preallocated-v1'` contract accepts a unique caller label

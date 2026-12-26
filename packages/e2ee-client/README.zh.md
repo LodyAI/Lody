@@ -98,8 +98,9 @@ runtime open 仅取得控制 reader：只重开 ready 的既有身份，重验�
 RPC 方法只在真实原件 store 存在时出现。可选 machineSharing 在固定身份/scope、已验证
 账本源和 installed-key history 上构建 PersonalMachineSharing Layer；真实策略 owner 负责
 既有密码、持久原件、generation pin 和 freshness。缺失时不暴露两个共享方法，不用空
-handler 宣称其他审批/产品通道已支持。管理沿用原件提交、refresh 和 ACK；移除成员使用
-原子 remove-and-publish，换代先恢复原有候选。
+handler 宣称其他审批/产品通道已支持。管理沿用原件提交、refresh 和 ACK。所有者移除成员时
+在同一条记录中发布下一代密钥，随后立即由发布会话在后台向剩余设备的邮箱投递。
+管理员移除成员后需另行更新密钥。换代先恢复原有候选。
 
 每次 open 返回 readerOwner，关闭该租约不影响其他 reader。可选
 readerLeases: preallocated-v1 接受 open 第四个参数中的唯一调用标签，provider 可在首次

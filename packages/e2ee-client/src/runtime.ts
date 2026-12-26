@@ -502,6 +502,17 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
       /* A diagnostic sink never affects the work it observes. */
     }
   };
+  // Publication has already staged the envelopes. Reconcile mailboxes only on the
+  // publishing session, without making its committed result wait for delivery.
+  const distributeRotation = (publisher: Session | undefined) => {
+    if (!publisher) return;
+    const round = withSession(workspaceId, (session) =>
+      session === publisher ? installKeys(session, 'distribute') : Effect.void
+    );
+    void Promise.resolve()
+      .then(() => run(round))
+      .catch((cause: unknown) => report('e2ee-rotation-key-delivery', cause));
+  };
   const openRound = { running: false, due: 0 };
   const beginOpenKeyRound = (id: string, opened: E2eeRuntimeStatus) => {
     if (retired) return;
@@ -1274,13 +1285,9 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
       ),
     managementState: (id) => run(withSession(id, (session) => session.managementState())),
     updateKeys: (id) =>
-      run(withSession(id, (session) => session.updateKeys())).then(() => {
-        // The publication already staged every recipient's envelope. Mailbox
-        // reconciliation is owned by the existing session and may finish later.
-        void run(withSession(id, (session) => installKeys(session, 'distribute'))).catch(
-          (cause: unknown) => report('e2ee-rotation-key-delivery', cause)
-        );
-      }),
+      run(withSession(id, (session) => Effect.as(session.updateKeys(), session))).then(
+        distributeRotation
+      ),
     revokeDevice: (id, key, confirmation) =>
       run(
         withSession(
@@ -1306,14 +1313,10 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
           Effect.gen(function* () {
             if (!/^[0-9a-f]{64}$/.test(key)) return yield* fail('invalid-input');
             yield* session.revokeDeviceAndRotate(key);
-            return undefined;
+            return session;
           })
         )
-      ).then(() => {
-        void run(withSession(id, (session) => installKeys(session, 'distribute'))).catch(
-          (cause: unknown) => report('e2ee-rotation-key-delivery', cause)
-        );
-      }),
+      ).then(distributeRotation),
     ownerRemovalRotatesKey: true,
     removeMember: (id, membership) =>
       run(
@@ -1335,10 +1338,10 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
             const result = yield* session.removeMember(membershipId);
             yield* session.acknowledgeRotation(result);
             if (result.outcome !== 'Committed') return yield* fail('conflict');
-            return undefined;
+            return session;
           })
         )
-      ),
+      ).then(distributeRotation),
     setMemberRole: (id, membership, role) =>
       run(
         withSession(id, (session) =>
