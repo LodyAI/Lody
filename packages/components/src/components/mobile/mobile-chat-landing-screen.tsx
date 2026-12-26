@@ -94,6 +94,7 @@ const styles = stylex.create({
 
 export type MobileChatLandingScreenProps = {
   title: string;
+  topNotice?: ReactNode;
   contextSwitch?: ReactNode;
   composer: ReactNode;
   noMachineHint?: ReactNode;
@@ -103,6 +104,7 @@ export type MobileChatLandingScreenProps = {
 
 export function MobileChatLandingScreen({
   title,
+  topNotice,
   contextSwitch,
   composer,
   noMachineHint,
@@ -131,6 +133,7 @@ export function MobileChatLandingScreen({
 
         <div {...stylex.props(styles.scroll)}>
           <div {...stylex.props(styles.content)}>
+            {topNotice}
             <h1 {...stylex.props(styles.title)}>{title}</h1>
             {contextSwitch}
             <div {...stylex.props(styles.composerBlock)}>

@@ -395,6 +395,7 @@ import {
   currentWorkspaceSlugAtom,
   setWorkspaceContextAtom,
 } from '@/atoms';
+import { openAnnualReviewAtom } from '@/atoms/annual-review';
 import { archivedSessionListAtom, docMetaCacheScopeAtom } from '@/atoms/doc-meta';
 import { SidebarSpecialistBotsSection } from '@/components/bot/sidebar-specialist-bots-section';
 import { useWorkspaceBots } from '@/components/bot/use-workspace-bots';
@@ -5111,6 +5112,15 @@ export function LoroAppSidebar({
     void router.navigate({ to: '/$workspaceName/chat', params: { workspaceName: workspaceSlug } });
   }, [closeMobileDrawer, router, workspaceSlug]);
 
+  const openAnnualReview = useSetAtom(openAnnualReviewAtom);
+  const handleAnnualReviewClicked = useCallback(
+    (pressed: Element) => {
+      openAnnualReview(pressed);
+      closeMobileDrawer();
+    },
+    [closeMobileDrawer, openAnnualReview]
+  );
+
   const handleArchiveClicked = useCallback(() => {
     if (!workspaceSlug) return;
     closeMobileDrawer();
@@ -5821,6 +5831,7 @@ export function LoroAppSidebar({
         onHomeClicked={handleHomeClicked}
         onBotClicked={botModeEnabled ? handleBotClicked : undefined}
         onArchiveClicked={handleArchiveClicked}
+        onAnnualReviewClicked={handleAnnualReviewClicked}
         onSchedulesClicked={() => {
           if (workspaceSlug) {
             closeMobileDrawer();

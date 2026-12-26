@@ -1,0 +1,198 @@
+import { useState } from 'react';
+import { useAtom, useAtomValue, useSetAtom } from 'jotai';
+import { useTranslation } from 'react-i18next';
+import type { Meta, StoryObj } from '@storybook/react';
+import * as stylex from '@stylexjs/stylex';
+import { fn } from 'storybook/test';
+import { Button } from '@lody/ui/button';
+import {
+  annualReviewOpenAtom,
+  annualReviewOriginAtom,
+  openAnnualReviewAtom,
+} from '@/atoms/annual-review';
+import { AnnualReviewInvitationCard } from '@/components/annual-review/annual-review-prompt';
+import { BlankPaper, EmptyPaper, SinceYouCame } from '@/components/annual-review/since-you-came';
+import { EndingSection } from '@/components/annual-review/ending/ending-section';
+import { AnnualReviewSheet } from '@/components/annual-review/annual-review-dialog';
+import { buildDayFrames } from '@/components/annual-review/film/day-frames';
+import { SidebarJellyfish } from '@/components/annual-review/sidebar-jellyfish';
+import { atNight } from '@/components/annual-review/dusk';
+import { paper } from '@/components/annual-review/paper.stylex';
+import { buildStoryCopy } from '@/components/annual-review/story-copy';
+import type { RunExport } from '@/components/annual-review/export-button';
+import type { JellyfishId, SinceYouCameStory, StoryQuotes } from '@/lib/annual-review';
+import { useResolvedTheme } from '@/theme-provider';
+import {
+  firstDayStory,
+  NEWCOMER_QUOTES,
+  newcomerStory,
+  YEAR_QUOTES,
+  yearStory,
+} from './since-you-came-fixture';
+
+const styles = stylex.create({
+  window: { width: '100vw', height: '100vh' },
+  sheet: { width: '100%', height: '100%', minHeight: 0 },
+  behind: { display: 'flex', alignItems: 'flex-end', padding: '12px' },
+  paper: {
+    containerType: 'size',
+    overflowY: 'auto',
+    backgroundColor: paper.ground,
+    color: paper.ink,
+    fontSize: '17px',
+  },
+});
+
+const runExport: RunExport = (operation) =>
+  operation(
+    () => {},
+    async () => {}
+  );
+
+function Page({
+  build,
+  quotes = {},
+  jellyfish,
+  fill = false,
+}: {
+  readonly build: () => SinceYouCameStory;
+  readonly quotes?: StoryQuotes;
+  readonly jellyfish?: JellyfishId;
+  /** Take the size of the sheet around it instead of the window. */
+  readonly fill?: boolean;
+}) {
+  const [story] = useState(() => (jellyfish ? { ...build(), jellyfish } : build()));
+  return (
+    <div {...stylex.props(fill ? styles.sheet : styles.window)}>
+      <SinceYouCame
+        story={story}
+        quotes={quotes}
+        dark={useResolvedTheme() === 'dark'}
+        noteOwner="storybook"
+        runExport={runExport}
+      />
+    </div>
+  );
+}
+
+const meta: Meta<typeof Page> = {
+  title: 'Annual Review/Since you came',
+  component: Page,
+  parameters: { layout: 'fullscreen' },
+  argTypes: {
+    build: { control: false },
+    jellyfish: {
+      control: 'select',
+      options: [
+        'night-architect',
+        'conductor',
+        'dawn-walker',
+        'ribbon-weaver',
+        'branch-gardener',
+        'fleet-pilot',
+        'deep-craftsman',
+        'lighthouse-keeper',
+      ] satisfies JellyfishId[],
+    },
+  },
+};
+export default meta;
+type Story = StoryObj<typeof Page>;
+
+/** Press the jellyfish: the story comes out of it, and closing sends it back there. */
+function OverTheWorkspacePage() {
+  const [open, setOpen] = useAtom(annualReviewOpenAtom);
+  const origin = useAtomValue(annualReviewOriginAtom);
+  const openReview = useSetAtom(openAnnualReviewAtom);
+  return (
+    <div {...stylex.props(styles.window, styles.behind)}>
+      <Button
+        variant="ghost"
+        icon
+        aria-label="Since you came"
+        onClick={(event) => openReview(event.currentTarget)}
+      >
+        <SidebarJellyfish />
+      </Button>
+      <AnnualReviewSheet open={open} origin={origin} onClose={() => setOpen(false)}>
+        <Page build={yearStory} quotes={YEAR_QUOTES} fill />
+      </AnnualReviewSheet>
+    </div>
+  );
+}
+
+export const OverTheWorkspace: StoryObj = { render: () => <OverTheWorkspacePage /> };
+export const CameThreeWeeksAgo: Story = { args: { build: newcomerStory, quotes: NEWCOMER_QUOTES } };
+export const HereForAYear: Story = { args: { build: yearStory, quotes: YEAR_QUOTES } };
+export const FirstDay: Story = { args: { build: firstDayStory } };
+
+const invitation = { days: 23, sessions: 41, onOpen: fn(), onDismiss: fn() };
+
+function NothingYetPage() {
+  const dark = useResolvedTheme() === 'dark';
+  return (
+    <div {...stylex.props(styles.window)}>
+      <EmptyPaper dark={dark} onStart={fn()} />
+    </div>
+  );
+}
+
+export const NothingYet: StoryObj = {
+  render: () => <NothingYetPage />,
+};
+function LoadingPage() {
+  const dark = useResolvedTheme() === 'dark';
+  return (
+    <div {...stylex.props(styles.window)}>
+      <BlankPaper dark={dark} />
+    </div>
+  );
+}
+
+export const Loading: StoryObj = {
+  render: () => <LoadingPage />,
+};
+export const Invitation: StoryObj = {
+  parameters: { layout: 'centered' },
+  render: () => <AnnualReviewInvitationCard tone="light" {...invitation} />,
+};
+export const InvitationAtNight: StoryObj = {
+  parameters: { layout: 'centered' },
+  render: () => <AnnualReviewInvitationCard tone="dark" {...invitation} />,
+};
+
+/** The last picture by itself, without scrolling through the film. */
+function EndingPage({ build }: { readonly build: () => SinceYouCameStory }) {
+  const { t, i18n } = useTranslation();
+  const [story] = useState(build);
+  const [hidden, setHidden] = useState(false);
+  const copy = buildStoryCopy({
+    story,
+    frames: buildDayFrames(story),
+    quotes: {},
+    hidden,
+    locale: i18n.language.replace('_', '-'),
+    t,
+  });
+  return (
+    <div {...atNight(styles.window, styles.paper)}>
+      <EndingSection
+        story={story}
+        copy={copy.ending}
+        card={copy.keepsake}
+        hidden={hidden}
+        onHiddenChange={setHidden}
+        still={window.matchMedia('(prefers-reduced-motion: reduce)').matches}
+        runExport={runExport}
+      />
+    </div>
+  );
+}
+
+export const Ending: StoryObj = { render: () => <EndingPage build={yearStory} /> };
+export const EndingAfterThreeWeeks: StoryObj = {
+  render: () => <EndingPage build={newcomerStory} />,
+};
+export const EndingOnTheFirstDay: StoryObj = {
+  render: () => <EndingPage build={firstDayStory} />,
+};

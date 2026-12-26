@@ -11,6 +11,7 @@
     "genui",
     "terminal",
     "keyboard-shortcuts",
-    "notification"
+    "notification",
+    "since-you-came"
   ]
 }
