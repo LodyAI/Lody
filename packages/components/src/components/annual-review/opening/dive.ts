@@ -38,6 +38,23 @@ const LONGEST_MS = 4500;
 /** The painting's square when its animal is the size of the one in the sidebar. */
 const RESTING_SIZE = 66;
 const ABOVE_DIALOG = '81';
+/** How briskly it comes and goes. */
+const COMING = 4.2;
+const GOING = 5.5;
+
+type Floating = { value: number; speed: number };
+/** Floats to its goal, a touch past it, and settles. The same at any frame rate. */
+function float(at: Floating, goal: number, brisk: number, seconds: number): void {
+  const damping = 0.7 * brisk;
+  const swing = Math.sqrt(brisk ** 2 - damping ** 2);
+  const fade = Math.exp(-damping * seconds);
+  const [cos, sin] = [Math.cos(swing * seconds), Math.sin(swing * seconds)];
+  const from = at.value - goal;
+  const lead = (at.speed + damping * from) / swing;
+  const off = fade * (from * cos + lead * sin);
+  at.speed = fade * swing * (lead * cos - from * sin) - damping * off;
+  at.value = goal + off;
+}
 
 export function canDive(): boolean {
   return (
@@ -72,6 +89,8 @@ export class Dive {
   private held: HTMLElement | null = null;
   private stage = { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight };
   private body: { x: number; y: number; size: number; turn: number; vx: number; vy: number };
+  /** On its way. `size` is a logarithm. */
+  private readonly way: Record<'x' | 'y' | 'size', Floating>;
   private disposed = false;
 
   constructor(
@@ -106,6 +125,11 @@ export class Dive {
     this.hold();
     const from = leaving ? input.filmJellyfish() : null;
     this.body = { ...this.start, size: RESTING_SIZE, turn: 0, ...from, vx: 0, vy: 0 };
+    this.way = {
+      x: { value: this.body.x, speed: 0 },
+      y: { value: this.body.y, speed: 0 },
+      size: { value: Math.log(this.body.size), speed: 0 },
+    };
     document.body.append(veil, canvas);
     void this.loadJellyfish();
     this.draw(this.startedAt);
@@ -175,11 +199,16 @@ export class Dive {
     return !this.leavingAt && this.lit >= HANDED_OVER && this.input.filmJellyfish() !== null;
   }
 
+  /** On the way out the film's own one stays until this one can be drawn. */
+  private get theirs(): boolean {
+    return this.handedOver || (this.leavingAt > 0 && this.textures.length < 3);
+  }
+
   private light(mask: string | null): void {
     if (!this.held) return;
     this.held.style.maskImage = mask ?? '';
     const own = this.held.querySelector<HTMLElement>('[data-part="jellyfish"]');
-    own?.style.setProperty('scale', mask === null || this.handedOver ? 'none' : '0');
+    own?.style.setProperty('scale', mask === null || this.theirs ? 'none' : '0');
   }
 
   private readonly tick = (now: number): void => {
@@ -213,7 +242,7 @@ export class Dive {
       if (this.lit >= 1 || now - this.startedAt > LONGEST_MS) return this.end();
     }
     this.shine();
-    this.swim(now, elapsed);
+    this.swim(elapsed);
     this.draw(now);
   };
 
@@ -252,43 +281,33 @@ export class Dive {
     this.veil.style.backdropFilter = `blur(${(ease(this.deep, 0, 1) * 9).toFixed(1)}px)`;
   }
 
-  /** Up from the button in one long curve, a rest in the middle, then to its place in the film. */
-  private swim(now: number, elapsed: number): void {
-    const from = this.start;
-    const middle = this.middle;
-    const large = Math.min(this.stage.width * 1.5, this.stage.height * 1.15, 980);
-    const t = this.swum;
-    const along = t * t * (3 - 2 * t);
-    const bend = Math.sin(along * Math.PI) * Math.min(170, this.stage.width * 0.16);
-    const hover = {
-      x: mix(from.x, middle.x, along) - bend * 0.35,
-      y: mix(from.y, middle.y, along) - bend * 0.6,
-      size: Math.exp(mix(Math.log(RESTING_SIZE), Math.log(large), along)),
-      turn: 0,
-    };
+  /** From the button straight to its place in the film, upright all the way, and back. */
+  private swim(elapsed: number): void {
+    const { body, stage, way } = this;
     const film = this.input.filmJellyfish();
-    const settle = film ? ease(this.lit, 0.1, HANDED_OVER) : 0;
-    const goal = film
-      ? {
-          x: mix(hover.x, film.x, settle),
-          y: mix(hover.y, film.y, settle),
-          size: mix(hover.size, film.size, settle),
-          turn: film.turn * settle,
-        }
-      : hover;
-    const { body } = this;
-    const follow = 1 - Math.exp(-elapsed / 70);
-    const x = mix(body.x, goal.x, follow);
-    const y = mix(body.y, goal.y, follow);
+    const large = Math.min(stage.width * 1.5, stage.height * 1.15, 980);
+    const leaving = this.leavingAt > 0;
+    if (leaving && this.theirs) return;
+    /* Until the film is up it makes for the middle. */
+    const goal = leaving
+      ? { ...this.start, size: RESTING_SIZE }
+      : (film ?? { ...this.middle, size: large });
+    const [brisk, seconds] = [leaving ? GOING : COMING, elapsed / 1000];
+    float(way.x, goal.x, brisk, seconds);
+    float(way.y, goal.y, brisk, seconds);
+    float(way.size, Math.log(goal.size), brisk, seconds);
+    /* The film's own one is never quite still, so it ends exactly on it. */
+    const settle = film && !leaving ? ease(this.lit, 0.3, HANDED_OVER) : 0;
+    const x = mix(way.x.value, goal.x, settle);
+    const y = mix(way.y.value, goal.y, settle);
     const inertia = 1 - Math.exp(-elapsed / 110);
     body.vx += ((x - body.x) / elapsed - body.vx) * inertia;
     body.vy += ((y - body.y) / elapsed - body.vy) * inertia;
     body.x = x;
     body.y = y;
-    body.size = mix(body.size, goal.size, follow);
-    /* It leads with its bell. */
-    const lean = Math.max(-0.8, Math.min(0.8, body.vx * 0.75));
-    body.turn = mix(goal.turn + lean * (1 - settle), body.turn, Math.exp(-elapsed / 90));
+    body.size = mix(Math.exp(way.size.value), goal.size, settle);
+    const lean = clamp(body.vx * 0.2, -0.2, 0.2) * (1 - settle);
+    body.turn = mix((film?.turn ?? 0) * settle + lean, body.turn, Math.exp(-elapsed / 120));
   }
 
   private draw(now: number): void {
