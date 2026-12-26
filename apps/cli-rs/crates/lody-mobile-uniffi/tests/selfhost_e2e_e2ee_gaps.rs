@@ -552,6 +552,39 @@ fn selfhost_gaps_journey() {
             .ok_or("missing requester safetyNumber")?
             .to_string();
 
+        // iOS opens a link in requester mode first. A rescan must leave the
+        // original request pending for an explicit review, even with a new attempt.
+        let qr = req_start["qrPayload"].as_str().ok_or("missing qrPayload")?;
+        for (attempt, code, workspace) in
+            [("link", qr, None), ("retry", req_code.as_str(), Some(&ews))]
+        {
+            match try_call(
+                &client_a,
+                "e2eePairStart",
+                json!({
+                    "mode": "requester",
+                    "workspaceId": workspace,
+                    "pairingCode": code,
+                    "attemptId": attempt
+                }),
+            ) {
+                Err(MobileClientError::Failed { code, .. })
+                    if code == "e2ee_pairing_shown_by_new_device" => {}
+                Err(MobileClientError::Failed { code, .. }) => {
+                    return Err(format!("wrong pairing direction error code: {code}"));
+                }
+                Ok(_) => return Err("scan started a competing request".into()),
+            }
+        }
+        let waiting = call(
+            &client_b,
+            "e2eePairPoll",
+            json!({ "pairingSessionId": req_sid, "workspaceId": ews }),
+        );
+        if waiting["status"] != "pending" {
+            return Err("scan changed the pending request before approval".into());
+        }
+
         let app_start = call(
             &client_a,
             "e2eePairStart",
@@ -567,11 +600,10 @@ fn selfhost_gaps_journey() {
                 app_start["status"]
             ));
         }
-        if app_start["safetyNumber"].as_str() != Some(req_safety.as_str()) {
-            return Err(format!(
-                "approver safetyNumber {:?} != requester safetyNumber {:?}",
-                app_start["safetyNumber"], req_safety
-            ));
+        if app_start["safetyNumber"].as_str() != Some(req_safety.as_str())
+            || app_start["deviceLabel"] != "Device B iPhone"
+        {
+            return Err("review did not identify the original requester".into());
         }
 
         let approved = call(
