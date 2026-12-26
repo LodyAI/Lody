@@ -2973,18 +2973,8 @@ it('closes Inbox and SQLite even when an execution drain has a release failure',
   await expect(inbox.wake()).rejects.toBeDefined();
 });
 
-it('wakes coordinator on child turn completion even while child is viewed or after human intervention', async () => {
-  let resolveSecondContinuation: (() => void) | undefined;
-  const secondContinuationDone = new Promise<void>((resolve) => {
-    resolveSecondContinuation = resolve;
-  });
-  let continuationCount = 0;
-  const h = await makeHarness({
-    afterTurnComplete: () => {
-      continuationCount += 1;
-      if (continuationCount === 2) resolveSecondContinuation?.();
-    },
-  });
+it('wakes coordinator for delegated child completion while viewed, but stays silent on direct user turns in the child', async () => {
+  const h = await makeHarness();
 
   h.metas.set(h.requesterSessionId, {
     ...h.metas.get(h.requesterSessionId)!,
@@ -3056,6 +3046,7 @@ it('wakes coordinator on child turn completion even while child is viewed or aft
       id: 'human-turn-2',
       role: 'user',
       userId: 'user-1',
+      author: { v: 1, kind: 'human', userId: 'user-1' },
       timestamp: '2026-07-20T00:01:00.000Z',
       items: [{ type: 'text', text: 'Also update the hover state and open a PR.' }],
       fileDiff: [],
@@ -3080,46 +3071,18 @@ it('wakes coordinator on child turn completion even while child is viewed or aft
 
   await h.coordinator.wake('direct-human-turn-finished');
   await h.coordinator.idle();
-  await secondContinuationDone;
 
-  expect(h.continueSession).toHaveBeenCalledTimes(2);
-  const secondDispatch = h.continueSession.mock.calls[1]?.[1] as {
-    inboxBatch?: { batchId: string; chainDepth: number };
-  };
-  expect(secondDispatch.inboxBatch?.chainDepth).toBe(0);
+  expect(h.continueSession).toHaveBeenCalledTimes(1);
 
   const expectedOpId = buildDirectChildCompletionOperationId(h.targetSessionId, 'human-turn-2');
   const inspectStore = new LodyOperationStore(h.storePath, () => TEST_NOW_MS, {
     maintenance: false,
   });
   const directRow = (inspectStore as unknown as { db: Database.Database }).db
-    .prepare(
-      'SELECT operation_id, chain_depth, source_turn_id, completion_json FROM inbox_results WHERE session_id = ? AND operation_id = ?'
-    )
-    .get(h.requesterSessionId, expectedOpId) as {
-    operation_id: string;
-    chain_depth: number;
-    source_turn_id: string | null;
-    completion_json: string;
-  };
+    .prepare('SELECT operation_id FROM inbox_results WHERE session_id = ? AND operation_id = ?')
+    .get(h.requesterSessionId, expectedOpId);
   inspectStore.close();
-  expect(directRow.operation_id).toMatch(/^[A-Za-z0-9._-]{1,64}$/);
-  expect(directRow.chain_depth).toBe(0);
-  expect(directRow.source_turn_id).toBe('coord-root-turn');
-  expect(JSON.parse(directRow.completion_json)).toMatchObject({
-    type: 'result',
-    value: {
-      items: [
-        {
-          status: 'succeeded',
-          label: 'Fix button alignment',
-          target: { sessionId: h.targetSessionId, userTurnId: 'human-turn-2' },
-          assistantTurnId: 'assistant:human-turn-2',
-          output: { text: 'Updated hover state and opened PR #42.' },
-        },
-      ],
-    },
-  });
+  expect(directRow).toBeUndefined();
 
   h.histories.set(h.targetSessionId, [
     ...(h.histories.get(h.targetSessionId) ?? []),
@@ -3127,6 +3090,7 @@ it('wakes coordinator on child turn completion even while child is viewed or aft
       id: 'human-turn-3-cancelled',
       role: 'user',
       userId: 'user-1',
+      author: { v: 1, kind: 'human', userId: 'user-1' },
       timestamp: '2026-07-20T00:02:00.000Z',
       items: [{ type: 'text', text: 'Never mind' }],
       fileDiff: [],
@@ -3143,7 +3107,7 @@ it('wakes coordinator on child turn completion even while child is viewed or aft
 
   await h.coordinator.wake('direct-human-turn-cancelled');
   await h.coordinator.idle();
-  expect(h.continueSession).toHaveBeenCalledTimes(2);
+  expect(h.continueSession).toHaveBeenCalledTimes(1);
 
   await h.coordinator.stop();
 });
