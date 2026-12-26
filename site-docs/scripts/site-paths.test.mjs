@@ -813,3 +813,41 @@ await test('Today docs use /docs/today-notes across all 8 locales without emitti
 
   assert.doesNotMatch(redirects, /^\/(?:[a-z-]+\/)?docs\/today(?:\.html)?\s/mu);
 });
+
+await test('robots.txt keeps user-facing private routes crawlable so search engines can read noindex headers', () => {
+  const robots = readFileSync(path.join(packageRoot, 'public', 'robots.txt'), 'utf8');
+  const disallows = [...robots.matchAll(/^Disallow:\s*(\S+)\s*$/gmu)].map((m) => m[1]);
+  assert.ok(disallows.includes('/_app/'), 'robots.txt must keep Disallow: /_app/');
+
+  const toRobotsRegex = (rule) => {
+    const anchoredEnd = rule.endsWith('$');
+    const body = anchoredEnd ? rule.slice(0, -1) : rule;
+    const pattern = body.replace(/[.+?^${}()|[\]\\]/gu, '\\$&').replaceAll('*', '.*');
+    return new RegExp(`^${pattern}${anchoredEnd ? '$' : ''}`);
+  };
+  const compiled = disallows.map((rule) => ({ rule, re: toRobotsRegex(rule) }));
+
+  for (const sample of [
+    '/login',
+    '/onboarding',
+    '/recovery',
+    '/app/',
+    '/workspace/create',
+    '/settings/github',
+    '/invite/token',
+    '/leynos/sessions',
+    '/leynos/sessions/e52c07e4-3d4b-403e-b22d-312a85bb5dfd',
+    '/leynos/settings',
+    '/leynos/settings/billing',
+    '/leynos/chat',
+    '/leynos/prs',
+    '/leynos/today',
+  ]) {
+    const blockedBy = compiled.find(({ re }) => re.test(sample));
+    assert.equal(
+      blockedBy,
+      undefined,
+      `private route ${sample} must remain crawlable so Google can read X-Robots-Tag: noindex (blocked by ${blockedBy?.rule})`
+    );
+  }
+});

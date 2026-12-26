@@ -1,4 +1,5 @@
 import { localeCode, localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
+import { pageHref } from './site-url.mjs';
 
 export type ChangelogLocale = SiteLocale;
 
@@ -70,7 +71,7 @@ export function normalizeChangelogEntries(
         locale,
         slug,
         date,
-        url: localizeSitePath(`/changelog/${slug}`, locale),
+        url: pageHref(localizeSitePath(`/changelog/${slug}`, locale)),
         docPath: entry.info.path,
       };
     })

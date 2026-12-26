@@ -4,7 +4,7 @@ import { brandTitle, pageHead } from '@site/lib/metadata';
 import type { SiteHead } from '@site/lib/metadata';
 import { pageLastmod } from '@site/lib/page-lastmod.generated';
 import { buildLocaleAlternates, localeCode, localizeSitePath, SITE_LOCALES } from './shared';
-import { SITE_URL, absolutePageUrl, absoluteSiteUrl } from '@site/lib/site-url.mjs';
+import { absolutePageUrl, absoluteSiteUrl } from '@site/lib/site-url.mjs';
 import { articleBreadcrumbs } from '@site/lib/json-ld';
 import guideStyle from '@site/app/blog-guide.css?url';
 
@@ -252,7 +252,7 @@ export function blogPostHead(locale: BlogLocale, data: BlogEntry): SiteHead {
           publisher: {
             '@type': 'Organization',
             name: 'Lody',
-            url: SITE_URL,
+            url: absolutePageUrl('/'),
           },
         },
       ]
@@ -308,7 +308,7 @@ export function blogPostHead(locale: BlogLocale, data: BlogEntry): SiteHead {
         publisher: {
           '@type': 'Organization',
           name: 'Lody',
-          url: SITE_URL,
+          url: absolutePageUrl('/'),
         },
       },
       ...videoJsonLd,

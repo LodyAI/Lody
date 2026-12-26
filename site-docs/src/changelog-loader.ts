@@ -1,4 +1,5 @@
 import type { ChangelogEntry, ChangelogLocale } from '@site/lib/changelog';
+import { pageHref } from '@site/lib/site-url.mjs';
 import {
   localizeSitePath,
   SITE_LOCALES,
@@ -41,7 +42,7 @@ export const loadChangelogPostRoute = createServerFn({ method: 'GET' })
     const localeFallbacks: Partial<Record<ChangelogLocale, string>> = {};
     for (const locale of SITE_LOCALES) {
       if (!getChangelogEntry(locale, data.slug)) {
-        localeFallbacks[locale] = localizeSitePath('/changelog', locale);
+        localeFallbacks[locale] = pageHref(localizeSitePath('/changelog', locale));
       }
     }
     return { entry, newer, older, localeFallbacks };

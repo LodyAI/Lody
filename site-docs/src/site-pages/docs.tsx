@@ -2,7 +2,7 @@ import { preloadArticle } from '@site/components/article-content';
 import { articleBreadcrumbs } from '@site/lib/json-ld';
 import { brandTitle, pageHead, type SiteHead } from '@site/lib/metadata';
 import { pageLastmod } from '@site/lib/page-lastmod.generated';
-import { absolutePageUrl, absoluteSiteUrl, SITE_URL } from '@site/lib/site-url.mjs';
+import { absolutePageUrl, absoluteSiteUrl } from '@site/lib/site-url.mjs';
 import { lazyRouteComponent } from '@tanstack/react-router';
 import {
   buildLocaleAlternates,
@@ -49,12 +49,12 @@ export function docsHead(locale: SiteLocale, data: DocsRouteData): SiteHead {
     author: {
       '@type': 'Organization',
       name: 'Lody',
-      url: SITE_URL,
+      url: absolutePageUrl('/'),
     },
     publisher: {
       '@type': 'Organization',
       name: 'Lody',
-      url: SITE_URL,
+      url: absolutePageUrl('/'),
     },
   };
 
