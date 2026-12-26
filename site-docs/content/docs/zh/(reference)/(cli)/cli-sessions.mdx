@@ -101,6 +101,7 @@ echo '{"text":"CI build #412 failed on linux-x64"}' | \
 | `lody project add [path]` | 在本机注册本地项目目录 |
 | `lody project list` | 默认通过本机 Daemon 列出本地项目；传 `--workspace` / `--catalog` 可查云端目录 |
 | `lody project delete` | 删除已注册的本地项目 |
+| `lody project worktree` | 查看、设置或清除 Worktree 脚本 |
 
 ```bash
 lody project add .
@@ -110,6 +111,28 @@ lody project list --workspace my-team --kind github --all-pages --json
 ```
 
 工作区列表默认每页返回 20 条，可配合 `--limit`（1–100）、`--query`、`--cursor` 或 `--all-pages` 翻页。
+
+### 本地项目的 Worktree 脚本
+
+启动本机守护进程后，用项目根目录或 `lody project list --json` 返回的 `localProjectId` 指定项目。
+要给多个项目设置同一份清理脚本，可以在每台机器上运行以下循环。
+
+```bash
+for project in ./api ./web; do
+  lody project worktree set "$project" cleanup --file cleanup.sh || break
+done
+lody project worktree get ./api cleanup --json
+lody project worktree set ./api setup --shell powershell --file - < setup.ps1
+lody project worktree clear ./api cleanup --shell bash
+```
+
+选择 `setup` 或 `cleanup`。Windows 默认使用 `powershell`，其他平台默认使用 `bash`。
+`--file -` 从标准输入读取 UTF-8 文本。输入为空时，命令拒绝写入。
+`clear` 只清除所选脚本。三个命令都支持 `--json`。只有 `get` 输出脚本正文。
+未配置脚本时，普通输出为空，JSON 返回 `script: null`。
+
+如果多个工作区注册了同一个项目，用 `--workspace <id>` 指定一条注册记录。
+这些工作区共用本机的项目脚本。命令不会修改 GitHub 共享仓库设置，也不会批准脚本执行。
 
 ## lody machine
 

@@ -1,9 +1,19 @@
-import { Command } from 'commander';
+import { Argument, Command, Option } from 'commander';
 import { addDiscoveryOptions, runDiscoveryList, type DiscoveryCommandOptions } from './discovery';
 import path from 'node:path';
+import { buffer } from 'node:stream/consumers';
+import { readFile } from 'node:fs/promises';
+import { Effect } from 'effect';
+import { getCliPlatformKind } from '@/lib/cli-platform';
+import { makeLocalWorkspaceCatalog } from '@/lib/local-workspace-catalog';
+import { getAuthContextOrThrow, printJson, runOneShotCommand } from '@/lib/command-runtime';
 import inquirer from 'inquirer';
 import chalk from 'chalk';
 import {
+  resolveWorktreeSetupShellForPlatform,
+  WorktreeScriptPhaseSchema,
+  type WorktreeScriptPhase,
+  type WorktreeSetupShell,
   type LocalProjectControlRequest,
   type LocalProjectControlResponse,
   type LocalProjectId,
@@ -372,6 +382,31 @@ const projectDeleteCommand = new Command('delete')
     }
   });
 
+async function listLocalProjects(workspace?: string) {
+  const rustTarget = await resolveRustLocalControlTarget(workspace);
+  let machineId = rustTarget?.machineId as MachineId | undefined;
+  if (!machineId) {
+    if (getCliPlatformKind() === 'local') {
+      const catalog = await Effect.runPromise(makeLocalWorkspaceCatalog().read());
+      machineId = catalog.machine?.machineId as MachineId | undefined;
+    } else {
+      machineId = getAuthContextOrThrow('project').machineId;
+    }
+  }
+  if (!machineId) throw new Error('No local machine found. Start the Lody daemon first.');
+  const response = await sendLocalProjectControl({
+    type: 'local-project/list',
+    machineId,
+    // The TypeScript daemon's strict list schema accepts only type and machineId.
+    ...(rustTarget && workspace ? { workspace } : {}),
+  });
+  if (workspace !== undefined && response.ok && response.type === 'local-project/list') {
+    const workspaces = response.result.workspaces.filter((item) => item.workspaceId === workspace);
+    return { machineId, response: { ...response, result: { workspaces } } };
+  }
+  return { machineId, response };
+}
+
 const projectListCommand = addDiscoveryOptions(new Command('list'))
   .description('List local projects')
   .option('--workspace <selector>', 'Remote workspace id, slug, or name')
@@ -394,15 +429,15 @@ const projectListCommand = addDiscoveryOptions(new Command('list'))
       await runDiscoveryList('project', options);
       return;
     }
-    setDebugIfEnabled(options);
-
-    const machineId = await resolveProjectMachineIdOrExit(options.workspace);
-    const response = await sendLocalProjectControl({
-      type: 'local-project/list',
-      machineId,
-      ...(options.workspace ? { workspace: options.workspace } : {}),
-    });
-    renderProjectListResponse(response, options);
+    await runOneShotCommand(
+      'project',
+      options,
+      async () => {
+        const { response } = await listLocalProjects(options.workspace);
+        renderProjectListResponse(response, options);
+      },
+      { localOnly: true }
+    );
   });
 
 function renderProjectListResponse(
@@ -453,8 +488,128 @@ function renderProjectListResponse(
   );
 }
 
+type WorktreeOptions = CommonOptions & {
+  file?: string;
+  workspace?: string;
+  shell: WorktreeSetupShell;
+};
+
+async function resolveWorktreeProject(selector: string, workspace?: string) {
+  const { machineId, response } = await listLocalProjects(workspace);
+  if (!response.ok) throw new Error(response.message);
+  if (response.type !== 'local-project/list') throw new Error('Unexpected project list response');
+  const root = path.resolve(selector);
+  const matches = collectSelectableProjects(response).filter(
+    (project) => project.localProjectId === selector || project.rootPath === root
+  );
+  const [project] = matches;
+  if (!project || !selector.trim())
+    throw new Error('Local project not found. See lody project list --json.');
+  if (matches.length > 1)
+    throw new Error('Ambiguous local project. Pass --workspace with the workspace ID.');
+  return { machineId, workspaceId: project.workspaceId, localProjectId: project.localProjectId };
+}
+
+async function readScript(file: string | undefined) {
+  if (!file) throw new Error('Pass --file with a path or - for stdin.');
+  if (file === '-' && process.stdin.isTTY) throw new Error('Pipe a script to --file -.');
+  const bytes = file === '-' ? await buffer(process.stdin) : await readFile(file);
+  const script = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  if (!script.trim()) throw new Error('Empty script. Use clear to remove a script.');
+  if (script.includes('\0')) throw new Error('A script cannot contain NUL bytes.');
+  return script;
+}
+
+type WorktreeAction = 'get' | 'set' | 'clear';
+
+async function runWorktreeCommand(
+  action: WorktreeAction,
+  selector: string,
+  phase: WorktreeScriptPhase,
+  options: WorktreeOptions
+) {
+  const target = await resolveWorktreeProject(selector, options.workspace);
+  const input = action === 'set' ? await readScript(options.file) : undefined;
+  const type = `local-project/get-worktree-${phase}` as const;
+  const response = await sendLocalProjectControl({ ...target, type });
+  if (!response.ok) throw new Error(response.message);
+  if (response.type !== type) throw new Error('Unexpected worktree script response');
+
+  const { workspaceId, localProjectId } = target;
+  const { shell } = options;
+  const receipt = { ok: true, workspaceId, localProjectId, phase, shell };
+  const current = response.result;
+  if (action === 'get') {
+    const script = current?.scripts[shell] ?? null;
+    if (options.json) printJson({ ...receipt, script, timeoutMs: current?.timeoutMs ?? null });
+    else if (script !== null) process.stdout.write(script);
+    return;
+  }
+
+  // The daemon replaces a whole phase. Keep its timeout and the other shell.
+  const scripts = { ...current?.scripts };
+  if (input === undefined) delete scripts[shell];
+  else scripts[shell] = input;
+  if (current?.scripts[shell] !== input) {
+    const writeType = `local-project/set-worktree-${phase}` as const;
+    const written = await sendLocalProjectControl({
+      ...target,
+      type: writeType,
+      config: { ...current, scripts },
+    });
+    if (!written.ok) throw new Error(written.message);
+    if (written.type !== writeType) throw new Error('Unexpected worktree script response');
+  }
+  if (options.json) printJson({ ...receipt, action });
+  else
+    console.log(
+      `${action === 'set' ? 'Set' : 'Cleared'} ${phase} (${shell}) for ${localProjectId}.`
+    );
+}
+
+function worktreeCommand(action: WorktreeAction) {
+  const descriptions = {
+    get: 'Print the selected script',
+    set: 'Set a script from a file or stdin',
+    clear: 'Remove the selected script',
+  };
+  const command = new Command(action)
+    .description(descriptions[action])
+    .allowExcessArguments(false)
+    .argument('<project>', 'Registered local project ID or root path')
+    .addArgument(new Argument('<phase>').choices(WorktreeScriptPhaseSchema.options))
+    .option('--workspace <id>', 'Restrict the registration lookup to this workspace ID')
+    .addOption(
+      new Option('--shell <shell>', 'Script to select')
+        .choices(['bash', 'powershell'])
+        .default(resolveWorktreeSetupShellForPlatform(process.platform))
+    )
+    .option('--json', 'Print JSON output');
+  if (action === 'set')
+    command.requiredOption('--file <path|->', 'UTF-8 script file, or - for stdin');
+  return command.action((selector: string, phase: WorktreeScriptPhase, options: WorktreeOptions) =>
+    runOneShotCommand(
+      'project',
+      options,
+      () => runWorktreeCommand(action, selector, phase, options),
+      { localOnly: true }
+    )
+  );
+}
+
+const projectWorktreeCommand = new Command('worktree')
+  .description('Manage worktree scripts on this machine')
+  .addHelpText(
+    'after',
+    '\nExample: lody project worktree set ./my-project cleanup --file cleanup.sh'
+  )
+  .addCommand(worktreeCommand('get'))
+  .addCommand(worktreeCommand('set'))
+  .addCommand(worktreeCommand('clear'));
+
 export const projectCommand = new Command('project')
   .description('Manage local projects')
   .addCommand(projectAddCommand)
   .addCommand(projectDeleteCommand)
-  .addCommand(projectListCommand);
+  .addCommand(projectListCommand)
+  .addCommand(projectWorktreeCommand);

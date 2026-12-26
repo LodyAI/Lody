@@ -101,6 +101,7 @@ Register and list local project directories, or browse the workspace project cat
 | `lody project add [path]` | Register a local project directory on this machine |
 | `lody project list` | List local projects via the local daemon, or query the cloud workspace catalog |
 | `lody project delete` | Remove registered local projects |
+| `lody project worktree` | Read, set or clear a worktree script |
 
 ```bash
 lody project add .
@@ -110,6 +111,30 @@ lody project list --workspace my-team --kind github --all-pages --json
 ```
 
 Workspace lists return 20 items per page by default; use `--limit` (1–100), `--query`, `--cursor`, or `--all-pages`.
+
+### Worktree scripts for local projects
+
+Use the registered root path or the `localProjectId` from `lody project list --json`.
+The local daemon must be running. To reuse a cleanup script across projects, run
+one command per project on each machine.
+
+```bash
+for project in ./api ./web; do
+  lody project worktree set "$project" cleanup --file cleanup.sh || break
+done
+lody project worktree get ./api cleanup --json
+lody project worktree set ./api setup --shell powershell --file - < setup.ps1
+lody project worktree clear ./api cleanup --shell bash
+```
+
+Choose `setup` or `cleanup`. The default shell is `powershell` on Windows and `bash`
+elsewhere. Use `--file -` to read UTF-8 text from stdin. An empty input fails.
+`clear` removes only the selected script. All three commands accept `--json`.
+Only `get` prints script text. An unset script gives empty output or JSON `script: null`.
+
+If several workspaces register the same project, use `--workspace <id>` to select one
+registration. They share the scripts on this machine. These commands do not modify
+shared GitHub repository settings or grant execution approval.
 
 ## lody machine
 
