@@ -13,7 +13,6 @@ use crate::parse_retry_after_ms;
 use async_trait::async_trait;
 use lody_core::ServerProfile;
 use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult};
-use loro_e2ee::loro_e2ee_core::cbor::{CborValue, encode_cbor};
 use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::{
     EpochEnvelopeContext, envelope_routing, verify_epoch_envelope_signature,
 };
@@ -54,7 +53,6 @@ const MAX_CACHED_HISTORY_CURSORS: usize = 64;
 const MAX_CACHED_PAIRING_EVIDENCE: usize = 128;
 const MAX_CACHED_STAGED_GROUPS: usize = 64;
 const MAX_EPOCH_PROBE_PAGES: usize = 32;
-const DELIVERY_ID_DOMAIN: &[u8] = b"lody-e2ee/local-epoch-delivery/v0";
 
 /// Resolves an unlocked, unrevoked device credential (`64` lowercase hex chars) scoped to a
 /// specific `(workspace_id, genesis_hash_opt)` without sharing credentials across workspaces.
@@ -1273,12 +1271,7 @@ impl E2eeBackend for ConvexE2eeBackend {
                 "envelope routing does not match group/recipient/epoch".into(),
             ));
         }
-        let delivery_id = compute_epoch_delivery_id(
-            &routing.genesis,
-            routing.epoch,
-            &routing.sender_device_id,
-            &routing.recipient_device_id,
-        )?;
+        let delivery_id = compute_epoch_delivery_id(&routing)?;
         self.put_mailbox_envelope(
             &to_lower_hex(group),
             &delivery_id,
@@ -1455,12 +1448,7 @@ impl E2eeBackend for ConvexE2eeBackend {
             let frame = from_hex(&env.frame_hex)?;
             let routing = envelope_routing(&frame)
                 .map_err(|e| BackendError::Protocol(format!("invalid staged envelope: {e}")))?;
-            let delivery_id = compute_epoch_delivery_id(
-                &routing.genesis,
-                routing.epoch,
-                &routing.sender_device_id,
-                &routing.recipient_device_id,
-            )?;
+            let delivery_id = compute_epoch_delivery_id(&routing)?;
             let genesis_hex = to_lower_hex(&routing.genesis);
             self.put_mailbox_envelope(&genesis_hex, &delivery_id, &env.frame_hex)
                 .await?;
@@ -1568,12 +1556,7 @@ impl E2eeBackend for ConvexE2eeBackend {
                     ));
                 }
                 Some(CloudPublishDelivery {
-                    id: compute_epoch_delivery_id(
-                        &routing.genesis,
-                        routing.epoch,
-                        &routing.sender_device_id,
-                        &routing.recipient_device_id,
-                    )?,
+                    id: compute_epoch_delivery_id(&routing)?,
                     frame_hex: d.frame_hex,
                 })
             } else {
@@ -1974,22 +1957,9 @@ fn parse_envelope_cursor(raw: &str) -> Result<(u32, Option<String>), BackendErro
     Ok((epoch, inner_opt))
 }
 
-fn compute_epoch_delivery_id(
-    genesis: &[u8; 32],
-    epoch: u32,
-    sender: &[u8; 32],
-    recipient: &[u8; 32],
-) -> Result<String, BackendError> {
-    let cbor = encode_cbor(&CborValue::Array(vec![
-        CborValue::Bytes(DELIVERY_ID_DOMAIN.to_vec()),
-        CborValue::Bytes(genesis.to_vec()),
-        CborValue::Unsigned(u64::from(epoch)),
-        CborValue::Bytes(sender.to_vec()),
-        CborValue::Bytes(recipient.to_vec()),
-    ]))
-    .map_err(|e| BackendError::Protocol(format!("encode delivery id: {e}")))?;
-    let digest: [u8; 32] = Sha256::digest(&cbor).into();
-    Ok(to_lower_hex(&digest[..16]))
+fn compute_epoch_delivery_id(context: &EpochEnvelopeContext) -> Result<String, BackendError> {
+    lody_core::e2ee::epoch_delivery_id(context)
+        .map_err(|e| BackendError::Protocol(format!("encode delivery id: {e}")))
 }
 
 fn decode_convex_reply(
