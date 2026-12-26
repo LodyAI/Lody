@@ -170,6 +170,7 @@ impl ClientHostBridge for TestHostBridge {
 #[derive(Default)]
 struct SharedPairingCloud {
     sim: Arc<SimControlCloud>,
+    staged: SyncMutex<Option<loro_e2ee::EpochStagedGroupDto>>,
     workspace_geneses: SyncMutex<BTreeMap<String, [u8; 32]>>,
     mailbox: SyncMutex<BTreeMap<String, Vec<(String, String)>>>,
     pairing_requests: SyncMutex<BTreeMap<String, AccountPairingRequestRecord>>,
@@ -309,7 +310,9 @@ impl E2eeBackend for SharedPairingCloud {
         group: &[u8; 32],
         staged: loro_e2ee::EpochStagedGroupDto,
     ) -> Result<loro_e2ee::StageToken, BackendError> {
-        self.sim.stage_epoch_group(group, staged).await
+        let token = self.sim.stage_epoch_group(group, staged.clone()).await?;
+        *self.staged.lock() = Some(staged);
+        Ok(token)
     }
     async fn pairing_post(&self, channel_id: &str, msg_cbor: Vec<u8>) -> Result<(), BackendError> {
         self.sim.pairing_post(channel_id, msg_cbor).await
@@ -490,6 +493,24 @@ impl E2eeBackend for SharedPairingCloud {
 impl E2eeCloudRpcPort for SharedPairingCloud {
     async fn call_e2ee_endpoint(&self, endpoint: E2eeConvexEndpoint) -> PortResult<Value> {
         match endpoint {
+            req @ E2eeConvexEndpoint::E2eeEpochStagingReadGroup { .. } => {
+                assert_eq!(req.kind().as_str(), "query");
+                assert_eq!(req.path(), "e2eeEpochStaging:readGroup");
+                let args = req.into_args()?;
+                let group = self.staged.lock();
+                let group = group
+                    .as_ref()
+                    .ok_or_else(|| PortError::capability_unavailable("readGroup"))?;
+                assert_eq!(
+                    args["key"],
+                    json!({
+                        "genesis": hex::encode(self.gid_for(args["workspaceId"].as_str().unwrap())?),
+                        "epoch": group.epoch, "commitment": group.commitment, "recordHash": group.record_hash,
+                    })
+                );
+                assert_eq!(args["credential"].as_str().unwrap().len(), 64);
+                Ok(json!(group))
+            }
             E2eeConvexEndpoint::E2eeWorkspacesDescribe { workspace_id } => {
                 Ok(json!({ "genesisHash": hex::encode(self.gid_for(&workspace_id)?) }))
             }

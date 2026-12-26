@@ -241,7 +241,7 @@ impl LoroE2eeRuntimeEngine {
             self.workspace_security_mode(&ws),
             WorkspaceSecurityMode::Encrypted { .. }
         ) {
-            match self.handle_sync_ledger(&ws, &json!({})).await {
+            match self.handle_sync_ledger(&ws, &json!({}), false).await {
                 Ok(_) => {
                     drop(self.handle_sync_envelopes(&ws).await);
                 }

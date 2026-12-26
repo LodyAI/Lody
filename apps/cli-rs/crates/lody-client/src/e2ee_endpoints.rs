@@ -179,6 +179,11 @@ pub enum E2eeConvexEndpoint {
         /// Explicitly cancels a request that is still pending.
         cancel_pending: bool,
     },
+    E2eeEpochStagingReadGroup {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        key: loro_e2ee::EpochStagedGroupKeyDto,
+    },
     E2eeMailboxPut {
         workspace_id: String,
         credential: Zeroizing<String>,
@@ -311,6 +316,7 @@ impl E2eeConvexEndpoint {
             | Self::E2eeMembersPending { .. }
             | Self::E2eeMembersRead { .. }
             | Self::E2eeMailboxRead { .. }
+            | Self::E2eeEpochStagingReadGroup { .. }
             | Self::E2eeMailboxFetch { .. }
             | Self::E2eeMailboxBatchStatus { .. }
             | Self::E2eeMailboxSlotStatuses { .. }
@@ -385,6 +391,7 @@ impl E2eeConvexEndpoint {
             Self::E2eeMembersRead { .. } => "e2eeMembers:read",
             Self::E2eeMembersRevoke { .. } => "e2eeMembers:revoke",
             Self::E2eeMembersRetire { .. } => "e2eeMembers:retire",
+            Self::E2eeEpochStagingReadGroup { .. } => "e2eeEpochStaging:readGroup",
             Self::E2eeMailboxPut { .. } => "e2eeMailbox:put",
             Self::E2eeMailboxRead { .. } => "e2eeMailbox:read",
             Self::E2eeMailboxFetch { .. } => "e2eeMailbox:fetch",
@@ -445,6 +452,7 @@ impl E2eeConvexEndpoint {
             | Self::E2eeMembersRead { workspace_id, .. }
             | Self::E2eeMembersRevoke { workspace_id, .. }
             | Self::E2eeMembersRetire { workspace_id, .. }
+            | Self::E2eeEpochStagingReadGroup { workspace_id, .. }
             | Self::E2eeMailboxPut { workspace_id, .. }
             | Self::E2eeMailboxRead { workspace_id, .. }
             | Self::E2eeMailboxFetch { workspace_id, .. }
@@ -753,6 +761,15 @@ impl E2eeConvexEndpoint {
                 }
                 args
             }
+            Self::E2eeEpochStagingReadGroup {
+                workspace_id,
+                credential,
+                key,
+            } => json!({
+                "workspaceId": workspace_id,
+                "credential": credential.as_str(),
+                "key": key,
+            }),
             Self::E2eeMailboxPut {
                 workspace_id,
                 credential,
