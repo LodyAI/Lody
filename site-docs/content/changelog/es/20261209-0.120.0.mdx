@@ -1,0 +1,32 @@
+---
+title: '20261209-0.120.0'
+version: 0.120.0
+date: 2026-12-09
+description: Añade cambio de agente en el mismo hilo a mitad de sesión, pestañas flexibles y ventanas separadas, proveedor MiniMax Code integrado, plugins opcionales de observabilidad Pulse y adjuntos en línea, soporte CLI/MCP para Today, cola de fusión de PR, vistas previas web más rápidas y mejoras de rendimiento móvil.
+---
+
+Versión 0.120.0
+
+### ✨ Funciones
+
+- **Cambio de agente in situ a mitad de sesión**: Cambia a otro Agent Harness directamente dentro de una conversación existente con traspaso automático de contexto, sin necesidad de iniciar una nueva sesión.
+- **Pestañas flexibles, paneles con múltiples instancias y ventanas separadas**: Reordena libremente las pestañas de la barra lateral y del espacio de trabajo, abre múltiples instancias del mismo panel y desacopla paneles en ventanas independientes. Los atajos de teclado ahora se reenvían tanto a las vistas previas de navegador acopladas como a las separadas.
+- **MiniMax Code integrado y novedades de proveedores de IA**: Se añadió un proveedor ACP MiniMax Code integrado, se incorporaron iconos de marca para Kimi, Meta, OpenRouter y xAI, se simplificó la creación de proveedores de IA y se añadió Ghostty a los lanzadores de rutas en escritorio.
+- **Sistema de plugins y plugins opcionales**: Se rediseñó Ajustes → Plugins y se añadieron dos plugins opcionales: **Pulse** para observabilidad en vivo de agentes y tiempos de herramientas, y **Adjuntos en línea en el editor**.
+- **CLI, MCP y enlaces profundos para notas diarias Today**: Se añadieron comandos CLI de Today, herramientas MCP enrutadas por el demonio y enlaces profundos enfocados.
+- **Fusión automática de PR y orquestación multisesión**: Se añadió compatibilidad con GitHub Merge Queue y «fusionar cuando esté listo»; se añadió jerarquía de padres mutable, estado `settle` y estado de no leído simétrico por recibo para subsesiones; se entregaron los fallos terminales de automatizaciones de vuelta a las sesiones que las registraron; y se asignaron las llamadas `update_steps` de Antigravity a pasos de plan ACP en vivo.
+- **Enlaces a entidades en Ajustes**: Los registros de Ajustes ahora enlazan directamente con las entidades a las que hacen referencia.
+
+### 🛠️ Mejoras
+
+- **Vistas previas web y simulador más rápidos**: Se redujeron las rutas de código de vista previa y simulador, se simplificó la autenticación, se aceleró el renderizado del primer fotograma y se hicieron seleccionables y copiables los diagnósticos de error de conexión en la vista previa.
+- **Experiencia y rendimiento móvil**: Se mejoró el rendimiento de renderizado del chat en streaming en Android, se mantuvieron operativos los menús táctiles de cola y selección de citas en orientación horizontal, y se corrigió el margen inferior en pantallas grandes de iOS y el desplazamiento del subrayado en enlaces de citas.
+- **Lody Agent y pulido de la interfaz**: Se actualizó el icono de Lody Agent al emblema de medusa, se incluyeron capturas de chat en tarjetas de imágenes compartidas, se eliminaron animaciones innecesarias al cambiar de pestaña y se reconocieron los enlaces `file://` en mensajes Markdown de agentes.
+
+### 🐛 Correcciones de errores
+
+- Se corrigieron el inicio de sesión remoto de Antigravity, el descubrimiento de `~/.agents/skills` y la inferencia de tipos de CLI integrada.
+- Se corrigió una condición de carrera al finalizar procesos hijos ACP donde `stdout` no se vaciaba antes de desconectar, evitando que turnos fallidos se reenviaran.
+- Se corrigieron Hooks condicionales de React que provocaban el error `#300`, el ajuste de línea de verbos de herramientas en paneles estrechos, el apilamiento de barras de desplazamiento en `ScrollArea` y el solapamiento de banners flotantes en la barra lateral.
+- Se corrigió la fiabilidad de actualización del popover de cuota de uso y se mostraron claramente los avisos de facturas pendientes cuando los asientos de facturación están bloqueados.
+- Se corrigió el registro diferido del flujo OAuth de Pi-AI en compilaciones empaquetadas de la CLI y el respaldo nativo de `gh` para sesiones que no son de GitHub.
