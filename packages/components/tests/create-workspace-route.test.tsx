@@ -30,7 +30,8 @@ import {
   readWorkspaceModeProof,
   savePendingE2eeWorkspace,
 } from '../src/lib/e2ee-workspace-storage';
-import { writePreferredWorkspaceSlug } from '../src/lib/workspace';
+import { readPreferredWorkspaceSlug, writePreferredWorkspaceSlug } from '../src/lib/workspace';
+import { cacheWorkspaceInfo, getCachedWorkspaceId } from '../src/lib/local-storage-cache';
 import { captureReferral, REFERRAL_ERROR_KEYS } from '../src/lib/referral-attribution';
 
 const fixture = vi.hoisted(() => ({
@@ -242,6 +243,7 @@ vi.mock('@/components/local-workspaces/start-move', () => ({
 }));
 
 import { Route } from '../src/routes/workspace/create';
+import { HomeRoute } from '../src/routes/index';
 import { Route as WorkspaceRoute } from '../src/routes/$workspaceName';
 import {
   createCloudE2eeWorkspaces,
@@ -600,6 +602,16 @@ describe('what the user entered survives background account work', () => {
       expect(container!.textContent).not.toContain('e2ee.create.failed');
     };
 
+    it('leaves the new account selection alone when the previous creation replies', async () => {
+      await submitEncrypted();
+      stable.session = { status: 'authenticated', user: { id: 'another' } };
+      await rerender();
+      writePreferredWorkspaceSlug('another-team');
+      await act(async () => deliverReply());
+      expect(readPreferredWorkspaceSlug()).toBe('another-team');
+      expect(getCachedWorkspaceId('private')).toBeNull();
+    });
+
     it('opens after a submitted creation once the check recovers', async () => {
       await submitEncrypted();
       await sessionCheck(retrying);
@@ -671,6 +683,7 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
   const hash = 'bb'.repeat(32);
 
   it.each([
+    { order: ['runtime', 'restart', 'runtime'], denial: 'not_member' },
     { order: ['runtime', 'list', 'server'], denial: 'not_member' },
     { order: ['runtime', 'server', 'list'], denial: 'not_found' },
     { order: ['list', 'runtime', 'server'], denial: 'not_member' },
@@ -687,6 +700,8 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
       const vault = { id: 'new', slug: 'vault', name: 'Vault', contentMode: 'e2ee' as const };
       fixture.organizations = [personal];
       fixture.activeOrganization = personal;
+      writePreferredWorkspaceSlug(personal.slug);
+      cacheWorkspaceInfo(vault.slug, 'obsolete', 'Previous holder');
       fixture.create = async ({ name, slug }) => ({
         workspaceId: vault.id,
         name,
@@ -710,9 +725,10 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
           return <Guard />;
         },
       });
-      const router = createRouter({
+      let router = createRouter({
         history: createMemoryHistory({ initialEntries: ['/workspace/create'] }),
         routeTree: rootRoute.addChildren([
+          createRoute({ getParentRoute: () => rootRoute, path: '/', component: HomeRoute }),
           createRoute({
             getParentRoute: () => rootRoute,
             path: '/workspace/create',
@@ -732,20 +748,22 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
           }),
         ]),
       });
-      fixture.router = router;
       container = document.createElement('div');
       document.body.append(container);
-      root = createRoot(container);
-      await act(async () => {
-        await router.load();
-        root!.render(
-          <AppCompositionContext.Provider value="cloud">
-            <Provider store={store}>
-              <RouterProvider router={router} />
-            </Provider>
-          </AppCompositionContext.Provider>
-        );
-      });
+      const mount = () =>
+        act(async () => {
+          fixture.router = router;
+          root = createRoot(container!);
+          await router.load();
+          root!.render(
+            <AppCompositionContext.Provider value="cloud">
+              <Provider store={store}>
+                <RouterProvider router={router} />
+              </Provider>
+            </AppCompositionContext.Provider>
+          );
+        });
+      await mount();
       await typeInto('workspace-name', vault.name);
       await typeInto('workspace-slug', vault.slug);
       await act(async () =>
@@ -757,27 +775,49 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
 
       // Supply the runtime's mode verdict from the evidence reachable at mount,
       // before either the list or the access query knows about the creation.
-      const workspaceId = store.get(currentWorkspaceIdAtom);
-      const descriptor =
-        workspaceId && readWorkspaceModeProof(localStorage, 'account', workspaceId, vault.slug);
       const target = { accountId: 'account', workspaceSlug: vault.slug };
-      await act(async () => {
-        store.set(runtimeInitializingAtom, true);
-        store.set(
-          workspaceContentModeAtom,
-          workspaceId && descriptor
-            ? { ...target, workspaceId, descriptor }
-            : { ...target, workspaceId: null, descriptor: null }
-        );
-      });
-      expect(router.state.location.pathname).toBe('/vault/chat');
-      expect(container.textContent).toBe('Waiting for admission');
-      expect(workspaceId).toBe(vault.id);
+      const beginAdmission = async (workspaceId: string | null) => {
+        expect(router.state.location.pathname).toBe('/vault/chat');
+        expect(workspaceId).toBe(vault.id);
+        const descriptor =
+          workspaceId &&
+          readWorkspaceModeProof(localStorage, target.accountId, workspaceId, vault.slug);
+        await act(async () => {
+          store.set(runtimeInitializingAtom, true);
+          store.set(
+            workspaceContentModeAtom,
+            workspaceId && descriptor
+              ? { ...target, workspaceId, descriptor }
+              : { ...target, workspaceId: null, descriptor: null }
+          );
+        });
+        expect(container!.textContent).toBe('Waiting for admission');
+      };
+      await beginAdmission(store.get(currentWorkspaceIdAtom));
       let admitted = false;
       for (const source of order) {
+        if (source === 'restart') {
+          // Drop the renderer before the directory or membership query catches up.
+          act(() => root!.unmount());
+          router.history.destroy();
+          store = createStore();
+          store.set(userAtom, { id: target.accountId } as never);
+          router = createRouter({
+            history: createMemoryHistory({ initialEntries: ['/'] }),
+            routeTree: router.routeTree,
+          });
+          await mount();
+          await beginAdmission(getCachedWorkspaceId(vault.slug));
+          admitted = false;
+          continue;
+        }
         await act(async () => {
           if (source === 'runtime') {
-            store.set(runtimeAtom, { ...target, workspaceId, contentMode: 'e2ee' } as never);
+            store.set(runtimeAtom, {
+              ...target,
+              workspaceId: vault.id,
+              contentMode: 'e2ee',
+            } as never);
             store.set(runtimeInitializingAtom, false);
             admitted = true;
           } else if (source === 'list') {
@@ -795,6 +835,7 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
       await act(async () => refresh());
       expect(router.state.location.pathname).toBe('/personal/chat');
       expect(container.textContent).toBe('Personal chat');
+      expect(readPreferredWorkspaceSlug()).not.toBe(vault.slug);
       router.history.destroy();
     }
   );
@@ -898,6 +939,7 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
   it('returns to the editable form and discards pending intent when device confirmation is cancelled', async () => {
     fixture.creationEnabled = true;
     fixture.cancelPreparation = true;
+    writePreferredWorkspaceSlug('personal');
     await render();
     await typeInto('workspace-name', 'Private');
     await typeInto('workspace-slug', 'private');
@@ -909,6 +951,7 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
     expect(input('workspace-name').disabled).toBe(false);
     expect(input('workspace-name').value).toBe('Private');
     expect(container!.textContent).not.toContain('e2ee.create.failed');
+    expect(readPreferredWorkspaceSlug()).toBe('personal');
     expect(container!.querySelector('[data-testid="e2ee-creation-requests"]')).toBeNull();
     expect(fixture.create).not.toHaveBeenCalled();
     expect(fixture.createOrganization).not.toHaveBeenCalled();
