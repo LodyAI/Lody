@@ -245,6 +245,7 @@ export function MessageQueueDisplay({
   const { t } = useTranslation();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState(true);
+  const [removing, setRemoving] = useState<ReadonlySet<string>>(() => new Set());
   const [overflow, setOverflow] = useState(NO_SCROLL_EDGE_OVERFLOW);
   const [compact, setCompact] = useState(false);
   const touch = useIsTouchQueue();
@@ -315,6 +316,8 @@ export function MessageQueueDisplay({
 
   const editBlocked = editingCid !== null;
   const renderRow = (item: MessageQueueItem, index: number) => {
+    // A pending enqueue gets a new container id while removal waits its turn.
+    const removalId = item.userTurnId || item.$cid;
     const pendingEdit = pendingEdits.get(item.$cid);
     const pendingProgress = pendingEdit ? deriveSessionSendProgress(pendingEdit) : null;
     return (
@@ -365,7 +368,19 @@ export function MessageQueueDisplay({
           void onEditStart(nextItem);
         }}
         onFocusEdit={onFocusEdit}
-        onRemove={onRemove}
+        removing={removing.has(removalId)}
+        onRemove={async (cid) => {
+          setRemoving((current) => new Set(current).add(removalId));
+          try {
+            await onRemove(cid);
+          } finally {
+            setRemoving((current) => {
+              const next = new Set(current);
+              next.delete(removalId);
+              return next;
+            });
+          }
+        }}
         onSteer={onSteer}
         senderAvatar={renderSenderAvatar?.(item)}
         runConfig={describeRunConfig?.(item)}

@@ -30,6 +30,10 @@ import type { WorkspaceWriter } from './workspace-writer';
 const QUEUE_SIGNAL_RETRY_DELAYS_MS = [250, 1_000];
 const QUEUE_SIGNAL_FAILURE = 'Queued input was written but its signal failed';
 
+// Remote patches strip $cid. Until the engine supplies one, give each optimistic
+// row an identity that a removal can still resolve after the enqueue commits.
+const pendingQueueId = (turnId: string) => `pending:${turnId}`;
+
 // # WorkspaceWriter implementation
 //
 // Dual-author: every client authors the mutation against its own repo / session
@@ -333,6 +337,9 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
             {
               ...item,
               ...(operationId ? { operationId } : {}),
+              ...(store.commitState && typeof userTurnId === 'string' && userTurnId
+                ? { $cid: pendingQueueId(userTurnId) }
+                : {}),
             } as MessageQueueItem,
           ];
         });
@@ -352,10 +359,17 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
 
     async removeSessionMessage(sessionId, itemId) {
       const frontiers = await withSessionStore(sessionId, (store) => {
-        const commit = commitSessionState(store, (draft: SessionDocDraft) => {
+        const remove = (draft: SessionDocDraft) => {
           const mq = (draft.mq ?? []) as MessageQueueItem[];
-          draft.mq = mq.filter((item) => item.$cid !== itemId);
-        });
+          draft.mq = mq.filter(
+            (item) =>
+              item.$cid !== itemId &&
+              !(store.commitState && item.userTurnId && pendingQueueId(item.userTurnId) === itemId)
+          );
+        };
+        // Natural completion can promote the head without a Stop RPC. Keep it
+        // visible until the engine has actually applied the removal.
+        const commit = commitSessionState(store, remove, { optimistic: false });
         return commit.then(({ frontiers }) => frontiers as ReturnType<LoroDoc['frontiers']>);
       });
       await bumpMessageQueueWatermark(sessionId, frontiers);
