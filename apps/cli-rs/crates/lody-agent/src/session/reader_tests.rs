@@ -2071,3 +2071,42 @@ send({ jsonrpc: '2.0', id: msg.id, result: {} });
             .expect("parse closed");
     assert_eq!(closed, json!({ "sessionId": "agy-s1" }));
 }
+
+#[test]
+fn external_mcp_redaction_preserves_session_not_found_without_echoing_credentials() {
+    let (rpc, sink, _temp) = spawn_idle_rpc(true);
+    rpc.supervisor.protect_external_mcp_credentials();
+    let (tx, rx) = mpsc::channel();
+    let waiter = super::super::rpc::PendingRpcWaiter {
+        method: "session/load".into(),
+        tx,
+    };
+    rpc.state
+        .lock()
+        .pending_rpc
+        .waiters
+        .insert(RpcId::Uint(30), waiter);
+    handle_rpc_response(
+        &rpc,
+        &json!({"jsonrpc": "2.0", "id": 30, "error": {"code": -32002, "message": "Resource not found", "data": {"details": "Session not found: secret=mcp-token"}}}),
+    );
+    assert_eq!(
+        rx.recv().unwrap().unwrap_err(),
+        AcpFailure::SessionNotFound {
+            session_id: String::new(),
+            detail: "Session not found".into()
+        }
+    );
+
+    rpc.state.lock().phase = ConnPhase::InTurn {
+        version: AcpProtocolVersion::V1,
+        session_id: "s".into(),
+        prompt_rpc_id: 31,
+        v2_prompt_accepted: false,
+    };
+    handle_rpc_response(
+        &rpc,
+        &json!({"jsonrpc": "2.0", "id": 31, "error": {"code": -32603, "message": "secret=mcp-token", "data": {"details": "secret=mcp-token"}}}),
+    );
+    assert!(sink.events.lock().iter().any(|ev| matches!(ev, AcpInboundEvent::PromptFailed { failure: Some(AcpFailure::AgentRpc { message, data: None, .. }), .. } if message == "[REDACTED]")));
+}

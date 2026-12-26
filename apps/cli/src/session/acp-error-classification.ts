@@ -48,13 +48,14 @@ const AUTHENTICATION_REQUIRED_PATTERNS = [
   /\bnot logged in\b/i,
   /\bauthentication required\b/i,
   /\bplease run\s+\/login\b/i,
+  /\bplease\s+(?:sign|log)\s+in\b/i,
   /\bsession expired\b[\s\S]{0,160}\b(?:log|sign) in again\b/i,
   /\brefresh token\b[\s\S]{0,160}\b(?:already used|expired|revoked|cannot be refreshed|could not be refreshed)\b/i,
   /\baccess token\b[\s\S]{0,160}\bcould not be refreshed\b[\s\S]{0,160}\brefresh token\b/i,
   // Providers that report an expired credential without naming the remedy.
   // Requiring an auth noun (oauth/token/credential/api key) next to "expired"
   // keeps unrelated expiries — TLS certificates, caches, trial periods — out.
-  /\boauth\b[\s\S]{0,80}\b(?:session|token|credentials?|login)\b[\s\S]{0,80}\bexpired\b/i,
+  /\boauth\b[\s\S]{0,80}\bexpired\b/i,
   /\b(?:oauth|access|refresh|bearer|api)[ _-]?(?:token|key)\b[\s\S]{0,80}\b(?:has |is |was )?expired\b/i,
   /\bexpired\b[\s\S]{0,80}\b(?:oauth|access|refresh|bearer)[ _-]?token\b/i,
 ] as const;
@@ -112,6 +113,14 @@ export const isAgentDisconnectedError = (error: unknown): boolean => {
   return isAcpTransportDisconnectMessage(getACPDiagnosticText(error));
 };
 
+const DEFINITIVE_SESSION_NOT_FOUND_LINE_PATTERN =
+  /^(?:(?:(?:rpc|acp|internal)\s+)?error:\s*|failed:\s*){0,2}(?:acp\s+)?session not found(?:\.(?:$|\s)|$|[:\-(,!\s])/i;
+
+const hasDefinitiveSessionNotFoundLine = (texts: readonly string[]): boolean =>
+  texts.some((text) =>
+    text.split(/\r?\n/).some((line) => DEFINITIVE_SESSION_NOT_FOUND_LINE_PATTERN.test(line.trim()))
+  );
+
 export const isAcpSessionNotFoundError = (error: unknown): boolean => {
   const parsed = parseACPError(error);
   if (
@@ -123,7 +132,20 @@ export const isAcpSessionNotFoundError = (error: unknown): boolean => {
   if (isAuthenticationRequiredACPError(error)) {
     return false;
   }
-  return /\bsession not found\b/i.test(getACPDiagnosticText(error, parsed));
+  return hasDefinitiveSessionNotFoundLine([
+    parsed.message,
+    ...readStructuredErrorDataMessages(parsed.data),
+  ]);
+};
+
+export const isNonSessionResourceNotFoundACPError = (error: unknown): boolean => {
+  for (const link of walkErrorChain(error)) {
+    const parsed = parseACPError(link);
+    if (parsed?.code === ACP_ERROR_CODES.RESOURCE_NOT_FOUND && !isAcpSessionNotFoundError(link)) {
+      return true;
+    }
+  }
+  return false;
 };
 
 /** One link of the chain says "this is an authentication failure". */
@@ -410,6 +432,7 @@ export const shouldRecoverStaleACPConnectionPrompt = (args: {
   args.submissionOutcome?.status !== 'transport_ambiguous' &&
   !args.alreadyAttempted &&
   !args.hasPromptOutput &&
+  !isAuthenticationRequiredACPError(args.error) &&
   (isAgentDisconnectedError(args.error) || isAcpSessionNotFoundError(args.error));
 
 export const isAcpResumeError = (error: unknown): boolean => {

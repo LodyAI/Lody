@@ -137,7 +137,7 @@ pub(crate) fn classify_prompt_rpc_error(
         } if AcpFailure::is_definitive_session_not_found_rpc(code, &message, data.as_ref()) => {
             AcpFailure::SessionNotFound {
                 session_id: session_id.unwrap_or("").to_string(),
-                detail: AcpFailure::session_not_found_detail(message, data.as_ref()),
+                detail: "Session not found".to_string(),
             }
         }
         AcpFailure::AgentRpc { code: -32800, .. } => AcpFailure::TurnCancelled,
@@ -568,6 +568,7 @@ impl ConnState {
                         ..
                     } if *prompt_rpc_id == rpc_id => {
                         *v2_prompt_accepted = true;
+                        effects.push(ConnEffect::EmitEvent(AcpInboundEvent::PromptAccepted));
                     }
                     _ => {}
                 }

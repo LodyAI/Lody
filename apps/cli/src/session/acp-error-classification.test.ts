@@ -11,6 +11,7 @@ import {
   isAuthenticationRequiredACPError,
   isAgentDisconnectedError,
   isAcpSessionNotFoundError,
+  isNonSessionResourceNotFoundACPError,
   isProviderOverloadedACPError,
   mapACPErrorToFailureReason,
   parseACPError,
@@ -99,104 +100,70 @@ describe('ACP error classification', () => {
     expect(shouldTerminateOnACPError(parsed, 'agent_disconnected')).toBe(true);
   });
 
-  it.each([
-    {
-      label: 'message',
-      error: new RequestError(ACP_ERROR_CODES.RESOURCE_NOT_FOUND, 'Session not found: acp-old'),
-    },
-    {
-      label: 'data.details',
-      error: {
-        code: ACP_ERROR_CODES.RESOURCE_NOT_FOUND,
-        message: 'Resource not found',
-        data: { details: 'Session not found: acp-old' },
-      },
-    },
-  ])(
-    'maps -32002 session-not-found errors ($label) to recoverable terminating agent_disconnected',
-    ({ error }) => {
-      const parsed = parseACPError(error);
-      if (!parsed) {
-        throw new Error('expected ACP error to parse');
-      }
-      expect(isAcpSessionNotFoundError(error)).toBe(true);
-      expect(mapACPErrorToFailureReason(parsed)).toBe('agent_disconnected');
-      expect(shouldTerminateOnACPError(parsed, 'agent_disconnected')).toBe(true);
-      expect(
-        shouldRecoverStaleACPConnectionPrompt({
-          error,
-          alreadyAttempted: false,
-          hasPromptOutput: false,
-        })
-      ).toBe(true);
-      expect(
-        shouldRecoverStaleACPConnectionPrompt({
-          error,
-          alreadyAttempted: true,
-          hasPromptOutput: false,
-        })
-      ).toBe(false);
-      expect(
-        shouldRecoverStaleACPConnectionPrompt({
-          error,
-          alreadyAttempted: false,
-          hasPromptOutput: true,
-        })
-      ).toBe(false);
-    }
-  );
+  it('classifies -32002 missing-session, non-session resource, and auth-qualified errors', () => {
+    const res = (m: string) => new RequestError(ACP_ERROR_CODES.RESOURCE_NOT_FOUND, m);
+    const rec = (error: unknown, alreadyAttempted = false, hasPromptOutput = false) =>
+      shouldRecoverStaleACPConnectionPrompt({ error, alreadyAttempted, hasPromptOutput });
 
-  it('keeps non-session -32002 resource errors non-retried and non-terminating', () => {
-    const error = new RequestError(
-      ACP_ERROR_CODES.RESOURCE_NOT_FOUND,
-      'Resource not found: /missing/file'
-    );
-    const parsed = parseACPError(error);
-    if (!parsed) {
-      throw new Error('expected ACP error to parse');
+    for (const error of [
+      res('Session not found: acp-old'),
+      { code: -32002, message: 'Resource not found', data: { details: 'Session not found: old' } },
+      res('Internal error: Session not found'),
+      res('ACP session not found'),
+    ]) {
+      const p = parseACPError(error)!;
+      expect([
+        isAcpSessionNotFoundError(error),
+        isNonSessionResourceNotFoundACPError(error),
+        mapACPErrorToFailureReason(p),
+        shouldTerminateOnACPError(p, 'agent_disconnected'),
+        rec(error),
+        rec(error, true),
+        rec(error, false, true),
+      ]).toEqual([true, false, 'agent_disconnected', true, true, false, false]);
     }
-    expect(isAcpSessionNotFoundError(error)).toBe(false);
-    expect(mapACPErrorToFailureReason(parsed)).toBe('acp_resource_not_found');
-    expect(shouldTerminateOnACPError(parsed, 'acp_resource_not_found')).toBe(false);
+
+    for (const msg of [
+      'Resource not found: /missing/file',
+      'Resource not found: /missing/Session not found.txt',
+      '/missing/Session not found.txt',
+      'Session not found.txt',
+    ]) {
+      const error = res(msg);
+      const p = parseACPError(error)!;
+      expect([
+        isAcpSessionNotFoundError(error),
+        isNonSessionResourceNotFoundACPError(error),
+        mapACPErrorToFailureReason(p),
+        shouldTerminateOnACPError(p, 'acp_resource_not_found'),
+        rec(error),
+        isNonSessionResourceNotFoundACPError(new Error('[ACP_RESUME_FAILED]', { cause: error })),
+      ]).toEqual([false, true, 'acp_resource_not_found', false, false, true]);
+    }
     expect(
-      shouldRecoverStaleACPConnectionPrompt({
-        error,
-        alreadyAttempted: false,
-        hasPromptOutput: false,
-      })
+      isNonSessionResourceNotFoundACPError(
+        new Error('[ACP_RESUME_FAILED]', { cause: res('Session not found: acp-old') })
+      )
     ).toBe(false);
-  });
 
-  it.each([
-    {
-      code: ACP_ERROR_CODES.RESOURCE_NOT_FOUND,
-      message: 'Session not found',
-      data: { details: 'OAuth session expired' },
-    },
-    {
-      code: ACP_ERROR_CODES.INTERNAL_ERROR,
-      message: 'Session not found: Authentication required',
-    },
-  ])(
-    'keeps auth-qualified session-not-found ($code) as acp_auth_required without stale retry',
-    (error) => {
-      const parsed = parseACPError(error);
-      if (!parsed) {
-        throw new Error('expected ACP error to parse');
-      }
-      expect(isAuthenticationRequiredACPError(error)).toBe(true);
-      expect(isAcpSessionNotFoundError(error)).toBe(false);
-      expect(mapACPErrorToFailureReason(parsed)).toBe('acp_auth_required');
-      expect(shouldTerminateOnACPError(parsed, 'acp_auth_required')).toBe(true);
-      expect(
-        shouldRecoverStaleACPConnectionPrompt({
-          error,
-          alreadyAttempted: false,
-          hasPromptOutput: false,
-        })
-      ).toBe(false);
+    for (const error of [
+      { code: -32002, message: 'Session not found', data: { details: 'OAuth session expired' } },
+      { code: -32002, message: 'Session not found', data: { details: 'OAuth expired' } },
+      { code: -32002, message: 'Session not found', data: { details: 'Access token has expired' } },
+      { code: -32002, message: 'Session not found', data: { details: 'Please sign in' } },
+      { code: -32603, message: 'Session not found: Authentication required' },
+      { code: -32000, message: 'Authentication required. ACP connection closed' },
+    ]) {
+      const p = parseACPError(error)!;
+      expect([
+        isAuthenticationRequiredACPError(error),
+        isAcpSessionNotFoundError(error),
+        mapACPErrorToFailureReason(p),
+        shouldTerminateOnACPError(p, 'acp_auth_required'),
+        rec(error),
+      ]).toEqual([true, false, 'acp_auth_required', true, false]);
     }
-  );
+  });
 
   it('keeps upstream API failures retryable without terminating the session', () => {
     const parsed = parseACPError({

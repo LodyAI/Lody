@@ -769,6 +769,9 @@ pub enum AcpInboundEvent {
     SessionUsageUpdated {
         payload: Value,
     },
+    /// ACP v2 accepted `session/prompt` (returned a messageId without `stopReason`).
+    /// Marks the turn as having entered remote execution so pre-event retry will not resubmit.
+    PromptAccepted,
     PromptFinished {
         stop_reason: String,
     },

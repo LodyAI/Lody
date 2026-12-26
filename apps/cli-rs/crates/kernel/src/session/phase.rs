@@ -398,10 +398,17 @@ pub enum KernelEvent {
         generation: Generation,
         outcome: SteerOutcome,
     },
+    AgentPromptAccepted {
+        generation: Generation,
+    },
     AgentPromptFinished {
         generation: Generation,
     },
     AgentCrashed {
+        generation: Generation,
+        code: String,
+    },
+    AgentTurnFailed {
         generation: Generation,
         code: String,
     },
@@ -1715,6 +1722,7 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                             .insert(replacement.turn_id.clone());
                         running.user_turn_durable =
                             state.durable_user_turn_ids.contains(&replacement.turn_id);
+                        running.any_events_observed = true;
                         running.invocation = replacement;
                     }
                     SteerOutcome::NotApplied => {
@@ -1724,6 +1732,13 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                         state.inbox.mark_uncertain_and_retire(&replacement.turn_id);
                     }
                 }
+            }
+        }
+        KernelEvent::AgentPromptAccepted { generation } => {
+            if let SessionPhase::Running(running) = &mut state.phase
+                && running.generation == generation
+            {
+                running.any_events_observed = true;
             }
         }
         KernelEvent::AgentPromptFinished { generation } => match take_phase(&mut state.phase) {
@@ -1770,6 +1785,32 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                     *running,
                     FinishRunningDisposition {
                         detach_agent: true,
+                        reason,
+                        outcome,
+                        early_persisted,
+                        flush_outputs: true,
+                    },
+                    &mut actions,
+                );
+            }
+            other => state.phase = other,
+        },
+        KernelEvent::AgentTurnFailed { generation, code } => match take_phase(&mut state.phase) {
+            SessionPhase::Running(running) if running.generation == generation => {
+                let (reason, outcome, early_persisted) = if running.cancelling {
+                    (TurnTerminalReason::Canceled, TurnOutcome::Canceled, true)
+                } else {
+                    (
+                        TurnTerminalReason::AgentFailed { code },
+                        TurnOutcome::Failed,
+                        false,
+                    )
+                };
+                finish_running(
+                    state,
+                    *running,
+                    FinishRunningDisposition {
+                        detach_agent: false,
                         reason,
                         outcome,
                         early_persisted,
@@ -1922,12 +1963,10 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                         generation,
                         late_activity_until_ms: None,
                     });
-                let warm_agent = if matches!(reason, TurnTerminalReason::AgentFailed { .. }) {
+                if agent.is_none() {
                     state.native_activity = NativeSessionActivity::Unsupported;
-                    None
-                } else {
-                    agent
-                };
+                }
+                let warm_agent = agent;
                 actions.push(KernelAction::FinalizeTurn {
                     turn_id,
                     reason,

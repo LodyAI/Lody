@@ -1453,3 +1453,76 @@ fn d04_kernel_cancel_validates_target_turn_id_dedups_markers_and_guards_pause_in
     assert!(s9.inbox.paused);
     let _ = s9;
 }
+
+#[test]
+fn stale_acp_retry_guards_and_non_detaching_turn_failure() {
+    let g = Generation(1);
+    let mk = |id| {
+        let s = step(
+            SessionState::new(id, false, 0),
+            KernelEvent::SubmitInput {
+                invocation: human_turn("t1", "hi"),
+            },
+        )
+        .0;
+        step(
+            s,
+            KernelEvent::AgentPrepared {
+                generation: g,
+                agent: agent_handle("a1"),
+            },
+        )
+        .0
+    };
+    let retry = |s: &SessionState| matches!(&s.phase, SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(false));
+
+    let mut s1 = mk("s1");
+    assert!(retry(&s1));
+    if let SessionPhase::Running(r) = &mut s1.phase {
+        r.single_submission_only = true;
+    }
+    assert!(!retry(&s1));
+
+    let s2 = step(mk("s2"), KernelEvent::AgentPromptAccepted { generation: g }).0;
+    assert!(
+        !retry(&s2) && matches!(&s2.phase, SessionPhase::Running(r) if !r.produced_visible_output)
+    );
+
+    let s3 = step(
+        mk("s3"),
+        KernelEvent::RequestSteer {
+            invocation: human_turn("t2", "st"),
+        },
+    )
+    .0;
+    let s3 = step(
+        s3,
+        KernelEvent::SteerVerdictReceived {
+            generation: g,
+            outcome: SteerOutcome::Applied,
+        },
+    )
+    .0;
+    assert!(!retry(&s3));
+
+    let (s4, acts) = step(
+        mk("s4"),
+        KernelEvent::AgentTurnFailed {
+            generation: g,
+            code: "missing".into(),
+        },
+    );
+    assert!(
+        !acts
+            .iter()
+            .any(|a| matches!(a, KernelAction::DetachAgentBackgroundCleanup { .. }))
+    );
+    let s5 = step(s4, KernelEvent::SettlingCompleted { generation: g }).0;
+    assert!(matches!(
+        s5.phase,
+        SessionPhase::Idle {
+            warm_agent: Some(_),
+            ..
+        }
+    ));
+}

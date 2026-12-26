@@ -416,6 +416,23 @@ fn try_apply_steer_notification(rpc: &RpcChannel, normalized_method: &str, param
     true
 }
 
+fn redact_external_mcp_failure(failure: &mut AcpFailure) {
+    match failure {
+        AcpFailure::AgentRpc { message, data, .. } => {
+            "[REDACTED]".clone_into(message);
+            *data = None;
+        }
+        AcpFailure::AuthRequired {
+            method_hint,
+            detail,
+        } => {
+            "[REDACTED]".clone_into(detail);
+            *method_hint = None;
+        }
+        _ => {}
+    }
+}
+
 fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
     let Some(rpc_id) = RpcId::from_value(msg.get("id")) else {
         return;
@@ -437,26 +454,28 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
                 .unwrap_or("ACP request error")
                 .to_string();
             let data = err.get("data").cloned();
+            let is_session_open =
+                matches!(waiter.method.as_str(), "session/load" | "session/resume");
             let mut failure = crate::quirks::normalize_open_error(
                 rpc.supervisor.adapter_id(),
                 AcpFailure::from_rpc_error(waiter.method, code, message, data),
             );
+            if is_session_open
+                && let AcpFailure::AgentRpc {
+                    code,
+                    message,
+                    data,
+                    ..
+                } = &failure
+                && AcpFailure::is_definitive_session_not_found_rpc(*code, message, data.as_ref())
+            {
+                failure = AcpFailure::SessionNotFound {
+                    session_id: String::new(),
+                    detail: "Session not found".to_string(),
+                };
+            }
             if rpc.supervisor.has_external_mcp_credentials() {
-                // An agent may echo connection parameters in its error message or data.
-                match &mut failure {
-                    AcpFailure::AgentRpc { message, data, .. } => {
-                        "[REDACTED]".clone_into(message);
-                        *data = None;
-                    }
-                    AcpFailure::AuthRequired {
-                        method_hint,
-                        detail,
-                    } => {
-                        "[REDACTED]".clone_into(detail);
-                        *method_hint = None;
-                    }
-                    _ => {}
-                }
+                redact_external_mcp_failure(&mut failure);
             }
             waiter
                 .tx
@@ -492,16 +511,21 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
                 .unwrap_or("ACP prompt failed")
                 .to_string();
             let data = err.get("data").cloned();
+            let redact_mcp = rpc.supervisor.has_external_mcp_credentials();
+            let log_error = if redact_mcp { "[REDACTED]" } else { &message };
             let stderr_tail = rpc.supervisor.stderr_summary();
             lody_telemetry::tracing::warn!(
                 adapter_id = %rpc.supervisor.adapter_id(),
                 pid = rpc.supervisor.pid(),
                 code = code,
-                error = %message,
+                error = %log_error,
                 stderr_bytes = stderr_tail.len(),
                 "acp prompt returned rpc error"
             );
-            let failure = classify_prompt_rpc_error(st.acp_session_id(), code, message, data);
+            let mut failure = classify_prompt_rpc_error(st.acp_session_id(), code, message, data);
+            if redact_mcp {
+                redact_external_mcp_failure(&mut failure);
+            }
             st.apply(ConnEvent::FinishTurn {
                 rpc_id: Some(id_num),
                 outcome: Err(failure),
@@ -713,7 +737,12 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
             }
 
             let mut finish_effects = Vec::new();
-            if let Some(outcome) = routed.v2_idle_finish {
+            if let Some(mut outcome) = routed.v2_idle_finish {
+                if rpc.supervisor.has_external_mcp_credentials()
+                    && let Err(ref mut failure) = outcome
+                {
+                    redact_external_mcp_failure(failure);
+                }
                 let has_stop_reason = update.get("stopReason").is_some();
                 if is_v2
                     && (in_turn_can_finish || has_stop_reason)

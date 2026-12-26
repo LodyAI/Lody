@@ -4,8 +4,8 @@
 //! and reuses `agent_switch_handover::build_agent_switch_replay` while keeping resume notices and
 //! failure semantics distinct from mid-session agent switches (`agent_switched`):
 //! - Only `SessionNotFound` (`-32001`), `Unsupported(SessionResume)`, `-32601`, and
-//!   definitive `"Session not found"` `-32002` / `-32603` errors permit falling back from
-//!   resume/load to a fresh ACP session.
+//!   definitive `"Session not found"` `-32603` errors permit falling back from resume/load
+//!   to a fresh ACP session.
 //! - `-32000` (AuthRequired / authorization failures) and internal/transient `-32603` errors
 //!   never fall back to `session/new`.
 //! - Prior history is checked and waited on BEFORE spawning `session/new`; if no replayable
@@ -61,10 +61,9 @@ pub(crate) struct PreparedResumeAgentOutcome {
 /// True only for ACP resume/load failures that permit bounded history replay fallback.
 ///
 /// Auth failures (`-32000` / `AuthRequired`) and internal/transient errors (arbitrary `-32603`,
-/// non-session `-32002`, timeouts, process crashes, transport errors) MUST NEVER fall back to
-/// `session/new`. Definitive missing-session `-32002` / `-32603` responses whose diagnostic text
-/// explicitly reports `"Session not found"` (without auth indicators) match TS
-/// `isAcpSessionNotFoundError`.
+/// timeouts, process crashes, transport errors) MUST NEVER fall back to `session/new`.
+/// Definitive missing-session `-32002` / `-32603` responses whose diagnostic text reports
+/// `"Session not found"` (without auth indicators) match TS `isAcpSessionNotFoundError`.
 pub(crate) fn is_resumable_session_fallback_error(err: &PortError) -> bool {
     match err.acp_failure() {
         Some(
@@ -462,8 +461,8 @@ async fn prepare_create_history_replay(
 
 /// Spawn or strictly resume an ACP agent session, falling back with bounded history replay
 /// only for resume-specific failures (`SessionNotFound`, `Unsupported(SessionResume)`, `-32001`,
-/// `-32601`, or definitive `"Session not found"` `-32002` / `-32603`) and never creating a
-/// context-free `session/new` when prior history has not synced.
+/// `-32601`, or definitive `"Session not found"` `-32603`) and never creating a context-free
+/// `session/new` when prior history has not synced.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_or_resume_acp_agent(
     req: WarmAgentSpawnRequest<'_>,
@@ -964,43 +963,37 @@ mod tests {
             &auth_plus_missing_32603
         ));
 
-        let missing_msg_32002 = PortError::new(lody_ports::PortErrorKind::Internal, "-32002")
-            .with_acp_failure(AcpFailure::AgentRpc {
-                method: "session/resume".to_string(),
+        for (method, msg, det, expected) in [
+            ("session/resume", "Session not found: acp-old", None, true),
+            (
+                "session/load",
+                "Resource not found",
+                Some("Session not found: acp-old"),
+                true,
+            ),
+            (
+                "session/load",
+                "Resource not found: /missing/file",
+                None,
+                false,
+            ),
+            (
+                "session/resume",
+                "Session not found",
+                Some("OAuth session expired"),
+                false,
+            ),
+        ] {
+            let rpc = AcpFailure::AgentRpc {
+                method: method.into(),
                 code: -32002,
-                message: "Session not found: acp-old".to_string(),
-                data: None,
-            });
-        assert!(is_resumable_session_fallback_error(&missing_msg_32002));
-
-        let missing_details_32002 = PortError::new(lody_ports::PortErrorKind::Internal, "-32002")
-            .with_acp_failure(AcpFailure::AgentRpc {
-                method: "session/load".to_string(),
-                code: -32002,
-                message: "Resource not found".to_string(),
-                data: Some(json!({ "details": "Session not found: acp-old" })),
-            });
-        assert!(is_resumable_session_fallback_error(&missing_details_32002));
-
-        let non_session_32002 = PortError::new(lody_ports::PortErrorKind::Internal, "-32002")
-            .with_acp_failure(AcpFailure::AgentRpc {
-                method: "session/load".to_string(),
-                code: -32002,
-                message: "Resource not found: /missing/file".to_string(),
-                data: None,
-            });
-        assert!(!is_resumable_session_fallback_error(&non_session_32002));
-
-        let auth_plus_missing_32002 = PortError::new(lody_ports::PortErrorKind::Internal, "-32002")
-            .with_acp_failure(AcpFailure::AgentRpc {
-                method: "session/resume".to_string(),
-                code: -32002,
-                message: "Session not found".to_string(),
-                data: Some(json!({ "details": "OAuth session expired" })),
-            });
-        assert!(!is_resumable_session_fallback_error(
-            &auth_plus_missing_32002
-        ));
+                message: msg.into(),
+                data: det.map(|s| json!({"details": s})),
+            };
+            let err =
+                PortError::new(lody_ports::PortErrorKind::Internal, "-32002").with_acp_failure(rpc);
+            assert_eq!(is_resumable_session_fallback_error(&err), expected);
+        }
     }
 
     #[test]

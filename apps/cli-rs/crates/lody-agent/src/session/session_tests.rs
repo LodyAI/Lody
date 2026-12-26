@@ -1166,72 +1166,50 @@ rl.on('line', (line) => {{
 #[test]
 fn classify_prompt_rpc_error_maps_missing_session_32002_and_32603_without_catching_non_session_resources()
  {
+    let run = |c, m: &str, d: Option<&str>| {
+        classify_prompt_rpc_error(Some("s"), c, m.into(), d.map(|s| json!({"details": s})))
+    };
+    let snf = AcpFailure::SessionNotFound {
+        session_id: "s".into(),
+        detail: "Session not found".into(),
+    };
+    assert_eq!(run(-32002, "Session not found: s", None), snf);
     assert_eq!(
-        classify_prompt_rpc_error(
-            Some("acp-old"),
+        run(
             -32002,
-            "Session not found: acp-old".to_string(),
-            None
+            "Resource not found",
+            Some("Session not found: secret=x")
         ),
-        AcpFailure::SessionNotFound {
-            session_id: "acp-old".to_string(),
-            detail: "Session not found: acp-old".to_string(),
-        }
+        snf
     );
-
     assert_eq!(
-        classify_prompt_rpc_error(
-            Some("acp-old"),
-            -32002,
-            "Resource not found".to_string(),
-            Some(json!({ "details": "Session not found: acp-old" }))
-        ),
-        AcpFailure::SessionNotFound {
-            session_id: "acp-old".to_string(),
-            detail: "Session not found: acp-old".to_string(),
-        }
+        run(-32603, "Internal error", Some("Session not found")),
+        snf
     );
-
-    assert_eq!(
-        classify_prompt_rpc_error(
-            Some("acp-old"),
-            -32603,
-            "Internal error".to_string(),
-            Some(json!({ "details": "Session not found" }))
+    for (c, m, d) in [
+        (-32002, "Resource not found: /missing/file", None),
+        (
+            -32002,
+            "Resource not found: /missing/Session not found.txt",
+            None,
         ),
-        AcpFailure::SessionNotFound {
-            session_id: "acp-old".to_string(),
-            detail: "Session not found".to_string(),
-        }
+        (-32002, "Session not found", Some("OAuth session expired")),
+        (-32602, "Session not found", None),
+    ] {
+        assert!(matches!(run(c, m, d), AcpFailure::AgentRpc { code, .. } if code == c));
+    }
+    let mut st = ConnState::new("fake");
+    st.phase = ConnPhase::InTurn {
+        version: AcpProtocolVersion::V2,
+        session_id: "s".into(),
+        prompt_rpc_id: 42,
+        v2_prompt_accepted: false,
+    };
+    let effs = st
+        .apply(ConnEvent::V2PromptAccepted { rpc_id: 42 })
+        .expect("v2 accept");
+    assert!(
+        effs.iter()
+            .any(|e| matches!(e, ConnEffect::EmitEvent(AcpInboundEvent::PromptAccepted)))
     );
-
-    assert!(matches!(
-        classify_prompt_rpc_error(
-            Some("acp-old"),
-            -32002,
-            "Resource not found: /missing/file".to_string(),
-            None
-        ),
-        AcpFailure::AgentRpc { code: -32002, .. }
-    ));
-
-    assert!(matches!(
-        classify_prompt_rpc_error(
-            Some("acp-old"),
-            -32002,
-            "Session not found".to_string(),
-            Some(json!({ "details": "OAuth session expired" }))
-        ),
-        AcpFailure::AgentRpc { code: -32002, .. }
-    ));
-
-    assert!(matches!(
-        classify_prompt_rpc_error(
-            Some("acp-old"),
-            -32602,
-            "Session not found".to_string(),
-            None
-        ),
-        AcpFailure::AgentRpc { code: -32602, .. }
-    ));
 }
