@@ -159,6 +159,14 @@ signed routing record and matching binding intact. In a shared directory it writ
 `rust-remote-bootstrap.json` and restores only its own indexed device. The TS CLI
 can still use its original device while that authorization remains valid.
 
+After a rotation, the paired daemon can receive its encrypted key directly from the
+verified publication's staged group, even if the publisher closes before mailbox
+delivery. The normal mailbox remains available when staging fails or the machine
+joined later. In `lody doctor --daemon --json`, `currentKeyPending` indicates
+that the active key is missing. During write grace, `allowsWrites` can be true
+while messages encrypted with the new key still await delivery. The daemon retries
+automatically.
+
 Internal testers install the nightly single-file binary on macOS or Linux with
 `curl -fsSL <installer url> | sh -s -- --channel nightly --runtime rust [--e2ee-offer <token>]`
 (see [SEA.md](../cli/SEA.md#experimental-rust-daemon)). A standalone install has no deployment

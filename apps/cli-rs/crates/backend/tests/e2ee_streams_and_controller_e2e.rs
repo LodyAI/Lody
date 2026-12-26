@@ -40,8 +40,8 @@ use loro_e2ee::loro_e2ee_core::protocol::epoch::history::{
     commit_epoch_key, seal_history_packet_with_rng,
 };
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{
-    DeviceKind, KeyBundle as LedgerKeyBundle, Operation, sign_genesis_record_with_rnd,
-    sign_ordinary_record_with_rng,
+    DeviceKind, DeviceStatus, KeyBundle as LedgerKeyBundle, MemberAdmission, Operation,
+    sign_genesis_record_with_rnd, sign_ordinary_record_with_rng,
 };
 use loro_e2ee::loro_e2ee_core::protocol::pairing::{
     UnsignedMachineBootstrapV2, UnsignedRemoteMachineOfferV2, decode_and_verify_device_evidence,
@@ -80,6 +80,7 @@ struct MockCloudState {
     records: Vec<Vec<u8>>,
     record_hashes: Vec<String>,
     hold_mail: bool,
+    staged_group: Value,
     mailboxes: Vec<(u32, String, String, String)>,
     admitted_credential_hashes: Vec<[u8; 32]>,
     pairing_sessions: BTreeMap<String, MockPairingSession>,
@@ -230,6 +231,13 @@ async fn handle_convex_rpc(
                 "position": format!("p1:{ws_id}:{total}:{head_hash}"),
                 "nextCursor": (end < total).then(|| end.to_string()),
             }))
+        }
+        "e2eeEpochStaging:readGroup" if has_valid_credential(&guard, &args) => {
+            let staged = &guard.staged_group;
+            let matches = ["genesis", "epoch", "commitment", "recordHash"]
+                .iter()
+                .all(|key| args["key"][key] == staged[key]);
+            convex_ok(if matches { staged.clone() } else { Value::Null })
         }
         "e2eeMailbox:fetch" => {
             if !has_valid_credential(&guard, &args) {
@@ -904,6 +912,10 @@ impl OwnerGroupFixture {
     }
 
     fn rotate_epoch(&mut self, next_epoch: u32) -> (Vec<u8>, String) {
+        self.publish_epoch(next_epoch, None)
+    }
+
+    fn publish_epoch(&mut self, next_epoch: u32, remove: Option<[u8; 16]>) -> (Vec<u8>, String) {
         let prev_epoch = next_epoch - 1;
         let prev_key = self.epoch_keys[&prev_epoch];
         let next_key = *random_bytes::<32>().unwrap();
@@ -920,10 +932,18 @@ impl OwnerGroupFixture {
         .unwrap();
         self.epoch_keys.insert(next_epoch, next_key);
         self.epoch_commitments.insert(next_epoch, next_comm);
-        let (hash, rec) = self.sign_op(Operation::PublishEpoch {
-            epoch: next_epoch,
-            commitment: next_comm,
-            previous_epoch_key: pkt,
+        let (hash, rec) = self.sign_op(match remove {
+            Some(membership_id) => Operation::RemoveMemberAndPublishEpoch {
+                membership_id,
+                epoch: next_epoch,
+                commitment: next_comm,
+                previous_epoch_key: pkt,
+            },
+            None => Operation::PublishEpoch {
+                epoch: next_epoch,
+                commitment: next_comm,
+                previous_epoch_key: pkt,
+            },
         });
         (rec, to_lower_hex(&hash))
     }
@@ -1355,6 +1375,7 @@ struct LedgerReadFixture {
     cloud: Arc<Mutex<MockCloudState>>,
     origin: String,
     owner: OwnerGroupFixture,
+    prepared: LocalE2eePrepareResponseV2,
     controller: Arc<E2eeMachineLifecycleController>,
 }
 
@@ -1418,6 +1439,7 @@ impl LedgerReadFixture {
             cloud,
             origin,
             owner,
+            prepared,
             controller,
         }
     }
@@ -1462,6 +1484,105 @@ impl LedgerReadFixture {
 
     fn outage(&self) {
         self.fail_history(StatusCode::SERVICE_UNAVAILABLE, json!("upstream down"));
+    }
+}
+
+#[tokio::test]
+async fn machine_receives_a_committed_removal_epoch_before_mailbox_delivery() {
+    let mut fx = LedgerReadFixture::new().await;
+    let ws = LEDGER_READ_WS;
+    let member = new_owner_group("departing-member");
+    let identity = member
+        .owner_secrets
+        .derive_identity(&ProtocolProfile::LODY_V1)
+        .unwrap();
+    fx.owner.sign_op(Operation::AdmitMember {
+        membership_id: member.membership_id,
+        request: MemberAdmission {
+            request_id: [0x44; 16],
+            user_id: [0x45; 32],
+            key_bundle: LedgerKeyBundle::from_parts(
+                &identity.control_public_key,
+                &identity.signing_public_key,
+                &identity.encryption_public_key,
+                &identity.transport_public_key,
+            )
+            .unwrap(),
+            expires_at: None,
+            possession_digest: [0x46; 32],
+        },
+    });
+    fx.owner.sync_into_cloud(&mut fx.cloud.lock());
+    fx.controller.sync_workspace_e2ee(ws).await.unwrap();
+
+    let (record, hash) = fx.owner.publish_epoch(1, Some(member.membership_id));
+    let (_, recipient, _, frame) = fx.owner.mail_epoch_to_machine(1, &fx.prepared);
+    let staged = json!({
+        "genesis": hex::encode(fx.owner.genesis_hash), "epoch": 1,
+        "commitment": hex::encode(fx.owner.epoch_commitments[&1]),
+        "recordHash": hash, "recordHex": hex::encode(record),
+        "envelopes": [{"recipient": recipient, "frameHex": frame}],
+    });
+    // Staging precedes publication. It cannot by itself install a key.
+    fx.cloud.lock().staged_group = staged.clone();
+    fx.controller.sync_workspace_e2ee(ws).await.unwrap();
+    assert!(fx.controller.workspace_epoch_key(ws, 1).unwrap().is_none());
+
+    // A second row with a mismatched recipient invalidates the group, even when
+    // the machine's row would open. The verified removal still takes effect.
+    fx.cloud.lock().staged_group["envelopes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"recipient": hex::encode(fx.owner.owner_device_id), "frameHex": frame}));
+    fx.owner.sync_into_cloud(&mut fx.cloud.lock());
+    fx.controller.sync_workspace_e2ee(ws).await.unwrap();
+    let grace = &fx.controller.doctor_summary()["workspaces"][0];
+    assert_eq!(grace["activeEpoch"], 1);
+    assert_eq!(grace["allowsWrites"], true);
+    assert_eq!(grace["installedEpochs"], json!([0]));
+    assert!(grace["writeGraceDeadlineMs"].is_number());
+    assert_eq!(grace["currentKeyPending"], true);
+
+    fx.cloud.lock().staged_group = staged;
+    fx.controller.sync_workspace_e2ee(ws).await.unwrap();
+    let doctor = fx.controller.doctor_summary();
+    let status = &doctor["workspaces"][0];
+    assert_eq!(status["activeEpoch"], 1);
+    assert_eq!(status["allowsWrites"], true);
+    assert_eq!(
+        status["installedEpochs"],
+        json!([0, 1]),
+        "active epoch alone can mean old-key grace"
+    );
+    assert_eq!(status["writeGraceDeadlineMs"], Value::Null);
+    assert_eq!(status["currentKeyPending"], false);
+    let view = fx
+        .controller
+        .verified_ledger_snapshot_sync(ws)
+        .unwrap()
+        .unwrap()
+        .ledger_view
+        .unwrap();
+    assert_eq!(
+        view.classify_device(&identity.device_id),
+        DeviceStatus::MemberRemoved
+    );
+    assert!(
+        view.historical_device_signing_key(&identity.device_id)
+            .is_some()
+    );
+    assert_eq!(
+        view.classify_device(&fx.prepared.device_id),
+        DeviceStatus::Active
+    );
+    for epoch in [0, 1] {
+        assert!(
+            *fx.controller
+                .workspace_epoch_key(ws, epoch)
+                .unwrap()
+                .unwrap()
+                == fx.owner.epoch_keys[&epoch]
+        );
     }
 }
 

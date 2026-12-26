@@ -14,12 +14,14 @@ use async_trait::async_trait;
 use lody_core::ServerProfile;
 use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult};
 use loro_e2ee::loro_e2ee_core::cbor::{CborValue, encode_cbor};
-use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::envelope_routing;
+use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::{
+    EpochEnvelopeContext, envelope_routing, verify_epoch_envelope_signature,
+};
 use loro_e2ee::loro_e2ee_core::protocol::epoch::staging::{
     decode_candidate_envelopes_cbor, parse_epoch_publication_record,
 };
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{
-    Operation, RecordBody, decode_record, hash_record_bytes, possession_digest,
+    LedgerView, Operation, RecordBody, decode_record, hash_record_bytes, possession_digest,
 };
 use loro_e2ee::loro_e2ee_core::protocol::pairing::decode_pairing_request;
 use loro_e2ee::loro_e2ee_core::{DeviceId, GroupId, ProtocolProfile};
@@ -130,6 +132,8 @@ pub struct ConvexE2eeBackend {
     clock: Arc<dyn ClockPort>,
     protocol_profile: ProtocolProfile,
     known_max_epoch: Mutex<Option<u32>>,
+    // A machine has its own backend. Its workspace lock serializes envelope syncs.
+    staged_receive: Mutex<Option<(GroupId, DeviceId, EnvelopeRecord)>>,
     history_cursors: Mutex<BTreeMap<u64, CachedHistoryCursor>>,
     ledger_read: Mutex<LedgerReadReport>,
     pairing_evidence: Mutex<BTreeMap<[u8; 32], CachedDeviceEvidence>>,
@@ -192,6 +196,7 @@ impl ConvexE2eeBackend {
             clock: config.clock,
             protocol_profile: ProtocolProfile::LODY_V1,
             known_max_epoch: Mutex::new(None),
+            staged_receive: Mutex::new(None),
             history_cursors: Mutex::new(BTreeMap::new()),
             ledger_read: Mutex::new(LedgerReadReport::default()),
             pairing_evidence: Mutex::new(BTreeMap::new()),
@@ -682,6 +687,77 @@ impl ConvexE2eeBackend {
         Ok(Some(group))
     }
 
+    /// Feed the committed publication through the same receiver as mailbox deliveries.
+    /// The runtime owns HPKE opening, commitment verification, storage and keyring updates.
+    pub(crate) async fn receive_staged_epoch(
+        &self,
+        runtime: &loro_e2ee::E2eeRuntime,
+        view: &LedgerView,
+        epoch: u32,
+        recipient: DeviceId,
+    ) -> Result<bool, loro_e2ee::RuntimeError> {
+        let Some(record) = view.epoch_publication_record(epoch) else {
+            return Ok(false);
+        };
+        if view.active_device(&recipient).is_none() {
+            return Ok(false);
+        }
+        let invalid = || BackendError::Protocol("invalid staged epoch publication".into());
+        let publication = parse_epoch_publication_record(record).map_err(|_| invalid())?;
+        let key = EpochStagedGroupKeyDto {
+            genesis: to_lower_hex(&view.genesis()),
+            epoch,
+            commitment: to_lower_hex(publication.operation.commitment()),
+            record_hash: to_lower_hex(&publication.record_hash),
+        };
+        // A slow staging service must not hold up an independent mailbox delivery.
+        let Some(dto) = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.read_staged_group_from_server(&key),
+        )
+        .await
+        .map_err(|_| BackendError::Network("staged epoch read timed out".into()))??
+        else {
+            return Ok(false);
+        };
+        let group = dto.to_core()?;
+        // Match the exact signed original already verified by ledger replay. A publisher
+        // who has since left may still authenticate this historical publication.
+        if group.key.genesis != view.genesis() || group.record != record {
+            return Err(invalid().into());
+        }
+        let mut mine = None;
+        let sender = publication.signer_device_id;
+        let signing_key = view
+            .historical_device_signing_key(&sender)
+            .ok_or_else(invalid)?;
+        for row in group.envelopes {
+            let context = EpochEnvelopeContext {
+                genesis: view.genesis(),
+                epoch,
+                sender_device_id: sender,
+                recipient_device_id: row.recipient_device_id,
+            };
+            verify_epoch_envelope_signature(&context, signing_key, &row.frame)
+                .map_err(|_| invalid())?;
+            if row.recipient_device_id == recipient {
+                mine = Some(row.frame);
+            }
+        }
+        let Some(envelope_cbor) = mine else {
+            return Ok(false);
+        };
+        let envelope = EnvelopeRecord {
+            id: to_lower_hex(&Sha256::digest(&envelope_cbor)[..16]),
+            epoch,
+            envelope_cbor,
+        };
+        *self.staged_receive.lock() = Some((view.genesis(), recipient, envelope));
+        let result = runtime.sync_envelopes().await;
+        *self.staged_receive.lock() = None;
+        Ok(result?.installed_epochs.contains(&epoch))
+    }
+
     async fn append_ordinary_record(
         &self,
         group: &GroupId,
@@ -1150,6 +1226,16 @@ impl E2eeBackend for ConvexE2eeBackend {
         let cred = self
             .resolve_required_credential(&self.workspace_id, Some(&to_lower_hex(group)))
             .await?;
+        if cursor.is_none()
+            && let Some((genesis, device, envelope)) = self.staged_receive.lock().take()
+            && genesis == *group
+            && device == *recipient
+        {
+            return Ok(EnvelopePage {
+                envelopes: vec![envelope],
+                next_cursor: None,
+            });
+        }
         self.fetch_mailbox_page(group, recipient, &cred, cursor)
             .await
     }

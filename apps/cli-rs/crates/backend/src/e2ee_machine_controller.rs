@@ -1873,8 +1873,8 @@ impl E2eeMachineLifecycleController {
             return Ok(next);
         }
 
-        match self.read_ledger_recorded(&slot).await {
-            Ok(()) => {}
+        let verified = match self.read_ledger_recorded(&slot).await {
+            Ok(verified) => verified,
             Err(RuntimeError::UpgradeRequired { .. }) => {
                 return self.handle_upgrade_halt(&slot, &runtime).await;
             }
@@ -1943,10 +1943,32 @@ impl E2eeMachineLifecycleController {
                     format!("e2ee sync_ledger failed: {err}"),
                 ));
             }
-        }
+        };
 
-        // Sync mailbox envelopes + apply keyring + inspect runtime snapshot (write grace, upgrade, etc.).
-        if let Err(err) = runtime.sync_envelopes().await {
+        // Atomic member removal stages the new key before committing the ledger. The
+        // publisher need not stay online long enough to deliver a mailbox copy.
+        let mut received = false;
+        if let Some((view, epoch)) = verified
+            && epoch != 0
+            && !runtime.installed_epochs().await.contains(&epoch)
+        {
+            let (backend, device_id) = {
+                let guard = slot.lock();
+                (Arc::clone(&guard.e2ee_backend), guard.device_id)
+            };
+            match backend
+                .receive_staged_epoch(&runtime, &view, epoch, device_id)
+                .await
+            {
+                Ok(installed) => received = installed,
+                Err(_) => lody_telemetry::tracing::debug!(
+                    workspace_id,
+                    epoch,
+                    "staged epoch unavailable; trying mailbox"
+                ),
+            }
+        }
+        if !received && let Err(err) = runtime.sync_envelopes().await {
             lody_telemetry::tracing::debug!(
                 workspace_id = workspace_id,
                 error = %err,
@@ -2023,6 +2045,19 @@ impl E2eeMachineLifecycleController {
         let next = {
             let mut guard = slot.lock();
             let derived = derive_mount_state_from_snapshot(genesis_hash, &rt_snap);
+            if let E2eeWorkspaceMountState::Unlocked {
+                active_epoch: epoch,
+                ..
+            } = derived
+                && !rt_snap.installed_epochs.contains(&epoch)
+                && !matches!(guard.mount_state, E2eeWorkspaceMountState::Unlocked { active_epoch, .. } if active_epoch == epoch)
+            {
+                lody_telemetry::tracing::warn!(
+                    workspace_id,
+                    epoch,
+                    "current epoch key missing; encrypted messages pending, retrying key delivery"
+                );
+            }
             guard.mount_state = derived.clone();
             guard.write_grace_deadline_ms = rt_snap.write_grace_deadline_ms;
             guard.installed_epochs = rt_snap.installed_epochs;
@@ -2518,6 +2553,8 @@ impl E2eeMachineLifecycleController {
                 "epoch": active_epoch,
                 "activeEpoch": active_epoch,
                 "installedEpochs": guard.installed_epochs,
+                "currentKeyPending": matches!(guard.mount_state, E2eeWorkspaceMountState::AwaitingKeyInstall { .. })
+                    || active_epoch.is_some_and(|epoch| !guard.installed_epochs.contains(&epoch)),
                 "allowsReads": guard.mount_state.allows_reads(),
                 "allowsWrites": guard.mount_state.allows_writes(),
                 "allowsSyncPulls": guard.mount_state.allows_sync_pulls(),

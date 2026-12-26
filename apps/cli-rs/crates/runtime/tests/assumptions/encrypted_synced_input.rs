@@ -320,6 +320,66 @@ async fn a_synced_turn_from_a_revoked_device_fails_and_does_not_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_continues_the_departed_members_session_but_the_member_cannot_send() {
+    let fx = Fixture::new();
+    let sid = "s_team";
+    let owner = derive_keys(0x0D);
+    fx.trust.upsert_device(
+        fx.ws.clone(),
+        ledger_device(&owner, TEST_OWNER_MEMBERSHIP, true),
+    );
+    fx.write_row(sid, "prior", &phone_keys(), "handled", None);
+    fx.revoke_phone();
+    fx.write_row(sid, "followup", &owner, "pending", None);
+    let prompt = fx.acp.prompt_notify.subscribe_next();
+    fx.hub.flock_put_batch(&fx.ws, &DataPlaneRoom::Meta, &[
+        (&["e", "session-s_team"], &json!(true)),
+        (&["m", "session-s_team"], &json!({
+            "machineId": "m_rec", "userId": "u-178", "cliType": "builtin", "agentType": "ok",
+            "agentConfigId": "test", "historyBackend": "roost", "latestUserMsgId": "followup",
+        })),
+    ]).unwrap();
+    fx.notify(sid);
+    let sink = wait_for_acp_sink(&fx.acp).await;
+    tokio::time::timeout(Duration::from_secs(5), prompt)
+        .await
+        .unwrap();
+    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "echo-owner".into(),
+    });
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".into(),
+    });
+    fx.until("owner's reply is durable", |fx| {
+        fx.row(sid, "followup")["status"] == "handled"
+            && fx.row(sid, "assistant-followup")["finished"] == true
+    })
+    .await;
+    assert!(
+        fx.row(sid, "assistant-followup")["items"]
+            .to_string()
+            .contains("echo-owner")
+    );
+    assert_eq!(fx.row(sid, "prior")["status"], "handled");
+
+    fx.write_row(sid, "late", &phone_keys(), "pending", None);
+    fx.hub
+        .flock_put_batch(
+            &fx.ws,
+            &DataPlaneRoom::Meta,
+            &[(&["m", "session-s_team", "latestUserMsgId"], &json!("late"))],
+        )
+        .unwrap();
+    fx.notify(sid);
+    fx.until("the former member is refused", |fx| {
+        fx.row(sid, "late")["status"] == "failed"
+    })
+    .await;
+    assert_eq!(fx.acp.prompt_blocks.lock().unwrap().len(), 1);
+    fx.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_running_turn_goes_on_after_the_limit_but_a_synced_answer_must_be_confirmed() {
     let fx = Fixture::new();
     // The turn itself is confirmed and runs under the other member's 15 minutes.
