@@ -240,6 +240,7 @@ type AllChangesComputation = {
   readonly source: 'git' | 'diff-store';
   readonly gitBase?: string;
   readonly gitMemberBases?: Readonly<Record<string, string>>;
+  readonly knownNotGitWorktree?: boolean;
   readonly diffStoreSnapshots?: ReadonlyMap<string, DiffStoreAllChangesSnapshotPair>;
   readonly diffStoreDeferredPaths?: ReadonlySet<string>;
 };
@@ -261,7 +262,7 @@ type AllChangesWorkspaceTarget = Pick<
 type ResolvedWorkspaceDiffBase =
   | { readonly kind: 'project'; readonly memberBases: Readonly<Record<string, string>> }
   | { readonly kind: 'git'; readonly commit: string }
-  | { readonly kind: 'diff-store' }
+  | { readonly kind: 'diff-store'; readonly reason: 'not_a_git_worktree' | 'no_commits' }
   | {
       readonly kind: 'unavailable';
       readonly reason: 'not_a_git_worktree' | 'no_commits';
@@ -338,6 +339,8 @@ type SharedStatePublishOptions = {
   readonly persistAllChangesDiffStats?: boolean;
   /** Defaults to true. Local IPC snapshots deliberately skip this asynchronous side effect. */
   readonly publish?: boolean;
+  /** Pre-resolved base version when the caller already proved the root is non-Git. */
+  readonly knownDiffBaseVersion?: string;
 };
 
 type OwnerSharedStateRefreshQueue = {
@@ -1213,6 +1216,7 @@ export class CodeCollabV2Service {
     );
     const directoryPaths = collectCandidateDirectoryPaths(candidatePaths);
     const scanStartedAtMs = Date.now();
+    const knownNotGitWorktree = allChangesResult.knownNotGitWorktree === true;
     for (const directoryPath of directoryPaths) {
       signal.throwIfAborted();
       try {
@@ -1220,7 +1224,11 @@ export class CodeCollabV2Service {
           resolved.ownerSessionId,
           directoryPath || ROOT_DIRECTORY_REQUEST_PATH
         );
-        await this.scanDirectoryIntoState(state, directoryResolved, { fileTreeIndex, signal });
+        await this.scanDirectoryIntoState(state, directoryResolved, {
+          fileTreeIndex,
+          signal,
+          skipGitScan: knownNotGitWorktree,
+        });
       } catch (error) {
         signal.throwIfAborted();
         if (isCodeCollabV2ServiceError(error) && error.code === 'file_not_found') {
@@ -1245,6 +1253,7 @@ export class CodeCollabV2Service {
     await this.publishOwnerState(resolved.ownerSessionId, state, {
       persistAllChangesDiffStats: true,
       signal,
+      ...(knownNotGitWorktree && !resolved.projectRun ? { knownDiffBaseVersion: 'non-git' } : {}),
     });
     this.logger.info(
       `[code-collab] file-index turn refresh completed ownerSessionId=${
@@ -2875,7 +2884,9 @@ export class CodeCollabV2Service {
       return result;
     };
     let result = await runFullStateWorker(baseInput);
+    let knownNotGitWorktree = false;
     if (result?.status === 'needs-provided-all-changes') {
+      knownNotGitWorktree = result.reason === 'not-git';
       const allChangesStartedAtMs = Date.now();
       const { allChanges } = await this.computeAllChangesFromDiffStore(resolved, {
         signal: options.signal,
@@ -2887,6 +2898,7 @@ export class CodeCollabV2Service {
           source: 'diff-store',
           state: allChanges,
           computeMs: allChangesMs,
+          knownNotGitWorktree,
         },
       });
     }
@@ -2906,7 +2918,12 @@ export class CodeCollabV2Service {
           allChangesDiffStats: summarizeAllChanges(state.allChanges),
           memberDiffStats: state.memberDiffStats,
         },
-        options,
+        {
+          ...options,
+          ...(knownNotGitWorktree && !resolved.projectRun
+            ? { knownDiffBaseVersion: 'non-git' }
+            : {}),
+        },
         {
           startedAtMs,
           cloneMs: 0,
@@ -2936,6 +2953,7 @@ export class CodeCollabV2Service {
       readonly recursive?: boolean;
       readonly replaceFileTree?: boolean;
       readonly fileTreeIndex?: FileTreePathIndex;
+      readonly skipGitScan?: boolean;
     } = {}
   ): Promise<number> {
     const scanInput = {
@@ -2944,6 +2962,7 @@ export class CodeCollabV2Service {
       maxRawTextBytes: this.deps.maxRawTextBytes ?? CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes,
       entryBudget: this.deps.maxFileTreeEntries ?? DEFAULT_FILE_TREE_SCAN_ENTRY_BUDGET,
       recursive: options.recursive === true && !(resolved.projectRun && !resolved.workspacePath),
+      skipGitScan: options.skipGitScan === true,
       signal: options.signal,
     };
     const entries =
@@ -3016,7 +3035,12 @@ export class CodeCollabV2Service {
       options.signal
     );
     if (options.publish !== false) {
-      await this.publishOwnerState(resolved.ownerSessionId, state, options);
+      await this.publishOwnerState(resolved.ownerSessionId, state, {
+        ...options,
+        ...(allChanges.knownNotGitWorktree && !resolved.projectRun
+          ? { knownDiffBaseVersion: 'non-git' }
+          : {}),
+      });
     }
   }
 
@@ -3067,7 +3091,12 @@ export class CodeCollabV2Service {
       };
     }
     const result = await this.computeAllChangesFromDiffStore(resolved, options);
-    return { ...result, source: 'diff-store' };
+    return {
+      ...result,
+      source: 'diff-store',
+      knownNotGitWorktree:
+        resolvedBase.kind === 'diff-store' && resolvedBase.reason === 'not_a_git_worktree',
+    };
   }
 
   private async ensureAllChangesFileTreeEntries(
@@ -3427,7 +3456,9 @@ export class CodeCollabV2Service {
       return { kind: 'project', memberBases };
     }
     const resolved = await resolveGitDiffBase(target.workspaceRoot, target.allChanges, signal);
-    return resolved.ok ? { kind: 'git', commit: resolved.commit } : { kind: 'diff-store' };
+    return resolved.ok
+      ? { kind: 'git', commit: resolved.commit }
+      : { kind: 'diff-store', reason: resolved.reason };
   }
 
   private async resolveCurrentDiffBaseSnapshot(
@@ -3716,7 +3747,9 @@ export class CodeCollabV2Service {
     const pathCount = Object.keys(fileIndex).length;
     const updatedAtMs = getServerNow();
     const previous = this.publishedStateByOwnerSessionId.get(ownerSessionId);
-    const diffBaseVersion = await this.diffPublicationBaseVersion(ownerSessionId, options.signal);
+    const diffBaseVersion =
+      options.knownDiffBaseVersion ??
+      (await this.diffPublicationBaseVersion(ownerSessionId, options.signal));
     const resetDiffGenerations = previous?.diffBaseVersion !== diffBaseVersion;
     const diffFileVersions = await this.diffPublicationFileVersions(
       ownerSessionId,
@@ -4285,10 +4318,13 @@ async function scanDirectoryEntries(options: {
   readonly maxRawTextBytes: number;
   readonly entryBudget: number;
   readonly recursive: boolean;
+  readonly skipGitScan?: boolean;
 }): Promise<Map<string, CodeCollabV2FileTreeValue>> {
-  const gitEntries = await scanGitDirectoryEntries(options);
-  if (gitEntries) {
-    return gitEntries;
+  if (!options.skipGitScan) {
+    const gitEntries = await scanGitDirectoryEntries(options);
+    if (gitEntries) {
+      return gitEntries;
+    }
   }
 
   const entries = new Map<string, CodeCollabV2FileTreeValue>();
@@ -4299,10 +4335,11 @@ async function scanDirectoryEntries(options: {
     },
   ];
   let remainingEntries = Math.max(0, options.entryBudget);
-  // Prune `.gitignore`d entries before reading into them; null outside Git.
+  // Prune `.gitignore`d entries before reading into them; skips Git queries outside Git.
   const ignoreFilter = await createGitIgnoreScanFilter(
     options.directoryAbsolutePath,
-    options.signal
+    options.signal,
+    { knownNotGitWorktree: options.skipGitScan === true }
   );
 
   while (queue.length > 0 && remainingEntries > 0) {

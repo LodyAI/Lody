@@ -389,6 +389,7 @@ export async function fetchAcpCapabilities(
         agentProcess,
         client,
         acpSessionId,
+        force: options.signal?.aborted,
         logger,
         sessionLabel: `acp-capabilities:${cliType}/${agentType}`,
       });

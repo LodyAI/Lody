@@ -509,7 +509,7 @@ async function lineStatsForUntrackedFile(
 function parseDeletedPathsFromNameStatus(stdout: string): Set<string> {
   const deleted = new Set<string>();
   const tokens = stdout.split('\0').filter(Boolean);
-  for (let index = 0; index < tokens.length;) {
+  for (let index = 0; index < tokens.length; ) {
     const status = tokens[index] ?? '';
     index += 1;
     if (status.startsWith('R') || status.startsWith('C')) {
@@ -600,18 +600,22 @@ export function relativeScanDirectory(scanWorkspacePath: string, directoryWorksp
  */
 export async function createGitIgnoreScanFilter(
   scanRootAbsolutePath: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { readonly knownNotGitWorktree?: boolean }
 ): Promise<GitIgnoreScanFilter | null> {
-  const [described, configuredExcludes] = await Promise.all([
-    runGit(
-      scanRootAbsolutePath,
-      ['rev-parse', '--show-toplevel', '--git-path', 'info/exclude'],
-      signal
-    ),
-    runGit(scanRootAbsolutePath, ['config', '--path', '--get', 'core.excludesFile'], signal),
-  ]);
+  const described =
+    options?.knownNotGitWorktree === true
+      ? { ok: false as const, stdout: '', code: null }
+      : await runGit(
+          scanRootAbsolutePath,
+          ['rev-parse', '--show-toplevel', '--git-path', 'info/exclude'],
+          signal
+        );
   const [reportedTopLevel, gitPathExclude] = described.ok ? described.stdout.split(/\r?\n/u) : [];
   const inWorktree = Boolean(reportedTopLevel && gitPathExclude);
+  const configuredExcludes = inWorktree
+    ? await runGit(scanRootAbsolutePath, ['config', '--path', '--get', 'core.excludesFile'], signal)
+    : { ok: false as const, stdout: '', code: null };
   const [topLevel, scanRoot] = await Promise.all([
     realpath(inWorktree && reportedTopLevel ? reportedTopLevel : scanRootAbsolutePath).catch(
       () => null
