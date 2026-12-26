@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -63,7 +63,7 @@ pub(super) struct LaunchContext {
     push_sink_slot: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     backend: Option<Arc<dyn BackendPort>>,
     e2ee_gateway: Arc<crate::e2ee_gateway::E2eeRemoteRpcGateway>,
-    owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
+    owned_tokio: Option<Weak<tokio::runtime::Runtime>>,
     machine_id: MachineId,
     clock: Arc<dyn ClockPort>,
     pub(super) tonbo_hold: Arc<TonboHoldManager>,
@@ -79,7 +79,7 @@ impl LaunchContext {
             push_sink_slot: Arc::clone(&rt.push_sink_slot),
             backend: rt.deps.backend.clone(),
             e2ee_gateway: Arc::clone(&rt.e2ee_gateway),
-            owned_tokio: rt.owned_tokio.clone(),
+            owned_tokio: rt.owned_tokio.as_ref().map(Arc::downgrade),
             machine_id: rt.deps.machine_id.clone(),
             clock: Arc::clone(&rt.deps.clock),
             tonbo_hold: Arc::clone(&rt.tonbo_hold),
@@ -483,7 +483,7 @@ fn handle_host_rpc(
     holds: Arc<WorkerHoldTracker>,
     backend: Option<Arc<dyn BackendPort>>,
     e2ee_gateway: Arc<crate::e2ee_gateway::E2eeRemoteRpcGateway>,
-    owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
+    owned_tokio: Option<Weak<tokio::runtime::Runtime>>,
     active_e2ee_devices: ActiveE2eeDevices,
     machine_id: MachineId,
 ) {
@@ -542,21 +542,24 @@ fn handle_host_rpc(
                     .get(&(ws.to_owned(), sid.to_owned(), uid.to_owned()))
                     .map(|(hex, _)| hex.clone());
                 match device_hex {
-                    Some(hex) if !sid.is_empty() => match verify_e2ee_preview_access_blocking(
-                        &e2ee_gateway,
-                        owned_tokio.as_ref(),
-                        &ws_id,
-                        &hex,
-                        &UserId(uid.to_owned()),
-                        &SessionId(sid.to_owned()),
-                        local_project_id.as_ref(),
-                    ) {
-                        Ok(true) => Ok(json!({ "allowed": true })),
-                        Ok(false) | Err(_) => Ok(json!({
-                            "allowed": false,
-                            "message": "You do not have access to this machine or project preview.",
-                        })),
-                    },
+                    Some(hex) if !sid.is_empty() => {
+                        let owned_tokio_arc = owned_tokio.as_ref().and_then(Weak::upgrade);
+                        match verify_e2ee_preview_access_blocking(
+                            &e2ee_gateway,
+                            owned_tokio_arc.as_ref(),
+                            &ws_id,
+                            &hex,
+                            &UserId(uid.to_owned()),
+                            &SessionId(sid.to_owned()),
+                            local_project_id.as_ref(),
+                        ) {
+                            Ok(true) => Ok(json!({ "allowed": true })),
+                            Ok(false) | Err(_) => Ok(json!({
+                                "allowed": false,
+                                "message": "You do not have access to this machine or project preview.",
+                            })),
+                        }
+                    }
                     _ => Ok(json!({
                         "allowed": false,
                         "message": "Only an authorized member can manage this preview.",

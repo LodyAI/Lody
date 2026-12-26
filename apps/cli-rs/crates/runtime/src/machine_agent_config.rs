@@ -470,7 +470,9 @@ pub(crate) fn resume_pending_provider_setups(runtime: &DaemonRuntime, workspace_
         return;
     }
     ensure_default_builtin_agents(runtime, dp, workspace_id);
-    if runtime.provider_setup_checker.read().is_none() {
+    if runtime.deps.storage_lease_mode != lody_ports::StorageLeaseMode::OnlineHost
+        || runtime.provider_setup_checker.read().is_none()
+    {
         return;
     }
     if runtime

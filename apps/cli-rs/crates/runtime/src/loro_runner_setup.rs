@@ -319,10 +319,12 @@ impl DaemonRuntime {
                     },
                 );
             }));
-        if let Ok(h) = tokio::runtime::Handle::try_current() {
-            runner.start_idle_gc_loop(&h);
-        } else if let Some(rt) = &self.owned_tokio {
-            runner.start_idle_gc_loop(rt.handle());
+        if self.deps.storage_lease_mode == lody_ports::StorageLeaseMode::OnlineHost {
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                runner.start_idle_gc_loop(&h);
+            } else if let Some(rt) = &self.owned_tokio {
+                runner.start_idle_gc_loop(rt.handle());
+            }
         }
         runner
     }

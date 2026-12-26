@@ -62,7 +62,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -118,20 +118,23 @@ impl lody_runtime::EncryptedPluginRootResolver for ControllerEncryptedPluginRoot
 }
 
 struct RuntimePluginCustodyHook {
-    runtime: DaemonRuntime,
+    runtime: Weak<DaemonRuntime>,
 }
 
 impl E2eePluginCustodyHook for RuntimePluginCustodyHook {
     fn on_workspace_stopped(&self, workspace_id: &str) {
-        self.runtime
-            .stop_encrypted_workspace_plugins(&WorkspaceId(workspace_id.to_string()));
+        if let Some(runtime) = self.runtime.upgrade() {
+            runtime.stop_encrypted_workspace_plugins(&WorkspaceId(workspace_id.to_string()));
+        }
     }
 
     fn on_workspace_erased(&self, workspace_id: &str, plugin_root: &std::path::Path) {
-        drop(self.runtime.erase_encrypted_workspace_plugins(
-            &WorkspaceId(workspace_id.to_string()),
-            plugin_root,
-        ));
+        if let Some(runtime) = self.runtime.upgrade() {
+            drop(runtime.erase_encrypted_workspace_plugins(
+                &WorkspaceId(workspace_id.to_string()),
+                plugin_root,
+            ));
+        }
     }
 }
 
@@ -307,7 +310,7 @@ impl WiredE2eeBundle {
     /// `resume_pending_wipes()` first), and enables remote control.
     pub async fn bind_and_restore(
         &self,
-        runtime: &DaemonRuntime,
+        runtime: &Arc<DaemonRuntime>,
         engine_hub: Arc<LoroEngineHub>,
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
     ) -> PortResult<Vec<String>> {
@@ -317,7 +320,7 @@ impl WiredE2eeBundle {
 
     pub async fn bind_and_restore_selected(
         &self,
-        runtime: &DaemonRuntime,
+        runtime: &Arc<DaemonRuntime>,
         engine_hub: Arc<LoroEngineHub>,
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
         selected: Option<(&str, &str)>,
@@ -325,8 +328,8 @@ impl WiredE2eeBundle {
         let private_keys: Arc<dyn lody_ports::PrivateRoomKeys> = Arc::clone(&self.controller) as _;
         engine_hub.set_private_room_keys(KeyringOwner::Machine, &private_keys);
         self.keyring_bridge.attach_hub(engine_hub);
-        self.keyring_bridge.attach_runtime(runtime.clone());
-        let service = Arc::new(runtime.clone()) as Arc<dyn ApplicationService>;
+        self.keyring_bridge.attach_runtime(runtime);
+        let service = Arc::clone(runtime) as Arc<dyn ApplicationService>;
         let project_control: Arc<dyn E2eeLocalProjectControlPort> =
             Arc::new(EntryLocalProjectControlAdapter {
                 host: lody_entry::ProjectControlHost {
@@ -358,7 +361,7 @@ impl WiredE2eeBundle {
         ));
         self.controller
             .set_plugin_custody_hook(Arc::new(RuntimePluginCustodyHook {
-                runtime: runtime.clone(),
+                runtime: Arc::downgrade(runtime),
             }));
         runtime.set_local_e2ee_control(Arc::clone(&self.local_control));
         runtime.set_realtime_journal(Arc::clone(&self.realtime_journal));
@@ -374,7 +377,7 @@ impl WiredE2eeBundle {
     /// Synchronous counterpart to [`Self::bind_and_restore`] for `StorageOnly` oneshots (e.g. `lody pair --offer`).
     pub fn bind_and_restore_sync(
         &self,
-        runtime: &DaemonRuntime,
+        runtime: &Arc<DaemonRuntime>,
         engine_hub: Arc<LoroEngineHub>,
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
     ) -> PortResult<Vec<String>> {
@@ -554,7 +557,7 @@ fn resolve_profile(
 /// Bridges the lifecycle controller to the hub keyring and legacy migration keys.
 pub struct HubKeyringBridgeAdapter {
     adapter: OnceLock<(Arc<LoroEngineHub>, HubKeyringAdapter)>,
-    runtime: OnceLock<DaemonRuntime>,
+    runtime: OnceLock<Weak<DaemonRuntime>>,
     _fallback_fence: LocalFsE2eeWipeFence,
 }
 
@@ -573,8 +576,8 @@ impl HubKeyringBridgeAdapter {
         }
     }
 
-    pub fn attach_runtime(&self, runtime: DaemonRuntime) {
-        if self.runtime.set(runtime).is_err() {
+    pub fn attach_runtime(&self, runtime: &Arc<DaemonRuntime>) {
+        if self.runtime.set(Arc::downgrade(runtime)).is_err() {
             lody_telemetry::tracing::debug!("HubKeyringBridgeAdapter runtime already attached");
         }
     }
@@ -636,7 +639,7 @@ impl E2eeKeyringBridgePort for HubKeyringBridgeAdapter {
         adapter.apply_state(&ws, &hub_state)?;
         if !state.receiving_held
             && !state.epoch_keys.is_empty()
-            && let Some(rt) = self.runtime.get()
+            && let Some(rt) = self.runtime.get().and_then(Weak::upgrade)
         {
             rt.notify_e2ee_workspace_unlocked(&ws);
         }
