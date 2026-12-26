@@ -754,27 +754,8 @@ pub(super) async fn handle_project_settings(
             )
             .await?;
             let wf_id = workspace_flock_id(&ws);
-            if !runtime.read_only_offline() && runtime.namespace_has_remote(&ws) {
-                let wf_sid = lody_ports::SessionId("workspace-flock".to_string());
-                super::roost_ops::pull_room_strict_bounded(
-                    runtime,
-                    &ns,
-                    &ws,
-                    &wf_sid,
-                    RoomKey::flock(&wf_id),
-                    false,
-                    super::roost_ops::ROOST_RECOVERY_PULL_TIMEOUT_MS,
-                    "workspace_flock_sync_timeout",
-                )
-                .await?;
-            }
-            let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
-            let ws_scan =
-                scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::flock(&wf_id)).await;
-            let ws_rows = match ws_scan {
-                Ok(s) => map_to_flock_rows(&s.rows),
-                Err(_) => snap.workspace_rows.clone(),
-            };
+            let ws_sync =
+                super::collab::sync_workspace_flock_rows(runtime, &ws, &ns, &coord, true).await?;
             let key_id = project_mcp_key_json(
                 &project_kind,
                 machine_id.as_deref(),
@@ -790,8 +771,8 @@ pub(super) async fn handle_project_settings(
                 .await
                 .map_err(map_client_err)?;
             build_default_mcp_response(
-                &ws_rows,
-                snap.workspace_synced || entry.found,
+                &ws_sync.rows,
+                ws_sync.synced || entry.found,
                 entry
                     .found
                     .then(|| json_from_wire_value(WireValue(entry.value)))
