@@ -113,6 +113,7 @@ impl SelfhostServer {
                 "--port",
                 "0",
                 "--no-seed-e2ee",
+                "--seed-rate-limit-provider",
                 "--build",
             ])
             .arg("--cert-dir")
@@ -586,6 +587,9 @@ fn g3_daemon_rpc_journey() {
         .as_str()
         .expect("agentConfigId")
         .to_string();
+    let quota_agent = ready["rateLimitAgentConfigId"]
+        .as_str()
+        .expect("rateLimitAgentConfigId");
     let seeded_project = ready["localProjectId"]
         .as_str()
         .expect("localProjectId")
@@ -878,13 +882,16 @@ fn g3_daemon_rpc_journey() {
             )
         });
         let j_rate = s.spawn(|| {
-            h.send_plaintext_rpc(
-                &ws,
-                &machine,
-                "g3-rate",
-                "machine/provider-rate-limits-refresh",
-                json!({ "configId": agent }),
-            )
+            [(agent.as_str(), false), (quota_agent, true)].map(|(config_id, queryable)| {
+                let reply = h.send_plaintext_rpc(
+                    &ws,
+                    &machine,
+                    &format!("g3-rate-{config_id}"),
+                    "machine/provider-rate-limits-refresh",
+                    json!({ "configId": config_id }),
+                );
+                (config_id, queryable, reply)
+            })
         });
         let j_dir = s.spawn(|| {
             call(
@@ -1071,15 +1078,18 @@ fn g3_daemon_rpc_journey() {
             .is_ok_and(|v| v["action"] == "binary-status" && v["status"].is_string()),
         format!("{binary_status:?}"),
     );
-    checks.check(
-        "machine/provider-rate-limits-refresh answers on plaintext Streams RPC",
-        rate_refresh.as_ref().is_ok_and(|r| {
-            r["result"]["type"] == "machine/provider-rate-limits-refresh_response"
-                && r["result"]["configId"] == agent
-                && r["result"]["success"] == true
-        }),
-        format!("{rate_refresh:?}"),
-    );
+    for (config_id, queryable, reply) in rate_refresh {
+        checks.check(
+            &format!("machine/provider-rate-limits-refresh {config_id} (queryable={queryable})"),
+            reply.as_ref().is_ok_and(|r| {
+                r["result"]["type"] == "machine/provider-rate-limits-refresh_response"
+                    && r["result"]["machineId"] == machine
+                    && r["result"]["configId"] == config_id
+                    && r["result"]["success"] == queryable
+            }),
+            format!("{reply:?}"),
+        );
+    }
     checks.check(
         "listDir (file/list-dir) returns directory entries",
         dir_list.as_ref().is_ok_and(|v| {
