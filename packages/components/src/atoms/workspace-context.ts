@@ -43,6 +43,17 @@ const workspaceContextAtom = atom<VersionedWorkspaceContext>({
   workspaceId: null,
   revision: 0,
 });
+const lastWorkspaceSwitchRevisionAtom = atom(0);
+
+/** The revision of the last slug change, including leaving a workspace. */
+export const workspaceSwitchRevisionAtom = atom((get) => get(lastWorkspaceSwitchRevisionAtom));
+
+const publishWorkspaceContextAtom = atom(null, (get, set, next: VersionedWorkspaceContext) => {
+  if (get(workspaceContextAtom).slug !== next.slug) {
+    set(lastWorkspaceSwitchRevisionAtom, next.revision);
+  }
+  set(workspaceContextAtom, next);
+});
 
 /** Read the latest identity and revision from an async continuation. */
 export const workspaceContextSnapshotAtom = atom((get) => get(workspaceContextAtom));
@@ -75,7 +86,7 @@ export const setWorkspaceContextAtom = atom(
         ? current.workspaceId
         : context.workspaceId;
     const revision = current.revision + 1;
-    set(workspaceContextAtom, {
+    set(publishWorkspaceContextAtom, {
       slug: context.slug,
       workspaceId: preservedWorkspaceId,
       revision,
@@ -90,7 +101,7 @@ export const setWorkspaceContextAtRevisionAtom = atom(
   (get, set, update: { revision: number | null; context: WorkspaceContext }): boolean => {
     const current = get(workspaceContextAtom);
     if (update.revision === null || current.revision !== update.revision) return false;
-    set(workspaceContextAtom, {
+    set(publishWorkspaceContextAtom, {
       ...update.context,
       revision: current.revision + 1,
     });
@@ -102,7 +113,7 @@ export const setWorkspaceContextAtRevisionAtom = atom(
 export const clearWorkspaceContextForSlugAtom = atom(null, (get, set, slug: string) => {
   const current = get(workspaceContextAtom);
   if (current.slug === slug) {
-    set(workspaceContextAtom, {
+    set(publishWorkspaceContextAtom, {
       slug: null,
       workspaceId: null,
       revision: current.revision + 1,
@@ -117,7 +128,7 @@ export const currentWorkspaceIdAtom = atom(
   (get) => get(workspaceContextAtom).workspaceId,
   (get, set, workspaceId: WorkspaceId | null) => {
     const current = get(workspaceContextAtom);
-    set(workspaceContextAtom, {
+    set(publishWorkspaceContextAtom, {
       ...current,
       workspaceId,
       revision: current.revision + 1,
@@ -129,7 +140,7 @@ export const currentWorkspaceSlugAtom = atom(
   (get) => get(workspaceContextAtom).slug,
   (get, set, slug: string | null) => {
     const current = get(workspaceContextAtom);
-    set(workspaceContextAtom, {
+    set(publishWorkspaceContextAtom, {
       slug,
       workspaceId:
         slug === null || (current.slug !== null && current.slug !== slug)

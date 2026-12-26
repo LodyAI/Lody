@@ -44,19 +44,19 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { useTranslation } from 'react-i18next';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import {
+  moveDesktopSettingsHistoryAtom,
+  navigateDesktopSettingsAtom,
   settingsActiveTabAtom,
-  settingsPluginTargetAtom,
-  settingsContextAtom,
   settingsDialogOpenAtom,
-  settingsSelectedMachineIdAtom,
-  settingsMachineOwnerFilterAtom,
-  settingsEncryptionSectionAtom,
+  settingsLocationAtom,
+  updateDesktopSettingsContextAtom,
 } from '@/atoms';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { Dialog } from '@/ui/dialog';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { useStableSession } from '@/hooks/useStableSession';
+import { isDesktopSettingsTopmost } from '@/lib/settings-navigation';
 import { SettingsDataCacheProvider } from './settings-data-cache';
 import {
   getSettingsNavTabId,
@@ -287,8 +287,22 @@ const styles = stylex.create({
  */
 export function DesktopSettingsModal() {
   const isMobile = useIsMobile();
-  const resetTarget = useSetAtom(settingsPluginTargetAtom);
   const [open, setOpen] = useAtom(settingsDialogOpenAtom);
+  const moveHistory = useSetAtom(moveDesktopSettingsHistoryAtom);
+
+  useLayoutEffect(() => {
+    if (isMobile || !open) return;
+    const onMouseUp = (event: MouseEvent) => {
+      if (event.button !== 3 && event.button !== 4) return;
+      // Chromium performs its window-history fallback when mouseup is unhandled.
+      event.preventDefault();
+      if (isDesktopSettingsTopmost(document)) {
+        moveHistory(event.button === 3 ? 'back' : 'forward');
+      }
+    };
+    window.addEventListener('mouseup', onMouseUp, true);
+    return () => window.removeEventListener('mouseup', onMouseUp, true);
+  }, [isMobile, moveHistory, open]);
 
   // Close the overlay on real browser back/forward (`popstate`) so it never
   // stays stranded over the newly navigated page. Programmatic `navigate` /
@@ -297,14 +311,13 @@ export function DesktopSettingsModal() {
   useEffect(() => {
     if (isMobile || !open) return;
     const handlePopState = () => {
-      resetTarget(null);
       setOpen(false);
     };
     window.addEventListener('popstate', handlePopState);
     return () => {
       window.removeEventListener('popstate', handlePopState);
     };
-  }, [isMobile, open, resetTarget, setOpen]);
+  }, [isMobile, open, setOpen]);
 
   // Never mount the modal tree on mobile — that path uses the route-based page.
   if (isMobile) {
@@ -312,16 +325,8 @@ export function DesktopSettingsModal() {
   }
 
   return (
-    <Dialog.Root
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) {
-          resetTarget(null);
-          setOpen(false);
-        }
-      }}
-    >
-      <Dialog.Content noAnimation closeButton={false} style={PANEL_STYLE}>
+    <Dialog.Root open={open} onOpenChange={setOpen}>
+      <Dialog.Content data-desktop-settings="" noAnimation closeButton={false} style={PANEL_STYLE}>
         <SettingsModalBody />
       </Dialog.Content>
     </Dialog.Root>
@@ -332,9 +337,8 @@ function SettingsModalBody() {
   const { t } = useTranslation();
   const navigationScopeId = useId();
   const contentScopeId = useId();
-  const [activeTab, setActiveTab] = useAtom(settingsActiveTabAtom);
-  const resetPlugin = useSetAtom(settingsPluginTargetAtom);
-  const setSettingsContext = useSetAtom(settingsContextAtom);
+  const activeTab = useAtomValue(settingsActiveTabAtom);
+  const navigateSettings = useSetAtom(navigateDesktopSettingsAtom);
   const { data: session } = useStableSession();
   const resolvedTheme = useResolvedTheme();
   const platformTabs = useVisibleSettingsTabs();
@@ -345,12 +349,8 @@ function SettingsModalBody() {
   const activeTabConfig = visibleTabs.find((tab) => tab.id === activeTab) ?? visibleTabs[0];
   const resolvedActiveTab = activeTabConfig.id;
   const selectTab = useCallback(
-    (tabId: SettingsTabId) => {
-      resetPlugin(null);
-      setSettingsContext({});
-      setActiveTab(tabId);
-    },
-    [resetPlugin, setActiveTab, setSettingsContext]
+    (tabId: SettingsTabId) => navigateSettings({ tab: tabId }),
+    [navigateSettings]
   );
   const handleNavigationItemFocus = useCallback(
     (item: HTMLElement) => {
@@ -670,11 +670,18 @@ export function SettingsModalNav({
 }
 
 function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
-  // Mobile routes keep the machine in URL search. The modal uses a shared atom
-  // so Account shortcuts can select a machine before switching tabs.
-  const [selectedMachineId, setSelectedMachineId] = useAtom(settingsSelectedMachineIdAtom);
-  const [machineOwnerFilter, setMachineOwnerFilter] = useAtom(settingsMachineOwnerFilterAtom);
-  const encryptionSection = useAtomValue(settingsEncryptionSectionAtom);
+  const location = useAtomValue(settingsLocationAtom);
+  const updateContext = useSetAtom(updateDesktopSettingsContextAtom);
+  const selectMachine = useCallback(
+    (machineId: NonNullable<typeof location.machineId> | null) =>
+      updateContext(location, { machineId }),
+    [location, updateContext]
+  );
+  const resolveMachine = useCallback(
+    (machineId: NonNullable<typeof location.machineId> | null) =>
+      updateContext(location, { machineId }, 'replace'),
+    [location, updateContext]
+  );
 
   switch (tabId) {
     case 'preferences':
@@ -686,7 +693,9 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
     case 'people':
       return <WorkspaceSettings surface="members" />;
     case 'encryption':
-      return <WorkspaceSettings surface="encryption" section={encryptionSection} />;
+      return (
+        <WorkspaceSettings surface="encryption" section={location.encryptionSection ?? null} />
+      );
     case 'billing':
       return <BillingSettingsComponent />;
     case 'ai-usage':
@@ -697,8 +706,9 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
       return (
         <MachineAgentSettings
           mode="agents"
-          selectedMachineId={selectedMachineId}
-          onSelectedMachineChange={setSelectedMachineId}
+          selectedMachineId={location.machineId ?? null}
+          onSelectedMachineChange={selectMachine}
+          onSelectedMachineResolve={resolveMachine}
         />
       );
     case 'lody-agent':
@@ -721,10 +731,11 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
       return (
         <MachineAgentSettings
           mode="machines"
-          selectedMachineId={selectedMachineId}
-          onSelectedMachineChange={setSelectedMachineId}
-          ownerFilterUserId={machineOwnerFilter}
-          onOwnerFilterClear={() => setMachineOwnerFilter(null)}
+          selectedMachineId={location.machineId ?? null}
+          onSelectedMachineChange={selectMachine}
+          onSelectedMachineResolve={resolveMachine}
+          ownerFilterUserId={location.machineOwnerUserId ?? null}
+          onOwnerFilterClear={() => updateContext(location, { machineOwnerUserId: null })}
         />
       );
     case 'github':

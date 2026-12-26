@@ -27,7 +27,7 @@ import { agentConfigMetaCacheAtom } from '../src/atoms/doc-meta';
 import {
   botModeBetaEnabledAtom,
   developerModeEnabledAtom,
-  settingsSelectedMachineIdAtom,
+  navigateDesktopSettingsAtom,
   userAtom,
 } from '../src/atoms';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
@@ -436,7 +436,7 @@ it('shows global providers as one Global item with connected Agent Provider logo
 it('enforces local-only restrictions for global providers when viewing a remote machine', async () => {
   mocks.onlineIds = new Set([localId, remoteId]);
   await renderSetting((store) => {
-    store.set(settingsSelectedMachineIdAtom, remoteId);
+    store.set(navigateDesktopSettingsAtom, { tab: 'memory', machineId: remoteId });
   });
   expect(container.textContent).toContain('EverMe and PowerContext');
   expect(container.textContent).toContain('continue working normally');
@@ -456,13 +456,13 @@ it('enforces local-only restrictions for global providers when viewing a remote 
 
   // Local machines and offline remote machines must not stack the remote local-only notice.
   await renderSetting((store) => {
-    store.set(settingsSelectedMachineIdAtom, localId);
+    store.set(navigateDesktopSettingsAtom, { tab: 'memory', machineId: localId });
   });
   expect(container.textContent).not.toContain('viewed and managed locally');
 
   mocks.online = 'offline';
   await renderSetting((store) => {
-    store.set(settingsSelectedMachineIdAtom, remoteId);
+    store.set(navigateDesktopSettingsAtom, { tab: 'memory', machineId: remoteId });
   });
   expect(container.textContent).not.toContain('viewed and managed locally');
 });

@@ -6,6 +6,7 @@ import { Provider, createStore, type Store } from 'jotai';
 
 import {
   currentWorkspaceSlugAtom as workspaceSlugForTest,
+  navigateDesktopSettingsAtom,
   settingsActiveTabAtom,
   settingsPluginTargetAtom,
 } from '../src/atoms';
@@ -230,9 +231,9 @@ describe('desktop settings navigation', () => {
     expect(container!.textContent).toContain('Manage GitHub connection');
   });
 
-  it('closes DesktopSettingsModal on browser popstate while staying open across initial mount', async () => {
-    store.set(settingsDialogOpenAtom, true);
-    store.set(settingsPluginTargetAtom, { pluginId: 'demo-plugin' });
+  it('handles mouse history inside Settings and closes on browser popstate', async () => {
+    store.set(navigateDesktopSettingsAtom, { tab: 'preferences' });
+    store.set(navigateDesktopSettingsAtom, { tab: 'plugins', plugin: { pluginId: 'demo-plugin' } });
     const testPlatform = {
       ...TEST_CLOUD_PLATFORM,
       cloudApi: {
@@ -278,7 +279,20 @@ describe('desktop settings navigation', () => {
     });
 
     expect(store.get(settingsDialogOpenAtom)).toBe(true);
-    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+    const dialog = document.querySelector<HTMLElement>('[data-desktop-settings]');
+    if (!dialog) throw new Error('Expected the desktop Settings dialog');
+    Object.defineProperty(dialog, 'checkVisibility', { value: () => true });
+
+    const back = new MouseEvent('mouseup', { button: 3, bubbles: true, cancelable: true });
+    await act(async () => void dialog.dispatchEvent(back));
+    expect(back.defaultPrevented).toBe(true);
+    expect(store.get(settingsActiveTabAtom)).toBe('preferences');
+    expect(store.get(settingsDialogOpenAtom)).toBe(true);
+
+    const forward = new MouseEvent('mouseup', { button: 4, bubbles: true, cancelable: true });
+    await act(async () => void dialog.dispatchEvent(forward));
+    expect(forward.defaultPrevented).toBe(true);
+    expect(store.get(settingsPluginTargetAtom)).toEqual({ pluginId: 'demo-plugin' });
 
     await act(async () => {
       window.dispatchEvent(new PopStateEvent('popstate'));

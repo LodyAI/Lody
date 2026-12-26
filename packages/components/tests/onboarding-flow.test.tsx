@@ -915,9 +915,6 @@ describe('desktop onboarding flow', () => {
         ownerUserId: 'account',
       } as never,
     });
-    store.set(settingsDialogOpenAtom, false);
-    store.set(settingsActiveTabAtom, 'preferences');
-
     const OnboardingComponent = OnboardingRoute.options.component!;
     const base = createRootRoute({ component: Outlet });
     const router = createRouter({

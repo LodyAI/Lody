@@ -423,6 +423,7 @@ const styles = stylex.create({
 export type MachineAgentSettingsProps = {
   selectedMachineId: MachineId | null;
   onSelectedMachineChange: (next: MachineId | null) => void;
+  onSelectedMachineResolve?: (next: MachineId | null) => void;
   mode?: 'agents' | 'machines';
   ownerFilterUserId?: string | null;
   onOwnerFilterClear?: () => void;
@@ -513,6 +514,7 @@ function MachinesSettingsWithPairing(props: MachineAgentSettingsProps) {
 function MachineAgentSettingsView({
   selectedMachineId,
   onSelectedMachineChange,
+  onSelectedMachineResolve = onSelectedMachineChange,
   mode = 'agents',
   ownerFilterUserId = null,
   onOwnerFilterClear,
@@ -673,11 +675,11 @@ function MachineAgentSettingsView({
   );
 
   const selectDesktopMachine = useCallback(
-    (nextMachineId: MachineId | null) => {
+    (nextMachineId: MachineId | null, commitSelection = onSelectedMachineChange) => {
       setDesktopExpandedMachineId(nextMachineId);
 
       if (typeof requestAnimationFrame !== 'function') {
-        onSelectedMachineChange(nextMachineId);
+        commitSelection(nextMachineId);
         return;
       }
 
@@ -693,7 +695,7 @@ function MachineAgentSettingsView({
       frames.first = requestAnimationFrame(() => {
         frames.second = requestAnimationFrame(() => {
           selectionFramesRef.current = null;
-          onSelectedMachineChange(nextMachineId);
+          commitSelection(nextMachineId);
         });
       });
       selectionFramesRef.current = frames;
@@ -920,9 +922,9 @@ function MachineAgentSettingsView({
     if (mode === 'machines' && remoteMachinesAvailable && visibleSelectedMachineId === null) return;
     if (nextSelectedMachineId !== visibleSelectedMachineId) {
       if (usesDesktopMachineAccordion) {
-        selectDesktopMachine(nextSelectedMachineId);
+        selectDesktopMachine(nextSelectedMachineId, onSelectedMachineResolve);
       } else {
-        onSelectedMachineChange(nextSelectedMachineId);
+        onSelectedMachineResolve(nextSelectedMachineId);
       }
     }
   }, [
@@ -930,7 +932,7 @@ function MachineAgentSettingsView({
     isMobile,
     mode,
     nextSelectedMachineId,
-    onSelectedMachineChange,
+    onSelectedMachineResolve,
     remoteMachinesAvailable,
     selectDesktopMachine,
     usesDesktopMachineAccordion,
@@ -1656,7 +1658,7 @@ function MachineAgentSettingsView({
         return;
       }
       if (resolvedSelectedMachine?.id !== targetMachine.id) {
-        onSelectedMachineChange(targetMachine.id);
+        onSelectedMachineResolve(targetMachine.id);
         return;
       }
       setActionIntent(null);
@@ -1674,7 +1676,7 @@ function MachineAgentSettingsView({
         return;
       }
       if (resolvedSelectedMachine?.id !== targetMachine.id) {
-        onSelectedMachineChange(targetMachine.id);
+        onSelectedMachineResolve(targetMachine.id);
         return;
       }
       setActionIntent(null);
@@ -1694,7 +1696,7 @@ function MachineAgentSettingsView({
     localMachineId,
     machines,
     mode,
-    onSelectedMachineChange,
+    onSelectedMachineResolve,
     openCreateDialog,
     openEditDialog,
     providerUnavailableReason,

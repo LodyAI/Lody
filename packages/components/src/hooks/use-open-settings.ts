@@ -8,7 +8,7 @@ import {
   botModeFeatureEnabledAtom,
   currentWorkspaceSlugAtom,
   lodyAgentFeatureEnabledAtom,
-  settingsActiveTabAtom,
+  navigateDesktopSettingsAtom,
   settingsActionIntentAtom,
   settingsDialogOpenAtom,
   nextSettingsActionIntent,
@@ -45,7 +45,7 @@ export function useOpenSettings() {
   const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
   const setOpen = useSetAtom(settingsDialogOpenAtom);
-  const setActiveTab = useSetAtom(settingsActiveTabAtom);
+  const navigateDesktopSettings = useSetAtom(navigateDesktopSettingsAtom);
   const setContext = useSetAtom(settingsContextAtom);
   const setActionIntent = useSetAtom(settingsActionIntentAtom);
 
@@ -65,19 +65,19 @@ export function useOpenSettings() {
       const machineId =
         options?.machineId ??
         (action && 'machineId' in action ? (action.machineId as MachineId | undefined) : undefined);
-      setContext({
+      const context = {
         machineId: machineId ?? null,
         projectKey: options?.projectKey ?? null,
         machineOwnerUserId: options?.machineOwnerUserId ?? null,
         encryptionSection: options?.encryptionSection ?? null,
-      });
+      };
+      if (isMobile) setContext(context);
       if (options?.action) {
         setActionIntent(nextSettingsActionIntent(options.action));
       }
 
       if (!isMobile) {
-        setActiveTab(resolvedTab);
-        setOpen(true);
+        navigateDesktopSettings({ tab: resolvedTab, ...context });
         return;
       }
 
@@ -185,10 +185,9 @@ export function useOpenSettings() {
       botModeEnabled,
       isMobile,
       lodyAgentEnabled,
+      navigateDesktopSettings,
       router,
       setActionIntent,
-      setActiveTab,
-      setOpen,
       setContext,
       workspaceSlug,
     ]

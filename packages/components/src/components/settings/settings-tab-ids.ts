@@ -24,3 +24,9 @@ export type SettingsTabId =
   | 'about';
 
 export const SETTINGS_DEFAULT_TAB: SettingsTabId = 'preferences';
+
+export const SETTINGS_TAB_PARENTS: Partial<Record<SettingsTabId, SettingsTabId>> = {
+  'keyboard-shortcuts': 'preferences',
+  shares: 'workspace',
+  data: 'workspace',
+};
