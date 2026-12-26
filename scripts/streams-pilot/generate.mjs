@@ -42,19 +42,18 @@ selector = replace(
   'factory(proxied ? target.href : url, init)'
 );
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-streams-js-'));
-const patch = 'patches/@loro-dev__streams-client@0.17.2.patch';
+const patch = 'patches/@loro-dev__streams-client@0.19.0.patch';
 try {
   const archive = execFileSync(
     'npm',
-    ['pack', '@loro-dev/streams-client@0.17.2', '--silent', '--ignore-scripts'],
+    ['pack', '@loro-dev/streams-client@0.19.0', '--silent', '--ignore-scripts'],
     { cwd: scratch, encoding: 'utf8' }
   ).trim();
   execFileSync('tar', ['-xzf', archive], { cwd: scratch });
   const index = 'dist/index.js',
-    mux = 'dist/ws-multiplexer-gwtCRyv7.js';
+    mux = 'dist/ws-multiplexer-Cf0RFWlY.js';
   const before = (name) => read(path.join(scratch, 'package', name));
 
-  // Keep the existing catchup fix as the first patch, applied independently.
   const original = before(index);
   let http = replace(
     original,
@@ -64,7 +63,6 @@ try {
   http = replace(
     http,
     'var StreamsClient = class {',
-    // One line: the catchup anchors below count it as the only added line.
     'import { pilotFetch } from "./lody-pilot.js"; export { configureLodyStreamsRoutes, releaseLodyStreamsRoutes } from "./lody-pilot.js";\nvar StreamsClient = class {'
   );
   let socket =
@@ -133,19 +131,6 @@ try {
     '',
     selector.trimEnd().replace(/[ \t]+$/gm, '') + '\n' + adapter
   );
-  const lines = http.split('\n');
-  const insert = (line, anchor, code) => {
-    if (lines[line - 1].trim() !== anchor) throw Error('Catchup anchor changed');
-    lines.splice(line, 0, '\t\t\t\t' + code);
-  };
-  // Line numbers include the added pilot import.
-  insert(1708, 'const result = await this.readOnce({', 'loroWsCatchup: true,');
-  insert(
-    1049,
-    'const response = await this.http.fetchAuthorized(requestUrl, {',
-    '...(input.loroWsCatchup && { loroWsCatchup: true }),'
-  );
-  http = lines.join('\n');
   const idx = diff(index, original, http);
   const types = 'dist/index.d.ts';
   const declared = before(types);
@@ -165,7 +150,7 @@ try {
   );
   const next = idx + diff(types, declared, typed) + pilot + diff(mux, before(mux), socket);
   const lock = read('pnpm-lock.yaml');
-  const previous = lock.match(/'@loro-dev\/streams-client@0\.17\.2':\s+hash: ([a-f0-9]{64})/)[1];
+  const previous = lock.match(/'@loro-dev\/streams-client@0\.19\.0':\s+hash: ([a-f0-9]{64})/)[1];
   const hash = createHash('sha256').update(next).digest('hex');
   fs.writeFileSync(patch, next);
   fs.writeFileSync('pnpm-lock.yaml', lock.replaceAll(previous, hash));

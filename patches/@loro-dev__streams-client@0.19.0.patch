@@ -8,14 +8,6 @@ diff --git a/dist/index.js b/dist/index.js
 @@ -542 +543 @@
 -		const fetchImpl = options.fetch ?? globalThis.fetch?.bind(globalThis);
 +		const fetchImpl = pilotFetch(options.fetch ?? globalThis.fetch?.bind(globalThis), this.streamUrl);
-@@ -1048 +1049,2 @@
--			const response = await this.http.fetchAuthorized(requestUrl, {
-+			const response = await this.http.fetchAuthorized(requestUrl, {
-+				...(input.loroWsCatchup && { loroWsCatchup: true }),
-@@ -1707 +1709,2 @@
--			const result = await this.readOnce({
-+			const result = await this.readOnce({
-+				loroWsCatchup: true,
 diff --git a/dist/index.d.ts b/dist/index.d.ts
 --- a/dist/index.d.ts
 +++ b/dist/index.d.ts
@@ -1067,9 +1059,9 @@ new file mode 100644
 +  if (decision) await waitForStartup(route, decision);
 +  return route.fetch(original, target, input, init);
 +}
-diff --git a/dist/ws-multiplexer-gwtCRyv7.js b/dist/ws-multiplexer-gwtCRyv7.js
---- a/dist/ws-multiplexer-gwtCRyv7.js
-+++ b/dist/ws-multiplexer-gwtCRyv7.js
+diff --git a/dist/ws-multiplexer-Cf0RFWlY.js b/dist/ws-multiplexer-Cf0RFWlY.js
+--- a/dist/ws-multiplexer-Cf0RFWlY.js
++++ b/dist/ws-multiplexer-Cf0RFWlY.js
 @@ -1 +0,2 @@
 -//#region src/error-context.ts
 +//#region src/error-context.ts
@@ -1092,22 +1084,22 @@ diff --git a/dist/ws-multiplexer-gwtCRyv7.js b/dist/ws-multiplexer-gwtCRyv7.js
 -				if (!pending || pending.kind === "auth") return;
 +				if (!pending || pending.kind === "auth") return;
 +if (pending.kind === "append" && frame.type === "ack") safeCall(() => pending.lodyReceipt?.("ack"));
-@@ -3046 +3050,2 @@
+@@ -3049 +3053,2 @@
 -		if (conn !== this.conn) return;
 +		if (conn !== this.conn) return;
 +if (local && (code === 4202 || code === 1006)) safeCall(() => conn.socket.lodySyncSample?.(code === 4202 ? "heartbeat_timeout" : "connect_timeout"));
-@@ -3205 +3210 @@
+@@ -3208 +3213 @@
 -		if (this.status === "ready" && this.conn) {
 +		if (this.status === "ready" && this.conn && !this.conn.lodyRetire) {
-@@ -3248 +3253,2 @@
+@@ -3251 +3256,2 @@
 -						activeConn.pending.delete(activeReqId);
 +						activeConn.pending.delete(activeReqId);
 +if (pending.kind === "append") safeCall(() => { if (pending.lodyReceipt?.("ack_timeout") === true) activeConn.lodyRetire = true; });
-@@ -3251 +3257,2 @@
+@@ -3254 +3260,2 @@
 -					rejectOnce(this.writeTimeoutError(operation, false));
 +					rejectOnce(this.writeTimeoutError(operation, false));
 +if (activeConn.lodyRetire && !activeConn.pending.size && activeConn === this.conn) this.dropConnection(activeConn, 1000, true);
-@@ -3420 +3427,2 @@
+@@ -3423 +3430,2 @@
 -			conn.socket.send(bytes);
 +			conn.socket.send(bytes);
 +if (frame.type === "append") safeCall(() => { const pending = conn.pending.get(frame.reqId); if (pending) pending.lodyReceipt = conn.socket.lodyWriteObserver?.(); });

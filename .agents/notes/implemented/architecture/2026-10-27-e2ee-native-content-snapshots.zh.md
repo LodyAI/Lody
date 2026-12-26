@@ -28,6 +28,8 @@ SDK 在同一次串行捕获中取得原生状态和 offset；压缩、签名与
 
 升级至 `@loro-dev/streams-crdt@0.20.0` 后，原有的 streams-crdt 0.19.2 本地补丁已移除；坏签名/tag/offset/key 的历史回退、`maxBytesSinceRemoteSnapshot` 强制快照门限以及 Flock 本地导出合并均由上游 SDK 原生提供。
 
+自 `@loro-dev/streams-crdt@0.28.0`（上游 [loro-streams#656](https://github.com/loro-dev/loro-streams/pull/656)）起，offset 为 0 的快照若被拒绝，同步会直接失败，不再回退，即使其后还有历史：该快照先于全部历史，回放无法证明内容没有缺失。更靠后 offset 的快照被拒绝时，只要服务端仍保留历史就会回退。同一版本还让快照上传门限随上次快照大小缩放（[loro-streams#659](https://github.com/loro-dev/loro-streams/pull/659)），已配置的 1 MiB 与 4 MiB 改为下限。
+
 ## 证据与限制
 
 确定性测试使用真实 Loro、IndexedDB、加密和宿主保管流程，密钥为合成数据。覆盖快照加后缀、坏签名、AEAD、续传位置、快照 key 不可用、非起点缺失快照、完整历史回退、历史已清理时保留本地状态与 cursor 并拒绝损坏快照，以及多写者高频交替写入达到 4 MiB 硬上限时强制触发快照上传。普通 native 并发 join 仍共享一个 owner，关闭后停止全部在线任务。Core 接受打开前或取 key 期间已撤销的历史签名者，拒绝从未入账的签名者及跨工作区/文档重放。受影响检查和可撤回变异结果记录在 PR 中。

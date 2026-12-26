@@ -3367,7 +3367,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Loro Team",
       "description": "Stream-scoped Durable Streams client for TypeScript.",
       "versions": [
-        "0.17.2"
+        "0.19.0"
       ]
     },
     {
@@ -3380,7 +3380,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Loro Team",
       "description": "Transport/runtime layer for synchronizing CRDT state over Durable Streams.",
       "versions": [
-        "0.26.2"
+        "0.28.0"
       ]
     },
     {
