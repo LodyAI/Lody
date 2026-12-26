@@ -290,6 +290,9 @@ function connectSocketOnce(
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      removeSocketListener(socket, 'connect', onConnect);
+      removeSocketListener(socket, 'error', onError);
+      socket.on('error', () => {});
       socket.destroy();
       reject(
         new AppServerTransportError(
@@ -298,7 +301,6 @@ function connectSocketOnce(
         )
       );
     }, timeoutMs);
-    timer.unref?.();
 
     const onConnect = (): void => {
       if (settled) return;
