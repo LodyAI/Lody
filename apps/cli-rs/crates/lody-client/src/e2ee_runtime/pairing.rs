@@ -298,8 +298,6 @@ impl LoroE2eeRuntimeEngine {
                     workspace_id.clone(),
                     genesis,
                 ))?;
-                self.retain_verified_ledger_records_after_sync(workspace_id, snap.genesis)
-                    .await;
                 self.finish_workspace_unlock(workspace_id).await?;
                 let device_id = rt.device_id().await.map(hex::encode);
                 Ok(PairCompleteOutcome {

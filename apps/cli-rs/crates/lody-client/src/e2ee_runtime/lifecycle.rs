@@ -543,80 +543,6 @@ impl LoroE2eeRuntimeEngine {
         }))
     }
 
-    pub(super) async fn retain_verified_ledger_records_after_sync(
-        &self,
-        workspace_id: &WorkspaceId,
-        gid: GroupId,
-    ) {
-        let Some(backend) = self
-            .blind_backend
-            .clone()
-            .or_else(|| self.blind_backend_factory().and_then(|f| f(workspace_id)))
-        else {
-            return;
-        };
-        let scope = self.custody_scope(gid);
-        let Ok(Some(stored)) = self.store.load(&scope).await else {
-            return;
-        };
-        let Ok(ckpt) = loro_e2ee::LedgerCheckpointPayload::decode(&stored.ledger_checkpoint_cbor)
-        else {
-            return;
-        };
-        if ckpt.length == 0 {
-            return;
-        }
-        let (mut known, existing_pos) = self.load_workspace_records_and_position(workspace_id);
-        let start_seq = known
-            .keys()
-            .next_back()
-            .map_or(0, |last| last.saturating_add(1));
-        if start_seq >= ckpt.length {
-            return;
-        }
-        let profile = loro_e2ee::loro_e2ee_core::ProtocolProfile::LODY_V1;
-        let mut cursor_seq = start_seq;
-        let mut changed = false;
-        for _page in 0..64 {
-            let Ok(page) = backend.fetch_ledger_events(&gid, cursor_seq, 129).await else {
-                break;
-            };
-            if page.events.is_empty() {
-                break;
-            }
-            for ev in &page.events {
-                if ev.seq == 0 {
-                    continue;
-                }
-                let pos = ev.seq - 1;
-                if pos >= ckpt.length {
-                    continue;
-                }
-                let Ok(rec_hash) = loro_e2ee::loro_e2ee_core::protocol::ledger::hash_record_bytes(
-                    &ev.signed_event_cbor,
-                    &profile,
-                ) else {
-                    continue;
-                };
-                if pos == 0 && rec_hash != ckpt.genesis {
-                    return;
-                }
-                if pos == ckpt.length - 1 && rec_hash != ckpt.head {
-                    return;
-                }
-                known.insert(pos, hex::encode(&ev.signed_event_cbor));
-                changed = true;
-                cursor_seq = cursor_seq.max(ev.seq);
-            }
-            if !page.has_more || cursor_seq >= ckpt.length {
-                break;
-            }
-        }
-        if changed {
-            drop(self.persist_workspace_records(workspace_id, known, existing_pos));
-        }
-    }
-
     pub(super) async fn handle_sync_ledger(
         &self,
         workspace_id: &WorkspaceId,
@@ -646,8 +572,6 @@ impl LoroE2eeRuntimeEngine {
                     workspace_id.clone(),
                     genesis,
                 ))?;
-                self.retain_verified_ledger_records_after_sync(workspace_id, snap.genesis)
-                    .await;
                 // An upgrade halt stops `unlock` after the runtime already opened its keys. The
                 // replay that clears the halt has to finish that unlock.
                 // A deliberate lock keeps the device id, and a device without custody is not locked,
@@ -1147,11 +1071,7 @@ impl LoroE2eeRuntimeEngine {
                     .prepare_at_rest_key_for_unlock(workspace_id, &rt, true)
                     .await;
                 match rt.sync_ledger().await {
-                    Ok(snap) => {
-                        self.retain_verified_ledger_records_after_sync(workspace_id, snap.genesis)
-                            .await;
-                        Box::pin(rt.unlock()).await
-                    }
+                    Ok(_) => Box::pin(rt.unlock()).await,
                     Err(err) => Err(err),
                 }
             }

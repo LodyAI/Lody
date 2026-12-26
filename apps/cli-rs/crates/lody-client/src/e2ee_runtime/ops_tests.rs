@@ -2769,7 +2769,10 @@ async fn s5_ledger_history_supports_sparse_local_and_verified_audit_without_muta
     );
     engine.pins.load_and_bind(&dir, &server_id).unwrap();
 
-    // Create workspace via mobile create_group + sync_ledger path (no manual record stuffing).
+    // Create workspace via mobile create_group + sync_ledger path.
+    // `sync_ledger` does not issue unverified secondary fetches; when local raw records
+    // are absent/sparse, `local` reports `records.len() < totalLength` and `audit`
+    // performs the full verified replay from genesis on demand.
     let ws = WorkspaceId("ws-s5-ledger-history".to_string());
     let ClientReply::Json { data: created, .. } = engine
         .execute_e2ee_command(&ws, "create_group", json!({}))
@@ -2779,30 +2782,34 @@ async fn s5_ledger_history_supports_sparse_local_and_verified_audit_without_muta
         panic!("json");
     };
     let genesis_hash = created["genesisHash"].as_str().unwrap().to_string();
-    // Clear any cached records, then run mobile `sync_ledger` and confirm records are retained!
-    engine.desktop_ledger_records.write().clear();
+    let gid = crate::util::decode_hex_32(&genesis_hash, "genesisHash").unwrap();
     engine
         .execute_e2ee_command(&ws, "sync_ledger", json!({ "genesisHash": genesis_hash }))
         .await
         .expect("sync_ledger");
 
-    let synced_local = engine
+    // Fetch canonical events from SimControlCloud so our audit mock serves the exact ledger.
+    let sim_page = sim_cloud
+        .fetch_ledger_events(&gid, 0, 129)
+        .await
+        .expect("sim events");
+    let full_records: Vec<String> = sim_page
+        .events
+        .iter()
+        .map(|ev| hex::encode(&ev.signed_event_cbor))
+        .collect();
+    assert!(!full_records.is_empty());
+
+    let local_before_audit = engine
         .execute_s5_rpc(
             "e2eeLedgerHistory",
             json!({ "workspaceId": ws.0, "mode": "local" }),
         )
         .await
-        .expect("local e2eeLedgerHistory after mobile sync_ledger");
-    let synced_records = synced_local["records"].as_array().unwrap();
-    assert!(
-        !synced_records.is_empty(),
-        "mobile sync_ledger path must retain verified local records"
-    );
-    let full_records: Vec<String> = synced_records
-        .iter()
-        .map(|r| r["rawHex"].as_str().unwrap().to_string())
-        .collect();
-    let head_hash = synced_local["headHash"].as_str().unwrap().to_string();
+        .expect("local e2eeLedgerHistory");
+    let head_hash = local_before_audit["headHash"].as_str().unwrap().to_string();
+    assert_eq!(local_before_audit["totalLength"], full_records.len() as u64);
+    assert_eq!(local_before_audit["auditedFullHistory"], false);
     let genesis_record_hex = full_records[0].clone();
 
     *cloud.records_hex.lock() = full_records.clone();
