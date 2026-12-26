@@ -138,17 +138,6 @@ fn parse_delete_local_project_command(value: &Value) -> Option<ParsedDeleteComma
     })
 }
 
-fn has_e2ee_evidence(workspace: &Value) -> bool {
-    workspace.get("contentMode").and_then(Value::as_str) == Some("e2ee")
-        || workspace
-            .get("genesisHash")
-            .and_then(Value::as_str)
-            .is_some_and(|hash| !hash.trim().is_empty())
-        || ["e2eeBinding", "e2ee", "encryption"]
-            .iter()
-            .any(|key| workspace.get(*key).is_some_and(|value| !value.is_null()))
-}
-
 #[derive(Debug, Clone)]
 enum CatalogWorkspaceEvidence {
     ConfirmedLocalStandalone {
@@ -228,7 +217,12 @@ fn inspect_workspace_catalog_evidence(
         if let Some(entry) = workspaces.iter().find(|row| {
             row.get("workspaceId").and_then(Value::as_str) == Some(workspace_id.0.as_str())
         }) {
-            if has_e2ee_evidence(entry) {
+            let is_local_ws = is_local_catalog_entry(&workspace_id.0, entry);
+            if lody_ports::has_e2ee_catalog_evidence(entry)
+                || lody_ports::catalog_e2ee_map_marks_workspace(&parsed, &workspace_id.0)
+                || (!is_local_ws
+                    && crate::cloud_mounts::has_disk_e2ee_catalog_or_binding(dir, &workspace_id.0))
+            {
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     "refusing local project delete in encrypted catalog workspace",
@@ -244,9 +238,7 @@ fn inspect_workspace_catalog_evidence(
                     "workspace is not active in workspace-catalog.json",
                 ));
             }
-            let is_local_ws = is_local_catalog_entry(&workspace_id.0, entry);
-            if !is_local_ws && entry.get("contentMode").and_then(Value::as_str) != Some("plaintext")
-            {
+            if !lody_ports::is_cached_plaintext_catalog_workspace(entry) {
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     "workspace contentMode is not plaintext",

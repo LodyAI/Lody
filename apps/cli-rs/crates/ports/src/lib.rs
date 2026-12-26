@@ -272,6 +272,7 @@ pub use workspace_bundle::{
     map_bundle_room_id,
 };
 pub use workspace_catalog::{
-    has_e2ee_catalog_evidence, is_local_workspace_id, local_identity_user_id,
+    catalog_e2ee_map_marks_workspace, has_e2ee_catalog_evidence,
+    is_cached_plaintext_catalog_workspace, is_local_workspace_id, local_identity_user_id,
     names_local_workspace, pure_local_catalog_owner,
 };

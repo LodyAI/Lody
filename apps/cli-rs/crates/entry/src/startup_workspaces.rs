@@ -86,6 +86,67 @@ fn is_trusted_local_workspace_entry(
     Some(ws_id)
 }
 
+/// Fails closed when `workspace-catalog.json.e2ee-invalid` exists, when
+/// `workspace-catalog.json.e2ee` is unreadable/malformed, lacks a `workspaces` array, or lists
+/// `workspace_id`, when `workspace_id` is not a safe path segment, or when any account directory
+/// under `e2ee/` holds a `binding.json` (or unreadable metadata) for `workspace_id`.
+pub(crate) fn has_disk_e2ee_catalog_or_binding(data_dir: &Path, workspace_id: &str) -> bool {
+    use std::io::ErrorKind;
+
+    if data_dir
+        .join("workspace-catalog.json.e2ee-invalid")
+        .try_exists()
+        .unwrap_or(true)
+    {
+        return true;
+    }
+    match fs::read_to_string(data_dir.join("workspace-catalog.json.e2ee")) {
+        Ok(raw) => {
+            let lists_ws = serde_json::from_str::<Value>(&raw).ok().is_none_or(|doc| {
+                doc.get("workspaces")
+                    .and_then(Value::as_array)
+                    .is_none_or(|rows| {
+                        rows.iter().any(|row| {
+                            row.get("workspaceId").and_then(Value::as_str) == Some(workspace_id)
+                        })
+                    })
+            });
+            if lists_ws {
+                return true;
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(_) => return true,
+    }
+    if !(1..=128).contains(&workspace_id.len())
+        || !workspace_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return true;
+    }
+    let accounts = match fs::read_dir(data_dir.join("e2ee")) {
+        Ok(accounts) => accounts,
+        Err(err) if err.kind() == ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    for acc in accounts {
+        let Ok(acc) = acc else {
+            return true;
+        };
+        // Skip sibling files (e.g. controller-index.json) so ENOTDIR is not read as a binding.
+        if acc.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        match fs::symlink_metadata(acc.path().join(workspace_id).join("binding.json")) {
+            Ok(_) => return true,
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
 pub(crate) fn select_trusted_cold_start_supervisor_candidates(
     catalog_path: &Path,
     machine_id: &str,

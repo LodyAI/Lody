@@ -130,6 +130,66 @@ fn remote_refresh_merges_plain_rows_without_erasing_sessions_or_e2ee_state() {
     );
 }
 
+#[test]
+fn read_cached_remote_workspace_catalog_accepts_ts_omitted_mode_and_gates_e2ee() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let catalog_path = dir.path().join("workspace-catalog.json");
+    let bound_dir = dir.path().join("e2ee/acc-hash/ws-bound");
+    fs::create_dir_all(&bound_dir).expect("mkdir bound");
+    fs::write(bound_dir.join("binding.json"), "{}").expect("write binding");
+    fs::write(dir.path().join("e2ee/controller-index.json"), "{}").expect("write sibling");
+
+    let catalog = json!({
+        "version": 1,
+        "identity": {"userId": "user-1"},
+        "machine": {"machineId": "machine-1", "machineName": "Mac"},
+        "e2ee": {"ws-map-e2ee": {"genesisHash": "aa".repeat(32)}},
+        "workspaces": [
+            {"workspaceId": "ws-ts-plain", "name": "TS Plain", "slug": "ts-plain", "role": "owner", "state": "active"},
+            {"workspaceId": "ws-explicit", "name": "Explicit", "slug": "explicit", "role": "owner", "contentMode": "plaintext", "state": "active"},
+            {"workspaceId": "ws-e2ee-mode", "name": "E2EE Mode", "slug": "e2ee-mode", "role": "owner", "contentMode": "e2ee", "state": "active"},
+            {"workspaceId": "ws-unknown-mode", "name": "Unknown", "slug": "unknown", "role": "owner", "contentMode": "future_v2", "state": "active"},
+            {"workspaceId": "ws-num-mode", "name": "Num", "slug": "num", "role": "owner", "contentMode": 123, "state": "active"},
+            {"workspaceId": "ws-genesis", "name": "Genesis", "slug": "gen", "role": "owner", "genesisHash": "bb".repeat(32), "state": "active"},
+            {"workspaceId": "ws-binding-field", "name": "Binding Field", "slug": "bf", "role": "owner", "e2eeBinding": {"v": 1}, "state": "active"},
+            {"workspaceId": "ws-crypto-org", "name": "Crypto Org", "slug": "co", "role": "owner", "cryptoOrgId": "org-1", "state": "active"},
+            {"workspaceId": "ws-map-e2ee", "name": "Map E2EE", "slug": "map", "role": "owner", "state": "active"},
+            {"workspaceId": "ws-bound", "name": "Bound Disk", "slug": "bound", "role": "owner", "state": "active"}
+        ]
+    });
+    fs::write(&catalog_path, serde_json::to_vec(&catalog).expect("encode")).expect("write catalog");
+
+    let cached = read_cached_remote_workspace_catalog(&catalog_path).expect("cached catalog");
+    assert_eq!(
+        cached
+            .workspaces
+            .iter()
+            .map(|w| w.workspace_id.as_str())
+            .collect::<Vec<_>>(),
+        ["ws-ts-plain", "ws-explicit"]
+    );
+
+    fs::write(
+        dir.path().join("workspace-catalog.json.e2ee"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "workspaces": [{"workspaceId": "ws-ts-plain", "contentMode": "e2ee"}]
+        }))
+        .expect("encode e2ee sidecar"),
+    )
+    .expect("write e2ee sidecar");
+    let cached_with_sidecar =
+        read_cached_remote_workspace_catalog(&catalog_path).expect("cached with sidecar");
+    assert_eq!(
+        cached_with_sidecar
+            .workspaces
+            .iter()
+            .map(|w| w.workspace_id.as_str())
+            .collect::<Vec<_>>(),
+        ["ws-explicit"]
+    );
+}
+
 struct StubDataPlaneSync {
     imports: Mutex<Vec<DataPlaneDelta>>,
     next_export: Mutex<Option<String>>,

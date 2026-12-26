@@ -380,9 +380,14 @@ pub(super) fn read_local_machine_data_plane_config(
                     };
                     let is_local_workspace = lody_ports::is_local_workspace_id(ws_id)
                         || ws.get("slug").and_then(Value::as_str) == Some("local");
-                    if crate::data_plane::has_e2ee_evidence(ws)
+                    if !lody_ports::is_cached_plaintext_catalog_workspace(ws)
+                        || lody_ports::catalog_e2ee_map_marks_workspace(&parsed, ws_id)
                         || (!is_local_workspace
-                            && ws.get("contentMode").and_then(Value::as_str) != Some("plaintext"))
+                            && catalog_path.parent().is_some_and(|dir| {
+                                crate::startup_workspaces::has_disk_e2ee_catalog_or_binding(
+                                    dir, ws_id,
+                                )
+                            }))
                     {
                         continue;
                     }

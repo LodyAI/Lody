@@ -3,9 +3,7 @@
 use crate::DaemonRuntime;
 use crate::ts_schedule_sync_gate::{is_safe_workspace_segment, read_json_file};
 use lody_app::{ApplicationService, PortErrorKind, WorkspaceId};
-use lody_ports::{
-    EnginePort, PortResult, WorkspaceSecurityMode, workspace_catalog::has_e2ee_catalog_evidence,
-};
+use lody_ports::{EnginePort, PortResult, WorkspaceSecurityMode};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
@@ -107,6 +105,41 @@ fn catalog_e2ee_lists_workspace(data_dir: &Path, workspace_id: &str) -> bool {
     }
 }
 
+/// Fails closed when `workspace-catalog.json.e2ee-invalid` exists, when
+/// `workspace-catalog.json.e2ee` is unreadable/malformed or lists `workspace_id`, when
+/// `workspace_id` is not a safe path segment, or when any account directory under `e2ee/`
+/// holds a `binding.json` (or unreadable metadata) for `workspace_id`.
+pub(crate) fn has_disk_e2ee_catalog_or_binding(data_dir: &Path, workspace_id: &str) -> bool {
+    if catalog_e2ee_lists_workspace(data_dir, workspace_id) {
+        return true;
+    }
+    if !is_safe_workspace_segment(workspace_id) {
+        return true;
+    }
+    let e2ee_dir = data_dir.join("e2ee");
+    let accounts = match std::fs::read_dir(&e2ee_dir) {
+        Ok(accounts) => accounts,
+        Err(err) if err.kind() == ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    for acc in accounts {
+        let Ok(acc) = acc else {
+            return true;
+        };
+        // Skip sibling files (e.g. controller-index.json) so ENOTDIR is not read as a binding.
+        if acc.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let binding_path = acc.path().join(workspace_id).join("binding.json");
+        match std::fs::symlink_metadata(binding_path) {
+            Ok(_) => return true,
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
 fn inspect_cloud_workspace_disk_status(
     data_dir: Option<&Path>,
     workspace_id: &WorkspaceId,
@@ -125,7 +158,9 @@ fn inspect_cloud_workspace_disk_status(
             .iter()
             .find(|r| r.get("workspaceId").and_then(Value::as_str) == Some(&workspace_id.0))
     {
-        if has_e2ee_catalog_evidence(row) {
+        if !lody_ports::is_cached_plaintext_catalog_workspace(row)
+            || lody_ports::catalog_e2ee_map_marks_workspace(&catalog, &workspace_id.0)
+        {
             e2ee_evidence = true;
         }
         let state = row.get("state").and_then(Value::as_str).unwrap_or("active");

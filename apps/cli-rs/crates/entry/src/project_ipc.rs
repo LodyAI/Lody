@@ -178,14 +178,10 @@ fn active_workspace_candidates(
                 .map(ToOwned::to_owned);
             let is_local =
                 lody_ports::names_local_workspace(id) || slug.as_deref() == Some("local");
-            let mode = row["contentMode"].as_str();
-            let cached_plaintext = (mode == Some("plaintext") || (is_local && mode.is_none()))
-                && row["genesisHash"]
-                    .as_str()
-                    .is_none_or(|hash| hash.trim().is_empty())
-                && ["e2eeBinding", "e2ee", "encryption"]
-                    .iter()
-                    .all(|key| row[*key].is_null());
+            let cached_plaintext = lody_ports::is_cached_plaintext_catalog_workspace(row)
+                && !lody_ports::catalog_e2ee_map_marks_workspace(&catalog, id)
+                && (is_local
+                    || !crate::startup_workspaces::has_disk_e2ee_catalog_or_binding(data_dir, id));
             if active.contains_key(id) || cached_plaintext {
                 let name = row["name"].as_str().unwrap_or(id).to_string();
                 active.insert(
