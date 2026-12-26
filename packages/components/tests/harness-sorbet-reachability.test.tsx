@@ -1920,14 +1920,17 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
         if (request.method === 'sorbet/host-settings-update') {
           return Promise.resolve({
             type: 'sorbet/host-settings-update',
-            settings: { sandboxMode: 'disabled' },
+            settings: {
+              sandboxMode: 'workspace-write',
+              network: { mode: 'allowlist', allowLocalBinding: true },
+            },
           });
         }
         reads += 1;
         if (reads > 1) return new Promise(() => {});
         return Promise.resolve({
           type: 'sorbet/host-settings-get',
-          settings: { sandboxMode: 'workspace-write' },
+          settings: { sandboxMode: 'workspace-write', network: { mode: 'open' } },
         });
       },
     } as never);
@@ -1949,22 +1952,26 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
         await Promise.resolve();
       });
     }
-    expect(observed.host?.settings?.sandboxMode).toBe('workspace-write');
+    expect(observed.host?.settings?.network?.mode).toBe('open');
+    expect(container.querySelector('[role="radiogroup"][aria-label="File access"]')).toBeNull();
 
-    const fileAccess = container.querySelector('[role="radiogroup"][aria-label="File access"]');
-    expect(fileAccess?.querySelector('[aria-checked="true"]')?.textContent).toBe('Read & write');
+    const network = container.querySelector('[role="radiogroup"][aria-label="Network"]');
+    expect(network?.querySelector('[aria-checked="true"]')?.textContent).toBe('Open');
 
-    const off = Array.from(fileAccess?.querySelectorAll('[role="radio"]') ?? []).find(
-      (button) => button.textContent?.trim() === 'Off'
+    const allowlist = Array.from(network?.querySelectorAll('[role="radio"]') ?? []).find(
+      (button) => button.textContent?.trim() === 'Allowlist'
     );
-    await act(async () => off?.click());
+    await act(async () => allowlist?.click());
 
     const writes = requests.filter((request) => request.method === 'sorbet/host-settings-update');
     expect(writes).toEqual([
-      { method: 'sorbet/host-settings-update', params: { patch: { sandboxMode: 'disabled' } } },
+      {
+        method: 'sorbet/host-settings-update',
+        params: { patch: { network: { mode: 'allowlist', allowLocalBinding: true } } },
+      },
     ]);
-    expect(observed.host?.settings?.sandboxMode).toBe('disabled');
-    expect(fileAccess?.querySelector('[aria-checked="true"]')?.textContent).toBe('Off');
+    expect(observed.host?.settings?.network?.mode).toBe('allowlist');
+    expect(network?.querySelector('[aria-checked="true"]')?.textContent).toBe('Allowlist');
   });
 
   it('keeps painted providers visible across SorbetBridge remounts while revalidating', async () => {
@@ -2247,51 +2254,54 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     }
     storeCalls.length = 0;
 
-    const fileAccess = container.querySelector('[role="radiogroup"][aria-label="File access"]')!;
     const network = container.querySelector('[role="radiogroup"][aria-label="Network"]')!;
     const radio = (group: Element, label: string) =>
       Array.from(group.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
         (btn) => btn.textContent?.trim() === label
       )!;
 
-    // Click 1: Read only — updates UI immediately before the RPC resolves.
-    await act(async () => {
-      radio(fileAccess, 'Read only').click();
-    });
-    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Read only');
-    expect(wireWrites).toHaveLength(1);
-    expect(wireWrites[0]?.patch).toEqual({ sandboxMode: 'workspace-read' });
-
-    // Click 2 while Click 1 is still in flight: Allowlist — NOT dropped, reflects
-    // immediately on UI, and waits in the FIFO scope queue before hitting the wire.
+    // Click 1: Allowlist — updates UI immediately before the RPC resolves.
     await act(async () => {
       radio(network, 'Allowlist').click();
     });
-    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Read only');
     expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Allowlist');
     expect(wireWrites).toHaveLength(1);
-
-    // Click 1 resolves — UI must NOT flicker Network back to 'Open' while Click 2 is queued.
-    await act(async () => {
-      wireWrites[0]?.resolve({ sandboxMode: 'workspace-read', network: { mode: 'open' } });
-      await Promise.resolve();
-      await Promise.resolve();
+    expect(wireWrites[0]?.patch).toEqual({
+      network: { mode: 'allowlist', allowLocalBinding: true },
     });
-    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Read only');
-    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Allowlist');
-    expect(wireWrites).toHaveLength(2);
-    expect(wireWrites[1]?.patch).toMatchObject({ network: { mode: 'allowlist' } });
 
-    // Click 2 resolves — settled truth matches both changes, zero store RPC storms.
+    // Click 2 while Click 1 is still in flight: Open — NOT dropped, reflects
+    // immediately on UI, and waits in the FIFO scope queue before hitting the wire.
     await act(async () => {
-      wireWrites[1]?.resolve({
-        sandboxMode: 'workspace-read',
+      radio(network, 'Open').click();
+    });
+    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Open');
+    expect(wireWrites).toHaveLength(1);
+
+    // Click 1 resolves — UI must NOT flicker Network back to 'Allowlist' while Click 2 is queued.
+    await act(async () => {
+      wireWrites[0]?.resolve({
+        sandboxMode: 'workspace-write',
         network: { mode: 'allowlist', allowLocalBinding: true },
       });
       await Promise.resolve();
+      await Promise.resolve();
     });
-    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Read only');
-    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Allowlist');
+    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Open');
+    expect(wireWrites).toHaveLength(2);
+    expect(wireWrites[1]?.patch).toEqual({
+      network: { mode: 'open', allowLocalBinding: true },
+    });
+
+    // Click 2 resolves — settled truth matches the latest change, zero store RPC storms.
+    await act(async () => {
+      wireWrites[1]?.resolve({
+        sandboxMode: 'workspace-write',
+        network: { mode: 'open', allowLocalBinding: true },
+      });
+      await Promise.resolve();
+    });
+    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Open');
     expect(storeCalls).toEqual([]);
   });
 
@@ -2316,7 +2326,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
           hostReads += 1;
           return Promise.resolve({
             type: 'sorbet/host-settings-get',
-            settings: { sandboxMode: 'workspace-write' },
+            settings: { sandboxMode: 'workspace-write', network: { mode: 'open' } },
           });
         }
         return new Promise((_resolve, reject) => {
@@ -2345,15 +2355,15 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     storeCalls.length = 0;
     expect(hostReads).toBe(1);
 
-    const fileAccess = container.querySelector('[role="radiogroup"][aria-label="File access"]')!;
-    const off = Array.from(fileAccess.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
-      (btn) => btn.textContent?.trim() === 'Off'
-    )!;
+    const network = container.querySelector('[role="radiogroup"][aria-label="Network"]')!;
+    const allowlist = Array.from(
+      network.querySelectorAll<HTMLButtonElement>('[role="radio"]')
+    ).find((btn) => btn.textContent?.trim() === 'Allowlist')!;
 
     await act(async () => {
-      off.click();
+      allowlist.click();
     });
-    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Off');
+    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Allowlist');
 
     await act(async () => {
       rejectWrite(new Error('Daemon busy'));
@@ -2361,7 +2371,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       await Promise.resolve();
     });
 
-    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Read & write');
+    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Open');
     expect(container.textContent).toContain('Could not save this setting.');
     expect(hostReads).toBe(2);
     expect(storeCalls).toEqual([]);

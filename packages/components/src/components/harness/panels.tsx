@@ -24,7 +24,6 @@ import { useAtomValue } from 'jotai';
 import {
   AlertTriangle,
   Globe,
-  HardDrive,
   Info,
   Lock,
   LogIn,
@@ -3378,11 +3377,13 @@ export function PermissionsPanel() {
   const autonomyRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const autonomyLabel = t('harness.permissions.autonomy', 'Autonomy');
   const reviewerLabel = t('harness.permissions.reviewerTitle', 'Reviewer model');
-  const fileAccessLabel = t('harness.permissions.fileAccess', 'File access');
   const networkLabel = t('harness.permissions.network', 'Network');
   const allowedDomainsLabel = t('harness.permissions.allowedDomains', 'Allowed domains');
 
   const storedReviewer = host.settings?.approvalReviewer;
+  const showReviewerRow =
+    (current === 'smart' || Boolean(storedReviewer)) && capabilities.models.length > 0;
+  const showNetworkRows = current !== 'auto';
   const reviewerPoolEntry = storedReviewer
     ? capabilities.models.find(
         (model) =>
@@ -3545,171 +3546,139 @@ export function PermissionsPanel() {
         })()}
       </div>
 
-      <div {...stylex.props(parts.rows)}>
-        {(current === 'smart' || Boolean(storedReviewer)) && capabilities.models.length > 0 ? (
-          <div {...stylex.props(parts.listRuled)}>
-            <Row
-              title={
-                <>
-                  <ShieldCheck size={13} {...stylex.props(parts.rowTitleGlyph)} /> {reviewerLabel}
-                </>
-              }
-              hint={t(
-                'harness.permissions.reviewerHint',
-                'Approves or escalates tool actions during Automatic review. Uses the current session model unless you pick a separate reviewer. Saved on this machine.'
-              )}
-              badge={!host.supported && host.status !== 'loading' ? <Unsupported /> : undefined}
-            >
-              <ModelSelect
-                label={reviewerLabel}
-                value={reviewerModelId}
-                placeholder={t('harness.models.subagentPlaceholder', 'Same as the main model')}
-                clearLabel={t('harness.models.subagentPlaceholder', 'Same as the main model')}
-                clearDisabled={!host.clearSupported}
-                disabled={!host.supported || !host.settings}
-                onChange={setReviewerModel}
-              />
-            </Row>
-          </div>
-        ) : null}
-        <div
-          {...stylex.props(
-            (current === 'smart' || Boolean(storedReviewer)) &&
-              capabilities.models.length > 0 &&
-              parts.listRuled
-          )}
-        >
-          <Row
-            title={
-              <>
-                <HardDrive size={13} {...stylex.props(parts.rowTitleGlyph)} /> {fileAccessLabel}
-              </>
-            }
-            hint={t(
-              'harness.permissions.fileAccessHint',
-              'Where the agent can read and write. Saved on this machine.'
-            )}
-            badge={!host.supported && host.status !== 'loading' ? <Unsupported /> : undefined}
-          >
-            <Segmented
-              label={fileAccessLabel}
-              value={host.settings?.sandboxMode ?? 'workspace-write'}
-              disabled={!host.supported || !host.settings}
-              onChange={(value) =>
-                runHostUpdate({
-                  sandboxMode: value as 'workspace-read' | 'workspace-write' | 'disabled',
-                })
-              }
-              options={[
-                {
-                  id: 'workspace-read',
-                  label: t('harness.permissions.fileReadOnly', 'Read only'),
-                },
-                {
-                  id: 'workspace-write',
-                  label: t('harness.permissions.fileReadWrite', 'Read & write'),
-                },
-                { id: 'disabled', label: t('harness.permissions.fileOff', 'Off') },
-              ]}
-            />
-          </Row>
-        </div>
-        <div {...stylex.props(parts.listRuled)}>
-          <Row
-            title={
-              <>
-                <Globe size={13} {...stylex.props(parts.rowTitleGlyph)} /> {networkLabel}
-              </>
-            }
-            hint={t(
-              'harness.permissions.networkHint',
-              'Outbound requests from tools and shell. Saved on this machine.'
-            )}
-            badge={!host.supported && host.status !== 'loading' ? <Unsupported /> : undefined}
-          >
-            <Segmented
-              label={networkLabel}
-              value={networkMode}
-              disabled={!host.supported || !host.settings}
-              onChange={(value) =>
-                runHostUpdate({
-                  network: {
-                    mode: value as 'allowlist' | 'open',
-                    ...(host.settings?.network?.allowedDomains?.length
-                      ? { allowedDomains: host.settings.network.allowedDomains }
-                      : {}),
-                    allowLocalBinding: host.settings?.network?.allowLocalBinding ?? true,
-                  },
-                })
-              }
-              options={[
-                {
-                  id: 'allowlist',
-                  label: t('harness.permissions.networkAllowlist', 'Allowlist'),
-                },
-                { id: 'open', label: t('harness.permissions.networkOpen', 'Open') },
-              ]}
-            />
-          </Row>
-        </div>
-        {networkMode === 'allowlist' && host.supported && host.settings ? (
-          <div {...stylex.props(parts.listRuled)}>
-            <Row
-              title={allowedDomainsLabel}
-              hint={t(
-                'harness.permissions.allowedDomainsHint',
-                'Domains tools and shell commands may reach when Network is set to Allowlist.'
-              )}
-            >
-              <div {...stylex.props(ps.provModels)}>
-                {allowedDomains.map((domain) => (
-                  <span key={domain} {...stylex.props(ps.modelChip)}>
-                    <bdi dir="auto">{domain}</bdi>
-                    <button
-                      type="button"
-                      {...stylex.props(ps.modelChipRemove)}
-                      aria-label={t('harness.permissions.removeDomainAria', 'Remove {{domain}}', {
-                        domain,
-                      })}
-                      onClick={() => removeDomain(domain)}
-                    >
-                      <X size={10} />
-                    </button>
-                  </span>
-                ))}
-                {addingDomain ? (
-                  <input
-                    {...stylex.props(ps.modelInput)}
-                    autoFocus
-                    value={domainInput}
-                    placeholder="api.example.com"
-                    aria-label={allowedDomainsLabel}
-                    onChange={(event) => setDomainInput(event.target.value)}
-                    onBlur={commitDomain}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') {
-                        event.preventDefault();
-                        commitDomain();
-                      } else if (event.key === 'Escape') {
-                        setDomainInput('');
-                        setAddingDomain(false);
-                      }
-                    }}
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    {...stylex.props(ps.modelAdd)}
-                    onClick={() => setAddingDomain(true)}
-                  >
-                    <Plus size={11} /> {t('harness.permissions.addDomain', 'Add domain')}
-                  </button>
+      {showReviewerRow || showNetworkRows ? (
+        <div {...stylex.props(parts.rows)}>
+          {showReviewerRow ? (
+            <div>
+              <Row
+                title={
+                  <>
+                    <ShieldCheck size={13} {...stylex.props(parts.rowTitleGlyph)} /> {reviewerLabel}
+                  </>
+                }
+                hint={t(
+                  'harness.permissions.reviewerHint',
+                  'Approves or escalates tool actions during Automatic review. Uses the current session model unless you pick a separate reviewer. Saved on this machine.'
                 )}
+                badge={!host.supported && host.status !== 'loading' ? <Unsupported /> : undefined}
+              >
+                <ModelSelect
+                  label={reviewerLabel}
+                  value={reviewerModelId}
+                  placeholder={t('harness.models.subagentPlaceholder', 'Same as the main model')}
+                  clearLabel={t('harness.models.subagentPlaceholder', 'Same as the main model')}
+                  clearDisabled={!host.clearSupported}
+                  disabled={!host.supported || !host.settings}
+                  onChange={setReviewerModel}
+                />
+              </Row>
+            </div>
+          ) : null}
+          {showNetworkRows ? (
+            <>
+              <div {...stylex.props(showReviewerRow && parts.listRuled)}>
+                <Row
+                  title={
+                    <>
+                      <Globe size={13} {...stylex.props(parts.rowTitleGlyph)} /> {networkLabel}
+                    </>
+                  }
+                  hint={t(
+                    'harness.permissions.networkHint',
+                    'Outbound requests from tools and shell. Saved on this machine.'
+                  )}
+                  badge={!host.supported && host.status !== 'loading' ? <Unsupported /> : undefined}
+                >
+                  <Segmented
+                    label={networkLabel}
+                    value={networkMode}
+                    disabled={!host.supported || !host.settings}
+                    onChange={(value) =>
+                      runHostUpdate({
+                        network: {
+                          mode: value as 'allowlist' | 'open',
+                          ...(host.settings?.network?.allowedDomains?.length
+                            ? { allowedDomains: host.settings.network.allowedDomains }
+                            : {}),
+                          allowLocalBinding: host.settings?.network?.allowLocalBinding ?? true,
+                        },
+                      })
+                    }
+                    options={[
+                      {
+                        id: 'allowlist',
+                        label: t('harness.permissions.networkAllowlist', 'Allowlist'),
+                      },
+                      { id: 'open', label: t('harness.permissions.networkOpen', 'Open') },
+                    ]}
+                  />
+                </Row>
               </div>
-            </Row>
-          </div>
-        ) : null}
-      </div>
+              {networkMode === 'allowlist' && host.supported && host.settings ? (
+                <div {...stylex.props(parts.listRuled)}>
+                  <Row
+                    title={allowedDomainsLabel}
+                    hint={t(
+                      'harness.permissions.allowedDomainsHint',
+                      'Domains tools and shell commands may reach when Network is set to Allowlist.'
+                    )}
+                  >
+                    <div {...stylex.props(ps.provModels)}>
+                      {allowedDomains.map((domain) => (
+                        <span key={domain} {...stylex.props(ps.modelChip)}>
+                          <bdi dir="auto">{domain}</bdi>
+                          <button
+                            type="button"
+                            {...stylex.props(ps.modelChipRemove)}
+                            aria-label={t(
+                              'harness.permissions.removeDomainAria',
+                              'Remove {{domain}}',
+                              {
+                                domain,
+                              }
+                            )}
+                            onClick={() => removeDomain(domain)}
+                          >
+                            <X size={10} />
+                          </button>
+                        </span>
+                      ))}
+                      {addingDomain ? (
+                        <input
+                          {...stylex.props(ps.modelInput)}
+                          autoFocus
+                          value={domainInput}
+                          placeholder="api.example.com"
+                          aria-label={allowedDomainsLabel}
+                          onChange={(event) => setDomainInput(event.target.value)}
+                          onBlur={commitDomain}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') {
+                              event.preventDefault();
+                              commitDomain();
+                            } else if (event.key === 'Escape') {
+                              setDomainInput('');
+                              setAddingDomain(false);
+                            }
+                          }}
+                        />
+                      ) : (
+                        <button
+                          type="button"
+                          {...stylex.props(ps.modelAdd)}
+                          onClick={() => setAddingDomain(true)}
+                        >
+                          <Plus size={11} /> {t('harness.permissions.addDomain', 'Add domain')}
+                        </button>
+                      )}
+                    </div>
+                  </Row>
+                </div>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Hidden until Lody Agent supports per-action guard rules:
       <div {...stylex.props(ps.sub)}>
