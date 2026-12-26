@@ -1086,6 +1086,7 @@ async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit
         Vec::new(),
         crate::git_identity::GitIdentityEnvPatch::PreserveProcessEnv,
         None,
+        lody_env::AgentSessionIdentity::independent("original".to_string()),
     )
     .await
     .expect("start launches");
@@ -1162,6 +1163,7 @@ async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit
         Vec::new(),
         crate::git_identity::GitIdentityEnvPatch::PreserveProcessEnv,
         None,
+        lody_env::AgentSessionIdentity::independent("original".to_string()),
     )
     .await
     .expect("resume launches");
@@ -1183,6 +1185,7 @@ async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit
         Vec::new(),
         crate::git_identity::GitIdentityEnvPatch::PreserveProcessEnv,
         None,
+        lody_env::AgentSessionIdentity::independent("fork-target".to_string()),
     )
     .await
     .expect("fork launches");
@@ -1191,6 +1194,13 @@ async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit
     let captured = acp.captured_envs.lock();
     assert_eq!(captured.len(), 3);
     for (kind, env) in captured.iter() {
+        let sid = if *kind == "fork" {
+            "fork-target"
+        } else {
+            "original"
+        };
+        assert_eq!(env[lody_env::keys::LODY_SESSION_ID], sid);
+        assert_eq!(env[lody_env::keys::LODY_WORKSPACE_SESSION_ID], sid);
         let expected_home = if *kind == "start" {
             profile.home_string()
         } else {

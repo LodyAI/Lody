@@ -1536,6 +1536,7 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
     gitlab_config_entries: Vec<(String, String)>,
     git_identity_patch: crate::git_identity::GitIdentityEnvPatch,
     github_cred_launch: Option<crate::gh_shim::GithubSessionEnvLaunch>,
+    identity: lody_env::AgentSessionIdentity,
 ) -> Result<Arc<dyn AcpSessionPort>, PortError> {
     let launched = tokio::task::spawn_blocking(move || {
         crate::managed_profile::launch_acp_session_with_profile(
@@ -1564,6 +1565,7 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
                 }
                 spec.resume_session_id = resume_owned;
                 spec.session_config = session_config;
+                identity.apply(&mut spec.env);
                 Ok(())
             },
             |spec| {
@@ -1736,7 +1738,7 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub warm_agent_seq: &'a AtomicU64,
     pub shutdown_token: &'a CancellationToken,
     pub workspace_id: &'a WorkspaceId,
-    pub session_id: &'a str,
+    pub identity: &'a lody_env::AgentSessionIdentity,
     pub cfg: &'a AgentConfigRecord,
     pub managed_profile: Option<&'a crate::managed_profile::ResolvedManagedProfile>,
     pub cwd: &'a Path,

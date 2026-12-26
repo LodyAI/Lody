@@ -30,6 +30,9 @@ pub mod keys {
     pub const LODY_TRACE_EVENTS_PATH: &str = "LODY_TRACE_EVENTS_PATH";
     pub const LODY_SESSION_ID: &str = "LODY_SESSION_ID";
     pub const LODY_WORKSPACE_SESSION_ID: &str = "LODY_WORKSPACE_SESSION_ID";
+    pub const LODY_PARENT_SESSION_ID: &str = "LODY_PARENT_SESSION_ID";
+    pub const LODY_OPENED_BY_SESSION_ID: &str = "LODY_OPENED_BY_SESSION_ID";
+    pub const LODY_AGENT_ROLE_ID: &str = "LODY_AGENT_ROLE_ID";
     pub const LODY_AUTH_URL: &str = "LODY_AUTH_URL";
     pub const LODY_ELECTRON_SESSION_TOKEN: &str = "LODY_ELECTRON_SESSION_TOKEN";
     pub const LODY_AUTH_SITE_URL: &str = "LODY_AUTH_SITE_URL";
@@ -177,6 +180,50 @@ pub fn is_blocked_child_env_key(key: &str) -> bool {
 
 pub fn strip_blocked_child_env(env: &mut BTreeMap<String, String>) {
     env.retain(|key, _| !is_blocked_child_env_key(key));
+}
+
+/// Lody Session metadata for a user agent, independent of the adapter's ACP session id.
+#[derive(Clone)]
+pub struct AgentSessionIdentity {
+    pub session_id: String,
+    pub parent_session_id: Option<String>,
+    pub opened_by_session_id: Option<String>,
+    pub agent_role_id: Option<String>,
+}
+
+impl AgentSessionIdentity {
+    pub fn independent(session_id: String) -> Self {
+        Self {
+            session_id,
+            parent_session_id: None,
+            opened_by_session_id: None,
+            agent_role_id: None,
+        }
+    }
+
+    /// Replace inherited and configured identity after launch environment resolution.
+    /// Only a Tab's parent owns its workspace. An opener need not be its parent.
+    pub fn apply(self, env: &mut BTreeMap<String, String>) {
+        let parent = self.parent_session_id.filter(|id| !id.trim().is_empty());
+        let owner = parent.as_ref().unwrap_or(&self.session_id).clone();
+        let fields = [
+            (keys::LODY_SESSION_ID, Some(self.session_id)),
+            (keys::LODY_WORKSPACE_SESSION_ID, Some(owner)),
+            (keys::LODY_PARENT_SESSION_ID, parent),
+            (keys::LODY_OPENED_BY_SESSION_ID, self.opened_by_session_id),
+            (keys::LODY_AGENT_ROLE_ID, self.agent_role_id),
+        ];
+        env.retain(|key, _| {
+            !fields
+                .iter()
+                .any(|(name, _)| key.eq_ignore_ascii_case(name))
+        });
+        for (key, value) in fields {
+            if let Some(id) = value.filter(|id| !id.trim().is_empty()) {
+                env.insert(key.to_owned(), id);
+            }
+        }
+    }
 }
 
 pub fn merge_loopback_no_proxy(upper: Option<&str>, lower: Option<&str>) -> String {

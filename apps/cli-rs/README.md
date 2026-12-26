@@ -21,6 +21,13 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 - `crates/scripted-acp` (`lody-scripted-acp`) — Pure-Rust deterministic `ACP over stdio` agent double with explicit file barriers.
 - `crates/conformance` (`lody-conformance`) — Black-box business behavior harness for single-target runs, A/B baseline-vs-candidate comparison, and shared-directory handoff (`Node -> Rust -> Node`).
 
+## Agent session identity
+
+User ACP launches follow the [CLI session identity contract](../cli/README.md#agent-session-identity).
+The runtime sets the Lody Session and workspace owner after merging launch environments.
+A Tab keeps its own Session id and uses its parent as workspace owner. The adapter's
+ACP id is for protocol calls such as resume and fork. Title generation runs separately.
+
 ## Code Collab v3
 
 Electron probes `code-collab/v3-context` over authenticated local IPC. The Rust

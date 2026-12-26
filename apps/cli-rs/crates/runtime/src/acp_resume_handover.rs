@@ -549,12 +549,13 @@ pub(crate) async fn spawn_or_resume_acp_agent(
     if req.shutdown_token.is_cancelled() {
         return Err("runner is shutting down".to_string());
     }
+    let session_id = req.identity.session_id.as_str();
     let mcp_mounts = build_session_mcp_mounts(
         req.mcp_endpoint,
         req.mcp_stdio_mount_builder,
         &req.deps.machine_id,
         req.workspace_id,
-        &SessionId(req.session_id.to_owned()),
+        &SessionId(session_id.to_owned()),
         req.cwd,
         req.external_mcp_mounts,
     );
@@ -575,7 +576,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             crate::session_fork::read_pending_acp_fork(
                 data_plane.as_ref(),
                 req.workspace_id,
-                req.session_id,
+                session_id,
             )
         })
         .flatten();
@@ -583,7 +584,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
         && crate::session_fork::pending_fork_replays_on_failure(
             data_plane.as_ref(),
             req.workspace_id,
-            req.session_id,
+            session_id,
         );
     let create_replay_plan = if !switching_agent && resume_owned.is_none() && pending_fork.is_none()
     {
@@ -591,7 +592,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             req.deps,
             data_plane,
             req.workspace_id,
-            req.session_id,
+            session_id,
             is_roost,
             meta,
             trigger_turn_id,
@@ -610,7 +611,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             req.deps,
             &sink.data_plane,
             req.workspace_id,
-            req.session_id,
+            session_id,
             req.cwd,
         );
         match (req.session_config.clone(), resolver) {
@@ -640,6 +641,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 req.gitlab_config_entries.to_vec(),
                 req.git_identity_patch.clone(),
                 req.github_cred_launch.cloned(),
+                req.identity.clone(),
             )
             .await
         }
@@ -658,6 +660,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                     req.gitlab_config_entries.to_vec(),
                     req.git_identity_patch.clone(),
                     req.github_cred_launch.cloned(),
+                    req.identity.clone(),
                 )
             })
             .await
@@ -686,7 +689,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 req.deps,
                 data_plane,
                 req.workspace_id,
-                req.session_id,
+                session_id,
                 is_roost,
                 trigger_turn_id,
                 &history_sync_tx,
@@ -735,6 +738,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 req.gitlab_config_entries.to_vec(),
                 req.git_identity_patch.clone(),
                 req.github_cred_launch.cloned(),
+                req.identity.clone(),
             )
             .await
             .map_err(|fallback_err| fallback_err.message().to_string())?;
@@ -787,7 +791,7 @@ pub(crate) struct PrepareAgentSpawnArgs {
     pub shutdown_token: CancellationToken,
     pub history_sync_timeout: Duration,
     pub workspace_id: WorkspaceId,
-    pub session_id: String,
+    pub identity: lody_env::AgentSessionIdentity,
     pub cfg: lody_ports::AgentConfigRecord,
     pub managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
     pub meta: LoroMetaSessionInfo,
@@ -830,7 +834,7 @@ pub(crate) async fn run_cancellable_prepare_agent_spawn(
                 warm_agent_seq: &args.warm_agent_seq,
                 shutdown_token: &args.shutdown_token,
                 workspace_id: &args.workspace_id,
-                session_id: &args.session_id,
+                identity: &args.identity,
                 cfg: &args.cfg,
                 managed_profile: args.managed_profile.as_ref(),
                 cwd: &args.cwd,

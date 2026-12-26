@@ -1588,9 +1588,18 @@ impl LoroSessionRunner {
             turn.user_id.as_deref().unwrap_or(""),
         );
 
+        let identity = lody_env::AgentSessionIdentity {
+            session_id: session_id.to_owned(),
+            parent_session_id: meta.parent_session_id.clone(),
+            opened_by_session_id: meta_fields
+                .as_ref()
+                .and_then(|fields| fields.get("openedBySessionId")?.as_str())
+                .map(str::to_owned),
+            agent_role_id: agent_role_id_for_provider,
+        };
         self.execute_turn_inner(
             workspace_id,
-            session_id,
+            identity,
             meta,
             &turn,
             &turn_id,
@@ -1629,7 +1638,7 @@ impl LoroSessionRunner {
     async fn execute_turn_inner(
         &self,
         workspace_id: &WorkspaceId,
-        session_id: &str,
+        identity: lody_env::AgentSessionIdentity,
         meta: &LoroMetaSessionInfo,
         turn: &LoroPendingUserTurn,
         turn_id: &str,
@@ -1649,6 +1658,7 @@ impl LoroSessionRunner {
         sink: &LoroHistorySink,
         mut actions: VecDeque<KernelAction>,
     ) {
+        let session_id = identity.session_id.as_str();
         let git_identity_patch = crate::git_identity::resolve_session_git_identity_patch(
             &self.git_identity_cache,
             &self.deps.clock,
@@ -1722,7 +1732,7 @@ impl LoroSessionRunner {
                                 shutdown_token: self.shutdown_token.clone(),
                                 history_sync_timeout,
                                 workspace_id: workspace_id.clone(),
-                                session_id: session_id.to_string(),
+                                identity: identity.clone(),
                                 cfg: cfg.clone(),
                                 managed_profile: managed_profile.cloned(),
                                 meta: meta.clone(),
