@@ -376,6 +376,11 @@ ordinary `lody://pair/…` QR code. It then announces the request (account, work
 genesis, device name, deadline) to the account's other devices. The announcement is
 discovery only and never carries the code.
 
+Settings can approve the code without opening the inbox. Once the host reports the
+opened workspace joined under the original `lookupId`, the requester marks its own
+announcement approved in the background. Key reception continues even if the notice
+fails and the announcement stays visible until expiry.
+
 An approving device first verifies its retained local identity before presenting an
 announcement. Nothing is signed until the person types, pastes or scans the new device's
 code: `verifyAutomaticPairingCode(id, code)` has the host fetch and authenticate the
