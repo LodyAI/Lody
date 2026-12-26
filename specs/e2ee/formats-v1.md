@@ -1220,15 +1220,10 @@ JSON objects with unpadded base64url strings (`^[A-Za-z0-9_-]+$`):
     "type": "rpc-secret-envelope-v2",
     "algorithm": "XWING-HPKE-CHACHA20POLY1305",
     "keyId": "<1..128 base64url chars>",
-    "sealed": "<base64url(XWingSealedBox over UTF-8 secret), see limits below>"
+    "sealed": "<base64url(XWingSealedBox over UTF-8 secret)>"
   }
   ```
-- **`sealed` length limits** (`LodyAI/Lody#3795` at `818b51849`; v2 `sealed` is NOT constrained by the shared 16,384-char base64url validator):
-  - **Default (`packages/shared/src/rpc-secret.ts`)**: `1,579..17,984` base64url chars (`16,384 + 1,600`).
-  - **Automation encrypted responses (`packages/shared/src/automations/control.ts`)**: dedicated override raising the maximum to `67,136` base64url chars (`65,536 + 1,600`).
-  - **Sorbet control results (`packages/shared/src/local-machine-rpc.ts`)**: at most `525,888` (`524,288 + 1,600`).
-  - **Git host control (`packages/shared/src/git-host.ts`)**: requests at most `132,672` (`131,072 + 1,600`), results at most `4,195,904` (`4,194,304 + 1,600`).
-  - **Agent configuration control (`packages/shared/src/agent-config-control.ts`)**: at most `8,388,608` (8 MiB, with no added overhead).
+- **`sealed` length**: at least `1,579` base64url chars (an empty secret), with no format maximum. The transport bounds a complete frame. Builds released before 2026-12-25 still reject `sealed` above the maximum they shipped with: `17,984` by default, `67,136` for automation responses, `525,888` for Sorbet results, `132,672` / `4,195,904` for Git host requests / results and `8,388,608` for agent configuration.
 - **HPKE `info`**: `lody-machine-rpc-secret/v2\0` (UTF-8).
 - **AAD** (HPKE and payload AEAD): UTF-8 `rpc-secret-envelope-v2\0<keyId>\0<context>`, binding the version label, `keyId`, and the call site's context string.
 - **Negotiation and direction rules** (proposal §12):

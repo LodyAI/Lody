@@ -32,12 +32,6 @@ pub const XWING_PUBLIC_KEY_BASE64URL_LENGTH: usize = 1622;
 /// Minimum unpadded base64url length of a valid v2 sealed envelope (`ceil(1184 * 4 / 3)`).
 pub const RPC_SECRET_V2_MIN_SEALED_CHARS: usize = 1579;
 
-/// Maximum unpadded base64url length of a v2 sealed envelope (`packages/shared/src/rpc-secret.ts`).
-pub const RPC_SECRET_V2_MAX_SEALED_CHARS: usize = 16_384 + 1_600;
-
-/// Maximum unpadded base64url length of a large v2 envelope (`AgentConfigSecretEnvelopeSchema`, 8 MiB).
-pub const RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS: usize = 8 * 1024 * 1024;
-
 /// Maximum key ID length in characters.
 pub const RPC_SECRET_KEY_ID_MAX_CHARS: usize = 128;
 
@@ -243,15 +237,10 @@ pub struct RpcSecretEnvelopeV2 {
 }
 
 impl RpcSecretEnvelopeV2 {
-    /// Validates strict v2 discriminator, algorithm, keyId, and sealed box base64url bounds.
+    /// Validates strict v2 discriminator, algorithm, keyId, and sealed box base64url.
+    /// `sealed` has no maximum length: the transport already bounds a frame.
     /// Rejects any legacy v1 P-256 envelope.
     pub fn validate(&self) -> PortResult<Vec<u8>> {
-        self.validate_with_max_chars(RPC_SECRET_V2_MAX_SEALED_CHARS)
-    }
-
-    /// Validates strict v2 discriminator, algorithm, keyId, and sealed box base64url bounds
-    /// with a caller-supplied maximum `sealed` length (e.g. [`RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS`]).
-    pub fn validate_with_max_chars(&self, max_sealed_chars: usize) -> PortResult<Vec<u8>> {
         if self.kind != RPC_SECRET_ENVELOPE_V2_TYPE {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
@@ -276,11 +265,7 @@ impl RpcSecretEnvelopeV2 {
                 "invalid rpc-secret envelope keyId format",
             ));
         }
-        if !is_valid_base64url_token(
-            &self.sealed,
-            RPC_SECRET_V2_MIN_SEALED_CHARS,
-            max_sealed_chars,
-        ) {
+        if !is_valid_base64url_token(&self.sealed, RPC_SECRET_V2_MIN_SEALED_CHARS, usize::MAX) {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 "invalid rpc-secret v2 sealed payload length or alphabet",
@@ -375,23 +360,13 @@ impl RpcSecretRecipientV2 {
 
     /// Decrypts and authenticates an `RpcSecretEnvelopeV2` bound to `context`.
     pub fn decrypt(&self, envelope: &RpcSecretEnvelopeV2, context: &str) -> PortResult<String> {
-        self.decrypt_with_max_chars(envelope, context, RPC_SECRET_V2_MAX_SEALED_CHARS)
-    }
-
-    /// Decrypts and authenticates an `RpcSecretEnvelopeV2` bound to `context` allowing up to `max_sealed_chars`.
-    pub fn decrypt_with_max_chars(
-        &self,
-        envelope: &RpcSecretEnvelopeV2,
-        context: &str,
-        max_sealed_chars: usize,
-    ) -> PortResult<String> {
         if self.disposed {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "rpc-secret recipient was disposed",
             ));
         }
-        let sealed = envelope.validate_with_max_chars(max_sealed_chars)?;
+        let sealed = envelope.validate()?;
         if envelope.key_id != self.public_key.key_id {
             return Err(PortError::new(
                 PortErrorKind::Unauthorized,
@@ -422,22 +397,6 @@ pub fn encrypt_rpc_secret_v2(
     plaintext: &str,
     context: &str,
 ) -> PortResult<RpcSecretEnvelopeV2> {
-    encrypt_rpc_secret_v2_with_max_chars(
-        recipient_public_key,
-        plaintext,
-        context,
-        RPC_SECRET_V2_MAX_SEALED_CHARS,
-    )
-}
-
-/// Encrypts `plaintext` to a validated `RpcSecretPublicKeyV2` under `context` with a custom
-/// maximum `sealed` length (e.g. [`RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS`]).
-pub fn encrypt_rpc_secret_v2_with_max_chars(
-    recipient_public_key: &RpcSecretPublicKeyV2,
-    plaintext: &str,
-    context: &str,
-    max_sealed_chars: usize,
-) -> PortResult<RpcSecretEnvelopeV2> {
     let pk = recipient_public_key.validate()?;
     let aad = build_rpc_secret_v2_aad(&recipient_public_key.key_id, context);
     let sealed = seal_xwing_sealed_box(&pk, RPC_SECRET_V2_INFO, &aad, plaintext.as_bytes())?;
@@ -447,7 +406,7 @@ pub fn encrypt_rpc_secret_v2_with_max_chars(
         key_id: recipient_public_key.key_id.clone(),
         sealed: URL_SAFE_NO_PAD.encode(sealed),
     };
-    let _validated = env.validate_with_max_chars(max_sealed_chars)?;
+    let _validated = env.validate()?;
     Ok(env)
 }
 

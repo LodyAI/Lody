@@ -44,19 +44,15 @@ const auditLedgerEffect = Effect.fnUntraced(function* (
   );
   const length = input.checkpoint.length,
     source = input.records;
-  if (!Array.isArray(source) || source.length > 1_000_000)
-    return yield* new LedgerError({ code: 'oversize' });
+  if (!Array.isArray(source)) return yield* new LedgerError({ code: 'oversize' });
   const count = source.length;
   if (!Number.isSafeInteger(length) || length < 1 || length !== (initial?.length ?? 0) + count)
     return yield* new LedgerError({ code: 'checkpoint-mismatch' });
   const records: Uint8Array[] = [];
-  let size = 0;
   for (let index = 0; index < count; index++) {
     const row = source[index];
     if (!(row instanceof Uint8Array) || row.length > 8192)
       return yield* new LedgerError({ code: 'oversize' });
-    size += row.length;
-    if (size > 64 * 1024 * 1024) return yield* new LedgerError({ code: 'oversize' });
     records.push(new Uint8Array(row));
   }
   if (source.length !== count) return yield* new LedgerError({ code: 'canonical' });

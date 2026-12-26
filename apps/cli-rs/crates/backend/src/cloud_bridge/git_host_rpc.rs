@@ -2,8 +2,7 @@
 //! over plaintext Loro Streams RPC.
 use super::{CloudCoordinator, WorkspaceCloudLink, WorkspaceId};
 use lody_core::e2ee::rpc_secret::{
-    RpcSecretEnvelopeV2, RpcSecretPublicKeyV2, RpcSecretRecipientV2,
-    encrypt_rpc_secret_v2_with_max_chars,
+    RpcSecretEnvelopeV2, RpcSecretPublicKeyV2, RpcSecretRecipientV2, encrypt_rpc_secret_v2,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -14,8 +13,6 @@ pub(super) const GIT_HOST_CONTROL_METHOD: &str = "machine/git-host-control";
 const GIT_HOST_CONTROL_RESPONSE_TYPE: &str = "machine/git-host-control_response";
 const MAX_OPEN_GIT_HOST_EXCHANGES: usize = 256;
 const EXCHANGE_LIFETIME_MS: u64 = 60_000;
-const REQUEST_MAX_SEALED_CHARS: usize = 131_072;
-const RESULT_MAX_SEALED_CHARS: usize = 4 * 1024 * 1024;
 
 pub(super) struct PendingGitHostExchange {
     expires_at: u64,
@@ -128,11 +125,7 @@ impl CloudCoordinator {
                         pending.recipient.dispose();
                         "Invalid Git host operation envelope.".to_owned()
                     })?;
-                let plain_res = pending.recipient.decrypt_with_max_chars(
-                    &envelope,
-                    &context,
-                    REQUEST_MAX_SEALED_CHARS,
-                );
+                let plain_res = pending.recipient.decrypt(&envelope, &context);
                 pending.recipient.dispose();
                 let plain = Zeroizing::new(
                     plain_res.map_err(|_| "Failed to decrypt Git host operation.".to_owned())?,
@@ -167,13 +160,8 @@ impl CloudCoordinator {
                     serde_json::to_string(&json!({ "result": result }))
                         .map_err(|_| "Failed to serialize Git host result.".to_owned())?,
                 );
-                let result_envelope = encrypt_rpc_secret_v2_with_max_chars(
-                    &response_key,
-                    &wrapped,
-                    &context,
-                    RESULT_MAX_SEALED_CHARS,
-                )
-                .map_err(|_| "Failed to encrypt Git host result.".to_owned())?;
+                let result_envelope = encrypt_rpc_secret_v2(&response_key, &wrapped, &context)
+                    .map_err(|_| "Failed to encrypt Git host result.".to_owned())?;
 
                 Ok(json!({
                     "type": GIT_HOST_CONTROL_RESPONSE_TYPE,
@@ -193,7 +181,7 @@ impl CloudCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lody_core::e2ee::rpc_secret::encrypt_rpc_secret_v2_with_max_chars;
+    use lody_core::e2ee::rpc_secret::encrypt_rpc_secret_v2;
 
     #[test]
     fn sealed_context_and_roundtrip_match_ts_wire_contract() {
@@ -204,16 +192,8 @@ mod tests {
         );
         let mut recipient = RpcSecretRecipientV2::generate().unwrap();
         let pubkey = recipient.public_key();
-        let sealed = encrypt_rpc_secret_v2_with_max_chars(
-            pubkey,
-            r#"{"action":"list"}"#,
-            &ctx,
-            REQUEST_MAX_SEALED_CHARS,
-        )
-        .unwrap();
-        let opened = recipient
-            .decrypt_with_max_chars(&sealed, &ctx, REQUEST_MAX_SEALED_CHARS)
-            .unwrap();
+        let sealed = encrypt_rpc_secret_v2(pubkey, r#"{"action":"list"}"#, &ctx).unwrap();
+        let opened = recipient.decrypt(&sealed, &ctx).unwrap();
         assert_eq!(opened, r#"{"action":"list"}"#);
         recipient.dispose();
     }

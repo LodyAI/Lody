@@ -80,8 +80,8 @@ and `gitlab-transport.ts`.
   match `GITLAB_REPO_ID_RE` (`assertSafeRepoId` rejects traversal/control chars).
   Never set `SessionMeta.repoFullName` for `project.kind === 'gitlab'`.
 - **Capability-gated v2/v3/v4 RPC payloads.** M2 MR review and M3 repository/branch
-  actions require `gitHostControl >= 2` and use the wider sealed RPC envelope
-  schemas (`MachineGitHostRequestSecretEnvelopeSchema` /
+  actions require `gitHostControl >= 2` and use sealed RPC envelopes
+  (`MachineGitHostRequestSecretEnvelopeSchema` /
   `MachineGitHostResultSecretEnvelopeSchema`) with application-level diff size
   caps in `gitlab-mr-api.ts`. Read-only PR/MR listing (`list-github-prs`,
   `list-gitlab-mrs`) requires `gitHostControl >= 3`; owner-only read-only GitHub PR

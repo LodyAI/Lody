@@ -61,11 +61,7 @@ import {
   MachineAcpBinaryInstallResponseSchema,
   MachineProviderRateLimitsRefreshResponseSchema,
 } from './message-schemas';
-import {
-  createRpcSecretEnvelopeV2Schema,
-  RpcSecretEnvelopeV2Schema,
-  RpcSecretPublicKeyV2Schema,
-} from './rpc-secret';
+import { RpcSecretEnvelopeV2Schema, RpcSecretPublicKeyV2Schema } from './rpc-secret';
 import { McpAuthenticationResultSchema, McpLocalAuthenticationSchema } from './mcp-authentication';
 import { SESSION_GOAL_ACTIONS } from './goal';
 import {
@@ -795,7 +791,7 @@ export const SorbetRemoteControlResultSchema = z.union([
 ]);
 export type SorbetRemoteControlResult = z.infer<typeof SorbetRemoteControlResultSchema>;
 
-export const SorbetRemoteResultEnvelopeSchema = createRpcSecretEnvelopeV2Schema(524_288);
+export const SorbetRemoteResultEnvelopeSchema = RpcSecretEnvelopeV2Schema;
 
 function createSealedControlResponseSchema<TType extends string, TEnvelope extends z.ZodTypeAny>(
   type: TType,

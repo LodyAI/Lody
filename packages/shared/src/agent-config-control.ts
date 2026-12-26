@@ -209,14 +209,7 @@ export const AgentConfigControlResultSchema = z.discriminatedUnion('ok', [
 ]);
 export type AgentConfigControlResult = z.infer<typeof AgentConfigControlResultSchema>;
 
-/** Half of the channel's result limit: a list must not fail because old Agents had long prompts. */
-export const AgentConfigSecretEnvelopeSchema = RpcSecretEnvelopeV2Schema.extend({
-  sealed: z
-    .string()
-    .min(1579)
-    .max(8 * 1024 * 1024)
-    .regex(/^[A-Za-z0-9_-]+$/),
-});
+export const AgentConfigSecretEnvelopeSchema = RpcSecretEnvelopeV2Schema;
 
 const exchange = { exchangeId: z.uuid() };
 /**

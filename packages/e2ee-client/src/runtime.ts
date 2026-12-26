@@ -1119,9 +1119,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
               const approvalOriginals = yield* session.approvalOriginals();
               const borrowed = yield* readLocalRecords(view);
               const rows: { position: number; record: Uint8Array }[] = [];
-              let previous = -1,
-                bytes = 0;
-              if (borrowed.length > 16384) return yield* fail('corrupt');
+              let previous = -1;
               let localPosition = -1;
               for (const row of borrowed) {
                 if (!Number.isSafeInteger(row.position) || row.position <= localPosition)
@@ -1135,15 +1133,10 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                   position < view.length && !present.has(position) ? [{ position, record }] : []
                 ),
               ].sort((a, b) => a.position - b.position);
-              if (originals.length > 16384) return yield* fail('corrupt');
               for (const original of originals) {
                 const record = original.record,
                   position = original.position;
-                if (
-                  !(record instanceof Uint8Array) ||
-                  record.length > 8192 ||
-                  (bytes += record.length) > 32 * 1024 * 1024
-                )
+                if (!(record instanceof Uint8Array) || record.length > 8192)
                   return yield* fail('corrupt');
                 const row = { position, record: new Uint8Array(record) };
                 if (

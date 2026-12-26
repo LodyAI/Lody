@@ -46,6 +46,9 @@ import {
 import { browserClientWriter } from '@lody/e2ee-core/adapters/browser-custody';
 import { makePersonalCloudNetwork, hex, raw, type PersonalCloudConnection } from './network';
 
+/** The feed's own record bound: a lower one would stop key delivery and sharing in long-lived workspaces. */
+const MAX_FEED_RECORDS = 1_000_000;
+
 /** Stable, disjoint durable names, outside the ordinary replica/cursor cache families. */
 export type PersonalCloudPlatformNamespace = 'web' | 'mobile';
 export function personalCloudDatabases(
@@ -234,7 +237,7 @@ export function personalCloudHostPorts(
                           });
                         const epoch = verified.inspectState().epoch.number;
                         if (epoch === 0) return raw(options.offer.genesisRecordHex);
-                        const stored = yield* feed.load(16384);
+                        const stored = yield* feed.load(MAX_FEED_RECORDS);
                         if (!stored) return null;
                         for (let i = stored.records.length - 1; i >= 0; i--) {
                           if (stored.originCount + i >= verified.length) continue;
@@ -302,7 +305,7 @@ export function personalCloudHostPorts(
                 relay: network.remoteMachine,
                 records: (view: import('@lody/e2ee-core/protocol').LedgerView) =>
                   Effect.map(
-                    feed.load(16384),
+                    feed.load(MAX_FEED_RECORDS),
                     (stored) =>
                       stored?.records
                         .filter((_, index) => stored.originCount + index < view.length)
@@ -335,7 +338,7 @@ export function personalCloudHostPorts(
                 // verified view. A missing admission refuses sharing, never execution.
                 admissionHistory: (view) =>
                   Effect.map(
-                    feed.load(16384),
+                    feed.load(MAX_FEED_RECORDS),
                     (stored) =>
                       stored?.records
                         .map((record, index) => ({

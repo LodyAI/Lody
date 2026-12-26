@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { createRpcSecretEnvelopeV2Schema } from './rpc-secret';
+import { RpcSecretEnvelopeV2Schema } from './rpc-secret';
 import type { RemotePullRequestSummary } from './pr-overview/types';
 import type {
   GitHostEnvironmentDeployment,
@@ -471,11 +471,8 @@ const DiscoveredGitHostCandidateSchema = z
   .strict();
 export type DiscoveredGitHostCandidate = z.infer<typeof DiscoveredGitHostCandidateSchema>;
 
-/** Extended sealed envelopes for `machine/git-host-control` (covers large MR diffs and repo lists). */
-export const MachineGitHostRequestSecretEnvelopeSchema = createRpcSecretEnvelopeV2Schema(131_072);
-export const MachineGitHostResultSecretEnvelopeSchema = createRpcSecretEnvelopeV2Schema(
-  4 * 1024 * 1024
-);
+export const MachineGitHostRequestSecretEnvelopeSchema = RpcSecretEnvelopeV2Schema;
+export const MachineGitHostResultSecretEnvelopeSchema = RpcSecretEnvelopeV2Schema;
 
 const NormalizedGitHostBaseUrlSchema = z
   .string()
