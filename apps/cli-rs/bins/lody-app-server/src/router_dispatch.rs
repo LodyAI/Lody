@@ -1715,6 +1715,9 @@ impl ReadySessionContext {
 
     async fn execute_authorized_ui_command(&self, cmd: ClientCommand) -> PortResult<ClientReply> {
         if let Some(window) = self.desktop_window() {
+            if let Some(res) = window.try_execute_authorized_client_command(&cmd).await {
+                return res;
+            }
             let post_filter = window.authorize_client_command(&cmd).await?;
             let reply = self.server.ports.client_port.execute(cmd).await?;
             window.filter_client_reply(post_filter, reply).await

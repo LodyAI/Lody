@@ -16,22 +16,28 @@ use crate::e2ee::DesktopEncryptedMachineSharing;
 use crate::e2ee_runtime::desktop_sharing_policy_epoch;
 use crate::error::map_client_err;
 use crate::port::{CatalogEvent, ClientEventKind};
-use crate::rooms::{SESSION_DOC_PREFIX, flock_key, session_doc_id};
+use crate::rooms::{SESSION_DOC_PREFIX, flock_key, session_doc_id, workspace_flock_id};
 use crate::runtime::LodyClientRuntime;
-use lody_mobile_projection::{FlockRow, doc_fields_from_meta, session_present};
+use lody_mobile_projection::s1::project_group_launch_meta;
+use lody_mobile_projection::s5::ops::plan_status_view_writes_with_scope;
+use lody_mobile_projection::{
+    ArchiveSessionParams, CatalogLabels, CreateSessionParams, CreateTabParams, FlockRow,
+    PlannedStatusViewWrite, StatusViewCommand, StatusViewCommandParams, doc_fields_from_meta,
+    lifecycle_session_ids, merge_workspace_catalog, session_present,
+};
 use lody_ports::{
     PlatformCapability, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
     is_local_workspace_id,
 };
-use loro_repo_client::RepoClient;
 use loro_repo_client::loro_repo_types::{
     ClientRequest, FlockPageCursor, FlockReadBudget, FlockScanQuery, RoomKey, RpcResult, WireValue,
 };
+use loro_repo_client::{Namespace, NamespaceConfig, RepoClient};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -821,7 +827,7 @@ impl DesktopWindow {
             Err(_) => return Err(denied_error(access)),
         };
 
-        let (account_id, visibility) = match &mode {
+        let visibility = match &mode {
             WorkspaceAccessMode::LocalOnly => return Ok(()),
             WorkspaceAccessMode::PlaintextCloud {
                 account_id,
@@ -833,10 +839,9 @@ impl DesktopWindow {
                 let Some(vis) = self.load_cloud_visibility(workspace_id, account_id).await else {
                     return Err(denied_error(access));
                 };
-                (account_id.as_str(), Some(vis))
+                Some(vis)
             }
             WorkspaceAccessMode::Encrypted {
-                account_id,
                 may_write,
                 upgrade_required,
                 ..
@@ -846,7 +851,7 @@ impl DesktopWindow {
                 } else if *upgrade_required {
                     return Err(denied_error(access));
                 }
-                (account_id.as_str(), None)
+                None
             }
         };
 
@@ -870,7 +875,35 @@ impl DesktopWindow {
                 .authorize_private_session(workspace_id, &mode, &session_id, access)
                 .await;
         }
-        let session = SessionMachineRecord::from_meta_fields(session_id, &fields);
+        self.authorize_non_private_session_fields(
+            workspace_id,
+            &mode,
+            &session_id,
+            &fields,
+            access,
+            opts,
+            visibility,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn authorize_non_private_session_fields(
+        &self,
+        workspace_id: &WorkspaceId,
+        mode: &WorkspaceAccessMode,
+        session_id: &str,
+        fields: &Map<String, Value>,
+        access: SessionAccess,
+        opts: AccessCheckOptions,
+        preloaded_visibility: Option<ResolvedVisibility>,
+    ) -> PortResult<()> {
+        let account_id = match mode {
+            WorkspaceAccessMode::LocalOnly => return Ok(()),
+            WorkspaceAccessMode::PlaintextCloud { account_id, .. }
+            | WorkspaceAccessMode::Encrypted { account_id, .. } => account_id.as_str(),
+        };
+        let session = SessionMachineRecord::from_meta_fields(session_id.to_owned(), fields);
         let has_machine = session
             .machine_id
             .as_deref()
@@ -895,6 +928,7 @@ impl DesktopWindow {
             };
         }
 
+        let repo = self.runtime.repo_client();
         let mut sessions_by_id = HashMap::new();
         if let Some(parent_id) = session.parent_session_id.as_deref()
             && !parent_id.is_empty()
@@ -910,41 +944,47 @@ impl DesktopWindow {
             }
         }
 
-        let vis = match visibility {
+        let vis = match preloaded_visibility {
             Some(vis) => vis,
-            None => {
-                let WorkspaceAccessMode::Encrypted {
+            None => match mode {
+                WorkspaceAccessMode::LocalOnly => return Ok(()),
+                WorkspaceAccessMode::PlaintextCloud { .. } => {
+                    let Some(vis) = self.load_cloud_visibility(workspace_id, account_id).await
+                    else {
+                        return Err(denied_error(access));
+                    };
+                    vis
+                }
+                WorkspaceAccessMode::Encrypted {
                     membership_id,
                     ledger_head_hex,
                     ..
-                } = &mode
-                else {
-                    return Err(denied_error(access));
-                };
-                let mut machine_ids = HashSet::new();
-                let mut machines_in_meta = HashSet::new();
-                if let Some(mid) = session.machine_id.as_deref()
-                    && !mid.is_empty()
-                {
-                    machine_ids.insert(mid.to_owned());
-                    let machine_doc = format!("{MACHINE_DOC_PREFIX}{mid}");
-                    if read_live_meta_doc_or_missing(repo, workspace_id, &machine_doc)
-                        .await?
-                        .is_some()
+                } => {
+                    let mut machine_ids = HashSet::new();
+                    let mut machines_in_meta = HashSet::new();
+                    if let Some(mid) = session.machine_id.as_deref()
+                        && !mid.is_empty()
                     {
-                        machines_in_meta.insert(mid.to_owned());
+                        machine_ids.insert(mid.to_owned());
+                        let machine_doc = format!("{MACHINE_DOC_PREFIX}{mid}");
+                        if read_live_meta_doc_or_missing(repo, workspace_id, &machine_doc)
+                            .await?
+                            .is_some()
+                        {
+                            machines_in_meta.insert(mid.to_owned());
+                        }
                     }
+                    self.resolve_encrypted_visibility(
+                        workspace_id,
+                        account_id,
+                        membership_id.as_deref(),
+                        ledger_head_hex.as_deref(),
+                        &machine_ids,
+                        &machines_in_meta,
+                    )
+                    .await
                 }
-                self.resolve_encrypted_visibility(
-                    workspace_id,
-                    account_id,
-                    membership_id.as_deref(),
-                    ledger_head_hex.as_deref(),
-                    &machine_ids,
-                    &machines_in_meta,
-                )
-                .await
-            }
+            },
         };
 
         match access {
@@ -984,40 +1024,80 @@ impl DesktopWindow {
         }
     }
 
-    pub(super) async fn authorize_client_session_create(
+    async fn sync_meta_room_if_remote(
+        &self,
+        workspace_id: &WorkspaceId,
+        ns: &Namespace,
+        access: SessionAccess,
+    ) -> PortResult<()> {
+        if !self.runtime.read_only_offline() && self.runtime.namespace_has_remote(workspace_id) {
+            let timeout = NamespaceConfig::default().cold_pull_timeout;
+            let report =
+                tokio::time::timeout(timeout, ns.sync_rooms(vec![RoomKey::meta()], None, true))
+                    .await
+                    .map_err(|_| denied_error(access))?
+                    .map_err(|_| denied_error(access))?;
+            if report.blocked_rooms > 0 {
+                return Err(denied_error(access));
+            }
+        }
+        Ok(())
+    }
+
+    async fn read_live_meta_and_workspace_rows(
+        &self,
+        workspace_id: &WorkspaceId,
+        access: SessionAccess,
+    ) -> PortResult<(Vec<FlockRow>, Vec<FlockRow>)> {
+        let ns = self
+            .runtime
+            .open_namespace(workspace_id)
+            .await
+            .map_err(|_| denied_error(access))?;
+        self.sync_meta_room_if_remote(workspace_id, &ns, access)
+            .await?;
+        let repo = self.runtime.repo_client();
+        let meta_rows = match scan_flock_room_all(repo, workspace_id, RoomKey::meta()).await {
+            Ok(snap) => map_to_flock_rows(&snap.rows),
+            Err(err) if err.kind == PortErrorKind::NotFound => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        let ws_room = RoomKey::flock(workspace_flock_id(workspace_id));
+        let workspace_rows = match scan_flock_room_all(repo, workspace_id, ws_room).await {
+            Ok(snap) => map_to_flock_rows(&snap.rows),
+            Err(err) if err.kind == PortErrorKind::NotFound => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        Ok((meta_rows, workspace_rows))
+    }
+
+    pub(super) async fn precheck_client_session_create(
         &self,
         workspace_id: &WorkspaceId,
         session_id: Option<&SessionId>,
-        payload: &Value,
-    ) -> PortResult<()> {
+    ) -> PortResult<WorkspaceAccessMode> {
         #[cfg(test)]
         if let Some(hook) = &self.test_access {
-            return hook.authorize_workspace_write();
+            hook.authorize_workspace_write()?;
+            return Ok(WorkspaceAccessMode::LocalOnly);
         }
         let mode = match self.resolve_workspace_access_mode(workspace_id).await {
             Ok(mode) => mode,
             Err(_) => return Err(denied_error(SessionAccess::Write)),
         };
-        let account_id = match &mode {
-            WorkspaceAccessMode::LocalOnly => return Ok(()),
-            WorkspaceAccessMode::PlaintextCloud {
-                account_id,
-                may_write,
-            } => {
+        match &mode {
+            WorkspaceAccessMode::LocalOnly => return Ok(mode),
+            WorkspaceAccessMode::PlaintextCloud { may_write, .. } => {
                 assert_native_write_allowed(true, *may_write, false, false)?;
-                account_id.as_str()
             }
             WorkspaceAccessMode::Encrypted {
-                account_id,
                 may_write,
                 upgrade_required,
                 ..
             } => {
                 assert_native_write_allowed(false, *may_write, *upgrade_required, false)?;
-                account_id.as_str()
             }
-        };
-
+        }
         if let Some(sid) = session_id {
             if sid.0.trim().is_empty() {
                 return Err(PortError::new(
@@ -1034,90 +1114,581 @@ impl DesktopWindow {
                     .await?;
             }
         }
+        Ok(mode)
+    }
 
-        drop(
-            self.runtime
-                .open_namespace(workspace_id)
-                .await
-                .map_err(|_| denied_error(SessionAccess::Write))?,
-        );
-        let repo = self.runtime.repo_client();
-        if let Some(sid) = session_id {
-            let doc_id = session_doc_id(sid);
-            if read_live_meta_doc_or_missing(repo, workspace_id, &doc_id)
-                .await?
-                .is_some()
-            {
-                return self
-                    .authorize_session_with_options(
-                        workspace_id,
-                        &doc_id,
-                        SessionAccess::Write,
-                        CLIENT_EXECUTE_ACCESS,
-                    )
-                    .await;
+    pub(super) async fn authorize_client_session_create_against_meta(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: Option<&SessionId>,
+        payload: &Value,
+        existing_fields: Option<&Map<String, Value>>,
+    ) -> PortResult<()> {
+        let mode = self
+            .precheck_client_session_create(workspace_id, session_id)
+            .await?;
+        if matches!(mode, WorkspaceAccessMode::LocalOnly) {
+            return Ok(());
+        }
+        let sid_str = session_id.map(|s| s.0.clone()).unwrap_or_default();
+        if let Some(existing) = existing_fields {
+            if !is_private_session(&sid_str) {
+                self.authorize_non_private_session_fields(
+                    workspace_id,
+                    &mode,
+                    &sid_str,
+                    existing,
+                    SessionAccess::Write,
+                    CLIENT_EXECUTE_ACCESS,
+                    None,
+                )
+                .await?;
+            }
+            let mut merged = existing.clone();
+            if let Some(obj) = payload.as_object() {
+                for (k, v) in obj {
+                    if k != "sessionId" && !merged.contains_key(k) {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            return self
+                .authorize_non_private_session_fields(
+                    workspace_id,
+                    &mode,
+                    &sid_str,
+                    &merged,
+                    SessionAccess::Write,
+                    CLIENT_EXECUTE_ACCESS,
+                    None,
+                )
+                .await;
+        }
+        let mut candidate_fields = Map::new();
+        if let Some(obj) = payload.as_object() {
+            for (k, v) in obj {
+                if k != "sessionId" {
+                    candidate_fields.insert(k.clone(), v.clone());
+                }
             }
         }
+        self.authorize_non_private_session_fields(
+            workspace_id,
+            &mode,
+            &sid_str,
+            &candidate_fields,
+            SessionAccess::Write,
+            CLIENT_EXECUTE_ACCESS,
+            None,
+        )
+        .await
+    }
 
-        let payload_machine_id = payload
-            .get("machineId")
-            .and_then(Value::as_str)
+    pub(super) async fn authorize_client_session_create(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: Option<&SessionId>,
+        payload: &Value,
+    ) -> PortResult<()> {
+        let mode = self
+            .precheck_client_session_create(workspace_id, session_id)
+            .await?;
+        if matches!(mode, WorkspaceAccessMode::LocalOnly) {
+            return Ok(());
+        }
+        let ns = self
+            .runtime
+            .open_namespace(workspace_id)
+            .await
+            .map_err(|_| denied_error(SessionAccess::Write))?;
+        self.sync_meta_room_if_remote(workspace_id, &ns, SessionAccess::Write)
+            .await?;
+        let existing = match session_id {
+            Some(sid) => {
+                let doc_id = session_doc_id(sid);
+                read_live_meta_doc_or_missing(self.runtime.repo_client(), workspace_id, &doc_id)
+                    .await?
+            }
+            None => None,
+        };
+        self.authorize_client_session_create_against_meta(
+            workspace_id,
+            session_id,
+            payload,
+            existing.as_ref(),
+        )
+        .await
+    }
+
+    pub(super) async fn authorize_runtime_create_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<()> {
+        let parsed: CreateSessionParams =
+            crate::util::decode_params("createSession", payload.clone())?;
+        let sid = parsed
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| SessionId(s.to_owned()));
+        let mode = self
+            .precheck_client_session_create(workspace_id, sid.as_ref())
+            .await?;
+        if matches!(mode, WorkspaceAccessMode::LocalOnly) {
+            return Ok(());
+        }
+        let parent_id = parsed
+            .parent_session_id
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let Some(mid) = payload_machine_id else {
-            return Ok(());
-        };
-        let sid_str = session_id.map(|s| s.0.clone()).unwrap_or_default();
-        let mut candidate = match payload.as_object() {
-            Some(obj) => SessionMachineRecord::from_meta_fields(sid_str, obj),
-            None => SessionMachineRecord {
-                id: Some(sid_str),
-                ..SessionMachineRecord::default()
-            },
-        };
-        candidate.machine_id = Some(mid.to_owned());
-        let vis = match &mode {
-            WorkspaceAccessMode::LocalOnly => return Ok(()),
-            WorkspaceAccessMode::PlaintextCloud { .. } => {
-                let Some(vis) = self.load_cloud_visibility(workspace_id, account_id).await else {
-                    return Err(denied_error(SessionAccess::Write));
-                };
-                vis
-            }
-            WorkspaceAccessMode::Encrypted {
-                membership_id,
-                ledger_head_hex,
-                ..
-            } => {
-                let machine_ids = HashSet::from([mid.to_owned()]);
-                let mut machines_in_meta = HashSet::new();
-                let machine_doc = format!("{MACHINE_DOC_PREFIX}{mid}");
-                if read_live_meta_doc_or_missing(repo, workspace_id, &machine_doc)
-                    .await?
-                    .is_some()
-                {
-                    machines_in_meta.insert(mid.to_owned());
-                }
-                self.resolve_encrypted_visibility(
+        if let Some(pid) = parent_id {
+            self.authorize_session_with_options(
+                workspace_id,
+                &session_doc_id(&SessionId(pid.to_owned())),
+                SessionAccess::Write,
+                CLIENT_EXECUTE_ACCESS,
+            )
+            .await?;
+        }
+        if let Some(pcid) = parsed
+            .parent_conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.authorize_session_with_options(
+                workspace_id,
+                &session_doc_id(&SessionId(pcid.to_owned())),
+                SessionAccess::Read,
+                CLIENT_EXECUTE_ACCESS,
+            )
+            .await?;
+        }
+        let (meta_rows, workspace_rows) = self
+            .read_live_meta_and_workspace_rows(workspace_id, SessionAccess::Write)
+            .await?;
+        if let Some(ref sid) = sid {
+            let doc_id = session_doc_id(sid);
+            if session_present(&meta_rows, &doc_id) && !is_private_session(&sid.0) {
+                let existing = doc_fields_from_meta(&meta_rows, &doc_id);
+                self.authorize_non_private_session_fields(
                     workspace_id,
-                    account_id,
-                    membership_id.as_deref(),
-                    ledger_head_hex.as_deref(),
-                    &machine_ids,
-                    &machines_in_meta,
+                    &mode,
+                    &sid.0,
+                    &existing,
+                    SessionAccess::Write,
+                    CLIENT_EXECUTE_ACCESS,
+                    None,
                 )
-                .await
+                .await?;
             }
+        }
+        let tab_owner = parent_id
+            .and_then(|pid| lody_mobile_projection::resolve_tab_owner_meta(&meta_rows, pid));
+        if let (Some(pid), Some((owner_sid, _))) = (parent_id, tab_owner.as_ref())
+            && owner_sid != pid
+        {
+            self.authorize_session_with_options(
+                workspace_id,
+                &session_doc_id(&SessionId(owner_sid.clone())),
+                SessionAccess::Write,
+                CLIENT_EXECUTE_ACCESS,
+            )
+            .await?;
+        }
+        let machine_id = parsed.machine_id.trim();
+        if machine_id.is_empty() {
+            return Ok(());
+        }
+        let project_obj = if let Some(group_id) = parsed
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .and_then(|id| id.strip_prefix("group:"))
+        {
+            project_group_launch_meta(&meta_rows, group_id)
+                .filter(|m| m.get("machineId").and_then(Value::as_str) == Some(machine_id))
+                .and_then(|launch| launch.get("project").filter(|p| p.is_object()).cloned())
+        } else if tab_owner.is_none()
+            && let Some((owner, local_id)) = parsed
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.starts_with("github:"))
+                .and_then(|id| id.split_once(":local:"))
+        {
+            if owner == machine_id && !local_id.trim().is_empty() {
+                Some(json!({ "kind": "local", "localProjectId": local_id.trim() }))
+            } else {
+                None
+            }
+        } else {
+            crate::rpc::turns_helpers::resolve_project_object(
+                &workspace_rows,
+                &meta_rows,
+                parsed.project_id.as_deref(),
+                parsed.branch.as_deref(),
+                parsed.use_worktree,
+                tab_owner.as_ref(),
+            )
         };
-        if !is_session_editable_to_user(
-            &candidate,
-            &vis.visible_machine_ids,
-            &vis.visible_project_keys,
-            Some(account_id),
-            Some(&vis.owned_machine_ids),
-            Some(&vis.open_local_project_machine_ids),
+        let mut fields = Map::new();
+        fields.insert("machineId".to_owned(), Value::String(machine_id.to_owned()));
+        if let Some(proj) = project_obj {
+            fields.insert("project".to_owned(), proj);
+        }
+        let sid_str = sid.as_ref().map_or("", |s| s.0.as_str());
+        self.authorize_non_private_session_fields(
+            workspace_id,
+            &mode,
+            sid_str,
+            &fields,
+            SessionAccess::Write,
+            CLIENT_EXECUTE_ACCESS,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn authorize_runtime_create_tab(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<()> {
+        let parsed: CreateTabParams = crate::util::decode_params("createTab", payload.clone())?;
+        let sid = parsed
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| SessionId(s.to_owned()));
+        let mode = self
+            .precheck_client_session_create(workspace_id, sid.as_ref())
+            .await?;
+        if matches!(mode, WorkspaceAccessMode::LocalOnly) {
+            return Ok(());
+        }
+        let parent_id = parsed.parent_session_id.trim();
+        if parent_id.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "parentSessionId must not be empty",
+            ));
+        }
+        self.authorize_session_with_options(
+            workspace_id,
+            &session_doc_id(&SessionId(parent_id.to_owned())),
+            SessionAccess::Write,
+            CLIENT_EXECUTE_ACCESS,
+        )
+        .await?;
+        let (meta_rows, _) = self
+            .read_live_meta_and_workspace_rows(workspace_id, SessionAccess::Write)
+            .await?;
+        if let Some((owner_sid, _)) =
+            lody_mobile_projection::resolve_tab_owner_meta(&meta_rows, parent_id)
+            && owner_sid != parent_id
+        {
+            self.authorize_session_with_options(
+                workspace_id,
+                &session_doc_id(&SessionId(owner_sid)),
+                SessionAccess::Write,
+                CLIENT_EXECUTE_ACCESS,
+            )
+            .await?;
+        }
+        if let Some(ref sid) = sid {
+            let doc_id = session_doc_id(sid);
+            if session_present(&meta_rows, &doc_id) && !is_private_session(&sid.0) {
+                let existing = doc_fields_from_meta(&meta_rows, &doc_id);
+                self.authorize_non_private_session_fields(
+                    workspace_id,
+                    &mode,
+                    &sid.0,
+                    &existing,
+                    SessionAccess::Write,
+                    CLIENT_EXECUTE_ACCESS,
+                    None,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn authorize_machine_and_optional_local_project_read(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        local_project_id: Option<&str>,
+    ) -> PortResult<()> {
+        #[cfg(test)]
+        if self.test_access.is_some() {
+            return Ok(());
+        }
+        let mode = match self.resolve_workspace_access_mode(workspace_id).await {
+            Ok(mode) => mode,
+            Err(_) => return Err(denied_error(SessionAccess::Read)),
+        };
+        if matches!(mode, WorkspaceAccessMode::LocalOnly) {
+            return Ok(());
+        }
+        if matches!(
+            mode,
+            WorkspaceAccessMode::Encrypted {
+                upgrade_required: true,
+                ..
+            }
         ) {
-            return Err(denied_error(SessionAccess::Write));
+            return Err(denied_error(SessionAccess::Read));
+        }
+        let mut fields = Map::new();
+        fields.insert("machineId".to_owned(), Value::String(machine_id.to_owned()));
+        if let Some(lp) = local_project_id.filter(|s| !s.trim().is_empty()) {
+            fields.insert(
+                "project".to_owned(),
+                json!({ "kind": "local", "localProjectId": lp.trim() }),
+            );
+        }
+        self.authorize_non_private_session_fields(
+            workspace_id,
+            &mode,
+            "",
+            &fields,
+            SessionAccess::Read,
+            CLIENT_EXECUTE_ACCESS,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn authorize_status_view_command(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<()> {
+        let parsed: StatusViewCommandParams =
+            crate::util::decode_params("statusViewCommand", payload.clone())?;
+        self.authorize_client_workspace_write(workspace_id).await?;
+        let primary_session_id = match &parsed.command {
+            StatusViewCommand::CreateSection { .. }
+            | StatusViewCommand::RenameSection { .. }
+            | StatusViewCommand::DeleteSection { .. }
+            | StatusViewCommand::MoveSection { .. } => return Ok(()),
+            StatusViewCommand::Snooze { session_id, .. }
+            | StatusViewCommand::Settle { session_id, .. }
+            | StatusViewCommand::MoveToFocus { session_id, .. }
+            | StatusViewCommand::SetPinned { session_id, .. }
+            | StatusViewCommand::Move { session_id, .. } => session_id.trim(),
+        };
+        if primary_session_id.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "sessionId must not be empty",
+            ));
+        }
+        self.authorize_session_with_options(
+            workspace_id,
+            &session_doc_id(&SessionId(primary_session_id.to_owned())),
+            SessionAccess::Write,
+            CLIENT_EXECUTE_ACCESS,
+        )
+        .await?;
+        let (meta_rows, workspace_rows) = self
+            .read_live_meta_and_workspace_rows(workspace_id, SessionAccess::Write)
+            .await?;
+        let catalog = merge_workspace_catalog(
+            &meta_rows,
+            &BTreeMap::new(),
+            &workspace_rows,
+            &[],
+            &CatalogLabels::default(),
+        );
+        let now_ms =
+            i64::try_from(self.runtime.clock().now_epoch_ms().as_u64()).unwrap_or(i64::MAX);
+        let current_user_id = self.runtime.resolved_user_id().await;
+        let planned = plan_status_view_writes_with_scope(
+            &catalog.sessions,
+            catalog.pin_sections.as_deref().unwrap_or(&[]),
+            &parsed.command,
+            now_ms,
+            parsed.scope,
+            current_user_id.as_deref(),
+        );
+        let mut checked = HashSet::from([primary_session_id.to_owned()]);
+        for write in planned {
+            if let PlannedStatusViewWrite::MetaField { session_id, .. } = write
+                && checked.insert(session_id.clone())
+            {
+                self.authorize_session_with_options(
+                    workspace_id,
+                    &session_doc_id(&SessionId(session_id)),
+                    SessionAccess::Write,
+                    CLIENT_EXECUTE_ACCESS,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn authorize_archive_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<()> {
+        let parsed: ArchiveSessionParams =
+            crate::util::decode_params("archiveSession", payload.clone())?;
+        let sid = parsed.session_id.trim();
+        if sid.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "sessionId must not be empty",
+            ));
+        }
+        self.authorize_session_with_options(
+            workspace_id,
+            &session_doc_id(&SessionId(sid.to_owned())),
+            SessionAccess::Write,
+            CLIENT_EXECUTE_ACCESS,
+        )
+        .await?;
+        if !parsed.archived {
+            return Ok(());
+        }
+        let (meta_rows, _) = self
+            .read_live_meta_and_workspace_rows(workspace_id, SessionAccess::Write)
+            .await?;
+        for target_id in lifecycle_session_ids(&meta_rows, sid) {
+            if target_id != sid {
+                self.authorize_session_with_options(
+                    workspace_id,
+                    &session_doc_id(&SessionId(target_id)),
+                    SessionAccess::Write,
+                    CLIENT_EXECUTE_ACCESS,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn readable_session_pr_urls(
+        &self,
+        workspace_id: &WorkspaceId,
+        opts: AccessCheckOptions,
+    ) -> PortResult<HashSet<String>> {
+        let readable = self
+            .readable_session_ids_with_options(workspace_id, opts)
+            .await?;
+        if readable.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let meta_rows =
+            match scan_flock_room_all(self.runtime.repo_client(), workspace_id, RoomKey::meta())
+                .await
+            {
+                Ok(snap) => map_to_flock_rows(&snap.rows),
+                Err(err) if err.kind == PortErrorKind::NotFound => return Ok(HashSet::new()),
+                Err(err) => return Err(err),
+            };
+        let catalog = merge_workspace_catalog(
+            &meta_rows,
+            &BTreeMap::new(),
+            &[],
+            &[],
+            &CatalogLabels::default(),
+        );
+        let mut urls = HashSet::new();
+        for session in &catalog.sessions {
+            if readable.contains(&session.id) {
+                for pr in &session.pull_requests {
+                    urls.insert(pr.url.clone());
+                }
+            }
+        }
+        Ok(urls)
+    }
+
+    pub(super) async fn filter_workspace_status_session_count(
+        &self,
+        workspace_id: &WorkspaceId,
+        current_count: u64,
+    ) -> u64 {
+        if current_count == 0 {
+            return 0;
+        }
+        let Ok(readable) = self
+            .readable_session_ids_with_options(workspace_id, CLIENT_EXECUTE_ACCESS)
+            .await
+        else {
+            return 0;
+        };
+        match self.runtime.catalog_sync().get_workspace(workspace_id) {
+            Some(coord) => coord
+                .legacy_catalog_snapshot()
+                .sessions
+                .iter()
+                .filter(|s| readable.contains(&s.id))
+                .count() as u64,
+            None => readable.len() as u64,
+        }
+    }
+
+    pub(super) async fn authorize_existing_session_if_present(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        access: SessionAccess,
+    ) -> PortResult<()> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let doc_id = session_doc_id(&SessionId(trimmed.to_owned()));
+        if !is_native_session_doc_id(&doc_id) {
+            return Err(denied_error(access));
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.test_access {
+            return hook.authorize_session(&doc_id, access);
+        }
+        let mode = match self.resolve_workspace_access_mode(workspace_id).await {
+            Ok(mode) => mode,
+            Err(_) => return Err(denied_error(access)),
+        };
+        if matches!(mode, WorkspaceAccessMode::LocalOnly) {
+            return Ok(());
+        }
+        if is_private_session(trimmed) {
+            return self
+                .authorize_private_session(workspace_id, &mode, trimmed, access)
+                .await;
+        }
+        let ns = self
+            .runtime
+            .open_namespace(workspace_id)
+            .await
+            .map_err(|_| denied_error(access))?;
+        self.sync_meta_room_if_remote(workspace_id, &ns, access)
+            .await?;
+        if let Some(existing) =
+            read_live_meta_doc_or_missing(self.runtime.repo_client(), workspace_id, &doc_id).await?
+        {
+            return self
+                .authorize_non_private_session_fields(
+                    workspace_id,
+                    &mode,
+                    trimmed,
+                    &existing,
+                    access,
+                    CLIENT_EXECUTE_ACCESS,
+                    None,
+                )
+                .await;
         }
         Ok(())
     }

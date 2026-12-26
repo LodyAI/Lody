@@ -1,4 +1,4 @@
-mod session_queue;
+pub(crate) mod session_queue;
 
 use crate::port::{
     CatalogEvent, ClientCommand, ClientEventKind, ClientReply, ClientStatus, SessionEvent,

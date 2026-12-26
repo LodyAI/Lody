@@ -14,8 +14,15 @@ use crate::rooms::{
     PREVIEW_COMMENT_DOC_PREFIX, SESSION_DOC_PREFIX, preview_comment_doc_id, session_doc_id,
 };
 use crate::runtime::{RuntimeRpcAccessClass, RuntimeRpcMethod, payload_workspace_id};
+use crate::util::decode_params;
+use lody_mobile_projection::{
+    DeleteSessionParams, ForkSessionAction, ForkSessionParams, MentionCatalogCategory,
+    MentionCatalogParams, ParentConversationCandidatesParams, ProjectSettingsParams,
+    RestoreSessionsParams, SetParentConversationParams,
+};
 use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
 use serde_json::Value;
+use std::collections::HashSet;
 
 /// Post-execution filter applied to cross-session `ClientReply` payloads for `UiClient`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +30,24 @@ pub enum ClientReplyFilter {
     None,
     FilterSessions { workspace_id: WorkspaceId },
     FilterSearch { workspace_id: WorkspaceId },
+    FilterSessionIdList { workspace_id: WorkspaceId },
+    FilterMentionCatalogSessions { workspace_id: WorkspaceId },
+    FilterMentionCatalogPrs { workspace_id: WorkspaceId },
+    FilterSessionSharingCandidates { workspace_id: WorkspaceId },
+    FilterWorkspaceStatus,
+}
+
+/// The machine-local project id behind a catalog project id (`{machineId}:local:{id}`).
+/// Matches `rpc/collab.rs::local_project_of`.
+fn local_project_of(machine_id: Option<&str>, project_id: Option<&str>) -> Option<String> {
+    let pid = project_id.map(str::trim).filter(|s| !s.is_empty())?;
+    if pid.starts_with("github:") || pid.starts_with("group:") {
+        return None;
+    }
+    if let Some((owner, local)) = pid.split_once(":local:") {
+        return (Some(owner) == machine_id && !local.is_empty()).then(|| local.to_string());
+    }
+    (!pid.contains(':')).then(|| pid.to_string())
 }
 
 fn forbidden_action(domain: &str, action: &str) -> PortError {
@@ -33,6 +58,94 @@ fn forbidden_action(domain: &str, action: &str) -> PortError {
 }
 
 impl DesktopWindow {
+    /// Executes `UiClient` `session/create` (and `extended/message/create`) with authorization
+    /// bound to the exact pulled Meta state and re-checked on every CAS retry.
+    ///
+    /// Returns `None` for all other commands so callers proceed through
+    /// [`Self::authorize_client_command`], execution, and [`Self::filter_client_reply`].
+    pub async fn try_execute_authorized_client_command(
+        &self,
+        command: &ClientCommand,
+    ) -> Option<PortResult<ClientReply>> {
+        match command {
+            ClientCommand::Session {
+                action,
+                workspace_id,
+                session_id,
+                payload,
+                ..
+            } if action == "create" => Some(
+                self.execute_authorized_session_create(
+                    workspace_id.clone(),
+                    session_id.clone(),
+                    payload,
+                )
+                .await,
+            ),
+            ClientCommand::Extended {
+                namespace,
+                action,
+                payload,
+                ..
+            } if namespace == "message" && action == "create" => {
+                let ws = match require_workspace_id(self.runtime(), payload_workspace_id(payload)) {
+                    Ok(ws) => ws,
+                    Err(err) => return Some(Err(err)),
+                };
+                let sid = optional_str(payload, "sessionId").map(|s| SessionId(s.to_string()));
+                Some(
+                    self.execute_authorized_session_create(ws, sid, payload)
+                        .await,
+                )
+            }
+            _ => None,
+        }
+    }
+
+    async fn execute_authorized_session_create(
+        &self,
+        workspace_id: WorkspaceId,
+        session_id: Option<SessionId>,
+        payload: &Value,
+    ) -> PortResult<ClientReply> {
+        let sid = require_session_id(session_id, payload)?;
+        drop(
+            self.precheck_client_session_create(&workspace_id, Some(&sid))
+                .await?,
+        );
+        crate::rpc::roost_access::pregate_workspace_write(self.runtime(), &workspace_id).await?;
+        if payload
+            .get("historyBackend")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim() == "roost")
+        {
+            return Err(PortError::new(
+                PortErrorKind::CapabilityUnavailable,
+                "use unified runtime_call",
+            ));
+        }
+        let ns = self.runtime().open_namespace(&workspace_id).await?;
+        let ws_ref = &workspace_id;
+        let sid_ref = &sid;
+        crate::commands::session_queue::create_session_checked(
+            self.runtime(),
+            ws_ref,
+            &ns,
+            sid_ref,
+            payload,
+            |existing| async move {
+                self.authorize_client_session_create_against_meta(
+                    ws_ref,
+                    Some(sid_ref),
+                    payload,
+                    existing.as_ref(),
+                )
+                .await
+            },
+        )
+        .await
+    }
+
     /// Authorizes one `UiClient` [`ClientCommand`] before execution, returning any
     /// post-execution reply filter needed for list or search responses.
     pub async fn authorize_client_command(
@@ -234,6 +347,140 @@ impl DesktopWindow {
                     data,
                 })
             }
+            (
+                ClientReplyFilter::FilterSessionIdList { workspace_id },
+                ClientReply::Json {
+                    schema_version,
+                    mut data,
+                },
+            ) => {
+                let readable = self
+                    .readable_session_ids_with_options(&workspace_id, CLIENT_EXECUTE_ACCESS)
+                    .await?;
+                match data.get_mut("ids") {
+                    Some(Value::Array(arr)) => {
+                        arr.retain(|item| item.as_str().is_some_and(|id| readable.contains(id)));
+                    }
+                    Some(_) => {
+                        data["ids"] = Value::Array(Vec::new());
+                    }
+                    None => {}
+                }
+                Ok(ClientReply::Json {
+                    schema_version,
+                    data,
+                })
+            }
+            (
+                ClientReplyFilter::FilterMentionCatalogSessions { workspace_id },
+                ClientReply::Json {
+                    schema_version,
+                    mut data,
+                },
+            ) => {
+                let readable = self
+                    .readable_session_ids_with_options(&workspace_id, CLIENT_EXECUTE_ACCESS)
+                    .await?;
+                match data.get_mut("items") {
+                    Some(Value::Array(arr)) => {
+                        arr.retain(|item| {
+                            item.get("path")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| readable.contains(id))
+                        });
+                    }
+                    Some(_) => {
+                        data["items"] = Value::Array(Vec::new());
+                    }
+                    None => {}
+                }
+                Ok(ClientReply::Json {
+                    schema_version,
+                    data,
+                })
+            }
+            (
+                ClientReplyFilter::FilterMentionCatalogPrs { workspace_id },
+                ClientReply::Json {
+                    schema_version,
+                    mut data,
+                },
+            ) => {
+                let allowed_urls = self
+                    .readable_session_pr_urls(&workspace_id, CLIENT_EXECUTE_ACCESS)
+                    .await?;
+                match data.get_mut("items") {
+                    Some(Value::Array(arr)) => {
+                        arr.retain(|item| {
+                            item.get("path")
+                                .and_then(Value::as_str)
+                                .is_some_and(|url| allowed_urls.contains(url))
+                        });
+                    }
+                    Some(_) => {
+                        data["items"] = Value::Array(Vec::new());
+                    }
+                    None => {}
+                }
+                Ok(ClientReply::Json {
+                    schema_version,
+                    data,
+                })
+            }
+            (
+                ClientReplyFilter::FilterSessionSharingCandidates { workspace_id },
+                ClientReply::Json {
+                    schema_version,
+                    mut data,
+                },
+            ) => {
+                let readable = self
+                    .readable_session_ids_with_options(&workspace_id, CLIENT_EXECUTE_ACCESS)
+                    .await?;
+                match data.get_mut("candidates") {
+                    Some(Value::Array(arr)) => {
+                        arr.retain(|item| {
+                            item.get("id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| readable.contains(id))
+                        });
+                    }
+                    Some(_) => {
+                        data["candidates"] = Value::Array(Vec::new());
+                    }
+                    None => {}
+                }
+                Ok(ClientReply::Json {
+                    schema_version,
+                    data,
+                })
+            }
+            (
+                ClientReplyFilter::FilterWorkspaceStatus,
+                ClientReply::Json {
+                    schema_version,
+                    mut data,
+                },
+            ) => {
+                if let (Some(ws_str), Some(count)) = (
+                    data.get("workspaceId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty()),
+                    data.get("sessionCount").and_then(Value::as_u64),
+                ) {
+                    let filtered = self
+                        .filter_workspace_status_session_count(
+                            &WorkspaceId(ws_str.to_owned()),
+                            count,
+                        )
+                        .await;
+                    data["sessionCount"] = Value::from(filtered);
+                }
+                Ok(ClientReply::Json {
+                    schema_version,
+                    data,
+                })
+            }
             (_, other) => Ok(other),
         }
     }
@@ -245,8 +492,10 @@ impl DesktopWindow {
         _payload: &Value,
     ) -> PortResult<ClientReplyFilter> {
         match action {
-            "pin_security_mode" | "attach" | "detach" | "set_active" | "status" | "get"
-            | "sync" | "entitlement" => Ok(ClientReplyFilter::None),
+            "pin_security_mode" | "attach" | "detach" | "set_active" | "sync" | "entitlement" => {
+                Ok(ClientReplyFilter::None)
+            }
+            "status" | "get" => Ok(ClientReplyFilter::FilterWorkspaceStatus),
             "list_sessions" | "list_catalog" | "snapshot" => {
                 let ws = require_workspace_id(self.runtime(), workspace_id)?;
                 self.authorize_client_workspace_read(&ws).await?;
@@ -420,9 +669,16 @@ impl DesktopWindow {
                 Ok(ClientReplyFilter::None)
             }
             "runtime" => self.authorize_runtime_action(action, payload).await,
-            "today" | "client" | "mobile" | DESKTOP_WORKSPACE_NAMESPACE => {
-                Ok(ClientReplyFilter::None)
-            }
+            "client" | "mobile" => match action {
+                "capabilities" | "status" | "set_foreground_active" => Ok(ClientReplyFilter::None),
+                "diagnostics" | "remote_status" => {
+                    let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                    self.authorize_client_workspace_read(&ws).await?;
+                    Ok(ClientReplyFilter::None)
+                }
+                other => Err(forbidden_action(namespace, other)),
+            },
+            "today" | DESKTOP_WORKSPACE_NAMESPACE => Ok(ClientReplyFilter::None),
             other => Err(PortError::new(
                 PortErrorKind::Forbidden,
                 format!("unsupported extended namespace '{other}' action '{action}'"),
@@ -439,88 +695,265 @@ impl DesktopWindow {
             return Err(forbidden_action("runtime", action));
         };
         let access_class = method.access_class(payload);
-        if access_class == RuntimeRpcAccessClass::E2eeControl
-            || matches!(
-                method,
-                RuntimeRpcMethod::Hello
-                    | RuntimeRpcMethod::Ping
-                    | RuntimeRpcMethod::Capabilities
-                    | RuntimeRpcMethod::SnoozePresets
-                    | RuntimeRpcMethod::CloseSession
-                    | RuntimeRpcMethod::ReleaseReserve
-                    | RuntimeRpcMethod::ForgetPendingInput
-            )
-        {
-            return Ok(ClientReplyFilter::None);
-        }
-
-        let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
-        let access = if access_class == RuntimeRpcAccessClass::ReadOnly {
+        let session_access = if access_class == RuntimeRpcAccessClass::ReadOnly {
             SessionAccess::Read
         } else {
             SessionAccess::Write
         };
 
         match method {
+            // Exempt handshake, local lifecycle, and E2EE custody/verification methods.
+            RuntimeRpcMethod::Hello
+            | RuntimeRpcMethod::Ping
+            | RuntimeRpcMethod::Capabilities
+            | RuntimeRpcMethod::SnoozePresets
+            | RuntimeRpcMethod::CloseSession
+            | RuntimeRpcMethod::ReleaseReserve
+            | RuntimeRpcMethod::ForgetPendingInput
+            | RuntimeRpcMethod::E2eeStatus
+            | RuntimeRpcMethod::E2eeRefresh
+            | RuntimeRpcMethod::E2eeCreateWorkspace
+            | RuntimeRpcMethod::E2eeAutoPair
+            | RuntimeRpcMethod::E2eePairStart
+            | RuntimeRpcMethod::E2eePairPoll
+            | RuntimeRpcMethod::E2eePairListPending
+            | RuntimeRpcMethod::E2eePairApprove
+            | RuntimeRpcMethod::E2eeInviteCreate
+            | RuntimeRpcMethod::E2eeInviteJoin
+            | RuntimeRpcMethod::E2eeInviteListPending
+            | RuntimeRpcMethod::E2eeInviteDecide
+            | RuntimeRpcMethod::E2eeInviteRevoke
+            | RuntimeRpcMethod::E2eeMachineOffer
+            | RuntimeRpcMethod::E2eeMachineSharingList
+            | RuntimeRpcMethod::E2eeMachineSharingUpdate
+            | RuntimeRpcMethod::E2eeManageList
+            | RuntimeRpcMethod::E2eeManageAction
+            | RuntimeRpcMethod::E2eeMemberRetire
+            | RuntimeRpcMethod::E2eeRecovery
+            | RuntimeRpcMethod::E2eeReplaceCheckpoint => Ok(ClientReplyFilter::None),
+
             RuntimeRpcMethod::CreateSession => {
-                let sid = optional_str(payload, "sessionId").map(|s| SessionId(s.to_string()));
-                self.authorize_client_session_create(&ws, sid.as_ref(), payload)
-                    .await?;
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                self.authorize_runtime_create_session(&ws, payload).await?;
+                Ok(ClientReplyFilter::None)
             }
             RuntimeRpcMethod::CreateTab => {
-                let parent = SessionId(require_str(payload, "parentSessionId")?.to_string());
-                self.authorize_client_session_doc(
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                self.authorize_runtime_create_tab(&ws, payload).await?;
+                Ok(ClientReplyFilter::None)
+            }
+            RuntimeRpcMethod::DeleteSession => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                let parsed: DeleteSessionParams = decode_params("deleteSession", payload.clone())?;
+                self.authorize_client_workspace_write(&ws).await?;
+                self.authorize_private_session_if_private(
                     &ws,
-                    &session_doc_id(&parent),
+                    &parsed.session_id,
                     SessionAccess::Write,
                 )
                 .await?;
-                if let Some(sid) = optional_str(payload, "sessionId") {
-                    self.authorize_private_session_if_private(&ws, sid, SessionAccess::Write)
+                for sid in &parsed.session_ids {
+                    let trimmed = sid.trim();
+                    if !trimmed.is_empty() {
+                        self.authorize_private_session_if_private(
+                            &ws,
+                            trimmed,
+                            SessionAccess::Write,
+                        )
                         .await?;
+                    }
                 }
+                Ok(ClientReplyFilter::None)
             }
-            RuntimeRpcMethod::DeleteSession => {
-                self.authorize_client_workspace_write(&ws).await?;
-                if let Some(sid) = optional_str(payload, "sessionId") {
-                    self.authorize_private_session_if_private(&ws, sid, SessionAccess::Write)
+            RuntimeRpcMethod::RestoreSessions => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                let parsed: RestoreSessionsParams =
+                    decode_params("restoreSessions", payload.clone())?;
+                self.authorize_client_workspace_read(&ws).await?;
+                let mut seen = HashSet::new();
+                for candidate in parsed
+                    .ids
+                    .iter()
+                    .chain(parsed.session_ids.iter())
+                    .chain(parsed.reserved.iter())
+                    .map(String::as_str)
+                    .chain(parsed.session_id.as_deref())
+                    .chain(parsed.current.as_deref())
+                {
+                    let trimmed = candidate.trim();
+                    if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                        self.authorize_client_session_doc(
+                            &ws,
+                            &session_doc_id(&SessionId(trimmed.to_owned())),
+                            SessionAccess::Read,
+                        )
+                        .await?;
+                    }
+                }
+                Ok(ClientReplyFilter::None)
+            }
+            RuntimeRpcMethod::ArchiveSession => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                self.authorize_archive_session(&ws, payload).await?;
+                Ok(ClientReplyFilter::None)
+            }
+            RuntimeRpcMethod::ParentConversationCandidates => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                let parsed: ParentConversationCandidatesParams =
+                    decode_params("parentConversationCandidates", payload.clone())?;
+                self.authorize_client_session_doc(
+                    &ws,
+                    &session_doc_id(&SessionId(parsed.session_id)),
+                    SessionAccess::Read,
+                )
+                .await?;
+                Ok(ClientReplyFilter::FilterSessionIdList { workspace_id: ws })
+            }
+            RuntimeRpcMethod::MentionCatalog => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                let parsed: MentionCatalogParams =
+                    decode_params("mentionCatalog", payload.clone())?;
+                self.authorize_client_workspace_read(&ws).await?;
+                let sid = parsed
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(sid) = sid {
+                    self.authorize_client_session_doc(
+                        &ws,
+                        &session_doc_id(&SessionId(sid.to_owned())),
+                        SessionAccess::Read,
+                    )
+                    .await?;
+                } else if matches!(
+                    parsed.category,
+                    MentionCatalogCategory::File | MentionCatalogCategory::Skill
+                ) && let Some(mid) = parsed
+                    .machine_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let local_pid = local_project_of(Some(mid), parsed.project_id.as_deref());
+                    self.authorize_machine_and_optional_local_project_read(
+                        &ws,
+                        mid,
+                        local_pid.as_deref(),
+                    )
+                    .await?;
+                }
+                Ok(match parsed.category {
+                    MentionCatalogCategory::Session => {
+                        ClientReplyFilter::FilterMentionCatalogSessions { workspace_id: ws }
+                    }
+                    MentionCatalogCategory::Pr | MentionCatalogCategory::Issue => {
+                        ClientReplyFilter::FilterMentionCatalogPrs { workspace_id: ws }
+                    }
+                    MentionCatalogCategory::Role
+                    | MentionCatalogCategory::Cmd
+                    | MentionCatalogCategory::File
+                    | MentionCatalogCategory::Skill => ClientReplyFilter::None,
+                })
+            }
+            RuntimeRpcMethod::SetParentConversation => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                let parsed: SetParentConversationParams =
+                    decode_params("setParentConversation", payload.clone())?;
+                self.authorize_client_session_doc(
+                    &ws,
+                    &session_doc_id(&SessionId(parsed.session_id)),
+                    SessionAccess::Write,
+                )
+                .await?;
+                if let Some(parent) = parsed
+                    .parent_conversation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.authorize_client_session_doc(
+                        &ws,
+                        &session_doc_id(&SessionId(parent.to_owned())),
+                        SessionAccess::Read,
+                    )
+                    .await?;
+                }
+                Ok(ClientReplyFilter::None)
+            }
+            RuntimeRpcMethod::StatusViewCommand => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                self.authorize_status_view_command(&ws, payload).await?;
+                Ok(ClientReplyFilter::None)
+            }
+            RuntimeRpcMethod::ForkSession => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                let parsed: ForkSessionParams = decode_params("forkSession", payload.clone())?;
+                self.authorize_client_session_doc(
+                    &ws,
+                    &session_doc_id(&SessionId(parsed.source_session_id)),
+                    session_access,
+                )
+                .await?;
+                if parsed.action != ForkSessionAction::Read
+                    && let Some(target) = parsed
+                        .target_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    self.authorize_existing_session_if_present(&ws, target, SessionAccess::Write)
                         .await?;
                 }
-                if let Some(arr) = payload.get("sessionIds").and_then(Value::as_array) {
-                    for item in arr {
-                        if let Some(sid) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                            self.authorize_private_session_if_private(
+                Ok(ClientReplyFilter::None)
+            }
+            RuntimeRpcMethod::SessionSharing => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                let sid = SessionId(require_str(payload, "sessionId")?.to_string());
+                self.authorize_client_session_doc(&ws, &session_doc_id(&sid), session_access)
+                    .await?;
+                Ok(ClientReplyFilter::FilterSessionSharingCandidates { workspace_id: ws })
+            }
+            RuntimeRpcMethod::ProjectSettings => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                let parsed: ProjectSettingsParams =
+                    decode_params("projectSettings", payload.clone())?;
+                match parsed {
+                    ProjectSettingsParams::GetWorktree { .. }
+                    | ProjectSettingsParams::GetDefaultMcp { .. }
+                    | ProjectSettingsParams::GetHistory { .. } => {
+                        self.authorize_client_workspace_read(&ws).await?;
+                    }
+                    ProjectSettingsParams::SetWorktree { .. }
+                    | ProjectSettingsParams::SetDefaultMcp { .. }
+                    | ProjectSettingsParams::DeleteLocalProject { .. }
+                    | ProjectSettingsParams::SyncHistory { .. }
+                    | ProjectSettingsParams::ImportHistory { .. } => {
+                        self.authorize_client_workspace_write(&ws).await?;
+                    }
+                    ProjectSettingsParams::ResolveHistoryConflict { session_id, .. } => {
+                        self.authorize_client_workspace_write(&ws).await?;
+                        let trimmed = session_id.trim();
+                        if !trimmed.is_empty() {
+                            self.authorize_client_session_doc(
                                 &ws,
-                                sid,
+                                &session_doc_id(&SessionId(trimmed.to_owned())),
                                 SessionAccess::Write,
                             )
                             .await?;
                         }
                     }
                 }
+                Ok(ClientReplyFilter::None)
             }
-            RuntimeRpcMethod::RestoreSessions => {
-                self.authorize_client_workspace_read(&ws).await?;
-                if let Some(arr) = payload.get("sessionIds").and_then(Value::as_array) {
-                    for item in arr {
-                        if let Some(sid) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                            self.authorize_client_session_doc(
-                                &ws,
-                                &session_doc_id(&SessionId(sid.to_string())),
-                                SessionAccess::Read,
-                            )
-                            .await?;
-                        }
-                    }
-                }
-            }
+
+            // Session read-only methods.
             RuntimeRpcMethod::OpenSession
             | RuntimeRpcMethod::EnsureSession
             | RuntimeRpcMethod::LoadOlderSession
             | RuntimeRpcMethod::ItemDetail
             | RuntimeRpcMethod::SessionLiveStatus
             | RuntimeRpcMethod::CheckTurnQuota
-            | RuntimeRpcMethod::ParentConversationCandidates
             | RuntimeRpcMethod::ConversationMarkdown
             | RuntimeRpcMethod::ConversationShareMessages
             | RuntimeRpcMethod::SessionWorkspacePath
@@ -531,12 +964,15 @@ impl DesktopWindow {
             | RuntimeRpcMethod::FileDiff
             | RuntimeRpcMethod::WorkspaceChanges
             | RuntimeRpcMethod::TurnDiff => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
                 let sid = SessionId(require_str(payload, "sessionId")?.to_string());
                 self.authorize_client_session_doc(&ws, &session_doc_id(&sid), SessionAccess::Read)
                     .await?;
+                Ok(ClientReplyFilter::None)
             }
+
+            // Session write-only methods.
             RuntimeRpcMethod::RenameSession
-            | RuntimeRpcMethod::ArchiveSession
             | RuntimeRpcMethod::PinSession
             | RuntimeRpcMethod::MarkSessionRead
             | RuntimeRpcMethod::MarkSessionUnread
@@ -550,48 +986,68 @@ impl DesktopWindow {
             | RuntimeRpcMethod::SetTabClosed
             | RuntimeRpcMethod::UnlinkPullRequest
             | RuntimeRpcMethod::DecideProposal => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
                 let sid = SessionId(require_str(payload, "sessionId")?.to_string());
                 self.authorize_client_session_doc(&ws, &session_doc_id(&sid), SessionAccess::Write)
                     .await?;
+                Ok(ClientReplyFilter::None)
             }
-            RuntimeRpcMethod::SetParentConversation => {
-                let sid = SessionId(require_str(payload, "sessionId")?.to_string());
-                self.authorize_client_session_doc(&ws, &session_doc_id(&sid), SessionAccess::Write)
-                    .await?;
-                if let Some(parent) = optional_str(payload, "parentSessionId") {
-                    self.authorize_client_session_doc(
-                        &ws,
-                        &session_doc_id(&SessionId(parent.to_string())),
-                        SessionAccess::Read,
-                    )
-                    .await?;
-                }
-            }
-            RuntimeRpcMethod::ForkSession => {
-                let sid = SessionId(require_str(payload, "sourceSessionId")?.to_string());
-                self.authorize_client_session_doc(&ws, &session_doc_id(&sid), access)
-                    .await?;
-            }
+
+            // Session read-or-write methods gated by access_class.
             RuntimeRpcMethod::EditSession
             | RuntimeRpcMethod::SessionPreview
-            | RuntimeRpcMethod::SessionSharing
             | RuntimeRpcMethod::SessionAutomation
             | RuntimeRpcMethod::GenerateSessionTitle => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
                 let sid = SessionId(require_str(payload, "sessionId")?.to_string());
-                self.authorize_client_session_doc(&ws, &session_doc_id(&sid), access)
+                self.authorize_client_session_doc(&ws, &session_doc_id(&sid), session_access)
                     .await?;
+                Ok(ClientReplyFilter::None)
             }
-            _ => match access_class {
-                RuntimeRpcAccessClass::WorkspaceWrite => {
-                    self.authorize_client_workspace_write(&ws).await?;
+
+            // Workspace-level read-only methods.
+            RuntimeRpcMethod::RequestCatalog
+            | RuntimeRpcMethod::CreationOptions
+            | RuntimeRpcMethod::ProjectGroups
+            | RuntimeRpcMethod::AgentProviderDetail
+            | RuntimeRpcMethod::McpCatalog
+            | RuntimeRpcMethod::Schedules
+            | RuntimeRpcMethod::ScheduleDetail => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                self.authorize_client_workspace_read(&ws).await?;
+                Ok(ClientReplyFilter::None)
+            }
+
+            // Workspace-level write-only methods.
+            RuntimeRpcMethod::AgentProviderOperation
+            | RuntimeRpcMethod::AgentProviderProbe
+            | RuntimeRpcMethod::AgentProviderAuth
+            | RuntimeRpcMethod::ScheduleCommand => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                self.authorize_client_workspace_write(&ws).await?;
+                Ok(ClientReplyFilter::None)
+            }
+
+            // Workspace-level read-or-write methods gated by access_class.
+            RuntimeRpcMethod::LocalProjects
+            | RuntimeRpcMethod::AgentProviders
+            | RuntimeRpcMethod::AgentRoles
+            | RuntimeRpcMethod::PromptShortcuts
+            | RuntimeRpcMethod::MachineSettings
+            | RuntimeRpcMethod::RemoteSettings => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                match access_class {
+                    RuntimeRpcAccessClass::WorkspaceWrite => {
+                        self.authorize_client_workspace_write(&ws).await?;
+                    }
+                    RuntimeRpcAccessClass::ReadOnly => {
+                        self.authorize_client_workspace_read(&ws).await?;
+                    }
+                    RuntimeRpcAccessClass::E2eeControl => {}
                 }
-                RuntimeRpcAccessClass::ReadOnly => {
-                    self.authorize_client_workspace_read(&ws).await?;
-                }
-                RuntimeRpcAccessClass::E2eeControl => {}
-            },
+                Ok(ClientReplyFilter::None)
+            }
         }
-        Ok(ClientReplyFilter::None)
     }
 
     async fn authorize_client_session_doc(
