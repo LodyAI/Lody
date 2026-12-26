@@ -638,36 +638,24 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     setSwitchAdd({ method, defaultPasskeyLabel: '', ...options });
   };
 
-  type PlanRead =
-    | { readonly req: number; readonly ok: true; readonly plan: RecoveryPlan }
-    | { readonly req: number; readonly ok: false; readonly failed: 'failed' | 'disabled' };
-
-  const readPlan = async (targetPort: RecoveryPort): Promise<PlanRead> => {
+  const refreshPlan = (targetPort: RecoveryPort) => {
     const req = ++planRequest.current;
-    try {
-      const next = await targetPort.plan();
-      return { req, ok: true, plan: next };
-    } catch (error: unknown) {
-      return {
-        req,
-        ok: false,
-        failed:
+    void targetPort.plan().then(
+      (next) => {
+        if (planRequest.current !== req) return;
+        setPlan(next);
+        setPlanFailed(false);
+      },
+      (error: unknown) => {
+        if (planRequest.current !== req) return;
+        setPlan(undefined);
+        setPlanFailed(
           error instanceof Error && error.message.includes('e2ee_recovery_disabled')
             ? 'disabled'
-            : 'failed',
-      };
-    }
-  };
-
-  const applyPlan = (read: PlanRead) => {
-    if (planRequest.current !== read.req) return;
-    if (read.ok) {
-      setPlan(read.plan);
-      setPlanFailed(false);
-    } else {
-      setPlan(undefined);
-      setPlanFailed(read.failed);
-    }
+            : 'failed'
+        );
+      }
+    );
   };
 
   const refreshSideInfo = (targetPort: RecoveryPort) => {
@@ -692,13 +680,9 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
 
   useEffect(() => {
     if (!enabled || !port) return;
-    let live = true;
-    void readPlan(port).then((read) => {
-      if (live) applyPlan(read);
-    });
+    refreshPlan(port);
     refreshSideInfo(port);
     return () => {
-      live = false;
       planRequest.current++;
       sideInfoRequest.current++;
     };
@@ -752,10 +736,6 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
       const next = await work();
       if (operation.current !== ticket) return false;
       if (next) {
-        const refreshed = await readPlan(port);
-        if (operation.current !== ticket) return false;
-        applyPlan(refreshed);
-        refreshSideInfo(port);
         setResult(next);
         if (
           next.kind === 'created' ||
@@ -770,6 +750,8 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
         ) {
           notifyWorkspaceRecoveryChanged(accountId);
         }
+        refreshPlan(port);
+        refreshSideInfo(port);
       }
       return true;
     } catch (error) {
@@ -781,12 +763,10 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
         setPasskeyFallback(options.passkeyCreation);
         return false;
       }
-      const refreshed = await readPlan(port);
-      if (operation.current !== ticket) return false;
-      applyPlan(refreshed);
-      refreshSideInfo(port);
       setResult({ kind: 'error', code, method: unlockMethod });
       if (options?.keepDialogOnError) setDialogError(recoveryErrorKey(code, unlockMethod));
+      refreshPlan(port);
+      refreshSideInfo(port);
       return false;
     } finally {
       if (operation.current === ticket) {
@@ -1473,8 +1453,27 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     setupOptions?: RecoveryUnlockOptions,
     onVaultCreated?: () => void
   ): Promise<Result | undefined> => {
+    const ticket = operation.current;
     const created = await createFn();
+    if (operation.current !== ticket) return undefined;
     if (created.outcome !== 'created') return undefined;
+    // Invalidate any earlier in-flight plan read and record the created vault locally so
+    // mode transitions to 'ready' in the same commit without waiting on a slow plan RPC.
+    planRequest.current++;
+    setPlan((prev) =>
+      prev
+        ? {
+            ...prev,
+            hasVault: true,
+            replacing: false,
+            methods: {
+              hasFile: method === 'file',
+              hasPassword: method === 'password',
+              hasPasskey: method === 'passkey',
+            },
+          }
+        : prev
+    );
     if (method === 'file') markChecked(Date.now());
     onVaultCreated?.();
     if (!backupWorkspaceId) return { kind: 'created', vaultId: created.vaultId, method };
@@ -1761,7 +1760,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     mode === 'ready' && !hasFile && !saveFile && !replacement ? null : fileRow,
   ].filter(Boolean);
   const createRecommended = (backupWorkspaceId?: string) => {
-    if (busy || mode !== 'none' || primaryCreate === null || result?.kind === 'created') return;
+    if (busy || mode !== 'none' || primaryCreate === null) return;
     if (primaryCreate === 'passkey') openPasskeyCreate(backupWorkspaceId);
     else if (primaryCreate === 'password') openPasswordDialog('create', backupWorkspaceId);
     else createFile(backupWorkspaceId);
@@ -1771,18 +1770,6 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     (result.pendingBackup ||
       unfinished.length > 0 ||
       (mode === 'none' && Boolean(plan?.covered.some((row) => row.status.kind !== 'verified'))));
-  const createdMethod: RecoveryUnlockMethod | undefined =
-    result?.kind === 'created' ? (result.method ?? 'file') : undefined;
-  const canBackUpCreatedHere =
-    mode === 'none' &&
-    createdMethod !== undefined &&
-    here !== undefined &&
-    (createdMethod !== 'passkey' || passkey) &&
-    Boolean(
-      plan?.covered.some(
-        (row) => row.id === here.id && (row.status.kind === 'notSet' || row.status.kind === 'saved')
-      )
-    );
 
   const hasRestoredWorkspace = Boolean(restoreRows?.some((row) => row.outcome === 'Committed'));
   const resultBanners = (
@@ -1949,48 +1936,34 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
                     )}
               </p>
             </div>
-            {here.revoked ? (
-              replacement &&
-              mode === 'ready' && (
-                <Button
-                  size="small"
-                  variant="primary"
-                  disabled={busy}
-                  data-testid="e2ee-recovery-replace-here"
-                  onClick={() => openReplaceDialog(false)}
-                >
-                  {t('e2ee.recovery.replace')}
-                </Button>
-              )
-            ) : here.ready ? (
-              canUnlockOnDevice &&
-              backupButtons('here', [here], t('e2ee.recovery.backup'), 'primary')
-            ) : canBackUpCreatedHere && createdMethod ? (
-              <Button
-                size="small"
-                variant="primary"
-                disabled={busy}
-                data-testid="e2ee-recovery-backup-here"
-                onClick={() => backUp('here', [here], createdMethod)}
-              >
-                {backingUp === 'here' && <Spinner size="small" />}
-                {backingUp === 'here' ? t('e2ee.recovery.backingUp') : t('e2ee.recovery.backup')}
-              </Button>
-            ) : (
-              mode === 'none' &&
-              result?.kind !== 'created' &&
-              primaryCreate !== null && (
-                <Button
-                  size="small"
-                  variant="primary"
-                  disabled={busy}
-                  data-testid="e2ee-recovery-backup-here"
-                  onClick={() => createRecommended(here.id)}
-                >
-                  {t('e2ee.recovery.backup')}
-                </Button>
-              )
-            )}
+            {here.revoked
+              ? replacement &&
+                mode === 'ready' && (
+                  <Button
+                    size="small"
+                    variant="primary"
+                    disabled={busy}
+                    data-testid="e2ee-recovery-replace-here"
+                    onClick={() => openReplaceDialog(false)}
+                  >
+                    {t('e2ee.recovery.replace')}
+                  </Button>
+                )
+              : here.ready
+                ? canUnlockOnDevice &&
+                  backupButtons('here', [here], t('e2ee.recovery.backup'), 'primary')
+                : mode === 'none' &&
+                  primaryCreate !== null && (
+                    <Button
+                      size="small"
+                      variant="primary"
+                      disabled={busy}
+                      data-testid="e2ee-recovery-backup-here"
+                      onClick={() => createRecommended(here.id)}
+                    >
+                      {t('e2ee.recovery.backup')}
+                    </Button>
+                  )}
           </div>
         </CompactSection>
       )}
