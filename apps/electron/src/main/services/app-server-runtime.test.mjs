@@ -93,6 +93,7 @@ async function loadRuntimeModules(options = {}) {
   const runtimeExports = transpileIntoRealm(runtimeSource, {
     electron: electronMock,
     './app-server-host-handlers': await import('./app-server-host-handlers.ts'),
+    '@lody/shared/node/app-server-pipe': sharedPipe,
     '@lody/shared/node/process': {
       nodeProcessLive: { kill() {} },
       runCommandTextLegacy:
@@ -350,6 +351,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
       ipcPath: '/tmp/lody-app.sock',
       hostSecret: 'secret-host-1'
     }),
+    isEndpointReachable: async () => true,
     authService: {
       getCachedSessionIdentity: () => authIdentity,
       getSessionToken: async () => (authIdentity.userId ? 'session-' + authIdentity.userId : null),
@@ -3761,4 +3763,412 @@ test('AppServerRuntime tracks recovery state in getStatus, notifies listeners, a
   await runtime.shutdown()
   assert.equal(runtime.getStatus().recovery, null)
   assert.deepEqual(stateChanges, [recoveryEvent, null, fatalEvent, null])
+})
+
+async function createListeningUnixServer(sockPath, t) {
+  const net = await import('node:net')
+  const sockets = new Set()
+  const server = net.createServer((sock) => {
+    sockets.add(sock)
+    sock.on('error', () => {})
+    sock.on('close', () => sockets.delete(sock))
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(sockPath, () => {
+      server.off('error', reject)
+      resolve()
+    })
+  })
+  t.after(async () => {
+    for (const sock of sockets) sock.destroy()
+    await new Promise((resolve) => server.close(() => resolve()))
+  })
+  return server
+}
+
+function makeReadyMetadata(pid, endpoint, version = '0.121.0') {
+  return {
+    pid,
+    endpoint,
+    protocolVersion: 1,
+    version,
+    transport: 'raw-pipe-v1'
+  }
+}
+
+void test('BUG-036: dead-PID stale app-server.json without hostSecret is cleaned up and spawns fresh server without touching lockfiles', async (t) => {
+  const { discovery, runtime } = await loadRuntimeModules()
+  const dir = await mkdtemp(join(tmpdir(), 'lody-bug036-dead-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const runDir = join(dir, 'run')
+  mkdirSync(runDir, { mode: 0o700 })
+  if (process.platform !== 'win32') chmodSync(dir, 0o700)
+  const metaPath = join(runDir, 'app-server.json')
+  const sockPath = join(runDir, 'app-server.sock')
+  const dataDirLock = join(dir, 'app-server.lock')
+  const sockLock = join(runDir, 'app-server.sock.lock')
+  const deadPid = 999_999_999
+  const spawnedPid = 424242
+
+  writeFileSync(metaPath, JSON.stringify(makeReadyMetadata(deadPid, `unix://${sockPath}`)), {
+    mode: 0o600
+  })
+  writeFileSync(dataDirLock, '', { mode: 0o600 })
+  writeFileSync(sockLock, '', { mode: 0o600 })
+
+  let spawnCount = 0
+  let seenHostSecret = null
+  let metadataExistedBeforeSpawn = null
+  let locksExistedBeforeSpawn = null
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    discoverEndpoint: () => discovery.discoverAppServerForDesktop({ dataDir: dir, env: {} }),
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    isPidAlive: (pid) => pid !== deadPid,
+    spawnAppServer: async () => {
+      spawnCount += 1
+      const { existsSync } = await import('node:fs')
+      metadataExistedBeforeSpawn = existsSync(metaPath)
+      locksExistedBeforeSpawn = existsSync(dataDirLock) && existsSync(sockLock)
+      writeFileSync(metaPath, JSON.stringify(makeReadyMetadata(spawnedPid, `unix://${sockPath}`)), {
+        mode: 0o600
+      })
+      return { pid: spawnedPid, hostSecret: 'fresh-spawn-secret', stop: async () => {} }
+    },
+    createHostControl: (opts) => {
+      seenHostSecret = opts.hostSecret
+      return {
+        isConnected: true,
+        connect: async () => ({
+          serverInstanceId: 'srv-fresh',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c-fresh',
+          serverVersion: '0.121.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({ running: false, state: 'stopped', connectionEpoch: 1 }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+        },
+        mintUiToken: async () => ({ uiToken: 'ui-fresh' }),
+        close: () => {}
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    assert.equal(spawnCount, 1)
+    assert.equal(metadataExistedBeforeSpawn, false)
+    assert.equal(locksExistedBeforeSpawn, true)
+    assert.equal(seenHostSecret, 'fresh-spawn-secret')
+    assert.equal(rt.getStatus().ownership, 'spawned')
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})
+
+void test('BUG-036: live/reused PID with unreachable socket is treated as stale and spawns fresh server', async (t) => {
+  const { discovery, runtime } = await loadRuntimeModules()
+  const dir = await mkdtemp(join(tmpdir(), 'lody-bug036-reused-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const runDir = join(dir, 'run')
+  mkdirSync(runDir, { mode: 0o700 })
+  if (process.platform !== 'win32') chmodSync(dir, 0o700)
+  const metaPath = join(runDir, 'app-server.json')
+  const sockPath = join(runDir, 'app-server.sock')
+  const spawnedPid = 434343
+
+  // Use the current live PID with a non-listening socket path, exercising default
+  // isPidAlive and default isEndpointReachable.
+  writeFileSync(metaPath, JSON.stringify(makeReadyMetadata(process.pid, `unix://${sockPath}`)), {
+    mode: 0o600
+  })
+
+  let spawnCount = 0
+  let seenHostSecret = null
+  let metadataExistedBeforeSpawn = null
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    discoverEndpoint: () => discovery.discoverAppServerForDesktop({ dataDir: dir, env: {} }),
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    spawnAppServer: async () => {
+      spawnCount += 1
+      const { existsSync } = await import('node:fs')
+      metadataExistedBeforeSpawn = existsSync(metaPath)
+      writeFileSync(metaPath, JSON.stringify(makeReadyMetadata(spawnedPid, `unix://${sockPath}`)), {
+        mode: 0o600
+      })
+      return { pid: spawnedPid, hostSecret: 'reused-pid-fresh-secret', stop: async () => {} }
+    },
+    createHostControl: (opts) => {
+      seenHostSecret = opts.hostSecret
+      return {
+        isConnected: true,
+        connect: async () => ({
+          serverInstanceId: 'srv-reused',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c-reused',
+          serverVersion: '0.121.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({ running: false, state: 'stopped', connectionEpoch: 1 }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+        },
+        mintUiToken: async () => ({ uiToken: 'ui-reused' }),
+        close: () => {}
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    assert.equal(spawnCount, 1)
+    assert.equal(metadataExistedBeforeSpawn, false)
+    assert.equal(seenHostSecret, 'reused-pid-fresh-secret')
+    assert.equal(rt.getStatus().ownership, 'spawned')
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})
+
+void test('BUG-036: waitForSpawnedServerReady ignores stale pre-existing metadata PID until spawned PID writes metadata, and times out cleanly', async () => {
+  const { runtime } = await loadRuntimeModules()
+  const stalePid = 11111
+  const spawnedPid = 22222
+  let pollsAfterSpawn = 0
+  let spawned = false
+  let seenHostSecret = null
+
+  const makeDiscovery = (pid) => ({
+    status: 'ready',
+    source: 'metadata',
+    dataDir: '/tmp/lody-wait-pid',
+    endpoint: 'unix:///tmp/lody-wait-pid/run/app-server.sock',
+    ipcPath: '/tmp/lody-wait-pid/run/app-server.sock',
+    metadata: makeReadyMetadata(pid, 'unix:///tmp/lody-wait-pid/run/app-server.sock')
+  })
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    isPidAlive: () => false,
+    discoverEndpoint: () => {
+      if (!spawned) {
+        return makeDiscovery(stalePid)
+      }
+      pollsAfterSpawn += 1
+      return pollsAfterSpawn < 3 ? makeDiscovery(stalePid) : makeDiscovery(spawnedPid)
+    },
+    spawnAppServer: async () => {
+      spawned = true
+      return { pid: spawnedPid, hostSecret: 'fresh-secret', stop: async () => {} }
+    },
+    spawnReadyTimeoutMs: 1_000,
+    createHostControl: (opts) => {
+      seenHostSecret = opts.hostSecret
+      return {
+        isConnected: true,
+        connect: async () => ({
+          serverInstanceId: 'srv-wait',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c-wait',
+          serverVersion: '0.121.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({ running: false, state: 'stopped', connectionEpoch: 1 }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+        },
+        mintUiToken: async () => ({ uiToken: 'ui-wait' }),
+        close: () => {}
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    assert.ok(pollsAfterSpawn >= 3, `expected at least 3 polls after spawn, got ${pollsAfterSpawn}`)
+    assert.equal(seenHostSecret, 'fresh-secret')
+    assert.equal(rt.getStatus().ownership, 'spawned')
+  } finally {
+    await rt.shutdown('test_done')
+  }
+
+  let timeoutStopped = false
+  let hostCreated = false
+  const timeoutRt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    isPidAlive: () => false,
+    discoverEndpoint: () => makeDiscovery(stalePid),
+    spawnAppServer: async () => ({
+      pid: spawnedPid,
+      hostSecret: 'fresh-secret',
+      stop: async () => {
+        timeoutStopped = true
+      }
+    }),
+    spawnReadyTimeoutMs: 80,
+    createHostControl: () => {
+      hostCreated = true
+      throw new Error('must not connect on stale-PID timeout')
+    },
+    createBridgeManager: () => {
+      throw new Error('must not create bridge on stale-PID timeout')
+    },
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await timeoutRt.start(), false)
+  assert.equal(timeoutStopped, true)
+  assert.equal(hostCreated, false)
+  assert.equal(timeoutRt.getStatus().ownership, 'none')
+})
+
+void test('BUG-036: live reachable server attachment remains unchanged for metadata and env discovery', async (t) => {
+  const { discovery, runtime } = await loadRuntimeModules()
+  const dir = await mkdtemp(join(tmpdir(), 'lody-bug036-live-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const runDir = join(dir, 'run')
+  mkdirSync(runDir, { mode: 0o700 })
+  if (process.platform !== 'win32') chmodSync(dir, 0o700)
+  const metaPath = join(runDir, 'app-server.json')
+  const secretPath = join(runDir, 'app-server.host-secret')
+  const sockPath = join(runDir, 'app-server.sock')
+
+  await createListeningUnixServer(sockPath, t)
+  writeFileSync(metaPath, JSON.stringify(makeReadyMetadata(process.pid, `unix://${sockPath}`)), {
+    mode: 0o600
+  })
+  writeFileSync(secretPath, 'live-host-secret\n', { mode: 0o600 })
+
+  let metaSpawns = 0
+  let metaSeenSecret = null
+  const metaRt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    discoverEndpoint: () => discovery.discoverAppServerForDesktop({ dataDir: dir, env: {} }),
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    spawnAppServer: async () => {
+      metaSpawns += 1
+      throw new Error('must not spawn when metadata server is live and reachable')
+    },
+    createHostControl: (opts) => {
+      metaSeenSecret = opts.hostSecret
+      return {
+        isConnected: true,
+        connect: async () => ({
+          serverInstanceId: 'srv-live-meta',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c-live-meta',
+          serverVersion: '0.121.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({ running: true, state: 'running', connectionEpoch: 1 }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+        },
+        mintUiToken: async () => ({ uiToken: 'ui-live-meta' }),
+        close: () => {}
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    const { existsSync } = await import('node:fs')
+    assert.equal(await metaRt.start(), true)
+    assert.equal(metaSpawns, 0)
+    assert.equal(existsSync(metaPath), true)
+    assert.equal(metaSeenSecret, 'live-host-secret')
+    assert.equal(metaRt.getStatus().ownership, 'attached')
+  } finally {
+    await metaRt.shutdown('test_done')
+  }
+
+  let envSpawns = 0
+  let envSeenSecret = null
+  const envRt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    discoverEndpoint: () =>
+      discovery.discoverAppServerForDesktop({
+        dataDir: dir,
+        env: {
+          LODY_APP_SERVER_ENDPOINT: `unix://${sockPath}`,
+          LODY_APP_SERVER_HOST_SECRET: 'env-host-secret'
+        }
+      }),
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    spawnAppServer: async () => {
+      envSpawns += 1
+      throw new Error('must not spawn for explicit env endpoint')
+    },
+    createHostControl: (opts) => {
+      envSeenSecret = opts.hostSecret
+      return {
+        isConnected: true,
+        connect: async () => ({
+          serverInstanceId: 'srv-live-env',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c-live-env',
+          serverVersion: '0.121.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({ running: true, state: 'running', connectionEpoch: 1 }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+        },
+        mintUiToken: async () => ({ uiToken: 'ui-live-env' }),
+        close: () => {}
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await envRt.start(), true)
+    assert.equal(envSpawns, 0)
+    assert.equal(envSeenSecret, 'env-host-secret')
+    assert.equal(envRt.getStatus().ownership, 'attached')
+  } finally {
+    await envRt.shutdown('test_done')
+  }
 })

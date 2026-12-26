@@ -9,6 +9,7 @@ import {
   runCommandTextLegacy,
   startProcessLegacy
 } from '@lody/shared/node/process'
+import { isAppServerEndpointReachable } from '@lody/shared/node/app-server-pipe'
 import {
   extractIncompatibleE2eeWorkspaces,
   type IncompatibleE2eeWorkspace
@@ -35,6 +36,8 @@ import {
 } from './app-server-bridge-manager'
 import {
   discoverAppServerForDesktop,
+  getAppServerMetadataPath,
+  removeStaleAppServerMetadata,
   type AppServerDesktopDiscoveryResult
 } from './app-server-discovery'
 import {
@@ -149,8 +152,12 @@ export interface AppServerRuntimeOptions {
   readonly probeDaemonState?: () => Promise<CliRuntimeState | null>
   readonly resetDaemonE2eeIdentity?: (message: LocalE2eeResetRequest) => Promise<unknown>
   readonly isPidAlive?: (pid: number) => boolean
+  readonly isEndpointReachable?: (ipcPath: string) => Promise<boolean>
   readonly waitForServerExit?: (pid: number | undefined, timeoutMs: number) => Promise<boolean>
-  readonly waitForServerReady?: (timeoutMs: number) => Promise<AppServerDesktopDiscoveryResult>
+  readonly waitForServerReady?: (
+    timeoutMs: number,
+    expectedPid?: number
+  ) => Promise<AppServerDesktopDiscoveryResult>
   readonly shutdownHandoffTimeoutMs?: number
   readonly spawnReadyTimeoutMs?: number
   readonly selfhostOrigin?: string
@@ -272,12 +279,14 @@ export class AppServerRuntime {
   private agentSubsystemE2eeState: Record<string, unknown> | undefined
   private agentSubsystemIssues: CliRuntimeState['issues'] = []
   private readonly isPidAlive: (pid: number) => boolean
+  private readonly isEndpointReachable: (ipcPath: string) => Promise<boolean>
   private readonly waitForServerExitFn?: (
     pid: number | undefined,
     timeoutMs: number
   ) => Promise<boolean>
   private readonly waitForServerReadyFn?: (
-    timeoutMs: number
+    timeoutMs: number,
+    expectedPid?: number
   ) => Promise<AppServerDesktopDiscoveryResult>
   private readonly shutdownHandoffTimeoutMs: number
   private readonly spawnReadyTimeoutMs: number
@@ -441,6 +450,8 @@ export class AppServerRuntime {
         return spawnedHandle
       })
     this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive
+    this.isEndpointReachable =
+      options.isEndpointReachable ?? ((ipcPath) => isAppServerEndpointReachable(ipcPath))
     this.waitForServerExitFn = options.waitForServerExit
     this.waitForServerReadyFn = options.waitForServerReady
     this.shutdownHandoffTimeoutMs = options.shutdownHandoffTimeoutMs ?? 5_000
@@ -855,15 +866,26 @@ export class AppServerRuntime {
   }
 
   private async waitForSpawnedServerReady(
-    timeoutMs: number
+    timeoutMs: number,
+    expectedPid?: number,
+    gen?: number
   ): Promise<AppServerDesktopDiscoveryResult> {
     if (this.waitForServerReadyFn) {
-      return await this.waitForServerReadyFn(timeoutMs)
+      return await this.waitForServerReadyFn(timeoutMs, expectedPid)
     }
+    const isMatchingReady = (result: AppServerDesktopDiscoveryResult): boolean =>
+      result.status === 'ready' && (!expectedPid || result.metadata?.pid === expectedPid)
     const deadline = Date.now() + timeoutMs
     let latest = this.discoverEndpoint()
-    while (latest.status !== 'ready' && Date.now() < deadline) {
+    while (
+      !isMatchingReady(latest) &&
+      Date.now() < deadline &&
+      (gen === undefined || this.startGeneration === gen)
+    ) {
       await new Promise((resolve) => setTimeout(resolve, 25))
+      if (gen !== undefined && this.startGeneration !== gen) {
+        break
+      }
       latest = this.discoverEndpoint()
     }
     return latest
@@ -889,6 +911,34 @@ export class AppServerRuntime {
     if (this.startGeneration !== gen) return false
     this.targetServerVersion = targetVersion
 
+    if (discovery.status === 'ready' && discovery.source === 'metadata') {
+      const pid = discovery.metadata?.pid
+      const pidAlive = pid === undefined ? true : this.isPidAlive(pid)
+      const reachable = pidAlive ? await this.isEndpointReachable(discovery.ipcPath) : false
+      if (this.startGeneration !== gen) return false
+      if (!pidAlive || !reachable) {
+        this.logInfo('[app-server-runtime] ignoring stale app-server metadata', {
+          pid: pid ?? null,
+          pidAlive,
+          reachable,
+          endpoint: discovery.endpoint
+        })
+        if (discovery.metadata) {
+          removeStaleAppServerMetadata({
+            dataDir: discovery.dataDir,
+            metadataPath: discovery.metadataPath,
+            expectedPid: discovery.metadata.pid,
+            expectedEndpoint: discovery.metadata.endpoint
+          })
+        }
+        discovery = {
+          status: 'absent',
+          dataDir: discovery.dataDir,
+          metadataPath: discovery.metadataPath ?? getAppServerMetadataPath(discovery.dataDir)
+        }
+      }
+    }
+
     let existingHost: HostControlLike | null = null
 
     if (discovery.status === 'absent') {
@@ -910,12 +960,19 @@ export class AppServerRuntime {
         await spawned.stop().catch(() => {})
         return false
       }
-      const readyDiscovery = await this.waitForSpawnedServerReady(this.spawnReadyTimeoutMs)
+      const readyDiscovery = await this.waitForSpawnedServerReady(
+        this.spawnReadyTimeoutMs,
+        spawned.pid,
+        gen
+      )
       if (this.startGeneration !== gen) {
         await spawned.stop().catch(() => {})
         return false
       }
-      if (readyDiscovery.status !== 'ready') {
+      if (
+        readyDiscovery.status !== 'ready' ||
+        (spawned.pid && readyDiscovery.metadata?.pid !== spawned.pid)
+      ) {
         this.logWarn(
           '[app-server-runtime] spawned lody-app-server did not become ready',
           readyDiscovery
@@ -997,12 +1054,23 @@ export class AppServerRuntime {
                   await spawned.stop().catch(() => {})
                   return false
                 }
-                const nextDiscovery = await this.waitForSpawnedServerReady(this.spawnReadyTimeoutMs)
+                const nextDiscovery = await this.waitForSpawnedServerReady(
+                  this.spawnReadyTimeoutMs,
+                  spawned.pid,
+                  gen
+                )
                 if (this.startGeneration !== gen) {
                   await spawned.stop().catch(() => {})
                   return false
                 }
-                if (nextDiscovery.status !== 'ready') {
+                if (
+                  nextDiscovery.status !== 'ready' ||
+                  (spawned.pid && nextDiscovery.metadata?.pid !== spawned.pid)
+                ) {
+                  this.logWarn(
+                    '[app-server-runtime] spawned replacement lody-app-server did not become ready',
+                    nextDiscovery
+                  )
                   await spawned.stop().catch(() => {})
                   return false
                 }

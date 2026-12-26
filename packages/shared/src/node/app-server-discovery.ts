@@ -119,6 +119,7 @@ export type AppServerDesktopDiscoveryResult =
       readonly status: 'ready';
       readonly source: 'env' | 'metadata';
       readonly dataDir: string;
+      readonly metadataPath?: string;
       readonly endpoint: string;
       readonly ipcPath: string;
       readonly hostSecret?: string;
@@ -182,7 +183,9 @@ export function resolveAppServerDataDir(
   }
   const platform =
     options.platformKind ??
-    (env.LODY_PLATFORM === 'cloud' || env.LODY_PLATFORM === 'local' ? env.LODY_PLATFORM : undefined);
+    (env.LODY_PLATFORM === 'cloud' || env.LODY_PLATFORM === 'local'
+      ? env.LODY_PLATFORM
+      : undefined);
   return getLodyDataDir(platform);
 }
 
@@ -606,8 +609,7 @@ export function discoverAppServerForDesktop(
   const runDir = path.join(dataDir, 'run');
   const metadataPath = path.join(runDir, APP_SERVER_METADATA_FILENAME);
   const hostSecret =
-    env[APP_SERVER_HOST_SECRET_ENV]?.trim() ||
-    readOptionalHostSecretFile(runDir, options.platform);
+    env[APP_SERVER_HOST_SECRET_ENV]?.trim() || readOptionalHostSecretFile(runDir, options.platform);
   const uiToken = env[APP_SERVER_UI_TOKEN_ENV]?.trim() || undefined;
 
   const explicitEndpoint =
@@ -657,12 +659,48 @@ export function discoverAppServerForDesktop(
     status: 'ready',
     source: 'metadata',
     dataDir,
+    metadataPath,
     endpoint: parsedEndpoint.endpoint,
     ipcPath: parsedEndpoint.ipcPath,
     ...(hostSecret ? { hostSecret } : {}),
     ...(uiToken ? { uiToken } : {}),
     metadata,
   };
+}
+
+/**
+ * Safely remove `<data_dir>/run/app-server.json` only if it is still a private regular file
+ * matching the exact stale `(expectedPid, expectedEndpoint)` observed earlier.
+ * Never touches symlinks, foreign files, `.lock` files, or sockets (`lody-app-server` owns
+ * lockfile-first stale socket takeover via `<socket>.lock`).
+ */
+export function removeStaleAppServerMetadata(options: {
+  dataDir?: string;
+  metadataPath?: string;
+  expectedPid: number;
+  expectedEndpoint: string;
+  platform?: NodeJS.Platform;
+}): boolean {
+  const inspected = inspectAppServerMetadataFile({
+    dataDir: options.dataDir,
+    metadataPath: options.metadataPath,
+    platform: options.platform,
+  });
+  if (!inspected.ok) {
+    return false;
+  }
+  if (
+    inspected.metadata.pid !== options.expectedPid ||
+    inspected.metadata.endpoint !== options.expectedEndpoint
+  ) {
+    return false;
+  }
+  try {
+    fs.unlinkSync(inspected.metadataPath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function buildIncompatibleDiscoveryResult(args: {

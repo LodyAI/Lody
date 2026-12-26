@@ -20,11 +20,13 @@ import {
   discoverAppServerForDesktop,
   getAppServerMetadataPath,
   parseAppServerEndpoint,
+  removeStaleAppServerMetadata,
   tryParseAppServerEndpoint,
 } from '../src/node/app-server-discovery';
 import {
   AppServerPipeConnection,
   AppServerTransportError,
+  isAppServerEndpointReachable,
 } from '../src/node/app-server-pipe';
 
 const tempDirs: string[] = [];
@@ -416,9 +418,9 @@ describe('app-server-discovery & app-server-pipe', () => {
       await expect(abortedPromise).rejects.toThrow();
 
       holdClientReads = true;
-      await expect(
-        conn.request('never/responds', {}, { timeoutMs: 25 })
-      ).rejects.toThrow(/timed out/);
+      await expect(conn.request('never/responds', {}, { timeoutMs: 25 })).rejects.toThrow(
+        /timed out/
+      );
 
       const closeStart = Date.now();
       await conn.close();
@@ -429,4 +431,154 @@ describe('app-server-discovery & app-server-pipe', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }, 2000);
+
+  it('returns metadataPath from discoverAppServerForDesktop and safely removes matching stale metadata only', () => {
+    const dataDir = makePrivateDataDir();
+    const staleEndpoint = 'unix:///tmp/does-not-exist-app-server.sock';
+    const metaPath = writeMetadata(dataDir, {
+      pid: 999_999,
+      endpoint: staleEndpoint,
+      protocolVersion: APP_PROTOCOL_VERSION,
+      version: '0.1.0',
+      transport: APP_SERVER_TRANSPORT_RAW_PIPE_V1,
+    });
+
+    // Remains pure/sync even with a synthetic PID and missing socket.
+    const discovered = discoverAppServerForDesktop({ dataDir, env: {} });
+    expect(discovered.status).toBe('ready');
+    if (discovered.status === 'ready') {
+      expect(discovered.source).toBe('metadata');
+      expect(discovered.metadataPath).toBe(metaPath);
+    }
+
+    // Mismatched PID or endpoint leaves the file intact.
+    expect(
+      removeStaleAppServerMetadata({
+        dataDir,
+        expectedPid: 111_111,
+        expectedEndpoint: staleEndpoint,
+      })
+    ).toBe(false);
+    expect(
+      removeStaleAppServerMetadata({
+        dataDir,
+        expectedPid: 999_999,
+        expectedEndpoint: 'unix:///tmp/other.sock',
+      })
+    ).toBe(false);
+    expect(fs.existsSync(metaPath)).toBe(true);
+
+    // Matching private regular file is removed.
+    expect(
+      removeStaleAppServerMetadata({
+        dataDir,
+        metadataPath: metaPath,
+        expectedPid: 999_999,
+        expectedEndpoint: staleEndpoint,
+      })
+    ).toBe(true);
+    expect(fs.existsSync(metaPath)).toBe(false);
+
+    // Missing file returns false cleanly.
+    expect(
+      removeStaleAppServerMetadata({
+        dataDir,
+        expectedPid: 999_999,
+        expectedEndpoint: staleEndpoint,
+      })
+    ).toBe(false);
+
+    // Symlinks and insecure files are never unlinked.
+    if (process.platform !== 'win32') {
+      const target = path.join(dataDir, 'target.json');
+      fs.writeFileSync(
+        target,
+        JSON.stringify({
+          pid: 999_999,
+          endpoint: staleEndpoint,
+          protocolVersion: APP_PROTOCOL_VERSION,
+          version: '0.1.0',
+          transport: APP_SERVER_TRANSPORT_RAW_PIPE_V1,
+        }),
+        { mode: 0o600 }
+      );
+      fs.symlinkSync(target, metaPath);
+      expect(
+        removeStaleAppServerMetadata({
+          dataDir,
+          expectedPid: 999_999,
+          expectedEndpoint: staleEndpoint,
+        })
+      ).toBe(false);
+      expect(fs.lstatSync(metaPath).isSymbolicLink()).toBe(true);
+
+      fs.unlinkSync(metaPath);
+      writeMetadata(
+        dataDir,
+        {
+          pid: 999_999,
+          endpoint: staleEndpoint,
+          protocolVersion: APP_PROTOCOL_VERSION,
+          version: '0.1.0',
+          transport: APP_SERVER_TRANSPORT_RAW_PIPE_V1,
+        },
+        0o644
+      );
+      expect(
+        removeStaleAppServerMetadata({
+          dataDir,
+          expectedPid: 999_999,
+          expectedEndpoint: staleEndpoint,
+        })
+      ).toBe(false);
+      expect(fs.existsSync(metaPath)).toBe(true);
+    }
+  });
+
+  it('probes local endpoint reachability for live, missing, and dead sockets', async () => {
+    const dataDir = makePrivateDataDir();
+    const runDir = path.join(dataDir, 'run');
+    fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
+    const liveSockPath = path.join(runDir, 'live.sock');
+    const missingSockPath = path.join(runDir, 'missing.sock');
+    const staleSockPath = path.join(runDir, 'stale.sock');
+
+    expect(await isAppServerEndpointReachable(missingSockPath, { timeoutMs: 250 })).toBe(false);
+    expect(await isAppServerEndpointReachable('', { timeoutMs: 250 })).toBe(false);
+
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on('error', () => {});
+      socket.on('close', () => sockets.delete(socket));
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(liveSockPath, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+
+    try {
+      expect(await isAppServerEndpointReachable(liveSockPath, { timeoutMs: 1_000 })).toBe(true);
+
+      // Retain a dead socket inode after closing the listener (POSIX ECONNREFUSED).
+      if (process.platform !== 'win32') {
+        try {
+          fs.linkSync(liveSockPath, staleSockPath);
+        } catch {
+          fs.writeFileSync(staleSockPath, '');
+        }
+      }
+    } finally {
+      for (const sock of sockets) sock.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    if (process.platform !== 'win32') {
+      expect(await isAppServerEndpointReachable(staleSockPath, { timeoutMs: 250 })).toBe(false);
+    }
+    expect(await isAppServerEndpointReachable(liveSockPath, { timeoutMs: 250 })).toBe(false);
+  });
 });

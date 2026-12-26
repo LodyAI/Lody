@@ -88,20 +88,22 @@ export type AppServerRpcErrorKind =
   | 'INTERNAL_ERROR'
   | 'UNKNOWN';
 
-const RPC_ERROR_CLASSIFICATION: Record<number, { kind: AppServerRpcErrorKind; retryable: boolean }> =
-  {
-    [JSONRPC_ERROR_CODES.BUSY]: { kind: 'BUSY', retryable: true },
-    [JSONRPC_ERROR_CODES.FORBIDDEN]: { kind: 'FORBIDDEN', retryable: false },
-    [JSONRPC_ERROR_CODES.NOT_INITIALIZED]: { kind: 'NOT_INITIALIZED', retryable: false },
-    [JSONRPC_ERROR_CODES.CONFLICT]: { kind: 'CONFLICT', retryable: false },
-    [JSONRPC_ERROR_CODES.UNAVAILABLE]: { kind: 'UNAVAILABLE', retryable: true },
-    [JSONRPC_ERROR_CODES.UNAUTHORIZED]: { kind: 'UNAUTHORIZED', retryable: false },
-    [JSONRPC_ERROR_CODES.METHOD_NOT_FOUND]: { kind: 'METHOD_NOT_FOUND', retryable: false },
-    [JSONRPC_ERROR_CODES.INVALID_PARAMS]: { kind: 'INVALID_PARAMS', retryable: false },
-    [JSONRPC_ERROR_CODES.INVALID_REQUEST]: { kind: 'INVALID_REQUEST', retryable: false },
-    [JSONRPC_ERROR_CODES.PARSE_ERROR]: { kind: 'PARSE_ERROR', retryable: false },
-    [JSONRPC_ERROR_CODES.INTERNAL_ERROR]: { kind: 'INTERNAL_ERROR', retryable: false },
-  };
+const RPC_ERROR_CLASSIFICATION: Record<
+  number,
+  { kind: AppServerRpcErrorKind; retryable: boolean }
+> = {
+  [JSONRPC_ERROR_CODES.BUSY]: { kind: 'BUSY', retryable: true },
+  [JSONRPC_ERROR_CODES.FORBIDDEN]: { kind: 'FORBIDDEN', retryable: false },
+  [JSONRPC_ERROR_CODES.NOT_INITIALIZED]: { kind: 'NOT_INITIALIZED', retryable: false },
+  [JSONRPC_ERROR_CODES.CONFLICT]: { kind: 'CONFLICT', retryable: false },
+  [JSONRPC_ERROR_CODES.UNAVAILABLE]: { kind: 'UNAVAILABLE', retryable: true },
+  [JSONRPC_ERROR_CODES.UNAUTHORIZED]: { kind: 'UNAUTHORIZED', retryable: false },
+  [JSONRPC_ERROR_CODES.METHOD_NOT_FOUND]: { kind: 'METHOD_NOT_FOUND', retryable: false },
+  [JSONRPC_ERROR_CODES.INVALID_PARAMS]: { kind: 'INVALID_PARAMS', retryable: false },
+  [JSONRPC_ERROR_CODES.INVALID_REQUEST]: { kind: 'INVALID_REQUEST', retryable: false },
+  [JSONRPC_ERROR_CODES.PARSE_ERROR]: { kind: 'PARSE_ERROR', retryable: false },
+  [JSONRPC_ERROR_CODES.INTERNAL_ERROR]: { kind: 'INTERNAL_ERROR', retryable: false },
+};
 
 /** Map a JSON-RPC 2.0 error code (and optional `data.code`) to a typed Lody error category. */
 export function classifyAppServerRpcError(
@@ -362,6 +364,42 @@ export async function connectPipeSocket(args: {
   throw new AppServerTransportError('CONNECT_FAILED', 'Failed to connect to app-server endpoint');
 }
 
+/**
+ * Probe whether a local UDS or Windows Named Pipe endpoint is actively accepting
+ * connections, closing the probe socket immediately upon connect.
+ */
+export async function isAppServerEndpointReachable(
+  ipcPath: string,
+  options: {
+    kind?: 'unix' | 'pipe';
+    timeoutMs?: number;
+    pipeBusyMaxRetries?: number;
+    pipeBusyInitialDelayMs?: number;
+    createSocket?: (ipcPath: string) => PipeSocketLike;
+  } = {}
+): Promise<boolean> {
+  if (!ipcPath.trim()) {
+    return false;
+  }
+  try {
+    const socket = await connectPipeSocket({
+      ipcPath,
+      kind: options.kind,
+      connectTimeoutMs: options.timeoutMs ?? 1_500,
+      pipeBusyMaxRetries: options.pipeBusyMaxRetries ?? 2,
+      pipeBusyInitialDelayMs: options.pipeBusyInitialDelayMs ?? 25,
+      createSocket: options.createSocket,
+    });
+    // `connectSocketOnce` removes its error listener on connect; guard against
+    // concurrent peer resets during immediate teardown.
+    socket.on('error', () => {});
+    socket.destroy();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface AppServerPipeConnectionOptions {
   readonly ipcPath: string;
   readonly endpoint?: string;
@@ -477,7 +515,9 @@ function runInitializeHandshake(args: {
           error instanceof Error ? error.message : String(error),
           secrets
         );
-        fail(new AppServerTransportError('PROTOCOL_ERROR', msg, { cause: error, retryable: false }));
+        fail(
+          new AppServerTransportError('PROTOCOL_ERROR', msg, { cause: error, retryable: false })
+        );
         return;
       }
 
