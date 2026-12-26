@@ -451,6 +451,19 @@ describe('e2ee-ledger-overview', () => {
       };
       const merged = mergeAuditedLedgerHistory(sparse, full);
       expect(merged.records.map((r) => r.index)).toEqual(full.records.map((r) => r.index));
+      // Audited records take precedence over stale/misplaced local middle records.
+      const corruptedMiddle = {
+        ...sparse,
+        records: [
+          full.records[0]!,
+          { ...full.records[1]!, index: full.records.length - 2 },
+          full.records[full.records.length - 1]!,
+        ],
+      };
+      const repaired = mergeAuditedLedgerHistory(corruptedMiddle, full);
+      expect(repaired.records[full.records.length - 2]!.hash).toBe(
+        full.records[full.records.length - 2]!.hash
+      );
       // Unchanged when audited history is null or already complete.
       expect(mergeAuditedLedgerHistory(sparse, null)).toBe(sparse);
       expect(mergeAuditedLedgerHistory(full, full)).toBe(full);

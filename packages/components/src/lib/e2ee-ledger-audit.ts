@@ -81,13 +81,20 @@ export function mergeAuditedLedgerHistory(
         })();
   if (!confirmed) return current;
   const byIndex = new Map<number, ReadableLedgerRecord>();
-  for (const record of audited.records) {
-    if (record.index < audited.view.length) byIndex.set(record.index, record);
-  }
   for (const record of current.records) {
     byIndex.set(record.index, record);
   }
-  if (byIndex.size === current.records.length) return current;
+  let changed = false;
+  for (const record of audited.records) {
+    if (record.index < audited.view.length) {
+      const existing = byIndex.get(record.index);
+      if (!existing || existing.hash !== record.hash || existing.rawHex !== record.rawHex) {
+        byIndex.set(record.index, record);
+        changed = true;
+      }
+    }
+  }
+  if (!changed) return current;
   const records = [...byIndex.values()].sort((a, b) => a.index - b.index);
   return { ...current, records };
 }
