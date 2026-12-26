@@ -2692,7 +2692,6 @@ impl DaemonRuntime {
         crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
         self.remote_retry_state.bump_reconnect_epoch();
         self.wake_mounts_after_cloud_attach();
-        self.enable_attachment_backfill_for_mounted_workspaces();
         if let Ok(active) = self.deps.inbox.list_active_operations()
             && !active.is_empty()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
@@ -2727,6 +2726,18 @@ impl DaemonRuntime {
             crate::cloud_mounts::sync_cloud_workspace_mount_state(self, workspace_id);
             if matches!(room, DataPlaneRoom::Meta) {
                 crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
+                // A catalog notification may precede unlock. The runner restores the
+                // machine document on Meta events, so recheck the mount after reconciliation.
+                if self
+                    .workspaces
+                    .read()
+                    .get(workspace_id)
+                    .is_some_and(|mount| {
+                        matches!(mount.security_mode(), WorkspaceSecurityMode::Unknown)
+                    })
+                {
+                    return;
+                }
             }
         }
         if let DataPlaneRoom::RoostStream { session_id } = room {
