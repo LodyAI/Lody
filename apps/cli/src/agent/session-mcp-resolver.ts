@@ -16,6 +16,17 @@ import {
 import { formatErrorMessage } from '@/utils/format-error';
 import { needsOwnerApproval, stdioApprovalItem } from '@/lib/execution-approval';
 import { WorkspaceSyncUnavailableError } from '@/lib/command-runtime';
+import { McpAuthenticationError } from '@/mcp/authentication/service';
+
+const LOCAL_AUTH_UNAVAILABLE_REASON =
+  'Local MCP authentication is unavailable. Configure it on this machine in Settings → MCP.';
+const LOCAL_AUTH_ACCOUNT_MISMATCH_REASON =
+  "Local MCP authentication is bound to the machine owner's account and cannot be used by other accounts on this machine.";
+
+const localAuthFailureReason = (error: unknown): string =>
+  error instanceof McpAuthenticationError && error.accountMismatch
+    ? LOCAL_AUTH_ACCOUNT_MISMATCH_REASON
+    : LOCAL_AUTH_UNAVAILABLE_REASON;
 
 /**
  * Applies the agent's advertised capabilities to an already-loaded catalog.
@@ -227,7 +238,7 @@ export const loadSessionMcpCatalog = async (
     });
     if (!input.prepare) return withWarnings;
     const prepared = new Map<string, ResolvedMcpServer>();
-    const failed = new Set<string>();
+    const failed = new Map<string, string>();
     for (const id of ids) {
       const entry = catalog[id];
       const resolved = resolveSessionMcpServers({
@@ -239,8 +250,8 @@ export const loadSessionMcpCatalog = async (
       if (!entry || !resolved) continue;
       try {
         prepared.set(id, await input.prepare(entry, resolved));
-      } catch {
-        failed.add(id);
+      } catch (error) {
+        failed.set(id, localAuthFailureReason(error));
       }
     }
     return (agentCapabilities) => {
@@ -254,14 +265,14 @@ export const loadSessionMcpCatalog = async (
         });
         result.problems.push(...selected.problems);
         const connection = prepared.get(id);
+        const failureReason = failed.get(id);
         if (selected.servers.length && connection) result.servers.push(connection);
-        else if (selected.servers.length && failed.has(id))
+        else if (selected.servers.length && failureReason)
           result.problems.push({
             kind: 'invalid_connection',
             mcpServerId: id,
             name: catalog[id]?.name ?? id,
-            reason:
-              'Local MCP authentication is unavailable. Configure it on this machine in Settings → MCP.',
+            reason: failureReason,
           });
       }
       return { ...result, ...(warnings ? { warnings } : {}), mount };

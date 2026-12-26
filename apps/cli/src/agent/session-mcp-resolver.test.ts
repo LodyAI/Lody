@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { Effect } from 'effect';
 
 import type {
   McpServerId,
@@ -15,6 +16,8 @@ import {
   sessionMcpAuthRevisionsChanged,
 } from './session-mcp-resolver';
 import { WorkspaceSyncUnavailableError } from '@/lib/command-runtime';
+import { McpAuthenticationLegacy } from '@/mcp/authentication/legacy';
+import { makeMcpAuthenticationIO } from '@/mcp/authentication/io';
 
 const workspaceId = 'workspace-1' as WorkspaceId;
 const sessionId = 'session-1' as SessionId;
@@ -274,5 +277,149 @@ describe('session MCP configuration fingerprint', () => {
     ).toBeUndefined();
     expect(await read([stdio], { selectedIds: [selectedId] })).toEqual(expect.any(String));
     expect((await mountOf([stdio], []))?.fingerprint).toBe(EMPTY_MCP_CONFIG_FINGERPRINT);
+  });
+});
+
+describe('local MCP authentication warnings', () => {
+  const localHttpId = 'local-http' as McpServerId;
+  const localStdioId = 'local-stdio' as McpServerId;
+  const localHttp: WorkspaceMcpServerMeta = {
+    id: localHttpId,
+    name: 'Private HTTP MCP',
+    transport: 'http',
+    connection: { transport: 'http', url: 'https://mcp.example/private', authentication: 'local' },
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const localStdio: WorkspaceMcpServerMeta = {
+    id: localStdioId,
+    name: 'Private Stdio MCP',
+    transport: 'stdio',
+    connection: {
+      transport: 'stdio',
+      command: 'mcp-bin',
+      args: ['--local'],
+      authentication: 'local',
+    },
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  const createFixture = () => {
+    const records = new Map<string, string>();
+    const authentication = new McpAuthenticationLegacy({
+      machineId: 'machine-1',
+      workspaceId,
+      userId: 'owner-user',
+      store: {
+        read: (key) => Effect.sync(() => records.get(key)),
+        write: (key, value) => Effect.sync(() => void records.set(key, value)),
+        remove: (key) => Effect.sync(() => void records.delete(key)),
+      },
+      io: {
+        ...makeMcpAuthenticationIO(),
+        relay: async () => ({
+          url: 'http://127.0.0.1:12347/mcp',
+          capability: 'synthetic-capability',
+          close: async () => {},
+        }),
+      },
+    });
+    const repo = {
+      openFlockDoc: async () => ({
+        flock: flockWithRows([
+          { key: ['mcpServer', localHttpId], value: localHttp },
+          { key: ['mcpServer', localStdioId], value: localStdio },
+        ]),
+      }),
+    };
+    const resolveFor = async (owner: string, requesterUserId: string) => {
+      const select = await loadSessionMcpCatalog({
+        repo,
+        workspaceId,
+        sessionId,
+        selectedIds: [localHttpId, localStdioId],
+        logger: { debug: () => {} },
+        env: {},
+        prepare: (entry, resolved) =>
+          authentication.prepare(entry, resolved, owner, requesterUserId),
+      });
+      return select({ http: true });
+    };
+    const configure = (
+      server: WorkspaceMcpServerMeta,
+      auth: { mode: 'manual'; bearerToken?: string; env?: Record<string, string> }
+    ) =>
+      authentication.request({
+        machineId: 'machine-1',
+        workspaceId,
+        method: 'mcp/authentication',
+        params: {
+          server,
+          requesterUserId: 'owner-user',
+          action: 'configure',
+          authentication: auth,
+        },
+      } as Parameters<McpAuthenticationLegacy['request']>[0]);
+    return { authentication, resolveFor, configure };
+  };
+
+  it('keeps the Settings → MCP warning when the machine owner has not configured local auth', async () => {
+    const { authentication, resolveFor } = createFixture();
+    try {
+      const resolved = await resolveFor('owner-session', 'owner-user');
+      expect(resolved.servers).toEqual([]);
+      expect(resolved.problems).toEqual([
+        {
+          kind: 'invalid_connection',
+          mcpServerId: localHttpId,
+          name: localHttp.name,
+          reason:
+            'Local MCP authentication is unavailable. Configure it on this machine in Settings → MCP.',
+        },
+        {
+          kind: 'invalid_connection',
+          mcpServerId: localStdioId,
+          name: localStdio.name,
+          reason:
+            'Local MCP authentication is unavailable. Configure it on this machine in Settings → MCP.',
+        },
+      ]);
+    } finally {
+      await authentication.close();
+    }
+  });
+
+  it('explains account-ownership isolation when a collaborator triggers local-auth MCP servers on a shared machine', async () => {
+    const { authentication, resolveFor, configure } = createFixture();
+    try {
+      await configure(localHttp, { mode: 'manual', bearerToken: 'owner-only-token' });
+      await configure(localStdio, { mode: 'manual', env: { API_TOKEN: 'owner-only-env' } });
+
+      const ownerResolved = await resolveFor('owner-session', 'owner-user');
+      expect(ownerResolved.problems).toEqual([]);
+      expect(ownerResolved.servers).toHaveLength(2);
+
+      const collaboratorResolved = await resolveFor('collaborator-session', 'collaborator-user');
+      expect(collaboratorResolved.servers).toEqual([]);
+      expect(collaboratorResolved.problems).toEqual([
+        {
+          kind: 'invalid_connection',
+          mcpServerId: localHttpId,
+          name: localHttp.name,
+          reason:
+            "Local MCP authentication is bound to the machine owner's account and cannot be used by other accounts on this machine.",
+        },
+        {
+          kind: 'invalid_connection',
+          mcpServerId: localStdioId,
+          name: localStdio.name,
+          reason:
+            "Local MCP authentication is bound to the machine owner's account and cannot be used by other accounts on this machine.",
+        },
+      ]);
+    } finally {
+      await authentication.close();
+    }
   });
 });

@@ -438,22 +438,32 @@ describe('local MCP authentication', () => {
   it('isolates destinations and principals, and revokes session connections on sign-out', async () => {
     const f = fixture();
     try {
-      await f.run((service) =>
-        service.configure(entry, { mode: 'manual', bearerToken: 'private-token' })
-      );
       const resolved = {
         type: 'http' as const,
         name: entry.name,
         url: 'https://resource.example/mcp',
         headers: [],
       };
+      const ownerFailure = await f
+        .run((service) => service.prepare(entry, resolved, 'unconfigured-owner-session', 'owner'))
+        .catch((error: unknown) => error);
+      expect(ownerFailure).toBeInstanceOf(McpAuthenticationError);
+      expect(ownerFailure).toMatchObject({ reason: 'oauth_required' });
+      expect((ownerFailure as McpAuthenticationError).accountMismatch).toBeUndefined();
+      await f.run((service) =>
+        service.configure(entry, { mode: 'manual', bearerToken: 'private-token' })
+      );
       const connection = await f.run((service) =>
         service.prepare(entry, resolved, 'session-instance', 'owner')
       );
       expect(JSON.stringify(connection)).not.toContain('private-token');
       await expect(
         f.run((service) => service.prepare(entry, resolved, 'foreign-session', 'another-user'))
-      ).rejects.toThrow('oauth_required');
+      ).rejects.toMatchObject({
+        reason: 'oauth_required',
+        accountMismatch: true,
+        message: expect.stringContaining('oauth_required'),
+      });
       const changed = {
         ...entry,
         connection: {
