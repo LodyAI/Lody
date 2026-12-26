@@ -543,6 +543,7 @@ impl LoroE2eeRuntimeEngine {
         &self,
         workspace_id: &WorkspaceId,
         payload: &Value,
+        receive_staged: bool,
     ) -> PortResult<Value> {
         let maybe_gid = self.group_id_from_pin_or_payload(workspace_id, payload)?;
         let rt = self
@@ -573,6 +574,11 @@ impl LoroE2eeRuntimeEngine {
                 {
                     self.finish_workspace_unlock(workspace_id).await?;
                 }
+                // Mobile activation syncs only the ledger before opening content.
+                // Explicit refresh runs the full envelope round separately.
+                if receive_staged {
+                    drop(self.receive_missing_epoch(workspace_id, &rt, &snap).await?);
+                }
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
                     "workspaceId": workspace_id.0,
@@ -596,7 +602,15 @@ impl LoroE2eeRuntimeEngine {
         if let Some(state) = self.legacy_cutover_reply(workspace_id, &rt).await? {
             return Ok(state);
         }
-        match rt.sync_envelopes().await {
+        let staged = match rt.inspect_verified_ledger().await {
+            Ok(snap) => self.receive_missing_epoch(workspace_id, &rt, &snap).await?,
+            Err(_) => None,
+        };
+        let result = match staged {
+            Some(report) => Ok(report),
+            None => rt.sync_envelopes().await,
+        };
+        match result {
             Ok(report) => {
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
