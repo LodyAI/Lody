@@ -8,6 +8,7 @@ import type { WorkspaceId } from '@lody/shared';
 import { userAtom, currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { postHogPrivacy, setTelemetryRouteTarget } from '@/lib/posthog-privacy';
+import { setElectronIpcBridgeOverride } from '@/lib/electron-ipc-client';
 import { act, createElement, useEffect, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -333,6 +334,42 @@ describe('CloudPlatformProvider', () => {
       expect(observed).toHaveLength(2);
     } finally {
       fixture.cloudClient.watchQuery = originalWatch;
+    }
+  });
+
+  it('keeps owner removal semantics paired with the active Electron bridge across switches', async () => {
+    fixture.electron = true;
+    fixture.usePreload = true;
+    window.ipc = ipcBridge;
+    refetch('Encrypted');
+    const tsMembers = new Set(['workspace-a/guest']);
+    const rustMembers = new Set(tsMembers);
+    const bridgeFor =
+      (members: Set<string>) =>
+      async (channel: string, ...args: unknown[]) => {
+        if (channel === 'e2ee.removeMember') members.delete(args.join('/'));
+      };
+    fixture.invoke = bridgeFor(tsMembers);
+    const runtime = () => seen.at(-1)!.e2eeWorkspaces!.runtime!;
+    try {
+      await render();
+      expect(runtime().ownerRemovalRotatesKey).toBeFalsy();
+      setElectronIpcBridgeOverride({
+        ownerRemovalRotatesKey: true,
+        invoke: bridgeFor(rustMembers),
+      });
+      await render();
+      expect(runtime().ownerRemovalRotatesKey).toBe(true);
+      await runtime().removeMember!('workspace-a', 'guest');
+      expect(rustMembers.size).toBe(0);
+      expect(tsMembers.size).toBe(1);
+      setElectronIpcBridgeOverride(null);
+      await render();
+      expect(runtime().ownerRemovalRotatesKey).toBeFalsy();
+      await runtime().removeMember!('workspace-a', 'guest');
+      expect(tsMembers.size).toBe(0);
+    } finally {
+      setElectronIpcBridgeOverride(null);
     }
   });
 

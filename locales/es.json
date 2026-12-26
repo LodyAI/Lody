@@ -387,6 +387,7 @@
   "e2ee.members.removeEffectDevices": "Todos los dispositivos de {{name}} pierden el acceso de inmediato.",
   "e2ee.members.removeEffectFuture": "{{name}} no podrá ver nada nuevo a partir de ahora.",
   "e2ee.members.removeEffectHistory": "El historial que ya se haya descargado en los dispositivos de {{name}} no se puede retirar.",
+  "e2ee.members.removeEffectRotate": "La clave del espacio de trabajo se reemplazará automáticamente al eliminar a este miembro.",
   "e2ee.members.rotateWithRemoval": "Reemplazar también la clave del espacio de trabajo (recomendado)",
   "e2ee.members.rotateFailed": "Miembro eliminado, pero la clave del espacio de trabajo aún no se reemplazó. Reintenta cuando puedas.",
   "e2ee.members.rotateRetry": "Reintentar reemplazar la clave del espacio de trabajo",

@@ -674,6 +674,7 @@
   "e2ee.members.removeEffectDevices": "{{name}} 的所有裝置將立即失去存取權。",
   "e2ee.members.removeEffectFuture": "{{name}} 之後將無法看到任何新內容。",
   "e2ee.members.removeEffectHistory": "已下載至 {{name}} 裝置的歷史記錄無法收回。",
+  "e2ee.members.removeEffectRotate": "移除此成員時，工作區金鑰會自動更換。",
   "e2ee.members.rotateWithRemoval": "同時更換工作區金鑰（建議）",
   "e2ee.members.rotateFailed": "成員已移除，但工作區金鑰尚未更換，請稍後重試。",
   "e2ee.members.rotateRetry": "重試更換工作區金鑰",

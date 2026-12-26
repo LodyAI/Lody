@@ -387,6 +387,7 @@
   "e2ee.members.removeEffectDevices": "{{name}} 님의 모든 기기에서 액세스 권한이 즉시 상실됩니다.",
   "e2ee.members.removeEffectFuture": "{{name}} 님은 이후의 새 내용을 볼 수 없습니다.",
   "e2ee.members.removeEffectHistory": "{{name}} 님의 기기에 이미 다운로드된 기록은 회수할 수 없습니다.",
+  "e2ee.members.removeEffectRotate": "이 멤버를 제거하면 워크스페이스 키가 자동으로 교체됩니다.",
   "e2ee.members.rotateWithRemoval": "워크스페이스 키도 함께 교체(권장)",
   "e2ee.members.rotateFailed": "멤버가 제거되었지만 워크스페이스 키가 아직 교체되지 않았습니다. 준비되면 다시 시도하세요.",
   "e2ee.members.rotateRetry": "워크스페이스 키 교체 다시 시도",
