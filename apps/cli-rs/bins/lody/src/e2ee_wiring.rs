@@ -1288,6 +1288,42 @@ impl Drop for PairingGuard<'_> {
     }
 }
 
+fn build_uploaded_encrypted_attachment_block(
+    manifest: &lody_core::e2ee::encrypted_attachment::EncryptedAttachmentManifest,
+    sha256: &str,
+    size_bytes: u64,
+    uploaded_at: u64,
+) -> Value {
+    let file_id = manifest
+        .parts
+        .first()
+        .cloned()
+        .unwrap_or_else(|| manifest.resource_id.clone());
+    match manifest.kind {
+        lody_core::e2ee::encrypted_attachment::EncryptedAttachmentKind::Image => json!({
+            "type": "image",
+            "imageId": file_id,
+            "fileName": manifest.file_name,
+            "mimeType": manifest.mime_type,
+            "sizeBytes": size_bytes,
+            "transport": "r2",
+            "encryption": manifest,
+        }),
+        lody_core::e2ee::encrypted_attachment::EncryptedAttachmentKind::File => json!({
+            "type": "file",
+            "fileId": file_id,
+            "fileName": manifest.file_name,
+            "mimeType": manifest.mime_type,
+            "sizeBytes": size_bytes,
+            "sha256": sha256,
+            "textPreview": false,
+            "transport": "r2",
+            "uploadedAt": uploaded_at,
+            "encryption": manifest,
+        }),
+    }
+}
+
 impl ControllerLocalControlAdapter {
     pub fn new(
         controller: Arc<E2eeMachineLifecycleController>,
@@ -1447,36 +1483,13 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
                     &mime_owned,
                 )
                 .await?;
-            let file_id = manifest
-                .parts
-                .first()
-                .cloned()
-                .unwrap_or_else(|| manifest.resource_id.clone());
             let uploaded_at = clock.now_epoch_ms().as_u64();
-            if att_kind == lody_core::e2ee::encrypted_attachment::EncryptedAttachmentKind::Image {
-                Ok(json!({
-                    "type": "image",
-                    "imageId": file_id,
-                    "fileName": manifest.file_name,
-                    "mimeType": manifest.mime_type,
-                    "sizeBytes": size_bytes,
-                    "transport": "r2",
-                    "encryption": manifest,
-                }))
-            } else {
-                Ok(json!({
-                    "type": "file",
-                    "fileId": file_id,
-                    "fileName": manifest.file_name,
-                    "mimeType": manifest.mime_type,
-                    "sizeBytes": size_bytes,
-                    "sha256": sha256,
-                    "textPreview": false,
-                    "transport": "r2",
-                    "uploadedAt": uploaded_at,
-                    "encryption": manifest,
-                }))
-            }
+            Ok(build_uploaded_encrypted_attachment_block(
+                &manifest,
+                &sha256,
+                size_bytes,
+                uploaded_at,
+            ))
         })
     }
 
@@ -2602,5 +2615,110 @@ mod tests {
         let reaped_current = reap_exited_worker_if_current(&mut workers, "ws_b", 2).await;
         assert!(reaped_current);
         assert!(!workers.contains_key("ws_b"));
+    }
+
+    #[test]
+    fn uploaded_encrypted_attachment_blocks_survive_intent_normalization() {
+        use lody_core::e2ee::encrypted_attachment::{
+            EncryptedAttachmentKind, EncryptedAttachmentManifest,
+        };
+
+        let img_manifest = EncryptedAttachmentManifest {
+            v: 1,
+            key_hex: "11".repeat(32),
+            resource_id: "aa".repeat(16),
+            kind: EncryptedAttachmentKind::Image,
+            size_bytes: 68,
+            file_name: "shot.png".to_string(),
+            mime_type: "image/png".to_string(),
+            parts: vec!["img-part-1".to_string()],
+        };
+        let file_manifest = EncryptedAttachmentManifest {
+            v: 1,
+            key_hex: "22".repeat(32),
+            resource_id: "bb".repeat(16),
+            kind: EncryptedAttachmentKind::File,
+            size_bytes: 128,
+            file_name: "notes.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            parts: vec!["file-part-1".to_string()],
+        };
+        let sha256 = "cc".repeat(32);
+        let uploaded_at = 1_700_000_000_000u64;
+
+        let image_block = build_uploaded_encrypted_attachment_block(
+            &img_manifest,
+            &sha256,
+            img_manifest.size_bytes,
+            uploaded_at,
+        );
+        let file_block = build_uploaded_encrypted_attachment_block(
+            &file_manifest,
+            &sha256,
+            file_manifest.size_bytes,
+            uploaded_at,
+        );
+
+        let expected_img_enc = serde_json::to_value(&img_manifest).expect("img manifest json");
+        let expected_file_enc = serde_json::to_value(&file_manifest).expect("file manifest json");
+
+        let input_config = json!({
+            "prompt": "check attachments",
+            "cliType": "custom",
+            "agentType": "scripted-acp",
+            "inputBlocks": [image_block.clone(), file_block.clone()],
+        });
+        let normalized =
+            lody_core::turn_execution_input_value(&input_config).expect("normalize valid blocks");
+        let blocks = normalized["inputBlocks"]
+            .as_array()
+            .expect("inputBlocks array");
+        assert_eq!(blocks.len(), 2, "normalized={normalized}");
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["imageId"], "img-part-1");
+        assert_eq!(blocks[0]["transport"], "r2");
+        assert_eq!(blocks[0]["encryption"], expected_img_enc);
+        assert_eq!(blocks[1]["type"], "file");
+        assert_eq!(blocks[1]["fileId"], "file-part-1");
+        assert_eq!(blocks[1]["transport"], "r2");
+        assert_eq!(blocks[1]["encryption"], expected_file_enc);
+        let _content =
+            lody_core::turn_execution_content(&input_config, None, None).expect("execution digest");
+
+        let fallback = json!([{ "type": "text", "text": "check attachments" }]);
+        let mut img_legacy_transport = image_block.clone();
+        img_legacy_transport["transport"] = json!("e2ee");
+        let mut file_legacy_transport = file_block.clone();
+        file_legacy_transport["transport"] = json!("e2ee");
+        let mut img_with_file_id = image_block.clone();
+        img_with_file_id["fileId"] = json!("img-part-1");
+        let mut img_with_sha256 = image_block.clone();
+        img_with_sha256["sha256"] = json!(sha256);
+        let mut img_with_text_preview = image_block.clone();
+        img_with_text_preview["textPreview"] = json!(false);
+        let mut img_with_uploaded_at = image_block;
+        img_with_uploaded_at["uploadedAt"] = json!(uploaded_at);
+
+        for (label, bad_block) in [
+            ("image transport=e2ee", img_legacy_transport),
+            ("file transport=e2ee", file_legacy_transport),
+            ("image with fileId", img_with_file_id),
+            ("image with sha256", img_with_sha256),
+            ("image with textPreview", img_with_text_preview),
+            ("image with uploadedAt", img_with_uploaded_at),
+        ] {
+            let bad_input = json!({
+                "prompt": "check attachments",
+                "cliType": "custom",
+                "agentType": "scripted-acp",
+                "inputBlocks": [bad_block],
+            });
+            let bad_normalized = lody_core::turn_execution_input_value(&bad_input)
+                .unwrap_or_else(|e| panic!("{label}: unexpected error: {e}"));
+            assert_eq!(
+                bad_normalized["inputBlocks"], fallback,
+                "{label} must fail parse_session_input_blocks and fall back to text-only"
+            );
+        }
     }
 }

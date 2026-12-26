@@ -317,24 +317,42 @@ impl ApplicationService for MockUploadService {
         } else {
             "e2ee-file"
         });
-        Ok(json!({
-            "type": if kind == "image" { "image" } else { "file" },
-            "fileId": id,
-            "fileName": file_name,
-            "mimeType": mime_type,
-            "sizeBytes": bytes.len() as u64,
-            "sha256": sha256,
-            "textPreview": false,
-            "transport": "r2",
-            "uploadedAt": 1_700_000_000_000u64,
-            "encryption": {
-                "algorithm": "aes-256-gcm",
-                "chunkSizeBytes": 4 * 1024 * 1024,
-                "resourceId": format!("res-{id}"),
-                "workspaceId": workspace_id,
-                "parts": [id],
-            },
-        }))
+        if kind == "image" {
+            Ok(json!({
+                "type": "image",
+                "imageId": id,
+                "fileName": file_name,
+                "mimeType": mime_type,
+                "sizeBytes": bytes.len() as u64,
+                "transport": "r2",
+                "encryption": {
+                    "algorithm": "aes-256-gcm",
+                    "chunkSizeBytes": 4 * 1024 * 1024,
+                    "resourceId": format!("res-{id}"),
+                    "workspaceId": workspace_id,
+                    "parts": [id],
+                },
+            }))
+        } else {
+            Ok(json!({
+                "type": "file",
+                "fileId": id,
+                "fileName": file_name,
+                "mimeType": mime_type,
+                "sizeBytes": bytes.len() as u64,
+                "sha256": sha256,
+                "textPreview": false,
+                "transport": "r2",
+                "uploadedAt": 1_700_000_000_000u64,
+                "encryption": {
+                    "algorithm": "aes-256-gcm",
+                    "chunkSizeBytes": 4 * 1024 * 1024,
+                    "resourceId": format!("res-{id}"),
+                    "workspaceId": workspace_id,
+                    "parts": [id],
+                },
+            }))
+        }
     }
 
     fn cloud_attachment_upload(&self) -> Option<&dyn CloudAttachmentUploadPort> {
@@ -863,6 +881,8 @@ async fn session_control_ipc_supports_image_file_upload_and_attachment_only_stee
     let e2ee_img_resp = &e2ee_img_raw["responses"][0];
     assert_eq!(e2ee_img_resp["success"], true);
     assert_eq!(e2ee_img_resp["images"][0]["transport"], "r2");
+    assert!(e2ee_img_resp["images"][0]["imageId"].is_string());
+    assert!(e2ee_img_resp["images"][0].get("uploadedAt").is_none());
     assert!(e2ee_img_resp["images"][0]["encryption"].is_object());
     assert!(matches!(
         state.lock().calls.as_slice(),

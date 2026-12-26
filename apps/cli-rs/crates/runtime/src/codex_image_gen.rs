@@ -318,9 +318,6 @@ fn write_temp_image_file(bytes: &[u8], mime: &str) -> PortResult<(tempfile::Temp
 
 fn normalize_encrypted_image_record(mut record: Value) -> Value {
     if let Some(obj) = record.as_object_mut() {
-        if obj.get("transport").and_then(Value::as_str) == Some("e2ee") {
-            obj.insert("transport".to_string(), json!("r2"));
-        }
         if !obj.contains_key("imageId")
             && let Some(fid) = obj.get("fileId").cloned()
         {
@@ -330,7 +327,6 @@ fn normalize_encrypted_image_record(mut record: Value) -> Value {
         obj.remove("type");
         obj.remove("textPreview");
         obj.remove("sha256");
-        obj.remove("uploadedAt");
         obj.remove("downloadUrl");
     }
     record
