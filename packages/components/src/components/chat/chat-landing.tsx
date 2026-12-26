@@ -1791,7 +1791,6 @@ function WorkspaceChatLanding({
     (McpSendAttentionRequest & { ids: McpServerId[] }) | null
   >(null);
   const mcpSelection = useSessionMcpSelection(undefined, {
-    agent: selectedConfig,
     disabled: submitting,
     defaultsTarget:
       contextType === 'local' && activeLocalProjectId

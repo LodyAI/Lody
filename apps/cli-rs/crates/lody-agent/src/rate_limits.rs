@@ -1,5 +1,4 @@
-//! Isolated provider quota (`_lody/rate_limits/get`, built-in Antigravity CLI,
-//! and registry `antigravity-acp` `/usage` scratch session) queries.
+//! Isolated provider quota (`_lody/rate_limits/get` and built-in Antigravity CLI) queries.
 
 use crate::NoopAcpEventSink;
 use crate::extensions::lody_extension_methods;
@@ -12,7 +11,7 @@ use crate::session::process::{ProcessSupervisor, graceful_shutdown_standalone_ch
 use crate::session::reader::{ReaderCallbacks, spawn_stdout_reader};
 use crate::session::rpc::RpcChannel;
 use lody_ports::{AcpBinaryProgress, AcpFailure, AgentConfigRecord, ManagedArtifactSource};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -22,7 +21,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const RATE_LIMITS_QUERY_TIMEOUT: Duration = Duration::from_secs(20);
-const ANTIGRAVITY_DELETE_SESSION_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_QUOTA_STDOUT_BYTES: usize = 65_536;
 const FIVE_HOURS_SECONDS: u64 = 18_000;
 const SEVEN_DAYS_SECONDS: u64 = 604_800;
@@ -31,12 +29,8 @@ pub(crate) fn is_antigravity_builtin(config: &AgentConfigRecord) -> bool {
     config.cli_type == "builtin" && config.agent_type == "antigravity"
 }
 
-pub(crate) fn is_antigravity_registry(config: &AgentConfigRecord) -> bool {
-    config.cli_type == "registry" && config.agent_type == "antigravity-acp"
-}
-
 pub(crate) fn is_antigravity_quota_agent(config: &AgentConfigRecord) -> bool {
-    is_antigravity_builtin(config) || is_antigravity_registry(config)
+    is_antigravity_builtin(config)
 }
 
 /// Extracts a validated list of JSON objects from a `rateLimits` snapshot payload.
@@ -90,10 +84,6 @@ pub(crate) fn query_acp_rate_limits(
 
     if is_antigravity_builtin(config) {
         return query_antigravity_cli_quota(&launch.command, &launch.env);
-    }
-
-    if is_antigravity_registry(config) {
-        return query_antigravity_registry_quota(version_cache, &launch);
     }
 
     query_standard_acp_rate_limits(version_cache, &launch)
@@ -157,196 +147,6 @@ fn query_standard_acp_rate_limits(
 
     let result = reply?;
     Ok(extract_rate_limits_array(&result))
-}
-
-#[derive(Default)]
-struct RegistryQuotaState {
-    session_id: Option<String>,
-    advertised_session_id: Option<String>,
-    advertised_names: Vec<String>,
-    commands_ready: bool,
-    reading: bool,
-    text: String,
-    oversized: bool,
-    closed: bool,
-}
-
-fn query_antigravity_registry_quota(
-    version_cache: &ProtocolVersionCache,
-    launch: &launch::ResolvedLaunch,
-) -> Result<Vec<Value>, AcpFailure> {
-    let workdir = tempfile::tempdir().map_err(|e| AcpFailure::TransportIo {
-        operation: "create_quota_workdir".to_string(),
-        detail: e.to_string(),
-    })?;
-    let (supervisor, stdout) = ProcessSupervisor::spawn(
-        &launch.command,
-        &launch.args,
-        Some(workdir.path()),
-        &launch.env,
-        &launch.agent_identity_key,
-    )?;
-    let conn_state = Arc::new(Mutex::new(ConnState::new(&launch.agent_identity_key)));
-    let rpc = RpcChannel::new(supervisor, conn_state, Arc::new(NoopAcpEventSink));
-
-    let tracker = Arc::new((Mutex::new(RegistryQuotaState::default()), Condvar::new()));
-    let tracker_cb = Arc::clone(&tracker);
-    let on_update: crate::session::reader::HistoryUpdateHandler = Arc::new(move |params: Value| {
-        let update_sid = params.get("sessionId").and_then(Value::as_str);
-        let Some(update) = params.get("update") else {
-            return;
-        };
-        let (lock, cv) = &*tracker_cb;
-        let mut st = lock.lock();
-        if let (Some(expected), Some(actual)) = (st.session_id.as_deref(), update_sid)
-            && expected != actual
-        {
-            return;
-        }
-        match update.get("sessionUpdate").and_then(Value::as_str) {
-            Some("available_commands_update") => {
-                let names = update
-                    .get("availableCommands")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|c| c.get("name").and_then(Value::as_str))
-                            .map(ToOwned::to_owned)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                st.advertised_session_id = update_sid.map(ToOwned::to_owned);
-                st.advertised_names = names;
-                if st.session_id.is_some()
-                    && st.advertised_session_id.as_deref() == st.session_id.as_deref()
-                {
-                    st.commands_ready = true;
-                    cv.notify_all();
-                }
-            }
-            Some("agent_message_chunk") if st.reading => {
-                if update.pointer("/content/type").and_then(Value::as_str) == Some("text")
-                    && let Some(chunk) = update.pointer("/content/text").and_then(Value::as_str)
-                {
-                    if st.text.len().saturating_add(chunk.len()) > MAX_QUOTA_STDOUT_BYTES {
-                        st.oversized = true;
-                    } else if !st.oversized {
-                        st.text.push_str(chunk);
-                    }
-                }
-            }
-            _ => {}
-        }
-    });
-
-    let reader_handle = spawn_stdout_reader(
-        stdout,
-        Arc::clone(&rpc),
-        ReaderCallbacks {
-            on_history_update: Some(on_update),
-            ..ReaderCallbacks::default()
-        },
-    );
-    let tracker_exit = Arc::clone(&tracker);
-    drop(std::thread::spawn(move || {
-        drop(reader_handle.join());
-        let (lock, cv) = &*tracker_exit;
-        lock.lock().closed = true;
-        cv.notify_all();
-    }));
-
-    if let Err(err) = negotiate(
-        &rpc,
-        &NegotiateOptions {
-            include_auth_elicitation: false,
-            terminal_enabled: false,
-            session_hint: None,
-            timeout: launch.handshake_timeout.min(RATE_LIMITS_QUERY_TIMEOUT),
-        },
-        Some((
-            version_cache,
-            &launch.agent_identity_key,
-            Some(&launch.source_version),
-        )),
-    ) {
-        rpc.shutdown();
-        return Err(err);
-    }
-
-    let new_res = rpc.call_blocking(
-        "session/new",
-        json!({ "cwd": workdir.path().to_string_lossy(), "mcpServers": [] }),
-        RATE_LIMITS_QUERY_TIMEOUT,
-    );
-    let session_id = match new_res {
-        Ok(val) => match val
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(sid) => sid.to_string(),
-            None => {
-                rpc.shutdown();
-                return Ok(Vec::new());
-            }
-        },
-        Err(err) => {
-            rpc.shutdown();
-            return Err(err);
-        }
-    };
-
-    let outcome = (|| -> Result<Vec<Value>, AcpFailure> {
-        let (lock, cv) = &*tracker;
-        let has_usage = {
-            let mut st = lock.lock();
-            st.session_id = Some(session_id.clone());
-            if st.advertised_session_id.as_deref() == Some(session_id.as_str()) {
-                st.commands_ready = true;
-            }
-            while !st.commands_ready && !st.closed {
-                if cv.wait_for(&mut st, RATE_LIMITS_QUERY_TIMEOUT).timed_out() {
-                    break;
-                }
-            }
-            st.commands_ready && st.advertised_names.iter().any(|name| name == "usage")
-        };
-
-        // Never send `/usage` unless the agent explicitly announced the command.
-        if !has_usage {
-            return Ok(Vec::new());
-        }
-
-        lock.lock().reading = true;
-        let prompt_res = rpc.call_blocking(
-            "session/prompt",
-            json!({
-                "sessionId": session_id,
-                "prompt": [{ "type": "text", "text": "/usage" }],
-            }),
-            RATE_LIMITS_QUERY_TIMEOUT,
-        );
-        let (text, oversized) = {
-            let mut st = lock.lock();
-            st.reading = false;
-            (std::mem::take(&mut st.text), st.oversized)
-        };
-        let resp = prompt_res?;
-        if resp.get("stopReason").and_then(Value::as_str) != Some("end_turn") || oversized {
-            return Ok(Vec::new());
-        }
-        Ok(parse_antigravity_markdown_quota(&text).unwrap_or_default())
-    })();
-
-    // Best effort: the scratch session delete must never discard a successful reading.
-    let _deleted = rpc.call_blocking(
-        "session/delete",
-        json!({ "sessionId": session_id }),
-        ANTIGRAVITY_DELETE_SESSION_TIMEOUT,
-    );
-    rpc.shutdown();
-    outcome
 }
 
 fn query_antigravity_cli_quota(
@@ -468,82 +268,6 @@ pub(crate) fn parse_antigravity_cli_quota(raw: &Value) -> Option<Vec<Value>> {
     })])
 }
 
-/// Ports `parseQuota` from `apps/cli/src/agent/antigravity-quota.ts` for registry `antigravity-acp`.
-pub(crate) fn parse_antigravity_markdown_quota(text: &str) -> Option<Vec<Value>> {
-    let mut windows = Vec::new();
-    let mut group: Option<String> = None;
-    let mut in_quota = false;
-
-    for raw_line in text.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line == "### Quota Limits" {
-            in_quota = true;
-            continue;
-        }
-        if !in_quota {
-            continue;
-        }
-        if line.starts_with("### ") {
-            break;
-        }
-        if let Some(rest) = line.strip_prefix("- **").and_then(|s| s.strip_suffix("**"))
-            && !rest.is_empty()
-            && rest.len() <= 160
-        {
-            group = Some(rest.to_string());
-            continue;
-        }
-        let Some(ref group_name) = group else {
-            continue;
-        };
-        let trimmed = line.trim_start();
-        if trimmed.len() == line.len() {
-            continue;
-        }
-        let (duration, after_prefix) =
-            if let Some(r) = trimmed.strip_prefix("- **Weekly Limit Remaining:** ") {
-                (SEVEN_DAYS_SECONDS, r)
-            } else if let Some(r) = trimmed.strip_prefix("- **Five Hour Limit Remaining:** ") {
-                (FIVE_HOURS_SECONDS, r)
-            } else {
-                continue;
-            };
-        let Some((pct_str, tail)) = after_prefix.split_once("% remaining") else {
-            continue;
-        };
-        let pct: f64 = pct_str.parse().ok()?;
-        if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
-            return None;
-        }
-        let reset_secs = if tail.is_empty() {
-            None
-        } else if let Some(inner) = tail
-            .strip_prefix(" (resets ")
-            .and_then(|s| s.strip_suffix(')'))
-        {
-            // Only interpret explicit UTC timestamps; never interpret unzoned dates locally.
-            parse_utc_reset_epoch_seconds(inner)
-        } else {
-            continue;
-        };
-        windows.push(json!({
-            "label": group_name,
-            "usedPercent": 100.0 - pct,
-            "windowDurationSeconds": duration,
-            "resetsAtEpochSeconds": reset_secs.map(|s| json!(s)).unwrap_or(Value::Null),
-        }));
-    }
-
-    if windows.is_empty() {
-        return None;
-    }
-    Some(vec![json!({
-        "limitId": "antigravity-acp",
-        "scope": { "providerId": "antigravity" },
-        "windows": windows,
-    })])
-}
-
 /// Converts a proleptic Gregorian UTC date-time into Unix epoch seconds.
 fn civil_utc_to_epoch(
     year: i64,
@@ -615,56 +339,6 @@ fn parse_rfc3339_offset_epoch_seconds(ts: &str) -> Option<i64> {
     Some(utc - offset_secs)
 }
 
-/// Parses UTC reset strings reported by Antigravity `/usage` (must end with ` UTC`).
-fn parse_utc_reset_epoch_seconds(raw: &str) -> Option<i64> {
-    let body = raw.strip_suffix(" UTC")?.trim();
-    // Accept ISO-like `YYYY-MM-DD HH:MM(:SS)?` or `YYYY-MM-DDTHH:MM(:SS)?`.
-    if body.len() >= 16 && body.as_bytes()[4] == b'-' && body.as_bytes()[7] == b'-' {
-        let normalized = if body.len() == 16 {
-            format!("{body}:00Z")
-        } else {
-            format!("{body}Z")
-        };
-        let secs = parse_rfc3339_offset_epoch_seconds(&normalized)?;
-        return (secs > 0).then_some(secs);
-    }
-    // Accept English month formats like `Dec 23, 2026 15:30` or `Dec 23, 2026, 15:30:00`.
-    let cleaned = body.replace(',', " ");
-    let parts: Vec<&str> = cleaned.split_whitespace().collect();
-    if parts.len() == 4 {
-        let month = match parts[0].to_ascii_lowercase().as_str() {
-            "jan" | "january" => 1,
-            "feb" | "february" => 2,
-            "mar" | "march" => 3,
-            "apr" | "april" => 4,
-            "may" => 5,
-            "jun" | "june" => 6,
-            "jul" | "july" => 7,
-            "aug" | "august" => 8,
-            "sep" | "september" => 9,
-            "oct" | "october" => 10,
-            "nov" | "november" => 11,
-            "dec" | "december" => 12,
-            _ => return None,
-        };
-        let day: u32 = parts[1].parse().ok()?;
-        let year: i64 = parts[2].parse().ok()?;
-        let time_parts: Vec<&str> = parts[3].split(':').collect();
-        if time_parts.len() == 2 || time_parts.len() == 3 {
-            let hour: u32 = time_parts[0].parse().ok()?;
-            let min: u32 = time_parts[1].parse().ok()?;
-            let sec: u32 = if time_parts.len() == 3 {
-                time_parts[2].parse().ok()?
-            } else {
-                0
-            };
-            let secs = civil_utc_to_epoch(year, month, day, hour, min, sec)?;
-            return (secs > 0).then_some(secs);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,30 +388,6 @@ mod tests {
         assert!(
             parse_antigravity_cli_quota(&json!({ "windows": [{ "usedPercent": 10 }] })).is_none()
         );
-    }
-
-    #[test]
-    fn parse_antigravity_markdown_quota_parses_utc_and_ignores_unzoned_reset() {
-        let md = "\
-### Quota Limits
-- **Gemini Pro**
-  - **Five Hour Limit Remaining:** 60% remaining (resets 2026-12-23 15:00 UTC)
-  - **Weekly Limit Remaining:** 85.5% remaining (resets 2026-12-30 15:00)
-### Other
-- **Ignored**
-";
-        let parsed = parse_antigravity_markdown_quota(md).expect("parsed markdown quota");
-        assert_eq!(parsed[0]["limitId"], "antigravity-acp");
-        assert_eq!(parsed[0]["scope"]["providerId"], "antigravity");
-        let windows = parsed[0]["windows"].as_array().expect("windows");
-        assert_eq!(windows.len(), 2);
-        assert_eq!(windows[0]["label"], "Gemini Pro");
-        assert_eq!(windows[0]["usedPercent"], 40.0);
-        assert_eq!(windows[0]["windowDurationSeconds"], 18_000);
-        assert_eq!(windows[0]["resetsAtEpochSeconds"], 1_798_038_000);
-        assert_eq!(windows[1]["usedPercent"], 14.5);
-        assert_eq!(windows[1]["windowDurationSeconds"], 604_800);
-        assert!(windows[1]["resetsAtEpochSeconds"].is_null());
     }
 
     #[cfg(unix)]
@@ -805,64 +455,6 @@ rl.on('line', (line) => {
         assert_eq!(limits.len(), 1);
         assert_eq!(limits[0]["limitId"], "primary");
         assert_eq!(limits[0]["windows"][0]["usedPercent"], 25);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn registry_antigravity_usage_scratch_session_waits_parses_and_deletes_session() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let deleted_marker = dir.path().join("deleted.txt");
-        let script = dir.path().join("mock-ag-registry.mjs");
-        std::fs::write(
-            &script,
-            format!(
-                r#"
-import fs from 'node:fs';
-import readline from 'node:readline';
-const rl = readline.createInterface({{ input: process.stdin }});
-const send = (m) => process.stdout.write(JSON.stringify(m) + '\n');
-rl.on('line', (line) => {{
-  if (!line.trim()) return;
-  const msg = JSON.parse(line);
-  if (msg.method === 'initialize') {{
-    send({{ jsonrpc: '2.0', id: msg.id, result: {{ protocolVersion: 1, agentCapabilities: {{}}, agentInfo: {{ name: 'ag-reg', version: '1.0' }} }} }});
-  }} else if (msg.method === 'session/new') {{
-    send({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: 'scratch-1' }} }});
-    send({{ jsonrpc: '2.0', method: 'session/update', params: {{ sessionId: 'scratch-1', update: {{ sessionUpdate: 'available_commands_update', availableCommands: [{{ name: 'usage' }}] }} }} }});
-  }} else if (msg.method === 'session/prompt') {{
-    send({{ jsonrpc: '2.0', method: 'session/update', params: {{ sessionId: 'scratch-1', update: {{ sessionUpdate: 'agent_message_chunk', content: {{ type: 'text', text: '### Quota Limits\n- **Pro**\n  - **Five Hour Limit Remaining:** 30% remaining (resets 2026-12-23 15:00 UTC)\n' }} }} }} }});
-    send({{ jsonrpc: '2.0', id: msg.id, result: {{ stopReason: 'end_turn' }} }});
-  }} else if (msg.method === 'session/delete') {{
-    fs.writeFileSync({:?}, msg.params.sessionId, 'utf8');
-    send({{ jsonrpc: '2.0', id: msg.id, result: {{}} }});
-  }}
-}});
-"#,
-                deleted_marker.to_string_lossy()
-            ),
-        )
-        .expect("write mock ag registry script");
-
-        let launch = launch::ResolvedLaunch {
-            command: std::path::PathBuf::from("node"),
-            args: vec![script.to_string_lossy().into_owned()],
-            env: BTreeMap::new(),
-            source_version: "antigravity-acp@1.0".to_string(),
-            agent_identity_key: "registry:antigravity-acp".to_string(),
-            handshake_timeout: Duration::from_secs(10),
-            is_npx: false,
-            npx_package_spec: None,
-        };
-        let limits = query_antigravity_registry_quota(&ProtocolVersionCache::default(), &launch)
-            .expect("registry antigravity quota");
-        assert_eq!(limits.len(), 1);
-        assert_eq!(limits[0]["limitId"], "antigravity-acp");
-        assert_eq!(limits[0]["scope"]["providerId"], "antigravity");
-        assert_eq!(limits[0]["windows"][0]["usedPercent"], 70.0);
-        assert_eq!(
-            std::fs::read_to_string(&deleted_marker).expect("delete marker"),
-            "scratch-1"
-        );
     }
 
     #[test]

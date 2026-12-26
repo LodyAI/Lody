@@ -4747,8 +4747,6 @@
   "settings.mcp.authentication.callbackRejected": "このアドレスは今回のサインインのコールバックではありません。ブラウザーが最後に表示したアドレス全体を貼り付けてください。",
   "settings.mcp.authentication.callbackSubmit": "サインインを完了",
   "settings.mcp.official.tools_other": "{{count}} 個のツール",
-  "session.mcp.noWorkspace": "ワークスペースの MCP を使わない",
-  "session.mcp.antigravityHint": "Antigravity で Lody のツールが見つからない場合は、この設定をお試しください。内蔵の Lody は有効なまま、ワークスペースのサーバーを外せます。",
   "session.mcp.nextStartHint": "選択の変更は、次回エージェントの起動時から有効になります。",
   "session.mcp.title": "MCP サーバー",
   "settings.mcp.availability.available": "利用可能",

@@ -68,9 +68,8 @@ describe('SessionUsagePopover', () => {
     expect(container.querySelector('button')).toBeNull();
   });
 
-  it.each(['antigravity', 'antigravity-acp'])(
-    'shows both model groups and both quota windows alongside context for %s',
-    async (agentType) => {
+  it('shows both model groups and both quota windows alongside context for antigravity', async () => {
+      const agentType = 'antigravity';
       const agentConfigId = 'antigravity-provider' as AgentConfigId;
       const limits: MachineRateLimits = {
         [getRateLimitEntryKey(agentType, agentType, agentConfigId)]: {

@@ -4748,8 +4748,6 @@
   "settings.mcp.authentication.callbackSubmit": "Terminer la connexion",
   "settings.mcp.official.tools_one": "{{count}} outil",
   "settings.mcp.official.tools_other": "{{count}} outils",
-  "session.mcp.noWorkspace": "Sans les MCP de l’espace",
-  "session.mcp.antigravityHint": "Des outils Lody manquent dans Antigravity ? Essayez cette option pour garder Lody actif sans charger les serveurs de l’espace de travail.",
   "session.mcp.nextStartHint": "Les modifications de sélection prennent effet au prochain démarrage de l'agent.",
   "session.mcp.title": "Serveurs MCP",
   "settings.mcp.availability.available": "Disponible",

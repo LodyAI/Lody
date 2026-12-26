@@ -234,7 +234,6 @@ export const DraftSessionChatInterface = memo(
       // A blank tab creates a new Session in the parent's project, so it starts
       // from that project's defaults; the first turn records the selection.
       const mcpSelection = useSessionMcpSelection(undefined, {
-        agent: draft,
         scopeKey: draft.id,
         defaultsTarget: { project: parentSession.project, machineId: parentSession.machineId },
       });

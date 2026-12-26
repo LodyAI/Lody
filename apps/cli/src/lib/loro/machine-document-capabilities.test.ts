@@ -145,87 +145,82 @@ describe('MachineDocument ACP capabilities', () => {
     expect((await document.getAcpCapabilities(configId))?.availableCommands).toEqual(commands);
   });
 
-  it.each([
-    { cliType: 'builtin' as const, agentType: 'antigravity' },
-    { cliType: 'registry' as const, agentType: 'antigravity-acp' },
-  ])(
-    'keeps all Antigravity quota windows visible after $cliType session snapshots',
-    async (agent) => {
-      const flock = new FakeMachineFlock();
-      const document = new MachineDocument(
+  it('keeps all Antigravity quota windows visible after builtin session snapshots', async () => {
+    const agent = { cliType: 'builtin' as const, agentType: 'antigravity' };
+    const flock = new FakeMachineFlock();
+    const document = new MachineDocument(
+      {
+        openFlockDoc: async () => ({ flock, syncOnce: async () => {} }),
+        flush: async () => {},
+      } as unknown as LoroRepo,
+      'workspace-1' as WorkspaceId,
+      'machine-1' as MachineId
+    );
+    const configId = 'quota-provider' as AgentConfigId;
+    const windows = ['Gemini Models', 'Claude and GPT models'].flatMap((label) =>
+      [604_800, 18_000].map((windowDurationSeconds) => ({
+        label,
+        windowDurationSeconds,
+        usedPercent: 25,
+        resetsAtEpochSeconds: null,
+      }))
+    );
+    await document.updateRateLimits(configId, agent.agentType, {
+      limitId: agent.agentType,
+      scope: { providerId: 'antigravity' },
+      windows,
+    });
+    const write = async (rateLimits?: { version: 1; query?: true }) => {
+      await document.updateAcpCapabilities(
+        configId,
+        agent.cliType,
+        agent.agentType,
+        [],
+        [],
+        undefined,
+        undefined,
+        false,
+        'same-runtime',
+        undefined,
+        false,
+        undefined,
+        { rateLimits }
+      );
+      const rows = readMachineFlockRowsFromFlock(flock);
+      const capability = getMachineFlockAcpCapabilities(rows)[configId]?.rateLimits;
+      expect(capability).toEqual({ version: 1, query: true });
+      expect(
+        canShowSubscriptionRateLimits({
+          ...agent,
+          config: { env: { LANG: 'en_US.UTF-8', HTTPS_PROXY: 'http://localhost:8080' } },
+          capability,
+        })
+      ).toBe(true);
+      expect(
+        getAgentRateLimitEntries(getMachineFlockRateLimits(rows), agent.agentType, configId)[0]
+          ?.limits.windows
+      ).toEqual(windows);
+    };
+    await write({ version: 1, query: true });
+    for (const modelId of ['model-a', 'model-b']) {
+      const session = normalizeAcpSessionCapabilities(
         {
-          openFlockDoc: async () => ({ flock, syncOnce: async () => {} }),
-          flush: async () => {},
-        } as unknown as LoroRepo,
-        'workspace-1' as WorkspaceId,
-        'machine-1' as MachineId
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: modelId,
+              options: [{ value: modelId, name: modelId }],
+            },
+          ],
+        },
+        { agent }
       );
-      const configId = 'quota-provider' as AgentConfigId;
-      const windows = ['Gemini Models', 'Claude and GPT models'].flatMap((label) =>
-        [604_800, 18_000].map((windowDurationSeconds) => ({
-          label,
-          windowDurationSeconds,
-          usedPercent: 25,
-          resetsAtEpochSeconds: null,
-        }))
-      );
-      await document.updateRateLimits(configId, agent.agentType, {
-        limitId: agent.agentType,
-        scope: { providerId: 'antigravity' },
-        windows,
-      });
-      const write = async (rateLimits?: { version: 1; query?: true }) => {
-        await document.updateAcpCapabilities(
-          configId,
-          agent.cliType,
-          agent.agentType,
-          [],
-          [],
-          undefined,
-          undefined,
-          false,
-          'same-runtime',
-          undefined,
-          false,
-          undefined,
-          { rateLimits }
-        );
-        const rows = readMachineFlockRowsFromFlock(flock);
-        const capability = getMachineFlockAcpCapabilities(rows)[configId]?.rateLimits;
-        expect(capability).toEqual({ version: 1, query: true });
-        expect(
-          canShowSubscriptionRateLimits({
-            ...agent,
-            config: { env: { LANG: 'en_US.UTF-8', HTTPS_PROXY: 'http://localhost:8080' } },
-            capability,
-          })
-        ).toBe(true);
-        expect(
-          getAgentRateLimitEntries(getMachineFlockRateLimits(rows), agent.agentType, configId)[0]
-            ?.limits.windows
-        ).toEqual(windows);
-      };
-      await write({ version: 1, query: true });
-      for (const modelId of ['model-a', 'model-b']) {
-        const session = normalizeAcpSessionCapabilities(
-          {
-            configOptions: [
-              {
-                id: 'model',
-                name: 'Model',
-                category: 'model',
-                type: 'select',
-                currentValue: modelId,
-                options: [{ value: modelId, name: modelId }],
-              },
-            ],
-          },
-          { agent }
-        );
-        await write(session.rateLimits);
-      }
+      await write(session.rateLimits);
     }
-  );
+  });
 
   it('keeps advertised sign-in methods when the writer did not ask the agent again', async () => {
     vi.useFakeTimers();

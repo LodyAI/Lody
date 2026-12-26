@@ -10,7 +10,6 @@
       "exeEnvKey": null,
       "defaultArgs": [
         "acp",
-        "--process-per-session",
         "--disable-telemetry"
       ],
       "staticEnv": {
