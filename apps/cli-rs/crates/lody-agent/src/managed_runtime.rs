@@ -598,7 +598,20 @@ fn kill_and_reap_probe_child(
         .log_debug_if_err("managed_runtime.node_version_wait");
 }
 
-fn run_node_version_probe(mut cmd: Command, timeout: Duration) -> Option<String> {
+fn run_node_version_probe(cmd: Command, timeout: Duration) -> Option<String> {
+    run_node_version_probe_inner(
+        cmd,
+        timeout,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn run_node_version_probe_inner(
+    mut cmd: Command,
+    timeout: Duration,
+    #[cfg(test)] ready_file: Option<&Path>,
+) -> Option<String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -639,7 +652,32 @@ fn run_node_version_probe(mut cmd: Command, timeout: Duration) -> Option<String>
         return None;
     }
 
-    let bytes = match rx.recv_timeout(timeout) {
+    #[cfg(test)]
+    let mut pre_received: Option<Result<Vec<u8>, std::sync::mpsc::RecvTimeoutError>> = None;
+    #[cfg(test)]
+    if let Some(ready_path) = ready_file {
+        for _ in 0..500 {
+            if fs::read_to_string(ready_path).is_ok_and(|s| s.ends_with('\n')) {
+                break;
+            }
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                other => {
+                    pre_received = Some(other);
+                    break;
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    let recv_result = match pre_received {
+        Some(res) => res,
+        None => rx.recv_timeout(timeout),
+    };
+    #[cfg(not(test))]
+    let recv_result = rx.recv_timeout(timeout);
+
+    let bytes = match recv_result {
         Ok(bytes) => bytes,
         Err(_) => {
             lody_telemetry::tracing::debug!(
@@ -700,6 +738,31 @@ fn detect_node_version_for_env_with_timeout(
     login_shell_env: Option<&BTreeMap<String, String>>,
     timeout: Duration,
 ) -> Option<String> {
+    detect_node_version_for_env_with_timeout_inner(
+        base_env,
+        login_shell_env,
+        timeout,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+fn detect_node_version_for_env_with_timeout_and_ready_file(
+    base_env: &BTreeMap<String, String>,
+    login_shell_env: Option<&BTreeMap<String, String>>,
+    timeout: Duration,
+    ready_file: Option<&Path>,
+) -> Option<String> {
+    detect_node_version_for_env_with_timeout_inner(base_env, login_shell_env, timeout, ready_file)
+}
+
+fn detect_node_version_for_env_with_timeout_inner(
+    base_env: &BTreeMap<String, String>,
+    login_shell_env: Option<&BTreeMap<String, String>>,
+    timeout: Duration,
+    #[cfg(test)] ready_file: Option<&Path>,
+) -> Option<String> {
     if crate::node_runtime::EMBEDDED {
         return Some(crate::node_runtime::VERSION.to_string());
     }
@@ -720,7 +783,12 @@ fn detect_node_version_for_env_with_timeout(
         .find(|p| p.is_file())?;
     let mut cmd = Command::new(node_bin);
     cmd.arg("--version").env_clear().envs(&merged);
-    run_node_version_probe(cmd, timeout)
+    run_node_version_probe_inner(
+        cmd,
+        timeout,
+        #[cfg(test)]
+        ready_file,
+    )
 }
 
 fn map_runtime_name(agent_type: &str) -> Option<&'static str> {

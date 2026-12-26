@@ -543,8 +543,6 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
 #[cfg(unix)]
 #[test]
 fn live_daemon_startup_reaches_ipc_readiness_without_blocking_on_node_version_probe() {
-    use std::os::unix::fs::PermissionsExt;
-
     let lody_bin = build_workspace_binary("lody", "lody");
     let sandbox = tempfile::tempdir().unwrap();
     let data_dir = sandbox.path().join("d-node-probe");
@@ -557,18 +555,40 @@ fn live_daemon_startup_reaches_ipc_readiness_without_blocking_on_node_version_pr
     let daemon_json = data_dir.join("run").join("daemon.json");
     let saw_ready = sandbox.path().join("saw-ready");
     let fake_node = shim_bin.join("node");
-    fs::write(
-        &fake_node,
-        format!(
-            "#!/bin/sh\nwhile [ ! -f '{}' ]; do\n  sleep 0.02\ndone\necho ok > '{}'\necho v24.22.1\n",
-            daemon_json.display(),
-            saw_ready.display()
-        ),
-    )
-    .unwrap();
-    let mut perms = fs::metadata(&fake_node).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_node, perms).unwrap();
+    // Write and chmod inside a waited-on child so the test process never holds
+    // a writable fd that a parallel fork() could inherit and trigger ETXTBSY on Linux.
+    let mut writer = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "PATH=/usr/bin:/bin:$PATH; cat > \"$1.tmp\" && chmod 0755 \"$1.tmp\" && mv -f \"$1.tmp\" \"$1\"",
+            "sh",
+        ])
+        .arg(&fake_node)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn script writer");
+    {
+        let mut stdin = writer.stdin.take().expect("script writer stdin");
+        stdin
+            .write_all(
+                format!(
+                    "#!/bin/sh\nwhile [ ! -f '{}' ]; do\n  sleep 0.02\ndone\necho ok > '{}'\necho v24.22.1\n",
+                    daemon_json.display(),
+                    saw_ready.display()
+                )
+                .as_bytes(),
+            )
+            .expect("write fake node shim");
+    }
+    let writer_out = writer.wait_with_output().expect("wait script writer");
+    assert!(
+        writer_out.status.success(),
+        "script writer failed for {}: {}",
+        fake_node.display(),
+        String::from_utf8_lossy(&writer_out.stderr)
+    );
 
     let child = Command::new(&lody_bin)
         .args(["daemon", "run"])

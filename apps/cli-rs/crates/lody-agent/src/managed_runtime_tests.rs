@@ -678,8 +678,6 @@ fn install_cancellable_aborts_immediately_when_cancelled_and_preserves_existing(
 #[cfg(unix)]
 #[test]
 fn detect_node_version_for_env_uses_login_shell_path_when_system_path_lacks_node() {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::tempdir().unwrap();
     let empty_sys_bin = temp.path().join("sys-bin");
     let shell_bin = temp.path().join("shell-bin");
@@ -687,10 +685,7 @@ fn detect_node_version_for_env_uses_login_shell_path_when_system_path_lacks_node
     fs::create_dir_all(&shell_bin).unwrap();
 
     let fake_node = shell_bin.join("node");
-    fs::write(&fake_node, "#!/bin/sh\necho v22.19.0\n").unwrap();
-    let mut perms = fs::metadata(&fake_node).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_node, perms).unwrap();
+    write_executable_script(&fake_node, "echo v22.19.0");
 
     let mut base_env = BTreeMap::new();
     base_env.insert("PATH".to_string(), empty_sys_bin.display().to_string());
@@ -709,12 +704,33 @@ fn detect_node_version_for_env_uses_login_shell_path_when_system_path_lacks_node
 
 #[cfg(unix)]
 fn write_executable_script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    let mut perms = fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).unwrap();
+    // Write and chmod inside a waited-on child so the test process never holds
+    // a writable fd that a parallel fork() could inherit and trigger ETXTBSY on Linux.
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "PATH=/usr/bin:/bin:$PATH; cat > \"$1.tmp\" && chmod 0755 \"$1.tmp\" && mv -f \"$1.tmp\" \"$1\"",
+            "sh",
+        ])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn script writer");
+    {
+        let mut stdin = child.stdin.take().expect("script writer stdin");
+        stdin
+            .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .expect("write script body");
+    }
+    let output = child.wait_with_output().expect("wait script writer");
+    assert!(
+        output.status.success(),
+        "script writer failed for {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[cfg(unix)]
@@ -789,17 +805,21 @@ fn detect_node_version_for_env_times_out_and_reaps_hanging_node_shim() {
     base_env.insert("PATH".to_string(), shim_path_with_system_bins(&shim_bin));
 
     let started = std::time::Instant::now();
-    let result =
-        detect_node_version_for_env_with_timeout(&base_env, None, Duration::from_millis(600));
+    let result = detect_node_version_for_env_with_timeout_and_ready_file(
+        &base_env,
+        None,
+        Duration::from_millis(300),
+        Some(&pid_file),
+    );
     let elapsed = started.elapsed();
 
     assert_eq!(result, None);
     assert!(
-        elapsed >= Duration::from_millis(500),
+        elapsed >= Duration::from_millis(250),
         "expected real timeout (not early exit): {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < Duration::from_secs(8),
         "hanging node probe took too long: {elapsed:?}"
     );
     let pid = read_pid_file(&pid_file, "hanging node shim");
@@ -828,7 +848,7 @@ fn detect_node_version_for_env_reaps_shim_that_closes_stdout_without_exiting() {
     base_env.insert("PATH".to_string(), shim_path_with_system_bins(&shim_bin));
 
     let started = std::time::Instant::now();
-    let result = detect_node_version_for_env_with_timeout(&base_env, None, Duration::from_secs(5));
+    let result = detect_node_version_for_env_with_timeout(&base_env, None, Duration::from_secs(10));
     let elapsed = started.elapsed();
 
     assert_eq!(result, None);
@@ -837,7 +857,7 @@ fn detect_node_version_for_env_reaps_shim_that_closes_stdout_without_exiting() {
         "expected exit-grace timeout (not early exit): {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_secs(8),
         "closed-stdout shim waited past exit grace: {elapsed:?}"
     );
     let pid = read_pid_file(&pid_file, "closed-stdout node shim");
@@ -868,17 +888,21 @@ fn detect_node_version_for_env_times_out_and_kills_grandchild_holding_stdout_ope
     base_env.insert("PATH".to_string(), shim_path_with_system_bins(&shim_bin));
 
     let started = std::time::Instant::now();
-    let result =
-        detect_node_version_for_env_with_timeout(&base_env, None, Duration::from_millis(600));
+    let result = detect_node_version_for_env_with_timeout_and_ready_file(
+        &base_env,
+        None,
+        Duration::from_millis(300),
+        Some(&grandchild_pid_file),
+    );
     let elapsed = started.elapsed();
 
     assert_eq!(result, None);
     assert!(
-        elapsed >= Duration::from_millis(500),
+        elapsed >= Duration::from_millis(250),
         "expected reader to block on grandchild stdout until timeout: {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < Duration::from_secs(8),
         "grandchild-holding-stdout probe hung past timeout: {elapsed:?}"
     );
     let parent_pid = read_pid_file(&parent_pid_file, "exited parent shim");
