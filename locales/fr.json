@@ -2514,6 +2514,8 @@
   "sessions.tabs.empty": "Aucune conversation ouverte",
   "sessions.tabWaitingForSync": "En attente de synchronisation de cette conversation…",
   "sessions.contentSync.updating": "Synchronisation",
+  "sessions.contentSync.loadFailed": "Impossible de charger cette conversation",
+  "sessions.contentSync.loadFailedDetail": "Lody continuera de réessayer.",
   "sessions.contentSync.loadingConversation": "Chargement de la conversation",
   "sessions.historySync.checking": "Vérification de l’historique dans le cloud",
   "sessions.historySync.ownerRequired": "L’ordinateur distant doit confirmer l’accès à cet historique",

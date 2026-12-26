@@ -2514,6 +2514,8 @@
   "sessions.tabs.empty": "Нет открытых диалогов",
   "sessions.tabWaitingForSync": "Ожидание синхронизации диалога…",
   "sessions.contentSync.updating": "Синхронизация",
+  "sessions.contentSync.loadFailed": "Не удалось загрузить этот диалог",
+  "sessions.contentSync.loadFailedDetail": "Lody продолжит попытки.",
   "sessions.contentSync.loadingConversation": "Загрузка диалога",
   "sessions.historySync.checking": "Проверяем историю в облаке",
   "sessions.historySync.ownerRequired": "Целевой компьютер должен подтвердить доступ к этой истории",

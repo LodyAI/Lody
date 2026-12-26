@@ -2801,6 +2801,8 @@
   "sessions.tabs.empty": "目前沒有開啟的對話",
   "sessions.tabWaitingForSync": "正在等待此對話同步…",
   "sessions.contentSync.updating": "正在同步",
+  "sessions.contentSync.loadFailed": "無法載入此對話",
+  "sessions.contentSync.loadFailedDetail": "Lody 會繼續自動重試。",
   "sessions.contentSync.loadingConversation": "正在載入對話",
   "sessions.historySync.checking": "正在確認雲端歷史",
   "sessions.historySync.ownerRequired": "需要目標電腦確認歷史讀取權限",

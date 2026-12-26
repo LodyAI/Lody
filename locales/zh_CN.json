@@ -2684,6 +2684,8 @@
   "sessions.tabs.empty": "当前没有打开的对话",
   "sessions.tabWaitingForSync": "正在同步这个对话…",
   "sessions.contentSync.updating": "正在同步中",
+  "sessions.contentSync.loadFailed": "无法加载此对话",
+  "sessions.contentSync.loadFailedDetail": "Lody 会继续自动重试。",
   "sessions.contentSync.loadingConversation": "正在加载对话",
   "sessions.historySync.checking": "正在确认云端历史",
   "sessions.historySync.ownerRequired": "需要目标机器确认历史读取权限",
