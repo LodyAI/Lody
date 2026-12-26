@@ -122,6 +122,10 @@ export const useE2eeWorkspaceRemoval = () => undefined;
 export const E2eeDeviceApprovalGuide = () =>
   createElement('output', { 'data-approval-guide': true });
 export const E2eeLedgerAudit = () => null;
+export const auditLedgerHistory = async () => {
+  throw new Error('e2ee_audit_unavailable');
+};
+export const mergeAuditedLedgerHistory = <T,>(current: T): T => current;
 export const RouteMessage = ({ testId }: { testId?: string }) =>
   createElement('output', { 'data-testid': testId });
 export const RecoverySectionPlacementContext = createContext({});
