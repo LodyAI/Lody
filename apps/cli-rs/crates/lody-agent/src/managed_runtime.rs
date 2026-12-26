@@ -572,7 +572,7 @@ fn node_version_at_least(current: &str, required: &str) -> bool {
     }
 }
 
-const NODE_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const NODE_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const NODE_VERSION_EXIT_GRACE: Duration = Duration::from_millis(250);
 const NODE_VERSION_MAX_OUTPUT_BYTES: usize = 4096;
 
