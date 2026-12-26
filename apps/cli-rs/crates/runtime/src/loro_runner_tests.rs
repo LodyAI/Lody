@@ -1003,6 +1003,156 @@ async fn wait_meta_handled(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn natural_completion_observes_remote_queue_removal_before_promoting_the_next_turn() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use lody_ports::AcpInboundEvent;
+
+    struct RemoteQueue {
+        hub: Arc<lody_engine::LoroEngineHub>,
+        room: DataPlaneRoom,
+        removal: DataPlaneDelta,
+    }
+    impl lody_ports::RemoteSyncHandle for RemoteQueue {
+        fn shutdown(&self) {}
+    }
+    impl lody_ports::DataPlanePushSink for RemoteQueue {
+        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+        fn sync_room_for_read_blocking(
+            &self,
+            workspace_id: &str,
+            room: DataPlaneRoom,
+            _timeout_ms: u64,
+            _retain_ms: u64,
+        ) -> PortResult<()> {
+            if room == self.room {
+                self.hub.import_room_delta(
+                    &WorkspaceId(workspace_id.to_owned()),
+                    &room,
+                    self.removal.clone(),
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    for roost in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let sid = "s_remote_queue";
+        let (hub, runner, acp, mut prompts, _term, _sync, mut meta, ws) =
+            setup_handoff_runner(temp.path(), &MachineId("owner".into()), sid);
+        if roost {
+            hub.update_loro_session_meta_fields(
+                &ws,
+                sid,
+                &BTreeMap::from([("historyBackend".into(), json!("roost"))]),
+            )
+            .unwrap();
+        }
+        let room = DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        };
+        runner
+            .offer_rpc_turn(&ws, sid, make_rpc_turn("first", "slow"))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), prompts.wait_for(|&n| n >= 1))
+            .await
+            .unwrap()
+            .unwrap();
+        let agent = acp.next_sink();
+        agent.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "streaming".into(),
+        });
+
+        // The watch has delivered both inserts. The deletion is available at the
+        // remote, but its watch notification hasn't reached the owner at end_turn.
+        let web = loro::LoroDoc::new();
+        let mq = web.get_movable_list("mq");
+        for id in ["drop", "keep"] {
+            let row = mq.push_container(loro::LoroMap::new()).unwrap();
+            row.insert("userTurnId", id).unwrap();
+            row.insert("userId", "u_host").unwrap();
+            row.insert("task", id).unwrap();
+        }
+        web.commit();
+        hub.import_room_delta(
+            &ws,
+            &room,
+            DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD.encode(web.export(loro::ExportMode::Snapshot).unwrap()),
+            },
+        )
+        .unwrap();
+        runner.handle_room_changed(ws.clone(), room.clone()).await;
+        assert_eq!(
+            hub.read_loro_session_control(&ws, sid)
+                .unwrap()
+                .queued_count,
+            2
+        );
+        let before = web.oplog_vv();
+        mq.delete(0, 1).unwrap();
+        web.commit();
+        runner.set_remote_sync(Arc::new(RemoteQueue {
+            hub: hub.clone(),
+            room,
+            removal: DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD
+                    .encode(web.export(loro::ExportMode::updates(&before)).unwrap()),
+            },
+        }));
+        let finish = || {
+            agent.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".into(),
+            })
+        };
+        finish();
+        tokio::time::timeout(Duration::from_secs(3), prompts.wait_for(|&n| n >= 2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*acp.prompts.lock(), ["slow", "keep"]);
+        agent.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "kept reply".into(),
+        });
+        finish();
+        wait_meta_handled(&hub, &ws, sid, "keep", &mut meta).await;
+        let mut active = runner.slot_for(&ws, sid).lock().drain_active_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), active.wait_for(|running| !*running))
+            .await
+            .unwrap()
+            .unwrap();
+        if roost {
+            let history = hub.roost_read_raw_entries(&ws, sid).unwrap();
+            assert!(!history.iter().any(|row| row["id"] == "drop"));
+            assert!(
+                history
+                    .iter()
+                    .any(|row| row["id"] == "keep" && row["status"] == "handled"),
+                "{history:?}"
+            );
+        } else {
+            let kept = hub
+                .read_loro_session_history_entry(&ws, sid, "keep")
+                .unwrap()
+                .unwrap();
+            assert_eq!(kept["status"], "handled", "{kept:?}");
+            assert!(
+                hub.read_loro_session_history_entry(&ws, sid, "drop")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            !hub.read_loro_session_control(&ws, sid)
+                .unwrap()
+                .has_queued_drafts
+        );
+        assert_eq!(*acp.prompts.lock(), ["slow", "keep"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handoff_rapid_return_during_drain_retire_retains_rescan_and_avoids_dual_exec() {
     use std::sync::atomic::Ordering;
 

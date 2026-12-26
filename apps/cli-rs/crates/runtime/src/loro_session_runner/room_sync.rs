@@ -23,6 +23,51 @@ use std::sync::Arc;
 use std::time::Duration;
 
 impl LoroSessionRunner {
+    /// Catch up only a runnable cloud queue. The control Doc owns mq even
+    /// when Roost owns history. A disconnected machine can still work locally.
+    pub(super) async fn refresh_queue_before_promotion(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> bool {
+        if lody_ports::names_local_workspace(&workspace_id.0) {
+            return true;
+        }
+        let Some(remote) = self.remote_sync.read().clone() else {
+            return true;
+        };
+        let dp = Arc::clone(&self.data_plane);
+        let ws = workspace_id.clone();
+        let sid = session_id.to_owned();
+        let result = tokio::task::spawn_blocking(move || {
+            if !dp.has_ready_loro_mq_entry(&ws, &sid)? {
+                return Ok(());
+            }
+            const QUEUE_PULL_TIMEOUT_MS: u64 = 2_000;
+            remote.sync_room_for_read_blocking(
+                &ws.0,
+                DataPlaneRoom::Doc {
+                    doc_id: format!("session-{sid}"),
+                },
+                QUEUE_PULL_TIMEOUT_MS,
+                QUEUE_PULL_TIMEOUT_MS,
+            )
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                lody_telemetry::tracing::warn!(error = %err, "queue refresh failed");
+                err.kind != lody_ports::PortErrorKind::Forbidden
+                    && !err.disposition.is_auth_revoked()
+            }
+            Err(err) => {
+                lody_telemetry::tracing::warn!(error = %err, "queue refresh task failed");
+                false
+            }
+        }
+    }
+
     pub(crate) async fn archive_session(&self, workspace_id: &WorkspaceId, session_id: &str) {
         self.close_session_all_resources(workspace_id, session_id, true)
             .await;
