@@ -19,7 +19,6 @@ import {
   parseContentFrame,
   copyContentAdditionalData,
   isDocumentPurpose,
-  MAX_CONTENT_BYTES,
   type ContentScope,
   type ContentHeader,
   type ParsedContentFrame,
@@ -89,8 +88,8 @@ export function sealDocument(input: {
       const scope = Object.freeze({ ...input.scope });
       const key = yield* Effect.fromResult(documentKeyForScope(input.documentKey, scope));
       const source = input.plaintext;
-      if (!(source instanceof Uint8Array) || source.byteLength > MAX_CONTENT_BYTES)
-        return yield* Effect.fail(new ContentError({ code: 'content-too-large' }));
+      if (!(source instanceof Uint8Array))
+        return yield* Effect.fail(new ContentError({ code: 'invalid-content-plaintext' }));
       const binding = yield* Effect.fromResult(copyContentAdditionalData(input.additionalData));
       const capability = input.signer;
       const signer = yield* Effect.fromResult(
