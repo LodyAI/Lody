@@ -24,7 +24,7 @@ description: 查阅 lody session、project、machine（含 restore-id）、githu
 | `lody session rename` | 重命名会话（配合 `LODY_SESSION_ID` 建议用 `--title`） | 否 |
 | `lody session archive` | 归档会话（从活跃列表移出） | 否 |
 | `lody session restore` | 恢复已归档会话 | 否 |
-| `lody session delete` | 彻底删除已归档会话并排队清理 Worktree | 否 |
+| `lody session delete` | 彻底删除已归档会话（仅所有者/管理员可用，Agent 会话内禁止）并排队清理 Worktree | 否 |
 | `lody session inbox deliver` | 将外部宿主机事件作为排队输入投递到会话收件箱 | 是 |
 
 ### 创建会话、续聊与附件
@@ -48,6 +48,7 @@ lody session cancel <sessionId>
 
 - `--agent-config <idOrName>` 或 `--agent-role <idOrName>`（使用 Role 时，Role 绑定的机器、Provider 与运行配置优先生效）。
 - `--repo <owner/repo>` 与 `--local-project <id|name|path>` 互斥；本地 Git 项目可加 `--worktree` 创建隔离工作树，用 `--branch <name>` 指定起始分支。
+- `create` 专属：`--standalone`。Agent 在会话内执行该命令时，创建独立的顶层会话，而不是当前会话的子会话。
 - `--mode <id>`、`--model <id>`、`--mcp-server-ids <json>`（传 `[]` 禁用全部）、可重复 `--env KEY=VALUE`。
 - 提示词支持位置参数、`--prompt`、`--prompt-file <path|->` 或标准输入。
 - 可重复 `--attach <path>`：在发送前从本机读取附件（最多 **8 个非空文件**，单个上限 **100 MiB**；未超图片大小限制的支持格式按视觉图片输入）。

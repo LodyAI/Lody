@@ -5,7 +5,6 @@ import {
   normalizeBotWorkItemsMap,
   parseGitHubPullRequestUrl,
   readMessageAuthor,
-  resolveBotWorkItemNumbers,
   resolveEffectiveWorkItemId,
   type BotId,
   type BotWorkItemDoc,
@@ -251,18 +250,10 @@ export async function resolveBotProjectFactsDelta(args: {
     return undefined;
   }
 
-  const taskNumbers = resolveBotWorkItemNumbers(
-    managedMetas,
-    args.coordinatorSessionId,
-    workItems,
-    args.coordinatorBotId
-  );
-
   type CandidateSession = {
     meta: SessionMeta;
     workItemId: string;
     workItemDoc?: BotWorkItemDoc;
-    taskNumber: number | undefined;
     nextCursor: BotReadCursorInput;
     priorCursor?: ReturnType<typeof priorCursors.get>;
     msgChanged: boolean;
@@ -303,7 +294,6 @@ export async function resolveBotProjectFactsDelta(args: {
         meta,
         workItemId,
         workItemDoc,
-        taskNumber: taskNumbers.get(workItemId),
         nextCursor,
         priorCursor: prior,
         msgChanged,
@@ -366,7 +356,7 @@ export async function resolveBotProjectFactsDelta(args: {
       continue;
     }
 
-    const { meta, workItemId, workItemDoc, taskNumber } = candidate;
+    const { meta, workItemId, workItemDoc } = candidate;
     const uri = `lody://session/${meta.id}?workspace=${args.workspaceId}`;
     const mode = workItemDoc?.mode ?? 'delegated';
     const title = truncatePlainText(workItemDoc?.title || meta.title || meta.id, 100);
@@ -374,7 +364,6 @@ export async function resolveBotProjectFactsDelta(args: {
     const stateLabel = accepted ? 'accepted' : awaiting ? 'awaiting_user' : 'active';
 
     const attrs = [
-      ...(taskNumber !== undefined ? [`task="T${taskNumber}"`] : []),
       `work_item_id="${escapeXmlAttr(workItemId)}"`,
       `mode="${mode}"`,
       `session="${escapeXmlAttr(uri)}"`,
@@ -434,9 +423,7 @@ export async function resolveBotProjectFactsDelta(args: {
       continue;
     }
 
-    const taskNumber = taskNumbers.get(doc.id);
     const attrs = [
-      ...(taskNumber !== undefined ? [`task="T${taskNumber}"`] : []),
       `work_item_id="${escapeXmlAttr(doc.id)}"`,
       `origin="${doc.origin ?? 'chat'}"`,
       ...(doc.pluginId ? [`plugin="${escapeXmlAttr(doc.pluginId)}"`] : []),

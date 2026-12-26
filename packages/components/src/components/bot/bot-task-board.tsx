@@ -13,19 +13,21 @@ import {
   resolveBotCollabRequestKind,
   toRequesterVisibleCollabStatus,
   type BotCollabRequestDoc,
+  type BotWorkItemDoc,
   type SessionId,
   type SessionPullRequestView,
   type WorkspaceId,
 } from '@lody/shared';
 import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import {
+  resolveBotAvatarUrl,
+  useAllWorkspaceBotCollabRequests,
   useBotProfileForSession,
   useWorkspaceBotById,
   useWorkspaceBotsCatalog,
   useWorkspaceBotWorkItemActions,
   useWorkspaceBotWorkItems,
 } from '@/hooks/use-workspace-bots-catalog';
-import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
 import {
@@ -48,12 +50,14 @@ import {
   ChevronRight,
   CornerDownRight,
   ExternalLink,
+  EyeOff,
   FolderOpen,
   GitBranch,
   History,
   Laptop,
   MessageSquare,
   Play,
+  RotateCcw,
   Sparkles,
   Users,
 } from 'lucide-react';
@@ -79,7 +83,6 @@ import {
   buildBotTaskBoard,
   BOT_TASK_BOARD_BUCKETS,
   extractBotTaskLatestContext,
-  formatTaskNumber,
   isSafeExternalUrl,
   resolveBotTaskConversationContext,
   type BotTaskBoard as BotTaskBoardData,
@@ -366,21 +369,6 @@ const styles = stylex.create({
     gap: 6,
     flex: 1,
     minWidth: 0,
-  },
-  taskNumber: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    flexShrink: 0,
-    height: 18,
-    marginTop: 1,
-    paddingInline: 6,
-    borderRadius: radius.small,
-    backgroundColor: colors.wellBackground,
-    fontSize: text.captionSize,
-    lineHeight: text.captionLeading,
-    fontWeight: 600,
-    fontVariantNumeric: 'tabular-nums',
-    color: colors.secondaryLabel,
   },
   titleButton: {
     flex: 1,
@@ -738,6 +726,41 @@ export function useAcceptBotTasks(): (sessionIds: readonly string[]) => void {
   );
 }
 
+function useBotWorkItemTarget(coordinatorSessionId: string | null) {
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const { currentUserId } = useMySessionScope();
+  const { allActiveSessions } = useVisibleSessionMetas();
+  const allSessionsIncludingArchived = useAtomValue(allSessionsIncludingArchivedAtom);
+  const { primaryBot } = useWorkspaceBotsCatalog();
+  const resolvedCoordinatorSessionId = useMemo(
+    () => coordinatorSessionId ?? primaryBot?.activeSessionId ?? null,
+    [coordinatorSessionId, primaryBot?.activeSessionId]
+  );
+  const resolvedCoordinatorMeta = useMemo(
+    () =>
+      resolvedCoordinatorSessionId
+        ? (allActiveSessions.find((s) => s.id === resolvedCoordinatorSessionId) ??
+          allSessionsIncludingArchived.find((s) => s.id === resolvedCoordinatorSessionId) ??
+          null)
+        : null,
+    [allActiveSessions, allSessionsIncludingArchived, resolvedCoordinatorSessionId]
+  );
+  const bot = useWorkspaceBotById(
+    readSessionBotId(resolvedCoordinatorMeta) ?? resolvedCoordinatorSessionId
+  );
+  const isOwner = Boolean(bot && canManageWorkspaceBot(bot, currentUserId));
+  const botWorkItems = useWorkspaceBotWorkItems(isOwner ? bot?.id : null);
+  const { upsert: upsertBotWorkItem } = useWorkspaceBotWorkItemActions();
+  return {
+    runtime,
+    resolvedCoordinatorSessionId,
+    bot,
+    isOwner,
+    botWorkItems,
+    upsertBotWorkItem,
+  };
+}
+
 /**
  * A standalone task (no member conversation) is finished on the coordinator's
  * own work-item row, so marking it done is a local write the coordinator reads
@@ -746,16 +769,12 @@ export function useAcceptBotTasks(): (sessionIds: readonly string[]) => void {
 export function useCompleteStandaloneWorkItem(
   coordinatorSessionId: string | null
 ): (workItemId: string) => void {
-  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const { runtime, resolvedCoordinatorSessionId, bot, isOwner, botWorkItems, upsertBotWorkItem } =
+    useBotWorkItemTarget(coordinatorSessionId);
   const { t } = useTranslation();
-  const { currentUserId } = useMySessionScope();
-  const bot = useWorkspaceBotById(coordinatorSessionId);
-  const isOwner = Boolean(bot && canManageWorkspaceBot(bot, currentUserId));
-  const botWorkItems = useWorkspaceBotWorkItems(isOwner ? bot?.id : null);
-  const { upsert: upsertBotWorkItem } = useWorkspaceBotWorkItemActions();
   return useCallback(
     (workItemId) => {
-      if (!runtime || !coordinatorSessionId) return;
+      if (!runtime || !resolvedCoordinatorSessionId) return;
       const doneAt = getServerNow();
       if (isOwner && bot) {
         const flockItem = botWorkItems[workItemId];
@@ -771,7 +790,7 @@ export function useCompleteStandaloneWorkItem(
         return;
       }
       void runtime.sendResources
-        .withSessionStore(coordinatorSessionId as SessionId, (store) => {
+        .withSessionStore(resolvedCoordinatorSessionId as SessionId, (store) => {
           store.setState((draft: SessionDocDraft) => {
             const item = draft.workItems?.[workItemId];
             if (!item) return;
@@ -784,7 +803,120 @@ export function useCompleteStandaloneWorkItem(
           toast.error(t('bot.board.acceptFailed', 'Could not accept the task'));
         });
     },
-    [bot, botWorkItems, coordinatorSessionId, isOwner, runtime, t, upsertBotWorkItem]
+    [bot, botWorkItems, isOwner, resolvedCoordinatorSessionId, runtime, t, upsertBotWorkItem]
+  );
+}
+
+/** Moves a Needs-You task card into the collapsible Ignored section via `archivedAt`. */
+export function useIgnoreBotTask(
+  coordinatorSessionId: string | null
+): (row: BotTaskBoardRow) => void {
+  const { runtime, resolvedCoordinatorSessionId, bot, isOwner, botWorkItems, upsertBotWorkItem } =
+    useBotWorkItemTarget(coordinatorSessionId);
+  const { t } = useTranslation();
+  return useCallback(
+    (row) => {
+      if (!runtime || !resolvedCoordinatorSessionId) return;
+      const now = getServerNow();
+      const archivedAt = row.isStandalone ? now : Math.max(now, row.latestMessageAt);
+      const fallbackTitle = row.workItemTitle?.trim() || row.session?.title?.trim() || undefined;
+      const fallbackCreatedAt = row.session ? Date.parse(row.session.createdAt) || now : now;
+
+      if (isOwner && bot) {
+        const existing = botWorkItems[row.workItemId];
+        const nextDoc: BotWorkItemDoc = existing
+          ? {
+              ...existing,
+              archivedAt,
+              updatedAt: Math.max(existing.updatedAt || 0, now),
+            }
+          : {
+              id: row.workItemId,
+              ...(fallbackTitle ? { title: fallbackTitle } : {}),
+              archivedAt,
+              createdAt: fallbackCreatedAt,
+              updatedAt: now,
+            };
+        void upsertBotWorkItem(bot.id, nextDoc).catch(() => {
+          toast.error(t('bot.board.ignoreFailed', 'Could not ignore the task'));
+        });
+        return;
+      }
+
+      void runtime.sendResources
+        .withSessionStore(resolvedCoordinatorSessionId as SessionId, (store) => {
+          store.setState((draft: SessionDocDraft) => {
+            const workItems = (draft.workItems ??= {});
+            const existing = workItems[row.workItemId];
+            if (existing) {
+              existing.archivedAt = archivedAt;
+              existing.updatedAt = Math.max(existing.updatedAt || 0, now);
+            } else {
+              workItems[row.workItemId] = {
+                id: row.workItemId,
+                title: fallbackTitle,
+                stage: undefined,
+                origin: undefined,
+                summary: undefined,
+                progressNote: undefined,
+                pendingAction: undefined,
+                mode: undefined,
+                externalRefs: undefined,
+                acceptedAt: undefined,
+                archivedAt,
+                createdAt: fallbackCreatedAt,
+                updatedAt: now,
+              };
+            }
+          });
+        })
+        .catch(() => {
+          toast.error(t('bot.board.ignoreFailed', 'Could not ignore the task'));
+        });
+    },
+    [bot, botWorkItems, isOwner, resolvedCoordinatorSessionId, runtime, t, upsertBotWorkItem]
+  );
+}
+
+/** Restores an ignored task card back to its live board bucket by clearing `archivedAt`. */
+export function useRestoreBotTask(
+  coordinatorSessionId: string | null
+): (row: BotTaskBoardRow) => void {
+  const { runtime, resolvedCoordinatorSessionId, bot, isOwner, botWorkItems, upsertBotWorkItem } =
+    useBotWorkItemTarget(coordinatorSessionId);
+  const { t } = useTranslation();
+  return useCallback(
+    (row) => {
+      if (!runtime || !resolvedCoordinatorSessionId) return;
+      const now = getServerNow();
+
+      if (isOwner && bot) {
+        const existing = botWorkItems[row.workItemId];
+        if (!existing || existing.archivedAt === undefined) return;
+        const { archivedAt: _removed, ...rest } = existing;
+        void upsertBotWorkItem(bot.id, {
+          ...rest,
+          updatedAt: Math.max(existing.updatedAt || 0, now),
+        }).catch(() => {
+          toast.error(t('bot.board.restoreFailed', 'Could not restore the task'));
+        });
+        return;
+      }
+
+      void runtime.sendResources
+        .withSessionStore(resolvedCoordinatorSessionId as SessionId, (store) => {
+          store.setState((draft: SessionDocDraft) => {
+            const item = draft.workItems?.[row.workItemId];
+            if (!item || item.archivedAt === undefined) return;
+            delete item.archivedAt;
+            item.updatedAt = Math.max(item.updatedAt || 0, now);
+          });
+        })
+        .catch(() => {
+          toast.error(t('bot.board.restoreFailed', 'Could not restore the task'));
+        });
+    },
+    [bot, botWorkItems, isOwner, resolvedCoordinatorSessionId, runtime, t, upsertBotWorkItem]
   );
 }
 
@@ -886,13 +1018,11 @@ function useBotTaskBoardDataInternal(
         liveSessionStatuses: liveStatuses,
         sendStates,
         workItems: effectiveWorkItems,
-        numberingSessions: allSessionsIncludingArchived,
         includeArchived,
         machineNamesById,
         localProjectNamesByKey,
       }),
     [
-      allSessionsIncludingArchived,
       boardSessions,
       childSessionsByParent,
       currentUserId,
@@ -916,8 +1046,8 @@ export function useBotTaskBoardData(coordinatorSessionId: string | null): BotTas
 
 /**
  * Every task this Bot opened, keyed by both `workItemId` and each member
- * `sessionId` (including accepted/archived ones), so conversation chips and
- * action cards share the board's exact numbers, titles, and states.
+ * `sessionId` (including accepted/archived/ignored ones), so conversation chips
+ * and action cards share the board's exact titles and states.
  */
 export function useBotTasksData(
   coordinatorSessionId: string | null
@@ -925,13 +1055,19 @@ export function useBotTasksData(
   const board = useBotTaskBoardDataInternal(coordinatorSessionId, true);
   return useMemo(() => {
     const tasks = new Map<string, BotTaskBoardRow>();
+    const indexRow = (row: BotTaskBoardRow) => {
+      tasks.set(row.workItemId, row);
+      for (const member of row.members) {
+        tasks.set(member.session.id, row);
+      }
+    };
     for (const bucket of BOT_TASK_BOARD_BUCKETS) {
       for (const row of board[bucket]) {
-        tasks.set(row.workItemId, row);
-        for (const member of row.members) {
-          tasks.set(member.session.id, row);
-        }
+        indexRow(row);
       }
+    }
+    for (const row of board.ignored) {
+      indexRow(row);
     }
     return tasks;
   }, [board]);
@@ -1277,8 +1413,7 @@ export function BotTaskBoard({
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const { currentUserId } = useMySessionScope();
   const { allActiveSessions } = useVisibleSessionMetas();
-  const { allBots, primaryBot } = useWorkspaceBotsCatalog();
-  const { botRequestsByBotId } = useWorkspaceCatalog();
+  const { allBots, primaryBot, avatarsByBotId } = useWorkspaceBotsCatalog();
   const { members } = useWorkspaceMembers();
   const { dismissedIds: dismissedCollabIds, dismissRequests: dismissCollabRequests } =
     useBotCollabDismissed(primaryBot?.id);
@@ -1301,8 +1436,11 @@ export function BotTaskBoard({
   const board = useBotTaskBoardData(coordinatorSessionId);
   const acceptTasks = useAcceptBotTasks();
   const completeStandalone = useCompleteStandaloneWorkItem(coordinatorSessionId);
+  const ignoreTask = useIgnoreBotTask(coordinatorSessionId);
+  const restoreTask = useRestoreBotTask(coordinatorSessionId);
 
   const isOwnPrimaryBot = isOwnPrimaryBotSession(primaryBot, botSession?.id, currentUserId);
+  const botRequestsByBotId = useAllWorkspaceBotCollabRequests(isOwnPrimaryBot);
 
   const outgoingCollabRequests = useMemo<BotTaskBoardCollabItem[]>(() => {
     if (!isOwnPrimaryBot || !currentUserId || !botRequestsByBotId) return [];
@@ -1322,7 +1460,7 @@ export function BotTaskBoard({
             request: req,
             direction: 'outgoing',
             targetOwnerName,
-            targetAvatarUrl: targetBot?.avatarUrl ?? null,
+            targetAvatarUrl: resolveBotAvatarUrl(targetBot, avatarsByBotId),
             visibleStatus,
           });
         } else if (req.toOwnerUserId === currentUserId) {
@@ -1335,7 +1473,7 @@ export function BotTaskBoard({
             request: req,
             direction: 'incoming',
             targetOwnerName: requesterName,
-            targetAvatarUrl: requesterBot?.avatarUrl ?? null,
+            targetAvatarUrl: resolveBotAvatarUrl(requesterBot, avatarsByBotId),
             visibleStatus,
           });
         }
@@ -1350,6 +1488,7 @@ export function BotTaskBoard({
     return collected.slice(0, MAX_BOARD_COLLAB_REQUESTS);
   }, [
     allBots,
+    avatarsByBotId,
     botRequestsByBotId,
     botsById,
     currentUserId,
@@ -1440,7 +1579,9 @@ export function BotTaskBoard({
       onOpenSession={handleOpen}
       onOpenPr={onOpenPr}
       onAcceptTasks={acceptTasks}
-      onCompleteStandalone={coordinatorSessionId ? completeStandalone : undefined}
+      onCompleteStandalone={coordinatorSessionId || primaryBot ? completeStandalone : undefined}
+      onIgnoreTask={coordinatorSessionId || primaryBot ? ignoreTask : undefined}
+      onRestoreTask={coordinatorSessionId || primaryBot ? restoreTask : undefined}
       onSendCoordinatorPrompt={onSendCoordinatorPrompt}
       onPrefillCoordinatorPrompt={onPrefillCoordinatorPrompt}
       hideTitle={hideTitle}
@@ -1463,6 +1604,8 @@ export function BotTaskBoardView({
   onOpenPr,
   onAcceptTasks,
   onCompleteStandalone,
+  onIgnoreTask,
+  onRestoreTask,
   onSendCoordinatorPrompt,
   onPrefillCoordinatorPrompt,
   hideTitle = false,
@@ -1482,6 +1625,10 @@ export function BotTaskBoardView({
   onAcceptTasks?: (sessionIds: readonly string[]) => void;
   /** Marks a standalone task (no conversation) done on the coordinator's work-item row. */
   onCompleteStandalone?: (workItemId: string) => void;
+  /** Moves a Needs-You task card into the collapsible Ignored section. */
+  onIgnoreTask?: (row: BotTaskBoardRow) => void;
+  /** Restores an ignored task card back to its live section. */
+  onRestoreTask?: (row: BotTaskBoardRow) => void;
   onSendCoordinatorPrompt?: (prompt: string) => void;
   onPrefillCoordinatorPrompt?: (prompt: string) => void;
   hideTitle?: boolean;
@@ -1489,19 +1636,24 @@ export function BotTaskBoardView({
   const { t } = useTranslation();
   const [collapsedByBucket, setCollapsedByBucket] =
     useState<Record<BotTaskBoardBucket, boolean>>(DEFAULT_COLLAPSED_BUCKETS);
+  const [ignoredCollapsed, setIgnoredCollapsed] = useState(true);
   const toggleBucket = useCallback((bucket: BotTaskBoardBucket) => {
     setCollapsedByBucket((current) => ({ ...current, [bucket]: !current[bucket] }));
   }, []);
 
-  const totalCount =
+  const ignoredRows = board.ignored ?? [];
+  const activeBoardCount =
     board.needsYou.length +
     board.working.length +
     board.review.length +
     board.accepted.length +
     outgoingCollabRequests.length;
+  const totalCount = activeBoardCount + ignoredRows.length;
   const activeCollabCount = outgoingCollabRequests.filter((item) =>
     isActiveCollabStatus(item.visibleStatus)
   ).length;
+  const hasSummaryCounts =
+    activeCollabCount > 0 || BOT_TASK_BOARD_BUCKETS.some((bucket) => board[bucket].length > 0);
 
   return (
     <aside {...stylex.props(styles.column)} data-testid="bot-task-board">
@@ -1520,7 +1672,7 @@ export function BotTaskBoardView({
             )}
           </p>
         </div>
-      ) : (
+      ) : hasSummaryCounts ? (
         <div {...stylex.props(styles.summaryStrip)} aria-hidden="true">
           {activeCollabCount > 0 ? (
             <span {...stylex.props(styles.summaryItem)}>
@@ -1540,7 +1692,7 @@ export function BotTaskBoardView({
             );
           })}
         </div>
-      )}
+      ) : null}
 
       <BotTaskBoardCollabSection
         items={outgoingCollabRequests}
@@ -1614,6 +1766,7 @@ export function BotTaskBoardView({
                     onJumpToMessage={onJumpToMessage}
                     onAcceptTasks={onAcceptTasks}
                     onCompleteStandalone={onCompleteStandalone}
+                    onIgnoreTask={onIgnoreTask}
                     onSendCoordinatorPrompt={onSendCoordinatorPrompt}
                     onPrefillCoordinatorPrompt={onPrefillCoordinatorPrompt}
                   />
@@ -1623,6 +1776,55 @@ export function BotTaskBoardView({
           </section>
         );
       })}
+
+      {ignoredRows.length > 0 ? (
+        <section {...stylex.props(styles.section)} data-bot-task-board-bucket="ignored">
+          <div {...stylex.props(styles.headingRow)}>
+            <h3 {...stylex.props(styles.heading)}>
+              <button
+                type="button"
+                aria-expanded={!ignoredCollapsed}
+                data-bot-task-board-bucket-toggle="ignored"
+                onClick={() => setIgnoredCollapsed((prev) => !prev)}
+                {...stylex.props(styles.heading, styles.headingToggle)}
+              >
+                {ignoredCollapsed ? (
+                  <ChevronRight
+                    size={13}
+                    aria-hidden="true"
+                    {...stylex.props(styles.headingChevron)}
+                  />
+                ) : (
+                  <ChevronDown
+                    size={13}
+                    aria-hidden="true"
+                    {...stylex.props(styles.headingChevron)}
+                  />
+                )}
+                <span>{t('bot.board.ignored', 'Ignored')}</span>
+                <span {...stylex.props(styles.headingCount)}>{ignoredRows.length}</span>
+              </button>
+            </h3>
+          </div>
+          {ignoredCollapsed ? null : (
+            <div {...stylex.props(styles.cardStack)}>
+              {ignoredRows.map((row) => (
+                <ProjectTaskCard
+                  key={row.workItemId}
+                  row={row}
+                  conversationContext={resolveBotTaskConversationContext(row, taskContextByKey)}
+                  taskContextByKey={taskContextByKey}
+                  getSessionHref={getSessionHref}
+                  onOpenSession={onOpenSession}
+                  onOpenPr={onOpenPr}
+                  onJumpToMessage={onJumpToMessage}
+                  onRestoreTask={onRestoreTask}
+                />
+              ))}
+            </div>
+          )}
+        </section>
+      ) : null}
     </aside>
   );
 }
@@ -1736,6 +1938,8 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
   onJumpToMessage,
   onAcceptTasks,
   onCompleteStandalone,
+  onIgnoreTask,
+  onRestoreTask,
   onSendCoordinatorPrompt,
   onPrefillCoordinatorPrompt,
 }: {
@@ -1748,6 +1952,8 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
   onJumpToMessage?: (turnId: string) => void;
   onAcceptTasks?: (sessionIds: readonly string[]) => void;
   onCompleteStandalone?: (workItemId: string) => void;
+  onIgnoreTask?: (row: BotTaskBoardRow) => void;
+  onRestoreTask?: (row: BotTaskBoardRow) => void;
   onSendCoordinatorPrompt?: (prompt: string) => void;
   onPrefillCoordinatorPrompt?: (prompt: string) => void;
 }) {
@@ -1758,16 +1964,15 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
     row.workItemTitle?.trim() ||
     row.session?.title?.trim() ||
     t('sessions.untitled', 'Untitled task');
-  const taskTag = formatTaskNumber(row.taskNumber);
-  const taskLabel = taskTag ? `${taskTag} ${title}` : title;
   const relativeTime =
     row.latestMessageAt > 0 ? formatCompactRelativeTime(row.latestMessageAt, now) : null;
   const { text: statusLine, isError: isStatusError } = useTaskStatusLine(row, conversationContext);
 
+  const isIgnored = Boolean(row.isIgnored);
   const isProposed = row.stage === 'proposed';
   const primarySessionId =
     row.session?.id ?? row.members[0]?.session.id ?? row.contextSessionId ?? null;
-  const taskRefLabel = `${taskLabel} [workItemId=${row.workItemId}]`;
+  const taskRefLabel = `${title} [workItemId=${row.workItemId}]`;
 
   const handleConfirmStart = () => {
     onSendCoordinatorPrompt?.(
@@ -1785,7 +1990,9 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
     );
   };
 
-  const statusGlyph = isStatusError ? (
+  const statusGlyph = isIgnored ? (
+    <EyeOff size={12} aria-hidden="true" {...stylex.props(styles.iconMuted)} />
+  ) : isStatusError ? (
     <AlertCircle size={12} aria-hidden="true" {...stylex.props(styles.iconDanger)} />
   ) : row.bucket === 'needsYou' ? (
     <AlertCircle size={12} aria-hidden="true" {...stylex.props(styles.iconWarning)} />
@@ -1797,9 +2004,23 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
     <Check size={12} aria-hidden="true" {...stylex.props(styles.iconMuted)} />
   );
 
+  const canIgnore = !isIgnored && row.bucket === 'needsYou' && Boolean(onIgnoreTask);
+  const canRestore = isIgnored && Boolean(onRestoreTask);
+
   const actions = (
     <>
-      {isProposed && onSendCoordinatorPrompt ? (
+      {canRestore && onRestoreTask ? (
+        <Button
+          size="mini"
+          variant="ghost"
+          data-bot-task-board-restore={row.workItemId}
+          onClick={() => onRestoreTask(row)}
+        >
+          <RotateCcw size={11} aria-hidden="true" />
+          {t('bot.board.restore', 'Restore')}
+        </Button>
+      ) : null}
+      {!isIgnored && isProposed && onSendCoordinatorPrompt ? (
         <>
           {onPrefillCoordinatorPrompt ? (
             <Button size="mini" variant="ghost" onClick={handleAdjust}>
@@ -1812,7 +2033,17 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
           </Button>
         </>
       ) : null}
-      {!isProposed && row.bucket === 'review' ? (
+      {canIgnore && onIgnoreTask ? (
+        <Button
+          size="mini"
+          variant="ghost"
+          data-bot-task-board-ignore={row.workItemId}
+          onClick={() => onIgnoreTask(row)}
+        >
+          {t('bot.board.ignore', 'Ignore')}
+        </Button>
+      ) : null}
+      {!isIgnored && !isProposed && row.bucket === 'review' ? (
         row.members.length > 0 && onAcceptTasks ? (
           <Button
             size="mini"
@@ -1848,8 +2079,11 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
     row.collaborationMode === 'direct' ||
     canJumpToBotMessage;
   const hasActions =
-    (isProposed && Boolean(onSendCoordinatorPrompt)) ||
-    (!isProposed &&
+    canRestore ||
+    canIgnore ||
+    (!isIgnored && isProposed && Boolean(onSendCoordinatorPrompt)) ||
+    (!isIgnored &&
+      !isProposed &&
       row.bucket === 'review' &&
       ((row.members.length > 0 && Boolean(onAcceptTasks)) ||
         (row.isStandalone && Boolean(onCompleteStandalone))));
@@ -1859,16 +2093,19 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
     <article
       data-project-task-card={row.workItemId}
       data-bot-task-board-session-id={primarySessionId ?? undefined}
+      data-bot-task-board-ignored={isIgnored ? '' : undefined}
       {...stylex.props(
         styles.card,
-        row.bucket === 'needsYou' && botSurface.cardNeedsYouRing,
-        row.bucket === 'accepted' && styles.cardAccepted
+        !isIgnored && row.bucket === 'needsYou' && botSurface.cardNeedsYouRing,
+        (row.bucket === 'accepted' || isIgnored) && styles.cardAccepted
       )}
     >
       <div {...stylex.props(styles.cardHeader)}>
         <div {...stylex.props(styles.cardTitleGroup)}>
           <span {...stylex.props(styles.markCell)}>
-            {row.bucket === 'accepted' ? (
+            {isIgnored ? (
+              <EyeOff size={13} aria-hidden="true" {...stylex.props(styles.iconMuted)} />
+            ) : row.bucket === 'accepted' ? (
               <span {...stylex.props(styles.acceptedMark, botSurface.toneSuccess)}>
                 <Check size={10} aria-hidden="true" />
               </span>
@@ -1889,7 +2126,6 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
             )}
           </span>
           <div {...stylex.props(styles.titleBody)}>
-            {taskTag ? <span {...stylex.props(styles.taskNumber)}>{taskTag}</span> : null}
             {primarySessionId ? (
               <button
                 type="button"
@@ -1897,7 +2133,7 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
                 onClick={() => onOpenSession(primarySessionId)}
                 {...stylex.props(
                   styles.titleButton,
-                  row.bucket === 'accepted' && styles.titleAccepted
+                  (row.bucket === 'accepted' || isIgnored) && styles.titleAccepted
                 )}
               >
                 {title}
@@ -1908,7 +2144,7 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
                 {...stylex.props(
                   styles.titleButton,
                   styles.titleStatic,
-                  row.bucket === 'accepted' && styles.titleAccepted
+                  (row.bucket === 'accepted' || isIgnored) && styles.titleAccepted
                 )}
               >
                 {title}
@@ -1929,10 +2165,11 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
         data-bot-task-board-status=""
         {...stylex.props(
           styles.statusBlock,
-          (row.bucket === 'needsYou' || isStatusError) && styles.statusCallout,
-          isStatusError
-            ? botSurface.dangerFill
-            : row.bucket === 'needsYou' && botSurface.warningFill
+          !isIgnored && (row.bucket === 'needsYou' || isStatusError) && styles.statusCallout,
+          !isIgnored &&
+            (isStatusError
+              ? botSurface.dangerFill
+              : row.bucket === 'needsYou' && botSurface.warningFill)
         )}
         title={statusLine}
       >

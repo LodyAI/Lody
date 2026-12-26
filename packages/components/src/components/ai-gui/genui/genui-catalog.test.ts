@@ -551,4 +551,60 @@ const [txt, setTxt] = useState('notes')
     expect(html).not.toContain('evil.example');
     expect(html).not.toContain('data-genui-error');
   });
+
+  it('maps named and numeric Text/Span sizes without collapsing invalid values to 0px', () => {
+    const smallEl = GENUI_CATALOG.Text?.({ size: 'small', children: 'Footnote' }) as ReactElement<{
+      style?: { fontSize?: unknown; lineHeight?: unknown };
+    }>;
+    const inlineSmallEl = GENUI_CATALOG.Text?.({
+      inline: true,
+      size: 'small',
+      children: 'Inline footnote',
+    }) as ReactElement<{ style?: { fontSize?: unknown; lineHeight?: unknown } }>;
+    const spanXsEl = GENUI_CATALOG.Span?.({ size: 'xs', children: 'Caption' }) as ReactElement<{
+      style?: { fontSize?: unknown };
+    }>;
+    const invalidEl = GENUI_CATALOG.Text?.({ size: 'bogus', children: 'Bad' }) as ReactElement<{
+      style?: { fontSize?: unknown; lineHeight?: unknown };
+    }>;
+    const zeroEl = GENUI_CATALOG.Text?.({ size: 0, children: 'Zero' }) as ReactElement<{
+      style?: { fontSize?: unknown };
+    }>;
+    const negativeSpanEl = GENUI_CATALOG.Span?.({ size: -4, children: 'Neg' }) as ReactElement<{
+      style?: { fontSize?: unknown };
+    }>;
+
+    expect(smallEl.props.style?.fontSize).toBeTruthy();
+    expect(smallEl.props.style?.lineHeight).toBeTruthy();
+    expect(inlineSmallEl.props.style?.fontSize).toBe(smallEl.props.style?.fontSize);
+    expect(inlineSmallEl.props.style?.lineHeight).toBeUndefined();
+    expect(spanXsEl.props.style?.fontSize).toBeTruthy();
+    expect(spanXsEl.props.style?.fontSize).not.toBe(smallEl.props.style?.fontSize);
+    expect(invalidEl.props.style?.fontSize).toBeUndefined();
+    expect(invalidEl.props.style?.lineHeight).toBeUndefined();
+    expect(zeroEl.props.style?.fontSize).toBeUndefined();
+    expect(negativeSpanEl.props.style?.fontSize).toBeUndefined();
+
+    const code = `<Column gap={4}>
+  <Text size="small">Footnote copy</Text>
+  <Text size="large">Headline copy</Text>
+  <Text size={15}>Numeric px</Text>
+  <Text size="bogus">Invalid keyword</Text>
+  <Text size={0}>Zero px</Text>
+  <Text size={-4}>Negative px</Text>
+  <Text><Span size="xs">Caption run</Span> <Span size="bogus">Fallback run</Span></Text>
+</Column>`;
+    const html = renderToStaticMarkup(createElement(GenuiSurface, { code }));
+    expect(html).toContain('Footnote copy');
+    expect(html).toContain('Headline copy');
+    expect(html).toContain('font-size:15px');
+    expect(html).toContain('Invalid keyword');
+    expect(html).toContain('Zero px');
+    expect(html).toContain('Negative px');
+    expect(html).toContain('Caption run');
+    expect(html).toContain('Fallback run');
+    expect(html).not.toContain('font-size:0');
+    expect(html).not.toContain('font-size:-4');
+    expect(html).not.toContain('data-genui-error');
+  });
 });

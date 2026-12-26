@@ -21,6 +21,27 @@ import {
  */
 export const APP_SERVER_PACKAGING_CHANNELS = Object.freeze(['nightly', 'canary'])
 export const APP_SERVER_PACKAGING_PLATFORMS = Object.freeze(['darwin', 'linux'])
+export const APP_SERVER_VERSION_FILE = 'lody-app-server.version'
+
+export function resolveAppServerVersion({
+  version,
+  env = process.env,
+  repoRoot = defaultRepoRoot,
+  fsImpl = fs
+} = {}) {
+  const explicit =
+    version?.trim() ||
+    env.LODY_APP_SERVER_VERSION?.trim() ||
+    env.LODY_NIGHTLY_VERSION?.trim() ||
+    env.LODY_DAEMON_VERSION?.trim()
+  if (explicit) return explicit
+  const pkgPath = path.join(repoRoot, 'apps', 'electron', 'package.json')
+  if (fsImpl.existsSync(pkgPath)) {
+    const pkg = JSON.parse(fsImpl.readFileSync(pkgPath, 'utf8'))
+    if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim()
+  }
+  return null
+}
 
 export function appServerBinaryName(platform = process.platform) {
   return normalizeTargetPlatform(platform) === 'win32' ? 'lody-app-server.exe' : 'lody-app-server'
@@ -107,6 +128,7 @@ export function stageAppServerBinaryForTarget({
   platform,
   arch,
   channel,
+  version,
   destDir = defaultStagedCliDir,
   env = process.env,
   repoRoot = defaultRepoRoot,
@@ -117,7 +139,7 @@ export function stageAppServerBinaryForTarget({
   const normalized = normalizeTargetPlatform(platform)
   const binName = appServerBinaryName(normalized)
 
-  for (const staleName of ['lody-app-server', 'lody-app-server.exe']) {
+  for (const staleName of ['lody-app-server', 'lody-app-server.exe', APP_SERVER_VERSION_FILE]) {
     const stalePath = path.join(destDir, staleName)
     if (fsImpl.existsSync(stalePath)) fsImpl.rmSync(stalePath, { force: true })
   }
@@ -144,7 +166,13 @@ export function stageAppServerBinaryForTarget({
   const destPath = path.join(destDir, binName)
   fsImpl.copyFileSync(resolution.found, destPath)
   if (normalized !== 'win32') fsImpl.chmodSync(destPath, 0o755)
-  return { staged: true, binaryName: binName, sourcePath: resolution.found, destPath }
+  const resolvedVersion = resolveAppServerVersion({ version, env, repoRoot, fsImpl })
+  let versionPath = null
+  if (resolvedVersion) {
+    versionPath = path.join(destDir, APP_SERVER_VERSION_FILE)
+    fsImpl.writeFileSync(versionPath, `${resolvedVersion}\n`, 'utf8')
+  }
+  return { staged: true, binaryName: binName, sourcePath: resolution.found, destPath, versionPath }
 }
 
 /**
@@ -167,7 +195,7 @@ export function assertPackagedAppServerBinary({
   const packedBinPath = path.join(packedCliDir, binName)
   const shipped = isAppServerPackaged({ channel, platform: normalized })
 
-  for (const name of shipped ? [otherBinName] : [binName, otherBinName]) {
+  for (const name of shipped ? [otherBinName] : [binName, otherBinName, APP_SERVER_VERSION_FILE]) {
     const wrongPath = path.join(packedCliDir, name)
     if (fsImpl.existsSync(wrongPath)) {
       throw new Error(
@@ -176,7 +204,7 @@ export function assertPackagedAppServerBinary({
     }
   }
   if (resourcesDir) {
-    for (const name of [binName, otherBinName]) {
+    for (const name of [binName, otherBinName, APP_SERVER_VERSION_FILE]) {
       const splitCopy = path.join(resourcesDir, 'resources', 'cli', name)
       if (fsImpl.existsSync(splitCopy)) {
         throw new Error(
@@ -246,7 +274,7 @@ function resolveAppServerStagePath({ stageDir, platform, arch }) {
 }
 
 /**
- * Builds `lody-app-server` (`--features connected`) for the Electron matrix entry,
+ * Builds `lody-app-server` (`--features connected,embedded-js`) for the Electron matrix entry,
  * strips it, and stages it under `<stageDir>/<platform>-<arch>/lody-app-server`.
  * Matrix entries on a platform that does not ship it build nothing.
  */
@@ -254,6 +282,7 @@ export function buildAndStageAppServerForMatrix({
   target,
   buildScript,
   stageDir,
+  version,
   repoRoot = defaultRepoRoot,
   env = process.env,
   spawn = spawnSync,
@@ -304,6 +333,7 @@ export function buildAndStageAppServerForMatrix({
   }
 
   const manifestPath = path.join(repoRoot, 'apps', 'cli-rs', 'Cargo.toml')
+  const appServerVersion = resolveAppServerVersion({ version, env, repoRoot, fsImpl })
   const staged = []
   for (const entry of targets) {
     if (!entry.triple) {
@@ -321,7 +351,7 @@ export function buildAndStageAppServerForMatrix({
     }
 
     console.log(
-      `[app-server] building lody-app-server (--features connected) for ${entry.platform}-${entry.arch} (${entry.triple})`
+      `[app-server] building lody-app-server (--features connected,embedded-js) for ${entry.platform}-${entry.arch} (${entry.triple})`
     )
     const linux = entry.platform === 'linux'
     const build = spawn(
@@ -337,7 +367,7 @@ export function buildAndStageAppServerForMatrix({
         '--bin',
         'lody-app-server',
         '--features',
-        'connected',
+        'connected,embedded-js',
         '--target',
         linux ? `${entry.triple}.${LINUX_GLIBC_FLOOR}` : entry.triple
       ],
@@ -346,6 +376,7 @@ export function buildAndStageAppServerForMatrix({
         stdio: 'inherit',
         env: {
           ...env,
+          ...(appServerVersion ? { LODY_APP_SERVER_VERSION: appServerVersion } : {}),
           CARGO_NET_GIT_FETCH_WITH_CLI: env.CARGO_NET_GIT_FETCH_WITH_CLI || 'true',
           GIT_TERMINAL_PROMPT: env.GIT_TERMINAL_PROMPT || '0'
         }
@@ -401,11 +432,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     buildAndStageAppServerForMatrix({
       target: getArg('--target'),
       buildScript: getArg('--build-script'),
-      stageDir: getArg('--stage-dir') ?? process.env.LODY_APP_SERVER_STAGE_DIR
+      stageDir: getArg('--stage-dir') ?? process.env.LODY_APP_SERVER_STAGE_DIR,
+      version: getArg('--version')
     })
   } else {
     throw new Error(
-      'Usage: node app-server-packaging.mjs build-stage --target <target> --build-script <script> --stage-dir <dir>'
+      'Usage: node app-server-packaging.mjs build-stage --target <target> --build-script <script> --stage-dir <dir> [--version <version>]'
     )
   }
 }

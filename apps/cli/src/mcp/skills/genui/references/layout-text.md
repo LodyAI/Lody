@@ -121,7 +121,7 @@ Collapsible disclosure stack wrapping `@lody/ui` `Accordion`.
 - **`CodeBlock`**: framed monospace block with header and copy button (`code`, `language`, `title`).
 - **`Diff`**: inline word-level or multi-line diff viewer (`before`, `after`, `title`, `mode`: `'inline'` | `'lines'`, `mono`).
 - **`Link`**: safe external link (`href` must use `https:`, `http:`, or `mailto:`).
-- **`Text`** & **`Span`**: `Text` renders a paragraph (or inline `<span>` with `inline`); `Span` styles inline runs inside `Text` or `List:Item` without line breaks (`muted`, `size`, `weight`, `tone`, `tabular`, `italic`, `underline`, `strikethrough`; `align` on block `Text`).
+- **`Text`** & **`Span`**: `Text` renders a paragraph (or inline `<span>` with `inline`); `Span` styles inline runs inside `Text` or `List:Item` without line breaks (`muted`, `size`: `'xs' | 'sm' | 'small' | 'md' | 'medium' | 'lg' | 'large' | 'xl'` or positive px number, `weight`, `tone`, `tabular`, `italic`, `underline`, `strikethrough`; `align` on block `Text`).
 - **`List`** & **`List:Item`**: native bulleted (`marker="bullet"`), numbered (`marker="number"`), or unstyled (`marker="none"`) lists with optional `gap` and `span`.
 - **`Code`** / **`Heading`** / **`Badge`** (`onClick` optional) / **`Progress`** / **`Alert`** / **`Icon`**.
 

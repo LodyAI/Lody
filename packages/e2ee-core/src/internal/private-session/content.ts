@@ -3,11 +3,7 @@ import { Result } from 'effect';
 import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { bytesEqual } from '../foundation/cbor';
 import { concat } from '../foundation/concat';
-import {
-  type ContentScope,
-  encodeContentContext,
-  MAX_CONTENT_BYTES,
-} from '../foundation/content-format';
+import { type ContentScope, encodeContentContext } from '../foundation/content-format';
 import { copyEpochKeyBytes, type EpochKey } from '../foundation/epoch-key';
 import { ContentError } from '../foundation/errors';
 import { keyId } from '../foundation/identifiers';
@@ -187,7 +183,6 @@ export function sealPrivate(
 ) {
   const key = rings.get(ring)?.current.key;
   if (!key) return failure('invalid-private-key');
-  if (plain.byteLength > MAX_CONTENT_BYTES - PRIVATE_OVERHEAD) return failure('content-too-large');
   return Result.flatMap(random(24), (nonce) =>
     withLeaf(key, epoch, scope, (leaf, aad) =>
       concat([
@@ -207,11 +202,7 @@ export function openPrivate(
   scope: ContentScope,
   frame: Uint8Array
 ) {
-  if (
-    frame.length < PRIVATE_OVERHEAD ||
-    frame.length > MAX_CONTENT_BYTES ||
-    !bytesEqual(frame.subarray(0, 4), magic)
-  )
+  if (frame.length < PRIVATE_OVERHEAD || !bytesEqual(frame.subarray(0, 4), magic))
     return failure('invalid-private-frame');
   const key = rings.get(ring)?.byId.get(keyId(frame.subarray(4, headerLength)))?.key;
   if (!key) return failure('missing-private-key');

@@ -438,7 +438,7 @@ impl LoroE2eeRuntimeEngine {
         else {
             return;
         };
-        let Some(cloud) = self.cloud_rpc.as_ref().map(Arc::clone) else {
+        let Some(cloud) = self.cloud_rpc() else {
             return;
         };
 
@@ -478,7 +478,7 @@ impl LoroE2eeRuntimeEngine {
             account_id: account_id.to_owned(),
             workspace_id: workspace_id.clone(),
             server_id: self
-                .control_backend
+                .control_backend()
                 .profile()
                 .server_id
                 .as_str()
@@ -774,10 +774,11 @@ mod tests {
                 store,
                 Arc::clone(&clock) as Arc<dyn ClockPort>,
             )
+            .with_keyring_sync(Arc::new(loro_e2ee::DirectKeyringSync::new()))
+            .with_wiper(Arc::new(loro_e2ee::NoopNamespaceWiper))
             .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn loro_e2ee::E2eeBackend>)
             .with_cloud_rpc(Arc::clone(&cloud) as Arc<dyn E2eeCloudRpcPort>),
         );
-        engine.set_detached_keyring(true);
         engine
             .pins
             .load_and_bind(&dir, ServerId::official_cloud().as_str())
@@ -941,6 +942,8 @@ mod tests {
             )
             .await
             .unwrap();
+        // The round this open started also writes to the ledger; seed only after it is done.
+        engine.open_key_rounds.wait_idle_for_tests(&ws).await;
         let (missing_secrets, missing_did) = admit_peer_device(
             &engine,
             &sim_cloud,
@@ -1127,6 +1130,8 @@ mod tests {
             )
             .await
             .unwrap();
+        // The round this open started also writes to the ledger; seed only after it is done.
+        engine.open_key_rounds.wait_idle_for_tests(&ws).await;
         let (_s1, did_a) = admit_peer_device(
             &engine,
             &sim_cloud,

@@ -13,6 +13,7 @@ import {
   restoreMessageQuoteDrafts,
   type PastedTextDraft,
 } from './pasted-text-draft';
+import { parseQuoteSource } from './quote-source';
 
 export const conversationQuoteDraftKey = (workspaceId: string, sessionId: string): string =>
   `lody:conversationQuoteDraft:v1:${workspaceId}:${sessionId}`;
@@ -62,11 +63,15 @@ export function saveConversationQuoteDraft(
     else {
       const rewrites = buildPastedTextRewrites(drafts, text);
       const mentions = projectMentionRanges(text, ranges, rewrites);
+      const quoteSources = drafts.flatMap((draft) =>
+        draft.source ? [[draft.id, draft.source] as const] : []
+      );
       storage.setItem(
         key,
         JSON.stringify({
           ...applyTextRewrites(text, rewrites),
           ...(mentions.length ? { mentions } : {}),
+          ...(quoteSources.length ? { quoteSources } : {}),
         })
       );
     }
@@ -100,7 +105,16 @@ export function loadConversationQuoteDraft(
       'mentions' in value ? value.mentions : [],
       rewrites
     );
-    return { ...restored, ...(mentions.length ? { mentions } : {}) };
+    const quoteSources = new Map<unknown, unknown>(
+      'quoteSources' in value && Array.isArray(value.quoteSources)
+        ? value.quoteSources.filter(Array.isArray).map(([id, source]) => [id, source])
+        : []
+    );
+    const drafts = restored.drafts.map((draft) => {
+      const source = parseQuoteSource(quoteSources.get(draft.id));
+      return source ? { ...draft, source } : draft;
+    });
+    return { text: restored.text, drafts, ...(mentions.length ? { mentions } : {}) };
   } catch {
     return undefined;
   }

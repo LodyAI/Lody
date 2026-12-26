@@ -409,6 +409,10 @@ export interface E2eeWorkspaceRuntime
     rejectedToken?: string,
     rpcOnly?: true
   ): Promise<import('@lody/cloud-api').E2eeContentToken>;
+  contentStreamGcToken?(
+    workspaceId: string,
+    rejectedToken?: string
+  ): Promise<import('@lody/cloud-api').E2eeContentStreamGcToken>;
   seal(
     workspaceId: string,
     input: E2eeContentSeal

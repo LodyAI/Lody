@@ -79,10 +79,7 @@ while the rest steps back (`home/focus-motion.ts`). [Why](../../../../../.agents
 - **MCP as a second menu level.** The workspace MCP catalog is multi-select and
   unbounded, so it cannot sit in the footer selector row. Desktop has hover and
   opens a submenu; touch does not, so mobile pushes the panel onto the same
-  surface with a back row. With the built-in Antigravity provider the same menu
-  offers an explicit empty workspace selection if a large tool catalog hides
-  Lody tools. It keeps the built-in server and leaves project and machine defaults
-  alone. Select individual servers again to add them back.
+  surface with a back row.
 - **The 20-row picker cap.** The complete option set is unbounded; the cap keeps
   the menu mountable while search still ranks over everything. The project
   picker uses `MenuSearchInput` for mount-owned autofocus and to route

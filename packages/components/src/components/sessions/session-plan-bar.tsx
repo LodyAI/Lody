@@ -1,117 +1,190 @@
-import { useMemo } from 'react';
-import { CheckCircle2, Circle, ChevronRight } from 'lucide-react';
+import { useCallback, useMemo, useState } from 'react';
+import { CheckCircle2, ChevronDown, Circle } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@lody/views/lib/cn';
+import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 
 import type { SessionPlanEntry } from '@lody/shared';
 
 import { CarbonInProgress } from '@/components/icons/carbon-in-progress';
 import { Collapsible } from '@lody/ui/collapsible';
-import { themeColors } from '../../style/theme-colors.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
 import {
-  themeDuration,
-  themeEasing,
-  themeFontSize,
-  themeFontWeight,
-  themeLineHeight,
-  themeRadius,
-  themeSpace,
-} from '../../style/theme-scale.stylex';
+  control,
+  corner,
+  duration,
+  ease,
+  focus,
+  radius,
+  space,
+  text,
+} from '@lody/ui/tokens/scales.stylex';
+import { withClassName } from '@/lib/stylex';
+
+const MARK = '14px';
+const MARK_GAP = space[2];
 
 const styles = stylex.create({
-  panelSpacing: { marginTop: 'calc(var(--spacing) * 2)' },
   root: {
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderRadius: themeRadius.lg,
-    backgroundColor: 'hsl(var(--muted) / 0.3)',
-    paddingInline: themeSpace[3],
-    paddingBlock: themeSpace[2],
+    display: 'flex',
+    flexDirection: 'column',
+    minWidth: 0,
+    paddingInline: space[1.5],
+    paddingBlock: space[1],
+    backgroundColor: `color-mix(in oklab, ${colors.elevatedBackground} 55%, transparent)`,
+    boxShadow: `inset 0 0 0 1px ${colors.separator}`,
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
   },
   trigger: {
     display: 'flex',
     width: '100%',
+    minWidth: 0,
+    minHeight: control.small,
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: themeSpace[3],
-    textAlign: 'left',
-    // The old Tailwind `focus-visible:ring-*` painted nothing — the app forces
-    // Tailwind's own ring transparent — but it still declared a `box-shadow`,
-    // and a utility-layer shadow beats the base layer's inset focus ring. So
-    // the trigger showed NO focus indicator at all. Keep it that way.
-    boxShadow: { default: null, ':focus-visible': 'none' },
+    gap: space[3],
+    margin: 0,
+    paddingInline: space[1.5],
+    paddingBlock: space[1],
+    borderWidth: 0,
+    borderRadius: radius.small,
+    cornerShape: corner.shape,
+    backgroundColor: {
+      default: 'transparent',
+      '@media (hover: hover)': { ':hover': colors.hoverFill },
+    },
+    color: colors.label,
+    fontFamily: 'inherit',
+    textAlign: 'start',
+    userSelect: 'none',
+    cursor: 'pointer',
+    outlineStyle: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
+    transitionProperty: 'background-color, color',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
+  },
+  triggerStatic: {
+    cursor: 'default',
+    backgroundColor: 'transparent',
   },
   summaryRow: {
     display: 'flex',
     minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 0,
     alignItems: 'center',
-    gap: themeSpace[2],
+    gap: MARK_GAP,
   },
   summaryText: {
     minWidth: 0,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: themeFontSize.sm,
-    lineHeight: themeLineHeight.sm,
-    fontWeight: themeFontWeight.medium,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    fontWeight: 500,
+    letterSpacing: text.controlTracking,
+    color: colors.label,
+  },
+  summaryMuted: {
+    color: colors.secondaryLabel,
+    fontWeight: 400,
+  },
+  summaryDot: {
+    color: colors.tertiaryLabel,
+    fontWeight: 400,
   },
   countRow: {
     display: 'flex',
+    flexShrink: 0,
     alignItems: 'center',
-    gap: themeSpace[2],
+    gap: space[1.5],
   },
   count: {
-    fontSize: themeFontSize.xs,
-    lineHeight: themeLineHeight.xs,
-    color: themeColors.mutedForeground,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+    whiteSpace: 'nowrap',
   },
   chevron: {
-    rotate: { default: null, [stylex.when.ancestor(':is(.group)[data-panel-open]')]: '90deg' },
-    width: themeSpace[4],
-    height: themeSpace[4],
-    transitionProperty: 'transform, translate, scale, rotate',
-    transitionDuration: themeDuration[150],
-    transitionTimingFunction: themeEasing['in-out'],
+    width: MARK,
+    height: MARK,
+    flexShrink: 0,
+    color: colors.tertiaryLabel,
+    transform: 'rotate(0deg)',
+    transitionProperty: 'transform, color',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
+  },
+  chevronOpen: {
+    transform: 'rotate(180deg)',
+  },
+  panelBody: {
+    paddingTop: space[1],
   },
   list: {
+    margin: 0,
+    paddingTop: space[1.5],
+    paddingBottom: '2px',
+    paddingInline: 0,
+    listStyleType: 'none',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
-    borderTopColor: 'hsl(var(--border) / 0.6)',
-    paddingTop: themeSpace[2],
+    borderTopColor: colors.separator,
   },
   entry: {
-    marginBlockStart: 0,
-    marginBlockEnd: { default: themeSpace[1], ':last-child': 0 },
     display: 'flex',
     alignItems: 'flex-start',
-    gap: themeSpace[2],
-    borderRadius: themeRadius.md,
-    paddingInline: themeSpace[1.5],
-    paddingBlock: themeSpace[1],
-    fontSize: themeFontSize.sm,
-    lineHeight: themeLineHeight.sm,
-    backgroundColor: {
-      default: 'transparent',
-      '@media (hover: hover)': { ':hover': themeColors.hover },
-    },
+    gap: MARK_GAP,
+    paddingInline: space[1.5],
+    paddingBlock: '3px',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
   },
   entryBody: {
     minWidth: 0,
     flexGrow: 1,
     flexShrink: 1,
-    flexBasis: '0%',
+    flexBasis: 0,
   },
-  entryText: { overflowWrap: 'break-word', lineHeight: 1.375 },
-  entryIconOffset: { marginTop: themeSpace[0.5] },
-  icon: {
-    width: themeSpace[4],
-    height: themeSpace[4],
+  entryText: {
+    overflowWrap: 'anywhere',
+    textWrap: 'pretty',
+    color: colors.label,
+    fontWeight: 400,
   },
-  iconSuccess: { color: themeColors.statusSuccess },
-  iconPrimary: { color: themeColors.primary },
-  iconMuted: { color: themeColors.mutedForeground },
+  entryTextActive: {
+    fontWeight: 500,
+  },
+  entryTextCompleted: {
+    color: colors.secondaryLabel,
+  },
+  mark: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+    width: MARK,
+    height: text.subheadlineLeading,
+  },
+  glyph: {
+    width: MARK,
+    height: MARK,
+    flexShrink: 0,
+  },
+  markCompleted: { color: colors.success },
+  markInProgress: { color: colors.accent },
+  markPending: { color: colors.tertiaryLabel },
 });
 
 type SessionPlanBarProps = {
@@ -128,22 +201,38 @@ type PlanStatus = SessionPlanEntry['status'];
 
 const emptyEntries: SessionPlanEntry[] = [];
 
-const PlanStatusIcon = ({ status, className }: { status: PlanStatus; className?: string }) => {
+const planStatusLabel = (t: TFunction, status: PlanStatus): string => {
   switch (status) {
-    case 'completed': {
-      const iconProps = stylex.props(styles.icon, styles.iconSuccess);
-      return <CheckCircle2 {...iconProps} className={cn(iconProps.className, className)} />;
-    }
-    case 'in_progress': {
-      const iconProps = stylex.props(styles.icon, styles.iconPrimary);
-      return <CarbonInProgress {...iconProps} className={cn(iconProps.className, className)} />;
-    }
+    case 'completed':
+      return t('codexMessage.plan.status.completed', 'Completed');
+    case 'in_progress':
+      return t('codexMessage.plan.status.in_progress', 'In progress');
     case 'pending':
-    default: {
-      const iconProps = stylex.props(styles.icon, styles.iconMuted);
-      return <Circle {...iconProps} className={cn(iconProps.className, className)} />;
-    }
+    default:
+      return t('codexMessage.plan.status.pending', 'Pending');
   }
+};
+
+const PlanStatusIcon = ({ status, label }: { status: PlanStatus; label?: string }) => {
+  const toneStyle =
+    status === 'completed'
+      ? styles.markCompleted
+      : status === 'in_progress'
+        ? styles.markInProgress
+        : styles.markPending;
+  const Glyph =
+    status === 'completed' ? CheckCircle2 : status === 'in_progress' ? CarbonInProgress : Circle;
+
+  return (
+    <span
+      role={label ? 'img' : undefined}
+      aria-label={label}
+      aria-hidden={label ? undefined : true}
+      {...stylex.props(styles.mark, toneStyle)}
+    >
+      <Glyph aria-hidden="true" {...stylex.props(styles.glyph)} />
+    </span>
+  );
 };
 
 const pickSummaryEntry = (entries: SessionPlanEntry[]): SessionPlanEntry | null => {
@@ -165,6 +254,16 @@ export const SessionPlanBar = ({
 }: SessionPlanBarProps) => {
   const { t } = useTranslation();
   const safeEntries = entries ?? emptyEntries;
+  const isControlled = open !== undefined;
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
+  const isOpen = isControlled ? open : uncontrolledOpen;
+  const handleOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      if (!isControlled) setUncontrolledOpen(nextOpen);
+      onOpenChange?.(nextOpen);
+    },
+    [isControlled, onOpenChange]
+  );
 
   const summary = useMemo(() => pickSummaryEntry(safeEntries), [safeEntries]);
   const completedCount = useMemo(
@@ -173,58 +272,104 @@ export const SessionPlanBar = ({
   );
   const totalCount = safeEntries.length;
 
-  const statusLabel = summary
-    ? t(`codexMessage.plan.status.${summary.status}` as const)
-    : t('codexMessage.plan.empty', 'Plan cleared');
-  const summaryText = summary ? summary.content : t('codexMessage.plan.empty', 'Plan cleared');
+  if (totalCount === 0) {
+    return (
+      <div
+        data-session-plan-bar=""
+        data-plan-open="false"
+        {...withClassName(stylex.props(styles.root), className)}
+      >
+        <div {...stylex.props(styles.trigger, styles.triggerStatic)}>
+          <div {...stylex.props(styles.summaryRow)}>
+            <PlanStatusIcon status="pending" />
+            <span {...stylex.props(styles.summaryText, styles.summaryMuted)}>
+              {t('codexMessage.plan.empty', 'Plan cleared')}
+            </span>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
-  const rootProps = stylex.props(styles.root);
-  const triggerProps = stylex.props(styles.trigger);
-  const listProps = stylex.props(styles.list);
-  const chevronProps = stylex.props(styles.chevron);
-  const entryIconOffsetClassName = stylex.props(styles.entryIconOffset).className;
+  const allCompleted = completedCount === totalCount;
+  const headerStatus: PlanStatus = allCompleted ? 'completed' : (summary?.status ?? 'pending');
+  const planTitle = t('sessions.plan.title', 'Plan');
+  const summaryTitle = !isOpen && !allCompleted && summary ? summary.content : undefined;
 
   return (
-    <Collapsible.Root defaultOpen={defaultOpen} open={open} onOpenChange={onOpenChange}>
-      <div {...rootProps} className={cn(rootProps.className, className)}>
-        <Collapsible.Trigger
-          render={
-            <button
-              type="button"
-              {...triggerProps}
-              // `group` is the marker the chevron's `group-data-[panel-open]`
-              // rotation reads; StyleX has no group variant.
-              className={cn(triggerProps.className, 'group')}
-            />
-          }
-        >
+    <Collapsible.Root open={isOpen} onOpenChange={handleOpenChange}>
+      <div
+        data-session-plan-bar=""
+        data-plan-open={isOpen ? 'true' : 'false'}
+        {...withClassName(stylex.props(styles.root), className)}
+      >
+        <Collapsible.Trigger render={<button type="button" {...stylex.props(styles.trigger)} />}>
           <div {...stylex.props(styles.summaryRow)}>
-            <PlanStatusIcon status={summary?.status ?? 'pending'} />
-            <span {...stylex.props(styles.summaryText)}>
-              {statusLabel}: {summaryText}
+            <PlanStatusIcon status={headerStatus} />
+            <span title={summaryTitle} {...stylex.props(styles.summaryText)}>
+              {isOpen ? (
+                planTitle
+              ) : allCompleted ? (
+                <>
+                  {planTitle}
+                  <span aria-hidden="true" {...stylex.props(styles.summaryDot)}>
+                    {' · '}
+                  </span>
+                  <span {...stylex.props(styles.summaryMuted)}>
+                    {planStatusLabel(t, 'completed')}
+                  </span>
+                </>
+              ) : summary ? (
+                <>
+                  <span {...stylex.props(styles.summaryMuted)}>
+                    {planStatusLabel(t, summary.status)}
+                  </span>
+                  <span aria-hidden="true" {...stylex.props(styles.summaryDot)}>
+                    {' · '}
+                  </span>
+                  {summary.content}
+                </>
+              ) : (
+                planTitle
+              )}
             </span>
           </div>
           <div {...stylex.props(styles.countRow)}>
             <span {...stylex.props(styles.count)}>
               {completedCount}/{totalCount}
             </span>
-            <ChevronRight {...chevronProps} />
+            <ChevronDown
+              aria-hidden="true"
+              {...stylex.props(styles.chevron, isOpen && styles.chevronOpen)}
+            />
           </div>
         </Collapsible.Trigger>
-        <Collapsible.Panel {...stylex.props(styles.panelSpacing)}>
-          {/* The rule and the space above the list ride on a child: the panel's
-              own height is what the reveal animates, and Base UI measures it
-              with `scrollHeight`, which counts padding. */}
-          <ul {...listProps}>
-            {safeEntries.map((entry, index) => (
-              <li key={`${index}-${entry.content}`} {...stylex.props(styles.entry)}>
-                <PlanStatusIcon status={entry.status} className={entryIconOffsetClassName} />
-                <div {...stylex.props(styles.entryBody)}>
-                  <span {...stylex.props(styles.entryText)}>{entry.content}</span>
-                </div>
-              </li>
-            ))}
-          </ul>
+        <Collapsible.Panel>
+          {/* Spacing and top rule stay inside the panel so Base UI measures height accurately. */}
+          <div {...stylex.props(styles.panelBody)}>
+            <ul {...stylex.props(styles.list)}>
+              {safeEntries.map((entry, index) => (
+                <li
+                  key={`${index}-${entry.content}`}
+                  data-plan-status={entry.status}
+                  {...stylex.props(styles.entry)}
+                >
+                  <PlanStatusIcon status={entry.status} label={planStatusLabel(t, entry.status)} />
+                  <div {...stylex.props(styles.entryBody)}>
+                    <span
+                      {...stylex.props(
+                        styles.entryText,
+                        entry.status === 'in_progress' && styles.entryTextActive,
+                        entry.status === 'completed' && styles.entryTextCompleted
+                      )}
+                    >
+                      {entry.content}
+                    </span>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
         </Collapsible.Panel>
       </div>
     </Collapsible.Root>

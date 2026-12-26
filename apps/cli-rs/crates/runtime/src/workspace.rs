@@ -1,12 +1,10 @@
 use crate::DaemonRuntime;
 use crate::actor::SessionHandle;
 use crate::automation_runner::{ManagedRunRegistry, tick_workspace_automations};
+use crate::cloud_mounts::{is_cloud_workspace_removed, spawn_detach_cloud_workspace};
 use crate::delivery_runner::advance_workspace_delivery;
 use crate::loro_session_runner::OfferAuthority;
 use crate::pr_poller_runner::PrPollBgRunner;
-use crate::remote_sync_runner::{
-    RemoteSyncWakeReason, WorkspaceRemoteSyncState, tick_workspace_remote_sync_at,
-};
 use crate::schedule_runner::tick_workspace_schedules;
 use crate::session_chat_data_plane::SessionStorageKind;
 use crate::task_scope::{TaskScope, TaskSpawner};
@@ -85,7 +83,6 @@ impl SessionRegistry {
 
 /// Workspace-scoped background supervisor and sync coordination state.
 pub struct RemoteSyncState {
-    pub sync: Arc<Mutex<WorkspaceRemoteSyncState>>,
     pub supervisor_wake: Arc<Notify>,
     pub supervisor_abort: Option<AbortHandle>,
     pub managed_runs: Arc<ManagedRunRegistry>,
@@ -97,7 +94,6 @@ pub struct RemoteSyncState {
 impl Default for RemoteSyncState {
     fn default() -> Self {
         Self {
-            sync: Arc::new(Mutex::new(WorkspaceRemoteSyncState::default())),
             supervisor_wake: Arc::new(Notify::new()),
             supervisor_abort: None,
             managed_runs: Arc::new(ManagedRunRegistry::default()),
@@ -149,7 +145,6 @@ pub struct SupervisorResources {
     pub managed_runs: Arc<ManagedRunRegistry>,
     pub active_automation_checks: Arc<Mutex<HashSet<String>>>,
     pub automation_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
-    pub sync: Arc<Mutex<WorkspaceRemoteSyncState>>,
 }
 
 /// Explicit per-workspace lifecycle mount owning its [`TaskScope`] and session registry.
@@ -210,13 +205,6 @@ impl WorkspaceMount {
         }
     }
 
-    pub fn remote_sync_state(&self) -> Option<&Arc<Mutex<WorkspaceRemoteSyncState>>> {
-        match &self.state {
-            MountState::Active { sync, .. } => Some(&sync.sync),
-            MountState::Detaching { .. } => None,
-        }
-    }
-
     pub fn managed_runs(&self) -> Option<&Arc<ManagedRunRegistry>> {
         match &self.state {
             MountState::Active { sync, .. } => Some(&sync.managed_runs),
@@ -269,7 +257,6 @@ impl WorkspaceMount {
                 managed_runs: Arc::clone(&sync.managed_runs),
                 active_automation_checks: Arc::clone(&sync.active_automation_checks),
                 automation_dispatch_lock: Arc::clone(&sync.automation_dispatch_lock),
-                sync: Arc::clone(&sync.sync),
             }),
             MountState::Detaching { .. } => None,
         }
@@ -488,27 +475,6 @@ impl FleetWorkspaceTable {
         out
     }
 
-    pub(crate) fn is_revoked(&self, workspace_id: &WorkspaceId) -> bool {
-        self.get(workspace_id)
-            .and_then(WorkspaceMount::remote_sync_state)
-            .is_some_and(|s| s.lock().revoked)
-    }
-
-    pub(crate) fn has_pending_initial_sync(&self) -> bool {
-        self.mounts.values().any(|m| {
-            if m.is_draining() {
-                return false;
-            }
-            if matches!(m.security_mode, WorkspaceSecurityMode::Unknown) {
-                return true;
-            }
-            m.remote_sync_state().is_some_and(|s| {
-                let g = s.lock();
-                !g.revoked && g.last_health.is_none()
-            })
-        })
-    }
-
     pub fn all_sessions(&self) -> Vec<(SessionId, SessionHandle)> {
         let mut out = Vec::new();
         for mount in self.mounts.values() {
@@ -521,17 +487,12 @@ impl FleetWorkspaceTable {
         out
     }
 
-    /// Requests an explicit remote-sync reconnect across all active mounted workspaces
-    /// and returns their supervisor wake handles so callers can signal them outside the lock.
-    pub fn request_all_remote_reconnects(&self) -> Vec<Arc<Notify>> {
-        let mut wakes = Vec::new();
-        for mount in self.mounts.values() {
-            if let MountState::Active { sync, .. } = &mount.state {
-                sync.sync.lock().request_reconnect();
-                wakes.push(Arc::clone(&sync.supervisor_wake));
-            }
-        }
-        wakes
+    /// The supervisor wake handle of every active mount, to signal outside the table lock.
+    pub fn supervisor_wakes(&self) -> Vec<Arc<Notify>> {
+        self.mounts
+            .values()
+            .filter_map(|mount| mount.supervisor_wake().cloned())
+            .collect()
     }
 
     pub fn workspace_sessions(
@@ -564,14 +525,12 @@ pub(crate) fn spawn_workspace_supervisor(
         managed_runs,
         active_automation_checks: active_checks,
         automation_dispatch_lock: _,
-        sync: remote_sync_state,
     } = res;
     let supervisor_spawner = spawner.clone();
     spawner
         .spawn_cooperative(move |cancel| async move {
             let mut startup_reconciled = false;
             let mut startup_loro_notified = false;
-            let mut remote_trigger = RemoteSyncWakeReason::Timer;
             let pr_bg = PrPollBgRunner::default();
             loop {
                 if cancel.is_cancelled() {
@@ -585,18 +544,8 @@ pub(crate) fn spawn_workspace_supervisor(
                     );
                 }
                 let now_ms = rt_clone.deps.clock.now_epoch_ms().as_i64();
-                let now_mono_ms = rt_clone.deps.clock.now_monotonic_ms().as_u64();
-                let remote_next = tick_workspace_remote_sync_at(
-                    &rt_clone,
-                    &ws_clone,
-                    &remote_sync_state,
-                    now_ms,
-                    now_mono_ms,
-                    remote_trigger,
-                )
-                .await;
-                if cancel.is_cancelled() {
-                    break;
+                if is_cloud_workspace_removed(&rt_clone, &ws_clone) {
+                    spawn_detach_cloud_workspace(&rt_clone, &ws_clone);
                 }
                 let inbox_next = match rt_clone.deliver_operation_receipts(&ws_clone).await {
                     Ok(next) => next,
@@ -653,17 +602,10 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let combined = [
-                    remote_next,
-                    inbox_next,
-                    sched_next,
-                    auto_next,
-                    pr_next,
-                    delivery_next,
-                ]
-                .into_iter()
-                .flatten()
-                .min();
+                let combined = [inbox_next, sched_next, auto_next, pr_next, delivery_next]
+                    .into_iter()
+                    .flatten()
+                    .min();
                 let after_ms = rt_clone.deps.clock.now_epoch_ms().as_i64();
                 let deadline_ms = next_supervisor_wake_deadline_ms(after_ms, combined);
                 let sleep_dur = Duration::from_millis((deadline_ms - after_ms).max(10) as u64);
@@ -671,12 +613,8 @@ pub(crate) fn spawn_workspace_supervisor(
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    _ = wake_notify.notified() => {
-                        remote_trigger = RemoteSyncWakeReason::WakeNotify;
-                    }
-                    _ = tokio::time::sleep(sleep_dur) => {
-                        remote_trigger = RemoteSyncWakeReason::Timer;
-                    }
+                    _ = wake_notify.notified() => {}
+                    _ = tokio::time::sleep(sleep_dur) => {}
                 }
             }
         })
@@ -1082,34 +1020,71 @@ impl DaemonRuntime {
             crate::ignore_unwired(deps.inbox.set_inbox_paused(&ws, &sid, true))
                 .log_warn_if_err("runtime.pause_inbox_on_archive");
 
+            let session_doc_id = format!("session-{}", sid.0);
             let meta = match deps.engine.read_session_meta(&ws, &sid) {
                 Ok(Some(mut existing)) => {
                     existing.status = SessionRunStatus::Archived;
                     existing.queue_paused = true;
-                    existing
+                    Some(existing)
                 }
-                Ok(None) | Err(_) => SessionMetaSnapshot {
-                    workspace_id: ws.clone(),
-                    session_id: sid.clone(),
-                    root_session_id: sid.clone(),
-                    owner_user_id: UserId("local-host".to_string()),
-                    owner_machine_id: deps.machine_id.clone(),
-                    deleted: false,
-                    local_project_id: None,
-                    base_branch: None,
-                    title: None,
-                    status: SessionRunStatus::Archived,
-                    queue_paused: true,
-                    queued_count: 0,
-                    agent_config_id: None,
-                    agent_config_fingerprint: None,
-                    latest_user_msg_id: None,
-                    last_handled_user_msg_id: None,
-                    linked_pull_requests: Vec::new(),
-                },
+                Ok(None) => {
+                    let deleted_check = dp_opt
+                        .as_ref()
+                        .map(|dp| dp.is_meta_doc_deleted(&ws, &session_doc_id));
+                    match deleted_check {
+                        Some(Ok(true)) => None,
+                        Some(Err(err)) => {
+                            lody_telemetry::tracing::warn!(
+                                workspace_id = %ws.0,
+                                session_id = %sid.0,
+                                error = %err,
+                                "runtime.check_deleted_on_archive"
+                            );
+                            None
+                        }
+                        None | Some(Ok(false)) => Some(SessionMetaSnapshot {
+                            workspace_id: ws.clone(),
+                            session_id: sid.clone(),
+                            root_session_id: sid.clone(),
+                            owner_user_id: UserId("local-host".to_string()),
+                            owner_machine_id: deps.machine_id.clone(),
+                            deleted: false,
+                            local_project_id: None,
+                            base_branch: None,
+                            title: None,
+                            status: SessionRunStatus::Archived,
+                            queue_paused: true,
+                            queued_count: 0,
+                            agent_config_id: None,
+                            agent_config_fingerprint: None,
+                            latest_user_msg_id: None,
+                            last_handled_user_msg_id: None,
+                            linked_pull_requests: Vec::new(),
+                        }),
+                    }
+                }
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %ws.0,
+                        session_id = %sid.0,
+                        error = %err,
+                        "runtime.read_session_meta_on_archive"
+                    );
+                    None
+                }
             };
-            crate::ignore_unwired(deps.engine.upsert_session_meta(&meta))
-                .log_warn_if_err("runtime.upsert_archived_session_meta");
+            let Some(meta) = meta else {
+                return false;
+            };
+            if let Err(err) = crate::ignore_unwired(deps.engine.upsert_session_meta(&meta)) {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %ws.0,
+                    session_id = %sid.0,
+                    error = %err,
+                    "runtime.upsert_archived_session_meta"
+                );
+                return false;
+            }
 
             let mut dp_confirmed = false;
             if let Some(dp) = dp_opt {
@@ -1578,6 +1553,7 @@ impl DaemonRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::NoopEngine;
     use lody_ports::TurnId;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1729,51 +1705,6 @@ mod tests {
         }
     }
 
-    struct TestStubEngine;
-    impl lody_ports::EnginePort for TestStubEngine {
-        fn is_connected(&self) -> bool {
-            false
-        }
-        fn read_workspace_security_mode(
-            &self,
-            _: &WorkspaceId,
-        ) -> PortResult<WorkspaceSecurityMode> {
-            Ok(WorkspaceSecurityMode::Plaintext)
-        }
-        fn read_session_meta(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<SessionMetaSnapshot>> {
-            Ok(None)
-        }
-        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-            Ok(())
-        }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
-            Ok(None)
-        }
-        fn set_message_queue_paused(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[lody_ports::EpochKeyMaterial],
-        ) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
     struct TestStubHistory;
     impl lody_ports::HistoryPort for TestStubHistory {
         fn backend_name(&self) -> &'static str {
@@ -1801,111 +1732,6 @@ mod tests {
             _: &TurnId,
         ) -> PortResult<bool> {
             Ok(true)
-        }
-    }
-
-    struct TestStubProjects;
-    impl lody_ports::ProjectStorePort for TestStubProjects {
-        fn register_project(
-            &self,
-            name: &str,
-            root: &std::path::Path,
-        ) -> PortResult<lody_ports::LocalProjectRecord> {
-            Ok(lody_ports::LocalProjectRecord {
-                project_id: lody_ports::LocalProjectId("p1".to_string()),
-                name: name.to_string(),
-                root_path: root.to_path_buf(),
-                git_summary: None,
-            })
-        }
-        fn get_project(
-            &self,
-            _: &lody_ports::LocalProjectId,
-        ) -> PortResult<Option<lody_ports::LocalProjectRecord>> {
-            Ok(None)
-        }
-        fn list_projects(&self) -> PortResult<Vec<lody_ports::LocalProjectRecord>> {
-            Ok(Vec::new())
-        }
-    }
-
-    struct TestStubDiff;
-    impl lody_ports::DiffStorePort for TestStubDiff {
-        fn capture_turn_snapshot(
-            &self,
-            _: &WorkspaceId,
-            sid: &SessionId,
-            tid: &TurnId,
-            _: &std::path::Path,
-            _: &lody_ports::DiffCaptureScope,
-            _: i64,
-        ) -> PortResult<lody_ports::TurnDiffSummary> {
-            Ok(lody_ports::TurnDiffSummary {
-                session_id: sid.clone(),
-                turn_id: tid.clone(),
-                files: Vec::new(),
-            })
-        }
-        fn read_turn_diff(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &TurnId,
-            _: i64,
-        ) -> PortResult<Option<lody_ports::TurnDiffSummary>> {
-            Ok(None)
-        }
-    }
-
-    struct TestStubArtifacts(lody_ports::ManagedArtifactSource);
-    impl lody_ports::ArtifactRegistryPort for TestStubArtifacts {
-        fn source(&self) -> &lody_ports::ManagedArtifactSource {
-            &self.0
-        }
-        fn resolve_acp_launch_spec(
-            &self,
-            cfg: &lody_ports::AgentConfigRecord,
-            cwd: &std::path::Path,
-            _: Vec<lody_ports::McpServerMount>,
-        ) -> PortResult<lody_ports::AcpSpawnSpec> {
-            Ok(lody_ports::AcpSpawnSpec {
-                adapter_id: cfg.agent_type.clone(),
-                command: std::path::PathBuf::from("true"),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                cwd: cwd.to_path_buf(),
-                mcp_mounts: Vec::new(),
-                resume_session_id: None,
-                session_config: None,
-            })
-        }
-        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<lody_ports::InstalledArtifact> {
-            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
-        }
-    }
-
-    struct TestStubWorktree;
-    impl lody_ports::WorktreePort for TestStubWorktree {
-        fn supports_git_worktree(&self) -> bool {
-            false
-        }
-        fn acquire_worktree(
-            &self,
-            pid: &lody_ports::LocalProjectId,
-            root: &std::path::Path,
-            sid: &SessionId,
-            base_branch: Option<&str>,
-        ) -> PortResult<lody_ports::WorktreeLease> {
-            Ok(lody_ports::WorktreeLease {
-                project_id: pid.clone(),
-                session_id: sid.clone(),
-                worktree_path: root.to_path_buf(),
-                branch_name: format!("branch-{}", sid.0),
-                base_branch: base_branch.map(ToOwned::to_owned),
-            })
-        }
-        fn release_worktree(&self, _: &lody_ports::WorktreeLease) -> PortResult<()> {
-            Ok(())
         }
     }
 
@@ -1988,9 +1814,6 @@ mod tests {
     }
 
     impl lody_ports::InboxStorePort for GatedInboxStore {
-        fn store_name(&self) -> &'static str {
-            "gated-inbox"
-        }
         fn admit_turn(
             &self,
             input: &lody_ports::AdmittedTurnInput,
@@ -2311,34 +2134,15 @@ mod tests {
     ) -> crate::DaemonRuntime {
         let mid = lody_ports::MachineId("m_nonstarve".to_string());
         let deps = crate::DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
-            default_cwd: std::path::PathBuf::from("."),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(TestStubEngine),
+            engine: Arc::new(NoopEngine { connected: false }),
             history: Arc::new(TestStubHistory),
             inbox,
-            projects: Arc::new(TestStubProjects),
-            schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
             schedule_ledger,
             automation_store,
-            automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-            diff_store: Arc::new(TestStubDiff),
-            artifacts: Arc::new(TestStubArtifacts(
-                lody_ports::ManagedArtifactSource::Disabled,
-            )),
             acp: Arc::new(InstantCompleteAcpLauncher),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
-            worktree: Arc::new(TestStubWorktree),
-            backend: None,
             clock: Arc::new(lody_ports::VirtualClock::new(1_000)),
             ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+            ..crate::test_support::noop_deps(mid.clone())
         };
         crate::DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(200))
     }
@@ -2586,6 +2390,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_owned_automation_session_distinguishes_denied_and_unconfirmed() {
+        use crate::test_support::StaticBackend;
         use lody_ports::{
             AuthMethodDescriptor, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
             MachineAccessCheck, MachineAccessDecision, MachineId, ProfileId, StreamsSyncToken,
@@ -2613,25 +2418,11 @@ mod tests {
             fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
                 Ok(())
             }
-            fn promote_next_queued_draft(
-                &self,
-                _: &WorkspaceId,
-                _: &SessionId,
-            ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
-                Ok(None)
-            }
             fn set_message_queue_paused(
                 &self,
                 _: &WorkspaceId,
                 _: &SessionId,
                 _: bool,
-            ) -> PortResult<()> {
-                Ok(())
-            }
-            fn install_workspace_epoch_keys(
-                &self,
-                _: &WorkspaceId,
-                _: &[lody_ports::EpochKeyMaterial],
             ) -> PortResult<()> {
                 Ok(())
             }
@@ -2693,19 +2484,6 @@ mod tests {
             }
         }
 
-        struct DecisionBackend {
-            profile: BackendProfile,
-            cp: DecisionControlPlane,
-        }
-        impl BackendPort for DecisionBackend {
-            fn profile(&self) -> &BackendProfile {
-                &self.profile
-            }
-            fn control_plane(&self) -> &dyn ControlPlanePort {
-                &self.cp
-            }
-        }
-
         let make_rt = |mode: Option<DecisionMode>| {
             let ws = WorkspaceId("ws_1".to_string());
             let sid = SessionId("sess_1".to_string());
@@ -2730,7 +2508,7 @@ mod tests {
                 linked_pull_requests: Vec::new(),
             };
             let backend = mode.map(|m| {
-                Arc::new(DecisionBackend {
+                Arc::new(StaticBackend {
                     profile: BackendProfile {
                         profile_id: ProfileId("prof-auto".to_string()),
                         server_origin: "https://example.invalid".to_string(),
@@ -2750,38 +2528,18 @@ mod tests {
                         },
                         network: Default::default(),
                     },
-                    cp: DecisionControlPlane(m),
+                    control: Arc::new(DecisionControlPlane(m)),
                 }) as Arc<dyn BackendPort>
             });
             let deps = crate::DaemonDependencies {
-                machine_id: mid.clone(),
-                identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
-                default_cwd: std::path::PathBuf::from("."),
-                shell_command: ("/bin/sh".to_string(), Vec::new()),
-                agent_env_builder: Arc::new(|_| BTreeMap::new()),
-                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-                storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
-                storage_lease: None,
                 engine: Arc::new(MetaEngine(meta)),
                 history: Arc::new(TestStubHistory),
                 inbox: GatedInboxStore::new(None, None).0,
-                projects: Arc::new(TestStubProjects),
-                schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
-                schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
-                automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
-                automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
-                pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
-                github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-                diff_store: Arc::new(TestStubDiff),
-                artifacts: Arc::new(TestStubArtifacts(
-                    lody_ports::ManagedArtifactSource::Disabled,
-                )),
                 acp: Arc::new(InstantCompleteAcpLauncher),
-                pty: Arc::new(lody_ports::UnavailablePtyPort),
-                worktree: Arc::new(TestStubWorktree),
                 backend,
                 clock: Arc::new(lody_ports::VirtualClock::new(1_000)),
                 ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+                ..crate::test_support::noop_deps(mid.clone())
             };
             crate::DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(200))
         };
@@ -2819,5 +2577,378 @@ mod tests {
             "AUTOMATION_PERMISSION_UNCONFIRMED"
         );
         assert_eq!(missing_unconfirmed.kind, PortErrorKind::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn record_archive_tombstone_preserves_deleted_session_and_rejects_meta_read_error() {
+        use lody_engine::{LoroEngineHub, RepoEngineClient};
+        use lody_ports::{
+            DataPlaneRoom, DataPlaneSyncPort, EnginePort, MachineId, WorkspaceSecurityMode,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ws = WorkspaceId("ws_archive_tombstone_guard".to_string());
+        let mid = MachineId("m_archive_tombstone_guard".to_string());
+        let deleted_sid = SessionId("sess_deleted_before_archive".to_string());
+        let live_sid = SessionId("sess_live_before_archive".to_string());
+
+        let hub = LoroEngineHub::in_memory(mid.clone());
+        let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+
+        let make_snap = |sid: &SessionId, deleted: bool| SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: UserId("u_owner".to_string()),
+            owner_machine_id: mid.clone(),
+            deleted,
+            local_project_id: None,
+            base_branch: None,
+            title: Some("Title".to_string()),
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        };
+
+        engine
+            .upsert_session_meta(&make_snap(&deleted_sid, false))
+            .unwrap();
+        engine
+            .upsert_session_meta(&make_snap(&live_sid, false))
+            .unwrap();
+        // Permanently delete deleted_sid.
+        engine
+            .upsert_session_meta(&make_snap(&deleted_sid, true))
+            .unwrap();
+
+        let deps = crate::DaemonDependencies {
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::new(TestStubHistory),
+            inbox: GatedInboxStore::new(None, None).0,
+            acp: Arc::new(InstantCompleteAcpLauncher),
+            clock: Arc::new(lody_ports::VirtualClock::new(1_000)),
+            ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+            ..crate::test_support::noop_deps(mid.clone())
+        };
+        let rt = crate::DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(200))
+            .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+
+        // 1. Archiving a permanently deleted session must NOT resurrect e = false.
+        rt.record_archive_tombstone(&ws, &deleted_sid).await;
+        assert_eq!(
+            hub.flock_get_value(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &["e", "session-sess_deleted_before_archive"]
+            )
+            .unwrap(),
+            Some(json!(false)),
+            "record_archive_tombstone must not resurrect a permanently deleted session"
+        );
+        assert!(
+            engine
+                .read_session_meta(&ws, &deleted_sid)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Archiving a live session still works as before.
+        rt.record_archive_tombstone(&ws, &live_sid).await;
+        assert_eq!(
+            hub.flock_get_value(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &["e", "session-sess_live_before_archive"]
+            )
+            .unwrap(),
+            Some(json!(true))
+        );
+        assert_eq!(
+            engine
+                .read_session_meta(&ws, &live_sid)
+                .unwrap()
+                .map(|m| m.status),
+            Some(SessionRunStatus::Archived)
+        );
+
+        // 3. A Meta read error must NOT be treated as "no such conversation" to synthesize a live record.
+        struct FailingReadEngine {
+            upserts: Arc<AtomicUsize>,
+        }
+        impl EnginePort for FailingReadEngine {
+            fn is_connected(&self) -> bool {
+                true
+            }
+            fn read_session_meta(
+                &self,
+                _: &WorkspaceId,
+                _: &SessionId,
+            ) -> PortResult<Option<SessionMetaSnapshot>> {
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "simulated sqlite busy",
+                ))
+            }
+            fn list_session_metas(&self, _: &WorkspaceId) -> PortResult<Vec<SessionMetaSnapshot>> {
+                Ok(Vec::new())
+            }
+            fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
+                self.upserts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn is_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId) -> PortResult<bool> {
+                Ok(false)
+            }
+            fn read_workspace_security_mode(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<WorkspaceSecurityMode> {
+                Ok(WorkspaceSecurityMode::Plaintext)
+            }
+            fn set_message_queue_paused(
+                &self,
+                _: &WorkspaceId,
+                _: &SessionId,
+                _: bool,
+            ) -> PortResult<()> {
+                Ok(())
+            }
+        }
+        let upserts = Arc::new(AtomicUsize::new(0));
+        let err_deps = crate::DaemonDependencies {
+            engine: Arc::new(FailingReadEngine {
+                upserts: Arc::clone(&upserts),
+            }),
+            history: Arc::new(TestStubHistory),
+            inbox: GatedInboxStore::new(None, None).0,
+            acp: Arc::new(InstantCompleteAcpLauncher),
+            clock: Arc::new(lody_ports::VirtualClock::new(1_000)),
+            ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+            ..crate::test_support::noop_deps(mid)
+        };
+        let err_rt =
+            crate::DaemonRuntime::with_settling_timeout(err_deps, Duration::from_millis(200));
+        err_rt
+            .record_archive_tombstone(&ws, &SessionId("sess_err_read".to_string()))
+            .await;
+        assert_eq!(
+            upserts.load(Ordering::SeqCst),
+            0,
+            "Meta read error must not synthesize and upsert a fresh live record"
+        );
+    }
+
+    #[tokio::test]
+    async fn admit_turn_and_wake_rejects_deleted_session_without_blocking_live_sessions() {
+        use lody_app::{AppCommand, TurnId, VerifiedPrincipal};
+        use lody_engine::{LoroEngineHub, RepoEngineClient};
+        use lody_ports::{
+            DataPlaneRoom, DataPlaneSyncPort, EnginePort, ErrorCode, InboxStorePort, MachineId,
+        };
+
+        let ws = WorkspaceId("ws_admit_deleted".to_string());
+        let mid = MachineId("m_admit_deleted".to_string());
+        let deleted_sid = SessionId("sess_admit_deleted".to_string());
+        let live_sid = SessionId("sess_admit_live".to_string());
+
+        let hub = LoroEngineHub::in_memory(mid.clone());
+        let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+
+        let make_snap = |sid: &SessionId, deleted: bool| SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: UserId("u_owner".to_string()),
+            owner_machine_id: mid.clone(),
+            deleted,
+            local_project_id: None,
+            base_branch: None,
+            title: Some("Title".to_string()),
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        };
+
+        engine
+            .upsert_session_meta(&make_snap(&deleted_sid, false))
+            .unwrap();
+        engine
+            .upsert_session_meta(&make_snap(&deleted_sid, true))
+            .unwrap();
+
+        let inbox = GatedInboxStore::new(None, None).0;
+        let deps = crate::DaemonDependencies {
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::new(TestStubHistory),
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            acp: Arc::new(InstantCompleteAcpLauncher),
+            clock: Arc::new(lody_ports::VirtualClock::new(1_000)),
+            ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+            ..crate::test_support::noop_deps(mid.clone())
+        };
+        let rt = crate::DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(200))
+            .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+        let caller = VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: None,
+        };
+
+        // 1. Submitting a turn to a permanently deleted session must fail with SessionDeleted,
+        // leave e = false, and not enqueue anything into inbox.
+        let err = rt
+            .execute_async(
+                &caller,
+                AppCommand::CreateSession {
+                    workspace_id: ws.clone(),
+                    session_id: deleted_sid.clone(),
+                    turn_id: TurnId("turn-del-1".to_string()),
+                    local_project_id: None,
+                    base_branch: None,
+                    use_worktree: false,
+                    adapter_id: "default".to_string(),
+                    custom_acp: None,
+                    mcp_server_ids: Vec::new(),
+                    prompt: "should not resurrect".to_string(),
+                    title: Some("Resurrect?".to_string()),
+                    mode_id: None,
+                    model_id: None,
+                },
+            )
+            .await
+            .expect_err("admit_turn_and_wake must reject a permanently deleted session");
+        assert_eq!(err.code(), ErrorCode::SessionDeleted);
+        assert_eq!(
+            hub.flock_get_value(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &["e", "session-sess_admit_deleted"]
+            )
+            .unwrap(),
+            Some(json!(false))
+        );
+        assert!(
+            inbox
+                .list_pending_inbox_inputs(&ws, &deleted_sid)
+                .unwrap()
+                .is_empty(),
+            "deleted session must not enqueue a turn into inbox"
+        );
+
+        // 2. Another live/new session in the same workspace is unaffected and succeeds.
+        rt.execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                workspace_id: ws.clone(),
+                session_id: live_sid.clone(),
+                turn_id: TurnId("turn-live-1".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "default".to_string(),
+                custom_acp: None,
+                mcp_server_ids: Vec::new(),
+                prompt: "hello live".to_string(),
+                title: Some("Live".to_string()),
+                mode_id: None,
+                model_id: None,
+            },
+        )
+        .await
+        .expect("live session must still succeed after deleted session rejection");
+        assert_eq!(
+            hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &["e", "session-sess_admit_live"])
+                .unwrap(),
+            Some(json!(true))
+        );
+    }
+
+    #[test]
+    fn scheduled_run_materialization_refuses_deleted_session_without_resurrection() {
+        use lody_engine::{LoroEngineHub, RepoEngineClient};
+        use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, EnginePort, ErrorCode, MachineId};
+        use std::collections::BTreeMap;
+
+        let ws = WorkspaceId("ws_sched_deleted".to_string());
+        let mid = MachineId("m_sched_deleted".to_string());
+        let sid = SessionId("sess_sched_deleted".to_string());
+        let hub = LoroEngineHub::in_memory(mid.clone());
+        let engine = RepoEngineClient::new(Arc::clone(&hub));
+
+        let make_snap = |deleted: bool| SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: UserId("u_owner".to_string()),
+            owner_machine_id: mid.clone(),
+            deleted,
+            local_project_id: None,
+            base_branch: None,
+            title: Some("Scheduled".to_string()),
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: Some("cfg-1".to_string()),
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        };
+        engine.upsert_session_meta(&make_snap(false)).unwrap();
+        engine.upsert_session_meta(&make_snap(true)).unwrap();
+
+        let dp = Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>;
+        let prepared = json!({
+            "sessionId": sid.0,
+            "meta": {
+                "id": sid.0,
+                "machineId": mid.0,
+                "userId": "u_owner",
+                "agentConfigId": "cfg-1",
+                "historyBackend": "loro",
+            },
+            "userTurn": {
+                "id": "sched-turn-del-1",
+                "role": "user",
+                "status": "pending",
+                "userId": "u_owner",
+                "inputConfig": {},
+            }
+        });
+
+        let err = crate::ts_schedule_targets::materialize_prepared_session_with_backend(
+            &dp,
+            &ws,
+            &prepared,
+            None,
+            |dp, ws, sid, meta_obj| {
+                let fields: BTreeMap<String, Value> = meta_obj
+                    .iter()
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                dp.create_loro_session_meta(ws, sid, &fields)
+            },
+        )
+        .expect_err("scheduled run materialization must refuse permanently deleted session");
+        assert_eq!(err.code(), ErrorCode::SessionDeleted);
+        assert_eq!(
+            hub.flock_get_value(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &["e", "session-sess_sched_deleted"]
+            )
+            .unwrap(),
+            Some(json!(false))
+        );
     }
 }

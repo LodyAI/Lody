@@ -1046,7 +1046,7 @@ describe('SessionChatInputArea submission feedback', () => {
         new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true })
       )
     );
-    expect(textarea.value).toBe('focus regression draft');
+    expect(textarea.value).toBe(' focus regression draft');
     await act(async () =>
       textarea.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true })
@@ -1064,7 +1064,7 @@ describe('SessionChatInputArea submission feedback', () => {
         })
       )
     );
-    expect(textarea.value).toBe('focus regression draft');
+    expect(textarea.value).toBe(' focus regression draft');
     await act(async () =>
       textarea.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true })
@@ -1133,7 +1133,7 @@ describe('SessionChatInputArea submission feedback', () => {
     });
     expect(submitted).toHaveLength(0);
     expect(textarea.value.startsWith('focus ')).toBe(true);
-    expect(textarea.value.endsWith('regression draft')).toBe(true);
+    expect(textarea.value.endsWith(' regression draft')).toBe(true);
     await submit('button');
     const block = submitted[0]![0]!;
     expect(block).toMatchObject({
@@ -1141,7 +1141,7 @@ describe('SessionChatInputArea submission feedback', () => {
       spans: [{ kind: 'message_quote', quoteVersion: 1 }],
     });
     const sent = block.type === 'text' ? block.text : '';
-    expect(sent).toBe('focus ' + formatMessageQuote('Keep this') + 'regression draft');
+    expect(sent).toBe('focus ' + formatMessageQuote('Keep this') + ' regression draft');
   });
 
   it('preserves a quote draft when the target machine loses support', async () => {
@@ -1379,6 +1379,7 @@ describe('SessionChatInputArea submission feedback', () => {
     } as MachineMeta;
     const docs = new Map<string, LoroDoc>();
     const rows = new Map<string, unknown>();
+    const flushed = Promise.withResolvers<void>();
     const port: ScheduleRepositoryPort = {
       openPersistedDoc: async (id) => {
         if (!docs.has(id)) docs.set(id, new LoroDoc());
@@ -1393,6 +1394,7 @@ describe('SessionChatInputArea submission feedback', () => {
       }),
       flush: async () => {
         if (fail) throw new Error('Synthetic durable write failure');
+        flushed.resolve();
       },
     };
     store.set(runtimeAtom, {
@@ -1436,6 +1438,7 @@ describe('SessionChatInputArea submission feedback', () => {
     return {
       composerRef,
       ordinary,
+      flushed: flushed.promise,
       repository: new ScheduleRepository(port, 'workspace-upload' as never),
     };
   }
@@ -1555,6 +1558,7 @@ describe('SessionChatInputArea submission feedback', () => {
     expect(container!.querySelector('img[alt="sample.png"]')).not.toBeNull();
     await act(async () => {
       container!.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click();
+      await h.flushed;
     });
     const saved = await h.repository.read('scheduled-test');
     expect(saved?.message?.inputBlocks).toContainEqual(

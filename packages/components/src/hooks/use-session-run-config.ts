@@ -3,6 +3,7 @@ import {
   resolveSessionAcpRuntimeConfig,
   resolveSessionConversationConfig,
   resolveSessionConversationSourceFence,
+  type AgentConfigId,
   type SessionMeta,
 } from '@lody/shared';
 import { useMemo } from 'react';
@@ -53,10 +54,37 @@ export interface UseSessionRunConfigOptions {
     | undefined;
   updateSessionMetadata: SessionActions['updateSessionMetadata'];
   isChildSession?: boolean;
-  /** Allows changing the session's agent metadata while the conversation is still empty (e.g. child tabs and freshly reset Bot conversations). */
+  /** Allows changing the session's agent metadata while the conversation is still empty (e.g. child tabs). */
   allowEmptyAgentSelection?: boolean;
   selectionEnabled?: boolean;
   allowNativeSteer?: boolean;
+}
+
+/** Shared native-steer support derivation used by ordinary and Bot composers. */
+export function resolveSessionNativeSteerSupport(args: {
+  readonly agentConfigId: AgentConfigId | null | undefined;
+  readonly sessionMachine: ReturnType<typeof useSessionAcpSelectorContext>['sessionMachine'];
+  readonly capabilityAuthority: Parameters<typeof resolveNativeSteerSupport>[0];
+  readonly runtime: Pick<WorkspaceRuntime, 'contentMode' | 'protectedRpcAvailable'> | null | undefined;
+  readonly allowNativeSteer: boolean;
+  readonly switchesCommittedAgent?: boolean;
+}) {
+  const steerCapability = args.agentConfigId
+    ? args.sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(args.agentConfigId)]
+    : undefined;
+  // Encrypted remote machines cannot take ordinary RPC, but `session/steer`
+  // rides the signed feature channel once this host has encrypted RPC ready
+  // and the machine advertises `e2eeRemoteControl`.
+  const steerAllowed =
+    args.allowNativeSteer ||
+    encryptedRemoteSteerAvailable({
+      contentMode: args.runtime?.contentMode,
+      protectedRpcAvailable: args.runtime?.protectedRpcAvailable,
+      machine: args.sessionMachine,
+    });
+  return !args.switchesCommittedAgent && steerAllowed
+    ? resolveNativeSteerSupport(args.capabilityAuthority, steerCapability)
+    : 'unknown';
 }
 
 /**
@@ -213,23 +241,14 @@ export function useSessionRunConfig({
     sessionCommands: agentSwitch.sessionCommands,
   });
 
-  const steerCapability = effectiveAgentConfigId
-    ? sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(effectiveAgentConfigId)]
-    : undefined;
-  // Encrypted remote machines cannot take ordinary RPC, but `session/steer`
-  // rides the signed feature channel once this host has encrypted RPC ready
-  // and the machine advertises `e2eeRemoteControl`.
-  const steerAllowed =
-    allowNativeSteer ||
-    encryptedRemoteSteerAvailable({
-      contentMode: runtime?.contentMode,
-      protectedRpcAvailable: runtime?.protectedRpcAvailable,
-      machine: sessionMachine,
-    });
-  const nativeSteerSupport =
-    !switchesCommittedAgent && steerAllowed
-      ? resolveNativeSteerSupport(capabilityAuthority, steerCapability)
-      : 'unknown';
+  const nativeSteerSupport = resolveSessionNativeSteerSupport({
+    agentConfigId: effectiveAgentConfigId,
+    sessionMachine,
+    capabilityAuthority,
+    runtime,
+    allowNativeSteer,
+    switchesCommittedAgent,
+  });
 
   const { selectedModeId, selectedModelId, configOptionValues } =
     useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {

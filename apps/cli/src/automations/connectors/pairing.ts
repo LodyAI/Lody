@@ -28,7 +28,7 @@ import type {
   StoredIdentityRow,
   StoredPairingRow,
 } from './schema';
-import type { BotChannelImageStore, ConnectorConnectionHandle } from './types';
+import type { BotChannelMediaStore, ConnectorConnectionHandle } from './types';
 
 export const PAIRING_TTL_MS = 10 * 60_000;
 export const MAX_PAIRINGS_PER_CONNECTION = 50;
@@ -47,7 +47,7 @@ export interface ChannelRuntimeContext {
   readonly registry: ConnectorPluginRegistry;
   readonly now: () => number;
   readonly enqueueSessionCheck?: (sessionId: SessionId) => void;
-  readonly imageStore?: BotChannelImageStore;
+  readonly mediaStore?: BotChannelMediaStore;
   readonly getHandle: (connectionId: string) => ConnectorConnectionHandle | undefined;
   readonly getLiveStatus: (connectionId: string) => BotConnectionRuntimeStatus | undefined;
   readonly trackInflight: <T>(promise: Promise<T>) => Promise<T>;
@@ -124,16 +124,6 @@ export function pluginDisplayName(
   pluginId: ConnectorPluginId | string
 ): string {
   return registry.get(pluginId as ConnectorPluginId)?.displayName || pluginId;
-}
-
-function countConnectionIdentities(
-  connection: OrchestrationConnection,
-  connectionId: string
-): number {
-  const row = connection.raw
-    .prepare(`SELECT COUNT(*) AS count FROM bot_connector_identities WHERE connection_id = ?`)
-    .get(connectionId) as { count: number } | undefined;
-  return Number(row?.count ?? 0);
 }
 
 export function listConnectionIdentities(
@@ -568,21 +558,15 @@ export async function recordKnownGroup(
 
 export function toConnectionDoc(
   ctx: Pick<ChannelRuntimeContext, 'connection' | 'registry' | 'machineId' | 'logger'>,
-  row: StoredConnectionRow,
-  options?: { readonly includeBoundIdentities?: boolean }
+  row: StoredConnectionRow
 ): BotConnectionDoc | null {
   try {
     const config = parseConnectionConfig(row.config_json, row.id, ctx.logger);
     if (!config) return null;
     const plugin = ctx.registry.get(config.pluginId);
     const accountLabel = plugin?.formatConnectionSummary?.(config);
-    const includeBoundIdentities = options?.includeBoundIdentities === true;
-    const boundIdentities = includeBoundIdentities
-      ? listConnectionIdentities(ctx.connection, row.id)
-      : [];
-    const boundIdentityCount = includeBoundIdentities
-      ? boundIdentities.length
-      : countConnectionIdentities(ctx.connection, row.id);
+    const boundIdentities = listConnectionIdentities(ctx.connection, row.id);
+    const boundIdentityCount = boundIdentities.length;
     return {
       id: row.id,
       pluginId: row.plugin_id as ConnectorPluginId,
@@ -622,7 +606,7 @@ export function readConnectionStatusSnapshot(
 
   for (const row of rows) {
     connectionIds.push(row.id);
-    const doc = toConnectionDoc(ctx, row, { includeBoundIdentities: true });
+    const doc = toConnectionDoc(ctx, row);
     if (doc) connections.push(doc);
     const live = ctx.getHandle(row.id)?.getRuntimeStatus() ?? ctx.getLiveStatus(row.id);
     const status: BotConnectionRuntimeStatus = live ?? {

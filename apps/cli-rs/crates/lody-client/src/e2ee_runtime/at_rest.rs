@@ -112,13 +112,9 @@ impl LoroE2eeRuntimeEngine {
                 "at-rest key requires an encrypted workspace pin",
             ));
         };
+        let backend = self.control_backend();
         let scope = CustodyScope {
-            server_id: self
-                .control_backend
-                .profile()
-                .server_id
-                .as_str()
-                .to_string(),
+            server_id: backend.profile().server_id.as_str().to_string(),
             group_id: GenesisHash::parse_lowercase_hex(&genesis_hash)?.into_bytes(),
         };
         let loaded = self

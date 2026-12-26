@@ -542,6 +542,33 @@ export class InboxSqlite {
           'UPDATE inbox_sessions SET blocked=0,active_execution=NULL,active_input=NULL,revision=revision+1 WHERE workspace_id=? AND (active_execution IS NOT NULL OR blocked=1)'
         )
         .run(workspaceId);
+      // Clear any legacy stranded `active_input` left behind when `active_execution` was withdrawn.
+      this.db
+        .prepare(
+          'UPDATE inbox_sessions SET active_input=NULL WHERE workspace_id=? AND active_execution IS NULL AND active_input IS NOT NULL'
+        )
+        .run(workspaceId);
+      // Release any orphan `prepared` batch claims whose associated input is already terminal or missing.
+      const orphanedPreparedInputs = this.db
+        .prepare(
+          `SELECT DISTINCT b.session_id, b.input_id
+           FROM inbox_batches b
+           WHERE b.workspace_id = ?
+             AND b.state = 'prepared'
+             AND b.kind <> 'automatic'
+             AND NOT EXISTS (
+               SELECT 1 FROM inbox_inputs i
+               WHERE i.workspace_id = b.workspace_id
+                 AND i.session_id = b.session_id
+                 AND i.input_id = b.input_id
+                 AND i.finished = 0
+                 AND i.canceled = 0
+             )`
+        )
+        .all(workspaceId) as Array<{ session_id: string; input_id: string }>;
+      for (const orphan of orphanedPreparedInputs) {
+        this.supersedeInput(workspaceId, orphan.session_id, orphan.input_id);
+      }
     });
   }
   deactivate(workspaceId: string, owner: string): void {
@@ -836,28 +863,18 @@ export class InboxSqlite {
     this.transaction(() => {
       // Admission rejection did not acquire the old owner. Preserve all of its
       // input evidence if a restart reuses that active input's deterministic ID.
-      if (
-        unlessActive &&
-        this.db
-          .prepare(
-            'SELECT 1 FROM inbox_sessions WHERE workspace_id=? AND session_id=? AND active_input=?'
-          )
-          .get(workspaceId, sessionId, inputId)
-      )
-        return;
+      const isActive = !!this.db
+        .prepare(
+          'SELECT 1 FROM inbox_sessions WHERE workspace_id=? AND session_id=? AND active_input=? AND active_execution IS NOT NULL'
+        )
+        .get(workspaceId, sessionId, inputId);
+      if (unlessActive && isActive) return;
       this.db
         .prepare(
-          'UPDATE inbox_inputs SET finished=1,canceled=CASE WHEN EXISTS(SELECT 1 FROM inbox_sessions WHERE workspace_id=? AND session_id=? AND active_input=?) THEN canceled ELSE 1 END WHERE workspace_id=? AND session_id=? AND input_id=?'
+          'UPDATE inbox_inputs SET finished=1,canceled=CASE WHEN ? THEN canceled ELSE 1 END WHERE workspace_id=? AND session_id=? AND input_id=?'
         )
-        .run(workspaceId, sessionId, inputId, workspaceId, sessionId, inputId);
-      if (
-        !this.db
-          .prepare(
-            'SELECT 1 FROM inbox_sessions WHERE workspace_id=? AND session_id=? AND active_input=?'
-          )
-          .get(workspaceId, sessionId, inputId)
-      )
-        this.supersedeInput(workspaceId, sessionId, inputId);
+        .run(isActive ? 1 : 0, workspaceId, sessionId, inputId);
+      if (!isActive) this.supersedeInput(workspaceId, sessionId, inputId);
     });
   }
   private supersedeInput(workspaceId: string, sessionId: string, inputId: string): void {
@@ -940,7 +957,7 @@ export class InboxSqlite {
       return (
         this.db
           .prepare(
-            'UPDATE inbox_sessions SET active_execution=NULL WHERE workspace_id=? AND session_id=? AND active_execution=?'
+            'UPDATE inbox_sessions SET active_execution=NULL,active_input=NULL WHERE workspace_id=? AND session_id=? AND active_execution=?'
           )
           .run(s.workspaceId, s.sessionId, executionId).changes === 1
       );

@@ -2053,6 +2053,25 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             return result;
           })
         ),
+      contentStreamGcToken: (
+        grantRequest: Omit<
+          import('@lody/cloud-api').E2eeContentStreamGcTokenRequest,
+          'workspaceId' | 'credential' | 'cliToken'
+        >
+      ) =>
+        run(
+          Effect.gen(function* () {
+            yield* admitted();
+            if (!platform.contentStreamGcToken) return yield* fail('unsupported');
+            const result = yield* platform.contentStreamGcToken(
+              prepared.binding,
+              credential,
+              grantRequest
+            );
+            yield* admitted();
+            return result;
+          })
+        ),
       managementState: () => run(managementState()),
       readMachineSharing: (machineId: string) =>
         run(
@@ -2132,11 +2151,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           )
         ),
       privateDirectory: () =>
-        run(
-          directory.pipe(
-            Effect.map(({ member, heads }) => ({ member, sessions: [...heads.keys()] }))
-          )
-        ),
+        run(directory.pipe(Effect.map(({ member, sessions }) => ({ member, sessions })))),
       privateSharing: (session: string) => run(bounded(privateAccess((k) => k.describe(session)))),
       setPrivateSharing: (session: string, expected: string, audience: readonly string[]) =>
         run(

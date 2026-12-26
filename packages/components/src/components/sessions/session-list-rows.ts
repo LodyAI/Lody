@@ -461,6 +461,12 @@ export function mapSessionMetaToSessionListRow(
     hasFailedTurn: hasUnseenFailedLatestTurn(session),
     deliveryStalled: session.autoDelivery?.state === 'stalled',
     isPinned: Boolean(session.isPinned),
+    ...(typeof session.snoozedUntil === 'number' && Number.isFinite(session.snoozedUntil)
+      ? { snoozedUntil: session.snoozedUntil }
+      : {}),
+    ...(typeof session.settledAt === 'number' && Number.isFinite(session.settledAt)
+      ? { settledAt: session.settledAt }
+      : {}),
     isWorktree: Boolean(session.isWorktree),
     externalHistoryProvider,
     owner,

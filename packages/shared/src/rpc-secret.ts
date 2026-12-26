@@ -28,8 +28,6 @@ export const RPC_SECRET_ENVELOPE_V2_TYPE = 'rpc-secret-envelope-v2';
 export const RPC_SECRET_V2_ALGORITHM = 'XWING-HPKE-CHACHA20POLY1305';
 /** base64url length of a 1216-byte X-Wing public key. */
 const XWING_PUBLIC_KEY_BASE64URL_LENGTH = 1622;
-/** 16,384 plaintext characters plus the 1,184-byte sealed-box overhead. */
-export const RPC_SECRET_V2_MAX_SEALED_CHARS = 16_384 + 1_600;
 
 export const RpcSecretPublicKeyV2Schema = z
   .object({
@@ -44,6 +42,10 @@ export const RpcSecretPublicKeyV2Schema = z
   .strict();
 export type RpcSecretPublicKeyV2 = z.infer<typeof RpcSecretPublicKeyV2Schema>;
 
+/**
+ * No length limit on `sealed`: results carry agent catalogs, automations and diffs that grow
+ * with use, and the transport already bounds a frame.
+ */
 export const RpcSecretEnvelopeV2Schema = z
   .object({
     type: z.literal(RPC_SECRET_ENVELOPE_V2_TYPE),
@@ -53,19 +55,7 @@ export const RpcSecretEnvelopeV2Schema = z
       .string()
       .trim()
       .min(1579)
-      .max(RPC_SECRET_V2_MAX_SEALED_CHARS)
       .regex(/^[A-Za-z0-9_-]+$/),
   })
   .strict();
 export type RpcSecretEnvelopeV2 = z.infer<typeof RpcSecretEnvelopeV2Schema>;
-
-export function createRpcSecretEnvelopeV2Schema(maxCiphertextChars: number) {
-  return RpcSecretEnvelopeV2Schema.extend({
-    sealed: z
-      .string()
-      .trim()
-      .min(1579)
-      .max(maxCiphertextChars + (RPC_SECRET_V2_MAX_SEALED_CHARS - 16_384))
-      .regex(/^[A-Za-z0-9_-]+$/),
-  });
-}

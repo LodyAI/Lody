@@ -4,7 +4,7 @@ import { setupRenderer } from '@better-auth/electron/preload'
 import os from 'node:os'
 import { readPreferredSystemLanguagesArgument } from '../system-language-argument'
 import { createBootProfiler, type BootProfilerBridge } from './boot-profiler'
-import { E2EE_CLIENT_LOSS_PROBE } from '@lody/shared/electron-ipc'
+import { E2EE_CLIENT_LOSS_PROBE, LOCAL_WORKSPACES_ARGUMENT } from '@lody/shared/electron-ipc'
 
 setupRenderer()
 
@@ -41,6 +41,9 @@ if (process.contextIsolated) {
     }
     contextBridge.exposeInMainWorld('__LODY_ELECTRON__', true)
     contextBridge.exposeInMainWorld('__LODY_PLATFORM__', platformInfo)
+    if (process.argv.includes(LOCAL_WORKSPACES_ARGUMENT)) {
+      contextBridge.exposeInMainWorld('__LODY_LOCAL_WORKSPACES__', true)
+    }
     contextBridge.exposeInMainWorld('__LODY_WEB_UTILS__', webUtilsBridge)
     if (bootProfiler) contextBridge.exposeInMainWorld('__LODY_E2E_BOOT__', bootProfiler)
     if (clientLossProbe) {

@@ -348,6 +348,20 @@ describe('native Workspace Meta', () => {
     });
   });
 
+  it('commits session state with omitted nested fields and still clears top-level fields', async () => {
+    const { connection } = await setup();
+    const { repo } = await nativeRepo(connection.client);
+    await repo.upsertDocMeta('session-ps1_example', { processingUserMsgId: 'turn' });
+    const status = { type: 'running', detail: undefined };
+    await repo.upsertDocMeta('session-ps1_example', {
+      processingUserMsgId: undefined,
+      status: status as unknown as JsonObject,
+    });
+    expect((await repo.getDocMeta('session-ps1_example'))?.meta).toEqual({
+      status: { type: 'running' },
+    });
+  });
+
   it('shares one host between processes; one side closing leaves the other working', async () => {
     const { dataDir, connection } = await setup();
     const other = await peer(dataDir);

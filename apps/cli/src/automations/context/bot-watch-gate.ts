@@ -3,7 +3,6 @@ import {
   deriveSessionPullRequestReadiness,
   isFreshLodyPresenceState,
   isSessionOwnedByBotWorkItems,
-  resolveBotWorkItemNumbers,
   resolveEffectiveWorkItemId,
   resolveSessionPullRequests,
   type BotExternalRef,
@@ -55,7 +54,6 @@ export type ObservedBotMember = {
 
 export type ObservedBotWorkItem = {
   workItemId: string;
-  taskNumber: number;
   title: string | null;
   mode: 'delegated' | 'direct';
   accepted: boolean;
@@ -130,12 +128,6 @@ export async function readBotWorkItemsSnapshot(args: {
     }
   }
 
-  const taskNumbers = resolveBotWorkItemNumbers(
-    managedMetas,
-    coordinatorMeta.id,
-    workItems,
-    coordinatorBotId
-  );
   const grouped = new Map<string, { earliestMs: number; members: SessionMeta[] }>();
   for (const child of managedMetas) {
     const wid = resolveEffectiveWorkItemId(child);
@@ -166,10 +158,9 @@ export async function readBotWorkItemsSnapshot(args: {
   );
 
   const out: ObservedBotWorkItem[] = [];
-  orderedGroups.forEach(([workItemId, group], index) => {
+  orderedGroups.forEach(([workItemId, group]) => {
     if (out.length >= MAX_OBSERVED_WORK_ITEMS) return;
     const doc: BotWorkItemDoc | undefined = workItems[workItemId];
-    const taskNumber = taskNumbers.get(workItemId) ?? index + 1;
 
     if (parameters.workItemId && parameters.workItemId !== workItemId) {
       const matchesMember = group.members.some((m) => m.id === parameters.workItemId);
@@ -246,7 +237,6 @@ export async function readBotWorkItemsSnapshot(args: {
     const leadTitle = sortedMembers[0]?.title?.trim() || null;
     out.push({
       workItemId,
-      taskNumber,
       title: doc?.title?.trim() || leadTitle,
       mode: doc?.mode ?? 'delegated',
       accepted: allAccepted,

@@ -26,6 +26,7 @@ import {
   createLoroStreamUrl,
   getLoroStreamIdForDocId,
 } from '../../../packages/shared/src/loro-streams-routing.ts';
+import { streamsSnapshotCodec } from '../../../packages/shared/src/streams-snapshot-codec.ts';
 import {
   assistantText,
   parseMcpCallRaw,
@@ -112,6 +113,7 @@ async function readEncryptedSessionHistoryIndependent(rig: any, sessionId: strin
           const reader = new StreamsCrdt({
             streamUrl,
             adapter: createLoroDocAdapter(doc),
+            snapshotCodec: streamsSnapshotCodec,
             auth: tokRes.token,
             e2ee: {
               readPolicy: 'encrypted-only',
@@ -363,6 +365,8 @@ test(
           userId: rig.accountId,
           prompt: 'baseline controller ready',
           turnId: `t-ctrl-init-${rig.rng.hex(4)}`,
+          rig,
+          machineId: machineAId,
         });
 
         const callCtrlMcp = async (
@@ -382,6 +386,8 @@ test(
             prompt: `[SCRIPTED:MCP_CALL:lody:${toolName}:${JSON.stringify(argsObj)}]`,
             turnId: `t-mcp-${toolName}-${rig.rng.hex(4)}`,
             timeoutMs,
+            rig,
+            machineId: machineAId,
           });
           const raw = parseMcpCallRaw(assistantText(res.replyEntry), 'lody', toolName);
           let parsed: any = raw;

@@ -1,4 +1,5 @@
 import { ConvexError } from 'convex/values';
+import { toastManager } from '../src/lib/toast';
 import { WorkspaceOwnershipTransfer } from '../src/components/settings/workspace-ownership-transfer';
 import en from '../../../locales/en.json';
 import zhCN from '../../../locales/zh_CN.json';
@@ -450,6 +451,52 @@ describe('encrypted workspace control page reading', () => {
     expect(notice()).toBeNull();
   });
 
+  it('reports a refused removal as a toast once the members page was left', async () => {
+    const before = history(vector.anchor);
+    const target = ledgerOverview(before).members.find((m) => m.role !== 'owner')!;
+    let refuse!: (error: Error) => void;
+    const remove = () => new Promise<void>((_, reject) => (refuse = reject));
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    act(() =>
+      root!.render(
+        withTestI18n(
+          <E2eeWorkspaceControlPage
+            workspaceId="w"
+            presentation="members"
+            history={before}
+            loading={false}
+            failure={null}
+            memberManagement={{ actorRole: 'owner', remove, setRole: async () => {} }}
+            diagnostics={() => '{}'}
+            onRepairLocal={vi.fn()}
+            onResetProgress={vi.fn()}
+            onLoadMore={vi.fn()}
+            onRefresh={vi.fn()}
+            onBack={vi.fn()}
+          />,
+          testI18n
+        )
+      )
+    );
+    const press = (selector: string) =>
+      act(async () => document.querySelector<HTMLElement>(selector)!.click());
+    await press(`[data-testid="e2ee-member-manage"][data-membership-id="${target.membershipId}"]`);
+    await press('[data-testid="e2ee-member-remove"]');
+    await press('[data-testid="e2ee-member-remove-confirm"]');
+    const reported = vi.spyOn(toastManager, 'add');
+    try {
+      act(() => root!.unmount());
+      root = null;
+      await act(async () => refuse(new Error('offline')));
+      expect(reported).toHaveBeenCalledTimes(1);
+      expect(String(reported.mock.calls[0]![0].title)).toContain('e2ee.members.');
+    } finally {
+      reported.mockRestore();
+    }
+  });
+
   it('hides the rotate checkbox and skips a second rotate() call when removalRotatesKey is true', async () => {
     const before = history(vector.anchor);
     const target = ledgerOverview(before).members.find((m) => m.role !== 'owner')!;
@@ -822,8 +869,12 @@ describe.each([
         (button) => button.textContent === i18n.t('workspace.transfer.confirm')
       )!;
       expect(confirm.disabled).toBe(false);
+      const addToast = vi.spyOn(toastManager, 'add');
       await act(async () => confirm.click());
-      expect(document.querySelector('[role="alert"]')?.textContent).toBe(copy[key]);
+      const reported = addToast.mock.lastCall?.[0];
+      addToast.mockRestore();
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(reported?.title).toBe(copy[key]);
       await act(async () => root!.render(null));
 
       await act(async () =>
@@ -865,10 +916,8 @@ describe.each([
           ) as HTMLButtonElement
         ).click()
       );
-      expect(
-        document.querySelector('[data-testid="e2ee-member-transfer-dialog"]')?.textContent
-      ).toContain(copy[key]);
-      expect(document.querySelector('[data-testid="e2ee-member-transfer-confirm"]')).not.toBeNull();
+      expect(document.querySelector('[data-testid="e2ee-member-transfer-dialog"]')).toBeNull();
+      expect(container!.textContent).toContain(copy[key]);
     }
   );
 });

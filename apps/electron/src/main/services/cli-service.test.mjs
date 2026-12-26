@@ -328,7 +328,6 @@ void test('the embedded CLI is launched with the resolved Rust Engine flags and 
   writeFixtureFile(fixture.nodeDistEntry, '// node cli\n')
   const flags = {
     LODY_DESKTOP_APP_SERVER: '1',
-    LODY_DESKTOP_APP_SERVER_MODULES: 'workspaceMeta,roostSessions,todayBridge,e2eeRuntime',
     LODY_DESKTOP_APP_SERVER_SOURCE: 'setting'
   }
   const { module, spawned, syntheticProcess } = await loadCliServiceModule({

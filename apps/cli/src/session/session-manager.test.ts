@@ -632,7 +632,7 @@ const createLocalRepo = (rootDir: string): string => {
     '-m',
     'init',
   ]);
-  return sourceDir;
+  return realpathSync.native(sourceDir);
 };
 
 const createSessionConfig = (

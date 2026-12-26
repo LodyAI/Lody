@@ -1,0 +1,36 @@
+@media (max-width: 375px) {
+  .site-page .blog-guide .blog-article-title {
+    font-size: clamp(26px, 8.5vw, 32px);
+  }
+}
+.blog-guide .blog-prose :is(p, li) > a {
+  text-decoration: underline;
+  text-decoration-color: hsl(var(--landing-ink) / 0.34);
+  text-underline-offset: 0.18em;
+}
+.blog-guide .blog-prose :is(p, li) > a:hover {
+  text-decoration-color: currentColor;
+}
+.blog-guide .blog-prose blockquote {
+  padding: 0.25em 1.2em;
+  background: var(--control-fill);
+  border-radius: 0 10px 10px 0;
+  color: hsl(var(--landing-ink));
+}
+.blog-guide .guide-media {
+  margin-block: 26px 34px;
+}
+.blog-guide .guide-media :is(img, video) {
+  display: block;
+  width: 100%;
+  margin: 0;
+}
+.blog-guide .guide-media figcaption {
+  margin-top: 10px;
+  font-size: 14px;
+  line-height: 1.55;
+  color: hsl(var(--landing-ink-muted));
+}
+.blog-guide .guide-media figcaption > p {
+  margin: 0;
+}

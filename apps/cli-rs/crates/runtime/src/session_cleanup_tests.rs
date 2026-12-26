@@ -1,20 +1,13 @@
 use crate::kernel_action_exec::WarmLoroAgent;
 use crate::loro_session_runner::LoroSessionRunner;
-use crate::test_support::{
-    NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-};
 use crate::{DaemonDependencies, SystemClock, SystemIdGenerator};
 use lody_app::{MachineId, WorkspaceId};
 use lody_kernel::{FrozenTurnInvocation, Generation, KernelEvent, TurnSourceKind, WarmAgentHandle};
 use lody_ports::{
     AcpSessionPort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
-    EnginePort, EpochKeyMaterial, LoroMetaSessionInfo, MachineSessionLifecycleScan,
-    ManagedArtifactSource, PermissionDecision, PortResult, PtyPort, QueuedDraftItem, SessionId,
-    SessionMetaSnapshot, StaticMachineIdentity, SteerVerdict, StorageLeaseMode,
-    TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome, TerminalOpenSpec,
-    TerminalSnapshot, UnavailableAutomationSandbox, UnavailableAutomationStore,
-    UnavailablePrPollerStore, UnavailableScheduleLedger, UnavailableScheduleRepo,
-    WorkspaceSecurityMode,
+    LoroMetaSessionInfo, MachineSessionLifecycleScan, PermissionDecision, PortResult, PtyPort,
+    SessionId, SteerVerdict, TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome,
+    TerminalOpenSpec, TerminalSnapshot,
 };
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
@@ -89,43 +82,6 @@ impl AcpSessionPort for RecordingPort {
     }
     fn terminate(&self) -> PortResult<()> {
         self.terminate_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-struct StubEngine;
-impl EnginePort for StubEngine {
-    fn is_connected(&self) -> bool {
-        true
-    }
-    fn read_workspace_security_mode(&self, _: &WorkspaceId) -> PortResult<WorkspaceSecurityMode> {
-        Ok(WorkspaceSecurityMode::Plaintext)
-    }
-    fn read_session_meta(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<SessionMetaSnapshot>> {
-        Ok(None)
-    }
-    fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-        Ok(())
-    }
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
-    fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
         Ok(())
     }
 }
@@ -280,7 +236,7 @@ impl DataPlaneSyncPort for FakeMetaDataPlane {
         &self,
         ws: &WorkspaceId,
         machine_id: &str,
-    ) -> PortResult<Option<MachineSessionLifecycleScan>> {
+    ) -> PortResult<MachineSessionLifecycleScan> {
         let active = self.list_machine_sessions_needing_dispatch(ws, machine_id)?;
         let tombstoned = self
             .deleted
@@ -291,7 +247,7 @@ impl DataPlaneSyncPort for FakeMetaDataPlane {
             })
             .map(|((_, sid), fields)| Self::info_from_fields(sid, fields, true))
             .collect();
-        Ok(Some(MachineSessionLifecycleScan { active, tombstoned }))
+        Ok(MachineSessionLifecycleScan { active, tombstoned })
     }
 }
 
@@ -313,32 +269,8 @@ fn build_harness() -> TestHarness {
         Arc::new(SystemIdGenerator::new()),
     ));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
-        default_cwd: PathBuf::from("."),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
-        engine: Arc::new(StubEngine),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
         pty: Arc::clone(&pty) as Arc<dyn PtyPort>,
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
-        clock: Arc::new(SystemClock::new()),
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
     let runner = LoroSessionRunner::new(
         deps,

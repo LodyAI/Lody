@@ -14,7 +14,7 @@ import { BetaFeaturesSection } from './beta-features-setting';
 import { ExperimentalFeatureRows } from './experimental-features-setting';
 import { CompactLinkRow, CompactRow, CompactSection } from './compact-layout';
 import { settingContainerClass } from '.';
-import { useElectronUpdaterState } from '@/hooks/use-electron-updater-state';
+import { useElectronUpdater } from '@/hooks/use-electron-updater-state';
 import { OpenSourceAttributionsDialog } from './open-source-attributions-dialog';
 import { JoinCommunityDialog } from './join-community-dialog';
 import { UsageSharingRow } from './usage-sharing-row';
@@ -372,8 +372,12 @@ function DevbarSettingsControls() {
 
 export function AboutSettingsComponent() {
   const { t, i18n } = useTranslation();
-  const updaterState = useElectronUpdaterState();
-  const [isInstalling, setIsInstalling] = useState(false);
+  const {
+    state: updaterState,
+    isInstalling,
+    checkForUpdates,
+    quitAndInstall,
+  } = useElectronUpdater();
   const [developerModeRevealed, setDeveloperModeRevealed] = useState(false);
   const [communityOpen, setCommunityOpen] = useState(false);
   const isMobile = useIsMobile();
@@ -388,19 +392,13 @@ export function AboutSettingsComponent() {
     void openExternalUrl(url);
   }, [i18n.resolvedLanguage]);
 
-  const handleCheckForUpdates = useCallback(async () => {
-    if (!getIpcServices()) return;
-    await getIpcServices()!.updater.checkForUpdates();
-  }, []);
+  const handleCheckForUpdates = useCallback(() => {
+    void checkForUpdates();
+  }, [checkForUpdates]);
 
-  const handleQuitAndInstall = useCallback(async () => {
-    if (!getIpcServices()) return;
-    setIsInstalling(true);
-    const result = await getIpcServices()!.updater.quitAndInstall();
-    if (!result.ok) {
-      setIsInstalling(false);
-    }
-  }, []);
+  const handleQuitAndInstall = useCallback(() => {
+    void quitAndInstall();
+  }, [quitAndInstall]);
 
   const buildInfo = collectClientBuildInfo();
   const buildDate = buildInfo.buildDate ?? 'development';

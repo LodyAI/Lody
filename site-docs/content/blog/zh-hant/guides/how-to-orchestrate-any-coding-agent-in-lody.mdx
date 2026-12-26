@@ -1,0 +1,83 @@
+---
+title: '如何在 Lody 中調度任意程式開發 Agent'
+date: 2026-12-24
+description: '讓一個 Agent 在同一段對話裡分派任務。你可以搭配不同的 Agent，也能讓同一個角色在多個獨立的 Git 工作樹中並行作業。'
+tag: '指南'
+---
+
+import { playGuideWhenVisible } from '@site/components/guide-video';
+
+<figure className="guide-media">
+  <video
+    ref={playGuideWhenVisible}
+    controls
+    muted
+    playsInline
+    preload="none"
+    width="1920"
+    height="1080"
+    poster="/_docs-assets/helium/children.webp"
+    src="https://media.lody.ai/guides/11157068382a/orchestrate-agents.mp4"
+    aria-label="在 Claude Code 對話中選取 Helium，開啟三個子工作階段，查看購物車修正與測試結果"
+  />
+</figure>
+
+## 決定誰來分工、誰來執行
+
+先和負責分工的 Agent 開啟對話。它需要能呼叫 Lody 內建的 MCP 工具。在訊息裡輸入 @，選擇要指派任務的 [Agent 角色](/zh-hant/docs/agent-roles/)。
+
+可以讓 **Codex** 把三個問題交給 **Helium**，也能讓 **Antigravity** 請 **Claude Code** 找出測試失敗的原因。想讓不同角色同時動手，一則訊息就夠了。
+
+> 請 @Claude 重現結帳失敗的問題，讓 @Codex 查一下最近對優惠券驗證做了哪些變更。兩邊同時查，先比對結果，再改程式碼。
+
+@ 後面的名稱對應工作區裡儲存的角色，可以重複使用。
+
+## 一個角色，同時修三個問題
+
+影片中，Claude Code 已經發現三個問題。購物車清空後總額沒歸零，過期的優惠券還能用，同一筆訂單還會重複寄出收據。接下來只要說：
+
+> 同時修正這三個問題。每個問題開一個 @Helium 工作階段，各用一個獨立的工作樹。分別測試，完成後回報結果。
+
+開啟子工作階段就能看到它收到的任務說明和測試輸出。每個子工作階段完成後，結果都會回到原本的對話。
+
+## 設定可以直接 @ 的角色
+
+要跟著影片操作，可以把 Antigravity 儲存為 @Helium。你也可以選用電腦上已設定的其他 Agent 和模型。
+
+1. 在[設定 → AI 提供方](/zh-hant/docs/ai-providers/)確認負責分工和執行任務的兩個 Agent 都能在目標電腦上運作。
+2. 開啟 **設定 → 角色 → +**，輸入 **Helium**，在 **執行於** 選擇電腦。
+3. **Agent 組態** 選 **Antigravity**，**模型** 選 **Gemini Helium**。依任務需求設定權限，按一下 **建立角色**。
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/helium/role.webp"
+    width="1248"
+    height="656"
+    alt="在 MacBook Pro 上建立 Helium 角色，選用 Antigravity 和 Gemini Helium"
+  />
+</figure>
+
+如果把範例貼到主對話裡，請刪掉純文字 @Helium，重新輸入 @ 並從 **Agent 角色** 選取它。輸入框裡的主 Agent 保持不變。
+
+## Lody 如何透過 MCP 分派任務
+
+只要 @ 一次角色。要開幾個工作階段，在訊息裡說清楚即可。
+
+Lody 透過 MCP 提供[工作階段調度工具](/zh-hant/docs/session-orchestration/)。在這個例子裡，主 Agent 呼叫一次 `lody_session_create`，提交三個任務。它們共用同一個角色和專案，各有自己的任務說明與 [Git 工作樹](/zh-hant/docs/worktrees/)。
+
+子工作階段不會自動繼承主對話的歷史紀錄。如果重現步驟和預期行為只在主對話裡，記得請主 Agent 寫進任務說明。
+
+## 讓原來的工作階段接著做
+
+例如，你想補測優惠券過期前一秒的行為，可以直接說：
+
+> 請剛才修優惠券的工作階段再測一下過期前一秒，這時優惠券應該還能用。購物車和收據的修正都別動。
+
+主 Agent 會用 `lody_session_chat` 把要求送到原來的子工作階段。先前的檔案變更和對話脈絡都還在。
+
+每個修正都在自己的分支上。合併前，請主 Agent 將變更整合到同一個分支，跑一遍完整測試。
+
+如果任務之間有相依性，先完成大家都需要的變更。如果只想讓另一個 Agent 接手未完成的任務，可以[在目前的對話中切換 Agent](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/)。
+
+[在 Lody 試試看](/zh-hant/download/)
+

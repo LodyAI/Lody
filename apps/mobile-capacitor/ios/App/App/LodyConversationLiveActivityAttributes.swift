@@ -11,23 +11,13 @@ public enum LodyConversationActivityStatus: String, Codable, Hashable {
 }
 
 @available(iOS 16.1, *)
-public enum LodyPermissionResponseState: String, Codable, Hashable {
-    case sending
-    case allowed
-    case rejected
-    case failed
-    case timedOut
-}
-
-@available(iOS 16.1, *)
 public struct LodyConversationLiveActivityAttributes: OneSignalLiveActivityAttributes {
+    // Synthesized Codable ignores legacy permissionRequestId/permissionCommand/permissionResponseState
+    // keys from activities started by older app versions.
     public struct ConversationItem: Codable, Hashable {
         public var id: String
         public var status: LodyConversationActivityStatus
         public var statusLabel: String
-        public var permissionRequestId: String?
-        public var permissionCommand: String?
-        public var permissionResponseState: LodyPermissionResponseState?
         public var agentLogoKind: String
         public var agentLogoText: String
         public var title: String
@@ -38,9 +28,6 @@ public struct LodyConversationLiveActivityAttributes: OneSignalLiveActivityAttri
             id: String,
             status: LodyConversationActivityStatus,
             statusLabel: String,
-            permissionRequestId: String? = nil,
-            permissionCommand: String? = nil,
-            permissionResponseState: LodyPermissionResponseState? = nil,
             agentLogoKind: String,
             agentLogoText: String,
             title: String,
@@ -50,9 +37,6 @@ public struct LodyConversationLiveActivityAttributes: OneSignalLiveActivityAttri
             self.id = id
             self.status = status
             self.statusLabel = statusLabel
-            self.permissionRequestId = permissionRequestId
-            self.permissionCommand = permissionCommand
-            self.permissionResponseState = permissionResponseState
             self.agentLogoKind = agentLogoKind
             self.agentLogoText = agentLogoText
             self.title = title

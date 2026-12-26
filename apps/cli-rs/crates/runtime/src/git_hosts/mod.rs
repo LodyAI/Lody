@@ -13,7 +13,9 @@ mod tests;
 use discovery::discover_gitlab_host_candidates;
 use futures_util::stream::{self, StreamExt};
 use github_prs::{
-    GhTokenHarvest, GitHubPrFetchError, fetch_github_repo_pull_requests, harvest_local_gh_token,
+    GhTokenHarvest, GitHubPrChangesRequest, GitHubPrFetchError, GitHubPrFileContentRequest,
+    fetch_github_pr_changes, fetch_github_pr_details, fetch_github_pr_file_content,
+    fetch_github_repo_pull_requests, harvest_local_gh_token,
 };
 use lody_ports::ClockPort;
 use mr_api::{
@@ -139,6 +141,32 @@ enum ControlOp {
         limit: Option<u32>,
     },
     #[serde(rename_all = "camelCase")]
+    GithubPrGetDetails {
+        repo_full_name: String,
+        pr_number: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    GithubPrGetChanges {
+        repo_full_name: String,
+        pr_number: u64,
+        base_ref: String,
+        #[serde(default)]
+        base_sha: Option<String>,
+        head_sha: String,
+        #[serde(default)]
+        selection: Option<GitHostMrCommitSelection>,
+    },
+    #[serde(rename_all = "camelCase")]
+    GithubPrGetFileContent {
+        repo_full_name: String,
+        path: String,
+        #[serde(default)]
+        previous_path: Option<String>,
+        base_sha: String,
+        head_sha: String,
+        status: String,
+    },
+    #[serde(rename_all = "camelCase")]
     ListGitlabMrs {
         remote_repo: GitLabRepoRefInput,
         #[serde(default)]
@@ -171,6 +199,8 @@ pub struct GitHostService {
     #[cfg(test)]
     gh_graphql_override: Option<String>,
     #[cfg(test)]
+    gh_rest_base_override: Option<String>,
+    #[cfg(test)]
     gh_token_override: Option<GhTokenHarvest>,
 }
 
@@ -186,6 +216,8 @@ impl GitHostService {
             #[cfg(test)]
             gh_graphql_override: None,
             #[cfg(test)]
+            gh_rest_base_override: None,
+            #[cfg(test)]
             gh_token_override: None,
         }
     }
@@ -200,6 +232,7 @@ impl GitHostService {
             viewer_cache: Mutex::new(HashMap::new()),
             gh_harvest_cache: Mutex::new(None),
             gh_graphql_override: None,
+            gh_rest_base_override: None,
             gh_token_override: None,
         }
     }
@@ -211,6 +244,17 @@ impl GitHostService {
         token_harvest: GhTokenHarvest,
     ) -> Self {
         self.gh_graphql_override = Some(graphql_endpoint);
+        self.gh_token_override = Some(token_harvest);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_gh_rest_override(
+        mut self,
+        rest_base: String,
+        token_harvest: GhTokenHarvest,
+    ) -> Self {
+        self.gh_rest_base_override = Some(rest_base);
         self.gh_token_override = Some(token_harvest);
         self
     }
@@ -733,6 +777,55 @@ impl GitHostService {
                 )
                 .await
             }
+            ControlOp::GithubPrGetDetails {
+                repo_full_name,
+                pr_number,
+            } => {
+                self.handle_github_pr_get_details(
+                    &repo_full_name,
+                    pr_number,
+                    allow_machine_owner_github_credentials,
+                )
+                .await
+            }
+            ControlOp::GithubPrGetChanges {
+                repo_full_name,
+                pr_number,
+                base_ref,
+                base_sha,
+                head_sha,
+                selection,
+            } => {
+                self.handle_github_pr_get_changes(
+                    &repo_full_name,
+                    pr_number,
+                    &base_ref,
+                    base_sha.as_deref(),
+                    &head_sha,
+                    selection.as_ref(),
+                    allow_machine_owner_github_credentials,
+                )
+                .await
+            }
+            ControlOp::GithubPrGetFileContent {
+                repo_full_name,
+                path,
+                previous_path,
+                base_sha,
+                head_sha,
+                status,
+            } => {
+                self.handle_github_pr_get_file_content(
+                    &repo_full_name,
+                    &path,
+                    previous_path.as_deref(),
+                    &base_sha,
+                    &head_sha,
+                    &status,
+                    allow_machine_owner_github_credentials,
+                )
+                .await
+            }
             ControlOp::ListGitlabMrs {
                 remote_repo,
                 states,
@@ -1038,6 +1131,197 @@ impl GitHostService {
                 "type": "machine/git-host-control",
                 "ok": true,
                 "pullRequests": [],
+                "pullRequestsUnavailableReason": "permission_denied",
+            }),
+            Err(GitHubPrFetchError::Other(msg)) => error_result(msg),
+        }
+    }
+
+    async fn handle_github_pr_get_details(
+        &self,
+        repo_full_name: &str,
+        pr_number: u64,
+        allow_machine_owner_github_credentials: bool,
+    ) -> Value {
+        if !allow_machine_owner_github_credentials {
+            return error_result("Verified machine owner required".to_owned());
+        }
+        if pr_number == 0 || !is_valid_github_repo_full_name(repo_full_name) {
+            return error_result(format!(
+                "Invalid GitHub pull request target: {repo_full_name}#{pr_number}"
+            ));
+        }
+        #[cfg(test)]
+        let rest_base = self.gh_rest_base_override.as_deref();
+        #[cfg(not(test))]
+        let rest_base: Option<&str> = None;
+
+        self.run_owner_github_read(
+            |token| async move {
+                fetch_github_pr_details(&token, repo_full_name, pr_number, rest_base).await
+            },
+            "mrDetails",
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_github_pr_get_changes(
+        &self,
+        repo_full_name: &str,
+        pr_number: u64,
+        base_ref: &str,
+        base_sha: Option<&str>,
+        head_sha: &str,
+        selection: Option<&GitHostMrCommitSelection>,
+        allow_machine_owner_github_credentials: bool,
+    ) -> Value {
+        if !allow_machine_owner_github_credentials {
+            return error_result("Verified machine owner required".to_owned());
+        }
+        if pr_number == 0 || !is_valid_github_repo_full_name(repo_full_name) {
+            return error_result(format!(
+                "Invalid GitHub pull request target: {repo_full_name}#{pr_number}"
+            ));
+        }
+        #[cfg(test)]
+        let rest_base = self.gh_rest_base_override.as_deref();
+        #[cfg(not(test))]
+        let rest_base: Option<&str> = None;
+
+        self.run_owner_github_read(
+            |token| async move {
+                fetch_github_pr_changes(
+                    &token,
+                    GitHubPrChangesRequest {
+                        repo_full_name,
+                        pr_number,
+                        base_ref,
+                        base_sha,
+                        head_sha,
+                        selection,
+                        rest_base_override: rest_base,
+                    },
+                )
+                .await
+            },
+            "mrChanges",
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_github_pr_get_file_content(
+        &self,
+        repo_full_name: &str,
+        path: &str,
+        previous_path: Option<&str>,
+        base_sha: &str,
+        head_sha: &str,
+        status: &str,
+        allow_machine_owner_github_credentials: bool,
+    ) -> Value {
+        if !allow_machine_owner_github_credentials {
+            return error_result("Verified machine owner required".to_owned());
+        }
+        if !is_valid_github_repo_full_name(repo_full_name) {
+            return error_result(format!("Invalid GitHub repository path: {repo_full_name}"));
+        }
+        #[cfg(test)]
+        let rest_base = self.gh_rest_base_override.as_deref();
+        #[cfg(not(test))]
+        let rest_base: Option<&str> = None;
+
+        self.run_owner_github_read(
+            |token| async move {
+                fetch_github_pr_file_content(
+                    &token,
+                    GitHubPrFileContentRequest {
+                        repo_full_name,
+                        path,
+                        previous_path,
+                        base_sha,
+                        head_sha,
+                        status,
+                        rest_base_override: rest_base,
+                    },
+                )
+                .await
+            },
+            "mrFileContent",
+        )
+        .await
+    }
+
+    async fn run_owner_github_read<F, Fut>(&self, fetch: F, result_field: &str) -> Value
+    where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = Result<Value, GitHubPrFetchError>>,
+    {
+        let token = match self.resolve_gh_token(false).await {
+            GhTokenHarvest::Token(t) => t,
+            GhTokenHarvest::GhMissing => {
+                return json!({
+                    "type": "machine/git-host-control",
+                    "ok": true,
+                    "pullRequestsUnavailableReason": "gh_missing",
+                });
+            }
+            GhTokenHarvest::GhNotAuthenticated => {
+                return json!({
+                    "type": "machine/git-host-control",
+                    "ok": true,
+                    "pullRequestsUnavailableReason": "gh_not_authenticated",
+                });
+            }
+        };
+        match fetch(token).await {
+            Ok(payload) => json!({
+                "type": "machine/git-host-control",
+                "ok": true,
+                result_field: payload,
+            }),
+            Err(GitHubPrFetchError::Auth) => {
+                *self.gh_harvest_cache.lock() = None;
+                let refreshed = match self.resolve_gh_token(true).await {
+                    GhTokenHarvest::Token(t) => t,
+                    GhTokenHarvest::GhMissing => {
+                        return json!({
+                            "type": "machine/git-host-control",
+                            "ok": true,
+                            "pullRequestsUnavailableReason": "gh_missing",
+                        });
+                    }
+                    GhTokenHarvest::GhNotAuthenticated => {
+                        return json!({
+                            "type": "machine/git-host-control",
+                            "ok": true,
+                            "pullRequestsUnavailableReason": "gh_not_authenticated",
+                        });
+                    }
+                };
+                match fetch(refreshed).await {
+                    Ok(payload) => json!({
+                        "type": "machine/git-host-control",
+                        "ok": true,
+                        result_field: payload,
+                    }),
+                    Err(GitHubPrFetchError::Auth) => json!({
+                        "type": "machine/git-host-control",
+                        "ok": true,
+                        "pullRequestsUnavailableReason": "gh_not_authenticated",
+                    }),
+                    Err(GitHubPrFetchError::PermissionDenied) => json!({
+                        "type": "machine/git-host-control",
+                        "ok": true,
+                        "pullRequestsUnavailableReason": "permission_denied",
+                    }),
+                    Err(GitHubPrFetchError::Other(msg)) => error_result(msg),
+                }
+            }
+            Err(GitHubPrFetchError::PermissionDenied) => json!({
+                "type": "machine/git-host-control",
+                "ok": true,
                 "pullRequestsUnavailableReason": "permission_denied",
             }),
             Err(GitHubPrFetchError::Other(msg)) => error_result(msg),

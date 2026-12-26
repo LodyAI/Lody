@@ -1,0 +1,107 @@
+---
+title: Claude Code の 5時間制限に達したら？Codex や Antigravity に切り替える
+date: 2026-12-24
+description: 修正の途中で Claude Code の 5時間制限（レートリミット）に達しても、Codex で新規チャットから説明し直す必要はありません。Lody なら同じ会話と作業ツリーのまま Codex や Antigravity に引き継げます。
+image: /_docs-assets/switch-agents/clawd-5h-limit.jpg
+imageAlt: X の目をした Claude Code のピクセルマスコットと「You hit your 5h limit」のメッセージ。
+tag: ガイド
+---
+
+import { playGuideWhenVisible } from '@site/components/guide-video';
+
+<figure className="guide-media">
+  <video
+    ref={playGuideWhenVisible}
+    controls
+    muted
+    playsInline
+    preload="none"
+    width="1796"
+    height="1488"
+    poster="/_docs-assets/switch-agents/conversation.webp"
+    src="https://media.lody.ai/guides/c6a6a3e33b22/switch-agents.mp4"
+    aria-label="1 つの Lody 会話の中で Claude Code から Antigravity へ切り替え、さらに Codex でモデルと推論レベルを選択する様子"
+  />
+  <figcaption>
+    Lody Desktop の 1 つの会話で、Claude Code から Antigravity、Codex へと順に切り替える様子。スクリプト化された応答とサンプル使用量（27 秒、音声なし）。
+  </figcaption>
+</figure>
+
+Claude Code は 2 回のビルドで通知が 1 件しか出ない原因を特定しましたが、修正する前にクオータ切れになりました。
+
+## 5時間制限に達したら、選択肢は 2 つ
+
+- **今すぐ直したい場合** 次のメッセージから同じ会話を Codex または Antigravity に引き継ぎます。ターミナルで始めた場合は、先に[その会話をインポート](#claude-code-または-codex-の会話をインポートする方法)してください。
+- **少し待てる場合** Claude の上限通知に **自動回復を有効にする** が表示されたら、クリックしてそのセッションを実行しているコンピューターをオンラインのままにしておきます。クオータが戻ると、Lody が同じ会話で自動的に再試行します。
+
+メッセージボックス横の[使用量インジケーター](/ja/docs/usage-and-quota/)を開くと、プロバイダーから返される **5h** と **週間** の使用量とリセット時刻を確認できます。**Ctx** はコンテキストウィンドウの使用状況を示します。5 時間上限が 20 分後にリセットされ、週間クオータに余裕があるなら、待つ方が手軽なこともあります。
+
+## Lody が複数のエージェントを連携させる仕組み
+
+Claude Code、Codex、Antigravity はそれぞれ独自の方法でモデルにファイル読み取り、コマンド実行、権限確認といったツールを提供します。Lody はそれらを 1 つの共有ワークスペースと会話の中で連携させます。
+
+上の動画では、Claude Code が原因を見つけ、Antigravity が `inbox.test.mjs` にテストを書き、Codex が修正を仕上げています。
+
+[エージェントを切り替え](/ja/docs/session/#セッション途中でエージェントを切り替える)て次のメッセージを送ると、Lody は [Agent Client Protocol](/ja/docs/acp-feature-support/) 経由で新しいエージェントとのセッションを新たに開始します。エージェントは同じフォルダーを開き、未コミットのファイルもそのまま残ります。
+
+Lody はさらに、最初のリクエスト、直近のメッセージ、ファイルパスを優先して会話の短い抜粋を渡します。内部の推論過程や生のターミナル出力は含めません。
+
+古い詳細は抜粋から漏れることがあります。スレッドの前半で Claude が通知漏れの原因を説明していた場合は、Mac では **Cmd+F**、Windows と Linux では **Ctrl+F** で[そのメッセージを検索](/ja/docs/session/#セッション内検索)し、説明部分を選択して **引用** をクリックすると次のメッセージに含められます。
+
+## Claude Code または Codex の会話をインポートする方法
+
+同じコンピューターとフォルダーにあるローカルの Claude Code または Codex の会話を、Lody に取り込めます。
+
+1. 同じマシンの Lody Desktop で、そのフォルダーを[ローカルプロジェクト](/ja/docs/local-project/)として追加します。
+2. **設定 → プロジェクト** を開き、該当プロジェクトを選んで **会話** タブを開きます。
+3. **Claude Code** と **Codex** の両方が表示されたら、取り込みたい方を選びます。
+4. **同期**（2 回目以降は **再同期**）をクリックし、そのフォルダーの[ローカル会話を一覧表示](/ja/docs/local-project/#既存のエージェント履歴を同期する)します。
+5. 取り込みたい会話にチェックを入れ、**インポート** をクリックします。ボタンには選択件数が表示されます。
+6. インポートされた会話を開き、中断した箇所から続けます。
+
+## Codex や Antigravity に切り替える
+
+会話をインポートした場合でも Lody で新しく始めた場合でも、手順は同じです。
+
+1. メッセージボックスの **+** の横にあるエージェントアイコンとモデル名をクリックします。
+2. **エージェント** を開き、**Codex** または **Antigravity** を選びます。見つからない場合は、そのコンピューターの[**設定 → AI プロバイダー**](/ja/docs/ai-providers/)で設定してください。
+3. 利用可能であれば **モデル** と **推論** レベルを選び、盾アイコンから権限を確認します。
+4. 次のメッセージを送ると切り替えが完了します。送信前なら **元に戻す** で取り消せます。
+
+通知が欠ける問題なら、まず Antigravity にテストを書いてもらうのが効果的です。
+
+> `inbox.test.mjs` に、ID がない 2 件のビルド通知についての失敗するテストを書いてください。同じ ID でのリトライが引き続き 1 件だけ表示されることを確認する 2 つ目のテストも追加してください。
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/switch-agents/agent-menu.png"
+    alt="Claude Code が選択された Lody のエージェントメニュー。メッセージボックスには Opus 5.6 と X-High が表示され、Antigravity と Codex を選択可能。"
+  />
+  <figcaption>
+    エージェントメニューで Claude Code、Antigravity、Codex を切り替え、モデルメニューで選択中のエージェント内のモデルを変更できます。
+  </figcaption>
+</figure>
+
+次に Codex に切り替えてバグ修正を依頼します。Antigravity が書いたファイルにある両方のテストをそのまま実行できます。
+
+各エージェントは独自のアカウント、クオータ、権限を使用します。切り替えるとプロンプトキャッシュはリセットされ、それ以前のメッセージは読み取り専用になります。Claude の [5 時間枠](https://support.claude.com/en/articles/11647753-how-do-usage-and-length-limits-work)がリセットされたら、いつでも戻せます。
+
+## 開いているタスクで新しいモデルを試す
+
+新しいモデルが公開されたとき、リポジトリを移動したりチャットをコピーしたりせず、今開いているバグでそのまま試せます。
+
+- 同じ会話のまま続けて、次のターンを引き継ぐ。
+- 別のエージェントで[子チャットタブ](/ja/docs/session/#子チャットタブ)を開き、メインスレッドに触れずに同じファイルへのセカンドオピニオンを得る。
+
+プロジェクトにテスト実行用の [Skill](/ja/docs/skills/) がある場合は、メッセージボックスで `$` を入力して再利用できます。メニューにはそのコンピューターで選択中のエージェントと互換性のある Skills が表示されます。
+
+気に入った構成があれば **ロール → 現在の設定からロールを作成** から保存し、新しい会話でその[ロール](/ja/docs/agent-roles/)を再利用できます。
+
+## スマホや別のマシンから続ける
+
+[iOS または Android](/ja/docs/mobile/) では、メッセージボックスのエージェントアイコンをタップすると、同じオンラインのコンピューター上でエージェントを切り替えられます。
+
+Mac での修正を[接続済みの Linux サーバー](/ja/docs/machines/)でテストするには、まず Mac からコミットしてプッシュします。次に Linux セッションを開いて `@` を入力し、**セッション** を選んで [Mac の会話をメンション](/ja/docs/mention/#sessionsセッション)すれば、そのコミットを fetch してチェックアウトできます。未コミットの変更は Mac に残ります。
+
+[既存の Claude Code プロジェクトで Lody を試す](/ja/download/)
+

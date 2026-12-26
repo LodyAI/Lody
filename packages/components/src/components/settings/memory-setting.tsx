@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
@@ -54,7 +54,12 @@ import { LodyMemorySection } from './lody-memory-section';
 import { MachinePills } from './machine-pills';
 import { useRequestedMachineSelection } from './machine-selection-request';
 import { MachineSettingsLink } from './machine-settings-link';
-import { MemoryIdentityList, MemoryProviderDialog } from './memory-provider-dialog';
+import { useConfirmedForm } from '@/hooks/use-confirmed-form';
+import {
+  MemoryIdentityList,
+  MemoryProviderDialog,
+  type RoleMemoryDraft,
+} from './memory-provider-dialog';
 import { MemoryProviderLogo } from './memory-provider-logo';
 import {
   buildMemoryListItems,
@@ -914,8 +919,12 @@ export function MemorySetting() {
 }
 
 type DialogState =
-  | { readonly kind: 'add'; readonly providerId?: string }
-  | { readonly kind: 'edit'; readonly entry: MemoryAssociation };
+  | { readonly kind: 'add'; readonly providerId?: string; readonly failed?: RoleMemoryDraft }
+  | {
+      readonly kind: 'edit';
+      readonly entry: MemoryAssociation;
+      readonly failed?: RoleMemoryDraft;
+    };
 
 function MachineMemories({
   machineId,
@@ -939,6 +948,9 @@ function MachineMemories({
   const { openSettings } = useOpenSettings();
   const online = useMachineOnlineStatus(machineId) === 'online';
   const [dialog, setDialog] = useState<DialogState | null>(null);
+  const saveForm = useConfirmedForm();
+  const latestRef = useRef({ dialog, machineId });
+  latestRef.current = { dialog, machineId };
   const [error, setError] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
   const [createLodyTrigger, setCreateLodyTrigger] = useState(0);
@@ -1104,6 +1116,26 @@ function MachineMemories({
           lodyMemoryActive={hasLodyRepos}
           onClose={() => setDialog(null)}
           onRefresh={() => setRefreshToken((value) => value + 1)}
+          failedDraft={dialog.failed}
+          onSaveRole={(providerId, name, run, current) => {
+            setDialog(null);
+            void saveForm(run, {
+              pendingTitle: t('common.saving'),
+              failureTitle: t('common.saveNamedFailed', { name }),
+              reopen: () => {
+                if (latestRef.current.dialog || latestRef.current.machineId !== machineId) {
+                  return false;
+                }
+                const failed = current();
+                setDialog(
+                  dialog.kind === 'edit'
+                    ? { ...dialog, failed }
+                    : { kind: 'add', providerId, failed }
+                );
+                return true;
+              },
+            });
+          }}
           save={async (entry, edit) => {
             await (edit ? associations.edit : associations.link)(entry);
           }}

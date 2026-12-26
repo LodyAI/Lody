@@ -4,7 +4,7 @@ import type { OpenSourceAttributionBundle } from './open-source-attributions';
 // Do not edit manually.
 export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-23T03:22:01.538Z",
+  "generatedAt": "2026-12-25T11:27:42.130Z",
   "entries": [
     {
       "id": "bundled-theme-ayu",
@@ -5042,10 +5042,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "scope": "production-dependency",
       "name": "@sorbetai/acp",
       "license": "MIT",
-      "homepage": "https://www.npmjs.com/package/@sorbetai/acp",
+      "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "ACP protocol runtime for Sorbet",
       "versions": [
-        "0.1.0-alpha.50"
+        "0.1.0-alpha.53"
       ]
     },
     {
@@ -5054,10 +5054,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "scope": "production-dependency",
       "name": "@sorbetai/acp-darwin-arm64",
       "license": "MIT",
-      "homepage": "https://www.npmjs.com/package/@sorbetai/acp-darwin-arm64",
+      "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Prebuilt sorbet-acp-connector binary for macOS arm64",
       "versions": [
-        "0.1.0-alpha.50"
+        "0.1.0-alpha.53"
       ]
     },
     {
@@ -5066,10 +5066,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "scope": "production-dependency",
       "name": "@sorbetai/artifacts",
       "license": "MIT",
-      "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
+      "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Immutable artifact storage contracts for Sorbet",
       "versions": [
-        "0.1.0-alpha.50"
+        "0.1.0-alpha.53"
       ]
     },
     {
@@ -5078,10 +5078,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "scope": "production-dependency",
       "name": "@sorbetai/context",
       "license": "MIT",
-      "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
+      "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Provider-neutral Context assembly for Sorbet",
       "versions": [
-        "0.1.0-alpha.50"
+        "0.1.0-alpha.53"
       ]
     },
     {
@@ -5090,10 +5090,22 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "scope": "production-dependency",
       "name": "@sorbetai/control",
       "license": "MIT",
-      "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
+      "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Headless control plane for one local Sorbet installation",
       "versions": [
-        "0.1.0-alpha.50"
+        "0.1.0-alpha.53"
+      ]
+    },
+    {
+      "id": "pkg-sorbetai-i18n-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@sorbetai/i18n",
+      "license": "MIT",
+      "homepage": "https://github.com/LodyAI/Sorbet#readme",
+      "description": "Host-facing error messages for Sorbet SDK consumers",
+      "versions": [
+        "0.1.0-alpha.53"
       ]
     },
     {
@@ -5102,10 +5114,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "scope": "production-dependency",
       "name": "@sorbetai/plugins",
       "license": "MIT",
-      "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
+      "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Effect-owned Plugin composition and request borrowing for Sorbet",
       "versions": [
-        "0.1.0-alpha.50"
+        "0.1.0-alpha.53"
       ]
     },
     {
@@ -5114,10 +5126,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "scope": "production-dependency",
       "name": "@sorbetai/providers",
       "license": "MIT",
-      "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
+      "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Sorbet provider runtime, authentication and model discovery",
       "versions": [
-        "0.1.0-alpha.50"
+        "0.1.0-alpha.53"
       ]
     },
     {
@@ -5126,10 +5138,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "scope": "production-dependency",
       "name": "@sorbetai/runtime",
       "license": "MIT",
-      "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
+      "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Core package for Sorbet",
       "versions": [
-        "0.1.0-alpha.50"
+        "0.1.0-alpha.53"
       ]
     },
     {
@@ -5138,10 +5150,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "scope": "production-dependency",
       "name": "@sorbetai/schema",
       "license": "MIT",
-      "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
+      "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Strict JSON Schema boundaries for Sorbet",
       "versions": [
-        "0.1.0-alpha.50"
+        "0.1.0-alpha.53"
       ]
     },
     {

@@ -353,6 +353,30 @@ impl AuthIssuerUrl {
     pub fn convex_token_exchange_url(&self) -> String {
         format!("{}/api/auth/convex/token", self.0)
     }
+
+    /// Returns the Better Auth session lookup URL (`/api/auth/get-session`).
+    pub fn get_session_url(&self) -> String {
+        format!("{}/api/auth/get-session", self.0)
+    }
+
+    /// Returns the Better Auth active member role URL for one workspace
+    /// (`/api/auth/organization/get-active-member-role?organizationId=<workspace_id>`).
+    pub fn organization_active_member_role_url(&self, workspace_id: &str) -> PortResult<String> {
+        let mut parsed = Url::parse(&format!(
+            "{}/api/auth/organization/get-active-member-role",
+            self.0
+        ))
+        .map_err(|e| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid auth_issuer_url '{}': {e}", self.0),
+            )
+        })?;
+        parsed
+            .query_pairs_mut()
+            .append_pair("organizationId", workspace_id);
+        Ok(parsed.to_string())
+    }
 }
 
 define_origin_newtype! {
@@ -762,9 +786,31 @@ impl ServerProfile {
         SiteOrigin::parse(&self.server_origin)
     }
 
-    /// Returns the validated strongly-typed recovery vault [`SiteOrigin`].
-    pub fn recovery_site_origin(&self) -> PortResult<SiteOrigin> {
-        SiteOrigin::parse(&self.recovery_service_locator())
+    /// Returns the canonical HTTP(S) origin that receives host authentication tokens
+    /// (`host/auth-token` `targetOrigin`) for this profile.
+    ///
+    /// Prefers `discovery.auth_issuer_url` (where Better Auth session exchange and
+    /// CLI API key endpoints live), falling back to `discovery.control_api_url` and
+    /// finally `discovery.site_origin` (which may serve the web UI on a distinct origin
+    /// in split-origin self-host deployments).
+    pub fn auth_target_origin(&self) -> Option<String> {
+        canonical_http_origin(&self.discovery.auth_issuer_url)
+            .or_else(|| canonical_http_origin(&self.discovery.control_api_url))
+            .or_else(|| {
+                self.discovery
+                    .site_origin
+                    .as_deref()
+                    .and_then(canonical_http_origin)
+            })
+    }
+}
+
+/// Parses `raw` as an `http://` or `https://` URL and returns its canonical `scheme://host[:port]` origin.
+pub fn canonical_http_origin(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    match parsed.scheme() {
+        "http" | "https" => Some(parsed.origin().ascii_serialization()),
+        _ => None,
     }
 }
 
@@ -1194,5 +1240,30 @@ mod tests {
         let site = SiteOrigin::parse("https://APP.LODY.AI:443/").expect("site origin");
         assert_eq!(site.as_str(), "https://app.lody.ai");
         assert!(site.is_official_cloud_origin());
+    }
+
+    #[test]
+    fn auth_target_origin_prefers_auth_issuer_over_split_site_origin() {
+        let profile = ServerProfile::from_discovery_json(
+            "https://127.0.0.1:9830",
+            r#"{
+                "schemaVersion": 1,
+                "instanceId": "split-selfhost",
+                "controlApiUrl": "https://127.0.0.1:9831/api",
+                "authIssuerUrl": "https://127.0.0.1:9830/auth",
+                "siteOrigin": "https://127.0.0.1:9832"
+            }"#,
+            BackendNetworkPolicy::default(),
+        )
+        .expect("valid split-origin profile");
+        assert_eq!(
+            profile.auth_target_origin().as_deref(),
+            Some("https://127.0.0.1:9830")
+        );
+        assert_eq!(
+            canonical_http_origin("https://127.0.0.1:9830/api/auth?x=1").as_deref(),
+            Some("https://127.0.0.1:9830")
+        );
+        assert_eq!(canonical_http_origin("ftp://example.com"), None);
     }
 }

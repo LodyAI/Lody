@@ -18,7 +18,6 @@ chrono-tz.workspace = true
 fancy-regex.workspace = true
 fd-lock.workspace = true
 flate2.workspace = true
-flock-rs.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 http.workspace = true
@@ -53,6 +52,7 @@ zeroize.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+flock-rs.workspace = true
 lody-engine.workspace = true
 lody-sqlite.workspace = true
 lody-worktree.workspace = true

@@ -805,6 +805,7 @@ impl E2eeMachineLifecycleController {
             kek_adapter,
             Arc::clone(&keyring_adapter) as Arc<dyn KeyringSync>,
         );
+        rt_cfg.writer = lody_ports::MACHINE_WRITER_ID.to_string();
         rt_cfg.key_id = DEFAULT_BASE_KEY_ID.to_string();
         rt_cfg.profile = ProtocolProfile::LODY_V1;
         rt_cfg.wiper = keyring_adapter;
@@ -2570,53 +2571,6 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
             return Ok(!self.prepared.lock().contains_key(workspace_id));
         };
         Ok(slot.lock().mount_state.allows_sync_pulls())
-    }
-
-    fn allows_remote_writes(&self, workspace_id: &str) -> PortResult<bool> {
-        if self
-            .catalog_downgrade_conflicts
-            .read()
-            .contains(workspace_id)
-        {
-            return Ok(false);
-        }
-        let Some(slot) = self.workspaces.read().get(workspace_id).cloned() else {
-            return Ok(false);
-        };
-        Ok(slot.lock().mount_state.allows_writes())
-    }
-
-    async fn prepare_streams_target(
-        &self,
-        ws: &str,
-        target: &crate::cloud_link::E2eeStreamsTarget,
-    ) -> PortResult<()> {
-        self.ensure_private_room(ws, target).await
-    }
-
-    async fn refresh_private_history(&self, ws: &str) -> PortResult<()> {
-        self.refresh_private_rooms(ws).await
-    }
-    fn seal_streams_payload(
-        &self,
-        ws: &str,
-        target: &crate::cloud_link::E2eeStreamsTarget,
-        items: &[Vec<u8>],
-    ) -> PortResult<Vec<u8>> {
-        crate::e2ee_streams_crypto::seal_streams_payload_for_controller(self, ws, target, items)
-    }
-
-    fn open_streams_payload(
-        &self,
-        ws: &str,
-        target: &crate::cloud_link::E2eeStreamsTarget,
-        kind: crate::cloud_link::E2eeStreamsPayloadKind,
-        off: Option<&str>,
-        wire: &[u8],
-    ) -> PortResult<Vec<Vec<u8>>> {
-        crate::e2ee_streams_crypto::open_streams_payload_for_controller(
-            self, ws, target, kind, off, wire,
-        )
     }
 
     async fn verify_machine_registration(

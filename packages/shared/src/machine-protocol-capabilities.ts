@@ -26,6 +26,10 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sorbetCredentialsRemote: 'sorbetCredentialsRemote',
   sorbetProviders: 'sorbetProviders',
   sorbetProvidersRemote: 'sorbetProvidersRemote',
+  sorbetProviderEndpoints: 'sorbetProviderEndpoints',
+  sorbetProviderEndpointsRemote: 'sorbetProviderEndpointsRemote',
+  sorbetLocalProviders: 'sorbetLocalProviders',
+  sorbetLocalProvidersRemote: 'sorbetLocalProvidersRemote',
   sorbetHostSettings: 'sorbetHostSettings',
   sorbetHostSettingsRemote: 'sorbetHostSettingsRemote',
   sorbetPlugins: 'sorbetPlugins',
@@ -116,6 +120,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sessionTitleRegeneration: 'sessionTitleRegeneration',
   gitHostControl: 'gitHostControl',
   sessionAgentSwitch: 'sessionAgentSwitch',
+  sessionForkNewSession: 'sessionForkNewSession',
   machineAgentConfig: 'machineAgentConfig',
 } as const;
 
@@ -159,15 +164,24 @@ export const MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION = 2;
 /** v2 adds machine-wide authentication discovery before Provider publication. */
 export const SORBET_CREDENTIALS_PROTOCOL_VERSION = 2;
 export const SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION = 2;
-/** v2 (the page's minimum): list, create, delete, refresh, models. v3 adds update. */
-export const SORBET_PROVIDERS_PROTOCOL_VERSION = 3;
+/** v2 (the page's minimum): list, create, delete, refresh, models. v3 adds update. v4 adds authMode/kind/presetId. */
+export const SORBET_PROVIDERS_PROTOCOL_VERSION = 4;
 export const SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION = 2;
 export const SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION = 3;
+export const SORBET_PROVIDERS_AUTH_MODE_PROTOCOL_VERSION = 4;
 /**
  * The encrypted feature path forwards every `sorbet/providers-*` and `sorbet/models-list`
  * method to the same owner-scoped handler, so the remote version tracks the local one.
  */
 export const SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION = SORBET_PROVIDERS_PROTOCOL_VERSION;
+/** `sorbet/provider-endpoints-{list,set,reset}` over Local Machine RPC. */
+export const SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION = 1;
+export const SORBET_PROVIDER_ENDPOINTS_REMOTE_PROTOCOL_VERSION =
+  SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION;
+/** `sorbet/local-providers-probe` over Local Machine RPC. */
+export const SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION = 1;
+export const SORBET_LOCAL_PROVIDERS_REMOTE_PROTOCOL_VERSION =
+  SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION;
 /** `sorbet/host-settings-get`/`sorbet/host-settings-update` over Local Machine RPC. */
 export const SORBET_HOST_SETTINGS_PROTOCOL_VERSION = 1;
 export const SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION = 2;
@@ -175,11 +189,9 @@ export const SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION = 2;
 export const SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION = 3;
 /** Host settings carry optional `locale` (nullable in updates to clear to system locale); older daemons reject it. */
 export const SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION = 4;
-/** Get/update carry the `tools` execution policy (read/search/edit); older daemons reject the field and `includeTools`. */
-export const SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION = 5;
 /** The encrypted feature path forwards the same machine-wide host-settings methods. */
 export const SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION =
-  SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION;
+  SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION;
 /** `sorbet/plugins-{scan,config-get,config-update,entry-configure}` over Local Machine RPC. */
 export const SORBET_PLUGINS_PROTOCOL_VERSION = 1;
 /** v2 adds opt-in `includeCompatibility` to `sorbet/plugins-scan` for `'degraded'` status and Pi compatibility reports. */
@@ -278,10 +290,14 @@ export const SESSION_TITLE_REGENERATION_PROTOCOL_VERSION = 1;
 export const GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION = 1;
 /** `machine/git-host-control` v2 (MR details/actions, repo/branch browsing, and managed GitLab worktrees). */
 export const GIT_HOST_CONTROL_MR_PROTOCOL_VERSION = 2;
-/** Daemon answers `machine/git-host-control` v3 (adds read-only `list-github-prs` and `list-gitlab-mrs` overview queries). */
-export const GIT_HOST_CONTROL_PROTOCOL_VERSION = 3;
+/** `machine/git-host-control` v3 (adds read-only `list-github-prs` and `list-gitlab-mrs` overview queries). */
+export const GIT_HOST_CONTROL_LIST_PROTOCOL_VERSION = 3;
+/** Daemon answers `machine/git-host-control` v4 (adds owner-only read-only GitHub PR details/diff via local `gh`). */
+export const GIT_HOST_CONTROL_PROTOCOL_VERSION = 4;
 /** Daemon supports switching to another Agent Config on the same machine for the next turn. */
 export const SESSION_AGENT_SWITCH_PROTOCOL_VERSION = 1;
+/** Daemon accepts `session/fork` with `targetContext: { kind: 'new-session' }` for non-worktree sessions. */
+export const SESSION_FORK_NEW_SESSION_PROTOCOL_VERSION = 1;
 
 export type MachineProtocolCapabilityCarrier = {
   protocolCapabilities?: MachineProtocolCapabilities;
@@ -323,10 +339,10 @@ export function machineSupportsMemoryProviders(
   );
 }
 
-/** Whether the daemon supports `machine/git-host-control` (v1: host settings; v2: MR review + managed repos; v3: repo PR/MR listing). */
+/** Whether the daemon supports `machine/git-host-control` (v1: host settings; v2: MR review + managed repos; v3: repo PR/MR listing; v4: local `gh` GitHub PR details/diff). */
 export function machineSupportsGitHostControl(
   machine: MachineProtocolCapabilityCarrier | null | undefined,
-  minimumVersion: 1 | 2 | 3 = GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION
+  minimumVersion: 1 | 2 | 3 | 4 = GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION
 ): boolean {
   return machineSupportsProtocolCapability(
     machine,
@@ -510,6 +526,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration]:
     SESSION_TITLE_REGENERATION_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch]: SESSION_AGENT_SWITCH_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.sessionForkNewSession]: SESSION_FORK_NEW_SESSION_PROTOCOL_VERSION,
 };
 
 /**
@@ -1152,6 +1169,16 @@ export function machineSupportsSessionAgentSwitch(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch,
     SESSION_AGENT_SWITCH_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsSessionForkNewSession(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionForkNewSession,
+    SESSION_FORK_NEW_SESSION_PROTOCOL_VERSION
   );
 }
 

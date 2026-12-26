@@ -15,7 +15,11 @@ cross-platform contract: [phone note](../../../../.agents/notes/implemented/arch
   `planStatusViewCommand`. A surface must not sort, classify or plan order keys for
   these lists itself; collapse state, "Show all" folding and countdown labels stay
   with the surface.
-- Partition each conversation by its own placement before nesting. Keep a child visible as a root if its parent belongs elsewhere. A placement drag changes only the dragged conversation. Every grouping ends with Settled, where Archive replaces the Settle shortcut.
+- A sub-conversation takes its place from its parent, derived in `resolvePlacements`
+  and never written; the exceptions are in the
+  [Spec](../../../../specs/sidebar-status-view.md#sub-conversations). Rows report it as
+  `followsParent`, and the planner refuses to place such a row separately. The Rust
+  projection mirrors both in `apps/cli-rs/crates/lody-mobile-projection`. Every grouping ends with Settled, where Archive replaces the Settle shortcut.
 - The layout, command and write shapes are a JSON contract shared with the native
   runtime (including additive optional `unreadMessageAt: number | null | undefined`
   preserving tri-state `null` vs `undefined` and non-empty `collapsedChildren` on

@@ -2,7 +2,6 @@ import {
   createSessionBotMarker,
   getServerNow,
   getSessionRoomId,
-  isSupportedBotAgentConfig,
   type AgentConfigMeta,
   type BotId,
   type MachineId,
@@ -25,12 +24,19 @@ import { useWorkspaceBotActions } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { openScheduleRepository } from '@/lib/schedule-repository-client';
 import { toast } from '@/lib/toast';
+import {
+  deleteWorkspaceBotAvatar,
+  writeWorkspaceBotAvatar,
+  type WorkspaceCatalogWriteDeps,
+} from '@/lib/workspace-catalog-write';
+import { resolveBotAgentConfig } from './bot-run-config';
 
 export interface BotSessionCreateInput {
   readonly userId: string;
   readonly machineId: MachineId;
   readonly botId: BotId;
   readonly title: string;
+  readonly contextKey?: string;
   readonly agentConfig?: AgentConfigMeta | null;
   readonly fallbackAgentConfigId?: WorkspaceBot['agentConfigId'];
 }
@@ -40,6 +46,7 @@ export function buildBotSessionCreateParams({
   machineId,
   botId,
   title,
+  contextKey,
   agentConfig,
   fallbackAgentConfigId,
 }: BotSessionCreateInput): SessionToCreate {
@@ -53,7 +60,7 @@ export function buildBotSessionCreateParams({
     ...(agentConfig?.runtimeOverrides ? { runtimeOverrides: agentConfig.runtimeOverrides } : {}),
     ...(agentConfig?.env ? { env: agentConfig.env } : {}),
     title,
-    bot: createSessionBotMarker({ botId }),
+    bot: createSessionBotMarker({ botId, ...(contextKey ? { contextKey } : {}) }),
   };
 }
 
@@ -72,6 +79,30 @@ export type BotProfileUpdatePatch = Partial<
 > & {
   readonly name: string;
 };
+
+/**
+ * Persists a Bot custom avatar change into lazy `{workspaceId}:ba` and returns
+ * the updated `avatarRev` token for `WorkspaceBot` (leaving `currentAvatarRev`
+ * untouched when the image did not change).
+ */
+export async function syncBotAvatarMutation(args: {
+  readonly runtime: WorkspaceCatalogWriteDeps;
+  readonly botId: BotId;
+  readonly currentAvatarRev: string | undefined;
+  readonly currentAvatarUrl: string | null;
+  readonly nextAvatarUrl: string | null | undefined;
+}): Promise<string | undefined> {
+  const normalizedNext = args.nextAvatarUrl?.trim() || null;
+  const normalizedCurrent = args.currentAvatarUrl?.trim() || null;
+  if (normalizedNext === normalizedCurrent) {
+    return args.currentAvatarRev;
+  }
+  if (!normalizedNext) {
+    await deleteWorkspaceBotAvatar(args.runtime, args.botId);
+    return undefined;
+  }
+  return await writeWorkspaceBotAvatar(args.runtime, args.botId, normalizedNext);
+}
 
 export async function saveBotProfileAndTitle({
   bot,
@@ -129,20 +160,17 @@ export function useResetBotConversation() {
           Number.isFinite(previousSession.lastReadAt)
             ? previousSession.lastReadAt
             : 0;
-        const matchedConfig =
-          (bot.agentConfigId
-            ? allExecutorConfigs.find((cfg) => cfg.id === bot.agentConfigId)
-            : undefined) ??
-          allExecutorConfigs.find(
-            (cfg) => cfg.machineId === bot.machineId && isSupportedBotAgentConfig(cfg)
-          );
+        const { agentConfig: matchedConfig, fallbackAgentConfigId } = resolveBotAgentConfig(
+          allExecutorConfigs,
+          { machineId: bot.machineId, agentConfigId: bot.agentConfigId }
+        );
         const created = await createBotSession(createSession, {
           userId,
           machineId: bot.machineId,
           botId: bot.id,
           title: bot.name,
           agentConfig: matchedConfig,
-          fallbackAgentConfigId: bot.agentConfigId,
+          fallbackAgentConfigId,
         });
 
         // Seed `lastReadAt` before switching `activeSessionId` so historical settled
@@ -153,13 +181,18 @@ export function useResetBotConversation() {
           Math.max(previousLastReadAt, getServerNow())
         ).catch(() => {});
 
-        await upsertBot({
+        const nextAgentConfigId = matchedConfig?.id ?? fallbackAgentConfigId;
+        const nextBot: WorkspaceBot = {
           ...bot,
           activeSessionId: created.sessionId,
-          agentConfigId: matchedConfig?.id ?? bot.agentConfigId,
+          ...(nextAgentConfigId ? { agentConfigId: nextAgentConfigId } : {}),
           updatedAt: Date.now(),
           revision: bot.revision + 1,
-        });
+        };
+        if (!nextAgentConfigId) {
+          delete (nextBot as { agentConfigId?: WorkspaceBot['agentConfigId'] }).agentConfigId;
+        }
+        await upsertBot(nextBot);
 
         // Retarget any standing Schedules owned by this user that pointed at the
         // Bot's previous conversation so scheduled triggers follow the new session.

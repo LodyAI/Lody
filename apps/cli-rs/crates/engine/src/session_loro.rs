@@ -5,9 +5,8 @@ use crate::hub::{LoroEngineHub, map_v2_err, wire_to_value};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
-    LoroMetaSessionInfo, LoroSessionControlSnapshot, LoroSessionDocMutation,
-    MachineFlockSessionCommand, PortError, PortErrorKind, PortResult, WorkspaceId,
-    encode_uri_component,
+    LoroMetaSessionInfo, LoroSessionControlSnapshot, LoroSessionDocMutation, PortError,
+    PortErrorKind, PortResult, WorkspaceId, encode_uri_component,
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroText, LoroValue, ValueOrContainer};
@@ -445,90 +444,11 @@ pub(crate) fn parse_meta_session_info(
     }
 }
 
-pub(crate) fn read_session_meta_fields(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-) -> PortResult<Option<serde_json::Map<String, Value>>> {
-    let meta_room = RoomKey::meta();
-    hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
-    let room_id = format!("session-{session_id}");
-    let exists = hub
-        .flock_get_optional(workspace_id, &meta_room, &["e", &room_id])?
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !exists {
-        return Ok(None);
-    }
-    let rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["m", &room_id])?;
-    let mut fields = serde_json::Map::new();
-    for (key, val) in rows {
-        if key.len() == 2
-            && let Some(obj) = val.as_object()
-        {
-            for (k, v) in obj {
-                fields.insert(k.clone(), v.clone());
-            }
-        } else if key.len() >= 3 {
-            fields.insert(key[2].clone(), val);
-        }
-    }
-    Ok(Some(fields))
-}
-
-pub(crate) fn list_session_meta_fields(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
-    meta_scan::list_active_session_meta_fields_paged(hub, workspace_id)
-}
-
-pub(crate) fn write_session_meta_entry(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-    exists: bool,
-    fields: &BTreeMap<String, Value>,
-) -> PortResult<()> {
-    let meta_room = RoomKey::meta();
-    hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
-    let room_id = format!("session-{session_id}");
-    if !exists {
-        return hub.flock_put(workspace_id, &meta_room, &["e", &room_id], &json!(false));
-    }
-    hub.flock_put(workspace_id, &meta_room, &["e", &room_id], &json!(true))?;
-    update_loro_session_meta_fields(hub, workspace_id, session_id, fields)
-}
-
-pub(crate) fn read_session_meta_entry(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-) -> PortResult<Option<LoroMetaSessionInfo>> {
-    let Some(fields) = read_session_meta_fields(hub, workspace_id, session_id)? else {
-        return Ok(None);
-    };
-    Ok(Some(parse_meta_session_info(session_id, &fields)))
-}
-
-/// Checks whether Meta explicitly marks `doc_id` deleted (`e[doc_id] == false`) without
-/// creating missing rooms. Absent `e` rows return `Ok(false)` regardless of `m[doc_id]`,
-/// matching TS `deleteDoc` / `isLoroRepoDocDeleted` so partially synced Meta never deletes
-/// a live session.
-pub(crate) fn is_meta_doc_deleted(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    doc_id: &str,
-) -> PortResult<bool> {
-    if !hub.has_namespace_loaded_or_on_disk(workspace_id) {
-        return Ok(false);
-    }
-    let meta_room = RoomKey::meta();
-    Ok(matches!(
-        hub.flock_get_optional(workspace_id, &meta_room, &["e", doc_id])?,
-        Some(Value::Bool(false))
-    ))
-}
+mod meta_io;
+pub(crate) use meta_io::{
+    is_meta_doc_deleted, list_session_meta_fields, read_session_meta_entry,
+    read_session_meta_fields, update_loro_session_meta_fields, write_session_meta_entry,
+};
 
 pub(crate) use meta_scan::{
     list_diff_children, list_machine_pr_poll_sessions, list_machine_sessions_needing_dispatch,
@@ -606,19 +526,18 @@ pub(crate) fn read_loro_session_history_entry(
 
 mod roost;
 pub(crate) use roost::{
-    RoostExportRead, RoostStoredEntry, resolve_roost_active_room, roost_append_raw_entry,
+    RoostExportRead, RoostStoredEntry, roost_append_raw_entry, roost_copy_history,
     roost_export_visible_entries, roost_read_raw_entries, roost_read_raw_entry_records,
     roost_read_stored_entries, roost_replace_raw_entries, roost_upsert_raw_entry,
     roost_upsert_raw_entry_with_seal,
 };
 #[cfg(test)]
 pub(in crate::session_loro) use roost::{
-    canonical_roost_room, legacy_roost_room, roost_append_raw_entry_with_seal,
+    canonical_roost_room, roost_append_raw_entry_with_seal,
     roost_test_append_cancel_state_with_owner, roost_test_create_turn_with_owner,
     roost_test_edit_turn_at_seq, roost_test_repair_with_after_read_hook,
-    roost_test_repair_with_conditional_write_override, roost_test_room_exists,
-    roost_test_seed_legacy_raw_turn, roost_test_turn_next_seq, roost_test_turn_sealed,
-    roost_test_update_entry_with_after_read_hook,
+    roost_test_repair_with_conditional_write_override, roost_test_turn_next_seq,
+    roost_test_turn_sealed, roost_test_update_entry_with_after_read_hook,
 };
 use roost::{
     retry_roost_locked_write, roost_append_raw_entry_locked, roost_find_queued_turn_status,
@@ -818,38 +737,6 @@ pub(crate) fn read_loro_session_control(
         has_queued_drafts: !queue.is_empty(),
         queued_count,
     })
-}
-
-/// Tri-state session metadata fields where JSON `null` has distinct semantics from an
-/// absent (`undefined`) key and must be persisted verbatim rather than deleted:
-/// - `parentConversationId`: `null` detaches as standalone; absent falls back to `openedBySessionId`.
-/// - `unreadMessageAt`: `null` suppresses human unread; absent falls back to `lastMessageAt`.
-fn preserves_explicit_null_meta_field(field: &str) -> bool {
-    matches!(field, "parentConversationId" | "unreadMessageAt")
-}
-
-pub(crate) fn update_loro_session_meta_fields(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-    fields: &BTreeMap<String, Value>,
-) -> PortResult<()> {
-    if fields.is_empty() {
-        return Ok(());
-    }
-    let meta_room = RoomKey::meta();
-    let room_id = format!("session-{session_id}");
-    for (k, v) in fields {
-        if v.is_null() && !preserves_explicit_null_meta_field(k) {
-            lody_telemetry::ResultObserveExt::log_debug_if_err(
-                hub.flock_delete(workspace_id, &meta_room, &["m", &room_id, k]),
-                "engine.session_meta_delete_field",
-            );
-        } else {
-            hub.flock_put(workspace_id, &meta_room, &["m", &room_id, k], v)?;
-        }
-    }
-    Ok(())
 }
 
 fn merge_json_objects(existing: &mut Value, incoming: &Value) {
@@ -2761,15 +2648,6 @@ pub(crate) fn discard_legacy_machine_flock_session_commands(
     }
 
     Ok(discarded_flock_rows)
-}
-
-pub(crate) fn drain_machine_flock_session_commands(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    machine_id: &str,
-) -> PortResult<Vec<MachineFlockSessionCommand>> {
-    discard_legacy_machine_flock_session_commands(hub, workspace_id, machine_id)
-        .map(|_count| Vec::new())
 }
 
 pub(crate) fn encode_session_presence(

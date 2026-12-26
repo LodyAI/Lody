@@ -19,6 +19,9 @@ Ownership: [README.md](README.md).
   Manual disclosure scrolling follows [the header-position contract](README.md#manual-disclosures).
 - Native selection retains its row corridor and history leases: hold prose/folding,
   keep actions live, release on clear. [Contract](README.md#native-text-selection).
+- Quote positions: capture and locate share `contentTextNodes`; changing what it skips or
+  counts breaks saved drafts. The draft alone decides highlights; sources are never sent,
+  and ambiguous text stays unpainted.
 - `buildChatStreamItems()` must drop empty assistant entries and de-duplicate
   history ids.
 - `leadingContent` is a real first row: include it in sticky counts and scroll
@@ -30,8 +33,10 @@ Ownership: [README.md](README.md).
   creates only. Adjacent create/chat/settle records share one card listing each
   Session once;
   retain hydration. Keep concrete cards; hide contentless successes and empty batches.
-- The scroll-to-latest control reveals its arrow during live work on hover or keyboard
-  focus through StyleX ancestor selectors; never add presence state for that swap.
+- The scroll-to-latest control (`shared/scroll-to-latest-button.tsx`, shared with Bot IM)
+  keeps the down arrow permanently visible and shows live work via a GPU-composited
+  outer arc on an HTML wrapper (never an animated SVG element), omitting the arc
+  during permission waits, idle states, and exit transitions.
 
 ## Turn Folding And Layout
 

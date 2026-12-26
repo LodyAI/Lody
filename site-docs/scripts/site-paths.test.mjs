@@ -4,7 +4,13 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { structure } from 'fumadocs-core/mdx-plugins';
-import { collectSitePaths, isSitemapPath, localePrefix, SITE_LOCALES } from './site-paths.mjs';
+import {
+  collectSitePaths,
+  isSitemapPath,
+  localePrefix,
+  SITE_LOCALES,
+  slugFromMdxFile,
+} from './site-paths.mjs';
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -125,6 +131,45 @@ await test('site links preserve query, fragment, files and off-site/app destinat
   assert.equal(absolutePageUrl('/docs/package.json'), 'https://lody.ai/docs/package.json/');
 });
 
+await test('Guides keep their published links in the guide index and stay out of team subscriptions', async () => {
+  const { execFileSync } = await import('node:child_process');
+  for (const generator of ['generate-rss.mjs', 'generate-llms.mjs']) {
+    execFileSync(process.execPath, [path.join(packageRoot, 'scripts', generator)]);
+  }
+  const published = collectSitePaths(packageRoot);
+  const index = readFileSync(path.join(packageRoot, 'public', 'llms.txt'), 'utf8');
+  const [posts, guides] = index.split('## Guides');
+  for (const slug of [
+    'handoff-claude-code-session',
+    'guides/switch-claude-code-codex-antigravity',
+  ]) {
+    const href = `https://lody.ai/blog/${slug}/`;
+    assert.ok(guides.includes(href), href);
+    assert.ok(!posts.includes(href), href);
+  }
+
+  for (const locale of SITE_LOCALES) {
+    const prefix = `${localePrefix(locale)}/blog/`;
+    const feed = locale === 'en' ? 'rss.xml' : `rss-${locale}.xml`;
+    const xml = readFileSync(path.join(packageRoot, 'public', feed), 'utf8');
+    const urls = [...xml.matchAll(/<guid isPermaLink="true">([^<]+)<\/guid>/gu)].map(
+      ([, href]) => href
+    );
+    const handoff = `${prefix}handoff-claude-code-session`;
+    assert.ok(published.includes(`${prefix}guides`));
+    assert.ok(published.includes(`${prefix}guides/switch-claude-code-codex-antigravity`));
+    assert.ok(published.includes(handoff), 'Existing session-sharing links must remain valid');
+    assert.ok(!published.includes(`${prefix}guides/handoff-claude-code-session`));
+    const team = published
+      .filter(
+        (route) =>
+          route.startsWith(prefix) && route !== handoff && !route.startsWith(`${prefix}guides`)
+      )
+      .map((route) => `https://lody.ai${route}/`);
+    assert.deepEqual(urls.sort(), team.sort(), feed);
+  }
+});
+
 await test('generated sitemap index and 8 locale sitemaps use canonical directory URLs with real lastmod', async () => {
   const { execFileSync } = await import('node:child_process');
   const { detectPathLocale } = await import('./site-paths.mjs');
@@ -185,11 +230,12 @@ await test('generated sitemap index and 8 locale sitemaps use canonical director
 
   assert.equal(seenUrls.size, allPaths.length);
 
-  // Every published route must have 8-locale parity so hreflang alternates never 404.
+  // New guides can launch in English first. The guide index remains available in every locale.
   const { stripLocalePrefix } = await import('./site-paths.mjs');
   const basePathsByLocale = new Map(SITE_LOCALES.map((locale) => [locale, new Set()]));
   for (const sitePath of allPaths) {
     const { locale, basePath } = stripLocalePrefix(sitePath);
+    if (basePath.startsWith('/blog/guides/')) continue;
     basePathsByLocale.get(locale).add(basePath);
   }
   const enBasePaths = [...basePathsByLocale.get('en')].sort();
@@ -197,7 +243,7 @@ await test('generated sitemap index and 8 locale sitemaps use canonical director
     assert.deepEqual(
       [...basePathsByLocale.get(locale)].sort(),
       enBasePaths,
-      `Locale "${locale}" sitemap routes must stay in 1:1 parity with English for valid hreflang`
+      `Locale "${locale}" sitemap routes outside individual guides must match English`
     );
   }
 
@@ -452,7 +498,7 @@ await test('git shallow clones (depth=1 and depth=2) skip boundary commits inste
   }
 });
 
-await test('robots.txt declares valid user-agent groups and canonical sitemap', () => {
+await test('robots.txt allows search and AI crawlers on public routes without blocking static pages', () => {
   const raw = readFileSync(path.join(packageRoot, 'public/robots.txt'), 'utf8');
   const groups = new Map();
   const sitemaps = [];
@@ -494,11 +540,69 @@ await test('robots.txt declares valid user-agent groups and canonical sitemap', 
     false,
     'Use official GoogleOther token, not Google-Other'
   );
-  assert.deepEqual(groups.get('GoogleOther'), [{ field: 'allow', value: '/' }]);
-  assert.deepEqual(groups.get('*'), [
-    { field: 'content-signal', value: 'search=yes, ai-input=yes, ai-train=no' },
-    { field: 'allow', value: '/' },
-  ]);
+
+  const expectedOpenAgents = [
+    '*',
+    'OAI-SearchBot',
+    'ChatGPT-User',
+    'GPTBot',
+    'Claude-SearchBot',
+    'Claude-User',
+    'ClaudeBot',
+    'anthropic-ai',
+    'PerplexityBot',
+    'Perplexity-User',
+    'GoogleOther',
+    'Google-Extended',
+    'Applebot-Extended',
+    'CCBot',
+    'Meta-ExternalAgent',
+    'Bytespider',
+  ];
+
+  const publicRoutes = collectSitePaths(packageRoot);
+
+  for (const agent of expectedOpenAgents) {
+    const directives = groups.get(agent);
+    assert.ok(directives, `Missing User-agent group: ${agent}`);
+    assert.ok(
+      directives.some(
+        (d) => d.field === 'content-signal' && d.value === 'search=yes, ai-input=yes, ai-train=yes'
+      ),
+      `${agent} must declare Content-signal allowing search, ai-input, and ai-train`
+    );
+    assert.ok(
+      directives.some(
+        (d) => d.field === 'content-usage' && d.value === 'search=y, ai-use=y, train-ai=y'
+      ),
+      `${agent} must declare Content-Usage allowing search, ai-use, and train-ai`
+    );
+    assert.ok(
+      directives.some((d) => d.field === 'allow' && d.value === '/'),
+      `${agent} must allow public root /`
+    );
+    assert.equal(
+      directives.some((d) => d.field === 'disallow' && d.value === '/'),
+      false,
+      `${agent} must not disallow public root /`
+    );
+    assert.ok(
+      directives.some((d) => d.field === 'disallow' && d.value === '/_app/'),
+      `${agent} must exclude private /_app/ shell`
+    );
+
+    const disallows = directives.filter((d) => d.field === 'disallow').map((d) => d.value);
+    for (const route of publicRoutes) {
+      for (const prefix of disallows) {
+        assert.equal(
+          route.startsWith(prefix),
+          false,
+          `robots.txt Disallow ${prefix} for ${agent} must not block public route ${route}`
+        );
+      }
+    }
+  }
+
   assert.deepEqual(sitemaps, ['https://lody.ai/sitemap.xml']);
 });
 
@@ -540,7 +644,7 @@ await test('all MDX internal routes, locale prefixes, and #fragment anchors reso
           return slug ? `${prefix}/docs/${slug}` : `${prefix}/docs`;
         },
       ],
-      ['blog', (rel) => `${prefix}/blog/${rel.replace(/\.mdx$/u, '')}`],
+      ['blog', (rel) => `${prefix}/blog/${slugFromMdxFile(rel, '.')}`],
       ['changelog', (rel) => `${prefix}/changelog/${rel.replace(/\.mdx$/u, '')}`],
       ['pages', (rel) => `${prefix}/${rel.replace(/\.mdx$/u, '')}`],
     ];
@@ -680,9 +784,8 @@ await test('public docs exclude Developer mode and Beta-gated features across al
 });
 
 await test('Today docs use /docs/today-notes across all 8 locales without emitting colliding /docs/today routes or redirects', async () => {
-  const { legacyPageRedirects, retiredDocRedirects } = await import(
-    './finalize-prerender-html.mjs'
-  );
+  const { legacyPageRedirects, retiredDocRedirects } =
+    await import('./finalize-prerender-html.mjs');
   const paths = collectSitePaths(packageRoot);
   const redirects = `${legacyPageRedirects(paths)}${retiredDocRedirects()}`;
 
@@ -697,7 +800,10 @@ await test('Today docs use /docs/today-notes across all 8 locales without emitti
     const guidesMeta = JSON.parse(
       readFileSync(path.join(packageRoot, 'content/docs', locale, '(guides)/meta.json'), 'utf8')
     );
-    assert.ok(guidesMeta.pages.includes('today-notes'), `${locale} guides meta missing today-notes`);
+    assert.ok(
+      guidesMeta.pages.includes('today-notes'),
+      `${locale} guides meta missing today-notes`
+    );
     assert.equal(
       guidesMeta.pages.includes('today'),
       false,

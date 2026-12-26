@@ -63,6 +63,20 @@ pub trait AuthAndAccessPort: Send + Sync {
     /// Returns the authenticated account user ID when signed in.
     async fn current_user_id(&self) -> PortResult<Option<UserId>>;
 
+    /// Queries the caller's live role in an ordinary (plaintext cloud) workspace, bound to
+    /// `expected_user_id` and `workspace_id`. Never returns a cached role.
+    ///
+    /// - `Ok(Some(role))`: verified role string from the control plane / Better Auth.
+    /// - `Ok(None)`: role is unknown, malformed, or unavailable for this login type.
+    /// - `Err(err)`: transient/offline/auth failure (callers must not treat as `session_delete_denied`).
+    async fn fetch_ordinary_workspace_role(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _expected_user_id: &UserId,
+    ) -> PortResult<Option<String>> {
+        Ok(None)
+    }
+
     /// Returns a locally known or cached account user ID without issuing network I/O.
     /// Defaults to `None` when the adapter does not maintain a local cache.
     fn cached_user_id(&self) -> Option<UserId> {
@@ -247,6 +261,68 @@ pub trait EntitlementControlPort: Send + Sync {
     }
 }
 
+/// One machine entry returned by `machines:listVisibleMachines`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisibleMachineRecord {
+    pub machine_id: String,
+    pub owner_user_id: String,
+    #[serde(default)]
+    pub shared_with_team: bool,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// One local project entry returned by `localProjects:listVisibleLocalProjects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisibleLocalProjectRecord {
+    pub machine_id: String,
+    pub local_project_id: String,
+}
+
+/// One member-scoped read grant in `machines:listSessionAccess`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberReadSharedSession {
+    pub session_id: String,
+    pub user_id: String,
+}
+
+/// One machine's session read grants returned by `machines:listSessionAccess`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineSessionReadGrants {
+    pub machine_id: String,
+    #[serde(default)]
+    pub read_shared_session_ids: Vec<String>,
+    #[serde(default)]
+    pub member_read_shared_sessions: Vec<MemberReadSharedSession>,
+}
+
+/// Plaintext cloud workspace visibility facts fetched from the control plane.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceVisibilityFacts {
+    #[serde(default)]
+    pub machines: Vec<VisibleMachineRecord>,
+    #[serde(default)]
+    pub local_projects: Vec<VisibleLocalProjectRecord>,
+    #[serde(default)]
+    pub session_access: Vec<MachineSessionReadGrants>,
+}
+
+/// Plaintext cloud workspace visibility query port.
+#[async_trait]
+pub trait WorkspaceVisibilityPort: Send + Sync {
+    /// Fetches visible machines, local projects, and session read grants for `workspace_id`
+    /// on behalf of the currently signed-in account.
+    async fn fetch_workspace_visibility(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceVisibilityFacts>;
+}
+
 /// Vendor-neutral control-plane root port consumed by `lody-client` and `lody-daemon`.
 ///
 /// Implementations live exclusively in L3 backend adapter crates (such as `lody-backend`)
@@ -293,6 +369,11 @@ pub trait LodyControlBackend: Send + Sync {
 
     /// Optional entitlement query port.
     fn entitlement(&self) -> Option<&dyn EntitlementControlPort> {
+        None
+    }
+
+    /// Optional plaintext cloud workspace visibility query port.
+    fn workspace_visibility(&self) -> Option<&dyn WorkspaceVisibilityPort> {
         None
     }
 }

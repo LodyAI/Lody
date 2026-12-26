@@ -5,7 +5,6 @@ use lody_engine::LoroEngineHub;
 use lody_ports::{
     AcpFailure, AcpSessionPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
     LoroPendingUserTurn, PortError, PortErrorKind, SessionId, SteerVerdict,
-    UnavailableGithubPollerClient, UnavailablePtyPort,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -542,35 +541,19 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: proj_dir.clone(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(TestEngine::default()),
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(RecordingInbox::default()),
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(ScriptedArtifacts {
                 script: script.clone(),
                 log_dir: log_dir.clone(),
             }),
             acp: Arc::new(StdioAcpLauncher::default()),
-            pty: Arc::new(UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )
@@ -891,35 +874,19 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
 
     let runtime2 = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: proj_dir.clone(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(TestEngine::default()),
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(RecordingInbox::default()),
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(ScriptedArtifacts {
                 script: script.clone(),
                 log_dir: log_dir.clone(),
             }),
             acp: Arc::new(StdioAcpLauncher::default()),
-            pty: Arc::new(UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )
@@ -1209,34 +1176,19 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: temp.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(TestEngine::default()),
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(RecordingInbox::default()),
             projects: Arc::new(FixedProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(DummyArtifacts),
             acp: Arc::new(SyncBarrierAcpLauncher {
                 state: Arc::clone(&acp_state),
             }),
-            pty: Arc::new(UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
             clock: Arc::clone(&vclock) as Arc<dyn lody_ports::ClockPort>,
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(50),
     )

@@ -33,7 +33,11 @@ import {
   BotConnectionRuntimeStatusSchema,
   ConnectorPluginIdSchema,
 } from './bot-connectors';
-import { BotConnectorStatusSummarySchema, BotTriggerActionSchema } from './bot-triggers';
+import {
+  BotConnectorStatusSummarySchema,
+  BotTriggerActionSchema,
+  BotTriggerDocSchema,
+} from './bot-triggers';
 import { BOT_COLLAB_REQUEST_STATUSES, BotCollabRequestActionSchema } from './bot-requests';
 import { BotExternalRefSchema } from './bot-work-items';
 import { AgentRoleSnapshotSchema } from './message-author';
@@ -60,6 +64,7 @@ import {
   SESSION_IMAGE_MAX_COUNT,
   SESSION_IMAGE_MAX_SIZE_BYTES,
   isSessionFileSourcePath,
+  isValidPiExtensionPath,
   type ACPSessionId,
   type SessionTurnInputConfig,
 } from './ai';
@@ -140,7 +145,17 @@ export const BuiltinRuntimeOverridesSchema = z
     devinPath: SharedOptionalStringSchema,
     piPath: SharedOptionalStringSchema,
     piExtensions: z
-      .array(z.string().trim().min(1).max(PI_EXTENSION_PATH_MAX_LENGTH))
+      .array(
+        z
+          .string()
+          .trim()
+          .min(1)
+          .max(PI_EXTENSION_PATH_MAX_LENGTH)
+          .refine(isValidPiExtensionPath, {
+            message:
+              'Pi extension path must be an absolute path or start with ~/ without NUL bytes or leading -',
+          })
+      )
       .max(PI_EXTENSIONS_MAX_SELECTIONS)
       .optional(),
     antigravitySkipPermissions: z.boolean().optional(),
@@ -940,6 +955,7 @@ export const SessionForkSpecSchema = z
     targetContext: z
       .discriminatedUnion('kind', [
         z.object({ kind: z.literal('shared') }).strict(),
+        z.object({ kind: z.literal('new-session') }).strict(),
         z
           .object({
             kind: z.literal('new-worktree'),
@@ -951,10 +967,18 @@ export const SessionForkSpecSchema = z
     targetPlacement: z.literal('side-panel').optional(),
   })
   .strict()
-  .refine((spec) => !(spec.targetContext?.kind === 'new-worktree' && spec.targetPlacement), {
-    message: 'A new-worktree fork cannot use child-session placement.',
-    path: ['targetPlacement'],
-  });
+  .refine(
+    (spec) =>
+      !(
+        (spec.targetContext?.kind === 'new-worktree' ||
+          spec.targetContext?.kind === 'new-session') &&
+        spec.targetPlacement
+      ),
+    {
+      message: 'A standalone or new-worktree fork cannot use child-session placement.',
+      path: ['targetPlacement'],
+    }
+  );
 
 export const SessionForkResponseSchema = z
   .object({
@@ -2835,6 +2859,7 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
       remoteBotId: z.string().optional(),
       connectors: BotConnectorStatusSummarySchema.optional(),
       lastCheckAtByTriggerId: z.record(z.string(), z.number()).optional(),
+      triggers: z.array(BotTriggerDocSchema).optional(),
       connections: z.array(BotConnectionDocSchema).optional(),
       connectionRuntimeById: z.record(z.string(), BotConnectionRuntimeStatusSchema).optional(),
       pendingPairings: z.array(BotConnectionPendingPairingSchema).optional(),

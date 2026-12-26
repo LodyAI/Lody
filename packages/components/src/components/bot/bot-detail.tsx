@@ -4,12 +4,10 @@ import {
   canDirectChatWorkspaceBot,
   canManageWorkspaceBot,
   canReadWorkspaceBot,
-  createSessionBotMarker,
   DEFAULT_BOT_NAME,
   findBotMemberChatSession,
   getSessionRoomId,
   isLodyMemoryBinding,
-  isSupportedBotAgentConfig,
   parseBrowserAddress,
   type BotId,
   type BotReplyRef,
@@ -40,6 +38,7 @@ import {
   currentWorkspaceSlugAtom,
   getAllAgentConfigAtom,
   mainPageAtWindowEdgeAtom,
+  prLinkOpenDestinationAtom,
   showNavigationSidebarAtom,
 } from '@/atoms';
 import { docMetaCacheReadyAtom, sessionMetaAtomFamily } from '@/atoms/doc-meta';
@@ -73,6 +72,7 @@ import { useResolvedMachineMeta } from '@/hooks/use-resolved-machine-meta';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import {
+  resolveBotAvatarUrl,
   useWorkspaceBotActions,
   useWorkspaceBotById,
   useWorkspaceBotsCatalog,
@@ -94,7 +94,8 @@ import {
   type BotThreadHostState,
 } from './bot-chat-surface';
 import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
-import { useResetBotConversation } from './bot-session-lifecycle';
+import { resolveBotAgentConfig } from './bot-run-config';
+import { createBotSession, useResetBotConversation } from './bot-session-lifecycle';
 import { readBotReplyDraft, writeBotReplyDraft } from './bot-composer-draft';
 import { BotConversationProvider } from './bot-conversation';
 import {
@@ -394,15 +395,21 @@ export function BotDetail({ botId }: BotDetailProps) {
 
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const prLinkOpenDestination = useAtomValue(prLinkOpenDestinationAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const onlineMachineIds = useOnlineMachineIds();
   const metaCacheReady = useAtomValue(docMetaCacheReadyAtom);
-  const { loaded: botsCatalogLoaded, primaryBot: ownPrimaryBot } = useWorkspaceBotsCatalog();
+  const {
+    loaded: botsCatalogLoaded,
+    primaryBot: ownPrimaryBot,
+    avatarsByBotId,
+  } = useWorkspaceBotsCatalog();
   const { upsert: upsertBot } = useWorkspaceBotActions();
   const { repos: memoryRepos } = useMemoryRepos();
   const [creatingBotMemory, setCreatingBotMemory] = useState(false);
   const bot = useWorkspaceBotById(botId);
+  const botAvatarUrl = resolveBotAvatarUrl(bot, avatarsByBotId);
   const isOwner = bot ? canManageWorkspaceBot(bot, currentUserId) : false;
   const botMemoryId = isLodyMemoryBinding(bot?.memory) ? bot.memory.memoryId : null;
   const botMemoryRepo = useMemo(
@@ -787,29 +794,18 @@ export function BotDetail({ botId }: BotDetailProps) {
     setCreatingMemberSession(true);
     try {
       const previousSessionId = sharedMemberSession?.id ?? null;
-      const matchedConfig =
-        (bot.agentConfigId
-          ? allExecutorConfigs.find((cfg) => cfg.id === bot.agentConfigId)
-          : undefined) ??
-        allExecutorConfigs.find(
-          (cfg) => cfg.machineId === bot.machineId && isSupportedBotAgentConfig(cfg)
-        );
-      await createSession({
+      const { agentConfig: matchedConfig, fallbackAgentConfigId } = resolveBotAgentConfig(
+        allExecutorConfigs,
+        { machineId: bot.machineId, agentConfigId: bot.agentConfigId }
+      );
+      await createBotSession(createSession, {
         userId: currentUserId,
         machineId: bot.machineId,
-        agentConfigId: matchedConfig?.id ?? bot.agentConfigId,
-        cliType: matchedConfig?.cliType ?? 'builtin',
-        agentType: matchedConfig?.agentType ?? 'sorbet',
-        ...(matchedConfig?.customAcp ? { customAcp: matchedConfig.customAcp } : {}),
-        ...(matchedConfig?.runtimeOverrides
-          ? { runtimeOverrides: matchedConfig.runtimeOverrides }
-          : {}),
-        ...(matchedConfig?.env ? { env: matchedConfig.env } : {}),
+        botId: bot.id,
         title: bot.name,
-        bot: createSessionBotMarker({
-          botId: bot.id,
-          contextKey: `member:${currentUserId}`,
-        }),
+        contextKey: `member:${currentUserId}`,
+        agentConfig: matchedConfig,
+        fallbackAgentConfigId,
       });
       if (previousSessionId) {
         void archiveSession(previousSessionId, { includeOpenedSessions: false }).catch(() => {});
@@ -1082,7 +1078,7 @@ export function BotDetail({ botId }: BotDetailProps) {
       <div {...stylex.props(styles.sharedIntroShell)} data-testid="shared-bot-intro">
         <BotSessionTopBar
           botName={bot.name}
-          avatarUrl={bot.avatarUrl ?? null}
+          avatarUrl={botAvatarUrl}
           ownerLabel={sharedOwnerLabel}
           machineName={sessionMachine?.name ?? null}
           leftSlot={leftSlot}
@@ -1096,10 +1092,10 @@ export function BotDetail({ botId }: BotDetailProps) {
         />
         <div {...stylex.props(styles.sharedIntroBody)}>
           <div {...stylex.props(styles.sharedIntroCard)}>
-            {bot.avatarUrl ? (
+            {botAvatarUrl ? (
               <div {...stylex.props(styles.sharedIntroAvatarWrap)}>
                 <img
-                  src={bot.avatarUrl}
+                  src={botAvatarUrl}
                   alt={bot.name}
                   draggable={false}
                   {...stylex.props(styles.sharedIntroAvatarImg)}
@@ -1164,7 +1160,6 @@ export function BotDetail({ botId }: BotDetailProps) {
   }
 
   const botName = bot?.name ?? activeSession.title?.trim() ?? DEFAULT_BOT_NAME;
-  const botAvatarUrl = bot?.avatarUrl ?? null;
 
   const panelToggleLabel = isPanelOpen
     ? t('sessions.sidebar.hide', 'Hide sidebar')
@@ -1449,6 +1444,7 @@ export function BotDetail({ botId }: BotDetailProps) {
   const desktopSecondaryPanel = (
     <div {...stylex.props(styles.sidePanelShell)}>
       <SessionSidePanelTabBar
+        scopeKey={botId}
         tabs={sidePanelTabs}
         activeTabId={activePanelTabId}
         onTabSelect={(tabId) => {
@@ -1500,12 +1496,19 @@ export function BotDetail({ botId }: BotDetailProps) {
             }
           : undefined
       }
-      canOpenPrTab={(target) => !isMobile && target.provider === 'github'}
+      canOpenPrTab={(target) =>
+        !isMobile && target.provider === 'github' && prLinkOpenDestination !== 'browser'
+      }
+      canForceOpenPrTab={(target) => !isMobile && target.provider === 'github'}
     >
       <BotConversationProvider
         coordinatorSessionId={activeSession.id}
         onOpenTask={handleOpenPanelSession}
         onOpenPr={(ownerId, pr) => {
+          if (prLinkOpenDestination === 'browser' && pr.url) {
+            handleOpenExternalLink(pr.url);
+            return;
+          }
           handleOpenOwnedPrTab(ownerId as SessionId, pr);
         }}
         onOpenExternalLink={handleOpenExternalLink}

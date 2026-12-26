@@ -219,10 +219,11 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
 });
 
 describe('buildBotMachineOptions', () => {
-  it('adds extra machines only for supported builtin Bot agent configs without duplicates', () => {
+  it('adds extra machines only for builtin:sorbet Bot agent configs without duplicates', () => {
     const machineKnown = 'machine-known' as MachineId;
-    const machinePi = 'machine-pi' as MachineId;
-    const machineSorbet = 'machine-sorbet' as MachineId;
+    const machinePiOnly = 'machine-pi' as MachineId;
+    const machineSorbetOnline = 'machine-sorbet-online' as MachineId;
+    const machineSorbetOffline = 'machine-sorbet-offline' as MachineId;
     const machineUnsupported = 'machine-claude' as MachineId;
     const machineNonBuiltin = 'machine-acp' as MachineId;
 
@@ -231,19 +232,23 @@ describe('buildBotMachineOptions', () => {
     ]);
     const extraConfigs: AgentConfigMeta[] = [
       { id: 'c1', machineId: machineKnown, cliType: 'builtin', agentType: 'sorbet' },
-      { id: 'c2', machineId: machinePi, cliType: 'builtin', agentType: 'pi' },
-      { id: 'c3', machineId: machinePi, cliType: 'builtin', agentType: 'sorbet' },
-      { id: 'c4', machineId: machineSorbet, cliType: 'builtin', agentType: 'sorbet' },
+      { id: 'c2', machineId: machinePiOnly, cliType: 'builtin', agentType: 'pi' },
+      { id: 'c3', machineId: machineSorbetOnline, cliType: 'builtin', agentType: 'sorbet' },
+      { id: 'c4', machineId: machineSorbetOffline, cliType: 'builtin', agentType: 'sorbet' },
       { id: 'c5', machineId: machineUnsupported, cliType: 'builtin', agentType: 'claude' },
       { id: 'c6', machineId: machineNonBuiltin, cliType: 'acp', agentType: 'sorbet' },
     ] as AgentConfigMeta[];
 
     expect(
-      buildBotMachineOptions(machines, [{ id: machineKnown }, { id: machinePi }], extraConfigs)
+      buildBotMachineOptions(
+        machines,
+        [{ id: machineKnown }, { id: machineSorbetOnline }, { id: machinePiOnly }],
+        extraConfigs
+      )
     ).toEqual([
       { id: machineKnown, name: 'Studio', isOnline: true, protocolCapabilities: undefined },
-      { id: machinePi, name: machinePi, isOnline: true },
-      { id: machineSorbet, name: machineSorbet, isOnline: false },
+      { id: machineSorbetOnline, name: machineSorbetOnline, isOnline: true },
+      { id: machineSorbetOffline, name: machineSorbetOffline, isOnline: false },
     ]);
   });
 });

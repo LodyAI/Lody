@@ -41,6 +41,7 @@ import {
   useRecoveryPort,
   type RecoveryPasskey,
   type RecoveryPlan,
+  type RecoveryPort,
   type RecoveryRestoreResult,
   type RecoveryReplacementPort,
   type RecoveryReplacementStep,
@@ -521,6 +522,8 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
   const [backingUp, setBackingUp] = useState<string | null>(null);
   const operation = useRef(0);
   const observations = useRef<AbortController | null>(null);
+  const planRequest = useRef(0);
+  const sideInfoRequest = useRef(0);
   useEffect(() => {
     setRestoreProgress([]);
     setBackingUp(null);
@@ -635,17 +638,16 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     setSwitchAdd({ method, defaultPasskeyLabel: '', ...options });
   };
 
-  useEffect(() => {
-    if (!enabled || !port) return;
-    let live = true;
-    void port.plan().then(
+  const refreshPlan = (targetPort: RecoveryPort) => {
+    const req = ++planRequest.current;
+    void targetPort.plan().then(
       (next) => {
-        if (!live) return;
+        if (planRequest.current !== req) return;
         setPlan(next);
         setPlanFailed(false);
       },
       (error: unknown) => {
-        if (!live) return;
+        if (planRequest.current !== req) return;
         setPlan(undefined);
         setPlanFailed(
           error instanceof Error && error.message.includes('e2ee_recovery_disabled')
@@ -654,26 +656,37 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
         );
       }
     );
-    void port.securityEvents().then(
+  };
+
+  const refreshSideInfo = (targetPort: RecoveryPort) => {
+    const req = ++sideInfoRequest.current;
+    void targetPort.securityEvents().then(
       (next) => {
-        if (live) setEvents(next);
+        if (sideInfoRequest.current === req) setEvents(next);
       },
       () => undefined
     );
-    void port.passkeyAvailable().then(
+    void targetPort.passkeyAvailable().then(
       (next) => {
-        if (!live) return;
+        if (sideInfoRequest.current !== req) return;
         setPasskey(next);
         setPasskeyKnown(true);
       },
       () => {
-        if (live) setPasskeyKnown(true);
+        if (sideInfoRequest.current === req) setPasskeyKnown(true);
       }
     );
+  };
+
+  useEffect(() => {
+    if (!enabled || !port) return;
+    refreshPlan(port);
+    refreshSideInfo(port);
     return () => {
-      live = false;
+      planRequest.current++;
+      sideInfoRequest.current++;
     };
-  }, [enabled, port, accountId, result, reload]);
+  }, [enabled, port, accountId, reload]);
 
   if (!enabled || !port) return null;
   // Actions the host cannot perform are not offered at all.
@@ -737,6 +750,8 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
         ) {
           notifyWorkspaceRecoveryChanged(accountId);
         }
+        refreshPlan(port);
+        refreshSideInfo(port);
       }
       return true;
     } catch (error) {
@@ -750,9 +765,14 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
       }
       setResult({ kind: 'error', code, method: unlockMethod });
       if (options?.keepDialogOnError) setDialogError(recoveryErrorKey(code, unlockMethod));
+      refreshPlan(port);
+      refreshSideInfo(port);
       return false;
     } finally {
-      if (operation.current === ticket) setBusy(false);
+      if (operation.current === ticket) {
+        setBusy(false);
+        setBackingUp(null);
+      }
     }
   };
 
@@ -950,15 +970,10 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     const unlock = chosen ?? leadUnlock;
     if (methods && !unlock) return;
     triggerWithUnlock(async (method, options) => {
-      const ticket = operation.current;
       setBackingUp(target);
-      try {
-        return rows.length === 1
-          ? await backUpOne(rows[0]!.id, method, options)
-          : await backUpAll(rows, method ?? 'file', options);
-      } finally {
-        if (operation.current === ticket) setBackingUp(null);
-      }
+      return rows.length === 1
+        ? await backUpOne(rows[0]!.id, method, options)
+        : await backUpAll(rows, method ?? 'file', options);
     }, unlock);
   };
   /** One button with the method this device prefers; the other methods are one step away. */
@@ -1314,15 +1329,26 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
   };
 
   const openPasskeyCreate = (backupWorkspaceId?: string) => {
+    const ticket = operation.current;
     void port.passkeyDefaultLabel().then(
-      (label) => setNaming({ mode: 'create', label, backupWorkspaceId }),
-      () => setNaming({ mode: 'create', label: '', backupWorkspaceId })
+      (label) => {
+        if (operation.current === ticket) setNaming({ mode: 'create', label, backupWorkspaceId });
+      },
+      () => {
+        if (operation.current === ticket)
+          setNaming({ mode: 'create', label: '', backupWorkspaceId });
+      }
     );
   };
   const openPasskeyAdd = () => {
+    const ticket = operation.current;
     void port.passkeyDefaultLabel().then(
-      (label) => setNaming({ mode: 'add', label }),
-      () => setNaming({ mode: 'add', label: '' })
+      (label) => {
+        if (operation.current === ticket) setNaming({ mode: 'add', label });
+      },
+      () => {
+        if (operation.current === ticket) setNaming({ mode: 'add', label: '' });
+      }
     );
   };
 
@@ -1427,8 +1453,29 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     setupOptions?: RecoveryUnlockOptions,
     onVaultCreated?: () => void
   ): Promise<Result | undefined> => {
+    const ticket = operation.current;
     const created = await createFn();
     if (created.outcome !== 'created') return undefined;
+    // Invalidate any earlier in-flight plan read and record the created vault locally so
+    // mode transitions to 'ready' in the same commit without waiting on a slow plan RPC.
+    // Guard only the UI patch so leaving the section never drops markChecked or chained backup.
+    if (operation.current === ticket) {
+      planRequest.current++;
+      setPlan((prev) =>
+        prev
+          ? {
+              ...prev,
+              hasVault: true,
+              replacing: false,
+              methods: {
+                hasFile: method === 'file',
+                hasPassword: method === 'password',
+                hasPasskey: method === 'passkey',
+              },
+            }
+          : prev
+      );
+    }
     if (method === 'file') markChecked(Date.now());
     onVaultCreated?.();
     if (!backupWorkspaceId) return { kind: 'created', vaultId: created.vaultId, method };
@@ -1464,7 +1511,6 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
         return { kind: 'created', vaultId: created.vaultId, method, pendingBackup: true };
       }
       notifyWorkspaceRecoveryChanged(accountId);
-      setReload((n) => n + 1);
       throw error;
     }
   };
@@ -1716,7 +1762,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     mode === 'ready' && !hasFile && !saveFile && !replacement ? null : fileRow,
   ].filter(Boolean);
   const createRecommended = (backupWorkspaceId?: string) => {
-    if (mode !== 'none' || primaryCreate === null) return;
+    if (busy || mode !== 'none' || primaryCreate === null) return;
     if (primaryCreate === 'passkey') openPasskeyCreate(backupWorkspaceId);
     else if (primaryCreate === 'password') openPasswordDialog('create', backupWorkspaceId);
     else createFile(backupWorkspaceId);
@@ -2205,7 +2251,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={busy}>{t('common.cancel')}</AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
             <Button
               variant="destructive"
               disabled={busy}
@@ -2236,7 +2282,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={busy}>{t('common.cancel')}</AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
             <Button
               variant="destructive"
               disabled={busy}
@@ -2302,7 +2348,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
             )}
           </p>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={busy}>{t('common.cancel')}</AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
             <Button
               disabled={busy || !naming?.label.trim()}
               onClick={() => {
@@ -2377,7 +2423,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
       <AlertDialog.Root
         open={passwordDialog !== undefined}
         onOpenChange={(open) => {
-          if (!open && !busy) closePasswordDialog();
+          if (!open) closePasswordDialog();
         }}
       >
         <AlertDialog.Content>
@@ -2496,9 +2542,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
               )}
             </div>
             <AlertDialog.Footer>
-              <AlertDialog.Cancel type="button" disabled={busy}>
-                {t('common.cancel')}
-              </AlertDialog.Cancel>
+              <AlertDialog.Cancel type="button">{t('common.cancel')}</AlertDialog.Cancel>
               {changeNeedsCurrentPassword && hasFile && setPassword && (
                 <Button
                   type="button"
@@ -2533,7 +2577,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
       <AlertDialog.Root
         open={unlockPrompt !== undefined}
         onOpenChange={(open) => {
-          if (!open && !busy) closeUnlockPrompt();
+          if (!open) closeUnlockPrompt();
         }}
       >
         <AlertDialog.Content>
@@ -2578,9 +2622,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
               )}
             </div>
             <AlertDialog.Footer>
-              <AlertDialog.Cancel type="button" disabled={busy}>
-                {t('common.cancel')}
-              </AlertDialog.Cancel>
+              <AlertDialog.Cancel type="button">{t('common.cancel')}</AlertDialog.Cancel>
               <Button type="submit" disabled={busy || !validRecoveryPasswordInput(unlockPassword)}>
                 {busy && <Spinner size="small" />}
                 {t('e2ee.lostAll.continue')}
@@ -2623,7 +2665,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
             </div>
           )}
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={busy}>{t('common.cancel')}</AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
             {dialog === 'continue' && (
               <Button
                 variant="secondary"

@@ -176,6 +176,8 @@ struct SharedPairingCloud {
     pairing_claims: SyncMutex<BTreeMap<String, AccountPairingClaimReply>>,
     members: SyncMutex<member_tests::MemberRelay>,
     fail_next_commit_staged_epoch: std::sync::atomic::AtomicBool,
+    fail_next_fetch_ledger: SyncMutex<Option<BackendError>>,
+    fail_next_fetch_envelopes: SyncMutex<Option<BackendError>>,
     fail_history: std::sync::atomic::AtomicBool,
     claim_gate: SyncMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
@@ -210,6 +212,9 @@ impl E2eeBackend for SharedPairingCloud {
         after_seq: u64,
         limit: u32,
     ) -> Result<loro_e2ee::LedgerPage, BackendError> {
+        if let Some(err) = self.fail_next_fetch_ledger.lock().take() {
+            return Err(err);
+        }
         self.sim.fetch_ledger_events(group, after_seq, limit).await
     }
     async fn append_ledger_event(
@@ -241,6 +246,9 @@ impl E2eeBackend for SharedPairingCloud {
         recipient: &[u8; 32],
         cursor: Option<&str>,
     ) -> Result<loro_e2ee::EnvelopePage, BackendError> {
+        if let Some(err) = self.fail_next_fetch_envelopes.lock().take() {
+            return Err(err);
+        }
         self.sim.fetch_envelopes(group, recipient, cursor).await
     }
     async fn ack_envelopes(
@@ -668,6 +676,8 @@ fn build_device_engine_at(
             clock,
         )
         .with_at_rest_key_ring(crate::AtRestKeyRing::new())
+        .with_keyring_sync(Arc::new(loro_e2ee::DirectKeyringSync::new()))
+        .with_wiper(Arc::new(loro_e2ee::NoopNamespaceWiper))
         .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>)
         .with_cloud_rpc(cloud),
     );
@@ -676,7 +686,6 @@ fn build_device_engine_at(
         .load_and_bind(dir, ServerId::official_cloud().as_str())
         .expect("bind pins");
     engine.set_legacy_ts_data_dir(dir);
-    engine.set_detached_keyring(true);
     (engine, backend, server_task)
 }
 

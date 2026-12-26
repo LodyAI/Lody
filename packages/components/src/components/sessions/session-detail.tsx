@@ -28,7 +28,11 @@ import {
   getEffectiveSessionActivitySummary,
   resolveSidebarLogicalParentRowId,
 } from './session-list-rows';
-import { MobileLaterSheet } from '../mobile/mobile-later-sheet';
+import { MobileLaterSheet, MobileSectionNameSheet } from '../mobile/mobile-later-sheet';
+import { resolveSessionPinSectionId } from '@/components/pin-section-menu';
+import { useWorkspacePinSectionActions } from '@/hooks/use-pin-section-actions';
+import { useOrganization } from '@/hooks/useOrganization';
+import { useSessionFollowsParent } from '@/hooks/use-session-follows-parent';
 import { isDefaultSessionPin } from '@/lib/sidebar-status-group';
 import {
   useCanManageSessionStatus,
@@ -42,6 +46,7 @@ import {
   Clock,
   Ellipsis,
   Focus,
+  FolderInput,
   FileText,
   Folder,
   GitBranch,
@@ -51,8 +56,11 @@ import {
   Image,
   Link,
   LockKeyhole,
+  MessageSquarePlus,
   Monitor,
   Pencil,
+  Pin,
+  Plus,
   Search,
   Trash2,
   Unlink,
@@ -132,7 +140,11 @@ import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import { useStableCallback } from '@/hooks/use-stable-callback';
 import { atom, useAtomValue, useSetAtom, useStore } from 'jotai';
-import { dismissOptimisticFork, optimisticForkRegistryAtom } from '@/lib/optimistic-session-fork';
+import {
+  dismissOptimisticFork,
+  isStandaloneOptimisticForkPlacement,
+  optimisticForkRegistryAtom,
+} from '@/lib/optimistic-session-fork';
 import {
   useOptimisticForkRecord,
   useOptimisticRootForkSessions,
@@ -188,6 +200,9 @@ import {
   sessionMetaAtomFamily,
   childSessionsAtomFamily,
   archivedChildSessionsAtomFamily,
+  archivedSideSessionsAtomFamily,
+  sessionMetaCacheAtom,
+  setDocMetaByRoomIdAtom,
   sideSessionsAtomFamily,
   docMetaCacheReadyAtom,
   sessionMetaCacheSettledAtomFamily,
@@ -262,9 +277,10 @@ import {
   type ConversationTabEntry,
   type ViewerTabEntry,
 } from '@/components/mobile/mobile-session-tab-sheet';
-import type {
-  MobileSessionMenuAction,
-  MobileSessionMenuInfoRow,
+import {
+  MobileSessionMenuSheet,
+  type MobileSessionMenuAction,
+  type MobileSessionMenuInfoRow,
 } from '@/components/mobile/mobile-session-menu-sheet';
 import { SessionShareMobileMenu } from '@/components/sharing/session-share-mobile-menu';
 import { MobileFileViewerDrawer } from '@/components/mobile/mobile-file-viewer-drawer';
@@ -272,6 +288,7 @@ import {
   GlassIconButton,
   MobileSessionHeaderBackButton,
 } from '@/components/mobile/glass-icon-button';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { toast } from '@/lib/toast';
 
 import { SessionConversationDiffPanel } from './session-conversation-diff-panel';
@@ -279,6 +296,7 @@ import { SessionFileContentView, type SessionFileSaveViewState } from './session
 import { SessionFileAttachmentPane } from '../ai-gui/session-file-attachment';
 import { SessionFileQuickOpen } from './session-file-quick-open';
 import { PrTabContainer } from './pr-tab-container';
+import { useMachineGitHubPrFallbackMachineId } from '@/hooks/use-machine-github-pr-fallback';
 import {
   canMachineHandleGitLabMrRpc,
   canOpenPrTargetInApp,
@@ -322,7 +340,7 @@ import { isPreviewFocusCaptured } from '@/lib/commands/preview-focus-capture';
 import { useDesktopTabCloser } from '@/lib/desktop-tab-or-window-close';
 import { useSemanticActionRouter } from '@/lib/commands/use-semantic-action-router';
 import type { SemanticActionRouter } from '@/lib/commands/semantic-action-router';
-import { semanticShortcutsFeatureEnabledAtom } from '@/atoms/settings';
+import { prLinkOpenDestinationAtom, semanticShortcutsFeatureEnabledAtom } from '@/atoms/settings';
 import { getBasename } from '@/lib';
 
 import {
@@ -388,6 +406,16 @@ import {
 } from '@/lib/session-workspace-path';
 import { GitLabIcon } from '@/lib/git-host-presentation';
 import { getSessionProjectAnalytics } from '@/lib/session-repo';
+import {
+  closePersistedSessionTab,
+  closeSideChatSession,
+  reinsertSidePanelTabOnRollback,
+  shouldApplyPersistedCloseSnapshot,
+} from '@/lib/session-tab-close';
+import {
+  isSessionDeleteDeniedError,
+  useCanPermanentlyDeleteSession,
+} from '@/hooks/use-session-delete-guard';
 import {
   EMPTY_SESSION_TAB_ID,
   getSessionTabFallback,
@@ -1693,10 +1721,12 @@ const SessionDetail = ({
   const docMetaCacheSettled = useAtomValue(sessionMetaCacheSettledAtomFamily(sessionId));
   const activeSession =
     session ??
-    (activeOptimisticWorktreeFork?.placement === 'worktree'
+    (activeOptimisticWorktreeFork &&
+    isStandaloneOptimisticForkPlacement(activeOptimisticWorktreeFork.placement)
       ? activeOptimisticWorktreeFork.optimisticMeta
       : null);
   const hasHostedGitHub = usePlatformCapability('githubIntegration');
+  const prLinkOpenDestination = useAtomValue(prLinkOpenDestinationAtom);
   const legacyQueryStatus = useGithubWorkspaceStatus(currentWorkspaceId);
   const workspaceRepositories = useGithubWorkspaceQuery(
     cloudOperations.github.getWorkspaceRepositories,
@@ -1730,7 +1760,6 @@ const SessionDetail = ({
     [activeSession, resolveSessionSharing, showSessionSharing]
   );
   const [pendingSessionShare, setPendingSessionShare] = useState<PendingSessionShare | null>(null);
-  const [isSharingSession, setIsSharingSession] = useState(false);
 
   useEffect(() => {
     if (!showSessionSharing) setPendingSessionShare(null);
@@ -1831,6 +1860,11 @@ const SessionDetail = ({
   const childSessions = useAtomValue(childSessionsAtom);
   const sideSessionsAtom = useMemo(() => sideSessionsAtomFamily(sessionId), [sessionId]);
   const sideSessions = useAtomValue(sideSessionsAtom);
+  const archivedSideSessionsAtom = useMemo(
+    () => archivedSideSessionsAtomFamily(sessionId),
+    [sessionId]
+  );
+  const archivedSideSessions = useAtomValue(archivedSideSessionsAtom);
   const archivedChildSessionsAtom = useMemo(
     () => archivedChildSessionsAtomFamily(sessionId),
     [sessionId]
@@ -1849,20 +1883,43 @@ const SessionDetail = ({
         : childSessions,
     [isWorkspaceArchived, childSessions, archivedChildSessions]
   );
+  const workspaceSideSessions = useMemo(
+    () =>
+      isWorkspaceArchived
+        ? [...sideSessions, ...archivedSideSessions].sort((left, right) =>
+            left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0
+          )
+        : sideSessions,
+    [isWorkspaceArchived, sideSessions, archivedSideSessions]
+  );
   const closedConversations = useMemo(() => {
-    const conversations = [
+    const mainAndTopTabs = [
       ...(activeSession ? [activeSession] : []),
       ...childSessions,
       ...archivedChildSessions,
     ];
+    const conversations = [...mainAndTopTabs, ...workspaceSideSessions];
     const closed = conversations.filter((meta) => isSessionTabClosed(meta, isWorkspaceArchived));
     // An archived workspace is review-only and has no draft to fall back to:
-    // with every tab closed it still shows the main conversation.
-    if (isWorkspaceArchived && activeSession && closed.length === conversations.length) {
+    // with every top tab closed it still shows the main conversation.
+    const closedMainAndTopTabs = mainAndTopTabs.filter((meta) =>
+      isSessionTabClosed(meta, isWorkspaceArchived)
+    );
+    if (
+      isWorkspaceArchived &&
+      activeSession &&
+      closedMainAndTopTabs.length === mainAndTopTabs.length
+    ) {
       return closed.filter((meta) => meta.id !== activeSession.id);
     }
     return closed;
-  }, [activeSession, childSessions, archivedChildSessions, isWorkspaceArchived]);
+  }, [
+    activeSession,
+    childSessions,
+    archivedChildSessions,
+    workspaceSideSessions,
+    isWorkspaceArchived,
+  ]);
   const closedConversationIds = useMemo(
     () => new Set<string>(closedConversations.map((s) => s.id)),
     [closedConversations]
@@ -1886,6 +1943,24 @@ const SessionDetail = ({
   const [closingSideSessionIds, setClosingSideSessionIds] = useState<Set<SessionId>>(
     () => new Set()
   );
+  const sideChatCloseOpSeqRef = useRef(0);
+  const activeSideChatCloseOpByIdRef = useRef<Map<SessionId, number>>(new Map());
+  const [optimisticallyClosedSideSessions, setOptimisticallyClosedSideSessions] = useState<
+    Map<SessionId, number>
+  >(() => new Map());
+  const activeViewContextRef = useRef<{
+    sessionId: SessionId;
+    runtime: typeof runtime;
+    mounted: boolean;
+  }>({ sessionId, runtime, mounted: true });
+  activeViewContextRef.current.sessionId = sessionId;
+  activeViewContextRef.current.runtime = runtime;
+  useEffect(() => {
+    activeViewContextRef.current.mounted = true;
+    return () => {
+      activeViewContextRef.current.mounted = false;
+    };
+  }, []);
   // Every side chat is a durable tab, so mounting them all would open one Loro
   // session doc per side chat on every session-detail mount — even for a user
   // who never expands the panel. A side chat mounts when it is first selected
@@ -1936,6 +2011,8 @@ const SessionDetail = ({
     setWorktreeAvailabilityBySessionId({});
     worktreeAvailabilityRequestRef.current = new Set();
     setClosingSideSessionIds(new Set());
+    activeSideChatCloseOpByIdRef.current.clear();
+    setOptimisticallyClosedSideSessions(new Map());
     setMountedSideSessionIds(new Set());
     setMountedChatSessionIds(new Set());
     setTabOrderState(readStoredTabOrder(sessionId));
@@ -1963,8 +2040,9 @@ const SessionDetail = ({
   );
 
   const realChildAndSideSessionIds = useMemo(
-    () => new Set([...tabChildSessions.map((s) => s.id), ...sideSessions.map((s) => s.id)]),
-    [sideSessions, tabChildSessions]
+    () =>
+      new Set([...tabChildSessions.map((s) => s.id), ...workspaceSideSessions.map((s) => s.id)]),
+    [workspaceSideSessions, tabChildSessions]
   );
   const { optimisticTabSessions, optimisticSideSessions } = useOptimisticRootForkSessions(
     sessionId,
@@ -1978,12 +2056,21 @@ const SessionDetail = ({
     );
     return optimisticTabSessions.length > 0 ? [...base, ...optimisticTabSessions] : base;
   }, [tabChildSessions, draftTabs, pendingDraftChildSessionIds, optimisticTabSessions]);
+  const openSideSessions = useMemo(
+    () =>
+      workspaceSideSessions.filter(
+        (sideSession) =>
+          !optimisticallyClosedSideSessions.has(sideSession.id) &&
+          !isSessionTabClosed(sideSession, isWorkspaceArchived)
+      ),
+    [workspaceSideSessions, optimisticallyClosedSideSessions, isWorkspaceArchived]
+  );
   const visibleSideSessions = useMemo(
     () =>
       optimisticSideSessions.length > 0
-        ? [...sideSessions, ...optimisticSideSessions]
-        : sideSessions,
-    [optimisticSideSessions, sideSessions]
+        ? [...openSideSessions, ...optimisticSideSessions]
+        : openSideSessions,
+    [optimisticSideSessions, openSideSessions]
   );
 
   const sessionGroupIds = useMemo(
@@ -2080,11 +2167,17 @@ const SessionDetail = ({
         parentSessionId: sessionId,
         // Side chats never own a top tab, so a URL addressing one (an
         // opened-by link to a side-chat session) renders the parent.
-        childSessionIdsResolvedToParent: [...sideSessions.map((s) => s.id)],
+        childSessionIdsResolvedToParent: [...workspaceSideSessions.map((s) => s.id)],
         draftTabIds: workspaceDraftTabs.map((draft) => draft.id),
         promotedChildSessionIdsByDraftId: pendingDraftChildSessionIds,
       }),
-    [parsedUrlTab, workspaceDraftTabs, pendingDraftChildSessionIds, sessionId, sideSessions]
+    [
+      parsedUrlTab,
+      workspaceDraftTabs,
+      pendingDraftChildSessionIds,
+      sessionId,
+      workspaceSideSessions,
+    ]
   );
   // A draft or `empty` URL resolves to an open conversation in an archived workspace.
   const isArchivedDraftChoice =
@@ -2175,10 +2268,12 @@ const SessionDetail = ({
   const activeSessionMachineId = activeSession?.machineId ?? null;
   const { machine: sessionMachine, machineFlockRows } =
     useResolvedMachineMeta(activeSessionMachineId);
-  const { canForkSession, canForkSessionToWorktree } = useSessionForkCapabilities(
-    activeSessionMachineId,
-    sessionMachine?.acpCapabilities
-  );
+  const { canForkSession, canForkSessionToWorktree, canForkSessionToNewSession } =
+    useSessionForkCapabilities(
+      activeSessionMachineId,
+      sessionMachine?.acpCapabilities,
+      sessionMachine
+    );
   const canForkActiveTab = Boolean(
     !activeDraftTab &&
     activeTabSession &&
@@ -2218,6 +2313,10 @@ const SessionDetail = ({
       return 'checking';
     },
     [canForkSessionToWorktree, getSourceLocalProjectMeta, worktreeAvailabilityBySessionId]
+  );
+  const getForkNewSessionAvailable = useCallback(
+    (source: SessionMeta): boolean => canForkSessionToNewSession(source, activeSession),
+    [activeSession, canForkSessionToNewSession]
   );
   const resolveForkWorktreeAvailability = useCallback(
     async (source: SessionMeta) => {
@@ -2569,14 +2668,34 @@ const SessionDetail = ({
       urlPrRepo,
     ]
   );
+  const githubFallbackMachineId = useMachineGitHubPrFallbackMachineId({
+    workspaceId: currentWorkspaceId ?? null,
+    preferredMachineId: activeSessionMachineId,
+  });
+  const canUseGitHubMachinePrRpc = Boolean(githubFallbackMachineId);
   const canUseGitLabMrRpc = canMachineHandleGitLabMrRpc(
     activeSessionMachineId,
     activeTabSessionMachineOnlineStatus,
     sessionMachine
   );
+  const canForceOpenPrTabTarget = useCallback(
+    (target: PrLinkTarget) =>
+      canOpenPrTargetInApp(target, {
+        hasHostedGitHub,
+        canUseGitHubMachinePrRpc,
+        canUseGitLabMrRpc,
+      }),
+    [canUseGitHubMachinePrRpc, canUseGitLabMrRpc, hasHostedGitHub]
+  );
   const canOpenPrTabTarget = useCallback(
-    (target: PrLinkTarget) => canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc }),
-    [canUseGitLabMrRpc, hasHostedGitHub]
+    (target: PrLinkTarget) =>
+      canOpenPrTargetInApp(target, {
+        hasHostedGitHub,
+        canUseGitHubMachinePrRpc,
+        canUseGitLabMrRpc,
+        prLinkOpenDestination,
+      }),
+    [canUseGitHubMachinePrRpc, canUseGitLabMrRpc, hasHostedGitHub, prLinkOpenDestination]
   );
 
   const writeSessionUrlTab = useCallback(
@@ -2821,6 +2940,8 @@ const SessionDetail = ({
     },
     [router, sessionId, workspaceSlug]
   );
+  const canDeleteSession = useCanPermanentlyDeleteSession();
+  const canDeleteCurrentSession = activeSession ? canDeleteSession(activeSession) : false;
   // Multi-tab: create a new child session
   const {
     startSession,
@@ -3409,17 +3530,20 @@ const SessionDetail = ({
         is_active_tab: tabSessionId === activeTabSessionId,
       });
       try {
-        // A tab that never had a message is exact-deleted instead of marked
-        // closed — isTabClosed would leave an invisible durable doc. Judge
-        // emptiness from getDocMeta directly: the meta scan cache can still
-        // be cold here, and exact deletion must bypass discovery.
+        // An unused tab is exact-deleted instead of marked closed. Judge that
+        // from getDocMeta directly: the meta scan cache can still be cold
+        // here, and exact deletion must bypass discovery.
         const tabEntry = runtime
           ? await runtime.repo.getDocMeta(getSessionRoomId(tabSessionId))
           : undefined;
         if (isLoroRepoDocDeleted(tabEntry)) throw new Error('Session was deleted');
         const tabMeta = tabEntry?.meta as SessionMeta | undefined;
-        if (tabMeta && !tabMeta.lastMessageAt) {
-          await deleteSessions([tabSessionId]);
+        const outcome = await closePersistedSessionTab(tabMeta, {
+          canDelete: tabMeta ? canDeleteSession(tabMeta, activeSession) : false,
+          deleteSession: () => deleteSessions([tabSessionId]),
+          markClosed: () => setSessionTabClosed(tabSessionId, true),
+        });
+        if (outcome === 'deleted') {
           captureSessionDetailEvent('session/tab_deleted_empty', {
             tab_session_id: tabSessionId,
           });
@@ -3431,7 +3555,6 @@ const SessionDetail = ({
             navigateToSessionTab(sessionId);
           }
         } else {
-          await setSessionTabClosed(tabSessionId, true);
           // The shared-close effect chooses the neighbour once hydration
           // finishes. Do not commit a fallback from this handler's partial
           // metadata snapshot.
@@ -3497,14 +3620,38 @@ const SessionDetail = ({
       // archived. An archived child of a live workspace is listed with an
       // explicit Restore action, which unarchives it back into the strip.
       const target = closedConversations.find((meta) => meta.id === tabSessionId);
+      const isSideChatTarget = target?.childSessionPlacement === 'side-panel';
       const restoresArchivedChild =
         target !== undefined && isArchivedOutsideWorkspace(target, isWorkspaceArchived);
+      if (isSideChatTarget) {
+        activeSideChatCloseOpByIdRef.current.delete(tabSessionId);
+        setClosingSideSessionIds((current) => {
+          if (!current.has(tabSessionId)) return current;
+          const next = new Set(current);
+          next.delete(tabSessionId);
+          return next;
+        });
+        setOptimisticallyClosedSideSessions((current) => {
+          if (!current.has(tabSessionId)) return current;
+          const next = new Map(current);
+          next.delete(tabSessionId);
+          return next;
+        });
+        setPendingTabRestoreNavigation((current) =>
+          current?.requestId === requestId ? null : current
+        );
+      }
       try {
         if (restoresArchivedChild) await restoreSession(tabSessionId);
         await setSessionTabClosed(tabSessionId, false);
-        setPendingTabRestoreNavigation((current) =>
-          current?.requestId === requestId ? { ...current, writeCompleted: true } : current
-        );
+        if (isSideChatTarget) {
+          selectSidePanelTab(getSideSessionPanelTabId(tabSessionId));
+          revealRightSidebar();
+        } else {
+          setPendingTabRestoreNavigation((current) =>
+            current?.requestId === requestId ? { ...current, writeCompleted: true } : current
+          );
+        }
       } catch (error) {
         setPendingTabRestoreNavigation((current) =>
           current?.requestId === requestId ? null : current
@@ -3536,7 +3683,9 @@ const SessionDetail = ({
       closedConversations,
       isWorkspaceArchived,
       restoreSession,
+      revealRightSidebar,
       router,
+      selectSidePanelTab,
       sessionId,
       setSessionTabClosed,
       t,
@@ -3703,9 +3852,9 @@ const SessionDetail = ({
   } | null>(null);
 
   const handleRequestDeleteCurrentSession = useCallback(() => {
-    if (!activeSession) return;
+    if (!activeSession || !canDeleteCurrentSession) return;
     setDeleteConfirmOpen(true);
-  }, [activeSession]);
+  }, [activeSession, canDeleteCurrentSession]);
 
   const handleConfirmDeleteCurrentSession = useCallback(async () => {
     if (!activeSession) return;
@@ -3717,7 +3866,7 @@ const SessionDetail = ({
       await deleteArchivedSession(sessionToDelete);
     } catch (error) {
       console.error('Failed to permanently delete session', error);
-      toast.error(t('archive.deleteFailed'));
+      toast.error(isSessionDeleteDeniedError(error) ? error.message : t('archive.deleteFailed'));
       return;
     }
     if (wsId) {
@@ -3778,32 +3927,22 @@ const SessionDetail = ({
     [resolveSessionSharing, showSessionSharing, t]
   );
 
-  const handleConfirmSessionShare = useCallback(async () => {
+  const handleConfirmSessionShare = useCallback(() => {
     const pending = pendingSessionShare;
-    if (!showSessionSharing || !pending || isSharingSession) return;
-    setIsSharingSession(true);
-    try {
-      await shareSessionWithTeam(pending.sharing);
-      await handleCopyUrl(
-        t('sessions.sharing.sharedAndCopied', 'Shared with team and copied link'),
-        t('sessions.sharing.sharedCopyFailed', "Shared with team, but couldn't copy the link")
-      );
-      setPendingSessionShare(null);
-    } catch (error) {
-      toast.error(t('sessions.sharing.shareFailed', "Couldn't share this conversation"), {
-        description: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      setIsSharingSession(false);
-    }
-  }, [
-    handleCopyUrl,
-    isSharingSession,
-    pendingSessionShare,
-    shareSessionWithTeam,
-    showSessionSharing,
-    t,
-  ]);
+    if (!showSessionSharing || !pending) return;
+    setPendingSessionShare(null);
+    void runConfirmedAction(
+      t,
+      async () => {
+        await shareSessionWithTeam(pending.sharing);
+        await handleCopyUrl(
+          t('sessions.sharing.sharedAndCopied', 'Shared with team and copied link'),
+          t('sessions.sharing.sharedCopyFailed', "Shared with team, but couldn't copy the link")
+        );
+      },
+      { failureTitle: t('sessions.sharing.shareFailed', "Couldn't share this conversation") }
+    );
+  }, [handleCopyUrl, pendingSessionShare, shareSessionWithTeam, showSessionSharing, t]);
 
   const handleCopyText = useCallback(
     (text: string, successMessage?: string) => {
@@ -5244,7 +5383,11 @@ const SessionDetail = ({
       void forkController.startFork(
         source,
         turnId,
-        destination === 'new-worktree' ? 'worktree' : 'tab',
+        destination === 'new-worktree'
+          ? 'worktree'
+          : destination === 'new-session'
+            ? 'new-session'
+            : 'tab',
         { draft }
       );
     },
@@ -5252,9 +5395,9 @@ const SessionDetail = ({
   );
 
   // Single fork entry point for every launcher: the header/footer action forks
-  // into a top tab, the side-panel launcher forks into a right-hand panel.
+  // into a top tab (or standalone session/worktree), the side-panel launcher forks into a right-hand panel.
   const forkActiveConversation = useCallback(
-    (placement: 'tab' | 'side-panel' | 'worktree' = 'tab') => {
+    (placement: 'tab' | 'side-panel' | 'new-session' | 'worktree' = 'tab') => {
       if (
         !canForkActiveTab ||
         !activeTabSession ||
@@ -5284,7 +5427,13 @@ const SessionDetail = ({
   );
   const handleForkCurrentSession = useCallback(
     (destination?: SessionForkDestination) => {
-      forkActiveConversation(destination === 'new-worktree' ? 'worktree' : 'tab');
+      forkActiveConversation(
+        destination === 'new-worktree'
+          ? 'worktree'
+          : destination === 'new-session'
+            ? 'new-session'
+            : 'tab'
+      );
     },
     [forkActiveConversation]
   );
@@ -5340,7 +5489,7 @@ const SessionDetail = ({
     // A direct child URL first resolves its parent; let that existing redirect finish.
     if (!activeSession || activeSession.parentSessionId) return;
     const exactId = pendingSessionLink.tabSessionId ?? pendingSessionLink.sessionId;
-    const sideTarget = sideSessions.find((item) => item.id === exactId);
+    const sideTarget = workspaceSideSessions.find((item) => item.id === exactId);
     const isRootTarget = pendingSessionLink.sessionId === sessionId;
     const isChildTarget =
       !pendingSessionLink.tabSessionId &&
@@ -5348,6 +5497,9 @@ const SessionDetail = ({
     if (!isRootTarget && !isChildTarget) return;
     if (sideTarget) {
       clearPendingSessionLink(null);
+      if (isSessionTabClosed(sideTarget, isWorkspaceArchived)) {
+        void setSessionTabClosed(sideTarget.id, false);
+      }
       selectSidePanelTab(getSideSessionPanelTabId(sideTarget.id));
       revealRightSidebar();
       return;
@@ -5374,7 +5526,7 @@ const SessionDetail = ({
     allOrderedSessionTabIdSet,
     clearPendingSessionLink,
     handleNavigateSession,
-    sideSessions,
+    workspaceSideSessions,
     selectSidePanelTab,
     revealRightSidebar,
     closedConversations,
@@ -5593,7 +5745,7 @@ const SessionDetail = ({
         id: getSideSessionPanelTabId(sideSession.id),
         label: sideSession.title?.trim() || t('sessions.detailTabs.sideSession', 'Side Chat'),
         kind: 'session',
-        closeable: true,
+        closeable: !isWorkspaceArchived,
         pending: closingSideSessionIds.has(sideSession.id),
       })),
       ...viewerTabItems.map((tab): SessionSidePanelTabItem => ({
@@ -5606,6 +5758,7 @@ const SessionDetail = ({
   }, [
     closingSideSessionIds,
     dynamicSidePanelLabels,
+    isWorkspaceArchived,
     sidePanelFixedOptions,
     sidePanelTabOrder,
     t,
@@ -6000,7 +6153,19 @@ const SessionDetail = ({
 
   const mobileStatusActions = useMobileStatusActions();
   const canManageActiveStatus = useCanManageSessionStatus(activeSession);
+  const workspaceRole = useOrganization().role;
+  const {
+    pinSections: mobilePinSections,
+    canManageSections: canManageMobilePinSections,
+    moveToSection: moveMobileSessionToSection,
+    createSectionAndMove: createMobileSectionAndMove,
+  } = useWorkspacePinSectionActions({
+    enabled: isMobile && Boolean(activeSession && !activeSession.isArchived),
+    workspaceRole,
+  });
   const [mobileLaterSheetOpen, setMobileLaterSheetOpen] = useState(false);
+  const [mobileSectionPickerOpen, setMobileSectionPickerOpen] = useState(false);
+  const [mobileNewSectionOpen, setMobileNewSectionOpen] = useState(false);
 
   // Drafts and pending children can resolve to the parent for display only.
   const canRenameCurrentSession =
@@ -6318,66 +6483,175 @@ const SessionDetail = ({
   ]);
   const handleCloseSideSession = useCallback(
     async (sideSessionId: SessionId) => {
+      if (isWorkspaceArchived) {
+        return;
+      }
       if (forkController.isOptimisticFork(sideSessionId)) {
         forkController.dismissFork(sideSessionId);
         return;
       }
-      if (!runtime || closingSideSessionIds.has(sideSessionId)) {
+      if (!runtime || activeSideChatCloseOpByIdRef.current.has(sideSessionId)) {
         return;
       }
       const sideSession = visibleSideSessions.find((candidate) => candidate.id === sideSessionId);
       if (!sideSession) {
         return;
       }
+      const opId = ++sideChatCloseOpSeqRef.current;
+      const originSessionId = sessionId;
+      const originRuntime = runtime;
+      const isCurrentOp = () => activeSideChatCloseOpByIdRef.current.get(sideSessionId) === opId;
+      const isSameView = () =>
+        activeViewContextRef.current.mounted &&
+        activeViewContextRef.current.sessionId === originSessionId &&
+        activeViewContextRef.current.runtime === originRuntime;
+      const isSameWorkspaceMounted = () =>
+        activeViewContextRef.current.mounted &&
+        activeViewContextRef.current.runtime === originRuntime;
+
+      activeSideChatCloseOpByIdRef.current.set(sideSessionId, opId);
       setClosingSideSessionIds((current) => new Set(current).add(sideSessionId));
-      try {
-        const termination = await runtime.requestSessionTerminate(
-          sideSession.machineId,
-          sideSessionId,
-          { timeoutMs: 30_000 }
-        );
-        if (!termination?.success) {
-          throw new Error(termination?.error ?? 'Side session termination failed');
-        }
-        await deleteSessions([sideSessionId]);
-        const sideTabId = getSideSessionPanelTabId(sideSessionId);
-        clearDetachedDrillStack(sideTabId);
-        if (detachedPanels.detachedTabIds.has(sideTabId)) {
-          detachedPanels.dockTab(sideTabId);
-        }
-        setSidePanelTabOrder((current) => current.filter((candidate) => candidate !== sideTabId));
-        const { fallbackTabId, sidebarOpen } = getSidePanelTabStateAfterClose(
-          sidePanelTabIds,
-          sideTabId
-        );
-        if (!sidebarOpen) {
-          setIsSidebarOpen(false);
-        }
-        if (activeSideSessionId === sideSessionId) {
-          selectSidePanelTab(fallbackTabId);
-        }
-      } catch (error) {
-        console.error('Failed to close side session', { sideSessionId, error });
-        toast.error(t('sessions.sideSession.closeFailed', 'Unable to close side chat'));
-      } finally {
+
+      const sideTabId = getSideSessionPanelTabId(sideSessionId);
+      const originalTabIndex = sidePanelTabOrder.indexOf(sideTabId);
+
+      const clearOptimisticForOp = () => {
+        setOptimisticallyClosedSideSessions((current) => {
+          if (current.get(sideSessionId) !== opId) return current;
+          const next = new Map(current);
+          next.delete(sideSessionId);
+          return next;
+        });
+      };
+
+      const clearPendingForOp = () => {
         setClosingSideSessionIds((current) => {
+          if (!current.has(sideSessionId)) return current;
           const next = new Set(current);
           next.delete(sideSessionId);
           return next;
         });
+      };
+
+      try {
+        await closeSideChatSession({
+          fallbackMeta: sideSession,
+          canDelete: canDeleteSession(sideSession, activeSession),
+          onOptimisticClose: () => {
+            setOptimisticallyClosedSideSessions((current) => {
+              const next = new Map(current);
+              next.set(sideSessionId, opId);
+              return next;
+            });
+            clearDetachedDrillStack(sideTabId);
+            if (detachedPanels.detachedTabIds.has(sideTabId)) {
+              detachedPanels.dockTab(sideTabId);
+            }
+            setSidePanelTabOrder((current) =>
+              current.filter((candidate) => candidate !== sideTabId)
+            );
+            const { fallbackTabId, sidebarOpen } = getSidePanelTabStateAfterClose(
+              sidePanelTabIds,
+              sideTabId
+            );
+            if (!sidebarOpen) {
+              setIsSidebarOpen(false);
+            }
+            if (activeSideSessionId === sideSessionId) {
+              selectSidePanelTab(fallbackTabId);
+            }
+          },
+          onClosePersisted: (snapshot) => {
+            if (!isCurrentOp() || !isSameWorkspaceMounted()) return;
+            const roomId = getSessionRoomId(sideSessionId);
+            const cachedMeta = jotaiStore.get(sessionMetaCacheAtom)[roomId];
+            if (
+              shouldApplyPersistedCloseSnapshot({
+                isCurrentOp: isCurrentOp(),
+                snapshot,
+                cachedMeta,
+              }) &&
+              cachedMeta &&
+              snapshot?.meta
+            ) {
+              jotaiStore.set(setDocMetaByRoomIdAtom, roomId, {
+                ...cachedMeta,
+                isTabClosed: snapshot.meta.isTabClosed,
+              });
+            }
+            if (isSameView()) {
+              clearOptimisticForOp();
+              clearPendingForOp();
+            }
+          },
+          onRollback: () => {
+            if (!isCurrentOp() || !isSameView()) return;
+            clearOptimisticForOp();
+            clearPendingForOp();
+            setSidePanelTabOrder((current) =>
+              reinsertSidePanelTabOnRollback(current, sideTabId, originalTabIndex)
+            );
+          },
+          onCloseFailed: (error) => {
+            console.error('Failed to close side session', { sideSessionId, error });
+            if (!isCurrentOp() || !isSameWorkspaceMounted()) return;
+            toast.error(t('sessions.sideSession.closeFailed', 'Unable to close side chat'));
+          },
+          onStopMayStillRun: () => {
+            if (!isCurrentOp() || !isSameView()) return;
+            toast.info(
+              t(
+                'sessions.sideSession.stopMayStillRun',
+                'Side chat closed, but its agent may still be running.'
+              )
+            );
+          },
+          readMeta: async () => {
+            const entry = await originRuntime.repo.getDocMeta(getSessionRoomId(sideSessionId));
+            return {
+              deleted: isLoroRepoDocDeleted(entry),
+              meta: entry?.meta as SessionMeta | undefined,
+            };
+          },
+          markClosed: () => setSessionTabClosed(sideSessionId, true),
+          deleteSession: () => deleteSessions([sideSessionId]),
+          terminateAgent: () =>
+            originRuntime.requestSessionTerminate(sideSession.machineId, sideSessionId, {
+              timeoutMs: 30_000,
+            }),
+        });
+      } finally {
+        if (isCurrentOp()) {
+          activeSideChatCloseOpByIdRef.current.delete(sideSessionId);
+          if (isSameView()) {
+            clearOptimisticForOp();
+            setClosingSideSessionIds((current) => {
+              if (!current.has(sideSessionId)) return current;
+              const next = new Set(current);
+              next.delete(sideSessionId);
+              return next;
+            });
+          }
+        }
       }
     },
     [
+      activeSession,
       activeSideSessionId,
+      canDeleteSession,
       clearDetachedDrillStack,
-      closingSideSessionIds,
       deleteSessions,
       detachedPanels,
       forkController.dismissFork,
       forkController.isOptimisticFork,
+      isWorkspaceArchived,
+      jotaiStore,
       runtime,
       selectSidePanelTab,
+      sessionId,
+      setSessionTabClosed,
       sidePanelTabIds,
+      sidePanelTabOrder,
       t,
       visibleSideSessions,
     ]
@@ -6903,6 +7177,8 @@ const SessionDetail = ({
     );
   }, [activeSession, conversationLiveStatusMap, visibleChildSessions, visibleSideSessions]);
 
+  const activeFollowsParent = useSessionFollowsParent(activeSession?.id);
+
   const mobileConversations = useMemo<ConversationTabEntry[]>(() => {
     const conversationTabActive = effectiveActiveViewerTabId == null;
     return orderedSessionTabIds.map((tabId) => {
@@ -7149,7 +7425,7 @@ const SessionDetail = ({
       activeTabSessionId
     )}${activeTabIsPendingChild ? '(pending)' : ''} children=[${visibleChildSessions
       .map((s) => shortTraceId(s.id))
-      .join(',')}] side=${sideSessions.length} archived=${archivedChildSessions.length} drafts=${
+      .join(',')}] side=${workspaceSideSessions.length} archived=${archivedChildSessions.length} drafts=${
       draftTabs.length
     } meta=${activeSession ? 'y' : 'n'} presence=${sessionPresenceState} ready=${
       docMetaCacheReady ? 'y' : 'n'
@@ -7197,7 +7473,7 @@ const SessionDetail = ({
       actions: {
         onArchiveSession: handleArchiveCurrentSession,
         onRestoreSession: handleRestoreCurrentSession,
-        onDeleteSession: handleRequestDeleteCurrentSession,
+        onDeleteSession: canDeleteCurrentSession ? handleRequestDeleteCurrentSession : undefined,
         onOpenSearch: handleOpenSearch,
         onCopyConversationHistory: exportAllowed ? handleCopyConversationHistory : undefined,
         onForkAsText: activeDraftTab ? undefined : handleForkActiveTabAsText,
@@ -7207,6 +7483,9 @@ const SessionDetail = ({
         forkWorktreeAvailability: activeTabSession
           ? getForkWorktreeAvailability(activeTabSession)
           : 'hidden',
+        forkNewSessionAvailable: activeTabSession
+          ? getForkNewSessionAvailable(activeTabSession)
+          : false,
         onForkWorktreeMenuOpen: activeTabSession
           ? () => {
               void resolveForkWorktreeAvailability(activeTabSession);
@@ -7249,6 +7528,7 @@ const SessionDetail = ({
     canForkActiveTab,
     handleForkCurrentSession,
     getForkWorktreeAvailability,
+    getForkNewSessionAvailable,
     resolveForkWorktreeAvailability,
     forkController.getForkingTurnId,
     activeSessionSharing,
@@ -7364,11 +7644,11 @@ const SessionDetail = ({
             {activeSession?.repoFullName
               ? t(
                   'archive.deleteConfirm.description.codeSession',
-                  "This will delete the session and remove the session branch's worktree directory on your machine."
+                  'This conversation will disappear from all devices and cannot be restored, and the worktree directory on the computer it ran on will be removed. Images in it are not removed.'
                 )
               : t(
                   'archive.deleteConfirm.description.chatSession',
-                  'This will permanently delete the chat session.'
+                  'This conversation will disappear from all devices and cannot be restored. Images in it are not removed.'
                 )}
           </Dialog.Description>
         </Dialog.Header>
@@ -7682,7 +7962,8 @@ const SessionDetail = ({
       if (canForkActiveTab && activeTabSession) {
         const pendingForkTurnId = forkController.getForkingTurnId(activeTabSession.id);
         const worktreeAvailability = getForkWorktreeAvailability(activeTabSession);
-        if (worktreeAvailability === 'hidden') {
+        const newSessionAvailable = getForkNewSessionAvailable(activeTabSession);
+        if (worktreeAvailability === 'hidden' && !newSessionAvailable) {
           mobileMenuActions.push({
             id: 'fork',
             icon: pendingForkTurnId ? (
@@ -7695,12 +7976,16 @@ const SessionDetail = ({
             disabled: pendingForkTurnId !== undefined,
           });
         } else {
-          for (const option of getSessionForkDestinationOptions(t, worktreeAvailability)) {
+          for (const option of getSessionForkDestinationOptions(t, worktreeAvailability, {
+            newSessionAvailable,
+          })) {
             mobileMenuActions.push({
               id: `fork-${option.id}`,
               icon:
                 option.id === 'new-worktree' ? (
                   <WorktreeIcon className={stylex.props(detailStyles.icon14).className} />
+                ) : option.id === 'new-session' ? (
+                  <MessageSquarePlus {...stylex.props(detailStyles.icon14)} />
                 ) : (
                   <Folder {...stylex.props(detailStyles.icon14)} />
                 ),
@@ -7713,32 +7998,54 @@ const SessionDetail = ({
       }
       if (activeStatusTier && canManageActiveStatus) {
         const statusSessionId = activeSession.id;
-        mobileMenuActions.push({
-          id: 'later',
-          icon: <Clock {...stylex.props(detailStyles.icon14)} />,
-          label: t('sessions.contextMenu.snooze', 'Later'),
-          onClick: () => setMobileLaterSheetOpen(true),
-          separatorBefore: true,
-        });
+        if (!activeFollowsParent)
+          mobileMenuActions.push({
+            id: 'later',
+            icon: <Clock {...stylex.props(detailStyles.icon14)} />,
+            label: t('sessions.contextMenu.snooze', 'Later'),
+            onClick: () => setMobileLaterSheetOpen(true),
+            separatorBefore: true,
+          });
         if (activeStatusTier !== 'settled') {
           mobileMenuActions.push({
             id: 'settle',
             icon: <CircleCheck {...stylex.props(detailStyles.icon14)} />,
             label: t('sessions.contextMenu.settle', 'Settle'),
             onClick: () => mobileStatusActions.settle(statusSessionId),
+            separatorBefore: activeFollowsParent,
           });
         }
         if (
-          activeStatusTier !== 'focus' ||
-          (activeSession.isPinned && activeSession.pinSectionId)
+          activeFollowsParent
+            ? activeStatusTier === 'settled'
+            : activeStatusTier !== 'focus' || (activeSession.isPinned && activeSession.pinSectionId)
         ) {
           mobileMenuActions.push({
             id: 'move-to-focus',
             icon: <Focus {...stylex.props(detailStyles.icon14)} />,
             label: t('sessions.contextMenu.moveToFocus', 'Move to Focus'),
             onClick: () => mobileStatusActions.moveToFocus(statusSessionId),
+            separatorBefore: activeFollowsParent,
           });
         }
+      }
+      const canMoveMobileToSection = Boolean(
+        activeSession &&
+        !activeSession.isArchived &&
+        !activeSession.parentSessionId &&
+        !activeFollowsParent &&
+        canManageMobilePinSections &&
+        (canManageActiveStatus ||
+          (activeSession.settledAt == null && activeSession.snoozedUntil == null))
+      );
+      if (canMoveMobileToSection) {
+        mobileMenuActions.push({
+          id: 'move-to-section',
+          icon: <FolderInput {...stylex.props(detailStyles.icon14)} />,
+          label: t('sidebar.pinSections.moveToSection', 'Move to Section'),
+          onClick: () => setMobileSectionPickerOpen(true),
+          separatorBefore: !(activeStatusTier && canManageActiveStatus),
+        });
       }
       if (canRenameCurrentSession) {
         mobileMenuActions.push({
@@ -7873,24 +8180,24 @@ const SessionDetail = ({
       }
     }
     if (activeSession?.isArchived) {
-      mobileMenuActions.push(
-        {
-          id: 'restore',
-          icon: <ArchiveRestore {...stylex.props(detailStyles.icon14)} />,
-          label: t('archive.restore', 'Restore session'),
-          onClick: () => {
-            void handleRestoreCurrentSession();
-          },
-          separatorBefore: true,
+      mobileMenuActions.push({
+        id: 'restore',
+        icon: <ArchiveRestore {...stylex.props(detailStyles.icon14)} />,
+        label: t('archive.restore', 'Restore session'),
+        onClick: () => {
+          void handleRestoreCurrentSession();
         },
-        {
+        separatorBefore: true,
+      });
+      if (canDeleteCurrentSession) {
+        mobileMenuActions.push({
           id: 'delete',
           icon: <Trash2 {...stylex.props(detailStyles.icon14)} />,
           label: t('archive.delete', 'Delete permanently'),
           onClick: () => handleRequestDeleteCurrentSession(),
           destructive: true,
-        }
-      );
+        });
+      }
     } else {
       mobileMenuActions.push({
         id: 'archive',
@@ -7917,8 +8224,13 @@ const SessionDetail = ({
       // `MobileWorkspaceStack` (this renders inside its Vaul right-drawer), so
       // here we only need the session's own flex column.
       <PrLinkProvider
-        onOpenPrTab={hasHostedGitHub || canUseGitLabMrRpc ? handleOpenPrTab : undefined}
+        onOpenPrTab={
+          hasHostedGitHub || canUseGitHubMachinePrRpc || canUseGitLabMrRpc
+            ? handleOpenPrTab
+            : undefined
+        }
         canOpenPrTab={canOpenPrTabTarget}
+        canForceOpenPrTab={canForceOpenPrTabTarget}
       >
         <div
           {...stylex.props(
@@ -7975,6 +8287,68 @@ const SessionDetail = ({
             nowMs={getServerNow()}
             onPick={(until) => mobileStatusActions.snooze(activeSession.id, until)}
           />
+          {!activeSession.isArchived ? (
+            <>
+              <MobileSessionMenuSheet
+                open={mobileSectionPickerOpen}
+                onOpenChange={setMobileSectionPickerOpen}
+                title={t('sidebar.pinSections.moveToSection', 'Move to Section')}
+                infoRows={[]}
+                actions={(() => {
+                  const currentSectionId = resolveSessionPinSectionId(
+                    activeSession,
+                    mobilePinSections
+                  );
+                  return [
+                    {
+                      id: 'section:default',
+                      icon: <Pin {...stylex.props(detailStyles.icon14)} />,
+                      label: t('chat.mobileHome.groupLabels.pinned', 'Pinned'),
+                      disabled: currentSectionId === null,
+                      onClick: () => {
+                        void moveMobileSessionToSection(activeSession.id, null).catch(
+                          mobileStatusActions.report
+                        );
+                      },
+                    },
+                    ...mobilePinSections.map((section) => ({
+                      id: `section:${section.id}`,
+                      icon: <FolderInput {...stylex.props(detailStyles.icon14)} />,
+                      label: section.name,
+                      disabled: currentSectionId === section.id,
+                      onClick: () => {
+                        void moveMobileSessionToSection(activeSession.id, section.id).catch(
+                          mobileStatusActions.report
+                        );
+                      },
+                    })),
+                    ...(canManageMobilePinSections
+                      ? [
+                          {
+                            id: 'section:new',
+                            icon: <Plus {...stylex.props(detailStyles.icon14)} />,
+                            label: t('sidebar.pinSections.newSection', 'New Section…'),
+                            onClick: () => setMobileNewSectionOpen(true),
+                            separatorBefore: true,
+                          },
+                        ]
+                      : []),
+                  ];
+                })()}
+              />
+              <MobileSectionNameSheet
+                open={mobileNewSectionOpen}
+                onOpenChange={setMobileNewSectionOpen}
+                heading={t('sidebar.pinSections.createTitle', 'New Section')}
+                initialName=""
+                onSubmit={(name) => {
+                  void createMobileSectionAndMove(activeSession.id, name).catch(
+                    mobileStatusActions.report
+                  );
+                }}
+              />
+            </>
+          ) : null}
           <SessionShareMobileMenu
             key={`${currentWorkspaceId}:${activeTabSessionId}`}
             workspaceId={currentWorkspaceId}
@@ -8071,6 +8445,7 @@ const SessionDetail = ({
                         : undefined
                     }
                     forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
+                    forkNewSessionAvailable={getForkNewSessionAvailable(tabSession)}
                     forkingAssistantMessageId={forkController.getForkingTurnId(tabSession.id)}
                     onNavigateSession={handleNavigateSession}
                     onRetryOptimisticFork={forkController.retryFork}
@@ -8559,13 +8934,10 @@ const SessionDetail = ({
               t('sessions.untitled', 'Untitled session')
             }
             state={showSessionSharing ? (pendingSessionShare?.sharing ?? null) : null}
-            isSharing={isSharingSession}
             onOpenChange={(open) => {
-              if (!open && !isSharingSession) setPendingSessionShare(null);
+              if (!open) setPendingSessionShare(null);
             }}
-            onConfirm={() => {
-              void handleConfirmSessionShare();
-            }}
+            onConfirm={handleConfirmSessionShare}
           />
           <RenameSessionDialog
             target={renameDialogTarget}
@@ -8967,6 +9339,7 @@ const SessionDetail = ({
                     : undefined
                 }
                 forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
+                forkNewSessionAvailable={getForkNewSessionAvailable(tabSession)}
                 forkingAssistantMessageId={forkController.getForkingTurnId(tabSession.id)}
               />
             </div>
@@ -9249,6 +9622,7 @@ const SessionDetail = ({
       )}
     >
       <SessionSidePanelTabBar
+        scopeKey={activeSession.id}
         tabs={sidePanelTabs}
         activeTabId={activeSidePanelTabId}
         availablePanels={availableSidePanelOptions}
@@ -9339,8 +9713,13 @@ const SessionDetail = ({
 
   return (
     <PrLinkProvider
-      onOpenPrTab={hasHostedGitHub || canUseGitLabMrRpc ? handleOpenPrTab : undefined}
+      onOpenPrTab={
+        hasHostedGitHub || canUseGitHubMachinePrRpc || canUseGitLabMrRpc
+          ? handleOpenPrTab
+          : undefined
+      }
       canOpenPrTab={canOpenPrTabTarget}
+      canForceOpenPrTab={canForceOpenPrTabTarget}
     >
       <div
         ref={desktopActionRootRef}
@@ -9385,13 +9764,10 @@ const SessionDetail = ({
             pendingSessionShare?.session.title?.trim() || t('sessions.untitled', 'Untitled session')
           }
           state={showSessionSharing ? (pendingSessionShare?.sharing ?? null) : null}
-          isSharing={isSharingSession}
           onOpenChange={(open) => {
-            if (!open && !isSharingSession) setPendingSessionShare(null);
+            if (!open) setPendingSessionShare(null);
           }}
-          onConfirm={() => {
-            void handleConfirmSessionShare();
-          }}
+          onConfirm={handleConfirmSessionShare}
         />
         <RenameSessionDialog
           target={renameDialogTarget}

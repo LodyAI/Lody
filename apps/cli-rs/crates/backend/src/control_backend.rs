@@ -9,10 +9,11 @@ use crate::{classify_http_status_error, classify_transport_error, parse_retry_af
 use async_trait::async_trait;
 use lody_core::{
     AuthAndAccessPort, BackendCapabilities, E2eeControlPort, EntitlementControlPort,
-    LodyControlBackend, NotificationPort, PreviewTunnelPort, PushDeviceRegistration,
-    ScmControlPort, ServerId, ServerProfile, SessionSharePublishRequest, SessionShareRecord,
-    SessionSharingPort, StreamsTokenPort, WELL_KNOWN_CONFIGURATION_PATH, WellKnownDiscoveryDoc,
-    normalize_server_origin,
+    LodyControlBackend, MachineSessionReadGrants, NotificationPort, PreviewTunnelPort,
+    PushDeviceRegistration, ScmControlPort, ServerId, ServerProfile, SessionSharePublishRequest,
+    SessionShareRecord, SessionSharingPort, StreamsTokenPort, VisibleLocalProjectRecord,
+    VisibleMachineRecord, WELL_KNOWN_CONFIGURATION_PATH, WellKnownDiscoveryDoc,
+    WorkspaceVisibilityFacts, WorkspaceVisibilityPort, normalize_server_origin,
 };
 use lody_ports::{
     AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
@@ -52,11 +53,22 @@ struct ConvexCanRequestMachineReply {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ConvexWorkspaceRoleEntry {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ConvexWorkspaceListReply {
     #[serde(default)]
     valid: bool,
     #[serde(default)]
     user_id: Option<String>,
+    #[serde(default)]
+    workspaces: Vec<ConvexWorkspaceRoleEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -356,6 +368,27 @@ impl ConvexControlBackend {
     pub fn with_auth_provider(mut self, provider: Arc<dyn ConvexAuthProvider>) -> Self {
         self.auth_provider = Some(provider);
         self
+    }
+
+    /// Queries the caller's live Better Auth organization role using an explicit host session
+    /// token, reusing this backend's configured HTTP client and `auth_issuer_url`.
+    pub async fn fetch_ordinary_workspace_role_with_host_session(
+        &self,
+        host_session_token: &str,
+        workspace_id: &WorkspaceId,
+        expected_user_id: &UserId,
+    ) -> PortResult<Option<String>> {
+        let auth_issuer_url = self.profile.auth_issuer_url()?;
+        let convex = self.current_convex();
+        let http = convex.http_client();
+        crate::convex_auth::fetch_better_auth_organization_role(
+            http,
+            &auth_issuer_url,
+            host_session_token,
+            workspace_id,
+            expected_user_id,
+        )
+        .await
     }
 
     /// Overrides the advertised [`ScmProviderKind`] (e.g., GitHub Enterprise or GitLab).
@@ -770,6 +803,58 @@ impl AuthAndAccessPort for ConvexControlBackend {
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty())
             .map(UserId))
+    }
+
+    async fn fetch_ordinary_workspace_role(
+        &self,
+        workspace_id: &WorkspaceId,
+        expected_user_id: &UserId,
+    ) -> PortResult<Option<String>> {
+        if let Some(provider) = &self.auth_provider {
+            let Some(host_session) = provider.host_session_token().await? else {
+                return Ok(None);
+            };
+            let auth_issuer_url = self.profile.auth_issuer_url()?;
+            let convex = self.current_convex();
+            let http = convex.http_client();
+            return crate::convex_auth::fetch_better_auth_organization_role(
+                http,
+                &auth_issuer_url,
+                &host_session,
+                workspace_id,
+                expected_user_id,
+            )
+            .await;
+        }
+        let Some(token) = self.optional_token() else {
+            return Ok(None);
+        };
+        let val = self
+            .current_convex()
+            .call_convex(
+                "query",
+                "deviceAuth:listMyWorkspacesForCliToken",
+                json!({ "token": token }),
+            )
+            .await?;
+        let Ok(reply) = serde_json::from_value::<ConvexWorkspaceListReply>(val) else {
+            return Ok(None);
+        };
+        if !reply.valid {
+            return Ok(None);
+        }
+        if reply.user_id.as_deref().map(str::trim) != Some(expected_user_id.0.trim()) {
+            return Ok(None);
+        }
+        let role = reply.workspaces.into_iter().find_map(|ws| {
+            if ws.id.trim() != workspace_id.0.trim() {
+                return None;
+            }
+            ws.role
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+        });
+        Ok(role)
     }
 
     fn cached_user_id(&self) -> Option<UserId> {
@@ -1542,6 +1627,77 @@ impl EntitlementControlPort for ConvexControlBackend {
     }
 }
 
+#[async_trait]
+impl WorkspaceVisibilityPort for ConvexControlBackend {
+    async fn fetch_workspace_visibility(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceVisibilityFacts> {
+        if !self.profile.supports(PlatformCapability::CloudSync) {
+            return Err(PortError::capability_unavailable("cloud_sync"));
+        }
+        let url = self.profile.control_api_url()?.convex_rpc_url("query")?;
+        let convex = self.current_convex();
+        let http = convex.http_client();
+        let args = json!({ "workspaceId": workspace_id.0 });
+
+        let run_query = |path: &'static str| {
+            let url = &url;
+            let args = &args;
+            async move {
+                if let Some(provider) = &self.auth_provider {
+                    with_convex_auth_retry(provider.as_ref(), |bearer| async move {
+                        let token = bearer
+                            .ok_or_else(|| PortError::auth_revoked("missing account token"))?;
+                        post_convex_rpc(http, url, path, args, Some(&token)).await
+                    })
+                    .await
+                } else {
+                    let token = self.require_token()?;
+                    post_convex_rpc(http, url, path, args, Some(&token)).await
+                }
+            }
+        };
+
+        let (machines_val, projects_val, session_access_val) = tokio::try_join!(
+            run_query("machines:listVisibleMachines"),
+            run_query("localProjects:listVisibleLocalProjects"),
+            run_query("machines:listSessionAccess"),
+        )?;
+
+        let machines: Vec<VisibleMachineRecord> =
+            serde_json::from_value(machines_val).map_err(|e| {
+                PortError::from_source(
+                    PortErrorKind::Internal,
+                    format!("machines:listVisibleMachines decode: {e}"),
+                    e,
+                )
+            })?;
+        let local_projects: Vec<VisibleLocalProjectRecord> = serde_json::from_value(projects_val)
+            .map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("localProjects:listVisibleLocalProjects decode: {e}"),
+                e,
+            )
+        })?;
+        let session_access: Vec<MachineSessionReadGrants> =
+            serde_json::from_value(session_access_val).map_err(|e| {
+                PortError::from_source(
+                    PortErrorKind::Internal,
+                    format!("machines:listSessionAccess decode: {e}"),
+                    e,
+                )
+            })?;
+
+        Ok(WorkspaceVisibilityFacts {
+            machines,
+            local_projects,
+            session_access,
+        })
+    }
+}
+
 impl LodyControlBackend for ConvexControlBackend {
     fn profile(&self) -> &ServerProfile {
         &self.profile
@@ -1588,6 +1744,12 @@ impl LodyControlBackend for ConvexControlBackend {
     fn entitlement(&self) -> Option<&dyn EntitlementControlPort> {
         self.profile
             .supports(PlatformCapability::Billing)
+            .then_some(self)
+    }
+
+    fn workspace_visibility(&self) -> Option<&dyn WorkspaceVisibilityPort> {
+        self.profile
+            .supports(PlatformCapability::CloudSync)
             .then_some(self)
     }
 }

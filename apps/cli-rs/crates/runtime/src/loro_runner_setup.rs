@@ -319,10 +319,12 @@ impl DaemonRuntime {
                     },
                 );
             }));
-        if let Ok(h) = tokio::runtime::Handle::try_current() {
-            runner.start_idle_gc_loop(&h);
-        } else if let Some(rt) = &self.owned_tokio {
-            runner.start_idle_gc_loop(rt.handle());
+        if self.deps.storage_lease_mode == lody_ports::StorageLeaseMode::OnlineHost {
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                runner.start_idle_gc_loop(&h);
+            } else if let Some(rt) = &self.owned_tokio {
+                runner.start_idle_gc_loop(rt.handle());
+            }
         }
         runner
     }
@@ -373,6 +375,16 @@ impl DaemonRuntime {
         if let Some(runner) = self.loro_runner.take() {
             self.loro_runner = Some(runner.with_data_dir(Some(data_dir)));
         }
+        self
+    }
+
+    pub fn with_local_workspaces(
+        mut self,
+        workspaces: Arc<dyn lody_ports::LocalWorkspacesPort>,
+    ) -> Self {
+        self.attachments
+            .set_local_workspaces(Arc::clone(&workspaces));
+        self.local_workspaces = Some(workspaces);
         self
     }
 

@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { z } from 'zod';
 
 /**
@@ -79,22 +80,51 @@ export const McpHttpHostHandshakeSchema = z.object({
 });
 export type McpHttpHostHandshake = z.infer<typeof McpHttpHostHandshakeSchema>;
 
+/** Prefix marking an HMAC session-bound MCP HTTP bearer token. */
+export const MCP_HTTP_SESSION_TOKEN_PREFIX = 'lody-mcp-s1.';
+
+export interface LodyMcpHttpSessionTokenContext {
+  sessionId: string;
+  workspaceId: string;
+  machineId: string;
+  workdir: string;
+  botTools?: BotToolsExposure;
+  memoryTools?: boolean;
+}
+
+/**
+ * Derives a session-bound bearer token from the daemon's master host token so
+ * an agent or tool subprocess inside Session A never holds the master token and
+ * cannot spoof `x-lody-mcp-session-id` (or workspace/machine/workdir/exposure) for Session B.
+ */
+export const deriveLodyMcpHttpSessionToken = (
+  hostToken: string,
+  context: LodyMcpHttpSessionTokenContext
+): string => {
+  const workdirB64 = Buffer.from(context.workdir, 'utf8').toString('base64url');
+  const botHeaderValue = encodeBotToolsHeaderValue(context.botTools) ?? '';
+  const memoryHeaderValue = encodeMemoryToolsHeaderValue(context.memoryTools) ?? '';
+  const mac = createHmac('sha256', hostToken)
+    .update(
+      `lody-mcp-http-session-v1\0${context.sessionId}\0${context.workspaceId}\0${context.machineId}\0${workdirB64}\0${botHeaderValue}\0${memoryHeaderValue}`,
+      'utf8'
+    )
+    .digest('base64url');
+  return `${MCP_HTTP_SESSION_TOKEN_PREFIX}${mac}`;
+};
+
 /** Header set for one session's MCP server entry (ACP `HttpHeader` shape). */
 export const buildLodyMcpHttpHeaders = (
   endpoint: LodyMcpHttpEndpoint,
-  context: {
-    sessionId: string;
-    workspaceId: string;
-    machineId: string;
-    workdir: string;
-    botTools?: BotToolsExposure;
-    memoryTools?: boolean;
-  }
+  context: LodyMcpHttpSessionTokenContext
 ): Array<{ name: string; value: string }> => {
   const botHeaderValue = encodeBotToolsHeaderValue(context.botTools);
   const memoryHeaderValue = encodeMemoryToolsHeaderValue(context.memoryTools);
   return [
-    { name: 'Authorization', value: `Bearer ${endpoint.token}` },
+    {
+      name: 'Authorization',
+      value: `Bearer ${deriveLodyMcpHttpSessionToken(endpoint.token, context)}`,
+    },
     { name: MCP_HTTP_SESSION_ID_HEADER, value: context.sessionId },
     { name: MCP_HTTP_WORKSPACE_ID_HEADER, value: context.workspaceId },
     { name: MCP_HTTP_MACHINE_ID_HEADER, value: context.machineId },

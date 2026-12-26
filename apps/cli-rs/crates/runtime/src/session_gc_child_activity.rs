@@ -72,22 +72,116 @@ fn read_system_process_table() -> Result<Vec<ProcessTableEntry>, String> {
 
 #[cfg(not(unix))]
 fn read_system_process_table() -> Result<Vec<ProcessTableEntry>, String> {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing().with_cpu(),
+    let command = concat!(
+        "$ProgressPreference = 'SilentlyContinue'; ",
+        "Get-CimInstance -ClassName Win32_Process | ",
+        "Select-Object ProcessId,ParentProcessId,KernelModeTime,UserModeTime,",
+        "@{Name=\"CreationDateMs\";Expression={if ($_.CreationDate) { ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() } else { 0 }}} | ",
+        "ConvertTo-Json -Compress"
     );
-    let mut entries = Vec::with_capacity(sys.processes().len());
-    for (pid, proc_info) in sys.processes() {
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        command,
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd
+        .output()
+        .map_err(|err| format!("failed to run powershell process probe: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "powershell process probe exited with status {}",
+            output.status
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_windows_cim_process_output(&stdout)
+}
+
+#[cfg(any(not(unix), test))]
+fn json_value_to_u64(value: &serde_json::Value) -> Option<u64> {
+    match value {
+        serde_json::Value::Number(num) => num.as_u64().or_else(|| {
+            num.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f as u64)
+        }),
+        serde_json::Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn json_value_to_i64(value: &serde_json::Value) -> Option<i64> {
+    match value {
+        serde_json::Value::Number(num) => num
+            .as_i64()
+            .or_else(|| num.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)),
+        serde_json::Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// Parses `Get-CimInstance Win32_Process | ConvertTo-Json -Compress` output,
+/// matching `readWindowsProcessTable` in `apps/cli/src/monitor/process-table.ts`.
+#[cfg(any(not(unix), test))]
+pub(crate) fn parse_windows_cim_process_output(
+    stdout: &str,
+) -> Result<Vec<ProcessTableEntry>, String> {
+    let trimmed = stdout.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|err| format!("invalid windows process table json: {err}"))?;
+    let rows: Vec<&serde_json::Value> = match &parsed {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        serde_json::Value::Object(_) => vec![&parsed],
+        _ => return Err("unexpected windows process table json shape".to_owned()),
+    };
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(obj) = row.as_object() else {
+            continue;
+        };
+        let Some(pid) = obj
+            .get("ProcessId")
+            .and_then(json_value_to_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            continue;
+        };
+        let parent_pid = obj
+            .get("ParentProcessId")
+            .and_then(json_value_to_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let started_at_ms = obj
+            .get("CreationDateMs")
+            .and_then(json_value_to_i64)
+            .unwrap_or(0);
+        let kernel_100ns = obj
+            .get("KernelModeTime")
+            .and_then(json_value_to_u64)
+            .unwrap_or(0);
+        let user_100ns = obj
+            .get("UserModeTime")
+            .and_then(json_value_to_u64)
+            .unwrap_or(0);
         entries.push(ProcessTableEntry {
-            pid: pid.as_u32(),
-            parent_pid: proc_info.parent().map_or(0, sysinfo::Pid::as_u32),
+            pid,
+            parent_pid,
             process_group_id: None,
-            started_at_ms: i64::try_from(proc_info.start_time().saturating_mul(1_000))
-                .unwrap_or(i64::MAX),
-            cpu_time_micros: proc_info.accumulated_cpu_time().saturating_mul(1_000),
+            started_at_ms,
+            cpu_time_micros: kernel_100ns.saturating_add(user_100ns) / 10,
         });
     }
     Ok(entries)

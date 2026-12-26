@@ -4,7 +4,7 @@ import {
   formatBotChannelMessagePrompt,
   getSessionRoomId,
   isLoroRepoDocDeleted,
-  verifyWorkspaceBotOwnership,
+  verifyWorkspaceBot,
   type BotActionSpec,
   type BotConnectionConfig,
   type BotId,
@@ -363,12 +363,8 @@ async function dispatchClaimedCardAction(args: {
       (effectiveBotId
         ? await readWorkspaceBotByIdFromRepo(ctx.manager.repo, ctx.workspaceId, effectiveBotId)
         : null);
-    const botMemory =
-      effectiveBot &&
-      !effectiveBot.isArchived &&
-      verifyWorkspaceBotOwnership(effectiveBot, ctx.workspaceId)
-        ? effectiveBot.memory
-        : undefined;
+    const verifiedBot = verifyWorkspaceBot(effectiveBot, ctx.workspaceId);
+    const botMemory = verifiedBot && !verifiedBot.isArchived ? verifiedBot.memory : undefined;
     const providerLabel = pluginDisplayName(ctx.registry, ctxRow.plugin_id);
 
     if (effectiveBotId) {
@@ -381,7 +377,6 @@ async function dispatchClaimedCardAction(args: {
         tag: 'bot-connections',
         updater: (existing) => ({
           id: workItemId,
-          ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
           title: ctxRow.title,
           stage: 'working',
           origin: 'channel',
@@ -412,6 +407,8 @@ async function dispatchClaimedCardAction(args: {
 
     await enqueueBotSessionTurn({
       manager: ctx.manager,
+      workspaceId: ctx.workspaceId,
+      bot: verifiedBot,
       sessionId: contextSessionId,
       machineId: ctx.machineId,
       meta: { ...contextMeta, cliType: primary.cliType, agentType: primary.agentType },

@@ -105,7 +105,7 @@ jobs:
             -p lody-scripted-acp \
             -p lody-conformance
 
-      # lody-mobile-uniffi enables `sqlite-store` by default and depends on
+      # lody-mobile-uniffi always enables `sqlite-store` and depends on
       # `loro-repo-engine` (since #4202), so `rusqlite` is expected there;
       # keep forbidding `rusqlite` in default `lody-client` and forbidding
       # `native-tls` / `openssl-sys` in both crates.

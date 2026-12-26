@@ -176,6 +176,7 @@ fn classify_e2ee_structured_code(
 ) -> Option<PortError> {
     match code {
         "e2ee_device_revoked"
+        | "e2ee_device_unauthorized"
         | "e2ee_member_removed"
         | "e2ee_unauthorized"
         | "e2ee_account_mismatch"
@@ -184,6 +185,9 @@ fn classify_e2ee_structured_code(
         | "e2ee_pairing_key_revoked"
         | "e2ee_pairing_mac_invalid" => Some(PortError::auth_revoked(msg)),
         "e2ee_pairing_forbidden" | "e2ee_pairing_unavailable" => {
+            Some(PortError::with_code(ErrorCode::Forbidden, msg))
+        }
+        _ if lody_core::e2ee::is_e2ee_domain_authorization_refusal(code) => {
             Some(PortError::with_code(ErrorCode::Forbidden, msg))
         }
         "e2ee_conflict"
@@ -1459,7 +1463,7 @@ mod tests {
         use axum::routing::post;
         use axum::{Json, Router};
         use lody_core::{LodyControlBackend as _, ServerProfile};
-        use lody_ports::{MachineId, RemoteSyncBridge as _, VirtualClock, WorkspaceId};
+        use lody_ports::{MachineId, VirtualClock, WorkspaceId};
         use std::sync::Arc;
         use tokio::net::TcpListener;
 
@@ -1829,5 +1833,25 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
         assert_eq!(err.disposition(), ErrorDisposition::ClientInvalid);
         assert_eq!(err.message(), "e2ee_pairing_expired_create_new_command");
         assert!(RemotePairingExpired::is_error(&err));
+    }
+
+    #[test]
+    fn staging_and_transition_unauthorized_classify_as_forbidden() {
+        for code in ["e2ee_staging_unauthorized", "e2ee_unauthorized_transition"] {
+            let err = classify_e2ee_structured_code(code, "refused", None)
+                .expect("unauthorized code should classify");
+            assert_eq!(err.code, ErrorCode::Forbidden, "{code}");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "{code}");
+            assert_ne!(err.code, ErrorCode::Unauthorized, "{code}");
+            assert!(!err.disposition.is_retryable(), "{code}");
+        }
+    }
+
+    #[test]
+    fn e2ee_device_unauthorized_classifies_as_auth_revoked() {
+        let err = classify_e2ee_structured_code("e2ee_device_unauthorized", "device kicked", None)
+            .expect("e2ee_device_unauthorized should classify");
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+        assert_eq!(err.disposition(), ErrorDisposition::AuthRevoked);
     }
 }

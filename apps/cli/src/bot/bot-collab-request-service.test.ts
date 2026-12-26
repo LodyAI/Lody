@@ -3,14 +3,16 @@ import { LoroRepo } from 'loro-repo';
 import {
   WORKSPACE_BOT_VERSION,
   derivePrimaryBotId,
+  getBotRequestsFlockDocId,
+  getBotStateFlockDocId,
   getSessionRoomId,
   getWorkspaceFlockDocId,
   parseBotCollabResultWakePrompt,
+  readBotRequestsForBotFromFlock,
   readSessionBotContextKind,
-  readWorkspaceBotRequestsFromFlock,
-  writeWorkspaceBotRequestToFlock,
+  writeBotRequestToFlock,
+  writeBotWorkItemToBotFlock,
   writeWorkspaceBotToFlock,
-  writeWorkspaceBotWorkItemToFlock,
   type BotCollabRequestDoc,
   type MachineId,
   type SessionId,
@@ -56,6 +58,10 @@ afterEach(async () => {
 async function createTestHarness() {
   const repo = await LoroRepo.create({});
   const { flock } = await repo.openFlockDoc(flockDocId);
+  const { flock: requestsFlock } = await repo.openFlockDoc(getBotRequestsFlockDocId(workspaceId));
+  const { flock: aliceBotFlock } = await repo.openFlockDoc(
+    getBotStateFlockDocId(workspaceId, alicePrimaryBotId)
+  );
   const docs = new Map<SessionId, SessionDocument>();
 
   const manager = {
@@ -93,7 +99,18 @@ async function createTestHarness() {
   const readQueue = async (sessionId: SessionId) =>
     (await (await manager.getOrCreateSessionDoc(sessionId)).getDocState())?.mq ?? [];
 
-  return { repo, flock, docs, manager, getMeta, setMeta, readReceipt, readQueue };
+  return {
+    repo,
+    flock,
+    requestsFlock,
+    aliceBotFlock,
+    docs,
+    manager,
+    getMeta,
+    setMeta,
+    readReceipt,
+    readQueue,
+  };
 }
 
 type TestHarness = Awaited<ReturnType<typeof createTestHarness>>;
@@ -141,7 +158,7 @@ async function seedAlicePrimary(fixture: TestHarness, overrides: Partial<Workspa
     ...overrides,
   });
   writeWorkspaceBotToFlock(fixture.flock, aliceBot);
-  writeWorkspaceBotWorkItemToFlock(fixture.flock, alicePrimaryBotId, {
+  writeBotWorkItemToBotFlock(fixture.aliceBotFlock, {
     id: 'wi-release',
     title: 'Android v2.1 Release',
     stage: 'working',
@@ -182,7 +199,7 @@ function seedRequest(
     updatedAt: 1000,
     ...overrides,
   } as BotCollabRequestDoc;
-  writeWorkspaceBotRequestToFlock(fixture.flock, alicePrimaryBotId, req);
+  writeBotRequestToFlock(fixture.requestsFlock, req);
   return req;
 }
 
@@ -194,7 +211,7 @@ async function completeExecTurn(
     | { readonly outcomeKind: 'succeeded'; readonly text: string; readonly timestamp: number }
     | { readonly outcomeKind: 'failed' }
 ) {
-  const row = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[requestId];
+  const row = readBotRequestsForBotFromFlock(fixture.requestsFlock, alicePrimaryBotId)[requestId];
   if (!row || row.status !== 'running') {
     throw new Error(`Expected running request ${requestId}`);
   }
@@ -275,7 +292,7 @@ describe('BotCollabRequestService', () => {
       },
     });
 
-    const stored = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
+    const stored = readBotRequestsForBotFromFlock(fixture.requestsFlock, alicePrimaryBotId)[
       'req-reject'
     ];
     expect(stored).toMatchObject({
@@ -359,7 +376,7 @@ describe('BotCollabRequestService', () => {
     expect(approveRes).toMatchObject({ ok: true, requestId: 'req-approve', status: 'running' });
     expect(await fixture.readQueue(alicePrimarySessionId)).toHaveLength(0);
 
-    const runningRow = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
+    const runningRow = readBotRequestsForBotFromFlock(fixture.requestsFlock, alicePrimaryBotId)[
       'req-approve'
     ]!;
     if (runningRow.status !== 'running') throw new Error('Expected running row');
@@ -394,7 +411,7 @@ describe('BotCollabRequestService', () => {
       reviewBeforeSend: false,
     });
     expect(memApproveRes).toMatchObject({ ok: true, status: 'running' });
-    const memRow = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
+    const memRow = readBotRequestsForBotFromFlock(fixture.requestsFlock, alicePrimaryBotId)[
       'req-approve-mem'
     ]!;
     if (memRow.status !== 'running') throw new Error('Expected running row');
@@ -420,7 +437,7 @@ describe('BotCollabRequestService', () => {
     expect(settled).toBe(true);
 
     expect(
-      readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)['req-approve']
+      readBotRequestsForBotFromFlock(fixture.requestsFlock, alicePrimaryBotId)['req-approve']
     ).toMatchObject({
       status: 'completed',
       replyText: 'Android v2.1 is scheduled for next Tuesday after QA.',
@@ -475,7 +492,7 @@ describe('BotCollabRequestService', () => {
       timestamp: clock,
     });
 
-    const draftRow = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
+    const draftRow = readBotRequestsForBotFromFlock(fixture.requestsFlock, alicePrimaryBotId)[
       'req-draft'
     ]!;
     expect(draftRow.status).toBe('draft_ready');
@@ -502,7 +519,7 @@ describe('BotCollabRequestService', () => {
     });
     expect(sent).toMatchObject({ ok: true, status: 'completed' });
     expect(
-      readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)['req-draft']
+      readBotRequestsForBotFromFlock(fixture.requestsFlock, alicePrimaryBotId)['req-draft']
     ).toMatchObject({
       status: 'completed',
       replyText: 'Alice is focused on the Android v2.1 release.',
@@ -858,7 +875,7 @@ describe('BotCollabRequestService', () => {
     ).toMatchObject({ ok: false });
 
     const readRequest = (id: string) =>
-      readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[id];
+      readBotRequestsForBotFromFlock(fixture.requestsFlock, alicePrimaryBotId)[id];
     const ackPlain = await service.handleAction(alicePrimarySessionId, {
       kind: 'acknowledge',
       toBotId: alicePrimaryBotId,

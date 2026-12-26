@@ -20,6 +20,7 @@ import {
   makeMailboxStatusCache,
   E2EE_HISTORY_MAX_PAGE_RECORDS,
   type E2eeContentTokenRequest,
+  type E2eeContentStreamGcTokenRequest,
   type E2eeMemberOffer,
 } from '@lody/cloud-api';
 import { decodeMemberKeyPackage, MemberOfferSchema } from '@lody/e2ee-client/member';
@@ -83,7 +84,6 @@ export const historyPage = z.object({
   nextCursor: z.string().min(1).max(4096).nullable(),
 });
 /** Bytes of whole history one in-memory replay buffers; resumable paging is LedgerFeed's. */
-const MAX_BUFFERED_HISTORY_BYTES = 32 * 1024 * 1024;
 /** Pairing request bytes the relay accepts: 131,072 hex characters. */
 export const PAIRING_REQUEST_MAX_BYTES = 65536;
 const join = z.object({
@@ -102,6 +102,14 @@ const grant = z.object({
   bucketId: z.string().min(1),
   gatewayBaseUrl: z.string().url(),
   routeCandidates: z.array(z.string().max(32)).max(8).optional(),
+  expiresIn: integer.min(1).max(900),
+  expiresAt: integer,
+});
+const gcGrant = z.object({
+  token: z.string().min(1).max(16384),
+  bucketId: z.string().min(1),
+  gatewayBaseUrl: z.string().url(),
+  shardHostSuffix: z.string().max(255).optional(),
   expiresIn: integer.min(1).max(900),
   expiresAt: integer,
 });
@@ -186,6 +194,7 @@ export const refusalCode = (cause: unknown) => {
   return typeof code === 'string' &&
     (/^e2ee_[a-z0-9_-]{1,64}$/.test(code) ||
       code === 'already_member' ||
+      code === 'stream_gc_not_enabled' ||
       code === 'workspace_transfer_active_subscription' ||
       code === 'workspace_transfer_payment_required')
     ? code
@@ -494,8 +503,7 @@ export function makePersonalCloudNetwork(
     const pages: z.infer<typeof historyPage>[] = [];
     let cursor: string | undefined;
     let fixed: z.infer<typeof checkpoint> | undefined;
-    let count = 0,
-      size = 0;
+    let count = 0;
     while (true) {
       const page = yield* history({
         ...(credential ? { credential } : {}),
@@ -509,8 +517,7 @@ export function makePersonalCloudNetwork(
       )
         return yield* failure();
       count += page.recordsHex.length;
-      size += page.recordsHex.reduce((n, r) => n + r.length / 2, 0);
-      if (count > fixed.length || size > MAX_BUFFERED_HISTORY_BYTES) return yield* failure();
+      if (count > fixed.length) return yield* failure();
       pages.push(page);
       if (page.nextCursor === null) {
         if (count !== fixed.length) return yield* failure();
@@ -785,7 +792,6 @@ export function makePersonalCloudNetwork(
             const records: Uint8Array[] = [];
             let cursor: string | undefined;
             let fixed: z.infer<typeof checkpoint> | undefined;
-            let size = 0;
             let pageIndex = 0;
             while (true) {
               const hint =
@@ -810,11 +816,7 @@ export function makePersonalCloudNetwork(
               fixed ??= page.checkpoint;
               if (!isMatchingSuffixPage(page, base.length + records.length, fixed))
                 return yield* failure();
-              for (const record of page.recordsHex) {
-                size += record.length / 2;
-                if (size > MAX_BUFFERED_HISTORY_BYTES) return yield* failure();
-                records.push(raw(record));
-              }
+              for (const record of page.recordsHex) records.push(raw(record));
               if (base.length + records.length > fixed.length) return yield* failure();
               if (page.nextCursor === null) {
                 // The session's normal feed refresh consumes and verifies this page too.
@@ -1338,6 +1340,37 @@ export function makePersonalCloudNetwork(
       )
     );
   };
+  const contentStreamGcToken = (
+    credential: string,
+    args: Omit<E2eeContentStreamGcTokenRequest, 'workspaceId' | 'credential' | 'cliToken'>
+  ) => {
+    const original = {
+      ...access(credential),
+      ...(args.rejectedToken === undefined ? {} : { rejectedToken: args.rejectedToken }),
+    };
+    return boundRequest(
+      () =>
+        client.action(api.e2eeContent.contentStreamGcToken, original).catch((error: unknown) => {
+          const message =
+            error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+          if (/Could not find public function|ArgumentValidationError/.test(message)) {
+            throw Object.assign(new Error('stream_gc_not_enabled'), {
+              data: { code: 'stream_gc_not_enabled' },
+            });
+          }
+          throw error;
+        }),
+      gcGrant
+    ).pipe(
+      Effect.flatMap((value) =>
+        value.bucketId !== 'lody' &&
+        value.bucketId !== 'default' &&
+        isAllowedGatewayUrl(value.gatewayBaseUrl)
+          ? Effect.succeed(value)
+          : Effect.fail(failure())
+      )
+    );
+  };
   // Device-authenticated member relay. The credential is the session's own; a reply for
   // another workspace is refused here, and the public host verifies every package.
   const memberAccess = (access: { workspaceId: string; credential: string }) =>
@@ -1567,6 +1600,7 @@ export function makePersonalCloudNetwork(
     mailbox,
     staging,
     contentToken,
+    contentStreamGcToken,
     allHistory,
     members,
     machineSharing,

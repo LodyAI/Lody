@@ -54,14 +54,13 @@ import {
 } from '@/lib/permission-request-presentation';
 import { toast } from '@/lib/toast';
 import { useBotConversation } from './bot-conversation';
-import { formatTaskNumber, type BotTaskBoardRow } from './bot-task-board-model';
+import type { BotTaskBoardRow } from './bot-task-board-model';
 import { dispatchTextToChildSession } from './use-bot-action-executor';
 
 type ToolCallContent = Extract<MessageContent, { type: 'tool_call' }>;
 
 export type BotPreviewChildAttentionItem = {
   readonly sessionId: SessionId;
-  readonly taskNumber: number | null;
   readonly taskTitle: string;
   readonly turnId: string;
   readonly toolCall: ToolCallContent;
@@ -172,12 +171,6 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     cursor: 'pointer',
-  },
-  taskNum: {
-    flexShrink: 0,
-    fontWeight: 600,
-    fontVariantNumeric: 'tabular-nums',
-    color: colors.label,
   },
   taskTitle: {
     minWidth: 0,
@@ -485,20 +478,17 @@ function findLatestChildAssistantQuestion(
 function AttentionCardHeader({
   badgeIcon,
   badgeLabel,
-  taskNumber,
   taskTitle,
   onOpenTask,
   onDismiss,
 }: {
   badgeIcon: ReactNode;
   badgeLabel: string;
-  taskNumber: number | null;
   taskTitle: string;
   onOpenTask?: () => void;
   onDismiss?: () => void;
 }) {
   const { t } = useTranslation();
-  const taskTag = formatTaskNumber(taskNumber);
   return (
     <div {...stylex.props(styles.topBar)}>
       <div {...stylex.props(styles.topLeft)}>
@@ -513,7 +503,6 @@ function AttentionCardHeader({
           onClick={onOpenTask}
           {...stylex.props(styles.taskBtn)}
         >
-          {taskTag ? <span {...stylex.props(styles.taskNum)}>{taskTag}</span> : null}
           <span {...stylex.props(styles.taskTitle)}>{taskTitle}</span>
         </button>
       </div>
@@ -544,7 +533,6 @@ function AttentionCardHeader({
 }
 
 function PermissionCardContent({
-  taskNumber,
   taskTitle,
   toolCall,
   permission,
@@ -554,7 +542,6 @@ function PermissionCardContent({
   onSelectOption,
   onRejectWithFeedback,
 }: {
-  taskNumber: number | null;
   taskTitle: string;
   toolCall: ToolCallContent;
   permission: PermissionRequest;
@@ -643,7 +630,6 @@ function PermissionCardContent({
       <AttentionCardHeader
         badgeIcon={<ShieldAlert size={12} aria-hidden="true" />}
         badgeLabel={t('bot.childAttention.permissionBadge', 'Permission request')}
-        taskNumber={taskNumber}
         taskTitle={taskTitle}
         onOpenTask={onOpenTask}
         onDismiss={onDismiss}
@@ -799,7 +785,6 @@ function PermissionCardContent({
 
 export function LiveChildAttentionCard({
   session,
-  taskNumber,
   onOpenTask,
   embedded = false,
   maxQuestionChars = 360,
@@ -807,7 +792,6 @@ export function LiveChildAttentionCard({
   emptyFallback = null,
 }: {
   session: NonNullable<BotTaskBoardRow['session']>;
-  taskNumber: number | null;
   onOpenTask?: (sessionId: string) => void;
   embedded?: boolean;
   maxQuestionChars?: number | null;
@@ -901,7 +885,6 @@ export function LiveChildAttentionCard({
         <AttentionCardHeader
           badgeIcon={<MessageSquareWarning size={12} aria-hidden="true" />}
           badgeLabel={t('bot.childAttention.questionBadge', 'Question from task')}
-          taskNumber={taskNumber}
           taskTitle={taskTitle}
           onOpenTask={openChildTask}
           onDismiss={dismissAttention}
@@ -958,7 +941,6 @@ export function LiveChildAttentionCard({
   if (activePermission) {
     return (
       <PermissionCardContent
-        taskNumber={taskNumber}
         taskTitle={taskTitle}
         toolCall={activePermission.toolCall}
         permission={activePermission.permission}
@@ -1007,7 +989,6 @@ export function LiveChildAttentionCard({
         <AttentionCardHeader
           badgeIcon={<MessageSquareWarning size={12} aria-hidden="true" />}
           badgeLabel={t('bot.childAttention.awaitingReplyBadge', 'Waiting for reply')}
-          taskNumber={taskNumber}
           taskTitle={taskTitle}
           onOpenTask={openChildTask}
           onDismiss={dismissAttention}
@@ -1064,11 +1045,11 @@ export function BotChildAttentionCards() {
     if (!coordinator) return [];
     const list: Array<{
       session: NonNullable<BotTaskBoardRow['session']>;
-      taskNumber: number | null;
       latestMessageAt: number;
     }> = [];
     const seen = new Set<string>();
     for (const row of coordinator.tasks.values()) {
+      if (row.isIgnored) continue;
       const blockedMembers = row.members.filter((m) => m.bucket === 'needsYou');
       if (blockedMembers.length > 0) {
         for (const member of blockedMembers) {
@@ -1076,7 +1057,6 @@ export function BotChildAttentionCards() {
           seen.add(member.session.id);
           list.push({
             session: member.session,
-            taskNumber: row.taskNumber,
             latestMessageAt: member.latestMessageAt,
           });
         }
@@ -1084,7 +1064,6 @@ export function BotChildAttentionCards() {
         seen.add(row.session.id);
         list.push({
           session: row.session,
-          taskNumber: row.taskNumber,
           latestMessageAt: row.latestMessageAt,
         });
       }
@@ -1107,7 +1086,6 @@ export function BotChildAttentionCards() {
         {previewItems?.map((item) => (
           <PermissionCardContent
             key={`preview:${item.sessionId}:${item.permission.requestId}`}
-            taskNumber={item.taskNumber}
             taskTitle={item.taskTitle}
             toolCall={item.toolCall}
             permission={item.permission}
@@ -1125,7 +1103,6 @@ export function BotChildAttentionCards() {
           <LiveChildAttentionCard
             key={target.session.id}
             session={target.session}
-            taskNumber={target.taskNumber}
             onOpenTask={coordinator.openTask}
           />
         ))}

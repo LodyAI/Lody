@@ -8,12 +8,17 @@ use crate::{e2ee_endpoints::E2eeConvexEndpoint as Endpoint, util::random_bytes};
 use lody_core::e2ee::private_session::{
     Keyring, MachineBranch, PairScope, Personal, Policy, decode_id,
 };
-use lody_ports::{PortError, PortErrorKind, PortResult as Result, WorkspaceId};
+use lody_ports::{
+    PortError, PortErrorKind, PortResult as Result, PrivateFrame, PrivateFrameError,
+    PrivateRoomKeys, WorkspaceId,
+};
 use loro_e2ee_core::protocol::ledger::{DeviceKind, LedgerView};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{fs, path::PathBuf, sync::atomic::Ordering};
+use std::{
+    collections::BTreeMap, fs, future::Future, path::PathBuf, pin::Pin, sync::atomic::Ordering,
+};
 use zeroize::Zeroizing;
 
 #[derive(Deserialize, Serialize)]
@@ -31,6 +36,24 @@ struct Original {
     version: String,
     frame: String,
 }
+/// Keys of private conversations in use, so the shared engine never waits for custody.
+#[derive(Default)]
+pub(super) struct LoadedRings(BTreeMap<(WorkspaceId, String), LoadedRing>);
+
+struct LoadedRing {
+    generation: u64,
+    device: [u8; 32],
+    view: LedgerView,
+    history: Keyring,
+    /// Absent for a reader, who may not write either.
+    control: Option<Keyring>,
+}
+impl LoadedRings {
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 struct Host<'a> {
     engine: &'a Engine,
     ws: &'a WorkspaceId,
@@ -225,7 +248,33 @@ impl<'a> Host<'a> {
             .verify(self.me.view, id, prev.as_ref().map(|s| &s.policy))
             .map_err(bad)?;
         self.ring(id, false, Some(next))?;
-        self.save(id, next)
+        self.save(id, next)?;
+        if self.loaded(id) {
+            self.load_ring(id)?;
+        }
+        Ok(())
+    }
+    fn loaded(&self, id: &str) -> bool {
+        let key = (self.ws.clone(), id.to_owned());
+        self.engine.private_rings.lock().0.contains_key(&key)
+    }
+    fn load_ring(&self, id: &str) -> Result<()> {
+        let state = self.pinned(id)?;
+        let owned = self.scope(id)?.member == self.custody.member_id;
+        let ring = LoadedRing {
+            generation: self.generation,
+            device: *self.me.device,
+            view: self.me.view.clone(),
+            history: self.ring(id, false, state.as_ref())?,
+            control: owned
+                .then(|| self.ring(id, true, state.as_ref()))
+                .transpose()?,
+        };
+        let key = (self.ws.clone(), id.to_owned());
+        let mut rings = self.engine.private_rings.lock();
+        self.fence()?;
+        rings.0.insert(key, ring);
+        Ok(())
     }
     async fn put(&self, to: &[u8; 32], version: &str, frame: String, init: bool) -> Result<()> {
         let mut args = json!({"recipient":hex::encode(to),"version":version,"frameHex":frame});
@@ -438,6 +487,13 @@ impl Host<'_> {
                 return Err(pending());
             }
             after = next.to_owned();
+        }
+        // Unsharing drops a conversation from the server's list. What was synced stays readable.
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if self.scope(&name).is_ok() && !ids.contains(&name) {
+                ids.push(name);
+            }
         }
         Ok(json!({"member":member,"sessions":ids}))
     }
@@ -659,5 +715,74 @@ impl Engine {
             }
             _ => Err(pending()),
         }
+    }
+}
+
+impl Engine {
+    fn with_loaded_ring(
+        &self,
+        frame: &PrivateFrame<'_>,
+        use_ring: impl FnOnce(&LoadedRing) -> std::result::Result<Vec<u8>, PrivateFrameError>,
+    ) -> std::result::Result<Vec<u8>, PrivateFrameError> {
+        let key = (frame.workspace_id.clone(), frame.session_id.to_owned());
+        let rings = self.private_rings.lock();
+        let current = self.logout_gen.load(Ordering::Acquire);
+        let ring = rings.0.get(&key).filter(|r| r.generation == current);
+        use_ring(ring.ok_or(PrivateFrameError::MissingKey)?)
+    }
+}
+
+/// The page's rooms sync through the shared engine, which borrows this device's keys here.
+impl PrivateRoomKeys for Engine {
+    fn seal(
+        &self,
+        frame: &PrivateFrame<'_>,
+        plaintext: &[u8],
+    ) -> std::result::Result<Vec<u8>, PrivateFrameError> {
+        self.with_loaded_ring(frame, |loaded| {
+            let control = loaded.control.as_ref().ok_or(PrivateFrameError::Rejected)?;
+            let ring = if frame.resource.starts_with("doc:") {
+                control
+            } else {
+                &loaded.history
+            };
+            ring.seal_frame(&loaded.view, &loaded.device, frame, plaintext)
+        })
+    }
+    fn open(
+        &self,
+        frame: &PrivateFrame<'_>,
+        author: &[u8; 32],
+        sealed: &[u8],
+    ) -> std::result::Result<Vec<u8>, PrivateFrameError> {
+        self.with_loaded_ring(frame, |loaded| {
+            let ring = if frame.resource.starts_with("doc:") {
+                loaded.control.as_ref().ok_or(PrivateFrameError::Rejected)?
+            } else {
+                &loaded.history
+            };
+            ring.open_frame(&loaded.view, author, frame, sealed)
+        })
+    }
+    fn load<'a>(
+        &'a self,
+        ws: &'a WorkspaceId,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.require_open_desktop_reader(ws).await?;
+            let c = self.unseal_workspace_custody(ws).await?;
+            let view = self
+                .load_verified_ledger_view_for_desktop(ws, c.scope.group_id)
+                .await?;
+            let host = Host::new(self, ws, &c, &view)?;
+            if host.scope(id)?.member == c.member_id {
+                host.initialize().await?;
+            }
+            if host.loaded(id) || host.load_ring(id).is_err() {
+                host.fetch(id).await?;
+            }
+            host.load_ring(id)
+        })
     }
 }

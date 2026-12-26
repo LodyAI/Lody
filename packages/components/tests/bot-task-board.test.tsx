@@ -116,7 +116,6 @@ describe('BotTaskBoardView', () => {
       workItems: {
         'wi-36': {
           id: 'wi-36',
-          taskNumber: 36,
           title: '老用户邀请码结算展示与后端核查',
           stage: 'review',
           progressNote: '前后端改造已完成，等待最终验收。',
@@ -125,7 +124,6 @@ describe('BotTaskBoardView', () => {
         },
         'wi-trigger': {
           id: 'wi-trigger',
-          taskNumber: 37,
           title: 'GitHub Issue #42 告警分诊',
           stage: 'blocked',
           pendingAction: '确认是否直接开启修复任务？',
@@ -166,7 +164,6 @@ describe('BotTaskBoardView', () => {
 
     const multiCard = container!.querySelector('[data-project-task-card="wi-36"]')!;
     expect(multiCard).not.toBeNull();
-    expect(multiCard.textContent).toContain('T36');
     expect(multiCard.textContent).toContain('老用户邀请码结算展示与后端核查');
     expect(multiCard.textContent).toContain('前后端改造已完成，等待最终验收。');
     // Member rows carry each conversation's own role, title, branch, diff, and distinct excerpt.

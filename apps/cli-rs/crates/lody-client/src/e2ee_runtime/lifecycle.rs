@@ -64,42 +64,31 @@ pub(crate) enum WorkspaceE2eeSlot {
     Encrypted(Box<EncryptedWorkspaceSlot>),
 }
 
-fn build_runtime_config_with_keyring(
+fn build_runtime_config(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &WorkspaceId,
     key_id: &str,
     writer: &str,
-    desktop_detached: bool,
 ) -> E2eeRuntimeConfig {
     let server_id = engine
-        .control_backend
+        .control_backend()
         .profile()
         .server_id
         .as_str()
         .to_string();
     let backend_adapter = engine.control_adapter(workspace_id);
     let kek_adapter = Arc::new(engine.kek_adapter(workspace_id, "lody-host-kek"));
-    let keyring_sync = if desktop_detached {
-        engine.active_keyring_sync()
-    } else {
-        Arc::clone(&engine.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>
-    };
-    let wiper = if desktop_detached {
-        engine.active_wiper()
-    } else {
-        Arc::clone(&engine.wiper) as Arc<dyn loro_e2ee::NamespaceWiper>
-    };
     let mut cfg = E2eeRuntimeConfig::new(
         server_id,
         workspace_id.0.clone(),
         Arc::new(backend_adapter),
         Arc::clone(&engine.store),
         kek_adapter,
-        keyring_sync,
+        Arc::clone(&engine.keyring_sync),
     );
     cfg.writer = writer.to_string();
     cfg.key_id = key_id.to_string();
-    cfg.wiper = wiper;
+    cfg.wiper = Arc::clone(&engine.wiper);
     cfg.clock = Arc::new(ClockPortE2eeClock::new(Arc::clone(&engine.clock)));
     cfg.verifier = Arc::clone(&engine.verifier);
     cfg
@@ -110,17 +99,10 @@ fn ensure_encrypted_slot<'a>(
     map: &'a mut BTreeMap<WorkspaceId, WorkspaceE2eeSlot>,
     workspace_id: &WorkspaceId,
     group_id: Option<GroupId>,
-    desktop_detached: bool,
 ) -> PortResult<&'a mut EncryptedWorkspaceSlot> {
     let needs_init = !matches!(map.get(workspace_id), Some(WorkspaceE2eeSlot::Encrypted(_)));
     if needs_init {
-        let cfg = build_runtime_config_with_keyring(
-            engine,
-            workspace_id,
-            DEFAULT_KEK_ID,
-            DEFAULT_WRITER_ID,
-            desktop_detached,
-        );
+        let cfg = build_runtime_config(engine, workspace_id, DEFAULT_KEK_ID, DEFAULT_WRITER_ID);
         let runtime = match group_id {
             Some(gid) => Arc::new(E2eeRuntime::for_group(cfg, gid)),
             None => Arc::new(E2eeRuntime::new(cfg)),
@@ -157,15 +139,6 @@ pub(super) async fn resolve_runtime_for_command(
     workspace_id: &WorkspaceId,
     group_id: Option<GroupId>,
 ) -> PortResult<Arc<E2eeRuntime>> {
-    resolve_runtime_for_command_with_keyring(engine, workspace_id, group_id, false).await
-}
-
-pub(super) async fn resolve_runtime_for_command_with_keyring(
-    engine: &LoroE2eeRuntimeEngine,
-    workspace_id: &WorkspaceId,
-    group_id: Option<GroupId>,
-    desktop_detached: bool,
-) -> PortResult<Arc<E2eeRuntime>> {
     let effective_gid = match group_id {
         Some(gid) => Some(gid),
         None => match engine.pinned_mode(workspace_id) {
@@ -177,25 +150,13 @@ pub(super) async fn resolve_runtime_for_command_with_keyring(
     };
     let existing = {
         let mut guard = engine.workspaces.write();
-        let slot = ensure_encrypted_slot(
-            engine,
-            &mut guard,
-            workspace_id,
-            effective_gid,
-            desktop_detached,
-        )?;
+        let slot = ensure_encrypted_slot(engine, &mut guard, workspace_id, effective_gid)?;
         Arc::clone(&slot.runtime)
     };
     if let Some(gid) = effective_gid
         && existing.scope().await.is_none()
     {
-        let cfg = build_runtime_config_with_keyring(
-            engine,
-            workspace_id,
-            DEFAULT_KEK_ID,
-            DEFAULT_WRITER_ID,
-            desktop_detached,
-        );
+        let cfg = build_runtime_config(engine, workspace_id, DEFAULT_KEK_ID, DEFAULT_WRITER_ID);
         let rebound = Arc::new(E2eeRuntime::for_group(cfg, gid));
         let mut guard = engine.workspaces.write();
         if let Some(WorkspaceE2eeSlot::Encrypted(slot)) = guard.get_mut(workspace_id) {
@@ -422,13 +383,8 @@ impl LoroE2eeRuntimeEngine {
                     }
                     Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => {
                         if let Ok(gid) = decode_hex_32(&genesis_hash, "genesis_hash")
-                            && let Ok(slot) = ensure_encrypted_slot(
-                                self,
-                                &mut guard,
-                                workspace_id,
-                                Some(gid),
-                                false,
-                            )
+                            && let Ok(slot) =
+                                ensure_encrypted_slot(self, &mut guard, workspace_id, Some(gid))
                         {
                             slot.content_remote_ready = true;
                         }
@@ -603,6 +559,20 @@ impl LoroE2eeRuntimeEngine {
                     workspace_id.clone(),
                     genesis,
                 ))?;
+                // An upgrade halt stops `unlock` after the runtime already opened its keys. The
+                // replay that clears the halt has to finish that unlock.
+                // A deliberate lock keeps the device id, and a device without custody is not locked,
+                // so both are checked.
+                if !self.is_workspace_unlocked(workspace_id)
+                    && rt.device_id().await.is_some()
+                    && !rt
+                        .status_snapshot()
+                        .await
+                        .map_err(|e| self.handle_runtime_err(workspace_id, e))?
+                        .locked
+                {
+                    self.finish_workspace_unlock(workspace_id).await?;
+                }
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
                     "workspaceId": workspace_id.0,
@@ -642,13 +612,110 @@ impl LoroE2eeRuntimeEngine {
         }
     }
 
+    async fn discard_rejected_unstaged_candidates(&self, rt: &E2eeRuntime) {
+        let Some(scope) = rt.scope().await else {
+            return;
+        };
+        let mut removed = false;
+        for attempt in 0..MAX_STAGED_CLEANUP_OCC_RETRIES {
+            let loaded = match self.store.load(&scope).await {
+                Ok(Some(state)) => state,
+                Ok(None) => return,
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        error = %err,
+                        "failed to load e2ee store while discarding rejected unstaged rotation candidate"
+                    );
+                    return;
+                }
+            };
+            if loaded.safety_flags.effective_wipe_reason().is_some()
+                || loaded.custody_blob.is_empty()
+            {
+                return;
+            }
+            if !loaded
+                .safety_flags
+                .staged_candidates
+                .iter()
+                .any(|c| c.stage_token.is_none())
+            {
+                return;
+            }
+            let expected_rev = loaded.rev;
+            let mut next = loaded;
+            next.safety_flags
+                .staged_candidates
+                .retain(|c| c.stage_token.is_some());
+            match self
+                .store
+                .save_atomic(&scope, Some(expected_rev), &next)
+                .await
+            {
+                Ok(_) => {
+                    removed = true;
+                    break;
+                }
+                Err(StoreError::Conflict { .. })
+                    if attempt + 1 < MAX_STAGED_CLEANUP_OCC_RETRIES =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        error = %err,
+                        "failed to discard rejected unstaged rotation candidate from e2ee store"
+                    );
+                    return;
+                }
+            }
+        }
+        if removed && let Err(err) = Box::pin(rt.unlock()).await {
+            lody_telemetry::tracing::warn!(
+                error = %err,
+                "failed to reload e2ee runtime after discarding rejected unstaged rotation candidate"
+            );
+        }
+    }
+
+    pub(super) async fn run_rotate_epoch(
+        &self,
+        rt: &E2eeRuntime,
+        kind: RotationKind,
+    ) -> Result<u32, RuntimeError> {
+        match Box::pin(rt.rotate_epoch(kind)).await {
+            Ok(epoch) => Ok(epoch),
+            Err(err) => {
+                if is_definitive_stage_rejection(&err) {
+                    self.discard_rejected_unstaged_candidates(rt).await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) async fn run_resume_pending_rotations(
+        &self,
+        rt: &E2eeRuntime,
+    ) -> Result<Vec<u32>, RuntimeError> {
+        match Box::pin(rt.resume_pending_rotations()).await {
+            Ok(epochs) => Ok(epochs),
+            Err(err) => {
+                if is_definitive_stage_rejection(&err) {
+                    self.discard_rejected_unstaged_candidates(rt).await;
+                }
+                Err(err)
+            }
+        }
+    }
+
     pub(super) async fn rotate_epoch_typed(
         &self,
         workspace_id: &WorkspaceId,
         kind: RotationKind,
     ) -> PortResult<(u32, Value)> {
         let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
-        match Box::pin(rt.rotate_epoch(kind)).await {
+        match Box::pin(self.run_rotate_epoch(&rt, kind)).await {
             Ok(epoch) => {
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok((epoch, state))
@@ -717,8 +784,7 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
     ) -> PortResult<Value> {
         let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
-        let completed_epochs = rt
-            .resume_pending_rotations()
+        let completed_epochs = Box::pin(self.run_resume_pending_rotations(&rt))
             .await
             .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
         let state = self.refresh_and_emit_status(workspace_id).await?;
@@ -977,7 +1043,16 @@ impl LoroE2eeRuntimeEngine {
         if let Some(state) = self.legacy_cutover_reply(workspace_id, &rt).await? {
             return Ok(state);
         }
-        match rt.unlock().await {
+        let unlocked = match rt.unlock().await {
+            // The halt may come from an older version of this app. Only replaying the ledger with
+            // this version can tell, and clears the halt if every record is supported now.
+            Err(RuntimeError::UpgradeRequired { .. }) => match rt.sync_ledger().await {
+                Ok(_) => rt.unlock().await,
+                Err(err) => Err(err),
+            },
+            result => result,
+        };
+        match unlocked {
             Ok(()) => {
                 if let Some(scope) = rt.scope().await {
                     let genesis = GenesisHash::from_bytes(scope.group_id);
@@ -1154,6 +1229,20 @@ impl LoroE2eeRuntimeEngine {
             self.mark_workspace_unlocked(workspace_id, false);
         }
         map_runtime_err(&err)
+    }
+}
+
+const MAX_STAGED_CLEANUP_OCC_RETRIES: usize = 8;
+
+fn is_definitive_stage_rejection(err: &RuntimeError) -> bool {
+    match err {
+        RuntimeError::Backend(BackendError::Unauthorized(code)) => {
+            lody_core::e2ee::is_e2ee_domain_authorization_refusal(code)
+        }
+        RuntimeError::Backend(BackendError::Protocol(code)) => {
+            lody_core::e2ee::is_e2ee_staging_protocol_refusal(code)
+        }
+        _ => false,
     }
 }
 
@@ -1368,7 +1457,11 @@ pub(super) fn map_runtime_err(err: &RuntimeError) -> PortError {
             PortError::new(PortErrorKind::NotFound, err.to_string())
         }
         RuntimeError::Backend(BackendError::Unauthorized(msg)) => {
-            PortError::new(PortErrorKind::Unauthorized, msg)
+            if lody_core::e2ee::is_e2ee_domain_authorization_refusal(msg) {
+                PortError::with_code(ErrorCode::Forbidden, msg)
+            } else {
+                PortError::new(PortErrorKind::Unauthorized, msg)
+            }
         }
         RuntimeError::Backend(BackendError::Conflict)
         | RuntimeError::Store(StoreError::Conflict { .. }) => {
@@ -1383,5 +1476,110 @@ pub(super) fn map_runtime_err(err: &RuntimeError) -> PortError {
             PortError::new(PortErrorKind::Forbidden, msg)
         }
         _ => PortError::new(PortErrorKind::Internal, err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn definitive_stage_rejection_matches_only_server_staging_verdicts() {
+        let cases = [
+            (
+                RuntimeError::Backend(BackendError::Unauthorized(
+                    "e2ee_staging_unauthorized".to_string(),
+                )),
+                true,
+            ),
+            (
+                RuntimeError::Backend(BackendError::Unauthorized(
+                    "e2ee_unauthorized_transition".to_string(),
+                )),
+                true,
+            ),
+            (
+                RuntimeError::Backend(BackendError::Protocol("e2ee_staging_invalid".to_string())),
+                true,
+            ),
+            (
+                RuntimeError::Backend(BackendError::Protocol("e2ee_staging_corrupt".to_string())),
+                true,
+            ),
+            (
+                RuntimeError::Backend(BackendError::Unauthorized(
+                    "e2eeWorkspaces:history HTTP 401 Unauthorized".to_string(),
+                )),
+                false,
+            ),
+            (
+                RuntimeError::Backend(BackendError::Unauthorized(
+                    "e2ee_not_authenticated".to_string(),
+                )),
+                false,
+            ),
+            (
+                RuntimeError::Backend(BackendError::Unauthorized("e2ee_unauthorized".to_string())),
+                false,
+            ),
+            (
+                RuntimeError::Backend(BackendError::Unauthorized(
+                    "missing backend auth token".to_string(),
+                )),
+                false,
+            ),
+            (
+                RuntimeError::Backend(BackendError::Unsupported("blind_backend")),
+                false,
+            ),
+            (
+                RuntimeError::Backend(BackendError::Protocol(
+                    "convex json decode e2eeEpochStaging:stageGroup: EOF".to_string(),
+                )),
+                false,
+            ),
+            (
+                RuntimeError::Backend(BackendError::Protocol(
+                    "staged group readback missing".to_string(),
+                )),
+                false,
+            ),
+            (
+                RuntimeError::Backend(BackendError::Network("timeout".to_string())),
+                false,
+            ),
+            (RuntimeError::Backend(BackendError::RateLimited), false),
+            (RuntimeError::Backend(BackendError::Conflict), false),
+            (RuntimeError::Backend(BackendError::NotFound), false),
+        ];
+
+        for (err, expected) in cases {
+            assert_eq!(is_definitive_stage_rejection(&err), expected, "{err:?}");
+        }
+    }
+
+    #[test]
+    fn map_runtime_err_maps_domain_refusals_to_forbidden_and_keeps_auth_revoked() {
+        for code in ["e2ee_staging_unauthorized", "e2ee_unauthorized_transition"] {
+            let mapped = map_runtime_err(&RuntimeError::Backend(BackendError::Unauthorized(
+                code.to_string(),
+            )));
+            assert_eq!(mapped.code, ErrorCode::Forbidden, "{code}");
+            assert_eq!(mapped.kind, PortErrorKind::Forbidden, "{code}");
+            assert!(!mapped.disposition.is_auth_revoked(), "{code}");
+            assert!(!mapped.disposition.is_retryable(), "{code}");
+        }
+
+        for msg in [
+            "e2eeWorkspaces:history HTTP 401 Unauthorized",
+            "e2ee_not_authenticated",
+        ] {
+            let mapped = map_runtime_err(&RuntimeError::Backend(BackendError::Unauthorized(
+                msg.to_string(),
+            )));
+            assert_eq!(mapped.code, ErrorCode::Unauthorized, "{msg}");
+            assert_eq!(mapped.kind, PortErrorKind::Unauthorized, "{msg}");
+            assert!(mapped.disposition.is_auth_revoked(), "{msg}");
+        }
     }
 }

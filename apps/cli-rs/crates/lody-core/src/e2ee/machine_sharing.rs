@@ -35,33 +35,25 @@ pub const MACHINE_SHARING_FRESHNESS_TTL_MS: u64 = 900_000;
 /// Cooldown between forced policy refreshes on cached denial decisions (5 seconds).
 pub const MACHINE_SHARING_DENIAL_COOLDOWN_MS: u64 = 5_000;
 
-/// Maximum encoded CBOR byte length of an inner `MachineSharingPolicyBody` (256 KiB).
-pub const MACHINE_SHARING_POLICY_CBOR_MAX_BYTES: usize = 256 * 1024;
-
-/// Maximum encoded CBOR byte length of an outer `MachineSharingOuterEnvelope` (`formats-v1 §18.2`).
-pub const MACHINE_SHARING_OUTER_CBOR_MAX_BYTES: usize = 269_312;
-
-/// Maximum number of projects or session grants in one policy.
-pub const MACHINE_SHARING_MAX_LIST_LEN: usize = 4096;
-
 /// Maximum UTF-8 byte length for string identifiers inside machine-sharing policies.
 pub const MACHINE_SHARING_MAX_ID_BYTES: usize = 256;
 
 /// Maximum JS safe integer (`2^53 - 1`) for revision and issuedAt bounds.
 pub const MACHINE_SHARING_MAX_SAFE_INT: u64 = (1u64 << 53) - 1;
 
+// The policy lists what a machine shares, so its size has no format cap; the host bounds a frame.
 const POLICY_CBOR_LIMITS: CborLimits = CborLimits {
-    max_bytes: MACHINE_SHARING_POLICY_CBOR_MAX_BYTES,
+    max_bytes: usize::MAX,
     max_depth: 8,
-    max_array_len: MACHINE_SHARING_MAX_LIST_LEN,
+    max_array_len: usize::MAX,
     max_bstr_len: MACHINE_SHARING_MAX_ID_BYTES,
 };
 
 const OUTER_CBOR_LIMITS: CborLimits = CborLimits {
-    max_bytes: MACHINE_SHARING_OUTER_CBOR_MAX_BYTES,
+    max_bytes: usize::MAX,
     max_depth: 8,
     max_array_len: 32,
-    max_bstr_len: MACHINE_SHARING_POLICY_CBOR_MAX_BYTES,
+    max_bstr_len: usize::MAX,
 };
 
 fn validate_non_empty_id(value: &str, field: &str) -> PortResult<()> {
@@ -165,12 +157,6 @@ fn session_sort_key(grant: &MachineSharingSessionGrant) -> PortResult<String> {
 }
 
 fn canonicalize_projects(projects: &[String]) -> PortResult<Vec<String>> {
-    if projects.len() > MACHINE_SHARING_MAX_LIST_LEN {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "machine sharing project list exceeds maximum bound",
-        ));
-    }
     let mut rows: Vec<String> = Vec::with_capacity(projects.len());
     for project in projects {
         validate_non_empty_id(project, "localProjectId")?;
@@ -191,12 +177,6 @@ fn canonicalize_projects(projects: &[String]) -> PortResult<Vec<String>> {
 fn canonicalize_sessions(
     sessions: &[MachineSharingSessionGrant],
 ) -> PortResult<Vec<MachineSharingSessionGrant>> {
-    if sessions.len() > MACHINE_SHARING_MAX_LIST_LEN {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "machine sharing session list exceeds maximum bound",
-        ));
-    }
     let mut keyed: Vec<(String, MachineSharingSessionGrant)> = Vec::with_capacity(sessions.len());
     for grant in sessions {
         let key = session_sort_key(grant)?;
@@ -1087,12 +1067,6 @@ pub enum MachineExecutionDecision {
     },
 }
 
-impl MachineExecutionDecision {
-    pub fn is_allowed(&self) -> bool {
-        matches!(self, Self::Allowed { .. })
-    }
-}
-
 /// Pure, `ClockPort`-driven `MachineSharingV4` state machine enforcing:
 /// - Generation isolation (resources keyed by `(workspace, genesis, machine, owner, generation)`),
 /// - Monotonic high-water pin persistence (refusing rollback, same-revision digest conflict, or
@@ -1543,45 +1517,6 @@ impl MachineSharingHostState {
         Ok(MachineExecutionDecision::Allowed {
             reason: MachineExecutionAllowReason::Team,
         })
-    }
-
-    /// Evaluates a verified pinned policy locally on offline/timeout/restart paths.
-    ///
-    /// A pinned denial (`MachineNotShared` / `ProjectNotShared`) stays known until a newer
-    /// verified head replaces it; a pinned *grant* never authorizes offline execution.
-    pub fn known_denial_from_pin(
-        &self,
-        scope: &MachineSharingScope,
-        requester_membership_id: &str,
-        local_project_id: Option<&LocalProjectId>,
-        verified_pinned_policy: Option<&MachineSharingPolicyBody>,
-    ) -> PortResult<Option<MachineExecutionDenialReason>> {
-        scope.validate()?;
-        if requester_membership_id == scope.owner_membership_id {
-            return Ok(None);
-        }
-        let key = scope.resource_key()?;
-        let Some(pin) = self.pins.get(&key) else {
-            return Ok(None);
-        };
-        if pin.head.is_removed() {
-            return Ok(Some(MachineExecutionDenialReason::MachineNotShared));
-        }
-        let Some(policy) = verified_pinned_policy else {
-            return Ok(None);
-        };
-        if policy.scope != *scope || policy.revision != pin.head.revision {
-            return Ok(None);
-        }
-        if !policy.shared_with_team {
-            return Ok(Some(MachineExecutionDenialReason::MachineNotShared));
-        }
-        if let Some(proj) = local_project_id
-            && !policy.projects.iter().any(|p| p == &proj.0)
-        {
-            return Ok(Some(MachineExecutionDenialReason::ProjectNotShared));
-        }
-        Ok(None)
     }
 
     /// Observes retained RAM objects only. Never reads a clock, triggers a refresh, or

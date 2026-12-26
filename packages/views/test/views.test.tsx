@@ -232,6 +232,8 @@ describe('@lody/views standalone rendering and interactions', () => {
     expect(container.querySelector('[data-testid="conversation-drop-overlay"]')).toBeTruthy();
     const checkbox = container.querySelector('button[role="checkbox"]') as HTMLButtonElement | null;
     expect(checkbox).toBeTruthy();
+    // Enabled WorktreeCheckboxPill wraps the pill in a Tooltip trigger as well as when disabledReason is passed.
+    expect(checkbox!.closest('[data-popup-open], span')).toBeTruthy();
     await act(async () => {
       checkbox!.click();
     });

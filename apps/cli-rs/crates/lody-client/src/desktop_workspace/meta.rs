@@ -1,0 +1,1153 @@
+//! Workspace Meta: availability, the catalog observation and metadata commands.
+
+use super::docs::is_native_session_doc_id;
+use super::{DesktopChannel, DesktopWindow, params, unsupported, validate_id, validate_uuid};
+use crate::e2ee::VerifiedNamespaceEncryption;
+use crate::error::map_client_err;
+use crate::rooms::{json_from_wire_value, wire_value_from_json};
+use crate::runtime::LodyClientRuntime;
+use lody_ports::{ClockPort, DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId};
+use loro_repo_client::loro_repo_types::repo_meta::RepoMetaSnapshot;
+use loro_repo_client::loro_repo_types::{
+    ClientRequest, FlockKey, FlockOp, FlockReadBudget, FlockReadSelector, FlockStateEntry,
+    RepoError, RoomKey, RpcResult, TxId, UpdateOrigin, WireValue,
+};
+use loro_repo_client::{ClientError, Namespace, Observed, ReadMode};
+use parking_lot::Mutex;
+use serde::Deserialize;
+use serde_json::{Map, Number, Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, OnceLock, Weak};
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+const READ_BUDGET: FlockReadBudget = FlockReadBudget {
+    max_rows: 4096,
+    max_bytes: 1024 * 1024,
+};
+const MAX_CONFLICT_RETRIES: usize = 4;
+const DOC_BODY_PREFIXES: [&str; 3] = ["m", "f", "ld"];
+const MAX_PATCH_FIELDS: usize = 256;
+const MAX_PATCH_KEY_LEN: usize = 256;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorkspaceParams {
+    workspace_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OpenParams {
+    workspace_id: String,
+    observation_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CommitParams {
+    workspace_id: String,
+    command: MetaCommand,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+enum MetaCommand {
+    UpsertDoc {
+        #[serde(rename = "docId")]
+        doc_id: String,
+        patch: Map<String, Value>,
+        /// Fields to remove. JSON has no `undefined`, so the page names them.
+        #[serde(default)]
+        clear: Vec<String>,
+    },
+    EnsureDoc {
+        #[serde(rename = "docId")]
+        doc_id: String,
+    },
+    DeleteDoc {
+        #[serde(rename = "docId")]
+        doc_id: String,
+    },
+    RestoreDoc {
+        #[serde(rename = "docId")]
+        doc_id: String,
+    },
+    PurgeDoc {
+        #[serde(rename = "docId")]
+        doc_id: String,
+    },
+    EnsureFlock {
+        #[serde(rename = "flockDocId")]
+        flock_doc_id: String,
+        #[serde(rename = "expiresAtMs")]
+        expires_at_ms: Option<f64>,
+    },
+    DeleteFlock {
+        #[serde(rename = "flockDocId")]
+        flock_doc_id: String,
+    },
+    RestoreFlock {
+        #[serde(rename = "flockDocId")]
+        flock_doc_id: String,
+    },
+    PurgeFlock {
+        #[serde(rename = "flockDocId")]
+        flock_doc_id: String,
+    },
+}
+
+impl MetaCommand {
+    fn validate(&self) -> PortResult<()> {
+        match self {
+            Self::UpsertDoc {
+                doc_id,
+                patch,
+                clear,
+            } => {
+                validate_id(doc_id, "docId")?;
+                if patch.len() + clear.len() > MAX_PATCH_FIELDS {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "meta patch has too many fields",
+                    ));
+                }
+                for key in patch.keys().chain(clear) {
+                    if key.len() > MAX_PATCH_KEY_LEN {
+                        return Err(PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "meta patch key too long",
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Self::EnsureDoc { doc_id }
+            | Self::DeleteDoc { doc_id }
+            | Self::RestoreDoc { doc_id }
+            | Self::PurgeDoc { doc_id } => validate_id(doc_id, "docId"),
+            Self::EnsureFlock {
+                flock_doc_id,
+                expires_at_ms,
+            } => {
+                validate_id(flock_doc_id, "flockDocId")?;
+                if let Some(ms) = expires_at_ms
+                    && (!ms.is_finite() || *ms < 0.0)
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "invalid expiresAtMs",
+                    ));
+                }
+                Ok(())
+            }
+            Self::DeleteFlock { flock_doc_id }
+            | Self::RestoreFlock { flock_doc_id }
+            | Self::PurgeFlock { flock_doc_id } => validate_id(flock_doc_id, "flockDocId"),
+        }
+    }
+
+    fn selectors(&self) -> PortResult<Vec<FlockReadSelector>> {
+        match self {
+            Self::EnsureFlock { flock_doc_id, .. }
+            | Self::DeleteFlock { flock_doc_id }
+            | Self::RestoreFlock { flock_doc_id }
+            | Self::PurgeFlock { flock_doc_id } => Ok(vec![
+                FlockReadSelector::Key {
+                    key: flock_key(&["ef", flock_doc_id])?,
+                },
+                FlockReadSelector::Key {
+                    key: flock_key(&["efx", flock_doc_id])?,
+                },
+            ]),
+            Self::PurgeDoc { doc_id } => {
+                let mut out = vec![
+                    FlockReadSelector::Key {
+                        key: flock_key(&["e", doc_id])?,
+                    },
+                    FlockReadSelector::Key {
+                        key: flock_key(&["ts", doc_id])?,
+                    },
+                ];
+                for prefix in DOC_BODY_PREFIXES {
+                    out.push(FlockReadSelector::Prefix {
+                        prefix: flock_key(&[prefix, doc_id])?,
+                    });
+                }
+                Ok(out)
+            }
+            Self::UpsertDoc {
+                doc_id,
+                patch,
+                clear,
+            } => {
+                let mut out = Vec::with_capacity(1 + patch.len() + clear.len());
+                out.push(FlockReadSelector::Key {
+                    key: flock_key(&["e", doc_id])?,
+                });
+                for field in patch.keys().chain(clear) {
+                    out.push(FlockReadSelector::Key {
+                        key: flock_key(&["m", doc_id, field])?,
+                    });
+                }
+                Ok(out)
+            }
+            Self::EnsureDoc { doc_id }
+            | Self::DeleteDoc { doc_id }
+            | Self::RestoreDoc { doc_id } => Ok(vec![FlockReadSelector::Key {
+                key: flock_key(&["e", doc_id])?,
+            }]),
+        }
+    }
+
+    fn ops_for(&self, results: &[Vec<FlockStateEntry>]) -> PortResult<Vec<FlockOp>> {
+        let first = results.first().and_then(|rows| live_row(rows));
+        let exists = first.and_then(|row| row.value.0.as_bool());
+        let known = exists.is_some();
+
+        match self {
+            Self::EnsureDoc { doc_id } => {
+                if known {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![put_bool(&["e", doc_id], true)?])
+                }
+            }
+            Self::DeleteDoc { doc_id } => {
+                if exists == Some(false) {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![put_bool(&["e", doc_id], false)?])
+                }
+            }
+            Self::RestoreDoc { doc_id } => {
+                if exists == Some(false) {
+                    Ok(vec![put_bool(&["e", doc_id], true)?])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            Self::PurgeDoc { .. } | Self::PurgeFlock { .. } => Ok(results
+                .iter()
+                .flat_map(|rows| rows.iter())
+                .filter(|row| !row.deleted)
+                .map(|row| FlockOp::Delete {
+                    key: row.key.clone(),
+                })
+                .collect()),
+            Self::UpsertDoc { doc_id, patch, .. } => {
+                let mut ops = Vec::new();
+                if !known {
+                    ops.push(put_bool(&["e", doc_id], true)?);
+                }
+                for (index, (field, value)) in patch.iter().enumerate() {
+                    let current = results.get(index + 1).and_then(|rows| live_row(rows));
+                    let current_json = current
+                        .map(|row| json_from_wire_value(row.value.clone()))
+                        .transpose()?;
+                    if current_json.as_ref() != Some(value) {
+                        ops.push(FlockOp::Put {
+                            key: flock_key(&["m", doc_id, field])?,
+                            value: wire_value_from_json(value)?,
+                        });
+                    }
+                }
+                let cleared = results.iter().skip(1 + patch.len());
+                ops.extend(
+                    cleared
+                        .filter_map(|rows| live_row(rows))
+                        .map(|row| FlockOp::Delete {
+                            key: row.key.clone(),
+                        }),
+                );
+                Ok(ops)
+            }
+            Self::EnsureFlock {
+                flock_doc_id,
+                expires_at_ms,
+            } => {
+                let mut ops = Vec::new();
+                if !known {
+                    ops.push(put_bool(&["ef", flock_doc_id], true)?);
+                }
+                if let Some(next) = expires_at_ms
+                    && next.is_finite()
+                    && *next >= 0.0
+                {
+                    let current_expiry = results
+                        .get(1)
+                        .and_then(|rows| live_row(rows))
+                        .and_then(|row| wire_nonneg_f64(&row.value));
+                    if !current_expiry.is_some_and(|cur| cur >= *next) {
+                        let num = f64_to_json_value(*next)?;
+                        ops.push(FlockOp::Put {
+                            key: flock_key(&["efx", flock_doc_id])?,
+                            value: wire_value_from_json(&num)?,
+                        });
+                    }
+                }
+                Ok(ops)
+            }
+            Self::DeleteFlock { flock_doc_id } => {
+                if exists == Some(false) {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![put_bool(&["ef", flock_doc_id], false)?])
+                }
+            }
+            Self::RestoreFlock { flock_doc_id } => {
+                if exists == Some(false) {
+                    Ok(vec![put_bool(&["ef", flock_doc_id], true)?])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+        }
+    }
+
+    fn deleted_session_doc_id(&self) -> Option<&str> {
+        match self {
+            Self::DeleteDoc { doc_id } | Self::PurgeDoc { doc_id }
+                if is_native_session_doc_id(doc_id) =>
+            {
+                Some(doc_id.as_str())
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(super) async fn execute(
+    window: &Arc<DesktopWindow>,
+    action: &str,
+    payload: Value,
+) -> PortResult<Value> {
+    match action {
+        "available" => available(window, payload).await,
+        "ownsTodayPages" => owns_today_pages(window, payload).await,
+        "roostSupported" => roost_supported(window, payload).await,
+        "open" => open(window, payload).await,
+        "commit" => commit(window, payload).await,
+        _ => Err(unsupported(action)),
+    }
+}
+
+/// Opens the workspace on the shared engine. A failure is an error, never `false`: that would make
+/// the page fall back to its own copy.
+async fn available(window: &Arc<DesktopWindow>, payload: Value) -> PortResult<Value> {
+    let input: WorkspaceParams = params(payload)?;
+    validate_id(&input.workspace_id, "workspaceId")?;
+    let ws = WorkspaceId(input.workspace_id);
+    window
+        .runtime()
+        .ensure_workspace_connected(&ws, None)
+        .await?;
+    Ok(json!(true))
+}
+
+async fn owns_today_pages(window: &Arc<DesktopWindow>, payload: Value) -> PortResult<Value> {
+    let input: WorkspaceParams = params(payload)?;
+    validate_id(&input.workspace_id, "workspaceId")?;
+    let ws = WorkspaceId(input.workspace_id);
+    window.require_attached(&ws)?;
+    let info = window
+        .runtime()
+        .repo_client()
+        .engine_info()
+        .await
+        .map_err(map_client_err)?;
+    Ok(json!(info.capabilities.iter().any(|c| c == "route_tail")))
+}
+
+async fn roost_supported(window: &Arc<DesktopWindow>, payload: Value) -> PortResult<Value> {
+    let input: WorkspaceParams = params(payload)?;
+    validate_id(&input.workspace_id, "workspaceId")?;
+    let ws = WorkspaceId(input.workspace_id);
+    window.require_attached(&ws)?;
+    match window.runtime().repo_client().engine_info().await {
+        Ok(info) => {
+            let has_v04 = info.capabilities.iter().any(|c| c == "roost_v04");
+            let has_sync = info.capabilities.iter().any(|c| c == "roost_sync");
+            Ok(json!(has_v04 && has_sync))
+        }
+        Err(ClientError::Rpc(RepoError::Unsupported(_))) => Ok(json!(false)),
+        Err(err) => Err(map_client_err(err)),
+    }
+}
+
+async fn open(window: &Arc<DesktopWindow>, payload: Value) -> PortResult<Value> {
+    let input: OpenParams = params(payload)?;
+    validate_id(&input.workspace_id, "workspaceId")?;
+    validate_uuid(&input.observation_id)?;
+    let ws = WorkspaceId(input.workspace_id);
+    window.require_attached(&ws)?;
+    open_inner(window, ws, input.observation_id).await
+}
+
+async fn open_inner(
+    window: &Arc<DesktopWindow>,
+    ws: WorkspaceId,
+    observation_id: String,
+) -> PortResult<Value> {
+    if window.is_closed() {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "desktop window closed",
+        ));
+    }
+    let shared = acquire_shared_meta(window.runtime(), &ws).await?;
+    shared.wait_ready().await?;
+    if window.is_closed() {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "desktop window closed",
+        ));
+    }
+
+    let (sub_id, snapshot, mut rx) = shared.subscribe();
+    let window_for_task = Arc::clone(window);
+    let obs_id = observation_id.clone();
+    let shared_for_task = Arc::clone(&shared);
+
+    window.observe(&observation_id, async move {
+        let _guard = SubscriberGuard {
+            shared: shared_for_task,
+            sub_id,
+        };
+        while let Some(update) = rx.recv().await {
+            let mut event = Map::new();
+            event.insert("update".to_owned(), update);
+            window_for_task.push(DesktopChannel::Update, &obs_id, event);
+        }
+    })?;
+
+    Ok(snapshot)
+}
+
+async fn commit(window: &Arc<DesktopWindow>, payload: Value) -> PortResult<Value> {
+    let input: CommitParams = params(payload)?;
+    validate_id(&input.workspace_id, "workspaceId")?;
+    input.command.validate()?;
+    let ws = WorkspaceId(input.workspace_id);
+    window.require_attached(&ws)?;
+    window.authorize_workspace_write(&ws).await?;
+    let reply = commit_inner(window.runtime(), &ws, input.command).await?;
+    window.edited(&ws, DataPlaneRoom::Meta);
+    Ok(reply)
+}
+
+async fn commit_inner(
+    runtime: &Arc<LodyClientRuntime>,
+    ws: &WorkspaceId,
+    command: MetaCommand,
+) -> PortResult<Value> {
+    let ns = match runtime.open_namespace(ws).await {
+        Ok(ns) => ns,
+        Err(err) => return Ok(not_committed(&err.message)),
+    };
+    let writer = match resolve_writer(runtime, ws) {
+        Ok(writer) => writer,
+        Err(err) => return Ok(not_committed(&err.message)),
+    };
+    // Ensure the Meta room exists before reading/writing.
+    if let Err(err) = ns.meta().read(ReadMode::LocalOnly).await {
+        return Ok(not_committed(&err.to_string()));
+    }
+
+    let selectors = command.selectors()?;
+    let base_selector_len = selectors.len();
+    let shared = existing_shared_meta(runtime, ws);
+    let gated_session_doc = command
+        .deleted_session_doc_id()
+        .filter(|_| !runtime.is_local_only_workspace(ws))
+        .map(ToOwned::to_owned);
+
+    // Deleting an already-deleted conversation is a no-op and must succeed without network calls
+    // or permission refusal (e.g. legacy backlog replay of an already-deleted session).
+    if matches!(command, MetaCommand::DeleteDoc { .. })
+        && let Some(ref doc_id) = gated_session_doc
+    {
+        let (e_slots, _) = crate::rpc::session_delete::read_meta_selectors(
+            runtime,
+            ws,
+            vec![FlockReadSelector::Key {
+                key: flock_key(&["e", doc_id])?,
+            }],
+        )
+        .await?;
+        let already_deleted = e_slots
+            .first()
+            .and_then(|rows| live_row(rows))
+            .and_then(|row| row.value.0.as_bool())
+            == Some(false);
+        if already_deleted {
+            let revision = shared.as_ref().map_or(0, |s| s.current_revision());
+            return Ok(json!({ "outcome": "committed", "revision": revision }));
+        }
+    }
+
+    // Fetch all remote role and visibility facts ONCE before entering the row-conditioned loop.
+    let auth_snapshot = if let Some(ref doc_id) = gated_session_doc {
+        let session_id = doc_id
+            .strip_prefix("session-")
+            .unwrap_or(doc_id.as_str())
+            .to_owned();
+        let (machine_ids_hint, machines_in_meta_hint) =
+            crate::rpc::session_delete::collect_local_machine_hints(
+                runtime,
+                ws,
+                std::slice::from_ref(&session_id),
+            )
+            .await?;
+        Some(
+            crate::rpc::session_delete::fetch_session_delete_auth_snapshot(
+                runtime,
+                ws,
+                &machine_ids_hint,
+                &machines_in_meta_hint,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    for _ in 0..MAX_CONFLICT_RETRIES {
+        let mut loop_selectors = selectors.clone();
+        let mut parent_id_for_check: Option<String> = None;
+        if let Some(ref doc_id) = gated_session_doc {
+            let (probe_parent, _) = crate::rpc::session_delete::read_meta_selectors(
+                runtime,
+                ws,
+                vec![FlockReadSelector::Key {
+                    key: flock_key(&["m", doc_id, "parentSessionId"])?,
+                }],
+            )
+            .await?;
+            parent_id_for_check = probe_parent
+                .first()
+                .and_then(|s| crate::rpc::session_delete::live_slot_json(s))
+                .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+                .filter(|s| !s.is_empty());
+
+            for field in ["userId", "parentSessionId", "machineId", "project"] {
+                loop_selectors.push(FlockReadSelector::Key {
+                    key: flock_key(&["m", doc_id, field])?,
+                });
+            }
+            if let Some(ref pid) = parent_id_for_check {
+                let pdoc = format!("session-{pid}");
+                loop_selectors.push(FlockReadSelector::Key {
+                    key: flock_key(&["e", &pdoc])?,
+                });
+                loop_selectors.push(FlockReadSelector::Key {
+                    key: flock_key(&["m", &pdoc, "userId"])?,
+                });
+            }
+        }
+
+        let read_res = runtime
+            .repo_client()
+            .raw_call(ClientRequest::FlockReadMany {
+                namespace: ws.0.clone(),
+                room: RoomKey::meta(),
+                selectors: loop_selectors,
+                budget: READ_BUDGET,
+            })
+            .await;
+        let (results, read_set) = match read_res {
+            Ok(RpcResult::FlockReadMany {
+                results, read_set, ..
+            }) => (results, read_set),
+            Ok(other) => return Ok(not_committed(&format!("unexpected rpc result: {other:?}"))),
+            Err(err) => return Ok(not_committed(&err.to_string())),
+        };
+
+        let ops = command.ops_for(&results[..base_selector_len])?;
+        if ops.is_empty() {
+            let revision = shared.as_ref().map_or(0, |s| s.current_revision());
+            return Ok(json!({ "outcome": "committed", "revision": revision }));
+        }
+
+        if let (Some(doc_id), Some(snapshot)) = (&gated_session_doc, &auth_snapshot) {
+            let session_id = doc_id
+                .strip_prefix("session-")
+                .unwrap_or(doc_id.as_str())
+                .to_owned();
+            let actual_parent =
+                crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 1])
+                    .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+                    .filter(|s| !s.is_empty());
+            if actual_parent != parent_id_for_check {
+                continue;
+            }
+            let record = crate::rpc::session_delete::session_record_from_slots(
+                session_id,
+                crate::rpc::session_delete::live_slot_json(&results[base_selector_len]),
+                crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 1]),
+                crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 2]),
+                crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 3]),
+            );
+            let mut parents_by_id = HashMap::new();
+            if let Some(ref pid) = parent_id_for_check
+                && crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 4])
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+            {
+                parents_by_id.insert(
+                    pid.clone(),
+                    crate::rpc::session_delete::session_record_from_slots(
+                        pid.clone(),
+                        crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 5]),
+                        None,
+                        None,
+                        None,
+                    ),
+                );
+            }
+            crate::rpc::session_delete::check_session_delete_targets_local(
+                snapshot,
+                &[record],
+                &parents_by_id,
+            )?;
+        }
+
+        let write_res = runtime
+            .repo_client()
+            .raw_call(ClientRequest::FlockBatchConditional {
+                namespace: ws.0.clone(),
+                room: RoomKey::meta(),
+                ops,
+                read_set,
+                writer: writer.clone(),
+            })
+            .await;
+
+        let tx_id = match write_res {
+            Ok(RpcResult::Ack { tx_id, .. }) => tx_id,
+            Ok(other) => {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    format!("expected ack for meta commit, got {other:?}"),
+                ));
+            }
+            Err(ClientError::Rpc(RepoError::PreconditionFailed { .. })) => continue,
+            Err(err) => return Err(map_client_err(err)),
+        };
+
+        let revision = if let Some(shared) = &shared {
+            shared.wait_tx_visible(tx_id).await?
+        } else {
+            tx_id.0
+        };
+
+        if let Some(doc_id) = command.deleted_session_doc_id() {
+            drop(ns.doc(doc_id, None).delete().await);
+        }
+
+        return Ok(json!({ "outcome": "committed", "revision": revision }));
+    }
+
+    Ok(not_committed("native_meta_conflict"))
+}
+
+fn not_committed(reason: &str) -> Value {
+    json!({ "outcome": "not-committed", "reason": reason })
+}
+
+fn resolve_writer(runtime: &LodyClientRuntime, ws: &WorkspaceId) -> PortResult<Option<String>> {
+    let mode = runtime.e2ee_engine().workspace_security_mode(ws);
+    match VerifiedNamespaceEncryption::from_security_mode(ws, &mode)? {
+        VerifiedNamespaceEncryption::Plaintext => Ok(None),
+        VerifiedNamespaceEncryption::Encrypted { writer, .. } => Ok(Some(writer.into_string())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared per-workspace Meta projection (ref-counted across windows)
+// ---------------------------------------------------------------------------
+
+type MetaRegistryKey = (usize, String);
+
+fn meta_registry() -> &'static Mutex<HashMap<MetaRegistryKey, Weak<SharedWorkspaceMeta>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<MetaRegistryKey, Weak<SharedWorkspaceMeta>>>> =
+        OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn registry_key(runtime: &Arc<LodyClientRuntime>, ws: &WorkspaceId) -> MetaRegistryKey {
+    (Arc::as_ptr(runtime) as usize, ws.0.clone())
+}
+
+fn existing_shared_meta(
+    runtime: &Arc<LodyClientRuntime>,
+    ws: &WorkspaceId,
+) -> Option<Arc<SharedWorkspaceMeta>> {
+    let key = registry_key(runtime, ws);
+    meta_registry().lock().get(&key).and_then(Weak::upgrade)
+}
+
+async fn acquire_shared_meta(
+    runtime: &Arc<LodyClientRuntime>,
+    ws: &WorkspaceId,
+) -> PortResult<Arc<SharedWorkspaceMeta>> {
+    let key = registry_key(runtime, ws);
+    if let Some(existing) = meta_registry().lock().get(&key).and_then(Weak::upgrade) {
+        return Ok(existing);
+    }
+
+    let ns = runtime.open_namespace(ws).await?;
+    let mut reg = meta_registry().lock();
+    if let Some(existing) = reg.get(&key).and_then(Weak::upgrade) {
+        return Ok(existing);
+    }
+
+    let shared = SharedWorkspaceMeta::spawn(Arc::clone(runtime), key.clone(), ns);
+    reg.insert(key, Arc::downgrade(&shared));
+    Ok(shared)
+}
+
+struct SharedWorkspaceMeta {
+    _runtime: Arc<LodyClientRuntime>,
+    key: MetaRegistryKey,
+    cancel: CancellationToken,
+    state: Mutex<SharedMetaState>,
+    progress_tx: watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct SharedMetaState {
+    projection: MetaProjection,
+    revision: u64,
+    snapshot_gen: u64,
+    observed_tx_id: TxId,
+    initialized: bool,
+    failed: Option<String>,
+    next_sub_id: u64,
+    subscribers: HashMap<u64, mpsc::UnboundedSender<Value>>,
+}
+
+struct SubscriberGuard {
+    shared: Arc<SharedWorkspaceMeta>,
+    sub_id: u64,
+}
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        self.shared.state.lock().subscribers.remove(&self.sub_id);
+    }
+}
+
+impl Drop for SharedWorkspaceMeta {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let mut reg = meta_registry().lock();
+        if reg
+            .get(&self.key)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            reg.remove(&self.key);
+        }
+    }
+}
+
+/// Pages drop a snapshot whose revision is lower than the one they have, so counting starts from
+/// the clock: a page that outlives this process or this projection still takes the next snapshot.
+fn first_revision(clock: &dyn ClockPort) -> u64 {
+    clock.now_epoch_ms().as_u64().saturating_mul(1_000)
+}
+
+impl SharedWorkspaceMeta {
+    fn spawn(runtime: Arc<LodyClientRuntime>, key: MetaRegistryKey, ns: Namespace) -> Arc<Self> {
+        let cancel = CancellationToken::new();
+        let (progress_tx, _) = watch::channel(0_u64);
+        let revision = first_revision(runtime.clock().as_ref());
+        let shared = Arc::new(Self {
+            _runtime: runtime,
+            key,
+            cancel: cancel.clone(),
+            state: Mutex::new(SharedMetaState {
+                revision,
+                ..SharedMetaState::default()
+            }),
+            progress_tx,
+        });
+        let weak = Arc::downgrade(&shared);
+        drop(tokio::spawn(async move {
+            cancel
+                .run_until_cancelled(run_meta_observation(weak, ns))
+                .await;
+        }));
+        shared
+    }
+
+    fn notify_progress(&self) {
+        self.progress_tx.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    async fn wait_ready(&self) -> PortResult<()> {
+        let mut rx = self.progress_tx.subscribe();
+        loop {
+            {
+                let st = self.state.lock();
+                if st.initialized {
+                    return Ok(());
+                }
+                if let Some(err) = &st.failed {
+                    return Err(PortError::new(PortErrorKind::Unavailable, err.clone()));
+                }
+            }
+            if rx.changed().await.is_err() {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "native_meta_closed",
+                ));
+            }
+        }
+    }
+
+    fn current_revision(&self) -> u64 {
+        self.state.lock().revision
+    }
+
+    async fn wait_tx_visible(&self, tx_id: TxId) -> PortResult<u64> {
+        let start_snap_gen = self.state.lock().snapshot_gen;
+        let mut rx = self.progress_tx.subscribe();
+        loop {
+            {
+                let st = self.state.lock();
+                if st.observed_tx_id >= tx_id || st.snapshot_gen > start_snap_gen {
+                    return Ok(st.revision);
+                }
+                if let Some(err) = &st.failed {
+                    return Err(PortError::new(PortErrorKind::Unavailable, err.clone()));
+                }
+            }
+            tokio::select! {
+                res = rx.changed() => {
+                    if res.is_err() {
+                        return Err(PortError::new(PortErrorKind::Unavailable, "native_meta_closed"));
+                    }
+                }
+                () = self.cancel.cancelled() => {
+                    return Err(PortError::new(PortErrorKind::Unavailable, "native_meta_closed"));
+                }
+            }
+        }
+    }
+
+    /// Atomically registers a subscriber and captures the matching snapshot so no
+    /// change between snapshot and subsequent deltas can be lost.
+    fn subscribe(&self) -> (u64, Value, mpsc::UnboundedReceiver<Value>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut st = self.state.lock();
+        st.next_sub_id = st.next_sub_id.wrapping_add(1);
+        let sub_id = st.next_sub_id;
+        st.subscribers.insert(sub_id, tx);
+        let snapshot = st.projection.snapshot(st.revision);
+        (sub_id, snapshot, rx)
+    }
+}
+
+async fn run_meta_observation(weak: Weak<SharedWorkspaceMeta>, ns: Namespace) {
+    let mut obs = ns.meta().observe();
+    if let Err(err) = obs.ready().await {
+        if let Some(shared) = weak.upgrade() {
+            shared.state.lock().failed = Some(err.to_string());
+            shared.notify_progress();
+        }
+        return;
+    }
+
+    while let Some(event) = obs.next().await {
+        let Some(shared) = weak.upgrade() else {
+            break;
+        };
+        match event {
+            Observed::Snapshot(snap) => {
+                let mut st = shared.state.lock();
+                st.projection.apply_snapshot(&snap);
+                st.revision = st.revision.saturating_add(1);
+                st.snapshot_gen = st.snapshot_gen.saturating_add(1);
+                let was_initialized = st.initialized;
+                st.initialized = true;
+                st.failed = None;
+                let update = json!({
+                    "kind": "snapshot",
+                    "snapshot": st.projection.snapshot(st.revision),
+                    "by": "live",
+                });
+                if was_initialized {
+                    st.subscribers
+                        .retain(|_, tx| tx.send(update.clone()).is_ok());
+                }
+                drop(st);
+                shared.notify_progress();
+            }
+            Observed::Delta(delta) => {
+                let mut deleted_sessions = Vec::new();
+                {
+                    let mut st = shared.state.lock();
+                    if delta.tx_id > st.observed_tx_id {
+                        st.observed_tx_id = delta.tx_id;
+                    }
+                    let (doc_ids, flock_ids) = st.projection.apply_delta(&delta.entries);
+                    if !doc_ids.is_empty() || !flock_ids.is_empty() {
+                        st.revision = st.revision.saturating_add(1);
+                        let mut docs = Vec::new();
+                        let mut removed_doc_ids = Vec::new();
+                        for id in doc_ids {
+                            match st.projection.doc_row(&id) {
+                                Some(row) => {
+                                    let is_deleted = row
+                                        .get("deleted")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    if is_deleted && is_native_session_doc_id(&id) {
+                                        deleted_sessions.push(id);
+                                    }
+                                    docs.push(row);
+                                }
+                                None => {
+                                    if is_native_session_doc_id(&id) {
+                                        deleted_sessions.push(id.clone());
+                                    }
+                                    removed_doc_ids.push(id);
+                                }
+                            }
+                        }
+                        let mut flock_docs = Vec::new();
+                        let mut removed_flock_doc_ids = Vec::new();
+                        for id in flock_ids {
+                            match st.projection.flock_row(&id) {
+                                Some(row) => flock_docs.push(row),
+                                None => removed_flock_doc_ids.push(id),
+                            }
+                        }
+                        let by = match delta.origin {
+                            Some(UpdateOrigin::Local) => "local",
+                            _ => "sync",
+                        };
+                        let update = json!({
+                            "kind": "changes",
+                            "changes": {
+                                "revision": st.revision,
+                                "docs": docs,
+                                "flockDocs": flock_docs,
+                                "removedDocIds": removed_doc_ids,
+                                "removedFlockDocIds": removed_flock_doc_ids,
+                            },
+                            "by": by,
+                        });
+                        st.subscribers
+                            .retain(|_, tx| tx.send(update.clone()).is_ok());
+                    }
+                }
+                shared.notify_progress();
+                for doc_id in deleted_sessions {
+                    let ns_clone = ns.clone();
+                    drop(tokio::spawn(async move {
+                        drop(ns_clone.doc(doc_id, None).delete().await);
+                    }));
+                }
+            }
+            Observed::Invalidated => {
+                // `loro-repo-client` automatically resubscribes and delivers a fresh
+                // `Observed::Snapshot`, which emits `{ kind: "snapshot", by: "live" }`.
+            }
+        }
+    }
+
+    if let Some(shared) = weak.upgrade() {
+        let mut st = shared.state.lock();
+        if st.failed.is_none() {
+            st.failed = Some("native_meta_closed".to_owned());
+        }
+        drop(st);
+        shared.notify_progress();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental Meta Projection
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct DocState {
+    exists: Option<bool>,
+    meta: Map<String, Value>,
+}
+
+#[derive(Default)]
+struct FlockState {
+    exists: Option<bool>,
+    expires_at_ms: Option<f64>,
+}
+
+#[derive(Default)]
+struct MetaProjection {
+    docs: BTreeMap<String, DocState>,
+    flocks: BTreeMap<String, FlockState>,
+}
+
+impl MetaProjection {
+    fn apply_snapshot(&mut self, snap: &RepoMetaSnapshot) {
+        self.docs.clear();
+        self.flocks.clear();
+        for (id, rec) in &snap.docs {
+            let mut meta = Map::new();
+            for (k, v) in &rec.meta {
+                if let Ok(val) = json_from_wire_value(WireValue(v.clone())) {
+                    meta.insert(k.clone(), val);
+                }
+            }
+            self.docs.insert(
+                id.clone(),
+                DocState {
+                    exists: rec.exists,
+                    meta,
+                },
+            );
+        }
+        for (id, rec) in &snap.flocks {
+            self.flocks.insert(
+                id.clone(),
+                FlockState {
+                    exists: Some(!rec.deleted),
+                    expires_at_ms: rec.expires_at_ms.and_then(|v| (v >= 0).then_some(v as f64)),
+                },
+            );
+        }
+    }
+
+    fn apply_delta(&mut self, entries: &[FlockStateEntry]) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut doc_ids = BTreeSet::new();
+        let mut flock_ids = BTreeSet::new();
+        for entry in entries {
+            let Some(family) = entry.key.first().and_then(wire_as_str) else {
+                continue;
+            };
+            let Some(id) = entry.key.get(1).and_then(wire_as_str) else {
+                continue;
+            };
+            match (family, entry.key.len()) {
+                ("e", 2) => {
+                    let doc = self.docs.entry(id.to_owned()).or_default();
+                    doc.exists = (!entry.deleted).then(|| entry.value.0.as_bool()).flatten();
+                    doc_ids.insert(id.to_owned());
+                }
+                ("m", 3) => {
+                    let Some(field) = entry.key.get(2).and_then(wire_as_str) else {
+                        continue;
+                    };
+                    let doc = self.docs.entry(id.to_owned()).or_default();
+                    if entry.deleted {
+                        doc.meta.remove(field);
+                    } else if let Ok(val) = json_from_wire_value(entry.value.clone()) {
+                        doc.meta.insert(field.to_owned(), val);
+                    }
+                    doc_ids.insert(id.to_owned());
+                }
+                ("ef", 2) => {
+                    let flock = self.flocks.entry(id.to_owned()).or_default();
+                    flock.exists = (!entry.deleted).then(|| entry.value.0.as_bool()).flatten();
+                    flock_ids.insert(id.to_owned());
+                }
+                ("efx", 2) => {
+                    let flock = self.flocks.entry(id.to_owned()).or_default();
+                    flock.expires_at_ms = (!entry.deleted)
+                        .then(|| wire_nonneg_f64(&entry.value))
+                        .flatten();
+                    flock_ids.insert(id.to_owned());
+                }
+                _ => {}
+            }
+        }
+        (doc_ids, flock_ids)
+    }
+
+    fn doc_row(&self, id: &str) -> Option<Value> {
+        let doc = self.docs.get(id)?;
+        let exists = doc.exists?;
+        Some(json!({
+            "docId": id,
+            "deleted": !exists,
+            "meta": doc.meta,
+        }))
+    }
+
+    fn flock_row(&self, id: &str) -> Option<Value> {
+        let flock = self.flocks.get(id)?;
+        let exists = flock.exists?;
+        let mut obj = Map::new();
+        obj.insert("flockDocId".to_owned(), json!(id));
+        obj.insert("deleted".to_owned(), json!(!exists));
+        if let Some(ms) = flock.expires_at_ms
+            && let Ok(val) = f64_to_json_value(ms)
+        {
+            obj.insert("expiresAtMs".to_owned(), val);
+        }
+        Some(Value::Object(obj))
+    }
+
+    fn snapshot(&self, revision: u64) -> Value {
+        let docs: Vec<Value> = self.docs.keys().filter_map(|id| self.doc_row(id)).collect();
+        let flock_docs: Vec<Value> = self
+            .flocks
+            .keys()
+            .filter_map(|id| self.flock_row(id))
+            .collect();
+        json!({
+            "revision": revision,
+            "docs": docs,
+            "flockDocs": flock_docs,
+        })
+    }
+}
+
+fn live_row(rows: &[FlockStateEntry]) -> Option<&FlockStateEntry> {
+    rows.iter().find(|row| !row.deleted)
+}
+
+fn flock_key(parts: &[&str]) -> PortResult<FlockKey> {
+    parts
+        .iter()
+        .map(|s| wire_value_from_json(&Value::String((*s).to_owned())))
+        .collect()
+}
+
+fn put_bool(parts: &[&str], value: bool) -> PortResult<FlockOp> {
+    Ok(FlockOp::Put {
+        key: flock_key(parts)?,
+        value: wire_value_from_json(&Value::Bool(value))?,
+    })
+}
+
+fn wire_as_str(value: &WireValue) -> Option<&str> {
+    value.0.as_str()
+}
+
+fn wire_nonneg_f64(value: &WireValue) -> Option<f64> {
+    let v = json_from_wire_value(value.clone()).ok()?.as_f64()?;
+    (v.is_finite() && v >= 0.0).then_some(v)
+}
+
+fn f64_to_json_value(v: f64) -> PortResult<Value> {
+    if v.fract() == 0.0 && v >= 0.0 && v <= (u64::MAX as f64) {
+        return Ok(Value::Number(Number::from(v as u64)));
+    }
+    Number::from_f64(v)
+        .map(Value::Number)
+        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "non-finite number"))
+}
+
+#[cfg(test)]
+pub(super) async fn commit_for_test(
+    runtime: &Arc<LodyClientRuntime>,
+    ws: &WorkspaceId,
+    command: Value,
+) -> PortResult<Value> {
+    let cmd: MetaCommand = params(command)?;
+    cmd.validate()?;
+    commit_inner(runtime, ws, cmd).await
+}

@@ -1,3 +1,9 @@
+import { isSensitiveAgentRoleConfigOptionKey } from './agent-role';
+import {
+  isModelScopedSessionDefaultConfigId,
+  type ModelScopedSessionDefaultConfigId,
+} from './agent-session-defaults';
+import type { AcpConfigOptionValue } from './ai';
 import {
   isPlainRecord,
   normalizeBoundedText,
@@ -14,10 +20,36 @@ export const DEFAULT_BOT_NAME = 'Lody';
 const BOT_NAME_MAX_CHARS = 120;
 export const BOT_DESCRIPTION_MAX_CHARS = 280;
 export const BOT_AVATAR_URL_MAX_CHARS = 24_000;
+export const BOT_AVATAR_REV_MAX_CHARS = 64;
 const BOT_LIST_MAX_ITEMS = 64;
 
 type BotKind = 'primary' | 'specialist';
 export type BotVisibility = 'private' | 'workspace';
+
+/** Model-scoped option keys permitted in `WorkspaceBot.runConfig.configOptionValues`. */
+export type BotRunConfigOptionKey = ModelScopedSessionDefaultConfigId;
+
+export type BotRunConfigOptionValues = Readonly<
+  Partial<Record<BotRunConfigOptionKey, AcpConfigOptionValue>>
+>;
+
+/**
+ * Non-empty Bot-level model and thinking configuration shared across every Bot
+ * surface (main chat, Feishu/IM channels, GitHub/Schedule triggers, and
+ * collaboration requests). Stored directly on `WorkspaceBot` in Workspace Flock
+ * so switching model or thinking effort takes effect immediately across every
+ * channel without sending a message in main chat first. Omit `runConfig`
+ * (`undefined`) to inherit the bound Lody Agent's defaults.
+ */
+export type BotRunConfig =
+  | {
+      readonly modelId: string;
+      readonly configOptionValues?: BotRunConfigOptionValues;
+    }
+  | {
+      readonly modelId?: undefined;
+      readonly configOptionValues: BotRunConfigOptionValues;
+    };
 
 /**
  * First-class Bot entity stored in Workspace Flock (`['bot', BotId]`).
@@ -34,12 +66,19 @@ export type WorkspaceBot = {
   readonly visibility: BotVisibility;
   readonly name: string;
   readonly description?: string;
-  readonly avatarUrl?: string;
+  /**
+   * Short revision token pointing to this Bot's custom avatar blob in the lazy
+   * `{workspaceId}:ba` Flock (`['avatar', botId]`). Inline base64 data URLs
+   * never enter Workspace Flock; cleared automatically when `isArchived` is true.
+   */
+  readonly avatarRev?: string;
   /** Current active underlying session hosting this Bot's conversation stream. */
   readonly activeSessionId: SessionId;
   /** Host execution machine and optional agent configuration for this Bot. */
   readonly machineId: MachineId;
   readonly agentConfigId?: AgentConfigId;
+  /** Optional Bot-level model & thinking overrides shared across all surfaces/channels. */
+  readonly runConfig?: BotRunConfig;
   /** Optional mounted memory binding (at most one per Bot). */
   readonly memory?: MemoryBinding;
   /** Bot-level default MCP servers; explicit project-level `[]` disables still take precedence. */
@@ -59,6 +98,7 @@ export type BotProfile = {
   readonly name: string;
   readonly description?: string;
   readonly memory?: MemoryBinding;
+  readonly runConfig?: BotRunConfig;
   readonly avatarUrl?: string;
   readonly visibility: BotVisibility;
   readonly mcpServerIds?: readonly McpServerId[];
@@ -154,6 +194,115 @@ const normalizeStringList = (raw: unknown, maxCount = BOT_LIST_MAX_ITEMS): strin
 const normalizeRevision = (raw: unknown): number =>
   typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 ? raw : 1;
 
+/**
+ * Config option keys permitted in `WorkspaceBot.runConfig.configOptionValues`.
+ *
+ * Restricts persisted Bot overrides strictly to non-sensitive model-scoped
+ * controls (thinking/reasoning effort and model speed), never permission, plan,
+ * interaction modes, or secret-shaped keys.
+ */
+export const isBotRunConfigOptionKey = (key: string): key is BotRunConfigOptionKey => {
+  const trimmed = key.trim();
+  if (!trimmed || isSensitiveAgentRoleConfigOptionKey(trimmed)) return false;
+  return isModelScopedSessionDefaultConfigId(trimmed);
+};
+
+export const normalizeBotRunConfig = (raw: unknown): BotRunConfig | undefined => {
+  if (!isPlainRecord(raw)) return undefined;
+  const rawModelId = typeof raw.modelId === 'string' ? raw.modelId.trim() : '';
+  const modelId = rawModelId.length > 0 && rawModelId.length <= 240 ? rawModelId : undefined;
+  let configOptionValues: Partial<Record<BotRunConfigOptionKey, AcpConfigOptionValue>> | undefined;
+  if (isPlainRecord(raw.configOptionValues)) {
+    const normalized: Partial<Record<BotRunConfigOptionKey, AcpConfigOptionValue>> = {};
+    for (const [key, value] of Object.entries(raw.configOptionValues)) {
+      const trimmedKey = key.trim();
+      if (!isBotRunConfigOptionKey(trimmedKey)) continue;
+      if (typeof value === 'boolean') {
+        normalized[trimmedKey] = value;
+      } else if (typeof value === 'string') {
+        const trimmedVal = value.trim();
+        if (trimmedVal.length > 0 && trimmedVal.length <= 120) {
+          normalized[trimmedKey] = trimmedVal;
+        }
+      }
+    }
+    if (Object.keys(normalized).length > 0) {
+      configOptionValues = normalized;
+    }
+  }
+  if (modelId) {
+    return configOptionValues ? { modelId, configOptionValues } : { modelId };
+  }
+  if (configOptionValues) {
+    return { configOptionValues };
+  }
+  return undefined;
+};
+
+export const areBotRunConfigsEqual = (
+  a: BotRunConfig | undefined,
+  b: BotRunConfig | undefined
+): boolean => {
+  const normA = normalizeBotRunConfig(a);
+  const normB = normalizeBotRunConfig(b);
+  if (normA === normB) return true;
+  if (!normA || !normB) return false;
+  if (normA.modelId !== normB.modelId) return false;
+  const entriesA = Object.entries(normA.configOptionValues ?? {});
+  const entriesB = Object.entries(normB.configOptionValues ?? {});
+  if (entriesA.length !== entriesB.length) return false;
+  for (const [key, value] of entriesA) {
+    if (normB.configOptionValues?.[key as BotRunConfigOptionKey] !== value) return false;
+  }
+  return true;
+};
+
+export type BotRunConfigUpdate =
+  | { readonly type: 'model'; readonly modelId: string | null }
+  | {
+      readonly type: 'configOption';
+      readonly configId: BotRunConfigOptionKey;
+      readonly value: AcpConfigOptionValue;
+      readonly resolvedModelId?: string | null;
+    };
+
+/**
+ * Pure reducer for Bot-level model and thinking quick-switch mutations.
+ *
+ * Switching models clears prior model-scoped options (`thought_level`,
+ * `fast-mode`, etc.) so the outgoing model's controls never leak onto the new
+ * model; changing a thinking or speed option pins the active `resolvedModelId`
+ * alongside it so the option remains paired with the model it was chosen for.
+ */
+export const updateBotRunConfig = (
+  current: BotRunConfig | undefined,
+  update: BotRunConfigUpdate
+): BotRunConfig | undefined => {
+  const normalizedCurrent = normalizeBotRunConfig(current);
+  if (update.type === 'model') {
+    const nextModelId = update.modelId?.trim() || undefined;
+    if (!nextModelId) {
+      return undefined;
+    }
+    if (normalizedCurrent?.modelId === nextModelId) {
+      return normalizedCurrent;
+    }
+    return { modelId: nextModelId };
+  }
+  const configId = update.configId.trim();
+  if (!isBotRunConfigOptionKey(configId)) {
+    return normalizedCurrent;
+  }
+  const pinnedModelId = normalizedCurrent?.modelId ?? update.resolvedModelId?.trim() ?? undefined;
+  return normalizeBotRunConfig({
+    ...(pinnedModelId ? { modelId: pinnedModelId } : {}),
+    configOptionValues: {
+      ...(normalizedCurrent?.configOptionValues ?? {}),
+      [configId]: update.value,
+    },
+  });
+};
+
 export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined => {
   if (!isPlainRecord(raw)) return undefined;
   if (raw.v !== WORKSPACE_BOT_VERSION) return undefined;
@@ -173,19 +322,20 @@ export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined =>
         : 'workspace';
   const name = normalizeBoundedText(raw.name, BOT_NAME_MAX_CHARS) || DEFAULT_BOT_NAME;
   const description = normalizeBoundedText(raw.description, BOT_DESCRIPTION_MAX_CHARS);
-  const rawAvatarUrl = typeof raw.avatarUrl === 'string' ? raw.avatarUrl.trim() : '';
-  const avatarUrl =
-    rawAvatarUrl && rawAvatarUrl.length <= BOT_AVATAR_URL_MAX_CHARS ? rawAvatarUrl : undefined;
+  const isArchived = raw.isArchived === true ? true : undefined;
+  const avatarRev = isArchived
+    ? undefined
+    : normalizeBoundedText(raw.avatarRev, BOT_AVATAR_REV_MAX_CHARS);
   const agentConfigId =
     typeof raw.agentConfigId === 'string' && raw.agentConfigId.trim()
       ? (raw.agentConfigId.trim() as AgentConfigId)
       : undefined;
+  const runConfig = normalizeBotRunConfig(raw.runConfig);
   const parsedMemory =
     raw.memory !== undefined ? MemoryBindingSchema.safeParse(raw.memory) : undefined;
   const memory = parsedMemory?.success ? parsedMemory.data : undefined;
   const mcpServerIds = normalizeMcpServerIdSelection(raw.mcpServerIds);
   const skillNames = normalizeStringList(raw.skillNames);
-  const isArchived = raw.isArchived === true ? true : undefined;
   const createdAt = normalizeNonNegativeTimestamp(raw.createdAt, 0);
   const updatedAt = normalizeNonNegativeTimestamp(raw.updatedAt, createdAt);
   const revision = normalizeRevision(raw.revision);
@@ -198,10 +348,11 @@ export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined =>
     visibility,
     name,
     ...(description ? { description } : {}),
-    ...(avatarUrl ? { avatarUrl } : {}),
+    ...(avatarRev ? { avatarRev } : {}),
     activeSessionId: activeSessionId as SessionId,
     machineId: machineId as MachineId,
     ...(agentConfigId ? { agentConfigId } : {}),
+    ...(runConfig ? { runConfig } : {}),
     ...(memory ? { memory } : {}),
     ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
     ...(skillNames ? { skillNames } : {}),
@@ -496,14 +647,21 @@ export const findWorkspaceBotBySessionId = (
 };
 
 /** Projects a `WorkspaceBot` into a `BotProfile` for UI and system-prompt consumers. */
-export const toBotProfile = (bot: WorkspaceBot): BotProfile => ({
-  botId: bot.id,
-  botKind: bot.kind,
-  name: bot.name,
-  ...(bot.description ? { description: bot.description } : {}),
-  ...(bot.memory ? { memory: bot.memory } : {}),
-  ...(bot.avatarUrl ? { avatarUrl: bot.avatarUrl } : {}),
-  visibility: bot.visibility,
-  ...(bot.mcpServerIds ? { mcpServerIds: bot.mcpServerIds } : {}),
-  ...(bot.skillNames ? { skillNames: bot.skillNames } : {}),
-});
+export const toBotProfile = (bot: WorkspaceBot, avatarUrl?: string | null): BotProfile => {
+  const resolvedAvatarUrl =
+    !bot.isArchived && typeof avatarUrl === 'string' && avatarUrl.trim()
+      ? avatarUrl.trim()
+      : undefined;
+  return {
+    botId: bot.id,
+    botKind: bot.kind,
+    name: bot.name,
+    ...(bot.description ? { description: bot.description } : {}),
+    ...(bot.memory ? { memory: bot.memory } : {}),
+    ...(bot.runConfig ? { runConfig: bot.runConfig } : {}),
+    ...(resolvedAvatarUrl ? { avatarUrl: resolvedAvatarUrl } : {}),
+    visibility: bot.visibility,
+    ...(bot.mcpServerIds ? { mcpServerIds: bot.mcpServerIds } : {}),
+    ...(bot.skillNames ? { skillNames: bot.skillNames } : {}),
+  };
+};

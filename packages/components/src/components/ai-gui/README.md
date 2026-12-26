@@ -519,6 +519,19 @@ Custom Highlight API with a block-level fallback), opening a read-only Markdown
 snapshot dialog/drawer only when the origin is absent. `Chat/MessageQuotes`
 includes caret/growth and scrollable-draft stories.
 
+While a quote is in the composer draft, `quote-draft-highlight.ts` paints its source
+passage through the CSS Custom Highlight API, leaving message DOM, selection and copy
+untouched; a quoted formula is painted as one box through a data attribute. The draft is
+the only state: each quote atom carries the message, text items and character positions it
+was selected at (`lib/quote-source.ts`), so removing, undoing, sending or restoring the
+draft updates the highlight with it. The source is stored with the local draft and never
+sent. Text that no longer matches its position is highlighted only when it occurs once in
+that item; browsers without the API, and quotes restored from a sent or queued message,
+show no highlight. Clicking a draft quote uses the same navigator: `resolveQuoteSource`
+goes to the recorded position, loading that turn if needed, and searches for the text only
+when there is no position or its message is gone. Keep the two lookups separate: positions
+count rendered characters exactly, while the text search matches Markdown loosely.
+
 The [decision note](../../../../../.agents/notes/implemented/bug-fix/2026-09-20-conversation-text-selection.md)
 records lifecycle, alternatives, and platform verification limits.
 

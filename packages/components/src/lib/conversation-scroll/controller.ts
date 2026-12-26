@@ -8,6 +8,8 @@ import {
   isTouchInput,
   recordInputBottom,
   shouldAbsorbPendingShift,
+  stepPointerHeld,
+  stepPointerScrollEnd,
   withInputGesture,
   type InputState,
   type MomentumStats,
@@ -242,7 +244,10 @@ export class ScrollController {
       this.entryAnchorToken = initialEntry.token;
       this.pendingEntryAnchor = initialEntry;
     }
-    if (!hasEntryAnchor && saved?.intent.kind === 'read') {
+    if (
+      saved?.intent.kind === 'read' &&
+      (!hasEntryAnchor || initialEntry?.preserveReadIntent === true)
+    ) {
       const { anchor, screenY, replyRoom, disclosureSpace } = saved.intent;
       this.intent = { kind: 'read', anchor, screenY };
       this.replyRoom =
@@ -297,14 +302,19 @@ export class ScrollController {
       return;
     }
     if (request.mode === 'follow') {
-      if (this.rows.length > 0 && this.intent.kind === 'follow') {
+      if (
+        this.rows.length > 0 &&
+        (this.intent.kind === 'follow' ||
+          (request.preserveReadIntent && this.intent.kind === 'read'))
+      ) {
         this.completedEntryToken = request.token;
         this.pendingEntryAnchor = null;
         this.appliedEntryAnchor = null;
       } else {
         if (
           this.pendingEntryAnchor?.token !== request.token ||
-          this.pendingEntryAnchor.mode !== 'follow'
+          this.pendingEntryAnchor.mode !== 'follow' ||
+          this.pendingEntryAnchor.preserveReadIntent !== request.preserveReadIntent
         ) {
           this.tx = null;
         }
@@ -556,16 +566,14 @@ export class ScrollController {
     if (held) {
       this.cancelEntryAnchor();
       this.cancelDiscreteFrame();
-      this.input = {
-        kind: 'pointer',
-        gesture: this.input.kind === 'pointer' ? this.input.gesture : null,
-      };
+      this.input = stepPointerHeld(this.input, true).state;
       return;
     }
-    if (this.input.kind === 'pointer') {
-      this.input = this.input.gesture
-        ? { kind: 'settling', gesture: this.input.gesture }
-        : IDLE_INPUT;
+    const { state, settledGesture } = stepPointerHeld(this.input, false);
+    this.input = state;
+    if (settledGesture) {
+      this.rearmAtGestureBottom(settledGesture);
+      if (this.contentShift !== 0) this.run('origin-settle', true);
     }
   }
 
@@ -659,7 +667,7 @@ export class ScrollController {
       return;
     }
     if (previous.kind === 'pointer') {
-      this.input = { kind: 'pointer', gesture: null };
+      this.input = stepPointerScrollEnd(previous);
       return;
     }
     this.cancelDiscreteFrame();
@@ -714,18 +722,22 @@ export class ScrollController {
 
   /** Put row `index` at the viewport's top edge (outline and search jumps). */
   jumpToIndex(index: number, smooth = false): void {
-    if (this.disposed) return;
     const row = this.rows[index];
+    if (row) this.jumpToRow(row.key, 0, smooth);
+  }
+
+  /** Put the point `offsetPx` into a row, or above it when negative, at the viewport's top edge. */
+  jumpToRow(rowKey: string, offsetPx: number, smooth = false): void {
+    if (this.disposed) return;
+    const row = this.rows[this.geometry.indexOfKey(rowKey)];
     if (!row) return;
     this.cancelEntryAnchor();
     this.resetReaderInput();
     this.cancelGlide();
-    const anchor = this.anchorForRow(index);
-    if (!anchor) return;
-    const settle: Intent = { kind: 'read', anchor, screenY: 0 };
+    const settle: Intent = { kind: 'read', anchor: anchorOfRow(row, offsetPx), screenY: 0 };
     this.setIntent(settle);
     if (smooth && !this.host.prefersReducedMotion()) {
-      this.startGlide(row.key, 0, settle);
+      this.startGlide(rowKey, -offsetPx, settle);
       return;
     }
     this.run('jump', true);
@@ -968,6 +980,7 @@ export class ScrollController {
   private hasApplicablePendingEntryAnchor(): boolean {
     const pending = this.pendingEntryAnchor;
     if (!pending || pending.token <= this.completedEntryToken) return false;
+    if (pending.preserveReadIntent && this.intent.kind === 'read') return this.rows.length > 0;
     if (pending.mode === 'follow') return this.rows.length > 0;
     if (pending.rowKey === null) return pending.synced && this.rows.length > 0;
     return this.geometry.indexOfKey(pending.rowKey) >= 0;
@@ -977,6 +990,13 @@ export class ScrollController {
     const pending = this.pendingEntryAnchor;
     if (!pending || pending.token <= this.completedEntryToken) {
       this.pendingEntryAnchor = null;
+      return false;
+    }
+    if (pending.preserveReadIntent && this.intent.kind === 'read') {
+      if (this.rows.length === 0) return false;
+      this.completedEntryToken = pending.token;
+      this.pendingEntryAnchor = null;
+      this.appliedEntryAnchor = null;
       return false;
     }
     if (pending.mode === 'follow') {

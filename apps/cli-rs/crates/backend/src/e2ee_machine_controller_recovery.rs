@@ -68,6 +68,14 @@ impl E2eeMachineLifecycleController {
     /// (failing closed without ever downgrading to plaintext), and unlocks valid
     /// custody containers to re-push keyrings into `E2eeKeyringBridgePort`.
     pub async fn restore_persisted_workspaces(&self) -> PortResult<Vec<String>> {
+        self.restore_selected_workspaces(None).await
+    }
+
+    /// Restore only the explicitly selected account/workspace on a headless machine.
+    pub async fn restore_selected_workspaces(
+        &self,
+        selected: Option<(&str, &str)>,
+    ) -> PortResult<Vec<String>> {
         self.resume_pending_wipes().await?;
 
         self.scan_legacy_or_corrupt_directories().await;
@@ -75,7 +83,11 @@ impl E2eeMachineLifecycleController {
         let index = self.read_controller_index();
         let mut restored = Vec::new();
         for (ws_id, entry) in index.workspaces {
-            if !entry.activated {
+            if !entry.activated
+                || selected.is_some_and(|(account, workspace)| {
+                    account != entry.account_id || workspace != ws_id
+                })
+            {
                 continue;
             }
             let ws_lock = self.workspace_lock(&ws_id);
@@ -382,7 +394,11 @@ impl E2eeMachineLifecycleController {
             .await;
             return Ok(false);
         }
-        if let Err(err) = runtime.unlock().await {
+        // `unlock` opens the keys even when it reports an upgrade halt. The workspace is mounted
+        // halted below, and the periodic sync clears the halt once this version supports the ledger.
+        if let Err(err) = runtime.unlock().await
+            && !matches!(err, RuntimeError::UpgradeRequired { .. })
+        {
             self.forget_workspace_at_rest_key(ws_id);
             self.record_incompatible_workspace(
                 ws_id,
@@ -402,46 +418,6 @@ impl E2eeMachineLifecycleController {
 
         match runtime.sync_keyring().await {
             Ok(()) => {}
-            Err(RuntimeError::UpgradeRequired { .. }) => {
-                let p384_key =
-                    derive_device_p384_key(&unsealed.signature_seed, &ProtocolProfile::lody_v1());
-                let p384_scalar = *p384_key.private_scalar();
-                let slot = Arc::new(parking_lot::Mutex::new(ManagedWorkspace {
-                    private_rooms: BTreeMap::new(),
-                    workspace_id: ws_id.to_string(),
-                    account_id: entry.account_id.clone(),
-                    genesis_hash,
-                    membership_id,
-                    device_id: container.device_id,
-                    mount_state: E2eeWorkspaceMountState::UpgradeRequired {
-                        genesis_hash,
-                        required_version: 2,
-                    },
-                    runtime: Arc::clone(&runtime),
-                    e2ee_backend,
-                    custody,
-                    store,
-                    device_credential: unsealed.device_credential,
-                    transport_seed: unsealed.transport_seed,
-                    encryption_seed: unsealed.encryption_seed,
-                    signature_seed: unsealed.signature_seed,
-                    p384_private_scalar: Zeroizing::new(p384_scalar),
-                    epoch_keys: BTreeMap::new(),
-                    cached_ledger_view: unsealed.ledger_view,
-                    signing_public_key_hex: signing_pk_hex,
-                    write_grace_deadline_ms: None,
-                    installed_epochs: Vec::new(),
-                }));
-                if let Err(err) = self.handle_upgrade_halt(&slot, &runtime).await {
-                    lody_telemetry::tracing::debug!(
-                        workspace_id = ws_id,
-                        detail = %err,
-                        "restore handle_upgrade_halt failed"
-                    );
-                }
-                self.workspaces.write().insert(ws_id.to_string(), slot);
-                return Ok(true);
-            }
             Err(RuntimeError::PendingWipe { reason }) => {
                 self.cfg
                     .wipe_fence

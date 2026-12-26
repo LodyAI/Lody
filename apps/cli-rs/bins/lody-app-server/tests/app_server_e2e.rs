@@ -1390,6 +1390,21 @@ async fn stdio_ndjson_duplex_and_binary_subprocess_roundtrip() {
     stdout.read_line(&mut buf).expect("read mcp resp");
     let mcp_resp: JsonRpcResponse = serde_json::from_str(buf.trim()).expect("parse mcp resp");
     assert!(mcp_resp.error.is_none());
+    let tools = mcp_resp.result.expect("mcp result")["tools"]
+        .as_array()
+        .expect("mcp tools array")
+        .clone();
+    let manage = tools
+        .iter()
+        .find(|t| t["name"] == "lody_session_manage")
+        .expect("lody_session_manage advertised");
+    assert!(
+        manage["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("settle (only on explicit user request)"),
+        "app-server mcp/list-tools must gate settle on explicit user request"
+    );
 
     drop(stdin);
     let status = child.wait().expect("wait child");
@@ -2832,6 +2847,9 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
                         name: provider.name,
                         protocol: provider.protocol,
                         base_url: provider.base_url,
+                        auth_mode: provider.auth_mode,
+                        kind: provider.kind,
+                        preset_id: provider.preset_id,
                         models: provider.models,
                     };
                     let snapshot = SorbetStoreMirror {
@@ -2865,6 +2883,9 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
                         name: "noop".to_string(),
                         protocol: lody_agent::SorbetCustomProviderProtocol::OpenaiResponses,
                         base_url: String::new(),
+                        auth_mode: None,
+                        kind: None,
+                        preset_id: None,
                         models: Vec::new(),
                     }],
                 }),
@@ -5851,7 +5872,7 @@ async fn daemon_debug_snapshot_all_roles_and_redaction_e2e() {
 async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
     use lody_app::{AppCommand, AppQuery, AppResponse, ApplicationService, MachineId};
     use lody_app_server::lock::DataDirLock;
-    use lody_entry::{DaemonRunMetadata, send_unix_http, serve_local_daemon_with_remote_sync};
+    use lody_entry::{DaemonRunMetadata, LocalDaemonOptions, send_unix_http, serve_local_daemon};
 
     struct StubDaemonService {
         ready_tx: tokio::sync::watch::Sender<bool>,
@@ -5899,7 +5920,7 @@ async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
     let stub_svc1: Arc<dyn ApplicationService> = Arc::new(StubDaemonService {
         ready_tx: unused_tx,
     });
-    let daemon_err = serve_local_daemon_with_remote_sync(
+    let daemon_err = serve_local_daemon(
         dir.path(),
         home.path(),
         "lock-test",
@@ -5908,6 +5929,7 @@ async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
         stub_svc1,
         None,
         None,
+        LocalDaemonOptions::default(),
     )
     .await
     .expect_err("lody daemon must fail with Conflict when DataDirLock is held");
@@ -5920,7 +5942,7 @@ async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
     let dd = dir.path().to_path_buf();
     let hh = home.path().to_path_buf();
     let daemon_task = tokio::spawn(async move {
-        serve_local_daemon_with_remote_sync(
+        serve_local_daemon(
             &dd,
             &hh,
             "lock-test",
@@ -5929,6 +5951,7 @@ async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
             stub_svc2,
             None,
             None,
+            LocalDaemonOptions::default(),
         )
         .await
     });

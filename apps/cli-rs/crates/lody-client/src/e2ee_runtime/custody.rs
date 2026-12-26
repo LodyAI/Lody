@@ -284,13 +284,9 @@ impl LoroE2eeRuntimeEngine {
             ));
         }
 
+        let backend = self.control_backend();
         let scope = CustodyScope {
-            server_id: self
-                .control_backend
-                .profile()
-                .server_id
-                .as_str()
-                .to_string(),
+            server_id: backend.profile().server_id.as_str().to_string(),
             group_id,
         };
         let loaded = self

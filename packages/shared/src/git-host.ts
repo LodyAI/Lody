@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { createRpcSecretEnvelopeV2Schema } from './rpc-secret';
+import { RpcSecretEnvelopeV2Schema } from './rpc-secret';
 import type { RemotePullRequestSummary } from './pr-overview/types';
 import type {
   GitHostEnvironmentDeployment,
@@ -471,11 +471,8 @@ const DiscoveredGitHostCandidateSchema = z
   .strict();
 export type DiscoveredGitHostCandidate = z.infer<typeof DiscoveredGitHostCandidateSchema>;
 
-/** Extended sealed envelopes for `machine/git-host-control` (covers large MR diffs and repo lists). */
-export const MachineGitHostRequestSecretEnvelopeSchema = createRpcSecretEnvelopeV2Schema(131_072);
-export const MachineGitHostResultSecretEnvelopeSchema = createRpcSecretEnvelopeV2Schema(
-  4 * 1024 * 1024
-);
+export const MachineGitHostRequestSecretEnvelopeSchema = RpcSecretEnvelopeV2Schema;
+export const MachineGitHostResultSecretEnvelopeSchema = RpcSecretEnvelopeV2Schema;
 
 const NormalizedGitHostBaseUrlSchema = z
   .string()
@@ -699,6 +696,37 @@ export const RemotePullRequestSummarySchema: z.ZodType<RemotePullRequestSummary>
   })
   .strict();
 
+const GitHubRepoFullNameSchema = z
+  .string()
+  .trim()
+  .min(3)
+  .max(256)
+  .regex(/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/)
+  .refine(
+    (value) => {
+      const parts = value.split('/');
+      return (
+        parts.length === 2 &&
+        parts[0] !== '.' &&
+        parts[0] !== '..' &&
+        parts[1] !== '.' &&
+        parts[1] !== '..'
+      );
+    },
+    { message: 'Invalid GitHub repository path' }
+  );
+
+export const MACHINE_OWNER_GITHUB_CONTROL_ACTIONS = new Set<string>([
+  'list-github-prs',
+  'github-pr-get-details',
+  'github-pr-get-changes',
+  'github-pr-get-file-content',
+]);
+
+export function isMachineOwnerGitHubControlAction(action: string): boolean {
+  return MACHINE_OWNER_GITHUB_CONTROL_ACTIONS.has(action);
+}
+
 export const MachineGitHostControlOperationSchema = z.union([
   z
     .object({
@@ -792,27 +820,38 @@ export const MachineGitHostControlOperationSchema = z.union([
   z
     .object({
       action: z.literal('list-github-prs'),
-      repoFullName: z
-        .string()
-        .trim()
-        .min(3)
-        .max(256)
-        .regex(/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/)
-        .refine(
-          (value) => {
-            const parts = value.split('/');
-            return (
-              parts.length === 2 &&
-              parts[0] !== '.' &&
-              parts[0] !== '..' &&
-              parts[1] !== '.' &&
-              parts[1] !== '..'
-            );
-          },
-          { message: 'Invalid GitHub repository path' }
-        ),
+      repoFullName: GitHubRepoFullNameSchema,
       states: GitHostPullRequestListStateSchema.optional(),
       limit: z.number().int().min(1).max(50).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('github-pr-get-details'),
+      repoFullName: GitHubRepoFullNameSchema,
+      prNumber: z.number().int().positive(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('github-pr-get-changes'),
+      repoFullName: GitHubRepoFullNameSchema,
+      prNumber: z.number().int().positive(),
+      baseRef: z.string().trim().min(1).max(256),
+      baseSha: z.string().trim().min(1).max(128).optional(),
+      headSha: z.string().trim().min(1).max(128),
+      selection: GitHostMrCommitSelectionSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('github-pr-get-file-content'),
+      repoFullName: GitHubRepoFullNameSchema,
+      path: z.string().trim().min(1).max(1024),
+      previousPath: z.string().trim().min(1).max(1024).nullable().optional(),
+      baseSha: z.string().trim().min(1).max(128),
+      headSha: z.string().trim().min(1).max(128),
+      status: z.enum(['added', 'modified', 'removed', 'renamed', 'copied', 'changed']),
     })
     .strict(),
   z
@@ -828,7 +867,7 @@ export type MachineGitHostControlOperation = z.infer<typeof MachineGitHostContro
 
 export function requiredGitHostControlVersion(
   action: MachineGitHostControlOperation['action']
-): 1 | 2 | 3 {
+): 1 | 2 | 3 | 4 {
   switch (action) {
     case 'list':
     case 'discover':
@@ -839,6 +878,10 @@ export function requiredGitHostControlVersion(
     case 'list-github-prs':
     case 'list-gitlab-mrs':
       return 3;
+    case 'github-pr-get-details':
+    case 'github-pr-get-changes':
+    case 'github-pr-get-file-content':
+      return 4;
     default:
       return 2;
   }

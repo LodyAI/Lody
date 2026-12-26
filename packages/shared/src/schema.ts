@@ -236,6 +236,8 @@ export type AgentConfigMeta = {
   brandId?: AgentBrandId;
   /** Published by the machine in place of the account fields; see `resolveAgentAccountKind`. */
   accountKind?: import('./agent-account-profile').AgentAccountKind;
+  /** Path-free SHA-256 digest of `runtimeOverrides.piExtensions` on projected rows. */
+  runtimeOverridesDigest?: string;
   /** Display only. A published row omits executable paths even when one is configured. */
   usesManagedRuntime?: true;
   /** Published by the machine: the Agent cannot run until the machine's owner reviews it. */
@@ -835,7 +837,7 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   botTaskAcceptedAt?: number;
   /**
    * Project mode: optional task-group (`WorkItem`) identifier joining one or more
-   * collaborating child conversations under a single `T<n>` work item. When absent,
+   * collaborating child conversations under a single work item. When absent,
    * the conversation forms an implicit solo work item keyed by its own `id`.
    */
   workItemId?: string;

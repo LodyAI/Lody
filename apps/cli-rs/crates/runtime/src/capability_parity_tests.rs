@@ -1,78 +1,23 @@
 use crate::machine_agent_config::{control_machine_agent_config, list_dsh_providers};
-use crate::{DaemonDependencies, DaemonRuntime, SystemClock};
-use lody_app::{ApplicationService as _, PortError, PortResult};
+use crate::test_support::DisabledInbox;
+use crate::test_support::UnresolvedArtifacts;
+use crate::{DaemonDependencies, DaemonRuntime};
+use lody_app::ApplicationService as _;
 use lody_engine::{
     EngineScheduleRepo, FlockProjectStore, LoroEngineHub, RepoEngineClient, RoostHistoryStore,
 };
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpPromptBlock, AcpSessionPort, AcpSpawnSpec, AdmissionVerdict,
-    AdmittedTurnInput, ArtifactRegistryPort, AutomationMatchResult, AutomationRegistrationInput,
-    AutomationStorePort, AutomationWaitCompletion, AutomationWorkspaceScope, DataPlaneSyncPort,
-    InboxStorePort, InstalledArtifact, LocalMachineRegistration, MachineHostType, MachineId,
-    ManagedArtifactSource, PtyPort, SequentialIdGenerator, SessionId, StaticMachineIdentity,
-    StorageLeaseMode, SubmissionStage, TurnId, UnavailableAutomationSandbox,
-    UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailableScheduleLedger, UserId,
-    VerifiedPrincipal, WorkspaceId,
+    AcpPromptBlock, AutomationMatchResult, AutomationRegistrationInput, AutomationStorePort,
+    AutomationWaitCompletion, AutomationWorkspaceScope, DataPlaneSyncPort,
+    LocalMachineRegistration, MachineHostType, MachineId, PtyPort, SequentialIdGenerator,
+    SessionId, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_sqlite::{SqliteAutomationStore, SqliteDataLayout};
 use lody_worktree::{GitWorktreeManager, LocalTurnDiffStore};
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-
-struct DisabledAgentAndInbox;
-
-impl InboxStorePort for DisabledAgentAndInbox {
-    fn store_name(&self) -> &'static str {
-        "disabled"
-    }
-    fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
-        Err(PortError::capability_unavailable("inbox"))
-    }
-    fn claim_next_runnable(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<AdmittedTurnInput>> {
-        Ok(None)
-    }
-    fn update_submission_stage(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: SubmissionStage,
-    ) -> PortResult<()> {
-        Err(PortError::capability_unavailable("inbox"))
-    }
-    fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Err(PortError::capability_unavailable("inbox"))
-    }
-}
-
-impl ArtifactRegistryPort for DisabledAgentAndInbox {
-    fn source(&self) -> &ManagedArtifactSource {
-        &ManagedArtifactSource::Disabled
-    }
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::capability_unavailable("artifacts"))
-    }
-}
-
-impl AcpLauncherPort for DisabledAgentAndInbox {
-    fn max_concurrent_starts(&self) -> usize {
-        1
-    }
-    fn launch_session(
-        &self,
-        _: &AcpSpawnSpec,
-        _: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Box<dyn AcpSessionPort>> {
-        Err(PortError::capability_unavailable("acp"))
-    }
-}
 
 fn build_test_runtime(
     dir: &Path,
@@ -92,32 +37,21 @@ fn build_test_runtime(
     )));
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: machine.clone(),
-            identity: Arc::new(StaticMachineIdentity(machine)),
             default_cwd: dir.to_path_buf(),
-            shell_command: ("/bin/sh".into(), vec![]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
             history: Arc::new(RoostHistoryStore::new(Arc::clone(&hub))),
-            inbox: Arc::new(DisabledAgentAndInbox),
+            inbox: Arc::new(DisabledInbox),
             projects: Arc::new(FlockProjectStore::new(Arc::clone(&hub), ws)),
             schedule_repo: Arc::new(EngineScheduleRepo::new(Arc::clone(&hub))),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
             automation_store: Arc::clone(&automation_store) as Arc<dyn AutomationStorePort>,
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
             diff_store: Arc::new(LocalTurnDiffStore::new(dir)),
-            artifacts: Arc::new(DisabledAgentAndInbox),
-            acp: Arc::new(DisabledAgentAndInbox),
+            artifacts: Arc::new(UnresolvedArtifacts(
+                lody_ports::ManagedArtifactSource::Disabled,
+            )),
             pty: Arc::clone(&pty) as Arc<dyn PtyPort>,
             worktree: Arc::new(GitWorktreeManager::new(dir)),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
             ids: Arc::new(SequentialIdGenerator::default()),
+            ..crate::test_support::noop_deps(machine.clone())
         },
         Duration::from_secs(2),
     )

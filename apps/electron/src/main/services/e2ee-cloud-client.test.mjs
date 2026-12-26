@@ -2432,3 +2432,97 @@ void test('joinSource reads positional history and streams checkpoint snapshots 
     )
   )
 })
+
+void test('contentStreamGcToken calls e2eeContent:contentStreamGcToken, decodes shardHostSuffix, and preserves GC refusal codes', async () => {
+  const seen = []
+  let mode = 'ok'
+  const fetch = async (_url, init) => {
+    const { path, args } = JSON.parse(init.body)
+    seen.push({ path, args: args[0] })
+    if (path !== 'e2eeContent:contentStreamGcToken') {
+      throw new Error(`Unexpected endpoint ${path}`)
+    }
+    if (mode === 'not_enabled') {
+      return Response.json(
+        { status: 'error', errorMessage: 'off', errorData: { code: 'stream_gc_not_enabled' } },
+        { status: 560 }
+      )
+    }
+    if (mode === 'forbidden') {
+      return Response.json(
+        {
+          status: 'error',
+          errorMessage: 'forbidden',
+          errorData: { code: 'e2ee_stream_gc_forbidden' }
+        },
+        { status: 560 }
+      )
+    }
+    if (mode === 'missing_action') {
+      return Response.json(
+        {
+          status: 'error',
+          errorMessage: 'Could not find public function for e2eeContent:contentStreamGcToken'
+        },
+        { status: 560 }
+      )
+    }
+    return response({
+      token: 'synthetic-gc-jwt',
+      bucketId: 'lody-ec',
+      gatewayBaseUrl: 'https://synthetic.invalid',
+      shardHostSuffix: 'streams.synthetic.invalid',
+      expiresIn: 300,
+      expiresAt: 300_000
+    })
+  }
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* build(fetch)
+        const grant = yield* client.contentStreamGcToken({
+          workspaceId: 'workspace',
+          credential: '33'.repeat(32),
+          rejectedToken: 'old-jwt'
+        })
+        assert.deepEqual(grant, {
+          token: 'synthetic-gc-jwt',
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: 'https://synthetic.invalid',
+          shardHostSuffix: 'streams.synthetic.invalid',
+          expiresIn: 300,
+          expiresAt: 300_000
+        })
+        assert.deepEqual(seen[0], {
+          path: 'e2eeContent:contentStreamGcToken',
+          args: {
+            workspaceId: 'workspace',
+            credential: '33'.repeat(32),
+            rejectedToken: 'old-jwt'
+          }
+        })
+
+        mode = 'not_enabled'
+        const off = yield* Effect.result(
+          client.contentStreamGcToken({ workspaceId: 'workspace', credential: '33'.repeat(32) })
+        )
+        assert.equal(Result.isFailure(off), true)
+        assert.equal(off.failure?.code, 'stream_gc_not_enabled')
+
+        mode = 'forbidden'
+        const forb = yield* Effect.result(
+          client.contentStreamGcToken({ workspaceId: 'workspace', credential: '33'.repeat(32) })
+        )
+        assert.equal(Result.isFailure(forb), true)
+        assert.equal(forb.failure?.code, 'e2ee_stream_gc_forbidden')
+
+        mode = 'missing_action'
+        const missing = yield* Effect.result(
+          client.contentStreamGcToken({ workspaceId: 'workspace', credential: '33'.repeat(32) })
+        )
+        assert.equal(Result.isFailure(missing), true)
+        assert.equal(missing.failure?.code, 'stream_gc_not_enabled')
+      })
+    )
+  )
+})

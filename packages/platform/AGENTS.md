@@ -17,6 +17,11 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
   roots may inject `cloud` without forking those shared packages.
 - The default desktop entry is local-only and must not make authenticated product-cloud requests;
   public managed-runtime artifact downloads are the explicit exception.
+- A cloud desktop on the Rust engine also carries local workspaces. The open page's
+  workspace picks the provider tree, so ask `useIsLocalComposition()` whether a page is
+  local, not the build-time platform or `usePlatform().kind` (product tours nest a fake
+  one). Signed out, such a build sends no authenticated product-cloud request and no
+  telemetry. [Spec](../../specs/local-workspaces.zh.md).
 - An absent platform selector resolves to `local`; cloud builds require an explicit platform selector and deployment values; local builds must
   not accept or discover staging/production deployment presets.
 - Local CLI, renderer, and Electron-main telemetry is hard-disabled even when
@@ -47,17 +52,10 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 ## Cloud Memory data plane
 
 - Local OSS (`createLocalCloudPort`, `createLocalPlatformProvider`) and E2EE
-  compositions keep `memoryStorage` / `cloudMemory` strictly `null`; never mint
-  workspace-root write tokens or probe cloud reachability on local startup.
-- `createCloudFsMemoryStoragePort` routes all Memory operations (including
-  `/v2/uploads/:id/parts/:n` multipart relays) through the workspace CloudFS
-  proxy via `drive9-proxy-client.ts`, rejects non-HTTPS remote origins and
-  `https://api.drive9.ai`, pairs revisions via `GET`-first reads (with
-  `HEAD -> GET -> HEAD` fallback), stores UTF-8 `tags`/`description` and
-  monotonic per-file revisions in CAS-ordered `HEAD.json` snapshots, and
-  surfaces rollback errors rather than swallowing them.
-- `executeMemoryContentAction` enforces `isMemoryRepoAccessibleToUser`,
-  `MEMORY.md` protection, and `MEMORY_FILE_MAX_BYTES` across both CLI and UI.
+  compositions keep `memoryStorage` / `cloudMemory` strictly `null` and never
+  probe cloud reachability on local startup. Cloud transport, proxy relay,
+  CAS-ordered history, and domain enforcement rules live in
+  [memory contracts](src/memory/AGENTS.md).
 
 ## Managed runtime channel
 

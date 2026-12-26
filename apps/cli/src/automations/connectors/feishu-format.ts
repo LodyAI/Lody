@@ -1,11 +1,31 @@
-import { SESSION_IMAGE_MAX_COUNT, type ExternalMessageImageRef } from '@lody/shared';
-import type {
-  AllowedSessionImageMimeType,
-  ConnectorOutboundCardTone,
-  ConnectorOutboundRichCard,
-} from './types';
+import {
+  inferSessionFileMimeType,
+  parseAllowedSessionImageMimeType,
+  SESSION_FILE_MAX_COUNT,
+  SESSION_IMAGE_CANONICAL_EXTENSION_BY_MIME,
+  SESSION_IMAGE_MAX_COUNT,
+  type AllowedSessionImageMimeType,
+  type ExternalMessageAttachmentRef,
+  type ExternalMessageFileKind,
+} from '@lody/shared';
+import type { ConnectorOutboundCardTone, ConnectorOutboundRichCard } from './types';
 
 export type FeishuDomain = 'feishu' | 'lark';
+export type FeishuUploadFileType = 'opus' | 'mp4' | 'pdf' | 'doc' | 'xls' | 'ppt' | 'stream';
+
+export const FEISHU_UPLOAD_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+export const FEISHU_UPLOAD_FILE_MAX_BYTES = 30 * 1024 * 1024;
+
+/**
+ * Discriminated Feishu IM delivery plan. Encodes the exact pairing between
+ * `msg_type`, upload `file_type`, and optional duration metadata so invalid
+ * combinations (e.g. `msgType: 'media'` with `fileType: 'pdf'`) are unrepresentable.
+ */
+export type FeishuOutboundMediaPlan =
+  | { readonly msgType: 'image'; readonly mimeType: AllowedSessionImageMimeType }
+  | { readonly msgType: 'media'; readonly fileType: 'mp4' }
+  | { readonly msgType: 'audio'; readonly fileType: 'opus' }
+  | { readonly msgType: 'file'; readonly fileType: 'pdf' | 'doc' | 'xls' | 'ppt' | 'stream' };
 
 export function resolveFeishuApiBaseUrl(domain: FeishuDomain): string {
   return domain === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
@@ -349,6 +369,7 @@ function replaceFeishuMentionKeys(
 interface FlattenRichParagraphOptions {
   readonly keepMentionNames?: boolean;
   readonly omitImagePlaceholders?: boolean;
+  readonly omitMediaPlaceholders?: boolean;
   readonly stripMentionIds?: ReadonlySet<string>;
 }
 
@@ -359,6 +380,7 @@ function flattenFeishuRichParagraphs(
   if (!Array.isArray(content)) return [];
   const keepMentionNames = options.keepMentionNames ?? true;
   const omitImagePlaceholders = options.omitImagePlaceholders ?? false;
+  const omitMediaPlaceholders = options.omitMediaPlaceholders ?? false;
   const stripMentionIds = options.stripMentionIds;
   const lines: string[] = [];
   for (const row of content) {
@@ -400,7 +422,9 @@ function flattenFeishuRichParagraphs(
           parts.push('[图片]');
         }
       } else if (tag === 'media') {
-        parts.push('[视频/媒体]');
+        if (!omitMediaPlaceholders) {
+          parts.push('[视频/媒体]');
+        }
       } else if (tag === 'emotion') {
         parts.push('[表情]');
       }
@@ -504,6 +528,7 @@ export function extractFeishuReadableMessageText(args: {
   keepMentionNames?: boolean;
   fallbackOnEmpty?: boolean;
   omitImagePlaceholders?: boolean;
+  omitMediaPlaceholders?: boolean;
   stripMentionIds?: ReadonlySet<string>;
 }): string {
   if (args.deleted) return '[deleted message]';
@@ -535,6 +560,7 @@ export function extractFeishuReadableMessageText(args: {
         ? extractFeishuPostText(parsed, {
             keepMentionNames,
             omitImagePlaceholders: args.omitImagePlaceholders,
+            omitMediaPlaceholders: args.omitMediaPlaceholders,
             stripMentionIds: args.stripMentionIds,
           })
         : '';
@@ -547,43 +573,137 @@ export function extractFeishuReadableMessageText(args: {
       return resolved || (fallbackOnEmpty ? '[卡片消息]' : '');
     }
     case 'file': {
+      if (!fallbackOnEmpty) return '';
       const fileName = typeof parsed?.file_name === 'string' ? parsed.file_name.trim() : '';
       return fileName ? `[文件: ${fileName}]` : '[文件]';
     }
     case 'image':
       return fallbackOnEmpty ? '[图片]' : '';
     case 'audio':
-      return '[语音消息]';
-    case 'media':
-      return '[视频/媒体]';
+      return fallbackOnEmpty ? '[语音消息]' : '';
+    case 'media': {
+      if (!fallbackOnEmpty) return '';
+      const fileName = typeof parsed?.file_name === 'string' ? parsed.file_name.trim() : '';
+      return fileName ? `[视频: ${fileName}]` : '[视频/媒体]';
+    }
     case 'sticker':
       return '[表情包]';
     case 'merge_forward':
       return '[合并转发消息]';
-    case 'share_chat':
-      return '[群名片]';
-    case 'share_user':
-      return '[个人名片]';
+    case 'share_chat': {
+      const chatId = typeof parsed?.chat_id === 'string' ? parsed.chat_id.trim() : '';
+      return chatId ? `[群名片: ${chatId}]` : '[群名片]';
+    }
+    case 'share_user': {
+      const userId = typeof parsed?.user_id === 'string' ? parsed.user_id.trim() : '';
+      return userId ? `[个人名片: ${userId}]` : '[个人名片]';
+    }
     default:
       return `[${msgType || 'unknown'} 消息]`;
   }
 }
 
+export interface FeishuMessageApiItem {
+  readonly message_id?: string;
+  readonly upper_message_id?: string;
+  readonly msg_type?: string;
+  readonly create_time?: string;
+  readonly deleted?: boolean;
+  readonly sender?: { readonly id?: string; readonly sender_type?: string };
+  readonly body?: { readonly content?: string };
+  readonly mentions?: ReadonlyArray<{ readonly key?: string; readonly name?: string }>;
+}
+
+const MERGE_FORWARD_MAX_ITEMS = 50;
+const MERGE_FORWARD_MAX_CHARS = 4_000;
+
 /**
- * Extracts image resource references (`image_key`) from a Feishu `image` or `post` message payload.
+ * Formats expanded sub-messages returned by `GET /open-apis/im/v1/messages/:id`
+ * for a `merge_forward` container message into readable chronological lines.
  */
-export function extractFeishuMessageImages(args: {
+export function formatFeishuMergeForwardMessages(
+  containerMessageId: string,
+  items: readonly FeishuMessageApiItem[]
+): string {
+  const cleanContainerId = containerMessageId.trim();
+  const children = items
+    .filter((entry, index) => {
+      const entryId = entry.message_id?.trim() ?? '';
+      if (index === 0 && (entryId === cleanContainerId || entry.msg_type === 'merge_forward')) {
+        return false;
+      }
+      return entryId !== cleanContainerId;
+    })
+    .slice()
+    .sort((a, b) => {
+      const timeA = Number(a.create_time ?? 0);
+      const timeB = Number(b.create_time ?? 0);
+      return (Number.isFinite(timeA) ? timeA : 0) - (Number.isFinite(timeB) ? timeB : 0);
+    });
+
+  if (children.length === 0) return '[合并转发消息]';
+
+  const lines: string[] = [`[合并转发消息，共 ${children.length} 条]`];
+  let totalChars = lines[0]?.length ?? 0;
+  let included = 0;
+
+  for (const child of children) {
+    if (included >= MERGE_FORWARD_MAX_ITEMS) break;
+    const childType = child.msg_type?.trim() || 'unknown';
+    const text = extractFeishuReadableMessageText({
+      messageType: childType,
+      rawContent: child.body?.content,
+      mentions: child.mentions,
+      deleted: child.deleted === true,
+    });
+    if (!text) continue;
+    const sender = child.sender?.id?.trim() || child.sender?.sender_type?.trim() || 'unknown';
+    const singleLine = text.replace(/\s*\n+\s*/g, ' / ').trim();
+    const line = `- ${sender}: ${singleLine}`;
+    if (totalChars + line.length + 1 > MERGE_FORWARD_MAX_CHARS) {
+      break;
+    }
+    lines.push(line);
+    totalChars += line.length + 1;
+    included += 1;
+  }
+
+  const omitted = children.length - included;
+  if (omitted > 0) {
+    lines.push(`…（其余 ${omitted} 条已省略）`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Extracts all image, file, video, and audio resource references from a Feishu
+ * `image`, `file`, `media`, `audio`, or `post` message payload in a single JSON parse
+ * and single post walk, bounded independently per bucket (`SESSION_IMAGE_MAX_COUNT` /
+ * `SESSION_FILE_MAX_COUNT`).
+ */
+export function extractFeishuMessageAttachments(args: {
   messageId: string;
   messageType: string;
   rawContent?: string;
   deleted?: boolean;
-  maxCount?: number;
-}): ExternalMessageImageRef[] {
+  maxImages?: number;
+  maxFiles?: number;
+}): ExternalMessageAttachmentRef[] {
   if (args.deleted) return [];
   const messageId = args.messageId.trim();
   const msgType = args.messageType.trim().toLowerCase();
   const raw = args.rawContent?.trim() ?? '';
-  if (!messageId || !raw || (msgType !== 'image' && msgType !== 'post')) return [];
+  if (
+    !messageId ||
+    !raw ||
+    (msgType !== 'image' &&
+      msgType !== 'file' &&
+      msgType !== 'media' &&
+      msgType !== 'audio' &&
+      msgType !== 'post')
+  ) {
+    return [];
+  }
 
   let parsed: Record<string, unknown> | null = null;
   try {
@@ -596,19 +716,72 @@ export function extractFeishuMessageImages(args: {
   }
   if (!parsed) return [];
 
-  const limit = Math.max(1, args.maxCount ?? SESSION_IMAGE_MAX_COUNT);
-  const refs: ExternalMessageImageRef[] = [];
+  const imageLimit = Math.max(1, args.maxImages ?? SESSION_IMAGE_MAX_COUNT);
+  const fileLimit = Math.max(1, args.maxFiles ?? SESSION_FILE_MAX_COUNT);
+  const refs: ExternalMessageAttachmentRef[] = [];
   const seenKeys = new Set<string>();
-  const pushKey = (rawKey: unknown) => {
-    if (refs.length >= limit || typeof rawKey !== 'string') return;
-    const imageKey = rawKey.trim();
-    if (!imageKey || seenKeys.has(imageKey)) return;
-    seenKeys.add(imageKey);
-    refs.push({ imageKey, messageId });
+  let imageCount = 0;
+  let fileCount = 0;
+
+  const pushImage = (rawKey: unknown) => {
+    if (imageCount >= imageLimit || typeof rawKey !== 'string') return;
+    const resourceKey = rawKey.trim();
+    if (!resourceKey || seenKeys.has(`image:${resourceKey}`)) return;
+    seenKeys.add(`image:${resourceKey}`);
+    imageCount += 1;
+    refs.push({ kind: 'image', resourceKey, messageId });
+  };
+
+  const pushFile = (entry: {
+    rawKey: unknown;
+    kind: ExternalMessageFileKind;
+    rawFileName?: unknown;
+    rawDuration?: unknown;
+  }) => {
+    if (fileCount >= fileLimit || typeof entry.rawKey !== 'string') return;
+    const resourceKey = entry.rawKey.trim();
+    if (!resourceKey || seenKeys.has(`file:${resourceKey}`)) return;
+    seenKeys.add(`file:${resourceKey}`);
+    fileCount += 1;
+    const fileName =
+      typeof entry.rawFileName === 'string' && entry.rawFileName.trim()
+        ? entry.rawFileName.trim()
+        : undefined;
+    const durationNum = Number(entry.rawDuration);
+    const durationMs =
+      Number.isFinite(durationNum) && durationNum > 0 ? Math.round(durationNum) : undefined;
+    refs.push({
+      kind: entry.kind,
+      resourceKey,
+      messageId,
+      ...(fileName ? { fileName } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    });
   };
 
   if (msgType === 'image') {
-    pushKey(parsed.image_key);
+    pushImage(parsed.image_key);
+    return refs;
+  }
+  if (msgType === 'file') {
+    pushFile({ rawKey: parsed.file_key, kind: 'file', rawFileName: parsed.file_name });
+    return refs;
+  }
+  if (msgType === 'media') {
+    pushFile({
+      rawKey: parsed.file_key,
+      kind: 'video',
+      rawFileName: parsed.file_name,
+      rawDuration: parsed.duration,
+    });
+    return refs;
+  }
+  if (msgType === 'audio') {
+    pushFile({
+      rawKey: parsed.file_key,
+      kind: 'audio',
+      rawDuration: parsed.duration,
+    });
     return refs;
   }
 
@@ -620,141 +793,97 @@ export function extractFeishuMessageImages(args: {
       if (!node || typeof node !== 'object') continue;
       const el = node as Record<string, unknown>;
       if (el.tag === 'img') {
-        pushKey(el.image_key);
+        pushImage(el.image_key);
+      } else if (el.tag === 'media') {
+        pushFile({
+          rawKey: el.file_key,
+          kind: 'video',
+          rawFileName: el.file_name,
+          rawDuration: el.duration,
+        });
       }
-      if (refs.length >= limit) return refs;
+      if (imageCount >= imageLimit && fileCount >= fileLimit) return refs;
     }
   }
   return refs;
 }
 
-const IMAGE_EXTENSION_BY_MIME: Record<AllowedSessionImageMimeType, string> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
-};
-
 export function extensionForSessionImageMime(mimeType: AllowedSessionImageMimeType): string {
-  return IMAGE_EXTENSION_BY_MIME[mimeType];
+  return SESSION_IMAGE_CANONICAL_EXTENSION_BY_MIME[mimeType];
 }
 
-function bytesStartWith(bytes: Uint8Array, prefix: readonly number[]): boolean {
-  if (bytes.length < prefix.length) return false;
-  for (let i = 0; i < prefix.length; i += 1) {
-    if (bytes[i] !== prefix[i]) return false;
-  }
-  return true;
-}
-
-function asciiAt(bytes: Uint8Array, offset: number, expected: string): boolean {
-  if (offset + expected.length > bytes.length) return false;
-  for (let i = 0; i < expected.length; i += 1) {
-    if (bytes[offset + i] !== expected.charCodeAt(i)) return false;
-  }
-  return true;
-}
-
-function readU16Be(bytes: Uint8Array, offset: number): number {
-  return ((bytes[offset] ?? 0) << 8) | (bytes[offset + 1] ?? 0);
-}
-
-function readU16Le(bytes: Uint8Array, offset: number): number {
-  return (bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8);
-}
-
-function readU24Le(bytes: Uint8Array, offset: number): number {
-  return (bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8) | ((bytes[offset + 2] ?? 0) << 16);
-}
-
-function readU32Be(bytes: Uint8Array, offset: number): number {
-  return (
-    (((bytes[offset] ?? 0) << 24) >>> 0) +
-    ((bytes[offset + 1] ?? 0) << 16) +
-    ((bytes[offset + 2] ?? 0) << 8) +
-    (bytes[offset + 3] ?? 0)
-  );
+function fileExtensionLower(fileName: string | undefined): string {
+  if (!fileName) return '';
+  const base = fileName.split(/[\\/]/).pop() ?? '';
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0 || dot >= base.length - 1) return '';
+  return base
+    .slice(dot + 1)
+    .trim()
+    .toLowerCase();
 }
 
 /**
- * Sniffs allowed Lody session image formats (PNG, JPEG, WebP, GIF) from magic bytes
- * and extracts best-effort intrinsic dimensions when readable.
+ * Selects the Feishu IM delivery plan for an outbound attachment:
+ * - Allowed session images `<= 10 MB` route to `/im/v1/images` (`msg_type: 'image'`);
+ *   larger images (`10–30 MB`) downgrade to `file` (`stream`) instead of failing.
+ * - MP4 videos route to `media` (`file_type: 'mp4'`) and Opus audio routes to `audio`
+ *   (`file_type: 'opus'`); recoverable 4xx rejections fall back to `file` (`stream`).
+ * - All other documents, archives, and non-MP4/non-Opus media route to `file`.
  */
-export function sniffAllowedSessionImage(bytes: Uint8Array): {
-  readonly mimeType: AllowedSessionImageMimeType;
-  readonly width?: number;
-  readonly height?: number;
-} | null {
-  if (bytesStartWith(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) {
-    if (bytes.length >= 24 && asciiAt(bytes, 12, 'IHDR')) {
-      const width = readU32Be(bytes, 16);
-      const height = readU32Be(bytes, 20);
-      if (width > 0 && height > 0) return { mimeType: 'image/png', width, height };
-    }
-    return { mimeType: 'image/png' };
-  }
+export function classifyFeishuOutboundMedia(args: {
+  readonly fileName: string;
+  readonly mimeType: string;
+  readonly byteLength: number;
+  readonly maxImageBytes?: number;
+}): FeishuOutboundMediaPlan {
+  const ext = fileExtensionLower(args.fileName);
+  const mime = args.mimeType.trim().toLowerCase().split(';')[0]?.trim() ?? '';
+  const allowedImageMime = parseAllowedSessionImageMimeType(args.mimeType);
+  const maxImageBytes = args.maxImageBytes ?? FEISHU_UPLOAD_IMAGE_MAX_BYTES;
 
-  if (asciiAt(bytes, 0, 'GIF87a') || asciiAt(bytes, 0, 'GIF89a')) {
-    if (bytes.length >= 10) {
-      const width = readU16Le(bytes, 6);
-      const height = readU16Le(bytes, 8);
-      if (width > 0 && height > 0) return { mimeType: 'image/gif', width, height };
-    }
-    return { mimeType: 'image/gif' };
+  if (allowedImageMime && args.byteLength > 0 && args.byteLength <= maxImageBytes) {
+    return { msgType: 'image', mimeType: allowedImageMime };
   }
-
-  if (bytes.length >= 12 && asciiAt(bytes, 0, 'RIFF') && asciiAt(bytes, 8, 'WEBP')) {
-    if (bytes.length >= 30 && asciiAt(bytes, 12, 'VP8X')) {
-      const width = 1 + readU24Le(bytes, 24);
-      const height = 1 + readU24Le(bytes, 27);
-      if (width > 0 && height > 0) return { mimeType: 'image/webp', width, height };
-    } else if (bytes.length >= 25 && asciiAt(bytes, 12, 'VP8L')) {
-      const b1 = bytes[22] ?? 0;
-      const b2 = bytes[23] ?? 0;
-      const b3 = bytes[24] ?? 0;
-      const width = 1 + ((bytes[21] ?? 0) | ((b1 & 0x3f) << 8));
-      const height = 1 + ((b1 >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10));
-      if (width > 0 && height > 0) return { mimeType: 'image/webp', width, height };
-    } else if (bytes.length >= 30 && asciiAt(bytes, 12, 'VP8 ')) {
-      const width = readU16Le(bytes, 26) & 0x3fff;
-      const height = readU16Le(bytes, 28) & 0x3fff;
-      if (width > 0 && height > 0) return { mimeType: 'image/webp', width, height };
-    }
-    return { mimeType: 'image/webp' };
+  if (!mime.startsWith('audio/') && (ext === 'mp4' || ext === 'm4v' || mime === 'video/mp4')) {
+    return { msgType: 'media', fileType: 'mp4' };
   }
-
-  if (bytesStartWith(bytes, [0xff, 0xd8, 0xff])) {
-    let at = 2;
-    while (at + 9 < bytes.length) {
-      if (bytes[at] !== 0xff) break;
-      const marker = bytes[at + 1]!;
-      if (marker === 0xff) {
-        at += 1;
-        continue;
-      }
-      if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
-        at += 2;
-        continue;
-      }
-      if (marker === 0xd9 || marker === 0xda) break;
-      const length = readU16Be(bytes, at + 2);
-      if (
-        marker >= 0xc0 &&
-        marker <= 0xcf &&
-        marker !== 0xc4 &&
-        marker !== 0xc8 &&
-        marker !== 0xcc
-      ) {
-        const height = readU16Be(bytes, at + 5);
-        const width = readU16Be(bytes, at + 7);
-        if (width > 0 && height > 0) return { mimeType: 'image/jpeg', width, height };
-        break;
-      }
-      if (length < 2) break;
-      at += 2 + length;
-    }
-    return { mimeType: 'image/jpeg' };
+  if (ext === 'opus' || mime === 'audio/opus') {
+    return { msgType: 'audio', fileType: 'opus' };
   }
+  if (ext === 'pdf' || mime === 'application/pdf') return { msgType: 'file', fileType: 'pdf' };
+  if (ext === 'doc' || mime === 'application/msword') return { msgType: 'file', fileType: 'doc' };
+  if (ext === 'xls' || mime === 'application/vnd.ms-excel') {
+    return { msgType: 'file', fileType: 'xls' };
+  }
+  if (ext === 'ppt' || mime === 'application/vnd.ms-powerpoint') {
+    return { msgType: 'file', fileType: 'ppt' };
+  }
+  return { msgType: 'file', fileType: 'stream' };
+}
 
-  return null;
+/** Resolves MIME type and fallback extension for a downloaded Feishu file, video, or audio resource. */
+export function resolveFeishuFileMimeAndExtension(args: {
+  readonly headerContentType?: string | null;
+  readonly fileName?: string;
+  readonly kind: ExternalMessageFileKind;
+}): { readonly mimeType: string; readonly extension: string } {
+  const ext = fileExtensionLower(args.fileName);
+  const extMime = inferSessionFileMimeType(args.fileName);
+  if (extMime) return { mimeType: extMime, extension: ext };
+
+  const rawHeaderMime = args.headerContentType?.trim().toLowerCase().split(';')[0]?.trim() ?? '';
+  const specificHeaderMime =
+    rawHeaderMime &&
+    rawHeaderMime !== 'application/octet-stream' &&
+    rawHeaderMime !== 'binary/octet-stream'
+      ? rawHeaderMime
+      : undefined;
+  const fallbackExt = args.kind === 'video' ? 'mp4' : args.kind === 'audio' ? 'opus' : 'bin';
+  if (specificHeaderMime) {
+    return { mimeType: specificHeaderMime, extension: ext || fallbackExt };
+  }
+  if (args.kind === 'video') return { mimeType: 'video/mp4', extension: ext || 'mp4' };
+  if (args.kind === 'audio') return { mimeType: 'audio/opus', extension: ext || 'opus' };
+  return { mimeType: 'application/octet-stream', extension: ext || 'bin' };
 }

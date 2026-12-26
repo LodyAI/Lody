@@ -1,3 +1,4 @@
+import { localWorkspacesSupported } from '@/lib/app-composition';
 import { assertGithubWorkspaceAccess } from '@/lib/github-workspace-admission';
 import i18next from 'i18next';
 import { normalizeSupportedLanguage } from '@lody/shared/language';
@@ -28,6 +29,7 @@ import {
 import {
   CLOUD_PLATFORM_CAPABILITIES,
   accountPairingErrorCode,
+  createCapabilitySet,
   createCloudFsMemoryStoragePort,
   createStore,
   type CloudMemoryStoragePort,
@@ -437,6 +439,12 @@ export function CloudPlatformProvider({
               refresh: (workspaceId, options) => native.refresh(workspaceId, options),
               contentStreamsToken: (workspaceId, rejectedToken, rpcOnly) =>
                 native.contentStreamsToken(workspaceId, rejectedToken, rpcOnly),
+              ...(typeof native.contentStreamGcToken === 'function'
+                ? {
+                    contentStreamGcToken: (workspaceId, rejectedToken) =>
+                      native.contentStreamGcToken!(workspaceId, rejectedToken),
+                  }
+                : {}),
               prepareFeatureRpc: (workspaceId, input) =>
                 native.prepareFeatureRpc(workspaceId, input),
               acceptFeatureRpcResponse: (workspaceId, input, frame) =>
@@ -785,7 +793,10 @@ export function CloudPlatformProvider({
         },
       },
       cloudMemory: resolvedCloudMemory,
-      capabilities: CLOUD_PLATFORM_CAPABILITIES,
+      capabilities: createCapabilitySet([
+        ...CLOUD_PLATFORM_CAPABILITIES.list(),
+        ...(localWorkspacesSupported() ? (['localWorkspaces'] as const) : []),
+      ]),
       cloudApi: cloudPlatformApi,
       sync: {
         mode: localAgentSyncMode,
@@ -831,7 +842,7 @@ export function CloudPlatformProvider({
     <PlatformContext.Provider value={provider}>
       <CloudWorkspaceBridge organizationRef={organizationRef} workspacesStore={workspacesStore} />
       <E2eeAutomaticPairingInbox
-        key={session.data?.user?.id ?? 'signed-out'}
+        accountKey={session.data?.user?.id ?? 'signed-out'}
         runtime={e2eeWorkspaces.runtime}
       >
         {children}

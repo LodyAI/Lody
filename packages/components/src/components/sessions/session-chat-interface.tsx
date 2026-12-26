@@ -22,6 +22,7 @@ import {
 } from '@/hooks/use-workspace-feature';
 import { resolveLinkedWorkspaceGitHubRepo } from '@/lib/session-repo';
 import { useIosSimulatorPreviewRequest } from './ios-simulator/use-ios-simulator-preview-request';
+import { useAutoDeliveryDisplay } from './use-auto-delivery-display';
 import { useLocalSessionContinuation } from './use-local-session-continuation';
 import { sessionContinuationTarget } from './session-continuation-target';
 import { SessionContinuationNote } from './session-continuation-note';
@@ -31,6 +32,7 @@ import {
 } from './session-continuation-tweaks';
 import {
   AutoDeliveryDialog,
+  DEFAULT_AUTO_DELIVER_OPTIONS,
   formatAutoDeliveryDisabledReason,
   SessionAutoDeliveryNote,
 } from './session-auto-delivery';
@@ -103,6 +105,7 @@ import {
   GitBranch,
   GitBranchPlus,
   GitFork,
+  MessageSquarePlus,
   MessageSquareShare,
   Github,
   History,
@@ -140,8 +143,17 @@ import {
   isDefaultSessionPin,
   resolveSessionStatusGroup,
 } from '@/lib/sidebar-status-group';
+import { useSessionFollowsParent } from '@/hooks/use-session-follows-parent';
 import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
+import { useWorkspacePinSectionActions } from '@/hooks/use-pin-section-actions';
 import { useOrganization } from '@/hooks/useOrganization';
+import {
+  PinSectionNameDialog,
+  SessionHeaderPinSectionSubmenu,
+  resolveSessionPinSectionId,
+  type PinSectionNameDialogTarget,
+  type SidebarPinSectionMenu,
+} from '@/components/pin-section-menu';
 import { CustomSnoozeDialog, type CustomSnoozeDialogTarget } from '../sidebar-status-snooze-dialog';
 import { useRouter } from '@tanstack/react-router';
 import { Spinner } from '@lody/ui/spinner';
@@ -268,6 +280,7 @@ import {
   conversationWideModeAtom,
   currentWorkspaceIdAtom,
   currentWorkspaceSlugAtom,
+  prLinkOpenDestinationAtom,
   queuedMessageBehaviorAtom,
   steerForceInterruptAtom,
   userAtom,
@@ -312,6 +325,7 @@ import { cloudOperations } from '@/lib/cloud-api-operations';
 import { useCloudQuery, usePlatformCapability } from '@lody/platform/react';
 import { openExternalUrl } from '@/lib/native-browser';
 import { ReadyForReviewStillDraftError, useGitHubPrDetails } from '@/hooks/use-github-pr-details';
+import { useMachineGitHubPrFallbackMachineId } from '@/hooks/use-machine-github-pr-fallback';
 import { useGitLabMrDetails } from '@/hooks/use-gitlab-mr-details';
 import { useAwaitedPrStatus } from '@/hooks/use-awaited-pr-status';
 import SessionChatStream, {
@@ -1062,6 +1076,7 @@ function getErrorMessage(err: unknown): string {
   return String(err);
 }
 
+import type { QuoteSourceNavigator } from '@/components/ai-gui/quote-source-context';
 import { usePostHog } from '@/lib/posthog-context';
 import {
   capturePostHogEvent,
@@ -1698,6 +1713,7 @@ export function SessionHeaderMenu({
   onFork: requestedFork,
   isForking = false,
   forkWorktreeAvailability = 'hidden',
+  forkNewSessionAvailable = false,
   onForkMenuOpen,
   onRename,
   onSetParentConversation,
@@ -1711,6 +1727,8 @@ export function SessionHeaderMenu({
   onDelete,
   pinned = false,
   onTogglePin,
+  pinSectionMenu,
+  pinSectionTargetId,
   onMarkUnread,
   readOnly = false,
   compact = false,
@@ -1744,6 +1762,7 @@ export function SessionHeaderMenu({
   onFork?: (destination?: SessionForkDestination) => void | Promise<void>;
   isForking?: boolean;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
+  forkNewSessionAvailable?: boolean;
   onForkMenuOpen?: () => void;
   onRename?: () => void | Promise<void>;
   /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
@@ -1760,6 +1779,8 @@ export function SessionHeaderMenu({
   onDelete?: () => void | Promise<void>;
   pinned?: boolean;
   onTogglePin?: () => void | Promise<void>;
+  pinSectionMenu?: SidebarPinSectionMenu;
+  pinSectionTargetId?: string;
   onMarkUnread?: () => void | Promise<void>;
   readOnly?: boolean;
   compact?: boolean;
@@ -1849,6 +1870,7 @@ export function SessionHeaderMenu({
       (statusGroup !== 'settled' && onSettle) ||
       (statusGroup !== 'focus' && onMoveToFocus)
     );
+  const canMoveToSection = Boolean(pinSectionMenu) && !isArchived;
 
   const openedBySession = openedByRelations?.openedBy ?? null;
   const openedSessions = openedByRelations?.opened ?? [];
@@ -2040,6 +2062,15 @@ export function SessionHeaderMenu({
             </Menu.Item>
           ) : null}
 
+          {canMoveToSection && pinSectionMenu ? (
+            <SessionHeaderPinSectionSubmenu
+              itemId={pinSectionTargetId ?? session.id}
+              menu={pinSectionMenu}
+              currentSectionId={pinSectionMenu.currentSectionId}
+              xstyle={styles.headerMenuItem}
+            />
+          ) : null}
+
           {onMarkUnread ? (
             <Menu.Item
               xstyle={styles.headerMenuItem}
@@ -2086,7 +2117,9 @@ export function SessionHeaderMenu({
               <Menu.Content minWidth="13rem">
                 {onFork &&
                   !isArchived &&
-                  getSessionForkDestinationOptions(t, forkWorktreeAvailability).map((option) => {
+                  getSessionForkDestinationOptions(t, forkWorktreeAvailability, {
+                    newSessionAvailable: forkNewSessionAvailable,
+                  }).map((option) => {
                     const disabled = option.disabled || isForking;
                     const item = (
                       <Menu.Item
@@ -2098,6 +2131,8 @@ export function SessionHeaderMenu({
                         icon={
                           option.id === 'new-worktree' ? (
                             <WorktreeIcon {...stylex.props(styles.forkWorktreeGlyph)} />
+                          ) : option.id === 'new-session' ? (
+                            <MessageSquarePlus size="100%" />
                           ) : (
                             <Folder size="100%" />
                           )
@@ -2210,7 +2245,7 @@ export function SessionHeaderMenu({
             </Menu.Item>
           ) : null}
 
-          {!readOnly || onTogglePin || onMarkUnread || openedByRelationRows ? (
+          {!readOnly || onTogglePin || canMoveToSection || onMarkUnread || openedByRelationRows ? (
             <Menu.Separator />
           ) : null}
 
@@ -2793,6 +2828,7 @@ export interface SessionChatInterfaceProps {
     draft?: string
   ) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
+  forkNewSessionAvailable?: boolean;
   onForkWorktreeMenuOpen?: () => void;
   forkingAssistantMessageId?: string | null;
   /** Opens another session from an in-conversation link (e.g. a fork's origin). */
@@ -2822,6 +2858,7 @@ export type SessionChatToolbar = {
     | 'onRequestRename'
     | 'onForkSession'
     | 'forkWorktreeAvailability'
+    | 'forkNewSessionAvailable'
     | 'onForkWorktreeMenuOpen'
     | 'forkingAssistantMessageId'
     | 'sharing'
@@ -2952,6 +2989,7 @@ export const SessionChatInterface = memo(
       onOpenAllChanges,
       onForkLastAssistant,
       forkWorktreeAvailability = 'hidden',
+      forkNewSessionAvailable = false,
       onForkWorktreeMenuOpen,
       forkingAssistantMessageId,
       onNavigateSession,
@@ -3063,11 +3101,19 @@ export const SessionChatInterface = memo(
         requesterUserId: currentUser?.id,
         hasAutomationProofIssuer: !!getAutomationProofIssuer(),
       }),
-      isVisible
+      isVisible,
+      session.title
     );
     const continuationNow = useStableNow(10_000).getTime();
     const [autoDeliveryDialogOpen, setAutoDeliveryDialogOpen] = useState(false);
     const autoDeliveryStatus = session.autoDelivery ?? null;
+    const autoDeliveryDisplay = useAutoDeliveryDisplay({
+      sessionId: session.id,
+      status: autoDeliveryStatus,
+      enabled: continuation.value?.autoDeliver === true,
+      setAutoDeliver: continuation.setAutoDeliver,
+    });
+    const setAutoDeliver = autoDeliveryDisplay.setAutoDeliver;
     const autoDeliveryActiveKey =
       autoDeliveryStatus === null
         ? 'none'
@@ -3420,6 +3466,7 @@ export const SessionChatInterface = memo(
       [activeProjectRepository, session, workspaceSession]
     );
     const hasHostedGitHub = usePlatformCapability('githubIntegration');
+    const prLinkOpenDestination = useAtomValue(prLinkOpenDestinationAtom);
     const canUseGitLabMrRpc = canMachineHandleGitLabMrRpc(
       session.machineId,
       sessionMachineOnlineStatus,
@@ -3434,13 +3481,42 @@ export const SessionChatInterface = memo(
         (latestPr?.url ? parsePullRequestUrl(latestPr.url)?.baseUrl : undefined) ??
         DEFAULT_GITLAB_BASE_URL)
       : undefined;
+    const githubFallbackMachineId = useMachineGitHubPrFallbackMachineId({
+      workspaceId,
+      preferredMachineId: session.machineId,
+    });
+    const canUseGitHubMachinePrRpc = Boolean(githubFallbackMachineId);
     const isGitLabContext = gitHostProvider === 'gitlab';
+    const canForceOpenTargetInApp = useCallback(
+      (target: PrLinkTarget) =>
+        Boolean(
+          onOpenPrTab &&
+          canOpenPrTargetInApp(target, {
+            hasHostedGitHub,
+            canUseGitHubMachinePrRpc,
+            canUseGitLabMrRpc,
+          })
+        ),
+      [canUseGitHubMachinePrRpc, canUseGitLabMrRpc, hasHostedGitHub, onOpenPrTab]
+    );
     const canOpenTargetInApp = useCallback(
       (target: PrLinkTarget) =>
         Boolean(
-          onOpenPrTab && canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc })
+          onOpenPrTab &&
+          canOpenPrTargetInApp(target, {
+            hasHostedGitHub,
+            canUseGitHubMachinePrRpc,
+            canUseGitLabMrRpc,
+            prLinkOpenDestination,
+          })
         ),
-      [canUseGitLabMrRpc, hasHostedGitHub, onOpenPrTab]
+      [
+        canUseGitHubMachinePrRpc,
+        canUseGitLabMrRpc,
+        hasHostedGitHub,
+        onOpenPrTab,
+        prLinkOpenDestination,
+      ]
     );
     const openLatestPr = useStableCallback(() => {
       if (!latestPr) return;
@@ -3491,7 +3567,7 @@ export const SessionChatInterface = memo(
               number: target.prNumber,
             }
       );
-      if (!canOpenTargetInApp(target) || !onOpenPrTab) {
+      if (!canForceOpenTargetInApp(target) || !onOpenPrTab) {
         void openExternalUrl(fallbackExternalUrl);
         return;
       }
@@ -3511,7 +3587,9 @@ export const SessionChatInterface = memo(
       });
     });
     const markdownPrLinkHandler =
-      (hasHostedGitHub || canUseGitLabMrRpc) && onOpenPrTab ? openAnyPrTarget : undefined;
+      (hasHostedGitHub || canUseGitHubMachinePrRpc || canUseGitLabMrRpc) && onOpenPrTab
+        ? openAnyPrTarget
+        : undefined;
     const launcherPillRef = useRef<HTMLDivElement>(null);
     // Open any associated PR/MR in the in-app tab when its host integration is available;
     // otherwise fall back to opening externally.
@@ -3530,8 +3608,11 @@ export const SessionChatInterface = memo(
       repoFullName: latestPrIsGitLab ? null : latestPrRepoFullName,
       prNumber: latestPrIsGitLab ? null : latestPrNumber,
       headCommitSha: getSessionPullRequestLegacyFields(latestPr).headCommitSha,
+      fallbackMachineId: githubFallbackMachineId,
       enabled:
-        hasHostedGitHub && !latestPrIsGitLab && Boolean(latestPrRepoFullName && latestPrNumber),
+        (hasHostedGitHub || canUseGitHubMachinePrRpc) &&
+        !latestPrIsGitLab &&
+        Boolean(latestPrRepoFullName && latestPrNumber),
     });
     const activeGitLabMrDetails = useGitLabMrDetails({
       sessionId: prSessionId,
@@ -3723,6 +3804,54 @@ export const SessionChatInterface = memo(
     } = useSessionActions();
     const workspaceRole = useOrganization().role;
     const statusViewWritable = useStatusViewWritable(workspaceRole);
+    const sectionTargetSession = workspaceSession ?? session;
+    const sectionTargetFollowsParent = useSessionFollowsParent(sectionTargetSession.id);
+    const canMoveToSection = Boolean(
+      runtime &&
+      !sectionTargetFollowsParent &&
+      !sectionTargetSession.isArchived &&
+      !sectionTargetSession.parentSessionId &&
+      statusViewWritable &&
+      ((toolbar?.actions ? toolbar.actions.sharing : sharing)?.access !== 'read' ||
+        (sectionTargetSession.snoozedUntil == null && sectionTargetSession.settledAt == null))
+    );
+    const {
+      pinSections: headerPinSections,
+      canManageSections: canManageHeaderPinSections,
+      moveToSection: moveHeaderSessionToSection,
+      createSectionAndMove: createHeaderSectionAndMove,
+    } = useWorkspacePinSectionActions({ enabled: canMoveToSection, workspaceRole });
+    const [createPinSectionTarget, setCreatePinSectionTarget] =
+      useState<PinSectionNameDialogTarget | null>(null);
+    const headerPinSectionMenu = useMemo<SidebarPinSectionMenu | undefined>(() => {
+      if (!canMoveToSection) return undefined;
+      return {
+        sections: [
+          { id: null, name: t('sidebar.pinned', 'Pinned') },
+          ...headerPinSections.map((section) => ({ id: section.id, name: section.name })),
+        ],
+        currentSectionId: resolveSessionPinSectionId(sectionTargetSession, headerPinSections),
+        onMove: (itemId, sectionId) => {
+          void moveHeaderSessionToSection(itemId as SessionId, sectionId).catch(
+            reportStatusActionError
+          );
+        },
+        onCreate: canManageHeaderPinSections
+          ? (itemId) => setCreatePinSectionTarget({ kind: 'create', moveItemId: itemId })
+          : undefined,
+        labels: {
+          moveToSection: t('sidebar.pinSections.moveToSection', 'Move to Section'),
+          newSection: t('sidebar.pinSections.newSection', 'New Section…'),
+        },
+      };
+    }, [
+      canManageHeaderPinSections,
+      canMoveToSection,
+      headerPinSections,
+      moveHeaderSessionToSection,
+      sectionTargetSession,
+      t,
+    ]);
     const openParentPickerForSlash = useOpenParentConversationPicker();
     const slashExportReason = useWorkspaceFeatureReason('export');
     const slashSharingReason = useWorkspaceFeatureReason('sharing');
@@ -3871,7 +4000,6 @@ export const SessionChatInterface = memo(
     );
 
     const mcpSelection = useSessionMcpSelection(sessionConversationConfig.mcpServerIds, {
-      agent: composerTarget,
       existingSession: true,
       disabled: isArchivedSession,
       scopeKey: session.id,
@@ -4959,6 +5087,11 @@ export const SessionChatInterface = memo(
         suppressStickyAutoScrollRef.current = false;
       };
     }, [activeSearchResult, isSearchOpen]);
+
+    const navigateToQuoteSource = useCallback<QuoteSourceNavigator>(
+      (request) => chatStreamRef.current?.navigateToQuoteSource(request) ?? false,
+      []
+    );
 
     useConversationSearchJump({
       sessionId: session.id,
@@ -6532,7 +6665,8 @@ export const SessionChatInterface = memo(
     const forkingAsTextRef = useRef(false);
     const handleForkAsText = useCallback(
       async (throughMessageId?: string) => {
-        if (session.id.startsWith('ps1_') || forkingAsTextRef.current || !runtime || !workspaceSlug) return;
+        if (session.id.startsWith('ps1_') || forkingAsTextRef.current || !runtime || !workspaceSlug)
+          return;
         if (!conversationView?.turnCount) {
           toast.error(t('sessions.forkAsText.empty', 'No conversation history to fork'));
           return;
@@ -7242,7 +7376,6 @@ export const SessionChatInterface = memo(
       if (autoDeliveryActionState.active) {
         return {
           active: true,
-          busy: continuation.busy,
           onOpen: () => setAutoDeliveryDialogOpen(true),
         };
       }
@@ -7250,15 +7383,9 @@ export const SessionChatInterface = memo(
         active: false,
         hasOpenPr: autoDeliveryOpenPullRequests.length > 0,
         provider: autoDeliveryProvider,
-        busy: continuation.busy,
         onOpen: () => setAutoDeliveryDialogOpen(true),
       };
-    }, [
-      autoDeliveryActionState,
-      autoDeliveryOpenPullRequests.length,
-      autoDeliveryProvider,
-      continuation.busy,
-    ]);
+    }, [autoDeliveryActionState, autoDeliveryOpenPullRequests.length, autoDeliveryProvider]);
 
     // Bridge the "Resolve conflicts" action to the PR tab (a separate subtree).
     // It is offerable exactly when the info bar would show it, so both buttons
@@ -8282,21 +8409,25 @@ export const SessionChatInterface = memo(
         ? onCopyConversationHistoryExternal
         : handleCopyConversationHistory;
     const privateChat = session.id.startsWith('ps1_');
-    const headerForkAsText = privateChat ? undefined : toolbarActions
-      ? toolbarActions.onForkAsText
-      : hideMessageArea
-        ? onForkAsTextExternal
-        : handleForkAsText;
-    const headerRenameAction = privateChat ? undefined : toolbarActions
-      ? toolbarActions.onRequestRename
-      : headerVariant === 'toolbar'
-        ? onRequestRename
-        : () => {
-            setRenameDialogTarget({
-              sessionId: session.id,
-              initialTitle: session.title ?? '',
-            });
-          };
+    const headerForkAsText = privateChat
+      ? undefined
+      : toolbarActions
+        ? toolbarActions.onForkAsText
+        : hideMessageArea
+          ? onForkAsTextExternal
+          : handleForkAsText;
+    const headerRenameAction = privateChat
+      ? undefined
+      : toolbarActions
+        ? toolbarActions.onRequestRename
+        : headerVariant === 'toolbar'
+          ? onRequestRename
+          : () => {
+              setRenameDialogTarget({
+                sessionId: session.id,
+                initialTitle: session.title ?? '',
+              });
+            };
     const headerArchiveAction = toolbarActions ? toolbarActions.onArchiveSession : onArchiveSession;
     const headerRestoreAction = toolbarActions ? toolbarActions.onRestoreSession : onRestoreSession;
     const headerDeleteAction = toolbarActions ? toolbarActions.onDeleteSession : onDeleteSession;
@@ -8305,19 +8436,24 @@ export const SessionChatInterface = memo(
       : hideMessageArea
         ? onOpenSearchExternal
         : openSearch;
-    const headerForkAction = privateChat ? undefined : toolbarActions
-      ? hasAgentSwitchedAfterLastCompletedAssistant
-        ? undefined
-        : toolbarActions.onForkSession
-      : canForkFromMenu
-        ? handleForkFromMenu
-        : undefined;
+    const headerForkAction = privateChat
+      ? undefined
+      : toolbarActions
+        ? hasAgentSwitchedAfterLastCompletedAssistant
+          ? undefined
+          : toolbarActions.onForkSession
+        : canForkFromMenu
+          ? handleForkFromMenu
+          : undefined;
     const headerIsForking = toolbarActions
       ? toolbarActions.forkingAssistantMessageId != null
       : forkingAssistantMessageId != null;
     const headerForkWorktreeAvailability = toolbarActions
       ? toolbarActions.forkWorktreeAvailability
       : forkWorktreeAvailability;
+    const headerForkNewSessionAvailable = toolbarActions
+      ? Boolean(toolbarActions.forkNewSessionAvailable)
+      : forkNewSessionAvailable;
     const headerForkMenuOpen = toolbarActions
       ? toolbarActions.onForkWorktreeMenuOpen
       : onForkWorktreeMenuOpen;
@@ -8343,21 +8479,31 @@ export const SessionChatInterface = memo(
           capability: sessionMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits,
         })
       );
+    const followsParent = useSessionFollowsParent(session.id);
+    const ownStatusGroup = resolveSessionStatusGroup(session);
+    // Its parent places a sub-conversation; only a settled one can come back by itself.
+    const canMoveToFocus = !followsParent || ownStatusGroup === 'settled';
     const sessionStatusHandlers = useMemo(() => {
       const canMutateStatus = statusViewWritable && headerSharing?.access !== 'read';
       if (!canMutateStatus) return null;
       return {
         onSettle: () =>
           settleSessionWithConfirmation(session.id).then(() => undefined, reportStatusActionError),
-        onMoveToFocus: () =>
-          moveToFocusWithConfirmation(session.id).then(() => undefined, reportStatusActionError),
-        onSnooze: (snoozedUntil: number) =>
-          snoozeSessionWithConfirmation(session.id, snoozedUntil).then(
-            () => undefined,
-            reportStatusActionError
-          ),
+        onMoveToFocus: canMoveToFocus
+          ? () =>
+              moveToFocusWithConfirmation(session.id).then(() => undefined, reportStatusActionError)
+          : undefined,
+        onSnooze: followsParent
+          ? undefined
+          : (snoozedUntil: number) =>
+              snoozeSessionWithConfirmation(session.id, snoozedUntil).then(
+                () => undefined,
+                reportStatusActionError
+              ),
       };
     }, [
+      canMoveToFocus,
+      followsParent,
       headerSharing?.access,
       moveToFocusWithConfirmation,
       session.id,
@@ -8374,7 +8520,7 @@ export const SessionChatInterface = memo(
           isArchived: true,
           onCopyMarkdown,
           onUnarchive: !readOnlySession ? headerRestoreAction : undefined,
-          onDelete: !readOnlySession ? headerDeleteAction : undefined,
+          onDelete: headerDeleteAction,
         };
       }
 
@@ -8456,20 +8602,16 @@ export const SessionChatInterface = memo(
 
       const autoDelivery =
         autoDeliveryActionState && !readOnlySession
-          ? !autoDeliveryActionState.available || continuation.busy
+          ? !autoDeliveryActionState.available
             ? {
                 status: 'disabled' as const,
                 enabled: autoDeliveryActionState.active,
-                reason: !autoDeliveryActionState.available
-                  ? formatAutoDeliveryDisabledReason(autoDeliveryActionState.disabledReason, t)
-                  : undefined,
+                reason: formatAutoDeliveryDisabledReason(autoDeliveryActionState.disabledReason, t),
               }
             : autoDeliveryActionState.active
               ? {
                   status: 'on' as const,
-                  onDisable: () => {
-                    void continuation.setAutoDeliver(false);
-                  },
+                  onDisable: () => setAutoDeliver(false),
                 }
               : {
                   status: 'off' as const,
@@ -8494,7 +8636,8 @@ export const SessionChatInterface = memo(
               isForking: headerIsForking,
               options: getSessionForkDestinationOptions(
                 t,
-                headerForkWorktreeAvailability ?? 'hidden'
+                headerForkWorktreeAvailability ?? 'hidden',
+                { newSessionAvailable: headerForkNewSessionAvailable }
               ).map((opt) => ({
                 id: opt.id,
                 label: opt.label,
@@ -8510,7 +8653,7 @@ export const SessionChatInterface = memo(
       const automation =
         !readOnlySession && continuation.value
           ? {
-              disabled: continuation.busy || continuation.settingsUnavailable,
+              disabled: continuation.settingsUnavailable,
               items: SESSION_CONTINUATION_TWEAK_ROWS.flatMap((row) => {
                 if (row.key === 'autoDeliver') return [];
                 const tweakKey = row.key;
@@ -8645,10 +8788,13 @@ export const SessionChatInterface = memo(
 
       return {
         isArchived: false,
-        getStatusGroup: () => resolveSessionStatusGroup(session),
+        getStatusGroup: () => {
+          const group = resolveSessionStatusGroup(session);
+          return followsParent && group !== 'settled' ? 'parent' : group;
+        },
         onSettle: sessionStatusHandlers?.onSettle,
         onMoveToFocus: sessionStatusHandlers?.onMoveToFocus,
-        snooze: sessionStatusHandlers
+        snooze: sessionStatusHandlers?.onSnooze
           ? {
               onSnooze: sessionStatusHandlers.onSnooze,
               onOpenCustom: () =>
@@ -8664,15 +8810,16 @@ export const SessionChatInterface = memo(
           enabled: conversationWide,
           onToggle: () => setConversationWide(!conversationWide),
         },
-        pin: sessionStatusHandlers
-          ? {
-              enabled: isDefaultSessionPin(session),
-              onToggle: () =>
-                setSessionPinned(session.id, !isDefaultSessionPin(session)).catch(
-                  reportStatusActionError
-                ),
-            }
-          : undefined,
+        pin:
+          sessionStatusHandlers && !followsParent
+            ? {
+                enabled: isDefaultSessionPin(session),
+                onToggle: () =>
+                  setSessionPinned(session.id, !isDefaultSessionPin(session)).catch(
+                    reportStatusActionError
+                  ),
+              }
+            : undefined,
         onMarkUnread: !readOnlySession
           ? () => markSessionUnread(session.id).catch(reportStatusActionError)
           : undefined,
@@ -8705,6 +8852,7 @@ export const SessionChatInterface = memo(
       headerDeleteAction,
       headerForkAction,
       headerForkMenuOpen,
+      headerForkNewSessionAvailable,
       headerForkWorktreeAvailability,
       headerIsForking,
       headerOpenSearchAction,
@@ -8776,8 +8924,14 @@ export const SessionChatInterface = memo(
           continuation.value ? (
             <SessionContinuationTweaks
               value={continuation.value}
-              onChange={continuation.setTweak}
-              disabled={continuation.busy || continuation.settingsUnavailable}
+              onChange={(name, checked) => {
+                if (name === 'autoDeliver') {
+                  setAutoDeliver(checked ? DEFAULT_AUTO_DELIVER_OPTIONS : false);
+                } else {
+                  void continuation.setTweak(name, checked);
+                }
+              }}
+              disabled={continuation.settingsUnavailable}
               unavailable={continuation.settingsUnavailable}
               capabilities={{
                 recoverCapacity: {
@@ -8792,7 +8946,7 @@ export const SessionChatInterface = memo(
                 },
               }}
               autoDeliverOptions={continuation.autoDeliverOptions}
-              onAutoDeliverOptionsChange={continuation.setAutoDeliver}
+              onAutoDeliverOptionsChange={setAutoDeliver}
             />
           ) : undefined
         }
@@ -8810,6 +8964,7 @@ export const SessionChatInterface = memo(
         onFork={headerForkAction}
         isForking={headerIsForking}
         forkWorktreeAvailability={headerForkWorktreeAvailability}
+        forkNewSessionAvailable={headerForkNewSessionAvailable}
         onForkMenuOpen={headerForkMenuOpen}
         onRename={headerRenameAction}
         onSetParentConversation={
@@ -8821,6 +8976,8 @@ export const SessionChatInterface = memo(
         onSnooze={sessionStatusHandlers?.onSnooze}
         onSettle={sessionStatusHandlers?.onSettle}
         onMoveToFocus={sessionStatusHandlers?.onMoveToFocus}
+        pinSectionMenu={headerPinSectionMenu}
+        pinSectionTargetId={sectionTargetSession.id}
         owner={ownerMenuState}
         openedByRelations={openedByRelations}
         onArchive={headerArchiveAction}
@@ -8927,7 +9084,11 @@ export const SessionChatInterface = memo(
     );
 
     return (
-      <PrLinkProvider onOpenPrTab={markdownPrLinkHandler} canOpenPrTab={canOpenTargetInApp}>
+      <PrLinkProvider
+        onOpenPrTab={markdownPrLinkHandler}
+        canOpenPrTab={canOpenTargetInApp}
+        canForceOpenPrTab={canForceOpenTargetInApp}
+      >
         <SessionLinkProvider enabled={!!onNavigateSession}>
           {autoDeliveryOn ? (
             <AutoDeliveryDialog
@@ -8936,10 +9097,9 @@ export const SessionChatInterface = memo(
               provider={autoDeliveryProvider}
               initialOptions={continuation.autoDeliverOptions}
               openPullRequests={autoDeliveryOpenPullRequests}
-              busy={continuation.busy}
               onOpenChange={setAutoDeliveryDialogOpen}
-              onSave={(options) => continuation.setAutoDeliver(options)}
-              onTurnOff={() => continuation.setAutoDeliver(false)}
+              onSave={setAutoDeliver}
+              onTurnOff={() => setAutoDeliver(false)}
             />
           ) : (
             <AutoDeliveryDialog
@@ -8964,9 +9124,8 @@ export const SessionChatInterface = memo(
                       }
                     : { kind: 'no-pr-no-changes' }
               }
-              busy={continuation.busy}
               onOpenChange={setAutoDeliveryDialogOpen}
-              onStart={(options) => continuation.setAutoDeliver(options)}
+              onStart={setAutoDeliver}
             />
           )}
           {toolbar?.container &&
@@ -9069,7 +9228,9 @@ export const SessionChatInterface = memo(
                         !shareSelection.active &&
                         !shouldReplaceComposerWithPermission
                       }
-                      onQuote={(text) => inputAreaRef.current?.addMessageQuote(text) ?? false}
+                      onQuote={(text, source) =>
+                        inputAreaRef.current?.addMessageQuote(text, source) ?? false
+                      }
                     />
                     <div
                       ref={setMessageArea}
@@ -9130,40 +9291,33 @@ export const SessionChatInterface = memo(
                                           unsentFirstMessage ? undefined : (
                                             <>
                                               {pendingMessages.trailingContent}
-                                              {autoDeliveryStatus ||
+                                              {autoDeliveryDisplay.status ||
                                               continuation.views.length > 0 ? (
                                                 // The stream's trailing row is full-bleed, so the
                                                 // automation notes mount one shared conversation column.
                                                 <ConversationColumn
                                                   {...stylex.props(styles.continuationNotesColumn)}
                                                 >
-                                                  {autoDeliveryStatus ? (
+                                                  {autoDeliveryDisplay.status ? (
                                                     <SessionAutoDeliveryNote
-                                                      status={autoDeliveryStatus}
+                                                      status={autoDeliveryDisplay.status}
+                                                      starting={autoDeliveryDisplay.starting}
                                                       now={continuationNow}
                                                       compact={isMobile}
-                                                      busy={continuation.busy}
                                                       options={continuation.autoDeliverOptions}
                                                       onOptionsChange={
                                                         continuation.supported
-                                                          ? (next) =>
-                                                              void continuation.setAutoDeliver(next)
+                                                          ? setAutoDeliver
                                                           : undefined
                                                       }
                                                       onTurnOff={
                                                         continuation.supported
-                                                          ? () =>
-                                                              void continuation.setAutoDeliver(
-                                                                false
-                                                              )
+                                                          ? () => setAutoDeliver(false)
                                                           : undefined
                                                       }
                                                       onDismiss={
                                                         continuation.supported
-                                                          ? () =>
-                                                              void continuation.setAutoDeliver(
-                                                                false
-                                                              )
+                                                          ? () => setAutoDeliver(false)
                                                           : undefined
                                                       }
                                                       onResume={() => {
@@ -9235,12 +9389,19 @@ export const SessionChatInterface = memo(
                                         onCopyContext={(messageId) => {
                                           void handleCopyConversationHistory(messageId);
                                         }}
-                                        onForkAsText={privateChat ? undefined : (messageId) => {
-                                          void handleForkAsText(messageId);
-                                        }}
-                                        onForkLastAssistant={privateChat ? undefined : onForkLastAssistant}
+                                        onForkAsText={
+                                          privateChat
+                                            ? undefined
+                                            : (messageId) => {
+                                                void handleForkAsText(messageId);
+                                              }
+                                        }
+                                        onForkLastAssistant={
+                                          privateChat ? undefined : onForkLastAssistant
+                                        }
                                         forkDraftUserId={currentUser?.id}
                                         forkWorktreeAvailability={forkWorktreeAvailability}
+                                        forkNewSessionAvailable={forkNewSessionAvailable}
                                         onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
                                         onEditLastUser={
                                           editableLastUserMessageId ? handleEditLastUser : undefined
@@ -9544,10 +9705,8 @@ export const SessionChatInterface = memo(
                           disabledReason={scheduledMessageDisabledReason}
                           onClose={() => setScheduledMessageEdit(null)}
                           onCancel={async () => {
-                            if (await cancelScheduledMessage(scheduledMessageEdit.item))
-                              setScheduledMessageEdit(null);
+                            await cancelScheduledMessage(scheduledMessageEdit.item);
                           }}
-                          onSaved={() => setScheduledMessageEdit(null)}
                         />
                       ) : null}
                       <MessageSelectionToolbar selection={shareSelection} />
@@ -9593,6 +9752,8 @@ export const SessionChatInterface = memo(
                             }
                             ref={inputAreaRef}
                             session={session}
+                            quoteRoot={foldMessageArea}
+                            onNavigateToQuote={navigateToQuoteSource}
                             botMentionScope="direct"
                             queueEdit={queuedEditComposer}
                             onQueueEditCancel={handleQueuedEditCancel}
@@ -9714,8 +9875,20 @@ export const SessionChatInterface = memo(
                 now={new Date(getServerNow())}
                 onClose={() => setSlashCustomSnoozeTarget(null)}
                 onConfirm={(_sessionId, snoozedUntil) =>
-                  void sessionStatusHandlers.onSnooze(snoozedUntil)
+                  void sessionStatusHandlers.onSnooze?.(snoozedUntil)
                 }
+              />
+            ) : null}
+            {createPinSectionTarget?.kind === 'create' &&
+            createPinSectionTarget.moveItemId === sectionTargetSession.id ? (
+              <PinSectionNameDialog
+                target={createPinSectionTarget}
+                onClose={() => setCreatePinSectionTarget(null)}
+                onSubmit={async (name) => {
+                  const moveItemId = createPinSectionTarget.moveItemId;
+                  if (!moveItemId) return;
+                  await createHeaderSectionAndMove(moveItemId as SessionId, name);
+                }}
               />
             ) : null}
             {publicShareWorkspaceId && publicShareSessionId === session.id && (

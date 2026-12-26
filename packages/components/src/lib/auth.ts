@@ -1,3 +1,4 @@
+import { writeCloudWorkspaceSnapshot } from './cloud-workspace-snapshot';
 import { logoutPush } from './push-notifications';
 import { createAuthClient } from 'better-auth/react';
 import { withSessionGatedOrganizationQueries } from './organization-session-queries';
@@ -227,6 +228,7 @@ export const clearLocalAuthState = () => {
   clearStoredAuthToken();
   clearAuthBootstrapSnapshot();
   clearPreferredWorkspaceSlug();
+  writeCloudWorkspaceSnapshot(null);
   if (typeof window !== 'undefined') {
     try {
       deferredPostHog.reset();

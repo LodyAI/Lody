@@ -8,6 +8,7 @@
 //! `backfillSessionFileOnce`).
 
 use crate::DaemonDependencies;
+use crate::cloud_mounts::is_cloud_workspace_id;
 use crate::session_history_sink::RoostMutatedCallback;
 use lody_ports::{
     DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation, PortError,
@@ -112,7 +113,7 @@ impl AttachmentBackfillCoordinator {
     /// Enables background backfill for a cloud workspace and spawns a non-blocking
     /// scan of pending local file/image blobs on disk. Local-only workspaces are ignored.
     pub(crate) fn enable_workspace(&self, ctx: BackfillContext) {
-        if !is_cloud_workspace(&ctx.workspace_id.0) {
+        if !is_cloud_workspace_id(&ctx.workspace_id) {
             return;
         }
         let ws_key = ctx.workspace_id.0.clone();
@@ -157,7 +158,7 @@ impl AttachmentBackfillCoordinator {
 
     /// Triggers a non-blocking scan for a single session if its workspace is enabled.
     pub(crate) fn enqueue_session_scan(&self, workspace_id: &WorkspaceId, session_id: &str) {
-        if !is_cloud_workspace(&workspace_id.0) {
+        if !is_cloud_workspace_id(workspace_id) {
             return;
         }
         let snapshot = {
@@ -207,10 +208,6 @@ impl AttachmentBackfillCoordinator {
             st.cancel.cancel();
         }
     }
-}
-
-fn is_cloud_workspace(workspace_id: &str) -> bool {
-    !workspace_id.is_empty() && workspace_id != "local" && workspace_id != "*"
 }
 
 fn is_generation_active(
@@ -285,10 +282,8 @@ async fn scan_and_enqueue_workspace(
             if meta.is_deleted || meta.is_archived {
                 return None;
             }
-            let entries = ctx_read
-                .data_plane
-                .read_loro_session_history_entries(&ctx_read.workspace_id, &sid_read)
-                .ok()?;
+            let is_roost = meta.history_backend.as_deref() == Some("roost");
+            let entries = read_history_entries(&ctx_read, &sid_read, is_roost).ok()?;
             let mq_entries = ctx_read
                 .data_plane
                 .read_loro_session_mq_entries(&ctx_read.workspace_id, &sid_read)
@@ -733,6 +728,20 @@ struct ReferencedLocalFile {
     mime_type: String,
 }
 
+fn read_history_entries(
+    ctx: &BackfillContext,
+    session_id: &str,
+    is_roost: bool,
+) -> PortResult<Vec<Value>> {
+    if is_roost {
+        ctx.data_plane
+            .roost_read_raw_entries(&ctx.workspace_id, session_id)
+    } else {
+        ctx.data_plane
+            .read_loro_session_history_entries(&ctx.workspace_id, session_id)
+    }
+}
+
 fn find_referenced_local_file(
     entries: &[Value],
     file_id: &str,
@@ -940,9 +949,7 @@ fn backfill_session_file_once(
         return Ok(());
     }
     let is_roost = meta.history_backend.as_deref() == Some("roost");
-    let entries = ctx
-        .data_plane
-        .read_loro_session_history_entries(&ctx.workspace_id, session_id)?;
+    let entries = read_history_entries(ctx, session_id, is_roost)?;
     let mq_entries = ctx
         .data_plane
         .read_loro_session_mq_entries(&ctx.workspace_id, session_id)
@@ -1101,9 +1108,7 @@ fn backfill_session_image_once(
         return Ok(());
     }
     let is_roost = meta.history_backend.as_deref() == Some("roost");
-    let entries = ctx
-        .data_plane
-        .read_loro_session_history_entries(&ctx.workspace_id, session_id)?;
+    let entries = read_history_entries(ctx, session_id, is_roost)?;
     let mq_entries = ctx
         .data_plane
         .read_loro_session_mq_entries(&ctx.workspace_id, session_id)
@@ -1183,99 +1188,16 @@ fn backfill_session_image_once(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{
-        NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-    };
+    use crate::test_support::NoopControlPlane;
     use crate::{SystemClock, SystemIdGenerator};
     use lody_ports::{
         BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ClockPort,
         CloudAttachmentUploadPort, ControlPlanePort, DataPlaneDelta, DataPlaneSyncResult,
-        EnginePort, EpochKeyMaterial, IdGeneratorPort, LoroMetaSessionInfo, MachineAccessCheck,
-        MachineAccessDecision, MachineId, ManagedArtifactSource, ProfileId, QueuedDraftItem,
-        SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken,
-        UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
-        UnavailablePrPollerStore, UnavailablePtyPort, UnavailableScheduleLedger,
-        UnavailableScheduleRepo, UploadedSessionFile, UploadedSessionImage,
-        WellKnownDiscoveryDocument, WorkspaceSecurityMode,
+        IdGeneratorPort, LoroMetaSessionInfo, MachineId, ProfileId, UploadedSessionFile,
+        UploadedSessionImage, WellKnownDiscoveryDocument, WorkspaceSecurityMode,
     };
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct StubEngine;
-    impl EnginePort for StubEngine {
-        fn is_connected(&self) -> bool {
-            false
-        }
-        fn read_workspace_security_mode(
-            &self,
-            _: &WorkspaceId,
-        ) -> PortResult<WorkspaceSecurityMode> {
-            Ok(WorkspaceSecurityMode::Plaintext)
-        }
-        fn read_session_meta(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<SessionMetaSnapshot>> {
-            Ok(None)
-        }
-        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-            Ok(())
-        }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<QueuedDraftItem>> {
-            Ok(None)
-        }
-        fn set_message_queue_paused(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[EpochKeyMaterial],
-        ) -> PortResult<()> {
-            Ok(())
-        }
-    }
-
-    struct StubControlPlane;
-    impl ControlPlanePort for StubControlPlane {
-        fn verify_machine_access(
-            &self,
-            _: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        fn verify_delegated_machine_access(
-            &self,
-            _: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
-            Ok(())
-        }
-        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
-            Err(PortError::capability_unavailable("stub"))
-        }
-        fn verify_session_history_read(
-            &self,
-            _: &WorkspaceId,
-            _: &MachineId,
-            _: &SessionId,
-            _: &str,
-        ) -> PortResult<bool> {
-            Ok(true)
-        }
-    }
 
     struct RecordingCloudUploader {
         file_calls: AtomicUsize,
@@ -1336,7 +1258,7 @@ mod tests {
 
     struct StubBackend {
         profile: BackendProfile,
-        control: StubControlPlane,
+        control: NoopControlPlane,
         uploader: RecordingCloudUploader,
     }
     impl BackendPort for StubBackend {
@@ -1504,7 +1426,7 @@ mod tests {
                 },
                 network: BackendNetworkPolicy::default(),
             },
-            control: StubControlPlane,
+            control: NoopControlPlane,
             uploader: RecordingCloudUploader {
                 file_calls: AtomicUsize::new(0),
                 image_calls: AtomicUsize::new(0),
@@ -1517,32 +1439,11 @@ mod tests {
         let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
         let mid = MachineId("m-local".to_string());
         Arc::new(DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
             default_cwd: dir.to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::new(StubEngine),
-            history: Arc::new(NoopHistory),
-            inbox: Arc::new(NoopInbox),
-            projects: Arc::new(NoopProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(UnavailableGithubPollerClient),
-            diff_store: Arc::new(NoopDiff),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(UnavailablePtyPort),
-            worktree: Arc::new(NoopWorktree),
             backend,
             clock,
             ids,
+            ..crate::test_support::noop_deps(mid.clone())
         })
     }
 

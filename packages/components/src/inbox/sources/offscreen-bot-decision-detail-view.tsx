@@ -26,7 +26,7 @@ import { queuedMessageBehaviorAtom, steerForceInterruptAtom, userAtom } from '@/
 import { sessionLivePresenceAtomFamily } from '@/atoms/presence';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { BotConversationProvider, useBotConversation } from '@/components/bot/bot-conversation';
-import { formatTaskNumber, isSafeExternalUrl } from '@/components/bot/bot-task-board-model';
+import { isSafeExternalUrl } from '@/components/bot/bot-task-board-model';
 import { usePendingBotDecisions } from '@/components/bot/use-pending-bot-decisions';
 import { resolveSessionMessageSubmitRoute } from '@/components/sessions/session-message-submit-route';
 import { useConversationTail, useConversationVersion } from '@/hooks/use-conversation-view';
@@ -225,13 +225,11 @@ function OffscreenBotDecisionBody({
   const activeIndex = foundIndex >= 0 ? foundIndex : 0;
   const activeDecision = pendingDecisions[activeIndex]!;
   const linkedTask = activeDecision.card.linkedTasks[0];
-  const taskNum = linkedTask ? formatTaskNumber(linkedTask.taskNumber) : null;
-  const taskTitle =
+  const activeLabel =
     linkedTask?.workItemTitle?.trim() ||
     linkedTask?.session?.title?.trim() ||
     firstMarkdownLine(activeDecision.bubbleBody, 80) ||
     activeDecision.card.title;
-  const activeLabel = taskNum ? `${taskNum} ${taskTitle}` : taskTitle;
 
   const isPrefillIntent = (action: BotActionSpec) =>
     (action.intent.kind === 'bot_prompt' || action.intent.kind === 'session_dispatch') &&

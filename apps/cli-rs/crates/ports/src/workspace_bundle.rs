@@ -365,7 +365,18 @@ pub fn classify_bundle_room(room_id: &str, workspace_id: &str) -> BundleRoomClas
     if let Some(rest) = room_id.strip_prefix(workspace_id)
         && let Some(suffix) = rest.strip_prefix(':')
     {
-        if suffix.starts_with("fi:") || suffix.starts_with("fis:") || suffix == "dn" {
+        if suffix.starts_with("fi:")
+            || suffix.starts_with("fis:")
+            || suffix == "dn"
+            || suffix == "br"
+            || suffix == "ba"
+            || suffix.strip_prefix("bot:").is_some_and(|key| {
+                !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+        {
             return BundleRoomClass::Excluded;
         }
         if let Some(machine) = suffix.strip_prefix("mf:")

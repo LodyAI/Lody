@@ -85,7 +85,7 @@ export const createHomeNowInputAtom = (userId: string | null) => {
     const rows: HomeNowRow[] = [];
     for (const session of sessions) {
       if (session.parentSessionId) continue;
-      const activity = getEffectiveSessionActivitySummary(session, children, live);
+      const activity = getEffectiveSessionActivitySummary(session, children, live, nowMs);
       const lastAt = activity.latestMessageAt || toMs(session.createdAt) || 0;
       const settled =
         statusViewTier(

@@ -1498,6 +1498,9 @@ async fn handle_create_session_inner(
     };
     let sid = SessionId(sid_raw.clone());
     let doc_id = session_doc_id(&sid);
+    if is_doc_soft_deleted(&meta_rows, &doc_id) {
+        return create_rejected("createSession", None);
+    }
     if session_present(&meta_rows, &doc_id) {
         return encode_result(
             "createSession",
@@ -2061,6 +2064,9 @@ async fn handle_create_session_inner(
                 Err(err) => return reject_meta(&err),
             };
         let latest_rows = map_to_flock_rows(&latest_scan.rows);
+        if is_doc_soft_deleted(&latest_rows, &doc_id) {
+            return create_rejected("createSession", None);
+        }
         if session_present(&latest_rows, &doc_id) {
             return create_unknown(Some(created));
         }

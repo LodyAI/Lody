@@ -11,6 +11,7 @@ import {
 import type { LoroRepo, TransportAdapter, TransportSubscription } from 'loro-repo';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
 import { createE2eeContent } from '../src/providers/desktop-e2ee-content';
+import { setElectronIpcBridgeOverride } from '../src/lib/electron-ipc-client';
 import { resyncMachineFlockRows } from '../src/hooks/use-machine-flock-rows';
 
 const mocks = vi.hoisted(() => {
@@ -3065,6 +3066,149 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       expect(rpcTokenClosed).toBe(1);
     } finally {
       await runtime.dispose();
+    }
+  });
+
+  it('routes encrypted RPC, warm, and presence through app-server without opening JS Streams when appServerStreams is true', async () => {
+    const invocations: Array<{ channel: string; payload: unknown }> = [];
+    const requesterDevice = 'a'.repeat(64);
+    const requesterDeviceId = 'b'.repeat(64);
+    const requestId = 'c'.repeat(32);
+    const bridge = {
+      nativeWorkspaceMeta: true,
+      appServerStreams: true,
+      invoke: vi.fn(async (channel: string, payload?: unknown) => {
+        invocations.push({ channel, payload });
+        if (channel === 'nativeWorkspaceMeta.available') return true;
+        if (channel === 'nativeWorkspaceMeta.ownsTodayPages') return true;
+        if (channel === 'nativeWorkspaceMeta.warmEncryptedRpc') return true;
+        if (channel === 'nativeWorkspaceMeta.sendEncryptedDispatch') {
+          return { type: 'session/dispatch-turn_response', accepted: true, disposition: 'accepted' };
+        }
+        if (channel === 'nativeWorkspaceMeta.sendEncryptedFeatureRpc') {
+          return { requesterDevice, response: { ok: true, result: { pong: true } } };
+        }
+        if (channel === 'loro.isConnected') return false;
+        return undefined;
+      }),
+      on: vi.fn(() => () => {}),
+      send: vi.fn(),
+    };
+    setElectronIpcBridgeOverride(bridge);
+    Object.assign(window, { __LODY_ELECTRON__: true, ipc: bridge });
+
+    const createTokenProvider = vi.fn(() => {
+      throw new Error('JS content token provider must not be called when appServerStreams=true');
+    });
+    const fakeRepo = {
+      metadataMode: 'external' as const,
+      setTransportAdapter: mocks.setTransportAdapter,
+      addTransport: mocks.addTransport,
+      removeTransport: mocks.removeTransport,
+      refreshTransportRoutes: mocks.refreshTransportRoutes,
+      transportRooms: mocks.transportRooms,
+      joinMetaRoom: mocks.joinMetaRoom,
+      flush: mocks.flush,
+      destroy: mocks.destroy,
+      reconnect: mocks.reconnect,
+      listDoc: mocks.listDoc,
+      getDocMeta: mocks.getDocMeta,
+      watch: mocks.watch,
+      getMeta: () => mocks.metaFlock,
+      getReplicaCheckpointStore: mocks.getReplicaCheckpointStore,
+      openFlockDoc: vi.fn(async () => ({
+        flock: { scan: vi.fn(() => []) },
+        syncOnce: vi.fn(async () => ({ ok: true, outcome: 'no-route', transports: [] })),
+      })),
+    };
+    mocks.repoOverride = fakeRepo as unknown as LoroRepo;
+    const runtime = await createWorkspaceRuntime({
+      content: {
+        mode: 'protected',
+        namespace: 'synthetic-genesis',
+        resolve: () => {
+          throw new Error('unused');
+        },
+        snapshotUpload: { canUpload: () => false },
+      },
+      streamsWebSocketEnabled: true,
+      e2ee: {
+        bucketId: () => 'lody-ec',
+        supportsDispatch: true,
+        supportsRpc: true,
+        createTokenProvider,
+        prepareDispatch: async () => ({
+          requestId,
+          targetMachineId: 'machine-1',
+          requesterDevice,
+          requesterDeviceId,
+          frameHex: 'deadbeef',
+        }),
+        acceptDispatchResponse: async () => ({ type: 'accepted', requestId }) as never,
+        prepareFeatureRpc: async () => ({
+          requestId,
+          targetMachineId: 'machine-1',
+          requesterDevice,
+          requesterDeviceId,
+          frameHex: 'deadbeef',
+        }),
+        acceptFeatureRpcResponse: async () => ({ ok: true, data: {} }) as never,
+      },
+      accountId: 'synthetic-account',
+      e2eeLocalIdentity: {
+        accountId: 'synthetic-account',
+        workspaceId: 'workspace-app-srv-enc',
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: requesterDevice,
+      },
+      e2eeDeviceId: requesterDeviceId,
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-app-srv-enc' as WorkspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      syncMode: 'cloud',
+    });
+
+    try {
+      expect(runtime.streamsWebSocketEnabled).toBe(false);
+      expect(runtime.protectedRpcAvailable).toBe(true);
+      await runtime.setAuthToken('synthetic-auth');
+      await flushPromises();
+
+      expect(mocks.streamsTransportConstructors).not.toHaveBeenCalled();
+      expect(vi.mocked(createLoroStreamsJsonStreamClient)).not.toHaveBeenCalled();
+      expect(createTokenProvider).not.toHaveBeenCalled();
+      expect(mocks.presenceStart).toHaveBeenCalledWith(
+        expect.objectContaining({
+          webSocketEnabled: false,
+          baseUrl: 'https://app-server.invalid',
+        })
+      );
+      expect(
+        invocations.some((entry) => entry.channel === 'nativeWorkspaceMeta.warmEncryptedRpc')
+      ).toBe(true);
+      await expect(runtime.getWorkspaceStreamsGrant?.()).rejects.toThrow(
+        'app_server_owns_streams'
+      );
+
+      const prepared = await runtime.prepareEncryptedDispatch!('machine-1', {
+        sessionId: 'sess-1',
+        userTurnId: 'turn-1',
+        userId: 'synthetic-account',
+        timestamp: '2026-12-26T00:00:00.000Z',
+        inputConfig: { prompt: 'hi' },
+      } as never);
+      const ack = await prepared.send();
+      expect(ack).toEqual({
+        type: 'session/dispatch-turn_response',
+        accepted: true,
+        disposition: 'accepted',
+      });
+      expect(
+        invocations.some((entry) => entry.channel === 'nativeWorkspaceMeta.sendEncryptedDispatch')
+      ).toBe(true);
+    } finally {
+      await runtime.dispose();
+      setElectronIpcBridgeOverride(null);
     }
   });
 });

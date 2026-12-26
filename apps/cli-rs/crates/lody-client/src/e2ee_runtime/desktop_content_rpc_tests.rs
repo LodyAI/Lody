@@ -183,6 +183,7 @@ impl E2eeCloudRpcPort for Pr2CloudRpcStub {
                 Ok(json!({"current":args["version"],"status":"stored"}))
             }
             E2eeConvexEndpoint::PrivatePolicy { .. } => Ok(self.private_state.lock().clone()),
+            E2eeConvexEndpoint::PrivateDirectory { .. } => Ok(json!({"heads": [], "next": null})),
             E2eeConvexEndpoint::PrivateChange { args, .. } => {
                 *self.private_state.lock() = json!({"policy":args["policy"],"grant":null});
                 Ok(json!(true))
@@ -2211,6 +2212,7 @@ async fn admit_test_machine(
 #[tokio::test]
 async fn private_desktop_and_machine_share_history_but_not_controls_and_rotate_without_rewriting() {
     use lody_core::e2ee::private_session::{FrameScope, MachineBranch, PairScope, Personal};
+    use lody_ports::{PrivateFrame, PrivateFrameError, PrivateRoomKeys};
     use loro_e2ee_core::content::open_content_v1;
     let dir = make_temp_dir("private");
     let ws = WorkspaceId("ws-private".to_string());
@@ -2294,6 +2296,24 @@ async fn private_desktop_and_machine_share_history_but_not_controls_and_rotate_w
     assert_eq!(&*initial.open(frame, &w, &original).unwrap(), b"private");
     let queue = seal(&control).await;
     let doc = format!("doc:session-{id}");
+    // The shared engine borrows the same keys once they are loaded.
+    let shared_frame = |resource| PrivateFrame {
+        workspace_id: &ws,
+        session_id: &id,
+        resource,
+        snapshot: false,
+        genesis: &scope.genesis,
+        epoch: 0,
+        epoch_key: &w,
+    };
+    let keys: &dyn PrivateRoomKeys = &*engine;
+    assert_eq!(
+        keys.seal(&shared_frame(&resource), b"private"),
+        Err(PrivateFrameError::MissingKey)
+    );
+    keys.load(&ws, &id).await.unwrap();
+    let from_window = keys.seal(&shared_frame(&resource), b"private").unwrap();
+    assert_eq!(&*initial.open(frame, &w, &from_window).unwrap(), b"private");
     let doc_frame = FrameScope {
         resource: &doc,
         purpose: ContentPurpose::DocUpdate,
@@ -2307,6 +2327,9 @@ async fn private_desktop_and_machine_share_history_but_not_controls_and_rotate_w
     )
     .await;
     let publication = cloud.private_calls.lock()[2].clone();
+    // The server lists nothing, as for a reader whose access ended. Synced history stays listed.
+    let listed = exec("desktop_private", json!({"op":"directory"})).await;
+    assert_eq!(listed["sessions"], json!([id]));
     let reader = Personal {
         view: &view,
         device: &c.device_id,
@@ -2336,6 +2359,17 @@ async fn private_desktop_and_machine_share_history_but_not_controls_and_rotate_w
     let next = seal(&roost).await;
     let later = inner(&next, &resource, frame.purpose);
     assert!(reader_ring.open(frame, &w, &later).is_err());
+    let unshared = keys.seal(&shared_frame(&resource), b"private").unwrap();
+    assert!(reader_ring.open(frame, &w, &unshared).is_err());
+    assert_eq!(&*rotated.open(frame, &w, &unshared).unwrap(), b"private");
+    let author = c.device_id;
+    assert_eq!(
+        keys.open(&shared_frame(&resource), &author, &unshared)
+            .unwrap(),
+        b"private"
+    );
+    let queued_frame = keys.seal(&shared_frame(&doc), b"private").unwrap();
+    assert!(rotated.open(doc_frame, &w, &queued_frame).is_err());
     assert_eq!(&*rotated.open(frame, &w, &later).unwrap(), b"private");
     for data in [&old, &next] {
         assert_eq!(

@@ -8,6 +8,7 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  type RefObject,
 } from 'react';
 import { createPortal } from 'react-dom';
 import * as stylex from '@stylexjs/stylex';
@@ -95,6 +96,12 @@ export function getSideChatLauncherState(args: {
 }
 
 type SessionSidePanelTabBarProps = {
+  /**
+   * Identity of the owning session/surface (e.g. `activeSession.id`). Changing
+   * `scopeKey` remounts the tab strip and its Framer Motion `LayoutGroup` so
+   * tab positions, scroll offset, and drag state never animate across scopes.
+   */
+  scopeKey: string;
   tabs: SessionSidePanelTabItem[];
   activeTabId: string | null;
   /** Panels available in the `+` menu; omit/empty disables the menu (e.g. landing preview). */
@@ -241,7 +248,8 @@ const styles = stylex.create({
     minWidth: 0,
     alignItems: 'center',
     gap: space[1],
-    paddingInline: '8px',
+    paddingInlineStart: '4px',
+    paddingInlineEnd: '8px',
   },
   viewport: {
     minWidth: 0,
@@ -264,11 +272,13 @@ const styles = stylex.create({
   tabList: {
     position: 'relative',
     display: 'flex',
+    boxSizing: 'border-box',
     width: 'max-content',
     minWidth: '100%',
     height: '40px',
     alignItems: 'center',
     gap: space[1],
+    paddingInline: '4px',
   },
   tab: {
     position: 'relative',
@@ -286,10 +296,6 @@ const styles = stylex.create({
     cursor: 'default',
     fontSize: '0.875em',
     fontWeight: 400,
-    transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, opacity, transform, box-shadow',
-    transitionDuration: '150ms',
-    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
   tabPadded: {
     paddingInlineStart: '8px',
@@ -384,9 +390,7 @@ const styles = stylex.create({
     gap: '2px',
     padding: '2px',
     borderRadius: 'calc(var(--radius-md) + 2px)',
-    transitionProperty: 'background-color, box-shadow',
-    transitionDuration: '150ms',
-    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+    transitionProperty: 'none',
   },
   groupInactive: {
     backgroundColor: 'color-mix(in oklab, hsl(var(--foreground)) 3.5%, transparent)',
@@ -403,6 +407,7 @@ const styles = stylex.create({
     backgroundImage: sheen.raised,
     boxShadow: shadow.raised,
     color: colors.label,
+    transitionProperty: 'none',
   },
   groupMemberBackground: {
     backgroundColor: {
@@ -413,6 +418,7 @@ const styles = stylex.create({
       },
     },
     color: colors.label,
+    transitionProperty: 'none',
   },
   groupMemberIdle: {
     backgroundColor: {
@@ -429,6 +435,7 @@ const styles = stylex.create({
         '@media (hover: hover)': 'hsl(var(--tab-hover-foreground))',
       },
     },
+    transitionProperty: 'none',
   },
   iconSlot: {
     flexShrink: 0,
@@ -694,7 +701,12 @@ type SidePanelTabProps = {
   duplicatePanelLabel?: string;
   canDetach: boolean;
   canCloseOthers: boolean;
-  registerElement: (tabId: string, element: HTMLDivElement | null, active: boolean) => void;
+  registerElement: (
+    tabId: string,
+    element: HTMLDivElement | null,
+    previousElement: HTMLDivElement | null,
+    active: boolean
+  ) => void;
   onSelect: (tabId: string) => void;
   onClose: (tabId: string) => void;
   onDetach?: () => void;
@@ -728,10 +740,13 @@ function SidePanelTab({
     id: tab.id,
     disabled: !draggable || busy,
   });
+  const ownElementRef = useRef<HTMLDivElement | null>(null);
   const setTabRef = useCallback(
     (element: HTMLDivElement | null) => {
+      const previousElement = ownElementRef.current;
+      ownElementRef.current = element;
       setNodeRef(element);
-      registerElement(tab.id, element, active);
+      registerElement(tab.id, element, previousElement, active);
     },
     [active, registerElement, setNodeRef, tab.id]
   );
@@ -899,14 +914,21 @@ export function SessionSidePanelEmptyState({
   );
 }
 
-export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
+type SidePanelTabStripProps = Omit<
+  SessionSidePanelTabBarProps,
+  'scopeKey' | 'addPanelLabel' | 'moreSlot' | 'endSlot' | 'className' | 'xstyle'
+> & {
+  barRef: RefObject<HTMLDivElement | null>;
+};
+
+function SidePanelTabStrip({
+  barRef,
   tabs,
   activeTabId,
   availablePanels = [],
   onTabSelect,
   onTabClose,
   onPanelOpen = () => undefined,
-  addPanelLabel = 'Add panel',
   closeTabLabel,
   onTabReorder,
   onTabDetach,
@@ -918,14 +940,12 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   openInNewWindowLabel = 'Open in new window',
   closeOtherTabsLabel = 'Close other tabs',
   duplicatePanelLabel,
-  moreSlot,
-  endSlot,
-  className,
-  xstyle,
-}: SessionSidePanelTabBarProps) {
-  const windowDragStyle = useWindowDragRegionStyle();
+}: SidePanelTabStripProps) {
   const layoutGroupId = useId();
-  const barRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+  }, []);
   const tabElementsRef = useRef(new Map<string, HTMLDivElement>());
   const lastScrolledActiveTabIdRef = useRef<string | null>(null);
   const groupRef = useRef<HTMLDivElement>(null);
@@ -1000,9 +1020,20 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   );
 
   const registerElement = useCallback(
-    (tabId: string, element: HTMLDivElement | null, active: boolean) => {
-      if (element) tabElementsRef.current.set(tabId, element);
-      else tabElementsRef.current.delete(tabId);
+    (
+      tabId: string,
+      element: HTMLDivElement | null,
+      previousElement: HTMLDivElement | null,
+      active: boolean
+    ) => {
+      if (element) {
+        tabElementsRef.current.set(tabId, element);
+      } else if (
+        previousElement === null ||
+        tabElementsRef.current.get(tabId) === previousElement
+      ) {
+        tabElementsRef.current.delete(tabId);
+      }
       if (active && element && lastScrolledActiveTabIdRef.current !== tabId) {
         lastScrolledActiveTabIdRef.current = tabId;
         element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -1270,14 +1301,8 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
     };
   };
 
-  const containerStyleProps = stylex.props(styles.container, windowDragStyle, xstyle);
-
   return (
-    <div
-      ref={barRef}
-      className={cn(containerStyleProps.className, className)}
-      style={containerStyleProps.style}
-    >
+    <>
       <ScrollArea
         axis="horizontal"
         compact
@@ -1321,7 +1346,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
                         ref={groupRef}
                         role="group"
                         layout="position"
-                        initial={{ opacity: 0.6, scale: 0.96 }}
+                        initial={mountedRef.current ? { opacity: 0.6, scale: 0.96 } : false}
                         animate={{ opacity: 1, scale: 1 }}
                         data-side-panel-tab-split=""
                         {...stylex.props(
@@ -1355,42 +1380,6 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
           </MotionConfig>
         </DndContext>
       </ScrollArea>
-      {moreSlot ? (
-        <div className={cn(stylex.props(styles.slot).className, WINDOW_DRAG_EXEMPT_CLASS)}>
-          {moreSlot}
-        </div>
-      ) : null}
-      <Menu.Root>
-        <Menu.Trigger
-          render={
-            <button
-              type="button"
-              disabled={availablePanels.length === 0}
-              aria-label={addPanelLabel}
-              className={cn(stylex.props(styles.addButton).className, WINDOW_DRAG_EXEMPT_CLASS)}
-            />
-          }
-        >
-          <Plus {...stylex.props(styles.addGlyph)} />
-        </Menu.Trigger>
-        <Menu.Content align="end" xstyle={styles.addMenu}>
-          {availablePanels.map((panel) => (
-            <Menu.Item
-              key={panel.id}
-              icon={<SidePanelTabIcon tab={panel} />}
-              disabled={panel.disabled}
-              onClick={() => onPanelOpen(panel.id)}
-            >
-              {panel.label}
-            </Menu.Item>
-          ))}
-        </Menu.Content>
-      </Menu.Root>
-      {endSlot ? (
-        <div className={cn(stylex.props(styles.slot).className, WINDOW_DRAG_EXEMPT_CLASS)}>
-          {endSlot}
-        </div>
-      ) : null}
       {drag && drag.indicatorRect && typeof document !== 'undefined'
         ? createPortal(
             <div
@@ -1432,6 +1421,102 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
             document.body
           )
         : null}
+    </>
+  );
+}
+
+export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
+  scopeKey,
+  tabs,
+  activeTabId,
+  availablePanels = [],
+  onTabSelect,
+  onTabClose,
+  onPanelOpen = () => undefined,
+  addPanelLabel = 'Add panel',
+  closeTabLabel,
+  onTabReorder,
+  onTabDetach,
+  onCloseOtherTabs,
+  split = null,
+  onTabsSplit,
+  onTabUnsplit,
+  detachHintLabel = 'Release to open in new window',
+  openInNewWindowLabel = 'Open in new window',
+  closeOtherTabsLabel = 'Close other tabs',
+  duplicatePanelLabel,
+  moreSlot,
+  endSlot,
+  className,
+  xstyle,
+}: SessionSidePanelTabBarProps) {
+  const windowDragStyle = useWindowDragRegionStyle();
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const containerStyleProps = stylex.props(styles.container, windowDragStyle, xstyle);
+
+  return (
+    <div
+      ref={barRef}
+      className={cn(containerStyleProps.className, className)}
+      style={containerStyleProps.style}
+    >
+      <SidePanelTabStrip
+        key={scopeKey}
+        barRef={barRef}
+        tabs={tabs}
+        activeTabId={activeTabId}
+        availablePanels={availablePanels}
+        onTabSelect={onTabSelect}
+        onTabClose={onTabClose}
+        onPanelOpen={onPanelOpen}
+        closeTabLabel={closeTabLabel}
+        onTabReorder={onTabReorder}
+        onTabDetach={onTabDetach}
+        onCloseOtherTabs={onCloseOtherTabs}
+        split={split}
+        onTabsSplit={onTabsSplit}
+        onTabUnsplit={onTabUnsplit}
+        detachHintLabel={detachHintLabel}
+        openInNewWindowLabel={openInNewWindowLabel}
+        closeOtherTabsLabel={closeOtherTabsLabel}
+        duplicatePanelLabel={duplicatePanelLabel}
+      />
+      {moreSlot ? (
+        <div className={cn(stylex.props(styles.slot).className, WINDOW_DRAG_EXEMPT_CLASS)}>
+          {moreSlot}
+        </div>
+      ) : null}
+      <Menu.Root>
+        <Menu.Trigger
+          render={
+            <button
+              type="button"
+              disabled={availablePanels.length === 0}
+              aria-label={addPanelLabel}
+              className={cn(stylex.props(styles.addButton).className, WINDOW_DRAG_EXEMPT_CLASS)}
+            />
+          }
+        >
+          <Plus {...stylex.props(styles.addGlyph)} />
+        </Menu.Trigger>
+        <Menu.Content align="end" xstyle={styles.addMenu}>
+          {availablePanels.map((panel) => (
+            <Menu.Item
+              key={panel.id}
+              icon={<SidePanelTabIcon tab={panel} />}
+              disabled={panel.disabled}
+              onClick={() => onPanelOpen(panel.id)}
+            >
+              {panel.label}
+            </Menu.Item>
+          ))}
+        </Menu.Content>
+      </Menu.Root>
+      {endSlot ? (
+        <div className={cn(stylex.props(styles.slot).className, WINDOW_DRAG_EXEMPT_CLASS)}>
+          {endSlot}
+        </div>
+      ) : null}
     </div>
   );
 });

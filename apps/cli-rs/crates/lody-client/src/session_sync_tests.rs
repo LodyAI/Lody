@@ -1,6 +1,8 @@
 use super::*;
 use crate::rooms::DEFAULT_REMOTE_ID;
+use crate::session_sync_recovery::{RoostWindowMergeOutcome, merge_latest_roost_turns_into};
 use loro_repo_client::loro_repo_types::{RoomKey, RoomKind};
+use std::collections::BTreeSet;
 
 fn plaintext_stub_for(ws: &WorkspaceId) -> Arc<dyn ClientE2eeEngine> {
     let stub = crate::e2ee::PlaintextStubE2eeEngine::new();
@@ -648,6 +650,7 @@ async fn refresh_session_self_heals_transient_unknown_key_and_enforces_upgrade_r
                             sealed_outbox: 0,
                             blocked_rooms,
                             last_error: None,
+                            upload_failures: Vec::new(),
                         }],
                     }
                 }
@@ -1275,6 +1278,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                                 sealed_outbox: 0,
                                 blocked_rooms: Vec::new(),
                                 last_error: Some("offline".to_string()),
+                                upload_failures: Vec::new(),
                             }],
                         },
                     }
@@ -1296,6 +1300,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                             sealed_outbox: 0,
                             blocked_rooms: Vec::new(),
                             last_error: None,
+                            upload_failures: Vec::new(),
                         }],
                     },
                 },
@@ -1566,6 +1571,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                 sealed_outbox: 0,
                 blocked_rooms: Vec::new(),
                 last_error: None,
+                upload_failures: Vec::new(),
             }],
         })
         .expect("push remote status recovery patch");
@@ -1662,6 +1668,7 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                                 sealed_outbox: 0,
                                 blocked_rooms: Vec::new(),
                                 last_error: None,
+                                upload_failures: Vec::new(),
                             }],
                         },
                     }
@@ -1684,6 +1691,7 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                                 sealed_outbox: 0,
                                 blocked_rooms: Vec::new(),
                                 last_error: None,
+                                upload_failures: Vec::new(),
                             }],
                         }));
                     }
@@ -1786,6 +1794,7 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                     sealed_outbox: 0,
                     blocked_rooms: Vec::new(),
                     last_error: None,
+                    upload_failures: Vec::new(),
                 }],
             })
             .expect("send CatchingUp/Current patch");
@@ -2197,6 +2206,7 @@ async fn req_sync_02_sibling_protection_blocked_zero_spin_and_degraded_to_health
                                     sealed_outbox: 0,
                                     blocked_rooms: Vec::new(),
                                     last_error: Some("degraded".to_string()),
+                                    upload_failures: Vec::new(),
                                 }],
                             },
                         }
@@ -2312,6 +2322,7 @@ async fn req_sync_02_sibling_protection_blocked_zero_spin_and_degraded_to_health
                 sealed_outbox: 0,
                 blocked_rooms: Vec::new(),
                 last_error: None,
+                upload_failures: Vec::new(),
             }],
         })
         .expect("send recovery patch during in-flight failing sync");
@@ -2355,6 +2366,7 @@ async fn req_sync_02_sibling_protection_blocked_zero_spin_and_degraded_to_health
                         open_failures: 0,
                     }],
                     last_error: None,
+                    upload_failures: Vec::new(),
                 }],
             })
             .expect("send sibling ProtectionBlocked");

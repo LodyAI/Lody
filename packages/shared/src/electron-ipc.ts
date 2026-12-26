@@ -67,6 +67,17 @@ export type NativeEngineSwitchView = {
   restartRequired: boolean;
 };
 
+/**
+ * Emitted when the Rust `app-server-bridge` utility process trips its crash
+ * circuit breaker or hits a fatal error and stops auto-restarting.
+ */
+export type AppServerBridgeRecoveryEvent = {
+  reason: string;
+  fatal: boolean;
+  crashCount: number;
+  detail?: string;
+};
+
 export type OpenSystemNotificationSettingsResult = {
   opened: boolean;
   platform: string;

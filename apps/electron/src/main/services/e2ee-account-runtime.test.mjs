@@ -857,6 +857,7 @@ void test('confirmed identity reopens offline after restart, matches bearer or c
         }
       },
       '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '../app-server-cutover-switch': { localWorkspacesAvailable: () => false },
       '@lody/shared/electron-ipc': {}
     },
     { warn: () => {} }
@@ -929,6 +930,7 @@ void test('offline identity survives CLI cookie bootstrap and matches the signed
         }
       },
       '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '../app-server-cutover-switch': { localWorkspacesAvailable: () => false },
       '@lody/shared/electron-ipc': {}
     },
     { warn: () => {} }
@@ -995,6 +997,7 @@ void test('getSessionToken forwards AbortSignal to authClient.getSession and abo
         }
       },
       '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '../app-server-cutover-switch': { localWorkspacesAvailable: () => false },
       '@lody/shared/electron-ipc': {}
     },
     { warn: () => {} }
@@ -1047,6 +1050,7 @@ void test('getSessionToken forwards AbortSignal to authClient.getSession and abo
         }
       },
       '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '../app-server-cutover-switch': { localWorkspacesAvailable: () => false },
       '@lody/shared/electron-ipc': {}
     },
     { warn: () => {} }

@@ -2644,6 +2644,248 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     );
   });
 
+  it('commits confirmed plugin toggles without snap-back flicker, serializes rapid clicks, and rolls back failed writes', async () => {
+    let piUserDiscovery = true;
+    let helperEnabled = false;
+    let scanCalls = 0;
+    const pendingScans: Array<() => void> = [];
+    const pendingWrites: Array<{
+      method: 'sorbet/plugins-config-update' | 'sorbet/plugins-entry-configure';
+      params: Record<string, unknown>;
+      resolve: (config: Record<string, unknown>) => void;
+      reject: (error: Error) => void;
+    }> = [];
+
+    const buildScan = () => ({
+      type: 'sorbet/plugins-scan' as const,
+      scan: {
+        dataDirectory: '/home/user/.lody/sorbet',
+        config: {
+          discovery: { piUser: piUserDiscovery, piWorkspace: true },
+          entries: { 'pi:user:helper': { enabled: helperEnabled } },
+        },
+        sources: [
+          {
+            id: 'primary',
+            kind: 'primary' as const,
+            ecosystem: 'sorbet' as const,
+            entryPrefix: 'directory:',
+            path: '/home/user/.lody/sorbet/plugins',
+            canonicalPath: '/home/user/.lody/sorbet/plugins',
+            enabled: true,
+            exists: true,
+          },
+          {
+            id: 'pi-user',
+            kind: 'pi-user' as const,
+            ecosystem: 'pi' as const,
+            entryPrefix: 'pi:user:',
+            path: '/home/user/.pi/agent/extensions',
+            canonicalPath: '/home/user/.pi/agent/extensions',
+            enabled: piUserDiscovery,
+            exists: true,
+          },
+        ],
+        entries: [
+          {
+            entryId: 'pi:user:helper',
+            sourceId: 'pi-user',
+            ecosystem: 'pi' as const,
+            format: 'pi-single-file' as const,
+            name: 'smx-agent-status.js',
+            version: '0.0.0',
+            path: '/home/user/.pi/agent/extensions/smx-agent-status.js',
+            entrypoints: ['smx-agent-status.js'],
+            skillDirectories: [],
+            hasLocalNodeModules: false,
+            configuredEnabled: helperEnabled,
+            effectiveEnabled: piUserDiscovery && helperEnabled,
+            status: 'ready' as const,
+            diagnostics: [],
+          },
+        ],
+        diagnostics: [],
+      },
+    });
+
+    mounted.machine = machine({
+      id: machineId,
+      name: 'MyMac',
+      protocolCapabilities: {
+        sorbetRemoteRpc: 1,
+        sorbetCredentials: 2,
+        sorbetProviders: 3,
+        sorbetHostSettings: 4,
+        sorbetPlugins: 1,
+      },
+    });
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'remote-ws-plugins-no-flicker',
+      requestLocalSorbetPlugins: (
+        _id: string,
+        request: { method: string; params: Record<string, unknown> }
+      ) => {
+        if (request.method === 'sorbet/plugins-scan') {
+          scanCalls += 1;
+          if (scanCalls === 1) {
+            return Promise.resolve(buildScan());
+          }
+          return new Promise((resolve) => {
+            pendingScans.push(() => resolve(buildScan()));
+          });
+        }
+        return new Promise((resolve, reject) => {
+          pendingWrites.push({
+            method: request.method as
+              | 'sorbet/plugins-config-update'
+              | 'sorbet/plugins-entry-configure',
+            params: request.params,
+            resolve: (config) => resolve({ type: request.method, config }),
+            reject,
+          });
+        });
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <PluginsPanel />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    for (
+      let turn = 0;
+      turn < 10 && !container.textContent?.includes('smx-agent-status.js');
+      turn += 1
+    ) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    const getEntrySwitch = () =>
+      container.querySelector<HTMLButtonElement>(
+        '[role="switch"][aria-label="Enable smx-agent-status.js"]'
+      )!;
+    const getPiUserSwitch = () =>
+      container.querySelector<HTMLButtonElement>(
+        '[role="switch"][aria-label="Discover Pi user extensions"]'
+      )!;
+
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('false');
+    expect(scanCalls).toBe(1);
+
+    // 1. Toggle plugin entry ON: flips on frame 0 and stays ON after write resolves
+    // without snapping back to OFF or triggering a redundant full rescan.
+    await act(async () => {
+      getEntrySwitch().click();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+    expect(getEntrySwitch().disabled).toBe(false);
+    expect(pendingWrites).toHaveLength(1);
+
+    await act(async () => {
+      helperEnabled = true;
+      pendingWrites[0]?.resolve({
+        discovery: { piUser: piUserDiscovery, piWorkspace: true },
+        entries: { 'pi:user:helper': { enabled: true } },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+    expect(scanCalls).toBe(1);
+
+    // 2. Rapid consecutive toggles (OFF then ON) serialize FIFO without dropping clicks or flickering.
+    await act(async () => {
+      getEntrySwitch().click();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('false');
+    expect(pendingWrites).toHaveLength(2);
+
+    await act(async () => {
+      getEntrySwitch().click();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+    // Second write waits behind the first in the FIFO scope queue.
+    expect(pendingWrites).toHaveLength(2);
+
+    // First write resolves (enabled: false) — UI must stay ON while second write runs.
+    await act(async () => {
+      helperEnabled = false;
+      pendingWrites[1]?.resolve({
+        discovery: { piUser: piUserDiscovery, piWorkspace: true },
+        entries: { 'pi:user:helper': { enabled: false } },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+    expect(pendingWrites).toHaveLength(3);
+
+    await act(async () => {
+      helperEnabled = true;
+      pendingWrites[2]?.resolve({
+        discovery: { piUser: piUserDiscovery, piWorkspace: true },
+        entries: { 'pi:user:helper': { enabled: true } },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+
+    // 3. Toggle discovery setting OFF: stays OFF after config-update resolves even while
+    // the background rescan is still in flight (no snap-back flicker).
+    await act(async () => {
+      getPiUserSwitch().click();
+    });
+    expect(getPiUserSwitch().getAttribute('aria-checked')).toBe('false');
+    expect(pendingWrites).toHaveLength(4);
+
+    await act(async () => {
+      piUserDiscovery = false;
+      pendingWrites[3]?.resolve({
+        discovery: { piUser: false, piWorkspace: true },
+        entries: { 'pi:user:helper': { enabled: true } },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // Background rescan is still pending, yet the switch MUST NOT snap back to true.
+    expect(pendingScans).toHaveLength(1);
+    expect(getPiUserSwitch().getAttribute('aria-checked')).toBe('false');
+
+    await act(async () => {
+      pendingScans.shift()?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getPiUserSwitch().getAttribute('aria-checked')).toBe('false');
+
+    // 4. Failed write reverts cleanly and triggers a single revalidation scan.
+    const scansBeforeError = scanCalls;
+    await act(async () => {
+      getEntrySwitch().click();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('false');
+    expect(pendingWrites).toHaveLength(5);
+
+    await act(async () => {
+      pendingWrites[4]?.reject(new Error('Disk busy'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getEntrySwitch().getAttribute('aria-checked')).toBe('true');
+    expect(container.textContent).toContain('Could not update smx-agent-status.js.');
+    expect(scanCalls).toBe(scansBeforeError + 1);
+  });
+
   it('requests v2 plugin compatibility metadata and renders degraded Pi surfaces without Sorbet codename leaks', async () => {
     const scanParams: Array<Record<string, unknown>> = [];
     mounted.machine = machine({

@@ -29,7 +29,9 @@ export function projectTodayDrop(
   /** Pointer x that means depth 0. */
   depthOrigin: number,
   indent: number,
-  excluded: ReadonlySet<string>
+  excluded: ReadonlySet<string>,
+  /** Line y when no candidate row remains (empty day, zoomed empty node, or all rows dragged). */
+  emptyLineTop = 0
 ): TodayDropTarget | null {
   const candidates = rows.filter((row) => !isInside(row, excluded, rows));
   const gap = candidates.filter((row) => (row.top + row.bottom) / 2 < pointer.y).length;
@@ -39,7 +41,7 @@ export function projectTodayDrop(
   const minDepth = next ? Math.min(next.depth, maxDepth) : 0;
   const wanted = Math.round((pointer.x - depthOrigin) / indent);
   const depth = Math.min(Math.max(wanted, minDepth), maxDepth);
-  const lineTop = previous ? previous.bottom : (next?.top ?? 0);
+  const lineTop = previous ? previous.bottom : (next?.top ?? emptyLineTop);
   if (!previous) {
     return { parentId: null, after: null, depth: 0, expandParent: false, lineTop };
   }

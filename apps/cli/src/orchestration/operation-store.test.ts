@@ -1871,7 +1871,8 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
         });
       const deltaTurn2 = await deltaFor2('coord-user-turn-2');
       expect(deltaTurn2).toContain('<project_facts_delta>');
-      expect(deltaTurn2).toContain('task="T2"');
+      expect(deltaTurn2).toContain(`work_item_id="${directChildId}"`);
+      expect(deltaTurn2).not.toContain('task="T');
       expect(deltaTurn2).toContain('mode="direct"');
       expect(deltaTurn2).toContain('role="design"');
       expect(deltaTurn2).toContain('LodyAI/lody#88 (open, ci:pass, ready-to-merge)');
@@ -1920,7 +1921,7 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
     }
   });
 
-  it('reads long [from, to) child histories, aligns T<n> with standalone proposals, and only advances cursors for delivered updates', async () => {
+  it('reads long [from, to) child histories and only advances cursors for delivered updates', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'lody-coord-delta-budget-'));
     const dbPath = path.join(dir, 'operations.sqlite3');
     const workspaceId = 'ws-budget' as WorkspaceId;
@@ -1990,17 +1991,17 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
         });
 
       const turn1 = await nextDelta('budget-turn-1');
-      expect(turn1).toContain('task="T8"');
-      expect(turn1).toContain('task="T3"');
-      expect(turn1).not.toContain('task="T1"');
-      expect(turn1).not.toContain('task="T2"');
+      expect(turn1).toContain('work_item_id="child-b-7"');
+      expect(turn1).toContain('work_item_id="child-b-2"');
+      expect(turn1).not.toContain('task="T');
       expect(turn1).toContain('child-b-7');
       expect(turn1).not.toContain('child-b-1');
       expect(store.readBotCursors(coordinatorId).has('child-b-1')).toBe(false);
 
       const turn2 = await nextDelta('budget-turn-2');
       expect(turn2).toContain('child-b-1');
-      expect(turn2).toContain('task="T2"');
+      expect(turn2).toContain('work_item_id="child-b-1"');
+      expect(turn2).not.toContain('task="T');
       expect(store.readBotCursors(coordinatorId).has('child-b-1')).toBe(true);
 
       const triggerWorkItems = {

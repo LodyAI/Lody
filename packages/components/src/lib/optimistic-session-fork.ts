@@ -10,7 +10,11 @@ import {
 } from '@lody/shared';
 import type { ConversationView } from '@/lib/conversation-view';
 
-export type OptimisticForkPlacement = 'tab' | 'side-panel' | 'worktree';
+export type OptimisticForkPlacement = 'tab' | 'side-panel' | 'new-session' | 'worktree';
+
+export function isStandaloneOptimisticForkPlacement(placement: OptimisticForkPlacement): boolean {
+  return placement === 'worktree' || placement === 'new-session';
+}
 
 /** Terminal creation failures where retrying resends `session/fork`. */
 export type OptimisticForkFailureOrigin = 'rpc' | 'worktree-saga';
@@ -320,6 +324,17 @@ export function buildOptimisticForkMeta(
       repoFullName: source.repoFullName ?? resolveProjectGitHubRepo(targetProject),
       baseBranch: source.branchName ?? source.baseBranch,
       isWorktree: true,
+    };
+  }
+
+  if (options.placement === 'new-session') {
+    return {
+      ...base,
+      ...(source.bot ? { bot: source.bot } : {}),
+      project: source.project,
+      repoFullName: source.repoFullName,
+      baseBranch: source.baseBranch,
+      branchName: source.branchName,
     };
   }
 

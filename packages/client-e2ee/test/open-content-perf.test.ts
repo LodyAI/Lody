@@ -763,4 +763,108 @@ describe('openContent hot path performance & security invariants', () => {
       h.dispose();
     }
   });
+
+  it('preserves stream_gc_not_enabled, e2ee_stream_gc_forbidden, and missing backend action through network -> ports -> session -> owned-host -> runtime -> entry without access loss', async () => {
+    const { makePersonalCloudNetwork, BackendRefusal } = await import('../src/network');
+    const h = setupOpenContentHarness('gc-refusals', 'ws-gc-refusals', '44');
+    let actionMode: 'not_enabled' | 'forbidden' | 'missing_action' | 'ok' = 'not_enabled';
+
+    const network = makePersonalCloudNetwork({
+      scope: {
+        accountId: 'account-A',
+        workspaceId: h.offer.workspaceId,
+        genesis: h.f.context.genesis,
+      },
+      currentAccount: () => Effect.succeed('account-A'),
+      client: {
+        query: async () => {
+          throw new Error('unexpected query');
+        },
+        mutation: async () => {
+          throw new Error('unexpected mutation');
+        },
+        action: async () => {
+          if (actionMode === 'not_enabled') {
+            throw Object.assign(new Error('off'), { data: { code: 'stream_gc_not_enabled' } });
+          }
+          if (actionMode === 'forbidden') {
+            throw Object.assign(new Error('forbidden'), {
+              data: { code: 'e2ee_stream_gc_forbidden' },
+            });
+          }
+          if (actionMode === 'missing_action') {
+            throw new Error('Could not find public function for e2eeContent:contentStreamGcToken');
+          }
+          return {
+            token: 'gc-jwt-ok',
+            bucketId: 'lody-ec',
+            gatewayBaseUrl: 'https://streams.example.test',
+            expiresIn: 300,
+            expiresAt: Date.now() + 300_000,
+          };
+        },
+      },
+    });
+
+    const { Context } = await import('effect');
+    const baseLayer = h.makePortsLayer();
+    const gcLayer = Layer.effectContext(
+      Effect.map(Layer.build(baseLayer), (ctx) => {
+        const existing = Context.get(ctx, PersonalHostPlatform);
+        return Context.add(ctx, PersonalHostPlatform, {
+          ...existing,
+          contentStreamGcToken: (_binding, credential, request) =>
+            network.contentStreamGcToken(hex(credential), request),
+        });
+      })
+    );
+
+    const sessionStore = createStore<PlatformSessionState>({
+      status: 'authenticated',
+      user: { id: 'account-A', name: 'GC', email: 'gc@test.local', image: null },
+    });
+    const entry = personalEntry({
+      run: Effect.runPromise,
+      pins: h.pins,
+      ports: () => gcLayer,
+      ledgerRecords: () => () => Effect.succeed([]),
+    });
+
+    try {
+      const rt = entry.createRuntime({ session: sessionStore })!;
+      await rt.preparePersonalJoin!(h.offer);
+      await rt.claimPersonalJoin!(h.offer.workspaceId, h.offer.pairingSessionId);
+      await rt.open(h.offer.workspaceId);
+      await rt.refresh(h.offer.workspaceId, { keyMode: 'receive' });
+
+      for (const [mode, expectedCode] of [
+        ['not_enabled', 'stream_gc_not_enabled'],
+        ['forbidden', 'e2ee_stream_gc_forbidden'],
+        ['missing_action', 'stream_gc_not_enabled'],
+      ] as const) {
+        actionMode = mode;
+        let caught: unknown;
+        try {
+          await rt.contentStreamGcToken!(h.offer.workspaceId);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeDefined();
+        const cause = (caught as { cause?: unknown })?.cause;
+        expect(cause).toBeInstanceOf(BackendRefusal);
+        expect((cause as { code?: string }).code).toBe(expectedCode);
+        // Workspace pin and live session must NOT be removed or treated as access loss
+        const pin = await Effect.runPromise(h.pins.read('account-A', h.offer.workspaceId));
+        expect(pin?.phase).toBe('ready');
+      }
+
+      // Subsequent valid call still succeeds on the same open workspace
+      actionMode = 'ok';
+      const grant = await rt.contentStreamGcToken!(h.offer.workspaceId);
+      expect(grant.bucketId).toBe('lody-ec');
+    } finally {
+      await entry.close();
+      h.dispose();
+    }
+  });
 });

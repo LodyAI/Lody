@@ -7,7 +7,9 @@ import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
 import { useSafeAreaCollisionPadding } from '@/hooks/use-safe-area-insets';
 import { isNativeAppShell } from '@/lib/native-platform';
+import type { QuoteSource } from '@/lib/quote-source';
 import { selectedMessageMarkdown } from './message-quote-markdown';
+import { captureQuoteSource } from './quote-draft-highlight';
 
 const styles = stylex.create({
   floating: { position: 'fixed', zIndex: 60 },
@@ -131,7 +133,7 @@ export function MessageQuoteAction({
 }: {
   root: HTMLElement | null;
   enabled: boolean;
-  onQuote: (text: string) => boolean;
+  onQuote: (text: string, source?: QuoteSource) => boolean;
 }) {
   const { t } = useTranslation();
   const {
@@ -259,7 +261,7 @@ export function MessageQuoteAction({
       toast.error(t('composer.messageQuoteTooLong', 'Select up to 50,000 characters to quote.'));
       return;
     }
-    if (onQuoteRef.current(markdown)) {
+    if (onQuoteRef.current(markdown, captureQuoteSource(current.range, root))) {
       captureRef.current = null;
       setCapture(null);
       releaseNativeSelectionMenu(ownerWindow, ownerRef.current);

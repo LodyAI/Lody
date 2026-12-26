@@ -236,7 +236,6 @@ impl Drop for InflightRetryGuard {
 
 /// Validated remote target metadata for `lody_session_create`.
 pub(crate) struct RemoteCreateTarget {
-    pub(crate) target_machine_id: String,
     pub(crate) project_value: Option<Value>,
     pub(crate) agent_config: Value,
     pub(crate) mcp_server_ids: Option<Vec<String>>,
@@ -1113,7 +1112,6 @@ impl DaemonRuntime {
         };
 
         Ok(RemoteCreateTarget {
-            target_machine_id: target_machine_id.to_string(),
             project_value,
             agent_config,
             mcp_server_ids,
@@ -1901,12 +1899,9 @@ impl DaemonRuntime {
             self.sync_remote_roost_history_for_read(&ws, &ctx.target_sid)
                 .await;
         }
-        let entries = if is_roost {
-            dp.roost_read_raw_entries(&ws, &ctx.target_sid)
-        } else {
-            dp.read_loro_session_history_entries(&ws, &ctx.target_sid)
-        }
-        .unwrap_or_default();
+        let entries = dp
+            .read_history_entries(&ws, &ctx.target_sid, is_roost)
+            .unwrap_or_default();
 
         if remote_turn_already_progressed(meta_opt.as_ref(), &entries, &ctx.user_turn_id) {
             if !ctx.input_durable {
@@ -2694,9 +2689,9 @@ impl DaemonRuntime {
         if let Some(runner) = &self.loro_runner {
             runner.set_remote_sync(handle);
         }
-        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
         self.remote_retry_state.bump_reconnect_epoch();
-        self.request_all_workspaces_remote_reconnect();
+        self.wake_mounts_after_cloud_attach();
         self.enable_attachment_backfill_for_mounted_workspaces();
         if let Ok(active) = self.deps.inbox.list_active_operations()
             && !active.is_empty()
@@ -2727,11 +2722,11 @@ impl DaemonRuntime {
         room: &DataPlaneRoom,
     ) {
         if workspace_id.0 == "*" && matches!(room, DataPlaneRoom::Meta) {
-            crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+            crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
         } else {
-            crate::remote_sync_runner::sync_cloud_workspace_mount_state(self, workspace_id);
+            crate::cloud_mounts::sync_cloud_workspace_mount_state(self, workspace_id);
             if matches!(room, DataPlaneRoom::Meta) {
-                crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+                crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
             }
         }
         if let DataPlaneRoom::RoostStream { session_id } = room {

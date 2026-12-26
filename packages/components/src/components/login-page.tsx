@@ -26,6 +26,7 @@ import {
   themeSpace,
 } from '../style/theme-scale.stylex';
 import { usePostHog } from '@/lib/posthog-context';
+import { localWorkspacesSupported, writeLastLocalWorkspace } from '@/lib/app-composition';
 import {
   consumePendingOAuthLastMethod,
   inferIsNewUser,
@@ -1173,6 +1174,8 @@ export function LoginPage({
     });
 
     try {
+      // Whoever signs in wants the account's workspaces, not the local one they left.
+      writeLastLocalWorkspace(null);
       await (authClient as AuthClientWithElectronBrowserSignIn).signIn.social({
         callbackURL: '/login',
       });
@@ -1754,6 +1757,11 @@ export function LoginPage({
               'Your browser will return you to Lody Desktop after sign-in.'
             )}
       </p>
+      {localWorkspacesSupported() ? (
+        <Button type="button" variant="ghost" width="100%" onClick={() => replaceLocation('/')}>
+          {t('onboarding.start.useLocally')}
+        </Button>
+      ) : null}
       {isDevElectronEmailPasswordLoginEnabled ? (
         <Button
           type="button"

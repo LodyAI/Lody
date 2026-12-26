@@ -5,9 +5,6 @@ use crate::session_gc::{
     MemoryPressureProbe, MemoryPressureReason, MemoryPressureSnapshot, MemoryPressureThresholds,
     SessionGcConfig, evaluate_memory_pressure, format_memory_pressure_failure_message,
 };
-use crate::test_support::{
-    NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
-};
 use crate::{DaemonDependencies, SystemIdGenerator};
 use lody_app::{MachineId, WorkspaceId};
 use lody_kernel::{
@@ -16,14 +13,10 @@ use lody_kernel::{
 };
 use lody_ports::{
     AcpSessionPort, ClockPort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort,
-    DataPlaneSyncResult, EnginePort, EpochKeyMaterial, EpochMs, ManagedArtifactSource, MonotonicMs,
-    PermissionDecision, PortResult, QueuedDraftItem, SessionId, SessionMetaSnapshot,
-    StaticMachineIdentity, SteerVerdict, StorageLeaseMode, UnavailableAutomationSandbox,
-    UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
-    UnavailableScheduleRepo, WorkspaceSecurityMode,
+    DataPlaneSyncResult, EpochMs, MonotonicMs, PermissionDecision, PortResult, SteerVerdict,
 };
 use parking_lot::{Mutex, RwLock};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -93,43 +86,6 @@ impl AcpSessionPort for RecordingPort {
     }
 }
 
-struct StubEngine;
-impl EnginePort for StubEngine {
-    fn is_connected(&self) -> bool {
-        true
-    }
-    fn read_workspace_security_mode(&self, _: &WorkspaceId) -> PortResult<WorkspaceSecurityMode> {
-        Ok(WorkspaceSecurityMode::Plaintext)
-    }
-    fn read_session_meta(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<SessionMetaSnapshot>> {
-        Ok(None)
-    }
-    fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
-        Ok(())
-    }
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
-    fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
-        Ok(())
-    }
-}
-
 #[derive(Default)]
 struct NoopDataPlane;
 impl DataPlaneSyncPort for NoopDataPlane {
@@ -186,32 +142,8 @@ fn build_runner(clock: Arc<ManualClock>) -> LoroSessionRunner {
         Arc::new(SystemIdGenerator::new()),
     ));
     let deps = Arc::new(DaemonDependencies {
-        machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
-        default_cwd: PathBuf::from("."),
-        shell_command: ("/bin/sh".to_string(), Vec::new()),
-        agent_env_builder: Arc::new(|_| BTreeMap::new()),
-        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-        storage_lease_mode: StorageLeaseMode::OnlineHost,
-        storage_lease: None,
-        engine: Arc::new(StubEngine),
-        history: Arc::new(NoopHistory),
-        inbox: Arc::new(NoopInbox),
-        projects: Arc::new(NoopProjects),
-        schedule_repo: Arc::new(UnavailableScheduleRepo),
-        schedule_ledger: Arc::new(UnavailableScheduleLedger),
-        automation_store: Arc::new(UnavailableAutomationStore),
-        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-        pr_poller_store: Arc::new(UnavailablePrPollerStore),
-        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-        diff_store: Arc::new(NoopDiff),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
-        pty: Arc::new(lody_ports::UnavailablePtyPort),
-        worktree: Arc::new(NoopWorktree),
-        backend: None,
         clock,
-        ids: Arc::new(SystemIdGenerator::new()),
+        ..crate::test_support::noop_deps(mid.clone())
     });
     LoroSessionRunner::new(
         deps,
@@ -837,6 +769,36 @@ fn parses_posix_ps_cpu_times_and_process_table_lines() {
     assert_eq!(entries[1].pid, 101);
     assert_eq!(entries[1].parent_pid, 100);
     assert_eq!(entries[1].cpu_time_micros, 2_500_000);
+}
+
+#[test]
+fn parses_windows_cim_process_table_json() {
+    use crate::session_gc_child_activity::parse_windows_cim_process_output;
+
+    let array_json = "\u{feff}[{\"ProcessId\":100,\"ParentProcessId\":4,\"KernelModeTime\":1500000,\"UserModeTime\":2500000,\"CreationDateMs\":1766520000000},{\"ProcessId\":101,\"ParentProcessId\":100,\"KernelModeTime\":\"5000000\",\"UserModeTime\":\"20000000\",\"CreationDateMs\":1766520005000}]";
+    let Ok(entries) = parse_windows_cim_process_output(array_json) else {
+        panic!("valid array json");
+    };
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].pid, 100);
+    assert_eq!(entries[0].parent_pid, 4);
+    assert_eq!(entries[0].process_group_id, None);
+    assert_eq!(entries[0].started_at_ms, 1_766_520_000_000);
+    assert_eq!(entries[0].cpu_time_micros, 400_000);
+    assert_eq!(entries[1].pid, 101);
+    assert_eq!(entries[1].parent_pid, 100);
+    assert_eq!(entries[1].cpu_time_micros, 2_500_000);
+
+    let single_json = "{\"ProcessId\":200,\"ParentProcessId\":100,\"KernelModeTime\":100,\"UserModeTime\":200,\"CreationDateMs\":1766520010000}";
+    let Ok(single) = parse_windows_cim_process_output(single_json) else {
+        panic!("valid single object");
+    };
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].pid, 200);
+    assert_eq!(single[0].cpu_time_micros, 30);
+
+    assert_eq!(parse_windows_cim_process_output("   "), Ok(Vec::new()));
+    assert!(parse_windows_cim_process_output("{bad json").is_err());
 }
 
 #[tokio::test]

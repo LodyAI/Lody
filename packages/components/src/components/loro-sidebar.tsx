@@ -4,10 +4,13 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { avatar as avatarTokens } from '@lody/ui/avatar/avatar.tokens.stylex';
 import { EncryptedWorkspaceMark } from '@/components/e2ee/encrypted-workspace-mark';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
+import { useLatestRef } from '@/hooks/use-latest-ref';
 import { useTranslation } from 'react-i18next';
 import { isElectronRenderer, isMacOSElectronRenderer } from '@/lib/electron';
 import { ContextMenu } from '@lody/ui/context-menu';
 import { isNewWindowClick, openDesktopWindow } from '@/lib/desktop-window';
+import { PinSectionNameDialog, type SidebarPinSectionMenu } from './pin-section-menu';
+import { pinSectionKey } from './pinned-rows-dnd';
 import {
   type ComponentPropsWithoutRef,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -32,6 +35,7 @@ import {
   isMobileSidebarDevice,
 } from '@/lib/boot-shell-script';
 import { sidebarScrollTopByWorkspaceAtom } from '@/atoms/sidebar-state';
+import type { CustomizableSidebarNavItem } from '@/atoms/settings';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
   WINDOW_DRAG_HEADER_STYLE,
@@ -70,15 +74,18 @@ import {
   Bug,
   CalendarDays,
   ClipboardList,
+  EyeOff,
   ListTodo,
   Github,
   GitPullRequest,
   Link2,
+  ListX,
   ListFilter,
   MessageSquareMore,
   Plus,
   Search,
   Settings,
+  SlidersHorizontal,
   Users,
 } from 'lucide-react';
 import { MynauiEditOne } from '@lody/ui';
@@ -586,6 +593,10 @@ export type LoroSidebarWorkspace = {
   memberCount?: number | null;
   /** Listed as end-to-end encrypted: a lock beside the name, explained on hover. */
   encrypted?: boolean;
+  /** Where the workspace lives or why it cannot open, in place of its plan. */
+  note?: string;
+  /** Takes the workspace off the list, from its right-click menu. Its files stay. */
+  onRemove?: () => void;
 };
 
 export type LoroSidebarRepoItemDelta = {
@@ -657,6 +668,10 @@ export interface LoroSidebarProps {
    * affordance.
    */
   workspaceSwitcherEnabled?: boolean;
+  /** Items of the workspace menu below the list, before the cloud ones. */
+  workspaceMenuItems?: ReactNode;
+  /** Off where no cloud workspace is open: hides invite and repository linking. */
+  workspaceCloudActionsEnabled?: boolean;
   connectionUiState?: 'online' | 'loading' | 'offline' | 'reconnecting';
   /** Hover text for the Offline mark, supplied as a leaf so its clock never
    * re-renders the sidebar. */
@@ -705,6 +720,12 @@ export interface LoroSidebarProps {
    */
   afterSessionListContent?: ReactNode;
   bottomFloatingContent?: ReactNode;
+  /**
+   * Optional desktop-only control replacing the footer Help menu button (used
+   * for the persistent downloaded-update restart action). Mobile always keeps
+   * the Help menu.
+   */
+  footerLeadingAction?: ReactNode;
 
   repoSections?: LoroSidebarRepoSection[];
   chats?: LoroSidebarChatItem[];
@@ -847,6 +868,12 @@ export interface LoroSidebarProps {
   onTodayClicked?: () => void;
   /** Shows the Pull Requests overview entry. */
   onPullRequestsClicked?: () => void;
+  /** Optional navigation entries hidden by the user on this device. */
+  hiddenNavItems?: readonly CustomizableSidebarNavItem[];
+  /** Hides an optional navigation entry from the sidebar via its context menu. */
+  onHideNavItem?: (item: CustomizableSidebarNavItem) => void;
+  /** Opens Sidebar navigation customization in Preferences. */
+  onCustomizeSidebarNav?: () => void;
   onSettingsClicked?: () => void;
   onSettingsIntent?: () => void;
   settingsIcon?: ReactNode;
@@ -1341,6 +1368,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   currentWorkspaceId,
   scrollStateKey,
   workspaceSwitcherEnabled = true,
+  workspaceMenuItems,
+  workspaceCloudActionsEnabled = true,
   connectionUiState,
   offlineDetail,
   workspaceSyncing = false,
@@ -1361,6 +1390,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   onFilterShortcut,
   afterSessionListContent,
   bottomFloatingContent,
+  footerLeadingAction = null,
   repoSections = defaultRepoSections,
   chats = defaultChats,
   sessionListProps,
@@ -1425,6 +1455,9 @@ export const LoroSidebar = memo(function LoroSidebar({
   onSchedulesClicked,
   onTodayClicked,
   onPullRequestsClicked,
+  hiddenNavItems,
+  onHideNavItem,
+  onCustomizeSidebarNav,
   onSettingsClicked,
   onSettingsIntent,
   settingsIcon,
@@ -1463,6 +1496,33 @@ export const LoroSidebar = memo(function LoroSidebar({
   const searchBinding = useCommandBinding('palette.toggle');
   const todayBinding = useCommandBinding('today.open');
   const prsBinding = useCommandBinding('prs.open');
+  const hiddenNavSet = useMemo(() => new Set(hiddenNavItems ?? []), [hiddenNavItems]);
+  const wrapNavItem = (
+    itemKey: CustomizableSidebarNavItem | null,
+    button: ReactNode
+  ): ReactNode => {
+    const canHide = itemKey !== null && Boolean(onHideNavItem);
+    const canCustomize = Boolean(onCustomizeSidebarNav);
+    if (isMobile || (!canHide && !canCustomize)) return button;
+    return (
+      <ContextMenu.Root>
+        <ContextMenu.Trigger>{button}</ContextMenu.Trigger>
+        <ContextMenu.Content>
+          {canHide && itemKey && onHideNavItem ? (
+            <ContextMenu.Item icon={EyeOff} onClick={() => onHideNavItem(itemKey)}>
+              {t('sidebar.nav.hideFromSidebar', 'Hide from sidebar')}
+            </ContextMenu.Item>
+          ) : null}
+          {canHide && canCustomize ? <ContextMenu.Separator /> : null}
+          {canCustomize && onCustomizeSidebarNav ? (
+            <ContextMenu.Item icon={SlidersHorizontal} onClick={onCustomizeSidebarNav}>
+              {t('sidebar.nav.customizeSidebar', 'Customize sidebar…')}
+            </ContextMenu.Item>
+          ) : null}
+        </ContextMenu.Content>
+      </ContextMenu.Root>
+    );
+  };
   const { canGoBack } = useNavigationAvailability();
   const mergedFilterLabels = useMemo(
     () => ({ ...defaultLabels.filter, ...(labels?.filter ?? {}) }),
@@ -1600,6 +1660,54 @@ export const LoroSidebar = memo(function LoroSidebar({
     () => pinnedSections ?? [{ id: null, name: '', items: pinnedItems ?? [] }],
     [pinnedItems, pinnedSections]
   );
+  const [createSectionMoveItemId, setCreateSectionMoveItemId] = useState<string | null>(null);
+  const hiddenPinSectionKeysRef = useLatestRef(hiddenPinSectionKeys);
+  const userSectionHeadsKey = resolvedPinnedSections
+    .filter((section) => section.id !== null)
+    .map((section) => `${section.id}\u0000${section.name}`)
+    .join('\u0001');
+  const userSectionHeads = useMemo(
+    () =>
+      userSectionHeadsKey
+        ? userSectionHeadsKey.split('\u0001').map((entry) => {
+            const sep = entry.indexOf('\u0000');
+            return { id: entry.slice(0, sep), name: entry.slice(sep + 1) };
+          })
+        : [],
+    [userSectionHeadsKey]
+  );
+  const onDropPinnedItem = pinSectionActions?.onDropItem;
+  const moveToSectionFromRow = useCallback(
+    (itemId: string, sectionId: string | null) => {
+      const key = pinSectionKey(sectionId);
+      if (hiddenPinSectionKeysRef.current?.[key]) onSetPinSectionHidden?.(key, false);
+      onDropPinnedItem?.(itemId, sectionId, 0);
+    },
+    [hiddenPinSectionKeysRef, onDropPinnedItem, onSetPinSectionHidden]
+  );
+  const openCreateSectionForRow = useCallback((itemId: string) => {
+    setCreateSectionMoveItemId(itemId);
+  }, []);
+  const unpinnedPinSectionMenu = useMemo<SidebarPinSectionMenu | undefined>(() => {
+    if (!onDropPinnedItem) return undefined;
+    return {
+      sections: [{ id: null, name: mergedLabels.pinned }, ...userSectionHeads],
+      currentSectionId: undefined,
+      onMove: moveToSectionFromRow,
+      onCreate: openCreateSectionForRow,
+      labels: {
+        moveToSection: t('sidebar.pinSections.moveToSection', 'Move to Section'),
+        newSection: t('sidebar.pinSections.newSection', 'New Section…'),
+      },
+    };
+  }, [
+    mergedLabels.pinned,
+    moveToSectionFromRow,
+    onDropPinnedItem,
+    openCreateSectionForRow,
+    t,
+    userSectionHeads,
+  ]);
   const pinnedListProps = useMemo(
     () => ({
       now,
@@ -1925,6 +2033,11 @@ export const LoroSidebar = memo(function LoroSidebar({
                                   >
                                     {t('workspace.openInNewWindow')}
                                   </ContextMenu.Item>
+                                  {ws.onRemove ? (
+                                    <ContextMenu.Item icon={ListX} onClick={ws.onRemove}>
+                                      {t('localWorkspace.menu.remove')}
+                                    </ContextMenu.Item>
+                                  ) : null}
                                 </ContextMenu.Content>
                               </ContextMenu.Root>
                             )
@@ -1962,7 +2075,17 @@ export const LoroSidebar = memo(function LoroSidebar({
                           }
                         }}
                         endContent={
-                          ws.id === currentWorkspaceId ? (
+                          ws.note ? (
+                            <span
+                              className={cn(
+                                SIDEBAR_CAPTION_TEXT_CLASS,
+                                stylex.props(shellStyles.switcherMeta).className,
+                                stylex.props(shellStyles.clipped).className
+                              )}
+                            >
+                              {ws.note}
+                            </span>
+                          ) : ws.id === currentWorkspaceId ? (
                             // The checked row is the current workspace — it
                             // carries the richer plan/members line that used to
                             // need a separate header card.
@@ -2017,6 +2140,7 @@ export const LoroSidebar = memo(function LoroSidebar({
 
           {/* Icon boxes match the radio rows' avatars, so both row kinds
               share one leading column and one text column. */}
+          {workspaceMenuItems}
           <Menu.Item
             xstyle={shellStyles.switcherGap}
             icon={Plus}
@@ -2024,20 +2148,24 @@ export const LoroSidebar = memo(function LoroSidebar({
           >
             {mergedLabels.createWorkspace}
           </Menu.Item>
-          <Menu.Item
-            xstyle={shellStyles.switcherGap}
-            icon={Users}
-            onClick={() => onInviteClicked?.()}
-          >
-            {mergedLabels.inviteMembers}
-          </Menu.Item>
-          <Menu.Item
-            xstyle={shellStyles.switcherGap}
-            icon={Link2}
-            onClick={() => onLinkRepoClicked?.()}
-          >
-            {mergedLabels.connectGithubRepo}
-          </Menu.Item>
+          {workspaceCloudActionsEnabled ? (
+            <>
+              <Menu.Item
+                xstyle={shellStyles.switcherGap}
+                icon={Users}
+                onClick={() => onInviteClicked?.()}
+              >
+                {mergedLabels.inviteMembers}
+              </Menu.Item>
+              <Menu.Item
+                xstyle={shellStyles.switcherGap}
+                icon={Link2}
+                onClick={() => onLinkRepoClicked?.()}
+              >
+                {mergedLabels.connectGithubRepo}
+              </Menu.Item>
+            </>
+          ) : null}
         </Menu.Content>
       </Menu.Root>
     ) : (
@@ -2159,67 +2287,85 @@ export const LoroSidebar = memo(function LoroSidebar({
             ).className
           )}
         >
-          <NavButton
-            active={activeNav === 'home'}
-            isMobile={isMobile}
-            label={mergedLabels.home}
-            icon={<MynauiEditOne {...stylex.props(shellStyles.glyph16)} />}
-            onClick={onHomeClicked}
-            shortcut={newChatBinding}
-          />
-          {onBotClicked ? (
+          {wrapNavItem(
+            null,
             <NavButton
-              active={activeNav === 'bot'}
+              active={activeNav === 'home'}
               isMobile={isMobile}
-              label={hasBot && botName?.trim() ? botName.trim() : t('bot.nav', 'Bot')}
-              icon={
-                hasBot ? (
-                  <BotSidebarAvatar avatarUrl={botAvatarUrl} active={activeNav === 'bot'} />
-                ) : (
-                  <LodyBotIcon {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />
-                )
-              }
-              badge={botBadge && botBadge > 0 ? botBadge : undefined}
-              onClick={onBotClicked}
+              label={mergedLabels.home}
+              icon={<MynauiEditOne {...stylex.props(shellStyles.glyph16)} />}
+              onClick={onHomeClicked}
+              shortcut={newChatBinding}
             />
-          ) : null}
-          {onTodayClicked && !isMobile ? (
+          )}
+          {onBotClicked && !hiddenNavSet.has('bot')
+            ? wrapNavItem(
+                'bot',
+                <NavButton
+                  active={activeNav === 'bot'}
+                  isMobile={isMobile}
+                  label={hasBot && botName?.trim() ? botName.trim() : t('bot.nav', 'Bot')}
+                  icon={
+                    hasBot ? (
+                      <BotSidebarAvatar avatarUrl={botAvatarUrl} active={activeNav === 'bot'} />
+                    ) : (
+                      <LodyBotIcon {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />
+                    )
+                  }
+                  badge={botBadge && botBadge > 0 ? botBadge : undefined}
+                  onClick={onBotClicked}
+                />
+              )
+            : null}
+          {onTodayClicked && !isMobile && !hiddenNavSet.has('today')
+            ? wrapNavItem(
+                'today',
+                <NavButton
+                  active={activeNav === 'today'}
+                  isMobile={isMobile}
+                  label={t('today.nav', 'Today')}
+                  icon={<CalendarDays {...stylex.props(themeStyles.glyph2)} strokeWidth={1.5} />}
+                  onClick={onTodayClicked}
+                  shortcut={todayBinding}
+                />
+              )
+            : null}
+          {onPullRequestsClicked && !hiddenNavSet.has('prs')
+            ? wrapNavItem(
+                'prs',
+                <NavButton
+                  active={activeNav === 'prs'}
+                  isMobile={isMobile}
+                  label={t('prs.nav', 'Pull Requests')}
+                  icon={<GitPullRequest {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
+                  onClick={onPullRequestsClicked}
+                  shortcut={prsBinding}
+                />
+              )
+            : null}
+          {onSchedulesClicked && schedulesAllowed && !hiddenNavSet.has('schedules')
+            ? wrapNavItem(
+                'schedules',
+                <NavButton
+                  active={activeNav === 'schedules'}
+                  isMobile={isMobile}
+                  label={mergedLabels.schedules}
+                  icon={<ListTodo {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
+                  onClick={onSchedulesClicked}
+                />
+              )
+            : null}
+          {wrapNavItem(
+            null,
             <NavButton
-              active={activeNav === 'today'}
+              active={false}
               isMobile={isMobile}
-              label={t('today.nav', 'Today')}
-              icon={<CalendarDays {...stylex.props(themeStyles.glyph2)} strokeWidth={1.5} />}
-              onClick={onTodayClicked}
-              shortcut={todayBinding}
+              label={t('common.search', 'Search')}
+              icon={<Search {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
+              onClick={() => setCommandPaletteOpen(true)}
+              shortcut={searchBinding}
             />
-          ) : null}
-          {onPullRequestsClicked ? (
-            <NavButton
-              active={activeNav === 'prs'}
-              isMobile={isMobile}
-              label={t('prs.nav', 'Pull Requests')}
-              icon={<GitPullRequest {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
-              onClick={onPullRequestsClicked}
-              shortcut={prsBinding}
-            />
-          ) : null}
-          {onSchedulesClicked && schedulesAllowed ? (
-            <NavButton
-              active={activeNav === 'schedules'}
-              isMobile={isMobile}
-              label={mergedLabels.schedules}
-              icon={<ListTodo {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
-              onClick={onSchedulesClicked}
-            />
-          ) : null}
-          <NavButton
-            active={false}
-            isMobile={isMobile}
-            label={t('common.search', 'Search')}
-            icon={<Search {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
-            onClick={() => setCommandPaletteOpen(true)}
-            shortcut={searchBinding}
-          />
+          )}
         </div>
 
         {!isMobile ? desktopFilterBar : null}
@@ -2319,6 +2465,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                       onMoveItemToFocus={onMoveUpdatedItemToFocus}
                       onDropFocusSession={onDropFocusItem}
                       onDropFocusIntoPinSection={pinSectionActions?.onDropItem}
+                      pinSectionMenu={unpinnedPinSectionMenu}
                       onCopyItemUrl={onCopyUpdatedItemUrl}
                       onShareItemWithTeam={onShareUpdatedItemWithTeam}
                       onOpenPullRequest={onOpenUpdatedItemPullRequest}
@@ -2347,6 +2494,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                   {sessionListProps ? (
                     <SessionList
                       {...sessionListProps}
+                      pinSectionMenu={sessionListProps.pinSectionMenu ?? unpinnedPinSectionMenu}
                       onMarkSectionRead={onMarkSectionRead}
                       className={sessionListClassName}
                       emptyState={workspaceEmptyState}
@@ -2386,6 +2534,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                       onSnoozeItem={onSnoozeUpdatedItem}
                       onSettleItem={onSettleUpdatedItem}
                       onMoveItemToFocus={onMoveUpdatedItemToFocus}
+                      pinSectionMenu={unpinnedPinSectionMenu}
                       onCopyItemUrl={onCopyUpdatedItemUrl}
                       onShareItemWithTeam={onShareUpdatedItemWithTeam}
                       onOpenPullRequest={onOpenUpdatedItemPullRequest}
@@ -2492,32 +2641,36 @@ export const LoroSidebar = memo(function LoroSidebar({
             </div>
           ) : null}
           <div {...stylex.props(footerStyles.actions)}>
-            <Menu.Root>
-              <Menu.Trigger
-                render={
-                  <IconButton label={t('menu.help', 'Help')}>
-                    <CircleHelp {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
-                  </IconButton>
-                }
-              />
-              <Menu.Content side={isMobile ? 'top' : 'right'} align="end" minWidth={160}>
-                <Menu.Item icon={BookOpen} onClick={() => onDocsClicked?.()}>
-                  {mergedLabels.docs}
-                </Menu.Item>
-                <Menu.Item icon={Github} onClick={() => onGithubClicked?.()}>
-                  {t('sidebar.github', 'GitHub')}
-                </Menu.Item>
-                <Menu.Item icon={Users} onClick={() => onJoinCommunityClicked?.()}>
-                  {mergedLabels.joinCommunity}
-                </Menu.Item>
-                <Menu.Item icon={MessageSquareMore} onClick={() => onFeedbackClicked?.()}>
-                  {mergedLabels.feedback}
-                </Menu.Item>
-                <Menu.Item icon={Bug} onClick={() => onBugReportClicked?.()}>
-                  {mergedLabels.bugReport}
-                </Menu.Item>
-              </Menu.Content>
-            </Menu.Root>
+            {!isMobile && footerLeadingAction ? (
+              footerLeadingAction
+            ) : (
+              <Menu.Root>
+                <Menu.Trigger
+                  render={
+                    <IconButton label={t('menu.help', 'Help')}>
+                      <CircleHelp {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
+                    </IconButton>
+                  }
+                />
+                <Menu.Content side={isMobile ? 'top' : 'right'} align="end" minWidth={160}>
+                  <Menu.Item icon={BookOpen} onClick={() => onDocsClicked?.()}>
+                    {mergedLabels.docs}
+                  </Menu.Item>
+                  <Menu.Item icon={Github} onClick={() => onGithubClicked?.()}>
+                    {t('sidebar.github', 'GitHub')}
+                  </Menu.Item>
+                  <Menu.Item icon={Users} onClick={() => onJoinCommunityClicked?.()}>
+                    {mergedLabels.joinCommunity}
+                  </Menu.Item>
+                  <Menu.Item icon={MessageSquareMore} onClick={() => onFeedbackClicked?.()}>
+                    {mergedLabels.feedback}
+                  </Menu.Item>
+                  <Menu.Item icon={Bug} onClick={() => onBugReportClicked?.()}>
+                    {mergedLabels.bugReport}
+                  </Menu.Item>
+                </Menu.Content>
+              </Menu.Root>
+            )}
 
             {/* Keep the Archive icon steady while active; WebArchiveScreen's
                 header owns the explicit back affordance. Clicking the active
@@ -2577,6 +2730,20 @@ export const LoroSidebar = memo(function LoroSidebar({
           ) : null}
         </div>
       </div>
+      {pinSectionActions ? (
+        <PinSectionNameDialog
+          target={
+            createSectionMoveItemId !== null
+              ? { kind: 'create', moveItemId: createSectionMoveItemId }
+              : null
+          }
+          onClose={() => setCreateSectionMoveItemId(null)}
+          onSubmit={async (name) => {
+            if (createSectionMoveItemId === null) return;
+            await pinSectionActions.onCreateSection(name, createSectionMoveItemId);
+          }}
+        />
+      ) : null}
     </div>
   );
 });

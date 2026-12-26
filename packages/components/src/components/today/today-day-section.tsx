@@ -224,6 +224,15 @@ const styles = stylex.create({
     },
     transitionProperty: 'opacity, background-color',
   },
+  addNodePlus: {
+    color: { default: colors.tertiaryLabel, ':hover': colors.secondaryLabel },
+    opacity: {
+      default: 0,
+      [stylex.when.ancestor(':hover')]: 1,
+      '@media (hover: none)': 1,
+    },
+    transitionProperty: 'opacity, background-color',
+  },
   dot: { width: 6, height: 6, borderRadius: radius.full, backgroundColor: colors.secondaryLabel },
   dotFolded: { boxShadow: `0 0 0 4px ${colors.selectedFill}` },
   dotQuiet: {
@@ -660,12 +669,16 @@ function TodayAddChild(props: { store: TodayPageStore; parentId: TodayNodeId }) 
   );
 }
 
-/** A "+" in a bullet's place, shown while the surface is hovered; a click adds that node. */
+/**
+ * A "+" in a bullet's place; a click adds that node. A zoomed node's first-child
+ * prompt shows while the surface is hovered; a day's trailing "+" shows only while
+ * its own row is hovered.
+ */
 function TodayAddRow(props: { label: string; child?: boolean; onAdd: () => void }) {
   return (
     <button
       type="button"
-      {...stylex.props(styles.row, styles.addChild)}
+      {...stylex.props(stylex.defaultMarker(), styles.row, styles.addChild)}
       aria-label={props.label}
       tabIndex={-1}
       data-today-add-child={props.child ? '' : undefined}
@@ -675,7 +688,9 @@ function TodayAddRow(props: { label: string; child?: boolean; onAdd: () => void 
     >
       <span {...stylex.props(styles.foldSpace)} />
       <span {...stylex.props(styles.bullet)}>
-        <span {...stylex.props(styles.halo, styles.addChildPlus)}>
+        <span
+          {...stylex.props(styles.halo, props.child ? styles.addChildPlus : styles.addNodePlus)}
+        >
           <Plus size={12} strokeWidth={2.5} />
         </span>
       </span>
@@ -995,6 +1010,7 @@ const TodayRow = memo(function TodayRow(props: {
         aria-selected={selected || undefined}
         aria-expanded={node?.hasChildren ? !node.collapsed : undefined}
         data-today-node={node?.id}
+        data-today-empty-row={node ? undefined : ''}
         onPointerDown={(event) => {
           if (active || title || !node || selectionMode || !controller) return;
           if (event.pointerType === 'mouse' && event.button !== 0) return;
@@ -1299,6 +1315,7 @@ const TodayRow = memo(function TodayRow(props: {
       aria-selected={selected || undefined}
       aria-expanded={node?.hasChildren ? !node.collapsed : undefined}
       data-today-node={node?.id}
+      data-today-empty-row={node ? undefined : ''}
       onPointerDown={(event) => {
         // The gaps between controls are inert: they must not take focus from the editor.
         if (event.target === event.currentTarget) event.preventDefault();
@@ -1529,7 +1546,9 @@ function useNearViewportPage(
   docId: string,
   eager: boolean
 ): { store: TodayPageStore | undefined; failed: boolean; retry: () => void } {
-  const [near, setNear] = useState(() => typeof IntersectionObserver === 'undefined');
+  const [near, setNear] = useState(
+    () => typeof IntersectionObserver === 'undefined' || Boolean(cache.peek(docId))
+  );
   const shouldAcquire = eager || near;
   const [leased, setLeased] = useState<{
     cache: TodayPageStoreCache;

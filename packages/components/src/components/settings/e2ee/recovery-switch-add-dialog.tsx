@@ -202,7 +202,7 @@ export function RecoverySwitchAddDialog({
     <AlertDialog.Root
       open={open}
       onOpenChange={(nextOpen) => {
-        if (!nextOpen && !busy) handleClose();
+        if (!nextOpen) handleClose();
       }}
     >
       <AlertDialog.Content>
@@ -407,9 +407,7 @@ export function RecoverySwitchAddDialog({
             )}
           </div>
           <AlertDialog.Footer>
-            <AlertDialog.Cancel type="button" disabled={busy}>
-              {t('common.cancel')}
-            </AlertDialog.Cancel>
+            <AlertDialog.Cancel type="button">{t('common.cancel')}</AlertDialog.Cancel>
             <Button
               type="submit"
               variant={

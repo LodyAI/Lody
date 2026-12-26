@@ -39,6 +39,7 @@ import {
   E2EE_INTENT_KIND,
   canonicalIntentJson,
   encodeE2eeIntentRecord,
+  turnExecutionDigest,
 } from '../../../packages/shared/src/e2ee-execution-intent.ts';
 import {
   decodeE2eeRpcResponseBody,
@@ -642,8 +643,11 @@ async function setupMachineProjectAndScriptedAcp(input: {
       },
     },
   });
-  assert.equal(saved.status, 200, 'machine/agent-config request failed');
-  assert.ok(saved.data?.ok && saved.data.result?.outcome?.ok, 'scripted Agent save failed');
+  assert.equal(saved.status, 200, `machine/agent-config request failed: ${saved.raw}`);
+  assert.ok(
+    saved.data?.ok && saved.data.result?.outcome?.ok,
+    `scripted Agent save failed: ${saved.raw}`
+  );
 
   const reader = new DataPlaneTestClient(run.dataPlaneSocketPath, run.token);
   await reader.connect();
@@ -822,6 +826,51 @@ export async function waitForDaemonUnlocked(
   }
 }
 
+/** Signs an execution intent as the owner's device. */
+async function signMemberInput(
+  rig: any,
+  subject: { machineId: string; scope: string; messageId: string; contentDigest: Uint8Array }
+): Promise<string> {
+  const { machineId: targetMachineId, ...rest } = subject;
+  const ledgerPosition = rig.records.length - 1;
+  const ledgerHead = hashRecordBytes(rig.records.at(-1)!);
+  const kind = E2EE_INTENT_KIND.memberInput;
+  const signature = await Effect.runPromise(
+    signExecutionIntent({
+      ...rest,
+      kind,
+      genesis: rig.genesis,
+      workspaceId: rig.workspaceId,
+      targetMachineId,
+      ledgerPosition,
+      ledgerHead,
+      signer: rig.owner.ledgerSigner,
+    })
+  );
+  return encodeE2eeIntentRecord({
+    kind,
+    signerDeviceId: rig.owner.deviceId,
+    ledgerPosition,
+    ledgerHead: ledgerHead.toBytes(),
+    signature,
+  });
+}
+
+/** The `e2eeIntent` of a message the owner writes to a session. */
+export async function signUserTurn(
+  rig: any,
+  turn: { machineId: string; sessionId: string; turnId: string; inputConfig: unknown }
+): Promise<string> {
+  const digest = turnExecutionDigest({ inputConfig: turn.inputConfig });
+  assert.ok(digest, 'the message has no executable input');
+  return signMemberInput(rig, {
+    machineId: turn.machineId,
+    scope: turn.sessionId,
+    messageId: turn.turnId,
+    contentDigest: unhex(digest),
+  });
+}
+
 export async function sendEncryptedRpc(
   rig: any,
   deps: JourneyDeps,
@@ -854,7 +903,6 @@ export async function sendEncryptedRpc(
   const reqIdHex = reqIdBytes.toString('hex');
   let wireParams: Record<string, unknown> = params;
   if (options?.signIntent) {
-    const headHash = hashRecordBytes(rig.records.at(-1)!);
     const scope =
       options.scope ??
       (typeof params.sessionId === 'string' && params.sessionId.length > 0
@@ -863,26 +911,11 @@ export async function sendEncryptedRpc(
     const contentDigest = createHash('sha256')
       .update(canonicalIntentJson({ v: 1, method, params }))
       .digest();
-    const signature = await Effect.runPromise(
-      signExecutionIntent({
-        kind: E2EE_INTENT_KIND.memberInput,
-        genesis: rig.genesis,
-        workspaceId: rig.workspaceId,
-        targetMachineId: machineId,
-        scope,
-        messageId: reqIdHex,
-        contentDigest,
-        ledgerPosition: rig.records.length - 1,
-        ledgerHead: headHash,
-        signer: rig.owner.ledgerSigner,
-      })
-    );
-    const e2eeIntent = encodeE2eeIntentRecord({
-      kind: E2EE_INTENT_KIND.memberInput,
-      signerDeviceId: rig.owner.deviceId,
-      ledgerPosition: rig.records.length - 1,
-      ledgerHead: headHash.toBytes(),
-      signature,
+    const e2eeIntent = await signMemberInput(rig, {
+      machineId,
+      scope,
+      messageId: reqIdHex,
+      contentDigest,
     });
     wireParams = { ...params, e2eeIntent };
   }
@@ -1032,13 +1065,39 @@ export async function runLoroTurnAndWaitReply(input: {
   turnId: string;
   inputBlocks?: Array<Record<string, unknown>>;
   timeoutMs?: number;
+  e2eeIntent?: string;
+  rig?: any;
+  machineId?: string;
 }): Promise<{ replyEntry: any; fullHistory: any[] }> {
+  const inputConfig = {
+    prompt: input.prompt,
+    cliType: 'custom',
+    agentType: 'scripted-acp',
+    modelId: 'v2-pro',
+    modeId: 'agent',
+    ...(input.inputBlocks ? { inputBlocks: input.inputBlocks } : {}),
+  };
+  const e2eeIntent =
+    input.e2eeIntent ??
+    (input.rig && input.machineId
+      ? await signUserTurn(input.rig, {
+          machineId: input.machineId,
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          inputConfig,
+        })
+      : undefined);
+  assert.ok(
+    e2eeIntent,
+    `runLoroTurnAndWaitReply requires e2eeIntent or (rig + machineId) for encrypted turn ${input.turnId}`
+  );
   const doc = new LoroDoc();
   appendSessionUserTurn(doc, input.sessionId, input.turnId, input.prompt, {
     userId: input.userId,
     agentType: 'scripted-acp',
     modelId: 'v2-pro',
     modeId: 'agent',
+    e2eeIntent,
     ...(input.inputBlocks ? { inputBlocks: input.inputBlocks } : {}),
   });
   input.dp.sendUpdate(input.workspaceId, input.peerId, input.sessionRoom, {

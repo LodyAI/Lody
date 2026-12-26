@@ -11,14 +11,15 @@ import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   SorbetPluginScanResultSchema,
   SorbetPluginsConfigSchema,
+  type SorbetConfigurableProvider,
   type SorbetConfigurePluginEntryInput,
   type SorbetCustomProviderEdit,
   type SorbetCustomProviderInput,
   type SorbetHostSettingsUpdate,
+  type SorbetLocalGatewayProbeResult,
   type SorbetPluginScanOptions,
   type SorbetPluginsConfig,
 } from '@lody/shared/local-machine-rpc';
-
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 
 export type { SorbetHostSettings, SorbetHostSettingsUpdate };
@@ -41,7 +42,6 @@ function clearablePatch(
 export interface HostSettingsReplyOptions {
   includeHarnessFeedback?: boolean;
   includeLocale?: boolean;
-  includeTools?: boolean;
 }
 
 // Legacy clients strictly validate settings replies and reject new keys.
@@ -55,7 +55,6 @@ function settingsReply(
     defaultChildModel,
     harnessFeedback,
     locale,
-    tools,
   }: SorbetHostSettings,
   options: HostSettingsReplyOptions
 ) {
@@ -70,7 +69,6 @@ function settingsReply(
       ? { harnessFeedback: harnessFeedback ?? { enabled: false } }
       : {}),
     ...(options.includeLocale && locale !== undefined ? { locale } : {}),
-    ...(options.includeTools && tools !== undefined ? { tools } : {}),
   };
 }
 
@@ -259,6 +257,9 @@ export function createSorbetCredentialsHandler(
           name: provider.name,
           protocol: provider.protocol,
           baseUrl: provider.baseUrl,
+          ...(provider.authMode !== undefined ? { authMode: provider.authMode } : {}),
+          ...(provider.kind !== undefined ? { kind: provider.kind } : {}),
+          ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
           models: provider.models.map((model) => ({
             id: model.id,
             ...(model.name?.trim() ? { name: model.name } : {}),
@@ -298,6 +299,9 @@ export function createSorbetCredentialsHandler(
         return await updateLocalSorbetProvider(
           {
             providerId,
+            ...(stored.authMode !== undefined ? { authMode: stored.authMode } : {}),
+            ...(stored.kind !== undefined ? { kind: stored.kind } : {}),
+            ...(stored.presetId !== undefined ? { presetId: stored.presetId } : {}),
             ...edit,
             models: stored.models,
             ...(stored.catalogRefs ? { catalogRefs: stored.catalogRefs } : {}),
@@ -346,23 +350,94 @@ export function createSorbetCredentialsHandler(
         await control.close();
       }
     },
+    async listProviderEndpoints(
+      configId: AgentConfigId | undefined,
+      signal?: AbortSignal
+    ): Promise<SorbetConfigurableProvider[]> {
+      if (configId) await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        const list = await control.providers.listConfigurable({ signal });
+        return list.map((entry) => ({
+          providerId: entry.providerId,
+          supported: [...entry.supported],
+          required: entry.required,
+          current: entry.current ? { ...entry.current } : null,
+          ...(entry.defaultConfiguration !== undefined
+            ? { defaultConfiguration: { ...entry.defaultConfiguration } }
+            : {}),
+          ...(entry.overridden !== undefined ? { overridden: entry.overridden } : {}),
+        }));
+      } finally {
+        await control.close();
+      }
+    },
+    async setProviderEndpoint(
+      configId: AgentConfigId | undefined,
+      providerId: string,
+      apiType: string,
+      baseUrl: string,
+      signal?: AbortSignal
+    ) {
+      if (configId) await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        await control.providers.setEndpoint(providerId, { apiType, baseUrl }, { signal });
+      } finally {
+        await control.close();
+      }
+    },
+    async resetProviderEndpoint(
+      configId: AgentConfigId | undefined,
+      providerId: string,
+      signal?: AbortSignal
+    ) {
+      if (configId) await validate(configId);
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        await control.providers.resetEndpoint(providerId, { signal });
+      } finally {
+        await control.close();
+      }
+    },
+    async probeLocalProviders(signal?: AbortSignal): Promise<SorbetLocalGatewayProbeResult[]> {
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        return (await control.providers.probeLocal({ signal })).map((entry) => ({
+          presetId: entry.presetId,
+          name: entry.name,
+          category: entry.category,
+          defaultProtocol: entry.defaultProtocol,
+          defaultBaseUrl: entry.defaultBaseUrl,
+          protocolOptions: entry.protocolOptions.map((option) => ({
+            protocol: option.protocol,
+            baseUrl: option.baseUrl,
+          })),
+          defaultAuthMode: entry.defaultAuthMode,
+          status: entry.status,
+          ...(entry.discoveredModelCount !== undefined
+            ? { discoveredModelCount: entry.discoveredModelCount }
+            : {}),
+          ...(entry.sampleModels !== undefined ? { sampleModels: [...entry.sampleModels] } : {}),
+        }));
+      } finally {
+        await control.close();
+      }
+    },
     /**
      * Host settings live in the machine's Sorbet data directory, not on any
      * config, so they read and patch without the per-config credential check.
      */
     async getHostSettings(
-      options:
-        | boolean
-        | { includeHarnessFeedback: boolean; includeLocale?: boolean; includeTools?: boolean },
+      options: boolean | { includeHarnessFeedback: boolean; includeLocale?: boolean },
       signal?: AbortSignal
     ) {
       const normalized =
         typeof options === 'boolean'
-          ? { includeHarnessFeedback: options, includeLocale: false, includeTools: false }
+          ? { includeHarnessFeedback: options, includeLocale: false }
           : {
               includeHarnessFeedback: options.includeHarnessFeedback,
               includeLocale: options.includeLocale === true,
-              includeTools: options.includeTools === true,
             };
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
@@ -374,19 +449,16 @@ export function createSorbetCredentialsHandler(
     async updateHostSettings(
       patch: SorbetHostSettingsUpdate,
       signal?: AbortSignal,
-      options?: { includeLocale?: boolean; includeTools?: boolean }
+      options?: { includeLocale?: boolean }
     ) {
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
         return settingsReply(await control.hostSettings.update(clearablePatch(patch), { signal }), {
-          // v4+ clients already send includeLocale/includeTools and expect harnessFeedback
+          // v4+ clients already send includeLocale and expect harnessFeedback
           // on the updated snapshot; legacy v1 clients send none of these flags.
           includeHarnessFeedback:
-            patch.harnessFeedback !== undefined ||
-            options?.includeLocale === true ||
-            options?.includeTools === true,
+            patch.harnessFeedback !== undefined || options?.includeLocale === true,
           includeLocale: options?.includeLocale === true || patch.locale !== undefined,
-          includeTools: options?.includeTools === true || patch.tools !== undefined,
         });
       } finally {
         await control.close();
@@ -399,18 +471,20 @@ export function createSorbetCredentialsHandler(
     async scanPlugins(options?: SorbetPluginScanOptions, signal?: AbortSignal) {
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
-        const scanOptions: Parameters<typeof control.plugins.scan>[0] & { locale?: string } = {
-          ...(options?.workspace !== undefined ? { workspace: options.workspace } : {}),
-          ...(options?.skipPiPreflight !== undefined
-            ? { skipPiPreflight: options.skipPiPreflight }
-            : {}),
-          ...(options?.locale !== undefined ? { locale: options.locale } : {}),
-          signal,
-        };
         return SorbetPluginScanResultSchema.parse(
-          projectPluginScanResult(await control.plugins.scan(scanOptions), {
-            includeCompatibility: options?.includeCompatibility === true,
-          })
+          projectPluginScanResult(
+            await control.plugins.scan({
+              ...(options?.workspace !== undefined ? { workspace: options.workspace } : {}),
+              ...(options?.skipPiPreflight !== undefined
+                ? { skipPiPreflight: options.skipPiPreflight }
+                : {}),
+              ...(options?.locale !== undefined ? { locale: options.locale } : {}),
+              signal,
+            }),
+            {
+              includeCompatibility: options?.includeCompatibility === true,
+            }
+          )
         );
       } finally {
         await control.close();

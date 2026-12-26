@@ -213,16 +213,15 @@ describe('purpose-specific opaque realtime content', () => {
     );
   });
 
-  it('enforces existing plaintext and binding maxima before copying', async () => {
+  it('enforces the binding maximum before copying', async () => {
     const NativeBytes = Uint8Array;
-    const oversized = new NativeBytes(16 * 1024 * 1024 + 1);
     const binding = new NativeBytes(1025);
-    let copiedOversized = false;
+    let copiedBinding = false;
     vi.stubGlobal(
       'Uint8Array',
       new Proxy(NativeBytes, {
         construct(target, args) {
-          if (args[0] === oversized || args[0] === binding) copiedOversized = true;
+          if (args[0] === binding) copiedBinding = true;
           return Reflect.construct(target, args);
         },
       })
@@ -230,18 +229,11 @@ describe('purpose-specific opaque realtime content', () => {
     expect(
       code(
         await Effect.runPromise(
-          Effect.result(P.sealRpcRequestContent({ ...fixture(), plaintext: oversized }))
-        )
-      )
-    ).toBe('content-too-large');
-    expect(
-      code(
-        await Effect.runPromise(
           Effect.result(P.sealRpcRequestContent({ ...fixture(), additionalData: binding }))
         )
       )
     ).toBe('invalid-content-additional-data');
-    expect(copiedOversized).toBe(false);
+    expect(copiedBinding).toBe(false);
   });
 
   it('releases derived leaves and plaintext scratch on signing success and failure, retaining borrowed epoch', async () => {

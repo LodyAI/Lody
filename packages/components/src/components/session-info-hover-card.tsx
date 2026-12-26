@@ -113,6 +113,13 @@ const styles = stylex.create({
     fontVariantNumeric: 'tabular-nums',
     color: colors.tertiaryLabel,
   },
+  /** Belongs to the title: closer to it than the card's own rhythm. */
+  note: {
+    marginBlockStart: `calc(-1 * ${space[2]})`,
+    fontSize: text.footnoteSize,
+    lineHeight: '18px',
+    color: colors.secondaryLabel,
+  },
   /**
    * The facts, one kind per row, each behind a 14px mark in one column so a
    * glance finds a kind by its mark and the values start on one edge.
@@ -364,6 +371,8 @@ export type SessionInfoCardProps = {
   author?: { name?: string | null; image?: string | null } | null;
   /** Optional session title shown as the card header. */
   title?: string;
+  /** One quiet line under the title, for what the row itself cannot say. */
+  note?: string;
   isWorktree?: boolean;
   latestMessageAt: RelativeTimeValue;
   now: Date;
@@ -412,6 +421,7 @@ export function SessionInfoCard({
   kind,
   author,
   title,
+  note,
   isWorktree,
   latestMessageAt,
   now,
@@ -608,6 +618,7 @@ export function SessionInfoCard({
         ) : null}
         <span {...stylex.props(styles.time)}>{relative}</span>
       </div>
+      {note ? <div {...stylex.props(styles.note)}>{note}</div> : null}
 
       {rows.length > 0 ? (
         <div {...stylex.props(styles.facts)}>

@@ -1,4 +1,5 @@
 import type {
+  AllowedSessionImageMimeType,
   BotConnectionConfig,
   BotConnectionRuntimeStatus,
   ConnectorCapability,
@@ -8,15 +9,15 @@ import type {
   ConnectorPluginStatus,
   ConnectorTriggerConfig,
   ExternalConversationMessage,
+  ExternalMessageAttachmentRef,
   ExternalQuotedMessage,
   NormalizedTriggerEvent,
-  SESSION_IMAGE_ALLOWED_MIME_TYPES,
   SessionFilePayload,
   SessionId,
   SessionImagePayload,
 } from '@lody/shared';
 
-export type AllowedSessionImageMimeType = (typeof SESSION_IMAGE_ALLOWED_MIME_TYPES)[number];
+export type { AllowedSessionImageMimeType };
 
 export type ConnectorMediaErrorCode =
   | 'permission_denied'
@@ -35,31 +36,66 @@ export class ConnectorMediaError extends Error {
   }
 }
 
-export interface ConnectorDownloadedImage {
-  readonly bytes: Buffer;
-  readonly mimeType: AllowedSessionImageMimeType;
-  readonly fileName: string;
-  readonly width?: number;
-  readonly height?: number;
+/**
+ * True for media errors that cannot succeed by falling back from anchored reply to direct chat send.
+ */
+export function isNonFallbackableMediaError(error: unknown): error is ConnectorMediaError {
+  return (
+    error instanceof ConnectorMediaError &&
+    (error.code === 'permission_denied' || error.code === 'too_large')
+  );
 }
 
-export type BotOutboundImageRef =
+/** Canonical persisted attachment reference shared across dispatch, delivery, and media store. */
+export type ChannelAttachment =
   | { readonly kind: 'image'; readonly payload: SessionImagePayload }
   | { readonly kind: 'file'; readonly payload: SessionFilePayload };
 
-export interface BotChannelImageStore {
-  storeInboundImage(args: {
-    readonly sessionId: SessionId;
-    readonly bytes: Buffer;
-    readonly mimeType: AllowedSessionImageMimeType;
-    readonly fileName: string;
-    readonly width?: number;
-    readonly height?: number;
-  }): Promise<SessionImagePayload>;
+/** Discriminated payload downloaded from an external IM provider before host persistence. */
+export type ConnectorDownloadedMedia =
+  | {
+      readonly kind: 'image';
+      readonly bytes: Buffer;
+      readonly mimeType: AllowedSessionImageMimeType;
+      readonly fileName: string;
+      readonly width?: number;
+      readonly height?: number;
+    }
+  | {
+      readonly kind: 'file';
+      readonly bytes: Buffer;
+      readonly mimeType: string;
+      readonly fileName: string;
+    };
 
-  readOutboundImage(args: {
+export type ChannelInboundMediaInput =
+  | {
+      readonly kind: 'image';
+      readonly sessionId: SessionId;
+      readonly bytes: Buffer;
+      readonly mimeType: AllowedSessionImageMimeType;
+      readonly fileName: string;
+      readonly width?: number;
+      readonly height?: number;
+    }
+  | {
+      readonly kind: 'file';
+      readonly sessionId: SessionId;
+      readonly bytes: Buffer;
+      readonly mimeType: string;
+      readonly fileName: string;
+    };
+
+/**
+ * Total host-side media store for bidirectional IM channels.
+ * Keeps plaintext local-blob + backfill vs E2EE encrypted-attachment invariants in one place.
+ */
+export interface BotChannelMediaStore {
+  storeInbound(input: ChannelInboundMediaInput): Promise<ChannelAttachment>;
+  readOutbound(args: {
     readonly sessionId: SessionId;
-    readonly image: BotOutboundImageRef;
+    readonly attachment: ChannelAttachment;
+    readonly maxBytes?: number;
   }): Promise<{
     readonly bytes: Buffer;
     readonly mimeType: string;
@@ -171,10 +207,26 @@ export interface ConnectorOutboundRichCard {
 }
 
 /**
+ * Discriminated outbound delivery destination. Makes unanchored `replyInThread`
+ * or missing reply message IDs unrepresentable at the type level.
+ */
+export type ConnectorDeliveryTarget =
+  | { readonly kind: 'chat'; readonly chatId: string }
+  | {
+      readonly kind: 'reply';
+      readonly messageId: string;
+      readonly replyInThread?: boolean;
+      /** Direct chat destination used if the provider rejects an anchored reply (e.g. deleted parent). */
+      readonly fallbackChatId?: string;
+    };
+
+/**
  * Reusable outbound reply transport exposed by bidirectional IM Connector Connections
  * (Feishu, Slack, Telegram, Discord, etc.).
  */
 export interface ConnectorMessenger {
+  /** Maximum single outbound attachment size supported by this provider (e.g. Feishu 30 MB). */
+  readonly maxOutboundMediaBytes?: number;
   sendMessage(args: {
     chatId: string;
     text: string;
@@ -194,28 +246,18 @@ export interface ConnectorMessenger {
   listChats?(): Promise<ReadonlyArray<{ readonly chatId: string; readonly title?: string }>>;
   /** Optional best-effort lookup for a referenced/quoted message by provider message ID. */
   getMessage?(messageId: string): Promise<ExternalQuotedMessage | undefined>;
-  /** Optional download for an inbound message image resource (e.g. Feishu message resource API). */
-  downloadMessageImage?(args: {
-    messageId: string;
-    imageKey: string;
-    maxBytes?: number;
-  }): Promise<ConnectorDownloadedImage>;
-  /** Optional outbound image send directly into a chat/group. */
-  sendImage?(args: {
-    chatId: string;
-    bytes: Buffer;
-    mimeType: string;
-    fileName: string;
-    idempotencyKey?: string;
-  }): Promise<{ messageId?: string }>;
-  /** Optional outbound image reply anchored to an originating message/thread. */
-  replyImage?(args: {
-    messageId: string;
-    bytes: Buffer;
-    mimeType: string;
-    fileName: string;
-    replyInThread?: boolean;
-    idempotencyKey?: string;
+  /** Optional download for an inbound message image, video, audio, or file resource. */
+  downloadMedia?(args: {
+    readonly ref: ExternalMessageAttachmentRef;
+    readonly maxBytes?: number;
+  }): Promise<ConnectorDownloadedMedia>;
+  /** Optional outbound media (image, video, audio, or document) delivery to a chat or reply target. */
+  sendMedia?(args: {
+    readonly target: ConnectorDeliveryTarget;
+    readonly bytes: Buffer;
+    readonly mimeType: string;
+    readonly fileName: string;
+    readonly idempotencyKey?: string;
   }): Promise<{ messageId?: string }>;
   /** Optional best-effort emoji reaction on an inbound message (e.g. Feishu `OnIt`). */
   addReaction?(args: { messageId: string; emoji: string }): Promise<{ reactionId?: string }>;

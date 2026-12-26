@@ -155,11 +155,7 @@ pub(crate) async fn record_config_warning_notice(
     let is_roost = sink.is_roost;
     let msg_for_dedupe = message.clone();
     let already_exists = tokio::task::spawn_blocking(move || {
-        let entries = if is_roost {
-            dp.roost_read_raw_entries(&ws, &sid)
-        } else {
-            dp.read_loro_session_history_entries(&ws, &sid)
-        };
+        let entries = dp.read_history_entries(&ws, &sid, is_roost);
         entries.ok().is_some_and(|list| {
             list.iter().any(|entry| {
                 entry

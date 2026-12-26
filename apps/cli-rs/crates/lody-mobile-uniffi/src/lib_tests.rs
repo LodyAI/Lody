@@ -1,7 +1,6 @@
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use lody_client::ClientReply;
     use lody_ports::VirtualClock;
     use std::sync::Mutex as StdMutex;
 
@@ -29,6 +28,35 @@ mod tests {
         assert_eq!(
             map_runtime_call_error("sendTurn", stale()),
             MobileClientError::conflict("stale")
+        );
+        let delete_denied = PortError::new(PortErrorKind::Forbidden, "session_delete_denied");
+        let delete_offline = PortError::retryable("session_delete_verify_unavailable", Some(1000));
+        for method in ["deleteSession", "delete"] {
+            assert_eq!(
+                map_runtime_call_error(method, delete_denied.clone()),
+                MobileClientError::new("session_delete_denied", "session_delete_denied")
+            );
+            assert_eq!(
+                map_runtime_call_error(method, delete_offline.clone()),
+                MobileClientError::new(
+                    "session_delete_verify_unavailable",
+                    "session_delete_verify_unavailable"
+                )
+            );
+        }
+        assert_eq!(
+            map_runtime_call_error(
+                "deleteSession",
+                PortError::new(PortErrorKind::NotFound, "session_not_found: s1"),
+            ),
+            MobileClientError::not_found("session_not_found: s1")
+        );
+        assert_eq!(
+            map_runtime_call_error(
+                "deleteSession",
+                PortError::new(PortErrorKind::Conflict, "session_busy"),
+            ),
+            MobileClientError::conflict("session_busy")
         );
     }
 
@@ -142,15 +170,6 @@ mod tests {
         }
     }
 
-    fn test_config() -> MobileClientConfig {
-        MobileClientConfig {
-            server_id: String::new(),
-            base_data_dir: "/var/mobile/lody".to_string(),
-            initial_workspace_id: Some("ws-mobile-1".to_string()),
-            read_only_offline: false,
-        }
-    }
-
     fn unique_temp_dir(label: &str) -> PathBuf {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -183,94 +202,23 @@ mod tests {
     }
 
     #[test]
-    fn missing_client_port_never_emits_ready_and_fails_closed_with_unavailable() {
-        let client = create_mobile_lody_client(test_config()).expect("create bare mobile client");
-        assert_eq!(client.server_id(), OFFICIAL_CLOUD_SERVER_ID);
-        assert_eq!(client.official_cloud_server_id(), OFFICIAL_CLOUD_SERVER_ID);
-        assert_eq!(client.status(), MobileClientStatus::Stopped);
-
-        // Pre-start command still rejects with conflict.
-        let pre_start_err = client
-        .execute_json(r#"{"schemaVersion":1,"command":{"domain":"auth","action":"current_token_status","payload":{}}}"#.to_string())
-        .expect_err("execute_json before start must fail");
-        assert!(matches!(
-            pre_start_err,
-            MobileClientError::Failed { ref code, .. } if code == "conflict"
-        ));
-
-        let events = Arc::new(MockEventListener::default());
-        struct ArcMockListener(Arc<MockEventListener>);
-        impl MobileEventListener for ArcMockListener {
-            fn on_client_event(&self, event: MobileClientEvent) {
-                self.0.on_client_event(event);
-            }
-        }
-
-        client
-            .start(
-                Box::new(MockAuthBridge {
-                    token: Some("tok-1".to_string()),
-                }),
-                Some(Box::new(MockKekBridge {
-                    deleted: StdMutex::new(Vec::new()),
-                })),
-                Some(Box::new(MockPasskeyBridge::default())),
-                Box::new(ArcMockListener(Arc::clone(&events))),
-            )
-            .expect("start without port enters Degraded");
-
-        // Never emits Ready without client_port or production storage!
-        assert!(matches!(
-            client.status(),
-            MobileClientStatus::Degraded { .. }
-        ));
-        assert!(!client.is_active());
-        assert!(
-            !events
-                .events
-                .lock()
-                .expect("events")
-                .iter()
-                .any(|e| matches!(
-                    e.kind,
-                    MobileClientEventKind::Status {
-                        status: MobileClientStatus::Ready { .. }
-                    }
-                ))
-        );
-
-        // Commands, pin, suspend, and trim_memory all fail closed with Unavailable.
-        for err in [
-        client
-            .verify_plaintext_workspace("ws-mobile-1".to_string())
-            .expect_err("pin without port must fail"),
-        client
-            .execute_json(r#"{"schemaVersion":1,"command":{"domain":"auth","action":"current_token_status","payload":{}}}"#.to_string())
-            .expect_err("execute_json without port must fail"),
-        client
-            .suspend(100)
-            .expect_err("suspend without repo_engine must fail"),
-        client
-            .trim_memory(0, 0)
-            .expect_err("trim_memory without repo_engine must fail"),
-    ] {
-        assert!(
-            matches!(err, MobileClientError::Failed { ref code, .. } if code == "upstream_unavailable"),
-            "expected upstream_unavailable, got {err:?}"
-        );
-    }
-
-        client.stop().expect("stop succeeds");
-        assert_eq!(client.status(), MobileClientStatus::Stopped);
-    }
-
-    #[test]
     fn production_factory_wires_real_repo_engine_sqlite_store_and_lifecycle() {
         let dir = unique_temp_dir("prod-lifecycle");
         let client =
             open_mobile_lody_client_production(production_test_config(&dir, Some("ws-prod-1")))
                 .expect("open production mobile client");
         assert_eq!(client.status(), MobileClientStatus::Stopped);
+
+        let pre_start_err = client
+            .execute_json(
+                r#"{"schemaVersion":1,"command":{"domain":"auth","action":"current_token_status","payload":{}}}"#
+                    .to_string(),
+            )
+            .expect_err("execute_json before start must fail");
+        assert!(matches!(
+            pre_start_err,
+            MobileClientError::Failed { ref code, .. } if code == "conflict"
+        ));
 
         let events = Arc::new(MockEventListener::default());
         struct ArcListener(Arc<MockEventListener>);
@@ -372,10 +320,7 @@ mod tests {
         assert_eq!(today.date, "2026-12-11");
 
         // Real RepoEngine suspend -> suspended -> resume -> trim_memory!
-        let repo_engine = client
-            .attached_repo_engine()
-            .expect("lock")
-            .expect("repo engine");
+        let repo_engine = &client.repo_engine;
         client.suspend(250).expect("suspend forwards to RepoEngine");
         assert_eq!(client.status(), MobileClientStatus::Suspended);
         assert_eq!(
@@ -407,7 +352,9 @@ mod tests {
             .expect("trim_memory forwards to RepoEngine");
         assert!(trimmed.evicted_rooms <= 4);
 
+        let runtime = client.require_client_runtime().expect("started runtime");
         client.stop().expect("stop succeeds");
+        assert!(!runtime.is_started(), "stop also stops the runtime");
         assert_eq!(client.status(), MobileClientStatus::Stopped);
         let _rm = std::fs::remove_dir_all(&dir);
     }
@@ -535,7 +482,9 @@ mod tests {
 
     #[test]
     fn kek_custody_bridge_roundtrips_raw_bytes_across_trait() {
-        let client = create_mobile_lody_client(test_config()).expect("create mobile client");
+        let dir = unique_temp_dir("kek-custody");
+        let client = open_mobile_lody_client_production(production_test_config(&dir, None))
+            .expect("open production mobile client");
         client
             .start(
                 Box::new(MockAuthBridge { token: None }),
@@ -559,377 +508,8 @@ mod tests {
         assert_eq!(unwrapped, vec![1, 2, 3, 4]);
         kek.delete_kek("lody-cloud".to_string(), "k1".to_string())
             .expect("delete kek");
-    }
-
-    struct MockDocBridge {
-        applied: StdMutex<Vec<(String, Vec<u8>)>>,
-        closed: StdMutex<Vec<String>>,
-        update_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
-    }
-
-    #[async_trait::async_trait]
-    impl lody_client::ExternalDocBridgePort for MockDocBridge {
-        async fn open_doc(&self, _doc_id: &str) -> lody_ports::PortResult<Vec<u8>> {
-            Ok(vec![0xDE, 0xAD, 0xBE, 0xEF])
-        }
-
-        async fn apply_local_update(
-            &self,
-            doc_id: &str,
-            update: Vec<u8>,
-        ) -> lody_ports::PortResult<()> {
-            self.applied
-                .lock()
-                .expect("applied lock")
-                .push((doc_id.to_string(), update));
-            Ok(())
-        }
-
-        async fn subscribe_updates(
-            &self,
-            _doc_id: &str,
-        ) -> lody_ports::PortResult<tokio::sync::broadcast::Receiver<Vec<u8>>> {
-            Ok(self.update_tx.subscribe())
-        }
-
-        async fn close_doc(&self, doc_id: &str) -> lody_ports::PortResult<()> {
-            self.closed
-                .lock()
-                .expect("closed lock")
-                .push(doc_id.to_string());
-            Ok(())
-        }
-    }
-
-    struct MockClientPort {
-        doc_bridge: MockDocBridge,
-        e2ee: lody_client::PlaintextStubE2eeEngine,
-        event_tx: tokio::sync::broadcast::Sender<lody_client::ClientEvent>,
-        stopped: StdMutex<bool>,
-    }
-
-    #[async_trait::async_trait]
-    impl LodyClientPort for MockClientPort {
-        async fn start(
-            &self,
-            _config: lody_client::ClientStartConfig,
-        ) -> lody_ports::PortResult<()> {
-            Ok(())
-        }
-
-        async fn set_active(
-            &self,
-            _workspace_id: Option<WorkspaceId>,
-        ) -> lody_ports::PortResult<()> {
-            Ok(())
-        }
-
-        async fn stop(&self) -> lody_ports::PortResult<()> {
-            *self.stopped.lock().expect("stopped lock") = true;
-            Ok(())
-        }
-
-        async fn execute(&self, _command: ClientCommand) -> lody_ports::PortResult<ClientReply> {
-            Ok(ClientReply::Json {
-                schema_version: 1,
-                data: json!({ "handledByPort": true }),
-            })
-        }
-
-        async fn subscribe_events(
-            &self,
-        ) -> lody_ports::PortResult<tokio::sync::broadcast::Receiver<lody_client::ClientEvent>>
-        {
-            Ok(self.event_tx.subscribe())
-        }
-
-        fn doc_bridge(&self) -> &dyn lody_client::ExternalDocBridgePort {
-            &self.doc_bridge
-        }
-
-        fn e2ee_engine(&self) -> Option<&dyn ClientE2eeEngine> {
-            Some(&self.e2ee)
-        }
-    }
-
-    #[test]
-    fn attached_lody_client_port_delegates_json_commands() {
-        let (event_tx, _) = tokio::sync::broadcast::channel(16);
-        let (update_tx, _) = tokio::sync::broadcast::channel(16);
-        let port = Arc::new(MockClientPort {
-            doc_bridge: MockDocBridge {
-                applied: StdMutex::new(Vec::new()),
-                closed: StdMutex::new(Vec::new()),
-                update_tx,
-            },
-            e2ee: lody_client::PlaintextStubE2eeEngine::new(),
-            event_tx,
-            stopped: StdMutex::new(false),
-        });
-
-        let client = create_mobile_lody_client(test_config()).expect("create mobile client");
-        client
-            .attach_client_port(Arc::clone(&port) as Arc<dyn LodyClientPort>)
-            .expect("attach client port");
-        client
-            .start(
-                Box::new(MockAuthBridge { token: None }),
-                None,
-                None,
-                Box::new(MockEventListener::default()),
-            )
-            .expect("start succeeds");
-
-        let reply = client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"session","action":"list","workspace_id":"ws-1","payload":{}}}"#
-                .to_string(),
-        )
-        .expect("delegated execute_json succeeds");
-        assert!(reply.contains(r#""handledByPort":true"#));
-
-        client
-            .verify_plaintext_workspace("ws-1".to_string())
-            .expect("pin plaintext");
-
-        client.stop().expect("stop succeeds");
-        assert!(*port.stopped.lock().expect("stopped lock"));
-    }
-
-    struct SmokeAuthAccess;
-
-    #[async_trait::async_trait]
-    impl lody_core::AuthAndAccessPort for SmokeAuthAccess {
-        async fn verify_machine_access(
-            &self,
-            _check: &lody_ports::MachineAccessCheck,
-        ) -> lody_ports::PortResult<lody_ports::MachineAccessDecision> {
-            Ok(lody_ports::MachineAccessDecision::Allowed)
-        }
-
-        async fn register_machine(
-            &self,
-            _workspace_id: &WorkspaceId,
-            _machine_id: &lody_ports::MachineId,
-        ) -> lody_ports::PortResult<()> {
-            Ok(())
-        }
-
-        async fn current_user_id(&self) -> lody_ports::PortResult<Option<lody_ports::UserId>> {
-            Ok(Some(lody_ports::UserId("mobile-u1".to_string())))
-        }
-    }
-
-    struct SmokeStreamsTokens;
-
-    #[async_trait::async_trait]
-    impl lody_core::StreamsTokenPort for SmokeStreamsTokens {
-        async fn mint_streams_sync_token(
-            &self,
-            _workspace_id: &WorkspaceId,
-        ) -> lody_ports::PortResult<lody_ports::StreamsSyncToken> {
-            Ok(lody_ports::StreamsSyncToken {
-                token: "tok".to_string(),
-                sync_url: "https://streams.invalid".to_string(),
-                expires_at_epoch_ms: 1_760_000_060_000,
-            })
-        }
-    }
-
-    struct SmokeBackend {
-        profile: lody_core::ServerProfile,
-        auth: SmokeAuthAccess,
-        streams: SmokeStreamsTokens,
-    }
-
-    impl lody_core::LodyControlBackend for SmokeBackend {
-        fn profile(&self) -> &lody_core::ServerProfile {
-            &self.profile
-        }
-
-        fn auth_and_access(&self) -> &dyn lody_core::AuthAndAccessPort {
-            &self.auth
-        }
-
-        fn streams_tokens(&self) -> &dyn lody_core::StreamsTokenPort {
-            &self.streams
-        }
-    }
-
-    #[test]
-    fn attach_client_port_wires_real_lody_client_runtime_smoke() {
-        use lody_client::{ClientStartConfig, LodyClientRuntime};
-        use lody_core::{
-            BackendCapabilities, BackendNetworkPolicy, ServerProfile, WellKnownDiscoveryDoc,
-        };
-        use loro_repo_client::loro_repo_types::{
-            ClientEnvelope, ClientRequest, RpcResult, ServerMessage, TxId, decode_json_body,
-            encode_length_prefixed,
-        };
-        use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("tokio rt");
-
-        let (repo_client, server_task) = rt.block_on(async {
-            let (client_io, server_io) = duplex(64 * 1024);
-            let task = tokio::spawn(async move {
-                let (mut reader, mut writer) = tokio::io::split(server_io);
-                let mut len_buf = [0u8; 4];
-                let mut tx = 1u64;
-                while reader.read_exact(&mut len_buf).await.is_ok() {
-                    let len = u32::from_be_bytes(len_buf) as usize;
-                    let mut body = vec![0u8; len];
-                    if reader.read_exact(&mut body).await.is_err() {
-                        break;
-                    }
-                    let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
-                        continue;
-                    };
-                    tx += 1;
-                    let data = match env.request {
-                        ClientRequest::LoroExportRaw { .. } => RpcResult::RawBytes {
-                            tx_id: TxId(tx),
-                            room_tx_id: TxId(1),
-                            // Base64 encoding of [0x00, 0xFF, 0x42].
-                            bytes_b64: "AP9C".to_string(),
-                        },
-                        ClientRequest::FlockSubscribeChanges { .. }
-                        | ClientRequest::DocSubscribeUpdates { .. } => RpcResult::Subscribed {
-                            sub_id: tx,
-                            tx_id: TxId(tx),
-                            room_tx_id: TxId(0),
-                            snapshot: loro_repo_client::loro_repo_types::WireValue::default(),
-                        },
-                        ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
-                            tx_id: TxId(tx),
-                            room_tx_id: TxId(0),
-                            entries: Vec::new(),
-                        },
-                        ClientRequest::FlockScanPage { .. } => RpcResult::FlockPage {
-                            tx_id: TxId(tx),
-                            room_tx_id: TxId(0),
-                            page: loro_repo_client::loro_repo_types::FlockReadPage {
-                                entries: Vec::new(),
-                                cursor: None,
-                                eof: true,
-                                examined_rows: 0,
-                                examined_bytes: 0,
-                            },
-                        },
-                        _ => RpcResult::Ack {
-                            tx_id: TxId(tx),
-                            room_tx_id: TxId(1),
-                            receiving_held: false,
-                        },
-                    };
-                    let msg = ServerMessage::Ok {
-                        req_id: env.req_id,
-                        data,
-                    };
-                    if let Ok(frame) = encode_length_prefixed(&msg)
-                        && (writer.write_all(&frame).await.is_err()
-                            || writer.flush().await.is_err())
-                    {
-                        break;
-                    }
-                }
-            });
-            let client = RepoClient::new(
-                Box::new(FramedStreamTransport::new(client_io)),
-                ClientOptions::default(),
-            );
-            (client, task)
-        });
-
-        let profile = ServerProfile {
-            server_id: ServerId::official_cloud(),
-            server_origin: "https://api.lody.ai".to_string(),
-            discovery: WellKnownDiscoveryDoc {
-                schema_version: 1,
-                instance_id: "inst-mobile-smoke".to_string(),
-                control_api_url: "https://api.lody.ai/api".to_string(),
-                auth_issuer_url: "https://api.lody.ai".to_string(),
-                site_origin: None,
-                auth_methods: Vec::new(),
-                streams_sync_url: None,
-                blob_service_url: None,
-                artifact_mirror_url: None,
-                preview_tunnel_url: None,
-                iroh_relays: None,
-                capabilities: BackendCapabilities::local_only(),
-            },
-            network: BackendNetworkPolicy::default(),
-        };
-
-        let mobile_client = create_mobile_lody_client(test_config()).expect("create mobile client");
-        mobile_client
-            .start(
-                Box::new(MockAuthBridge {
-                    token: Some("mobile-token".to_string()),
-                }),
-                None,
-                None,
-                Box::new(MockEventListener::default()),
-            )
-            .expect("mobile start");
-
-        let host_bridge = mobile_client
-            .host_bridge_adapter()
-            .expect("lock")
-            .expect("host bridge");
-        let runtime = Arc::new(LodyClientRuntime::with_plaintext_stub(
-            repo_client,
-            Arc::new(SmokeBackend {
-                profile: profile.clone(),
-                auth: SmokeAuthAccess,
-                streams: SmokeStreamsTokens,
-            }),
-            host_bridge,
-            Arc::new(VirtualClock::default()),
-        ));
-
-        rt.block_on(runtime.start(ClientStartConfig {
-            server_profile: profile,
-            base_data_dir: PathBuf::from("/tmp/lody-mobile-smoke"),
-            initial_workspace_id: None,
-            read_only_offline: true,
-        }))
-        .expect("runtime start");
-
-        mobile_client
-            .attach_client_port(Arc::clone(&runtime) as Arc<dyn LodyClientPort>)
-            .expect("attach LodyClientRuntime");
-
-        mobile_client
-            .verify_plaintext_workspace("ws-smoke".to_string())
-            .expect("pin mobile stub");
-        let _pin_reply = mobile_client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"workspace","action":"pin_security_mode","workspace_id":"ws-smoke","payload":{"mode":"plaintext"}}}"#
-                .to_string(),
-        )
-        .expect("pin runtime");
-        let _active_reply = mobile_client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"workspace","action":"set_active","workspace_id":"ws-smoke","payload":{}}}"#
-                .to_string(),
-        )
-        .expect("set active");
-        let reply = mobile_client
-        .execute_json(
-            r#"{"schemaVersion":1,"command":{"domain":"workspace","action":"list_sessions","workspace_id":"ws-smoke","payload":{}}}"#
-                .to_string(),
-        )
-        .expect("list sessions");
-        assert!(reply.contains("ws-smoke"));
-
-        mobile_client.stop().expect("stop mobile client");
-        server_task.abort();
+        client.stop().expect("stop");
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -978,10 +558,10 @@ mod tests {
         );
 
         // Emit directly through attached LodyClientRuntime if downcastable or via ClientEventKind::Runtime forwarding.
-        let port = client.require_client_port().expect("attached port");
+        let runtime = client.require_client_runtime().expect("attached runtime");
         let mut rx = client
             .tokio_runtime
-            .block_on(port.subscribe_events())
+            .block_on(runtime.subscribe_events())
             .expect("subscribe");
         drop(rx.try_recv());
 
@@ -1015,12 +595,7 @@ mod tests {
         let client = open_mobile_lody_client_production(production_test_config(&dir, Some(ws)))
             .expect("open production client");
 
-        let profile = client
-            .production_plan
-            .as_ref()
-            .expect("production client has plan")
-            .profile
-            .clone();
+        let profile = client.production_plan.profile.clone();
         let scoped_dir = profile.scoped_data_dir(&dir);
         std::fs::create_dir_all(&scoped_dir).expect("create scoped dir");
         let pins_path = scoped_dir.join("workspace_mode_pins.json");
@@ -1054,8 +629,8 @@ mod tests {
         ));
         assert_eq!(client.status(), MobileClientStatus::Stopped);
         assert!(
-            client.require_client_port().is_err(),
-            "failed start must not leave half-initialized port attached"
+            client.require_client_runtime().is_err(),
+            "failed start must not leave half-initialized runtime attached"
         );
         {
             let guard = client.state.lock().expect("state lock");
@@ -1164,14 +739,8 @@ mod tests {
             )
             .expect("start production client");
 
-        let plan = client.production_plan.as_ref().expect("production plan");
-        let engine = client
-            .repo_engine
-            .read()
-            .expect("engine lock")
-            .as_ref()
-            .expect("repo engine")
-            .clone();
+        let plan = &client.production_plan;
+        let engine = Arc::clone(&client.repo_engine);
         let backend = client
             .mobile_backend
             .read()
@@ -1221,8 +790,6 @@ mod tests {
                 .expect("attach encrypted workspace");
         });
         *client.client_runtime.write().expect("rt lock") = Some(Arc::clone(&custom_rt));
-        *client.client_port.write().expect("port lock") =
-            Some(Arc::clone(&custom_rt) as Arc<dyn LodyClientPort>);
 
         // 1. Before ReceiveHalted, cached token is returned cleanly.
         assert_eq!(
@@ -1300,12 +867,7 @@ mod tests {
 
         // Pre-pin `ws` as Plaintext so `LodyClientRuntime::start` runs `attach_workspace` ->
         // `configure_workspace_remote` -> `MobileAuthBridge::current_auth_token`.
-        let profile = client
-            .production_plan
-            .as_ref()
-            .expect("production plan")
-            .profile
-            .clone();
+        let profile = client.production_plan.profile.clone();
         let scoped_dir = profile.scoped_data_dir(&dir);
         std::fs::create_dir_all(&scoped_dir).expect("create scoped dir");
         std::fs::write(
@@ -1442,5 +1004,204 @@ mod tests {
 
         client.stop().expect("final stop");
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn production_status_sequences_match_lifecycle_contract() {
+        struct ArcListener(Arc<MockEventListener>);
+        impl MobileEventListener for ArcListener {
+            fn on_client_event(&self, event: MobileClientEvent) {
+                self.0.on_client_event(event);
+            }
+        }
+
+        struct BlockingAuthBridge {
+            entered: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
+            release: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl MobileAuthBridge for BlockingAuthBridge {
+            fn current_auth_token(
+                &self,
+                _server_id: String,
+            ) -> Result<Option<String>, MobileClientError> {
+                if let Some(tx) = self.entered.lock().expect("entered lock").take() {
+                    tx.send(()).expect("signal entered auth callback");
+                }
+                if let Some(rx) = self.release.lock().expect("release lock").take() {
+                    rx.recv().expect("wait release auth callback");
+                }
+                Ok(None)
+            }
+        }
+
+        fn status_tags(listener: &MockEventListener) -> Vec<&'static str> {
+            listener
+                .events
+                .lock()
+                .expect("events")
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    MobileClientEventKind::Status { status } => Some(match status {
+                        MobileClientStatus::Stopped => "Stopped",
+                        MobileClientStatus::Starting => "Starting",
+                        MobileClientStatus::Ready { .. } => "Ready",
+                        MobileClientStatus::Suspended => "Suspended",
+                        MobileClientStatus::Degraded { .. } => "Degraded",
+                    }),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn open_pinned_client(label: &str, ws: &str) -> (PathBuf, Arc<MobileLodyClient>) {
+            let dir = unique_temp_dir(label);
+            let mut cfg = production_test_config(&dir, Some(ws));
+            cfg.read_only_offline = false;
+            cfg.streams_sync_url = Some("https://127.0.0.1:9".to_string());
+            let client = open_mobile_lody_client_production(cfg).expect("open production client");
+            let profile = &client.production_plan.profile;
+            let scoped_dir = profile.scoped_data_dir(&dir);
+            std::fs::create_dir_all(&scoped_dir).expect("create scoped dir");
+            std::fs::write(
+                scoped_dir.join("workspace_mode_pins.json"),
+                serde_json::to_vec_pretty(&json!({
+                    "v": 1,
+                    "server_id": profile.server_id.as_str(),
+                    "pins": { ws: serde_json::to_value(WorkspaceSecurityMode::Plaintext).expect("ser") }
+                }))
+                .expect("ser pins"),
+            )
+            .expect("write pins");
+            (dir, client)
+        }
+
+        // 1. Normal start => [Ready]
+        {
+            let (dir, client) = open_pinned_client("seq-normal", "ws-seq-1");
+            let events = Arc::new(MockEventListener::default());
+            client
+                .start(
+                    Box::new(MockAuthBridge { token: None }),
+                    None,
+                    None,
+                    Box::new(ArcListener(Arc::clone(&events))),
+                )
+                .expect("normal start");
+            assert_eq!(status_tags(&events), vec!["Ready"]);
+            client.stop().expect("stop");
+            assert_eq!(status_tags(&events), vec!["Ready", "Stopped"]);
+            drop(std::fs::remove_dir_all(&dir));
+        }
+
+        // 2. Suspend + resume during start => [Suspended, Degraded, Ready]
+        {
+            let (dir, client) = open_pinned_client("seq-suspend-resume-during", "ws-seq-2");
+            let events = Arc::new(MockEventListener::default());
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let c = Arc::clone(&client);
+            let ev = Arc::clone(&events);
+            let handle = std::thread::spawn(move || {
+                c.start(
+                    Box::new(BlockingAuthBridge {
+                        entered: StdMutex::new(Some(entered_tx)),
+                        release: StdMutex::new(Some(release_rx)),
+                    }),
+                    None,
+                    None,
+                    Box::new(ArcListener(ev)),
+                )
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("reach auth callback");
+            client.suspend(200).expect("suspend during start");
+            client.resume().expect("resume during start");
+            assert!(matches!(
+                client.status(),
+                MobileClientStatus::Degraded { .. }
+            ));
+            release_tx.send(()).expect("release auth callback");
+            handle.join().expect("join").expect("start finishes");
+            assert_eq!(status_tags(&events), vec!["Suspended", "Degraded", "Ready"]);
+            client.stop().expect("stop");
+            drop(std::fs::remove_dir_all(&dir));
+        }
+
+        // 3. Resume alone during start => [Degraded, Ready]
+        {
+            let (dir, client) = open_pinned_client("seq-resume-during", "ws-seq-3");
+            let events = Arc::new(MockEventListener::default());
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let c = Arc::clone(&client);
+            let ev = Arc::clone(&events);
+            let handle = std::thread::spawn(move || {
+                c.start(
+                    Box::new(BlockingAuthBridge {
+                        entered: StdMutex::new(Some(entered_tx)),
+                        release: StdMutex::new(Some(release_rx)),
+                    }),
+                    None,
+                    None,
+                    Box::new(ArcListener(ev)),
+                )
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("reach auth callback");
+            client.resume().expect("resume during start");
+            assert!(matches!(
+                client.status(),
+                MobileClientStatus::Degraded { .. }
+            ));
+            release_tx.send(()).expect("release auth callback");
+            handle.join().expect("join").expect("start finishes");
+            assert_eq!(status_tags(&events), vec!["Degraded", "Ready"]);
+            client.stop().expect("stop");
+            drop(std::fs::remove_dir_all(&dir));
+        }
+
+        // 4. Suspend during start: if start completes while suspended, Phase 3 preserves Suspended
+        //    and resume afterwards emits Ready ([Suspended, Ready]); if RepoEngine::Suspended aborts
+        //    start, rollback returns to Stopped with [Suspended] emitted.
+        {
+            let (dir, client) = open_pinned_client("seq-suspend-then-resume", "ws-seq-4");
+            let events = Arc::new(MockEventListener::default());
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let c = Arc::clone(&client);
+            let ev = Arc::clone(&events);
+            let handle = std::thread::spawn(move || {
+                c.start(
+                    Box::new(BlockingAuthBridge {
+                        entered: StdMutex::new(Some(entered_tx)),
+                        release: StdMutex::new(Some(release_rx)),
+                    }),
+                    None,
+                    None,
+                    Box::new(ArcListener(ev)),
+                )
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("reach auth callback");
+            client.suspend(200).expect("suspend during start");
+            release_tx.send(()).expect("release auth callback");
+            match handle.join().expect("join") {
+                Ok(()) => {
+                    assert_eq!(client.status(), MobileClientStatus::Suspended);
+                    assert_eq!(status_tags(&events), vec!["Suspended"]);
+                    client.resume().expect("resume after start");
+                    assert_eq!(status_tags(&events), vec!["Suspended", "Ready"]);
+                }
+                Err(_) => {
+                    assert_eq!(client.status(), MobileClientStatus::Stopped);
+                    assert_eq!(status_tags(&events), vec!["Suspended"]);
+                }
+            }
+            client.stop().expect("stop");
+            drop(std::fs::remove_dir_all(&dir));
+        }
     }
 }

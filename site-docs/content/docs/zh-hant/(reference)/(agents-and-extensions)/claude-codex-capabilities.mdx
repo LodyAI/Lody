@@ -5,7 +5,7 @@ description: 深入使用執行中 Steer 引導、AskUserQuestion 結構化提�
 
 # 進階工作階段能力
 
-Lody 會在工作階段初始化時自動偵測目前執行環境的能力宣告，並把對應的進階互動直接呈現在對話介面中。這些旗艦能力由 **Claude Code** 與 **Codex** 率先支援，同時也有多項已被 Kimi Code、DeepSeek Harness、Grok、Pi、Dimcode、MiniMax Code 等內建 Provider 實作；完整支援對照請見 [ACP 能力支援矩陣](/zh-hant/docs/acp-feature-support)。
+Lody 會在工作階段初始化時自動偵測目前執行環境的能力宣告，並把對應的進階互動直接呈現在對話介面中。這些能力由 **Claude Code** 與 **Codex** 率先支援，同時也有多項已被 Kimi Code、DeepSeek Harness、Grok、Pi、Dimcode、MiniMax Code 等內建 Provider 實作；完整支援對照請見 [ACP 能力支援矩陣](/zh-hant/docs/acp-feature-support)。
 
 <Callout type="idea" title="升級後看不到某項新能力？">
 開啟 **設定 → AI Providers** 對該設定點擊 **Refresh（重新整理）**，或在所屬機器終端機執行 `lody agent-config refresh-capabilities <idOrName>`。
@@ -18,7 +18,7 @@ Lody 會在工作階段初始化時自動偵測目前執行環境的能力宣告
 - **自動引導**：在 **設定 → 偏好設定 → 排隊訊息行為** 中選擇 **引導（Steer）**，Agent 忙碌時傳送的新訊息會自動嘗試引導目前輪次。
 - **按需引導**：預設使用 **Queue（排隊）** 時，可對佇列中的第一條訊息點擊 **Steer** 立即切入引導。
 - **確認前保持 Pending**：Lody 會將引導訊息標記為 **Pending**，直到 Provider 確認已吸收新指令後，才在同一輪中依新方向繼續串流輸出。
-- **不支援引導或參數變更時的保底機制**：可在 **設定 → 偏好設定** 中開啟 **不支援引導時強制中斷並傳送（Force interrupt and send when steering isn't supported）**，在不支援 Steer 的 Provider 上自動改為中斷後傳送。即便在支援 Steer 的 Provider 上，如果排隊訊息切換了模型、模式或執行參數，Lody 也會保留它為排隊狀態，方便你透過 **中斷並傳送** 讓新設定生效。
+- **不支援引導或參數變更時的保底機制**：可在 **設定 → 偏好設定** 中開啟 **不支援引導時強制中斷並傳送（Force interrupt and send when steering isn't supported）**，在不支援 Steer 的 Provider 上自動改為中斷後傳送。即便在支援 Steer 的 Provider 上，如果排隊訊息切換了模型、模式或執行參數，Lody 也會保留它為排隊狀態，方便你透過 **立即傳送** 讓新設定生效。
 - **保留背景任務**：在 Claude Code 中 Steer 主任務不會自動取消正在跑的背景任務，由 Claude Code 自行判斷是否繼續保留這些並行進度。
 
 ## AskUserQuestion 結構化提問

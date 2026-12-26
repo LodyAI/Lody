@@ -8,10 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use lody_mobile_projection::roost_history::{
-    ProjectedRoostEntry, RawRoostTurn, RoostProjectionOptions,
-    reconstruct_roost_entries_detailed_with_options, reconstruct_roost_entries_with_options,
-};
+use lody_mobile_projection::roost_history::{ProjectedRoostEntry, RoostProjectionOptions};
 use lody_mobile_projection::{FlockRow, RoostHistorySyncState, doc_fields_from_meta};
 use lody_ports::{
     MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
@@ -21,8 +18,6 @@ use loro_repo_client::{Namespace, ReadMode};
 #[cfg(test)]
 use parking_lot::Mutex;
 use serde_json::Value;
-#[cfg(test)]
-use sha2::{Digest, Sha256};
 
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::e2ee::{
@@ -34,17 +29,17 @@ use crate::port::WorkspaceRolePolicy;
 use crate::rooms::{machine_flock_id, session_doc, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
     McTurnIndex, McTurnKind, ensure_client_roost_index_caught_up, load_suppressed_turn_ids,
-    read_perm_turn_ids_for_assistants, read_state_turn_ids_for_primaries,
-    resolve_authoritative_primary_turn_ids, scan_all_turn_entries, scan_turn_entries,
+    scan_all_turn_entries, scan_turn_entries,
+};
+use crate::roost_turns::{
+    RoostPrimary, authoritative_primaries, authoritative_turn_id, read_entries,
 };
 use crate::rpc::roost_ops::{
     ROOST_RECOVERY_PULL_TIMEOUT_MS, pull_room_strict_bounded, pull_room_strict_bounded_raw,
 };
 use crate::rpc::{read_machine_rows, read_session_doc_root};
 use crate::runtime::LodyClientRuntime;
-use crate::session_sync_roost::{
-    RoostReadError, RoostVisiblePage, fetch_roost_turns_batch, read_visible_roost_page,
-};
+use crate::session_sync_roost::{RoostReadError, RoostVisiblePage, read_visible_roost_page};
 
 /// Minimum `protocolCapabilities.sessionHistory` version required for Roost session history.
 pub(crate) const SESSION_HISTORY_ROOST_MIN_PROTOCOL_VERSION: u64 = 5;
@@ -794,7 +789,7 @@ fn fields_satisfy_roost_requirements(
 /// Enforces exact precedence:
 /// `e2ee_upgrade_required` > `e2ee_device_revoked` > `e2ee_workspace_locked`
 /// > `workspace_read_only` > writer-only `SealingHeld` (`e2ee_workspace_locked`).
-pub async fn check_e2ee_write_pregate_for_policy(
+async fn check_e2ee_write_pregate_for_policy(
     e2ee: &dyn ClientE2eeEngine,
     ws: &WorkspaceId,
     role_policy: WorkspaceRolePolicy,
@@ -838,7 +833,7 @@ pub async fn check_e2ee_write_pregate_for_policy(
 /// Evaluates canonical E2EE custody read pre-gate directly against a [`ClientE2eeEngine`]
 /// (`e2ee_upgrade_required` > `e2ee_device_revoked` > `e2ee_workspace_locked`), while allowing
 /// unlocked `SealingHeld` / guest readers.
-pub async fn check_e2ee_read_pregate_for_engine(
+async fn check_e2ee_read_pregate_for_engine(
     e2ee: &dyn ClientE2eeEngine,
     ws: &WorkspaceId,
 ) -> PortResult<()> {
@@ -1248,219 +1243,96 @@ pub(crate) async fn read_roost_tail_for_edit(
     sync_roost_before_index_read(sync_mode, ns, ws, sid).await?;
     let roost = ns.roost(session_roost_id(ws, sid));
     let _meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
-    let suppressed = load_suppressed_turn_ids(&roost).await?;
-    let proj_opts = RoostProjectionOptions {
+    let opts = RoostProjectionOptions {
         encrypted,
         local_owner_hex,
-        suppressed_turn_ids: suppressed.clone(),
+        suppressed_turn_ids: load_suppressed_turn_ids(&roost).await?,
         authoritative_primary_by_business_id: None,
     };
 
     let all_turns = scan_all_turn_entries(&roost).await?;
-    if all_turns.is_empty() {
-        return Ok(RoostEditContext::default());
-    }
 
-    let mut by_tid: HashMap<String, McTurnIndex> = HashMap::with_capacity(all_turns.len());
-    let mut goal_primary_tids: BTreeSet<String> = BTreeSet::new();
-    let mut candidates_rev: Vec<(String, String, Option<String>)> = Vec::new();
-
-    for (tid, info) in &all_turns {
-        if info.kind == McTurnKind::Primary
-            && info.has_goal
-            && !info.superseded
-            && !suppressed.contains(tid)
-        {
-            goal_primary_tids.insert(tid.clone());
-        } else if info.kind == McTurnKind::State
-            && info.has_goal
-            && !info.superseded
-            && !suppressed.contains(tid)
-            && let Some(ref p_tid) = info.state_primary_turn_id
-        {
-            let lower = p_tid.to_ascii_lowercase();
-            if !suppressed.contains(&lower) {
-                goal_primary_tids.insert(lower);
-            }
-        }
-        by_tid.insert(tid.clone(), info.clone());
-    }
-
-    for (tid, info) in all_turns.iter().rev() {
-        if info.kind == McTurnKind::Primary
-            && !info.superseded
-            && !suppressed.contains(tid)
-            && let Some(role) = info.role.as_deref()
-            && matches!(role, "user" | "assistant")
-        {
-            candidates_rev.push((tid.clone(), role.to_string(), info.business_id.clone()));
-        }
-    }
-
-    let mut latest_user: Option<(String, Option<String>)> = None;
-    let mut preceding_turn: Option<(String, Option<String>)> = None;
-    let empty_loaded = HashMap::new();
-
-    'find_pair: for chunk in candidates_rev.chunks(32) {
-        let mut chunk_biz: HashSet<String> = HashSet::new();
-        for (_, _, biz_opt) in chunk {
-            if let Some(biz) = biz_opt {
-                chunk_biz.insert(biz.clone());
-            }
-        }
-        let resolved =
-            resolve_authoritative_primary_turn_ids(&roost, &chunk_biz, &empty_loaded, &proj_opts)
-                .await?;
-        for (tid, role, biz_opt) in chunk {
-            if resolved.superseded_turn_ids.contains(tid) {
-                continue;
-            }
-            if let Some(biz) = biz_opt {
-                if resolved.eliminated_business_ids.contains(biz) {
-                    continue;
-                }
-                if let Some(auth_tid) = resolved.authoritative.get(biz)
-                    && !auth_tid.eq_ignore_ascii_case(tid)
-                {
-                    continue;
-                }
-            }
-            if latest_user.is_none() {
-                if role == "user" {
-                    latest_user = Some((tid.clone(), biz_opt.clone()));
-                }
-            } else {
-                preceding_turn = Some((tid.clone(), biz_opt.clone()));
+    let candidates: Vec<(String, McTurnIndex)> = all_turns
+        .iter()
+        .rev()
+        .filter(|(_, info)| matches!(info.role.as_deref(), Some("user" | "assistant")))
+        .cloned()
+        .collect();
+    let mut latest_user: Option<RoostPrimary> = None;
+    let mut preceding_turn: Option<RoostPrimary> = None;
+    'find_pair: for chunk in candidates.chunks(32) {
+        for (tid, info) in authoritative_primaries(&roost, chunk.to_vec(), &opts).await? {
+            let is_user = info.role.as_deref() == Some("user");
+            let primary = RoostPrimary::new(tid, info.business_id);
+            if latest_user.is_some() {
+                preceding_turn = Some(primary);
                 break 'find_pair;
             }
+            if is_user {
+                latest_user = Some(primary);
+            }
         }
     }
-
-    let Some((user_tid, user_biz)) = latest_user else {
+    let Some(latest_user) = latest_user else {
         return Ok(RoostEditContext::default());
     };
 
     // Locate the latest `"goal"` item across the entire stream (zero extra reads when no turn
     // in the session carries `has_goal == true`).
+    let by_tid: HashMap<&str, &McTurnIndex> = all_turns
+        .iter()
+        .map(|(tid, info)| (tid.as_str(), info))
+        .collect();
+    let goal_primary_tids: BTreeSet<String> = all_turns
+        .iter()
+        .filter(|(tid, info)| {
+            info.has_goal && !info.superseded && !opts.suppressed_turn_ids.contains(tid)
+        })
+        .filter_map(|(tid, info)| match info.kind {
+            McTurnKind::Primary => Some(tid.clone()),
+            McTurnKind::State => Some(info.state_primary_turn_id.as_ref()?.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let goal_rows: Vec<(String, McTurnIndex)> = goal_primary_tids
+        .into_iter()
+        .rev()
+        .filter_map(|tid| {
+            let info = (*by_tid.get(tid.as_str())?).clone();
+            Some((tid, info))
+        })
+        .collect();
     let mut latest_goal_hit: Option<(String, Value, Value)> = None;
-    if !goal_primary_tids.is_empty() {
-        let mut live_goal_tids: Vec<(String, Option<String>)> = Vec::new();
-        let mut goal_biz: HashSet<String> = HashSet::new();
-        for p_tid in goal_primary_tids.iter().rev() {
-            if let Some(info) = by_tid.get(p_tid)
-                && info.kind == McTurnKind::Primary
-                && !info.superseded
-                && !suppressed.contains(p_tid)
-            {
-                if let Some(ref biz) = info.business_id {
-                    goal_biz.insert(biz.clone());
-                }
-                live_goal_tids.push((p_tid.clone(), info.business_id.clone()));
-            }
-        }
-        if !live_goal_tids.is_empty() {
-            let resolved_goals = resolve_authoritative_primary_turn_ids(
-                &roost,
-                &goal_biz,
-                &empty_loaded,
-                &proj_opts,
-            )
-            .await?;
-            for (g_tid, g_biz) in live_goal_tids {
-                if resolved_goals.superseded_turn_ids.contains(&g_tid) {
-                    continue;
-                }
-                if let Some(ref biz) = g_biz {
-                    if resolved_goals.eliminated_business_ids.contains(biz) {
-                        continue;
-                    }
-                    if let Some(auth_tid) = resolved_goals.authoritative.get(biz)
-                        && !auth_tid.eq_ignore_ascii_case(&g_tid)
-                    {
-                        continue;
-                    }
-                }
-                let st_map =
-                    read_state_turn_ids_for_primaries(&roost, std::slice::from_ref(&g_tid)).await?;
-                let mut fetch_ids = vec![g_tid.clone()];
-                if let Some(st_ids) = st_map.get(&g_tid) {
-                    for st_id in st_ids {
-                        let lower = st_id.to_ascii_lowercase();
-                        if !suppressed.contains(&lower) {
-                            fetch_ids.push(lower);
-                        }
-                    }
-                }
-                let fetched =
-                    fetch_roost_turns_batch(&roost, fetch_ids, ReadMode::LocalOnly).await?;
-                let mut ordered: Vec<RawRoostTurn> = fetched.into_values().collect();
-                ordered.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
-                let mut recon_opts = proj_opts.clone();
-                if let Some(biz) = g_biz {
-                    recon_opts.authoritative_primary_by_business_id =
-                        Some(HashMap::from([(biz, g_tid.clone())]));
-                }
-                let recon = reconstruct_roost_entries_with_options(&ordered, &recon_opts);
-                if let Some(entry) = recon.into_iter().next_back()
-                    && let Some(goal_item) = entry
-                        .get("items")
-                        .and_then(Value::as_array)
-                        .and_then(|items| {
-                            items.iter().rfind(|item| {
-                                item.get("type").and_then(Value::as_str) == Some("goal")
-                            })
-                        })
-                        .cloned()
-                {
-                    latest_goal_hit = Some((g_tid, entry, goal_item));
-                    break;
-                }
-            }
+    for (g_tid, info) in authoritative_primaries(&roost, goal_rows, &opts).await? {
+        let primary = RoostPrimary::new(g_tid.clone(), info.business_id);
+        let Some(projected) = read_entries(&roost, vec![primary], &opts).await?.pop() else {
+            continue;
+        };
+        let goal_item = projected
+            .entry
+            .get("items")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .rfind(|item| item.get("type").and_then(Value::as_str) == Some("goal"))
+            })
+            .cloned();
+        if let Some(goal_item) = goal_item {
+            latest_goal_hit = Some((g_tid, projected.entry, goal_item));
+            break;
         }
     }
 
     // Reconstruct `[preceding_turn?, latest_user]` with all their `lody_mc_st_v1` patches.
-    let mut target_primaries: Vec<String> = Vec::with_capacity(2);
-    let mut auth_map: HashMap<String, String> = HashMap::new();
-    let preceding_tid = preceding_turn.as_ref().map(|(tid, _)| tid.clone());
-    if let Some((ref p_tid, ref p_biz)) = preceding_turn {
-        target_primaries.push(p_tid.clone());
-        if let Some(biz) = p_biz {
-            auth_map.insert(biz.clone(), p_tid.clone());
-        }
-    }
-    target_primaries.push(user_tid.clone());
-    if let Some(ref biz) = user_biz {
-        auth_map.insert(biz.clone(), user_tid.clone());
-    }
-
-    let state_map = read_state_turn_ids_for_primaries(&roost, &target_primaries).await?;
-    let mut fetch_ids: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for tid in &target_primaries {
-        if seen.insert(tid.clone()) {
-            fetch_ids.push(tid.clone());
-        }
-    }
-    for st_ids in state_map.into_values() {
-        for st_id in st_ids {
-            let lower = st_id.to_ascii_lowercase();
-            if !suppressed.contains(&lower) && seen.insert(lower.clone()) {
-                fetch_ids.push(lower);
-            }
-        }
-    }
-    let fetched = fetch_roost_turns_batch(&roost, fetch_ids, ReadMode::LocalOnly).await?;
-    let mut ordered: Vec<RawRoostTurn> = fetched.into_values().collect();
-    ordered.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
-
-    let recon_opts = RoostProjectionOptions {
-        encrypted: proj_opts.encrypted,
-        local_owner_hex: proj_opts.local_owner_hex,
-        suppressed_turn_ids: suppressed,
-        authoritative_primary_by_business_id: (!auth_map.is_empty()).then_some(auth_map),
-    };
-    let mut entries = reconstruct_roost_entries_with_options(&ordered, &recon_opts);
+    let user_tid = latest_user.turn_id.clone();
+    let preceding_tid = preceding_turn.as_ref().map(|p| p.turn_id.clone());
+    let primaries = preceding_turn.into_iter().chain([latest_user]).collect();
+    let mut entries: Vec<Value> = read_entries(&roost, primaries, &opts)
+        .await?
+        .into_iter()
+        .map(|p| p.entry)
+        .collect();
 
     let mut latest_goal: Option<Value> = None;
     if let Some((g_tid, g_entry, goal_item)) = latest_goal_hit {
@@ -1487,8 +1359,7 @@ pub(crate) async fn read_roost_tail_for_edit(
 }
 
 /// API 2: Finds the newest visible authoritative `role == "user"` projected entry in `{ws}:sh:{sid}`
-/// via reverse `lody_mc_turn_v1` index scan + `resolve_authoritative_primary_turn_ids` +
-/// `lody_mc_st_v1` hydration (`REQ-CONS-01`, `REQ-CONS-05`, `REQ-CONS-08`).
+/// via reverse `lody_mc_turn_v1` index scan (`REQ-CONS-01`, `REQ-CONS-05`, `REQ-CONS-08`).
 pub(crate) async fn find_latest_roost_user_turn(
     ns: &Namespace,
     ws: &WorkspaceId,
@@ -1500,89 +1371,33 @@ pub(crate) async fn find_latest_roost_user_turn(
     sync_roost_before_index_read(sync_mode, ns, ws, sid).await?;
     let roost = ns.roost(session_roost_id(ws, sid));
     let _meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
-    let suppressed = load_suppressed_turn_ids(&roost).await?;
-    let proj_opts = RoostProjectionOptions {
+    let opts = RoostProjectionOptions {
         encrypted,
         local_owner_hex,
-        suppressed_turn_ids: suppressed.clone(),
+        suppressed_turn_ids: load_suppressed_turn_ids(&roost).await?,
         authoritative_primary_by_business_id: None,
     };
 
     let mut cursor: Option<String> = None;
     loop {
-        let (rows, used_limit) = scan_turn_entries(&roost, true, 64, cursor.as_deref()).await?;
-        if rows.is_empty() {
-            return Ok(None);
-        }
+        let (mut rows, used_limit) = scan_turn_entries(&roost, true, 64, cursor.as_deref()).await?;
+        let exhausted = rows.len() < used_limit;
         let next_cursor = rows.last().map(|(tid, _)| tid.clone());
 
-        let mut candidates: Vec<(String, Option<String>)> = Vec::new();
-        let mut biz_ids: HashSet<String> = HashSet::new();
-        for (tid, info) in &rows {
-            if info.kind == McTurnKind::Primary
-                && info.role.as_deref() == Some("user")
-                && !info.superseded
-                && !suppressed.contains(tid)
+        rows.retain(|(_, info)| info.role.as_deref() == Some("user"));
+        for (tid, info) in authoritative_primaries(&roost, rows, &opts).await? {
+            let primary = RoostPrimary::new(tid, info.business_id);
+            let entries = read_entries(&roost, vec![primary], &opts).await?;
+            if let Some(user_entry) = entries
+                .into_iter()
+                .map(|p| p.entry)
+                .rfind(|e| e.get("role").and_then(Value::as_str) == Some("user"))
             {
-                if let Some(ref biz) = info.business_id {
-                    biz_ids.insert(biz.clone());
-                }
-                candidates.push((tid.clone(), info.business_id.clone()));
+                return Ok(Some(user_entry));
             }
         }
 
-        if !candidates.is_empty() {
-            let empty_loaded = HashMap::new();
-            let resolved =
-                resolve_authoritative_primary_turn_ids(&roost, &biz_ids, &empty_loaded, &proj_opts)
-                    .await?;
-
-            for (tid, biz_opt) in candidates {
-                if resolved.superseded_turn_ids.contains(&tid) {
-                    continue;
-                }
-                if let Some(ref biz) = biz_opt {
-                    if resolved.eliminated_business_ids.contains(biz) {
-                        continue;
-                    }
-                    if let Some(auth_tid) = resolved.authoritative.get(biz)
-                        && !auth_tid.eq_ignore_ascii_case(&tid)
-                    {
-                        continue;
-                    }
-                }
-                let state_map =
-                    read_state_turn_ids_for_primaries(&roost, std::slice::from_ref(&tid)).await?;
-                let mut fetch_ids = vec![tid.clone()];
-                if let Some(st_ids) = state_map.get(&tid) {
-                    for st_id in st_ids {
-                        let lower = st_id.to_ascii_lowercase();
-                        if !suppressed.contains(&lower) {
-                            fetch_ids.push(lower);
-                        }
-                    }
-                }
-                let fetched =
-                    fetch_roost_turns_batch(&roost, fetch_ids, ReadMode::LocalOnly).await?;
-                let mut ordered: Vec<RawRoostTurn> = fetched.into_values().collect();
-                ordered.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
-                let mut recon_opts = proj_opts.clone();
-                if let Some(biz) = biz_opt {
-                    recon_opts.authoritative_primary_by_business_id =
-                        Some(HashMap::from([(biz, tid.clone())]));
-                }
-                let entries = reconstruct_roost_entries_with_options(&ordered, &recon_opts);
-                if let Some(user_entry) = entries
-                    .into_iter()
-                    .rev()
-                    .find(|e| e.get("role").and_then(Value::as_str) == Some("user"))
-                {
-                    return Ok(Some(user_entry));
-                }
-            }
-        }
-
-        if rows.len() < used_limit || next_cursor == cursor {
+        if exhausted || next_cursor == cursor {
             return Ok(None);
         }
         cursor = next_cursor;
@@ -1608,216 +1423,22 @@ pub(crate) async fn find_roost_turn_by_id(
     sync_roost_before_index_read(sync_mode, ns, ws, sid).await?;
     let roost = ns.roost(session_roost_id(ws, sid));
     let _meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
-    let suppressed = load_suppressed_turn_ids(&roost).await?;
-    let proj_opts = RoostProjectionOptions {
+    let opts = RoostProjectionOptions {
         encrypted,
         local_owner_hex,
-        suppressed_turn_ids: suppressed.clone(),
+        suppressed_turn_ids: load_suppressed_turn_ids(&roost).await?,
         authoritative_primary_by_business_id: None,
     };
 
-    let biz_set = HashSet::from([target.to_string()]);
-    let empty_loaded = HashMap::new();
-    let resolved =
-        resolve_authoritative_primary_turn_ids(&roost, &biz_set, &empty_loaded, &proj_opts).await?;
-    let Some(primary_tid) = resolved.authoritative.get(target).cloned() else {
+    let Some(primary_tid) = authoritative_turn_id(&roost, target, &opts).await? else {
         return Ok(None);
     };
-
-    let state_map =
-        read_state_turn_ids_for_primaries(&roost, std::slice::from_ref(&primary_tid)).await?;
-    let perm_map = read_perm_turn_ids_for_assistants(&roost, &[target.to_string()]).await?;
-
-    let mut fetch_ids = vec![primary_tid.clone()];
-    let mut seen = HashSet::from([primary_tid.clone()]);
-    if let Some(st_ids) = state_map.get(&primary_tid) {
-        for st_id in st_ids {
-            let lower = st_id.to_ascii_lowercase();
-            if !suppressed.contains(&lower) && seen.insert(lower.clone()) {
-                fetch_ids.push(lower);
-            }
-        }
-    }
-    if let Some(pm_ids) = perm_map.get(target) {
-        for pm_id in pm_ids {
-            let lower = pm_id.to_ascii_lowercase();
-            if !suppressed.contains(&lower) && seen.insert(lower.clone()) {
-                fetch_ids.push(lower);
-            }
-        }
-    }
-
-    let fetched = fetch_roost_turns_batch(&roost, fetch_ids, ReadMode::LocalOnly).await?;
-    let mut ordered: Vec<RawRoostTurn> = fetched.into_values().collect();
-    ordered.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
-
-    let recon_opts = RoostProjectionOptions {
-        encrypted: proj_opts.encrypted,
-        local_owner_hex: proj_opts.local_owner_hex,
-        suppressed_turn_ids: suppressed,
-        authoritative_primary_by_business_id: Some(resolved.authoritative),
-    };
-    let (entries, _) = reconstruct_roost_entries_detailed_with_options(&ordered, &recon_opts);
+    let primary = RoostPrimary::new(primary_tid, Some(target.to_string())).with_permissions(true);
+    let entries = read_entries(&roost, vec![primary], &opts).await?;
     Ok(entries.into_iter().find(|e| {
         e.business_id.as_deref() == Some(target)
             || e.entry.get("id").and_then(Value::as_str) == Some(target)
     }))
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct BillableCountCacheKey {
-    session_id: String,
-    encrypted: bool,
-    local_owner_hex: Option<String>,
-    index_generation: u64,
-    event_cursor: u64,
-    suppressed_digest: [u8; 32],
-}
-
-#[cfg(test)]
-const MAX_BILLABLE_COUNT_CACHE_ENTRIES_PER_WS: usize = 256;
-
-/// Runtime-scoped, per-workspace billable-turn count cache cleared on `evict_workspace`,
-/// `detach_workspace`, and `stop()`, keyed by persistent `McIndexMeta::generation` so room
-/// resets and `drop_namespace` + re-pair can never return stale counts (`REQ-CONS-02`, `REQ-SYNC-07`).
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct RoostBillableCountCache {
-    by_workspace: Mutex<BTreeMap<WorkspaceId, BTreeMap<BillableCountCacheKey, usize>>>,
-}
-
-#[cfg(test)]
-impl RoostBillableCountCache {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn get(&self, ws: &WorkspaceId, key: &BillableCountCacheKey) -> Option<usize> {
-        self.by_workspace
-            .lock()
-            .get(ws)
-            .and_then(|entries| entries.get(key).copied())
-    }
-
-    pub(crate) fn insert(&self, ws: &WorkspaceId, key: BillableCountCacheKey, count: usize) {
-        let mut map = self.by_workspace.lock();
-        let entries = map.entry(ws.clone()).or_default();
-        if entries.len() >= MAX_BILLABLE_COUNT_CACHE_ENTRIES_PER_WS {
-            entries.clear();
-        }
-        entries.insert(key, count);
-    }
-
-    pub(crate) fn evict_workspace(&self, ws: &WorkspaceId) {
-        drop(self.by_workspace.lock().remove(ws));
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn clear_all(&self) {
-        self.by_workspace.lock().clear();
-    }
-
-    pub(crate) fn workspace_entry_count(&self, ws: &WorkspaceId) -> usize {
-        self.by_workspace.lock().get(ws).map_or(0, BTreeMap::len)
-    }
-}
-
-#[cfg(test)]
-fn digest_suppressed_set(suppressed: &HashSet<String>) -> [u8; 32] {
-    let mut sorted: Vec<&str> = suppressed.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
-    let mut hasher = Sha256::new();
-    for item in sorted {
-        hasher.update(item.as_bytes());
-        hasher.update([0u8]);
-    }
-    hasher.finalize().into()
-}
-
-/// API 4: Counts ALL visible authoritative `role == "user"` primaries across the full Roost stream
-/// excluding `supersession`, `suppressed`, `__proto__`, `abandoned`, and unverified sealed turns,
-/// cached in the runtime-owned per-workspace [`RoostBillableCountCache`] keyed by
-/// `(sid, encrypted, local_owner_hex, index_generation, event_cursor, suppressed_digest)`
-/// (`REQ-CONS-02`, `REQ-SYNC-07`).
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn count_roost_billable_user_turns(
-    ns: &Namespace,
-    ws: &WorkspaceId,
-    sid: &SessionId,
-    sync_mode: RoostReadSync<'_>,
-    encrypted: bool,
-    local_owner_hex: Option<String>,
-    cache: Option<&RoostBillableCountCache>,
-) -> Result<usize, RoostReadError> {
-    sync_roost_before_index_read(sync_mode, ns, ws, sid).await?;
-    let roost = ns.roost(session_roost_id(ws, sid));
-    let meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
-    let suppressed = load_suppressed_turn_ids(&roost).await?;
-    let local_owner_lower = local_owner_hex.as_deref().map(str::to_ascii_lowercase);
-    let cache_key = BillableCountCacheKey {
-        session_id: sid.0.clone(),
-        encrypted,
-        local_owner_hex: local_owner_lower.clone(),
-        index_generation: meta.generation,
-        event_cursor: meta.event_cursor,
-        suppressed_digest: digest_suppressed_set(&suppressed),
-    };
-    if let Some(cached) = cache.and_then(|c| c.get(ws, &cache_key)) {
-        return Ok(cached);
-    }
-
-    let all_turns = scan_all_turn_entries(&roost).await?;
-    let mut by_turn_id: HashMap<String, McTurnIndex> = HashMap::with_capacity(all_turns.len());
-    let mut user_biz_ids: HashSet<String> = HashSet::new();
-    let mut anonymous_user_count = 0usize;
-
-    for (tid, info) in all_turns {
-        if info.kind == McTurnKind::Primary && !info.superseded && !suppressed.contains(&tid) {
-            match &info.business_id {
-                Some(biz) => {
-                    if info.role.as_deref() == Some("user") {
-                        user_biz_ids.insert(biz.clone());
-                    }
-                }
-                None => {
-                    if info.role.as_deref() == Some("user") && !info.abandoned {
-                        anonymous_user_count = anonymous_user_count.saturating_add(1);
-                    }
-                }
-            }
-        }
-        by_turn_id.insert(tid, info);
-    }
-
-    let proj_opts = RoostProjectionOptions {
-        encrypted,
-        local_owner_hex,
-        suppressed_turn_ids: suppressed,
-        authoritative_primary_by_business_id: None,
-    };
-    let empty_loaded = HashMap::new();
-    let resolved =
-        resolve_authoritative_primary_turn_ids(&roost, &user_biz_ids, &empty_loaded, &proj_opts)
-            .await?;
-
-    let mut total = anonymous_user_count;
-    for winner_tid in resolved.authoritative.values() {
-        if let Some(info) = by_turn_id.get(winner_tid)
-            && info.kind == McTurnKind::Primary
-            && !info.superseded
-            && info.role.as_deref() == Some("user")
-            && !info.abandoned
-        {
-            total = total.saturating_add(1);
-        }
-    }
-
-    if let Some(c) = cache {
-        c.insert(ws, cache_key, total);
-    }
-    Ok(total)
 }
 
 /// API 5: Reads and reconstructs the ENTIRE Roost history in chronological order without mutating
@@ -1833,87 +1454,27 @@ pub(crate) async fn read_full_roost_history(
     sync_roost_before_index_read(sync_mode, ns, ws, sid).await?;
     let roost = ns.roost(session_roost_id(ws, sid));
     let _meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
-    let suppressed = load_suppressed_turn_ids(&roost).await?;
-    let proj_opts = RoostProjectionOptions {
+    let opts = RoostProjectionOptions {
         encrypted,
         local_owner_hex,
-        suppressed_turn_ids: suppressed.clone(),
+        suppressed_turn_ids: load_suppressed_turn_ids(&roost).await?,
         authoritative_primary_by_business_id: None,
     };
 
-    let all_turns = scan_all_turn_entries(&roost).await?;
-    let mut biz_ids: HashSet<String> = HashSet::new();
-    let mut anonymous_primaries: Vec<String> = Vec::new();
-    let mut assistant_biz_ids: Vec<String> = Vec::new();
-
-    for (tid, info) in &all_turns {
-        if info.kind == McTurnKind::Primary && !info.superseded && !suppressed.contains(tid) {
-            match &info.business_id {
-                Some(biz) => {
-                    biz_ids.insert(biz.clone());
-                    if info.role.as_deref() == Some("assistant") {
-                        assistant_biz_ids.push(biz.clone());
-                    }
-                }
-                None => anonymous_primaries.push(tid.clone()),
-            }
-        }
-    }
-
-    let empty_loaded = HashMap::new();
-    let resolved =
-        resolve_authoritative_primary_turn_ids(&roost, &biz_ids, &empty_loaded, &proj_opts).await?;
-
-    let mut primary_tids: Vec<String> = resolved.authoritative.values().cloned().collect();
-    primary_tids.extend(anonymous_primaries);
-    primary_tids.sort();
-    primary_tids.dedup();
-
-    if primary_tids.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let state_map = read_state_turn_ids_for_primaries(&roost, &primary_tids).await?;
-    let perm_map = read_perm_turn_ids_for_assistants(&roost, &assistant_biz_ids).await?;
-
-    let mut fetch_ids: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for tid in &primary_tids {
-        if seen.insert(tid.clone()) {
-            fetch_ids.push(tid.clone());
-        }
-    }
-    for state_ids in state_map.into_values() {
-        for st_id in state_ids {
-            let lower = st_id.to_ascii_lowercase();
-            if !suppressed.contains(&lower) && seen.insert(lower.clone()) {
-                fetch_ids.push(lower);
-            }
-        }
-    }
-    for perm_ids in perm_map.into_values() {
-        for pm_id in perm_ids {
-            let lower = pm_id.to_ascii_lowercase();
-            if !suppressed.contains(&lower) && seen.insert(lower.clone()) {
-                fetch_ids.push(lower);
-            }
-        }
-    }
-
-    let fetched = fetch_roost_turns_batch(&roost, fetch_ids, ReadMode::LocalOnly).await?;
-    let mut ordered: Vec<RawRoostTurn> = fetched.into_values().collect();
-    ordered.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
-
-    let recon_opts = RoostProjectionOptions {
-        encrypted: proj_opts.encrypted,
-        local_owner_hex: proj_opts.local_owner_hex,
-        suppressed_turn_ids: suppressed,
-        authoritative_primary_by_business_id: Some(resolved.authoritative),
-    };
-    Ok(reconstruct_roost_entries_with_options(
-        &ordered,
-        &recon_opts,
-    ))
+    let rows = scan_all_turn_entries(&roost).await?;
+    let primaries = authoritative_primaries(&roost, rows, &opts)
+        .await?
+        .into_iter()
+        .map(|(tid, info)| {
+            let is_assistant = info.role.as_deref() == Some("assistant");
+            RoostPrimary::new(tid, info.business_id).with_permissions(is_assistant)
+        })
+        .collect();
+    Ok(read_entries(&roost, primaries, &opts)
+        .await?
+        .into_iter()
+        .map(|p| p.entry)
+        .collect())
 }
 
 #[cfg(test)]
@@ -2755,39 +2316,5 @@ mod tests {
             ),
             "loro"
         );
-    }
-
-    #[test]
-    fn roost_billable_count_cache_is_workspace_scoped_and_evicted() {
-        let cache = RoostBillableCountCache::new();
-        let ws_a = WorkspaceId("ws-a".to_string());
-        let ws_b = WorkspaceId("ws-b".to_string());
-        let key_a = BillableCountCacheKey {
-            session_id: "s-1".to_string(),
-            encrypted: false,
-            local_owner_hex: None,
-            index_generation: 101,
-            event_cursor: 30,
-            suppressed_digest: [0u8; 32],
-        };
-        let key_a_reset = BillableCountCacheKey {
-            index_generation: 202,
-            ..key_a.clone()
-        };
-
-        cache.insert(&ws_a, key_a.clone(), 15);
-        cache.insert(&ws_b, key_a.clone(), 29);
-        assert_eq!(cache.get(&ws_a, &key_a), Some(15));
-        assert_eq!(cache.get(&ws_a, &key_a_reset), None);
-        assert_eq!(cache.workspace_entry_count(&ws_a), 1);
-        assert_eq!(cache.workspace_entry_count(&ws_b), 1);
-
-        cache.evict_workspace(&ws_a);
-        assert_eq!(cache.workspace_entry_count(&ws_a), 0);
-        assert_eq!(cache.get(&ws_a, &key_a), None);
-        assert_eq!(cache.get(&ws_b, &key_a), Some(29));
-
-        cache.clear_all();
-        assert_eq!(cache.workspace_entry_count(&ws_b), 0);
     }
 }

@@ -182,12 +182,9 @@ async fn edit_and_resend(
         ));
     }
     let is_roost = meta.history_backend.as_deref() == Some("roost");
-    let history = if is_roost {
-        data_plane.roost_read_raw_entries(workspace_id, session_id)
-    } else {
-        data_plane.read_loro_session_history_entries(workspace_id, session_id)
-    }
-    .map_err(internal)?;
+    let history = data_plane
+        .read_history_entries(workspace_id, session_id, is_roost)
+        .map_err(internal)?;
     let last_user = history
         .iter()
         .rev()

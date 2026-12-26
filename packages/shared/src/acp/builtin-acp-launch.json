@@ -10,7 +10,6 @@
       "exeEnvKey": null,
       "defaultArgs": [
         "acp",
-        "--process-per-session",
         "--disable-telemetry"
       ],
       "staticEnv": {
@@ -164,7 +163,7 @@
       "overrideKey": null,
       "exeEnvKey": null,
       "packageName": "@sorbetai/acp",
-      "packageVersion": "0.1.0-alpha.50",
+      "packageVersion": "0.1.0-alpha.53",
       "defaultArgs": [],
       "staticEnv": {
         "SORBET_OBSERVABILITY_RECORDING": "false",

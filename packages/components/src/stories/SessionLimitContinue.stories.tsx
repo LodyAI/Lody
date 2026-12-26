@@ -99,7 +99,7 @@ function FailureBanner({
   locale = 'en',
   copyLabel = 'Copy error',
 }: {
-  state: 'idle' | 'pending' | 'enabled';
+  state: 'idle' | 'enabled';
   locale?: 'en' | 'zh_CN';
   copyLabel?: string;
 }) {
@@ -176,15 +176,6 @@ export const Enabled: Story = {
   render: () => (
     <Preview caption="After enabling, the row confirms the Session setting.">
       <FailureBanner state="enabled" />
-    </Preview>
-  ),
-};
-
-export const Pending: Story = {
-  args: { message: failure, sessionId },
-  render: () => (
-    <Preview caption="While the Session setting is being saved.">
-      <FailureBanner state="pending" />
     </Preview>
   ),
 };

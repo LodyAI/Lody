@@ -2,7 +2,11 @@ import { createHash } from 'node:crypto'
 import { SeatInvitePreviewSchema } from '@lody/cloud-api/seat-invite-preview'
 import { makeInlineVersionReadHead, sharingReplySchemas } from '@lody/e2ee-machine-sharing/schemas'
 import type { SharingRemote } from '@lody/e2ee-machine-sharing'
-import { E2eeDeviceRevokedError, E2eeMemberRemovedError } from './e2ee-cloud-errors.mjs'
+import {
+  E2eeDeviceRevokedError,
+  E2eeMemberRemovedError,
+  E2eeStreamGcError
+} from './e2ee-cloud-errors.mjs'
 import { RemoteMachineStatusV2Schema } from '@lody/shared/e2ee-remote-pairing'
 import {
   isTransientGatewayStatus,
@@ -28,6 +32,7 @@ import {
 import type {
   E2eeAppendRecordRequest,
   E2eeContentTokenRequest,
+  E2eeContentStreamGcTokenRequest,
   E2eeAccountPairingRequests,
   E2eeDeviceAccess,
   E2eeJoinRequests,
@@ -96,6 +101,14 @@ const contentToken = z.object({
   bucketId: z.string().min(1),
   gatewayBaseUrl: z.string().url(),
   routeCandidates: z.array(z.string().max(32)).max(8).optional(),
+  expiresIn: z.number().int().positive().max(900),
+  expiresAt: nonnegative
+})
+const contentStreamGcToken = z.object({
+  token: z.string().min(1),
+  bucketId: z.string().min(1),
+  gatewayBaseUrl: z.string().url(),
+  shardHostSuffix: z.string().max(255).optional(),
   expiresIn: z.number().int().positive().max(900),
   expiresAt: nonnegative
 })
@@ -363,6 +376,8 @@ function requestFailure(error: unknown): BackendError {
   const code = result.success ? result.data.data.code : ''
   if (code === 'e2ee_recovery_vault_disabled') return new E2eeRecoveryDisabledError()
   if (code === 'e2ee_unauthorized_transition') return new E2eeTransitionRefusedError()
+  if (code === 'stream_gc_not_enabled' || code === 'e2ee_stream_gc_forbidden')
+    return new E2eeStreamGcError(code)
   if (
     code === 'workspace_transfer_active_subscription' ||
     code === 'workspace_transfer_payment_required'
@@ -435,7 +450,6 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
       anchorHex: string
       position: string
       records: Uint8Array[]
-      bytes: number
     }
   >()
   const inlineMailboxReads = new Map<string, string>()
@@ -1210,7 +1224,6 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                   let cursor: string | undefined
                   let fixed: E2eeWorkspaceHistoryPage['checkpoint'] | undefined
                   const records: Uint8Array[] = []
-                  let bytes = 0
                   let pageNumber = 0
                   while (true) {
                     const page =
@@ -1244,12 +1257,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                       page.checkpoint.headHash !== fixed.headHash
                     )
                       return yield* unavailable()
-                    for (const value of page.recordsHex) {
-                      const original = raw(value)
-                      bytes += original.length
-                      if (bytes > 33554432) return yield* unavailable()
-                      records.push(original)
-                    }
+                    for (const value of page.recordsHex) records.push(raw(value))
                     yield* feed.ingest(page)
                     if (page.nextCursor === null) {
                       observed = { head: fixed.headHash, length: fixed.length }
@@ -1274,9 +1282,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
             const anchorHex = hex(anchor.toBytes())
             const cached = ledgerCaches.get(workspaceId)
             const records: Uint8Array[] = []
-            let cursor: string | undefined,
-              fixed: { length: number; headHash: string } | undefined,
-              bytes = 0
+            let cursor: string | undefined, fixed: { length: number; headHash: string } | undefined
             let pageNumber = 0
             while (true) {
               const page = yield* request(
@@ -1302,8 +1308,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                 page.startIndex === cached.records.length &&
                 page.checkpoint.length >= cached.records.length
               ) {
-                records.push(...cached.records)
-                bytes = cached.bytes
+                for (const record of cached.records) records.push(record)
               }
               fixed ??= page.checkpoint
               if (
@@ -1316,18 +1321,12 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                 ledgerCaches.delete(workspaceId)
                 return yield* unavailable()
               }
-              for (const record of page.recordsHex) {
-                const original = raw(record)
-                bytes += original.length
-                if (bytes > 33554432) return yield* unavailable()
-                records.push(original)
-              }
+              for (const record of page.recordsHex) records.push(raw(record))
               if (!page.nextCursor) {
                 ledgerCaches.set(workspaceId, {
                   anchorHex,
                   position: page.position,
-                  records: records.slice(),
-                  bytes
+                  records: records.slice()
                 })
                 return {
                   records,
@@ -1482,6 +1481,20 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
       request(
         (client) => client.action(api.e2eeContent.contentStreamsToken, { ...access }),
         contentToken,
+        undefined,
+        true,
+        true
+      ),
+    contentStreamGcToken: (access: E2eeContentStreamGcTokenRequest) =>
+      request(
+        (client) =>
+          client.action(api.e2eeContent.contentStreamGcToken, { ...access }).catch((error) => {
+            if (isUnsupportedBatchError(error)) {
+              throw new E2eeStreamGcError('stream_gc_not_enabled')
+            }
+            throw error
+          }),
+        contentStreamGcToken,
         undefined,
         true,
         true

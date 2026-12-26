@@ -564,11 +564,7 @@ impl LoroSessionRunner {
         let sid = session_id.to_string();
         let (entries, meta_fields) = match tokio::task::spawn_blocking(move || {
             let meta_fields = dp.read_session_meta_fields_map(&ws, &sid)?;
-            let entries = if is_roost {
-                dp.roost_read_raw_entries(&ws, &sid)?
-            } else {
-                dp.read_loro_session_history_entries(&ws, &sid)?
-            };
+            let entries = dp.read_history_entries(&ws, &sid, is_roost)?;
             Ok::<_, PortError>((entries, meta_fields))
         })
         .await

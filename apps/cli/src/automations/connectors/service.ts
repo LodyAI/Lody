@@ -13,7 +13,7 @@ import {
   patchSessionBotMarker,
   resolveEffectivePrimaryChatDelivery,
   schedulePolicyTriggerId,
-  verifyWorkspaceBotOwnership,
+  verifyWorkspaceBot,
   type BotConnectorStatusSummary,
   type BotExternalRef,
   type BotId,
@@ -36,10 +36,8 @@ import {
 } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
-  deleteBotTriggerInRepo,
   pruneCompletedTriggerWorkItemsInRepo,
   readWorkspaceBotByIdFromRepo,
-  writeBotTriggerInRepo,
 } from '@/bot/bot-catalog';
 import { enqueueBotSessionTurn } from '@/bot/bot-turn-enqueue';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
@@ -83,7 +81,7 @@ import {
   type ConnectorSecretStore,
 } from './secret-store';
 import type {
-  BotChannelImageStore,
+  BotChannelMediaStore,
   ConnectorAuthKind,
   ConnectorCredentialProvider,
   ConnectorHostContext,
@@ -320,7 +318,7 @@ export interface BotTriggerServiceDeps {
   /** Optional local runtime wake hook to immediately process freshly queued background turns. */
   enqueueSessionCheck?: (sessionId: SessionId) => void;
   /** Optional session image blob store for inbound/outbound IM image attachments. */
-  imageStore?: BotChannelImageStore;
+  mediaStore?: BotChannelMediaStore;
   /** Max trigger turns before rotating a trigger's background context session (default 10). */
   triggerContextMaxTurns?: number;
   /** Max age in ms before rotating a trigger's background context session (default 24h). */
@@ -410,7 +408,7 @@ export class BotTriggerService {
       credentialProviders: this.credentialProviders,
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
       ...(deps.enqueueSessionCheck ? { enqueueSessionCheck: deps.enqueueSessionCheck } : {}),
-      ...(deps.imageStore ? { imageStore: deps.imageStore } : {}),
+      ...(deps.mediaStore ? { mediaStore: deps.mediaStore } : {}),
     });
   }
 
@@ -492,17 +490,8 @@ export class BotTriggerService {
     return rows.map((row) => toTriggerDoc(row, { logger: this.deps.logger }));
   }
 
-  private readLastCheckAtByTriggerId(
-    botSessionId: string,
-    botId?: BotId | null
-  ): Record<string, number> {
-    const result: Record<string, number> = {};
-    for (const doc of this.listForSession(botSessionId, botId)) {
-      if (typeof doc.lastCheckAt === 'number' && Number.isFinite(doc.lastCheckAt)) {
-        result[doc.id] = doc.lastCheckAt;
-      }
-    }
-    return result;
+  listConnectedChannels(botId: BotId): string[] {
+    return this.connectionRuntime.listConnectedChannels(botId);
   }
 
   private getRow(triggerId: string): StoredTriggerRow | undefined {
@@ -545,49 +534,6 @@ export class BotTriggerService {
         )
         .run(row);
     });
-  }
-
-  private async syncTriggerDoc(row: StoredTriggerRow): Promise<void> {
-    try {
-      const triggerDoc = toTriggerDoc(row, {
-        includeLastCheckAt: false,
-        logger: this.deps.logger,
-      });
-      const botId =
-        (row.bot_id as BotId | null) ??
-        (await resolveBotIdForSession(
-          this.deps.manager,
-          this.deps.workspaceId,
-          row.bot_session_id as SessionId
-        ));
-      if (!botId) return;
-      await writeBotTriggerInRepo(this.deps.manager.repo, this.deps.workspaceId, botId, triggerDoc);
-    } catch (error) {
-      this.deps.logger.debug(
-        `[bot-triggers] Failed to project trigger ${row.id}: ${formatErrorMessage(error)}`
-      );
-    }
-  }
-
-  private async removeTriggerDoc(
-    botSessionId: string,
-    triggerId: string,
-    botId?: BotId | null
-  ): Promise<void> {
-    const resolvedBotId =
-      botId ??
-      (await resolveBotIdForSession(
-        this.deps.manager,
-        this.deps.workspaceId,
-        botSessionId as SessionId
-      ));
-    if (!resolvedBotId) return;
-    await deleteBotTriggerInRepo(
-      this.deps.manager.repo,
-      this.deps.workspaceId,
-      resolvedBotId,
-      triggerId
-    );
   }
 
   private computeNextPollAt(
@@ -652,12 +598,20 @@ export class BotTriggerService {
               for (const pluginId of connSnapshot.connectedPlugins) {
                 connectors.plugins[pluginId] = { status: 'connected', source: pluginId };
               }
+              const triggers = this.listForSession(botSessionId, botId);
+              const lastCheckAtByTriggerId: Record<string, number> = {};
+              for (const doc of triggers) {
+                if (typeof doc.lastCheckAt === 'number' && Number.isFinite(doc.lastCheckAt)) {
+                  lastCheckAtByTriggerId[doc.id] = doc.lastCheckAt;
+                }
+              }
               return {
                 type: 'session/bot-triggers_response',
                 sessionId: botSessionId,
                 ok: true,
                 connectors,
-                lastCheckAtByTriggerId: this.readLastCheckAtByTriggerId(botSessionId, botId),
+                lastCheckAtByTriggerId,
+                triggers,
                 connections: connSnapshot.connections,
                 connectionRuntimeById: connSnapshot.connectionRuntimeById,
                 pendingPairings: connSnapshot.pendingPairings,
@@ -720,7 +674,6 @@ export class BotTriggerService {
 
               this.upsertTriggerRow(row);
 
-              await this.syncTriggerDoc(row);
               if (nextPollAt > 0) {
                 this.scheduleNextTick(Math.max(TICK_MIN_SLEEP_MS, nextPollAt - now));
               }
@@ -729,6 +682,7 @@ export class BotTriggerService {
                 sessionId: botSessionId,
                 ok: true,
                 triggerId,
+                triggers: this.listForSession(botSessionId, botId),
               };
             }
 
@@ -780,8 +734,6 @@ export class BotTriggerService {
                     existing.id
                   );
               });
-              const updated = this.getRow(existing.id)!;
-              await this.syncTriggerDoc(updated);
               if (nextPollAt > 0) {
                 this.scheduleNextTick(Math.max(TICK_MIN_SLEEP_MS, nextPollAt - now));
               }
@@ -790,6 +742,7 @@ export class BotTriggerService {
                 sessionId: botSessionId,
                 ok: true,
                 triggerId: existing.id,
+                triggers: this.listForSession(botSessionId, botId),
               };
             }
 
@@ -828,16 +781,12 @@ export class BotTriggerService {
                   'bot-triggers'
                 );
               }
-              await this.removeTriggerDoc(
-                existing?.bot_session_id ?? botSessionId,
-                action.triggerId,
-                (existing?.bot_id as BotId | null) ?? botId
-              );
               return {
                 type: 'session/bot-triggers_response',
                 sessionId: botSessionId,
                 ok: true,
                 triggerId: action.triggerId,
+                triggers: this.listForSession(botSessionId, botId),
               };
             }
 
@@ -914,13 +863,12 @@ export class BotTriggerService {
               } else {
                 throw new Error('Trigger not found');
               }
-              const updated = this.getRow(id)!;
-              await this.syncTriggerDoc(updated);
               return {
                 type: 'session/bot-triggers_response',
                 sessionId: botSessionId,
                 ok: true,
                 triggerId: id,
+                triggers: this.listForSession(botSessionId, botId),
               };
             }
 
@@ -940,6 +888,7 @@ export class BotTriggerService {
                 ok: true,
                 triggerId: existing.id,
                 matchedCount,
+                triggers: this.listForSession(botSessionId, botId),
                 ...(refreshed?.last_check_at !== null && refreshed?.last_check_at !== undefined
                   ? { lastCheckAtByTriggerId: { [existing.id]: refreshed.last_check_at } }
                   : {}),
@@ -1216,12 +1165,8 @@ export class BotTriggerService {
       });
 
       const refreshed = this.getRow(row.id);
-      if (refreshed) {
-        if (flushImmediately && bounded.length > 0) {
-          await this.flushPendingBatch(refreshed);
-        } else if (errorChanged) {
-          await this.syncTriggerDoc(refreshed);
-        }
+      if (refreshed && flushImmediately && bounded.length > 0) {
+        await this.flushPendingBatch(refreshed);
       }
       return events.length;
     } catch (error) {
@@ -1246,10 +1191,6 @@ export class BotTriggerService {
             row.id
           );
       });
-      if (errorChanged) {
-        const refreshed = this.getRow(row.id);
-        if (refreshed) await this.syncTriggerDoc(refreshed);
-      }
       throw error;
     }
   }
@@ -1448,8 +1389,6 @@ export class BotTriggerService {
             )
             .run(now, row.id);
         });
-        const disabled = this.getRow(row.id);
-        if (disabled) await this.syncTriggerDoc(disabled);
         return;
       }
       resolvedBot = bot;
@@ -1476,8 +1415,6 @@ export class BotTriggerService {
             )
             .run(now, row.id);
         });
-        const disabled = this.getRow(row.id);
-        if (disabled) await this.syncTriggerDoc(disabled);
         return;
       }
       if (primary.reason === 'stopped') {
@@ -1504,12 +1441,8 @@ export class BotTriggerService {
             effectiveBotId
           )
         : null);
-    const botMemory =
-      effectiveBot &&
-      !effectiveBot.isArchived &&
-      verifyWorkspaceBotOwnership(effectiveBot, this.deps.workspaceId)
-        ? effectiveBot.memory
-        : undefined;
+    const verifiedBot = verifyWorkspaceBot(effectiveBot, this.deps.workspaceId);
+    const botMemory = verifiedBot && !verifiedBot.isArchived ? verifiedBot.memory : undefined;
     const policy = parsePolicy(row.policy_json);
     const config = parseTriggerConfig(row.config_json, this.deps.logger, row.id);
     const summary = config ? formatConnectorTriggerSummary(config) : undefined;
@@ -1554,9 +1487,6 @@ export class BotTriggerService {
       return;
     }
 
-    const primaryDoc = await this.deps.manager.getOrCreateSessionDoc(primarySessionId);
-    const primaryBackend = await createSessionBackend(primaryDoc, primaryMeta);
-
     for (const group of toDispatch) {
       const { subjectKey, events } = group;
       const { sessionId: contextSessionId, meta: contextMeta } =
@@ -1595,7 +1525,6 @@ export class BotTriggerService {
           tag: 'bot-triggers',
           updater: (existing) => ({
             id: workItemId,
-            ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
             title: initialWorkItemTitle.slice(0, 160),
             stage: 'working',
             origin: 'trigger',
@@ -1698,6 +1627,8 @@ export class BotTriggerService {
       try {
         const result = await enqueueBotSessionTurn({
           manager: this.deps.manager,
+          workspaceId: this.deps.workspaceId,
+          bot: verifiedBot,
           sessionId: contextSessionId,
           machineId: this.deps.machineId,
           meta: { ...contextMeta, cliType, agentType },
@@ -1709,8 +1640,6 @@ export class BotTriggerService {
           historySource: {
             sessionId: primarySessionId,
             meta: primaryMeta,
-            doc: primaryDoc,
-            backend: primaryBackend,
           },
           overrides: { memory: botMemory },
           isAborted: () => this.lifecycle.isDisposingOrDisposed,
@@ -1729,9 +1658,6 @@ export class BotTriggerService {
         throw error;
       }
     }
-
-    const refreshed = this.getRow(row.id);
-    if (refreshed) await this.syncTriggerDoc(refreshed);
   }
 
   /**
@@ -1846,7 +1772,6 @@ export class BotTriggerService {
               tag: 'bot-triggers',
               updater: (existing) => ({
                 id: workItemId,
-                ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
                 title: existing?.title || triggerTitle,
                 stage: nextStage,
                 origin: 'trigger',
@@ -1893,7 +1818,7 @@ export class BotTriggerService {
               card: extracted.card,
               externalRefs,
             });
-            if (!deliveryText && extracted.images.length === 0) {
+            if (!deliveryText && extracted.attachments.length === 0) {
               deliveryFailures.push('Empty trigger summary');
             } else {
               for (const target of deliveryTargets) {
@@ -1912,8 +1837,8 @@ export class BotTriggerService {
                     target,
                     text: deliveryText,
                     ...(deliveryCard ? { card: deliveryCard } : {}),
-                    ...(extracted.images.length > 0
-                      ? { images: extracted.images, sourceSessionId: contextSessionId }
+                    ...(extracted.attachments.length > 0
+                      ? { attachments: extracted.attachments, sourceSessionId: contextSessionId }
                       : {}),
                     idempotencyKey: `trg-out:${turnRow.trigger_id}:${turnRow.user_turn_id}:${targetKey}`,
                   });

@@ -140,7 +140,13 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
   } = ports;
 
   const prepareCreate = async (payload: SessionToCreate): Promise<CreateSessionResult> => {
-    const wanted = payload.historyBackend ?? defaultHistoryBackend;
+    // Private grants cover only the separate Roost history. The Loro room
+    // carries owner/machine control data and cannot be shared with a reader.
+    const requested =
+      runtime!.contentMode === 'e2ee' && payload.sessionId?.startsWith('ps1_')
+        ? 'roost'
+        : payload.historyBackend;
+    const wanted = requested ?? defaultHistoryBackend;
     const machine =
       wanted === 'roost'
         ? ((await runtime!.repo.getDocMeta(getMachineRoomId(payload.machineId)))?.meta as
@@ -152,17 +158,17 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
       wanted === 'roost' &&
       !machineSupportsE2eeRoostStreams(machine)
         ? (() => {
-            if (payload.historyBackend === 'roost') requireEncryptedRoostStreamsOwner(machine);
+            if (requested === 'roost') requireEncryptedRoostStreamsOwner(machine);
             return 'loro' as const;
           })()
         : resolveNewSessionHistoryBackend(machine, {
-            requested: payload.historyBackend,
+            requested,
             preferred: defaultHistoryBackend,
           });
     const result = buildSessionCreateResult({ ...payload, historyBackend: backend }, backend);
     // A new top-level conversation lands at the top of Status Focus. Sessions
-    // opened by another conversation and child Tabs render nested under their
-    // opener, so they keep no key and never reorder the root row.
+    // opened by another conversation and child Tabs are placed by their opener,
+    // so they keep no key or section and never reorder the root row.
     const parentId =
       payload.parentConversationId === null
         ? undefined
@@ -174,13 +180,7 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
       result.sessionMeta.openedByRootSessionId = payload.openedByRootSessionId;
     if (payload.parentConversationId !== undefined)
       result.sessionMeta.parentConversationId = payload.parentConversationId;
-    if (!payload.parentSessionId && parentId) {
-      const parent = readSessionMeta(parentId);
-      if (parent?.isPinned && parent.pinSectionId && !parent.isArchived) {
-        result.sessionMeta.isPinned = true;
-        result.sessionMeta.pinSectionId = parent.pinSectionId;
-      }
-    } else if (!payload.parentSessionId) {
+    if (!payload.parentSessionId && !parentId) {
       const orderKey = payload.orderKey ?? planNewSessionOrderKey?.();
       if (orderKey) result.sessionMeta.orderKey = orderKey;
       if (payload.isPinned === true) {

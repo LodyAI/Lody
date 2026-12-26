@@ -33,7 +33,7 @@ import {
 } from '@/atoms/workspace-content-mode';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
-import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
+import { useWorkspaceCatalogSelector } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { resolveLegacyWorkspaceQueryStatus } from '@/lib/legacy-workspace-admission';
 import { useWorkspaceRouteTargetSlug } from '../providers/workspace-route-target';
@@ -178,7 +178,14 @@ export function resolveMemoryRepoTargetMachineId(
 
 /** Reactive Lody Memory catalog and reverse Bot bindings for the active workspace. */
 export function useMemoryRepos(): MemoryReposSnapshot {
-  const { memoryRepos: allRepos, loaded, synced } = useWorkspaceCatalog();
+  const { memoryRepos: allRepos, loaded, synced } = useWorkspaceCatalogSelector(
+    (snapshot) => ({
+      memoryRepos: snapshot.memoryRepos,
+      loaded: snapshot.loaded,
+      synced: snapshot.synced,
+    }),
+    (a, b) => a.memoryRepos === b.memoryRepos && a.loaded === b.loaded && a.synced === b.synced
+  );
   const { bots } = useWorkspaceBotsCatalog();
   const currentUserId = useWorkspaceLocalAccountId();
 
@@ -253,7 +260,7 @@ export function useMemoryRepoActions() {
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
   const currentWorkspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const routeSlug = useWorkspaceRouteTargetSlug() ?? currentWorkspaceSlug;
-  const { memoryRepos: allRepos } = useWorkspaceCatalog();
+  const allRepos = useWorkspaceCatalogSelector((snapshot) => snapshot.memoryRepos);
   const currentUserId = useWorkspaceLocalAccountId();
   const cloudAdmission = useCloudMemoryAdmissionStatus(
     currentWorkspaceId ?? runtime?.workspaceId ?? null

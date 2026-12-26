@@ -1,27 +1,27 @@
 use super::mcp_session_orchestration_media::{
-    append_quote_blocks_to_prompt, build_user_turn_items_with_attachments, parse_wait_timeout_ms,
-    resolve_chat_quotes, resolve_run_config_for_agent, unpack_defaults_and_meta,
-    validate_and_resolve_attachments,
+    ResolvedRunConfig, append_quote_blocks_to_prompt, build_user_turn_items_with_attachments,
+    parse_wait_timeout_ms, resolve_chat_quotes, resolve_run_config_for_agent,
+    unpack_defaults_and_meta, validate_and_resolve_attachments,
 };
 use super::{
     build_delegated_author, canonicalize_json, err_resp, err_struct, has_collaboration_stopped,
-    is_ancestor_of, is_valid_operation_id, last_user_input_defaults, map_port_err, ok_json,
-    reused_operation_error, sha256_hex,
+    is_ancestor_of, is_valid_operation_id, last_user_input_defaults, map_port_err,
+    merge_chat_turn_config_option_values, ok_json, reused_operation_error, sha256_hex,
 };
 use crate::DaemonRuntime;
-use crate::mcp_session_read_helpers::{format_iso_millis, non_empty_str};
+use crate::mcp_session_read_helpers::{NormalizedSessionMeta, format_iso_millis, non_empty_str};
 use crate::text::non_empty_trimmed_owned;
-use lody_app::{AppResponse, McpChatRequest, McpOrchestrationOutcome};
+use lody_app::{AppResponse, McpChatRequest, McpOrchestrationOutcome, McpStructuredError};
 use lody_kernel::{FrozenTurnInvocation, TurnSourceKind};
 use lody_ports::{
     AcceptOperationOutcome, AcceptOperationRequest, CHAIN_DEPTH_MAX, DataPlaneRoom,
     LoroSessionDocMutation, OPERATION_DEFAULT_DEADLINE_MS, OPERATION_MAX_DEADLINE_MS,
     OPERATION_MIN_DEADLINE_MS, OperationItemError, OperationItemRecord, OperationItemStatus,
     OperationKind, OperationState, PortError, PortErrorKind, PortResult, SessionId, SteerVerdict,
-    VerifiedPrincipal,
+    UserId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,7 +52,170 @@ pub(super) fn parse_chat_deadline_ms(
     }
 }
 
+/// An existing session the invoking session may write to.
+pub(super) struct ChatTarget<'a> {
+    pub(super) session_id: String,
+    pub(super) meta: &'a NormalizedSessionMeta,
+    pub(super) machine_id: String,
+    pub(super) is_remote: bool,
+}
+
+/// The settings of a follow-up turn.
+pub(super) struct FollowUpSettings {
+    cli_type: String,
+    agent_type: String,
+    mode_id: Option<String>,
+    model_id: Option<String>,
+    config_option_values: Option<Value>,
+    mcp_server_ids: Option<Vec<String>>,
+}
+
+impl FollowUpSettings {
+    /// An explicit choice wins, then the target session's own setting, then the setting of its
+    /// last user turn.
+    pub(super) fn resolve(
+        run_config: &ResolvedRunConfig,
+        mcp_server_ids: Option<Vec<String>>,
+        target_fields: Option<&Map<String, Value>>,
+        agent_config: &Value,
+        entries: &[Value],
+    ) -> Self {
+        let (last_mode, last_model, last_cov, last_mcp) = last_user_input_defaults(entries);
+        let session_field = |key: &str| target_fields.and_then(|f| non_empty_str(f, key));
+        let agent_field = |key: &str| {
+            session_field(key)
+                .or_else(|| agent_config.get(key).and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string()
+        };
+        Self {
+            cli_type: agent_field("cliType"),
+            agent_type: agent_field("agentType"),
+            mode_id: run_config
+                .mode_id
+                .clone()
+                .or_else(|| session_field("modeId").map(ToOwned::to_owned))
+                .or(last_mode),
+            model_id: run_config
+                .model_id
+                .clone()
+                .or_else(|| session_field("modelId").map(ToOwned::to_owned))
+                .or(last_model),
+            config_option_values: merge_chat_turn_config_option_values(
+                run_config.config_option_values.clone(),
+                last_cov,
+                run_config.model_id.as_deref(),
+            ),
+            mcp_server_ids: mcp_server_ids.or(last_mcp),
+        }
+    }
+
+    pub(super) fn input_config(
+        &self,
+        prompt: &str,
+        agent_config_id: &str,
+        chain_depth: u32,
+        steers_remote_turn: bool,
+    ) -> Map<String, Value> {
+        let mut config = Map::from_iter([
+            ("prompt".to_string(), json!(prompt)),
+            ("cliType".to_string(), json!(self.cli_type)),
+            ("agentType".to_string(), json!(self.agent_type)),
+            ("agentConfigId".to_string(), json!(agent_config_id)),
+            ("chainDepth".to_string(), json!(chain_depth)),
+        ]);
+        if steers_remote_turn {
+            config.insert("deliveryMode".to_string(), json!("steer"));
+        }
+        if let Some(mode_id) = &self.mode_id {
+            config.insert("modeId".to_string(), json!(mode_id));
+        }
+        if let Some(model_id) = &self.model_id {
+            config.insert("modelId".to_string(), json!(model_id));
+        }
+        if let Some(values) = &self.config_option_values {
+            config.insert("configOptionValues".to_string(), values.clone());
+        }
+        if let Some(ids) = &self.mcp_server_ids {
+            config.insert("mcpServerIds".to_string(), json!(ids));
+        }
+        config
+    }
+}
+
 impl DaemonRuntime {
+    pub(super) fn resolve_chat_target<'a>(
+        &self,
+        selector: &str,
+        workspace_id: &WorkspaceId,
+        invoking_session_id: &SessionId,
+        requester_uid: &UserId,
+        metas: &'a BTreeMap<String, NormalizedSessionMeta>,
+        raw_fields: &BTreeMap<String, Map<String, Value>>,
+    ) -> Result<ChatTarget<'a>, McpStructuredError> {
+        let session_id = self.resolve_session_selector(
+            Some(selector),
+            workspace_id,
+            invoking_session_id,
+            requester_uid,
+            metas,
+        )?;
+        if session_id == invoking_session_id.0 {
+            return Err(err_struct(
+                "SELF_CHAT_FORBIDDEN",
+                "Cannot send lody_session_chat to the invoking session itself",
+                false,
+            ));
+        }
+        let meta = metas.get(&session_id).ok_or_else(|| {
+            err_struct(
+                "SESSION_NOT_FOUND",
+                format!("Target session '{session_id}' not found"),
+                false,
+            )
+        })?;
+        if meta.archived || self.is_session_archived(workspace_id, &SessionId(session_id.clone())) {
+            return Err(err_struct(
+                "SESSION_ARCHIVED",
+                format!("Target session '{session_id}' is archived"),
+                false,
+            ));
+        }
+        if meta.has_explicit_owner && meta.owner_user_id != requester_uid.0 {
+            return Err(err_struct(
+                "SESSION_PERMISSION_DENIED",
+                "Target session belongs to another user",
+                false,
+            ));
+        }
+        if is_ancestor_of(&session_id, &invoking_session_id.0, metas) {
+            return Err(err_struct(
+                "REVERSE_CHAT_FORBIDDEN",
+                "Cannot send lody_session_chat upstream to an ancestor session",
+                false,
+            ));
+        }
+        if has_collaboration_stopped(&session_id, metas, raw_fields) {
+            return Err(err_struct(
+                "COLLABORATION_STOPPED",
+                "Delegated orchestration has been stopped for the target conversation tree",
+                false,
+            ));
+        }
+        let local_machine_id = &self.deps.machine_id.0;
+        let is_remote = !meta.machine_id.is_empty() && meta.machine_id != *local_machine_id;
+        Ok(ChatTarget {
+            machine_id: if is_remote {
+                meta.machine_id.clone()
+            } else {
+                local_machine_id.clone()
+            },
+            session_id,
+            meta,
+            is_remote,
+        })
+    }
+
     pub(crate) async fn mcp_session_chat(
         &self,
         caller: &VerifiedPrincipal,
@@ -179,74 +342,27 @@ impl DaemonRuntime {
             ));
         }
 
-        let target_sid = match self.resolve_session_selector(
-            Some(selector),
+        let ChatTarget {
+            session_id: target_sid,
+            meta: target_meta,
+            machine_id: target_machine_id,
+            is_remote,
+        } = match self.resolve_chat_target(
+            selector,
             &req.workspace_id,
             &req.invoking_session_id,
             &requester_uid,
             &metas,
+            &raw_fields,
         ) {
-            Ok(sid) => sid,
-            Err(e) => {
+            Ok(target) => target,
+            Err(err) => {
                 return Ok(AppResponse::McpOrchestration(
-                    McpOrchestrationOutcome::Error { error: e },
+                    McpOrchestrationOutcome::Error { error: err },
                 ));
             }
         };
-
-        if target_sid == req.invoking_session_id.0 {
-            return Ok(err_resp(
-                "SELF_CHAT_FORBIDDEN",
-                "Cannot send lody_session_chat to the invoking session itself",
-                false,
-            ));
-        }
-
-        let Some(target_meta) = metas.get(&target_sid) else {
-            return Ok(err_resp(
-                "SESSION_NOT_FOUND",
-                format!("Target session '{target_sid}' not found"),
-                false,
-            ));
-        };
-        if target_meta.archived
-            || self.is_session_archived(&req.workspace_id, &SessionId(target_sid.clone()))
-        {
-            return Ok(err_resp(
-                "SESSION_ARCHIVED",
-                format!("Target session '{target_sid}' is archived"),
-                false,
-            ));
-        }
-        if target_meta.has_explicit_owner && target_meta.owner_user_id != requester_uid.0 {
-            return Ok(err_resp(
-                "SESSION_PERMISSION_DENIED",
-                "Target session belongs to another user",
-                false,
-            ));
-        }
         let local_machine_id = self.deps.machine_id.0.clone();
-        let is_remote =
-            !target_meta.machine_id.is_empty() && target_meta.machine_id != local_machine_id;
-        let target_machine_id = if is_remote {
-            target_meta.machine_id.clone()
-        } else {
-            local_machine_id.clone()
-        };
-        if is_ancestor_of(&target_sid, &req.invoking_session_id.0, &metas) {
-            return Ok(err_resp(
-                "REVERSE_CHAT_FORBIDDEN",
-                "Cannot send lody_session_chat upstream to an ancestor session",
-                false,
-            ));
-        }
-        if has_collaboration_stopped(&target_sid, &metas, &raw_fields) {
-            return Ok(err_resp(
-                "COLLABORATION_STOPPED",
-                "Delegated orchestration has been stopped for the target conversation tree",
-                false,
-            ));
-        }
 
         let (quote_blocks, quote_refs) = match resolve_chat_quotes(
             self,
@@ -407,38 +523,21 @@ impl DaemonRuntime {
             }
         };
 
-        let (last_mode, last_model, last_cov, last_mcp) = last_user_input_defaults(&entries);
-        let cli_type = target_raw_fields
-            .and_then(|f| non_empty_str(f, "cliType"))
-            .or_else(|| agent_cfg.get("cliType").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_string();
-        let agent_type = target_raw_fields
-            .and_then(|f| non_empty_str(f, "agentType"))
-            .or_else(|| agent_cfg.get("agentType").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_string();
-        let mcp_server_ids = mcp_server_ids.or(last_mcp);
-        let mode_id = resolved_run_cfg
-            .mode_id
-            .clone()
-            .or_else(|| {
-                target_raw_fields.and_then(|f| non_empty_str(f, "modeId").map(ToOwned::to_owned))
-            })
-            .or(last_mode);
-        let model_id = resolved_run_cfg
-            .model_id
-            .clone()
-            .or_else(|| {
-                target_raw_fields.and_then(|f| non_empty_str(f, "modelId").map(ToOwned::to_owned))
-            })
-            .or(last_model);
-        let config_option_values =
-            crate::mcp_session_orchestration::merge_chat_turn_config_option_values(
-                resolved_run_cfg.config_option_values.clone(),
-                last_cov,
-                resolved_run_cfg.model_id.as_deref(),
-            );
+        let settings = FollowUpSettings::resolve(
+            &resolved_run_cfg,
+            mcp_server_ids,
+            target_raw_fields,
+            &agent_cfg,
+            &entries,
+        );
+        let FollowUpSettings {
+            cli_type,
+            agent_type,
+            mode_id,
+            model_id,
+            config_option_values,
+            mcp_server_ids,
+        } = &settings;
 
         let mut canonical_obj = serde_json::Map::from_iter([
             ("kind".to_string(), json!("session_chat")),
@@ -677,7 +776,6 @@ impl DaemonRuntime {
             .and_then(|i| i.user_turn_id.clone())
             .unwrap_or(deterministic_turn_id);
         let is_roost = target_meta.history_backend.as_deref() == Some("roost");
-        let target_chain_depth = chain_depth + 1;
 
         let staged_blocks = match self
             .stage_attachments_for_target(
@@ -713,29 +811,14 @@ impl DaemonRuntime {
         };
         let turn_items = build_user_turn_items_with_attachments(&effective_prompt, &staged_blocks);
 
-        let mut cfg_obj = serde_json::Map::new();
-        cfg_obj.insert("prompt".to_string(), json!(effective_prompt));
-        cfg_obj.insert("cliType".to_string(), json!(cli_type));
-        cfg_obj.insert("agentType".to_string(), json!(agent_type));
-        cfg_obj.insert("agentConfigId".to_string(), json!(agent_config_id));
-        cfg_obj.insert("chainDepth".to_string(), json!(target_chain_depth));
-        if is_remote && delivery_mode == "steer" {
-            cfg_obj.insert("deliveryMode".to_string(), json!("steer"));
-        }
+        let mut cfg_obj = settings.input_config(
+            &effective_prompt,
+            &agent_config_id,
+            chain_depth + 1,
+            is_remote && delivery_mode == "steer",
+        );
         if !staged_blocks.is_empty() {
             cfg_obj.insert("inputBlocks".to_string(), json!(staged_blocks));
-        }
-        if let Some(ref m) = mode_id {
-            cfg_obj.insert("modeId".to_string(), json!(m));
-        }
-        if let Some(ref m) = model_id {
-            cfg_obj.insert("modelId".to_string(), json!(m));
-        }
-        if let Some(ref cov) = config_option_values {
-            cfg_obj.insert("configOptionValues".to_string(), cov.clone());
-        }
-        if let Some(ref ids) = mcp_server_ids {
-            cfg_obj.insert("mcpServerIds".to_string(), json!(ids));
         }
         let input_config = Value::Object(cfg_obj);
 
@@ -863,15 +946,9 @@ impl DaemonRuntime {
             already_has_user_entry,
             is_latest_user_turn,
         ) = {
-            let entries = if is_roost {
-                data_plane
-                    .roost_read_raw_entries(&req.workspace_id, &target_sid)
-                    .unwrap_or_default()
-            } else {
-                data_plane
-                    .read_loro_session_history_entries(&req.workspace_id, &target_sid)
-                    .unwrap_or_default()
-            };
+            let entries = data_plane
+                .read_history_entries(&req.workspace_id, &target_sid, is_roost)
+                .unwrap_or_default();
             let is_latest_user_turn = entries
                 .iter()
                 .rev()
@@ -1458,8 +1535,8 @@ impl DaemonRuntime {
                         requester_uid: &requester_uid,
                         prompt: &effective_prompt,
                         agent_config_id: &agent_config_id,
-                        cli_type: &cli_type,
-                        agent_type: &agent_type,
+                        cli_type,
+                        agent_type,
                         mode_id: mode_id.as_deref(),
                         model_id: model_id.as_deref(),
                         config_option_values: config_option_values.as_ref(),

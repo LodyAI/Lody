@@ -15,6 +15,7 @@ import {
   readWorkspaceBotForSession,
   resolveBotSessionBootstrap,
   resolveEffectiveTurnMemoryBinding,
+  type BotConnectedChannelsReader,
   type MemoryBootstrapReader,
 } from '@/bot/bot-catalog';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
@@ -991,6 +992,7 @@ export type SessionExecutionServiceDeps = {
   /** Evict idle sessions if system memory is under pressure */
   evictForMemoryPressure: (excludeSessionId?: SessionId) => Promise<MemoryPressureEvictionResult>;
   readMemoryBootstrap?: MemoryBootstrapReader;
+  listBotConnectedChannels?: BotConnectedChannelsReader;
 };
 
 const shouldRedactEnvKey = (key: string): boolean => /token|secret|password|passwd|key/i.test(key);
@@ -2027,22 +2029,6 @@ export class SessionExecutionService {
     if (turnId && analytics?.turnId === turnId) {
       this.turnAnalyticsBySession.delete(sessionId);
     }
-  }
-
-  private captureDuplicateDispatchPrevented(
-    sessionId: SessionId,
-    existingTurnId: string,
-    userTurnId: string | undefined
-  ): void {
-    captureCli(
-      'duplicate_dispatch_prevented',
-      {
-        ...this.baseSessionAnalyticsProps(sessionId),
-        existing_turn_id: existingTurnId,
-        ...(userTurnId ? { user_turn_id: userTurnId } : {}),
-      },
-      { tier: 'C' }
-    );
   }
 
   getExecutionSnapshot(sessionId: SessionId): SessionExecutionSnapshot {
@@ -5548,7 +5534,6 @@ export class SessionExecutionService {
     const existingRuntime = this.turnControl.get(sessionId)?.data;
     if (existingRuntime) {
       releaseConflict();
-      this.captureDuplicateDispatchPrevented(sessionId, existingRuntime.turnId, userTurnId);
       this.deps.logger.warn(
         `[${sessionId}] Prevented duplicate visible turn dispatch while turn ${existingRuntime.turnId} is active`
       );
@@ -5689,7 +5674,6 @@ export class SessionExecutionService {
       if (!registered) {
         const activeTurnId = this.turnControl.get(sessionId)?.turnId ?? turnId;
         this.deps.clearConversationTurn(sessionId, turnId);
-        this.captureDuplicateDispatchPrevented(sessionId, activeTurnId, userTurnId);
         span.end({ outcome: 'duplicate', activeTurnId });
         return 'duplicate';
       }
@@ -8230,6 +8214,7 @@ export class SessionExecutionService {
       const restoreBotBootstrap = yield* self.tryPromise(() =>
         resolveBotSessionBootstrap(self.deps.workspaceDocument.repo, message.workspaceId, meta, {
           readMemoryBootstrap: self.deps.readMemoryBootstrap,
+          listConnectedChannels: self.deps.listBotConnectedChannels,
           requesterUserId: userId,
           explicitMemory: acpSessionConfig.memory,
         })
@@ -8991,7 +8976,11 @@ export class SessionExecutionService {
                 self.deps.workspaceDocument.repo,
                 message.workspaceId,
                 botAccessMeta,
-                userId
+                userId,
+                {
+                  cliType: acpSessionConfig.cliType ?? botAccessMeta?.cliType,
+                  agentType: acpSessionConfig.agentType ?? botAccessMeta?.agentType,
+                }
               )
             )
             .pipe(
@@ -9133,10 +9122,9 @@ export class SessionExecutionService {
               handoverPlan = retire.reusablePlan;
             }
           }
-          if (
-            readySession &&
-            (!readySession.agentClient?.isCreated() || !readySession.acpSessionId)
-          ) {
+          const isMountedSessionUnready = (candidate: ISession): boolean =>
+            !candidate.agentClient?.isCreated() || !candidate.acpSessionId;
+          if (readySession && isMountedSessionUnready(readySession)) {
             const pending = self.deps.sessionManager.getPendingSession(sessionId);
             if (pending) {
               self.deps.logger.debug(
@@ -9187,6 +9175,36 @@ export class SessionExecutionService {
             }
           }
 
+          if (readySession && isMountedSessionUnready(readySession)) {
+            const brokenSession = readySession;
+            yield* ctx.abortIfCancelled();
+            self.deps.logger.warn(
+              `[${sessionId}] Mounted ACP session is not ready for chat; retiring broken session before restoring`
+            );
+            // Suppress agent-death lifecycle events while replacing the broken
+            // runtime inside this turn so MessageHandler does not finalize the
+            // continuing turn before the replacement agent starts.
+            const retireBroken = self.deps.sessionManager.retireSessionForReconfiguration
+              ? self
+                  .tryPromise(() =>
+                    self.deps.sessionManager.retireSessionForReconfiguration(brokenSession)
+                  )
+                  .pipe(
+                    Effect.catch((error) => {
+                      self.deps.sessionManager.detachSession?.(brokenSession);
+                      return Effect.fail(error);
+                    })
+                  )
+              : self.tryPromise(() => brokenSession.terminate(true));
+            yield* self.ignoreWithWarning(
+              sessionId,
+              'Failed to retire broken session before restoring',
+              retireBroken
+            );
+            readySession = null;
+            session = null;
+          }
+
           if (!readySession) {
             readySession = yield* restoreMissingSession(ctx, initialRetirePlan);
           } else {
@@ -9200,7 +9218,7 @@ export class SessionExecutionService {
           // so we assert here.
           const resolvedSession = readySession as ISession;
 
-          if (!resolvedSession.agentClient?.isCreated() || !resolvedSession.acpSessionId) {
+          if (isMountedSessionUnready(resolvedSession)) {
             yield* ctx.abortIfCancelled();
             yield* acpReplaySuppression.release;
             self.deps.logger.warn(
@@ -9350,7 +9368,11 @@ export class SessionExecutionService {
       this.deps.workspaceDocument.repo,
       workspaceId,
       existingMeta,
-      message.userId
+      message.userId,
+      {
+        cliType: acpSessionConfig.cliType,
+        agentType: acpSessionConfig.agentType,
+      }
     );
     const createIsCollabRequest = readSessionBotContextKind(existingMeta) === 'collab_request';
     const createBotBootstrap = await resolveBotSessionBootstrap(
@@ -9359,6 +9381,7 @@ export class SessionExecutionService {
       existingMeta,
       {
         readMemoryBootstrap: this.deps.readMemoryBootstrap,
+        listConnectedChannels: this.deps.listBotConnectedChannels,
         requesterUserId: message.userId,
         explicitMemory: acpSessionConfig.memory,
       }

@@ -13,6 +13,7 @@ import {
   SidebarSectionReadItem,
   type MarkSectionRead,
 } from './sidebar-section-menu';
+import { SessionRowPinSectionSubmenu, type SidebarPinSectionMenu } from './pin-section-menu';
 import { themeDuration, themeEasing, themeRadius, themeSpace } from '../style/theme-scale.stylex';
 import {
   closestCenter,
@@ -116,6 +117,7 @@ import {
   SessionRowOpenedByMenuItems,
   SessionRowParentMenuItems,
   SidebarListSkeleton,
+  SidebarShowMoreButton,
   buildFoldedChildrenActivityMap,
   buildSessionRowOpenedByTreeSlot,
   SIDEBAR_HOVER_ACTION_CLASS,
@@ -515,47 +517,12 @@ const rowStyles = stylex.create({
   },
   /** The group's trailing slot. */
   groupAction: { marginRight: themeSpace[2], flexShrink: 0 },
-  /** The small square that stands in for the toggle list's chevron. */
-  toggleBox: {
-    display: 'flex',
-    height: themeSpace[4],
-    width: themeSpace[4],
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   /** A row's own hairline edge: a transparent border that a focus ring can
       replace without moving anything. */
   rowBorder: {
     borderWidth: '1px',
     borderStyle: 'solid',
     borderColor: 'transparent',
-  },
-  /** The row that shows the rest of a group. */
-  showMore: {
-    display: 'flex',
-    height: '26px',
-    userSelect: 'none',
-    alignItems: 'center',
-    gap: themeSpace[2],
-    borderRadius: themeRadius.md,
-    paddingInline: themeSpace[2],
-    textAlign: 'left',
-    transitionProperty:
-      'color, background-color, border-color, text-decoration-color, fill, stroke',
-    transitionDuration: '150ms',
-    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
-    backgroundColor: { default: 'transparent', ':hover': themeColors.sidebarHover },
-    color: {
-      default: 'hsl(var(--sidebar-foreground-muted) / 0.8)',
-      ':hover': themeColors.sidebarHoverForeground,
-    },
-    // The Tailwind `focus-visible:ring-2 focus-visible:ring-sidebar-ring/40`
-    // this row used to carry declared a full box-shadow in the utilities
-    // layer, which erased the app's global inset focus ring, and the app
-    // forces Tailwind's own ring transparent — so the row showed NO focus
-    // indicator of its own. Keep that: no resting shadow, and no focus
-    // shadow.
-    boxShadow: { default: null, ':focus-visible': 'none' },
   },
   smallGlyph: { width: themeSpace[3.5], height: themeSpace[3.5] },
   /** The drag handle's own box. */
@@ -653,6 +620,10 @@ export type SessionListRow = {
   /** Auto delivery stopped for this conversation's PR and needs the person. */
   deliveryStalled?: boolean;
   isPinned?: boolean;
+  snoozedUntil?: number;
+  settledAt?: number;
+  /** Its parent places it: no Pin of its own. */
+  followsParent?: boolean;
   isWorktree?: boolean;
   externalHistoryProvider?: LocalProjectHistoryProvider | null;
   owner?: SessionListRowOwner | null;
@@ -744,6 +715,8 @@ export type SessionListProps = {
   ) => void | Promise<void>;
   /** Toggle pin state for a session. Receives the next desired state (true = pin, false = unpin). */
   onTogglePinSession?: (sessionId: string, nextPinned: boolean) => void;
+  /** Pin-section submenu entries for moving a session into a pin section. */
+  pinSectionMenu?: SidebarPinSectionMenu;
   /**
    * Copy a shareable URL for the session. The parent owns URL construction so the
    * sidebar component can stay agnostic about workspace slugs and origins.
@@ -1147,6 +1120,7 @@ type SessionGroupSectionProps = {
     parentConversationId: string | null
   ) => void | Promise<void>;
   onTogglePinSession?: (sessionId: string, nextPinned: boolean) => void;
+  pinSectionMenu?: SidebarPinSectionMenu;
   onCopySessionUrl?: (sessionId: string) => void;
   onShareSessionWithTeam?: (sessionId: string) => void;
   onNew?: (repoFullName?: string) => void;
@@ -1201,6 +1175,7 @@ type SessionGroupRowProps = Pick<
   | 'onRenameSession'
   | 'onSetSessionParentConversation'
   | 'onTogglePinSession'
+  | 'pinSectionMenu'
   | 'onCopySessionUrl'
   | 'onShareSessionWithTeam'
   | 'onOpenPullRequest'
@@ -1294,6 +1269,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
   onRenameSession,
   onSetSessionParentConversation,
   onTogglePinSession,
+  pinSectionMenu,
   onCopySessionUrl,
   onShareSessionWithTeam,
   onOpenPullRequest,
@@ -1444,10 +1420,16 @@ const SessionGroupRow = memo(function SessionGroupRow({
       : baseOpenedByTreeSlot;
   const openedByOpener = openedByTreeSlot?.kind === 'opener' ? openedByTreeSlot : null;
   const canToggleOpenedSessions = openedByOpener !== null;
+  const canTogglePin = Boolean(onTogglePinSession) && !session.followsParent;
+  const canMoveToSection =
+    !session.followsParent &&
+    Boolean(pinSectionMenu) &&
+    (!readOnly || (session.snoozedUntil == null && session.settledAt == null));
   const hasStandardMenuActions = Boolean(
     canRename ||
     canSetParent ||
-    onTogglePinSession ||
+    canTogglePin ||
+    canMoveToSection ||
     canArchive ||
     canMarkUnread ||
     onCopySessionUrl ||
@@ -1479,6 +1461,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
         startSessionMentionDrag(event, {
           sessionId: session.sessionId,
           title: session.title,
+          placeable: !session.followsParent,
         });
         const groupEl =
           openedByTreeSlot?.kind !== 'child'
@@ -1716,9 +1699,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
       >
         {/* On a two-line row the leading and end slots sit in a box one title line
             tall, so they stay on the title line; otherwise the box disappears. */}
-        <div
-          className={showMetaLine ? lineBoxClassName : stylex.props(rowStyles.contents).className}
-        >
+        <div className={lineBoxClassName}>
           <SessionRowLeadingSlot openedByTree={openedByTreeSlot} />
         </div>
         <div {...stylex.props(showMetaLine ? rowStyles.metaColumn : rowStyles.contents)}>
@@ -1726,6 +1707,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
             className={cn(
               // Body role: conversation titles match prose in every organize mode.
               stylex.props(rowStyles.titleRow).className,
+              SIDEBAR_ROW_LINE_CLASS,
               SIDEBAR_ROW_TEXT_CLASS,
               stylex.props(sidebarSurface.title, showSelectedState && sidebarSurface.titleSelected)
                 .className
@@ -1751,9 +1733,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
           ) : null}
         </div>
         {/* Keep PR at the right edge. Line totals stay in the hover card. */}
-        <div
-          className={showMetaLine ? lineBoxClassName : stylex.props(rowStyles.contents).className}
-        >
+        <div className={lineBoxClassName}>
           <NativePluginRow
             kind="trailing"
             sessionId={session.sessionId}
@@ -1841,15 +1821,22 @@ const SessionGroupRow = memo(function SessionGroupRow({
           opener={openedByOpener}
           goToOpenerLabel={contextMenuLabels.goToOpenerSession}
         />
-        {onTogglePinSession ? (
+        {canTogglePin ? (
           <ContextMenu.Item
             icon={session.isPinned ? PinOff : Pin}
             onClick={() => {
-              onTogglePinSession(session.sessionId, !session.isPinned);
+              onTogglePinSession?.(session.sessionId, !session.isPinned);
             }}
           >
             {session.isPinned ? contextMenuLabels.unpin : contextMenuLabels.pin}
           </ContextMenu.Item>
+        ) : null}
+        {canMoveToSection && pinSectionMenu ? (
+          <SessionRowPinSectionSubmenu
+            itemId={session.sessionId}
+            menu={pinSectionMenu}
+            currentSectionId={session.isPinned ? pinSectionMenu.currentSectionId : undefined}
+          />
         ) : null}
         {canMarkUnread ? (
           <ContextMenu.Item
@@ -1894,7 +1881,12 @@ const SessionGroupRow = memo(function SessionGroupRow({
             }
           />
         ) : null}
-        {(openedByOpener || onTogglePinSession || canMarkUnread || canRename || canSetParent) &&
+        {(openedByOpener ||
+          canTogglePin ||
+          canMoveToSection ||
+          canMarkUnread ||
+          canRename ||
+          canSetParent) &&
         (onCopySessionUrl || session.branchName || shareMenuState) ? (
           <ContextMenu.Separator />
         ) : null}
@@ -1944,7 +1936,8 @@ const SessionGroupRow = memo(function SessionGroupRow({
           </ContextMenu.Item>
         ) : null}
         {(openedByOpener ||
-          onTogglePinSession ||
+          canTogglePin ||
+          canMoveToSection ||
           canMarkUnread ||
           canRename ||
           canSetParent ||
@@ -1987,7 +1980,8 @@ const SessionGroupRow = memo(function SessionGroupRow({
         />
         <SessionWindowMenuItem sessionId={session.sessionId} />
         {(openedByOpener ||
-          onTogglePinSession ||
+          canTogglePin ||
+          canMoveToSection ||
           canMarkUnread ||
           canRename ||
           canSetParent ||
@@ -2106,6 +2100,66 @@ const SessionGroupRow = memo(function SessionGroupRow({
  * and the hover controls are the same ⋯ / new chat / drag handle in the same
  * places. The ⋯ opens the row's own context menu.
  */
+function GroupHoverControls({
+  showMenu,
+  moreActionsLabel,
+  showNewChat,
+  newChatLabel,
+  onNewChat,
+  dragHandle,
+}: {
+  showMenu: boolean;
+  moreActionsLabel: string;
+  showNewChat: boolean;
+  newChatLabel: string;
+  onNewChat?: () => void;
+  dragHandle?: ReactNode;
+}) {
+  if (!showMenu && !showNewChat && !dragHandle) return null;
+  return (
+    <div {...stylex.props(rowStyles.projectControls)}>
+      {showMenu ? (
+        <button
+          type="button"
+          className={cn(SIDEBAR_HOVER_ACTION_CLASS, SIDEBAR_MENU_TRIGGER_OPEN_CLASS)}
+          aria-label={moreActionsLabel}
+          onClick={(event) => {
+            // Open the row's own right-click menu from a left click.
+            event.preventDefault();
+            event.stopPropagation();
+            const rect = event.currentTarget.getBoundingClientRect();
+            event.currentTarget.dispatchEvent(
+              new MouseEvent('contextmenu', {
+                bubbles: true,
+                cancelable: true,
+                clientX: Math.round(rect.left),
+                clientY: Math.round(rect.bottom),
+              })
+            );
+          }}
+        >
+          <MoreHorizontal {...stylex.props(rowStyles.smallGlyph)} />
+        </button>
+      ) : null}
+      {showNewChat ? (
+        <button
+          type="button"
+          className={SIDEBAR_HOVER_ACTION_CLASS}
+          aria-label={newChatLabel}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onNewChat?.();
+          }}
+        >
+          <SquarePen {...stylex.props(rowStyles.smallGlyph)} />
+        </button>
+      ) : null}
+      {dragHandle}
+    </div>
+  );
+}
+
 function ProjectGroupHeaderRow({
   group,
   selected,
@@ -2207,48 +2261,14 @@ function ProjectGroupHeaderRow({
         />
       </button>
       <span {...stylex.props(rowStyles.projectLabel)}>{group.label}</span>
-      {showMenu || showNew || dragHandle ? (
-        <div {...stylex.props(rowStyles.projectControls)}>
-          {showMenu ? (
-            <button
-              type="button"
-              className={cn(SIDEBAR_HOVER_ACTION_CLASS, SIDEBAR_MENU_TRIGGER_OPEN_CLASS)}
-              aria-label={t('sessions.moreActions', 'More actions')}
-              onClick={(event) => {
-                // Open the row's own right-click menu from a left click.
-                event.preventDefault();
-                event.stopPropagation();
-                const rect = event.currentTarget.getBoundingClientRect();
-                event.currentTarget.dispatchEvent(
-                  new MouseEvent('contextmenu', {
-                    bubbles: true,
-                    cancelable: true,
-                    clientX: Math.round(rect.left),
-                    clientY: Math.round(rect.bottom),
-                  })
-                );
-              }}
-            >
-              <MoreHorizontal {...stylex.props(rowStyles.projectSmallGlyph)} />
-            </button>
-          ) : null}
-          {showNew ? (
-            <button
-              type="button"
-              className={SIDEBAR_HOVER_ACTION_CLASS}
-              aria-label={t('sidebar.projectGroups.newChat', 'New chat in this project group')}
-              onClick={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                onNew?.();
-              }}
-            >
-              <SquarePen {...stylex.props(rowStyles.projectSmallGlyph)} />
-            </button>
-          ) : null}
-          {dragHandle}
-        </div>
-      ) : null}
+      <GroupHoverControls
+        showMenu={showMenu}
+        moreActionsLabel={t('sessions.moreActions', 'More actions')}
+        showNewChat={showNew}
+        newChatLabel={t('sidebar.projectGroups.newChat', 'New chat in this project group')}
+        onNewChat={onNew}
+        dragHandle={dragHandle}
+      />
       {activity ? <SidebarGroupActivityMark activity={activity} /> : null}
     </div>
   );
@@ -2322,6 +2342,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   onRenameSession,
   onSetSessionParentConversation,
   onTogglePinSession,
+  pinSectionMenu,
   onCopySessionUrl,
   onShareSessionWithTeam,
   onNew,
@@ -2343,16 +2364,24 @@ const SessionGroupSection = memo(function SessionGroupSection({
 }: SessionGroupSectionProps) {
   const { t } = useTranslation();
   const moreActionsLabel = t('sessions.moreActions', 'More actions');
+  const repoNewChatLabel = t('sidebar.repo.newChat', 'New chat');
   const isProjectGroup = group.kind === 'projectGroup';
-  // A repository row offers the menu a folder row does; touch has no hover menu.
-  const repoMenuEnabled =
-    group.kind === 'repo' &&
-    Boolean(group.repoFullName) &&
-    !isMobile &&
-    (Boolean(onEditRepoProject) ||
-      Boolean(onViewRepoPullRequests) ||
-      Boolean(onArchiveRepoChats) ||
-      Boolean(onMarkSectionRead));
+  const isDesktopRepo = group.kind === 'repo' && Boolean(group.repoFullName) && !isMobile;
+  const hasRepoSecondaryMenuActions =
+    Boolean(onMarkSectionRead) ||
+    Boolean(onViewRepoPullRequests) ||
+    Boolean(onEditRepoProject) ||
+    Boolean(onArchiveRepoChats);
+  // A repository row offers the hover controls and menu a folder row does; touch has no hover controls.
+  const showRepoNewChatButton = isDesktopRepo && Boolean(onNavigateToNewSession || onNew);
+  const repoMenuEnabled = showRepoNewChatButton || (isDesktopRepo && hasRepoSecondaryMenuActions);
+  const handleRepoNewChat = () => {
+    if (onNavigateToNewSession) {
+      onNavigateToNewSession(group.repoNavigationTarget ?? undefined);
+    } else if (group.repoFullName) {
+      onNew?.(group.repoFullName);
+    }
+  };
   const [repoMenuOpen, setRepoMenuOpen] = useState(false);
   const showGroupHeaderIcon = group.kind === 'repo' || isProjectGroup;
   const [renameTarget, setRenameTarget] = useState<RenameSessionDialogTarget | null>(null);
@@ -2524,6 +2553,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
                 data-sidebar-group-key={group.key}
                 data-menu-open={repoMenuOpen ? '' : undefined}
                 className={cn(
+                  'group',
                   stylex.props(
                     rowStyles.groupHeader,
                     isGroupLabel
@@ -2551,21 +2581,20 @@ const SessionGroupSection = memo(function SessionGroupSection({
                 )}
                 onClick={canNavigate ? handleNavigate : handleToggleGroup}
                 onKeyDown={
-                  canNavigate
+                  canNavigate || canToggle
                     ? (e) => {
+                        // Nested controls (toggle, More actions, New chat) own their keyboard activation.
+                        if (e.currentTarget !== e.target) return;
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
-                          handleNavigate();
-                        }
-                      }
-                    : canToggle
-                      ? (e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
+                          if (canNavigate) {
+                            handleNavigate();
+                          } else {
                             handleToggleGroup();
                           }
                         }
-                      : undefined
+                      }
+                    : undefined
                 }
               >
                 {showGroupHeaderIcon ? (
@@ -2619,29 +2648,13 @@ const SessionGroupSection = memo(function SessionGroupSection({
                   />
                 ) : null}
                 <span {...stylex.props(rowStyles.spacer)} aria-hidden="true" />
-                {repoMenuEnabled ? (
-                  <button
-                    type="button"
-                    className={cn(SIDEBAR_HOVER_ACTION_CLASS, SIDEBAR_MENU_TRIGGER_OPEN_CLASS)}
-                    aria-label={moreActionsLabel}
-                    onClick={(event) => {
-                      // Open the row's own right-click menu from a left click.
-                      event.preventDefault();
-                      event.stopPropagation();
-                      const rect = event.currentTarget.getBoundingClientRect();
-                      event.currentTarget.dispatchEvent(
-                        new MouseEvent('contextmenu', {
-                          bubbles: true,
-                          cancelable: true,
-                          clientX: Math.round(rect.left),
-                          clientY: Math.round(rect.bottom),
-                        })
-                      );
-                    }}
-                  >
-                    <MoreHorizontal {...stylex.props(rowStyles.smallGlyph)} />
-                  </button>
-                ) : null}
+                <GroupHoverControls
+                  showMenu={repoMenuEnabled}
+                  moreActionsLabel={moreActionsLabel}
+                  showNewChat={showRepoNewChatButton}
+                  newChatLabel={repoNewChatLabel}
+                  onNewChat={handleRepoNewChat}
+                />
                 {collapsedActivity && !showChatsMenu ? (
                   <SidebarGroupActivityMark activity={collapsedActivity} />
                 ) : null}
@@ -2653,6 +2666,14 @@ const SessionGroupSection = memo(function SessionGroupSection({
               <ContextMenu.Root onOpenChange={setRepoMenuOpen}>
                 <ContextMenu.Trigger render={headerRow} />
                 <ContextMenu.Content minWidth={180}>
+                  {showRepoNewChatButton ? (
+                    <>
+                      <ContextMenu.Item icon={SquarePen} onClick={handleRepoNewChat}>
+                        {repoNewChatLabel}
+                      </ContextMenu.Item>
+                      {hasRepoSecondaryMenuActions ? <ContextMenu.Separator /> : null}
+                    </>
+                  ) : null}
                   {onMarkSectionRead ? (
                     <SidebarSectionReadItem
                       contextMenu
@@ -2695,7 +2716,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
 
           {resolvedTrailingContent}
 
-          {canCreateNew && (
+          {canCreateNew && !showRepoNewChatButton && (
             <button
               type="button"
               {...stylex.props(rowStyles.groupNewButton, rowStyles.groupControlReveal)}
@@ -2762,6 +2783,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
                 onRenameSession={onRenameSession}
                 onSetSessionParentConversation={onSetSessionParentConversation}
                 onTogglePinSession={onTogglePinSession}
+                pinSectionMenu={pinSectionMenu}
                 onCopySessionUrl={onCopySessionUrl}
                 onShareSessionWithTeam={onShareSessionWithTeam}
                 onOpenPullRequest={onOpenPullRequest}
@@ -2791,36 +2813,24 @@ const SessionGroupSection = memo(function SessionGroupSection({
             );
           })()}
           {canRevealRows && hasMoreRows && (
-            <button
-              type="button"
+            <SidebarShowMoreButton
               data-id={`show-more:${group.key}`}
               data-scope-item="row"
               data-sidebar-show-more={group.key}
-              className={cn(
-                // Same height as a conversation row (3px padding + 1px borders + 18px line).
-                SIDEBAR_CAPTION_TEXT_CLASS,
-                stylex.props(rowStyles.showMore).className
-              )}
-              aria-label={showMoreLabel}
+              label={showMoreLabel}
+              isMobile={isMobile}
               onClick={() => onShowMore?.(group.key)}
-            >
-              <span {...stylex.props(rowStyles.toggleBox)} aria-hidden="true" />
-              <span>{showMoreLabel}</span>
-            </button>
+            />
           )}
           {canRevealRows && revealedRows > 0 && (
-            <button
-              type="button"
+            <SidebarShowMoreButton
               data-id={`show-less:${group.key}`}
               data-scope-item="row"
               data-sidebar-show-less={group.key}
-              className={cn(SIDEBAR_CAPTION_TEXT_CLASS, stylex.props(rowStyles.showMore).className)}
-              aria-label={showLessLabel}
+              label={showLessLabel}
+              isMobile={isMobile}
               onClick={() => onShowLess?.(group.key)}
-            >
-              <span {...stylex.props(rowStyles.toggleBox)} aria-hidden="true" />
-              <span>{showLessLabel}</span>
-            </button>
+            />
           )}
         </div>
       )}
@@ -2994,6 +3004,7 @@ export const SessionList = memo(function SessionList({
   onRenameSession,
   onSetSessionParentConversation,
   onTogglePinSession,
+  pinSectionMenu,
   onCopySessionUrl,
   onShareSessionWithTeam,
   onNew,
@@ -3198,6 +3209,7 @@ export const SessionList = memo(function SessionList({
                     onRenameSession={onRenameSession}
                     onSetSessionParentConversation={onSetSessionParentConversation}
                     onTogglePinSession={onTogglePinSession}
+                    pinSectionMenu={pinSectionMenu}
                     onCopySessionUrl={onCopySessionUrl}
                     onShareSessionWithTeam={onShareSessionWithTeam}
                     onNew={onNew}
@@ -3246,6 +3258,7 @@ export const SessionList = memo(function SessionList({
                   onRenameSession={onRenameSession}
                   onSetSessionParentConversation={onSetSessionParentConversation}
                   onTogglePinSession={onTogglePinSession}
+                  pinSectionMenu={pinSectionMenu}
                   onCopySessionUrl={onCopySessionUrl}
                   onShareSessionWithTeam={onShareSessionWithTeam}
                   onNew={onNew}

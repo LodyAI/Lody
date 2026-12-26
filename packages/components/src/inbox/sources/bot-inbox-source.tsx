@@ -5,8 +5,11 @@ import { useTranslation } from 'react-i18next';
 import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import type { PendingBotDecisionItem } from '@/components/bot/bot-action-engine';
 import { useBotConversation } from '@/components/bot/bot-conversation';
-import { formatTaskNumber } from '@/components/bot/bot-task-board-model';
 import { getEffectiveSessionActivitySummary } from '@/components/sessions/session-list-rows';
+import {
+  resolveBotAvatarUrl,
+  useWorkspaceBotsCatalog,
+} from '@/hooks/use-workspace-bots-catalog';
 import { isSessionInMyScope } from '@/lib/session-visibility';
 import { useRegisterInboxSource } from '../inbox-context';
 import type { InboxItem } from '../types';
@@ -42,18 +45,19 @@ export function useRegisterActiveBotInboxDecisions(options: {
   const { bot, pendingItems, onJumpToTurn } = options;
   const { t } = useTranslation();
   const coordinator = useBotConversation();
+  const { avatarsByBotId } = useWorkspaceBotsCatalog();
 
   const sourceId = bot ? `bot:active-decisions:${bot.id}` : 'bot:active-decisions:none';
   const replacesDedupeKeys = useMemo(() => (bot ? [`bot-decision:${bot.id}`] : undefined), [bot]);
 
   const items = useMemo<InboxItem[]>(() => {
     if (!bot) return [];
-    const botAvatar = bot.avatarUrl || coordinatorIdleAvatarUrl;
+    const customAvatarUrl = resolveBotAvatarUrl(bot, avatarsByBotId);
+    const botAvatar = customAvatarUrl || coordinatorIdleAvatarUrl;
     const eyebrowBase = `${bot.name} · ${t('bot.needsYouIsland.peekEyebrow', 'Needs your call')}`;
 
     return pendingItems.map((item) => {
       const linkedTask = item.card.linkedTasks[0];
-      const taskNum = linkedTask ? formatTaskNumber(linkedTask.taskNumber) : null;
       const taskTitle =
         linkedTask?.workItemTitle?.trim() || linkedTask?.session?.title?.trim() || null;
       const summaryLine = firstMarkdownLine(item.bubbleBody) || item.card.title;
@@ -69,14 +73,13 @@ export function useRegisterActiveBotInboxDecisions(options: {
         urgency: 'action',
         priority: 20,
         eyebrow: eyebrowBase,
-        title: taskTitle ? `${taskNum ? `${taskNum} ` : ''}${taskTitle}` : summaryLine,
+        title: taskTitle ?? summaryLine,
         subtitle: taskTitle ? summaryLine : undefined,
-        badge: taskNum && !taskTitle ? taskNum : undefined,
         timestamp,
         visual: {
           kind: 'avatar',
           src: botAvatar,
-          cover: Boolean(bot.avatarUrl),
+          cover: Boolean(customAvatarUrl),
         },
         isCurrentContext: true,
         suppressedFromPeek: false,
@@ -90,7 +93,7 @@ export function useRegisterActiveBotInboxDecisions(options: {
               })
           : undefined,
         detailEyebrow: eyebrowBase,
-        detailTitle: taskTitle ? `${taskNum ? `${taskNum} ` : ''}${taskTitle}` : item.card.title,
+        detailTitle: taskTitle ?? item.card.title,
         renderDetail: ({ backToList }) => (
           <Suspense fallback={null}>
             <LazyActiveBotDecisionDetailView
@@ -138,7 +141,7 @@ export function useRegisterActiveBotInboxDecisions(options: {
         ),
       };
     });
-  }, [bot, coordinator, onJumpToTurn, pendingItems, sourceId, t]);
+  }, [avatarsByBotId, bot, coordinator, onJumpToTurn, pendingItems, sourceId, t]);
 
   return useRegisterInboxSource(sourceId, items, {
     enabled: Boolean(bot),
@@ -156,6 +159,7 @@ export function BotMetadataInboxSource() {
   const router = useRouter();
   const {
     allActiveSessions,
+    avatarsByBotId,
     botsByActiveSessionId,
     childSessionsByParent,
     currentRouteTarget,
@@ -187,6 +191,7 @@ export function BotMetadataInboxSource() {
           params: { workspaceName: workspaceSlug, botId: bot.id },
         });
       };
+      const customBotAvatar = resolveBotAvatarUrl(bot, avatarsByBotId);
       out.push({
         id: `bot-decision-meta:${bot.id}:${pendingDecision.at}`,
         sourceId: 'bot:metadata',
@@ -199,8 +204,8 @@ export function BotMetadataInboxSource() {
         timestamp: pendingDecision.at,
         visual: {
           kind: 'avatar',
-          src: bot.avatarUrl || coordinatorIdleAvatarUrl,
-          cover: Boolean(bot.avatarUrl),
+          src: customBotAvatar || coordinatorIdleAvatarUrl,
+          cover: Boolean(customBotAvatar),
         },
         isCurrentContext: isCurrent,
         suppressedFromPeek: isCurrent,
@@ -272,6 +277,7 @@ export function BotMetadataInboxSource() {
         });
       };
 
+      const targetBotAvatar = resolveBotAvatarUrl(targetBot, avatarsByBotId);
       out.push({
         id: isFailed
           ? `bot-task-failed:${session.id}`
@@ -290,8 +296,8 @@ export function BotMetadataInboxSource() {
         timestamp: createdAt,
         visual: {
           kind: 'avatar',
-          src: targetBot.avatarUrl || coordinatorIdleAvatarUrl,
-          cover: Boolean(targetBot.avatarUrl),
+          src: targetBotAvatar || coordinatorIdleAvatarUrl,
+          cover: Boolean(targetBotAvatar),
         },
         isCurrentContext: isViewingTask || isViewingBot,
         suppressedFromPeek: isViewingTask,
@@ -317,6 +323,7 @@ export function BotMetadataInboxSource() {
     return out;
   }, [
     allActiveSessions,
+    avatarsByBotId,
     botsByActiveSessionId,
     childSessionsByParent,
     currentRouteTarget,

@@ -383,13 +383,10 @@ describe('public scoped content crypto', () => {
       expect(code(openContentAead(key, header, new Uint8Array(size), new Uint8Array(16)))).toBe(
         'invalid-content-nonce'
       );
-    for (const size of [0, 15, 16 * 1024 * 1024 + 17])
+    for (const size of [0, 15])
       expect(code(openContentAead(key, header, nonce, new Uint8Array(size)))).toBe(
         'invalid-content-ciphertext'
       );
-    expect(code(sealContentAead(key, header, new Uint8Array(16 * 1024 * 1024 + 1)))).toBe(
-      'content-too-large'
-    );
     expect(code(sealContentAead(key, header, null as unknown as Uint8Array))).toBe(
       'invalid-content-plaintext'
     );
@@ -403,7 +400,7 @@ describe('public scoped content crypto', () => {
     );
   });
 
-  it('accepts exact payload and binding limits with nonzero view offsets', () => {
+  it('accepts large payloads and the exact binding limit with nonzero view offsets', () => {
     fixedRandom();
     const key = keyFor();
     const data = new Uint8Array(16 * 1024 * 1024 + 1).fill(37).subarray(1);
@@ -1301,6 +1298,37 @@ describe('ledger-bound signed document workflows', () => {
       )
     );
     expect(Result.isFailure(await result(binding.seal(updateInput)))).toBe(true);
+  });
+  it('carries a workspace directory snapshot above 16 MiB through sealing, host admission and opening', async () => {
+    const f = ledgerFixture(true);
+    const context = { ...updateContext, kind: 'snapshot' as const, continuationOffset: '0_123' };
+    const prefix = new Uint8Array([76, 83, 67, 69, 2, 2, 0, 1, 0, 0, 4]);
+    const aad = new Uint8Array(
+      Buffer.concat([new TextEncoder().encode('loro-streams-crdt-payload-protection/v2\0'), prefix])
+    );
+    const plaintext = new Uint8Array(16 * 1024 * 1024 + 4097).fill(37);
+    plaintext[plaintext.length - 1] = 9;
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const binding = yield* makeStreamsUpdateBinding({ ...bindingOptions(f), model: 'flock' });
+          const sealed = yield* binding.seal({ context, plaintext, additionalData: () => aad });
+          const body = new Uint8Array(Buffer.concat([prefix, sealed.sealed]));
+          const admitted = yield* admitStreamsSnapshotEffect({
+            genesis: f.view().genesis,
+            resource: f.scope.resource,
+            model: 'flock',
+            view: f.view(),
+            device: f.owner.publicKey,
+            body,
+            continuationOffset: '0_123',
+          });
+          expect(Buffer.compare(admitted, body)).toBe(0);
+          const opened = yield* binding.open({ ...sealed, context, additionalData: aad });
+          expect(Buffer.compare(opened, plaintext)).toBe(0);
+        })
+      )
+    );
   });
   it.each(['loro', 'flock'] as const)(
     'authenticates %s snapshot position inside content v1 and current host admission',

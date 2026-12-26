@@ -15,8 +15,12 @@ export class TerminalIpc extends ProductWindowIpcService {
     if (typeof sessionIdRaw !== 'string' || !sessionIdRaw.trim()) {
       throw new Error('invalid_session_id')
     }
+    const deps = getIpcServiceDeps()
+    if (deps.appServerRuntime?.isActive) {
+      throw new Error('terminal_served_by_app_server_bridge')
+    }
     const { event } = getIpcContext()
-    return await getIpcServiceDeps().terminalRelay.list(sessionIdRaw, event.sender)
+    return await deps.terminalRelay.list(sessionIdRaw, event.sender)
   }
 
   @IpcMethod()
@@ -28,8 +32,12 @@ export class TerminalIpc extends ProductWindowIpcService {
     if (message.type !== 'open') {
       throw new Error('invalid_terminal_open_request')
     }
+    const deps = getIpcServiceDeps()
+    if (deps.appServerRuntime?.isActive) {
+      throw new Error('terminal_served_by_app_server_bridge')
+    }
     const { event } = getIpcContext()
-    return await getIpcServiceDeps().terminalRelay.open(message, event.sender)
+    return await deps.terminalRelay.open(message, event.sender)
   }
 
   @IpcMethod()

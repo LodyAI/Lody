@@ -1,5 +1,6 @@
 //! Local/ordinary workspace `machine/agent-config` control over the machine's private store.
 
+use crate::text::non_empty_str;
 use crate::{DaemonRuntime, ProviderSetupChecker};
 
 impl DaemonRuntime {
@@ -37,6 +38,7 @@ use lody_ports::{
     classify_provider_setup_outcome,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -468,7 +470,9 @@ pub(crate) fn resume_pending_provider_setups(runtime: &DaemonRuntime, workspace_
         return;
     }
     ensure_default_builtin_agents(runtime, dp, workspace_id);
-    if runtime.provider_setup_checker.read().is_none() {
+    if runtime.deps.storage_lease_mode != lody_ports::StorageLeaseMode::OnlineHost
+        || runtime.provider_setup_checker.read().is_none()
+    {
         return;
     }
     if runtime
@@ -518,7 +522,12 @@ fn verify_workspace_and_owner(
 
     if let Some(dir) = runtime.project_catalog_data_dir.as_deref() {
         let catalog = read_workspace_catalog(dir)?;
-        catalog_owner = read_catalog_or_local_owner(dir, catalog.as_ref())?;
+        catalog_owner = read_expected_machine_owner(
+            dir,
+            catalog.as_ref(),
+            workspace_id,
+            &runtime.deps.machine_id.0,
+        )?;
         if let Some(catalog) = catalog {
             let rows = catalog["workspaces"].as_array().ok_or_else(|| {
                 PortError::new(
@@ -620,12 +629,6 @@ fn notify_agent_config_rooms_changed(runtime: &DaemonRuntime, workspace_id: &Wor
     }
 }
 
-fn non_empty_str(val: Option<&Value>) -> Option<&str> {
-    val.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
 fn read_workspace_catalog(data_dir: &Path) -> PortResult<Option<Value>> {
     let path = data_dir.join("workspace-catalog.json");
     match fs::read_to_string(&path) {
@@ -647,15 +650,40 @@ fn read_workspace_catalog(data_dir: &Path) -> PortResult<Option<Value>> {
     }
 }
 
-fn read_catalog_or_local_owner(
+fn read_expected_machine_owner(
     data_dir: &Path,
     catalog: Option<&Value>,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
 ) -> PortResult<Option<String>> {
-    if let Some(catalog) = catalog
-        && let Some(uid) = non_empty_str(catalog.pointer("/identity/userId"))
-    {
+    let catalog_uid = catalog.and_then(|cat| non_empty_str(cat.pointer("/identity/userId")));
+    if lody_ports::is_local_workspace_id(&workspace_id.0) {
+        // Local workspaces belong to the machine's local:* identity regardless of sign-in/pairing.
+        if let Some(uid) = catalog_uid.filter(|uid| uid.starts_with("local:")) {
+            return Ok(Some(uid.to_string()));
+        }
+        return read_local_identity_owner(data_dir);
+    }
+    if workspace_id.0 == LOCAL_WORKSPACE_ID {
+        if let Some(uid) = catalog_uid {
+            return Ok(Some(uid.to_string()));
+        }
+        if let Some(uid) = read_credentials_owner(data_dir, machine_id)? {
+            return Ok(Some(uid));
+        }
+        return read_local_identity_owner(data_dir);
+    }
+    // Non-local cloud or paired workspaces are never owned by local-identity.json.
+    if let Some(uid) = read_paired_workspace_owner(data_dir, workspace_id, machine_id) {
+        return Ok(Some(uid));
+    }
+    if let Some(uid) = catalog_uid.filter(|uid| !uid.starts_with("local:")) {
         return Ok(Some(uid.to_string()));
     }
+    read_credentials_owner(data_dir, machine_id)
+}
+
+fn read_local_identity_owner(data_dir: &Path) -> PortResult<Option<String>> {
     let identity_path = data_dir.join("local-identity.json");
     match fs::read_to_string(&identity_path) {
         Ok(raw) => {
@@ -677,8 +705,90 @@ fn read_catalog_or_local_owner(
     }
 }
 
+fn read_credentials_owner(data_dir: &Path, machine_id: &str) -> PortResult<Option<String>> {
+    let creds_path = data_dir.join("credentials.json");
+    match fs::read_to_string(&creds_path) {
+        Ok(raw) => {
+            let parsed = serde_json::from_str::<Value>(&raw).map_err(|err| {
+                PortError::from_source(PortErrorKind::Unavailable, "cannot parse credentials", err)
+            })?;
+            if let Some(cred_mid) = non_empty_str(parsed.pointer("/machine/machineId"))
+                && cred_mid != machine_id
+            {
+                return Ok(None);
+            }
+            Ok(non_empty_str(parsed.pointer("/user/id"))
+                .filter(|uid| !uid.starts_with("local:"))
+                .map(ToOwned::to_owned))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(PortError::from_source(
+            PortErrorKind::Unavailable,
+            "cannot read credentials",
+            err,
+        )),
+    }
+}
+
+fn read_paired_workspace_owner(
+    data_dir: &Path,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+) -> Option<String> {
+    if !crate::ts_schedule_sync_gate::is_safe_workspace_segment(&workspace_id.0) {
+        return None;
+    }
+    let Ok(accounts) = fs::read_dir(data_dir.join("e2ee")) else {
+        return None;
+    };
+    let mut matched_account: Option<String> = None;
+    for account_dir in accounts.flatten() {
+        let Some(dir_hash) = account_dir.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let ws_dir = account_dir.path().join(&workspace_id.0);
+        if ws_dir.join("removed.json").try_exists().unwrap_or(true)
+            || ws_dir
+                .join("pending_wipe.json")
+                .try_exists()
+                .unwrap_or(true)
+        {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(ws_dir.join("remote-bootstrap.json")) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(account_id) =
+            non_empty_str(record.get("accountId")).filter(|uid| !uid.starts_with("local:"))
+        else {
+            continue;
+        };
+        if non_empty_str(record.get("workspaceId")) != Some(workspace_id.0.as_str()) {
+            continue;
+        }
+        if let Some(boot_mid) = non_empty_str(record.get("machineId"))
+            && boot_mid != machine_id
+        {
+            continue;
+        }
+        let expected_hash = hex::encode(Sha256::digest(account_id.as_bytes()));
+        if dir_hash != expected_hash {
+            continue;
+        }
+        match &matched_account {
+            None => matched_account = Some(account_id.to_string()),
+            Some(prev) if prev == account_id => {}
+            Some(_) => return None,
+        }
+    }
+    matched_account
+}
+
 fn is_local_workspace_row(row: &Value, ws_id: &str) -> bool {
     ws_id == LOCAL_WORKSPACE_ID
-        || ws_id.starts_with("lw_")
+        || lody_ports::is_local_workspace_id(ws_id)
         || row.get("slug").and_then(Value::as_str) == Some("local")
 }

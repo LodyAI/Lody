@@ -318,32 +318,39 @@ pub async fn tick_workspace_schedules(
         return Ok(None);
     }
 
-    if crate::ts_schedule_cloud_wake::is_schedules_disabled_for_runtime(runtime) {
-        let rt = runtime.clone();
-        let ws = workspace_id.clone();
-        return tokio::task::spawn_blocking(move || {
-            let mut wake = None;
-            crate::ts_schedule_cloud_wake::publish_runtime_states_and_hold(
-                &rt, &ws, now_ms, &mut wake,
-            );
-            wake
-        })
-        .await
-        .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()));
-    }
+    let earliest_wake = if crate::ts_schedule_cloud_wake::is_schedules_disabled_for_runtime(runtime)
+    {
+        None
+    } else {
+        dispatch_workspace_schedules(runtime, workspace_id, now_ms).await?
+    };
 
+    let rt = runtime.clone();
+    let ws = workspace_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut wake = earliest_wake;
+        crate::ts_schedule_cloud_wake::publish_runtime_states_and_hold(&rt, &ws, now_ms, &mut wake);
+        wake
+    })
+    .await
+    .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))
+}
+
+fn keep_earliest(earliest: &mut Option<i64>, candidate: Option<i64>) {
+    *earliest = (*earliest).into_iter().chain(candidate).min();
+}
+
+/// Reconciles, plans and dispatches due runs; returns the earliest wake they ask for.
+async fn dispatch_workspace_schedules(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    now_ms: i64,
+) -> PortResult<Option<i64>> {
     let rt = runtime.clone();
     let ws = workspace_id.clone();
     let (ready, active_runs, mut earliest_wake) = tokio::task::spawn_blocking(move || {
         let mut earliest_wake: Option<i64> = None;
-        let mut record_wake = |candidate: Option<i64>| {
-            if let Some(ts) = candidate {
-                earliest_wake = Some(match earliest_wake {
-                    Some(cur) => cur.min(ts),
-                    None => ts,
-                });
-            }
-        };
+        let mut record_wake = |candidate: Option<i64>| keep_earliest(&mut earliest_wake, candidate);
 
         if !reconcile_dispatched_and_in_flight_runs(&rt, &ws, now_ms, &mut record_wake)? {
             return Ok((false, Vec::new(), earliest_wake));
@@ -372,27 +379,10 @@ pub async fn tick_workspace_schedules(
     .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))??;
 
     if !ready {
-        let rt = runtime.clone();
-        let ws = workspace_id.clone();
-        return tokio::task::spawn_blocking(move || {
-            let mut wake = earliest_wake;
-            crate::ts_schedule_cloud_wake::publish_runtime_states_and_hold(
-                &rt, &ws, now_ms, &mut wake,
-            );
-            wake
-        })
-        .await
-        .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()));
+        return Ok(earliest_wake);
     }
 
-    let mut record_wake = |candidate: Option<i64>| {
-        if let Some(ts) = candidate {
-            earliest_wake = Some(match earliest_wake {
-                Some(cur) => cur.min(ts),
-                None => ts,
-            });
-        }
-    };
+    let mut record_wake = |candidate: Option<i64>| keep_earliest(&mut earliest_wake, candidate);
 
     let pre_dispatch_states = [
         ScheduleRunState::Pending,
@@ -423,16 +413,6 @@ pub async fn tick_workspace_schedules(
             );
         }
     }
-
-    let rt = runtime.clone();
-    let ws = workspace_id.clone();
-    earliest_wake = tokio::task::spawn_blocking(move || {
-        let mut wake = earliest_wake;
-        crate::ts_schedule_cloud_wake::publish_runtime_states_and_hold(&rt, &ws, now_ms, &mut wake);
-        wake
-    })
-    .await
-    .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))?;
 
     Ok(earliest_wake)
 }
@@ -591,6 +571,13 @@ pub(crate) fn is_session_archived_or_deleted(
         return true;
     }
     let dp = runtime.data_plane_slot.read().clone();
+    if dp.as_ref().is_some_and(|sync| {
+        sync.is_meta_doc_deleted(workspace_id, &format!("session-{}", session_id.0))
+            .ok()
+            == Some(true)
+    }) {
+        return true;
+    }
     dp.as_ref()
         .and_then(|sync| {
             sync.read_session_meta_entry(workspace_id, &session_id.0)

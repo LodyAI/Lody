@@ -672,11 +672,26 @@ pub fn build_sorbet_control_command(
             },
             false,
         ),
+        "sorbet/provider-endpoints-list" => (SorbetControlCommand::ProviderEndpointsList, false),
+        "sorbet/provider-endpoints-set" => (
+            SorbetControlCommand::ProviderEndpointsSet {
+                provider_id: required_non_empty_str(params, "providerId", method)?,
+                api_type: required_non_empty_str(params, "apiType", method)?,
+                base_url: required_non_empty_str(params, "baseUrl", method)?,
+            },
+            true,
+        ),
+        "sorbet/provider-endpoints-reset" => (
+            SorbetControlCommand::ProviderEndpointsReset {
+                provider_id: required_non_empty_str(params, "providerId", method)?,
+            },
+            true,
+        ),
+        "sorbet/local-providers-probe" => (SorbetControlCommand::LocalProvidersProbe, false),
         "sorbet/host-settings-get" => (
             SorbetControlCommand::HostSettingsGet {
                 include_harness_feedback: flag("includeHarnessFeedback"),
                 include_locale: flag("includeLocale"),
-                include_tools: flag("includeTools"),
             },
             false,
         ),
@@ -698,7 +713,6 @@ pub fn build_sorbet_control_command(
                 SorbetControlCommand::HostSettingsUpdate {
                     patch,
                     include_locale: flag("includeLocale"),
-                    include_tools: flag("includeTools"),
                 },
                 true,
             )
@@ -790,6 +804,9 @@ mod tests {
                             name: provider.name,
                             protocol: provider.protocol,
                             base_url: provider.base_url,
+                            auth_mode: provider.auth_mode,
+                            kind: provider.kind,
+                            preset_id: provider.preset_id,
                             models: provider.models,
                         },
                     })
@@ -975,6 +992,9 @@ mod tests {
                 name: "P1".to_string(),
                 protocol: SorbetCustomProviderProtocol::AnthropicMessages,
                 base_url: "http://127.0.0.1:4000".to_string(),
+                auth_mode: None,
+                kind: None,
+                preset_id: None,
                 models: Vec::new(),
             }],
             models: vec![SorbetAvailableModel {

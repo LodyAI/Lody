@@ -4,6 +4,10 @@ use lody_client::{ClientCommand, ClientReply, ClientStartConfig};
 use lody_ports::{SequentialIdGenerator, VirtualClock};
 use std::sync::atomic::AtomicUsize;
 
+#[cfg(feature = "connected")]
+#[path = "../../../crates/backend/tests/support/fake_rooms.rs"]
+mod fake_rooms;
+
 struct BarrierDaemonFactory {
     data_dir: PathBuf,
     clock: Arc<dyn ClockPort>,
@@ -560,6 +564,7 @@ async fn connected_runtime_derives_per_workspace_credentials_syncs_envelopes_and
             e2ee_store,
             e2ee_verifier: None,
             at_rest_keys: None,
+            personal_keyring: None,
             profile: profile.clone(),
             bearer_token: Some("bearer-connected-multi".to_string()),
             clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
@@ -1218,7 +1223,8 @@ async fn embedded_agent_subsystem_connected_cloud_sync_drops_old_runtime_after_d
     cfg.daemon_config.use_storage_lease = true;
     cfg.daemon_config.storage_lease_mode = StorageLeaseMode::OnlineHost;
     cfg.daemon_config.host_env = Some(host_env);
-    cfg.daemon_config.remote_sync = Some(bridge);
+    cfg.daemon_config.remote_sync =
+        Some(bridge.with_rooms(Arc::new(fake_rooms::FakeRooms::default())));
 
     let state = build_assembled_server_state(cfg)
         .await

@@ -8,6 +8,9 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { runInNewContext } from 'node:vm'
 import test from 'node:test'
+import { createAuthClient } from 'better-auth/client'
+import { parseSetCookieHeader } from 'better-auth/cookies'
+import Conf from 'conf'
 import ts from 'typescript'
 import { AppServerHostControl } from './app-server-host-control.ts'
 import { createHostRequestHandlers } from './app-server-host-handlers.ts'
@@ -91,7 +94,12 @@ async function loadRuntimeModules(options = {}) {
     electron: electronMock,
     './app-server-host-handlers': await import('./app-server-host-handlers.ts'),
     '@lody/shared/node/process': {
-      nodeProcessLive: { kill() {}, spawnSync: () => ({ status: 1 }) },
+      nodeProcessLive: { kill() {} },
+      runCommandTextLegacy:
+        options.runCommandTextLegacy ??
+        (async () => {
+          throw new Error('unexpected version probe')
+        }),
       startProcessLegacy:
         options.startProcessLegacy ??
         (() => {
@@ -102,13 +110,7 @@ async function loadRuntimeModules(options = {}) {
     '../app-server-cutover-switch': {
       initAppServerCutoverSwitch: () => ({
         enabled: false,
-        source: 'default',
-        modules: {
-          workspaceMeta: false,
-          roostSessions: false,
-          todayBridge: false,
-          e2eeRuntime: false
-        }
+        source: 'default'
       })
     },
     '../platform': {
@@ -288,13 +290,7 @@ void test('AppServerRuntime is a zero-cost no-op when cutover switch is disabled
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: false,
-      source: 'default',
-      modules: {
-        workspaceMeta: false,
-        roostSessions: false,
-        todayBridge: false,
-        e2eeRuntime: false
-      }
+      source: 'default'
     }),
     discoverEndpoint: () => {
       discoverCalls += 1
@@ -344,13 +340,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'setting',
-      modules: {
-        workspaceMeta: true,
-        roostSessions: true,
-        todayBridge: true,
-        e2eeRuntime: true
-      }
+      source: 'setting'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -557,8 +547,7 @@ void test('R4 coalesces concurrent start() calls and preserves Stable zero-expos
   const rt = new AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'env_override',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'env_override'
     }),
     discoverEndpoint: () => {
       discoverCount += 1
@@ -628,13 +617,7 @@ void test('R4 coalesces concurrent start() calls and preserves Stable zero-expos
   const stableRt = new AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: false,
-      source: 'default',
-      modules: {
-        workspaceMeta: false,
-        roostSessions: false,
-        todayBridge: false,
-        e2eeRuntime: false
-      }
+      source: 'default'
     }),
     discoverEndpoint: () => {
       stableTouched = true
@@ -671,8 +654,7 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   const idleRt = new AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'env_override',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'env_override'
     }),
     resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
     queryBinaryVersion: () => '0.3.0',
@@ -770,8 +752,7 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   const busyRt = new AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'env_override',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'env_override'
     }),
     resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
     queryBinaryVersion: () => '0.3.0',
@@ -829,6 +810,160 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   await busyRt.createShutdownResource().close()
 })
 
+void test('target version sidecar drives nightly upgrade hand-off for older version and skips equal version', async () => {
+  const {
+    runtime: { AppServerRuntime }
+  } = await loadRuntimeModules()
+  const binDir = mkdtempSync(join(tmpdir(), 'lody-app-server-ver-'))
+  try {
+    const binaryPath = join(binDir, 'lody-app-server')
+    // Non-executable stub proves the sidecar file is read without spawning the binary.
+    writeFileSync(binaryPath, 'not-executable', { mode: 0o644 })
+    writeFileSync(join(binDir, 'lody-app-server.version'), '0.113.1-nightly.10\n', 'utf8')
+
+    const makeBridgeMgr = () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {},
+      createShutdownResource: () => ({ name: 'b', close: async () => {} })
+    })
+
+    // 1. Older nightly (nightly.9 < nightly.10) triggers hand-off when idle.
+    const olderShutdowns = []
+    let olderSpawns = 0
+    let olderPhase = 'old'
+    const olderRt = new AppServerRuntime({
+      getCutoverSwitch: () => ({
+        enabled: true,
+        source: 'setting'
+      }),
+      resolveAppServerBinary: () => binaryPath,
+      discoverEndpoint: () => ({
+        status: 'ready',
+        endpoint: `/tmp/lody-${olderPhase}.sock`,
+        ipcPath: `/tmp/lody-${olderPhase}.sock`,
+        hostSecret: `sec-${olderPhase}`,
+        dataDir: '/tmp/lody-data',
+        metadata: {
+          version: olderPhase === 'old' ? '0.113.1-nightly.9' : '0.113.1-nightly.10',
+          pid: olderPhase === 'old' ? 1111 : 2222
+        }
+      }),
+      waitForServerExit: async () => true,
+      spawnAppServer: async () => {
+        olderSpawns += 1
+        olderPhase = 'new'
+        return { pid: 2222, hostSecret: 'sec-new', stop: async () => {} }
+      },
+      waitForServerReady: async () => ({
+        status: 'ready',
+        endpoint: '/tmp/lody-new.sock',
+        ipcPath: '/tmp/lody-new.sock',
+        dataDir: '/tmp/lody-data',
+        metadata: { version: '0.113.1-nightly.10', pid: 2222 }
+      }),
+      createHostControl: (opts) => ({
+        connect: async () => ({
+          serverInstanceId: opts.endpoint.includes('old') ? 'srv-old' : 'srv-new',
+          connectionEpoch: opts.endpoint.includes('old') ? 1 : 2,
+          assignedConnectionId: 'c1',
+          serverVersion: opts.endpoint.includes('old') ? '0.113.1-nightly.9' : '0.113.1-nightly.10'
+        }),
+        agentSubsystem: {
+          status: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: 1,
+            version: '0.113.1-nightly.9',
+            serverInstanceId: 'srv-old',
+            activeAgentTurns: 0,
+            pid: 1111
+          }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+        },
+        shutdownServer: async ({ reason }) => {
+          olderShutdowns.push(reason)
+          return { accepted: true, shuttingDown: true }
+        },
+        mintUiToken: async () => ({ uiToken: 'mint-new' }),
+        close: () => {}
+      }),
+      createBridgeManager: makeBridgeMgr,
+      registerPortBroker: () => () => {}
+    })
+
+    assert.equal(await olderRt.start(), true)
+    assert.deepEqual(olderShutdowns, ['upgrade_handoff'])
+    assert.equal(olderSpawns, 1)
+    assert.equal(olderRt.getStatus().ownership, 'spawned')
+    assert.equal(olderRt.getStatus().upgradeState, 'upgraded')
+    assert.equal(olderRt.getStatus().targetServerVersion, '0.113.1-nightly.10')
+    await olderRt.shutdown('test')
+
+    // 2. Equal version (nightly.10 === nightly.10) attaches without hand-off.
+    let equalShutdowns = 0
+    let equalSpawns = 0
+    const equalRt = new AppServerRuntime({
+      getCutoverSwitch: () => ({
+        enabled: true,
+        source: 'setting'
+      }),
+      resolveAppServerBinary: () => binaryPath,
+      discoverEndpoint: () => ({
+        status: 'ready',
+        endpoint: '/tmp/lody-same.sock',
+        ipcPath: '/tmp/lody-same.sock',
+        hostSecret: 'sec-same',
+        dataDir: '/tmp/lody-data',
+        metadata: { version: '0.113.1-nightly.10', pid: 3333 }
+      }),
+      spawnAppServer: async () => {
+        equalSpawns += 1
+        return { pid: 4444, hostSecret: 'sec-new', stop: async () => {} }
+      },
+      createHostControl: () => ({
+        connect: async () => ({
+          serverInstanceId: 'srv-same',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c1',
+          serverVersion: '0.113.1-nightly.10'
+        }),
+        agentSubsystem: {
+          status: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: 1,
+            version: '0.113.1-nightly.10',
+            serverInstanceId: 'srv-same',
+            activeAgentTurns: 0,
+            pid: 3333
+          }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+        },
+        shutdownServer: async () => {
+          equalShutdowns += 1
+          return { accepted: true, shuttingDown: true }
+        },
+        mintUiToken: async () => ({ uiToken: 'mint-same' }),
+        close: () => {}
+      }),
+      createBridgeManager: makeBridgeMgr,
+      registerPortBroker: () => () => {}
+    })
+
+    assert.equal(await equalRt.start(), true)
+    assert.equal(equalShutdowns, 0)
+    assert.equal(equalSpawns, 0)
+    assert.equal(equalRt.getStatus().ownership, 'attached')
+    assert.equal(equalRt.getStatus().upgradeState, 'idle')
+    assert.equal(equalRt.getStatus().targetServerVersion, '0.113.1-nightly.10')
+    await equalRt.shutdown('test')
+  } finally {
+    rmSync(binDir, { recursive: true, force: true })
+  }
+})
+
 void test('a competing profile owner cannot receive the spawned host secret', async () => {
   const { runtime } = await loadRuntimeModules()
   let stopped = false
@@ -836,8 +971,7 @@ void test('a competing profile owner cannot receive the spawned host secret', as
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     resolveAppServerBinary: () => '/bin/lody-app-server',
     queryBinaryVersion: () => '0.1.0',
@@ -1005,8 +1139,7 @@ void test('AppServerRuntime exposes live embedded agentSubsystem ElectronCliStat
   rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -1107,8 +1240,7 @@ void test('AppServerRuntime exposes live embedded agentSubsystem ElectronCliStat
   const restartRt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -1316,8 +1448,7 @@ void test('P1-3, P1-4 & P1-8: logout->login restarts stopped agent, user toggle 
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     getLocalAgentAutoStartEnabled: () => autoStartEnabled,
     discoverEndpoint: () => ({
@@ -1483,8 +1614,7 @@ void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env va
     const rt = new runtime.AppServerRuntime({
       getCutoverSwitch: () => ({
         enabled: true,
-        source: 'environment',
-        modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+        source: 'environment'
       }),
       resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
       queryBinaryVersion: async () => '0.1.0',
@@ -1801,8 +1931,7 @@ void test('refreshAgentSubsystemStatus reads live cloudSyncActive and stopped st
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -1973,8 +2102,7 @@ void test('P0: prepareSignOut and direct account switch stop lody-client via dae
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -2154,8 +2282,7 @@ void test('Round 6 P1-1 & P2: session host/auth-token returns verified userId an
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -2263,6 +2390,7 @@ void test('Round 7 P0: unverified fallback cookie is never paired with cached us
         desktopInstallationProfile: { releaseChannel: 'stable' },
         isLocalPlatform: () => false
       },
+      '../app-server-cutover-switch': { localWorkspacesAvailable: () => false },
       '@lody/shared/electron-ipc': {}
     },
     { console: { ...console, warn: () => {} } }
@@ -2407,8 +2535,7 @@ void test('Round 7 P0: unverified fallback cookie is never paired with cached us
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -2448,6 +2575,411 @@ void test('Round 7 P0: unverified fallback cookie is never paired with cached us
   await rt.shutdown('test_done')
 })
 
+void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-only servers and migrates legacy better-auth_cookie', async (t) => {
+  const { createDesktopAuthFetch } = await import('../auth-fetch.ts')
+  const {
+    ELECTRON_AUTH_COOKIE_KEY,
+    LEGACY_CROSS_DOMAIN_COOKIE_KEY,
+    LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY,
+    backupAuthStorageFile,
+    createElectronAuthStorageWithLegacyMigration,
+    createRecoveringAuthStorage,
+    makeOfflineAuthIdentityCache
+  } = await import('../auth-storage.ts')
+  const electronIpc = await import('@lody/shared/electron-ipc')
+
+  const authSource = await readFile(new URL('./auth-service.ts', import.meta.url), 'utf8')
+  const PREFIX = 'synthetic-cipher-v1:'
+  const cipher = {
+    isReady: () => true,
+    isEncryptionAvailable: () => true,
+    encryptString: (plainText) => Buffer.from(`${PREFIX}${plainText}`, 'utf8'),
+    decryptString: (encrypted) => {
+      const text = encrypted.toString('utf8')
+      if (!text.startsWith(PREFIX)) throw new Error('Error while decrypting the ciphertext')
+      return text.slice(PREFIX.length)
+    }
+  }
+
+  function createAuthHarness(dir) {
+    const conf = new Conf({ cwd: dir, projectName: 'lody-bug020-test' })
+    const offlineAuthIdentity = makeOfflineAuthIdentityCache({
+      get: (key) => conf.get(key, null),
+      set: (key, value) => conf.set(key, value),
+      delete: (key) => conf.delete(key)
+    })
+    const backend = {
+      path: join(dir, 'config.json'),
+      get: (key) => conf.get(key, null),
+      set: (key, value) => conf.set(key, value),
+      delete: (key) => conf.delete(key)
+    }
+    const recovering = createRecoveringAuthStorage(backend, {
+      encryptedKeys: [ELECTRON_AUTH_COOKIE_KEY, 'better-auth.local_cache'],
+      cipher,
+      backup: (path) => backupAuthStorageFile(path),
+      onRecovered: () => {}
+    })
+    const storage = createElectronAuthStorageWithLegacyMigration(recovering, backend, {
+      cipher,
+      matchesOfflineIdentity: (token) => offlineAuthIdentity.read(token) !== null
+    })
+    const readCookieJar = () => {
+      const encrypted = storage.getItem(ELECTRON_AUTH_COOKIE_KEY)
+      if (!encrypted) return {}
+      try {
+        return JSON.parse(cipher.decryptString(Buffer.from(encrypted, 'base64')))
+      } catch {
+        return {}
+      }
+    }
+    const writeCookieJar = (jar) => {
+      storage.setItem(
+        ELECTRON_AUTH_COOKIE_KEY,
+        cipher.encryptString(JSON.stringify(jar)).toString('base64')
+      )
+    }
+    const formatCookieHeader = (jar) =>
+      Object.entries(jar)
+        .filter(([, entry]) => !entry.expires || Date.parse(entry.expires) > Date.now())
+        .map(([name, entry]) => `${name}=${encodeURIComponent(entry.value)}`)
+        .join('; ')
+
+    const requests = []
+    let activeToken = null
+    const sessionUser = { id: 'user-bug020', email: 'bug020@example.test', name: 'Bug020' }
+    const serverFetch = async (input, init) => {
+      const request = new Request(input, init)
+      const method = request.method.toUpperCase()
+      const pathname = new URL(request.url).pathname
+      const rawCookie = request.headers.get('cookie') ?? ''
+      const crossDomainCookie = request.headers.get('better-auth-cookie') ?? ''
+      const authHeader = request.headers.get('authorization') ?? ''
+      requests.push({
+        method,
+        pathname,
+        hasCookie: request.headers.has('cookie'),
+        hasBetterAuthCookie: request.headers.has('better-auth-cookie'),
+        cookie: rawCookie,
+        crossDomainCookie,
+        authorization: authHeader
+      })
+      if (
+        pathname.startsWith('/api/auth/') &&
+        method !== 'GET' &&
+        method !== 'HEAD' &&
+        method !== 'OPTIONS' &&
+        rawCookie.trim().length > 0
+      ) {
+        return Response.json(
+          { code: 'MISSING_OR_NULL_ORIGIN', message: 'Missing or null origin' },
+          { status: 403 }
+        )
+      }
+      if (pathname === '/api/auth/sign-in/email' && method === 'POST') {
+        activeToken = 'tok-bug020-live'
+        return Response.json(
+          {
+            token: activeToken,
+            user: sessionUser,
+            session: { token: activeToken, userId: sessionUser.id }
+          },
+          {
+            status: 200,
+            headers: {
+              'Set-Better-Auth-Cookie': `better-auth.session_token=${activeToken}; Path=/; HttpOnly; Max-Age=3600`
+            }
+          }
+        )
+      }
+      if (pathname === '/api/auth/get-session') {
+        const matched =
+          activeToken &&
+          (crossDomainCookie.includes(`better-auth.session_token=${activeToken}`) ||
+            authHeader === `Bearer ${activeToken}`)
+        if (!matched) {
+          return Response.json(null, { status: 200 })
+        }
+        return Response.json(
+          { user: sessionUser, session: { token: activeToken, userId: sessionUser.id } },
+          { status: 200 }
+        )
+      }
+      if (pathname === '/api/auth/update-user' && method === 'POST') {
+        const matched =
+          activeToken &&
+          (crossDomainCookie.includes(`better-auth.session_token=${activeToken}`) ||
+            authHeader === `Bearer ${activeToken}`)
+        if (!matched) {
+          return Response.json({ code: 'UNAUTHORIZED', message: 'Not signed in' }, { status: 401 })
+        }
+        const body = await request.json()
+        return Response.json(
+          { status: true, user: { ...sessionUser, name: body.name } },
+          { status: 200 }
+        )
+      }
+      if (pathname === '/api/auth/sign-out' && method === 'POST') {
+        if (activeToken && crossDomainCookie.includes(`better-auth.session_token=${activeToken}`)) {
+          activeToken = null
+        }
+        return Response.json(
+          { success: true },
+          {
+            status: 200,
+            headers: {
+              'Set-Better-Auth-Cookie': 'better-auth.session_token=; Path=/; HttpOnly; Max-Age=0'
+            }
+          }
+        )
+      }
+      return Response.json({ error: 'not found' }, { status: 404 })
+    }
+
+    const authClient = createAuthClient({
+      baseURL: 'https://auth.lody.example',
+      fetchOptions: {
+        customFetchImpl: createDesktopAuthFetch({
+          whenReady: async () => undefined,
+          fetch: serverFetch
+        }),
+        plugins: [
+          {
+            id: 'lody-legacy-auth-cleanup',
+            name: 'Lody legacy auth cleanup',
+            init(url, options) {
+              if (url.endsWith('/sign-out')) {
+                conf.delete(LEGACY_CROSS_DOMAIN_COOKIE_KEY)
+                conf.delete(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY)
+              }
+              return { url, options }
+            }
+          }
+        ]
+      },
+      plugins: [
+        {
+          id: 'electron',
+          fetchPlugins: [
+            {
+              id: 'electron',
+              name: 'Electron',
+              async init(url, options) {
+                options ||= {}
+                options.credentials = 'omit'
+                options.headers = {
+                  ...options.headers,
+                  cookie: formatCookieHeader(readCookieJar())
+                }
+                if (url.endsWith('/sign-out')) writeCookieJar({})
+                return { url, options }
+              },
+              hooks: {
+                async onSuccess(context) {
+                  const setCookie = context.response.headers.get('set-cookie')
+                  if (setCookie) {
+                    const nextJar = { ...readCookieJar() }
+                    parseSetCookieHeader(setCookie).forEach((attrs, name) => {
+                      const maxAge = attrs['max-age']
+                      const expiresAt = attrs.expires
+                      const expires = maxAge
+                        ? new Date(Date.now() + Number(maxAge) * 1000).toISOString()
+                        : expiresAt
+                          ? new Date(String(expiresAt)).toISOString()
+                          : null
+                      nextJar[name] = { value: attrs.value, expires }
+                    })
+                    writeCookieJar(nextJar)
+                  }
+                  if (context.request.url.toString().includes('/sign-out')) writeCookieJar({})
+                }
+              }
+            }
+          ],
+          getActions: () => ({
+            getCookie: () => formatCookieHeader(readCookieJar())
+          })
+        }
+      ]
+    })
+
+    const { AuthService } = transpileIntoRealm(
+      authSource.replaceAll('import.meta.env', '({})'),
+      {
+        electron: { app: { isPackaged: false }, safeStorage: cipher, shell: {} },
+        '../auth': { offlineAuthIdentity, authClient },
+        '../posthog-error-reporting': {},
+        './desktop-login': {
+          DesktopLogin: class {
+            cancel() {}
+            publishAuthenticated() {}
+            getState() {
+              return { phase: 'idle' }
+            }
+          }
+        },
+        '../platform': {
+          desktopInstallationProfile: { releaseChannel: 'stable' },
+          isLocalPlatform: () => false
+        },
+        '../app-server-cutover-switch': { localWorkspacesAvailable: () => true },
+        '@lody/shared/electron-ipc': {
+          ElectronAuthCallbackSessionSchema: electronIpc.ElectronAuthCallbackSessionSchema,
+          isDevEmailPasswordLoginEnabled: () => true
+        }
+      },
+      { console: { ...console, warn: () => {} } }
+    )
+    const authService = new AuthService()
+    const handlers = createHostRequestHandlers({
+      dataDir: dir,
+      packaged: false,
+      devCustody: true,
+      safeStorage: cipher,
+      authSiteOrigin: 'https://auth.lody.example',
+      controlApiOrigin: 'https://convex.lody.example',
+      authService
+    })
+    return {
+      conf,
+      offlineAuthIdentity,
+      authService,
+      handlers,
+      requests,
+      setActiveToken: (token) => {
+        activeToken = token
+      },
+      sessionUser
+    }
+  }
+
+  // Scenario 1: Fresh sign-in against Set-Better-Auth-Cookie-only server.
+  const freshDir = await mkdtemp(join(tmpdir(), 'lody-bug020-fresh-'))
+  t.after(() => rm(freshDir, { recursive: true, force: true }))
+  const fresh = createAuthHarness(freshDir)
+
+  assert.deepEqual({ ...(await fresh.authService.getSession()) }, { data: null, error: null })
+  assert.deepEqual(
+    await fresh.handlers['host/auth-token']({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example'
+    }),
+    {}
+  )
+  assert.equal(fresh.requests.length, 0, 'signed-out local workspace mode must make 0 requests')
+
+  const observed = []
+  fresh.authService.subscribeCachedSessionIdentity(() => {
+    const next = fresh.authService.getCachedSessionIdentity()
+    const prev = observed.at(-1)
+    if (!prev || prev.userId !== next.userId || prev.generation !== next.generation) {
+      observed.push({ userId: next.userId, generation: next.generation })
+    }
+  })
+
+  await fresh.authService.signInWithDevEmailPassword({
+    email: fresh.sessionUser.email,
+    password: 'synthetic-password',
+    rememberMe: true
+  })
+  const signInReq = fresh.requests.find((r) => r.pathname === '/api/auth/sign-in/email')
+  assert.ok(signInReq)
+  assert.equal(signInReq.hasCookie, false)
+  assert.equal(signInReq.hasBetterAuthCookie, false)
+  assert.equal(typeof fresh.conf.get(ELECTRON_AUTH_COOKIE_KEY, null), 'string')
+  assert.equal(fresh.conf.get(LEGACY_CROSS_DOMAIN_COOKIE_KEY, null), null)
+  assert.deepEqual(
+    await fresh.handlers['host/auth-token']({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example'
+    }),
+    { token: 'tok-bug020-live', userId: fresh.sessionUser.id }
+  )
+  const getSessionReq = fresh.requests.find((r) => r.pathname === '/api/auth/get-session')
+  assert.ok(getSessionReq)
+  assert.equal(getSessionReq.hasCookie, false)
+  assert.equal(getSessionReq.hasBetterAuthCookie, true)
+  assert.equal(observed.length, 1)
+  assert.equal(observed[0].userId, fresh.sessionUser.id)
+
+  const updateRes = await fresh.authService.updateUser({ name: 'Bug020 Updated' })
+  assert.equal(updateRes.error, null)
+  assert.equal(updateRes.data?.user?.name, 'Bug020 Updated')
+  const updateReq = fresh.requests.find(
+    (r) => r.method === 'POST' && r.pathname === '/api/auth/update-user'
+  )
+  assert.ok(updateReq)
+  assert.equal(updateReq.hasCookie, false)
+  assert.equal(updateReq.hasBetterAuthCookie, true)
+
+  await fresh.authService.signOut()
+  const signOutReq = fresh.requests.find(
+    (r) => r.method === 'POST' && r.pathname === '/api/auth/sign-out'
+  )
+  assert.ok(signOutReq)
+  assert.equal(signOutReq.hasCookie, false)
+  assert.equal(signOutReq.hasBetterAuthCookie, true)
+  // Server session must actually have been revoked on sign-out.
+  const revokedCheck = await fresh.authService.getSession({
+    fetchOptions: { headers: { Authorization: 'Bearer tok-bug020-live' } }
+  })
+  assert.equal(revokedCheck.data, null)
+  fresh.requests.length = 0
+  assert.deepEqual({ ...(await fresh.authService.getSession()) }, { data: null, error: null })
+  assert.deepEqual(
+    await fresh.handlers['host/auth-token']({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example'
+    }),
+    {}
+  )
+  assert.equal(fresh.requests.length, 0, 'signed-out state after signOut must make 0 requests')
+
+  // Scenario 2: Legacy TS -> Rust upgrade with plaintext better-auth_cookie only.
+  const upgradeDir = await mkdtemp(join(tmpdir(), 'lody-bug020-upgrade-'))
+  t.after(() => rm(upgradeDir, { recursive: true, force: true }))
+  const seedConf = new Conf({ cwd: upgradeDir, projectName: 'lody-bug020-test' })
+  const legacyToken = 'tok-bug020-legacy'
+  seedConf.set(
+    LEGACY_CROSS_DOMAIN_COOKIE_KEY,
+    JSON.stringify({
+      'better-auth.session_token': {
+        value: legacyToken,
+        expires: new Date(Date.now() + 3_600_000).toISOString()
+      }
+    })
+  )
+  seedConf.set(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, '{}')
+  const seedOffline = makeOfflineAuthIdentityCache({
+    get: (key) => seedConf.get(key, null),
+    set: (key, value) => seedConf.set(key, value),
+    delete: (key) => seedConf.delete(key)
+  })
+  seedOffline.remember(legacyToken, 'user-bug020')
+
+  const upgraded = createAuthHarness(upgradeDir)
+  upgraded.setActiveToken(legacyToken)
+  assert.deepEqual(
+    { ...upgraded.authService.getCachedSessionIdentity() },
+    {
+      userId: 'user-bug020',
+      generation: 0,
+      source: 'offline'
+    }
+  )
+  assert.deepEqual(
+    await upgraded.handlers['host/auth-token']({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example'
+    }),
+    { token: legacyToken, userId: 'user-bug020' }
+  )
+  const rawConfig = JSON.parse(await readFile(join(upgradeDir, 'config.json'), 'utf8'))
+  assert.equal(typeof rawConfig['better-auth']?.cookie, 'string')
+  assert.equal(rawConfig[LEGACY_CROSS_DOMAIN_COOKIE_KEY], undefined)
+  assert.equal(rawConfig[LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY], undefined)
+})
+
 void test('E2EE-PR1 P1-2: workspace client starts via daemon/start independently of local-agent auto-start on cold start, sign-out/sign-in, and account switch', async () => {
   const { runtime } = await loadRuntimeModules()
   const hostCalls = []
@@ -2470,8 +3002,7 @@ void test('E2EE-PR1 P1-2: workspace client starts via daemon/start independently
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     isLocalPlatform: () => false,
     authService,
@@ -2581,8 +3112,7 @@ void test('E2EE-PR 2: agentSubsystem connectedWorkspaces propagates into cli.get
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     isLocalPlatform: () => false,
     discoverEndpoint: () => ({
@@ -2687,8 +3217,7 @@ void test('E2EE-PR 2: logout invalidates access fence without reissuing ports an
     authService,
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'env',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'env'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -2884,8 +3413,7 @@ void test('AppServerRuntime captures output backlog and exposes/resets incompati
   const runtime = new AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'env',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'env'
     }),
     discoverEndpoint: () =>
       spawnedOnce
@@ -3036,13 +3564,7 @@ void test('collectDiagnostics queries daemon/debug-snapshot and returns counts-o
       setting: true,
       settingAvailable: true,
       nextSource: 'setting',
-      restartRequired: false,
-      modules: {
-        workspaceMeta: true,
-        roostSessions: true,
-        todayBridge: true,
-        e2eeRuntime: true
-      }
+      restartRequired: false
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -3115,4 +3637,128 @@ void test('collectDiagnostics queries daemon/debug-snapshot and returns counts-o
   assert.equal(JSON.stringify(parsed.data).includes('secret error text'), false)
 
   await runtime.shutdown()
+})
+
+test('AppServerRuntime tracks recovery state in getStatus, notifies listeners, and clears on retry or shutdown', async () => {
+  const {
+    runtime: { AppServerRuntime }
+  } = await loadRuntimeModules()
+  const stateChanges = []
+  const legacyEvents = []
+  let capturedMgrOptions = null
+  let ready = true
+  let retryShouldFail = false
+
+  const runtime = new AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'setting',
+      setting: true,
+      settingAvailable: true,
+      nextSource: 'setting',
+      restartRequired: false
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-recovery.sock',
+      ipcPath: '/tmp/lody-recovery.sock',
+      hostSecret: 'sec',
+      uiToken: 'tok',
+      dataDir: '/tmp/lody-recovery',
+      metadata: { version: '0.121.0', pid: 4343 }
+    }),
+    createHostControl: () => ({
+      isConnected: true,
+      connect: async () => ({
+        serverInstanceId: 'srv-rec',
+        connectionEpoch: 1,
+        assignedConnectionId: 'c-rec',
+        serverVersion: '0.121.0'
+      }),
+      agentSubsystem: {
+        status: async () => ({
+          running: true,
+          state: 'running',
+          connectionEpoch: 1,
+          pid: 4343,
+          cloudSyncActive: true
+        }),
+        setEnabled: async () => ({ running: true })
+      },
+      mintUiToken: async () => ({ uiToken: 'tok' }),
+      close: () => {}
+    }),
+    createBridgeManager: (opts) => {
+      capturedMgrOptions = opts
+      return {
+        get isReady() {
+          return ready
+        },
+        start: async () => {
+          ready = true
+          opts.onReady?.({ connectionEpoch: 1, assignedConnectionId: 'c-rec' })
+        },
+        retryRecovery: async () => {
+          if (retryShouldFail) {
+            throw new Error('bridge_retry_failed')
+          }
+          ready = true
+          opts.onReady?.({ connectionEpoch: 2, assignedConnectionId: 'c-rec-2' })
+          opts.onBridgeRestarted?.()
+        },
+        updateAccessFence: () => {},
+        reissueActiveWindowPorts: async () => 1,
+        shutdown: async () => {
+          ready = false
+        },
+        createShutdownResource: () => ({ name: 'app-server-bridge', close: async () => {} })
+      }
+    },
+    registerPortBroker: () => () => {},
+    onRecoveryRequired: (ev) => legacyEvents.push(ev),
+    onRecoveryStateChanged: (ev) => stateChanges.push(ev)
+  })
+
+  assert.equal(runtime.getStatus().recovery, null)
+  assert.equal(await runtime.start(), true)
+  assert.equal(runtime.getStatus().recovery, null)
+  assert.deepEqual(stateChanges, [])
+
+  const recoveryEvent = {
+    reason: 'abnormal-exit',
+    fatal: false,
+    crashCount: 3,
+    detail: 'exitCode=1'
+  }
+  ready = false
+  capturedMgrOptions.onRecoveryRequired(recoveryEvent)
+
+  assert.deepEqual(runtime.getStatus().recovery, recoveryEvent)
+  assert.deepEqual(legacyEvents, [recoveryEvent])
+  assert.deepEqual(stateChanges, [recoveryEvent])
+
+  retryShouldFail = true
+  const failedRetry = await runtime.retryBridgeRecovery()
+  assert.equal(failedRetry.ok, false)
+  assert.match(failedRetry.error ?? '', /bridge_retry_failed/)
+  assert.deepEqual(runtime.getStatus().recovery, recoveryEvent)
+
+  retryShouldFail = false
+  const okRetry = await runtime.retryBridgeRecovery()
+  assert.equal(okRetry.ok, true)
+  assert.equal(runtime.getStatus().recovery, null)
+  assert.deepEqual(stateChanges, [recoveryEvent, null])
+
+  const fatalEvent = {
+    reason: 'launch-failed',
+    fatal: true,
+    crashCount: 1,
+    detail: 'exitCode=127'
+  }
+  capturedMgrOptions.onRecoveryRequired(fatalEvent)
+  assert.deepEqual(runtime.getStatus().recovery, fatalEvent)
+
+  await runtime.shutdown()
+  assert.equal(runtime.getStatus().recovery, null)
+  assert.deepEqual(stateChanges, [recoveryEvent, null, fatalEvent, null])
 })

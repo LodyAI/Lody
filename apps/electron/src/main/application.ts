@@ -65,7 +65,7 @@ import { LoroDataPlaneRelay } from './services/loro-data-plane-relay'
 import { AppServerRuntime } from './services/app-server-runtime'
 import { NotificationService } from './services/notification-service'
 import { AuthService } from './services/auth-service'
-import { authClient } from './auth'
+import { authClient, offlineAuthIdentity } from './auth'
 import { AppUpdaterService } from './services/app-updater-service'
 import { shouldConstructUpdaterEnabled } from './services/app-updater-sparkle-policy'
 import { startDevbarDevframeService, stopDevbarDevframeService } from './services/devbar/service'
@@ -78,11 +78,13 @@ import {
 } from './services/window-badge-service'
 import { setupApplicationMenu, translateAppText } from './menu'
 import { requestRendererReload } from './renderer-recovery'
+import { editableHistoryStore, parseEditableHistorySnapshot } from './editable-history-state'
 import { windowShortcuts } from './window-shortcuts'
 import { closeProductWindowsForQuit } from './renderer-unload'
 import {
   flushElectronMainErrorReporting,
-  installElectronMainErrorReporting
+  installElectronMainErrorReporting,
+  setErrorReportingSignedIn
 } from './posthog-error-reporting'
 import { IPC_PUSH_CHANNELS, IPC_SEND_CHANNELS } from '@lody/shared/electron-ipc'
 import { BrowserCookieImportService } from './services/browser-cookie-import-service'
@@ -90,7 +92,10 @@ import { PublicBrowserService } from './services/public-browser-service'
 import { desktopInstallationProfile, isLocalPlatform } from './platform'
 import { mainPlatformKind } from './platform'
 import { getLocalDaemonRunFilePath, readLocalDaemonRunFile } from '@lody/shared/node/local-ipc'
-import { resolveLocalTerminalSocketPath } from '@lody/shared/node/local-terminal'
+import {
+  getLocalTerminalSocketPath,
+  resolveLocalTerminalSocketPath
+} from '@lody/shared/node/local-terminal'
 import {
   getInitialDesktopPath,
   markOnboardingCompleted,
@@ -162,6 +167,7 @@ export function startApplication(
 
   if (!isLocalPlatform()) {
     installElectronMainErrorReporting()
+    setErrorReportingSignedIn(() => offlineAuthIdentity.exists())
   }
 
   try {
@@ -283,7 +289,11 @@ export function startApplication(
     const cliService = new CliService({
       executionHost,
       onRuntimeState: (runtime) => {
-        loroDataPlaneRelay?.wake()
+        if (appServerRuntime.isActive) {
+          appServerRuntime.wakeDataPlane()
+        } else {
+          loroDataPlaneRelay?.wake()
+        }
         void observeStorageFailure(runtime).catch((error) =>
           console.warn('[Storage guard] Could not observe CLI storage failure', error)
         )
@@ -328,6 +338,8 @@ export function startApplication(
             controlApiOrigin: trustedAuthUrl
           }),
       getLocalAgentAutoStartEnabled: () => cliService.getCliAutoStartEnabled(),
+      daemonRunFilePath: getLocalDaemonRunFilePath(mainPlatformKind),
+      fallbackTerminalSocketPath: getLocalTerminalSocketPath(mainPlatformKind),
       resolveUserProcessEnv,
       spawnEnvOverrides: isLocalPlatform()
         ? { LODY_PLATFORM: mainPlatformKind }
@@ -347,6 +359,19 @@ export function startApplication(
       getCutoverSwitch: () => appServerCutover,
       probeDaemonState: () => cliService.probeLocalDaemonState(),
       resetDaemonE2eeIdentity: (message) => cliService.resetLocalE2eeIdentity(message),
+      onRecoveryStateChanged: (event) => {
+        for (const window of productWindows) {
+          if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+            try {
+              window.webContents.send(IPC_PUSH_CHANNELS.appServerRecovery, event)
+            } catch {
+              console.warn(
+                '[AppServer] Recovery state delivery failed; status query remains available'
+              )
+            }
+          }
+        }
+      },
       onAgentSubsystemStateChanged: () => {
         cliService.syncExternalCliState()
         if (
@@ -356,7 +381,7 @@ export function startApplication(
             preventSleepEnabled: cliService.getCliState().preventSleepEnabled
           }).phase === 'running'
         ) {
-          loroDataPlaneRelay?.wake()
+          appServerRuntime.wakeDataPlane()
         }
       }
     })
@@ -476,6 +501,13 @@ export function startApplication(
     onProductWindowMessage(IPC_SEND_CHANNELS.appWindowContentReady, (event, target) => {
       if (event.senderFrame === event.sender.mainFrame)
         handleWindowContentReady(event.sender.id, target)
+    })
+    onProductWindowMessage(IPC_SEND_CHANNELS.appEditableHistory, (event, payload) => {
+      if (event.senderFrame !== event.sender.mainFrame) return
+      const snapshot = parseEditableHistorySnapshot(payload)
+      if (snapshot) {
+        editableHistoryStore.set(event.sender, snapshot)
+      }
     })
     console.info('[Electron] Initial desktop surface selected', {
       initialPath,

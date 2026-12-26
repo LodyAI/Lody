@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::NoopArtifacts;
 use lody_app::ApplicationService;
 use lody_ports::{
     AcpInboundEvent, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
@@ -155,6 +156,14 @@ impl DataPlaneSyncPort for FailMetaArchiveDataPlane {
         self.inner.list_machine_sessions_needing_dispatch(ws, mid)
     }
 
+    fn scan_machine_session_lifecycle(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+    ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
+        self.inner.scan_machine_session_lifecycle(ws, mid)
+    }
+
     fn read_pending_loro_session_turns(
         &self,
         ws: &WorkspaceId,
@@ -232,36 +241,6 @@ impl DataPlaneSyncPort for FailMetaArchiveDataPlane {
         sid: &str,
     ) -> PortResult<Option<SessionDocReadSnapshot>> {
         self.inner.read_session_doc_snapshot_fields(ws, sid)
-    }
-}
-
-struct StubArtifacts;
-
-impl ArtifactRegistryPort for StubArtifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &ManagedArtifactSource::Disabled
-    }
-
-    fn resolve_acp_launch_spec(
-        &self,
-        cfg: &lody_ports::AgentConfigRecord,
-        cwd: &Path,
-        mcp_mounts: Vec<lody_ports::McpServerMount>,
-    ) -> PortResult<AcpSpawnSpec> {
-        Ok(AcpSpawnSpec {
-            adapter_id: cfg.agent_type.clone(),
-            command: PathBuf::from("true"),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: cwd.to_path_buf(),
-            mcp_mounts,
-            resume_session_id: None,
-            session_config: None,
-        })
-    }
-
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::new(PortErrorKind::Unavailable, "stub"))
     }
 }
 
@@ -356,32 +335,16 @@ fn build_delete_runtime_with_hub(
     let dp = dp_override.unwrap_or_else(|| Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: data_dir.to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
             engine: repo as Arc<dyn EnginePort>,
             history: Arc::new(MemoryHistory::default()),
             inbox: Arc::new(MemoryInbox::default()),
             projects: Arc::new(lody_engine::FlockProjectStore::local(Arc::clone(&hub))),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(StubArtifacts),
+            artifacts: Arc::new(NoopArtifacts(lody_ports::ManagedArtifactSource::Disabled)),
             acp,
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
+            ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(40),
     )
@@ -1358,6 +1321,14 @@ impl DataPlaneSyncPort for CatalogControlDataPlane {
         mid: &str,
     ) -> PortResult<Vec<LoroMetaSessionInfo>> {
         self.inner.list_machine_sessions_needing_dispatch(ws, mid)
+    }
+
+    fn scan_machine_session_lifecycle(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+    ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
+        self.inner.scan_machine_session_lifecycle(ws, mid)
     }
 
     fn read_pending_loro_session_turns(
