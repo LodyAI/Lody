@@ -70,7 +70,12 @@ export function LocalWorkspaceMoveCard({ workspaceId }: { workspaceId: string })
   const [failure, setFailure] = useState<string | null>(null);
   const [seen, setSeen] = useState<LocalWorkspace | null>(null);
   useEffect(() => {
-    if (moving) setSeen(moving);
+    if (!moving) return;
+    setSeen((previous) =>
+      previous?.workspaceId === moving.workspaceId && !moving.directory && previous.directory
+        ? { ...moving, directory: previous.directory }
+        : moving
+    );
   }, [moving]);
 
   if (moving) {

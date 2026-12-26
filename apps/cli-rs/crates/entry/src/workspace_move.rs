@@ -46,6 +46,12 @@ pub(crate) struct MoveView {
     uploaded: usize,
 }
 
+impl MoveView {
+    pub(crate) fn is_moved(&self) -> bool {
+        self.file.state == MoveState::Moved
+    }
+}
+
 struct Uploaded {
     path: PathBuf,
     target: String,
@@ -253,15 +259,16 @@ async fn step(
     }
     stop_using(st, source).await?;
     conversations(request.clone()).await?;
-    let (service, catalog_port) = (Arc::clone(&st.service), Arc::clone(port));
+    let (service, catalog_port, state) =
+        (Arc::clone(&st.service), Arc::clone(port), Arc::clone(st));
     blocking(move || {
         service.copy_workspace_files(&request.source, &request.target)?;
         catalog_port.move_catalog(&request)?;
+        forget(&state, &request.source);
         catalog_port.set_moved(&request.source, &request.target)
     })
     .await?;
     save(&st.data_dir, &source.0, target, MoveState::Moved, None)?;
-    forget(st, source);
     st.service.upload_workspace_files(target);
     Ok(true)
 }
