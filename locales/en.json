@@ -6188,6 +6188,7 @@
   "settings.agentRoles.form.noAgentConfigs": "This machine has no agent configs yet. Add one in Settings → AI Providers.",
   "settings.agentRoles.form.model": "Model",
   "settings.agentRoles.form.mode": "Mode",
+  "settings.agentRoles.form.notSet": "Not set",
   "settings.agentRoles.form.capabilitiesUnavailable": "This agent has not reported its capabilities yet, so there is nothing to pin. Connect the machine and open the agent once, then edit this role.",
   "settings.agentRoles.form.incompatibleTitle": "This role stores settings the selected agent no longer supports:",
   "settings.agentRoles.form.sectionPrompt": "Default instruction (optional)",

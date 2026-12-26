@@ -5903,6 +5903,7 @@
   "settings.agentRoles.form.noAgentConfigs": "На этой машине ещё нет конфигураций агентов. Добавьте одну в разделе «Настройки → AI-провайдеры».",
   "settings.agentRoles.form.model": "Модель",
   "settings.agentRoles.form.mode": "Режим",
+  "settings.agentRoles.form.notSet": "Не задано",
   "settings.agentRoles.form.capabilitiesUnavailable": "Этот агент ещё не сообщил о своих возможностях, поэтому пока нечего закрепить. Подключите машину, один раз откройте агента, а затем отредактируйте эту роль.",
   "settings.agentRoles.form.incompatibleTitle": "В этой роли сохранены настройки, которые выбранный агент больше не поддерживает:",
   "settings.agentRoles.form.sectionPrompt": "Инструкция по умолчанию (необязательно)",

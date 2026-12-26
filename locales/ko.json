@@ -5898,6 +5898,7 @@
   "settings.agentRoles.form.noAgentConfigs": "이 머신에는 아직 에이전트 설정이 없습니다. 설정 → AI 프로바이더에서 추가하세요.",
   "settings.agentRoles.form.model": "모델",
   "settings.agentRoles.form.mode": "모드",
+  "settings.agentRoles.form.notSet": "설정 안 함",
   "settings.agentRoles.form.capabilitiesUnavailable": "이 에이전트가 아직 지원 기능을 보고하지 않아 고정할 수 있는 항목이 없습니다. 머신을 연결하고 에이전트를 한 번 연 뒤 이 역할을 편집하세요.",
   "settings.agentRoles.form.incompatibleTitle": "이 역할에 선택한 에이전트가 더 이상 지원하지 않는 설정이 저장되어 있습니다:",
   "settings.agentRoles.form.sectionPrompt": "기본 지침 (선택 사항)",

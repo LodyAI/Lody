@@ -388,13 +388,15 @@ const prepareAgentRoleTargetForSave = (
 ): AgentRoleTargetFormValue => {
   // Provisional static defaults cannot establish that a stored option was removed.
   if (selectorOptions?.capabilityAuthority !== 'authoritative') return value;
-  const borrowedModelOptions = selectorOptions.modelConfigOptionsSource === 'borrowed';
   const nextEntries: Array<[string, string | boolean]> = [];
   for (const selector of selectAuthorableAgentRoleConfigOptions(
     selectorOptions.configOptionSelectors
   )) {
     const current = value.configOptionValues[selector.configId];
-    if (borrowedModelOptions && current === undefined && isModelDependentRoleSelector(selector)) {
+    // Preserve unpinned options (e.g. a control added by an agent upgrade after
+    // this Role was saved) instead of silently pinning a default the user never
+    // chose. New targets already receive defaults via `applyAgentRoleRunConfigDefaults`.
+    if (current === undefined) {
       continue;
     }
     const coerced = coerceFastModeConfigOptionValue(selector, current);

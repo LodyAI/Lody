@@ -612,7 +612,7 @@ describe('machine targets in the form', () => {
       createId,
       selectorOptions: selectorOptions(),
     });
-    expect(saved.runConfig.configOptionValues).not.toHaveProperty('thinking');
+    expect(saved.runConfig.configOptionValues).toBeUndefined();
     // Machine 2's agent was never probed in this editor; nothing proves it retired.
     expect(saved.additionalTargets?.[0]?.runConfig.configOptionValues).toEqual({
       thinking: 'high',
