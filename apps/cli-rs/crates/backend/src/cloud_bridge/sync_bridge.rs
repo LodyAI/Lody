@@ -333,10 +333,7 @@ impl CloudSyncBridge {
         cancel: tokio_util::sync::CancellationToken,
     ) {
         let cfg = self.cfg.read().clone();
-        let Ok(http) = crate::convex_client::build_async_http_client(
-            &cfg.network,
-            Some(std::time::Duration::from_secs(5)),
-        ) else {
+        let Ok(http) = crate::server_clock::clock_http_client(&cfg.network) else {
             return;
         };
         crate::server_clock::spawn_server_clock_sync(
