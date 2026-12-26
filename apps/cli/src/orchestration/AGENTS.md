@@ -39,6 +39,7 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
 - Reconciliation is level-checked. Loro subscriptions and SQLite directory
   watch events are hints; startup/lease acquisition scans active Operations and
   durable Inbox intents and unsettled progress once. The watcher never carries result data.
+  Asynchronous watch errors keep Inbox available and retry only the watch with capped backoff and a reconciliation wake.
 - Synchronous Inbox startup failure disables only Inbox orchestration. Keep ordinary
   dispatch available, reject Inbox-dependent tools before storage access, report no
   Inbox turn work (schedules must not wait on it), and report a runtime warning. Coordinator owns capped startup retry and cancels it on stop;
