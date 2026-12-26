@@ -11,7 +11,7 @@ export function resolveFeaturedReviewYear(now: Date = new Date()): number {
   return month === 11 ? now.getFullYear() : now.getFullYear() - 1;
 }
 
-/** Invitations only turn up in December and January. The page itself is always open. */
+/** Every way in is there in December and January, and gone for the rest of the year. */
 export function isAnnualReviewSeason(now: Date = new Date()): boolean {
   const month = now.getMonth();
   return month === 11 || month === 0;

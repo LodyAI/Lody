@@ -8,11 +8,13 @@ be warm for someone who arrived a week ago.
 ## How it opens
 
 - `annualReviewOpenAtom` opens it from the invitation, the command and the sidebar's help
-  menu. The menu lists it only in December and January, like the invitation, and still does
-  after the invitation was dismissed. The sidebar has no button of its own for it.
+  menu. The sidebar has no button of its own for it.
+- It is there in December and January only (`isAnnualReviewSeason`): every way in, its
+  address included, is gone for the rest of the year. Dismissing the invitation leaves the
+  others.
   It never opens by itself.
 - Whatever was on screen stays mounted behind it, and closing returns there. It has no
-  page of its own: `/$workspaceName/annual-review` leads to the landing and opens it.
+  page of its own: `/$workspaceName/annual-review` leads to the landing and opens it there in season.
 - On a phone the sheet covers the whole screen.
 - It opens as a dive (`opening/`). Water darkens the workspace from the place that was
   pressed, the jellyfish swims down to where the film has it, and light spreads around it

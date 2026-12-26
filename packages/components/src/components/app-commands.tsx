@@ -7,6 +7,7 @@ import {
   settingsDialogOpenAtom,
   toggleZenLayoutModeAtom,
 } from '@/atoms';
+import { isAnnualReviewSeason } from '@/lib/annual-review';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
 import { isSettingsPath, resolveSettingsCloseTo } from '@/lib/settings-navigation';
@@ -96,15 +97,18 @@ export function AppCommands() {
     },
   });
 
-  useCommand({
-    id: 'annualReview.open',
-    title: t('commands.annualReview.open', 'Since You Came'),
-    titleKey: 'commands.annualReview.open',
-    category: 'View',
-    keybindings: [],
-    when: () => !!workspaceSlug,
-    run: () => openAnnualReview(),
-  });
+  useCommand(
+    {
+      id: 'annualReview.open',
+      title: t('commands.annualReview.open', 'Since You Came'),
+      titleKey: 'commands.annualReview.open',
+      category: 'View',
+      keybindings: [],
+      when: () => !!workspaceSlug && isAnnualReviewSeason(),
+      run: () => openAnnualReview(),
+    },
+    isAnnualReviewSeason()
+  );
 
   // ⌘, toggles settings: open from anywhere (remembering where we came from so the
   // close can return there), or — when already on a settings page — close back to it.

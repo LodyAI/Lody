@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import {
   buildSinceYouCameStory,
   readStoryQuotes,
@@ -28,6 +28,8 @@ import {
   WINDOW_START,
 } from '../src/components/annual-review/film/timeline';
 import { composePainting } from '../src/components/annual-review/paint/composition';
+import i18n from 'i18next';
+import { initI18n } from '../src/i18n';
 import { buildStoryCopy } from '../src/components/annual-review/story-copy';
 import { storyMarkdown } from '../src/components/annual-review/story-lines';
 
@@ -509,6 +511,23 @@ describe('the words', () => {
         }
       }
     }
+  });
+
+  it('words a shortened line count for what is shown, not for the exact number', async () => {
+    await initI18n('ru');
+    onTestFinished(() => initI18n('en'));
+    const base = yearStory();
+    const linesOf = (lines: number) =>
+      buildStoryCopy({
+        story: { ...base, days: [{ ...base.days.find((day) => day)!, lines }] },
+        frames: [],
+        quotes: {},
+        hidden: false,
+        locale: 'ru',
+        t: i18n.t.bind(i18n),
+      }).ending.lines!.figure.replace(/\s/gu, ' ');
+    expect(linesOf(70_352)).toBe('70,4 тыс. строк');
+    expect(linesOf(352)).toBe('352 строки');
   });
 
   it('names what they came for most in the colors of the painting', () => {

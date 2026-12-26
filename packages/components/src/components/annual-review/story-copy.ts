@@ -600,6 +600,7 @@ function endingCopy(
   const { projects, pigments, peak, companions } = story;
   const settled = story.activeDays >= SETTLED_DAYS;
   const lines = story.days.reduce((sum, day) => sum + (day?.lines ?? 0), 0);
+  const shortLines = format.compact(lines);
   const nearest = companions.slice(0, ENDING_COMPANIONS);
   return {
     title:
@@ -621,8 +622,9 @@ function endingCopy(
         : {
             figure: format.tidy(
               t('annualReview.unit.lines', '{{n}} lines', {
-                count: lines,
-                n: format.compact(lines),
+                /* A shortened figure takes the word of the round number it stands for. */
+                count: shortLines === format.number(lines) ? lines : Math.round(lines / 100) * 100,
+                n: shortLines,
               })
             ),
             label: t('annualReview.ending.lines', 'changed along the way'),

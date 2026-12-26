@@ -22,7 +22,9 @@ vi.mock('../src/hooks/use-plaintext-copy', () => ({
 import { annualReviewOpenAtom, openAnnualReviewAtom } from '../src/atoms/annual-review';
 import { currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
 import { AnnualReviewDialog } from '../src/components/annual-review/annual-review-dialog';
+import { AppCommands } from '../src/components/app-commands';
 import { initI18n } from '../src/i18n';
+import { commands } from '../src/lib/commands';
 import { Route as AnnualReviewRoute } from '../src/routes/$workspaceName/_auth/annual-review';
 
 (
@@ -34,6 +36,7 @@ function Shell() {
   return (
     <main data-workspace={slug}>
       <Outlet />
+      <AppCommands />
       <AnnualReviewDialog />
     </main>
   );
@@ -81,6 +84,7 @@ describe('Since you came', () => {
   let container: HTMLDivElement;
 
   beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 11, 18) });
     await initI18n('en');
     vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
     container = document.createElement('div');
@@ -90,6 +94,7 @@ describe('Since you came', () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -113,6 +118,22 @@ describe('Since you came', () => {
     expect(store.get(annualReviewOpenAtom)).toBe(true);
     expect(router.state.location.pathname).toBe('/acme/chat');
     expect(router.history.length).toBe(1);
+  });
+
+  it('opens from the command in December and January', async () => {
+    const { store } = await openApp(root, '/acme/today');
+    await act(async () => store.set(currentWorkspaceSlugAtom, 'acme'));
+    await act(async () => void commands.execute('annualReview.open'));
+    expect(store.get(annualReviewOpenAtom)).toBe(true);
+  });
+
+  it('is gone for the rest of the year', async () => {
+    vi.setSystemTime(new Date(2027, 1, 1));
+    const { store, router } = await openApp(root, '/acme/annual-review');
+    expect(router.state.location.pathname).toBe('/acme/chat');
+    expect(store.get(annualReviewOpenAtom)).toBe(false);
+    expect(sheet()).toBeNull();
+    expect(commands.get('annualReview.open')).toBeUndefined();
   });
 
   it('closes when the browser goes back underneath it', async () => {
