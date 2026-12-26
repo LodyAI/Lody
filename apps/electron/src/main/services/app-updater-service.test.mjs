@@ -91,9 +91,19 @@ async function loadUpdater({
       '@lody/shared/node/process': { startProcessLegacy: () => ({ child: {} }) },
       '@lody/shared/electron-ipc': { IPC_PUSH_CHANNELS: { updaterState: 'updater-state' } },
       '../utils': { formatUnknownError: String },
+      '../platform': {
+        desktopInstallationProfile: {
+          desktopProductName: 'Lody',
+          desktopLinuxExecutableName: 'lodyDesktop'
+        }
+      },
       '../window-state': windowState,
       '../relaunch-intent': relaunchIntent ?? {},
-      './app-updater-linux-install': linuxInstall ?? {},
+      './app-updater-linux-install': {
+        resolveLinuxDebExecutablePath: () => '/opt/Lody/lodyDesktop',
+        resolveLinuxDebRelaunchOptions: () => undefined,
+        ...(linuxInstall ?? {})
+      },
       './app-updater-metadata': { readUpdaterReleaseMetadata: () => ({}) },
       './app-updater-sparkle-events': { sparkleEventToStatePatch },
       './app-updater-sparkle-policy': {
@@ -108,7 +118,13 @@ async function loadUpdater({
       AbortSignal,
       setTimeout,
       clearTimeout,
-      process: { platform: 'linux', arch, env: {}, resourcesPath: '/synthetic' },
+      process: {
+        platform: 'linux',
+        arch,
+        argv: ['/synthetic/lodyDesktop'],
+        env: {},
+        resourcesPath: '/synthetic'
+      },
       setInterval: (callback) => {
         const handle = { callback }
         intervals.add(handle)
