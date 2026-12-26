@@ -539,3 +539,78 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
         assert_eq!(attempts, 1);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn live_daemon_startup_reaches_ipc_readiness_without_blocking_on_node_version_probe() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let lody_bin = build_workspace_binary("lody", "lody");
+    let sandbox = tempfile::tempdir().unwrap();
+    let data_dir = sandbox.path().join("d-node-probe");
+    let home_dir = sandbox.path().join("h-node-probe");
+    let shim_bin = sandbox.path().join("shim-bin");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&shim_bin).unwrap();
+
+    let daemon_json = data_dir.join("run").join("daemon.json");
+    let saw_ready = sandbox.path().join("saw-ready");
+    let fake_node = shim_bin.join("node");
+    fs::write(
+        &fake_node,
+        format!(
+            "#!/bin/sh\nwhile [ ! -f '{}' ]; do\n  sleep 0.02\ndone\necho ok > '{}'\necho v24.22.1\n",
+            daemon_json.display(),
+            saw_ready.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_node).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_node, perms).unwrap();
+
+    let child = Command::new(&lody_bin)
+        .args(["daemon", "run"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .env("LODY_DISABLE_SHELL_ENV", "1")
+        .env("PATH", format!("{}:/usr/bin:/bin", shim_bin.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn lody daemon run");
+    let mut guard = DaemonGuard {
+        child,
+        data_dir: data_dir.clone(),
+    };
+
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let meta = loop {
+        if let Some(meta) = lody_entry::probe_live_daemon(&data_dir) {
+            break meta;
+        }
+        assert!(
+            guard.child.try_wait().unwrap().is_none(),
+            "daemon exited before IPC readiness"
+        );
+        assert!(
+            Instant::now() < ready_deadline,
+            "daemon IPC readiness timed out while node shim awaited daemon.json"
+        );
+        std::thread::yield_now();
+    };
+    assert_eq!(meta.pid, guard.child.id());
+
+    let probe_deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_ready.exists() {
+        assert!(
+            Instant::now() < probe_deadline,
+            "background node version probe did not run after IPC readiness"
+        );
+        std::thread::yield_now();
+    }
+    drop(guard);
+}

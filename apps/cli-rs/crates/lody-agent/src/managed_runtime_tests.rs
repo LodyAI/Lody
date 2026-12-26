@@ -706,3 +706,113 @@ fn detect_node_version_for_env_uses_login_shell_path_when_system_path_lacks_node
         Some("22.19.0".to_string())
     );
 }
+
+#[cfg(unix)]
+fn write_executable_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+}
+
+#[cfg(unix)]
+fn assert_probe_process_and_group_reaped(pid_file: &Path) {
+    let pid: u32 = fs::read_to_string(pid_file)
+        .expect("read probe pid file")
+        .trim()
+        .parse()
+        .expect("parse probe pid");
+    let raw_pid = rustix::process::Pid::from_raw(i32::try_from(pid).expect("pid fits i32"))
+        .expect("non-zero pid");
+    assert_eq!(
+        rustix::process::test_kill_process(raw_pid),
+        Err(rustix::io::Errno::SRCH),
+        "timed-out node probe child {pid} must be killed and reaped (no zombie)"
+    );
+    let mut pgid_dead = !crate::session::process::pgid_alive(pid);
+    for _ in 0..50 {
+        if pgid_dead {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        pgid_dead = !crate::session::process::pgid_alive(pid);
+    }
+    assert!(
+        pgid_dead,
+        "timed-out node probe process group {pid} must have no surviving grandchildren"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn detect_node_version_for_env_times_out_and_reaps_hanging_node_shim() {
+    let temp = tempfile::tempdir().unwrap();
+    let shim_bin = temp.path().join("shim-bin");
+    fs::create_dir_all(&shim_bin).unwrap();
+    let pid_file = temp.path().join("hang.pid");
+    let fake_node = shim_bin.join("node");
+    write_executable_script(
+        &fake_node,
+        &format!("echo $$ > '{}'\nsleep 60", pid_file.display()),
+    );
+
+    let mut base_env = BTreeMap::new();
+    base_env.insert("PATH".to_string(), shim_bin.display().to_string());
+
+    let started = std::time::Instant::now();
+    let result =
+        detect_node_version_for_env_with_timeout(&base_env, None, Duration::from_millis(300));
+    let elapsed = started.elapsed();
+
+    assert_eq!(result, None);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "hanging node probe took too long: {elapsed:?}"
+    );
+    assert_probe_process_and_group_reaped(&pid_file);
+
+    // Closed stdout without exit must also be terminated and reaped during exit grace.
+    let closed_pid_file = temp.path().join("closed.pid");
+    write_executable_script(
+        &fake_node,
+        &format!(
+            "echo $$ > '{}'\nexec >/dev/null\nsleep 60",
+            closed_pid_file.display()
+        ),
+    );
+    let started = std::time::Instant::now();
+    let result = detect_node_version_for_env_with_timeout(&base_env, None, Duration::from_secs(5));
+    let elapsed = started.elapsed();
+
+    assert_eq!(result, None);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "closed-stdout hanging node probe took too long: {elapsed:?}"
+    );
+    assert_probe_process_and_group_reaped(&closed_pid_file);
+}
+
+#[cfg(unix)]
+#[test]
+fn detect_node_version_for_env_returns_parsed_semver_for_fast_node() {
+    let temp = tempfile::tempdir().unwrap();
+    let shim_bin = temp.path().join("shim-bin");
+    fs::create_dir_all(&shim_bin).unwrap();
+    let fake_node = shim_bin.join("node");
+    write_executable_script(&fake_node, "echo v24.22.1");
+
+    let mut base_env = BTreeMap::new();
+    base_env.insert("PATH".to_string(), shim_bin.display().to_string());
+
+    assert_eq!(
+        detect_node_version_for_env(&base_env, None),
+        Some("24.22.1".to_string())
+    );
+    assert_eq!(parse_semver_triple("24.22.1"), Some((24, 22, 1)));
+
+    write_executable_script(&fake_node, "exit 1");
+    assert_eq!(detect_node_version_for_env(&base_env, None), None);
+}
