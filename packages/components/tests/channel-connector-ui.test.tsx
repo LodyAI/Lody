@@ -9,12 +9,23 @@ import {
   type SessionBotTriggersResponse,
   type SessionId,
 } from '@lody/shared';
-import { afterEach, describe, expect, it } from 'vitest';
+import { act, type ReactNode } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SchemaDrivenChannelConnectForm } from '@/components/bot/channel-connector-ui';
-import { click, mount, step, type Mounted } from '../../ui/test/dom';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
+interface Mounted {
+  container: HTMLElement;
+  root: Root;
+  unmount: () => Promise<void>;
+}
+
 let mounted: Mounted | null = null;
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+});
 
 afterEach(async () => {
   if (mounted) {
@@ -23,8 +34,33 @@ afterEach(async () => {
   }
 });
 
+async function mount(ui: ReactNode): Promise<Mounted> {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  await act(async () => {
+    root.render(ui);
+  });
+  return {
+    container,
+    root,
+    unmount: async () => {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+    },
+  };
+}
+
+async function click(element: HTMLElement): Promise<void> {
+  await act(async () => {
+    element.click();
+  });
+}
+
 async function typeInput(input: HTMLInputElement, value: string): Promise<void> {
-  await step(() => {
+  await act(async () => {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
     setter?.call(input, value);
     input.dispatchEvent(new Event('input', { bubbles: true }));
