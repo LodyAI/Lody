@@ -41,6 +41,14 @@ pub(super) fn handle_pairing_complete(
     guard: &mut MockCloudState,
     args: &Value,
 ) -> (StatusCode, Json<Value>) {
+    if !has_valid_credential(guard, args) {
+        return convex_err(
+            StatusCode::UNAUTHORIZED,
+            "e2ee_device_unauthorized",
+            "bad cred",
+        );
+    }
+    guard.pairing_complete_count += 1;
     let psid = args
         .get("pairingSessionId")
         .and_then(Value::as_str)
@@ -362,6 +370,7 @@ mod unix_tests {
                 .iter()
                 .map(|h| to_lower_hex(h))
                 .collect(),
+            reject_cli_token: true,
             ..Default::default()
         };
         initial.pairing_sessions.insert(
@@ -402,12 +411,13 @@ mod unix_tests {
         save_server_profile(&data_root, &profile).expect("save profile");
         let scoped_dir = profile.scoped_data_dir(&data_root);
         std::fs::create_dir_all(&scoped_dir).expect("create scoped dir");
-        // Seed credentials so resolve_connected_composition constructs Some(cloud_bridge),
-        // exercising the retained-bridge path in `DispatchPlan::OneShot`.
+        // Seed credentials with a synthetic Better Auth device-auth token to reproduce BUG-033:
+        // explicit `lody pair --start` and the spawned paired daemon must never attach it as
+        // `cliToken`.
         std::fs::write(
             scoped_dir.join("credentials.json"),
             json!({
-                "token": "tok_pair_start_test",
+                "token": "ba_device_session_token_not_api_key",
                 "user": { "id": account_id }
             })
             .to_string(),
@@ -476,6 +486,7 @@ mod unix_tests {
             receipt.get("daemonError").is_none_or(Value::is_null),
             "unexpected daemonError in receipt={receipt}"
         );
+        assert_eq!(cloud.lock().pairing_complete_count, 1);
 
         let expected_ref = format!("{account_id}/{ws_id}");
         let meta = lody_entry::probe_live_daemon(&scoped_dir)

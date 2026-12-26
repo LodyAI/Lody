@@ -546,6 +546,33 @@ impl<W: Write> PairTerminalPrinter<W> {
     }
 }
 
+fn masked_pairing_diagnostic_code(message: &str) -> Option<&'static str> {
+    const KNOWN_MASKED_CODES: &[&str] = &[
+        "e2ee_device_unauthorized",
+        "e2ee_device_revoked",
+        "e2ee_unauthorized",
+        "e2ee_account_mismatch",
+        "e2ee_not_authenticated",
+        "e2ee_invalid_credential",
+        "e2ee_pairing_key_revoked",
+        "e2ee_pairing_mac_invalid",
+        "e2ee_pairing_forbidden",
+        "e2ee_pairing_unavailable",
+        "e2ee_not_found",
+        "e2ee_workspace_missing",
+        "e2ee_missing_group",
+        "e2ee_invalid_input",
+    ];
+    message
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+        .find_map(|token| {
+            KNOWN_MASKED_CODES
+                .iter()
+                .copied()
+                .find(|&known| known == token)
+        })
+}
+
 fn classify_pairing_error_code(message: &str) -> &str {
     let prefix = message
         .split([':', ' ', '\t', '\r', '\n'])
@@ -736,6 +763,15 @@ impl PairArgs {
             .pair_remote_machine_offer(&offer, self.json)
             .map_err(|error| {
                 let code = classify_pairing_error_code(error.message());
+                if code == UNAVAILABLE {
+                    lody_telemetry::tracing::warn!(
+                        error_code = error.code().as_str(),
+                        error_kind = ?error.kind(),
+                        masked_code = masked_pairing_diagnostic_code(error.message())
+                            .unwrap_or("unknown"),
+                        "e2ee pairing masked failure"
+                    );
+                }
                 let message = if self.json {
                     code.to_owned()
                 } else {
@@ -994,6 +1030,16 @@ mod tests {
         assert_eq!(
             classify_pairing_error_code("unexpected secret detail"),
             UNAVAILABLE
+        );
+        let masked_unauth = "convex mutation e2eeMachinePairing:complete failed: e2ee_device_unauthorized token=secret";
+        assert_eq!(classify_pairing_error_code(masked_unauth), UNAVAILABLE);
+        assert_eq!(
+            masked_pairing_diagnostic_code(masked_unauth),
+            Some("e2ee_device_unauthorized")
+        );
+        assert_eq!(
+            masked_pairing_diagnostic_code("unexpected secret detail token=secret"),
+            None
         );
         let human = format_human_pairing_error("e2ee_identity_lost", false);
         assert!(human.contains("e2ee_identity_lost"));

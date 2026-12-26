@@ -600,6 +600,23 @@ fn resolve_connected_composition(
 }
 
 #[cfg(feature = "connected")]
+fn is_device_only_plan(plan: Option<&DispatchPlan>) -> bool {
+    matches!(
+        plan,
+        Some(
+            DispatchPlan::StartDaemonBackground {
+                paired_workspace: Some(_),
+                ..
+            } | DispatchPlan::RunDaemonForeground {
+                paired_workspace: Some(_),
+                ..
+            } | DispatchPlan::RunDaemonRunner { .. }
+                | DispatchPlan::OneShot(OneShotAction::Pair(_))
+        )
+    )
+}
+
+#[cfg(feature = "connected")]
 fn resolve_backend_with_bridge(
     host_env: &HostEnv,
     device_only: bool,
@@ -1045,6 +1062,8 @@ fn main() -> ExitCode {
     }
 
     #[cfg(feature = "connected")]
+    let device_only = is_device_only_plan(plan.as_ref());
+    #[cfg(feature = "connected")]
     let (
         ResolvedBackendComposition {
             effective_data_dir,
@@ -1065,18 +1084,6 @@ fn main() -> ExitCode {
             None,
         )
     } else {
-        let device_only = matches!(
-            &plan,
-            Some(
-                DispatchPlan::StartDaemonBackground {
-                    paired_workspace: Some(_),
-                    ..
-                } | DispatchPlan::RunDaemonForeground {
-                    paired_workspace: Some(_),
-                    ..
-                } | DispatchPlan::RunDaemonRunner { .. }
-            )
-        );
         match resolve_backend_with_bridge(&host_env, device_only, &clock) {
             Ok(resolved) => resolved,
             Err(err) => {
@@ -1444,7 +1451,7 @@ fn main() -> ExitCode {
             let exit_res = tokio_rt.block_on(async {
                 #[cfg(feature = "connected")]
                 let (runtime, engine_hub, e2ee_bundle) = match compose_runtime_connected(
-                    paired_workspace.is_some(),
+                    device_only,
                     &host_env,
                     effective_data_dir.clone(),
                     has_isolated_backend_profile,
@@ -1857,7 +1864,7 @@ fn main() -> ExitCode {
             drop(cloud_bridge.take());
             #[cfg(feature = "connected")]
             let compose_res = compose_runtime_connected(
-                false,
+                device_only,
                 &host_env,
                 effective_data_dir.clone(),
                 has_isolated_backend_profile,
@@ -2659,5 +2666,115 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
         .expect("LoroEngineHub must reopen immediately after dropping connected runtime");
         drop(reopened);
         drop(lease);
+    }
+
+    #[cfg(feature = "connected")]
+    #[test]
+    fn explicit_pair_plans_use_device_only_and_prepare_paired_despite_credentials() {
+        let parse = |args: &[&str]| {
+            parse_cli_args(&args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
+                .expect("parse cli args")
+        };
+
+        for args in [
+            vec!["pair", "--offer", "tok_synth"],
+            vec!["pair", "--offer", "tok_synth", "--json", "--start"],
+            vec!["machine", "pair", "--offer", "tok_synth"],
+            vec!["machine", "pair", "--offer", "tok_synth", "--start"],
+            vec!["daemon", "start", "--paired-workspace", "acct/ws"],
+            vec!["start", "--paired-workspace", "acct/ws"],
+            vec!["daemon", "runner", "--paired-workspace", "acct/ws"],
+            vec!["daemon-runner"],
+        ] {
+            let plan = parse(&args);
+            assert!(
+                is_device_only_plan(Some(&plan)),
+                "expected device_only=true for {args:?}"
+            );
+        }
+
+        for args in [
+            vec!["start"],
+            vec!["daemon", "start"],
+            vec!["status"],
+            vec!["session", "list"],
+            vec!["login"],
+            vec!["logout"],
+        ] {
+            let plan = parse(&args);
+            assert!(
+                !is_device_only_plan(Some(&plan)),
+                "expected device_only=false for {args:?}"
+            );
+        }
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let data_root = tmp.path().join("data");
+        let locks_dir = tmp.path().join("locks");
+        std::fs::create_dir_all(&data_root).expect("create data root");
+        std::fs::create_dir_all(&locks_dir).expect("create locks dir");
+
+        let self_hosted_doc = r#"{
+            "schemaVersion": 1,
+            "instanceId": "inst-pair-device-only",
+            "controlApiUrl": "http://127.0.0.1:46888",
+            "authIssuerUrl": "http://127.0.0.1:46888",
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        }"#;
+        let profile = lody_backend::ServerProfile::from_discovery_json(
+            "http://127.0.0.1:46888",
+            self_hosted_doc,
+            lody_ports::BackendNetworkPolicy::default(),
+        )
+        .expect("self-hosted profile");
+        lody_backend::save_server_profile(&data_root, &profile).expect("save profile");
+        let scoped_dir = profile.scoped_data_dir(&data_root);
+        std::fs::create_dir_all(&scoped_dir).expect("create scoped dir");
+        std::fs::write(
+            scoped_dir.join("credentials.json"),
+            serde_json::json!({
+                "token": "ba_device_session_token_not_api_key",
+                "user": { "id": "u_pair_device_only" }
+            })
+            .to_string(),
+        )
+        .expect("write credentials");
+
+        let host_env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::LODY_DATA_DIR => Some(data_root.to_string_lossy().into_owned()),
+            lody_env::keys::LODY_LOCKS_DIR => Some(locks_dir.to_string_lossy().into_owned()),
+            lody_env::keys::HOME => Some(tmp.path().to_string_lossy().into_owned()),
+            lody_env::keys::USER => Some("tester".to_string()),
+            _ => None,
+        })
+        .expect("construct isolated HostEnv");
+
+        let plan = parse(&["pair", "--offer", "tok_synth", "--json", "--start"]);
+        let device_only = is_device_only_plan(Some(&plan));
+        assert!(device_only);
+
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+        let (resolved, bridge) =
+            resolve_backend_with_bridge(&host_env, device_only, &clock).expect("resolve backend");
+        assert_eq!(resolved.effective_data_dir, scoped_dir);
+        assert!(resolved.has_isolated_backend_profile);
+        assert!(resolved.backend.is_none());
+        assert!(bridge.is_none());
+
+        let (runtime, hub, bundle) = compose_runtime_connected(
+            device_only,
+            &host_env,
+            resolved.effective_data_dir,
+            resolved.has_isolated_backend_profile,
+            resolved.backend,
+            StorageLeaseMode::StorageOnly,
+            Arc::clone(&clock),
+            ids,
+        )
+        .expect("compose_runtime_connected with prepare_paired");
+        drop(bundle);
+        drop(hub);
+        drop(runtime);
     }
 }
