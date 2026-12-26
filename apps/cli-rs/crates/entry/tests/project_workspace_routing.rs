@@ -941,5 +941,92 @@ fn ts_catalog_without_content_mode_routes_plaintext_cloud_and_gates_e2ee() {
         .collect();
     assert_eq!(listed_ids, vec![ws_a, ws_b]);
 
+    // 4. A cloud ID spoofing slug="local" with binding.json stays gated both offline and live,
+    //    and under .e2ee-invalid an explicit plaintext cloud row stays reachable while omitted
+    //    contentMode cloud rows are rejected.
+    let ws_spoof = "ws-spoof-local";
+    let ws_explicit = "ws-explicit-plain";
+    let spoof_dir = machine.data.join("e2ee/acc-hash").join(ws_spoof);
+    fs::create_dir_all(&spoof_dir).unwrap();
+    fs::write(spoof_dir.join("binding.json"), "{}").unwrap();
+    fs::write(
+        &catalog,
+        json!({
+            "version": 1,
+            "identity": { "userId": "user-ts-upgrade" },
+            "machine": { "machineId": "m-ts-upgrade", "machineName": "Mac" },
+            "workspaces": [
+                {
+                    "workspaceId": ws_a,
+                    "name": "TS Cloud A",
+                    "slug": "ts-cloud-a",
+                    "role": "owner",
+                    "state": "active"
+                },
+                {
+                    "workspaceId": ws_explicit,
+                    "name": "Explicit Plain",
+                    "slug": "explicit-plain",
+                    "role": "owner",
+                    "contentMode": "plaintext",
+                    "state": "active"
+                },
+                {
+                    "workspaceId": ws_spoof,
+                    "name": "Spoof Local",
+                    "slug": "local",
+                    "role": "owner",
+                    "state": "active"
+                }
+            ],
+            "sessions": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        machine.data.join("workspace-catalog.json.e2ee-invalid"),
+        "{}",
+    )
+    .unwrap();
+
+    let live_explicit = project_control(
+        &daemon,
+        json!({"type": "local-project/list", "workspace": ws_explicit}),
+    );
+    assert_eq!(live_explicit["ok"], true, "{live_explicit}");
+    assert_eq!(
+        live_explicit["result"]["workspaces"][0]["workspaceId"],
+        ws_explicit
+    );
+    for gated in [ws_a, ws_spoof] {
+        let refused = project_control(
+            &daemon,
+            json!({"type": "local-project/list", "workspace": gated}),
+        );
+        assert_eq!(refused["ok"], false, "{gated}: {refused}");
+    }
+
     daemon.stop();
+
+    for gated in [ws_a, ws_spoof] {
+        let out = machine
+            .lody()
+            .args(["project", "list", "--workspace", gated, "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "offline {gated} must fail closed: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    let offline_explicit = cli_json(
+        machine
+            .lody()
+            .args(["project", "list", "--workspace", ws_explicit, "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(offline_explicit["projects"], json!([]));
 }

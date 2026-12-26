@@ -217,11 +217,18 @@ fn inspect_workspace_catalog_evidence(
         if let Some(entry) = workspaces.iter().find(|row| {
             row.get("workspaceId").and_then(Value::as_str) == Some(workspace_id.0.as_str())
         }) {
+            let id_is_local = lody_ports::names_local_workspace(&workspace_id.0);
             let is_local_ws = is_local_catalog_entry(&workspace_id.0, entry);
+            let disk_evidence = if id_is_local {
+                lody_ports::CatalogE2eeEvidence::None
+            } else {
+                crate::cloud_mounts::classify_disk_e2ee_catalog_or_binding(dir, &workspace_id.0)
+            };
+            let combined_evidence =
+                lody_ports::classify_catalog_top_level_e2ee(&parsed, &workspace_id.0)
+                    .merge(disk_evidence);
             if lody_ports::has_e2ee_catalog_evidence(entry)
-                || lody_ports::catalog_e2ee_map_marks_workspace(&parsed, &workspace_id.0)
-                || (!is_local_ws
-                    && crate::cloud_mounts::has_disk_e2ee_catalog_or_binding(dir, &workspace_id.0))
+                || combined_evidence == lody_ports::CatalogE2eeEvidence::WorkspaceSpecific
             {
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
@@ -238,7 +245,12 @@ fn inspect_workspace_catalog_evidence(
                     "workspace is not active in workspace-catalog.json",
                 ));
             }
-            if !lody_ports::is_cached_plaintext_catalog_workspace(entry) {
+            if !lody_ports::allows_cached_plaintext_catalog_workspace(
+                &parsed,
+                entry,
+                &workspace_id.0,
+                disk_evidence,
+            ) {
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     "workspace contentMode is not plaintext",
@@ -977,5 +989,141 @@ pub(crate) async fn process_delete_local_project_commands(
         if !needs_rescan {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn inspect_workspace_catalog_evidence_separates_machine_wide_from_workspace_e2ee() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bound_spoof = dir.path().join("e2ee/acc/ws-spoof-local");
+        fs::create_dir_all(&bound_spoof).expect("mkdir spoof");
+        fs::write(bound_spoof.join("binding.json"), "{}").expect("write spoof binding");
+        let bound_explicit = dir.path().join("e2ee/acc/ws-explicit-bound");
+        fs::create_dir_all(&bound_explicit).expect("mkdir explicit");
+        fs::write(bound_explicit.join("binding.json"), "{}").expect("write explicit binding");
+
+        let write_catalog = |e2ee_field: Value| {
+            let mut doc = json!({
+                "version": 1,
+                "identity": { "userId": "user-1" },
+                "machine": { "machineId": "m-1" },
+                "workspaces": [
+                    { "workspaceId": "ws-omitted", "role": "owner", "state": "active" },
+                    { "workspaceId": "ws-explicit", "role": "owner", "contentMode": "plaintext", "state": "active" },
+                    { "workspaceId": "ws-explicit-bound", "role": "owner", "contentMode": "plaintext", "state": "active" },
+                    { "workspaceId": "ws-explicit-sidecar", "role": "owner", "contentMode": "plaintext", "state": "active" },
+                    { "workspaceId": "ws-spoof-local", "slug": "local", "role": "owner", "state": "active" },
+                    { "workspaceId": "ws-legacy-local", "slug": "local", "role": "owner", "state": "active" },
+                    { "workspaceId": "ws-encrypted-str", "role": "owner", "encrypted": "true", "state": "active" }
+                ]
+            });
+            if !e2ee_field.is_null() {
+                doc["e2ee"] = e2ee_field;
+            }
+            fs::write(
+                dir.path().join("workspace-catalog.json"),
+                serde_json::to_vec(&doc).expect("serialize"),
+            )
+            .expect("write catalog");
+        };
+
+        // Clean baseline accepts omitted cloud row.
+        write_catalog(Value::Null);
+        assert!(matches!(
+            inspect_workspace_catalog_evidence(
+                Some(dir.path()),
+                &WorkspaceId("ws-omitted".into()),
+                "m-1"
+            )
+            .expect("omitted baseline"),
+            CatalogWorkspaceEvidence::ConfirmedRemote { .. }
+        ));
+
+        // .e2ee-invalid keeps explicit plaintext & legacy slug=local, blocks omitted cloud.
+        fs::write(dir.path().join("workspace-catalog.json.e2ee-invalid"), "{}").expect("invalid");
+        assert!(matches!(
+            inspect_workspace_catalog_evidence(
+                Some(dir.path()),
+                &WorkspaceId("ws-explicit".into()),
+                "m-1"
+            )
+            .expect("explicit under invalid"),
+            CatalogWorkspaceEvidence::ConfirmedRemote { .. }
+        ));
+        assert!(matches!(
+            inspect_workspace_catalog_evidence(
+                Some(dir.path()),
+                &WorkspaceId("ws-legacy-local".into()),
+                "m-1"
+            )
+            .expect("legacy local under invalid"),
+            CatalogWorkspaceEvidence::ConfirmedLocalStandalone { .. }
+        ));
+        let omitted_err = inspect_workspace_catalog_evidence(
+            Some(dir.path()),
+            &WorkspaceId("ws-omitted".into()),
+            "m-1",
+        )
+        .expect_err("omitted under invalid");
+        assert_eq!(omitted_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(
+            omitted_err.message,
+            "workspace contentMode is not plaintext"
+        );
+
+        // Workspace-specific .e2ee entry still blocks explicit plaintext even with .e2ee-invalid.
+        fs::write(
+            dir.path().join("workspace-catalog.json.e2ee"),
+            json!({"workspaces": [{"workspaceId": "ws-explicit-sidecar"}]}).to_string(),
+        )
+        .expect("write sidecar");
+        for ws in [
+            "ws-explicit-bound",
+            "ws-explicit-sidecar",
+            "ws-spoof-local",
+            "ws-encrypted-str",
+        ] {
+            let err = inspect_workspace_catalog_evidence(
+                Some(dir.path()),
+                &WorkspaceId(ws.into()),
+                "m-1",
+            )
+            .expect_err(&format!("{ws} must be refused"));
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "{ws}");
+            assert_eq!(
+                err.message, "refusing local project delete in encrypted catalog workspace",
+                "{ws}"
+            );
+        }
+
+        // Malformed .e2ee (no .e2ee-invalid) and non-object top-level e2ee keep explicit plaintext.
+        fs::remove_file(dir.path().join("workspace-catalog.json.e2ee-invalid"))
+            .expect("rm invalid");
+        fs::write(dir.path().join("workspace-catalog.json.e2ee"), "{bad").expect("bad sidecar");
+        write_catalog(json!([]));
+        assert!(matches!(
+            inspect_workspace_catalog_evidence(
+                Some(dir.path()),
+                &WorkspaceId("ws-explicit".into()),
+                "m-1"
+            )
+            .expect("explicit under bad sidecar + array e2ee"),
+            CatalogWorkspaceEvidence::ConfirmedRemote { .. }
+        ));
+        assert_eq!(
+            inspect_workspace_catalog_evidence(
+                Some(dir.path()),
+                &WorkspaceId("ws-omitted".into()),
+                "m-1",
+            )
+            .expect_err("omitted under bad sidecar + array e2ee")
+            .message,
+            "workspace contentMode is not plaintext"
+        );
     }
 }

@@ -178,10 +178,17 @@ fn active_workspace_candidates(
                 .map(ToOwned::to_owned);
             let is_local =
                 lody_ports::names_local_workspace(id) || slug.as_deref() == Some("local");
-            let cached_plaintext = lody_ports::is_cached_plaintext_catalog_workspace(row)
-                && !lody_ports::catalog_e2ee_map_marks_workspace(&catalog, id)
-                && (is_local
-                    || !crate::startup_workspaces::has_disk_e2ee_catalog_or_binding(data_dir, id));
+            let disk_evidence = if lody_ports::names_local_workspace(id) {
+                lody_ports::CatalogE2eeEvidence::None
+            } else {
+                crate::startup_workspaces::classify_disk_e2ee_catalog_or_binding(data_dir, id)
+            };
+            let cached_plaintext = lody_ports::allows_cached_plaintext_catalog_workspace(
+                &catalog,
+                row,
+                id,
+                disk_evidence,
+            );
             if active.contains_key(id) || cached_plaintext {
                 let name = row["name"].as_str().unwrap_or(id).to_string();
                 active.insert(

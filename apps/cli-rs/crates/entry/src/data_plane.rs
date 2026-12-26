@@ -1441,13 +1441,24 @@ pub(crate) fn read_cached_remote_workspace_catalog(
                     .get("workspaceId")
                     .and_then(Value::as_str)
                     .is_some_and(|ws_id| {
-                        !lody_ports::catalog_e2ee_map_marks_workspace(&catalog, ws_id)
-                            && (lody_ports::names_local_workspace(ws_id)
-                                || catalog_path.parent().is_none_or(|dir| {
-                                    !crate::startup_workspaces::has_disk_e2ee_catalog_or_binding(
+                        let disk_evidence = if lody_ports::names_local_workspace(ws_id) {
+                            lody_ports::CatalogE2eeEvidence::None
+                        } else {
+                            catalog_path.parent().map_or(
+                                lody_ports::CatalogE2eeEvidence::None,
+                                |dir| {
+                                    crate::startup_workspaces::classify_disk_e2ee_catalog_or_binding(
                                         dir, ws_id,
                                     )
-                                }))
+                                },
+                            )
+                        };
+                        lody_ports::allows_cached_plaintext_catalog_workspace(
+                            &catalog,
+                            workspace,
+                            ws_id,
+                            disk_evidence,
+                        )
                     })
         })
         .filter_map(|workspace| {

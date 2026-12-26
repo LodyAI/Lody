@@ -86,65 +86,61 @@ fn is_trusted_local_workspace_entry(
     Some(ws_id)
 }
 
-/// Fails closed when `workspace-catalog.json.e2ee-invalid` exists, when
-/// `workspace-catalog.json.e2ee` is unreadable/malformed, lacks a `workspaces` array, or lists
-/// `workspace_id`, when `workspace_id` is not a safe path segment, or when any account directory
-/// under `e2ee/` holds a `binding.json` (or unreadable metadata) for `workspace_id`.
-pub(crate) fn has_disk_e2ee_catalog_or_binding(data_dir: &Path, workspace_id: &str) -> bool {
+/// Classifies on-disk E2EE sidecar and `e2ee/<account>/<ws>/binding.json` evidence.
+///
+/// Workspace-specific evidence (unsafe `workspace_id`, `binding.json`, unreadable `e2ee/`
+/// dir/metadata, or `workspace_id` listed in a readable `.e2ee` file even when `.e2ee-invalid`
+/// also exists) takes precedence over machine-wide unavailability (`.e2ee-invalid` present or
+/// `.e2ee` unreadable/malformed).
+pub(crate) fn classify_disk_e2ee_catalog_or_binding(
+    data_dir: &Path,
+    workspace_id: &str,
+) -> lody_ports::CatalogE2eeEvidence {
+    use lody_ports::CatalogE2eeEvidence;
     use std::io::ErrorKind;
 
-    if data_dir
-        .join("workspace-catalog.json.e2ee-invalid")
-        .try_exists()
-        .unwrap_or(true)
-    {
-        return true;
-    }
-    match fs::read_to_string(data_dir.join("workspace-catalog.json.e2ee")) {
-        Ok(raw) => {
-            let lists_ws = serde_json::from_str::<Value>(&raw).ok().is_none_or(|doc| {
-                doc.get("workspaces")
-                    .and_then(Value::as_array)
-                    .is_none_or(|rows| {
-                        rows.iter().any(|row| {
-                            row.get("workspaceId").and_then(Value::as_str) == Some(workspace_id)
-                        })
-                    })
-            });
-            if lists_ws {
-                return true;
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(_) => return true,
-    }
     if !(1..=128).contains(&workspace_id.len())
         || !workspace_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        return true;
+        return CatalogE2eeEvidence::WorkspaceSpecific;
     }
-    let accounts = match fs::read_dir(data_dir.join("e2ee")) {
-        Ok(accounts) => accounts,
-        Err(err) if err.kind() == ErrorKind::NotFound => return false,
-        Err(_) => return true,
+    match fs::read_dir(data_dir.join("e2ee")) {
+        Ok(accounts) => {
+            for acc in accounts {
+                let Ok(acc) = acc else {
+                    return CatalogE2eeEvidence::WorkspaceSpecific;
+                };
+                // Skip sibling files (e.g. controller-index.json) so ENOTDIR is not read as a binding.
+                if acc.file_type().is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
+                match fs::symlink_metadata(acc.path().join(workspace_id).join("binding.json")) {
+                    Ok(_) => return CatalogE2eeEvidence::WorkspaceSpecific,
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(_) => return CatalogE2eeEvidence::WorkspaceSpecific,
+                }
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(_) => return CatalogE2eeEvidence::WorkspaceSpecific,
+    }
+    let sidecar_evidence = match fs::read_to_string(data_dir.join("workspace-catalog.json.e2ee")) {
+        Ok(raw) => lody_ports::classify_e2ee_sidecar_doc(&raw, workspace_id),
+        Err(err) if err.kind() == ErrorKind::NotFound => CatalogE2eeEvidence::None,
+        Err(_) => CatalogE2eeEvidence::MachineWideUnavailable,
     };
-    for acc in accounts {
-        let Ok(acc) = acc else {
-            return true;
-        };
-        // Skip sibling files (e.g. controller-index.json) so ENOTDIR is not read as a binding.
-        if acc.file_type().is_ok_and(|kind| kind.is_file()) {
-            continue;
-        }
-        match fs::symlink_metadata(acc.path().join(workspace_id).join("binding.json")) {
-            Ok(_) => return true,
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(_) => return true,
-        }
-    }
-    false
+    let invalid_evidence = if data_dir
+        .join("workspace-catalog.json.e2ee-invalid")
+        .try_exists()
+        .unwrap_or(true)
+    {
+        CatalogE2eeEvidence::MachineWideUnavailable
+    } else {
+        CatalogE2eeEvidence::None
+    };
+    sidecar_evidence.merge(invalid_evidence)
 }
 
 pub(crate) fn select_trusted_cold_start_supervisor_candidates(
