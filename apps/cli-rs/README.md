@@ -205,9 +205,17 @@ ordinary workspace requests for machine status, Agent configuration, built-in
 runtime installation, capability refresh and sign-in. The local build does not
 start this listener. Sign-in may still require the provider CLI on the host.
 
-Use an isolated test account and data directory. The experimental Agent store
-reads migrated TypeScript v1 files under `agent-configs/` and imports older
-Rust files from `loro/` on first use. Run one owner per data directory.
+Use an isolated test account and data directory. Run one owner per data directory.
+Ordinary workspaces share TypeScript v1 files under `agent-configs/` and import
+older Rust files from `loro/` on first use.
+
+Encrypted workspaces keep a separate file under `agent-configs/encrypted/` for
+each workspace, genesis, machine and machine device identity. Restarting with
+the same identity retains its settings. Pairing a new identity starts without
+the previous device's custom Agents or execution approvals. Older Rust files
+have no device binding. Even on the same machine, upgrading leaves those files
+untouched and requires setting up custom Agents and approvals again.
+
 Background setup keeps launch settings private and publishes the display
 projection after verification. Per-account isolation is not implemented. A successful probe
 alone does not establish that an Agent can complete a turn.
