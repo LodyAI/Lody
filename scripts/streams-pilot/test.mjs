@@ -467,6 +467,20 @@ test('adapter watchNetwork ignores virtual interfaces and RFC 8981 IPv6 rotation
   await flushMicrotasks();
   assert.equal(onlineCalls2, 1);
 
+  // Rapid A -> B -> C switch inside the 500 ms debounce window immediately re-arms
+  // confirmation for C without waiting for another 5000 ms poll interval.
+  udpAddress = '10.0.0.50';
+  t.mock.timers.tick(5000);
+  await flushMicrotasks();
+  assert.equal(onlineCalls2, 1);
+  udpAddress = '10.0.0.60';
+  t.mock.timers.tick(500);
+  await flushMicrotasks();
+  assert.equal(onlineCalls2, 1);
+  t.mock.timers.tick(500);
+  await flushMicrotasks();
+  assert.equal(onlineCalls2, 2);
+
   adapter.releaseLodyStreamsRoutes(owner);
   adapter2.releaseLodyStreamsRoutes(owner2);
   selector.reset();

@@ -415,6 +415,19 @@ impl Policy {
         }
     }
     fn observe(&mut self, epoch: u64, route: usize, ack: Option<Duration>, now: Instant) {
+        self.observe_inner(epoch, route, ack, false, now);
+    }
+    fn observe_ws_ack(&mut self, epoch: u64, route: usize, elapsed: Duration, now: Instant) {
+        self.observe_inner(epoch, route, Some(elapsed), true, now);
+    }
+    fn observe_inner(
+        &mut self,
+        epoch: u64,
+        route: usize,
+        ack: Option<Duration>,
+        is_ws: bool,
+        now: Instant,
+    ) {
         if self.epoch != epoch {
             return;
         }
@@ -422,7 +435,9 @@ impl Policy {
             self.slow[route] = if latency >= Duration::from_millis(1500) {
                 self.slow[route] + 1
             } else {
-                self.ws_fail_streak[route] = 0;
+                if is_ws {
+                    self.ws_fail_streak[route] = 0;
+                }
                 0
             };
             if self.slow[route] < 2 {
@@ -507,11 +522,17 @@ async fn probe(host: &str) -> ProbeOutcome {
             return ProbeOutcome::Failed;
         }
         let mut body = Vec::new();
-        while let Ok(Some(bytes)) = response.chunk().await {
-            if body.len() + bytes.len() > 32 {
-                return ProbeOutcome::Failed;
+        loop {
+            match response.chunk().await {
+                Ok(Some(bytes)) => {
+                    if body.len() + bytes.len() > 32 {
+                        return ProbeOutcome::Failed;
+                    }
+                    body.extend_from_slice(&bytes);
+                }
+                Ok(None) => break,
+                Err(_) => return ProbeOutcome::Failed,
             }
-            body.extend_from_slice(&bytes);
         }
         if body.trim_ascii() == b"ready" {
             ProbeOutcome::Ok(started.elapsed().as_millis().min(3500) as u32)
@@ -612,6 +633,12 @@ impl Route {
     pub fn ack(self, elapsed: Duration) {
         if let Some((_, epoch, i)) = self.sample {
             policy().observe(epoch, i, Some(elapsed), Instant::now());
+        }
+    }
+    #[cfg_attr(not(feature = "ws"), allow(dead_code))]
+    pub(crate) fn ws_ack(self, elapsed: Duration) {
+        if let Some((_, epoch, i)) = self.sample {
+            policy().observe_ws_ack(epoch, i, elapsed, Instant::now());
         }
     }
     #[cfg_attr(not(feature = "ws"), allow(dead_code))]
@@ -958,6 +985,51 @@ mod tests {
         p.update_path(Some(ip2), t4);
         assert_eq!(p.ws_fail_streak, [0; 3]);
         assert_eq!(p.blocked, [None; 3]);
+    }
+
+    #[test]
+    fn http_ack_preserves_ws_fail_streak_while_ws_ack_and_healthy_poll_clear_it() {
+        let now = Instant::now();
+        let mut p = Policy::new(now);
+        p.choose(now, [250, 50, 300]);
+        assert_eq!(p.selected, TOKYO);
+
+        // 1st WS failure increments ws_fail_streak[TOKYO] to 1.
+        p.observe_ws_fail(p.epoch, TOKYO, now);
+        assert_eq!(p.ws_fail_streak[TOKYO], 1);
+
+        // After backoff expires and /readyz selects TOKYO again, a fast HTTP ack
+        // must NOT reset ws_fail_streak[TOKYO].
+        let t2 = now + Duration::from_secs(80);
+        p.choose(t2, [250, 50, 300]);
+        assert_eq!(p.selected, TOKYO);
+        p.observe(p.epoch, TOKYO, Some(Duration::from_millis(40)), t2);
+        assert_eq!(p.ws_fail_streak[TOKYO], 1);
+
+        // Next WS failure therefore escalates to streak 2 (~120s ±20%).
+        p.observe_ws_fail(p.epoch, TOKYO, t2);
+        assert_eq!(p.ws_fail_streak[TOKYO], 2);
+        let b2 = p.blocked[TOKYO].unwrap().duration_since(t2);
+        assert!((Duration::from_secs(96)..=Duration::from_secs(144)).contains(&b2));
+
+        // Once a real WS append ACK succeeds quickly on TOKYO, streak resets to 0.
+        let t3 = t2 + Duration::from_secs(150);
+        p.choose(t3, [250, 50, 300]);
+        assert_eq!(p.selected, TOKYO);
+        p.observe_ws_ack(p.epoch, TOKYO, Duration::from_millis(40), t3);
+        assert_eq!(p.ws_fail_streak[TOKYO], 0);
+
+        // Healthy WS poll_in also clears ws_fail_streak on the route.
+        p.observe_ws_fail(p.epoch, TOKYO, t3);
+        assert_eq!(p.ws_fail_streak[TOKYO], 1);
+        let t4 = t3 + Duration::from_secs(80);
+        p.choose(t4, [250, 50, 300]);
+        let mut route = Route {
+            sample: Some((p.path_gen, p.epoch, TOKYO)),
+            append: false,
+        };
+        assert!(!route.poll_in(&mut p, true, true, t4));
+        assert_eq!(p.ws_fail_streak[TOKYO], 0);
     }
 
     #[test]

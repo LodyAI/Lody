@@ -159,7 +159,7 @@
 +                    deadline,
                  }) => {
 +                    let sent = deadline - self.shared.opts.write_timeout;
-+                    conn.route.ack(sent.elapsed());
++                    conn.route.ws_ack(sent.elapsed());
                      if let Some((producer_id, slot)) = bind {
                          if let Some(state) = conn.slots.get_mut(&producer_id) {
                              if state.slot == slot && state.generation == bind_gen {

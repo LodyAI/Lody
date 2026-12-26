@@ -153,6 +153,30 @@ function watchNetwork() {
   let confirmTimer;
   let polling = false;
 
+  const scheduleConfirm = (candidate) => {
+    pending = candidate;
+    clearTimeout(confirmTimer);
+    confirmTimer = setTimeout(() => {
+      confirmTimer = undefined;
+      void (async () => {
+        const confirmed = await readNetworkFingerprint(dgram, os);
+        if (confirmed === null) return;
+        if (confirmed === notified) {
+          pending = undefined;
+          return;
+        }
+        if (confirmed === pending) {
+          notified = confirmed;
+          pending = undefined;
+          streamsRoutes.online();
+        } else {
+          scheduleConfirm(confirmed);
+        }
+      })();
+    }, NETWORK_DEBOUNCE_MS);
+    confirmTimer.unref?.();
+  };
+
   const poll = async () => {
     if (polling) return;
     polling = true;
@@ -170,27 +194,7 @@ function watchNetwork() {
         return;
       }
       if (current === pending && confirmTimer) return;
-      pending = current;
-      clearTimeout(confirmTimer);
-      confirmTimer = setTimeout(() => {
-        confirmTimer = undefined;
-        void (async () => {
-          const confirmed = await readNetworkFingerprint(dgram, os);
-          if (confirmed === null) return;
-          if (confirmed === notified) {
-            pending = undefined;
-            return;
-          }
-          if (confirmed === pending) {
-            notified = confirmed;
-            pending = undefined;
-            streamsRoutes.online();
-          } else {
-            pending = confirmed;
-          }
-        })();
-      }, NETWORK_DEBOUNCE_MS);
-      confirmTimer.unref?.();
+      scheduleConfirm(current);
     } catch {
       /* Restricted host: rely on transport failures and TTL. */
     } finally {
