@@ -118,7 +118,6 @@ import {
   SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
   SORBET_PLUGINS_PROTOCOL_VERSION,
   SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
@@ -3742,7 +3741,6 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION
     );
     const supportsLocale = supportsVersion(SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION);
-    const supportsTools = supportsVersion(SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION);
     if (
       request.method === 'sorbet/host-settings-update' &&
       request.params.patch.harnessFeedback &&
@@ -3756,13 +3754,6 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       !supportsLocale
     ) {
       throw new Error('Language setting is unsupported on this machine.');
-    }
-    if (
-      request.method === 'sorbet/host-settings-update' &&
-      request.params.patch.tools !== undefined &&
-      !supportsTools
-    ) {
-      throw new Error('Tool policy is unsupported on this machine.');
     }
     if (
       request.method === 'sorbet/host-settings-update' &&
@@ -3781,7 +3772,6 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
             params: {
               ...(supportsFeedback ? { includeHarnessFeedback: true as const } : {}),
               ...(supportsLocale ? { includeLocale: true as const } : {}),
-              ...(supportsTools ? { includeTools: true as const } : {}),
             },
           }
         : {
@@ -3789,7 +3779,6 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
             params: {
               ...request.params,
               ...(supportsLocale ? { includeLocale: true as const } : {}),
-              ...(supportsTools ? { includeTools: true as const } : {}),
             },
           };
     const rpcRequest = { ...operation, machineId, workspaceId, timeoutMs: 35_000 };

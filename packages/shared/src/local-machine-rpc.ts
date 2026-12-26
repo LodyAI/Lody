@@ -398,148 +398,6 @@ export function normalizeSorbetLocale(input?: string): SorbetSupportedLocale {
   return primary === 'zh' ? 'zh' : 'en';
 }
 
-const SorbetToolReadSummarizePolicySchema = z
-  .object({
-    enabled: z.boolean().optional(),
-    minBytes: z
-      .number()
-      .int()
-      .min(1)
-      .max(256 * 1024 * 1024)
-      .optional(),
-    minLines: z.number().int().min(1).max(1_000_000).optional(),
-    cacheEntries: z.number().int().min(1).max(4_096).optional(),
-  })
-  .strict();
-const SorbetToolReadPolicySchema = z
-  .object({
-    maxLines: z.number().int().min(1).max(100_000).optional(),
-    maxBytes: z
-      .number()
-      .int()
-      .min(1)
-      .max(16 * 1024 * 1024)
-      .optional(),
-    maxColumn: z.number().int().min(1).max(65_536).optional(),
-    singleReadBufferMaxBytes: z
-      .number()
-      .int()
-      .min(1)
-      .max(256 * 1024 * 1024)
-      .optional(),
-    summarize: SorbetToolReadSummarizePolicySchema.optional(),
-    artifactMaxBytes: z
-      .number()
-      .int()
-      .min(0)
-      .max(1024 * 1024 * 1024)
-      .optional(),
-    inlineSlackBytes: z
-      .number()
-      .int()
-      .min(1)
-      .max(1024 * 1024)
-      .optional(),
-    minCompressBytes: z
-      .number()
-      .int()
-      .min(1)
-      .max(16 * 1024 * 1024)
-      .optional(),
-    stripAnsi: z.boolean().optional(),
-    selectorGrammar: z.boolean().optional(),
-  })
-  .strict();
-const SorbetToolSearchDirectoryCachePolicySchema = z
-  .object({
-    enabled: z.boolean().optional(),
-    racilyCleanMs: z.number().int().min(1).max(60_000).optional(),
-    maxBytes: z
-      .number()
-      .int()
-      .min(1)
-      .max(512 * 1024 * 1024)
-      .optional(),
-  })
-  .strict();
-const SorbetToolSearchPolicySchema = z
-  .object({
-    backend: z.enum(['auto', 'walk', 'ripgrep']).optional(),
-    respectGitignore: z.boolean().optional(),
-    defaultFileLimit: z.number().int().min(1).max(1_000).optional(),
-    multiFilePerFileMatches: z.number().int().min(1).max(1_000).optional(),
-    singleFileMatches: z.number().int().min(1).max(10_000).optional(),
-    internalTotalCap: z.number().int().min(1).max(100_000).optional(),
-    maxColumnBytes: z.number().int().min(1).max(65_536).optional(),
-    maxFileBytes: z
-      .number()
-      .int()
-      .min(1)
-      .max(256 * 1024 * 1024)
-      .optional(),
-    gitignoreProbeTimeoutMs: z.number().int().min(1).max(120_000).optional(),
-    globLimit: z.number().int().min(1).max(10_000).optional(),
-    globTimeoutMs: z.number().int().min(1).max(120_000).optional(),
-    grepTimeoutMs: z.number().int().min(1).max(300_000).optional(),
-    directoryCache: SorbetToolSearchDirectoryCachePolicySchema.optional(),
-  })
-  .strict();
-const SorbetToolEditSnapshotStorePolicySchema = z
-  .object({
-    maxPaths: z.number().int().min(1).max(100_000).optional(),
-    maxVersionsPerPath: z.number().int().min(1).max(64).optional(),
-    maxTotalBytes: z
-      .number()
-      .int()
-      .min(1)
-      .max(1024 * 1024 * 1024)
-      .optional(),
-    maxTextBytes: z
-      .number()
-      .int()
-      .min(1)
-      .max(256 * 1024 * 1024)
-      .optional(),
-    issuedTagLimit: z.number().int().min(1).max(4_096).optional(),
-  })
-  .strict();
-const SorbetToolEditSeenLinesPolicySchema = z
-  .object({
-    enabled: z.boolean().optional(),
-    revealAnchorCap: z.number().int().min(1).max(1_000).optional(),
-    revealRowCap: z.number().int().min(1).max(5_000).optional(),
-    revealLineChars: z.number().int().min(1).max(65_536).optional(),
-  })
-  .strict();
-const SorbetToolEditRecoveryPolicySchema = z
-  .object({
-    enabled: z.boolean().optional(),
-    authoredLinesFloor: z.number().gt(0).max(1).optional(),
-    authoredLinesMargin: z.number().min(0).max(1).optional(),
-    carryMaxEdits: z.number().int().min(1).max(100_000).optional(),
-    syntaxCheck: z.boolean().optional(),
-  })
-  .strict();
-const SorbetToolEditPolicySchema = z
-  .object({
-    mode: z.enum(['exact', 'anchored']).optional(),
-    tagWidthBits: z.union([z.literal(16), z.literal(24), z.literal(32)]).optional(),
-    snapshotStore: SorbetToolEditSnapshotStorePolicySchema.optional(),
-    seenLines: SorbetToolEditSeenLinesPolicySchema.optional(),
-    recovery: SorbetToolEditRecoveryPolicySchema.optional(),
-    noopHardLimit: z.number().int().min(1).max(100).optional(),
-    rejectTruncatedWriteBack: z.boolean().optional(),
-  })
-  .strict();
-/** Sorbet's read/search/edit tool execution policy; omitted fields use Sorbet's defaults. */
-export const SorbetToolPolicySchema = z
-  .object({
-    read: SorbetToolReadPolicySchema.optional(),
-    search: SorbetToolSearchPolicySchema.optional(),
-    edit: SorbetToolEditPolicySchema.optional(),
-  })
-  .strict();
-export type SorbetToolPolicy = z.infer<typeof SorbetToolPolicySchema>;
 export const SorbetHostSettingsSchema = z
   .object({
     locale: z.string().trim().min(1).max(64).optional(),
@@ -550,7 +408,6 @@ export const SorbetHostSettingsSchema = z
     approvalReviewer: SorbetHostSettingsModelRefSchema.optional(),
     defaultChildModel: SorbetHostSettingsModelRefSchema.optional(),
     harnessFeedback: z.object({ enabled: z.boolean() }).strict().optional(),
-    tools: SorbetToolPolicySchema.optional(),
   })
   .strict();
 export type SorbetHostSettings = z.infer<typeof SorbetHostSettingsSchema>;
@@ -572,14 +429,12 @@ const SorbetHostSettingsGetParamsSchema = z
   .object({
     includeHarnessFeedback: z.literal(true).optional(),
     includeLocale: z.literal(true).optional(),
-    includeTools: z.literal(true).optional(),
   })
   .strict();
 const SorbetHostSettingsUpdateParamsSchema = z
   .object({
     patch: SorbetHostSettingsUpdateSchema,
     includeLocale: z.literal(true).optional(),
-    includeTools: z.literal(true).optional(),
   })
   .strict();
 

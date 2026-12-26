@@ -409,7 +409,6 @@ console.log(JSON.stringify({ ok: true, result: { type: method, settings: { local
             .execute(SorbetControlCommand::HostSettingsGet {
                 include_harness_feedback: false,
                 include_locale: true,
-                include_tools: false,
             })
             .await
             .expect("settings");

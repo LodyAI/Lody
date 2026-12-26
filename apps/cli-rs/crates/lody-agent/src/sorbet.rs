@@ -268,9 +268,6 @@ pub struct SorbetHostSettings {
     pub default_child_model: Option<SorbetHostSettingsModelRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_feedback: Option<SorbetHarnessFeedback>,
-    /// Tool execution policy; Sorbet validates it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<serde_json::Value>,
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -321,8 +318,6 @@ pub struct SorbetHostSettingsUpdate {
     pub default_child_model: Option<Option<SorbetHostSettingsModelRef>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_feedback: Option<SorbetHarnessFeedback>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<serde_json::Value>,
 }
 
 /// Closed set of 10 pure machine-level plaintext Sorbet management commands.
@@ -400,8 +395,6 @@ pub enum SorbetControlCommand {
         include_harness_feedback: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_locale: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        include_tools: bool,
     },
 
     /// Applies a merge patch to the machine-wide Sorbet host settings.
@@ -410,8 +403,6 @@ pub enum SorbetControlCommand {
         patch: SorbetHostSettingsUpdate,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_locale: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        include_tools: bool,
     },
 
     /// Scans the external and Pi plugins this machine can load.
@@ -864,7 +855,6 @@ mod tests {
             SorbetControlCommand::HostSettingsGet {
                 include_harness_feedback: true,
                 include_locale: true,
-                include_tools: false,
             },
             SorbetControlCommand::HostSettingsUpdate {
                 patch: SorbetHostSettingsUpdate {
@@ -883,10 +873,8 @@ mod tests {
                     harness_feedback: Some(SorbetHarnessFeedback { enabled: false }),
                     locale: Some(None),
                     default_model: None,
-                    tools: Some(serde_json::json!({ "read": {} })),
                 },
                 include_locale: true,
-                include_tools: true,
             },
             SorbetControlCommand::PluginsScan {
                 workspace: Some("/work".to_string()),

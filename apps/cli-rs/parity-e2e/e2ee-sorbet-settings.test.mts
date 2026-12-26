@@ -72,7 +72,7 @@ test(
             caps.sorbetHostSettingsRemote,
             caps.sorbetPluginsRemote,
           ],
-          [2, 3, 5, 1]
+          [2, 3, 4, 1]
         );
         assert.equal(caps.sorbetRemoteRpc, undefined);
       } finally {

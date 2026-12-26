@@ -139,7 +139,7 @@ function Preview({ phase }: { phase: Phase }) {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         sorbetCredentials: 2,
         sorbetProviders: 3,
-        sorbetHostSettings: 5,
+        sorbetHostSettings: 4,
         sorbetPlugins: 2,
       },
       acpCapabilities: {
@@ -180,7 +180,7 @@ function Preview({ phase }: { phase: Phase }) {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         sorbetCredentials: 2,
         sorbetProviders: 3,
-        sorbetHostSettings: 5,
+        sorbetHostSettings: 4,
         sorbetPlugins: 2,
       },
     } as MachineMeta;
@@ -317,11 +317,6 @@ function Preview({ phase }: { phase: Phase }) {
             sandboxMode: 'workspace-write',
             network: { mode: 'allowlist', allowLocalBinding: true },
             harnessFeedback: { enabled: true },
-            tools: {
-              read: { summarize: { enabled: true } },
-              search: { backend: 'auto' },
-              edit: { mode: 'anchored' },
-            },
           },
         };
       },
