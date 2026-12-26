@@ -16,6 +16,7 @@ import { quitAndRelaunch } from '../relaunch-intent'
 import { setAppQuitting } from '../window-state'
 import {
   resolveLinuxDebInstallPlan,
+  resolveLinuxDebRelaunchPath,
   runLinuxDebInstall,
   type LinuxDebInstallPlan
 } from './app-updater-linux-install'
@@ -355,7 +356,7 @@ export class AppUpdaterService {
     // Close handlers must not hide windows and block the updater-driven quit.
     // The relaunch is armed only once the quit can no longer be cancelled.
     setAppQuitting(true)
-    void quitAndRelaunch()
+    void quitAndRelaunch(resolveLinuxDebRelaunchPath(app.getName(), process.execPath))
     return { ok: true }
   }
 

@@ -6,13 +6,16 @@ import { app } from 'electron'
 
 export type RelaunchQuitOutcome = 'quitting' | 'cancelled'
 
-let pending: ((outcome: RelaunchQuitOutcome) => void) | null = null
+let pending: {
+  resolve: (outcome: RelaunchQuitOutcome) => void
+  execPath?: string
+} | null = null
 
 /** Quit and relaunch; settles `cancelled` when the app stays running. */
-export function quitAndRelaunch(): Promise<RelaunchQuitOutcome> {
+export function quitAndRelaunch(execPath?: string): Promise<RelaunchQuitOutcome> {
   if (pending) return Promise.resolve('cancelled')
   return new Promise((resolve) => {
-    pending = resolve
+    pending = { resolve, execPath }
     app.quit()
   })
 }
@@ -20,13 +23,14 @@ export function quitAndRelaunch(): Promise<RelaunchQuitOutcome> {
 /** `will-quit`: the quit is final. */
 export function relaunchIfRequested(): void {
   if (!pending) return
-  app.relaunch()
-  pending('quitting')
+  if (pending.execPath) app.relaunch({ execPath: pending.execPath, args: process.argv.slice(1) })
+  else app.relaunch()
+  pending.resolve('quitting')
   pending = null
 }
 
 /** The quit barrier kept the app running. */
 export function cancelRequestedRelaunch(): void {
-  pending?.('cancelled')
+  pending?.resolve('cancelled')
   pending = null
 }

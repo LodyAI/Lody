@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { constants } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { runInNewContext } from 'node:vm'
@@ -47,12 +48,12 @@ function syntheticApp() {
     getVersion: () => '1.0.0',
     getPath: () => '/synthetic-user-data',
     quits: 0,
-    relaunches: 0,
+    relaunches: [],
     quit() {
       this.quits++
     },
-    relaunch() {
-      this.relaunches++
+    relaunch(options) {
+      this.relaunches.push(structuredClone(options))
     }
   }
 }
@@ -65,6 +66,7 @@ async function loadUpdater({
   sparkleBridge,
   netFetch,
   arch = 'arm64',
+  execPath = '/unpacked/lodyDesktop',
   windowState = { setAppQuitting() {} }
 }) {
   const autoUpdater = {
@@ -108,7 +110,7 @@ async function loadUpdater({
       AbortSignal,
       setTimeout,
       clearTimeout,
-      process: { platform: 'linux', arch, env: {}, resourcesPath: '/synthetic' },
+      process: { platform: 'linux', arch, env: {}, resourcesPath: '/synthetic', execPath },
       setInterval: (callback) => {
         const handle = { callback }
         intervals.add(handle)
@@ -140,33 +142,110 @@ void test('restarting after a recovered quit resumes periodic update checks', as
   assert.equal(autoUpdater.checks, 3)
 })
 
-void test('a Linux package install whose quit is cancelled does not relaunch a later quit', async () => {
+async function downloadedDeb({
+  product = 'Lody',
+  execPath = '/unpacked/lodyDesktop',
+  installed = '/opt/Lody/lodyDesktop',
+  executable = true,
+  regularFile = true,
+  result = { ok: true }
+} = {}) {
   const app = syntheticApp()
-  const relaunchIntent = await load('../relaunch-intent.ts', { electron: { app } })
-  const { service } = await loadUpdater({
-    app,
-    relaunchIntent,
-    intervals: new Set(),
-    linuxInstall: {
-      resolveLinuxDebInstallPlan: () => ({ debPath: '/synthetic/update.deb' }),
-      runLinuxDebInstall: async () => ({ ok: true })
+  app.getName = () => product
+  const argv = [execPath, '--user-data-dir=/profile with spaces']
+  const relaunchIntent = await load(
+    '../relaunch-intent.ts',
+    { electron: { app } },
+    { process: { argv } }
+  )
+  const linuxInstall = await load('./app-updater-linux-install.ts', {
+    'node:fs': {
+      constants,
+      accessSync(path, mode) {
+        if (path !== installed || !executable || mode !== constants.X_OK) {
+          throw new Error('not executable')
+        }
+      },
+      statSync: (path) => ({ isFile: () => path === installed && regularFile })
     }
   })
+  const { service } = await loadUpdater({
+    app,
+    execPath,
+    relaunchIntent,
+    intervals: new Set(),
+    linuxInstall: { ...linuxInstall, runLinuxDebInstall: async () => result }
+  })
+  service.downloadedFile = '/synthetic/update.deb'
   service.state = { ...service.getState(), phase: 'downloaded' }
+  return { app, service, relaunchIntent }
+}
 
+void test('a Linux package install whose quit is cancelled does not relaunch a later quit', async () => {
+  const { app, service, relaunchIntent } = await downloadedDeb()
   assert.equal((await service.quitAndInstall()).ok, true)
   assert.equal(app.quits, 1)
-  assert.equal(app.relaunches, 0)
+  assert.deepEqual(app.relaunches, [])
 
   // A renderer Stay answer keeps the app running.
   relaunchIntent.cancelRequestedRelaunch()
   // The next ordinary quit reaches `will-quit` without a relaunch request.
   relaunchIntent.relaunchIfRequested()
-  assert.equal(app.relaunches, 0)
+  assert.deepEqual(app.relaunches, [])
+
+  const restart = relaunchIntent.quitAndRelaunch()
+  relaunchIntent.relaunchIfRequested()
+  assert.equal(await restart, 'quitting')
+  assert.deepEqual(app.relaunches, [undefined])
 
   assert.equal((await service.quitAndInstall()).ok, true)
   relaunchIntent.relaunchIfRequested()
-  assert.equal(app.relaunches, 1)
+  assert.equal(app.relaunches[1]?.execPath, '/opt/Lody/lodyDesktop')
+})
+
+for (const [product, binary] of [
+  ['Lody', 'lodyDesktop'],
+  ['Lody Nightly', 'lodyNightly']
+]) {
+  void test(`a relocated ${product} relaunches the installed .deb with its arguments at will-quit`, async () => {
+    const installed = `/opt/${product}/${binary}`
+    const { app, service, relaunchIntent } = await downloadedDeb({
+      product,
+      execPath: `/unpacked/${binary}`,
+      installed
+    })
+    assert.equal((await service.quitAndInstall()).ok, true)
+    assert.deepEqual(app.relaunches, [])
+    relaunchIntent.relaunchIfRequested()
+    assert.deepEqual(app.relaunches, [
+      { execPath: installed, args: ['--user-data-dir=/profile with spaces'] }
+    ])
+  })
+}
+
+for (const [reason, options] of [
+  ['an in-place upgrade', { execPath: '/opt/Lody/lodyDesktop' }],
+  ['a missing target', { installed: null }],
+  ['a non-executable target', { executable: false }],
+  ['a directory', { regularFile: false }]
+]) {
+  void test(`a .deb install preserves the default relaunch for ${reason}`, async () => {
+    const { app, service, relaunchIntent } = await downloadedDeb(options)
+    assert.equal((await service.quitAndInstall()).ok, true)
+    relaunchIntent.relaunchIfRequested()
+    assert.deepEqual(app.relaunches, [undefined])
+  })
+}
+
+void test('a failed .deb install leaves the desktop running with a retryable download', async () => {
+  const { app, service, relaunchIntent } = await downloadedDeb({
+    result: { ok: false, error: 'authorization cancelled' }
+  })
+  assert.equal((await service.quitAndInstall()).ok, false)
+  assert.equal(service.getState().phase, 'downloaded')
+  assert.equal(app.quits, 0)
+  relaunchIntent.relaunchIfRequested()
+  assert.deepEqual(app.relaunches, [])
 })
 
 void test('a Sparkle install that fails asynchronously restores hide-on-close windows', async () => {
