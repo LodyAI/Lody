@@ -107,8 +107,11 @@ before main can terminate. Quit diagnostics name phases, never credentials or ca
   electron-updater's `DebUpdater`: its `spawnSync` freezes the main process for
   the whole polkit prompt, which no JS-side timeout can interrupt. Spawn
   asynchronously, quit only after a zero exit, and treat a signalled installer
-  as a failure rather than the success `spawnSync` reports. AppImage needs no
-  privileged helper and stays on electron-updater.
+  as a failure rather than the success `spawnSync` reports. On success, arm
+  `relaunch-intent.ts` with the active channel's installed `/opt/<productName>/<executableName>`
+  binary when executable (falling back to default relaunch only if absent) so
+  updates started outside `/opt/` launch the newly installed build. AppImage
+  needs no privileged helper and stays on electron-updater.
 - A downloaded package outlives a failed check or install. While
   `downloadedFile` is set, `recordError` keeps `phase: 'downloaded'`; dropping
   to `error` hides the sidebar banner and the About install button, which are

@@ -12,10 +12,13 @@ import type {
 } from '@lody/shared/electron-ipc'
 import { IPC_PUSH_CHANNELS } from '@lody/shared/electron-ipc'
 import { formatUnknownError } from '../utils'
+import { desktopInstallationProfile } from '../platform'
 import { quitAndRelaunch } from '../relaunch-intent'
 import { setAppQuitting } from '../window-state'
 import {
+  resolveLinuxDebExecutablePath,
   resolveLinuxDebInstallPlan,
+  resolveLinuxDebRelaunchOptions,
   runLinuxDebInstall,
   type LinuxDebInstallPlan
 } from './app-updater-linux-install'
@@ -353,9 +356,21 @@ export class AppUpdaterService {
     }
 
     // Close handlers must not hide windows and block the updater-driven quit.
-    // The relaunch is armed only once the quit can no longer be cancelled.
+    // The relaunch is armed only once the quit can no longer be cancelled, and
+    // targets the package's installed executable rather than `process.execPath`
+    // so updates started from an unpacked/relocated copy launch the new build.
+    const relaunchOptions = resolveLinuxDebRelaunchOptions({
+      desktopProductName: desktopInstallationProfile.desktopProductName,
+      desktopLinuxExecutableName: desktopInstallationProfile.desktopLinuxExecutableName,
+      argv: process.argv
+    })
+    if (!relaunchOptions) {
+      createUpdaterLogger().warn(
+        `Installed .deb executable not found at ${resolveLinuxDebExecutablePath(desktopInstallationProfile)}; relaunching current executable`
+      )
+    }
     setAppQuitting(true)
-    void quitAndRelaunch()
+    void quitAndRelaunch(relaunchOptions)
     return { ok: true }
   }
 

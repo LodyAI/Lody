@@ -1,18 +1,22 @@
-// One quit that relaunches the app, requested by a renderer. Quit runs through
-// the desktop quit barrier, which a renderer's Stay answer or an unconfirmed CLI
-// exit can cancel. `app.relaunch()` cannot be withdrawn once called, so it is
-// deferred to `will-quit`, the point where the quit can no longer be cancelled.
-import { app } from 'electron'
+// One quit that relaunches the app, requested by a renderer or updater. Quit
+// runs through the desktop quit barrier, which a renderer's Stay answer or an
+// unconfirmed CLI exit can cancel. `app.relaunch()` cannot be withdrawn once
+// called, so it is deferred to `will-quit`, the point where the quit can no
+// longer be cancelled.
+import { app, type RelaunchOptions } from 'electron'
 
 export type RelaunchQuitOutcome = 'quitting' | 'cancelled'
 
-let pending: ((outcome: RelaunchQuitOutcome) => void) | null = null
+let pending: {
+  resolve: (outcome: RelaunchQuitOutcome) => void
+  options?: RelaunchOptions
+} | null = null
 
 /** Quit and relaunch; settles `cancelled` when the app stays running. */
-export function quitAndRelaunch(): Promise<RelaunchQuitOutcome> {
+export function quitAndRelaunch(options?: RelaunchOptions): Promise<RelaunchQuitOutcome> {
   if (pending) return Promise.resolve('cancelled')
   return new Promise((resolve) => {
-    pending = resolve
+    pending = { resolve, options }
     app.quit()
   })
 }
@@ -20,13 +24,19 @@ export function quitAndRelaunch(): Promise<RelaunchQuitOutcome> {
 /** `will-quit`: the quit is final. */
 export function relaunchIfRequested(): void {
   if (!pending) return
-  app.relaunch()
-  pending('quitting')
+  const { resolve, options } = pending
   pending = null
+  if (options) {
+    app.relaunch(options)
+  } else {
+    app.relaunch()
+  }
+  resolve('quitting')
 }
 
 /** The quit barrier kept the app running. */
 export function cancelRequestedRelaunch(): void {
-  pending?.('cancelled')
+  const current = pending
   pending = null
+  current?.resolve('cancelled')
 }

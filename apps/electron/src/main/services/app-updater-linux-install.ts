@@ -1,4 +1,6 @@
 import type { ChildProcess } from 'node:child_process'
+import { accessSync, constants, statSync } from 'node:fs'
+import { posix } from 'node:path'
 
 /**
  * Privileged install of a downloaded `.deb`, run by this process instead of
@@ -18,6 +20,11 @@ export type LinuxDebInstallPlan = {
   args: string[]
 }
 
+export type LinuxDebRelaunchOptions = {
+  execPath: string
+  args: string[]
+}
+
 export type LinuxDebInstallResult = { ok: true } | { ok: false; error: string }
 
 export type SpawnLinuxDebInstall = (command: string, args: string[]) => ChildProcess
@@ -27,6 +34,52 @@ const PKEXEC_NOT_AUTHORIZED = 126
 /** pkexec: the program could not be executed. */
 const PKEXEC_NOT_EXECUTABLE = 127
 const MAX_STDERR_CHARS = 2000
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    if (!statSync(candidate).isFile()) return false
+    accessSync(candidate, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The installed `.deb` executable for the running desktop channel.
+ *
+ * `electron-builder`'s FPM `.deb` target installs into
+ * `/opt/${sanitizedProductName}/${executableName}` and binds Ubuntu's AppArmor
+ * `userns` profile to that exact path.
+ */
+export function resolveLinuxDebExecutablePath(profile: {
+  desktopProductName: string
+  desktopLinuxExecutableName: string
+}): string {
+  return posix.join('/opt', profile.desktopProductName, profile.desktopLinuxExecutableName)
+}
+
+/**
+ * Relaunch options pointing at the `.deb` package's installed executable for
+ * the active desktop channel, or `undefined` if that path is unavailable.
+ *
+ * Calling `app.relaunch()` without `execPath` restarts `process.execPath`,
+ * which points at the old binary whenever Lody was started outside `/opt/...`.
+ */
+export function resolveLinuxDebRelaunchOptions(input: {
+  desktopProductName: string
+  desktopLinuxExecutableName: string
+  argv: readonly string[]
+  isExecutable?: (candidate: string) => boolean
+}): LinuxDebRelaunchOptions | undefined {
+  const execPath = resolveLinuxDebExecutablePath(input)
+  const checkExecutable = input.isExecutable ?? isExecutableFile
+  if (!checkExecutable(execPath)) return undefined
+  return {
+    execPath,
+    args: input.argv.slice(1)
+  }
+}
 
 /**
  * The privileged command for a downloaded update, or `null` when this update

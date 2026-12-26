@@ -8,6 +8,7 @@ export type DesktopProfile = Omit<
   desktopProtocol: string
   desktopProductName: string
   desktopAppId: string
+  desktopLinuxExecutableName: string
   desktopUserDataName: string | null
   desktopIpcNamespace: string
   releaseChannel: 'local' | 'stable' | 'staging' | 'nightly'
@@ -37,6 +38,7 @@ export function resolveDesktopProfile(
   ) {
     throw new Error('Invalid desktop release channel')
   }
+  const local = installation.platform === 'local'
   const nightly = channel === 'nightly'
   return {
     ...installation,
@@ -47,6 +49,7 @@ export function resolveDesktopProfile(
           desktopAppId: 'ai.lody.desktop.nightly'
         }
       : {}),
+    desktopLinuxExecutableName: local ? 'lodyOssDesktop' : nightly ? 'lodyNightly' : 'lodyDesktop',
     desktopUserDataName: nightly ? 'Lody Nightly' : null,
     desktopIpcNamespace: nightly ? 'lody-nightly' : installation.namespace,
     releaseChannel: channel as DesktopProfile['releaseChannel']
