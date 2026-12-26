@@ -278,6 +278,7 @@ pub(crate) async fn launch_pending_fork_port(
     gitlab_config_entries: Vec<(String, String)>,
     git_identity_patch: crate::git_identity::GitIdentityEnvPatch,
     github_cred_launch: Option<crate::gh_shim::GithubSessionEnvLaunch>,
+    identity: lody_env::AgentSessionIdentity,
 ) -> PortResult<Arc<dyn lody_ports::AcpSessionPort>> {
     let launched = tokio::task::spawn_blocking(move || {
         crate::managed_profile::launch_acp_session_with_profile(
@@ -306,6 +307,7 @@ pub(crate) async fn launch_pending_fork_port(
                 }
                 spec.resume_session_id = None;
                 spec.session_config = session_config;
+                identity.apply(&mut spec.env);
                 Ok(())
             },
             |spec| deps.acp.launch_session_fork(spec, &fork, sink),

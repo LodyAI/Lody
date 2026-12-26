@@ -2235,6 +2235,8 @@ impl SessionActor {
                 let data_plane = self.data_plane.clone();
                 let workspace = self.opts.workspace_id.clone();
                 let custom = self.opts.custom_acp.is_some();
+                let identity =
+                    lody_env::AgentSessionIdentity::independent(self.opts.session_id.0.clone());
                 let active_generation = Arc::new(AtomicU64::new(generation.0));
                 let prompt_in_flight = Arc::new(AtomicBool::new(false));
                 let exited = Arc::new(AtomicBool::new(false));
@@ -2256,7 +2258,7 @@ impl SessionActor {
                     let result = tokio::task::spawn_blocking(move || {
                         let _held_permit = permit;
                         let data_dir_for_launch = data_dir_opt.clone();
-                        let (launch, profile, broker) = if custom {
+                        let (mut launch, profile, broker) = if custom {
                             (spec_for_launch, None, None)
                         } else {
                             resolve_local_agent(
@@ -2267,6 +2269,7 @@ impl SessionActor {
                                 spec_for_launch,
                             )?
                         };
+                        identity.apply(&mut launch.env);
                         let port = if let Some(ref p) = profile {
                             let mut lease = if p.uses_lease() {
                                 Some(

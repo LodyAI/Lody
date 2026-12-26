@@ -2,6 +2,7 @@ use super::*;
 use lody_agent::StdioAcpLauncher;
 use lody_app::VerifiedPrincipal;
 use lody_engine::LoroEngineHub;
+use lody_env::keys;
 use lody_ports::{
     AcpFailure, AcpSessionPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
     LoroPendingUserTurn, PortError, PortErrorKind, SessionId, SteerVerdict,
@@ -239,6 +240,14 @@ rl.on("line", (line) => {
   record({ method: msg.method, params: msg.params ?? null });
 
   if (msg.method === "initialize") {
+    record({
+      method: "process_identity",
+      session: process.env.LODY_SESSION_ID,
+      workspaceSession: process.env.LODY_WORKSPACE_SESSION_ID,
+      parent: process.env.LODY_PARENT_SESSION_ID,
+      openedBy: process.env.LODY_OPENED_BY_SESSION_ID,
+      role: process.env.LODY_AGENT_ROLE_ID,
+    });
     const reqVer = msg.params?.protocolVersion ?? 1;
     if (mode.startsWith("v1_")) {
       if (reqVer === 2) {
@@ -387,6 +396,17 @@ fn read_rpc_log(log_file: &Path) -> Vec<Value> {
         .collect()
 }
 
+fn assert_process_identity(log: &[Value], expected: Value) {
+    let mut records = log
+        .iter()
+        .filter(|row| row["method"] == "process_identity")
+        .peekable();
+    assert!(records.peek().is_some(), "missing ACP process identity");
+    for row in records {
+        assert_eq!(row, &expected);
+    }
+}
+
 fn register_config(
     hub: &LoroEngineHub,
     ws: &WorkspaceId,
@@ -409,6 +429,8 @@ fn register_config(
                 "cliType": "custom",
                 "agentType": agent_type,
                 "env": {
+                    "LODY_WORKSPACE_SESSION_ID": "stale-config-owner",
+                    "LODY_PARENT_SESSION_ID": "stale-config-parent",
                     "ACP_MODE": mode,
                     "ACP_NEW_SID": new_sid,
                     "ACP_REPLY_PREFIX": reply_prefix,
@@ -539,6 +561,30 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
         register_config(&hub, &ws, &mid.0, spec);
     }
 
+    // Simulate a daemon started from another Session without changing the test process.
+    let host_env = BTreeMap::from([
+        (
+            keys::PATH.to_string(),
+            lody_env::env_var_trimmed(keys::PATH).expect("node PATH"),
+        ),
+        (
+            keys::HOME.to_string(),
+            temp.path().to_string_lossy().into_owned(),
+        ),
+        (
+            keys::LODY_SESSION_ID.to_string(),
+            "host-session".to_string(),
+        ),
+        (
+            keys::LODY_OPENED_BY_SESSION_ID.to_string(),
+            "host-opener".to_string(),
+        ),
+        (
+            keys::LODY_AGENT_ROLE_ID.to_string(),
+            "host-role".to_string(),
+        ),
+    ]);
+    let agent_env_builder = move |_: &Path| host_env.clone();
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
             default_cwd: proj_dir.clone(),
@@ -552,6 +598,7 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
                 log_dir: log_dir.clone(),
             }),
             acp: Arc::new(StdioAcpLauncher::default()),
+            agent_env_builder: Arc::new(agent_env_builder.clone()),
             worktree: Arc::new(RecordingWorktree::default()),
             ..crate::support::noop_deps(mid.clone())
         },
@@ -601,6 +648,18 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
         )
         .expect("a0");
 
+        if sid == "s-v1-ok" {
+            hub.update_loro_session_meta_fields(
+                &ws,
+                sid,
+                &BTreeMap::from([
+                    ("parentSessionId".to_string(), json!("s-v2-ok")),
+                    ("openedBySessionId".to_string(), json!("other-opener")),
+                    ("agentRoleId".to_string(), json!("role-1")),
+                ]),
+            )
+            .unwrap();
+        }
         drive_turn(sid, "t1", "turn 1 only", None);
         wait_for_turn_settled(&hub, &push_sig, &ws, sid, "t1").await;
 
@@ -613,9 +672,14 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
             }),
             "successful resume/load must not write fallback notice"
         );
-    }
-    for cfg_id in ["cfg-v2-ok", "cfg-v1-load-ok"] {
         let log = read_rpc_log(&log_dir.join(format!("{cfg_id}.jsonl")));
+        let expected = if sid == "s-v1-ok" {
+            json!({"method":"process_identity", "session":sid, "workspaceSession":"s-v2-ok",
+                   "parent":"s-v2-ok", "openedBy":"other-opener", "role":"role-1"})
+        } else {
+            json!({"method":"process_identity", "session":sid, "workspaceSession":sid})
+        };
+        assert_process_identity(&log, expected);
         let prompts: Vec<&str> = log
             .iter()
             .filter(|v| v["method"] == "prompt_body")
@@ -624,6 +688,44 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
         assert_eq!(prompts, vec!["turn 1 only"]);
         assert!(!log.iter().any(|v| v["method"] == "session/new"));
     }
+
+    // The same machine and config can start an unrelated Session in another workspace.
+    let other = WorkspaceId("ws-other".to_string());
+    let other_sid = "s-other";
+    let shared_log = log_dir.join("cfg-v2-ok.jsonl");
+    let prior = read_rpc_log(&shared_log).len();
+    register_config(&hub, &other, &mid.0, configs[0]);
+    seed_session_meta(
+        &hub,
+        &other,
+        other_sid,
+        &mid.0,
+        Some("cfg-v2-ok"),
+        "custom",
+        "cfg-v2-ok",
+        None,
+        None,
+        None,
+    );
+    append_roost_user_turn(&hub, &other, other_sid, "first", "other workspace", None);
+    hub.update_loro_session_meta_fields(
+        &other,
+        other_sid,
+        &BTreeMap::from([
+            ("latestUserMsgId".to_string(), json!("first")),
+            ("openedBySessionId".to_string(), json!("opener-only")),
+        ]),
+    )
+    .unwrap();
+    runtime.notify_data_plane_room_changed(&other, &DataPlaneRoom::Meta);
+    wait_for_turn_settled(&hub, &push_sig, &other, other_sid, "first").await;
+    assert_process_identity(
+        &read_rpc_log(&shared_log)[prior..],
+        json!({
+            "method":"process_identity", "session":other_sid, "workspaceSession":other_sid,
+            "openedBy":"opener-only"
+        }),
+    );
 
     // 2. Fallback to new ACP session on v1 no-load, v1 -32001, v2 -32001, v2 -32601,
     //    and definitive "Session not found" -32603 (v1/v2).
@@ -885,6 +987,7 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
                 log_dir: log_dir.clone(),
             }),
             acp: Arc::new(StdioAcpLauncher::default()),
+            agent_env_builder: Arc::new(agent_env_builder.clone()),
             worktree: Arc::new(RecordingWorktree::default()),
             ..crate::support::noop_deps(mid.clone())
         },
@@ -952,6 +1055,12 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
         1
     );
     let log_b5 = read_rpc_log(&log_dir.join("cfg-switch-b.jsonl"));
+    assert_process_identity(
+        &log_b5,
+        json!({
+            "method":"process_identity", "session":"s-v2-32001", "workspaceSession":"s-v2-32001"
+        }),
+    );
     let prompts_b5: Vec<&str> = log_b5
         .iter()
         .filter(|v| v["method"] == "prompt_body")
