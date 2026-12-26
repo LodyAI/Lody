@@ -7,9 +7,10 @@ use super::desktop_lifecycle::validate_workspace_id;
 use super::desktop_management::append_ledger_operation;
 use super::lifecycle::map_runtime_err;
 use super::ops::{
-    EpochKeyDelivery, INVITE_TTL_MS, PendingJoinClaimOutcome, claim_pending_join_from_anchor,
-    decode_v2_member_key_package, deliver_member_epoch_key, load_pending_join_for_workspace,
-    member_offer_json, remove_pending_join_for_workspace, s5_invite_join, s5_invite_revoke,
+    EpochKeyDelivery, INVITE_TTL_MS, PendingJoinClaimOutcome, check_join_account,
+    claim_pending_join_from_anchor, decode_v2_member_key_package, deliver_member_epoch_key,
+    load_pending_join_for_workspace, member_offer_json, remove_pending_join_for_workspace,
+    s5_invite_join, s5_invite_revoke,
 };
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use crate::util::{decode_hex_16, random_bytes, require_str};
@@ -152,7 +153,8 @@ impl LoroE2eeRuntimeEngine {
         let _guard = ws_lock.lock().await;
         if let Some(saved) = load_pending_join_for_workspace(self, &ws.0).await? {
             if saved.account_id != account_id {
-                // Another account's device keys are never reused for this one.
+                // A waiter whose account changed must not discard the new account's request.
+                check_join_account(&account_id, &self.current_account_id().await?)?;
                 remove_pending_join_for_workspace(self, &ws.0).await?;
             } else if saved.token != token {
                 let retired = self
@@ -177,7 +179,9 @@ impl LoroE2eeRuntimeEngine {
         if let Some(secret) = payload.get("linkSecret").and_then(Value::as_str) {
             params["shareSecret"] = json!(secret);
         }
-        let joined = Box::pin(s5_invite_join(self, params)).await?;
+        let joined = Box::pin(s5_invite_join(self, params, &account_id)).await?;
+        // A sign-in change while submitting or resuming must not relabel the original.
+        check_join_account(&account_id, &self.current_account_id().await?)?;
         let state = match joined["status"].as_str() {
             Some("claimed") => "committed",
             Some(other) => other,
@@ -185,6 +189,7 @@ impl LoroE2eeRuntimeEngine {
         };
         Ok(json!({
             "workspaceId": ws.0,
+            "accountId": account_id,
             "requestId": joined["requestId"],
             "state": state,
         }))

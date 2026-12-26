@@ -12,6 +12,7 @@ pub(super) struct MemberRelay {
     /// token -> (workspace, offer, revoked)
     invitations: BTreeMap<String, (String, Value, bool)>,
     requests: Vec<Value>,
+    after_submit: Option<Box<dyn FnOnce() + Send>>,
     failing_mailbox_puts: u32,
     cancel_pending_retires: u32,
     /// Holds the next admission append until released: `(entered, release)`.
@@ -115,6 +116,9 @@ impl MemberRelay {
                     request["requestMac"] = json!(mac);
                 }
                 self.requests.push(request.clone());
+                if let Some(after_submit) = self.after_submit.take() {
+                    after_submit();
+                }
                 Ok(request)
             }
             E2eeConvexEndpoint::E2eeMembersRetire {
@@ -389,6 +393,10 @@ async fn desktop_member_invite_join_approve_and_new_member_decrypts() {
         )
         .await;
     let id = request["requestId"].as_str().unwrap().to_string();
+    assert_eq!(request["accountId"], BOB);
+    assert_eq!(request["workspaceId"], team.ws.0);
+    assert_eq!(request["state"], "pending");
+    assert_eq!(request.as_object().unwrap().len(), 4);
     let pending = team
         .ok(&bob, "desktop_pending_member_join", json!({}))
         .await;
@@ -398,6 +406,7 @@ async fn desktop_member_invite_join_approve_and_new_member_decrypts() {
         .ok(&team.owner, "desktop_member_join_requests", json!({}))
         .await;
     assert_eq!(listed["items"][0]["requestId"], id.as_str());
+    assert_eq!(listed["items"][0]["accountId"], BOB);
     assert_eq!(listed["items"][0]["requestMac"].as_str().unwrap().len(), 64);
 
     let waiting = team
@@ -434,6 +443,70 @@ async fn desktop_member_invite_join_approve_and_new_member_decrypts() {
     );
     let reply = team.seal(&bob, "reply").await;
     assert_eq!(team.read(&team.owner, &reply).await.unwrap(), "reply");
+}
+
+#[tokio::test]
+async fn desktop_member_prepare_keeps_the_signing_account_across_submit_and_retry() {
+    let team = Team::new().await;
+    let bob = team.person(BOB);
+    let payload = json!({ "offer": team.invite().await, "accountId": CAROL });
+    let backend = Arc::clone(&bob.backend);
+    team.cloud.members.lock().after_submit = Some(Box::new(move || {
+        *backend.account_id.lock() = Some(CAROL.to_string());
+    }));
+    let prepare = || team.run(&bob, "desktop_prepare_member_join", payload.clone());
+    let Err(error) = prepare().await else {
+        panic!("a switch during submission must refuse the receipt");
+    };
+    assert_eq!(error.message, "e2ee_account_mismatch");
+    assert!(
+        team.ok(&bob, "desktop_pending_member_join", json!({}))
+            .await
+            .is_null()
+    );
+
+    *bob.backend.account_id.lock() = Some(BOB.to_string());
+    let original = team.cloud.members.lock().requests[0]["requestId"].clone();
+    team.cloud.members.lock().requests[0]["accountId"] = json!(CAROL);
+    assert!(prepare().await.is_err());
+    team.cloud.members.lock().requests[0]["accountId"] = json!(BOB);
+    let retry = prepare().await.unwrap();
+    assert_eq!(retry["accountId"], BOB);
+    assert_eq!(retry["requestId"], original);
+    assert_eq!(retry["state"], "pending");
+    team.approve(original.as_str().unwrap()).await;
+    let committed = prepare().await.unwrap();
+    assert_eq!(committed["accountId"], BOB);
+    assert_eq!(committed["requestId"], original);
+    assert_eq!(committed["state"], "committed");
+}
+
+#[tokio::test]
+async fn desktop_member_prepare_refuses_another_applicants_email_receipt() {
+    let team = Team::new().await;
+    let bob = team.person(BOB);
+    let carol = team.person(CAROL);
+    let offer = team
+        .ok(
+            &team.owner,
+            "desktop_create_member_invitation",
+            json!({ "mode": "email", "email": "bob@example.test" }),
+        )
+        .await;
+    let prepare = "desktop_prepare_member_join";
+    let payload = json!({ "offer": offer });
+    let receipt = team.ok(&bob, prepare, payload.clone()).await;
+    assert_eq!(receipt["accountId"], BOB);
+    // The relay replays Bob's request for this email token, even to a different device.
+    let Err(error) = team.run(&carol, prepare, payload).await else {
+        panic!("the same request id cannot bind a different applicant");
+    };
+    assert_eq!(error.message, "e2ee_conflict");
+    let pending = team
+        .ok(&carol, "desktop_pending_member_join", json!({}))
+        .await;
+    assert_eq!(pending["requestId"], receipt["requestId"]);
+    assert_eq!(pending["submitted"], false);
 }
 
 #[tokio::test]
