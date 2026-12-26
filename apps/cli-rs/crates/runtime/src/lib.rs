@@ -1780,6 +1780,8 @@ impl DaemonRuntime {
                     prompt_text: patch.prompt_text,
                     rule: patch.rule,
                 };
+                self.catch_up_schedule_for_edit(&workspace_id, &valid_sched)
+                    .await?;
                 let mut out = self.deps.schedule_repo.propose_schedule_edit(
                     &workspace_id,
                     &invoking_session_id,
