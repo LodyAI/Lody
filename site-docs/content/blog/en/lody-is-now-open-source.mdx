@@ -10,19 +10,17 @@ sidebar: false
 aside: false
 ---
 
-Lody is a collaborative workspace for Coding Agents. It brings conversations, runtime state, and code changes scattered across team members, Agents, and machines into one space. Team members can open one another’s conversations and continue the discussion. They can also start a task on an online machine from a browser or phone, and add instructions while it is running.
+Lody is a collaborative workspace for coding agents. It brings conversations, runtime state, and code changes scattered across team members, agents, and machines into one space. Team members can open one another’s conversations and continue the discussion. They can also start a task on an online machine from a browser or phone, and add instructions while it is running.
 
 Lody’s CLI and local desktop client are now open source. The source is available at [github.com/lodyai/lody](https://github.com/lodyai/lody).
 
 But the problem we want to solve goes beyond this.
 
-The complexity of a software system does not exist only in its code. A piece of code may come from a business rule, a production incident, a compatibility requirement for an important customer, or a technical limitation that has since disappeared. As a project evolves, these decisions accumulate layer by layer and eventually form the system as it exists today. Code preserves the result, but it does not always preserve the reasons that produced it.
+Code preserves the result of a decision, but rarely the reason behind it — a business rule, a production incident, a compatibility requirement. Those reasons are scattered across pull requests, issues, meetings, agent conversations, and team members’ memories. When someone takes over a module or prepares a refactor, the hard part is reconstructing that context.
 
-Those reasons are scattered across design documents, pull requests, issues, meetings, Agent conversations, and team members’ memories. When someone takes over a module, reviews a change, or prepares a refactor, the hard part is often not simply reading the code. It is reconstructing the business rules, domain concepts, design tradeoffs, and historical decisions behind it.
+We want Lody to connect conversations, code, tasks, and past decisions so teams can trace why a system became what it is and determine which constraints a new change may affect.
 
-We want Lody to become a shared understanding layer for software teams and Coding Agents: connecting conversations, code, tasks, documents, and past decisions so teams can trace why a system became what it is today and determine which existing constraints a new change may affect.
-
-Conversation is only the starting point for understanding a project. Lody will develop task management, documentation, and code review around that understanding. In the future, we want to explore plugins that let users define tools suited to their teams, connect the data from those tools with the rest of the project context, and keep it synchronized across the team.
+Conversation is the starting point. Lody already includes task management, code review, and documentation tools built around that context, and we are working toward plugins that let teams define their own tools and keep everything synchronized.
 
 ## How Lody syncs
 
@@ -34,12 +32,10 @@ Applications can be replaced, but data should outlast the application. Agents an
 
 Loro’s general-purpose data structures can also represent the collaborative state required by comments, rich-text documents, whiteboards, and other tools. This gives the same sync engine the potential to support different forms of interaction and provides a shared data foundation for future community plugins.
 
-Lody does not yet support end-to-end encryption, and cross-device collaboration still depends on Lody’s hosted sync service. We have completed the first design for end-to-end encrypted workspaces.
-
-Our direction is for the project context accumulated by teams and Agents to ultimately remain under the team’s control.
+Our direction is for the project context accumulated by teams and agents to ultimately remain under the team’s control.
 
 ## Get started
 
 You can [download Lody](/download) here.
 
-We are looking for software teams of twenty people or fewer to try Lody and help improve it. If you are interested in how teams can understand, review, and continue an Agent’s work, [talk to us](https://calendar.notion.so/meet/remch183/hqic3xqu?utm_source=blog).
+Lody is free and open source. If you are interested in how teams can understand, review, and continue an agent's work, [talk to us](https://calendar.notion.so/meet/remch183/hqic3xqu?utm_source=blog).

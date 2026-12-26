@@ -16,13 +16,11 @@ La CLI et le client de bureau local de Lody sont désormais open source. Le code
 
 Mais le problème que nous voulons résoudre va au-delà de cela.
 
-La complexité d'un système logiciel ne réside pas uniquement dans son code. Un morceau de code peut provenir d'une règle métier, d'un incident de production, d'une exigence de compatibilité pour un client important ou d'une limitation technique qui a disparu depuis. À mesure qu'un projet évolue, ces décisions s'accumulent couche par couche pour former le système tel qu'il existe aujourd'hui. Le code conserve le résultat, mais il ne conserve pas toujours les raisons qui l'ont produit.
+Le code conserve le résultat d'une décision, mais rarement la raison qui l'a motivée — une règle métier, un incident de production, une exigence de compatibilité. Ces raisons sont dispersées entre les pull requests, les issues, les réunions, les conversations avec les agents et la mémoire des membres de l'équipe. Lorsqu'une personne reprend un module ou prépare un refactoring, le plus difficile est de reconstituer ce contexte.
 
-Ces raisons sont dispersées entre les documents de conception, les pull requests, les issues, les réunions, les conversations avec les agents et la mémoire des membres de l'équipe. Lorsqu'une personne reprend un module, relit une modification ou prépare un refactoring, le plus difficile n'est souvent pas simplement de lire le code. C'est de reconstituer les règles métier, les concepts du domaine, les compromis de conception et les décisions historiques qui se cachent derrière.
+Nous voulons que Lody relie conversations, code, tâches et décisions passées afin que les équipes puissent retracer pourquoi un système est devenu ce qu'il est et déterminer quelles contraintes existantes une nouvelle modification risque d'affecter.
 
-Nous voulons que Lody devienne une couche de compréhension partagée pour les équipes logicielles et les agents de codage : en reliant conversations, code, tâches, documents et décisions passées afin que les équipes puissent retracer pourquoi un système est devenu ce qu'il est aujourd'hui et déterminer quelles contraintes existantes une nouvelle modification risque d'affecter.
-
-La conversation n'est que le point de départ pour comprendre un projet. Lody développera la gestion des tâches, la documentation et la revue de code autour de cette compréhension. À l'avenir, nous voulons explorer des plugins permettant aux utilisateurs de définir des outils adaptés à leurs équipes, de relier les données de ces outils au reste du contexte du projet et de les garder synchronisées à l'échelle de l'équipe.
+La conversation est le point de départ. Lody inclut déjà la gestion des tâches, la revue de code et des outils de documentation construits autour de ce contexte, et nous travaillons sur des plugins qui permettront aux équipes de définir leurs propres outils et de tout garder synchronisé.
 
 ## Comment fonctionne la synchronisation dans Lody
 
@@ -34,12 +32,10 @@ Les applications peuvent être remplacées, mais les données doivent survivre �
 
 Les structures de données génériques de Loro permettent également de représenter l'état collaboratif requis par les commentaires, les documents en texte enrichi, les tableaux blancs et d'autres outils. Cela donne au même moteur de synchronisation le potentiel de prendre en charge différentes formes d'interaction et fournit un socle de données partagé pour de futurs plugins communautaires.
 
-Lody ne prend pas encore en charge le chiffrement de bout en bout, et la collaboration multi-appareils dépend toujours du service de synchronisation hébergé par Lody. Nous avons terminé la première conception des espaces de travail chiffrés de bout en bout.
-
 Notre orientation est que le contexte de projet accumulé par les équipes et les agents reste, à terme, sous le contrôle de l'équipe.
 
 ## Pour commencer
 
 Vous pouvez [télécharger Lody](/fr/download) ici.
 
-Nous recherchons des équipes logicielles de vingt personnes ou moins pour essayer Lody et nous aider à l'améliorer. Si la façon dont les équipes peuvent comprendre, relire et poursuivre le travail d'un agent vous intéresse, [discutez avec nous](https://calendar.notion.so/meet/remch183/hqic3xqu?utm_source=blog).
+Lody est gratuit et open source. Si la façon dont les équipes peuvent comprendre, relire et poursuivre le travail d'un agent vous intéresse, [discutez avec nous](https://calendar.notion.so/meet/remch183/hqic3xqu?utm_source=blog).

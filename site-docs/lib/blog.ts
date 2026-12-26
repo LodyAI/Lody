@@ -14,7 +14,6 @@ type BlogFrontmatter = {
   imageAlt?: string;
   tag?: string;
   featured?: boolean;
-  aiWritten?: boolean;
   draft?: boolean;
 };
 
@@ -86,7 +85,6 @@ export function normalizeBlogEntries(locale: BlogLocale, entries: BlogSourceEntr
         description: entry.description,
         tag: entry.tag,
         featured: entry.featured,
-        aiWritten: entry.aiWritten,
         draft: entry.draft,
         locale,
         slug,

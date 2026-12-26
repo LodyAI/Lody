@@ -3,67 +3,33 @@ title: Introducing Lody
 date: 2026-01-09
 author: Lody Team
 authorLink: https://lody.ai
-description: Today we're launching Lody, a new way to run AI coding agents in isolated worktrees with real-time sync and mobile access.
+description: Lody gives every coding-agent task its own git worktree, streams diffs to desktop and phone, and lets teammates pick up each other's sessions mid-conversation.
 image: /lody-intro-en.png
 tag: Announcement
 sidebar: false
 aside: false
 ---
 
-Today we're excited to announce the launch of Lody — a new platform designed to help developers run AI coding agents anywhere, in parallel, and with their teams.
+Lody is a local-first workspace that runs coding agents — Claude Code, Codex, Antigravity, and others — in isolated git worktrees you can monitor from your laptop, phone, or browser.
 
-## The Problem
+## Why we built it
 
-As AI coding assistants become more powerful, developers face new challenges:
+Running two agents on the same checkout is a recipe for merge conflicts. Reviewing their output means switching between terminals. And if you step away from your desk, the work stalls until you get back.
 
-- **Context Collisions** — Running multiple agents on the same codebase leads to conflicts and confusion.
-- **No Visibility** — It's hard to track what changes agents are making in real-time.
-- **Desktop Bound** — You can't review or approve changes from your phone.
-- **Solo Experience** — Sharing agent context with teammates is cumbersome.
+Lody fixes each of these:
 
-## Our Solution
+- **One worktree per task.** Every session gets its own branch and working directory. Run three fixes in parallel without file collisions.
+- **Diffs inline.** Each agent turn shows a per-file diff right below the reply. Click a file to open it in split or unified view, leave line comments, and send feedback back to the agent.
+- **Review from anywhere.** Native iOS and Android apps push a notification when a task finishes. Approve, comment, or queue a follow-up from your phone.
+- **Team handoff.** A teammate can open your live session and continue where you left off — same worktree, same branch, same conversation.
 
-Lody addresses these challenges with a simple but powerful approach:
+## Get started
 
-### Worktree Isolation
-
-Every task gets its own isolated git worktree. This means you can run multiple agents in parallel — each working on a different feature or bug fix — without any collisions.
+[Download Lody](/download) or run the CLI directly:
 
 ```bash
 npx lody start
 ```
 
-That's all it takes to get started. Lody handles the worktree creation, agent orchestration, and sync automatically.
-
-### Real-time Sync
-
-See every edit as it happens. Each agent response includes an in-context diff, so you can review changes without switching back to your IDE. The file tree stays synced in real-time, giving you full visibility into what's happening.
-
-### Mobile First
-
-Lody ships native iOS and Android apps, built for mobile. Get push notifications when tasks complete, review diffs on your phone, and approve changes from anywhere. Vibe coding doesn't have to stop when you leave your desk.
-
-### Team Workspaces
-
-Share agents, skills, and conversation context with your team. Everyone stays on the same page, and knowledge compounds across the organization.
-
-## What's Next
-
-We're just getting started. Here's what's on our roadmap:
-
-- **More Agent Support** — We're adding support for more AI coding agents beyond Claude Code, Codex, and Gemini CLI.
-- **Custom Skills** — Define reusable skills that agents can learn and apply.
-- **CI/CD Integration** — Connect Lody to your existing workflows.
-
-## Get Started
-
-Ready to try Lody? Join our Discord community and get started today:
-
 - [Join Discord](https://discord.gg/E8mZtMu38s)
 - [Open App](/login)
-
-We can't wait to see what you build.
-
----
-
-*The Lody Team*

@@ -16,13 +16,11 @@ La CLI de Lody y su cliente de escritorio local ya son de código abierto. El c�
 
 Pero el problema que queremos resolver va más allá.
 
-La complejidad de un sistema de software no reside únicamente en su código. Un fragmento de código puede provenir de una regla de negocio, un incidente en producción, un requisito de compatibilidad para un cliente importante o una limitación técnica que ya ha desaparecido. A medida que un proyecto evoluciona, estas decisiones se acumulan capa tras capa y terminan dando forma al sistema tal como existe hoy. El código conserva el resultado, pero no siempre conserva las razones que lo originaron.
+El código conserva el resultado de una decisión, pero rara vez la razón detrás: una regla de negocio, un incidente en producción, un requisito de compatibilidad. Esas razones están dispersas entre pull requests, issues, reuniones, conversaciones con agentes y la memoria de los miembros del equipo. Cuando alguien asume un módulo o prepara una refactorización, lo más difícil es reconstruir ese contexto.
 
-Esas razones están dispersas entre documentos de diseño, pull requests, issues, reuniones, conversaciones con agentes y la memoria de los miembros del equipo. Cuando alguien asume la responsabilidad de un módulo, revisa un cambio o prepara una refactorización, la parte difícil no suele ser simplemente leer el código. Es reconstruir las reglas de negocio, los conceptos del dominio, los compromisos de diseño y las decisiones históricas que hay detrás.
+Queremos que Lody conecte conversaciones, código, tareas y decisiones pasadas para que los equipos puedan rastrear por qué un sistema llegó a ser lo que es y determinar qué restricciones existentes puede afectar un nuevo cambio.
 
-Queremos que Lody se convierta en una capa de entendimiento compartido para equipos de software y agentes de programación: conectando conversaciones, código, tareas, documentos y decisiones pasadas para que los equipos puedan rastrear por qué un sistema llegó a ser lo que es hoy y determinar qué restricciones existentes puede afectar un nuevo cambio.
-
-La conversación es solo el punto de partida para comprender un proyecto. Lody desarrollará gestión de tareas, documentación y revisión de código en torno a ese entendimiento. En el futuro, queremos explorar plugins que permitan a los usuarios definir herramientas adaptadas a sus equipos, conectar los datos de esas herramientas con el resto del contexto del proyecto y mantenerlos sincronizados en todo el equipo.
+La conversación es el punto de partida. Lody ya incluye gestión de tareas, revisión de código y herramientas de documentación construidas en torno a ese contexto, y estamos trabajando en plugins que permitan a los equipos definir sus propias herramientas y mantener todo sincronizado.
 
 ## Cómo sincroniza Lody
 
@@ -34,12 +32,10 @@ Las aplicaciones pueden reemplazarse, pero los datos deben sobrevivir a la aplic
 
 Las estructuras de datos de propósito general de Loro también pueden representar el estado colaborativo que requieren los comentarios, los documentos de texto enriquecido, las pizarras y otras herramientas. Esto le da al mismo motor de sincronización el potencial de admitir distintas formas de interacción y proporciona una base de datos compartida para futuros plugins de la comunidad.
 
-Lody aún no admite cifrado de extremo a extremo, y la colaboración entre dispositivos todavía depende del servicio de sincronización alojado de Lody. Ya hemos completado el primer diseño para espacios de trabajo con cifrado de extremo a extremo.
-
 Nuestro rumbo es que el contexto del proyecto acumulado por los equipos y los agentes permanezca, en última instancia, bajo el control del equipo.
 
 ## Primeros pasos
 
 Puedes [descargar Lody](/es/download) aquí.
 
-Buscamos equipos de software de veinte personas o menos para probar Lody y ayudar a mejorarlo. Si te interesa cómo los equipos pueden comprender, revisar y continuar el trabajo de un agente, [habla con nosotros](https://calendar.notion.so/meet/remch183/hqic3xqu?utm_source=blog).
+Lody es gratuito y de código abierto. Si te interesa cómo los equipos pueden comprender, revisar y continuar el trabajo de un agente, [habla con nosotros](https://calendar.notion.so/meet/remch183/hqic3xqu?utm_source=blog).

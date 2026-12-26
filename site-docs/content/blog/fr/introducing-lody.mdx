@@ -3,67 +3,33 @@ title: "Présentation de Lody"
 date: 2026-01-09
 author: Lody Team
 authorLink: https://lody.ai
-description: "Aujourd'hui, nous lançons Lody, une nouvelle façon d'exécuter des agents de développement IA dans des worktrees isolés, avec synchronisation en temps réel et accès mobile."
+description: "Lody attribue un git worktree dédié à chaque tâche d'agent de programmation, diffuse les diffs sur ordinateur et mobile, et permet aux coéquipiers de reprendre une session en cours de conversation."
 image: /lody-intro-en.png
 tag: "Annonce"
 sidebar: false
 aside: false
 ---
 
-Aujourd'hui, nous sommes ravis d'annoncer le lancement de Lody — une nouvelle plateforme conçue pour aider les développeurs à exécuter des agents de développement IA partout, en parallèle et avec leurs équipes.
+Lody est un espace de travail local-first qui exécute des agents de programmation — Claude Code, Codex, Antigravity et d'autres — dans des git worktrees isolés, que vous pouvez suivre depuis votre ordinateur portable, votre téléphone ou votre navigateur.
 
-## Le problème
+## Pourquoi nous l'avons créé
 
-À mesure que les assistants de développement IA gagnent en puissance, les développeurs font face à de nouveaux défis :
+Exécuter deux agents sur le même checkout provoque des conflits de merge. Vérifier leur production oblige à jongler entre les terminaux. Et dès que vous quittez votre bureau, le travail s'arrête.
 
-- **Collisions de contexte** — Exécuter plusieurs agents sur une même base de code entraîne des conflits et de la confusion.
-- **Manque de visibilité** — Il est difficile de suivre en temps réel les modifications apportées par les agents.
-- **Limité au poste de travail** — Vous ne pouvez ni relire ni approuver les modifications depuis votre téléphone.
-- **Expérience en solo** — Partager le contexte d'un agent avec vos coéquipiers reste fastidieux.
+Lody résout chacun de ces problèmes :
 
-## Notre solution
+- **Un worktree par tâche.** Chaque session dispose de sa propre branche et de son propre répertoire de travail. Lancez trois corrections en parallèle sans collision de fichiers.
+- **Diffs en ligne.** Chaque tour de l'agent affiche un diff par fichier juste sous la réponse. Cliquez sur un fichier pour l'ouvrir en vue divisée ou unifiée, laissez des commentaires de ligne et renvoyez vos retours à l'agent.
+- **Relecture partout.** Les applications natives iOS et Android envoient une notification push quand une tâche se termine. Approuvez, commentez ou planifiez un suivi depuis votre téléphone.
+- **Passation d'équipe.** Un coéquipier peut ouvrir votre session en direct et reprendre là où vous vous êtes arrêté — même worktree, même branche, même conversation.
 
-Lody répond à ces défis avec une approche simple mais puissante :
+## Démarrer
 
-### Isolation par worktree
-
-Chaque tâche dispose de son propre worktree Git isolé. Vous pouvez ainsi exécuter plusieurs agents en parallèle — chacun travaillant sur une fonctionnalité ou un correctif différent — sans aucune collision.
+[Télécharger Lody](/fr/download) ou lancer le CLI directement :
 
 ```bash
 npx lody start
 ```
 
-C'est tout ce qu'il faut pour démarrer. Lody gère automatiquement la création du worktree, l'orchestration des agents et la synchronisation.
-
-### Synchronisation en temps réel
-
-Visualisez chaque modification dès qu'elle se produit. Chaque réponse d'agent inclut un diff en contexte, afin que vous puissiez relire les changements sans avoir à revenir dans votre IDE. L'arborescence des fichiers reste synchronisée en temps réel, vous offrant une visibilité complète sur ce qui se passe.
-
-### Pensé pour le mobile
-
-Lody propose des applications natives iOS et Android, conçues pour le mobile. Recevez des notifications push lorsque les tâches se terminent, relisez les diffs sur votre téléphone et approuvez les modifications où que vous soyez. Le vibe coding n'a pas à s'arrêter lorsque vous quittez votre bureau.
-
-### Espaces de travail d'équipe
-
-Partagez des agents, des skills et le contexte de conversation avec votre équipe. Tout le monde reste aligné, et les connaissances s'enrichissent à l'échelle de l'organisation.
-
-## La suite
-
-Ce n'est qu'un début. Voici ce qui figure sur notre feuille de route :
-
-- **Prise en charge de plus d'agents** — Nous ajoutons la prise en charge d'autres agents de développement IA au-delà de Claude Code, Codex et Gemini CLI.
-- **Skills personnalisés** — Définissez des skills réutilisables que les agents peuvent apprendre et appliquer.
-- **Intégration CI/CD** — Connectez Lody à vos workflows existants.
-
-## Commencer
-
-Prêt à essayer Lody ? Rejoignez notre communauté Discord et lancez-vous dès aujourd'hui :
-
 - [Rejoindre Discord](https://discord.gg/E8mZtMu38s)
 - [Ouvrir l'application](/login)
-
-Nous avons hâte de voir ce que vous allez construire.
-
----
-
-*L'équipe Lody*

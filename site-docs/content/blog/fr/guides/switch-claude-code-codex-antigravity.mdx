@@ -5,7 +5,6 @@ description: Claude Code atteint sa limite en plein correctif. Ouvrir un nouveau
 image: /_docs-assets/switch-agents/clawd-5h-limit.jpg
 imageAlt: La mascotte pixelisée de Claude Code avec des yeux en X à côté du message « You hit your 5h limit ».
 tag: Guide
-aiWritten: true
 ---
 
 import { playGuideWhenVisible } from '@site/components/guide-video';
@@ -28,7 +27,7 @@ import { playGuideWhenVisible } from '@site/components/guide-video';
   </figcaption>
 </figure>
 
-Deux builds se sont terminés, votre téléphone n'a affiché qu'une seule alerte et Claude Code venait juste de trouver pourquoi. Puis le quota a été épuisé avant d'appliquer le correctif.
+Claude Code a trouvé le bug, mais le quota a été épuisé avant d'appliquer le correctif.
 
 ## Limite atteinte ? Deux options s'offrent à vous
 
@@ -37,11 +36,11 @@ Deux builds se sont terminés, votre téléphone n'a affiché qu'une seule alert
 
 Ouvrez l'[indicateur d'utilisation](/fr/docs/usage-and-quota/) à côté de la zone de message pour voir l'utilisation **5h** et **Hebdomadaire** ainsi que les heures de réinitialisation lorsque votre fournisseur les fournit. **Ctx** suit la fenêtre de contexte. Si la limite de cinq heures se réinitialise dans 20 minutes et qu'il vous reste du quota hebdomadaire, vous préférerez peut-être attendre.
 
-## Lody est un harness pour les harnesses d'agents
+## Comment Lody coordonne plusieurs agents
 
-Un **agent harness** donne à un modèle des outils pour lire des fichiers, exécuter des commandes et demander des autorisations. Claude Code, Codex et Google Antigravity le font chacun à leur manière.
+Claude Code, Codex et Antigravity fournissent chacun à leur manière des outils pour lire des fichiers, exécuter des commandes et demander des autorisations. Lody les coordonne dans un espace de travail et un chat partagés.
 
-Lody les coordonne dans un espace de travail et un chat partagés. Dans la vidéo ci-dessus, Claude Code trouve la cause, Antigravity écrit des tests dans `inbox.test.mjs` et Codex termine le correctif.
+Dans la vidéo ci-dessus, Claude Code trouve la cause, Antigravity écrit des tests dans `inbox.test.mjs` et Codex termine le correctif.
 
 Lorsque vous envoyez le message suivant après un [changement d'agent](/fr/docs/session/#changer-dagent-en-cours-de-session), Lody démarre une nouvelle session avec le nouvel agent via l'[Agent Client Protocol](/fr/docs/acp-feature-support/). L'agent ouvre le même dossier, avec vos fichiers non validés intacts.
 
@@ -106,6 +105,3 @@ Pour tester un correctif Mac sur un [serveur Linux connecté](/fr/docs/machines/
 
 [Essayer Lody avec votre projet Claude Code existant](/fr/download/)
 
-<footer className="guide-note">
-  Rédigé par IA. La limite d'utilisation et les réponses de la démonstration sont des exemples illustratifs.
-</footer>

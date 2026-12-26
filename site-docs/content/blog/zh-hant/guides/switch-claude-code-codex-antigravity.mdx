@@ -5,7 +5,6 @@ description: Claude Code 修到一半撞上限額，新開一個 Codex 對話又
 image: /_docs-assets/switch-agents/clawd-5h-limit.jpg
 imageAlt: Claude Code 的像素吉祥物眼睛呈 X 形，旁邊顯示「You hit your 5h limit」提示。
 tag: 指南
-aiWritten: true
 ---
 
 import { playGuideWhenVisible } from '@site/components/guide-video';
@@ -28,7 +27,7 @@ import { playGuideWhenVisible } from '@site/components/guide-video';
   </figcaption>
 </figure>
 
-兩次建置剛跑完，手機上卻只收到一則通知，Claude Code 剛找出原因，還沒來得及修改程式就用光了額度。
+Claude Code 找到了 bug，但還沒來得及修復就用光了額度。
 
 ## 撞上限額後，你有兩個選擇
 
@@ -37,11 +36,11 @@ import { playGuideWhenVisible } from '@site/components/guide-video';
 
 打開輸入框旁的[用量指示器](/zh-hant/docs/usage-and-quota/)，只要提供方有回傳資料，就能看到 **5h** 和 **每週** 的用量與重設時間。**上下文** 會顯示目前的上下文視窗使用量。如果 5 小時限額 20 分鐘後就會重設，而且每週額度還很充裕，等它恢復也許更省事。
 
-## Lody 是面向 Agent Harness 的調度層
+## Lody 如何協調多個 Agent
 
-**Agent Harness** 為模型提供讀取檔案、執行指令與要求權限的工具。Claude Code、Codex 和 Google Antigravity 各有自己的實作方式。
+Claude Code、Codex 和 Antigravity 各自為模型提供讀取檔案、執行指令與要求權限的工具。Lody 在同一個共用工作區和對話中協調它們。
 
-Lody 在同一個共用工作區和對話中協調它們。上面的影片裡，Claude Code 先找出原因，Antigravity 在 `inbox.test.mjs` 中撰寫測試，最後由 Codex 完成修復。
+上面的影片裡，Claude Code 先找出原因，Antigravity 在 `inbox.test.mjs` 中撰寫測試，最後由 Codex 完成修復。
 
 你在[切換 Agent](/zh-hant/docs/session/#在工作階段中切換-agent) 後送出下一則訊息時，Lody 會透過 [Agent Client Protocol](/zh-hant/docs/acp-feature-support/) 為新 Agent 啟動一個全新的工作階段。新 Agent 開啟的是同一個資料夾，你尚未提交的變更依然保留。
 
@@ -106,6 +105,3 @@ Lody 也會附帶一段簡短的對話摘要，優先保留你的原始需求、
 
 [用你現有的 Claude Code 專案體驗 Lody](/zh-hant/download/)
 
-<footer className="guide-note">
-  本文由 AI 撰寫。文中的用量限額與示範回覆均為示意範例。
-</footer>
