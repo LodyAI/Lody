@@ -160,8 +160,24 @@ pub fn discover_server_profile_blocking(
     server_origin: &str,
     network: BackendNetworkPolicy,
 ) -> PortResult<ServerProfile> {
+    discover_server_profile_blocking_inner(server_origin, network, true)
+}
+
+/// Blocking variant of [`discover_server_profile`] that refuses HTTP redirects (`Policy::none()`).
+pub fn discover_server_profile_blocking_no_redirect(
+    server_origin: &str,
+    network: BackendNetworkPolicy,
+) -> PortResult<ServerProfile> {
+    discover_server_profile_blocking_inner(server_origin, network, false)
+}
+
+fn discover_server_profile_blocking_inner(
+    server_origin: &str,
+    network: BackendNetworkPolicy,
+    follow_redirects: bool,
+) -> PortResult<ServerProfile> {
     let normalized = normalize_server_origin(server_origin)?;
-    let client = crate::build_http_client(&network)?;
+    let client = crate::build_http_client_with_redirect(&network, follow_redirects)?;
     let url = format!("{normalized}{WELL_KNOWN_CONFIGURATION_PATH}");
     let resp = client.get(&url).send().map_err(|e| {
         PortError::new(

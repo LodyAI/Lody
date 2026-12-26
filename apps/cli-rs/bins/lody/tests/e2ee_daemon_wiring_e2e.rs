@@ -73,6 +73,7 @@ struct MockCloudState {
     mailboxes: Vec<(u32, String, String, String)>,
     admitted_credential_hashes: Vec<[u8; 32]>,
     reject_cli_token: bool,
+    well_known_hits: usize,
     pairing_complete_count: usize,
     pairing_sessions: BTreeMap<String, pair_start::MockPairingSession>,
     streams: BTreeMap<(String, String), StreamSlot>,
@@ -111,6 +112,7 @@ impl Default for MockCloudState {
             mailboxes: Vec::new(),
             admitted_credential_hashes: Vec::new(),
             reject_cli_token: false,
+            well_known_hits: 0,
             pairing_complete_count: 0,
             pairing_sessions: BTreeMap::new(),
             streams: BTreeMap::new(),
@@ -580,10 +582,27 @@ async fn handle_streams_get(
         .expect("resp")
 }
 
+async fn handle_well_known(State(st): State<Arc<Mutex<MockCloudState>>>) -> Json<Value> {
+    let mut guard = st.lock();
+    guard.well_known_hits += 1;
+    let origin = guard.gateway_origin.clone();
+    Json(json!({
+        "schemaVersion": 1,
+        "instanceId": "mock-selfhost-e2e",
+        "controlApiUrl": origin,
+        "authIssuerUrl": origin,
+        "siteOrigin": origin,
+        "streamsSyncUrl": origin,
+        "blobServiceUrl": origin,
+        "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+    }))
+}
+
 async fn spawn_mock_cloud(
     state: Arc<Mutex<MockCloudState>>,
 ) -> (String, tokio::task::JoinHandle<()>) {
     let app = Router::new()
+        .route("/.well-known/lody-configuration", get(handle_well_known))
         .route("/api/{kind}", post(handle_convex_rpc))
         .route(
             "/api/e2ee/machine-pairing/claim",

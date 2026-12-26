@@ -8,9 +8,9 @@
 #![forbid(unsafe_code)]
 
 use lody_backend::{
-    ServerProfile, discover_server_profile_blocking, is_loopback_http_url_str, load_server_profile,
-    save_server_profile, validate_offer_endpoints_against_profile,
-    validate_pairing_endpoint_transport, validate_pairing_origin_transport,
+    ServerProfile, discover_server_profile_blocking_no_redirect, is_loopback_http_url_str,
+    load_server_profile, save_server_profile, validate_discovered_pairing_profile_transport,
+    validate_offer_endpoints_against_profile, validate_pairing_origin_transport,
 };
 use lody_core::e2ee::machine_pairing::RemoteMachineCommandV2;
 use lody_env::{HostEnv, InstallationPlatform};
@@ -50,6 +50,23 @@ fn normalize_non_empty(value: Option<String>) -> Option<String> {
         let trimmed = raw.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     })
+}
+
+fn has_existing_base_server_binding(base_data_dir: &Path) -> PortResult<bool> {
+    let has_flat_credentials = base_data_dir
+        .join("credentials.json")
+        .try_exists()
+        .map_err(|err| {
+            PortError::from_source(
+                PortErrorKind::Unavailable,
+                "failed to inspect base credentials.json",
+                err,
+            )
+        })?;
+    if has_flat_credentials {
+        return Ok(true);
+    }
+    Ok(!lody_entry::list_paired_workspaces(base_data_dir).is_empty())
 }
 
 fn merge_no_proxy_lists(primary: &[String], secondary: &[String]) -> Vec<String> {
@@ -166,9 +183,17 @@ pub fn resolve_pair_profile_for_endpoints(
         });
     }
 
-    let mut discovered =
-        discover_server_profile_blocking(&normalized_origin, discovery_network.clone())?;
-    validate_pairing_endpoint_transport(&discovered.discovery.control_api_url)?;
+    // Flat official-cloud bindings (normal cloud login or official pairing) leave no
+    // `server-profile.json`; never redirect such a machine to another server.
+    if has_existing_base_server_binding(&host_env.data_dir)? {
+        return Err(PortError::new(PortErrorKind::Conflict, PAIR_CONFLICT_CODE));
+    }
+
+    let mut discovered = discover_server_profile_blocking_no_redirect(
+        &normalized_origin,
+        discovery_network.clone(),
+    )?;
+    validate_discovered_pairing_profile_transport(&normalized_origin, &discovered)?;
     validate_offer_endpoints_against_profile(&normalized_origin, ingress_url, &discovered)?;
     let mut to_persist = discovered.clone();
     to_persist.network = persisted_network;
@@ -191,6 +216,9 @@ pub fn persist_discovered_pair_profile(
         }
         Some(_) => Ok(()),
         None => {
+            if has_existing_base_server_binding(base_data_dir)? {
+                return Err(PortError::new(PortErrorKind::Conflict, PAIR_CONFLICT_CODE));
+            }
             save_server_profile(base_data_dir, profile)?;
             Ok(())
         }
@@ -744,23 +772,185 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
         assert_eq!(offer_err.kind, PortErrorKind::InvalidInput);
         assert_eq!(offer_err.message, PAIR_INVALID_CODE);
 
-        // Discovery returning non-HTTPS non-loopback controlApiUrl must fail closed without persisting.
-        let (disc_origin, disc_hits, disc_thread) = spawn_discovery_server(1, |_| {
+        // Discovery returning non-loopback plaintext endpoints must fail closed without persisting.
+        let cases = [
             json!({
                 "schemaVersion": 1,
                 "instanceId": "inst-bad-control",
                 "controlApiUrl": "http://plaintext.example",
                 "authIssuerUrl": "http://plaintext.example",
                 "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+            }),
+            json!({
+                "schemaVersion": 1,
+                "instanceId": "inst-bad-blob",
+                "controlApiUrl": "https://selfhost.example",
+                "authIssuerUrl": "https://selfhost.example",
+                "blobServiceUrl": "http://10.0.0.5",
+                "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+            }),
+            json!({
+                "schemaVersion": 1,
+                "instanceId": "inst-bad-auth",
+                "controlApiUrl": "https://selfhost.example",
+                "authIssuerUrl": "http://10.0.0.5",
+                "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+            }),
+            json!({
+                "schemaVersion": 1,
+                "instanceId": "inst-bad-site",
+                "controlApiUrl": "https://selfhost.example",
+                "authIssuerUrl": "https://selfhost.example",
+                "siteOrigin": "http://10.0.0.5",
+                "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+            }),
+            json!({
+                "schemaVersion": 1,
+                "instanceId": "inst-bad-streams-ws",
+                "controlApiUrl": "https://selfhost.example",
+                "authIssuerUrl": "https://selfhost.example",
+                "streamsSyncUrl": "ws://10.0.0.5",
+                "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+            }),
+            json!({
+                "schemaVersion": 1,
+                "instanceId": "inst-bad-streams-http",
+                "controlApiUrl": "https://selfhost.example",
+                "authIssuerUrl": "https://selfhost.example",
+                "streamsSyncUrl": "http://10.0.0.5",
+                "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+            }),
+        ];
+        for doc in cases {
+            let body = doc.to_string();
+            let (disc_origin, disc_hits, disc_thread) =
+                spawn_discovery_server(1, move |_| body.clone());
+            let disc_err =
+                resolve_pair_profile_for_endpoints(&bare_env, &disc_origin, &disc_origin)
+                    .expect_err("plaintext non-loopback discovery endpoint must fail closed");
+            assert_eq!(disc_err.kind, PortErrorKind::InvalidInput, "{doc}");
+            assert_eq!(disc_err.message, PAIR_INVALID_CODE, "{doc}");
+            assert_eq!(disc_hits.load(Ordering::SeqCst), 1);
+            assert!(load_server_profile(&data_dir).unwrap().is_none());
+            disc_thread.join().expect("join discovery server");
+        }
+    }
+
+    #[test]
+    fn flat_official_cloud_bindings_reject_foreign_offers_without_discovery() {
+        use sha2::{Digest as _, Sha256};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("create home");
+
+        let (trap_b, trap_hit, trap_done, trap_thread) = spawn_trap_listener();
+
+        // Case 1: flat `credentials.json` without `server-profile.json`.
+        let creds_data = tmp.path().join("flat-creds");
+        std::fs::create_dir_all(&creds_data).expect("create creds data");
+        std::fs::write(
+            creds_data.join("credentials.json"),
+            json!({ "token": "tok_official", "user": { "id": "u_cloud" } }).to_string(),
+        )
+        .expect("write credentials");
+
+        // Case 2: flat `e2ee/<sha256(account)>/<workspace>/remote-bootstrap.json` without profile.
+        let boot_data = tmp.path().join("flat-bootstrap");
+        let acct_hash = hex::encode(Sha256::digest(b"acct_official"));
+        let ws_dir = boot_data.join("e2ee").join(acct_hash).join("ws_official");
+        std::fs::create_dir_all(&ws_dir).expect("create bootstrap dir");
+        std::fs::write(
+            ws_dir.join("remote-bootstrap.json"),
+            json!({ "accountId": "acct_official", "workspaceId": "ws_official" }).to_string(),
+        )
+        .expect("write bootstrap");
+
+        for (label, data_dir) in [
+            ("credentials.json", creds_data),
+            ("remote-bootstrap.json", boot_data),
+        ] {
+            let env = HostEnv::from_lookup(|key| match key {
+                lody_env::keys::HOME => Some(home.to_string_lossy().into_owned()),
+                lody_env::keys::LODY_DATA_DIR => Some(data_dir.to_string_lossy().into_owned()),
+                lody_env::keys::USER => Some("tester".to_string()),
+                _ => None,
             })
-            .to_string()
+            .expect("host env");
+
+            let err = resolve_pair_profile_for_endpoints(&env, &trap_b, &trap_b)
+                .expect_err("foreign offer must conflict against flat official binding");
+            assert_eq!(err.kind, PortErrorKind::Conflict, "{label}");
+            assert_eq!(err.message, PAIR_CONFLICT_CODE, "{label}");
+            assert!(load_server_profile(&data_dir).unwrap().is_none(), "{label}");
+
+            let other = make_server_a_profile("https://server-b.example");
+            let persist_err = persist_discovered_pair_profile(&data_dir, &other)
+                .expect_err("persisting foreign profile over flat binding must conflict");
+            assert_eq!(persist_err.kind, PortErrorKind::Conflict, "{label}");
+            assert_eq!(persist_err.message, PAIR_CONFLICT_CODE, "{label}");
+            assert!(load_server_profile(&data_dir).unwrap().is_none(), "{label}");
+
+            let official =
+                resolve_pair_profile_for_endpoints(&env, "https://api.lody.ai", "https://lody.ai")
+                    .expect("official offer must still succeed on flat official binding");
+            assert!(official.runtime_profile.server_id.is_official_cloud());
+            assert!(official.profile_to_persist.is_none());
+        }
+
+        assert!(!trap_hit.load(Ordering::SeqCst));
+        trap_done.store(true, Ordering::SeqCst);
+        trap_thread.join().expect("join trap b");
+    }
+
+    #[test]
+    fn pairing_discovery_refuses_http_redirects() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&data_dir).expect("create data");
+        std::fs::create_dir_all(&home).expect("create home");
+
+        let (trap_origin, trap_hit, trap_done, trap_thread) = spawn_trap_listener();
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect listener");
+        let redirect_origin = format!(
+            "http://127.0.0.1:{}",
+            redirect_listener.local_addr().unwrap().port()
+        );
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let redirect_hits_c = Arc::clone(&redirect_hits);
+        let location = format!("{trap_origin}/.well-known/lody-configuration");
+        let redirect_thread = std::thread::spawn(move || {
+            let (mut stream, _) = redirect_listener.accept().expect("accept redirect");
+            redirect_hits_c.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            drop(stream.read(&mut buf));
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).expect("write 302");
         });
-        let disc_err = resolve_pair_profile_for_endpoints(&bare_env, &disc_origin, &disc_origin)
-            .expect_err("plaintext non-loopback discovery controlApiUrl must fail closed");
-        assert_eq!(disc_err.kind, PortErrorKind::InvalidInput);
-        assert_eq!(disc_err.message, PAIR_INVALID_CODE);
-        assert_eq!(disc_hits.load(Ordering::SeqCst), 1);
+
+        let bare_env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::HOME => Some(home.to_string_lossy().into_owned()),
+            lody_env::keys::LODY_DATA_DIR => Some(data_dir.to_string_lossy().into_owned()),
+            lody_env::keys::USER => Some("tester".to_string()),
+            _ => None,
+        })
+        .expect("bare env");
+
+        let err = resolve_pair_profile_for_endpoints(&bare_env, &redirect_origin, &redirect_origin)
+            .expect_err("redirecting discovery endpoint must fail closed");
+        assert_eq!(redirect_hits.load(Ordering::SeqCst), 1);
+        assert!(!trap_hit.load(Ordering::SeqCst));
         assert!(load_server_profile(&data_dir).unwrap().is_none());
-        disc_thread.join().expect("join discovery server");
+        assert!(
+            !err.message.is_empty(),
+            "redirect failure should return an error message"
+        );
+
+        trap_done.store(true, Ordering::SeqCst);
+        trap_thread.join().expect("join trap listener");
+        redirect_thread.join().expect("join redirect listener");
     }
 }

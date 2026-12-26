@@ -19,7 +19,7 @@ pub(crate) mod store;
 
 pub use pairing::{
     PairingConfirmation, PairingEvent, is_loopback_http_url_str,
-    validate_offer_endpoints_against_profile, validate_pairing_endpoint_transport,
+    validate_discovered_pairing_profile_transport, validate_offer_endpoints_against_profile,
     validate_pairing_origin_transport,
 };
 pub use store::LocalFsE2eeWipeFence;
