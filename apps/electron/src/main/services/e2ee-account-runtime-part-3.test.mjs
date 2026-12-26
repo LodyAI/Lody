@@ -3132,3 +3132,269 @@ void test(
     assert.equal(claimed.ready, true)
   }
 )
+
+for (const source of ['history', 'checkpoint']) {
+  void test(`a revoked desktop pairs again in the same profile only after fresh approval (${source})`, async (t) => {
+    const { f, approver, newDevice, genesisHash, requester, approving, cloud, hostFor, appended } =
+      await accountPairingFixture(t)
+    const { workspaceId } = f
+    const run = Effect.runPromise
+    const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(genesisHash, 'hex')))
+    const ledger = async () => {
+      const { recordsHex } = await run(approver.host.ledgerView(workspaceId))
+      const records = recordsHex.map((value) => Buffer.from(value, 'hex'))
+      return Result.getOrThrow(
+        verifyLedger({
+          anchor: genesis,
+          records,
+          checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
+        })
+      )
+    }
+    const approve = async ({ pairingString }) => {
+      const { requestId } = await run(approving.inspectAccountPairing(pairingString))
+      const result = await run(
+        approving.approveAccountPairing({ pairingString, requestId, workspaceIds: [workspaceId] })
+      )
+      assert.deepEqual(result.workspaces, [{ workspaceId, outcome: 'admitted' }])
+    }
+    await approve(await run(requester.requestAccountPairing({ workspaceId })))
+    assert.equal((await run(requester.accountPairingRequest())).status, 'joined')
+    const original = await run(newDevice.host.open(workspaceId))
+    const credential = await run(newDevice.bootstrap.deviceCredential(workspaceId))
+    const scope = Effect.runSync(Scope.make())
+    t.after(() => run(Scope.close(scope, Exit.void)))
+    let view = await ledger()
+    const mailbox = await run(
+      makeSqliteKeyMailbox({
+        path: join(approver.path, 'rejoin-mailbox.sqlite'),
+        mode: 'create',
+        genesis,
+        ledger: () => Effect.succeed(view)
+      }).pipe(Scope.provide(scope))
+    )
+    const port = async (id) =>
+      Context.get(
+        await run(
+          Layer.buildWithScope(
+            referenceKeyMailbox(mailbox, Result.getOrThrow(Bytes.deviceId(Buffer.from(id, 'hex')))),
+            scope
+          )
+        ),
+        KeyMailbox
+      )
+    const sender = await port((await run(approver.host.status(workspaceId))).deviceId)
+    const recipient = await port(original.deviceId)
+    await run(approver.host.keyRound(workspaceId, () => sender))
+    await run(newDevice.host.keyRound(workspaceId, () => recipient))
+    const content = {
+      room: { kind: 'meta' },
+      context: {
+        protocol: 'loro-streams-crdt-payload-protection',
+        version: 2,
+        kind: 'update_batch'
+      },
+      additionalData: new Uint8Array([1])
+    }
+    const seal = (host, epoch) =>
+      run(host.seal(workspaceId, { ...content, epoch, plaintext: new Uint8Array([1, 2, epoch]) }))
+    const read = (host, frame) => run(host.openContent(workspaceId, { ...content, ...frame }))
+    const oldFrame = await seal(approver.host, 0)
+    assert.deepEqual(await read(newDevice.host, oldFrame), new Uint8Array([1, 2, 0]))
+    const records = (await run(approver.host.ledgerView(workspaceId))).recordsHex.map((hex) =>
+      Buffer.from(hex, 'hex')
+    )
+    const groups = new Map()
+    const ports = () => ({
+      history: () =>
+        Effect.succeed({
+          workspaceId,
+          genesisHash,
+          startIndex: 0,
+          recordsHex: records.map((record) => Buffer.from(record).toString('hex')),
+          checkpoint: {
+            headHash: Buffer.from(view.head.toBytes()).toString('hex'),
+            length: view.length
+          },
+          position: `p1:${workspaceId}:${view.length}:source-${view.length}:0`,
+          nextCursor: null
+        }),
+      mailbox: () => sender,
+      log: {
+        read: () =>
+          Effect.succeed({
+            records: [...records],
+            checkpoint: { head: view.head, length: view.length }
+          }),
+        appendCas: (_anchor, expected, record) =>
+          Effect.sync(() => {
+            assert.ok(view.head.equals(expected.head))
+            records.push(record)
+            view = Result.getOrThrow(
+              verifyLedger({
+                anchor: genesis,
+                records,
+                checkpoint: { head: hashRecordBytes(record), length: records.length }
+              })
+            )
+          })
+      },
+      staging: () => ({
+        stageGroup: (group) => Effect.sync(() => void groups.set(group.recordHash, group)),
+        readGroup: (key) => Effect.succeed(groups.get(key.recordHash) ?? null),
+        deleteGroup: () => Effect.void
+      })
+    })
+    assert.equal(
+      await run(
+        approver.host.manage(
+          workspaceId,
+          { type: 'revokeAndRotate', target: original.signingPublicKey },
+          ports
+        )
+      ),
+      'Committed'
+    )
+    await f.append(newDevice, genesisHash, Buffer.from(records.at(-1)).toString('hex'))
+    const newFrame = await seal(approver.host, 1)
+    await assert.rejects(read(newDevice.host, newFrame))
+    await newDevice.create('other-workspace')
+    const other = await run(newDevice.host.status('other-workspace'))
+    await newDevice.close()
+    if (source === 'checkpoint') {
+      cloud.joinSource = () => ({
+        readRecords: (index, limit) =>
+          Effect.promise(async () => {
+            const page = await run(cloud.history({ workspaceId }))
+            const records = page.recordsHex
+              .slice(index, index + limit)
+              .map((hex) => new Uint8Array(Buffer.from(hex, 'hex')))
+            return {
+              records,
+              tip: {
+                length: page.checkpoint.length,
+                head: Result.getOrThrow(
+                  Bytes.recordHash(Buffer.from(page.checkpoint.headHash, 'hex'))
+                )
+              },
+              nextOffset: page.position
+            }
+          }),
+        readSnapshot: () => Effect.fail(new Error('no snapshot'))
+      })
+    }
+    const peer = await f.open('new-device')
+    const retry = hostFor(peer, 'account-pairing.sqlite')
+    const history = cloud.history
+    cloud.history = (request) =>
+      request.credential === credential
+        ? Effect.fail(new E2eeDeviceRevokedError())
+        : history(request)
+    const saved = f.db(peer, 'creations.sqlite', (db) =>
+      db.prepare('SELECT pin,request_hex FROM personal_joins WHERE workspace_id=?').get(workspaceId)
+    )
+    const pin = {
+      workspaceId,
+      genesisHash,
+      genesisRecordHex: records[0].toString('hex'),
+      membershipId: original.membershipId,
+      verifiedView: view
+    }
+    await assert.rejects(
+      run(peer.bootstrap.accountPairingIdentity({ ...pin, membershipId: '00'.repeat(16) }))
+    )
+    await assert.rejects(
+      run(peer.bootstrap.accountPairingIdentity({ ...pin, genesisHash: '00'.repeat(32) }))
+    )
+    assert.equal(
+      f.db(peer, 'creations.sqlite', (db) =>
+        db.prepare('SELECT device_id FROM account_successors').get()
+      ),
+      undefined
+    )
+    const cancelled = await run(retry.requestAccountPairing({ workspaceId }))
+    const pending = await run(approving.inspectAccountPairing(cancelled.pairingString))
+    assert.notEqual(pending.workspaces[0].deviceId, original.deviceId)
+    await run(retry.cancelAccountPairing())
+    const claim = cloud.pairingClaim
+    const rejected = await run(retry.requestAccountPairing({ workspaceId }))
+    const preview = await run(approving.inspectAccountPairing(rejected.pairingString))
+    await run(
+      approving.declineAccountPairing({
+        requestId: preview.requestId,
+        pairingString: rejected.pairingString
+      })
+    )
+    cloud.pairingClaim = () => Effect.succeed({ status: 'declined', approvals: [] })
+    assert.equal((await run(retry.accountPairingRequest())).status, 'declined')
+    cloud.pairingClaim = claim
+    const request = await run(retry.requestAccountPairing({ workspaceId }))
+    assert.notEqual(request.pairingString, cancelled.pairingString)
+    assert.equal(await run(peer.bootstrap.deviceCredential(workspaceId)), credential)
+    assert.equal((await run(retry.accountPairingRequest())).status, 'waiting')
+    await approve(request)
+    view = await ledger()
+    await run(approver.host.keyRound(workspaceId, () => sender))
+    const nextId = Buffer.from(
+      deviceIdOf(
+        Result.getOrThrow(decodeRecord(Buffer.from(appended.at(-1).recordHex, 'hex'))).body
+          .operation.keyBundle
+      )
+    ).toString('hex')
+    const receiving = await port(nextId)
+    cloud.keyServices = () =>
+      Effect.succeed({ mailbox: () => receiving, history: () => cloud.history })
+    assert.equal(appended.length, 2)
+    assert.equal(await run(peer.bootstrap.deviceCredential(workspaceId)), credential)
+    assert.equal(nextId, pending.workspaces[0].deviceId)
+    cloud.pairingClaim = () => Effect.fail(new Error('offline'))
+    await assert.rejects(run(retry.accountPairingRequest()))
+    cloud.pairingClaim = claim
+    const table = source === 'history' ? 'personal_join_histories' : 'personal_join_checkpoints'
+    f.db(peer, 'creations.sqlite', (db) =>
+      db.exec(
+        `CREATE TRIGGER interrupt_install BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT, 'disk full'); END`
+      )
+    )
+    assert.equal((await run(retry.accountPairingRequest())).status, 'waiting')
+    assert.deepEqual(
+      f.db(peer, 'creations.sqlite', (db) =>
+        db
+          .prepare('SELECT pin,request_hex FROM personal_joins WHERE workspace_id=?')
+          .get(workspaceId)
+      ),
+      saved
+    )
+    assert.equal(await run(peer.bootstrap.deviceCredential(workspaceId)), credential)
+    f.db(peer, 'creations.sqlite', (db) => db.exec('DROP TRIGGER interrupt_install'))
+    await peer.attach(workspaceId)
+    assert.equal((await run(retry.accountPairingRequest())).status, 'joined')
+    assert.equal(peer.readers.has(workspaceId), false)
+    const replacement = await run(peer.host.open(workspaceId))
+    assert.equal(replacement.epoch, 1)
+    assert.equal(replacement.hasCurrentKey, true)
+    assert.equal(replacement.deviceId, nextId)
+    assert.deepEqual(
+      f.db(peer, 'creations.sqlite', (db) =>
+        db
+          .prepare('SELECT pin,request_hex FROM archived_personal_joins WHERE workspace_id=?')
+          .get(workspaceId)
+      ),
+      saved
+    )
+    assert.equal(replacement.membershipId, original.membershipId)
+    assert.notEqual(replacement.deviceId, original.deviceId)
+    assert.equal((await ledger()).classifyDevice(original.deviceId), 'revoked')
+    assert.notEqual(await run(peer.bootstrap.deviceCredential(workspaceId)), credential)
+    await peer.close()
+    const restarted = await f.open('new-device')
+    assert.equal((await run(restarted.host.open(workspaceId))).deviceId, replacement.deviceId)
+    assert.deepEqual(await read(restarted.host, oldFrame), new Uint8Array([1, 2, 0]))
+    assert.deepEqual(await read(restarted.host, newFrame), new Uint8Array([1, 2, 1]))
+    assert.deepEqual(
+      await read(approver.host, await seal(restarted.host, 1)),
+      new Uint8Array([1, 2, 1])
+    )
+    assert.equal((await run(restarted.host.open('other-workspace'))).deviceId, other.deviceId)
+  })
+}

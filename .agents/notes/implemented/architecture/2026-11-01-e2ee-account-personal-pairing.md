@@ -209,6 +209,19 @@ connects it to the per-workspace hosts, and `E2eeIpc` exposes it to the #2196 po
 - **New device.** It proves possession for the membership that verified history assigns
   to the account's crypto user. On accept it finds the admission record by its
   tag-authenticated ledger hash and installs through the per-workspace join journal.
+- **Pairing after device revocation.** A new code authenticates the request, but
+  reusing the revoked device would make admission impossible. The desktop checks
+  the signed history or joined view against its local genesis and ledger pin,
+  the old device ID and the account's current membership. It stages a separate
+  OS-protected identity keyed by the predecessor. Cancellation, decline and
+  lost replies leave the old approval in place. Only pairing history may use
+  the pending credential. After the shared requester verifies the new approval
+  and exact admission, the host drains the old workspace outside the account lock.
+  Under the bootstrap mutex, one SQLite transaction archives the personal join
+  and commits the new origin and custody selection. A failed transaction keeps
+  the same candidate for retry. Device-bound journals and keys use a separate
+  directory because the new device cannot reuse the old device's bindings.
+  The workspace ledger pin stays shared.
 - **No snapshot invitation (approval v2).** Every approval row is
   `[genesis, admissionRecordHash]` and no snapshot invitation is signed or relayed, whatever
   the approver's role. The new device finds its admission by the authenticated record hash,

@@ -201,6 +201,8 @@ An approved computer can also add a phone in the reverse direction: **Add a phon
 
 The relay announcement is discovery only and never carries the code; the code moves only out of band, so the account pairing MACs keep their 128-bit authentication. See [the coordinator and limits](../../packages/e2ee-client/README.md#automatic-pairing-by-code). Deploy the private discovery relay before clients and update an approving app too. A running background desktop shows a deduplicated generic OS notification and focuses only after its click. This path adds no APNs/FCM wakeup for suspended mobile apps.
 
+When the verified ledger shows that this account still holds the same membership but its desktop device was revoked, [account pairing](../notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.md#desktop-host) prepares a new identity for that workspace. The current identity changes only after fresh approval and verified admission. A retry reuses the candidate and preserves the workspace ledger pin.
+
 ## Authorized device labels
 
 The [member display directory decision](../notes/implemented/feature/2026-10-26-e2ee-member-profile-directory.md) keeps account/device labels separate from verified ledger authority.
