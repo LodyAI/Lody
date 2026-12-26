@@ -1,6 +1,6 @@
 import { withTimeout } from '@/lib/loro/timeout-utils';
 import { isSessionCollaborationStopped } from '@lody/shared';
-import { Effect, Exit, Layer, ManagedRuntime } from 'effect';
+import { Effect, Exit, Fiber, Layer, ManagedRuntime } from 'effect';
 import { randomUUID } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
@@ -41,6 +41,13 @@ import {
 
 const WORKER_BOOT_ID = randomUUID();
 
+type StoreWatch = Pick<FSWatcher, 'close'> & {
+  on?(event: 'error', listener: (error: Error) => void): void;
+};
+
+const STORE_POLL_MS = 5_000;
+const STORE_WATCH_RETRY_MS = 30_000;
+
 export type LodyOperationCoordinatorOptions = {
   workspaceId: WorkspaceId;
   machineId: MachineId;
@@ -61,7 +68,7 @@ export type LodyOperationCoordinatorOptions = {
   operationStoreWatchFactory?: (
     directory: string,
     onChange: (filename: string | Buffer | null) => void
-  ) => Pick<FSWatcher, 'close'>;
+  ) => StoreWatch;
   workerBootId?: string;
   /** Confirm authoritative input absence before replay; cloud requires remote catch-up. */
   confirmTargetReadable?: (
@@ -84,7 +91,7 @@ export class LodyOperationCoordinator {
   private readonly now: () => number;
   private metaWatch: RepoWatchHandle | null = null;
   private store: LodyOperationStore | null = null;
-  private storeWatch: Pick<FSWatcher, 'close'> | null = null;
+  private storeWatch?: Fiber.Fiber<void>;
   private started = false;
   private startupComplete = false;
   private startupFailure: unknown;
@@ -239,30 +246,77 @@ export class LodyOperationCoordinator {
       .catch((cause) => this.options.logger.warn(String(cause)));
     this.nativeClose = undefined;
     this.nativeCloseFailed = false;
-    const storePath = this.options.storePath ?? getLodyOperationStorePath(this.options.machineId);
-    const storeBasename = path.basename(storePath);
-    const watchOperationStore =
-      this.options.operationStoreWatchFactory ??
-      ((directory: string, onChange: (filename: string | Buffer | null) => void) =>
-        watch(directory, (_event, filename) => onChange(filename)));
     const runtime = this.nativeRuntime;
     const ready = this.nativeReady;
-    this.storeWatch = watchOperationStore(path.dirname(storePath), (filename) => {
-      if (!this.started || this.nativeEpoch !== epoch) return;
-      if (!filename || !filename.toString().startsWith(storeBasename)) return;
-      this.abortTerminalCoordinators();
-      void ready
-        .then(({ activity }) => {
-          if (!this.started || this.nativeEpoch !== epoch) return Promise.resolve();
-          return runtime.runPromise(activity.arm('store', 10, 'operation-store'));
-        })
-        .catch((cause) => this.options.logger.warn(String(cause)));
-    });
+    this.storeWatch = Effect.runFork(
+      this.watchStore(() => {
+        if (!this.started || this.nativeEpoch !== epoch) return;
+        this.abortTerminalCoordinators();
+        void ready
+          .then(({ activity }) => {
+            if (!this.started || this.nativeEpoch !== epoch) return Promise.resolve();
+            return runtime.runPromise(activity.arm('store', 10, 'operation-store'));
+          })
+          .catch((cause) => this.options.logger.warn(String(cause)));
+      })
+    );
     this.startupComplete = true;
     this.startupFailure = undefined;
     this.startupRetryDelay = 30_000;
     this.reportAvailability(undefined);
     void this.wake('startup');
+  }
+
+  private watchStore(notify: () => void) {
+    const { machineId, operationStoreWatchFactory, logger } = this.options;
+    const storePath = this.options.storePath ?? getLodyOperationStorePath(machineId);
+    const basename = path.basename(storePath);
+    const directory = path.dirname(storePath);
+    const open: NonNullable<LodyOperationCoordinatorOptions['operationStoreWatchFactory']> =
+      operationStoreWatchFactory ?? ((dir, change) => watch(dir, (_, name) => change(name)));
+
+    return Effect.gen(function* () {
+      let retry = false;
+      while (true) {
+        let current = true;
+        let handle: StoreWatch | undefined;
+        const failure = yield* Effect.callback<unknown>((resume) => {
+          // Keep consuming late error events even after close. Only this attempt
+          // may end its wait or forward changes to the coordinator.
+          const fail = (cause: unknown) => {
+            if (!current) return;
+            current = false;
+            resume(Effect.succeed(cause));
+          };
+          try {
+            handle = open(directory, (filename) => {
+              if (current && (!filename || filename.toString().startsWith(basename))) notify();
+            });
+            handle.on?.('error', fail);
+            if (retry) notify();
+          } catch (cause) {
+            fail(cause);
+          }
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              current = false;
+              try {
+                handle?.close();
+              } catch (cause) {
+                logger.warn(`[orchestration] Could not close store watch: ${String(cause)}`);
+              }
+            })
+          )
+        );
+        logger.warn(`[orchestration] Store watch failed, polling SQLite: ${String(failure)}`);
+        retry = true;
+        for (let elapsed = 0; elapsed < STORE_WATCH_RETRY_MS; elapsed += STORE_POLL_MS) {
+          notify();
+          yield* Effect.sleep(STORE_POLL_MS);
+        }
+      }
+    });
   }
 
   private degradeStartup(cause: unknown): void {
@@ -356,8 +410,6 @@ export class LodyOperationCoordinator {
     this.started = false;
     this.metaWatch?.unsubscribe();
     this.metaWatch = null;
-    this.storeWatch?.close();
-    this.storeWatch = null;
     this.quiesceReceipt = this.inbox?.quiesce() ?? Promise.resolve();
     void this.quiesceReceipt.catch((cause) => {
       this.quiesceFailure = cause;
@@ -370,6 +422,10 @@ export class LodyOperationCoordinator {
   }
 
   private async finishStop(): Promise<void> {
+    if (this.storeWatch) {
+      await Effect.runPromise(Fiber.interrupt(this.storeWatch));
+      this.storeWatch = undefined;
+    }
     await this.quiesceReceipt;
     // Keep the native runtime/connection alive for the final release and settlement receipts.
     await withTimeout(

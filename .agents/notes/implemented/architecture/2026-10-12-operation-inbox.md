@@ -43,12 +43,19 @@ Integration with main `09407b3b7` preserves raw ACP drain → presence clear →
 
 ## Database startup degradation
 
+A directory watch only hints that another connection wrote to SQLite. Treating a
+watch error as storage failure would disable a working Inbox, while ignoring it
+could strand a receipt until another event. Each coordinator start owns a watch
+fiber. It retires failed handles, polls through the same reconciliation path and
+rescans after subscribing again to cover writes during replacement. Stop interrupts
+and joins the fiber. Late events cannot wake a successor.
+
 SQLite open/activation failure belongs to the optional coordinator, not workspace
 startup. Ordinary human dispatch uses the existing no-Inbox path; dependent tools
 check the daemon's current availability before touching storage, including cached
 connections. This avoids accepting delegated work whose receipt cannot run.
 The facade owns one startup timer, doubles from 30 seconds to a 10-minute cap,
-detaches Inbox on any synchronous startup failure, drains partial resources through
+detaches Inbox on synchronous failure of required startup steps, drains partial resources through
 the stop owner before retry without canceling or waiting for ordinary turns, and cancels retry on stop/recoverStop.
 Incompatible schema/protocol needs a compatible binary, so it does not auto-retry.
 The local runtime warning clears on recovery. Existing unknown-submission and
