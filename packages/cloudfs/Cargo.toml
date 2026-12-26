@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "crates/cloudfs-core",
   "crates/cloudfs-local",
+  "crates/cloudfs-opendal",
   "crates/cloudfs-tidbfs",
   "crates/cloudfs-tidbfs-mount",
 ]
@@ -30,6 +31,7 @@ unimplemented = "deny"
 [workspace.dependencies]
 cloudfs-core = { path = "crates/cloudfs-core" }
 cloudfs-local = { path = "crates/cloudfs-local" }
+cloudfs-opendal = { path = "crates/cloudfs-opendal" }
 cloudfs-tidbfs = { path = "crates/cloudfs-tidbfs" }
 cloudfs-tidbfs-mount = { path = "crates/cloudfs-tidbfs-mount" }
 

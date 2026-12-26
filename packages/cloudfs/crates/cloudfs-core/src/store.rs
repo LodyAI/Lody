@@ -64,7 +64,7 @@ impl fmt::Display for Revision {
 }
 
 /// Compare-and-swap write precondition eliminating magic `0` / negative integer meanings.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum WriteCondition {
     /// Overwrite or create unconditionally.
     #[default]
@@ -73,6 +73,8 @@ pub enum WriteCondition {
     CreateOnly,
     /// Update only if the persisted file revision equals the given [`Revision`].
     IfRevision(Revision),
+    /// Match an opaque entity tag exactly as returned by the store.
+    IfEtag(String),
 }
 
 impl WriteCondition {
@@ -82,7 +84,8 @@ impl WriteCondition {
         path: &VolumePath,
         current: Option<Revision>,
     ) -> CloudFsResult<Revision> {
-        match (*self, current) {
+        match (self, current) {
+            (Self::IfEtag(_), _) => Err(Self::unsupported_etag()),
             (Self::Unconditional, None) => Ok(Revision::INITIAL),
             (Self::Unconditional, Some(cur)) => Ok(cur.next()),
             (Self::CreateOnly, None) => Ok(Revision::INITIAL),
@@ -92,7 +95,7 @@ impl WriteCondition {
                 actual: Some(actual.as_i64()),
                 message: "file already exists".to_owned(),
             }),
-            (Self::IfRevision(expected), Some(actual)) if actual == expected => Ok(actual.next()),
+            (Self::IfRevision(expected), Some(actual)) if actual == *expected => Ok(actual.next()),
             (Self::IfRevision(expected), actual) => Err(CloudFsError::RevisionConflict {
                 path: path.to_string(),
                 expected: Some(expected.as_i64()),
@@ -102,12 +105,20 @@ impl WriteCondition {
         }
     }
 
-    /// Encodes the condition for Drive9 wire headers (`None` for unconditional, `Some(0)` for create-only).
-    pub fn to_wire_expected_revision(self) -> Option<i64> {
+    /// Encodes a Drive9 precondition without silently dropping an unsupported ETag.
+    pub fn to_wire_expected_revision(&self) -> CloudFsResult<Option<i64>> {
         match self {
-            Self::Unconditional => None,
-            Self::CreateOnly => Some(0),
-            Self::IfRevision(rev) => Some(rev.as_i64()),
+            Self::Unconditional => Ok(None),
+            Self::CreateOnly => Ok(Some(0)),
+            Self::IfRevision(rev) => Ok(Some(rev.as_i64())),
+            Self::IfEtag(_) => Err(Self::unsupported_etag()),
+        }
+    }
+
+    fn unsupported_etag() -> CloudFsError {
+        CloudFsError::Unsupported {
+            operation: "IfEtag".into(),
+            reason: "this store uses numeric revisions".into(),
         }
     }
 }
@@ -140,6 +151,9 @@ pub struct FileStat {
     /// Server- or store-assigned monotonic revision when known (`None` for directories or
     /// when a remote `GET` response omits revision headers).
     pub revision: Option<Revision>,
+    /// Opaque entity tag for [`WriteCondition::IfEtag`], including any quotes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
     pub updated_at_ms: Option<i64>,
     pub sha256: Option<String>,
     pub tags: BTreeMap<String, String>,
@@ -196,6 +210,14 @@ impl WriteOptions {
         }
     }
 
+    /// Conditional write requiring the supplied entity tag.
+    pub fn if_etag(etag: impl Into<String>) -> Self {
+        Self {
+            condition: WriteCondition::IfEtag(etag.into()),
+            ..Self::default()
+        }
+    }
+
     /// Attaches a metadata tag to this write.
     pub fn with_tag(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.tags.insert(key.into(), value.into());
@@ -216,6 +238,9 @@ pub struct WriteResult {
     pub size_bytes: u64,
     /// Server- or store-assigned revision (`None` when the backend omits revision on write).
     pub revision: Option<Revision>,
+    /// Opaque entity tag for [`WriteCondition::IfEtag`], including any quotes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
     pub updated_at_ms: Option<i64>,
     /// Target-verified SHA-256 digest when confirmed by the storage backend itself
     /// (`None` when the remote protocol does not echo a server-computed digest).

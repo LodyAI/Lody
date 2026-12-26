@@ -334,6 +334,7 @@ impl FsStore for TiDbFsStore {
             },
             size_bytes: if is_dir { 0 } else { size_bytes },
             revision,
+            etag: None,
             updated_at_ms,
             sha256: None,
             tags: BTreeMap::new(),
@@ -385,6 +386,7 @@ impl FsStore for TiDbFsStore {
                 kind: FileKind::File,
                 size_bytes: bytes.len() as u64,
                 revision,
+                etag: None,
                 updated_at_ms,
                 sha256: Some(sha),
                 tags: BTreeMap::new(),
@@ -436,7 +438,7 @@ impl FsStore for TiDbFsStore {
             CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
         ));
-        if let Some(expected_rev) = opts.condition.to_wire_expected_revision() {
+        if let Some(expected_rev) = opts.condition.to_wire_expected_revision()? {
             let hv = HeaderValue::from_str(&expected_rev.to_string()).map_err(|err| {
                 CloudFsError::InvalidArgument {
                     reason: format!("invalid revision header: {err}"),
@@ -492,6 +494,7 @@ impl FsStore for TiDbFsStore {
             path: path.clone(),
             size_bytes,
             revision: body_rev.or(header_rev),
+            etag: None,
             updated_at_ms: None,
             // TiDB FS PUT responses do not echo a server-verified digest; leave `None` so
             // callers requiring checksum verification read back from the target store.

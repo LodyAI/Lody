@@ -10,6 +10,9 @@ Root `AGENTS.md` and [CloudFS Foundation Spec](../../specs/cloudfs-foundation.md
 - Keep `cloudfs-core` and `cloudfs-local` free of network and host-mount
   dependencies, and keep `cloudfs-tidbfs-mount` free of `cloudfs-local`, so
   default local builds link only local code and perform zero cloud requests.
+- Keep OpenDAL services opt-in in `cloudfs-opendal`. Callers supply the operator.
+  Rebase paths under its volume prefix, keep transport errors private, and never
+  substitute numeric revisions or unconditional writes for ETag preconditions.
 - Keep `cloudfs-tidbfs` free of host OS mount and subprocess dependencies so
   Desktop (`lody-app-server`) and Mobile (`lody-mobile-uniffi`) can embed the
   data plane directly.

@@ -1,0 +1,40 @@
+[package]
+name = "cloudfs-opendal"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.95"
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+services-memory = ["opendal/services-memory"]
+services-fs = ["opendal/services-fs"]
+services-s3 = ["opendal/services-s3", "signed-http"]
+services-gcs = ["opendal/services-gcs", "signed-http"]
+services-azblob = ["opendal/services-azblob", "signed-http"]
+services-oss = ["opendal/services-oss", "signed-http"]
+services-webdav = ["opendal/services-webdav", "http"]
+services-http = ["opendal/services-http", "http"]
+signed-http = ["http", "opendal/reqsign-rustcrypto"]
+http = ["opendal/http-transport-reqwest-rustls"]
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+cloudfs-core.workspace = true
+futures-util.workspace = true
+opendal = { version = "0.60", default-features = false, features = ["auto-simulate"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+cloudfs-local.workspace = true
+http.workspace = true
+opendal = { version = "0.60", default-features = false, features = ["services-memory", "services-fs"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }
