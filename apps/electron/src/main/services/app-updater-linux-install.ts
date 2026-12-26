@@ -1,4 +1,6 @@
 import type { ChildProcess } from 'node:child_process'
+import { accessSync, constants, statSync } from 'node:fs'
+import { posix } from 'node:path'
 
 /**
  * Privileged install of a downloaded `.deb`, run by this process instead of
@@ -27,6 +29,24 @@ const PKEXEC_NOT_AUTHORIZED = 126
 /** pkexec: the program could not be executed. */
 const PKEXEC_NOT_EXECUTABLE = 127
 const MAX_STDERR_CHARS = 2000
+
+/** A relocated copy keeps its old resources even after dpkg updates the system installation. */
+export function resolveLinuxDebRelaunchPath(
+  productName: string,
+  execPath: string
+): string | undefined {
+  // electron-builder installs each desktop channel under its own product name.
+  const installed = posix.join('/opt', productName, posix.basename(execPath))
+  if (installed === execPath) return undefined
+
+  try {
+    accessSync(installed, constants.X_OK)
+    return statSync(installed).isFile() ? installed : undefined
+  } catch {
+    // Preserve Electron's default relaunch for nonstandard package layouts.
+    return undefined
+  }
+}
 
 /**
  * The privileged command for a downloaded update, or `null` when this update
