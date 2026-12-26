@@ -434,9 +434,10 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
 
     hostPort = await getFreePort();
     env = {};
+    const preservedLodyEnv = new Set(['LODY_ACP_DIST_DIR', 'LODY_CLI_DIST_DIR']);
     for (const [k, v] of Object.entries(process.env)) {
       if (v === undefined) continue;
-      if (k.startsWith('LODY_') || k.startsWith('VITE_')) continue;
+      if ((k.startsWith('LODY_') && !preservedLodyEnv.has(k)) || k.startsWith('VITE_')) continue;
       env[k] = v;
     }
     env.HOME = homeDir;

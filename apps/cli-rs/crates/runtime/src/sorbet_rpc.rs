@@ -1,13 +1,17 @@
 //! `sorbet/*` requests from this machine's owner outside the encrypted gateway, and the
-//! follow-up work after a Sorbet sign-in. Failures carry the TS daemon's fixed messages, so
-//! store paths, URLs and keys never reach a client.
+//! follow-up work after a Sorbet sign-in. Missing bundled-adapter errors are preserved
+//! verbatim (they carry only the static adapter filename, no store paths, URLs, or keys);
+//! all other failures carry the TS daemon's fixed messages.
 
 use crate::DaemonRuntime;
 use crate::sorbet_bridge::{
     execute_sorbet_control_command, unseal_sorbet_rpc_secrets, validate_sorbet_config_in_flock,
 };
 use lody_agent::{SorbetControlCommand, SorbetControlResult};
-use lody_ports::{PortError, PortErrorKind, PortResult, VerifiedPrincipal, WorkspaceId};
+use lody_ports::{
+    AcpFailure, MissingRuntime, PortError, PortErrorKind, PortResult, VerifiedPrincipal,
+    WorkspaceId,
+};
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::Value;
 
@@ -21,6 +25,27 @@ fn failure_message(method: &str) -> &'static str {
     } else {
         "Sorbet provider operation failed"
     }
+}
+
+fn map_control_error(method: &str, err: PortError) -> PortError {
+    if let Some(AcpFailure::RuntimeMissing(MissingRuntime::BundledAdapter { file })) =
+        err.acp_failure()
+    {
+        lody_telemetry::tracing::warn!(
+            method,
+            kind = ?err.kind,
+            adapter = %file,
+            "sorbet request failed: bundled adapter missing"
+        );
+        return err;
+    }
+    lody_telemetry::tracing::warn!(
+        method,
+        kind = ?err.kind,
+        code = err.code.as_str(),
+        "sorbet request failed"
+    );
+    PortError::new(err.kind, failure_message(method))
 }
 
 pub(crate) fn control_sorbet(
@@ -64,10 +89,7 @@ pub(crate) fn control_sorbet(
                 secrets,
             ),
         )
-        .map_err(|err| {
-            lody_telemetry::tracing::warn!(method, kind = ?err.kind, "sorbet request failed");
-            PortError::new(err.kind, failure_message(method))
-        })
+        .map_err(|err| map_control_error(method, err))
 }
 
 /// Loads the models of a custom Provider that just got its key, before the caller probes
@@ -107,4 +129,46 @@ pub(crate) fn after_sorbet_sign_in(
             Ok(())
         })
         .log_warn_if_err("sorbet_rpc.after_sign_in");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_control_error_preserves_missing_bundled_adapter_and_scrubs_other_errors() {
+        let missing = AcpFailure::RuntimeMissing(MissingRuntime::BundledAdapter {
+            file: "sorbet-control.js".to_string(),
+        });
+        let original = PortError::from(missing.clone());
+        let mapped = map_control_error("sorbet/credentials-list", original.clone());
+        assert_eq!(mapped, original);
+        assert_eq!(mapped.kind, PortErrorKind::Unavailable);
+        assert!(mapped.message.contains("sorbet-control.js"));
+        assert_eq!(mapped.acp_failure(), Some(&missing));
+
+        let cases = [
+            (
+                "sorbet/host-settings-get",
+                "Sorbet host settings operation failed",
+            ),
+            ("sorbet/plugins-scan", "Sorbet plugins operation failed"),
+            (
+                "sorbet/credentials-list",
+                "Sorbet credentials operation failed",
+            ),
+            ("sorbet/providers-list", "Sorbet provider operation failed"),
+        ];
+        for (method, expected_message) in cases {
+            let err = PortError::new(
+                PortErrorKind::Unavailable,
+                "secret sk-123 at /private/store/sorbet.json",
+            );
+            let mapped = map_control_error(method, err);
+            assert_eq!(mapped.kind, PortErrorKind::Unavailable);
+            assert_eq!(mapped.message, expected_message);
+            assert!(!mapped.message.contains("sk-123"));
+            assert!(!mapped.message.contains("/private/store"));
+        }
+    }
 }
