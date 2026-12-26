@@ -14,7 +14,10 @@ use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-fn open_runtime_with_hub(dir: &std::path::Path, mid: &str) -> (DaemonRuntime, Arc<LoroEngineHub>) {
+pub(super) fn open_runtime_with_hub(
+    dir: &std::path::Path,
+    mid: &str,
+) -> (DaemonRuntime, Arc<LoroEngineHub>) {
     let machine_id = MachineId(mid.to_string());
     let hub = LoroEngineHub::open_dir(dir, machine_id.clone()).expect("open hub");
     let deps = DaemonDependencies {
