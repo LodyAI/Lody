@@ -7529,3 +7529,6 @@ mod reverse_rpc_dispatch;
 
 #[path = "app_server_e2e/session_call_tool.rs"]
 mod session_call_tool;
+
+#[path = "app_server_e2e/ui_client_authorization.rs"]
+mod ui_client_authorization;

@@ -321,7 +321,7 @@ fn json_reply(data: Value) -> PortResult<ClientReply> {
     })
 }
 
-fn require_str<'a>(payload: &'a Value, key: &str) -> PortResult<&'a str> {
+pub(crate) fn require_str<'a>(payload: &'a Value, key: &str) -> PortResult<&'a str> {
     payload
         .get(key)
         .and_then(Value::as_str)
@@ -335,7 +335,7 @@ fn require_str<'a>(payload: &'a Value, key: &str) -> PortResult<&'a str> {
         })
 }
 
-fn optional_str<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn optional_str<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
     payload
         .get(key)
         .and_then(Value::as_str)
@@ -343,7 +343,7 @@ fn optional_str<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn require_workspace_id(
+pub(crate) fn require_workspace_id(
     runtime: &LodyClientRuntime,
     workspace_id: Option<WorkspaceId>,
 ) -> PortResult<WorkspaceId> {
@@ -357,7 +357,10 @@ fn require_workspace_id(
         })
 }
 
-fn require_session_id(session_id: Option<SessionId>, payload: &Value) -> PortResult<SessionId> {
+pub(crate) fn require_session_id(
+    session_id: Option<SessionId>,
+    payload: &Value,
+) -> PortResult<SessionId> {
     if let Some(sid) = session_id {
         if sid.0.trim().is_empty() {
             return Err(PortError::new(

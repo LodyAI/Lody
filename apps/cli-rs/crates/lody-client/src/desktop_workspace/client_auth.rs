@@ -1,0 +1,612 @@
+//! Fail-closed `UiClient` `client/execute` authorization and reply filtering.
+//!
+//! Reuses [`DesktopWindow`] access checks so `client/execute` enforces the same workspace,
+//! machine, project, read-grant, and private-session boundaries as `desktopWorkspace.*`.
+
+use super::access::{CLIENT_EXECUTE_ACCESS, SessionAccess, denied_error};
+use super::visibility::{
+    LEGACY_SESSION_COMMENT_DOC_PREFIX, is_native_session_doc_id, target_session_doc_id,
+};
+use super::{DESKTOP_WORKSPACE_NAMESPACE, DesktopWindow};
+use crate::commands::{optional_str, require_session_id, require_str, require_workspace_id};
+use crate::port::{ClientCommand, ClientReply};
+use crate::rooms::{
+    PREVIEW_COMMENT_DOC_PREFIX, SESSION_DOC_PREFIX, preview_comment_doc_id, session_doc_id,
+};
+use crate::runtime::{RuntimeRpcAccessClass, RuntimeRpcMethod, payload_workspace_id};
+use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
+use serde_json::Value;
+
+/// Post-execution filter applied to cross-session `ClientReply` payloads for `UiClient`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientReplyFilter {
+    None,
+    FilterSessions { workspace_id: WorkspaceId },
+    FilterSearch { workspace_id: WorkspaceId },
+}
+
+fn forbidden_action(domain: &str, action: &str) -> PortError {
+    PortError::new(
+        PortErrorKind::Forbidden,
+        format!("unsupported {domain} action '{action}'"),
+    )
+}
+
+impl DesktopWindow {
+    /// Authorizes one `UiClient` [`ClientCommand`] before execution, returning any
+    /// post-execution reply filter needed for list or search responses.
+    pub async fn authorize_client_command(
+        &self,
+        command: &ClientCommand,
+    ) -> PortResult<ClientReplyFilter> {
+        match command {
+            ClientCommand::Auth { .. }
+            | ClientCommand::E2ee { .. }
+            | ClientCommand::Machine { .. } => Ok(ClientReplyFilter::None),
+            ClientCommand::Workspace {
+                action,
+                workspace_id,
+                payload,
+            } => {
+                self.authorize_workspace_action(action, workspace_id.clone(), payload)
+                    .await
+            }
+            ClientCommand::Session {
+                action,
+                workspace_id,
+                session_id,
+                payload,
+                ..
+            } => {
+                self.authorize_session_action(action, workspace_id, session_id.clone(), payload)
+                    .await
+            }
+            ClientCommand::History {
+                action,
+                workspace_id,
+                session_id,
+                ..
+            } => {
+                if session_id.0.trim().is_empty() {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "session_id must not be empty",
+                    ));
+                }
+                let doc_id = session_doc_id(session_id);
+                let access = match action.as_str() {
+                    "read" | "read_turns" | "list" | "read_turn" | "search" => SessionAccess::Read,
+                    "append_turn" | "create_turn" | "seal_turn" => SessionAccess::Write,
+                    other => return Err(forbidden_action("history", other)),
+                };
+                self.authorize_client_session_doc(workspace_id, &doc_id, access)
+                    .await?;
+                Ok(ClientReplyFilter::None)
+            }
+            ClientCommand::Project {
+                action,
+                workspace_id,
+                ..
+            } => {
+                match action.as_str() {
+                    "list" | "get" | "list_local" => {
+                        self.authorize_client_workspace_read(workspace_id).await?;
+                    }
+                    "upsert" | "delete" | "upsert_local" | "delete_local" => {
+                        self.authorize_client_workspace_write(workspace_id).await?;
+                    }
+                    other => return Err(forbidden_action("project", other)),
+                }
+                Ok(ClientReplyFilter::None)
+            }
+            ClientCommand::Schedule {
+                action,
+                workspace_id,
+                ..
+            } => {
+                match action.as_str() {
+                    "list" | "get" => {
+                        self.authorize_client_workspace_read(workspace_id).await?;
+                    }
+                    "upsert" | "pause" | "resume" | "propose" | "propose_edit" | "delete" => {
+                        self.authorize_client_workspace_write(workspace_id).await?;
+                    }
+                    other => return Err(forbidden_action("schedule", other)),
+                }
+                Ok(ClientReplyFilter::None)
+            }
+            ClientCommand::Automation {
+                action,
+                workspace_id,
+                ..
+            } => {
+                match action.as_str() {
+                    "list" | "get" | "list_receipts" => {
+                        self.authorize_client_workspace_read(workspace_id).await?;
+                    }
+                    "register" | "upsert" | "delete" | "record_receipt" => {
+                        self.authorize_client_workspace_write(workspace_id).await?;
+                    }
+                    other => return Err(forbidden_action("automation", other)),
+                }
+                Ok(ClientReplyFilter::None)
+            }
+            ClientCommand::Extended {
+                namespace,
+                action,
+                payload,
+                ..
+            } => {
+                self.authorize_extended_action(namespace, action, payload)
+                    .await
+            }
+        }
+    }
+
+    /// Applies cross-session visibility filtering to a `ClientReply` when required.
+    pub async fn filter_client_reply(
+        &self,
+        filter: ClientReplyFilter,
+        reply: ClientReply,
+    ) -> PortResult<ClientReply> {
+        match (filter, reply) {
+            (ClientReplyFilter::None, reply) => Ok(reply),
+            (
+                ClientReplyFilter::FilterSessions { workspace_id },
+                ClientReply::Json {
+                    schema_version,
+                    mut data,
+                },
+            ) => {
+                let readable = self
+                    .readable_session_ids_with_options(&workspace_id, CLIENT_EXECUTE_ACCESS)
+                    .await?;
+                match data.get_mut("sessions") {
+                    Some(Value::Array(arr)) => {
+                        arr.retain(|item| {
+                            item.get("id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| readable.contains(id))
+                        });
+                    }
+                    Some(_) => {
+                        data["sessions"] = Value::Array(Vec::new());
+                    }
+                    None => {}
+                }
+                Ok(ClientReply::Json {
+                    schema_version,
+                    data,
+                })
+            }
+            (
+                ClientReplyFilter::FilterSearch { workspace_id },
+                ClientReply::Json {
+                    schema_version,
+                    mut data,
+                },
+            ) => {
+                let readable = self
+                    .readable_session_ids_with_options(&workspace_id, CLIENT_EXECUTE_ACCESS)
+                    .await?;
+                match data.get_mut("sessionMatches") {
+                    Some(Value::Array(arr)) => {
+                        arr.retain(|item| item.as_str().is_some_and(|id| readable.contains(id)));
+                    }
+                    Some(_) => {
+                        data["sessionMatches"] = Value::Array(Vec::new());
+                    }
+                    None => {}
+                }
+                let roost_prefix = format!("{}:sh:", workspace_id.0);
+                match data.get_mut("groups") {
+                    Some(Value::Array(arr)) => {
+                        arr.retain(|group| {
+                            let Some(room_id) = group
+                                .get("room")
+                                .and_then(|room| room.get("id"))
+                                .and_then(Value::as_str)
+                            else {
+                                return false;
+                            };
+                            if room_id.starts_with(SESSION_DOC_PREFIX)
+                                && !room_id.starts_with(LEGACY_SESSION_COMMENT_DOC_PREFIX)
+                            {
+                                readable.contains(&room_id[SESSION_DOC_PREFIX.len()..])
+                            } else if let Some(sid) =
+                                room_id.strip_prefix(PREVIEW_COMMENT_DOC_PREFIX)
+                            {
+                                readable.contains(sid)
+                            } else if let Some(sid) = room_id.strip_prefix(&roost_prefix) {
+                                readable.contains(sid)
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    Some(_) => {
+                        data["groups"] = Value::Array(Vec::new());
+                    }
+                    None => {}
+                }
+                Ok(ClientReply::Json {
+                    schema_version,
+                    data,
+                })
+            }
+            (_, other) => Ok(other),
+        }
+    }
+
+    async fn authorize_workspace_action(
+        &self,
+        action: &str,
+        workspace_id: Option<WorkspaceId>,
+        _payload: &Value,
+    ) -> PortResult<ClientReplyFilter> {
+        match action {
+            "pin_security_mode" | "attach" | "detach" | "set_active" | "status" | "get"
+            | "sync" | "entitlement" => Ok(ClientReplyFilter::None),
+            "list_sessions" | "list_catalog" | "snapshot" => {
+                let ws = require_workspace_id(self.runtime(), workspace_id)?;
+                self.authorize_client_workspace_read(&ws).await?;
+                Ok(ClientReplyFilter::FilterSessions { workspace_id: ws })
+            }
+            "set_pin_section" | "delete_pin_section" | "upsert_agent_role"
+            | "delete_agent_role" | "upsert_mcp_server" | "delete_mcp_server" => {
+                let ws = require_workspace_id(self.runtime(), workspace_id)?;
+                self.authorize_client_workspace_write(&ws).await?;
+                Ok(ClientReplyFilter::None)
+            }
+            other => Err(forbidden_action("workspace", other)),
+        }
+    }
+
+    async fn authorize_session_action(
+        &self,
+        action: &str,
+        workspace_id: &WorkspaceId,
+        session_id: Option<SessionId>,
+        payload: &Value,
+    ) -> PortResult<ClientReplyFilter> {
+        match action {
+            "list" => {
+                self.authorize_client_workspace_read(workspace_id).await?;
+                Ok(ClientReplyFilter::FilterSessions {
+                    workspace_id: workspace_id.clone(),
+                })
+            }
+            "create" => {
+                let sid = require_session_id(session_id, payload)?;
+                self.authorize_client_session_create(workspace_id, Some(&sid), payload)
+                    .await?;
+                Ok(ClientReplyFilter::None)
+            }
+            "get" | "read_meta" | "read_presence" | "subscribe" | "watch" => {
+                let sid = require_session_id(session_id, payload)?;
+                self.authorize_client_session_doc(
+                    workspace_id,
+                    &session_doc_id(&sid),
+                    SessionAccess::Read,
+                )
+                .await?;
+                Ok(ClientReplyFilter::None)
+            }
+            "send_message"
+            | "enqueue_message"
+            | "queue"
+            | "promote_queued_message"
+            | "set_queue_paused"
+            | "pause_queue"
+            | "resume_queue"
+            | "steer"
+            | "cancel"
+            | "stop"
+            | "resolve_permission"
+            | "rename"
+            | "archive"
+            | "set_presence"
+            | "publish_share"
+            | "associate_pr" => {
+                let sid = require_session_id(session_id, payload)?;
+                self.authorize_client_session_doc(
+                    workspace_id,
+                    &session_doc_id(&sid),
+                    SessionAccess::Write,
+                )
+                .await?;
+                Ok(ClientReplyFilter::None)
+            }
+            "revoke_share" => {
+                self.authorize_client_workspace_write(workspace_id).await?;
+                Ok(ClientReplyFilter::None)
+            }
+            "delete" => {
+                let sid = require_session_id(session_id, payload)?;
+                self.authorize_client_workspace_write(workspace_id).await?;
+                self.authorize_private_session_if_private(
+                    workspace_id,
+                    &sid.0,
+                    SessionAccess::Write,
+                )
+                .await?;
+                Ok(ClientReplyFilter::None)
+            }
+            other => Err(forbidden_action("session", other)),
+        }
+    }
+
+    async fn authorize_extended_action(
+        &self,
+        namespace: &str,
+        action: &str,
+        payload: &Value,
+    ) -> PortResult<ClientReplyFilter> {
+        match namespace {
+            "catalog" => {
+                let mapped = match action {
+                    "snapshot" | "sessions" => "list_catalog",
+                    other => other,
+                };
+                self.authorize_workspace_action(mapped, payload_workspace_id(payload), payload)
+                    .await
+            }
+            "message" => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                let sid = optional_str(payload, "sessionId").map(|s| SessionId(s.to_string()));
+                let mapped = match action {
+                    "send" => "send_message",
+                    other => other,
+                };
+                self.authorize_session_action(mapped, &ws, sid, payload)
+                    .await
+            }
+            "preview" => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                match action {
+                    "comments_list" => {
+                        let target = require_str(payload, "targetId")?;
+                        self.authorize_client_session_doc(
+                            &ws,
+                            &preview_comment_doc_id(target),
+                            SessionAccess::Read,
+                        )
+                        .await?;
+                    }
+                    "comments_add" => {
+                        let target = require_str(payload, "targetId")?;
+                        self.authorize_client_session_doc(
+                            &ws,
+                            &preview_comment_doc_id(target),
+                            SessionAccess::Write,
+                        )
+                        .await?;
+                    }
+                    "issue_ice_servers" => {
+                        self.authorize_client_workspace_read(&ws).await?;
+                    }
+                    other => return Err(forbidden_action("preview", other)),
+                }
+                Ok(ClientReplyFilter::None)
+            }
+            "search" => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                match action {
+                    "query" => {
+                        self.authorize_client_workspace_read(&ws).await?;
+                        return Ok(ClientReplyFilter::FilterSearch { workspace_id: ws });
+                    }
+                    "status" => {
+                        self.authorize_client_workspace_read(&ws).await?;
+                    }
+                    "define_index" | "drop_index" => {
+                        self.authorize_client_workspace_write(&ws).await?;
+                    }
+                    other => return Err(forbidden_action("search", other)),
+                }
+                Ok(ClientReplyFilter::None)
+            }
+            "settings" => {
+                let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+                match action {
+                    "get" | "register_push_device" => {
+                        self.authorize_client_workspace_read(&ws).await?;
+                    }
+                    "set" | "delete" => {
+                        self.authorize_client_workspace_write(&ws).await?;
+                    }
+                    other => return Err(forbidden_action("settings", other)),
+                }
+                Ok(ClientReplyFilter::None)
+            }
+            "runtime" => self.authorize_runtime_action(action, payload).await,
+            "today" | "client" | "mobile" | DESKTOP_WORKSPACE_NAMESPACE => {
+                Ok(ClientReplyFilter::None)
+            }
+            other => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!("unsupported extended namespace '{other}' action '{action}'"),
+            )),
+        }
+    }
+
+    async fn authorize_runtime_action(
+        &self,
+        action: &str,
+        payload: &Value,
+    ) -> PortResult<ClientReplyFilter> {
+        let Some(method) = RuntimeRpcMethod::parse(action.trim()) else {
+            return Err(forbidden_action("runtime", action));
+        };
+        let access_class = method.access_class(payload);
+        if access_class == RuntimeRpcAccessClass::E2eeControl
+            || matches!(
+                method,
+                RuntimeRpcMethod::Hello
+                    | RuntimeRpcMethod::Ping
+                    | RuntimeRpcMethod::Capabilities
+                    | RuntimeRpcMethod::SnoozePresets
+                    | RuntimeRpcMethod::CloseSession
+                    | RuntimeRpcMethod::ReleaseReserve
+                    | RuntimeRpcMethod::ForgetPendingInput
+            )
+        {
+            return Ok(ClientReplyFilter::None);
+        }
+
+        let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+        let access = if access_class == RuntimeRpcAccessClass::ReadOnly {
+            SessionAccess::Read
+        } else {
+            SessionAccess::Write
+        };
+
+        match method {
+            RuntimeRpcMethod::CreateSession => {
+                let sid = optional_str(payload, "sessionId").map(|s| SessionId(s.to_string()));
+                self.authorize_client_session_create(&ws, sid.as_ref(), payload)
+                    .await?;
+            }
+            RuntimeRpcMethod::CreateTab => {
+                let parent = SessionId(require_str(payload, "parentSessionId")?.to_string());
+                self.authorize_client_session_doc(
+                    &ws,
+                    &session_doc_id(&parent),
+                    SessionAccess::Write,
+                )
+                .await?;
+                if let Some(sid) = optional_str(payload, "sessionId") {
+                    self.authorize_private_session_if_private(&ws, sid, SessionAccess::Write)
+                        .await?;
+                }
+            }
+            RuntimeRpcMethod::DeleteSession => {
+                self.authorize_client_workspace_write(&ws).await?;
+                if let Some(sid) = optional_str(payload, "sessionId") {
+                    self.authorize_private_session_if_private(&ws, sid, SessionAccess::Write)
+                        .await?;
+                }
+                if let Some(arr) = payload.get("sessionIds").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(sid) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            self.authorize_private_session_if_private(
+                                &ws,
+                                sid,
+                                SessionAccess::Write,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+            }
+            RuntimeRpcMethod::RestoreSessions => {
+                self.authorize_client_workspace_read(&ws).await?;
+                if let Some(arr) = payload.get("sessionIds").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(sid) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            self.authorize_client_session_doc(
+                                &ws,
+                                &session_doc_id(&SessionId(sid.to_string())),
+                                SessionAccess::Read,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+            }
+            RuntimeRpcMethod::OpenSession
+            | RuntimeRpcMethod::EnsureSession
+            | RuntimeRpcMethod::LoadOlderSession
+            | RuntimeRpcMethod::ItemDetail
+            | RuntimeRpcMethod::SessionLiveStatus
+            | RuntimeRpcMethod::CheckTurnQuota
+            | RuntimeRpcMethod::ParentConversationCandidates
+            | RuntimeRpcMethod::ConversationMarkdown
+            | RuntimeRpcMethod::ConversationShareMessages
+            | RuntimeRpcMethod::SessionWorkspacePath
+            | RuntimeRpcMethod::InspectProposal
+            | RuntimeRpcMethod::ListDir
+            | RuntimeRpcMethod::ReadFile
+            | RuntimeRpcMethod::ReadFileChunk
+            | RuntimeRpcMethod::FileDiff
+            | RuntimeRpcMethod::WorkspaceChanges
+            | RuntimeRpcMethod::TurnDiff => {
+                let sid = SessionId(require_str(payload, "sessionId")?.to_string());
+                self.authorize_client_session_doc(&ws, &session_doc_id(&sid), SessionAccess::Read)
+                    .await?;
+            }
+            RuntimeRpcMethod::RenameSession
+            | RuntimeRpcMethod::ArchiveSession
+            | RuntimeRpcMethod::PinSession
+            | RuntimeRpcMethod::MarkSessionRead
+            | RuntimeRpcMethod::MarkSessionUnread
+            | RuntimeRpcMethod::SendTurn
+            | RuntimeRpcMethod::ManageMessageQueue
+            | RuntimeRpcMethod::RetryPendingInput
+            | RuntimeRpcMethod::ControlTurn
+            | RuntimeRpcMethod::RespondPermission
+            | RuntimeRpcMethod::SetCollaborationStopped
+            | RuntimeRpcMethod::SetSessionOwner
+            | RuntimeRpcMethod::SetTabClosed
+            | RuntimeRpcMethod::UnlinkPullRequest
+            | RuntimeRpcMethod::DecideProposal => {
+                let sid = SessionId(require_str(payload, "sessionId")?.to_string());
+                self.authorize_client_session_doc(&ws, &session_doc_id(&sid), SessionAccess::Write)
+                    .await?;
+            }
+            RuntimeRpcMethod::SetParentConversation => {
+                let sid = SessionId(require_str(payload, "sessionId")?.to_string());
+                self.authorize_client_session_doc(&ws, &session_doc_id(&sid), SessionAccess::Write)
+                    .await?;
+                if let Some(parent) = optional_str(payload, "parentSessionId") {
+                    self.authorize_client_session_doc(
+                        &ws,
+                        &session_doc_id(&SessionId(parent.to_string())),
+                        SessionAccess::Read,
+                    )
+                    .await?;
+                }
+            }
+            RuntimeRpcMethod::ForkSession => {
+                let sid = SessionId(require_str(payload, "sourceSessionId")?.to_string());
+                self.authorize_client_session_doc(&ws, &session_doc_id(&sid), access)
+                    .await?;
+            }
+            RuntimeRpcMethod::EditSession
+            | RuntimeRpcMethod::SessionPreview
+            | RuntimeRpcMethod::SessionSharing
+            | RuntimeRpcMethod::SessionAutomation
+            | RuntimeRpcMethod::GenerateSessionTitle => {
+                let sid = SessionId(require_str(payload, "sessionId")?.to_string());
+                self.authorize_client_session_doc(&ws, &session_doc_id(&sid), access)
+                    .await?;
+            }
+            _ => match access_class {
+                RuntimeRpcAccessClass::WorkspaceWrite => {
+                    self.authorize_client_workspace_write(&ws).await?;
+                }
+                RuntimeRpcAccessClass::ReadOnly => {
+                    self.authorize_client_workspace_read(&ws).await?;
+                }
+                RuntimeRpcAccessClass::E2eeControl => {}
+            },
+        }
+        Ok(ClientReplyFilter::None)
+    }
+
+    async fn authorize_client_session_doc(
+        &self,
+        workspace_id: &WorkspaceId,
+        doc_id: &str,
+        access: SessionAccess,
+    ) -> PortResult<()> {
+        let Some(target) = target_session_doc_id(doc_id) else {
+            return Err(denied_error(access));
+        };
+        if !is_native_session_doc_id(&target) {
+            return Err(denied_error(access));
+        }
+        self.authorize_session_with_options(workspace_id, doc_id, access, CLIENT_EXECUTE_ACCESS)
+            .await
+    }
+}
