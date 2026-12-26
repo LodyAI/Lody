@@ -1136,3 +1136,618 @@ fn display_projection_publishes_account_kind_and_uses_managed_runtime_without_se
     assert!(p6.get("customAcp").is_none());
     assert_eq!(p6["env"], json!({}));
 }
+
+#[test]
+fn encrypted_save_before_mf_bootstrap_publishes_display_row_without_pruning_remote_and_converges_after_bootstrap()
+ {
+    use lody_ports::{DataPlanePushSink, DataPlaneRoom};
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingPushSink(Mutex<Vec<(String, DataPlaneRoom)>>);
+    impl DataPlanePushSink for RecordingPushSink {
+        fn notify_room_updated(&self, ws: &str, room: DataPlaneRoom) {
+            self.0.lock().unwrap().push((ws.to_string(), room));
+        }
+        fn push_session_presence(&self, _ws: &str, _sid: &str, _status: Option<Value>) {}
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("ws-e2ee-prebootstrap-publish".into());
+    let mid = MachineId("agent-host".into());
+    let meta_room = RoomKey::meta();
+    let mf_room_id = format!("{}:mf:{}", ws.0, mid.0);
+    let mf_room = RoomKey::flock(mf_room_id.clone());
+    let dp_mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: mf_room_id.clone(),
+    };
+    let store_path = temp.path().join("agent-configs").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(json!([ws.0, mid.0]).to_string().as_bytes()))
+    ));
+    let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+
+    // Unlock encrypted workspace WITHOUT marking Machine Flock bootstrapped.
+    let genesis = [0x5a; 32];
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["workspace", "securityMode"],
+        &json!({ "mode": "encrypted", "genesis_hash": hex::encode(genesis) }),
+    )
+    .unwrap();
+    hub.configure_workspace_e2ee(&ws, genesis, [0x6b; 32], &[])
+        .unwrap();
+
+    // Seed pre-existing shared rows that have not been migrated yet.
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["agentConfig", "cfg-remote-plain"],
+        &json!({
+            "id": "cfg-remote-plain",
+            "machineId": mid.0,
+            "name": "Remote Plain Claude",
+            "cliType": "builtin",
+            "agentType": "claude",
+            "env": {},
+        }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["agentConfig", "cfg-remote-custom"],
+        &json!({
+            "id": "cfg-remote-custom",
+            "machineId": mid.0,
+            "name": "Remote Custom",
+            "cliType": "custom",
+            "agentType": "custom-remote",
+            "customAcp": { "command": "/bin/remote-acp", "args": [] },
+            "env": { "REMOTE_SECRET": "remote-secret-val" },
+        }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["providerSetup", "cfg-remote-setup"],
+        &json!({
+            "v": 1,
+            "id": "cfg-remote-setup",
+            "machineId": mid.0,
+            "status": "queued",
+            "attempt": 1,
+            "config": {
+                "id": "cfg-remote-setup",
+                "machineId": mid.0,
+                "name": "Remote Setup",
+                "cliType": "builtin",
+                "agentType": "codex",
+                "env": { "OPENAI_API_KEY": "setup-secret-val" },
+            },
+        }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["builtinAgentOptOut", "grok"],
+        &json!({ "v": 1, "removedAt": 1234 }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["agentConfig", "cfg-foreign"],
+        &json!({
+            "id": "cfg-foreign",
+            "machineId": "other-machine",
+            "name": "Foreign Machine Row",
+            "cliType": "custom",
+            "agentType": "custom-foreign",
+            "customAcp": { "command": "/bin/foreign" },
+            "env": {},
+        }),
+    )
+    .unwrap();
+
+    // Pre-bootstrap `list` returns ok:true with empty configs and leaves all remote rows untouched.
+    let pre_list = hub
+        .control_machine_agents(&ws, json!({ "action": "list" }))
+        .unwrap();
+    assert_eq!(pre_list["ok"], json!(true));
+    assert_eq!(pre_list["configs"], json!([]));
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-remote-plain"])
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-remote-custom"])
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["providerSetup", "cfg-remote-setup"])
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["builtinAgentOptOut", "grok"])
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-foreign"])
+            .unwrap()
+            .is_some()
+    );
+
+    // Pre-bootstrap owner mutations via control_machine_agents_with_capabilities.
+    let save_custom = hub
+        .control_machine_agents_with_capabilities(
+            &ws,
+            json!({
+                "action": "save",
+                "operationId": "00000000-0000-4000-8000-000000000901",
+                "expectedRevision": Value::Null,
+                "config": {
+                    "id": "cfg-owner-custom",
+                    "machineId": mid.0,
+                    "name": "Owner Custom",
+                    "cliType": "custom",
+                    "agentType": "scripted-acp",
+                    "customAcp": { "command": "/bin/owner-acp", "args": ["--flag"] },
+                    "env": { "OWNER_SECRET": "owner-secret-val" },
+                },
+            }),
+            &["machineAgentConfig"],
+        )
+        .unwrap();
+    assert_eq!(save_custom["ok"], json!(true));
+    assert_eq!(save_custom["revision"], json!(1));
+
+    let save_override = hub
+        .control_machine_agents_with_capabilities(
+            &ws,
+            json!({
+                "action": "save",
+                "operationId": "00000000-0000-4000-8000-000000000902",
+                "expectedRevision": Value::Null,
+                "config": {
+                    "id": "cfg-owner-override",
+                    "machineId": mid.0,
+                    "name": "Owner Override",
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "env": {},
+                },
+            }),
+            &["machineAgentConfig"],
+        )
+        .unwrap();
+    assert_eq!(save_override["ok"], json!(true));
+
+    let save_deleted = hub
+        .control_machine_agents_with_capabilities(
+            &ws,
+            json!({
+                "action": "save",
+                "operationId": "00000000-0000-4000-8000-000000000903",
+                "expectedRevision": Value::Null,
+                "config": {
+                    "id": "cfg-owner-deleted",
+                    "machineId": mid.0,
+                    "name": "Owner Deleted",
+                    "cliType": "builtin",
+                    "agentType": "codex",
+                    "env": {},
+                },
+            }),
+            &["machineAgentConfig"],
+        )
+        .unwrap();
+    assert_eq!(save_deleted["ok"], json!(true));
+    let del_res = hub
+        .control_machine_agents_with_capabilities(
+            &ws,
+            json!({
+                "action": "delete",
+                "operationId": "00000000-0000-4000-8000-000000000904",
+                "id": "cfg-owner-deleted",
+                "expectedRevision": save_deleted["revision"],
+            }),
+            &["machineAgentConfig"],
+        )
+        .unwrap();
+    assert_eq!(del_res["ok"], json!(true));
+
+    // Immediately (still before bootstrap), owner display rows are published without secrets
+    // and deleted row is absent.
+    let proj_custom = hub
+        .flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-owner-custom"])
+        .unwrap()
+        .expect("pre-bootstrap save must publish display row immediately");
+    assert_eq!(proj_custom["name"], json!("Owner Custom"));
+    assert_eq!(proj_custom["env"], json!({}));
+    assert!(proj_custom.get("customAcp").is_none());
+    assert!(!proj_custom.to_string().contains("owner-secret-val"));
+    assert!(!proj_custom.to_string().contains("/bin/owner-acp"));
+
+    let proj_override = hub
+        .flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-owner-override"])
+        .unwrap()
+        .expect("pre-bootstrap override save must publish display row immediately");
+    assert_eq!(proj_override["name"], json!("Owner Override"));
+    assert_eq!(proj_override["env"], json!({}));
+
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-owner-deleted"])
+            .unwrap()
+            .is_none(),
+        "deleted owner row must be removed from Machine Flock"
+    );
+
+    // Owner config launches from private store; unmigrated shared rows never launch.
+    let launch_owner = hub
+        .read_agent_config(&ws, &mid.0, "cfg-owner-custom")
+        .unwrap()
+        .expect("owner config must be readable from private store");
+    assert_eq!(
+        launch_owner["customAcp"]["command"],
+        json!("/bin/owner-acp")
+    );
+    assert_eq!(
+        launch_owner["env"]["OWNER_SECRET"],
+        json!("owner-secret-val")
+    );
+    assert!(
+        hub.read_agent_config(&ws, &mid.0, "cfg-remote-plain")
+            .unwrap()
+            .is_none(),
+        "unmigrated shared plain row must not launch before bootstrap"
+    );
+    assert!(
+        hub.read_agent_config(&ws, &mid.0, "cfg-remote-custom")
+            .unwrap()
+            .is_none(),
+        "unmigrated shared custom row must not launch before bootstrap"
+    );
+
+    // All pre-existing remote rows MUST remain untouched (not pruned before migration).
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-remote-plain"])
+            .unwrap()
+            .is_some(),
+        "pre-bootstrap publish must not prune remote plain row"
+    );
+    let intact_remote_custom = hub
+        .flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-remote-custom"])
+        .unwrap()
+        .expect("pre-bootstrap publish must not prune remote custom row");
+    assert_eq!(
+        intact_remote_custom["customAcp"]["command"],
+        json!("/bin/remote-acp")
+    );
+    assert_eq!(
+        intact_remote_custom["env"]["REMOTE_SECRET"],
+        json!("remote-secret-val")
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["providerSetup", "cfg-remote-setup"])
+            .unwrap()
+            .is_some(),
+        "pre-bootstrap publish must not prune remote providerSetup row"
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["builtinAgentOptOut", "grok"])
+            .unwrap()
+            .is_some(),
+        "pre-bootstrap publish must not prune remote builtinAgentOptOut row"
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-foreign"])
+            .unwrap()
+            .is_some(),
+        "pre-bootstrap publish must not prune foreign machine row"
+    );
+
+    let persisted_pre: Value =
+        serde_json::from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+    assert_eq!(
+        persisted_pre["migrated"],
+        json!(false),
+        "store must stay migrated=false until Machine Flock bootstraps"
+    );
+
+    // Simulate remote sync delivering stale overwrite, resurrected delete, and stray invalid row.
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["agentConfig", "cfg-owner-override"],
+        &json!({
+            "id": "cfg-owner-override",
+            "machineId": mid.0,
+            "name": "Stale Remote Overwrite",
+            "cliType": "builtin",
+            "agentType": "claude",
+            "env": {},
+        }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["agentConfig", "cfg-owner-deleted"],
+        &json!({
+            "id": "cfg-owner-deleted",
+            "machineId": mid.0,
+            "name": "Resurrected Remote Row",
+            "cliType": "builtin",
+            "agentType": "codex",
+            "env": {},
+        }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["agentConfig", "cfg-stray-invalid"],
+        &json!({
+            "id": "cfg-stray-invalid",
+            "machineId": mid.0,
+            "name": "",
+            "cliType": "invalid",
+            "agentType": "",
+            "env": {},
+        }),
+    )
+    .unwrap();
+
+    let sink = Arc::new(RecordingPushSink(Mutex::new(Vec::new())));
+    DataPlaneSyncPort::set_push_sink(
+        hub.as_ref(),
+        Arc::clone(&sink) as Arc<dyn DataPlanePushSink>,
+    );
+
+    hub.mark_remote_room_bootstrapped(&ws, &dp_mf_room).unwrap();
+    hub.ensure_machine_agent_store_migrated(&ws).unwrap();
+
+    assert!(
+        sink.0
+            .lock()
+            .unwrap()
+            .contains(&(ws.0.clone(), dp_mf_room.clone())),
+        "post-bootstrap migration must notify push_sink when Machine Flock changed"
+    );
+
+    let persisted_post: Value =
+        serde_json::from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+    assert_eq!(persisted_post["migrated"], json!(true));
+
+    // Convergence assertions after bootstrap.
+    assert!(
+        hub.read_agent_config(&ws, &mid.0, "cfg-owner-custom")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-owner-custom"])
+            .unwrap()
+            .expect("owner custom projected")["name"],
+        json!("Owner Custom")
+    );
+    assert_eq!(
+        hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-owner-override"])
+            .unwrap()
+            .expect("owner override restored")["name"],
+        json!("Owner Override")
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-owner-deleted"])
+            .unwrap()
+            .is_none(),
+        "resurrected deleted row must be pruned after bootstrap"
+    );
+    assert!(
+        hub.read_agent_config(&ws, &mid.0, "cfg-owner-deleted")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        hub.read_agent_config(&ws, &mid.0, "cfg-remote-plain")
+            .unwrap()
+            .is_some(),
+        "remote plain builtin must be migrated into runnable configs"
+    );
+    assert!(
+        hub.read_agent_config(&ws, &mid.0, "cfg-remote-custom")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        hub.read_agent_config(&ws, &mid.0, "cfg-remote-setup")
+            .unwrap()
+            .is_none()
+    );
+
+    let post_list = hub
+        .control_machine_agents(&ws, json!({ "action": "list" }))
+        .unwrap();
+    let pending_ids: Vec<&str> = post_list["pendingReview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .collect();
+    assert!(pending_ids.contains(&"cfg-remote-custom"));
+    assert!(pending_ids.contains(&"cfg-remote-setup"));
+
+    let projected_remote_custom = hub
+        .flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-remote-custom"])
+        .unwrap()
+        .expect("remote custom projected with needsReview");
+    assert_eq!(projected_remote_custom["needsReview"], json!(true));
+    assert_eq!(projected_remote_custom["env"], json!({}));
+    assert!(projected_remote_custom.get("customAcp").is_none());
+
+    let projected_remote_setup = hub
+        .flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-remote-setup"])
+        .unwrap()
+        .expect("remote setup projected with needsReview");
+    assert_eq!(projected_remote_setup["needsReview"], json!(true));
+    assert_eq!(projected_remote_setup["env"], json!({}));
+
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["providerSetup", "cfg-remote-setup"])
+            .unwrap()
+            .is_none(),
+        "remote providerSetup row must be pruned after bootstrap"
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-stray-invalid"])
+            .unwrap()
+            .is_none(),
+        "stray invalid own-machine row must be pruned after bootstrap"
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["builtinAgentOptOut", "grok"])
+            .unwrap()
+            .is_some(),
+        "remote builtinAgentOptOut must be preserved after bootstrap"
+    );
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-foreign"])
+            .unwrap()
+            .is_some(),
+        "foreign machine row must be preserved after bootstrap"
+    );
+}
+
+#[test]
+fn encrypted_pre_bootstrap_save_survives_restart_and_converges_after_bootstrap() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("ws-e2ee-prebootstrap-restart".into());
+    let mid = MachineId("agent-host".into());
+    let meta_room = RoomKey::meta();
+    let mf_room_id = format!("{}:mf:{}", ws.0, mid.0);
+    let mf_room = RoomKey::flock(mf_room_id.clone());
+    let dp_mf_room = lody_ports::DataPlaneRoom::FlockDoc {
+        flock_doc_id: mf_room_id,
+    };
+    let store_path = temp.path().join("agent-configs").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(json!([ws.0, mid.0]).to_string().as_bytes()))
+    ));
+    let genesis = [0x7c; 32];
+    let seed = [0x8d; 32];
+
+    {
+        let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["workspace", "securityMode"],
+            &json!({ "mode": "encrypted", "genesis_hash": hex::encode(genesis) }),
+        )
+        .unwrap();
+        hub.configure_workspace_e2ee(&ws, genesis, seed, &[])
+            .unwrap();
+
+        let saved = hub
+            .control_machine_agents_with_capabilities(
+                &ws,
+                json!({
+                    "action": "save",
+                    "operationId": "00000000-0000-4000-8000-000000000911",
+                    "expectedRevision": Value::Null,
+                    "config": {
+                        "id": "cfg-owner",
+                        "machineId": mid.0,
+                        "name": "Owner Agent",
+                        "cliType": "custom",
+                        "agentType": "scripted-acp",
+                        "customAcp": { "command": "/bin/owner", "args": [] },
+                        "env": { "SECRET": "keep-private" },
+                    },
+                }),
+                &["machineAgentConfig"],
+            )
+            .unwrap();
+        assert_eq!(saved["ok"], json!(true));
+        let proj = hub
+            .flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-owner"])
+            .unwrap()
+            .expect("display row published before restart");
+        assert_eq!(proj["env"], json!({}));
+        assert!(proj.get("customAcp").is_none());
+
+        let persisted: Value =
+            serde_json::from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+        assert_eq!(persisted["migrated"], json!(false));
+    }
+
+    let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+    hub.configure_workspace_e2ee(&ws, genesis, seed, &[])
+        .unwrap();
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["agentConfig", "cfg-remote-custom"],
+        &json!({
+            "id": "cfg-remote-custom",
+            "machineId": mid.0,
+            "name": "Remote Custom",
+            "cliType": "custom",
+            "agentType": "custom-remote",
+            "customAcp": { "command": "/bin/remote", "args": [] },
+            "env": { "REMOTE_KEY": "remote-secret" },
+        }),
+    )
+    .unwrap();
+    hub.mark_remote_room_bootstrapped(&ws, &dp_mf_room).unwrap();
+    hub.ensure_machine_agent_store_migrated(&ws).unwrap();
+
+    let persisted: Value = serde_json::from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+    assert_eq!(persisted["migrated"], json!(true));
+    let owner_cfg = hub
+        .read_agent_config(&ws, &mid.0, "cfg-owner")
+        .unwrap()
+        .expect("owner config survives restart");
+    assert_eq!(owner_cfg["env"]["SECRET"], json!("keep-private"));
+    assert!(
+        hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-owner"])
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        hub.read_agent_config(&ws, &mid.0, "cfg-remote-custom")
+            .unwrap()
+            .is_none()
+    );
+    let projected_remote = hub
+        .flock_get_optional(&ws, &mf_room, &["agentConfig", "cfg-remote-custom"])
+        .unwrap()
+        .expect("remote custom projected with needsReview after restart convergence");
+    assert_eq!(projected_remote["needsReview"], json!(true));
+    assert_eq!(projected_remote["env"], json!({}));
+    assert!(projected_remote.get("customAcp").is_none());
+    let listed = hub
+        .control_machine_agents(&ws, json!({ "action": "list" }))
+        .unwrap();
+    assert!(
+        listed["configs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "cfg-owner")
+    );
+    assert!(
+        listed["pendingReview"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "cfg-remote-custom")
+    );
+}

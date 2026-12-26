@@ -1341,10 +1341,18 @@ async fn encrypted_control_list_and_save_before_first_sync_preserve_saved_and_im
         .expect("save before first sync");
     assert_eq!(saved["ok"], json!(true), "{saved}");
 
-    // 2. Later, first sync delivers both new rows AND a conflicting row for `owner-early-agent`.
     let mf_room = DataPlaneRoom::FlockDoc {
         flock_doc_id: format!("{}:mf:{mid}", ws.0),
     };
+    let early_projected = hub
+        .flock_get_value(&ws, &mf_room, &["agentConfig", "owner-early-agent"])
+        .expect("read pre-sync projected row")
+        .expect("pre-sync save must publish display row to Machine Flock immediately");
+    assert_eq!(early_projected["name"], json!("Owner Early Agent"));
+    assert_eq!(early_projected["env"], json!({}));
+    assert!(!early_projected.to_string().contains("owner-secret"));
+
+    // 2. Later, first sync delivers both new rows AND a conflicting row for `owner-early-agent`.
     hub.flock_put_batch(
         &ws,
         &mf_room,
@@ -1397,6 +1405,13 @@ async fn encrypted_control_list_and_save_before_first_sync_preserve_saved_and_im
         .expect("early saved must still exist");
     assert_eq!(early["name"], json!("Owner Early Agent"));
     assert_eq!(early["env"]["ANTHROPIC_API_KEY"], json!("owner-secret"));
+    let restored_projected = hub
+        .flock_get_value(&ws, &mf_room, &["agentConfig", "owner-early-agent"])
+        .expect("read post-sync projected row")
+        .expect("post-sync projected row must exist");
+    assert_eq!(restored_projected["name"], json!("Owner Early Agent"));
+    assert_eq!(restored_projected["env"], json!({}));
+    assert!(!restored_projected.to_string().contains("owner-secret"));
 
     // Late-arriving plain Agent must be imported and usable, custom must wait for review.
     assert!(
