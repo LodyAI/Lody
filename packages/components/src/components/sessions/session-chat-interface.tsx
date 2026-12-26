@@ -1075,6 +1075,7 @@ function getErrorMessage(err: unknown): string {
   return String(err);
 }
 
+import type { QuoteSourceNavigator } from '@/components/ai-gui/quote-source-context';
 import { usePostHog } from '@/lib/posthog-context';
 import {
   capturePostHogEvent,
@@ -5076,6 +5077,11 @@ export const SessionChatInterface = memo(
         suppressStickyAutoScrollRef.current = false;
       };
     }, [activeSearchResult, isSearchOpen]);
+
+    const navigateToQuoteSource = useCallback<QuoteSourceNavigator>(
+      (request) => chatStreamRef.current?.navigateToQuoteSource(request) ?? false,
+      []
+    );
 
     useConversationSearchJump({
       sessionId: session.id,
@@ -9206,7 +9212,9 @@ export const SessionChatInterface = memo(
                         !shareSelection.active &&
                         !shouldReplaceComposerWithPermission
                       }
-                      onQuote={(text) => inputAreaRef.current?.addMessageQuote(text) ?? false}
+                      onQuote={(text, source) =>
+                        inputAreaRef.current?.addMessageQuote(text, source) ?? false
+                      }
                     />
                     <div
                       ref={setMessageArea}
@@ -9727,6 +9735,8 @@ export const SessionChatInterface = memo(
                             }
                             ref={inputAreaRef}
                             session={session}
+                            quoteRoot={foldMessageArea}
+                            onNavigateToQuote={navigateToQuoteSource}
                             botMentionScope="direct"
                             queueEdit={queuedEditComposer}
                             onQueueEditCancel={handleQueuedEditCancel}

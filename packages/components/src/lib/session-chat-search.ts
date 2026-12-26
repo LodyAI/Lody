@@ -122,6 +122,14 @@ export const getMessageItemPrefix = (messageId: string, itemIndex: number) =>
 export const getTextSearchBlockId = (messageId: string, itemIndex: number) =>
   `${getMessageItemPrefix(messageId, itemIndex)}:text`;
 
+/** The message and item a text block id names; ids themselves may contain colons. */
+export function parseTextSearchBlockId(
+  blockId: string
+): { messageId: string; itemIndex: number } | null {
+  const match = /^message:(.+):item:(\d+):text$/s.exec(blockId);
+  return match ? { messageId: match[1]!, itemIndex: Number(match[2]) } : null;
+}
+
 export const getThoughtSearchBlockId = (messageId: string, itemIndex: number) =>
   `${getMessageItemPrefix(messageId, itemIndex)}:thought`;
 

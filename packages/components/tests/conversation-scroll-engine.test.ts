@@ -1475,6 +1475,30 @@ describe('session switch & restore', () => {
     expectHealthy(remount);
   });
 
+  it.each([false, true])('brings a point inside a tall row to the top (smooth: %s)', (smooth) => {
+    const sim = new ScrollSim(
+      turnRows(
+        30,
+        (i) => (i === 10 ? 3 * V : 100),
+        () => 100
+      ),
+      V
+    );
+    sim.render();
+    sim.settle();
+    // The row is measured once it is on screen.
+    sim.task(() => sim.controller.jumpToIndex(10));
+    sim.settle();
+    sim.task(() => sim.controller.jumpToRow('t10', 2 * V, smooth));
+    sim.settle();
+    expect(sim.screenTop('t10')).toBe(-2 * V);
+    // A point above the row leaves room over its first line.
+    sim.task(() => sim.controller.jumpToRow('t10', -150, smooth));
+    sim.settle();
+    expect(sim.screenTop('t10')).toBe(150);
+    expectHealthy(sim);
+  });
+
   it('re-measures same-key rows synchronously on remount when restored sizes went stale', () => {
     const rows = turnRows(
       30,

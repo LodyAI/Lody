@@ -6,6 +6,7 @@ import {
   type TextRewrite,
 } from '@lody/shared';
 import { getExpandedClipboardTextForSelection } from '@/lib/composer-clipboard';
+import type { QuoteSource } from './quote-source';
 
 export interface PastedTextDraft {
   id: string;
@@ -15,6 +16,8 @@ export interface PastedTextDraft {
   end: number;
   /** Shares atomic range editing, but has a read-only snapshot and its own wire span. */
   kind?: 'message_quote';
+  /** Where a quote was selected, for highlighting it there. Never sent. */
+  source?: QuoteSource;
 }
 
 /**
@@ -26,16 +29,19 @@ export type PastedTextMentionMeta = {
   readonly text: string;
   readonly displayText: string;
   readonly kind?: 'message_quote';
+  /** Kept with the atom, so undoing a removal brings its highlight back. */
+  readonly source?: QuoteSource;
 };
 
 export function toPastedTextMentionMeta(
-  draft: Pick<PastedTextDraft, 'text' | 'displayText' | 'kind'>
+  draft: Pick<PastedTextDraft, 'text' | 'displayText' | 'kind' | 'source'>
 ): PastedTextMentionMeta {
-  return Object.freeze(
-    draft.kind === 'message_quote'
-      ? { text: draft.text, displayText: draft.displayText, kind: 'message_quote' }
-      : { text: draft.text, displayText: draft.displayText }
-  );
+  return Object.freeze({
+    text: draft.text,
+    displayText: draft.displayText,
+    ...(draft.kind === 'message_quote' ? { kind: draft.kind } : {}),
+    ...(draft.source ? { source: draft.source } : {}),
+  });
 }
 
 export function readPastedTextMentionMeta(meta: unknown): PastedTextMentionMeta | null {
@@ -44,11 +50,7 @@ export function readPastedTextMentionMeta(meta: unknown): PastedTextMentionMeta 
   if (typeof candidate.text !== 'string' || typeof candidate.displayText !== 'string') {
     return null;
   }
-  return Object.freeze(
-    candidate.kind === 'message_quote'
-      ? { text: candidate.text, displayText: candidate.displayText, kind: 'message_quote' }
-      : { text: candidate.text, displayText: candidate.displayText }
-  );
+  return toPastedTextMentionMeta(candidate as PastedTextMentionMeta);
 }
 
 export const LARGE_PASTED_TEXT_MIN_CHAR_COUNT = 1024;
@@ -128,28 +130,42 @@ export const sanitizePastedTextDrafts = (drafts: unknown): PastedTextDraft[] => 
       start: draft.start,
       end: draft.end,
       ...(draft.kind === 'message_quote' ? { kind: 'message_quote' as const } : {}),
+      ...(draft.source ? { source: draft.source } : {}),
     }))
     .filter((draft) => draft.displayText.length > 0 && draft.end >= draft.start)
     .sort((a, b) => a.start - b.start);
 };
 
+/** Insert a paste or quote over the selection; the drafts around it move along. */
 export const insertPastedTextDraft = ({
   currentValue,
+  drafts,
   pastedText,
   displayText,
   id = createPastedTextDraftId(),
   selectionStart,
   selectionEnd,
   kind,
+  source,
 }: {
   currentValue: string;
+  drafts: readonly PastedTextDraft[];
   pastedText: string;
   displayText: string;
   id?: string;
   selectionStart: number | null;
   selectionEnd: number | null;
   kind?: 'message_quote';
-}): { nextValue: string; draft: PastedTextDraft } | null => {
+  source?: QuoteSource;
+}): {
+  nextValue: string;
+  nextDrafts: PastedTextDraft[];
+  draft: PastedTextDraft;
+  /** Written after the draft: a quote is followed by a space. */
+  suffix: string;
+  /** Where typing continues. */
+  caret: number;
+} | null => {
   const normalizedText =
     kind === 'message_quote'
       ? normalizePastedTextDraft(pastedText)
@@ -163,60 +179,35 @@ export const insertPastedTextDraft = ({
     Math.min(selectionStart ?? currentValue.length, currentValue.length)
   );
   const safeEnd = Math.max(safeStart, Math.min(selectionEnd ?? safeStart, currentValue.length));
-  const nextValue = `${currentValue.slice(0, safeStart)}${displayText}${currentValue.slice(safeEnd)}`;
+  const rest = currentValue.slice(safeEnd);
+  const suffix = kind === 'message_quote' && !/^\s/.test(rest) ? ' ' : '';
+  const nextValue = `${currentValue.slice(0, safeStart)}${displayText}${suffix}${rest}`;
+  const end = safeStart + displayText.length;
+
+  const draft: PastedTextDraft = {
+    id,
+    text: normalizedText,
+    displayText,
+    start: safeStart,
+    end,
+    ...(kind ? { kind } : {}),
+    ...(source ? { source } : {}),
+  };
+  const delta = displayText.length + suffix.length - (safeEnd - safeStart);
+  const surrounding = sanitizePastedTextDrafts(drafts).flatMap((other) => {
+    if (other.start >= safeEnd) {
+      return [{ ...other, start: other.start + delta, end: other.end + delta }];
+    }
+    return other.end > safeStart ? [] : [other];
+  });
 
   return {
     nextValue,
-    draft: {
-      id,
-      text: normalizedText,
-      displayText,
-      start: safeStart,
-      end: safeStart + displayText.length,
-      ...(kind ? { kind } : {}),
-    },
+    nextDrafts: [...surrounding, draft].sort((a, b) => a.start - b.start),
+    draft,
+    suffix,
+    caret: kind === 'message_quote' && nextValue[end] === ' ' ? end + 1 : end,
   };
-};
-
-export const getPastedTextDraftsAfterInsertion = ({
-  drafts,
-  draft,
-  editStart,
-  editEnd,
-}: {
-  drafts: readonly PastedTextDraft[];
-  draft: PastedTextDraft;
-  editStart: number;
-  editEnd: number;
-}): PastedTextDraft[] => {
-  const safeStart = Math.max(0, editStart);
-  const safeEnd = Math.max(safeStart, editEnd);
-  const delta = draft.end - draft.start - (safeEnd - safeStart);
-  const editIsCollapsed = safeStart === safeEnd;
-
-  const nextDrafts = sanitizePastedTextDrafts(drafts).flatMap((currentDraft) => {
-    const touchesEditRange = editIsCollapsed
-      ? currentDraft.start < safeStart && currentDraft.end > safeStart
-      : currentDraft.start < safeEnd && currentDraft.end > safeStart;
-
-    if (touchesEditRange) {
-      return [];
-    }
-
-    if (currentDraft.start >= safeEnd) {
-      return [
-        {
-          ...currentDraft,
-          start: currentDraft.start + delta,
-          end: currentDraft.end + delta,
-        },
-      ];
-    }
-
-    return [currentDraft];
-  });
-
-  return [...nextDrafts, draft].sort((a, b) => a.start - b.start);
 };
 
 export const updatePastedTextDraftContent = ({
