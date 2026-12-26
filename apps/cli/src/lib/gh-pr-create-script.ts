@@ -56,6 +56,7 @@ const createPrViaRest = async (ghCommand, target, parsed, env, attempt) => {
   const created = await runGhCommand(ghCommand, createArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] });
   if (created.stderr) process.stderr.write(created.stderr);
   if (created.error || created.status !== 0) {
+    await rejectPersonalToken(attempt, String(created.stderr || '') + ' ' + String(created.stdout || ''));
     if (
       !created.error &&
       !consumedStdin &&
@@ -69,7 +70,7 @@ const createPrViaRest = async (ghCommand, target, parsed, env, attempt) => {
     console.error('[Lody GitHub] PR creation failed or its outcome is unknown. Check existing PRs before retrying; no identity fallback was attempted.');
     if (
       attempt?.allowLocalAuth &&
-      (isIntegrationPermissionDenied(created.stderr) || /HTTP (401|403)\b/.test(String(created.stderr || '')))
+      (isIntegrationPermissionDenied(created.stderr) || isAuthorizationFailure(created.stderr))
     ) {
       console.error('[Lody GitHub] Machine-owner local gh credentials are permitted in this session. To run with your local gh login directly, re-run with: LODY_GITHUB_AUTH=local gh ...');
     }
@@ -95,6 +96,7 @@ const createPrViaRest = async (ghCommand, target, parsed, env, attempt) => {
   const edited = await runGhCommand(ghCommand, editArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] });
   if (edited.stderr) process.stderr.write(edited.stderr);
   if (edited.error || edited.status !== 0) {
+    await rejectPersonalToken(attempt, edited.stderr);
     console.error('[Lody GitHub] PR was created, but metadata update failed. Edit the existing PR above; do not run create again.');
     return edited.status || 1;
   }

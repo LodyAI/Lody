@@ -185,6 +185,21 @@ export const createGitCredentialBrokerHandler = (options: {
         );
         return false;
       };
+      if (req.url === '/git-credential/reject' || req.url === '/github-token/reject') {
+        const invalidatedToken =
+          obj && typeof obj.invalidatedToken === 'string'
+            ? obj.invalidatedToken
+            : obj && typeof obj.invalidatedPersonalToken === 'string'
+              ? obj.invalidatedPersonalToken
+              : undefined;
+        options.tokenManager.invalidate(repoFullName, {
+          ...(context ? { requesterUserId: context.requesterUserId } : {}),
+          ...(invalidatedToken ? { invalidatedToken } : { markPersonalTokenInvalid: true }),
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
       const source = obj?.source;
       if (source !== undefined && source !== 'personal' && source !== 'app') {
         res.writeHead(400);
@@ -221,17 +236,6 @@ export const createGitCredentialBrokerHandler = (options: {
               : { available: false, ...(candidate?.reason ? { reason: candidate.reason } : {}) }
           )
         );
-        return;
-      }
-      if (req.url === '/git-credential/reject' || req.url === '/github-token/reject') {
-        const invalidatedToken =
-          obj && typeof obj.invalidatedToken === 'string' ? obj.invalidatedToken : undefined;
-        options.tokenManager.invalidate(repoFullName, {
-          ...(context ? { requesterUserId: context.requesterUserId } : {}),
-          ...(invalidatedToken ? { invalidatedToken } : { markPersonalTokenInvalid: true }),
-        });
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true }));
         return;
       }
 

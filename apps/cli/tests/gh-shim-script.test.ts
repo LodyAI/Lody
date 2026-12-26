@@ -152,6 +152,9 @@ function harness(
             : { linked: true },
       };
     }
+    if (endpoint === '/github-token/reject') {
+      return { ok: true, json: async () => ({ ok: true }) };
+    }
     if (body.source === 'personal' && !options.personal)
       return { ok: true, json: async () => ({ available: false }) };
     return {
@@ -916,6 +919,48 @@ echo "native gh $1"
     const diagnostics = h.stderr.mock.calls.map((args) => args.join(' ')).join('\n');
     expect(diagnostics).toContain('Lody-managed personal GitHub App token for owner/repo');
     expect(diagnostics).toContain('LODY_GITHUB_AUTH=local gh');
+  });
+  it.each([
+    'non-200 OK status code: 401 Unauthorized body: {"message":"Bad credentials","documentation_url":"https://docs.github.com/rest"}',
+    'HTTP 401: Bad credentials (https://api.github.com/graphql)',
+  ])(
+    'rejects a cached personal token on 401 and prints local fallback guidance without replay: %s',
+    async (stderr) => {
+      const h = harness({
+        personal: true,
+        localToken: 'native-token',
+        executions: [{ code: 1, stderr }],
+      });
+      expect(await h.execute(['pr', 'merge', '1', '-R', 'owner/repo'])).toBe(1);
+      expect(h.identities).toEqual(['personal:owner/repo']);
+      expect(h.calls.filter((call) => call.path === '/github-token/reject')).toEqual([
+        {
+          path: '/github-token/reject',
+          body: {
+            repoFullName: 'owner/repo',
+            contextToken: 'context',
+            invalidatedToken: 'personal:owner/repo',
+          },
+        },
+      ]);
+      const diagnostics = h.stderr.mock.calls.map((args: unknown[]) => args.join(' ')).join('\n');
+      expect(diagnostics).toContain('Lody-managed personal GitHub App token for owner/repo');
+      expect(diagnostics).toContain('LODY_GITHUB_AUTH=local gh');
+      expect(diagnostics).not.toContain('personal:owner/repo');
+    }
+  );
+  it('rejects a personal token on a read 401 and continues with the next identity', async () => {
+    const h = harness({
+      personal: true,
+      localToken: 'native-token',
+      executions: [
+        { code: 1, stderr: 'HTTP 401: Bad credentials (https://api.github.com/graphql)' },
+        { code: 0, stdout: 'pull request' },
+      ],
+    });
+    expect(await h.execute(['pr', 'view', '1', '-R', 'owner/repo'])).toBe(0);
+    expect(h.identities).toEqual(['personal:owner/repo', 'native-token']);
+    expect(h.calls.filter((call) => call.path === '/github-token/reject')).toHaveLength(1);
   });
   it('nonowner never reads local credentials', async () => {
     const h = harness({ owner: false, localToken: 'local', env: { GH_TOKEN: 'owner-secret' } });

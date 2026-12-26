@@ -154,6 +154,8 @@ enum CachedCandidate {
 struct TokenCacheInner {
     generation: u64,
     entries: BTreeMap<(String, String, String, String), CachedCandidate>,
+    /// Rejected personal tokens remembered per repo/requester until a newer one is minted.
+    invalidated_personal: BTreeMap<(String, String), String>,
 }
 
 /// Generation-fenced per-command GitHub credential cache matching TS `GitHubTokenManager`.
@@ -169,6 +171,7 @@ impl GitHubTokenCache {
             inner: Mutex::new(TokenCacheInner {
                 generation: 0,
                 entries: BTreeMap::new(),
+                invalidated_personal: BTreeMap::new(),
             }),
         }
     }
@@ -187,19 +190,78 @@ impl GitHubTokenCache {
         )
     }
 
-    pub fn invalidate(&self, repo_full_name: &str, requester_user_id: Option<&str>) {
+    pub fn invalidate(
+        &self,
+        repo_full_name: &str,
+        requester_user_id: Option<&str>,
+        invalidated_token: Option<&str>,
+    ) {
         let repo_lower = repo_full_name.to_ascii_lowercase();
         let mut guard = self.inner.lock();
-        guard.generation = guard.generation.wrapping_add(1);
-        guard.entries.retain(|(repo, req, _, _), _| {
-            if repo != &repo_lower {
-                return true;
+        let mut changed = false;
+        let keys: Vec<(String, String, String, String)> = guard
+            .entries
+            .keys()
+            .filter(|(repo, req, _, source)| {
+                let repo_matches =
+                    *repo == repo_lower && requester_user_id.is_none_or(|target| req == target);
+                // A personal token is user-scoped: an explicit rejection also evicts
+                // the exact same token cached under other repos for that requester.
+                let cross_repo_personal = invalidated_token.is_some()
+                    && source == "personal"
+                    && requester_user_id.is_some_and(|target| req == target);
+                repo_matches || cross_repo_personal
+            })
+            .cloned()
+            .collect();
+        let mut remembered: BTreeMap<(String, String), String> = BTreeMap::new();
+        for key in keys {
+            let Some(entry) = guard.entries.get(&key) else {
+                continue;
+            };
+            let (repo, req, _, source) = &key;
+            match entry {
+                CachedCandidate::Available { token, .. } => {
+                    if invalidated_token.is_some_and(|rejected| token != rejected) {
+                        continue;
+                    }
+                    if source == "personal" {
+                        let token = invalidated_token.unwrap_or(token.as_str());
+                        remembered.insert((repo.clone(), req.clone()), token.to_string());
+                    }
+                }
+                _ if invalidated_token.is_some() => continue,
+                _ => {}
             }
-            if let Some(target_req) = requester_user_id {
-                return req != target_req;
+            guard.entries.remove(&key);
+            changed = true;
+        }
+        for (key, token) in remembered {
+            if guard.invalidated_personal.get(&key) != Some(&token) {
+                guard.invalidated_personal.insert(key, token);
+                changed = true;
             }
-            false
-        });
+        }
+        // A rejection may arrive after the candidate expired or from another process.
+        // Remember it unless a newer personal candidate already replaced that token.
+        if let (Some(rejected), Some(requester)) = (invalidated_token, requester_user_id) {
+            let key = (repo_lower.clone(), requester.to_string());
+            let newer_personal = guard.entries.iter().any(|((repo, req, _, source), entry)| {
+                repo == &repo_lower
+                    && req == requester
+                    && source == "personal"
+                    && matches!(entry, CachedCandidate::Available { token, .. } if token != rejected)
+            });
+            if !newer_personal
+                && guard.invalidated_personal.get(&key).map(String::as_str) != Some(rejected)
+            {
+                guard.invalidated_personal.insert(key, rejected.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            guard.generation = guard.generation.wrapping_add(1);
+        }
     }
 
     pub async fn get_candidate(
@@ -218,17 +280,26 @@ impl GitHubTokenCache {
             source,
         );
         let now_ms = self.clock.now_epoch_ms().as_u64();
-        let (generation, previous_failures) = {
+        let invalidation_key = (
+            repo_full_name.to_ascii_lowercase(),
+            ctx.requester_user_id.clone(),
+        );
+        let (generation, previous_failures, rejected) = {
             let mut guard = self.inner.lock();
+            let rejected: Option<String> = if source == "personal" {
+                invalidated_personal_token
+                    .map(ToOwned::to_owned)
+                    .or_else(|| guard.invalidated_personal.get(&invalidation_key).cloned())
+            } else {
+                invalidated_personal_token.map(ToOwned::to_owned)
+            };
             if let Some(entry) = guard.entries.get(&key) {
                 match entry {
                     CachedCandidate::Available {
                         token,
                         token_source,
                         expires_at_ms,
-                    } if now_ms < *expires_at_ms
-                        && invalidated_personal_token != Some(token.as_str()) =>
-                    {
+                    } if now_ms < *expires_at_ms && rejected.as_deref() != Some(token.as_str()) => {
                         return Ok(Some((token.clone(), token_source.clone())));
                     }
                     CachedCandidate::RepoNotLinked { expires_at_ms } if now_ms < *expires_at_ms => {
@@ -255,7 +326,7 @@ impl GitHubTokenCache {
                 _ => 0,
             };
             guard.entries.remove(&key);
-            (guard.generation, prev)
+            (guard.generation, prev, rejected)
         };
 
         let fetched = provider
@@ -265,7 +336,7 @@ impl GitHubTokenCache {
                 &ctx.requester_user_id,
                 &ctx.machine_id,
                 source,
-                invalidated_personal_token,
+                rejected.as_deref(),
             )
             .await;
 
@@ -278,6 +349,9 @@ impl GitHubTokenCache {
                 token_source,
                 expires_at_ms,
             }) => {
+                if source == "personal" && rejected.as_deref() == Some(token.as_str()) {
+                    return Err(("token_generation_failed".to_string(), None));
+                }
                 let default_exp = now_after.saturating_add(CANDIDATE_CACHE_TTL_MS);
                 let exp = expires_at_ms
                     .map(|e| {
@@ -294,6 +368,12 @@ impl GitHubTokenCache {
                             expires_at_ms: exp,
                         },
                     );
+                    if source == "personal"
+                        && rejected.is_some()
+                        && guard.invalidated_personal.get(&invalidation_key) == rejected.as_ref()
+                    {
+                        guard.invalidated_personal.remove(&invalidation_key);
+                    }
                 }
                 Ok(Some((token, token_source)))
             }
@@ -861,9 +941,15 @@ async fn handle_connection(
     };
 
     if path == "/git-credential/reject" || path == "/github-token/reject" {
-        state
-            .cache
-            .invalidate(repo_full_name, Some(&ctx.requester_user_id));
+        let invalidated_token = obj
+            .get("invalidatedToken")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("invalidatedPersonalToken").and_then(Value::as_str));
+        state.cache.invalidate(
+            repo_full_name,
+            Some(&ctx.requester_user_id),
+            invalidated_token,
+        );
         return write_json_response(&mut stream, 200, "OK", &json!({ "ok": true })).await;
     }
 
@@ -1002,6 +1088,35 @@ mod tests {
                     expires_at_ms: None,
                 }),
             }
+        }
+    }
+
+    struct RecordingProvider {
+        calls: AtomicUsize,
+        token: Mutex<String>,
+        invalidated: Mutex<Vec<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl GithubCredentialProvider for RecordingProvider {
+        async fn fetch_candidate(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+            _: &str,
+            _: &str,
+            source: &str,
+            invalidated_personal_token: Option<&str>,
+        ) -> Result<GithubCredentialCandidate, PortError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.invalidated
+                .lock()
+                .push(invalidated_personal_token.map(ToOwned::to_owned));
+            Ok(GithubCredentialCandidate::Available {
+                token: self.token.lock().clone(),
+                token_source: source.to_string(),
+                expires_at_ms: None,
+            })
         }
     }
 
@@ -1182,7 +1297,7 @@ mod tests {
 
         // Invalidation clears cached entry immediately.
         *provider.token.lock() = "tok_v2".to_string();
-        cache.invalidate("org/repo", Some("u1"));
+        cache.invalidate("org/repo", Some("u1"), None);
         let third = cache
             .get_candidate(&provider, &ws, "org/repo", &ctx, "app", None)
             .await
@@ -1191,7 +1306,7 @@ mod tests {
         assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
 
         // Unlinked repo is cached for 5 minutes.
-        cache.invalidate("other/repo", None);
+        cache.invalidate("other/repo", None, None);
         *provider.mode.lock() = "unlinked".to_string();
         assert_eq!(
             cache
@@ -1217,6 +1332,141 @@ mod tests {
                 .unwrap(),
             Some(("tok_v2".to_string(), "app".to_string()))
         );
+    }
+
+    #[tokio::test]
+    async fn rejected_personal_candidate_is_evicted_and_forwarded_on_next_fetch() {
+        let clock = Arc::new(VirtualClock::new(10_000));
+        let cache = GitHubTokenCache::new(Arc::clone(&clock) as _);
+        let provider = RecordingProvider {
+            calls: AtomicUsize::new(0),
+            token: Mutex::new("personal_old".to_string()),
+            invalidated: Mutex::new(Vec::new()),
+        };
+        let ws = WorkspaceId("ws_reject_token".to_string());
+        let ctx = GitCredentialSessionContext {
+            session_id: "s1".to_string(),
+            requester_user_id: "u1".to_string(),
+            machine_id: "m1".to_string(),
+            native_repositories: vec![],
+        };
+        let other_ctx = GitCredentialSessionContext {
+            requester_user_id: "u2".to_string(),
+            ..ctx.clone()
+        };
+        macro_rules! check {
+            ($repo:expr, $ctx:expr, $source:expr, $token:expr) => {
+                assert_eq!(
+                    cache
+                        .get_candidate(&provider, &ws, $repo, &$ctx, $source, None)
+                        .await
+                        .unwrap(),
+                    Some(($token.to_string(), $source.to_string()))
+                );
+            };
+        }
+        check!("org/repo", ctx, "personal", "personal_old");
+        check!("org/other", ctx, "personal", "personal_old");
+        check!("org/repo", other_ctx, "personal", "personal_old");
+        *provider.token.lock() = "app_token".to_string();
+        check!("org/repo", ctx, "app", "app_token");
+        *provider.token.lock() = "personal_new".to_string();
+        check!("org/newer", ctx, "personal", "personal_new");
+        *provider.token.lock() = "personal_fresh".to_string();
+        cache.invalidate("org/repo", Some("u1"), Some("personal_old"));
+        for repo in ["org/repo", "org/other"] {
+            check!(repo, ctx, "personal", "personal_fresh");
+        }
+        // A newer token, another user, and an app token stay cached.
+        check!("org/newer", ctx, "personal", "personal_new");
+        check!("org/repo", other_ctx, "personal", "personal_old");
+        check!("org/repo", ctx, "app", "app_token");
+        // The fresh token clears the remembered rejection and is reused from cache.
+        check!("org/repo", ctx, "personal", "personal_fresh");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 7);
+        assert_eq!(
+            provider.invalidated.lock().as_slice(),
+            &[
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("personal_old".to_string()),
+                Some("personal_old".to_string())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn broker_reject_route_forwards_invalidated_personal_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(RecordingProvider {
+            calls: AtomicUsize::new(0),
+            token: Mutex::new("synth_old".to_string()),
+            invalidated: Mutex::new(Vec::new()),
+        });
+        let broker = GitCredentialBroker::start(
+            tmp.path(),
+            WorkspaceId("ws_reject_route".to_string()),
+            Some("user_owner".to_string()),
+            provider.clone(),
+            Arc::new(VirtualClock::new(1_000)),
+            None,
+        )
+        .await
+        .unwrap();
+        let lease = broker
+            .acquire_context(GitCredentialSessionContext {
+                session_id: "sess_reject_route".to_string(),
+                requester_user_id: "user_owner".to_string(),
+                machine_id: "m1".to_string(),
+                native_repositories: vec![],
+            })
+            .unwrap();
+        let client = reqwest::Client::new();
+        let url = |path: &str| format!("{}{path}", broker.url);
+        let body = json!({
+            "repoFullName": "org/repo",
+            "contextToken": lease.context_token,
+            "source": "personal"
+        });
+        let first = client
+            .post(url("/github-token"))
+            .bearer_auth(&broker.token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.json::<Value>().await.unwrap()["token"], "synth_old");
+        *provider.token.lock() = "synth_new".to_string();
+        let rejected = client
+            .post(url("/github-token/reject"))
+            .bearer_auth(&broker.token)
+            .json(&json!({
+                "repoFullName": "org/repo",
+                "contextToken": lease.context_token,
+                "source": "personal",
+                "invalidatedToken": "synth_old"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status().as_u16(), 200);
+        let second = client
+            .post(url("/github-token"))
+            .bearer_auth(&broker.token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.json::<Value>().await.unwrap()["token"], "synth_new");
+        assert_eq!(
+            provider.invalidated.lock().as_slice(),
+            &[None, Some("synth_old".to_string())]
+        );
+        lease.revoke();
+        broker.shutdown();
     }
 
     #[cfg(unix)]

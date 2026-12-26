@@ -37,6 +37,7 @@ function harness(
     helper?: string;
     readOnly?: boolean;
     denyPersonal?: boolean;
+    rejectPersonal401?: boolean;
   } = {}
 ) {
   ensureGitHubGitTransport(directory, '/workspace/broker', 'git');
@@ -73,6 +74,7 @@ function harness(
     .replace(/main\(\)\.catch[\s\S]*$/, 'globalThis.run = main;');
   const delegates: Array<{ args: string[]; env: Record<string, string> }> = [];
   const attempts: string[] = [];
+  const brokerCalls: Array<{ path: string; body: Record<string, unknown> }> = [];
   const sync = vi.fn(
     (_git: string, args: string[], init: { env: Record<string, string>; input?: string }) => {
       if (args[0] === 'credential')
@@ -88,6 +90,15 @@ function harness(
           headers.includes(Buffer.from('x-access-token:personal-token').toString('base64'))
         )
           return { status: 128, stderr: 'HTTP 403' };
+        if (
+          options.rejectPersonal401 &&
+          headers.includes(Buffer.from('x-access-token:personal-token').toString('base64'))
+        )
+          return {
+            status: 128,
+            stderr:
+              "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+          };
       }
       return { status: 0, stdout: '' };
     }
@@ -120,9 +131,13 @@ function harness(
       argv: ['node', 'adapter', 'origin', 'https://github.com/org/repo.git'],
       env,
     },
-    fetch: async (_url: string, init: { body: string }) => {
+    fetch: async (url: string, init: { body: string }) => {
       if (options.offline) throw Object.assign(new Error('SECRET'), { code: 'ECONNREFUSED' });
-      const { source: identity } = JSON.parse(init.body);
+      const pathname = new URL(url).pathname;
+      const body = JSON.parse(init.body);
+      brokerCalls.push({ path: pathname, body });
+      if (pathname === '/github-token/reject') return Response.json({ ok: true });
+      const { source: identity } = body;
       return Response.json(
         identity === 'personal' && !options.personal
           ? { available: false }
@@ -135,7 +150,13 @@ function harness(
     Buffer,
   });
   vm.runInContext(source, context);
-  return { run: () => (context.run as () => Promise<void>)(), delegates, attempts, sync };
+  return {
+    run: () => (context.run as () => Promise<void>)(),
+    delegates,
+    attempts,
+    sync,
+    brokerCalls,
+  };
 }
 describe('native Git credential adapter', () => {
   it.each(['clone', 'fetch', 'pull', 'ls-remote', 'submodule'])(
@@ -189,6 +210,26 @@ describe('native Git credential adapter', () => {
         .filter(([, args]) => args[0] === 'remote-https')
         .every(([, , init]) => init.input === 'list for-push\n\n')
     ).toBe(true);
+    expect(h.brokerCalls.filter((call) => call.path === '/github-token/reject')).toEqual([]);
+  });
+  it('evicts a personal token rejected during advertisement before falling through', async () => {
+    const h = harness({ personal: true, rejectPersonal401: true, command: 'push' });
+    await h.run();
+    expect(h.attempts).toHaveLength(2);
+    expect(h.delegates).toHaveLength(1);
+    expect(h.delegates[0].env.GIT_CONFIG_PARAMETERS).toContain(
+      Buffer.from('x-access-token:local-token').toString('base64')
+    );
+    expect(h.brokerCalls.filter((call) => call.path === '/github-token/reject')).toEqual([
+      {
+        path: '/github-token/reject',
+        body: {
+          repoFullName: 'org/repo',
+          contextToken: 'frozen',
+          invalidatedToken: 'personal-token',
+        },
+      },
+    ]);
   });
   it('uses isolated anonymous reads after a cloud outage without borrowing nonowner credentials', async () => {
     const h = harness({ owner: false, offline: true });
