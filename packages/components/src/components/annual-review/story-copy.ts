@@ -524,7 +524,7 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
       units.sessions(story.sessions),
       ...(story.mergedPrs > 0 ? [units.boats(story.mergedPrs)] : []),
       usualHour,
-    ].join('  ·  '),
+    ],
   };
   return {
     hero,
@@ -558,7 +558,12 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
       ),
     },
     keepsake: {
-      label: [print.today, print.name, print.line, print.facts].join(' '),
+      label: [
+        print.today,
+        print.name,
+        print.line,
+        print.facts.join(t('annualReview.window.comma', ', ')),
+      ].join(' '),
       print,
     },
     ending: endingCopy(input, format, units, usualHour),

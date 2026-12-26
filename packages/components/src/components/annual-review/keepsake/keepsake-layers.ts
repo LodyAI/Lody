@@ -14,7 +14,8 @@ export type KeepsakeText = {
   readonly today: string;
   readonly name: string;
   readonly line: string;
-  readonly facts: string;
+  /** Set apart by room alone, never by a dot. */
+  readonly facts: readonly string[];
 };
 
 /** What is printed on each sheet, from the back one to the front one. */
@@ -98,6 +99,8 @@ async function floatBoats(merged: number, floor: number): Promise<HTMLCanvasElem
   return canvas;
 }
 
+const FACT_GAP = 44;
+
 async function printWords(
   text: KeepsakeText,
   font: string
@@ -123,7 +126,16 @@ async function printWords(
   /* Set from the bottom up, so a longer line pushes the name and not the edge. */
   const fits = (line: string) => g.measureText(line).width <= room;
   let y = HEIGHT - MARGIN - 6;
-  g.fillText(text.facts, MARGIN, y, room);
+  const widths = text.facts.map((fact) => g.measureText(fact).width);
+  const gaps = FACT_GAP * (widths.length - 1);
+  /* A long language narrows the words a little and keeps the room between them. */
+  const squeeze = Math.min(1, (room - gaps) / widths.reduce((sum, width) => sum + width, 0));
+  let x = MARGIN;
+  text.facts.forEach((fact, i) => {
+    const width = widths[i]! * squeeze;
+    g.fillText(fact, x, y, width);
+    x += width + FACT_GAP;
+  });
   g.globalAlpha = 1;
   g.font = `400 33px ${font}`;
   y -= 62;

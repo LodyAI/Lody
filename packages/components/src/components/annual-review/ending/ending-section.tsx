@@ -11,10 +11,12 @@ import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
 import type { SinceYouCameStory } from '@/lib/annual-review';
-import { exportPngBlob } from '@/lib/share-image-export';
+import { exportPngBlob, exportVideoBlob } from '@/lib/share-image-export';
 import { after } from '../after-film-styles';
 import { ExportButton, type RunExport } from '../export-button';
 import { VIEW_HEIGHT, VIEW_WIDTH } from '../keepsake/keepsake';
+import { paintBehind } from '../keepsake/behind-card';
+import { clipEncoding, filmCard } from '../keepsake/keepsake-clip';
 import { KeepsakeCard, type KeepsakeInHand } from '../keepsake/keepsake-card';
 import { paper } from '../paper.stylex';
 import { plainPhrase } from '../phrase';
@@ -126,7 +128,12 @@ const styles = stylex.create({
     lineHeight,
     fontWeight,
   }),
-  soft: { color: paper.softInk },
+  soft: {
+    color: paper.softInk,
+    transitionProperty: 'color',
+    transitionDuration: { default: '.14s', [REDUCED]: '0s' },
+    transitionDelay: { default: '.17s', [REDUCED]: '0s' },
+  },
   line: { display: 'block' },
   actions: {
     position: 'relative',
@@ -153,7 +160,6 @@ export function EndingSection({
   story,
   copy,
   card: cardCopy,
-  dark,
   still,
   hidden,
   onHiddenChange,
@@ -162,7 +168,6 @@ export function EndingSection({
   readonly story: SinceYouCameStory;
   readonly copy: StoryCopy['ending'];
   readonly card: StoryCopy['keepsake'];
-  readonly dark: boolean;
   readonly still: boolean;
   readonly hidden: boolean;
   readonly onHiddenChange: (hidden: boolean) => void;
@@ -229,7 +234,7 @@ export function EndingSection({
     let paint: EndingPaint | null = null;
     const scale = Math.min(1, 1600 / Math.max(1, place.clientWidth, place.clientHeight));
     const size = { width: place.clientWidth * scale, height: place.clientHeight * scale };
-    void paintEnding(story, latestCopy.current, size, dark, () => gone).then(
+    void paintEnding(story, latestCopy.current, size, () => gone).then(
       (done) => {
         if (gone || !done) return;
         paint = done;
@@ -244,7 +249,7 @@ export function EndingSection({
       paint?.backdrop.remove();
       setDabs(null);
     };
-  }, [dark, narrow, ready, story]);
+  }, [narrow, ready, story]);
 
   const look = (event: PointerEvent<HTMLElement>) => {
     const box = event.currentTarget.getBoundingClientRect();
@@ -269,8 +274,44 @@ export function EndingSection({
     },
     [card, runExport]
   );
-  const saveWhole = () =>
-    save((inHand) => drawEnding(story, copy, inHand, { portrait: narrow === true, dark }), title);
+  /* Only a card that can be lit can be filmed, and only where the device can write a film. */
+  const lit = card?.fog ? card : null;
+  const [encoding, setEncoding] = useState<Awaited<ReturnType<typeof clipEncoding>>>(null);
+  useEffect(() => {
+    let gone = false;
+    void clipEncoding().then((found) => gone || setEncoding(found));
+    return () => {
+      gone = true;
+    };
+  }, []);
+  const saveFilm = async (onProgress: (share: number) => void) => {
+    const { layers, fog, hold } = lit ?? {};
+    if (!layers || !fog || !hold || !encoding) return false;
+    const letGo = hold();
+    try {
+      const result = await runExport(async (assertCurrent, admitOutput) => {
+        const blob = await filmCard(
+          { layers, fog },
+          (width, height) => paintBehind(story, width, height),
+          encoding,
+          onProgress,
+          assertCurrent
+        );
+        assertCurrent();
+        return exportVideoBlob(
+          blob,
+          cardCopy.print.name,
+          'since-you-came',
+          assertCurrent,
+          admitOutput
+        );
+      });
+      return result?.saved ?? false;
+    } finally {
+      letGo();
+    }
+  };
+  const saveWhole = () => save((inHand) => drawEnding(story, copy, inHand, narrow === true), title);
 
   return (
     <section
@@ -282,10 +323,7 @@ export function EndingSection({
       <div
         ref={backdropRef}
         aria-hidden="true"
-        {...stylex.props(
-          styles.backdrop,
-          dabs && styles.painted(dark ? BACKDROP_OPACITY.dark : BACKDROP_OPACITY.light)
-        )}
+        {...stylex.props(styles.backdrop, dabs && styles.painted(BACKDROP_OPACITY))}
       />
       {layout ? (
         <div
@@ -319,8 +357,7 @@ export function EndingSection({
                         styles.image,
                         kind === 'cup' && styles.cup,
                         kind === 'boat' && styles.boat,
-                        kind === 'print' &&
-                          styles.print(dark ? PRINT_PAPER.dark : PRINT_PAPER.light)
+                        kind === 'print' && styles.print(PRINT_PAPER)
                       )}
                     />
                   ) : null}
@@ -372,8 +409,15 @@ export function EndingSection({
           <ExportButton
             label={t('annualReview.keepsake.save', 'Save the card')}
             doneLabel={t('annualReview.export.saved', 'Saved')}
-            onExport={() => save((inHand) => drawCardPicture(inHand, dark), cardCopy.print.name)}
+            onExport={() => save((inHand) => drawCardPicture(story, inHand), cardCopy.print.name)}
           />
+          {lit && encoding ? (
+            <ExportButton
+              label={t('annualReview.keepsake.film', 'Save as a short film')}
+              doneLabel={t('annualReview.export.saved', 'Saved')}
+              onExport={saveFilm}
+            />
+          ) : null}
           <Button
             variant="secondary"
             size="large"

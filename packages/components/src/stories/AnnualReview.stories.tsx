@@ -16,7 +16,8 @@ import { EndingSection } from '@/components/annual-review/ending/ending-section'
 import { AnnualReviewSheet } from '@/components/annual-review/annual-review-dialog';
 import { buildDayFrames } from '@/components/annual-review/film/day-frames';
 import { SidebarJellyfish } from '@/components/annual-review/sidebar-jellyfish';
-import { nightPaper, paper } from '@/components/annual-review/paper.stylex';
+import { atNight } from '@/components/annual-review/dusk';
+import { paper } from '@/components/annual-review/paper.stylex';
 import { buildStoryCopy } from '@/components/annual-review/story-copy';
 import type { RunExport } from '@/components/annual-review/export-button';
 import type { JellyfishId, SinceYouCameStory, StoryQuotes } from '@/lib/annual-review';
@@ -162,7 +163,6 @@ export const InvitationAtNight: StoryObj = {
 
 /** The last picture by itself, without scrolling through the film. */
 function EndingPage({ build }: { readonly build: () => SinceYouCameStory }) {
-  const dark = useResolvedTheme() === 'dark';
   const { t, i18n } = useTranslation();
   const [story] = useState(build);
   const [hidden, setHidden] = useState(false);
@@ -175,14 +175,13 @@ function EndingPage({ build }: { readonly build: () => SinceYouCameStory }) {
     t,
   });
   return (
-    <div {...stylex.props(dark && nightPaper, styles.window, styles.paper)}>
+    <div {...atNight(styles.window, styles.paper)}>
       <EndingSection
         story={story}
         copy={copy.ending}
         card={copy.keepsake}
         hidden={hidden}
         onHiddenChange={setHidden}
-        dark={dark}
         still={window.matchMedia('(prefers-reduced-motion: reduce)').matches}
         runExport={runExport}
       />

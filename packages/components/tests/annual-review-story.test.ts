@@ -31,6 +31,12 @@ import { composePainting } from '../src/components/annual-review/paint/compositi
 import { buildStoryCopy } from '../src/components/annual-review/story-copy';
 import { storyMarkdown } from '../src/components/annual-review/story-lines';
 
+const MIDDLE_DOT = /[·•∙・]/;
+const LOCALES = import.meta.glob<Record<string, string>>('../../../locales/*.json', {
+  eager: true,
+  import: 'default',
+});
+
 const at = (month: number, day: number, hour: number, minute = 0) =>
   new Date(2026, month - 1, day, hour, minute);
 
@@ -375,6 +381,17 @@ describe('the words', () => {
     const tips = story.dayDates.map((_date, index) => copy.describe(index, index));
     return JSON.stringify([copy, storyMarkdown('Since you came', copy), tips]);
   };
+
+  it('sets things apart by room, never by a middle dot', () => {
+    for (const story of [yearStory(), newcomerStory(), firstDayStory()])
+      expect(wordsOf(story, false)).not.toMatch(MIDDLE_DOT);
+    for (const [file, words] of Object.entries(LOCALES)) {
+      const dotted = Object.entries(words).filter(
+        ([key, text]) => key.startsWith('annualReview.') && MIDDLE_DOT.test(text)
+      );
+      expect([file, dotted]).toEqual([file, []]);
+    }
+  });
 
   it('names no project in any light when hidden', () => {
     const base = yearStory();

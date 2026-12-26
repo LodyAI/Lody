@@ -208,7 +208,7 @@ export async function exportShareImage(
 }
 
 /**
- * Saves a rendered PNG. `title` is the user-facing name the card was built
+ * Saves a rendered picture or film. `title` is the user-facing name the card was built
  * from (a session title, a workspace name); `fallback` is the surface's own
  * stem, used when the title is empty or sanitizes away to nothing.
  *
@@ -220,8 +220,9 @@ export async function exportShareImage(
  * from the click onward, so that path always reports a save.
  * On native mobile, a save means completed OS handoff, not proof of an album write.
  */
-export async function exportPngBlob(
+async function exportBlob(
   blob: Blob,
+  extension: 'png' | 'mp4',
   title: string | undefined,
   fallback: string,
   assertCurrent: () => void = () => {},
@@ -232,7 +233,7 @@ export async function exportPngBlob(
       .replace(/[<>:"/\\|?*\p{Cc}]/gu, '-')
       .replace(/[. ]+$/g, '')
       .slice(0, 120) || fallback;
-  const fileName = `${name}.png`;
+  const fileName = `${name}.${extension}`;
   const bridge = getImagePreviewExportBridge();
   if (bridge) {
     const bytes = await blob.arrayBuffer();
@@ -240,12 +241,12 @@ export async function exportPngBlob(
     assertCurrent();
     const result = await bridge.saveAs({ fileName, bytes });
     assertCurrent();
-    if (!result.saved && !result.canceled) throw new Error(result.error || 'Image save failed');
+    if (!result.saved && !result.canceled) throw new Error(result.error || 'Save failed');
     return { saved: result.saved === true };
   }
 
   if (isNativeAppShell()) {
-    // WKWebView cannot save a blob download. Give the OS an actual PNG file so
+    // WKWebView cannot save a blob download. Give the OS an actual file so
     // its share sheet can offer image actions, including Save Image on iOS.
     const { shareFileBytesNatively } = await import('./session-file-native-save');
     const bytes = new Uint8Array(await blob.arrayBuffer());
@@ -272,3 +273,13 @@ export async function exportPngBlob(
   }
   return { saved: true };
 }
+
+type ExportRest = [
+  title: string | undefined,
+  fallback: string,
+  assertCurrent?: () => void,
+  admitOutput?: () => Promise<void>,
+];
+export const exportPngBlob = (blob: Blob, ...rest: ExportRest) => exportBlob(blob, 'png', ...rest);
+export const exportVideoBlob = (blob: Blob, ...rest: ExportRest) =>
+  exportBlob(blob, 'mp4', ...rest);

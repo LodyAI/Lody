@@ -32,12 +32,11 @@ export async function paintEnding(
   story: SinceYouCameStory,
   copy: EndingCopy,
   size: { readonly width: number; readonly height: number },
-  dark: boolean,
   abandoned: () => boolean = () => false
 ): Promise<EndingPaint | null> {
   const backdrop = canvasOf(size.width, size.height);
-  const look = { portrait: size.height > size.width, dark };
-  const options = { seed: story.seed, dark, transparent: true };
+  const look = { portrait: size.height > size.width, dark: true };
+  const options = { seed: story.seed, dark: true, transparent: true };
   const dabs = new Map<string, HTMLCanvasElement>();
   const middle = { x: DAB_SIZE / 2, y: DAB_SIZE / 2, radius: DAB_SIZE * 0.4 };
   const dabOf = (pigment: PigmentIndex, peak: boolean) =>

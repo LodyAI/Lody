@@ -6,7 +6,7 @@ export function storyLines(copy: StoryCopy): string[][] {
   const { hero, calendar, peak, frames, cups, letter, painting, postcard } = copy;
   return [
     [hero.lead, hero.words, hero.today],
-    [calendar.title, calendar.body, calendar.legend.join(' · ')],
+    [calendar.title, calendar.body, ...calendar.legend],
     [
       peak.date,
       peak.body,

@@ -28,7 +28,12 @@ const styles = stylex.create({
 });
 
 /** The card as it stands now, for a picture of it. `fog` is `null` where nothing can be lit. */
-export type KeepsakeInHand = { readonly layers: KeepsakeLayers; readonly fog: Fog | null };
+export type KeepsakeInHand = {
+  readonly layers: KeepsakeLayers;
+  readonly fog: Fog | null;
+  /** Stops the card until the returned function is called. */
+  readonly hold: () => () => void;
+};
 
 type State =
   | { readonly kind: 'waiting' }
@@ -71,11 +76,12 @@ export function KeepsakeCard({
       try {
         card = new LivingKeepsake(canvas, layers, story.seed, still);
         setState({ kind: 'living', card });
-        onReady({ layers, fog: card.fog });
+        const lit = card;
+        onReady({ layers, fog: lit.fog, hold: () => lit.hold() });
         if (onScreen) card.play();
       } catch {
         setState({ kind: 'flat', image: pressFlat(layers).toDataURL() });
-        onReady({ layers, fog: null });
+        onReady({ layers, fog: null, hold: () => () => {} });
       }
     };
     /* Printed a little ahead, so the film before it keeps the graphics card to itself. */

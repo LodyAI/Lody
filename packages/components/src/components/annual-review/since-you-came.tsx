@@ -9,12 +9,13 @@ import { exportPngBlob } from '@/lib/share-image-export';
 import { after } from './after-film-styles';
 import { BOATS, paperDark, paperLight } from './art';
 import { EndingSection } from './ending/ending-section';
+import { atNight, useReached } from './dusk';
 import { ExportButton, type RunExport } from './export-button';
 import { buildCalendarGrid } from './film/calendar-grid';
 import { buildDayFrames } from './film/day-frames';
 import { film as filmStyles } from './film/film-styles';
 import { FilmView, type FilmHandle } from './film/film-view';
-import { nightPaper, paper } from './paper.stylex';
+import { paper } from './paper.stylex';
 import { LodyName, Phrase } from './phrase';
 import { PostcardSection } from './postcard';
 import { Reveal } from './reveal';
@@ -23,10 +24,14 @@ import { createStoryFormat } from './story-format';
 import { storyLines, storyMarkdown } from './story-lines';
 import { paintWallpaper, type WallpaperKind } from './wallpaper';
 
+const REDUCED = '@media (prefers-reduced-motion: reduce)';
+
 const styles = stylex.create({
   scroller: {
     /* The page is measured against itself: the sheet is smaller than the window. */
     containerType: 'size',
+    /* Keeps the night under the words from sinking below the paper. */
+    isolation: 'isolate',
     position: 'relative',
     width: '100%',
     height: '100%',
@@ -44,7 +49,25 @@ const styles = stylex.create({
     /* Focus only makes it scroll by keyboard; a ring would frame the whole picture. */
     outlineStyle: 'none',
     boxShadow: 'none',
+    /* Words turn all at once, when the paper under them is half dark. */
+    transitionProperty: 'color',
+    transitionDuration: { default: '.14s', [REDUCED]: '0s' },
+    transitionDelay: { default: '.17s', [REDUCED]: '0s' },
   },
+  /* Night on top of the day's paper and under the words, so one can melt into the other. */
+  nightfall: { position: 'sticky', top: 0, height: 0, zIndex: -1, pointerEvents: 'none' },
+  nightSheet: {
+    position: 'absolute',
+    insetInline: 0,
+    top: 0,
+    height: '100cqh',
+    backgroundColor: '#10151f',
+    backgroundSize: '460px auto',
+    opacity: 0,
+    transitionProperty: 'opacity',
+    transitionDuration: { default: '.9s', [REDUCED]: '0s' },
+  },
+  fallen: { opacity: 1 },
   grain: (image: string) => ({ backgroundImage: image }),
   empty: {
     display: 'grid',
@@ -61,12 +84,17 @@ const styles = stylex.create({
 
 const REDUCED_MOTION = '(prefers-reduced-motion: reduce)';
 
+const grain = (image: string) => styles.grain(`url(${JSON.stringify(image)})`);
+
 function PaperPage({
   dark,
+  dusk = false,
   scrollerRef,
   children,
 }: {
   readonly dark: boolean;
+  /** Night has fallen over a page that began by day. */
+  readonly dusk?: boolean;
   readonly scrollerRef?: React.RefObject<HTMLDivElement | null>;
   readonly children?: React.ReactNode;
 }) {
@@ -76,18 +104,20 @@ function PaperPage({
   useEffect(() => {
     if (document.activeElement?.contains(ref.current)) ref.current?.focus({ preventScroll: true });
   }, [ref]);
+  const look = [styles.scroller, grain(dark ? paperDark : paperLight)];
   return (
     <div
       ref={ref}
       tabIndex={-1}
       data-part="scroller"
       data-testid="annual-review-page"
-      {...stylex.props(
-        dark && nightPaper,
-        styles.scroller,
-        styles.grain(`url(${JSON.stringify(dark ? paperDark : paperLight)})`)
-      )}
+      {...(dark || dusk ? atNight(...look) : stylex.props(...look))}
     >
+      {dark ? null : (
+        <div aria-hidden="true" {...stylex.props(styles.nightfall)}>
+          <div {...stylex.props(styles.nightSheet, grain(paperDark), dusk && styles.fallen)} />
+        </div>
+      )}
       {children}
     </div>
   );
@@ -142,6 +172,8 @@ export function SinceYouCame({
   const { t, i18n } = useTranslation();
   const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const endingRef = useRef<HTMLDivElement>(null);
+  const dusk = useReached(endingRef, scrollerRef);
   const filmRef = useRef<FilmHandle>(null);
   const [hidden, setHidden] = useState(false);
   const [canPaint, setCanPaint] = useState(true);
@@ -181,7 +213,7 @@ export function SinceYouCame({
     })) ?? false;
 
   return (
-    <PaperPage dark={dark} scrollerRef={scrollerRef}>
+    <PaperPage dark={dark} dusk={dusk} scrollerRef={scrollerRef}>
       <div {...stylex.props(filmStyles.srOnly)}>
         {storyLines(copy)
           .slice(0, -2)
@@ -251,16 +283,17 @@ export function SinceYouCame({
         runExport={runExport}
         onCopyText={copyText}
       />
-      <EndingSection
-        story={story}
-        copy={copy.ending}
-        card={copy.keepsake}
-        dark={dark}
-        still={still}
-        hidden={hidden}
-        onHiddenChange={setHidden}
-        runExport={runExport}
-      />
+      <div ref={endingRef}>
+        <EndingSection
+          story={story}
+          copy={copy.ending}
+          card={copy.keepsake}
+          still={still}
+          hidden={hidden}
+          onHiddenChange={setHidden}
+          runExport={runExport}
+        />
+      </div>
       <section {...stylex.props(after.bye)}>
         <Reveal>
           <h2 {...stylex.props(after.title)}>

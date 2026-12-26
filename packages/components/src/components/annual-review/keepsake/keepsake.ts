@@ -12,20 +12,61 @@ const EYE = 3.2;
 type Tilt = readonly [x: number, y: number];
 type Matrix = readonly number[];
 
+type Point = readonly [x: number, y: number];
+
 /** How the card is looked at. */
-type Shot = {
+export type Shot = {
   readonly tilt: Tilt;
+  /** Turned in its own plane, before it is tilted. */
+  readonly roll: number;
+  /** Where its water and light are in their own time. */
   readonly seconds: number;
   /** From the eye to the card. Farther away is a longer lens: the sides run straighter. */
   readonly eye: number;
   /** How far the room is moved, so its reflection falls elsewhere on the card. */
-  readonly aside: readonly [x: number, y: number];
+  readonly aside: Point;
+  /** How bright the window's reflection is. */
+  readonly gleam: number;
+  /** 1 shows the whole card with room around it. */
+  readonly zoom: number;
+  /** What the middle of the picture looks at, in the room. */
+  readonly centre: Point;
+  /** The depth in focus, in the room, and how wide the lens is open. */
+  readonly focus: number;
+  readonly lens: number;
 };
 
-function rotation([x, y]: Tilt): Matrix {
+/** As the reader holds it. */
+const IN_HAND = {
+  roll: 0,
+  eye: EYE,
+  aside: [0, 0],
+  gleam: 1,
+  zoom: 1,
+  centre: [0, 0],
+  focus: 0,
+  lens: 0,
+} as const satisfies Partial<Shot>;
+
+function rotation([x, y]: Tilt, roll = 0): Matrix {
   const [sx, cx, sy, cy] = [Math.sin(x), Math.cos(x), Math.sin(y), Math.cos(y)];
-  /* Rows of Ry * Rx: from the card to the room. */
-  return [cy, sy * sx, sy * cx, 0, cx, -sx, -sy, cy * sx, cy * cx];
+  const [sz, cz] = [Math.sin(roll), Math.cos(roll)];
+  /* Rows of Ry * Rx * Rz: from the card to the room. */
+  return [
+    [cy, sy * sx, sy * cx],
+    [0, cx, -sx],
+    [-sy, cy * sx, cy * cx],
+  ].flatMap(([a, b, c]) => [a! * cz + b! * sz, b! * cz - a! * sz, c!]);
+}
+
+/** Where a point of the card, from its middle, is in the room. */
+export function pointInRoom(
+  [x, y, z]: readonly [number, number, number],
+  { tilt, roll }: Pick<Shot, 'tilt' | 'roll'>
+): readonly [x: number, y: number, z: number] {
+  const m = rotation(tilt, roll);
+  const row = (i: number) => m[i]! * x + m[i + 1]! * y + m[i + 2]! * z;
+  return [row(0), row(3), row(6)];
 }
 
 /** Where a point of the picture (0–1) falls on the front sheet, in card units from its corner. */
@@ -71,6 +112,17 @@ function dropSprite(): HTMLCanvasElement {
   return canvas;
 }
 
+type FilmRoll = {
+  readonly texture: WebGLTexture;
+  readonly buffer: WebGLFramebuffer;
+  readonly develop: Program;
+};
+/** The card's own sheets take the units before it. */
+const FILM_UNIT = 7;
+const DEVELOP_FRAGMENT = `#version 300 es
+precision highp float;uniform sampler2D film;uniform float looks;out vec4 o;
+void main(){o=texelFetch(film,ivec2(gl_FragCoord.xy),0)/looks;}`;
+
 /** Draws the card into one canvas. Owns its context. */
 export class KeepsakeRenderer {
   private gl: WebGL2RenderingContext | null;
@@ -79,6 +131,7 @@ export class KeepsakeRenderer {
   private readonly water = document.createElement('canvas');
   private readonly sprite = dropSprite();
   private readonly breath = new Uint8Array(FOG_COLUMNS * FOG_ROWS);
+  private film: FilmRoll | null = null;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -150,9 +203,71 @@ export class KeepsakeRenderer {
     fog.changed = false;
   }
 
-  draw({ tilt, seconds, eye, aside }: Shot): void {
-    const { gl, canvas, program } = this;
+  draw(shot: Shot): void {
+    const { gl, canvas } = this;
     if (!gl || !canvas.width || !canvas.height) return;
+    this.aim(shot);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  /** One frame of film: many looks through the open lens, laid over each other. */
+  expose(shot: Shot, looks: number): void {
+    const { gl, canvas, program } = this;
+    if (!gl || !canvas.width || !canvas.height) throw new Error('The light on the card went out');
+    const film = (this.film ??= this.loadFilm(gl, canvas.width, canvas.height));
+    this.aim(shot);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, film.buffer);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+    for (let i = 0; i < looks; i += 1) {
+      const from = Math.sqrt((i + 0.5) / looks) * shot.lens;
+      const turn = i * 2.39996;
+      gl.uniform2f(program.at('lens'), Math.cos(turn) * from, Math.sin(turn) * from);
+      gl.uniform2f(
+        program.at('nudge'),
+        (((i * 0.7548777) % 1) - 0.5) / canvas.width,
+        (((i * 0.5698403) % 1) - 0.5) / canvas.height
+      );
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.useProgram(film.develop.handle);
+    gl.activeTexture(gl.TEXTURE0 + FILM_UNIT);
+    gl.bindTexture(gl.TEXTURE_2D, film.texture);
+    gl.uniform1i(film.develop.at('film'), FILM_UNIT);
+    gl.uniform1f(film.develop.at('looks'), looks);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    /* Waits for the graphics card, so frames never pile up behind it. */
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+  }
+
+  /** Sums of many looks go past what an ordinary canvas can hold. */
+  private loadFilm(gl: WebGL2RenderingContext, width: number, height: number): FilmRoll {
+    if (
+      !gl.getExtension('EXT_color_buffer_float') &&
+      !gl.getExtension('EXT_color_buffer_half_float')
+    )
+      throw new Error('This device cannot film the card');
+    const texture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + FILM_UNIT);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA16F, width, height);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    const buffer = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, buffer);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    return { texture, buffer, develop: createProgram(gl, SCENE_VERTEX, DEVELOP_FRAGMENT) };
+  }
+
+  private aim({ tilt, roll, seconds, eye, aside, gleam, zoom, centre, focus }: Shot): void {
+    const { canvas, program } = this;
+    const gl = this.gl!;
     gl.useProgram(program.handle);
     ['Painting', 'Days', 'Jelly', 'Boats', 'Words', 'Breath', 'Water'].forEach((name, index) => {
       gl.activeTexture(gl.TEXTURE0 + index);
@@ -161,16 +276,18 @@ export class KeepsakeRenderer {
     });
     /* The whole card stays in view whatever the shape of the canvas. */
     const aspect = canvas.width / canvas.height;
-    const height = Math.max(VIEW_HEIGHT, VIEW_WIDTH / aspect);
+    const height = Math.max(VIEW_HEIGHT, VIEW_WIDTH / aspect) / zoom;
     gl.uniform2f(program.at('view'), (height * aspect) / 2, height / 2);
-    gl.uniformMatrix3fv(program.at('R'), true, rotation(tilt));
+    gl.uniformMatrix3fv(program.at('R'), true, rotation(tilt, roll));
     gl.uniform1f(program.at('T'), seconds);
     gl.uniform1f(program.at('eyeAt'), eye);
     gl.uniform2f(program.at('aside'), aside[0], aside[1]);
+    gl.uniform1f(program.at('gleam'), gleam);
+    gl.uniform2f(program.at('centre'), centre[0], centre[1]);
+    gl.uniform1f(program.at('focus'), focus);
+    gl.uniform2f(program.at('lens'), 0, 0);
+    gl.uniform2f(program.at('nudge'), 0, 0);
     gl.viewport(0, 0, canvas.width, canvas.height);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
   private texture(mipmapped: boolean): void {
@@ -209,6 +326,8 @@ export class LivingKeepsake {
   private before = 0;
   private frameTime = 16;
   private sharpness = 1;
+  private playing = false;
+  private held = 0;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -235,12 +354,31 @@ export class LivingKeepsake {
   }
 
   play(): void {
-    if (this.frame) return;
+    this.playing = true;
+    if (this.frame || this.held) return;
     this.before = performance.now();
     this.frame = requestAnimationFrame(this.tick);
   }
 
   pause(): void {
+    this.playing = false;
+    this.stop();
+  }
+
+  /** Keeps it still while the graphics card is needed elsewhere, or it would give up sharpness. */
+  hold(): () => void {
+    this.held += 1;
+    this.stop();
+    let letGo = false;
+    return () => {
+      if (letGo) return;
+      letGo = true;
+      this.held -= 1;
+      if (this.playing) this.play();
+    };
+  }
+
+  private stop(): void {
     cancelAnimationFrame(this.frame);
     this.frame = 0;
   }
@@ -267,7 +405,7 @@ export class LivingKeepsake {
       }
     }
     if (this.fog.changed) this.renderer.soak(this.fog);
-    this.renderer.draw({ tilt: this.tilt, seconds: this.seconds, eye: EYE, aside: [0, 0] });
+    this.renderer.draw({ ...IN_HAND, tilt: this.tilt, seconds: this.seconds });
   };
 
   private lean(dt: number): void {
@@ -308,7 +446,13 @@ const PICTURE = { width: 1600, height: 2000 } as const;
  * Almost straight on, through a long lens, with the window's reflection kept off the words:
  * a picture cannot be tilted out of the glare the way the card on screen can.
  */
-const PORTRAIT: Shot = { tilt: [0.035, -0.075], seconds: 2.6, eye: 6.4, aside: [-0.05, 0.6] };
+export const PORTRAIT: Shot = {
+  ...IN_HAND,
+  tilt: [0.035, -0.075],
+  seconds: 2.6,
+  eye: 6.4,
+  aside: [-0.05, 0.6],
+};
 
 /** Breath is left only along the edges, whatever state the card on screen is in. */
 export function photograph(layers: KeepsakeLayers, fog: Fog | null): HTMLCanvasElement {

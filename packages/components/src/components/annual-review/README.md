@@ -66,6 +66,10 @@ the boats are pull requests, the window shows the usual hour, the coral is the d
 A number with no thing of its own stays with the title. Nothing to say means no thing,
 never an empty place. On a phone they lie in two columns under the card.
 
+It is always night here, whatever the app's theme. `dusk.ts` turns the paper dark once the
+ending has reached the middle of the screen, and back when it is scrolled away; everything
+before it follows the theme. Only this sheet changes, never the app's own theme.
+
 `ending-layout.ts` places everything, in units of its own frame, and breaks the lines. The
 page and the saved picture both draw that layout, so what is moved there moves in both; how
 a thing looks (its shadow, the edge of a print) is still written in each.
@@ -85,6 +89,14 @@ The card (`keepsake/`) is cast from clear sheets, to wipe, tilt and save.
 - Saved pictures are taken almost straight on, through a longer lens, with the window moved so
   its reflection stays off the words. The card on screen can be tilted out of the glare; a
   picture cannot.
+- Behind a saved card, and through its film, lies the person's own painting at night
+  (`behind-card.ts`), out of focus while the camera is close.
+- The film (`keepsake-clip.ts`) is one move: near the jellyfish, then up and away while the
+  lens grows longer and the focus passes to the name. The card stays one block. It ends in
+  the pose of the saved picture, so changing `PORTRAIT` changes both.
+- The film is drawn frame by frame, not recorded, so a slow device takes longer and may get a
+  smaller film, never a stuttering one. Without WebGL2 or a video encoder its button is not
+  offered.
 - It is lit only while on screen and gives up sharpness before smoothness. Without
   WebGL2 the same sheets are pressed flat, and nothing speaks of fog.
 
@@ -102,3 +114,4 @@ hold no words, and the card itself never names a project or a person. The note t
 - Coral is kept for the peak day. The Lody name appears once in the opening line and
   once as a small signature at the end.
 - No charts, tables, progress bars, star shapes, serif type or accent bars.
+- Things on one line are set apart by room, never by a middle dot, in every language.

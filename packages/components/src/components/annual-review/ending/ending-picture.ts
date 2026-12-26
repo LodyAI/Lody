@@ -1,6 +1,7 @@
 import type { SinceYouCameStory } from '@/lib/annual-review';
-import { paperDark, paperLight } from '../art';
+import { paperDark } from '../art';
 import type { KeepsakeInHand } from '../keepsake/keepsake-card';
+import { layBehind, paintBehind } from '../keepsake/behind-card';
 import { photograph } from '../keepsake/keepsake';
 import { pressFlat } from '../keepsake/keepsake-layers';
 import type { EndingCopy } from '../story-copy';
@@ -11,10 +12,10 @@ import { layoutEnding, TYPE, type EndingSprite, type Measure } from './ending-la
 type Draw = CanvasRenderingContext2D;
 
 /** How strongly the painting shows behind everything, on the page and in the picture. */
-export const BACKDROP_OPACITY = { light: 0.5, dark: 0.42 } as const;
+export const BACKDROP_OPACITY = 0.42;
 /** A small print of the window has a white edge, in units of the layout. */
 export const PRINT_EDGE = 7;
-export const PRINT_PAPER = { light: '#fffdf7', dark: '#e4dccb' } as const;
+export const PRINT_PAPER = '#e4dccb';
 
 const fontFamily = () => getComputedStyle(document.body).fontFamily || 'sans-serif';
 
@@ -47,17 +48,20 @@ function sheet(width: number, height: number): [HTMLCanvasElement, Draw] {
   return [canvas, g];
 }
 
-/** The card alone on paper. */
-export async function drawCardPicture(card: KeepsakeInHand, dark: boolean): Promise<Blob> {
+/** The card alone, in front of their painting. The last frame of its film is the same picture. */
+export async function drawCardPicture(
+  story: SinceYouCameStory,
+  card: KeepsakeInHand
+): Promise<Blob> {
   const [canvas, g] = sheet(1600, 2000);
-  await layPaper(g, dark);
+  layBehind(g, await paintBehind(story, canvas.width, canvas.height));
   drawCard(g, card, 0, 0, canvas.height);
   return toPng(canvas);
 }
 
-async function layPaper(g: Draw, dark: boolean): Promise<void> {
-  const grain = await loadImage(dark ? paperDark : paperLight);
-  g.fillStyle = g.createPattern(grain, 'repeat') ?? (dark ? '#10151f' : '#f6f3eb');
+async function layPaper(g: Draw): Promise<void> {
+  const grain = await loadImage(paperDark);
+  g.fillStyle = g.createPattern(grain, 'repeat') ?? '#10151f';
   g.fillRect(0, 0, g.canvas.width, g.canvas.height);
 }
 
@@ -80,17 +84,16 @@ export async function drawEnding(
   story: SinceYouCameStory,
   copy: EndingCopy,
   card: KeepsakeInHand,
-  look: { readonly portrait: boolean; readonly dark: boolean }
+  portrait: boolean
 ): Promise<Blob> {
-  const { portrait, dark } = look;
   await lettersReady();
   const layout = layoutEnding(copy, thingsFor(story), portrait, createMeasure());
   const { width, unit } = portrait ? PORTRAIT : LANDSCAPE;
   const height = portrait ? Math.round(layout.height * unit) : LANDSCAPE.height;
   const [canvas, g] = sheet(width, height);
-  await layPaper(g, dark);
+  await layPaper(g);
   const [paint, images] = await Promise.all([
-    paintEnding(story, copy, { width, height }, dark),
+    paintEnding(story, copy, { width, height }),
     Promise.all(
       layout.sprites.map(({ kind, source }) => (kind === 'dab' ? null : loadImage(source)))
     ),
@@ -110,7 +113,7 @@ export async function drawEnding(
     fade.addColorStop(1, 'rgb(0 0 0/0)');
     p.fillStyle = fade;
     p.fillRect(-9, -9, 18, 18);
-    g.globalAlpha = dark ? BACKDROP_OPACITY.dark : BACKDROP_OPACITY.light;
+    g.globalAlpha = BACKDROP_OPACITY;
     g.drawImage(faded, 0, 0);
     g.globalAlpha = 1;
   }
@@ -120,7 +123,7 @@ export async function drawEnding(
   g.scale(unit, unit);
   layout.sprites.forEach((sprite, i) => {
     const image = images[i] ?? paint?.dabs.get(sprite.source);
-    if (image) drawSprite(g, sprite, image, unit, dark);
+    if (image) drawSprite(g, sprite, image, unit);
   });
   const { x, y, height: stage } = layout.card;
   drawCard(g, card, x - (stage * 4) / 10, y - stage / 2, stage);
@@ -131,7 +134,7 @@ export async function drawEnding(
     const { size, leading, weight } = TYPE[role];
     g.font = `${weight} ${size}px ${family}`;
     g.textAlign = centred ? 'center' : 'left';
-    g.fillStyle = role === 'label' ? (dark ? '#a9a294' : '#6b6358') : dark ? '#ece5d8' : '#26221d';
+    g.fillStyle = role === 'label' ? '#a9a294' : '#ece5d8';
     lines.forEach((line, i) =>
       g.fillText(line, at.x, at.y + i * leading + leading / 2 + size * 0.35)
     );
@@ -144,20 +147,19 @@ function drawSprite(
   g: Draw,
   { kind, x, y, width, height, turn }: EndingSprite,
   image: CanvasImageSource,
-  unit: number,
-  dark: boolean
+  unit: number
 ) {
   g.save();
   g.translate(x + width / 2, y + height / 2);
   g.rotate((turn * Math.PI) / 180);
   if (kind === 'cup' || kind === 'print') {
     /* Shadows are measured in pixels, whatever the scale. */
-    g.shadowColor = dark ? 'rgb(0 0 0/.55)' : 'rgb(38 34 29/.3)';
+    g.shadowColor = 'rgb(0 0 0/.55)';
     g.shadowBlur = 18 * unit;
     g.shadowOffsetY = 8 * unit;
   }
   if (kind === 'print') {
-    g.fillStyle = dark ? PRINT_PAPER.dark : PRINT_PAPER.light;
+    g.fillStyle = PRINT_PAPER;
     g.fillRect(-width / 2, -height / 2, width, height);
     g.shadowColor = 'transparent';
     const edge = PRINT_EDGE;

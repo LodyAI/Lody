@@ -7,7 +7,7 @@
 export const KEEPSAKE_FRAGMENT = `#version 300 es
 precision highp float;in vec2 vv;out vec4 o;
 uniform sampler2D Painting,Days,Jelly,Boats,Words,Breath,Water;
-uniform mat3 R;uniform vec2 view,aside;uniform float T,eyeAt;
+uniform mat3 R;uniform vec2 view,centre,nudge,lens,aside;uniform float T,eyeAt,focus,gleam;
 const vec2 H=vec2(.5,.71);const float ROUND=.052;
 float h(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
 float n(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y);}
@@ -21,7 +21,7 @@ vec3 room(vec3 d){vec2 q=d.xy/max(d.z,.25)+aside;
  glass*=smoothstep(.035,.075,abs(w.x))*smoothstep(.03,.06,abs(w.y-.34))*smoothstep(.03,.06,abs(w.y+.34));
  float around=exp(-dot(w,w)*.55);
  vec2 l=(q-vec2(.56,.10))/vec2(.055,.50);float lamp=smoothstep(1.,.55,length(vec2(l.x,max(0.,abs(l.y)-.85)*7.)))*smoothstep(1.02,.8,abs(l.y));
- return vec3(1.,.97,.90)*glass*(5.4-1.1*w.y)+vec3(.80,.90,1.)*around*.55+vec3(1.,.83,.62)*lamp*2.6+vec3(.36,.43,.52)*(.5-.35*q.y);}
+ return vec3(1.,.97,.90)*glass*(5.4-1.1*w.y)*gleam+vec3(.80,.90,1.)*around*.55+vec3(1.,.83,.62)*lamp*2.6+vec3(.36,.43,.52)*(.5-.35*q.y);}
 
 float fresnel(vec3 d,vec3 m){return .042+.958*pow(1.-clamp(dot(-d,m),0.,1.),5.);}
 /* No sheet is perfectly flat, so each one bends the same window a little differently. */
@@ -52,7 +52,12 @@ vec2 onCard(vec2 p){return p/(2.*H)+.5;}
 vec4 boats(vec2 p,float b){vec2 u=onCard(p);u.y+=.0045*sin(T*1.1+floor(u.x*3.)*2.1);return texture(Boats,u,b);}
 
 void main(){
- vec3 eye=vec3(0.,0.,eyeAt),d=normalize((vec3((vv-.5)*2.*view,0.)-eye)*R),e=eye*R;
+ /* A look through one part of the lens. All of them meet at the depth in focus, and each pixel
+    turns the lens its own way, so what is out of focus is soft and not doubled. */
+ vec3 eye=vec3(centre,eyeAt),ray=vec3((vv+nudge-.5)*2.*view+centre,0.)-eye,sharp=eye+ray*((focus-eyeAt)/ray.z);
+ float spin=6.2832*fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))));
+ eye.xy+=mat2(cos(spin),-sin(spin),sin(spin),cos(spin))*lens;
+ vec3 d=normalize((sharp-eye)*R),e=eye*R;
  #define AT(depth) (e.xy+d.xy*(((depth)-e.z)/d.z))
  vec2 p=AT(0.);float aa=fwidth(p.x)*.8,front=smoothstep(aa,-aa,plate(p,H,ROUND));vec2 u=onCard(p);
 

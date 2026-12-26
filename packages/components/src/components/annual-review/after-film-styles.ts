@@ -34,7 +34,13 @@ export const after = stylex.create({
     textWrap: 'balance',
   },
   body: { margin: 0, lineHeight: 1.75, textWrap: 'pretty' },
-  soft: { color: paper.softInk },
+  /* Night falls over the page at the ending, and the words turn with it. */
+  soft: {
+    color: paper.softInk,
+    transitionProperty: 'color',
+    transitionDuration: { default: '.14s', [REDUCED]: '0s' },
+    transitionDelay: { default: '.17s', [REDUCED]: '0s' },
+  },
   spaced: { marginTop: '12px' },
   now: {
     margin: '16px 0 0',
