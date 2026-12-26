@@ -88,6 +88,11 @@ struct Committed {
     cred_hex: Zeroizing<String>,
 }
 
+enum AdmitWsError {
+    Tampered(&'static str),
+    Workspace { code: &'static str, detail: String },
+}
+
 #[derive(Default)]
 pub(super) struct DesktopAccountPairingState {
     account_id: Option<String>,
@@ -386,6 +391,28 @@ fn parse_keys_from_payload(payload: &Value) -> PortResult<(PairingKeys, String)>
     Ok((keys, lid))
 }
 
+fn verify_personal_pairing_row_evidence(
+    row: &PairingRequestRowV2,
+    expected_gid: GroupId,
+) -> Result<([u8; 16], [u8; 32], KeyBundle), &'static str> {
+    let (proof, digest) = decode_and_verify_device_evidence(&row.possession_evidence)
+        .map_err(|_| "invalid possession evidence")?;
+    if proof.kind != AdmissionDeviceKind::Personal
+        || proof.genesis != expected_gid
+        || proof.machine_id.is_some()
+    {
+        return Err("invalid possession evidence fields");
+    }
+    let bundle = KeyBundle::from_parts(
+        &proof.key_bundle.control_public_key,
+        &proof.key_bundle.signing_public_key,
+        &proof.key_bundle.encryption_public_key,
+        &proof.key_bundle.transport_public_key,
+    )
+    .map_err(|_| "invalid key bundle")?;
+    Ok((proof.target_membership_id, digest, bundle))
+}
+
 impl LoroE2eeRuntimeEngine {
     async fn require_pairing_account(&self) -> PortResult<String> {
         match self.resolve_account().await {
@@ -394,20 +421,33 @@ impl LoroE2eeRuntimeEngine {
         }
     }
 
-    async fn has_personal_custody(&self, gid: GroupId, acct: &str) -> PortResult<bool> {
+    async fn personal_custody_member_id(
+        &self,
+        gid: GroupId,
+        acct: &str,
+    ) -> PortResult<Option<[u8; 16]>> {
         let Some(s) = self
             .store
             .load(&self.custody_scope(gid))
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if s.custody_blob.is_empty() || s.safety_flags.effective_wipe_reason().is_some() {
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(CustodyContainer::decode(&s.custody_blob)
-            .is_ok_and(|c| !c.wiped && c.user_id == Self::account_user_id_bytes(acct)))
+        let Ok(c) = CustodyContainer::decode(&s.custody_blob) else {
+            return Ok(None);
+        };
+        if c.wiped || c.user_id != Self::account_user_id_bytes(acct) {
+            return Ok(None);
+        }
+        Ok(Some(c.member_id))
+    }
+
+    async fn has_personal_custody(&self, gid: GroupId, acct: &str) -> PortResult<bool> {
+        Ok(self.personal_custody_member_id(gid, acct).await?.is_some())
     }
 
     async fn submit_active(&self, a: &ActiveRequest) -> PortResult<()> {
@@ -994,13 +1034,29 @@ impl LoroE2eeRuntimeEngine {
         let (mut workspaces, mut unavailable) = (Vec::new(), Vec::new());
         for row in &req.rows {
             let gh = hex::encode(row.genesis);
-            let bundle = decode_device_evidence_key_bundle(&row.possession_evidence)
-                .map_err(|_| err(PortErrorKind::Forbidden, "pairing-tampered"))?;
+            let (target_membership_id, _, bundle) =
+                verify_personal_pairing_row_evidence(row, row.genesis)
+                    .map_err(|_| err(PortErrorKind::Forbidden, "pairing-tampered"))?;
             let dev_id = bundle.device_id(&ProtocolProfile::LODY_V1);
             let resolved = self.hint_by_genesis(&gh, &hints);
-            if let Some(ref h) = resolved
-                && self.has_personal_custody(row.genesis, &acct).await?
-            {
+            let custody_member_id = if resolved.is_some() {
+                self.personal_custody_member_id(row.genesis, &acct).await?
+            } else {
+                None
+            };
+            if let (Some(h), Some(member_id)) = (&resolved, custody_member_id) {
+                if target_membership_id != member_id {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %h.id,
+                        "desktop_inspect_account_pairing: requester target_membership_id does not match local custody member_id"
+                    );
+                    unavailable.push(json!({
+                        "workspaceId": h.id,
+                        "name": h.name,
+                        "errorCode": "e2ee_membership-mismatch",
+                    }));
+                    continue;
+                }
                 let admitted = match self
                     .resolve_desktop_runtime_for_command(
                         &WorkspaceId(h.id.clone()),
@@ -1009,9 +1065,9 @@ impl LoroE2eeRuntimeEngine {
                     .await
                 {
                     Ok(rt) => rt.inspect_verified_ledger().await.is_ok_and(|s| {
-                        s.devices
-                            .get(&dev_id)
-                            .is_some_and(|d| d.kind == DeviceKind::Personal)
+                        s.devices.get(&dev_id).is_some_and(|d| {
+                            d.kind == DeviceKind::Personal && d.membership_id == member_id
+                        })
                     }),
                     Err(_) => false,
                 };
@@ -1048,41 +1104,40 @@ impl LoroE2eeRuntimeEngine {
         ws: &WorkspaceId,
         row: &PairingRequestRowV2,
         cloud: &Arc<dyn E2eeCloudRpcPort>,
-    ) -> Option<Committed> {
+    ) -> Result<Committed, AdmitWsError> {
         let ws_lock = self.desktop_workspace_lock(ws);
         let _guard = ws_lock.lock().await;
-        let mut custody = self.unseal_workspace_custody(ws).await.ok()?;
+        let ws_err = |code: &'static str, detail: String| AdmitWsError::Workspace { code, detail };
+        let mut custody = self
+            .unseal_workspace_custody(ws)
+            .await
+            .map_err(|e| ws_err("e2ee_custody-unseal-failed", e.message))?;
         let gid = custody.scope.group_id;
         let rt = self
             .resolve_desktop_runtime_for_command(ws, Some(gid))
             .await
-            .ok()?;
+            .map_err(|e| ws_err("e2ee_runtime-unavailable", e.message))?;
         if rt.is_locked().await {
             let guard = self.prepare_at_rest_key_from_custody(ws, &custody);
-            Box::pin(rt.unlock()).await.ok()?;
+            Box::pin(rt.unlock())
+                .await
+                .map_err(|e| ws_err("e2ee_runtime-unlock-failed", e.to_string()))?;
             self.finish_workspace_unlock_with_guard(ws, guard)
                 .await
-                .ok()?;
+                .map_err(|e| ws_err("e2ee_runtime-unlock-failed", e.message))?;
         }
         let mut snap = self
             .ensure_desktop_ledger_writer_prefix(ws, cloud.as_ref(), &rt, &mut custody)
             .await
-            .ok()?;
-        let (proof, digest) = decode_and_verify_device_evidence(&row.possession_evidence).ok()?;
-        if proof.kind != AdmissionDeviceKind::Personal
-            || proof.genesis != gid
-            || proof.target_membership_id != custody.member_id
-            || proof.machine_id.is_some()
-        {
-            return None;
+            .map_err(|e| ws_err("e2ee_ledger-sync-failed", e.message))?;
+        let (target_membership_id, digest, bundle) =
+            verify_personal_pairing_row_evidence(row, gid).map_err(AdmitWsError::Tampered)?;
+        if target_membership_id != custody.member_id {
+            return Err(ws_err(
+                "e2ee_membership-mismatch",
+                "requester target_membership_id does not match approver custody member_id".into(),
+            ));
         }
-        let bundle = KeyBundle::from_parts(
-            &proof.key_bundle.control_public_key,
-            &proof.key_bundle.signing_public_key,
-            &proof.key_bundle.encryption_public_key,
-            &proof.key_bundle.transport_public_key,
-        )
-        .ok()?;
         let target_id = bundle.device_id(&ProtocolProfile::LODY_V1);
 
         let (record, hash, approver) =
@@ -1091,10 +1146,20 @@ impl LoroE2eeRuntimeEngine {
             }) {
                 let (recs, view) = fetch_and_verify_ledger_from_cloud(self, cloud, &ws.0, gid)
                     .await
-                    .ok()?;
-                find_personal_admission(&recs, &view, &target_id)?
+                    .map_err(|e| ws_err("e2ee_ledger-sync-failed", e.message))?;
+                find_personal_admission(&recs, &view, &target_id).ok_or_else(|| {
+                    ws_err(
+                        "e2ee_ledger-sync-failed",
+                        "verified personal admission record not found".into(),
+                    )
+                })?
             } else {
-                let (head, _) = custody.checkpoint?;
+                let (head, _) = custody.checkpoint.ok_or_else(|| {
+                    ws_err(
+                        "e2ee_invalid-ledger",
+                        "missing local ledger checkpoint".into(),
+                    )
+                })?;
                 let op = Operation::AdmitDevice {
                     kind: DeviceKind::Personal,
                     key_bundle: bundle.clone(),
@@ -1110,7 +1175,7 @@ impl LoroE2eeRuntimeEngine {
                     &mut OsCryptoRng,
                     &ProtocolProfile::LODY_V1,
                 )
-                .ok()?;
+                .map_err(|e| ws_err("e2ee_crypto-failed", e.to_string()))?;
                 cloud
                     .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
                         workspace_id: ws.0.clone(),
@@ -1121,10 +1186,16 @@ impl LoroE2eeRuntimeEngine {
                         evidence_hex: Some(hex::encode(&row.possession_evidence)),
                     })
                     .await
-                    .ok()?;
-                snap = rt.sync_ledger().await.ok()?;
+                    .map_err(|e| ws_err("e2ee_append-failed", e.message))?;
+                snap = rt
+                    .sync_ledger()
+                    .await
+                    .map_err(|e| ws_err("e2ee_admission-unconfirmed", e.to_string()))?;
                 if !snap.devices.contains_key(&target_id) {
-                    return None;
+                    return Err(ws_err(
+                        "e2ee_admission-unconfirmed",
+                        "admitted device missing from synced ledger".into(),
+                    ));
                 }
                 (rec, h, custody.device_id)
             };
@@ -1167,7 +1238,7 @@ impl LoroE2eeRuntimeEngine {
                 h.update(target_id);
                 Some((hex::encode(&h.finalize()[..16]), hex::encode(frame)))
             });
-        Some(Committed {
+        Ok(Committed {
             ws_id: ws.0.clone(),
             gid,
             record,
@@ -1238,6 +1309,14 @@ impl LoroE2eeRuntimeEngine {
                 .iter()
                 .find(|r| r.genesis == gid)
                 .ok_or_else(err_inv)?;
+            if let Err(reason) = verify_personal_pairing_row_evidence(row, gid) {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %ws.0,
+                    reason,
+                    "desktop_approve_account_pairing: tampered pairing evidence"
+                );
+                return Err(err(PortErrorKind::Forbidden, "pairing-tampered"));
+            }
             if !self.has_personal_custody(gid, &acct).await? {
                 return Err(err_inv());
             }
@@ -1245,7 +1324,11 @@ impl LoroE2eeRuntimeEngine {
         }
 
         let cloud = self.require_cloud_rpc()?;
-        let (mut committed, mut outcomes) = (Vec::new(), BTreeMap::<String, &'static str>::new());
+        let (mut committed, mut outcomes, mut error_codes) = (
+            Vec::new(),
+            BTreeMap::<String, &'static str>::new(),
+            BTreeMap::<String, &'static str>::new(),
+        );
         for (ws, row) in &selected {
             match check_pairing_request_lifetime(req.expires_at, self.clock.now_epoch_ms().as_u64())
             {
@@ -1260,9 +1343,24 @@ impl LoroE2eeRuntimeEngine {
                 Err(_) => return Err(err(PortErrorKind::Forbidden, "pairing-tampered")),
             }
             match Box::pin(self.admit_and_seal_ws(ws, row, &cloud)).await {
-                Some(c) => committed.push(c),
-                None => {
+                Ok(c) => committed.push(c),
+                Err(AdmitWsError::Tampered(reason)) => {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %ws.0,
+                        reason,
+                        "desktop_approve_account_pairing: tampered pairing evidence"
+                    );
+                    return Err(err(PortErrorKind::Forbidden, "pairing-tampered"));
+                }
+                Err(AdmitWsError::Workspace { code, detail }) => {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %ws.0,
+                        code,
+                        detail = %detail,
+                        "desktop_approve_account_pairing: workspace not admitted"
+                    );
                     outcomes.insert(ws.0.clone(), "not-admitted");
+                    error_codes.insert(ws.0.clone(), code);
                 }
             }
         }
@@ -1337,7 +1435,14 @@ impl LoroE2eeRuntimeEngine {
         }
         let rows: Vec<Value> = ws_ids
             .iter()
-            .map(|id| json!({ "workspaceId": id, "outcome": outcomes.get(id).copied().unwrap_or("not-admitted") }))
+            .map(|id| {
+                let outcome = outcomes.get(id).copied().unwrap_or("not-admitted");
+                let mut row = json!({ "workspaceId": id, "outcome": outcome });
+                if let Some(code) = error_codes.get(id).copied() {
+                    row["errorCode"] = json!(code);
+                }
+                row
+            })
             .collect();
         let result = json!({ "workspaces": rows });
         if ws_ids

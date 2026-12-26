@@ -882,6 +882,609 @@ async fn desktop_refresh_propagates_unauthorized_and_network_sync_failures() {
     assert!(team.cloud.fail_next_fetch_envelopes.lock().take().is_some());
 }
 
+async fn submit_custom_pairing_rows(
+    approver: &Person,
+    account_id: &str,
+    expires_at: u64,
+    specs: &[(&WorkspaceId, [u8; 32], [u8; 16], bool)],
+) -> (String, String) {
+    use loro_e2ee::dto::{
+        AccountPairingDirection, AccountPairingSubmitRequest, AccountPairingWorkspaceDto,
+    };
+    use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
+    use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
+        DeviceEvidenceFields, sign_device_evidence_with_rnd,
+    };
+    use loro_e2ee::loro_e2ee_core::protocol::ledger::{DeviceKind, KeyBundle};
+    use loro_e2ee::loro_e2ee_core::protocol::pairing::{
+        PairingDirection, PairingRequestRowV2, PairingRequestV2, derive_pairing_keys,
+        encode_pairing_request, encode_pairing_secret, format_pairing_string, pairing_request_tag,
+    };
+    use sha2::{Digest, Sha256};
+
+    let secret = random_bytes::<16>().unwrap();
+    let pairing_string = format_pairing_string(&encode_pairing_secret(&secret));
+    let keys = derive_pairing_keys(&secret);
+    let lookup_id = hex::encode(keys.lookup_id);
+    let profile = ProtocolProfile::LODY_V1;
+    let mut rows = Vec::with_capacity(specs.len());
+    let mut workspaces = Vec::with_capacity(specs.len());
+    for &(ws, gid, member_id, tamper_evidence) in specs {
+        let secrets = NodeDeviceSecrets {
+            transport_seed: random_bytes::<32>().unwrap(),
+            encryption_seed: random_bytes::<32>().unwrap(),
+            signature_seed: random_bytes::<32>().unwrap(),
+        };
+        let ident = secrets.derive_identity(&profile).unwrap();
+        let key_bundle = KeyBundle::from_parts(
+            &ident.control_public_key,
+            &ident.signing_public_key,
+            &ident.encryption_public_key,
+            &ident.transport_public_key,
+        )
+        .unwrap();
+        let (mut evidence, _) = sign_device_evidence_with_rnd(
+            &secrets.signature_seed,
+            &DeviceEvidenceFields {
+                genesis: gid,
+                target_membership_id: member_id,
+                kind: DeviceKind::Personal,
+                key_bundle,
+                machine_id: None,
+            },
+            &random_bytes::<32>().unwrap(),
+            &profile,
+        )
+        .unwrap();
+        if tamper_evidence {
+            let last = evidence.last_mut().expect("non-empty evidence");
+            *last ^= 0xFF;
+        }
+        let cred = random_bytes::<32>().unwrap();
+        rows.push(PairingRequestRowV2 {
+            genesis: gid,
+            possession_evidence: evidence,
+            credential_hash: Sha256::digest(cred).into(),
+        });
+        workspaces.push(AccountPairingWorkspaceDto {
+            workspace_id: ws.0.clone(),
+            genesis_hash: hex::encode(gid),
+        });
+    }
+    let req = PairingRequestV2 {
+        account: account_id.to_string(),
+        lookup_id: keys.lookup_id,
+        direction: PairingDirection::ApproverShows,
+        device_name: "Test Phone".to_string(),
+        expires_at,
+        rows,
+    };
+    let req_bytes = encode_pairing_request(&req).unwrap();
+    let req_tag = pairing_request_tag(&keys, &req).unwrap();
+    let summary = approver
+        .engine
+        .control_adapter(specs[0].0)
+        .pairing_submit(AccountPairingSubmitRequest {
+            lookup_id,
+            request_hex: hex::encode(&req_bytes),
+            request_tag_hex: hex::encode(req_tag),
+            direction: AccountPairingDirection::ApproverShows,
+            device_name: "Test Phone".to_string(),
+            expires_at,
+            workspaces,
+        })
+        .await
+        .expect("submit custom pairing request");
+    (pairing_string, summary.request_id)
+}
+
+async fn submit_custom_pairing_request(
+    approver: &Person,
+    ws: &WorkspaceId,
+    gid: [u8; 32],
+    account_id: &str,
+    member_id: [u8; 16],
+    expires_at: u64,
+    tamper_evidence: bool,
+) -> (String, String) {
+    submit_custom_pairing_rows(
+        approver,
+        account_id,
+        expires_at,
+        &[(ws, gid, member_id, tamper_evidence)],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pair_mobile_and_assert_unlocked(
+    team: &Team,
+    bob_desktop: &Person,
+    bob_mobile: &Person,
+    hints: &Value,
+    scope: &CustodyScope,
+    approver_shows: bool,
+    device_label: &str,
+    expected_epoch: u64,
+    expected_member_hex: &str,
+    previous_device_id: Option<&str>,
+) -> String {
+    let (start, pairing_string) = if approver_shows {
+        let code = team
+            .ok(bob_desktop, "desktop_account_pairing_code", json!({}))
+            .await;
+        let ps = code["pairingString"].as_str().unwrap().to_string();
+        let st = bob_mobile
+            .engine
+            .handle_s5_rpc(
+                "e2eePairStart",
+                json!({
+                    "mode": "requester",
+                    "workspaceId": team.ws.0,
+                    "pairingCode": ps,
+                    "deviceLabel": device_label,
+                }),
+            )
+            .await
+            .expect("approver-shows e2eePairStart");
+        (st, ps)
+    } else {
+        let st = bob_mobile
+            .engine
+            .handle_s5_rpc(
+                "e2eePairStart",
+                json!({
+                    "mode": "requester",
+                    "workspaceId": team.ws.0,
+                    "deviceLabel": device_label,
+                }),
+            )
+            .await
+            .expect("requester-shows e2eePairStart");
+        assert_eq!(st["status"], "pending");
+        let ps = st["pairingCode"].as_str().unwrap().to_string();
+        (st, ps)
+    };
+    let preview = team
+        .ok(
+            bob_desktop,
+            "desktop_inspect_account_pairing",
+            json!({ "pairingString": pairing_string, "hints": hints }),
+        )
+        .await;
+    assert_eq!(preview["workspaces"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["unavailable"], json!([]));
+    let approved = team
+        .ok(
+            bob_desktop,
+            "desktop_approve_account_pairing",
+            json!({
+                "pairingString": pairing_string,
+                "requestId": preview["requestId"],
+                "workspaceIds": [team.ws.0],
+                "hints": hints,
+            }),
+        )
+        .await;
+    assert_eq!(approved["workspaces"][0]["outcome"], "admitted");
+    assert!(approved["workspaces"][0].get("errorCode").is_none());
+    let poll = bob_mobile
+        .engine
+        .handle_s5_rpc(
+            "e2eePairPoll",
+            json!({
+                "pairingSessionId": start["pairingSessionId"],
+                "workspaceId": team.ws.0,
+            }),
+        )
+        .await
+        .expect("e2eePairPoll");
+    assert_eq!(poll["status"], "completed");
+
+    let status = bob_mobile
+        .engine
+        .handle_s5_rpc("e2eeStatus", json!({ "workspaceId": team.ws.0 }))
+        .await
+        .expect("mobile e2eeStatus");
+    assert_eq!(status["state"], "unlocked");
+    assert_eq!(status["epoch"], expected_epoch);
+    assert!(status["reason"].is_null());
+    let dev_id = status["deviceId"].as_str().unwrap().to_string();
+    if let Some(prev) = previous_device_id {
+        assert_ne!(dev_id, prev);
+    }
+    let row = bob_mobile
+        .engine
+        .store
+        .load(scope)
+        .await
+        .expect("load custody row")
+        .expect("custody row exists");
+    assert_eq!(row.safety_flags.wiped_reason, None);
+    assert!(!row.custody_blob.is_empty());
+    let container = CustodyContainer::decode(&row.custody_blob).unwrap();
+    assert_eq!(
+        container.member_id,
+        crate::util::decode_hex_16(expected_member_hex, "member_id").unwrap()
+    );
+    let refreshed = bob_mobile
+        .engine
+        .handle_s5_rpc("e2eeRefresh", json!({ "workspaceId": team.ws.0 }))
+        .await
+        .expect("mobile e2eeRefresh after pair");
+    assert_eq!(refreshed["state"], "unlocked");
+    dev_id
+}
+
+#[tokio::test]
+async fn mobile_repair_after_kick_rotate_and_reinvite_on_same_data_dir() {
+    let team = Team::new().await;
+    let bob_desktop = team.person(BOB);
+    let mut bob_mobile = team.person(BOB);
+
+    let m_old = team.join(&bob_desktop).await;
+    let owner_status = team.open(&team.owner).await;
+    let genesis_hash = owner_status["genesisHash"].as_str().unwrap().to_string();
+    let gid = decode_hex_32(&genesis_hash, "genesisHash").unwrap();
+    let scope = bob_mobile.engine.custody_scope(gid);
+    let hints = json!([{
+        "workspaceId": team.ws.0,
+        "name": "Vault",
+        "genesisHash": genesis_hash,
+    }]);
+
+    let dev_mob_1 = Box::pin(pair_mobile_and_assert_unlocked(
+        &team,
+        &bob_desktop,
+        &bob_mobile,
+        &hints,
+        &scope,
+        true,
+        "bob-mob-1",
+        0,
+        &m_old,
+        None,
+    ))
+    .await;
+
+    // Kick Bob (rotates epoch to 1) and seal a post-rotation message.
+    team.ok(
+        &team.owner,
+        "desktop_remove_member",
+        json!({ "membershipId": m_old }),
+    )
+    .await;
+    drop(team.seal(&team.owner, "after kick ep1").await);
+
+    let desk_err = team
+        .run(&bob_desktop, "desktop_refresh", json!({}))
+        .await
+        .expect_err("kicked desktop must fail refresh");
+    assert!(desk_err.message.contains("member_removed"), "{desk_err}");
+    let mob_err = bob_mobile
+        .engine
+        .handle_s5_rpc("e2eeRefresh", json!({ "workspaceId": team.ws.0 }))
+        .await
+        .expect_err("kicked mobile must fail refresh");
+    assert!(
+        mob_err.message.contains("pending_wipe:member_removed"),
+        "{mob_err}"
+    );
+    let wiped_status = bob_mobile
+        .engine
+        .handle_s5_rpc("e2eeStatus", json!({ "workspaceId": team.ws.0 }))
+        .await
+        .expect("wiped mobile status");
+    assert_eq!(wiped_status["state"], "revoked");
+    assert_eq!(wiped_status["reason"], "member_removed");
+    let wiped_row = bob_mobile
+        .engine
+        .store
+        .load(&scope)
+        .await
+        .expect("load wiped row")
+        .expect("wiped row exists");
+    assert_eq!(
+        wiped_row.safety_flags.wiped_reason,
+        Some(WipeReason::MemberRemoved)
+    );
+    assert!(wiped_row.custody_blob.is_empty());
+
+    // Re-invite Bob; desktop joins with fresh membership M_new.
+    let m_new = team.join(&bob_desktop).await;
+    assert_ne!(m_new, m_old);
+
+    // ApproverShows re-pair on the SAME bob_mobile dataDir.
+    let dev_mob_2 = Box::pin(pair_mobile_and_assert_unlocked(
+        &team,
+        &bob_desktop,
+        &bob_mobile,
+        &hints,
+        &scope,
+        true,
+        "bob-mob-2",
+        1,
+        &m_new,
+        Some(&dev_mob_1),
+    ))
+    .await;
+
+    // Second kick (rotates epoch to 2) + restart bob_mobile while wiped + RequesterShows re-pair.
+    team.ok(
+        &team.owner,
+        "desktop_remove_member",
+        json!({ "membershipId": m_new }),
+    )
+    .await;
+    drop(
+        bob_mobile
+            .engine
+            .handle_s5_rpc("e2eeRefresh", json!({ "workspaceId": team.ws.0 }))
+            .await
+            .expect_err("second kick mobile must fail refresh"),
+    );
+
+    bob_mobile.task.abort();
+    let (reopened_engine, reopened_backend, reopened_task) = build_device_engine_at(
+        &bob_mobile.dir,
+        Arc::clone(&bob_mobile.kek),
+        BOB,
+        Arc::clone(&team.cloud),
+        Arc::clone(&team.clock),
+    );
+    bob_mobile.engine = reopened_engine;
+    bob_mobile.backend = reopened_backend;
+    bob_mobile.task = reopened_task;
+
+    let m_3 = team.join(&bob_desktop).await;
+    assert_ne!(m_3, m_new);
+
+    drop(
+        Box::pin(pair_mobile_and_assert_unlocked(
+            &team,
+            &bob_desktop,
+            &bob_mobile,
+            &hints,
+            &scope,
+            false,
+            "bob-mob-3",
+            2,
+            &m_3,
+            Some(&dev_mob_2),
+        ))
+        .await,
+    );
+}
+
+#[tokio::test]
+async fn desktop_account_pairing_rejects_membership_mismatch_and_tampered_evidence_with_explicit_codes()
+ {
+    let team = Team::new().await;
+    let bob_desktop = team.person(BOB);
+
+    let m_old = team.join(&bob_desktop).await;
+    let owner_status = team.open(&team.owner).await;
+    let genesis_hash = owner_status["genesisHash"].as_str().unwrap().to_string();
+    let gid = decode_hex_32(&genesis_hash, "genesisHash").unwrap();
+    let hints = json!([{
+        "workspaceId": team.ws.0,
+        "name": "Vault",
+        "genesisHash": genesis_hash,
+    }]);
+
+    team.ok(
+        &team.owner,
+        "desktop_remove_member",
+        json!({ "membershipId": m_old }),
+    )
+    .await;
+    let m_new = team.join(&bob_desktop).await;
+    assert_ne!(m_new, m_old);
+
+    let expires_at = lody_ports::ClockPort::now_epoch_ms(team.clock.as_ref()).as_u64() + 300_000;
+    let (stale_code, stale_req_id) = submit_custom_pairing_request(
+        &bob_desktop,
+        &team.ws,
+        gid,
+        BOB,
+        crate::util::decode_hex_16(&m_old, "m_old").unwrap(),
+        expires_at,
+        false,
+    )
+    .await;
+
+    let preview = team
+        .ok(
+            &bob_desktop,
+            "desktop_inspect_account_pairing",
+            json!({ "pairingString": stale_code, "hints": hints }),
+        )
+        .await;
+    assert_eq!(preview["workspaces"], json!([]));
+    assert_eq!(
+        preview["unavailable"],
+        json!([{
+            "workspaceId": team.ws.0,
+            "name": "Vault",
+            "errorCode": "e2ee_membership-mismatch",
+        }])
+    );
+
+    let approved = team
+        .ok(
+            &bob_desktop,
+            "desktop_approve_account_pairing",
+            json!({
+                "pairingString": stale_code,
+                "requestId": stale_req_id,
+                "workspaceIds": [team.ws.0],
+                "hints": hints,
+            }),
+        )
+        .await;
+    assert_eq!(approved["workspaces"][0]["workspaceId"], team.ws.0);
+    assert_eq!(approved["workspaces"][0]["outcome"], "not-admitted");
+    assert_eq!(
+        approved["workspaces"][0]["errorCode"],
+        "e2ee_membership-mismatch"
+    );
+
+    let (tampered_code, tampered_req_id) = submit_custom_pairing_request(
+        &bob_desktop,
+        &team.ws,
+        gid,
+        BOB,
+        crate::util::decode_hex_16(&m_new, "m_new").unwrap(),
+        expires_at,
+        true,
+    )
+    .await;
+    let inspect_err = team
+        .run(
+            &bob_desktop,
+            "desktop_inspect_account_pairing",
+            json!({ "pairingString": tampered_code, "hints": hints }),
+        )
+        .await
+        .expect_err("tampered evidence inspect must fail");
+    assert!(
+        inspect_err.message.contains("e2ee_pairing-tampered"),
+        "{inspect_err}"
+    );
+    let approve_err = team
+        .run(
+            &bob_desktop,
+            "desktop_approve_account_pairing",
+            json!({
+                "pairingString": tampered_code,
+                "requestId": tampered_req_id,
+                "workspaceIds": [team.ws.0],
+                "hints": hints,
+            }),
+        )
+        .await
+        .expect_err("tampered evidence approve must fail");
+    assert!(
+        approve_err.message.contains("e2ee_pairing-tampered"),
+        "{approve_err}"
+    );
+
+    // Multi-workspace request: first row valid, second row tampered. Approval must
+    // reject before appending any admission record to the first workspace's ledger.
+    let ws2 = WorkspaceId("ws-members-2".to_string());
+    create_encrypted_workspace_on_device(
+        &team.owner.engine,
+        &team.cloud,
+        OWNER,
+        &ws2,
+        "req_members_create_000002",
+    )
+    .await;
+    let offer2 = exec_json(
+        &team.owner.engine,
+        &ws2,
+        "desktop_create_member_invitation",
+        json!({ "mode": "link" }),
+    )
+    .await
+    .unwrap();
+    let req2 = exec_json(
+        &bob_desktop.engine,
+        &ws2,
+        "desktop_prepare_member_join",
+        json!({ "offer": offer2, "linkSecret": "AAAAAAAAAAAAAAAAAAAAAA" }),
+    )
+    .await
+    .unwrap();
+    let m2 = req2["requestId"].as_str().unwrap().to_string();
+    exec_json(
+        &team.owner.engine,
+        &ws2,
+        "desktop_approve_member_join",
+        json!({ "requestId": m2, "mode": "explicit" }),
+    )
+    .await
+    .unwrap();
+    let claim2 = exec_json(
+        &bob_desktop.engine,
+        &ws2,
+        "desktop_claim_member_join",
+        json!({ "requestId": m2 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(claim2["ready"], true);
+    let status2 = exec_json(
+        &bob_desktop.engine,
+        &ws2,
+        "desktop_open",
+        json!({ "expectedAccountId": BOB }),
+    )
+    .await
+    .unwrap();
+    let genesis_hash_2 = status2["genesisHash"].as_str().unwrap().to_string();
+    let gid2 = decode_hex_32(&genesis_hash_2, "genesisHash").unwrap();
+
+    let ws1_before = team.cloud.fetch_ledger_events(&gid, 0, 512).await.unwrap();
+    let ws2_before = team.cloud.fetch_ledger_events(&gid2, 0, 512).await.unwrap();
+
+    let (mixed_code, mixed_req_id) = submit_custom_pairing_rows(
+        &bob_desktop,
+        BOB,
+        expires_at,
+        &[
+            (
+                &team.ws,
+                gid,
+                crate::util::decode_hex_16(&m_new, "m_new").unwrap(),
+                false,
+            ),
+            (
+                &ws2,
+                gid2,
+                crate::util::decode_hex_16(&m2, "m2").unwrap(),
+                true,
+            ),
+        ],
+    )
+    .await;
+    let mixed_hints = json!([
+        {
+            "workspaceId": team.ws.0,
+            "name": "Vault",
+            "genesisHash": genesis_hash,
+        },
+        {
+            "workspaceId": ws2.0,
+            "name": "Vault 2",
+            "genesisHash": genesis_hash_2,
+        },
+    ]);
+    let mixed_err = team
+        .run(
+            &bob_desktop,
+            "desktop_approve_account_pairing",
+            json!({
+                "pairingString": mixed_code,
+                "requestId": mixed_req_id,
+                "workspaceIds": [team.ws.0, ws2.0],
+                "hints": mixed_hints,
+            }),
+        )
+        .await
+        .expect_err("multi-workspace approve with tampered second row must fail");
+    assert!(
+        mixed_err.message.contains("e2ee_pairing-tampered"),
+        "{mixed_err}"
+    );
+    let ws1_after = team.cloud.fetch_ledger_events(&gid, 0, 512).await.unwrap();
+    let ws2_after = team.cloud.fetch_ledger_events(&gid2, 0, 512).await.unwrap();
+    assert_eq!(ws1_after.events.len(), ws1_before.events.len());
+    assert_eq!(ws1_after.head_seq, ws1_before.head_seq);
+    assert_eq!(ws2_after.events.len(), ws2_before.events.len());
+    assert_eq!(ws2_after.head_seq, ws2_before.head_seq);
+}
+
 #[cfg(test)]
 #[path = "desktop_machine_tests.rs"]
 mod machine_tests;
