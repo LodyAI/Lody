@@ -154,7 +154,8 @@ test('Turn into › Table makes an empty node a 2×2 table editing its first hea
   await expect(row.locator('[data-today-table-cell]')).toHaveCount(4);
   await expect(row.locator('[data-today-table-cell="0:0"] textarea')).toBeFocused();
   await page.keyboard.type('Owner');
-  await page.keyboard.press('Tab');
+  await row.locator('[data-today-table-cell="0:1"]').click();
+  await expect(row.locator('[data-today-table-cell="0:1"] textarea')).toBeFocused();
   await page.keyboard.type('Due');
   await page.keyboard.press('Enter');
   await expect(row.locator('[data-today-table-cell="0:0"]')).toHaveText('Owner');

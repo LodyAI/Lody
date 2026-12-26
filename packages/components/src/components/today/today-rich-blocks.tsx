@@ -576,6 +576,8 @@ export function TodayTableView(props: {
                 if (!event.currentTarget.contains(event.target as Node)) return;
                 if ((event.target as Element).closest('button')) return;
                 event.preventDefault();
+                // Switching cells can unmount the textarea before its blur commits the draft.
+                if (typing) finish(draft, 'none');
                 startTyping(at);
               }
             : undefined
