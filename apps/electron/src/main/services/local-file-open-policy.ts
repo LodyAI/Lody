@@ -1,5 +1,5 @@
-import { realpath, stat } from 'node:fs/promises'
-import { basename, dirname, extname, join } from 'node:path'
+import { lstat, readlink, realpath, stat } from 'node:fs/promises'
+import { basename, dirname, extname, join, posix, win32 } from 'node:path'
 
 // Default handlers run these types instead of displaying them: programs,
 // installers, scripts that an OS or interpreter launcher executes on open,
@@ -179,21 +179,71 @@ async function isBundleDirectory(directory: string): Promise<boolean> {
   return false
 }
 
+const MAX_SYMLINK_HOPS = 40
+
 /** Reject UNC network shares (`\\server\share`, `//server/share`) and Windows device namespaces before touching disk. */
 export function isNetworkOrDevicePath(targetPath: string): boolean {
   const trimmed = targetPath.trim()
   return trimmed.length === 0 || /^(?:[\\/]){2}/u.test(trimmed)
 }
 
+async function resolveSymlinkSafePath(
+  targetPath: string,
+  ops: { lstat: typeof lstat; readlink: typeof readlink }
+): Promise<string | null> {
+  const splitAbs = (v: string) => {
+    const root = !isNetworkOrDevicePath(v) ? v.match(/^(?:[A-Za-z]:[\\/]|[\\/])/u)?.[0] : null
+    return root
+      ? {
+          root,
+          segs: v
+            .slice(root.length)
+            .split(/[\\/]+/u)
+            .filter(Boolean)
+        }
+      : null
+  }
+  const parsed = splitAbs(targetPath)
+  if (!parsed) return null
+  let current = parsed.root
+  const queue = [...parsed.segs]
+  for (let hops = 0; queue.length > 0;) {
+    const seg = queue.shift()!
+    if (seg === '.') continue
+    const api = /^[A-Za-z]:[\\/]/u.test(current) ? win32 : posix
+    if (seg === '..') {
+      current = api.dirname(current)
+      continue
+    }
+    const next = api.join(current, seg)
+    if (isNetworkOrDevicePath(next)) return null
+    if (!(await ops.lstat(next)).isSymbolicLink()) {
+      current = next
+      continue
+    }
+    if (++hops > MAX_SYMLINK_HOPS) return null
+    const link = await ops.readlink(next)
+    if (isNetworkOrDevicePath(link)) return null
+    const rooted = /^[A-Za-z]:[\\/]/u.test(link) || (api === posix && link.startsWith('/'))
+    const reparsed = splitAbs(rooted ? link : api.resolve(current, link))
+    if (!reparsed) return null
+    current = reparsed.root
+    queue.unshift(...reparsed.segs)
+  }
+  return isNetworkOrDevicePath(current) ? null : current
+}
+
 /** Return the checked real path, so callers never reopen the original symlink. */
 export async function resolveOpenableLocalPath(
   targetPath: string,
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  fsOps = { lstat, readlink, realpath, stat }
 ): Promise<string | null> {
-  if (isNetworkOrDevicePath(targetPath)) return null
-  const resolved = await realpath(targetPath)
+  const safePath = await resolveSymlinkSafePath(targetPath, fsOps)
+  if (!safePath) return null
+  const resolved = await fsOps.realpath(safePath)
   if (isNetworkOrDevicePath(resolved)) return null
-  const info = await stat(resolved)
+  const info = await fsOps.stat(resolved)
   if (info.isDirectory()) {
     // Opening a directory asks the OS to handle that directory, not its ancestors.
     return platform === 'darwin' && MAC_BUNDLE_SUFFIX.test(basename(resolved)) ? null : resolved

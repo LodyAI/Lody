@@ -57,7 +57,10 @@ import {
   setWindowWarmupEnabled
 } from '../../window-warm-service'
 import { setMenuLanguage } from '../../menu'
-import { resolveOpenableLocalPath } from '../../services/local-file-open-policy'
+import {
+  isNetworkOrDevicePath,
+  resolveOpenableLocalPath
+} from '../../services/local-file-open-policy'
 import { localFileActionError } from '../../services/local-file-action-error'
 import {
   approvePathLauncher,
@@ -722,6 +725,9 @@ export class AppIpc extends ProductWindowIpcService {
     const parsed = PathLauncherRequestSchema.safeParse(payload)
     if (!parsed.success) {
       return { launched: false as const, error: 'invalid_payload' }
+    }
+    if (isNetworkOrDevicePath(parsed.data.targetPath)) {
+      return { launched: false as const, error: 'invalid_path' }
     }
     const input = resolvePathLauncher(parsed.data)
     return input

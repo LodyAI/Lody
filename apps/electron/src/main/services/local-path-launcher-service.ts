@@ -26,6 +26,7 @@ import {
   probePathLauncher,
   selectSafePathLauncherInput
 } from './local-path-launcher-core'
+import { isNetworkOrDevicePath } from './local-file-open-policy'
 import { getUserShellEnvCachedLegacy, shouldUseWindowsShell } from './shell-env'
 
 const PROBE_CACHE_MS = 5 * 60 * 1000
@@ -319,8 +320,9 @@ const builtinIds = new Set([
 ])
 
 export function resolvePathLauncher(request: PathLauncherRequest): LaunchLocalPathInput | null {
-  if (!path.isAbsolute(request.targetPath)) return null
+  if (isNetworkOrDevicePath(request.targetPath) || !path.isAbsolute(request.targetPath)) return null
   const targetPath = path.normalize(request.targetPath)
+  if (isNetworkOrDevicePath(targetPath)) return null
   if (builtinIds.has(request.launcherId)) {
     if (request.launcherId === 'xcode' && process.platform !== 'darwin') return null
     if (request.launcherId === 'ghostty' && !['darwin', 'linux'].includes(process.platform))

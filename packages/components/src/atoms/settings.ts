@@ -38,21 +38,15 @@ export const prLinkOpenDestinationAtom = atom(
   }
 );
 
-export const LOCAL_FILE_LINK_MODIFIER_ACTION_STORAGE_KEY = 'lody-local-file-link-modifier-action';
-export const LOCAL_FILE_LINK_MODIFIER_ACTION_VALUES = [
-  'default-app',
-  'editor',
-  'built-in',
-] as const;
-export type LocalFileLinkModifierAction = (typeof LOCAL_FILE_LINK_MODIFIER_ACTION_VALUES)[number];
+const LOCAL_FILE_LINK_MODIFIER_KEY = 'lody-local-file-link-modifier-action';
+export type LocalFileLinkModifierAction = 'default-app' | 'editor' | 'built-in';
 
 export function normalizeLocalFileLinkModifierAction(value: unknown): LocalFileLinkModifierAction {
-  if (value === 'editor' || value === 'built-in') return value;
-  return 'default-app';
+  return value === 'editor' || value === 'built-in' ? value : 'default-app';
 }
 
-const localFileLinkModifierActionStorageAtom = atomWithStorage<unknown>(
-  LOCAL_FILE_LINK_MODIFIER_ACTION_STORAGE_KEY,
+const localFileLinkModifierStorageAtom = atomWithStorage<unknown>(
+  LOCAL_FILE_LINK_MODIFIER_KEY,
   'default-app',
   undefined,
   { getOnInit: true }
@@ -61,16 +55,13 @@ const localFileLinkModifierActionStorageAtom = atomWithStorage<unknown>(
 /** Desktop app: action when Cmd/Ctrl-clicking a local file link in an agent reply. */
 export const localFileLinkModifierActionAtom = atom(
   (get): LocalFileLinkModifierAction =>
-    normalizeLocalFileLinkModifierAction(get(localFileLinkModifierActionStorageAtom)),
+    normalizeLocalFileLinkModifierAction(get(localFileLinkModifierStorageAtom)),
   (_get, set, nextValue: LocalFileLinkModifierAction) => {
     const normalized = normalizeLocalFileLinkModifierAction(nextValue);
     if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(
-        LOCAL_FILE_LINK_MODIFIER_ACTION_STORAGE_KEY,
-        JSON.stringify(normalized)
-      );
+      window.localStorage.setItem(LOCAL_FILE_LINK_MODIFIER_KEY, JSON.stringify(normalized));
     }
-    set(localFileLinkModifierActionStorageAtom, normalized);
+    set(localFileLinkModifierStorageAtom, normalized);
   }
 );
 

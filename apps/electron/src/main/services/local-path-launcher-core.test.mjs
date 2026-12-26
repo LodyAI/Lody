@@ -255,9 +255,16 @@ void test('default opening allows documents under bundle-like repository directo
   assert.equal(await canOpenLocalPath(join(flatBundle, 'notes.txt'), 'darwin'), false)
 })
 
-void test('local file open policy rejects UNC network and Windows device paths before touching disk', async () => {
+void test('local file open policy rejects UNC, device paths, and symlinks to UNC before realpath', async () => {
   const { resolveOpenableLocalPath } = await import('./local-file-open-policy.ts')
-  for (const unsafeTarget of [
+  const fail = (name) => async () => assert.fail(`${name} must not run`)
+  const noTouch = {
+    lstat: fail('lstat'),
+    readlink: fail('readlink'),
+    realpath: fail('realpath'),
+    stat: fail('stat')
+  }
+  for (const bad of [
     '\\\\attacker.example\\share\\report.pdf',
     '//attacker.example/share/report.pdf',
     '///attacker.example/share/report.pdf',
@@ -266,9 +273,31 @@ void test('local file open policy rejects UNC network and Windows device paths b
     '//?/C:/Users/dev/report.pdf',
     '//./pipe/lody'
   ]) {
-    assert.equal(await resolveOpenableLocalPath(unsafeTarget, 'win32'), null, unsafeTarget)
-    assert.equal(await resolveOpenableLocalPath(unsafeTarget, 'darwin'), null, unsafeTarget)
+    assert.equal(await resolveOpenableLocalPath(bad, 'win32', noTouch), null, bad)
+    assert.equal(await resolveOpenableLocalPath(bad, 'darwin', noTouch), null, bad)
   }
+  const linkOps = (targets) => ({
+    lstat: async (p) => ({ isSymbolicLink: () => Object.hasOwn(targets, p) }),
+    readlink: async (p) => targets[p],
+    realpath: fail('realpath'),
+    stat: fail('stat')
+  })
+  assert.equal(
+    await resolveOpenableLocalPath(
+      'C:\\Users\\dev\\share\\r.pdf',
+      'win32',
+      linkOps({ 'C:\\Users\\dev\\share': '\\\\attacker.example\\share' })
+    ),
+    null
+  )
+  assert.equal(
+    await resolveOpenableLocalPath(
+      '/tmp/a',
+      'darwin',
+      linkOps({ '/tmp/a': '/tmp/b', '/tmp/b': '/tmp/a' })
+    ),
+    null
+  )
 })
 
 void test('default-open IPC opens the checked real document when the original symlink is replaced', async (t) => {
@@ -278,7 +307,8 @@ void test('default-open IPC opens the checked real document when the original sy
   const { join } = await import('node:path')
   const { runInNewContext } = await import('node:vm')
   const { createRequire } = await import('node:module')
-  const { resolveOpenableLocalPath } = await import('./local-file-open-policy.ts')
+  const { isNetworkOrDevicePath, resolveOpenableLocalPath } =
+    await import('./local-file-open-policy.ts')
   const { localFileActionError } = await import('./local-file-action-error.ts')
   const require = createRequire(import.meta.url)
   const ts = require('typescript')
@@ -304,6 +334,7 @@ void test('default-open IPC opens the checked real document when the original sy
     },
     '../../services/local-file-action-error': { localFileActionError },
     '../../services/local-file-open-policy': {
+      isNetworkOrDevicePath,
       resolveOpenableLocalPath: async (path) => {
         const checked = await resolveOpenableLocalPath(path)
         if (path === alias) {
@@ -353,6 +384,7 @@ void test('launcher commands come from main configuration and custom changes req
   const ts = require('typescript')
   const ipc = await import('@lody/shared/electron-ipc')
   const core = await import('./local-path-launcher-core.ts')
+  const openPolicy = await import('./local-file-open-policy.ts')
   const pathModule = await import('node:path')
   const { EventEmitter } = await import('node:events')
   const runtimeProcess = { platform: 'darwin', env: {} }
@@ -405,6 +437,7 @@ void test('launcher commands come from main configuration and custom changes req
     },
     '../utils': {},
     './local-path-launcher-core': core,
+    './local-file-open-policy': openPolicy,
     './shell-env': {
       getUserShellEnvCachedLegacy: async () => ({}),
       shouldUseWindowsShell: (command) =>
@@ -441,6 +474,9 @@ void test('launcher commands come from main configuration and custom changes req
   assert.equal(built.command.args[1], request.targetPath)
   assert.equal(exports.resolvePathLauncher({ ...request, launcherId: 'sh' }), null)
   assert.equal(exports.resolvePathLauncher({ ...request, launcherId: 'custom:editor' }), null)
+  for (const badPath of ['//attacker.example/share/a.md', '//?/C:/Users/dev/a.md']) {
+    assert.equal(exports.resolvePathLauncher({ ...request, targetPath: badPath }), null, badPath)
+  }
   const custom = { id: 'editor', label: 'My editor', commandTemplate: 'code-insiders "{path}"' }
   assert.equal((await exports.approvePathLauncher(custom, owner)).approved, false)
   assert.equal(launchers.length, 0)
@@ -476,6 +512,9 @@ void test('launcher commands come from main configuration and custom changes req
     'code-insiders'
   )
   runtimeProcess.platform = 'win32'
+  for (const badPath of ['\\\\attacker.example\\share\\a.md', '\\\\?\\C:\\Users\\dev\\a.md']) {
+    assert.equal(exports.resolvePathLauncher({ ...request, targetPath: badPath }), null, badPath)
+  }
   const windowsRequest = { ...request, targetPath: 'C:\\R&D\\repo' }
   const windowsInput = exports.resolvePathLauncher(windowsRequest)
   assert.notEqual(windowsInput, null)

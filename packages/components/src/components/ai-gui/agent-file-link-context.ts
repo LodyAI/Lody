@@ -15,11 +15,7 @@ export type AgentFileLinkModifierClickHandler = (
   event: LocalFileLinkModifierClickEvent
 ) => boolean;
 
-/**
- * Conversation surfaces provide this capability at their boundary so
- * Cmd/Ctrl-clicking a local file link can open it on the owning machine
- * without bypassing the session's local-host security gate.
- */
+/** Provided by conversation surfaces so Cmd/Ctrl-click reuses the session local-host gate. */
 export const AgentFileLinkModifierClickContext = createContext<
   AgentFileLinkModifierClickHandler | undefined
 >(undefined);

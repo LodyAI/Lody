@@ -66,7 +66,8 @@ import type {
 } from '../src/lib/session-file-provider';
 import { createFakeSessionFileProvider } from '../src/lib/session-file-provider';
 import { toast } from '../src/lib/toast';
-import type { SessionMeta } from '@lody/shared';
+import { getSessionRoomId, type SessionId, type SessionMeta } from '@lody/shared';
+import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import { localFileLinkModifierActionAtom } from '../src/atoms/settings';
 import {
   AgentFileLinkModifierClickContext,
@@ -327,256 +328,227 @@ describe('SessionAgentFileLinkMenuProvider', () => {
     expect(container?.querySelector('code')?.textContent).toBe('src/a.ts');
   });
 
+  const setOs = (os: string) => {
+    (window as { __LODY_PLATFORM__?: { os: string } }).__LODY_PLATFORM__ = { os };
+  };
   const renderWithStore = async (
     session: SessionMeta,
     text: string,
-    options: {
-      store?: ReturnType<typeof createStore>;
-      onAgentFileLinkClick?: (href: string) => void;
-    } = {}
+    store?: ReturnType<typeof createStore>,
+    onAgentFileLinkClick?: (h: string) => void
   ) => {
     await act(async () => {
       root?.render(
-        <Provider store={options.store}>
+        <Provider store={store}>
           <SessionAgentFileLinkMenuProvider session={session}>
-            <MarkdownRenderer text={text} onAgentFileLinkClick={options.onAgentFileLinkClick} />
+            <MarkdownRenderer text={text} onAgentFileLinkClick={onAgentFileLinkClick} />
           </SessionAgentFileLinkMenuProvider>
         </Provider>
       );
       await Promise.resolve();
     });
   };
-
   const clickLink = async (selector: string, init: MouseEventInit = {}) => {
-    const link = container?.querySelector<HTMLButtonElement>(selector);
-    if (!link) throw new Error(`Link not found: ${selector}`);
+    const link = container!.querySelector<HTMLButtonElement>(selector)!;
     await act(async () => {
       link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init }));
       await Promise.resolve();
     });
   };
 
-  it('keeps plain left-click in preview while Cmd+Click opens local file:/// links on macOS Electron', async () => {
-    const store = createStore();
-    const onAgentFileLinkClick = vi.fn();
-    const href = 'file:///Users/dev/project/report.pdf';
-    await renderWithStore(ROOT_SESSION, `[report.pdf](${href})`, { store, onAgentFileLinkClick });
-
-    await clickLink(`button[title="${href}"]`);
-    expect(onAgentFileLinkClick).toHaveBeenCalledTimes(1);
-    expect(onAgentFileLinkClick).toHaveBeenLastCalledWith(href);
-    expect(openLocalPath).not.toHaveBeenCalled();
-
-    await clickLink(`button[title="${href}"]`, { metaKey: true });
-    expect(openLocalPath).toHaveBeenCalledTimes(1);
-    expect(openLocalPath).toHaveBeenLastCalledWith('/Users/dev/project/report.pdf');
-    expect(onAgentFileLinkClick).toHaveBeenCalledTimes(1);
-
-    for (const init of [
-      { ctrlKey: true },
-      { metaKey: true, shiftKey: true },
-      { metaKey: true, altKey: true },
-      { metaKey: true, ctrlKey: true },
-    ]) {
-      await clickLink(`button[title="${href}"]`, init);
-    }
-    expect(openLocalPath).toHaveBeenCalledTimes(1);
-    expect(launchLocalPath).not.toHaveBeenCalled();
-    expect(onAgentFileLinkClick).toHaveBeenCalledTimes(5);
-  });
-
+  const ctrlIgnored = [
+    {},
+    { metaKey: true },
+    { ctrlKey: true, shiftKey: true },
+    { ctrlKey: true, altKey: true },
+  ];
   it.each([
-    {
-      os: 'win32',
-      href: 'file:///C:/Users/dev/report.pdf',
-      expectedPath: 'C:/Users/dev/report.pdf',
-    },
-    { os: 'linux', href: 'file:///home/dev/report.pdf', expectedPath: '/home/dev/report.pdf' },
-  ])(
-    'uses Ctrl+Click on $os Electron and honors default-app, editor, and built-in preferences',
-    async ({ os, href, expectedPath }) => {
-      (window as { __LODY_PLATFORM__?: { os: string } }).__LODY_PLATFORM__ = { os };
+    [
+      'darwin',
+      'file:///Users/dev/project/report.pdf',
+      '/Users/dev/project/report.pdf',
+      { metaKey: true },
+      [
+        {},
+        { ctrlKey: true },
+        { metaKey: true, shiftKey: true },
+        { metaKey: true, altKey: true },
+        { metaKey: true, ctrlKey: true },
+      ],
+    ],
+    [
+      'win32',
+      'file:///C:/Users/dev/report.pdf',
+      'C:/Users/dev/report.pdf',
+      { ctrlKey: true },
+      ctrlIgnored,
+    ],
+    [
+      'linux',
+      'file:///home/dev/report.pdf',
+      '/home/dev/report.pdf',
+      { ctrlKey: true },
+      ctrlIgnored,
+    ],
+  ] as const)(
+    'honors plain preview, modifier external open, and preferences on %s Electron',
+    async (os, href, expectedPath, trigger, ignored) => {
+      setOs(os);
       const store = createStore();
-      const onAgentFileLinkClick = vi.fn();
-      await renderWithStore(ROOT_SESSION, `[report.pdf](${href})`, { store, onAgentFileLinkClick });
+      const onPreview = vi.fn();
+      await renderWithStore(ROOT_SESSION, `[report.pdf](${href})`, store, onPreview);
 
-      await clickLink(`button[title="${href}"]`, { ctrlKey: true });
+      for (const init of ignored) await clickLink(`button[title="${href}"]`, init);
+      expect(openLocalPath).not.toHaveBeenCalled();
+      expect(onPreview).toHaveBeenCalledTimes(ignored.length);
+
+      await clickLink(`button[title="${href}"]`, trigger);
       expect(openLocalPath).toHaveBeenCalledTimes(1);
       expect(openLocalPath).toHaveBeenLastCalledWith(expectedPath);
-      expect(onAgentFileLinkClick).not.toHaveBeenCalled();
-
-      for (const init of [
-        { metaKey: true },
-        { ctrlKey: true, shiftKey: true },
-        { ctrlKey: true, altKey: true },
-      ]) {
-        await clickLink(`button[title="${href}"]`, init);
-      }
-      expect(openLocalPath).toHaveBeenCalledTimes(1);
-      expect(onAgentFileLinkClick).toHaveBeenCalledTimes(3);
 
       await act(async () => store.set(localFileLinkModifierActionAtom, 'editor'));
-      await clickLink(`button[title="${href}"]`, { ctrlKey: true });
-      expect(launchLocalPath).toHaveBeenCalledTimes(1);
-      expect(launchLocalPath).toHaveBeenLastCalledWith(
+      await clickLink(`button[title="${href}"]`, trigger);
+      expect(launchLocalPath).toHaveBeenCalledWith(
         expect.objectContaining({ targetPath: expectedPath })
       );
-      expect(onAgentFileLinkClick).toHaveBeenCalledTimes(3);
 
       await act(async () => store.set(localFileLinkModifierActionAtom, 'built-in'));
-      await clickLink(`button[title="${href}"]`, { ctrlKey: true });
+      await clickLink(`button[title="${href}"]`, trigger);
       expect(openLocalPath).toHaveBeenCalledTimes(1);
       expect(launchLocalPath).toHaveBeenCalledTimes(1);
-      expect(onAgentFileLinkClick).toHaveBeenCalledTimes(4);
+      expect(onPreview).toHaveBeenCalledTimes(ignored.length + 1);
     }
   );
 
-  it('blocks remote sessions, non-Electron hosts, copy-only links, UNC/device paths, and additional multi-repo mounts', async () => {
+  it('blocks remote, non-Electron, copy-only, UNC/device, and multi-repo (root & child) relative links', async () => {
     const href = 'file:///Users/dev/project/report.pdf';
-    const onRemote = vi.fn();
-    await renderWithStore(SIDE_SESSION, `[report.pdf](${href})`, {
-      onAgentFileLinkClick: onRemote,
-    });
-    await clickLink(`button[title="${href}"]`, { metaKey: true });
-    expect(onRemote).toHaveBeenCalledWith(href);
+    const store = createStore();
+    const expectPreview = async (
+      session: SessionMeta,
+      md: string,
+      init: MouseEventInit,
+      expected: string
+    ) => {
+      const onPreview = vi.fn();
+      await renderWithStore(session, md, store, onPreview);
+      await clickLink('button[title]', init);
+      expect(onPreview).toHaveBeenCalledWith(expected);
+    };
+
+    await expectPreview(SIDE_SESSION, `[report.pdf](${href})`, { metaKey: true }, href);
 
     // Copy-only links (no onAgentFileLinkClick) copy path instead of launching external apps.
-    await renderWithStore(ROOT_SESSION, `[report.pdf](${href})`);
-    await clickLink(`button[title="${href}"]`, { metaKey: true });
+    await renderWithStore(ROOT_SESSION, `[report.pdf](${href})`, store);
+    await clickLink('button[title]', { metaKey: true });
     expect(writeTextToClipboard).toHaveBeenLastCalledWith('/Users/dev/project/report.pdf');
 
     // Encoded/raw UNC network and Windows device paths never reach Electron IPC.
-    (window as { __LODY_PLATFORM__?: { os: string } }).__LODY_PLATFORM__ = { os: 'win32' };
-    const store = createStore();
-    for (const [mdHref, expected] of [
-      [
-        'file:///%5C%5Cattacker.example%5Cshare%5Creport.pdf',
-        'file:///%5C%5Cattacker.example%5Cshare%5Creport.pdf',
-      ],
-      [
-        'file:///%2F%2Fattacker.example%2Fshare%2Freport.pdf',
-        'file:///%2F%2Fattacker.example%2Fshare%2Freport.pdf',
-      ],
-      [
-        'file:///%5C%5C%3F%5CC:/Users/dev/report.pdf',
-        'file:///%5C%5C%3F%5CC:/Users/dev/report.pdf',
-      ],
+    setOs('win32');
+    for (const entry of [
+      'file:///%5C%5Cattacker.example%5Cshare%5Creport.pdf',
+      'file:///%2F%2Fattacker.example%2Fshare%2Freport.pdf',
+      'file:///%5C%5C%3F%5CC:/Users/dev/report.pdf',
       [
         '\\\\\\\\attacker.example\\\\share\\\\report.pdf',
         '%5C%5Cattacker.example%5Cshare%5Creport.pdf',
       ],
     ] as const) {
-      const onPreview = vi.fn();
-      await renderWithStore(ROOT_SESSION, `[x](${mdHref})`, {
-        store,
-        onAgentFileLinkClick: onPreview,
-      });
-      await clickLink('button[title]', { ctrlKey: true });
-      expect(onPreview).toHaveBeenCalledWith(expected);
+      const [mdHref, expected] = typeof entry === 'string' ? [entry, entry] : entry;
+      await expectPreview(ROOT_SESSION, `[x](${mdHref})`, { ctrlKey: true }, expected);
     }
 
-    // Multi-repo additional member display path stays on built-in preview instead of wrong main-root path.
-    const multiRepoSession = {
+    // Multi-repo root & child sessions (inheriting parent projectRun) keep relative links in preview.
+    const mk = (dir: string, o: number, access: 'worktree' | 'additional') => ({
+      o,
+      access,
+      src: { kind: 'local', machineId: ROOT_SESSION.machineId, localProjectId: dir },
+      placement: { kind: 'root', dir },
+      path: dir,
+      base: 'HEAD',
+    });
+    const multiRepoRoot = {
       ...ROOT_SESSION,
       id: 'root-multi-repo',
       projectRun: {
         id: 'run-1',
         name: 'Shop',
         root: 'project-shop-run-1',
-        members: {
-          docs: {
-            o: 1,
-            access: 'additional',
-            src: { kind: 'local', machineId: ROOT_SESSION.machineId, localProjectId: 'docs' },
-            placement: { kind: 'root', dir: 'docs' },
-            path: 'docs',
-            base: 'HEAD',
-          },
-        },
+        members: { app: mk('app', 0, 'worktree'), docs: mk('docs', 1, 'additional') },
       },
     } as unknown as SessionMeta;
-    fileSources.set(multiRepoSession.id, {
-      provider: createFakeSessionFileProvider({ files: [file('docs/guide/intro.md')] }),
-      status: 'ready',
+    const multiRepoChild = {
+      ...ROOT_SESSION,
+      id: 'child-multi-repo',
+      parentSessionId: multiRepoRoot.id,
+    } as SessionMeta;
+    store.set(sessionMetaCacheAtom, {
+      [getSessionRoomId(multiRepoRoot.id as SessionId)]: multiRepoRoot,
     });
-    const onMultiRepo = vi.fn();
-    await renderWithStore(multiRepoSession, '[intro](docs/guide/intro.md)', {
-      store,
-      onAgentFileLinkClick: onMultiRepo,
-    });
-    await clickLink('button[title="docs/guide/intro.md"]', { ctrlKey: true });
-    expect(onMultiRepo).toHaveBeenCalledWith('docs/guide/intro.md');
+    for (const target of [multiRepoRoot, multiRepoChild]) {
+      fileSources.set(target.id, {
+        provider: createFakeSessionFileProvider({ files: [file('docs/guide/intro.md')] }),
+        status: 'ready',
+      });
+      await expectPreview(
+        target,
+        '[intro](docs/guide/intro.md)',
+        { ctrlKey: true },
+        'docs/guide/intro.md'
+      );
+    }
 
     // Non-Electron (Web/mobile) host never opens externally even on matching machineId.
     (window as { __LODY_ELECTRON__?: boolean }).__LODY_ELECTRON__ = false;
-    const onWeb = vi.fn();
-    await renderWithStore(ROOT_SESSION, `[report.pdf](${href})`, { onAgentFileLinkClick: onWeb });
-    await clickLink(`button[title="${href}"]`, { ctrlKey: true });
-    expect(onWeb).toHaveBeenCalledWith(href);
-
+    await expectPreview(ROOT_SESSION, `[report.pdf](${href})`, { ctrlKey: true }, href);
     expect(openLocalPath).not.toHaveBeenCalled();
     expect(launchLocalPath).not.toHaveBeenCalled();
   });
 
-  it('handles empty/pending editor probes without launching uninstalled or unrelated custom launchers and keeps context identity stable', async () => {
+  it('strictly honors selected launcher on empty/pending probes and keeps context identity stable', async () => {
     const store = createStore();
     store.set(localFileLinkModifierActionAtom, 'editor');
-    const href = 'file:///C:/Users/dev/report.pdf';
-
-    // (a) Completed empty probe falls back cleanly to built-in preview (0 launchLocalPath calls).
+    const winHref = 'file:///C:/Users/dev/report.pdf';
+    setOs('win32');
     localHomeDir = 'C:/Users/dev';
-    (window as { __LODY_PLATFORM__?: { os: string } }).__LODY_PLATFORM__ = { os: 'win32' };
-    probePathLaunchers.mockResolvedValueOnce({ availableIds: [] });
-    const onFallback = vi.fn();
-    await renderWithStore(ROOT_SESSION, `[report.pdf](${href})`, {
-      store,
-      onAgentFileLinkClick: onFallback,
-    });
-    await clickLink(`button[title="${href}"]`, { ctrlKey: true });
-    expect(launchLocalPath).not.toHaveBeenCalled();
-    expect(onFallback).toHaveBeenCalledWith(href);
-
-    // (b) Pending probe with an unselected custom launcher never promotes the unrelated custom launcher.
     writeStoredPathLauncherPreference({
       selectedLauncherId: 'vscode',
       customLaunchers: [{ id: 'phpstorm', label: 'PhpStorm', commandTemplate: 'phpstorm {path}' }],
     });
-    probePathLaunchers.mockImplementationOnce(() => new Promise(() => {}));
-    const onPending = vi.fn();
-    await renderWithStore(ROOT_SESSION, `[report.pdf](${href})`, {
-      store,
-      onAgentFileLinkClick: onPending,
+    probePathLaunchers.mockResolvedValueOnce({ availableIds: [] });
+    const onFallback = vi.fn();
+    await renderWithStore(ROOT_SESSION, `[report.pdf](${winHref})`, store, onFallback);
+    await clickLink(`button[title="${winHref}"]`, { ctrlKey: true });
+    expect(launchLocalPath).not.toHaveBeenCalled();
+    expect(onFallback).toHaveBeenCalledWith(winHref);
+
+    const linuxHref = 'file:///home/dev/report.pdf';
+    setOs('linux');
+    localHomeDir = '/home/dev';
+    writeStoredPathLauncherPreference({
+      selectedLauncherId: 'vscode',
+      customLaunchers: [{ id: 'webstorm', label: 'WebStorm', commandTemplate: 'webstorm {path}' }],
     });
-    await clickLink(`button[title="${href}"]`, { ctrlKey: true });
+    probePathLaunchers.mockImplementationOnce(() => new Promise(() => {}));
+    await renderWithStore(ROOT_SESSION, `[report.pdf](${linuxHref})`, store, vi.fn());
+    await clickLink(`button[title="${linuxHref}"]`, { ctrlKey: true });
     expect(launchLocalPath).toHaveBeenCalledTimes(1);
     expect(launchLocalPath).toHaveBeenLastCalledWith(
-      expect.objectContaining({ launcherId: 'vscode', targetPath: 'C:/Users/dev/report.pdf' })
+      expect.objectContaining({ launcherId: 'vscode', targetPath: '/home/dev/report.pdf' })
     );
 
-    // (c) Context callback identity stays referentially stable when session.title changes.
     const seen: unknown[] = [];
-    function Capture() {
-      seen.push(useContext(AgentFileLinkModifierClickContext));
-      return null;
+    const Capture = () => (seen.push(useContext(AgentFileLinkModifierClickContext)), null);
+    for (const title of ['First', 'Renamed']) {
+      await act(async () => {
+        root?.render(
+          <Provider store={store}>
+            <SessionAgentFileLinkMenuProvider session={{ ...ROOT_SESSION, title }}>
+              <Capture />
+            </SessionAgentFileLinkMenuProvider>
+          </Provider>
+        );
+      });
     }
-    await act(async () => {
-      root?.render(
-        <Provider store={store}>
-          <SessionAgentFileLinkMenuProvider session={{ ...ROOT_SESSION, title: 'First' }}>
-            <Capture />
-          </SessionAgentFileLinkMenuProvider>
-        </Provider>
-      );
-    });
-    await act(async () => {
-      root?.render(
-        <Provider store={store}>
-          <SessionAgentFileLinkMenuProvider session={{ ...ROOT_SESSION, title: 'Renamed' }}>
-            <Capture />
-          </SessionAgentFileLinkMenuProvider>
-        </Provider>
-      );
-    });
     expect(seen.length).toBeGreaterThanOrEqual(2);
     expect(seen.at(-1)).toBe(seen[0]);
   });

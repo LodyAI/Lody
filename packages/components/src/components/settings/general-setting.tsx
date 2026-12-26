@@ -21,7 +21,6 @@ import {
   setSidebarNavItemVisibility,
   steerForceInterruptAtom,
   type CustomizableSidebarNavItem,
-  type LocalFileLinkModifierAction,
   type PrLinkOpenDestination,
 } from '@/atoms';
 import { useAtom, useAtomValue } from 'jotai';
@@ -209,15 +208,15 @@ function DesktopGeneralSettings() {
   const localFileLinkModifierOptions = useMemo(
     () => [
       {
-        value: 'default-app' satisfies LocalFileLinkModifierAction,
+        value: 'default-app' as const,
         label: t('settings.general.localFileLinkModifier.defaultApp', 'System default app'),
       },
       {
-        value: 'editor' satisfies LocalFileLinkModifierAction,
+        value: 'editor' as const,
         label: t('settings.general.localFileLinkModifier.editor', 'Selected editor'),
       },
       {
-        value: 'built-in' satisfies LocalFileLinkModifierAction,
+        value: 'built-in' as const,
         label: t('settings.general.localFileLinkModifier.builtIn', 'Built-in preview'),
       },
     ],

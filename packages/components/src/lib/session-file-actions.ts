@@ -30,26 +30,18 @@ export type LocalFileLinkModifierClickEvent = {
   readonly button: number;
 };
 
-/**
- * Primary modifier-click for local file links in Electron:
- * Cmd+Click on macOS, Ctrl+Click on Windows and Linux. Extra modifiers
- * (Shift/Alt or the other platform modifier) and non-Electron surfaces stay
- * out of this path.
- */
+/** Cmd+Click on macOS, Ctrl+Click on Windows/Linux in Electron; ignores Shift/Alt or cross-platform combos. */
 export function isLocalFileLinkModifierClick(
   event: LocalFileLinkModifierClickEvent,
-  options: {
-    readonly isElectron: boolean;
-    readonly platform: SessionFileActionPlatform;
-  }
+  options: { readonly isElectron: boolean; readonly platform: SessionFileActionPlatform }
 ): boolean {
-  if (!options.isElectron) return false;
-  if (event.button !== 0 || event.shiftKey || event.altKey) return false;
+  if (!options.isElectron || event.button !== 0 || event.shiftKey || event.altKey) return false;
   if (options.platform === 'darwin') return event.metaKey && !event.ctrlKey;
-  if (options.platform === 'win32' || options.platform === 'linux') {
-    return event.ctrlKey && !event.metaKey;
-  }
-  return false;
+  return (
+    (options.platform === 'win32' || options.platform === 'linux') &&
+    event.ctrlKey &&
+    !event.metaKey
+  );
 }
 
 /** The file manager has a name on macOS and Windows; elsewhere it does not. */
