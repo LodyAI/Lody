@@ -220,7 +220,9 @@ export const ACP_SKILL_DIRS_BY_AGENT_TYPE: Record<string, SkillDirsByAgentType> 
   reasonix: skillDirs(['.reasonix/skills'], ['~/.reasonix/skills']),
   replit: skillDirs([DEFAULT_PROJECT_SKILL_DIR], [DEFAULT_GLOBAL_SKILL_DIR]),
   roo: skillDirs(['.roo/skills'], ['~/.roo/skills']),
-  rovodev: skillDirs(['.rovodev/skills'], ['~/.rovodev/skills']),
+  // Rovo CLI (`rovo`) reads user skills from `~/.rovo/skills`; the older Rovo Dev
+  // CLI (`acli rovodev`) reads `~/.rovodev/skills`.
+  rovodev: skillDirs(['.rovodev/skills'], ['~/.rovo/skills', '~/.rovodev/skills']),
   // Sorbet reads the shared Agent Skills roots: workspace `.agents/skills` and the
   // user-level `~/.agents/skills`. Re-check when the harness changes its discovery.
   sorbet: skillDirs([DEFAULT_PROJECT_SKILL_DIR], [DEFAULT_AGENTS_GLOBAL_SKILL_DIR]),
@@ -254,8 +256,9 @@ export const ACP_SKILL_DIRS_BY_AGENT_TYPE: Record<string, SkillDirsByAgentType> 
    v12: Antigravity adds `.agent/skills`, `~/.gemini/config/skills`, `~/.gemini/skills`
    and its built-in `system` dir.
    v13: Antigravity adds `~/.agents/skills`. v14: optional display names.
-   v15: GitHub scans include read-only `skills-lock.json` declarations. */
-export const KNOWN_SKILL_DIRS_VERSION = 15;
+   v15: GitHub scans include read-only `skills-lock.json` declarations.
+   v16: Rovo Dev adds Rovo CLI's `~/.rovo/skills`. */
+export const KNOWN_SKILL_DIRS_VERSION = 16;
 
 export const SKILLS_LOCK_FILE = 'skills-lock.json';
 

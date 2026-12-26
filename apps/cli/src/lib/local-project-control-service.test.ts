@@ -553,6 +553,46 @@ name: imagegen
     }
   });
 
+  it('lists Rovo CLI user skills from ~/.rovo/skills and the older ~/.rovodev/skills', async () => {
+    const homePath = await createTempProject();
+    try {
+      for (const dir of ['.rovo', '.rovodev']) {
+        await mkdir(join(homePath, dir, 'skills', 'release-notes'), { recursive: true });
+        await writeFile(
+          join(homePath, dir, 'skills', 'release-notes', 'SKILL.md'),
+          `---
+name: release-notes
+---
+`
+        );
+      }
+
+      const service = new LocalProjectControlService(createLogger());
+      const result = await service.listGlobalSkills({ homePath });
+
+      expect(
+        result.groups.map((group) => ({
+          scope: group.scope,
+          dir: group.dir,
+          paths: group.skills.map((skill) => skill.absolutePath),
+        }))
+      ).toEqual([
+        {
+          scope: 'global',
+          dir: '~/.rovo/skills',
+          paths: [join(homePath, '.rovo', 'skills', 'release-notes', 'SKILL.md')],
+        },
+        {
+          scope: 'global',
+          dir: '~/.rovodev/skills',
+          paths: [join(homePath, '.rovodev', 'skills', 'release-notes', 'SKILL.md')],
+        },
+      ]);
+    } finally {
+      await rm(homePath, { recursive: true, force: true });
+    }
+  });
+
   it('finds Antigravity user skills through a symlinked config dir and its built-in skills', async () => {
     const homePath = await createTempProject();
     try {
