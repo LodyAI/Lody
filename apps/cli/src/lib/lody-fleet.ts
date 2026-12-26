@@ -1079,12 +1079,12 @@ export class LodyFleet {
     this.settleFirstRemoteWorkspaceList();
     this.stopRuntimeStateLoop();
     this.memoryPressure.stop();
-    Effect.runSync(this.prStatusPoller.stop);
 
     // Stop accepting local work before draining workspace runtimes. Endpoint
     // teardown must not sit behind slow agent/session cleanup, and the owning
     // Host lease remains held until this shutdown barrier completes.
     const localServicesStopped = Promise.allSettled([
+      Effect.runPromise(this.prStatusPoller.stop),
       stopLocalIpcSocketServers(),
       this.plugins?.dispose(),
       stopLocalTerminalServer(),

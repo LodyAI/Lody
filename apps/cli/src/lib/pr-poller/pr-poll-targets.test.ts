@@ -16,6 +16,7 @@ import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { Logger } from '@/utils/logger';
 import {
+  attachedStatusInterval,
   discoveryRefreshInterval,
   selectHighOwners,
   statusRefreshInterval,
@@ -26,6 +27,7 @@ import {
   pickNextBatch,
   planDueBatches,
   prPollTargetKey,
+  selectPullRequestsToFollow,
   type PrPollBatchPlan,
   type SchedulableTarget,
 } from './pr-poll-select';
@@ -35,6 +37,7 @@ import {
   computePrPollMetaSignature,
   enumeratePrPollTargets,
   type AliveSessionMeta,
+  type PrPollStatusTarget,
 } from './pr-poll-targets';
 
 vi.mock('@/lib/command-runtime', () => ({
@@ -439,10 +442,82 @@ describe('selectHighOwners', () => {
       })
     ).toBe(PR_POLLER_DEFAULTS.lowStatusIntervalMs);
   });
+
+  it('reads an attached PR at the low cadence only when nothing silent can change', () => {
+    const { activeStatusIntervalMs, lowStatusIntervalMs, highIntervalMs } = PR_POLLER_DEFAULTS;
+    const interval = (
+      state: Parameters<typeof attachedStatusInterval>[2],
+      automationDemand = false
+    ) => attachedStatusInterval(highIntervalMs, automationDemand, state, PR_POLLER_DEFAULTS);
+    expect(interval({ s: 's', m: 'c', t: 1 })).toBe(lowStatusIntervalMs);
+    expect(interval({ s: 'f', m: 'b', t: 1 })).toBe(lowStatusIntervalMs);
+    expect(interval({ s: 's', m: 'c', t: 1 }, true)).toBe(activeStatusIntervalMs);
+    expect(interval({ s: 'p', m: 'b', t: 1 })).toBe(activeStatusIntervalMs);
+    expect(interval({ s: 's', m: 'q', t: 1 })).toBe(activeStatusIntervalMs);
+    expect(interval({ s: 's', t: 1 })).toBe(activeStatusIntervalMs);
+    expect(interval(undefined)).toBe(activeStatusIntervalMs);
+  });
 });
 
 describe('pr-poll-select', () => {
   const T0 = 1_720_000_000_000;
+
+  function statusTarget(
+    prNumber: number,
+    overrides: Partial<Pick<SchedulableTarget, 'lane' | 'desiredIntervalMs' | 'remoteRepo'>> & {
+      status?: Partial<PrPollStatusTarget>;
+    } = {}
+  ): SchedulableTarget {
+    const repoFullName = 'owner/active';
+    const remoteRepo = overrides.remoteRepo ?? githubRemoteRepoRef(repoFullName);
+    return {
+      key: prPollTargetKey('ws1', sid('s2'), repoFullName, 'status', String(prNumber)),
+      kind: 'status',
+      workspaceId: 'ws1',
+      ownerSessionId: sid('s2'),
+      repoFullName,
+      remoteRepo,
+      lane: overrides.lane ?? 'low',
+      desiredIntervalMs: overrides.desiredIntervalMs ?? 60_000,
+      minIntervalMs: 60_000,
+      lastSuccessAtMs: null,
+      lastAttemptAtMs: null,
+      eventAtMs: null,
+      status: {
+        url: `https://github.com/owner/active/pull/${prNumber}`,
+        repoFullName,
+        remoteRepo,
+        prNumber,
+        status: 'open',
+        ...overrides.status,
+      },
+    };
+  }
+
+  it('follows frequently read GitHub PRs, high lane first, within the process cap', () => {
+    const { lowStatusIntervalMs } = PR_POLLER_DEFAULTS;
+    const follow = (targets: SchedulableTarget[], maxEventListeners: number) =>
+      Array.from(
+        selectPullRequestsToFollow(targets, { lowStatusIntervalMs, maxEventListeners }),
+        (url) => Number(url.split('/').at(-1))
+      );
+    const targets = [
+      statusTarget(1),
+      statusTarget(2, { desiredIntervalMs: lowStatusIntervalMs }),
+      statusTarget(3, { lane: 'high', desiredIntervalMs: lowStatusIntervalMs }),
+      statusTarget(3, { lane: 'high' }),
+      statusTarget(4, { lane: 'high', status: { status: 'merged' } }),
+      statusTarget(5, { lane: 'high', status: { pendingLink: 'checking' } }),
+      statusTarget(6, {
+        lane: 'high',
+        remoteRepo: { provider: 'gitlab', baseUrl: 'https://gitlab.com', repoPath: 'owner/active' },
+      }),
+      statusTarget(7, { lane: 'high', status: { status: 'draft' } }),
+    ];
+    expect(follow(targets, 5)).toEqual([3, 7, 1]);
+    expect(follow(targets, 2)).toEqual([3, 7]);
+    expect(follow(targets, 0)).toEqual([]);
+  });
 
   function discoveryTarget(overrides: {
     ownerSessionId?: SessionId;
@@ -472,6 +547,7 @@ describe('pr-poll-select', () => {
       minIntervalMs: 60_000,
       lastSuccessAtMs: null,
       lastAttemptAtMs: null,
+      eventAtMs: null,
       discovery: {
         repoFullName,
         remoteRepo,
@@ -523,26 +599,6 @@ describe('pr-poll-select', () => {
   });
 
   it('prioritizes batches with status targets ahead of older discovery-only batches within the same lane', () => {
-    const statusTarget: SchedulableTarget = {
-      key: prPollTargetKey('ws1', sid('s2'), 'owner/active', 'status', '12'),
-      kind: 'status',
-      workspaceId: 'ws1',
-      ownerSessionId: sid('s2'),
-      repoFullName: 'owner/active',
-      remoteRepo: githubRemoteRepoRef('owner/active'),
-      lane: 'low',
-      desiredIntervalMs: 60_000,
-      minIntervalMs: 60_000,
-      lastSuccessAtMs: null,
-      lastAttemptAtMs: null,
-      status: {
-        url: 'https://github.com/owner/active/pull/12',
-        repoFullName: 'owner/active',
-        remoteRepo: githubRemoteRepoRef('owner/active'),
-        prNumber: 12,
-        status: 'open',
-      },
-    };
     const olderDiscoveryBatch: PrPollBatchPlan = {
       workspaceId: 'ws1',
       repoFullName: 'owner/idle',
@@ -557,7 +613,7 @@ describe('pr-poll-select', () => {
       remoteRepo: githubRemoteRepoRef('owner/active'),
       lane: 'low',
       oldestDueAtMs: 500,
-      targets: [statusTarget],
+      targets: [statusTarget(12)],
     };
 
     expect(pickNextBatch([olderDiscoveryBatch, newerStatusBatch], 0, 5)?.repoFullName).toBe(

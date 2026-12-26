@@ -38,6 +38,8 @@ type SchedulableTargetBase = {
   minIntervalMs: number;
   lastSuccessAtMs: number | null;
   lastAttemptAtMs: number | null;
+  /** Newest signal from the PR's event listener; null while none is attached. */
+  eventAtMs: number | null;
 };
 
 export type SchedulableTarget =
@@ -62,13 +64,42 @@ export function prPollTargetKey(
   return `${workspaceId}|${ownerSessionId}|${pollRepoIdentity(repoFullName, remoteRepo)}|${kind}|${qualifier}`;
 }
 
-/** Never-refreshed targets are due immediately. */
+/**
+ * Never-refreshed targets are due immediately. An event makes its target due
+ * until a query that STARTED after it succeeds: the attempt stamp is taken
+ * before dispatch, so an event that lands mid-query is read again.
+ */
 export function computeTargetDueAtMs(target: SchedulableTarget): number {
-  const successDue =
-    target.lastSuccessAtMs === null ? 0 : target.lastSuccessAtMs + target.desiredIntervalMs;
-  const attemptFloor =
-    target.lastAttemptAtMs === null ? 0 : target.lastAttemptAtMs + target.minIntervalMs;
-  return Math.max(successDue, attemptFloor);
+  const { lastSuccessAtMs, lastAttemptAtMs, eventAtMs } = target;
+  const intervalDue = lastSuccessAtMs === null ? 0 : lastSuccessAtMs + target.desiredIntervalMs;
+  const eventUnread =
+    eventAtMs !== null && Math.min(lastSuccessAtMs ?? 0, lastAttemptAtMs ?? 0) < eventAtMs;
+  const attemptFloor = lastAttemptAtMs === null ? 0 : lastAttemptAtMs + target.minIntervalMs;
+  return Math.max(eventUnread ? Math.min(intervalDue, eventAtMs) : intervalDue, attemptFloor);
+}
+
+/**
+ * PRs worth a listener process: active GitHub PRs that polling would read more
+ * often than the low cadence, high lane first.
+ */
+export function selectPullRequestsToFollow(
+  targets: readonly SchedulableTarget[],
+  config: { lowStatusIntervalMs: number; maxEventListeners: number }
+): Set<string> {
+  const urls: Record<PrPollLane, string[]> = { high: [], low: [] };
+  for (const target of targets) {
+    if (
+      target.kind === 'status' &&
+      (target.status.status === 'open' || target.status.status === 'draft') &&
+      !target.status.pendingLink &&
+      isDefaultGitHubRemoteRepo(target.remoteRepo) &&
+      (target.lane === 'high' || target.desiredIntervalMs < config.lowStatusIntervalMs)
+    ) {
+      urls[target.lane].push(target.status.url);
+    }
+  }
+  const ranked = Array.from(new Set([...urls.high, ...urls.low]));
+  return new Set(ranked.slice(0, config.maxEventListeners));
 }
 
 /**

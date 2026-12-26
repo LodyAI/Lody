@@ -75,6 +75,12 @@ the scheduler is a thin orchestrator. Priority comes from `session-viewing` pres
 turn-end hook. Requests batch GraphQL per `(workspace, repo)` under a per-credential-scope point
 bucket, with a provider safety-floor freeze and 15min→2h repo cooldowns.
 
+Up to five open PRs that would be read more often than every 5min are also followed with
+`gh event listen` (`pr-event-listeners.ts`, gh 2.105 or newer). While a listener is attached, an
+event triggers the read and the timer slows to 60s, or 5min once checks and merge state are settled.
+Without one, the intervals above apply unchanged. `LODY_PR_POLL_EVENTS_DISABLED=1` turns listeners
+off. Why it runs `gh`, and what sends no event: [PR event listeners](../notes/implemented/feature/2026-12-23-pr-event-listeners.md).
+
 Write-back plans against freshly read owner meta: `pullRequests` upserts by URL with the current
 PR as the LAST item (legacy fields stripped once), while CI and merge state live in
 `SessionMeta.pullRequestState` (`{s,m,t}`, ≤50B per entry; legacy `r` readiness is no longer
