@@ -10569,5 +10569,11 @@
   "bot.triggers.plugins.discord.description": "Chat with your Bot in Discord DMs, channels, and threads over a local Gateway WebSocket connection.",
   "bot.triggers.plugins.discord.title": "Discord",
   "bot.triggers.channel.connectTitle": "Conectar {{provider}}",
-  "bot.triggers.channel.editTitle": "Editar conexión de {{provider}}"
+  "bot.triggers.channel.editTitle": "Editar conexión de {{provider}}",
+  "e2ee.control.omittedRecords": "{{count}} registros anteriores no guardados en este dispositivo (unido desde una instantánea verificada)",
+  "e2ee.control.omittedRecords_one": "1 registro anterior no guardado en este dispositivo (unido desde una instantánea verificada)",
+  "e2ee.control.omittedRecords_other": "{{count}} registros anteriores no guardados en este dispositivo (unido desde una instantánea verificada)",
+  "e2ee.control.loadFullHistory": "Cargar historial completo",
+  "e2ee.control.loadingFullHistory": "Cargando…",
+  "e2ee.control.loadFullHistoryFailed": "No se pudieron cargar los registros anteriores. Comprueba tu conexión e inténtalo de nuevo."
 }

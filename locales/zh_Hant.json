@@ -10568,5 +10568,9 @@
   "bot.triggers.plugins.discord.description": "透過本機 Gateway WebSocket 長連線，在 Discord 私訊、頻道與討論串與 Bot 對話。",
   "bot.triggers.plugins.discord.title": "Discord",
   "bot.triggers.channel.connectTitle": "連接 {{provider}}",
-  "bot.triggers.channel.editTitle": "編輯 {{provider}} 連接"
+  "bot.triggers.channel.editTitle": "編輯 {{provider}} 連接",
+  "e2ee.control.omittedRecords": "本機未儲存更早的 {{count}} 筆記錄（此裝置從已驗證快照加入）",
+  "e2ee.control.loadFullHistory": "載入完整紀錄",
+  "e2ee.control.loadingFullHistory": "載入中…",
+  "e2ee.control.loadFullHistoryFailed": "無法載入更早的記錄，請檢查網路後重試。"
 }

@@ -10717,5 +10717,9 @@
   "bot.triggers.plugins.discord.description": "Chat with your Bot in Discord DMs, channels, and threads over a local Gateway WebSocket connection.",
   "bot.triggers.plugins.discord.title": "Discord",
   "bot.triggers.channel.connectTitle": "Подключить {{provider}}",
-  "bot.triggers.channel.editTitle": "Изменить подключение {{provider}}"
+  "bot.triggers.channel.editTitle": "Изменить подключение {{provider}}",
+  "e2ee.control.omittedRecords": "Более ранние записи ({{count}}) не хранятся на этом устройстве (подключено из проверенного снимка)",
+  "e2ee.control.loadFullHistory": "Загрузить всю историю",
+  "e2ee.control.loadingFullHistory": "Загрузка…",
+  "e2ee.control.loadFullHistoryFailed": "Не удалось загрузить более ранние записи. Проверьте подключение и повторите попытку."
 }
