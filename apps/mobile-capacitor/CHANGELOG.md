@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.114.0-next](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.113.1...lody-mobile-v0.114.0-next) (2026-12-26)
+
+
+### Features
+
+* add opt-in Streams routing across Lody clients and native builds ([#4771](https://github.com/LodyAI/Lody/issues/4771)) ([e05b930](https://github.com/LodyAI/Lody/commit/e05b9305143c5e489651bead73b85e45d6947e9d))
+* **components:** adopt TanStack Query v5 for Machine RPCs and refactor Sorbet harness ([#4686](https://github.com/LodyAI/Lody/issues/4686)) ([f60be86](https://github.com/LodyAI/Lody/commit/f60be864ca44bb7299094251b3dc9f7fb1fabd97))
+* **i18n:** localize ui primitive defaults and desktop main-process text ([#4859](https://github.com/LodyAI/Lody/issues/4859)) ([1109873](https://github.com/LodyAI/Lody/commit/1109873df8b65932b559275f859137d2aaa04409))
+* let Streams grants, not build flags, enable route selection ([#4863](https://github.com/LodyAI/Lody/issues/4863)) ([26c4dcb](https://github.com/LodyAI/Lody/commit/26c4dcbb9145c1d58ab991efd83994727b6ac41d))
+* project coordinator mode, observability, and connector triggers ([#2645](https://github.com/LodyAI/Lody/issues/2645)) ([73c269c](https://github.com/LodyAI/Lody/commit/73c269c174b2334e2c30d65c0166ecfb56faf1fd))
+
+
+### Bug Fixes
+
+* **e2ee:** finish partial restores and delete a removed device's keys ([#5112](https://github.com/LodyAI/Lody/issues/5112)) ([83cb9da](https://github.com/LodyAI/Lody/commit/83cb9da2c08ee09c2f5795b7ba0d5be7f8882e20))
+* **mobile:** resolve shared worker imports in Capacitor Vite build ([#4791](https://github.com/LodyAI/Lody/issues/4791)) ([e8401da](https://github.com/LodyAI/Lody/commit/e8401daa9f55625a2e1ff3ca72ef163c5d7fbcd7))
+
+
+### Performance
+
+* **ci:** accelerate E2EE/Roost suites, static checks, ARM64 runners, and merge queue ([#4716](https://github.com/LodyAI/Lody/issues/4716)) ([c719411](https://github.com/LodyAI/Lody/commit/c71941159cc1e3a9f0fc57fbb6298b19f3bb16f0))
+
+
+### Documentation
+
+* align documentation with current code and remove stale content ([#4900](https://github.com/LodyAI/Lody/issues/4900)) ([5279ba3](https://github.com/LodyAI/Lody/commit/5279ba34ee2a7d03dc7f27f9a566db7837084a3d))
+
 ## [0.112.0](https://github.com/loro-dev/lody/compare/lody-mobile-v0.111.1...lody-mobile-v0.112.0) (2026-11-12)
 
 ### Features

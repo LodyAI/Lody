@@ -1,6 +1,6 @@
 {
   "name": "lody",
-  "version": "0.113.1",
+  "version": "0.114.0-next",
   "description": "Open-source CLI and workspace harness for running Claude Code, Codex, Antigravity, and ACP coding agents in parallel with Git worktrees, MCP orchestration, and mobile access",
   "homepage": "https://lody.ai",
   "type": "module",
