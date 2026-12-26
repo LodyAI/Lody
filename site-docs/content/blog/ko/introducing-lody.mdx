@@ -3,7 +3,7 @@ title: "Lody를 소개합니다"
 date: 2026-01-09
 author: Lody Team
 authorLink: https://lody.ai
-description: "Lody는 코딩 에이전트 작업마다 별도의 git worktree를 만들어 diff를 데스크톱과 모바일로 스트리밍하고, 팀원이 대화 도중에 세션을 이어받을 수 있게 합니다."
+description: "Lody는 코딩 에이전트를 격리된 git worktree에서 실행하여 diff를 데스크톱과 모바일로 스트리밍하고, 팀원이 대화 도중에 세션을 이어받을 수 있게 합니다."
 image: /lody-intro-en.png
 tag: "공지"
 sidebar: false
@@ -18,7 +18,7 @@ Lody는 Claude Code, Codex, Antigravity 등 코딩 에이전트를 격리된 git
 
 Lody는 이 문제들을 하나씩 해결합니다:
 
-- **작업별 worktree 1개.** 각 세션은 전용 브랜치와 작업 디렉터리를 가집니다. 세 가지 수정을 동시에 진행해도 파일 충돌이 없습니다.
+- **작업별 worktree 1개.** GitHub 및 GitLab 세션은 자동으로 별도의 worktree와 브랜치를 받습니다. 로컬 프로젝트는 병렬 실행 전에 작성기에서 Worktree를 켜세요.
 - **인라인 diff.** 에이전트의 각 턴마다 파일별 diff가 답변 바로 아래에 표시됩니다. 파일을 클릭하면 Split 또는 Unified 뷰로 열리고, 라인 코멘트를 남겨 에이전트에게 피드백을 보낼 수 있습니다.
 - **어디서든 리뷰.** iOS, Android 네이티브 앱이 작업 완료 시 푸시 알림을 보냅니다. 스마트폰에서 승인, 코멘트, 후속 작업 큐잉이 가능합니다.
 - **팀 핸드오프.** 팀원이 내 라이브 세션을 열어 같은 worktree, 같은 브랜치, 같은 대화에서 이어서 작업할 수 있습니다.

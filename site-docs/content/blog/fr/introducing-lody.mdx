@@ -3,7 +3,7 @@ title: "Présentation de Lody"
 date: 2026-01-09
 author: Lody Team
 authorLink: https://lody.ai
-description: "Lody attribue un git worktree dédié à chaque tâche d'agent de programmation, diffuse les diffs sur ordinateur et mobile, et permet aux coéquipiers de reprendre une session en cours de conversation."
+description: "Lody exécute les agents de programmation dans des git worktrees isolés, diffuse les diffs sur ordinateur et mobile, et permet aux coéquipiers de reprendre une session en cours de conversation."
 image: /lody-intro-en.png
 tag: "Annonce"
 sidebar: false
@@ -18,7 +18,7 @@ Exécuter deux agents sur le même checkout provoque des conflits de merge. Vér
 
 Lody résout chacun de ces problèmes :
 
-- **Un worktree par tâche.** Chaque session dispose de sa propre branche et de son propre répertoire de travail. Lancez trois corrections en parallèle sans collision de fichiers.
+- **Un worktree par tâche.** Les sessions GitHub et GitLab obtiennent automatiquement un worktree et une branche séparés. Pour les projets locaux, activez Worktree dans le compositeur avant de lancer des tâches en parallèle.
 - **Diffs en ligne.** Chaque tour de l'agent affiche un diff par fichier juste sous la réponse. Cliquez sur un fichier pour l'ouvrir en vue divisée ou unifiée, laissez des commentaires de ligne et renvoyez vos retours à l'agent.
 - **Relecture partout.** Les applications natives iOS et Android envoient une notification push quand une tâche se termine. Approuvez, commentez ou planifiez un suivi depuis votre téléphone.
 - **Passation d'équipe.** Un coéquipier peut ouvrir votre session en direct et reprendre là où vous vous êtes arrêté — même worktree, même branche, même conversation.

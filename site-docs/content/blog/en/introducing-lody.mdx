@@ -3,7 +3,7 @@ title: Introducing Lody
 date: 2026-01-09
 author: Lody Team
 authorLink: https://lody.ai
-description: Lody gives every coding-agent task its own git worktree, streams diffs to desktop and phone, and lets teammates pick up each other's sessions mid-conversation.
+description: Lody runs coding agents in isolated git worktrees, streams diffs to desktop and phone, and lets teammates pick up each other's sessions mid-conversation.
 image: /lody-intro-en.png
 tag: Announcement
 sidebar: false
@@ -18,8 +18,8 @@ Running two agents on the same checkout is a recipe for merge conflicts. Reviewi
 
 Lody fixes each of these:
 
-- **One worktree per task.** Every session gets its own branch and working directory. Run three fixes in parallel without file collisions.
-- **Diffs inline.** Each agent turn shows a per-file diff right below the reply. Click a file to open it in split or unified view, leave line comments, and send feedback back to the agent.
+- **One worktree per task.** GitHub and GitLab sessions get a separate worktree and branch automatically. For local projects, turn on Worktree in the composer before running tasks in parallel.
+- **Diffs inline.** Each agent turn shows a per-file diff right below the reply. Click a file to open it in split or unified view, leave line comments, and send feedback to the agent.
 - **Review from anywhere.** Native iOS and Android apps push a notification when a task finishes. Approve, comment, or queue a follow-up from your phone.
 - **Team handoff.** A teammate can open your live session and continue where you left off — same worktree, same branch, same conversation.
 

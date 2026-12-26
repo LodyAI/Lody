@@ -3,7 +3,7 @@ title: "Lody 正式推出"
 date: 2026-01-09
 author: Lody Team
 authorLink: https://lody.ai
-description: "Lody 為每個程式代理任務分配獨立的 git worktree，將 diff 即時推送到桌面和手機，並支援團隊成員中途接手對話。"
+description: "Lody 在隔離的 git worktree 中執行程式代理，將 diff 即時推送到桌面和手機，並支援團隊成員中途接手對話。"
 image: /lody-intro-en.png
 tag: "公告"
 sidebar: false
@@ -18,8 +18,8 @@ Lody 是一個本地優先的工作空間，可在隔離的 git worktree 中執�
 
 Lody 逐一解決這些問題：
 
-- **每個任務一個 worktree。** 每個工作階段有自己的分支和工作目錄，三個修復可以同時進行，不會互相干擾。
-- **內嵌 diff。** 每輪代理回覆下方直接展示檔案級 diff。點擊檔案即可開啟拆分或統一檢視，留下行級評論，並將回饋發回給代理。
+- **每個任務一個 worktree。** GitHub 和 GitLab 工作階段自動取得獨立的 worktree 和分支。本地專案需在傳送前開啟 Worktree 才能並行執行任務。
+- **內嵌 diff。** 每輪代理回覆下方直接展示檔案級 diff。點擊檔案即可開啟拆分或統一檢視，留下行級評論，並將回饋發給代理。
 - **隨時隨地審查。** iOS 和 Android 原生應用程式會在任務完成時推送通知。在手機上批准、評論或排隊下一步操作。
 - **團隊接力。** 隊友可以開啟你的即時工作階段，從你停下的地方繼續——同一個 worktree、同一個分支、同一段對話。
 
