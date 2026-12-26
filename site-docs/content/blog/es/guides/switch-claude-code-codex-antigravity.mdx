@@ -5,7 +5,6 @@ description: Claude Code llega a su límite en mitad de una corrección. Abrir u
 image: /_docs-assets/switch-agents/clawd-5h-limit.jpg
 imageAlt: La mascota pixelada de Claude Code con los ojos en forma de X junto al mensaje “You hit your 5h limit”.
 tag: Guía
-aiWritten: true
 ---
 
 import { playGuideWhenVisible } from '@site/components/guide-video';
@@ -28,7 +27,7 @@ import { playGuideWhenVisible } from '@site/components/guide-video';
   </figcaption>
 </figure>
 
-Terminaron dos compilaciones, tu teléfono mostró una sola alerta y Claude Code acababa de descubrir el motivo. Entonces se agotó la cuota antes de aplicar la corrección.
+Claude Code descubrió por qué dos builds dispararon solo una notificación, pero se agotó la cuota antes de aplicar la corrección.
 
 ## ¿Llegaste al límite? Tienes dos opciones
 
@@ -37,11 +36,11 @@ Terminaron dos compilaciones, tu teléfono mostró una sola alerta y Claude Code
 
 Abre el [indicador de uso](/es/docs/usage-and-quota/) junto al cuadro de mensaje para ver el consumo **5h** y **Semanal** y la hora de restablecimiento cuando tu proveedor los informe. **Ctx** muestra el uso de la ventana de contexto. Si el límite de cinco horas se restablece en 20 minutos y te queda cuota semanal, quizá prefieras esperar.
 
-## Lody es un harness para harnesses de agentes
+## Cómo Lody coordina varios agentes
 
-Un **agent harness** da al modelo herramientas para leer archivos, ejecutar comandos y pedir permisos. Claude Code, Codex y Google Antigravity lo hacen cada uno a su manera.
+Claude Code, Codex y Antigravity proporcionan cada uno a su manera herramientas para leer archivos, ejecutar comandos y pedir permisos. Lody los coordina en un mismo espacio de trabajo y chat compartidos.
 
-Lody los coordina en un mismo espacio de trabajo y chat compartidos. En el vídeo anterior, Claude Code encuentra la causa, Antigravity escribe pruebas en `inbox.test.mjs` y Codex termina la corrección.
+En el vídeo anterior, Claude Code encuentra la causa, Antigravity escribe pruebas en `inbox.test.mjs` y Codex termina la corrección.
 
 Al enviar el siguiente mensaje después de [cambiar de agente](/es/docs/session/#cambiar-de-agente-a-mitad-de-sesión), Lody inicia una sesión nueva con el agente elegido a través del [Agent Client Protocol](/es/docs/acp-feature-support/). El agente abre la misma carpeta y tus archivos sin confirmar permanecen intactos.
 
@@ -106,6 +105,3 @@ Para probar una corrección de Mac en un [servidor Linux conectado](/es/docs/mac
 
 [Prueba Lody con tu proyecto actual de Claude Code](/es/download/)
 
-<footer className="guide-note">
-  Escrito por IA. El límite de uso y las respuestas de la demostración son ejemplos ilustrativos.
-</footer>

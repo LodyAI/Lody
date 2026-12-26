@@ -31,11 +31,6 @@
   line-height: 1.55;
   color: hsl(var(--landing-ink-muted));
 }
-.blog-guide .guide-note {
-  font-size: 14px;
-  color: hsl(var(--landing-ink-muted));
-  margin-block: 40px;
-}
-.blog-guide :is(.guide-media figcaption, .guide-note) > p {
+.blog-guide .guide-media figcaption > p {
   margin: 0;
 }

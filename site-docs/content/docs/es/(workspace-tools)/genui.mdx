@@ -5,65 +5,48 @@ description: Convierte arquitecturas complejas, estimaciones de coste, tableros 
 
 # GenUI y respuestas visuales
 
-Cuando pides al agente explicar una arquitectura compleja, comparar opciones, calcular costes o resumir un lanzamiento, un bloque largo de texto cuesta de leer. Con **GenUI**, el agente responde directamente con paneles interactivos, calculadoras en vivo, gráficos, diagramas y listas accionables adaptados automáticamente a tu tema claro u oscuro.
+GenUI permite que los agentes respondan con paneles interactivos, gráficos, diagramas y listas dentro de la conversación, adaptándose al tema claro u oscuro.
 
 <GenUiPreview locale="es" />
 
 ## Cómo usar GenUI
 
-No necesitas aprender ninguna sintaxis ni memorizar nombres de componentes: el agente genera GenUI automáticamente gracias a la skill integrada **`genui`**.
+El agente genera GenUI automáticamente con la skill integrada **`genui`**:
 
-1. **Pídelo con lenguaje natural:** Describe la vista que quieres (*«haz un estimador interactivo de costes»*, *«muestra visualmente el flujo de peticiones»*, *«resume el lanzamiento en un panel»*).
-2. **Usa `$genui` si quieres forzarlo:** Si el agente responde en texto plano y prefieres una vista interactiva, escribe `$` y añade **`$genui`** en tu mensaje.
-3. **Interactúa y continúa desde la propia respuesta:** Ajusta controles, cambia de pestaña o explora cifras en tiempo real; los botones dentro del panel pueden copiar comandos, abrir archivos del proyecto, saltar a otra sesión o a [Today](/es/docs/today-notes), o prellenar el compositor con tus elecciones.
+1. **Describe la vista que quieres:** Pide un estimador, una comparativa, un recorrido de arquitectura o un panel de lanzamiento.
+2. **Usa `$genui` para forzarlo:** Si el agente responde en texto plano, escribe `$` y añade **`$genui`**.
+3. **Interactúa desde la respuesta:** Ajusta controles, cambia de pestaña o explora cifras. Los botones copian comandos, abren archivos, saltan a [Today](/es/docs/today-notes) o prellenan el compositor.
 
 <Callout type="info" title="Plataformas compatibles y seguridad">
 GenUI se renderiza de forma segura en el sandbox de Lody (sin HTML sin procesar ni scripts arbitrarios) en la **app de escritorio**, la **app web** y las **apps nativas de iOS y Android** (renderizadas con controles nativos de UIKit/SwiftUI y Jetpack Compose).
 </Callout>
 
-## Escenarios recomendados
+## Cuándo usar GenUI
 
-GenUI brilla siempre que explorar visualmente o ajustar parámetros sea más claro que leer párrafos:
+| Escenario | Prompt de ejemplo |
+| --- | --- |
+| **Calculadoras de capacidad y costes** | *"Crea un estimador de capacidad y coste para nuestro clúster de caché — shards, réplicas y memoria."* |
+| **Recorridos de arquitectura** | *"Traza cómo viaja una petición desde el API gateway hasta los workers."* |
+| **Preparación de lanzamiento** | *"Resume esta rama: tests, cambios de latencia y fases de despliegue."* |
+| **Comparativa de propuestas** | *"Compara Redis Streams vs. SQS en coste, latencia y mantenimiento."* |
+| **Listas de auditoría** | *"Convierte esta auditoría en una lista con etiquetas de prioridad y enlaces a archivos."* |
 
-| Escenario | Por qué ayuda GenUI | Qué pedir |
-| --- | --- | --- |
-| **Calculadoras de capacidad y costes** | Ajustas supuestos en vivo y ves el resultado al instante sin repetir preguntas | *«Crea un estimador interactivo de capacidad y coste mensual para nuestro clúster de caché donde pueda ajustar shards y réplicas.»* |
-| **Recorridos de arquitectura y flujos** | Entiendes módulos nuevos, capas y rutas de reintento de un vistazo | *«Traza cómo viaja una petición desde el API gateway hasta los workers y muéstralo visualmente.»* |
-| **Paneles de preparación de lanzamiento** | Reúnes tests, comparativa de latencia antes/después y fases de despliegue en una sola vista | *«Resume si esta rama está lista para publicar con un panel visual de pruebas, latencia y fases.»* |
-| **Comparativa de propuestas técnicas** | Comparas alternativas lado a lado en coste, latencia y mantenimiento | *«Compara visualmente Redis Streams vs. SQS y añade un botón para seguir con la opción que elija.»* |
-| **Listas interactivas de auditoría o migración** | Revisas hallazgos con etiquetas de prioridad y accesos directos a los archivos afectados | *«Convierte esta auditoría de seguridad en una lista interactiva con botones para abrir cada archivo afectado.»* |
-
-## Prompts listos para probar
-
-<Tabs items={['Estimador interactivo', 'Recorrido de arquitectura', 'Panel de lanzamiento']}>
-<Tab value="Estimador interactivo">
+## Prompts de ejemplo
 
 ```text
-$genui Crea un estimador interactivo de capacidad y coste mensual para nuestro clúster de caché.
-Déjame ajustar shards, réplicas y nivel de memoria para ver nodos, RAM y coste al instante,
-más un botón que prepare el prompt de despliegue con la configuración elegida.
+$genui Crea un estimador de capacidad y coste mensual para nuestro clúster de caché —
+shards, réplicas y nivel de memoria.
 ```
-
-</Tab>
-<Tab value="Recorrido de arquitectura">
 
 ```text
-$genui Traza cómo llegan los webhooks desde el API gateway hasta los workers en segundo plano.
-Muestra la arquitectura y la lógica de reintentos y cola de fallos de forma visual,
-con botones para abrir el manejador principal y el consumidor de cola.
+$genui Traza cómo llegan los webhooks desde el API gateway hasta los workers,
+con reintentos y cola de fallos, y botones para abrir los archivos clave.
 ```
-
-</Tab>
-<Tab value="Panel de lanzamiento">
 
 ```text
-$genui Resume el estado de lanzamiento de esta rama en un panel visual:
-muestra la tasa de éxito de pruebas, paquetes modificados, comparativa de latencia
-antes y después, fases de despliegue y riesgos pendientes por revisar.
+$genui Dashboard de lanzamiento de esta rama: tasa de tests,
+latencia antes/después, fases de despliegue, riesgos pendientes.
 ```
-
-</Tab>
-</Tabs>
 
 ## Siguiente paso
 
