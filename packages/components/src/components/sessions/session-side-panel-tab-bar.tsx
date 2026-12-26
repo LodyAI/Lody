@@ -252,6 +252,8 @@ const styles = stylex.create({
     paddingInlineEnd: '8px',
   },
   viewport: {
+    containerName: 'side-tab-viewport',
+    containerType: 'inline-size',
     minWidth: 0,
     flex: 1,
   },
@@ -285,10 +287,10 @@ const styles = stylex.create({
     display: 'flex',
     height: '28px',
     maxWidth: {
-      default: '200px',
-      '@container side-tabs (width < 420px)': '180px',
+      default: 'min(200px, 100cqi)',
+      '@container side-tabs (width < 420px)': 'min(180px, 100cqi)',
     },
-    minWidth: '72px',
+    minWidth: 'min(72px, 100cqi)',
     flexShrink: 0,
     alignItems: 'center',
     gap: '5px',
@@ -298,8 +300,10 @@ const styles = stylex.create({
     fontWeight: 400,
   },
   tabPadded: {
-    paddingInlineStart: '8px',
-    paddingInlineEnd: '5px',
+    paddingInline: {
+      default: '8px 5px',
+      '@container side-tab-viewport (width < 48px)': '2px',
+    },
   },
   tabCompact: {
     paddingInline: '9px',
@@ -440,6 +444,13 @@ const styles = stylex.create({
   iconSlot: {
     flexShrink: 0,
   },
+  tabContent: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '5px',
+    minWidth: 0,
+    overflow: 'hidden',
+  },
   tabLabel: {
     minWidth: 0,
     overflow: 'hidden',
@@ -492,19 +503,6 @@ const styles = stylex.create({
       ':hover': {
         default: null,
         '@media (hover: hover)': 'hsl(var(--tab-hover-foreground))',
-      },
-    },
-  },
-  closeInactive: {
-    opacity: {
-      default: 0,
-      [stylex.when.ancestor(':where([role="tab"]):hover')]: {
-        default: null,
-        '@media (hover: hover)': 0.65,
-      },
-      ':hover': {
-        default: null,
-        '@media (hover: hover)': 1,
       },
     },
   },
@@ -807,32 +805,37 @@ function SidePanelTab({
         }
       }}
     >
-      <span {...stylex.props(styles.iconSlot)}>
-        <SidePanelTabIcon tab={tab} />
-      </span>
-      {saveStateLabel ? (
+      <span {...stylex.props(styles.tabContent)}>
+        <span {...stylex.props(styles.iconSlot)}>
+          <SidePanelTabIcon tab={tab} />
+        </span>
+        {saveStateLabel ? (
+          <span
+            {...stylex.props(
+              styles.dirtyMark,
+              tab.conflict
+                ? styles.conflictMark
+                : tab.saving
+                  ? styles.savingMark
+                  : styles.dirtyWarningMark
+            )}
+            aria-hidden="true"
+          />
+        ) : null}
         <span
           {...stylex.props(
-            styles.dirtyMark,
-            tab.conflict
-              ? styles.conflictMark
-              : tab.saving
-                ? styles.savingMark
-                : styles.dirtyWarningMark
+            styles.tabLabel,
+            tab.closeable && tab.kind === 'file' && styles.monoLabel
           )}
-          aria-hidden="true"
-        />
-      ) : null}
-      <span
-        {...stylex.props(styles.tabLabel, tab.closeable && tab.kind === 'file' && styles.monoLabel)}
-      >
-        {tab.label}
+        >
+          {tab.label}
+        </span>
       </span>
       {tab.closeable ? (
         <button
           type="button"
           disabled={busy}
-          {...stylex.props(styles.closeButton, active ? styles.closeVisible : styles.closeInactive)}
+          {...stylex.props(styles.closeButton, styles.closeVisible)}
           aria-label={closeTabLabel(tab.label)}
           onPointerDown={(event) => {
             event.stopPropagation();
@@ -971,10 +974,23 @@ function SidePanelTabStrip({
       setScrollFade((prev) => (prev.left || prev.right ? { left: false, right: false } : prev));
       return;
     }
+    let previousWidth = viewport.clientWidth;
     const updateFade = () => {
-      const maxScroll = Math.max(0, viewport.scrollWidth - viewport.clientWidth);
-      const nextLeft = viewport.scrollLeft > 2;
-      const nextRight = maxScroll - viewport.scrollLeft > 2;
+      const width = viewport.clientWidth;
+      if (width !== previousWidth) {
+        previousWidth = width;
+        // When window controls leave very little room, keep the selected close target in view.
+        if (width < 100 && activeTabId) {
+          tabElementsRef.current
+            .get(activeTabId)
+            ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }
+      }
+      const maxScroll = Math.max(0, viewport.scrollWidth - width);
+      // A 28px mask at either edge can obscure the only usable close target on a narrow strip.
+      const canFade = width >= 100;
+      const nextLeft = canFade && viewport.scrollLeft > 2;
+      const nextRight = canFade && maxScroll - viewport.scrollLeft > 2;
       setScrollFade((prev) =>
         prev.left === nextLeft && prev.right === nextRight
           ? prev
@@ -992,7 +1008,7 @@ function SidePanelTabStrip({
       stopViewportResize();
       stopContentResize?.();
     };
-  }, [scrollViewportNode]);
+  }, [activeTabId, scrollViewportNode]);
   const pressStartTimeRef = useRef(0);
   const dragPointerRef = useRef({ x: 0, y: 0 });
   const dragGhostRef = useRef<HTMLDivElement | null>(null);
