@@ -252,13 +252,18 @@ pub fn run_shared_data_dir_handoff(
 
     // Stage 1: Baseline (Node) creates project + session turn 1.
     let ipc_a = sandbox.start_daemon(node_target)?;
-    let (workspace_id, machine_id) = discover_local_identity(&sandbox, &ipc_a)?;
-    let project_id = register_project(&sandbox, &ipc_a, &workspace_id, &machine_id)?;
-    let projects_a = list_projects(&ipc_a, &workspace_id, &machine_id)?;
+    let identity_a = discover_local_identity(&sandbox, &ipc_a)?;
+    let project_id = register_project(
+        &sandbox,
+        &ipc_a,
+        &identity_a.workspace_id,
+        &identity_a.machine_id,
+    )?;
+    let projects_a = list_projects(&ipc_a, &identity_a.workspace_id, &identity_a.machine_id)?;
     verify_handoff_project_visible(
         "stage1-node-project",
         &projects_a,
-        &workspace_id,
+        &identity_a.workspace_id,
         &project_id,
         PROJECT_NAME,
         &sandbox.project_dir,
@@ -268,15 +273,14 @@ pub fn run_shared_data_dir_handoff(
     create_custom_acp_session(
         &ipc_a,
         &sandbox,
-        &workspace_id,
-        &machine_id,
+        &identity_a,
         session_id,
         Some(&project_id),
         false,
         "turn-handoff-1",
         "[SCRIPTED:REPLY:Reply from Node turn 1] [MARK:handoff-1]",
     )?;
-    let history_a = wait_for_settled_turn(&sandbox, node_target, session_id, 1)?;
+    let history_a = wait_for_settled_turn(&ipc_a, &identity_a, session_id, 1)?;
     verify_handoff_session_metadata("stage1-node-session", &history_a, session_id)?;
     let summary_a =
         normalize_history_payload(&history_a, Some("idle".to_string()), false, Vec::new());
@@ -286,22 +290,22 @@ pub fn run_shared_data_dir_handoff(
     // Stage 2: Candidate (Rust) inherits the same LODY_DATA_DIR, must see project + Node turn 1,
     // and then appends Rust turn 2.
     let ipc_b = sandbox.start_daemon(rust_target)?;
-    let (ws_b, mid_b) = discover_local_identity(&sandbox, &ipc_b)?;
-    if ws_b != workspace_id || mid_b != machine_id {
+    let identity_b = discover_local_identity(&sandbox, &ipc_b)?;
+    if identity_b != identity_a {
         return Err(format!(
-            "stage2-node-to-rust-identity: expected (workspace={workspace_id}, machine={machine_id}), got (workspace={ws_b}, machine={mid_b})"
+            "stage2-node-to-rust-identity: expected {identity_a:?}, got {identity_b:?}"
         ));
     }
-    let projects_b = list_projects(&ipc_b, &workspace_id, &machine_id)?;
+    let projects_b = list_projects(&ipc_b, &identity_a.workspace_id, &identity_a.machine_id)?;
     verify_handoff_project_visible(
         "stage2-node-to-rust-project",
         &projects_b,
-        &workspace_id,
+        &identity_a.workspace_id,
         &project_id,
         PROJECT_NAME,
         &sandbox.project_dir,
     )?;
-    let pre_chat_history_b = read_session_history_cli(&sandbox, rust_target, session_id)?;
+    let pre_chat_history_b = read_session_history_ipc(&ipc_b, &identity_a, session_id)?;
     verify_handoff_session_metadata(
         "stage2-node-to-rust-pre-chat-session",
         &pre_chat_history_b,
@@ -322,13 +326,14 @@ pub fn run_shared_data_dir_handoff(
     send_custom_acp_chat(
         &ipc_b,
         &sandbox,
-        &workspace_id,
-        &machine_id,
+        &identity_a,
         session_id,
         "turn-handoff-2",
         "[SCRIPTED:REPLY:Reply from Rust turn 2] [MARK:handoff-2]",
     )?;
-    let history_b = wait_for_settled_turn(&sandbox, rust_target, session_id, 2)?;
+    let history_b = wait_for_settled_turn(&ipc_b, &identity_a, session_id, 2)?;
+    let cli_hist_b = read_session_history_cli(&sandbox, rust_target, session_id)?;
+    verify_cli_history_authorized("stage2-rust-after-turn2-cli", &cli_hist_b)?;
     verify_handoff_session_metadata("stage2-rust-after-turn2-session", &history_b, session_id)?;
     let summary_b =
         normalize_history_payload(&history_b, Some("idle".to_string()), false, Vec::new());
@@ -338,22 +343,22 @@ pub fn run_shared_data_dir_handoff(
     // Stage 3: Baseline (Node) restarts on the same LODY_DATA_DIR and must preserve project +
     // both turns in exact chronological order without loss or misordering.
     let ipc_c = sandbox.start_daemon(node_target)?;
-    let (ws_c, mid_c) = discover_local_identity(&sandbox, &ipc_c)?;
-    if ws_c != workspace_id || mid_c != machine_id {
+    let identity_c = discover_local_identity(&sandbox, &ipc_c)?;
+    if identity_c != identity_a {
         return Err(format!(
-            "stage3-rust-to-node-identity: expected (workspace={workspace_id}, machine={machine_id}), got (workspace={ws_c}, machine={mid_c})"
+            "stage3-rust-to-node-identity: expected {identity_a:?}, got {identity_c:?}"
         ));
     }
-    let projects_c = list_projects(&ipc_c, &workspace_id, &machine_id)?;
+    let projects_c = list_projects(&ipc_c, &identity_a.workspace_id, &identity_a.machine_id)?;
     verify_handoff_project_visible(
         "stage3-rust-to-node-project",
         &projects_c,
-        &workspace_id,
+        &identity_a.workspace_id,
         &project_id,
         PROJECT_NAME,
         &sandbox.project_dir,
     )?;
-    let history_c = read_session_history_cli(&sandbox, node_target, session_id)?;
+    let history_c = read_session_history_ipc(&ipc_c, &identity_a, session_id)?;
     verify_handoff_session_metadata("stage3-rust-to-node-session", &history_c, session_id)?;
     let summary_c =
         normalize_history_payload(&history_c, Some("idle".to_string()), false, Vec::new());
@@ -372,33 +377,34 @@ pub fn scenario_project_and_multi_turn_conversation(
     let mut sandbox = ConformanceSandbox::new(scripted_acp_bin.to_path_buf())
         .map_err(|e| format!("sandbox init: {e}"))?;
     let ipc = sandbox.start_daemon(target)?;
-    let (workspace_id, machine_id) = discover_local_identity(&sandbox, &ipc)?;
-    let project_id = register_project(&sandbox, &ipc, &workspace_id, &machine_id)?;
+    let identity = discover_local_identity(&sandbox, &ipc)?;
+    let project_id =
+        register_project(&sandbox, &ipc, &identity.workspace_id, &identity.machine_id)?;
 
     let session_id = "00000000-0000-4000-8000-000000000001";
     create_custom_acp_session(
         &ipc,
         &sandbox,
-        &workspace_id,
-        &machine_id,
+        &identity,
         session_id,
         Some(&project_id),
         false,
         "turn-1",
         "[SCRIPTED:REPLY:First turn answer] [MARK:turn-1]",
     )?;
-    let _ = wait_for_settled_turn(&sandbox, target, session_id, 1)?;
+    let _ = wait_for_settled_turn(&ipc, &identity, session_id, 1)?;
 
     send_custom_acp_chat(
         &ipc,
         &sandbox,
-        &workspace_id,
-        &machine_id,
+        &identity,
         session_id,
         "turn-2",
         "[SCRIPTED:REPLY:Second turn answer] [MARK:turn-2]",
     )?;
-    let history = wait_for_settled_turn(&sandbox, target, session_id, 2)?;
+    let history = wait_for_settled_turn(&ipc, &identity, session_id, 2)?;
+    let cli_hist = read_session_history_cli(&sandbox, target, session_id)?;
+    verify_cli_history_authorized("project_and_multi_turn_conversation-cli", &cli_hist)?;
     let summary = normalize_history_payload(&history, Some("idle".to_string()), false, Vec::new());
 
     Ok(BusinessOutcome {
@@ -418,7 +424,7 @@ pub fn scenario_stop_active_turn_and_preserve_paused_queue(
     let mut sandbox = ConformanceSandbox::new(scripted_acp_bin.to_path_buf())
         .map_err(|e| format!("sandbox init: {e}"))?;
     let ipc = sandbox.start_daemon(target)?;
-    let (workspace_id, machine_id) = discover_local_identity(&sandbox, &ipc)?;
+    let identity = discover_local_identity(&sandbox, &ipc)?;
     let barrier = sandbox
         .create_barrier_dir("hold-stop")
         .map_err(|e| format!("barrier: {e}"))?;
@@ -427,8 +433,7 @@ pub fn scenario_stop_active_turn_and_preserve_paused_queue(
     create_custom_acp_session(
         &ipc,
         &sandbox,
-        &workspace_id,
-        &machine_id,
+        &identity,
         session_id,
         None,
         false,
@@ -444,8 +449,8 @@ pub fn scenario_stop_active_turn_and_preserve_paused_queue(
         .session_control(&json!({
             "type": "session/cancel",
             "sessionId": session_id,
-            "machineId": machine_id,
-            "workspaceId": workspace_id,
+            "machineId": &identity.machine_id,
+            "workspaceId": &identity.workspace_id,
             "turnId": "assistant:turn-hold-1",
             "cancelId": "00000000-0000-4000-8000-000000000999",
             "pauseInbox": true
@@ -455,7 +460,7 @@ pub fn scenario_stop_active_turn_and_preserve_paused_queue(
         return Err("expected cancel_response from control socket".to_string());
     }
 
-    let history = wait_for_turn_terminal_status(&sandbox, target, session_id, "canceled")?;
+    let history = wait_for_turn_terminal_status(&ipc, &identity, session_id, "canceled")?;
     let summary =
         normalize_history_payload(&history, Some("canceled".to_string()), false, Vec::new());
 
@@ -473,14 +478,13 @@ pub fn scenario_permission_allow_and_reject(
     let mut sandbox = ConformanceSandbox::new(scripted_acp_bin.to_path_buf())
         .map_err(|e| format!("sandbox init: {e}"))?;
     let ipc = sandbox.start_daemon(target)?;
-    let (workspace_id, machine_id) = discover_local_identity(&sandbox, &ipc)?;
+    let identity = discover_local_identity(&sandbox, &ipc)?;
 
     let session_id = "00000000-0000-4000-8000-000000000006";
     create_custom_acp_session(
         &ipc,
         &sandbox,
-        &workspace_id,
-        &machine_id,
+        &identity,
         session_id,
         None,
         false,
@@ -488,7 +492,7 @@ pub fn scenario_permission_allow_and_reject(
         "[SCRIPTED:PERMISSION:Approve edit] [MARK:perm-1]",
     )?;
 
-    let req_id = wait_for_pending_permission_request(&sandbox, target, session_id)?;
+    let req_id = wait_for_pending_permission_request(&ipc, &identity, session_id)?;
     let _ = ipc
         .session_control(&json!({
             "type": "session/permission_response",
@@ -498,7 +502,7 @@ pub fn scenario_permission_allow_and_reject(
         }))
         .map_err(|e| format!("permission_response IPC failed: {e}"))?;
 
-    let history = wait_for_settled_turn(&sandbox, target, session_id, 1)?;
+    let history = wait_for_settled_turn(&ipc, &identity, session_id, 1)?;
     let summary = normalize_history_payload(&history, Some("idle".to_string()), false, Vec::new());
 
     Ok(BusinessOutcome {
@@ -515,14 +519,13 @@ pub fn scenario_crash_containment(
     let mut sandbox = ConformanceSandbox::new(scripted_acp_bin.to_path_buf())
         .map_err(|e| format!("sandbox init: {e}"))?;
     let ipc = sandbox.start_daemon(target)?;
-    let (workspace_id, machine_id) = discover_local_identity(&sandbox, &ipc)?;
+    let identity = discover_local_identity(&sandbox, &ipc)?;
 
     let session_id = "00000000-0000-4000-8000-000000000003";
     create_custom_acp_session(
         &ipc,
         &sandbox,
-        &workspace_id,
-        &machine_id,
+        &identity,
         session_id,
         None,
         false,
@@ -530,7 +533,7 @@ pub fn scenario_crash_containment(
         "[SCRIPTED:CRASH] [MARK:crash-1]",
     )?;
 
-    let history = wait_for_turn_terminal_status(&sandbox, target, session_id, "failed")?;
+    let history = wait_for_turn_terminal_status(&ipc, &identity, session_id, "failed")?;
     let health = ipc
         .probe_health()
         .map_err(|e| format!("daemon died on agent crash: {e}"))?;
@@ -554,15 +557,15 @@ pub fn scenario_worktree_isolated_edit_and_archive(
     let mut sandbox = ConformanceSandbox::new(scripted_acp_bin.to_path_buf())
         .map_err(|e| format!("sandbox init: {e}"))?;
     let ipc = sandbox.start_daemon(target)?;
-    let (workspace_id, machine_id) = discover_local_identity(&sandbox, &ipc)?;
-    let project_id = register_project(&sandbox, &ipc, &workspace_id, &machine_id)?;
+    let identity = discover_local_identity(&sandbox, &ipc)?;
+    let project_id =
+        register_project(&sandbox, &ipc, &identity.workspace_id, &identity.machine_id)?;
 
     let session_id = "00000000-0000-4000-8000-000000000004";
     create_custom_acp_session(
         &ipc,
         &sandbox,
-        &workspace_id,
-        &machine_id,
+        &identity,
         session_id,
         Some(&project_id),
         true,
@@ -570,7 +573,7 @@ pub fn scenario_worktree_isolated_edit_and_archive(
         "[SCRIPTED:EDIT:feature.txt:isolated worktree change] [MARK:wt-1]",
     )?;
 
-    let history = wait_for_settled_turn(&sandbox, target, session_id, 1)?;
+    let history = wait_for_settled_turn(&ipc, &identity, session_id, 1)?;
     let root_untouched = !sandbox.project_dir.join("feature.txt").exists();
     if !root_untouched {
         return Err("worktree session leaked edits into original project root".to_string());
@@ -610,14 +613,13 @@ pub fn scenario_builtin_mcp_mount(
     let mut sandbox = ConformanceSandbox::new(scripted_acp_bin.to_path_buf())
         .map_err(|e| format!("sandbox init: {e}"))?;
     let ipc = sandbox.start_daemon(target)?;
-    let (workspace_id, machine_id) = discover_local_identity(&sandbox, &ipc)?;
+    let identity = discover_local_identity(&sandbox, &ipc)?;
 
     let session_id = "00000000-0000-4000-8000-000000000005";
     create_custom_acp_session(
         &ipc,
         &sandbox,
-        &workspace_id,
-        &machine_id,
+        &identity,
         session_id,
         None,
         false,
@@ -625,7 +627,7 @@ pub fn scenario_builtin_mcp_mount(
         "[SCRIPTED:MCP_INFO] [MARK:mcp-1]",
     )?;
 
-    let history = wait_for_settled_turn(&sandbox, target, session_id, 1)?;
+    let history = wait_for_settled_turn(&ipc, &identity, session_id, 1)?;
     let summary = normalize_history_payload(&history, Some("idle".to_string()), false, Vec::new());
 
     Ok(BusinessOutcome {
@@ -635,10 +637,17 @@ pub fn scenario_builtin_mcp_mount(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalIdentity {
+    workspace_id: String,
+    machine_id: String,
+    user_id: String,
+}
+
 fn discover_local_identity(
     sandbox: &ConformanceSandbox,
     ipc: &LocalIpcClient,
-) -> Result<(String, String), String> {
+) -> Result<LocalIdentity, String> {
     let health = ipc
         .probe_health()
         .map_err(|e| format!("probe_health: {e}"))?;
@@ -662,7 +671,24 @@ fn discover_local_identity(
         .ok_or_else(|| format!("no local workspace in catalog: {catalog}"))?
         .to_string();
 
-    Ok((workspace_id, machine_id))
+    let identity_path = sandbox.data_dir.join("local-identity.json");
+    let identity_raw = std::fs::read_to_string(&identity_path)
+        .map_err(|e| format!("failed reading {:?}: {e}", identity_path))?;
+    let identity_json: Value = serde_json::from_str(&identity_raw)
+        .map_err(|e| format!("invalid local-identity.json: {e}"))?;
+    let user_id = identity_json
+        .get("userId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("local:") && s.len() > "local:".len())
+        .ok_or_else(|| format!("invalid userId in local-identity.json: {identity_json}"))?
+        .to_string();
+
+    Ok(LocalIdentity {
+        workspace_id,
+        machine_id,
+        user_id,
+    })
 }
 
 fn register_project(
@@ -708,8 +734,7 @@ fn list_projects(
 fn create_custom_acp_session(
     ipc: &LocalIpcClient,
     sandbox: &ConformanceSandbox,
-    workspace_id: &str,
-    machine_id: &str,
+    identity: &LocalIdentity,
     session_id: &str,
     local_project_id: Option<&str>,
     use_worktree: bool,
@@ -719,10 +744,10 @@ fn create_custom_acp_session(
     let mut req = json!({
         "type": "session/create",
         "sessionId": session_id,
-        "machineId": machine_id,
-        "workspaceId": workspace_id,
+        "machineId": &identity.machine_id,
+        "workspaceId": &identity.workspace_id,
         "userTurnId": user_turn_id,
-        "userId": "local:owner",
+        "userId": &identity.user_id,
         "userName": "Local Owner",
         "userEmail": "local@lody.invalid",
         "acpSessionConfig": {
@@ -754,8 +779,7 @@ fn create_custom_acp_session(
 fn send_custom_acp_chat(
     ipc: &LocalIpcClient,
     sandbox: &ConformanceSandbox,
-    workspace_id: &str,
-    machine_id: &str,
+    identity: &LocalIdentity,
     session_id: &str,
     user_turn_id: &str,
     prompt: &str,
@@ -763,10 +787,10 @@ fn send_custom_acp_chat(
     let req = json!({
         "type": "session/chat",
         "sessionId": session_id,
-        "machineId": machine_id,
-        "workspaceId": workspace_id,
+        "machineId": &identity.machine_id,
+        "workspaceId": &identity.workspace_id,
         "userTurnId": user_turn_id,
-        "userId": "local:owner",
+        "userId": &identity.user_id,
         "userName": "Local Owner",
         "userEmail": "local@lody.invalid",
         "acpSessionConfig": {
@@ -784,6 +808,82 @@ fn send_custom_acp_chat(
         .map_err(|e| format!("session/chat IPC failed: {e}"))?;
     if responses.is_empty() {
         return Err("session/chat returned no IPC frames".to_string());
+    }
+    Ok(())
+}
+
+fn read_session_history_ipc(
+    ipc: &LocalIpcClient,
+    identity: &LocalIdentity,
+    session_id: &str,
+) -> Result<Value, String> {
+    let read_all_res = ipc
+        .session_control(&json!({
+            "type": "session/history-read",
+            "sessionId": session_id,
+            "workspaceId": &identity.workspace_id,
+            "machineId": &identity.machine_id,
+            "query": { "kind": "readAll" },
+        }))
+        .map_err(|e| format!("session/history-read IPC failed: {e}"))
+        .and_then(|responses| {
+            let frame = responses
+                .iter()
+                .find(|r| {
+                    r.get("type").and_then(Value::as_str) == Some("session/history-read_response")
+                })
+                .or_else(|| responses.last())
+                .ok_or_else(|| "session/history-read returned no IPC frames".to_string())?;
+            if frame.get("success").and_then(Value::as_bool) != Some(true) {
+                return Err(format!("session/history-read failed: {frame}"));
+            }
+            frame
+                .get("result")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| format!("session/history-read result is not an array: {frame}"))
+        });
+
+    if let Ok(entries) = &read_all_res
+        && !entries.is_empty()
+    {
+        return Ok(json!({
+            "sessionId": session_id,
+            "items": entries,
+        }));
+    }
+
+    if let Ok(responses) = ipc.session_control(&json!({
+        "type": "session/history",
+        "sessionId": session_id,
+        "workspaceId": &identity.workspace_id,
+    })) && let Some(frame) = responses
+        .iter()
+        .find(|r| r.get("items").and_then(Value::as_array).is_some())
+    {
+        return Ok(frame.clone());
+    }
+
+    match read_all_res {
+        Ok(entries) => Ok(json!({
+            "sessionId": session_id,
+            "items": entries,
+        })),
+        Err(err) => Err(err),
+    }
+}
+
+fn verify_cli_history_authorized(stage: &str, cli_hist: &Value) -> Result<(), String> {
+    if cli_hist.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(format!("{stage}: expected ok=true, got {cli_hist}"));
+    }
+    let entries = cli_hist
+        .get("items")
+        .or_else(|| cli_hist.get("entries"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{stage}: missing items/entries array in {cli_hist}"))?;
+    if entries.is_empty() {
+        return Err(format!("{stage}: expected non-empty history in {cli_hist}"));
     }
     Ok(())
 }
@@ -810,15 +910,15 @@ fn read_session_history_cli(
 
 #[allow(clippy::disallowed_methods)]
 fn wait_for_settled_turn(
-    sandbox: &ConformanceSandbox,
-    target: &TargetBinary,
+    ipc: &LocalIpcClient,
+    identity: &LocalIdentity,
     session_id: &str,
     expected_completed_turns: usize,
 ) -> Result<Value, String> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut last = json!({});
     while Instant::now() < deadline {
-        if let Ok(hist) = read_session_history_cli(sandbox, target, session_id) {
+        if let Ok(hist) = read_session_history_ipc(ipc, identity, session_id) {
             let summary = normalize_history_payload(&hist, None, false, Vec::new());
             let completed_assistants = summary
                 .turns
@@ -839,15 +939,15 @@ fn wait_for_settled_turn(
 
 #[allow(clippy::disallowed_methods)]
 fn wait_for_turn_terminal_status(
-    sandbox: &ConformanceSandbox,
-    target: &TargetBinary,
+    ipc: &LocalIpcClient,
+    identity: &LocalIdentity,
     session_id: &str,
     expected_user_status: &str,
 ) -> Result<Value, String> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut last = json!({});
     while Instant::now() < deadline {
-        if let Ok(hist) = read_session_history_cli(sandbox, target, session_id) {
+        if let Ok(hist) = read_session_history_ipc(ipc, identity, session_id) {
             let summary = normalize_history_payload(&hist, None, false, Vec::new());
             if summary
                 .turns
@@ -867,13 +967,13 @@ fn wait_for_turn_terminal_status(
 
 #[allow(clippy::disallowed_methods)]
 fn wait_for_pending_permission_request(
-    sandbox: &ConformanceSandbox,
-    target: &TargetBinary,
+    ipc: &LocalIpcClient,
+    identity: &LocalIdentity,
     session_id: &str,
 ) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        if let Ok(hist) = read_session_history_cli(sandbox, target, session_id)
+        if let Ok(hist) = read_session_history_ipc(ipc, identity, session_id)
             && let Some(entries) = hist.get("items").and_then(Value::as_array)
         {
             for entry in entries {

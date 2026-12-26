@@ -215,38 +215,59 @@ export async function scheduleProject(
   const acp = process.env.LODY_SCRIPTED_ACP_BIN
   assert.ok(acp && existsSync(acp))
   const cfgId = 'cfg-' + randomUUID()
+  const saved = await ipc('machineRpc.send', {
+    workspaceId: id,
+    machineId,
+    method: 'machine/agent-config',
+    params: {
+      action: 'save',
+      operationId: randomUUID(),
+      expectedRevision: null,
+      config: {
+        id: cfgId,
+        machineId,
+        cliType: 'custom',
+        agentType: 'scripted-acp',
+        name: 'Scripted ACP',
+        description: 'Desktop schedule',
+        env: {},
+        customAcp: { command: acp, args: [] }
+      }
+    }
+  })
+  assert.equal(saved?.ok, true, JSON.stringify(saved))
+  assert.equal(saved?.result?.outcome?.ok, true, JSON.stringify(saved))
   const dp = await openDataPlane(dataDir)
   try {
     const mf = { scope: 'flock-doc' as const, flockDocId: id + ':mf:' + machineId }
     const machine = 'machine-' + machineId
-    for (const room of [mf, { scope: 'meta' as const }]) {
-      const peer = randomUUID()
-      const snap = await dp.join(id, peer, room)
-      const f = new Flock(peer)
-      if (snap.payload?.bundle) f.importJson(snap.payload.bundle)
-      if (room.scope === 'meta') {
-        f.set(['e', machine], true)
-        f.set(['m', machine, 'ownerUserId'], userId)
-        f.set(['m', machine, 'hostType'], 'user')
-      } else {
-        f.set(['agentConfig', cfgId], {
-          id: cfgId,
-          machineId,
-          cliType: 'custom',
-          agentType: 'scripted-acp',
-          name: 'Scripted ACP',
-          description: 'Desktop schedule',
-          env: {},
-          customAcp: { command: acp, args: [] }
-        })
+    const metaRoom = { scope: 'meta' as const }
+    const peer = randomUUID()
+    const snap = await dp.join(id, peer, metaRoom)
+    const f = new Flock(peer)
+    if (snap.payload?.bundle) f.importJson(snap.payload.bundle)
+    f.set(['e', machine], true)
+    f.set(['m', machine, 'ownerUserId'], userId)
+    f.set(['m', machine, 'hostType'], 'user')
+    dp.sendUpdate(id, peer, metaRoom, { kind: 'flock-json', bundle: f.exportJson() })
+    const check = await dp.join(id, randomUUID(), metaRoom)
+    const observed = new Flock(randomUUID())
+    observed.importJson(check.payload.bundle)
+    assert.equal(observed.get(['m', machine, 'ownerUserId']), userId)
+
+    const deadline = Date.now() + 10_000
+    let projected = false
+    while (Date.now() < deadline) {
+      const mfSnap = await dp.join(id, randomUUID(), mf)
+      const mfFlock = new Flock(randomUUID())
+      if (mfSnap.payload?.bundle) mfFlock.importJson(mfSnap.payload.bundle)
+      if (mfFlock.get(['agentConfig', cfgId])?.id === cfgId) {
+        projected = true
+        break
       }
-      dp.sendUpdate(id, peer, room, { kind: 'flock-json', bundle: f.exportJson() })
-      const check = await dp.join(id, randomUUID(), room)
-      const observed = new Flock(randomUUID())
-      observed.importJson(check.payload.bundle)
-      if (room.scope === 'meta') assert.equal(observed.get(['m', machine, 'ownerUserId']), userId)
-      else assert.equal(observed.get(['agentConfig', cfgId])?.id, cfgId)
+      await new Promise((resolve) => setTimeout(resolve, 100))
     }
+    assert.ok(projected, `agentConfig ${cfgId} not projected to mfRoom`)
   } finally {
     await dp.close()
   }

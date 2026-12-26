@@ -195,11 +195,13 @@ export class DataPlaneTestClient {
   private buf = '';
   public readonly messages: DataPlaneMessage[] = [];
   private closed = false;
+  private readonly socketPath: string;
+  private readonly token: string;
 
-  constructor(
-    private readonly socketPath: string,
-    private readonly token: string
-  ) {}
+  constructor(socketPath: string, token: string) {
+    this.socketPath = socketPath;
+    this.token = token;
+  }
 
   async connect(): Promise<void> {
     await new Promise<void>((resolve, reject) => {
