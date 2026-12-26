@@ -186,6 +186,11 @@ pub enum E2eeConvexEndpoint {
         frame_hex: String,
         include_receipt: bool,
     },
+    E2eeMailboxRead {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        id: String,
+    },
     E2eeMailboxFetch {
         workspace_id: String,
         credential: Zeroizing<String>,
@@ -305,6 +310,7 @@ impl E2eeConvexEndpoint {
             | Self::E2eeMembersPreview { .. }
             | Self::E2eeMembersPending { .. }
             | Self::E2eeMembersRead { .. }
+            | Self::E2eeMailboxRead { .. }
             | Self::E2eeMailboxFetch { .. }
             | Self::E2eeMailboxBatchStatus { .. }
             | Self::E2eeMailboxSlotStatuses { .. }
@@ -380,6 +386,7 @@ impl E2eeConvexEndpoint {
             Self::E2eeMembersRevoke { .. } => "e2eeMembers:revoke",
             Self::E2eeMembersRetire { .. } => "e2eeMembers:retire",
             Self::E2eeMailboxPut { .. } => "e2eeMailbox:put",
+            Self::E2eeMailboxRead { .. } => "e2eeMailbox:read",
             Self::E2eeMailboxFetch { .. } => "e2eeMailbox:fetch",
             Self::E2eeMailboxBatchStatus { .. } | Self::E2eeMailboxSlotStatuses { .. } => {
                 "e2eeMailbox:batchStatus"
@@ -439,6 +446,7 @@ impl E2eeConvexEndpoint {
             | Self::E2eeMembersRevoke { workspace_id, .. }
             | Self::E2eeMembersRetire { workspace_id, .. }
             | Self::E2eeMailboxPut { workspace_id, .. }
+            | Self::E2eeMailboxRead { workspace_id, .. }
             | Self::E2eeMailboxFetch { workspace_id, .. }
             | Self::E2eeMailboxBatchStatus { workspace_id, .. }
             | Self::E2eeMailboxSlotStatuses { workspace_id, .. }
@@ -757,6 +765,15 @@ impl E2eeConvexEndpoint {
                 "id": id,
                 "frameHex": frame_hex,
                 "includeReceipt": include_receipt,
+            }),
+            Self::E2eeMailboxRead {
+                workspace_id,
+                credential,
+                id,
+            } => json!({
+                "workspaceId": workspace_id,
+                "credential": credential.as_str(),
+                "id": id,
             }),
             Self::E2eeMailboxFetch {
                 workspace_id,

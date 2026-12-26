@@ -24,6 +24,7 @@ pub mod rpc_secret;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lody_ports::{PortError, PortErrorKind, PortResult};
+use loro_e2ee_core::protocol::epoch::envelope::EpochEnvelopeContext;
 use loro_e2ee_core::{CborError, HpkeError, PqSigError};
 
 pub use encrypted_attachment::{
@@ -291,6 +292,22 @@ pub(crate) fn map_hpke_err(err: HpkeError) -> PortError {
         _ => PortErrorKind::InvalidInput,
     };
     PortError::new(kind, err.to_string())
+}
+
+/// Sender mailbox slot for both pairing and epoch distribution. Matches
+/// `epochDeliveryId` in packages/e2ee-core/src/internal/keys/delivery.ts.
+pub fn epoch_delivery_id(context: &EpochEnvelopeContext) -> Result<String, CborError> {
+    use loro_e2ee_core::cbor::{CborValue, encode_cbor};
+    use sha2::{Digest, Sha256};
+
+    let cbor = encode_cbor(&CborValue::Array(vec![
+        CborValue::Bytes(b"lody-e2ee/local-epoch-delivery/v0".to_vec()),
+        CborValue::Bytes(context.genesis.to_vec()),
+        CborValue::Unsigned(u64::from(context.epoch)),
+        CborValue::Bytes(context.sender_device_id.to_vec()),
+        CborValue::Bytes(context.recipient_device_id.to_vec()),
+    ]))?;
+    Ok(hex::encode(&Sha256::digest(cbor)[..16]))
 }
 
 pub(crate) fn map_cbor_err(err: CborError) -> PortError {
