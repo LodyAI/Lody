@@ -570,6 +570,29 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                     .collect();
                 Ok(json!({ "items": items, "next": Value::Null }))
             }
+            E2eeConvexEndpoint::E2eeMembersWorkspaces => {
+                let items: Vec<Value> = self
+                    .workspace_geneses
+                    .lock()
+                    .iter()
+                    .map(|(ws_id, gid)| {
+                        json!({
+                            "id": ws_id,
+                            "contentMode": "e2ee",
+                            "genesisHash": hex::encode(gid),
+                        })
+                    })
+                    .collect();
+                Ok(Value::Array(items))
+            }
+            E2eeConvexEndpoint::E2eeWorkspacesDescribe { workspace_id } => {
+                let gid = self.gid_for(&workspace_id)?;
+                Ok(json!({
+                    "workspaceId": workspace_id,
+                    "contentMode": "e2ee",
+                    "genesisHash": hex::encode(gid),
+                }))
+            }
             other => self.members.lock().call(other),
         }
     }

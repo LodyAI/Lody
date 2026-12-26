@@ -2928,11 +2928,11 @@ async fn seal_and_install_custody_and_unlock(
         .save_atomic(scope, existing_rev, &local_state)
         .await
         .err_int("store save")?;
-    // New keys replace what a removal retired on this device, so its slot starts over.
-    engine.workspaces.write().retain(|id, slot| {
-        id != ws
-            || !matches!(slot, WorkspaceE2eeSlot::Encrypted(slot) if slot.revoked_reason.is_some())
-    });
+    // New keys replace any prior runtime slot on this device, so it unlocks cleanly from the new store state.
+    engine
+        .workspaces
+        .write()
+        .retain(|id, slot| id != ws || !matches!(slot, WorkspaceE2eeSlot::Encrypted(_)));
     let rt =
         super::lifecycle::resolve_runtime_for_command(engine, ws, Some(scope.group_id)).await?;
     let guard = Box::pin(engine.unlock_runtime_with_at_rest_key(ws, &rt))
