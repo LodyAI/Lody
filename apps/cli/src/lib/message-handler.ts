@@ -227,7 +227,6 @@ import {
   type SessionHistoryWriteResponse,
   type PermissionOutcome,
   type SessionLegacyMetaFields,
-  PERMISSION_REQUEST_TIMEOUT_MS,
   type ChatFailedCode,
   type ChatFailedReason,
   type ProjectRef,
@@ -4605,6 +4604,21 @@ export class MessageHandler {
             source: 'nativeWorkInterrupted',
           },
           { noticeId: `native-work-interrupted-${turnId}` }
+        );
+      },
+      recordTurnCancelledByAgent: async (sessionId, turnId) => {
+        if (
+          this.deletedSessionIds.has(sessionId) ||
+          this.sessionManager.isArchiveInFlight(sessionId)
+        )
+          return;
+        await this.recordAgentWarning(
+          sessionId,
+          {
+            message: 'The agent stopped before finishing this turn.',
+            source: 'turnCancelledByAgent',
+          },
+          { noticeId: `turn-cancelled-by-agent:${turnId}` }
         );
       },
       maybeGenerateAndStoreSessionTitle: async (
@@ -13828,12 +13842,8 @@ export class MessageHandler {
       : null;
     const permissionTimeoutMs =
       typeof askUserQuestionMeta?.autoResolveAt === 'number'
-        ? Math.min(
-            PERMISSION_REQUEST_TIMEOUT_MS,
-            Math.max(0, askUserQuestionMeta.autoResolveAt - getServerNow())
-          )
-        : PERMISSION_REQUEST_TIMEOUT_MS;
-    const usesProviderAutoResolution = permissionTimeoutMs < PERMISSION_REQUEST_TIMEOUT_MS;
+        ? Math.max(0, askUserQuestionMeta.autoResolveAt - getServerNow())
+        : undefined;
     const requestKind = isAskUserQuestionRequest ? 'ask_user_question' : 'permission';
     const questionTitle = isAskUserQuestionRequest
       ? getAskUserQuestionPermissionDisplayTitle(request)
@@ -14464,48 +14474,43 @@ export class MessageHandler {
         void checkAutomaticOutcome(false);
       }
 
-      timeoutId = setTimeout(() => {
-        void (async () => {
-          if (resolved) return;
+      if (permissionTimeoutMs !== undefined) {
+        timeoutId = setTimeout(() => {
+          void (async () => {
+            if (resolved) return;
 
-          if (usesProviderAutoResolution) {
             this.logger.debug(
-              `[${sessionId}] Provider auto-resolved permission request ${requestId}`
+              `[${sessionId}] Provider auto-resolved permission request ${requestId} after ${permissionTimeoutMs}ms`
             );
-          } else {
-            this.logger.warn(`Permission request timed out for session ${sessionId}`);
-          }
-          this.logger.debug(
-            `[${sessionId}] Permission request ${requestId} timed out after ${permissionTimeoutMs}ms`
-          );
 
-          if (
-            !(
-              backend.kind === 'roost' &&
-              backend.adoptPermissionOutcome &&
-              this.workspaceDocument.isEncryptedWorkspace?.()
-            )
-          ) {
-            try {
-              await updatePermissionOutcomeInHistory(
-                doc,
-                requestId,
-                { outcome: 'cancelled' },
-                this.logger,
-                backend
-              );
-            } catch (error) {
-              this.logger.error(
-                `[${sessionId}] Failed to update permission timeout in history: ${formatErrorMessage(
-                  error
-                )}`
-              );
+            if (
+              !(
+                backend.kind === 'roost' &&
+                backend.adoptPermissionOutcome &&
+                this.workspaceDocument.isEncryptedWorkspace?.()
+              )
+            ) {
+              try {
+                await updatePermissionOutcomeInHistory(
+                  doc,
+                  requestId,
+                  { outcome: 'cancelled' },
+                  this.logger,
+                  backend
+                );
+              } catch (error) {
+                this.logger.error(
+                  `[${sessionId}] Failed to update permission timeout in history: ${formatErrorMessage(
+                    error
+                  )}`
+                );
+              }
             }
-          }
 
-          void resolveWithOutcome({ outcome: 'cancelled' });
-        })();
-      }, permissionTimeoutMs);
+            void resolveWithOutcome({ outcome: 'cancelled' });
+          })();
+        }, permissionTimeoutMs);
+      }
     });
   }
 

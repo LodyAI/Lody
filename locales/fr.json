@@ -3970,6 +3970,8 @@
   "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnusedGuidance": "Votre branche locale du même nom contient des commits absents de cette branche distante ; ils ne sont donc pas dans ce worktree.",
   "sessions.systemNotices.agentWarning.sandboxUnavailable": "Sandbox indisponible",
   "sessions.systemNotices.agentWarning.sandboxUnavailableGuidance": "Le bac à sable du système d’exploitation est indisponible sur cette machine ; cette session s’exécute donc sans sandbox. Installez les prérequis manquants indiqués ci-dessous puis démarrez une nouvelle session pour réactiver le sandbox.",
+  "sessions.systemNotices.agentWarning.turnCancelledByAgent": "Tour annulé",
+  "sessions.systemNotices.agentWarning.turnCancelledByAgentGuidance": "L’agent s’est arrêté avant la fin de ce tour, les actions restreintes en attente n’ont donc pas été exécutées. Vérifiez ce qui a déjà été effectué et envoyez un nouveau message pour continuer.",
   "sessions.tabs.archivedTabs": "Onglets archivés",
   "sessions.tabs.archivedCount": "Archivés ({{count}})",
   "sessions.tabs.closeConfirm": "Fermer cet onglet ?",

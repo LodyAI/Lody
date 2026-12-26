@@ -3970,6 +3970,8 @@
   "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnusedGuidance": "같은 이름의 로컬 브랜치에 이 원격 브랜치에 없는 커밋이 있어, 해당 커밋은 이 worktree에 포함되지 않았습니다.",
   "sessions.systemNotices.agentWarning.sandboxUnavailable": "샌드박스를 사용할 수 없음",
   "sessions.systemNotices.agentWarning.sandboxUnavailableGuidance": "이 머신에서는 OS 샌드박스를 사용할 수 없어 현재 세션이 샌드박스 없이 실행되고 있습니다. 아래에 표시된 누락된 필수 구성 요소를 설치한 뒤 새 세션을 시작하면 샌드박스가 다시 활성화됩니다.",
+  "sessions.systemNotices.agentWarning.turnCancelledByAgent": "턴이 취소됨",
+  "sessions.systemNotices.agentWarning.turnCancelledByAgentGuidance": "에이전트가 이 턴을 마치기 전에 중단되어 승인 대기 중인 제한 작업이 실행되지 않았습니다. 이미 실행된 내용을 확인하고 계속하려면 후속 메시지를 보내세요.",
   "sessions.tabs.archivedTabs": "보관된 탭",
   "sessions.tabs.archivedCount": "보관됨 ({{count}})",
   "sessions.tabs.closeConfirm": "이 탭을 닫을까요?",

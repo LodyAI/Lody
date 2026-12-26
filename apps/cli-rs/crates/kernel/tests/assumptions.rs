@@ -997,19 +997,19 @@ fn dispatch_receipts_queue_allocator_and_crash_recovery_are_deterministic() {
 
 #[test]
 fn policy_and_kernel_step_enforce_retry_exclusions_perm_timeout_and_out_of_turn_updates() {
-    assert_eq!(DEFAULT_PERMISSION_TIMEOUT_MS, 20 * 60 * 1_000);
+    assert_eq!(DEFAULT_PERMISSION_TIMEOUT_MS, None);
     assert_eq!(
         effective_permission_timeout_ms(DEFAULT_PERMISSION_TIMEOUT_MS, None, 1_000),
-        DEFAULT_PERMISSION_TIMEOUT_MS
+        None
     );
     assert_eq!(
         effective_permission_timeout_ms(DEFAULT_PERMISSION_TIMEOUT_MS, Some(5_000), 1_000),
-        4_000
+        Some(4_000)
     );
-    // autoResolveAt cannot extend beyond default cap.
+    // autoResolveAt cannot extend beyond an explicit cap.
     assert_eq!(
-        effective_permission_timeout_ms(10_000, Some(9_999_999), 1_000),
-        10_000
+        effective_permission_timeout_ms(Some(10_000), Some(9_999_999), 1_000),
+        Some(10_000)
     );
 
     // Stale ACP pre-event retry excludes encrypted workspaces, inbox turns, and batches.
@@ -1048,7 +1048,7 @@ fn policy_and_kernel_step_enforce_retry_exclusions_perm_timeout_and_out_of_turn_
 
     // Step test: permission timeout via AdvanceClock, cancel-perm-before-interrupt, and out-of-turn config updates.
     let mut s = SessionState::new("s_step", false, 0);
-    s.permission_timeout_ms = 500;
+    s.permission_timeout_ms = Some(500);
     s.last_observed_clock_ms = 1_000;
     let (s, _) = step(
         s,

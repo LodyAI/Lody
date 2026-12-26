@@ -71,7 +71,8 @@ impl SessionPhase {
 pub struct SessionState {
     pub session_id: String,
     pub workspace_encrypted: bool,
-    pub permission_timeout_ms: u64,
+    #[serde(default)]
+    pub permission_timeout_ms: Option<u64>,
     pub has_worktree_or_project: bool,
     pub is_delegated_child: bool,
     pub default_requester_user_id: String,
@@ -213,7 +214,10 @@ impl SessionState {
         let SessionPhase::Running(r) = &self.phase else {
             return None;
         };
-        r.pending_permissions.values().map(|p| p.deadline_ms).min()
+        r.pending_permissions
+            .values()
+            .filter_map(|p| p.deadline_ms)
+            .min()
     }
 
     pub fn live_snapshot(&self) -> SessionLiveSnapshot {
@@ -493,7 +497,8 @@ pub enum KernelAction {
         turn_id: String,
         request_id: String,
         tool_call_id: String,
-        deadline_ms: u64,
+        #[serde(default)]
+        deadline_ms: Option<u64>,
     },
     ForwardPermissionReply {
         generation: Generation,
@@ -1358,7 +1363,7 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                 let expired_ids: Vec<String> = running
                     .pending_permissions
                     .iter()
-                    .filter(|(_, req)| now_ms >= req.deadline_ms)
+                    .filter(|(_, req)| req.deadline_ms.is_some_and(|dl| now_ms >= dl))
                     .map(|(id, _)| id.clone())
                     .collect();
                 if !expired_ids.is_empty() {
@@ -1612,7 +1617,7 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                     });
                     return actions;
                 }
-                let deadline_ms = requested_at_ms.saturating_add(timeout_ms);
+                let deadline_ms = timeout_ms.map(|ms| requested_at_ms.saturating_add(ms));
                 running.pending_permissions.insert(
                     request_id.clone(),
                     PendingPermissionRequest {

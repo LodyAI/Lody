@@ -3970,6 +3970,8 @@
   "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnusedGuidance": "Tu rama local con el mismo nombre tiene commits que no están en esta rama remota, así que no están en este worktree.",
   "sessions.systemNotices.agentWarning.sandboxUnavailable": "Sandbox no disponible",
   "sessions.systemNotices.agentWarning.sandboxUnavailableGuidance": "El aislamiento de sandbox del sistema operativo no está disponible en esta máquina, por lo que esta sesión se ejecuta sin sandbox. Instala los requisitos previos que faltan a continuación e inicia una nueva sesión para volver a activarlo.",
+  "sessions.systemNotices.agentWarning.turnCancelledByAgent": "Turno cancelado",
+  "sessions.systemNotices.agentWarning.turnCancelledByAgentGuidance": "El agente se detuvo antes de finalizar este turno, por lo que las acciones restringidas pendientes no se ejecutaron. Revisa lo que ya se ejecutó y envía un mensaje de seguimiento para continuar.",
   "sessions.tabs.archivedTabs": "Pestañas archivadas",
   "sessions.tabs.archivedCount": "Archivadas ({{count}})",
   "sessions.tabs.closeConfirm": "¿Cerrar esta pestaña?",

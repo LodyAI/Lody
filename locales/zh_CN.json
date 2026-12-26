@@ -4140,6 +4140,8 @@
   "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnusedGuidance": "本地同名分支有这个远端分支上没有的提交，这些提交不在这个 worktree 里。",
   "sessions.systemNotices.agentWarning.sandboxUnavailable": "沙盒不可用",
   "sessions.systemNotices.agentWarning.sandboxUnavailableGuidance": "这台机器的系统沙盒不可用，当前会话正在无沙盒状态下运行。安装下方列出的缺失系统依赖后，新建会话即可恢复沙盒保护。",
+  "sessions.systemNotices.agentWarning.turnCancelledByAgent": "本轮已取消",
+  "sessions.systemNotices.agentWarning.turnCancelledByAgentGuidance": "Agent 在完成本轮前中止了执行，待审批的受限操作未运行。请检查已完成的内容，并发送后续消息继续。",
   "sessions.tabs.archivedTabs": "已归档标签页",
   "sessions.tabs.archivedCount": "已归档（{{count}}）",
   "sessions.tabs.closeConfirm": "关闭此标签页？",

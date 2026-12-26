@@ -4257,6 +4257,8 @@
   "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnusedGuidance": "本機同名分支有這個遠端分支上沒有的提交，這些提交不在這個 worktree 裡。",
   "sessions.systemNotices.agentWarning.sandboxUnavailable": "沙盒無法使用",
   "sessions.systemNotices.agentWarning.sandboxUnavailableGuidance": "這台機器的系統沙盒無法使用，目前工作階段正在無沙盒狀態下執行。安裝下方列出的缺少系統相依項目後，開啟新工作階段即可恢復沙盒保護。",
+  "sessions.systemNotices.agentWarning.turnCancelledByAgent": "本輪已取消",
+  "sessions.systemNotices.agentWarning.turnCancelledByAgentGuidance": "Agent 在完成本輪前中止了執行，待核准的受限操作未執行。請檢查已完成的內容，並傳送後續訊息繼續。",
   "sessions.tabs.archivedTabs": "已封存分頁",
   "sessions.tabs.archivedCount": "已封存（{{count}}）",
   "sessions.tabs.closeConfirm": "要關閉此分頁嗎？",

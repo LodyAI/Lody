@@ -3970,6 +3970,8 @@
   "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnusedGuidance": "同じ名前のローカルブランチに、このリモートブランチにないコミットがあります。それらはこの worktree には含まれていません。",
   "sessions.systemNotices.agentWarning.sandboxUnavailable": "サンドボックスを利用できません",
   "sessions.systemNotices.agentWarning.sandboxUnavailableGuidance": "このマシンでは OS サンドボックスを利用できないため、このセッションはサンドボックスなしで実行されています。以下に記載された不足している前提パッケージをインストールし、新しいセッションを開始するとサンドボックスが再び有効になります。",
+  "sessions.systemNotices.agentWarning.turnCancelledByAgent": "ターンがキャンセルされました",
+  "sessions.systemNotices.agentWarning.turnCancelledByAgentGuidance": "エージェントがこのターンを完了する前に停止したため、承認待ちの制限操作は実行されませんでした。完了した内容を確認し、続行するには次のメッセージを送信してください。",
   "sessions.tabs.archivedTabs": "アーカイブ済みタブ",
   "sessions.tabs.archivedCount": "アーカイブ済み ({{count}})",
   "sessions.tabs.closeConfirm": "このタブを閉じますか？",

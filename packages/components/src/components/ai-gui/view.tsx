@@ -6592,6 +6592,14 @@ function agentWarningCopy(
           'OS sandboxing is unavailable on this machine, so this session is running without a sandbox. Install the missing prerequisites listed below and start a new session to re-enable sandboxing.'
         ),
       };
+    case 'turnCancelledByAgent':
+      return {
+        label: t('sessions.systemNotices.agentWarning.turnCancelledByAgent', 'Turn cancelled'),
+        guidance: t(
+          'sessions.systemNotices.agentWarning.turnCancelledByAgentGuidance',
+          'The agent stopped before finishing this turn, so pending restricted actions did not run. Check what already ran and send a follow-up message to continue.'
+        ),
+      };
     default:
       return source && Object.hasOwn(LOCAL_WORKTREE_BASE_COPY, source)
         ? LOCAL_WORKTREE_BASE_COPY[source as LocalWorktreeBaseWarningSource](t)

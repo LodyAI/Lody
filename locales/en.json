@@ -4140,6 +4140,8 @@
   "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnusedGuidance": "Your local branch of the same name has commits that are not on this remote branch, so they are not in this worktree.",
   "sessions.systemNotices.agentWarning.sandboxUnavailable": "Sandbox unavailable",
   "sessions.systemNotices.agentWarning.sandboxUnavailableGuidance": "OS sandboxing is unavailable on this machine, so this session is running without a sandbox. Install the missing prerequisites listed below and start a new session to re-enable sandboxing.",
+  "sessions.systemNotices.agentWarning.turnCancelledByAgent": "Turn cancelled",
+  "sessions.systemNotices.agentWarning.turnCancelledByAgentGuidance": "The agent stopped before finishing this turn, so pending restricted actions did not run. Check what already ran and send a follow-up message to continue.",
   "sessions.tabs.archivedTabs": "Archived tabs",
   "sessions.tabs.archivedCount": "Archived ({{count}})",
   "sessions.tabs.closeConfirm": "Close this tab?",

@@ -3972,6 +3972,8 @@
   "sessions.systemNotices.agentWarning.localWorktreeBaseLocalUnusedGuidance": "В локальной ветке с тем же именем есть коммиты, которых нет в этой удалённой ветке, поэтому их нет в этом worktree.",
   "sessions.systemNotices.agentWarning.sandboxUnavailable": "Песочница недоступна",
   "sessions.systemNotices.agentWarning.sandboxUnavailableGuidance": "Системная песочница недоступна на этой машине, поэтому эта сессия работает без изоляции. Установите недостающие системные зависимости, указанные ниже, и начните новую сессию, чтобы снова включить песочницу.",
+  "sessions.systemNotices.agentWarning.turnCancelledByAgent": "Ход отменён",
+  "sessions.systemNotices.agentWarning.turnCancelledByAgentGuidance": "Агент остановился до завершения этого хода, поэтому ожидающие ограниченные действия не были выполнены. Проверьте уже выполненные шаги и отправьте следующее сообщение, чтобы продолжить.",
   "sessions.tabs.archivedTabs": "Архивные вкладки",
   "sessions.tabs.archivedCount": "В архиве ({{count}})",
   "sessions.tabs.closeConfirm": "Закрыть эту вкладку?",

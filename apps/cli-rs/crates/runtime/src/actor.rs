@@ -20,10 +20,9 @@ use crate::tonbo_hold::TonboHoldManager;
 use crate::{DaemonDependencies, McpStdioMountBuilder};
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
-    DEFAULT_CANCEL_DRAIN_TIMEOUT_MS, DEFAULT_PERMISSION_TIMEOUT_MS, FrozenTurnInvocation,
-    Generation, KernelAction, KernelEvent, NativeSessionActivity, SessionPhase, SessionState,
-    SteerFlightState, SteerOutcome, TurnOutcome, TurnSourceKind, TurnTerminalReason,
-    WarmAgentHandle, step, turn_id_matches_target,
+    DEFAULT_CANCEL_DRAIN_TIMEOUT_MS, FrozenTurnInvocation, Generation, KernelAction, KernelEvent,
+    NativeSessionActivity, SessionPhase, SessionState, SteerFlightState, SteerOutcome, TurnOutcome,
+    TurnSourceKind, TurnTerminalReason, WarmAgentHandle, step, turn_id_matches_target,
 };
 use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpNativeActivity, AcpSessionPort, AcpSpawnSpec,
@@ -635,7 +634,7 @@ pub struct SessionSpawnOptions {
     pub custom_acp: Option<CustomCommandSpec>,
     pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub settling_timeout: Duration,
-    pub permission_timeout: Duration,
+    pub permission_timeout: Option<Duration>,
     pub cancel_drain_timeout: Duration,
     pub supervisor_wake: Option<Arc<tokio::sync::Notify>>,
     pub tonbo_hold: Option<Arc<TonboHoldManager>>,
@@ -735,9 +734,9 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
         opts.depth,
     );
     state.inbox.paused = opts.initial_inbox_paused;
-    let perm_ms =
-        u64::try_from(opts.permission_timeout.as_millis()).unwrap_or(DEFAULT_PERMISSION_TIMEOUT_MS);
-    state.permission_timeout_ms = perm_ms;
+    state.permission_timeout_ms = opts
+        .permission_timeout
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     state.has_worktree_or_project = opts.use_worktree || opts.project_root.is_some();
     let active_turn = Arc::new(Mutex::new(None));
     let history_sink = Arc::new(PortHistorySink::new(

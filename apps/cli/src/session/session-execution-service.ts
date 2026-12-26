@@ -922,6 +922,8 @@ export type SessionExecutionServiceDeps = {
   ) => Promise<void>;
   /** Persists the notice that agent work outliving this Turn ended unfinished. */
   recordNativeWorkInterrupted?: (sessionId: SessionId, turnId: string) => Promise<void>;
+  /** Persists the notice that the agent ended this Turn as cancelled without a user Stop. */
+  recordTurnCancelledByAgent?: (sessionId: SessionId, turnId: string) => Promise<void>;
   maybeGenerateAndStoreSessionTitle: (
     sessionId: SessionId,
     cliType: AgentConfigCliType,
@@ -5284,9 +5286,11 @@ export class SessionExecutionService {
     const notificationRuntime = this.getTurnRuntime(sessionId, turnId);
     if (notificationRuntime)
       notificationRuntime.notificationOutcome =
-        ctx.producedOutput === false
-          ? { kind: 'failed', code: 'no_agent_output' }
-          : { kind: 'succeeded' };
+        ctx.stopReason === 'cancelled'
+          ? { kind: 'cancelled' }
+          : ctx.producedOutput === false
+            ? { kind: 'failed', code: 'no_agent_output' }
+            : { kind: 'succeeded' };
 
     notificationRuntime?.afterRelease.push(async () => {
       this.clearTurnStarted(sessionId, turnId);
@@ -6956,6 +6960,15 @@ export class SessionExecutionService {
       (cause: unknown) =>
         this.deps.logger.warn(
           `[${sessionId}] Failed to record interrupted background work: ${formatErrorMessage(cause)}`
+        )
+    );
+  }
+
+  private recordTurnCancelledByAgent(sessionId: SessionId, turnId: string): Promise<void> {
+    return (this.deps.recordTurnCancelledByAgent?.(sessionId, turnId) ?? Promise.resolve()).catch(
+      (cause: unknown) =>
+        this.deps.logger.warn(
+          `[${sessionId}] Failed to record agent-cancelled turn warning: ${formatErrorMessage(cause)}`
         )
     );
   }
@@ -8872,7 +8885,16 @@ export class SessionExecutionService {
 
       yield* abortIfCancelled();
 
-      if (!producedOutput) {
+      const agentCancelledWithoutStop =
+        runtime.pluginStopReason === 'cancelled' && !runtime.cancelRequested;
+      if (agentCancelledWithoutStop) {
+        yield* self.tryPromise(() => self.recordTurnCancelledByAgent(sessionId, completedTurnId));
+        if (completedUserTurnId) {
+          yield* self.tryPromise(() =>
+            self.markDispatchCancelled(sessionId, sessionDoc, completedUserTurnId)
+          );
+        }
+      } else if (!producedOutput) {
         runtime.promptFailed = true;
         yield* self.tryPromise(() =>
           traceAsync(
@@ -9908,7 +9930,18 @@ export class SessionExecutionService {
 
           yield* abortIfCancelled();
 
-          if (!producedOutput) {
+          const agentCancelledWithoutStop =
+            runtime.pluginStopReason === 'cancelled' && !runtime.cancelRequested;
+          if (agentCancelledWithoutStop) {
+            yield* self.tryPromise(() =>
+              self.recordTurnCancelledByAgent(sessionId, completedTurnId)
+            );
+            if (completedUserTurnId) {
+              yield* self.tryPromise(() =>
+                self.markDispatchCancelled(sessionId, sessionDoc, completedUserTurnId)
+              );
+            }
+          } else if (!producedOutput) {
             runtime.promptFailed = true;
             yield* self.tryPromise(() =>
               traceAsync(

@@ -138,7 +138,7 @@ pub(crate) struct LoroSessionRunner {
     tonbo_hold: Arc<RwLock<Arc<crate::tonbo_hold::TonboHoldManager>>>,
     pub(crate) data_dir: Option<PathBuf>,
     settling_timeout: Duration,
-    permission_timeout: Arc<RwLock<Duration>>,
+    permission_timeout: Arc<RwLock<Option<Duration>>>,
     history_sync_timeout: Arc<RwLock<Duration>>,
     offered_message_wait: Arc<RwLock<Duration>>,
     cancel_drain_timeout: Duration,
@@ -182,7 +182,7 @@ impl LoroSessionRunner {
         mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
         mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
         settling_timeout: Duration,
-        permission_timeout: Duration,
+        permission_timeout: impl Into<Option<Duration>>,
         cancel_drain_timeout: Duration,
     ) -> Self {
         let default_hold = Arc::new(crate::tonbo_hold::TonboHoldManager::noop(Arc::clone(
@@ -237,7 +237,7 @@ impl LoroSessionRunner {
             mcp_http_relay: None,
             data_dir: None,
             settling_timeout,
-            permission_timeout: Arc::new(RwLock::new(permission_timeout)),
+            permission_timeout: Arc::new(RwLock::new(permission_timeout.into())),
             history_sync_timeout: Arc::new(RwLock::new(DEFAULT_HISTORY_SYNC_TIMEOUT)),
             offered_message_wait: Arc::new(RwLock::new(DEFAULT_OFFERED_MESSAGE_WAIT)),
             cancel_drain_timeout,
