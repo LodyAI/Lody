@@ -16,6 +16,7 @@ import { useModalContainerElement } from '@lody/ui/popup-container';
 import * as stylex from '@stylexjs/stylex';
 import { cn } from '@lody/views/lib/cn';
 import { themeSpace } from '../../style/theme-scale.stylex';
+import { useDesktopPreviewCloser } from '@/lib/desktop-tab-or-window-close';
 import { WINDOW_CAPTION_CLEAR_TOP } from '@/ui/window-drag-region';
 
 /**
@@ -317,6 +318,7 @@ function OpenMermaidDiagramViewer({
   readonly ownerDocument: Document;
 }) {
   const { t } = useTranslation();
+  useDesktopPreviewCloser(onClose);
   const scrollRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
