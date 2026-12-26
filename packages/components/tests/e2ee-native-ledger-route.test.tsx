@@ -8,7 +8,7 @@ import { approverHost, NOW } from './e2ee-account-pairing-test-helpers';
 import { ForceDesktopLayoutProvider } from '../src/hooks/use-mobile';
 import { act, createElement, Fragment, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { ledgerVector as vector, roleChangeRecords } from './e2ee-ledger-vector';
 import {
   Bytes,
@@ -146,7 +146,13 @@ vi.mock('@/components/pages/e2ee-ledger-audit', () => ({
   E2eeLedgerAudit: ({ workspaceId }: { workspaceId: string }) =>
     fixture.showTools ? createElement('aside', { 'data-audit': workspaceId }) : null,
 }));
-import { saveE2eeGenesisPin, readObservedLedgerTip } from '../src/lib/e2ee-workspace-storage';
+import {
+  readE2eeGenesisPin,
+  saveE2eeGenesisPin,
+  readObservedLedgerTip,
+  retainObservedLedgerTip,
+} from '../src/lib/e2ee-workspace-storage';
+import { hostLedgerHistory } from '../src/lib/e2ee-ledger-history';
 import { Route } from '../src/routes/workspace/e2ee/$workspaceId';
 import { E2eeWorkspaceConsole } from '../src/components/pages/e2ee-workspace-console';
 import { writePreferredWorkspaceSlug } from '../src/lib/workspace';
@@ -313,6 +319,8 @@ it.each([
   ['custody_unavailable', true, 'recordCreated', false],
   ['account_unavailable', true, 'open', false],
   ['missing-binding', true, 'open', false],
+  ['missing-binding', true, 'open', true],
+  ['permissions', true, 'open', false],
   ['closed', true, 'open', false],
   ['custody_unavailable', true, 'open', true],
   ['local-evidence-conflict', true, 'open', false],
@@ -379,7 +387,6 @@ it.each([
       'missing-binding',
       'closed',
     ].includes(code);
-    // No binding on this device means it never joined: the page asks for approval.
     expect(container.querySelector('[data-control-state]')?.textContent).toBe(
       availability && !mismatch
         ? code === 'missing-binding'
@@ -397,10 +404,9 @@ it.each([
   }
 );
 
-// A desktop that never joined this workspace (the phone created it) has no local
-// identity binding here. Its next step is approval from another device, never the
-// "local identity is unavailable" recovery with its archive-and-reset actions.
-it('guides a desktop that never joined this workspace to approval and, by default, lets it start account pairing', async () => {
+// Both a new desktop and a creator switching engines can lack a device binding.
+it.each([false, true])('requests pairing without a binding (pin=%s)', async (pinned) => {
+  if (pinned) saveE2eeGenesisPin(localStorage, 'account', workspaceId, genesisHash);
   const started: Array<{ pairingString?: string }> = [];
   fixture.port = {
     deleteWorkspace: unexpectedE2eeWorkspaceOperation,
@@ -1710,6 +1716,80 @@ function roleChangePort(initialLength: 2 | 3 = 3) {
 }
 const renderedRoles = () =>
   container.querySelector('[data-member-roles]')?.getAttribute('data-member-roles');
+
+it.each(['single page', 'matching suffix', 'fork'] as const)(
+  'checks the creator checkpoint before requesting approval on a host without a binding (%s)',
+  async (branch) => {
+    vi.setSystemTime(NOW);
+    onTestFinished(() => vi.useRealTimers());
+    const { port, promoted } = roleChangePort();
+    saveE2eeGenesisPin(localStorage, 'account', workspaceId, vector.anchor);
+    retainObservedLedgerTip(localStorage, 'account', workspaceId, hostLedgerHistory(promoted));
+    const observed = readObservedLedgerTip(localStorage, 'account', workspaceId);
+    const records = branch === 'fork' ? vector.records.slice(0, 4) : roleRecords;
+    const checkpoint = { length: records.length, headHash: records.at(-1)!.hash };
+    const suffix = Promise.withResolvers<void>();
+    const paged = branch !== 'single page';
+    const history: PlatformE2eeWorkspaces['history'] = async ({ cursor }) => {
+      if (cursor) await suffix.promise;
+      const startIndex = cursor ? 2 : 0;
+      const nextCursor = paged && !cursor ? 'suffix' : null;
+      return {
+        workspaceId,
+        genesisHash: vector.anchor,
+        checkpoint,
+        position: 'position',
+        startIndex,
+        nextCursor,
+        recordsHex: records
+          .slice(startIndex, nextCursor ? 2 : undefined)
+          .map((record) => record.hex),
+      };
+    };
+    const pairingString = '50M6-HA79-55MT-KTHA-DANE-PAVB-NF38';
+    const requests: string[] = [];
+    fixture.port = {
+      ...port,
+      history,
+      runtime: {
+        ...port.runtime!,
+        open: async () => {
+          throw new Error('e2ee_missing-binding');
+        },
+        automaticPairingState: async () => null,
+        startAutomaticPairing: async (id) => {
+          requests.push(id);
+          return {
+            id: 'new-device',
+            workspaceId: id,
+            workspaceName: 'Protected',
+            deviceName: 'Desktop',
+            expiresAt: Date.now() + 600_000,
+            pairingString,
+            phase: 'waiting',
+          };
+        },
+      },
+    };
+    await act(async () =>
+      root.render(<E2eeWorkspaceConsole workspaceId={workspaceId} presentation="page" blocked />)
+    );
+    if (paged) expect(requests).toEqual([]);
+    await act(async () => suffix.resolve());
+    if (branch !== 'fork') {
+      expect(container.querySelector('[data-testid="e2ee-auto-pair-code"]')?.textContent).toBe(
+        pairingString
+      );
+      expect(requests).toEqual([workspaceId]);
+    } else {
+      expect(container.querySelector('[data-control-state]')?.textContent).toBe('failed');
+      expect(requests).toEqual([]);
+    }
+    expect(fixture.navigation).toEqual([]);
+    expect(readE2eeGenesisPin(localStorage, 'account', workspaceId)).toBe(vector.anchor);
+    expect(readObservedLedgerTip(localStorage, 'account', workspaceId)).toEqual(observed);
+  }
+);
 
 function liveLedgerPort() {
   const f = roleChangePort(2);
