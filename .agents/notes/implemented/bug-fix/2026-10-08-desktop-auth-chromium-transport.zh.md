@@ -26,8 +26,11 @@ Chromium 的[证书验证器 FAQ](https://chromium.googlesource.com/chromium/src
 
 `auth.ts` 为现有认证 client 的全部请求注入窄 fetch 适配器。适配器等待就绪，拒绝已取消请求，
 将 URL 输入转换为字符串，直接转交 Request/init/Response，不重建响应。
-当前 cross-domain 插件读取 `set-better-auth-cookie`，通过既有认证存储保存，
-并在省略浏览器凭据时发送 `Better-Auth-Cookie`。普通 Set-Cookie 的可见性也影响其他 cookie 钩子。
+`electronClient` 拥有 cookie 存储。`auth-fetch.ts` 将非空 `Cookie` 请求头转为
+`Better-Auth-Cookie` 并移除 `Cookie`，避免 Chromium 在自定义协议 POST 请求中将其改为
+`Origin: null` 后触发 Better Auth 对携带 `Cookie` 的非 GET 请求返回
+`403 MISSING_OR_NULL_ORIGIN`；响应缺少会话 `Set-Cookie` 时，它还将
+`Set-Better-Auth-Cookie` 镜像到 `Set-Cookie`。普通 Set-Cookie 的可见性也影响其他 cookie 钩子。
 不引入传输回退、全局 dispatcher、证书覆盖或凭据格式变更。OSS 本地组合继续禁止云端认证。
 
 协调器仅在交换阶段分类证书失败。它通过有界 cause 链识别 Node TLS 错误码，

@@ -537,6 +537,205 @@ test('Electron DesktopHost serves KEKs and the current Better Auth session to a 
   }
 })
 
+test('Electron LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-only servers and migrates legacy better-auth_cookie', async () => {
+  test.setTimeout(300000)
+  const { channel } = await import('node:diagnostics_channel')
+  const { createDesktop } = await fixture()
+  const { listenForDesktopHost } = await import('../src/main/services/app-server-host-peer.mjs')
+  const d = await createDesktop(
+    {
+      binary,
+      attach: async () => ({ endpoint: peer.endpoint, uiToken: 'test-ui' })
+    },
+    { mirrorCrossDomainCookiesOnly: true }
+  )
+  const peer = await listenForDesktopHost(d.box.root)
+  const port = Number(new URL(d.server.readyInfo.convexUrl).port)
+  const authRequests: Array<{
+    method: string
+    path: string
+    hasCookie: boolean
+    hasBetterAuthCookie: boolean
+    statusCode: number | undefined
+    responseSetCookie: string | undefined
+    responseBetterAuthCookie: string | undefined
+  }> = []
+  const requests = channel('http.server.request.start')
+  const observe = (event: unknown) => {
+    const { request, response } = event as {
+      request: import('node:http').IncomingMessage
+      response: import('node:http').ServerResponse
+    }
+    if (request.socket.localPort !== port) return
+    const method = (request.method ?? 'GET').toUpperCase()
+    if (method === 'OPTIONS') return
+    const path = new URL(request.url ?? '/', d.server.readyInfo.convexUrl).pathname
+    if (!path.startsWith('/api/auth/')) return
+    const entry = {
+      method,
+      path,
+      hasCookie: request.headers.cookie !== undefined,
+      hasBetterAuthCookie: request.headers['better-auth-cookie'] !== undefined,
+      statusCode: undefined as number | undefined,
+      responseSetCookie: undefined as string | undefined,
+      responseBetterAuthCookie: undefined as string | undefined
+    }
+    authRequests.push(entry)
+    response.once('finish', () => {
+      entry.statusCode = response.statusCode
+      const sc = response.getHeader('set-cookie')
+      const sbac = response.getHeader('set-better-auth-cookie')
+      entry.responseSetCookie = sc === undefined ? undefined : String(sc)
+      entry.responseBetterAuthCookie = sbac === undefined ? undefined : String(sbac)
+    })
+  }
+  requests.subscribe(observe)
+
+  const configPath = join(d.box.root, 'profile', 'config.json')
+  const readConfig = async () =>
+    JSON.parse(await readFile(configPath, 'utf8')) as Record<string, unknown>
+
+  try {
+    const run = join(d.box.dataDir, 'run')
+    await mkdir(run, { recursive: true, mode: 0o700 })
+    await writeFile(join(run, 'app-server.host-secret'), randomBytes(32).toString('hex'), {
+      mode: 0o600
+    })
+    await d.launch()
+    await expect
+      .poll(() => d.invoke('app.getAppServerBridgeStatus'), { timeout: 25000 })
+      .toMatchObject({ hostControlActive: true, bridgeReady: true, ownership: 'attached' })
+
+    const serverId = selfhostServerId(d.server.readyInfo.convexUrl)
+    const requestAuthToken = async () => {
+      const reply = await peer.request('host/auth-token', {
+        serverId,
+        targetOrigin: d.server.readyInfo.convexUrl
+      })
+      expect(reply.error).toBeUndefined()
+      return reply.result
+    }
+
+    // Signed out: host/auth-token returns {} and zero /api/auth/ requests hit the server.
+    expect(await requestAuthToken()).toEqual({})
+    expect(authRequests).toEqual([])
+
+    const { email, password, userId } = d.server.readyInfo.testAccount
+    const login = await d.invoke<{ data: { token: string; user: { id: string } } }>(
+      'auth.signInWithDevEmailPassword',
+      { email, password, rememberMe: true }
+    )
+    expect(login.data.user.id).toBe(userId)
+    expect(login.data.token).toMatch(/\S/)
+
+    const signInHit = authRequests.find((r) => r.path === '/api/auth/sign-in/email')
+    expect(signInHit).toBeDefined()
+    expect(signInHit?.hasCookie).toBe(false)
+    expect(signInHit?.hasBetterAuthCookie).toBe(false)
+    expect(signInHit?.responseSetCookie).toBeUndefined()
+    expect(signInHit?.responseBetterAuthCookie).toContain('better-auth.session_token=')
+
+    // Repeated host/auth-token reads return the session token without oscillating accountEpoch.
+    const statusBefore = await d.invoke<{ accountEpoch: number }>('app.getAppServerBridgeStatus')
+    for (let i = 0; i < 3; i += 1) {
+      expect(await requestAuthToken()).toMatchObject({ token: login.data.token, userId })
+    }
+    const statusAfter = await d.invoke<{ accountEpoch: number }>('app.getAppServerBridgeStatus')
+    expect(statusAfter.accountEpoch).toBe(statusBefore.accountEpoch)
+    const getSessionHits = authRequests.filter((r) => r.path === '/api/auth/get-session')
+    expect(getSessionHits.length).toBeGreaterThan(0)
+    for (const hit of getSessionHits) {
+      expect(hit.hasCookie).toBe(false)
+      expect(hit.hasBetterAuthCookie).toBe(true)
+    }
+
+    // Signed-in non-GET request must travel via Better-Auth-Cookie (not Cookie) so Origin: null does not 403.
+    const updated = await d.invoke<{
+      data?: { status?: boolean; user?: { name?: string } }
+      error?: unknown
+    }>('auth.updateUser', { name: 'Bug020 Updated' })
+    expect(updated.error).toBeNull()
+    expect(updated.data?.user?.name).toBe('Bug020 Updated')
+    const updateHit = authRequests.find(
+      (r) => r.method === 'POST' && r.path === '/api/auth/update-user'
+    )
+    expect(updateHit).toMatchObject({
+      statusCode: 200,
+      hasCookie: false,
+      hasBetterAuthCookie: true
+    })
+
+    // Conf stores dot-notation `better-auth.cookie` nested at config['better-auth'].cookie.
+    const afterSignInConfig = await readConfig()
+    const nestedBetterAuth = afterSignInConfig['better-auth'] as Record<string, unknown> | undefined
+    expect(typeof nestedBetterAuth?.cookie).toBe('string')
+    expect(afterSignInConfig['better-auth_cookie']).toBeUndefined()
+
+    // Cold restart preserves host/auth-token without signing in again.
+    await d.close()
+    await d.launch()
+    await expect
+      .poll(() => d.invoke('app.getAppServerBridgeStatus'), { timeout: 25000 })
+      .toMatchObject({ hostControlActive: true, bridgeReady: true, ownership: 'attached' })
+    expect(await requestAuthToken()).toMatchObject({ token: login.data.token, userId })
+
+    // Legacy TS -> Rust upgrade: keep offline identity, replace encrypted cookie with plaintext better-auth_cookie.
+    await d.close()
+    const beforeLegacy = await readConfig()
+    const migratedSeed: Record<string, unknown> = {
+      ...(beforeLegacy['lody-e2ee'] ? { 'lody-e2ee': beforeLegacy['lody-e2ee'] } : {}),
+      'better-auth_cookie': JSON.stringify({
+        'better-auth.session_token': {
+          value: login.data.token,
+          expires: new Date(Date.now() + 3_600_000).toISOString()
+        }
+      }),
+      'better-auth_session_data': '{}'
+    }
+    await writeFile(configPath, `${JSON.stringify(migratedSeed, null, 2)}\n`, 'utf8')
+
+    await d.launch()
+    await expect
+      .poll(() => d.invoke('app.getAppServerBridgeStatus'), { timeout: 25000 })
+      .toMatchObject({ hostControlActive: true, bridgeReady: true, ownership: 'attached' })
+    expect(await requestAuthToken()).toMatchObject({ token: login.data.token, userId })
+
+    const afterMigrationConfig = await readConfig()
+    const migratedBetterAuth = afterMigrationConfig['better-auth'] as
+      | Record<string, unknown>
+      | undefined
+    expect(typeof migratedBetterAuth?.cookie).toBe('string')
+    expect(afterMigrationConfig['better-auth_cookie']).toBeUndefined()
+    expect(afterMigrationConfig['better-auth_session_data']).toBeUndefined()
+
+    await d.invoke('auth.signOut')
+    const signOutHit = authRequests.find(
+      (r) => r.method === 'POST' && r.path === '/api/auth/sign-out'
+    )
+    expect(signOutHit).toMatchObject({
+      statusCode: 200,
+      hasCookie: false,
+      hasBetterAuthCookie: true
+    })
+    const postSignOutSessionRes = await fetch(
+      `${d.server.readyInfo.convexUrl}/api/auth/get-session`,
+      {
+        headers: { authorization: `Bearer ${login.data.token}` }
+      }
+    )
+    expect(postSignOutSessionRes.status).toBe(200)
+    expect(await postSignOutSessionRes.json()).toBeNull()
+    expect(await requestAuthToken()).toEqual({})
+  } finally {
+    requests.unsubscribe(observe)
+    try {
+      await d.dispose()
+    } finally {
+      await peer.close()
+    }
+  }
+})
+
 type Desktop = Awaited<ReturnType<typeof import('./e2ee-selfhost-fixture.mts').createDesktop>>
 
 test('Rust engine owns all Loro Streams traffic for encrypted and plaintext cloud workspaces', async () => {

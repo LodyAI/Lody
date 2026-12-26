@@ -1,13 +1,17 @@
 import { createAuthClient } from 'better-auth/client'
 import { electronClient } from '@better-auth/electron/client'
 import { organizationClient } from 'better-auth/client/plugins'
-import { convexClient, crossDomainClient } from '@convex-dev/better-auth/client/plugins'
+import { convexClient } from '@convex-dev/better-auth/client/plugins'
 import { app, net, safeStorage, session, type Session } from 'electron'
 import Conf from 'conf'
 import { Buffer } from 'node:buffer'
 import { join, resolve } from 'node:path'
 import {
+  ELECTRON_AUTH_COOKIE_KEY,
+  LEGACY_CROSS_DOMAIN_COOKIE_KEY,
+  LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY,
   backupAuthStorageFile,
+  createElectronAuthStorageWithLegacyMigration,
   createRecoveringAuthStorage,
   openAuthStorageBackend,
   makeOfflineAuthIdentityCache
@@ -151,27 +155,38 @@ export const offlineAuthIdentity = makeOfflineAuthIdentityCache({
   delete: (key) => confStore.delete(key)
 })
 
-const authStorage = createRecoveringAuthStorage(
+const authStorageBackend = {
+  path: authStoragePath,
+  get: (key: string) => confStore.get(key, null),
+  set: (key: string, value: unknown) => confStore.set(key, value),
+  delete: (key: string) => confStore.delete(key)
+}
+
+const authStorageCipher = {
+  isReady: () => app.isReady(),
+  isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
+  decryptString: (encrypted: Buffer) => safeStorage.decryptString(encrypted),
+  encryptString: (plainText: string) => safeStorage.encryptString(plainText)
+}
+
+const recoveringAuthStorage = createRecoveringAuthStorage(authStorageBackend, {
+  encryptedKeys: [ELECTRON_AUTH_COOKIE_KEY, 'better-auth.local_cache'],
+  cipher: authStorageCipher,
+  backup: (path) => backupAuthStorageFile(path),
+  onRecovered: ({ key, backupPath, error }) => {
+    console.warn(
+      `[Auth] Dropped undecryptable ${key} from ${authStoragePath} (backup: ${backupPath ?? 'failed'}); sign in again.`,
+      error
+    )
+  }
+})
+
+const authStorage = createElectronAuthStorageWithLegacyMigration(
+  recoveringAuthStorage,
+  authStorageBackend,
   {
-    path: authStoragePath,
-    get: (key) => confStore.get(key, null),
-    set: (key, value) => confStore.set(key, value),
-    delete: (key) => confStore.delete(key)
-  },
-  {
-    encryptedKeys: ['better-auth.cookie', 'better-auth.local_cache'],
-    cipher: {
-      isReady: () => app.isReady(),
-      isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
-      decryptString: (encrypted) => safeStorage.decryptString(encrypted)
-    },
-    backup: (path) => backupAuthStorageFile(path),
-    onRecovered: ({ key, backupPath, error }) => {
-      console.warn(
-        `[Auth] Dropped undecryptable ${key} from ${authStoragePath} (backup: ${backupPath ?? 'failed'}); sign in again.`,
-        error
-      )
-    }
+    cipher: authStorageCipher,
+    matchesOfflineIdentity: (token) => offlineAuthIdentity.read(token) !== null
   }
 )
 
@@ -216,14 +231,24 @@ export const authClient = createAuthClient({
     customFetchImpl: createDesktopAuthFetch({
       whenReady: () => app.whenReady(),
       fetch: fetchDesktopAuth
-    })
+    }),
+    plugins: [
+      {
+        id: 'lody-legacy-auth-cleanup',
+        name: 'Lody legacy auth cleanup',
+        init(url, options) {
+          if (url.endsWith('/sign-out')) {
+            confStore.delete(LEGACY_CROSS_DOMAIN_COOKIE_KEY)
+            confStore.delete(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY)
+          }
+          return { url, options }
+        }
+      }
+    ]
   },
   plugins: [
     organizationClient(),
     convexClient(),
-    crossDomainClient({
-      storage: authStorage
-    }),
     electronClient({
       signInURL: `${import.meta.env.VITE_SITE_URL || 'https://lody.ai'}/login`,
       protocol: {
