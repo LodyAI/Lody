@@ -197,6 +197,17 @@ pub trait InboxStorePort: Send + Sync {
     ) -> PortResult<bool> {
         Ok(false)
     }
+    /// Record successful synced human input for a later Node owner. This is
+    /// terminal evidence only: never admit work or claim pending results.
+    fn record_completed_human_input(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _turn_id: &TurnId,
+        _requester: &UserId,
+    ) -> PortResult<()> {
+        Ok(())
+    }
     fn is_input_ended(
         &self,
         _workspace_id: &WorkspaceId,

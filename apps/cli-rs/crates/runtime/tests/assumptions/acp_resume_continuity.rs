@@ -1079,6 +1079,142 @@ async fn acp_restart_fallback_matrix_across_v1_v2_auth_internal_and_hot_switch()
     runtime2.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_synced_inputs_survive_rust_restart_and_node_rollback() {
+    use lody_sqlite::{SqliteDataLayout, SqliteStore};
+
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("mock-acp.mjs");
+    build_mock_acp_script(&script);
+    let mid = MachineId("machine-rollback".into());
+    let ws = WorkspaceId("workspace-rollback".into());
+    let sid = SessionId("session-rollback".into());
+    let layout = SqliteDataLayout::with_machine_id(temp.path(), &mid.0);
+    let hub = LoroEngineHub::open_dir(temp.path().join("engine"), mid.clone()).unwrap();
+    let cfg = "cfg-rollback";
+    register_config(
+        &hub,
+        &ws,
+        &mid.0,
+        (cfg, cfg, "v2_ok", "acp-rollback", "answer"),
+    );
+    seed_session_meta(
+        &hub,
+        &ws,
+        &sid.0,
+        &mid.0,
+        Some(cfg),
+        "custom",
+        cfg,
+        None,
+        None,
+        None,
+    );
+    hub.update_loro_session_meta_fields(
+        &ws,
+        &sid.0,
+        &BTreeMap::from([("historyBackend".into(), json!("loro"))]),
+    )
+    .unwrap();
+
+    for tid in ["first", "second"] {
+        let push = Arc::new(WatchSignal::default());
+        let runtime = DaemonRuntime::with_settling_timeout(
+            DaemonDependencies {
+                default_cwd: temp.path().to_owned(),
+                engine: Arc::new(TestEngine::default()),
+                history: Arc::new(MemoryHistory::default()),
+                inbox: Arc::new(SqliteStore::open(layout.clone()).unwrap()),
+                projects: Arc::new(FixedProjects),
+                diff_store: Arc::new(RecordingDiff::default()),
+                artifacts: Arc::new(ScriptedArtifacts {
+                    script: script.clone(),
+                    log_dir: temp.path().to_owned(),
+                }),
+                acp: Arc::new(StdioAcpLauncher::default()),
+                worktree: Arc::new(RecordingWorktree::default()),
+                ..crate::support::noop_deps(mid.clone())
+            },
+            Duration::from_millis(50),
+        )
+        .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+        runtime.set_data_plane_push_sink(Arc::new(ResumePushSink(Arc::clone(&push))));
+        hub.mutate_loro_session_doc(
+            &ws,
+            &sid.0,
+            false,
+            &LoroSessionDocMutation::AppendUserTurn {
+                turn_id: tid.into(),
+                user_id: "u_host".into(),
+                author: None,
+                status: "pending".into(),
+                text: tid.into(),
+                items: None,
+                input_config: json!({"prompt": tid}),
+                timestamp: "2026-01-01T00:00:00.000Z".into(),
+            },
+        )
+        .unwrap();
+        hub.update_loro_session_meta_fields(
+            &ws,
+            &sid.0,
+            &BTreeMap::from([("latestUserMsgId".into(), json!(tid))]),
+        )
+        .unwrap();
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+        wait_for_turn_settled(&hub, &push, &ws, &sid.0, tid).await;
+        let history = hub.read_history_entries(&ws, &sid.0, false).unwrap();
+        assert!(
+            history
+                .iter()
+                .any(|e| e["id"] == tid && e["status"] == "handled")
+        );
+        let answer = history
+            .iter()
+            .find(|e| e["userTurnId"] == tid && e["endedAt"].is_number())
+            .unwrap();
+        // The exact release must already be readable by another connection at idle.
+        let db = rusqlite::Connection::open(layout.operations_db()).unwrap();
+        let release: String = db
+            .query_row(
+                "SELECT outcome FROM inbox_releases WHERE workspace_id=?1 AND session_id=?2
+                 AND user_id='u_host' AND execution_id=?3",
+                [
+                    ws.0.as_str(),
+                    sid.0.as_str(),
+                    answer["id"].as_str().unwrap(),
+                ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(release, "normal");
+        runtime.shutdown().await;
+    }
+
+    let log = read_rpc_log(&temp.path().join("cfg-rollback.jsonl"));
+    let prompts: Vec<_> = log
+        .iter()
+        .filter(|row| row["method"] == "prompt_body")
+        .map(|row| row["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(prompts, ["first", "second"]);
+    // Node can observe the first pending row before its history updates. Its
+    // inputEnded check must still reject it after lastHandled advances.
+    let db = rusqlite::Connection::open(layout.operations_db()).unwrap();
+    let mut query = db
+        .prepare(
+            "SELECT input_id FROM inbox_inputs WHERE workspace_id=? AND session_id=?
+             AND user_id='u_host' AND finished=1 AND canceled=0 ORDER BY input_id",
+        )
+        .unwrap();
+    let ended = query
+        .query_map([&ws.0, &sid.0], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(ended, ["first", "second"]);
+}
+
 #[derive(Default)]
 struct SyncBarrierAcpState {
     strict_resumes: Mutex<Vec<String>>,

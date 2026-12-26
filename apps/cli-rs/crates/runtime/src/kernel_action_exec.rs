@@ -110,6 +110,7 @@ impl Drop for InFlightTurnGuard {
     fn drop(&mut self) {
         let mut guard = self.slot.lock();
         guard.in_flight_turn_id = None;
+        guard.in_flight_human_requester = None;
         guard.sync_work_hold(&self.session_id);
     }
 }
@@ -147,6 +148,7 @@ pub(crate) struct SessionSlot {
     pub last_acp_failure: Option<lody_ports::AcpFailure>,
     pub active_assistant_id: Option<String>,
     pub in_flight_turn_id: Option<String>,
+    pub in_flight_human_requester: Option<lody_ports::UserId>,
     pub pre_submit_canceled_turn_id: Option<String>,
     pub ownership_lost: bool,
     /// `stop_session_runtime` is cancelling this slot's turn and will evict it.
@@ -202,6 +204,7 @@ impl SessionSlot {
             last_acp_failure: None,
             active_assistant_id: None,
             in_flight_turn_id: None,
+            in_flight_human_requester: None,
             pre_submit_canceled_turn_id: None,
             ownership_lost: false,
             stopping: false,

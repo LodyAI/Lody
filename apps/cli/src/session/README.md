@@ -235,6 +235,15 @@ label opens a confirmation dialog that re-sends the SAME content as a brand-new 
 through the ordinary producer path. The renderer retains the marker as a tombstone and
 supersedes the abandoned entry to `canceled`; it must never revive the old turn.
 
+### Rust completion receipts
+
+In ordinary workspaces, the dispatch watcher and execution service can see a
+partial history after switching daemons. A finished, uncanceled human input with
+a matching normal Rust release (`assistant-<userTurnId>`) proves the reply
+succeeded even before the assistant row arrives. Repair the user row to
+`handled` without moving a newer pointer. The input flag alone still follows
+[interruption and failure recovery](../../../../.agents/notes/implemented/bug-fix/2026-10-15-access-pending-inbox-withdraw.md).
+
 ### Bootstrap scan cost
 
 Owned-session startup and meta bootstrap scans may cover thousands of rooms, and the scan is

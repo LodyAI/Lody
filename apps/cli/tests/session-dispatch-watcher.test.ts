@@ -1,4 +1,6 @@
 import { AutomationSessionActionsLegacy } from '../src/automations/actions/session-actions-legacy';
+import Database from 'better-sqlite3';
+import { inboxExecutionFixture } from './session-execution-service-helpers';
 import { withHistoryPort } from './history-port-fixture';
 import { describe, expect, it, vi } from 'vitest';
 import { Effect, ManagedRuntime } from 'effect';
@@ -24,6 +26,7 @@ import { turnExecutionDigest } from '@lody/shared';
 import { createLoroSessionData, createRoostDirectoryRow } from '@lody/shared/session-data';
 import {
   buildMissingEmail,
+  getSessionRoomId,
   getSessionCancelRequestMarker,
   getPendingUserTurnActivationId,
   hasPendingUserTurnActivation,
@@ -1575,6 +1578,85 @@ describe('SessionDispatchWatcher', () => {
         expect(diagnostics.some((message) => message.includes('old-input'))).toBe(true);
       } finally {
         f.dispose();
+      }
+    }
+  );
+
+  it.each([1, 2, 3])(
+    'reconciles %i Rust answers before selecting the next message',
+    async (count) => {
+      const prompts: unknown[] = [];
+      const f = inboxExecutionFixture(async (blocks) => {
+        prompts.push(blocks);
+        return { stopReason: 'end_turn' };
+      });
+      const db = new Database(f.storePath);
+      try {
+        const { sessionId, workspaceId, userId } = f.message;
+        const backend = await createSessionBackend(f.doc);
+        const ids = ['human-input', 'second', 'third'].slice(0, count);
+        for (const [index, id] of ids.entries()) {
+          await backend.applyHistoryAction({
+            kind: 'upsert-turn',
+            turn: {
+              ...createPendingUserTurn(id, id),
+              status: index === 0 ? 'processing' : index === 1 ? 'pending' : 'seen',
+            },
+          });
+          db.prepare(`INSERT INTO inbox_inputs
+          (workspace_id,session_id,user_id,input_id,kind,revision,finished)
+          VALUES(?,?,?,?,'human',1,1)`).run(workspaceId, sessionId, userId, id);
+          db.prepare("INSERT INTO inbox_releases VALUES(?,?,?,?,'normal',0)").run(
+            workspaceId,
+            sessionId,
+            userId,
+            `assistant-${id}`
+          );
+        }
+        const meta = {
+          ...(await f.doc.getMetaState()),
+          latestUserMsgId: 'next',
+          lastHandledUserMsgId: ids.at(-1),
+          processingUserMsgId: ids[0],
+        } as SessionMeta;
+        await f.deps.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), meta);
+        await backend.applyHistoryAction({
+          kind: 'upsert-turn',
+          turn: createPendingUserTurn('next', 'next'),
+        });
+        const watcher = new SessionDispatchWatcher({
+          userResolver: createTestUserResolver(),
+          logger: createSilentLogger(),
+          machineId: 'machine-1',
+          workspaceId,
+          workspaceDocument: f.deps.workspaceDocument,
+          executionService: f.service,
+          canUseMachine: createAllowMachineAccess(),
+        });
+        const result = await (
+          watcher as unknown as {
+            checkHistoryAndQueue(
+              doc: SessionDocument,
+              meta: SessionMeta
+            ): Promise<{ turn: SessionHistoryInput | null }>;
+          }
+        ).checkHistoryAndQueue(f.doc, meta);
+        expect(result.turn?.id).toBe('next');
+        expect((await backend.readHistory()).map((t) => [t.id, t.status])).toEqual([
+          ...ids.map((id) => [id, 'handled']),
+          ['next', 'seen'],
+        ]);
+        expect((await f.doc.getMetaState())?.lastHandledUserMsgId).toBe(ids.at(-1));
+        expect((await f.doc.getMetaState())?.processingUserMsgId).toBeUndefined();
+        await f.service.continueSession({
+          ...f.message,
+          userTurnId: 'next',
+          acpSessionConfig: { ...f.message.acpSessionConfig, prompt: 'next' },
+        });
+        expect(prompts).toEqual([[{ type: 'text', text: 'next' }]]);
+      } finally {
+        db.close();
+        await f.close();
       }
     }
   );

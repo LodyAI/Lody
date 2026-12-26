@@ -1466,7 +1466,9 @@ export class SessionExecutionService {
           (read.turn.role !== 'user' ||
             ['handled', 'failed', 'canceled', 'delivery_unknown'].includes(read.turn.status ?? '')))
       ) {
-        await this.abandonInboxInput(args.sessionId, args.inputId);
+        // A late producer receipt cannot turn Rust's successful answer into a cancellation.
+        if (!this.hasRustCompletion(args.sessionId, args.inputId, args.userId))
+          await this.abandonInboxInput(args.sessionId, args.inputId);
         return;
       }
     }
@@ -4676,6 +4678,59 @@ export class SessionExecutionService {
   }
 
   /**
+   * Rust publishes its normal assistant release only after visible output and
+   * both history writes succeeded. The shared input fence alone proves no such
+   * thing. The local history replica may still be several turns behind.
+   */
+  private hasRustCompletion(sessionId: SessionId, inputId: string, userId: string): boolean {
+    const inbox = this.operationInbox;
+    const scope = { workspaceId: this.deps.workspaceId, sessionId, userId };
+    return (
+      !!inbox &&
+      !this.deps.encryptedExecution &&
+      inbox.executionRelease(scope, `assistant-${inputId}`) === 'normal' &&
+      inbox.inputKind(scope, inputId) === 'human' &&
+      inbox.inputEnded(scope.workspaceId, sessionId, inputId)
+    );
+  }
+
+  async repairCompletedRustInput(
+    sessionId: SessionId,
+    sessionDoc: SessionDocument,
+    userTurnId: string,
+    requester?: string
+  ): Promise<boolean> {
+    if (!this.operationInbox || this.deps.encryptedExecution) return false;
+    const meta = await this.getSessionMeta(sessionId);
+    const backend = await createSessionBackend(sessionDoc, meta);
+    const read = await backend.readTurn(userTurnId);
+    const turn = read.state === 'ready' ? read.turn : undefined;
+    const userId = turn?.userId ?? requester ?? meta?.userId;
+    if (!userId || (requester && userId !== requester)) return false;
+    if (!this.hasRustCompletion(sessionId, userTurnId, userId)) return false;
+
+    if (!turn) {
+      this.recordTerminalUserTurnStatusWithoutEntry(sessionId, userTurnId, 'handled');
+    } else if (
+      turn.role === 'user' &&
+      !['handled', 'failed', 'canceled', 'delivery_unknown'].includes(turn.status ?? '')
+    ) {
+      await backend.applyHistoryAction({
+        kind: 'user-status',
+        turnId: userTurnId,
+        status: 'handled',
+      });
+    }
+    // Never move the last handled pointer back over a newer Rust or Node turn.
+    if (
+      meta?.processingUserMsgId === userTurnId &&
+      (await this.getSessionMeta(sessionId))?.processingUserMsgId === userTurnId
+    )
+      await this.clearDispatchProcessing(sessionId);
+    return true;
+  }
+
+  /**
    * Restart dispatch of an input a process end interrupted (its metadata claim survived
    * on this Machine). The input itself is never replayed: it settles as stopped, and
    * one new Lody-authored `continue` input follows unless the user already moved on.
@@ -5739,6 +5794,18 @@ export class SessionExecutionService {
         !options.inboxBatch &&
         inbox!.inputEnded(this.deps.workspaceId, sessionId, inboxInput.inputId)
       ) {
+        if (
+          userTurnId === inboxInput.inputId &&
+          (await this.repairCompletedRustInput(
+            sessionId,
+            sessionDoc,
+            userTurnId,
+            inboxInput.userId
+          ))
+        ) {
+          span.end({ outcome: 'inbox-input-ended' });
+          return 'inbox-input-ended';
+        }
         // A process end interrupted this input: settle it like Stop and continue once.
         const continued = await this.continueInterruptedTurn(
           sessionId,

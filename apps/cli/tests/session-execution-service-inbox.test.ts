@@ -211,6 +211,59 @@ describe('Operation Inbox execution boundary', () => {
     }
   });
 
+  it.each(['normal', 'failed', 'wrong-user', 'other-turn'] as const)(
+    'handles a partial Rust history on rollback using only a matching successful release (%s)',
+    async (receipt) => {
+      const received: ContentBlock[][] = [];
+      const f = inboxExecutionFixture(async (blocks) => {
+        received.push(structuredClone(blocks));
+        return { stopReason: 'end_turn' };
+      });
+      const db = new Database(f.storePath);
+      try {
+        const { sessionId } = f.message;
+        await f.accept();
+        const backend = await createSessionBackend(f.doc);
+        await backend.applyHistoryAction({
+          kind: 'user-status',
+          turnId: 'human-input',
+          status: 'processing',
+        });
+        // The last handled pointer has moved on. The Rust reply has not synced yet.
+        await f.deps.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+          lastHandledUserMsgId: 'later-rust-turn',
+        });
+        db.prepare('UPDATE inbox_inputs SET finished=1 WHERE input_id=?').run('human-input');
+        db.prepare('INSERT INTO inbox_releases VALUES(?,?,?,?,?,0)').run(
+          'workspace-1',
+          sessionId,
+          receipt === 'wrong-user' ? 'another' : 'user-1',
+          receipt === 'other-turn' ? 'assistant-other' : 'assistant-human-input',
+          receipt === 'failed' ? 'failed' : 'normal'
+        );
+        await f.service.continueSession(f.message);
+        const history = await backend.readHistory();
+        expect(received).toEqual([]);
+        expect(history.find((t) => t.id === 'human-input')?.status).toBe(
+          receipt === 'normal' ? 'handled' : 'failed'
+        );
+        expect(history.filter((t) => t.role === 'system')).toHaveLength(
+          receipt === 'normal' ? 0 : 1
+        );
+        if (receipt === 'normal') {
+          expect(await f.doc.getMetaState()).toMatchObject({
+            lastHandledUserMsgId: 'later-rust-turn',
+          });
+          await f.accept();
+          expect(f.store.inbox.inputCanceled('workspace-1', sessionId, 'human-input')).toBe(false);
+        }
+      } finally {
+        db.close();
+        await f.close();
+      }
+    }
+  );
+
   it('retires a pending turn whose Inbox input already ended so later messages run', async () => {
     const received: ContentBlock[][] = [];
     const f = inboxExecutionFixture(async (blocks) => {

@@ -1542,6 +1542,18 @@ impl LoroSessionRunner {
                 "name": m,
             })
         });
+        if !workspace_encrypted
+            && raw_turn_entry
+                .as_ref()
+                .is_none_or(crate::loro_cancel::is_human_history_entry)
+        {
+            slot.lock().in_flight_human_requester = turn
+                .user_id
+                .as_ref()
+                .or(meta.owner_user_id.as_ref())
+                .cloned()
+                .map(lody_ports::UserId);
+        }
         let sink = sink.for_streaming_turn(workspace_encrypted);
         if sink
             .mark_turn_processing_checked(

@@ -48,6 +48,7 @@ and the isolation of Roost reads alongside authorization, execution, and handove
 - Retire a terminal stale activation into `settledActivationUserMsgId`; never claim the
   marker or rewrite `latestUserMsgId`, and report settled only if none survives.
 - Never replay late history; recovery is a new send. Use last row per ID; stop no-progress repairs.
+  Honor [Rust completion receipts](README.md#rust-completion-receipts).
 - `hasPendingUserTurnActivation` is the ONLY pending-turn predicate; consumers never compare
   pointers.
 - Store cancel data in control, pointers in meta (`sessionCancelPolicy` gates durable interrupt).
