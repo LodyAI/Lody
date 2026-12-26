@@ -559,6 +559,8 @@ fn classify_pairing_error_code(message: &str) -> &str {
         | "e2ee_pairing_conflict_create_new_command"
         | "e2ee_pairing_conflict"
         | "e2ee_pairing_superseded_create_new_command"
+        | "e2ee_pairing_storage_incompatible"
+        | "e2ee_pairing_storage_unconfirmed"
         | "e2ee_pairing_invalid_command"
         | "e2ee_binding_conflict"
         | "e2ee_member_removed"
@@ -597,6 +599,14 @@ fn human_pairing_error_parts(code: &str) -> (&'static str, &'static str) {
         "e2ee_pairing_superseded_create_new_command" => (
             "Pairing superseded",
             "This pairing command was replaced by a newer command.\nRun the latest command from the Lody app (e2ee_pairing_superseded_create_new_command).",
+        ),
+        "e2ee_pairing_storage_incompatible" => (
+            "Encrypted storage is incompatible with the Rust CLI",
+            "This workspace does not use lody-ec. No pairing request was sent.\nKeep using the TypeScript CLI. For an existing pairing, run `lody start --paired-workspace <account/workspace>` with that CLI and the same profile (e2ee_pairing_storage_incompatible).",
+        ),
+        "e2ee_pairing_storage_unconfirmed" => (
+            "Cannot confirm encrypted storage compatibility",
+            "The server did not confirm lody-ec. No pairing request was sent.\nUse the TypeScript CLI with the same profile and run `lody start --paired-workspace <account/workspace>`. Ask the operator to check the pairing service before retrying (e2ee_pairing_storage_unconfirmed).",
         ),
         "e2ee_pairing_invalid_command" => (
             "Invalid pairing command",
@@ -995,6 +1005,16 @@ mod tests {
 
     #[test]
     fn preserves_identity_lost_and_formats_human_vs_json_pairing_errors() {
+        for code in [
+            "e2ee_pairing_storage_incompatible",
+            "e2ee_pairing_storage_unconfirmed",
+        ] {
+            assert_eq!(classify_pairing_error_code(code), code);
+            let guidance = format_human_pairing_error(code, false);
+            assert!(guidance.contains("TypeScript CLI"));
+            assert!(guidance.contains("lody start --paired-workspace"));
+            assert!(!guidance.contains("Reset"));
+        }
         let detail = "e2ee_identity_lost: /private/path/protection missing";
         assert_eq!(classify_pairing_error_code(detail), "e2ee_identity_lost");
         assert_eq!(

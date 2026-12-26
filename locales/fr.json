@@ -7233,6 +7233,7 @@
   "e2ee.remoteMachine.commandHelp": "Expire dans 30 minutes. Vous pouvez reprendre en exécutant la même commande. Ne l’envoyez jamais à une machine non fiable.",
   "e2ee.remoteMachine.expiresIn": "Expire dans {{time}}.",
   "e2ee.remoteMachine.commandReuse": "Vous pouvez reprendre en exécutant la même commande. Ne l’envoyez jamais à une machine non fiable.",
+  "e2ee.remoteMachine.useTypeScript": "La compatibilité du stockage avec Rust n’a pas pu être confirmée. Utilisez la CLI TypeScript. Si elle est déjà associée, redémarrez-la sans approuver de remplacement.",
   "e2ee.remoteMachine.alreadyInstalled": "Lody déjà installé",
   "e2ee.remoteMachine.installHint": "Installe Lody et appaire cette machine. Une fois appairée, Lody s’exécute en arrière-plan et démarre avec la machine.",
   "e2ee.remoteMachine.installedHint": "Pour une machine où Lody est déjà installé. Une fois appairée, Lody s’exécute en arrière-plan et démarre avec la machine.",

@@ -67,6 +67,7 @@ struct StreamSlot {
 struct MockCloudState {
     expected_auth_token: String,
     streams_token: String,
+    content_bucket: Option<&'static str>,
     private_branch: Value,
     private_reads: usize,
     private_head: Value,
@@ -258,7 +259,7 @@ async fn handle_convex_rpc(
             }
             convex_ok(json!({
                 "token": guard.streams_token,
-                "bucketId": LORO_STREAMS_E2EE_BUCKET_ID,
+                "bucketId": guard.content_bucket.unwrap_or(LORO_STREAMS_E2EE_BUCKET_ID),
                 "gatewayBaseUrl": guard.gateway_origin,
                 "expiresIn": 300,
                 "expiresAt": 1_700_000_300_000u64,
@@ -314,6 +315,27 @@ async fn handle_convex_rpc(
             &format!("unknown rpc {other}"),
         ),
     }
+}
+
+async fn handle_pairing_describe(
+    State(st): State<Arc<Mutex<MockCloudState>>>,
+    Json(body): Json<Value>,
+) -> Response<axum::body::Body> {
+    let guard = st.lock();
+    let mut response = Response::builder();
+    if let Some(bucket) = guard.content_bucket {
+        response = response.header("X-Lody-E2EE-Content-Bucket", bucket);
+    }
+    response
+        .body(axum::body::Body::from(
+            json!({
+                "pairingSessionId": body["pairingSessionId"],
+                "accountEmail": null,
+                "workspaceName": null,
+            })
+            .to_string(),
+        ))
+        .unwrap()
 }
 
 async fn handle_pairing_claim(
@@ -658,6 +680,10 @@ async fn spawn_mock_cloud(
 ) -> (String, tokio::task::JoinHandle<()>) {
     let app = Router::new()
         .route("/api/{kind}", post(handle_convex_rpc))
+        .route(
+            "/api/e2ee/machine-pairing/describe",
+            post(handle_pairing_describe),
+        )
         .route(
             "/api/e2ee/machine-pairing/claim",
             post(handle_pairing_claim),
@@ -1916,6 +1942,43 @@ async fn check_remote_offer(upgrade: bool, hold_mail: bool) {
             std::fs::write(path, bytes).unwrap();
         }
         assert!(restore(&restart()).await.is_empty());
+        if !hold_mail {
+            let history = cloud.lock().records.clone();
+            let old_credential = [0x36u8; 32];
+            cloud
+                .lock()
+                .admitted_credential_hashes
+                .push(Sha256::digest(old_credential).into());
+            for (bucket, expected) in [
+                (
+                    Some("lody-e2ee-content"),
+                    "e2ee_pairing_storage_incompatible",
+                ),
+                (None, "e2ee_pairing_storage_unconfirmed"),
+            ] {
+                cloud.lock().content_bucket = bucket;
+                let err = Box::pin(restart().pair_remote_offer(&encoded_cmd))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.message(), expected);
+                let state = cloud.lock();
+                let session = &state.pairing_sessions[&hex::encode(psid)];
+                assert_eq!(session.status, RemoteMachinePairingState::Pending);
+                assert!(session.material.is_none());
+                assert_eq!(state.records, history);
+                assert!(has_valid_credential(
+                    &state,
+                    &json!({"credential":hex::encode(old_credential)})
+                ));
+                assert!(!id_dir.join("prepared").exists());
+                for (path, bytes) in &originals {
+                    assert!(std::fs::read(path).unwrap() == *bytes, "changed {path:?}");
+                }
+                assert!(!id_dir.join("rust-remote-bootstrap.json").exists());
+                assert!(!tmp.path().join("e2ee/controller-index.json").exists());
+            }
+        }
+        cloud.lock().content_bucket = Some(LORO_STREAMS_E2EE_BUCKET_ID);
     }
     if hold_mail {
         // Fail the final index publish after signed admission, then retry the same offer.
@@ -1995,6 +2058,22 @@ async fn check_remote_offer(upgrade: bool, hold_mail: bool) {
         ));
     }
 
+    if upgrade && !hold_mail {
+        // A preflight is never authority to use a later grant for a different bucket.
+        cloud.lock().content_bucket = Some("lody-e2ee-content");
+        let err = controller
+            .fetch_e2ee_content_streams_token(ws_id)
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "e2ee_pairing_storage_incompatible");
+        cloud.lock().content_bucket = Some(LORO_STREAMS_E2EE_BUCKET_ID);
+        assert!(
+            controller
+                .fetch_e2ee_content_streams_token(ws_id)
+                .await
+                .is_ok()
+        );
+    }
     let boot_path = id_dir.join(if upgrade {
         "rust-remote-bootstrap.json"
     } else {

@@ -1,4 +1,7 @@
 import type { Meta, StoryObj } from '@storybook/react';
+import { createStore, Provider } from 'jotai';
+import { useState } from 'react';
+import { developerModeEnabledAtom, rustDaemonBetaEnabledAtom } from '@/atoms/settings';
 import { userEvent, within } from 'storybook/test';
 import { E2eeRemoteMachinePairing } from '@/components/pages/e2ee-remote-machine-pairing';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
@@ -86,4 +89,33 @@ export const CompareFileProtectedMachine: Story = {
 export const UnknownLocation: Story = {
   args: { runtime: runtime('os-keystore', null) },
   play: CompareFileProtectedMachine.play,
+};
+
+export const LegacyEncryptedStorage: Story = {
+  render: function LegacyStorage(args) {
+    const [store] = useState(() => {
+      const next = createStore();
+      next.set(developerModeEnabledAtom, true);
+      next.set(rustDaemonBetaEnabledAtom, true);
+      return next;
+    });
+    return (
+      <Provider store={store}>
+        <E2eeRemoteMachinePairing {...args} />
+      </Provider>
+    );
+  },
+  args: {
+    runtime: {
+      ...runtime('file', null, 'pending'),
+      contentStreamsToken: async () => ({
+        token: 'synthetic',
+        bucketId: 'lody-e2ee-content',
+        gatewayBaseUrl: 'https://example.invalid',
+        expiresAt: Date.now() + 60_000,
+        expiresIn: 60,
+      }),
+    },
+  },
+  play: WaitingForMachine.play,
 };

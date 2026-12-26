@@ -7232,6 +7232,7 @@
   "e2ee.remoteMachine.commandHelp": "30 分で期限切れになります。同じコマンドを実行して再開できます。信頼できないマシンには絶対に送信しないでください。",
   "e2ee.remoteMachine.expiresIn": "残り {{time}} で期限切れになります。",
   "e2ee.remoteMachine.commandReuse": "同じコマンドを実行して再開できます。信頼できないマシンには絶対に送信しないでください。",
+  "e2ee.remoteMachine.useTypeScript": "暗号化ストレージと Rust の互換性を確認できませんでした。TypeScript CLI を使用してください。ペアリング済みの場合は、置き換えを承認せず、元の CLI を再起動してください。",
   "e2ee.remoteMachine.alreadyInstalled": "Lody インストール済み",
   "e2ee.remoteMachine.installHint": "Lody をインストールしてこのマシンをペアリングします。ペアリング後、Lody はバックグラウンドで動作し、マシンの起動時に自動で開始します。",
   "e2ee.remoteMachine.installedHint": "Lody がインストール済みのマシン向けです。ペアリング後、Lody はバックグラウンドで動作し、マシンの起動時に自動で開始します。",
