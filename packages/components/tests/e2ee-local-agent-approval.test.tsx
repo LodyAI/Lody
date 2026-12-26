@@ -10,6 +10,7 @@ import {
   localAgentRunsWorkspace,
 } from '../src/components/e2ee-local-agent-approval';
 import type { ElectronCliState } from '@lody/shared';
+import type { RemoteMachineStatusV2 } from '@lody/shared/e2ee-remote-pairing';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n({ keyLabels: true });
@@ -829,12 +830,12 @@ describe('remote encrypted machine approval', () => {
   describe('while the pairing view is open', () => {
     const pairingSessionId = '77'.repeat(16);
     const summary = Array(8).fill('cccccccc').join(' ');
-    type Status = 'pending' | 'claimed' | 'admitted' | 'ready' | 'expired';
+    type Status = RemoteMachineStatusV2['status'];
     const lifetimeMs = 10 * 60_000;
     const refreshMs = 2_000;
     const pairingI18n = createTestI18n({ keyLabels: true, exposeValues: true });
 
-    async function openPairing() {
+    async function openPairing(retained?: { status: Status; hold: Promise<void> }) {
       const { E2eeRemoteMachinePairingDialog } =
         await import('../src/components/pages/e2ee-remote-machine-pairing');
       Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -843,14 +844,14 @@ describe('remote encrypted machine approval', () => {
       document.body.append(container);
       const root = createRoot(container);
       const relay = {
-        commands: 0,
+        commands: retained ? 1 : 0,
         retired: 0,
-        expiresAt: 0,
-        status: 'pending' as Status,
+        expiresAt: Date.now() + lifetimeMs,
+        status: retained?.status ?? 'pending',
         failure: null as Error | null,
         approvalFailure: null as Error | null,
         cancelFailure: null as Error | null,
-        hold: null as Promise<void> | null,
+        hold: retained?.hold ?? null,
         reads: 0,
       };
       const view = (status: Status) => ({
@@ -858,8 +859,6 @@ describe('remote encrypted machine approval', () => {
         status,
         expiresAt: relay.expiresAt,
         location: null,
-        summary: status === 'pending' || status === 'expired' ? null : summary,
-        macVerified: status !== 'pending',
         material:
           status === 'pending' || status === 'expired'
             ? null
@@ -897,7 +896,11 @@ describe('remote encrypted machine approval', () => {
           relay.hold = null;
           if (hold) await hold;
           if (failure) throw failure;
-          return answer;
+          return {
+            ...answer,
+            summary: answer.material ? summary : null,
+            macVerified: !!answer.material,
+          };
         },
         approveRemoteMachinePairing: async (
           _workspace: string,
@@ -952,6 +955,46 @@ describe('remote encrypted machine approval', () => {
         },
       };
     }
+
+    it.each(['ready', 'expired', 'cancelled', 'conflict'] as const)(
+      'offers a fresh pairing immediately when begin returns a retained %s command',
+      async (status) => {
+        const firstRead = Promise.withResolvers<void>();
+        const page = await openPairing({ status, hold: firstRead.promise });
+        try {
+          expect(page.command()).toBeUndefined();
+          expect(page.button('e2ee.remoteMachine.copyCommand')).toBeUndefined();
+          if (status === 'ready') expect(page.status()).toBe('e2ee.remoteMachine.status.ready');
+          const action = status === 'expired' ? 'renew' : 'newCommand';
+          await act(async () => page.button(`e2ee.remoteMachine.${action}`)!.click());
+          expect(page.command()).toContain("--e2ee-offer '2'");
+          expect(page.button('e2ee.remoteMachine.copyCommand')).toBeDefined();
+        } finally {
+          await act(async () => firstRead.resolve());
+          await page.close();
+        }
+      }
+    );
+
+    it.each(['claimed', 'admitting', 'admitted'] as const)(
+      'hides a retained %s command and waits for inspection before offering approval',
+      async (status) => {
+        const firstRead = Promise.withResolvers<void>();
+        const page = await openPairing({ status, hold: firstRead.promise });
+        const action = status === 'claimed' ? 'allow' : 'resume';
+        try {
+          expect(page.command()).toBeUndefined();
+          expect(page.button('e2ee.remoteMachine.copyCommand')).toBeUndefined();
+          expect(page.status()).toBe(`e2ee.remoteMachine.status.${status}`);
+          expect(page.button(`e2ee.remoteMachine.${action}`)).toBeUndefined();
+          await act(async () => firstRead.resolve());
+          expect(page.shownSummary()).toBe(summary);
+          expect(page.button(`e2ee.remoteMachine.${action}`)!.disabled).toBe(false);
+        } finally {
+          await page.close();
+        }
+      }
+    );
 
     it('says what it waits for and follows the machine to ready, with one click to authorize', async () => {
       const page = await openPairing();

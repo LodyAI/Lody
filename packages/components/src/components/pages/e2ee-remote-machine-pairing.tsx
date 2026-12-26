@@ -232,7 +232,7 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
     );
   };
   const start = async (currentGen: number) => {
-    const next = await begin(workspaceId);
+    const { command, payload, ...next } = await begin(workspaceId);
     if (generation.current !== currentGen) return;
     // The command is shared by both CLIs. Only select the Rust installer when
     // this approver can confirm the content route. Never retain the grant.
@@ -245,8 +245,9 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
       }
     }
     if (generation.current === currentGen) {
-      setSession({ ...next, rustCompatible });
-      setPreview(null);
+      // Begin can return a previously used offer. Only inspect supplies the approval summary.
+      setSession({ ...next, command, payload, rustCompatible });
+      setPreview({ ...next, summary: null });
       setCopied(false);
     }
   };
@@ -335,10 +336,7 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
     renew,
   } = controller;
   const terminal = preview && isTerminal(preview.status);
-  const claimedOrLater = Boolean(
-    preview && ['claimed', 'admitting', 'admitted'].includes(preview.status)
-  );
-  const commandUsable = session && !terminal && !expired && !claimedOrLater;
+  const commandUsable = session && preview?.status === 'pending' && !expired;
   const location =
     [preview?.location?.city, preview?.location?.country].filter(Boolean).join(', ') ||
     t('e2ee.remoteMachine.unknown');
