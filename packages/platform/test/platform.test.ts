@@ -1,5 +1,5 @@
 import { describe, expect, expectTypeOf, it } from 'vitest';
-import type { CloudApi } from '@lody/cloud-api';
+import type { CloudApi, E2eeMemberReplies, E2eeMemberRequest } from '@lody/cloud-api';
 import type { WorkspaceId } from '@lody/shared';
 import {
   CLOUD_PLATFORM_CAPABILITIES,
@@ -16,6 +16,7 @@ import {
   LOCAL_PLATFORM_CAPABILITIES,
   PLATFORM_CAPABILITIES,
   type PlatformSessionState,
+  type E2eeWorkspaceRuntime,
   type E2eeMachineSharingRequests,
   type E2eeMachineSharingReplies,
   type E2eeMachineSharingHeadState,
@@ -25,6 +26,17 @@ import {
   resolveRuntimeArtifactsBaseUrl,
   resolvePlatformKind,
 } from '../src/index';
+
+it('requires only join progress from the applicant host and full requests for review', () => {
+  type Receipt = Awaited<ReturnType<NonNullable<E2eeWorkspaceRuntime['prepareMemberJoin']>>>;
+  expectTypeOf<Receipt>().toEqualTypeOf<{
+    requestId: string;
+    state: E2eeMemberRequest['state'];
+  }>();
+  type Pending = Awaited<ReturnType<NonNullable<E2eeWorkspaceRuntime['memberJoinRequests']>>>;
+  expectTypeOf<Pending['items'][number]>().toMatchTypeOf<E2eeMemberRequest>();
+  expectTypeOf<E2eeMemberReplies['submit']>().toEqualTypeOf<E2eeMemberRequest>();
+});
 
 it('keeps machine sharing tombstones and account display outside execution credentials', () => {
   expectTypeOf<E2eeMachineSharingRequests['commit']>().toMatchTypeOf<{ generation: string }>();

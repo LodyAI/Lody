@@ -19,6 +19,13 @@ import type {
 import type { ReadonlyStore } from './store';
 import type { PlatformSessionState } from './provider';
 
+/** Applicant progress for claimMemberJoin. Hosts may return more fields, but only
+ * memberJoinRequests supplies full requests for review. */
+export type E2eeMemberJoinReceipt = Pick<
+  import('@lody/cloud-api').E2eeMemberRequest,
+  'requestId' | 'state'
+>;
+
 /** Synchronous, pure assembly of a borrowed runtime port. The application owns
  * resource acquisition, its executor and retirement (including unfinished close).
  * Do not acquire custody or perform I/O during this factory call. The live session
@@ -277,7 +284,7 @@ export interface E2eeWorkspaceRuntime
   prepareMemberJoin?(
     offer: import('@lody/cloud-api').E2eeMemberOffer,
     options?: { readonly linkSecret?: string }
-  ): Promise<import('@lody/cloud-api').E2eeMemberRequest>;
+  ): Promise<E2eeMemberJoinReceipt>;
   /** The retained team join for this workspace. `joined` says this device's admission was
    * already accepted, so a reopened join page can show it joined at once; the page still
    * claims to confirm. `submitted === false` says the request was persisted locally before

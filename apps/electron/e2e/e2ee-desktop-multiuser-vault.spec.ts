@@ -369,7 +369,10 @@ test('E6-MultiUser approved member reads history and loses access on removal and
       ...value.offer,
       genesisRecordHex: value.genesisRecordHex
     })
-    expect(request).toMatchObject({ state: 'pending', accountId: user.id })
+    expect(request).toMatchObject({
+      state: 'pending',
+      requestId: expect.stringMatching(/^[0-9a-f]{32}$/)
+    })
     const { requestId } = request
     expect(await member.ipc('e2ee.claimMemberJoin', id, requestId)).toMatchObject({
       ready: false,
