@@ -21,6 +21,7 @@ const meta = {
     connectionUiState: 'online',
     defaultWidth: 332,
     onSettingsClicked: () => {},
+    onAnnualReviewClicked: () => {},
   },
   render: (args) => <FooterScene {...args} />,
 } satisfies Meta<typeof LoroSidebar>;

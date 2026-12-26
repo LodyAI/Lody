@@ -7,8 +7,9 @@ be warm for someone who arrived a week ago.
 
 ## How it opens
 
-- `annualReviewOpenAtom` opens it from the invitation and the command. The sidebar has
-  no entry.
+- `annualReviewOpenAtom` opens it from the invitation, the command and the sidebar's help
+  menu. The menu lists it only in December and January, like the invitation, and still does
+  after the invitation was dismissed. The sidebar has no button of its own for it.
   It never opens by itself.
 - Whatever was on screen stays mounted behind it, and closing returns there. It has no
   page of its own: `/$workspaceName/annual-review` leads to the landing and opens it.
