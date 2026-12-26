@@ -963,6 +963,8 @@ pub struct LoroPendingUserTurn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RpcTurnState {
     AwaitingHistory,
+    /// The queue owns this input. The drain must promote it before writing a reply.
+    Queued,
     InHistory,
     Retired,
 }

@@ -1073,7 +1073,7 @@ impl LoroSessionRunner {
                 .rpc_turn_state(workspace_id, session_id, &turn.turn_id)?
             {
                 RpcTurnState::Retired => return Ok("already-terminal".to_owned()),
-                RpcTurnState::InHistory => "duplicate",
+                RpcTurnState::Queued | RpcTurnState::InHistory => "duplicate",
                 RpcTurnState::AwaitingHistory => {
                     let now = self.deps.clock.now_epoch_ms().as_u64();
                     let mut map = self.rpc_pending_turns.lock();
