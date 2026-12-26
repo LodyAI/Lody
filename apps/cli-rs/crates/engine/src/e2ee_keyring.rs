@@ -247,10 +247,27 @@ impl HubKeyringAdapter {
                 None => (BTreeMap::new(), None),
             }
         };
+        // Personal pairing can publish a held state before the first usable key.
+        // Only a verified writable epoch permits retiring a pre-pairing restore.
+        let ready = |s: &HubKeyringState| {
+            s.content_version == 1
+                && !s.receiving_held
+                && !s.sealing_held
+                && s.seal_epoch.is_some()
+                && s.local_signer.as_ref().is_some_and(|signer| {
+                    s.admitted_devices
+                        .iter()
+                        .any(|(id, _)| *id == signer.device_id)
+                })
+        };
+        let first_unlock = owner == KeyringOwner::Personal
+            && ready(state)
+            && !next_owners.contains_key(&KeyringOwner::Machine)
+            && !next_owners.get(&owner).is_some_and(ready);
         next_owners.insert(owner, state.clone());
         let merged = merge_owner_states(&next_owners)?;
 
-        self.install_merged_state(workspace_id, &merged, prev_merged.as_ref())?;
+        self.install_merged_state(workspace_id, &merged, prev_merged.as_ref(), first_unlock)?;
         if prev_merged.is_none() {
             self.encrypt_machine_room(workspace_id)?;
         }
@@ -300,7 +317,7 @@ impl HubKeyringAdapter {
         }
 
         let merged = merge_owner_states(&next_owners)?;
-        self.install_merged_state(workspace_id, &merged, prev_merged.as_ref())?;
+        self.install_merged_state(workspace_id, &merged, prev_merged.as_ref(), false)?;
 
         self.hub.keyring_owners.lock().insert(
             workspace_id.clone(),
@@ -365,6 +382,7 @@ impl HubKeyringAdapter {
         workspace_id: &WorkspaceId,
         merged: &MergedKeyringState,
         prev_merged: Option<&MergedKeyringState>,
+        first_personal_unlock: bool,
     ) -> PortResult<()> {
         let keys_evicted = (merged.receiving_held && merged.epoch_keys.is_empty())
             || prev_merged.is_some_and(|prev| {
@@ -405,6 +423,7 @@ impl HubKeyringAdapter {
                 prev_merged,
                 keys_evicted,
                 &installed_epochs,
+                first_personal_unlock,
             )?,
             other => {
                 return Err(PortError::new(
@@ -539,6 +558,7 @@ impl HubKeyringAdapter {
         prev_merged: Option<&MergedKeyringState>,
         was_evicted: bool,
         installed_epochs: &BTreeSet<u32>,
+        first_personal_unlock: bool,
     ) -> PortResult<()> {
         let keyring = self.hub.keyring();
         keyring
@@ -583,6 +603,11 @@ impl HubKeyringAdapter {
             }
         }
 
+        // The signer now matches its admitted public key. Finish recovery before
+        // publishing the new workspace state or installing its epoch keys.
+        if first_personal_unlock {
+            self.hub.recover_pre_pairing_restore(workspace_id)?;
+        }
         self.hub.record_declarative_keyring_v1(
             workspace_id,
             merged.genesis,

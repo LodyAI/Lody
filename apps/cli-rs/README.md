@@ -269,6 +269,15 @@ original device custody. A missing or incorrect key leaves the file sealed for r
 Subsequent opens need no storage key. Workspace unlock, device key protection and
 encrypted sync still apply.
 
+Older desktop builds could restore the local machine before personal unlock.
+On the first writable personal unlock, a cloud workspace with no machine keyring
+owner or configured remote can recover when its plaintext Meta contains only the
+local machine's existence marker and its plaintext machine document has never
+been written. The hub saves the original
+Meta snapshot under `loro/pre-pairing-<hex workspace id>-*.flock` before replacing
+the placeholders. No archived registers are imported. Additional Meta entries
+or edits to the plaintext document leave both rooms intact and block recovery.
+
 ## Build and verification
 
 Build and test both default (`local`) and `connected` compositions:

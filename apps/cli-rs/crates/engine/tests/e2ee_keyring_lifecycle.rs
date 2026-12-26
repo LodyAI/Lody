@@ -1071,3 +1071,209 @@ fn machine_room_written_before_the_keys_becomes_encrypted_and_keeps_its_rows() {
     let kept = hub.flock_get_optional(&ws, &room, &["dotlodyPath"]);
     assert_eq!(kept.expect("read"), Some(path));
 }
+
+fn personal_unlock() -> HubKeyringState {
+    let seed = [0x22; 48];
+    let device_id = [0x11; 32];
+    HubKeyringState {
+        genesis: [0x33; 32],
+        content_version: 1,
+        admitted_writers: BTreeSet::new(),
+        admitted_devices: vec![(device_id, derive_p384_pubkey(seed))],
+        epoch_keys: vec![(0, [0x55; 32])],
+        seal_epoch: Some(0),
+        local_signer: Some(HubKeyringSigner {
+            writer: "default".into(),
+            device_id,
+            signing_key: seed.to_vec(),
+        }),
+        sealing_held: false,
+        receiving_held: false,
+    }
+}
+
+fn bind_encrypted_rooms(hub: &LoroEngineHub, ws: &WorkspaceId) -> PortResult<()> {
+    // Paused still enforces the policy of every routed room, including machine-* documents.
+    hub.execute(ClientRequest::ConfigureRemote {
+        namespace: ws.0.clone(),
+        remote: serde_json::from_value(json!({
+            "remote_id": "default", "base_url": "https://example.invalid", "paused": true,
+            "encrypted": true, "bucket": "lody-ec", "aad_domain": format!("lody-e2ee:{}", hex::encode([0x33; 32])),
+            "routes": [
+                {"kind": "meta", "stream_id": format!("{}:meta", ws.0)},
+                {"kind": "loro_doc", "stream_id": "{id}"},
+                {"kind": "flock", "stream_id": "{id}"}
+            ]
+        })).unwrap(),
+    })?;
+    Ok(())
+}
+
+#[test]
+fn personal_unlock_recovers_pre_pairing_machine_restore_across_restarts() {
+    use lody_ports::DataPlaneSyncPort;
+    use loro_repo_engine::RpcResult;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("ws-upgrade".into());
+    let open = || LoroEngineHub::open_dir(dir.path(), MachineId("reader".into())).unwrap();
+    let state = personal_unlock();
+    let meta = RoomKey::meta();
+    let marker = ["e", "machine-reader"];
+    let notes = RoomKey::flock("notes");
+    let original_clock;
+    let mut pending = state.clone();
+    pending.epoch_keys.clear();
+    pending.seal_epoch = None;
+    pending.sealing_held = true;
+    {
+        let old = open();
+        assert!(old.restore_machine_document(&ws, "reader").unwrap());
+        let RpcResult::FlockRegisters { registers, .. } = old
+            .execute(ClientRequest::FlockReadRegisters {
+                namespace: ws.0.clone(),
+                room: meta.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected Meta registers")
+        };
+        original_clock = registers[0].clock_encoded.clone();
+        // An earlier failed unlock can have created other encrypted rooms.
+        HubKeyringAdapter::for_owner(Arc::clone(&old), KeyringOwner::Personal)
+            .apply_state(&ws, &pending)
+            .unwrap();
+        assert_eq!(
+            old.flock_get_optional(&ws, &meta, &marker).unwrap(),
+            Some(json!(true))
+        );
+        old.flock_put(&ws, &notes, &["local"], &json!("unsent"))
+            .unwrap();
+        assert_eq!(
+            bind_encrypted_rooms(&old, &ws).unwrap_err().kind,
+            PortErrorKind::Forbidden
+        );
+    }
+    {
+        let hub = open();
+        let adapter = HubKeyringAdapter::for_owner(Arc::clone(&hub), KeyringOwner::Personal);
+        adapter.apply_state(&ws, &pending).unwrap();
+        let mut invalid = state.clone();
+        invalid.local_signer.as_mut().unwrap().signing_key = vec![0x23; 48];
+        assert!(adapter.apply_state(&ws, &invalid).is_err());
+        assert_eq!(
+            hub.flock_get_optional(&ws, &meta, &marker).unwrap(),
+            Some(json!(true))
+        );
+        assert_eq!(
+            bind_encrypted_rooms(&hub, &ws).unwrap_err().kind,
+            PortErrorKind::Forbidden
+        );
+        adapter.apply_state(&ws, &state).unwrap();
+        bind_encrypted_rooms(&hub, &ws).expect("both old plaintext rooms must stop blocking sync");
+        assert_eq!(hub.flock_get_optional(&ws, &meta, &marker).unwrap(), None);
+        assert_eq!(
+            hub.flock_get_optional(&ws, &notes, &["local"]).unwrap(),
+            Some(json!("unsent"))
+        );
+        assert!(hub.restore_machine_document(&ws, "reader").unwrap());
+        hub.flock_put(&ws, &meta, &["e", "session-kept"], &json!(true))
+            .unwrap();
+    }
+    let hub = open();
+    HubKeyringAdapter::for_owner(Arc::clone(&hub), KeyringOwner::Personal)
+        .apply_state(&ws, &state)
+        .unwrap();
+    bind_encrypted_rooms(&hub, &ws).unwrap();
+    assert_eq!(
+        hub.flock_get_optional(&ws, &meta, &["e", "session-kept"])
+            .unwrap(),
+        Some(json!(true))
+    );
+    assert_eq!(
+        hub.flock_get_optional(&ws, &notes, &["local"]).unwrap(),
+        Some(json!("unsent"))
+    );
+    let archives: Vec<_> = std::fs::read_dir(dir.path().join("loro"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "flock"))
+        .collect();
+    assert_eq!(archives.len(), 1);
+    let bytes = std::fs::read(&archives[0]).unwrap();
+    let mut archived = flock::Flock::strict_from_file(bytes.into(), "inspector").unwrap();
+    let rows = archived.try_scan(Default::default()).unwrap();
+    assert_eq!(rows[0].key, [json!("e"), json!("machine-reader")]);
+    assert_eq!(rows[0].value, Some(json!(true)));
+    assert_eq!(rows[0].raw.c, original_clock);
+}
+
+#[test]
+fn personal_unlock_never_adopts_plaintext_workspace_or_edited_machine_data() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use lody_ports::DataPlaneSyncPort;
+    use loro_repo_engine::RpcResult;
+    for edited_doc in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = WorkspaceId("ws-conflict".into());
+        let open = || LoroEngineHub::open_dir(dir.path(), MachineId("reader".into())).unwrap();
+        let doc = RoomKey::doc("machine-reader");
+        let old = open();
+        old.restore_machine_document(&ws, "reader").unwrap();
+        if edited_doc {
+            let peer = loro::LoroDoc::new();
+            peer.get_text("notes").insert(0, "unsent").unwrap();
+            old.execute(ClientRequest::LoroImportRaw {
+                namespace: ws.0.clone(),
+                room: doc.clone(),
+                writer: None,
+                bytes_b64: STANDARD.encode(peer.export(loro::ExportMode::all_updates()).unwrap()),
+            })
+            .unwrap();
+        } else {
+            old.flock_put(&ws, &RoomKey::meta(), &["e", "session-local"], &json!(true))
+                .unwrap();
+        }
+        drop(old);
+        let hub = open();
+        let adapter = HubKeyringAdapter::for_owner(Arc::clone(&hub), KeyringOwner::Personal);
+        assert_eq!(
+            adapter
+                .apply_state(&ws, &personal_unlock())
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+        assert!(!adapter.has_cached_namespace(&ws));
+        assert_eq!(
+            bind_encrypted_rooms(&hub, &ws).unwrap_err().kind,
+            PortErrorKind::Forbidden
+        );
+        assert_eq!(
+            hub.flock_get_optional(&ws, &RoomKey::meta(), &["e", "machine-reader"])
+                .unwrap(),
+            Some(json!(true))
+        );
+        if edited_doc {
+            let RpcResult::RawBytes { bytes_b64, .. } = hub
+                .execute(ClientRequest::LoroExportRaw {
+                    namespace: ws.0.clone(),
+                    room: doc,
+                })
+                .unwrap()
+            else {
+                panic!("expected machine snapshot")
+            };
+            let preserved = loro::LoroDoc::new();
+            preserved
+                .import(&STANDARD.decode(bytes_b64).unwrap())
+                .unwrap();
+            assert_eq!(preserved.get_text("notes").to_string(), "unsent");
+        } else {
+            assert_eq!(
+                hub.flock_get_optional(&ws, &RoomKey::meta(), &["e", "session-local"])
+                    .unwrap(),
+                Some(json!(true))
+            );
+        }
+    }
+}
