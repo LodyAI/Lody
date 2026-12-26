@@ -30,6 +30,8 @@ const WIDTH = 1024;
 const HEIGHT = Math.round(WIDTH * CARD_HEIGHT);
 const CREAM = '#fbf5e8';
 const MARGIN = WIDTH * 0.125;
+/** Boats bob and shift against the words as the card leans. */
+const BOAT_CLEARANCE = 22;
 
 function blankSheet(): [HTMLCanvasElement, CanvasRenderingContext2D] {
   const canvas = document.createElement('canvas');
@@ -74,7 +76,8 @@ function printDays(text: string, font: string): HTMLCanvasElement {
   return canvas;
 }
 
-async function floatBoats(merged: number): Promise<HTMLCanvasElement> {
+/** `floor` is the top of the name: a longer line lifts it, and no boat may lie on it. */
+async function floatBoats(merged: number, floor: number): Promise<HTMLCanvasElement> {
   const [canvas, g] = blankSheet();
   const places = [
     { boat: 0, x: 0.2, y: 0.695, w: 0.25, tilt: -0.05 },
@@ -87,7 +90,7 @@ async function floatBoats(merged: number): Promise<HTMLCanvasElement> {
     const width = w * WIDTH;
     const height = (width * image.naturalHeight) / image.naturalWidth;
     g.save();
-    g.translate(x * WIDTH, y * HEIGHT);
+    g.translate(x * WIDTH, Math.min(y * HEIGHT, floor - BOAT_CLEARANCE - height / 2));
     g.rotate(tilt);
     g.drawImage(image, -width / 2, -height / 2, width, height);
     g.restore();
@@ -95,7 +98,10 @@ async function floatBoats(merged: number): Promise<HTMLCanvasElement> {
   return canvas;
 }
 
-async function printWords(text: KeepsakeText, font: string): Promise<HTMLCanvasElement> {
+async function printWords(
+  text: KeepsakeText,
+  font: string
+): Promise<{ readonly sheet: HTMLCanvasElement; readonly nameTop: number }> {
   const [canvas, g] = blankSheet();
   const mark = await loadImage(lodyMark);
   g.fillStyle = CREAM;
@@ -127,7 +133,7 @@ async function printWords(text: KeepsakeText, font: string): Promise<HTMLCanvasE
   }
   g.font = `600 70px ${font}`;
   g.fillText(text.name, MARGIN, y - 18, room);
-  return canvas;
+  return { sheet: canvas, nameTop: y - 18 - g.measureText(text.name).actualBoundingBoxAscent };
 }
 
 export async function printLayers(
@@ -136,11 +142,13 @@ export async function printLayers(
 ): Promise<KeepsakeLayers> {
   await document.fonts?.ready;
   const font = getComputedStyle(document.body).fontFamily || 'sans-serif';
-  const [painting, jellyfish, boats, words] = await Promise.all([
+  const [painting, jellyfish, { boats, words }] = await Promise.all([
     paintBack(story),
     loadImage(jellyfishBlue),
-    floatBoats(story.mergedPrs),
-    printWords(text, font),
+    printWords(text, font).then(async ({ sheet, nameTop }) => ({
+      words: sheet,
+      boats: await floatBoats(story.mergedPrs, nameTop),
+    })),
   ]);
   return { painting, days: printDays(text.days, font), jellyfish, boats, words };
 }
