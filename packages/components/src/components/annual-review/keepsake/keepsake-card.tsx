@@ -35,6 +35,12 @@ export type KeepsakeInHand = {
   readonly hold: () => () => void;
 };
 
+/** The card as it is to be pictured. */
+export type KeepsakeInPicture = KeepsakeInHand & {
+  /** Whether the window and the lamp are reflected in it. */
+  readonly glare: boolean;
+};
+
 type State =
   | { readonly kind: 'waiting' }
   | { readonly kind: 'living'; readonly card: LivingKeepsake }
@@ -45,11 +51,14 @@ export function KeepsakeCard({
   story,
   copy,
   still,
+  glare,
   onReady,
 }: {
   readonly story: SinceYouCameStory;
   readonly copy: StoryCopy['keepsake'];
   readonly still: boolean;
+  /** Whether the window and the lamp are reflected in it. */
+  readonly glare: boolean;
   /** Must keep its identity. `null` once the card is gone. */
   readonly onReady: (card: KeepsakeInHand | null) => void;
 }) {
@@ -115,6 +124,7 @@ export function KeepsakeCard({
   }, [onReady, print, still, story]);
 
   const living = state.kind === 'living' ? state.card : null;
+  useEffect(() => living?.setGlare(glare), [glare, living]);
   const touch = (event: PointerEvent<HTMLElement>) => {
     if (!living) return;
     const box = event.currentTarget.getBoundingClientRect();

@@ -90,7 +90,6 @@ import {
 } from 'lucide-react';
 import { MynauiEditOne } from '@lody/ui';
 import { SidebarHistoryControls, useNavigationAvailability } from './sidebar-history-controls';
-import { SidebarJellyfish } from './annual-review/sidebar-jellyfish';
 import {
   SessionList,
   type SessionListProps,
@@ -863,8 +862,6 @@ export interface LoroSidebarProps {
   /** Opens the workspace's standalone Bot main interface. */
   onBotClicked?: () => void;
   onArchiveClicked?: () => void;
-  onAnnualReviewClicked?: (pressed: Element) => void;
-  annualReviewLabel?: string;
   /** Shows the Schedules entry; absent where there is nowhere to go. */
   onSchedulesClicked?: () => void;
   /** Shows the Today entry (specs/today-outline.md). */
@@ -1455,8 +1452,6 @@ export const LoroSidebar = memo(function LoroSidebar({
   onHomeClicked,
   onBotClicked,
   onArchiveClicked,
-  onAnnualReviewClicked,
-  annualReviewLabel,
   onSchedulesClicked,
   onTodayClicked,
   onPullRequestsClicked,
@@ -2676,17 +2671,6 @@ export const LoroSidebar = memo(function LoroSidebar({
                 </Menu.Content>
               </Menu.Root>
             )}
-
-            {onAnnualReviewClicked ? (
-              <IconButton
-                label={annualReviewLabel ?? t('annualReview.entry', 'Since you came')}
-                title={annualReviewLabel ?? t('annualReview.entry', 'Since you came')}
-                className={stylex.props(stylex.defaultMarker()).className}
-                onClick={(event) => onAnnualReviewClicked(event.currentTarget)}
-              >
-                <SidebarJellyfish />
-              </IconButton>
-            ) : null}
 
             {/* Keep the Archive icon steady while active; WebArchiveScreen's
                 header owns the explicit back affordance. Clicking the active

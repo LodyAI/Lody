@@ -10710,6 +10710,8 @@
   "annualReview.painting.savePhone": "スマホの壁紙を保存",
   "annualReview.keepsake.save": "カードを保存",
   "annualReview.keepsake.film": "短い動画で保存",
+  "annualReview.keepsake.glareOff": "光の反射を消す",
+  "annualReview.keepsake.glareOn": "光の反射をつける",
   "annualReview.ending.title": "この日々が、|ここにぜんぶ",
   "annualReview.ending.titleFirst": "最初の一日が、|ここに",
   "annualReview.ending.came": "ここに来た日",

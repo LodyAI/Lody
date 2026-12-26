@@ -35,7 +35,7 @@ const RETURN_MS = 720;
 const PATIENCE_MS = 1500;
 /** A machine too slow to show this is not made to sit through it. */
 const LONGEST_MS = 4500;
-/** The painting's square when its animal is the size of the one in the sidebar. */
+/** The painting's square when its animal is the size of an icon beside a label. */
 const RESTING_SIZE = 66;
 const ABOVE_DIALOG = '81';
 /** How briskly it comes and goes. */
@@ -230,6 +230,8 @@ export class Dive {
       this.deep = Math.max(this.deep, this.lit > 0 ? 1 : 0);
       if (this.lit < 0.45) this.swum = Math.max(0, this.swum - elapsed / RETURN_MS);
       if (this.swum < 0.5) this.deep = Math.min(this.deep, ease(this.swum, 0, 0.5));
+      /* Nothing waits where it was pressed, so it fades on arrival. */
+      this.canvas.style.opacity = `${ease(this.swum, 0, 0.25)}`;
       if (this.swum <= 0 || now - this.leavingAt > LONGEST_MS) return this.end();
     } else {
       this.deep = Math.min(1, this.deep + elapsed / SINK_MS);

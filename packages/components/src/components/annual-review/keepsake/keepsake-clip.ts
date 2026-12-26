@@ -115,7 +115,7 @@ function lightCard(
 
 /** Films the card in front of `behind`. Works frame by frame, so a slow device only takes longer. */
 export async function filmCard(
-  card: { readonly layers: KeepsakeLayers; readonly fog: Fog },
+  card: { readonly layers: KeepsakeLayers; readonly fog: Fog; readonly glare: boolean },
   behind: (width: number, height: number) => Promise<BehindCard>,
   encoding: Encoding,
   onProgress: (share: number) => void,
@@ -162,7 +162,7 @@ export async function filmCard(
     const g = frame.getContext('2d', { alpha: false });
     if (!g) throw new Error('Image rendering failed');
     for (let i = 0; i < CLIP_FRAMES; i += 1) {
-      const shot = clipShot(i / FPS);
+      const shot = { ...clipShot(i / FPS), glare: card.glare ? 1 : 0 };
       renderer.expose(shot, looksFor(shot.lens, care));
       layBehind(g, backdrop, shot);
       g.drawImage(canvas, 0, 0);

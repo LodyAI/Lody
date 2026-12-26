@@ -17,7 +17,11 @@ import { ExportButton, type RunExport } from '../export-button';
 import { VIEW_HEIGHT, VIEW_WIDTH } from '../keepsake/keepsake';
 import { paintBehind } from '../keepsake/behind-card';
 import { clipEncoding, filmCard } from '../keepsake/keepsake-clip';
-import { KeepsakeCard, type KeepsakeInHand } from '../keepsake/keepsake-card';
+import {
+  KeepsakeCard,
+  type KeepsakeInHand,
+  type KeepsakeInPicture,
+} from '../keepsake/keepsake-card';
 import { paper } from '../paper.stylex';
 import { plainPhrase } from '../phrase';
 import { Reveal } from '../reveal';
@@ -178,6 +182,7 @@ export function EndingSection({
   const backdropRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
   const [card, setCard] = useState<KeepsakeInHand | null>(null);
+  const [glare, setGlare] = useState(true);
   const [narrow, setNarrow] = useState<boolean | null>(null);
   const [seen, setSeen] = useState(() => typeof IntersectionObserver !== 'function');
   const [dabs, setDabs] = useState<ReadonlyMap<string, string> | null>(null);
@@ -263,16 +268,16 @@ export function EndingSection({
 
   const title = plainPhrase(copy.title);
   const save = useCallback(
-    async (draw: (card: KeepsakeInHand) => Promise<Blob>, name: string) => {
+    async (draw: (card: KeepsakeInPicture) => Promise<Blob>, name: string) => {
       if (!card) return false;
       const result = await runExport(async (assertCurrent, admitOutput) => {
-        const blob = await draw(card);
+        const blob = await draw({ ...card, glare });
         assertCurrent();
         return exportPngBlob(blob, name, 'since-you-came', assertCurrent, admitOutput);
       });
       return result?.saved ?? false;
     },
-    [card, runExport]
+    [card, glare, runExport]
   );
   /* Only a card that can be lit can be filmed, and only where the device can write a film. */
   const lit = card?.fog ? card : null;
@@ -291,7 +296,7 @@ export function EndingSection({
     try {
       const result = await runExport(async (assertCurrent, admitOutput) => {
         const blob = await filmCard(
-          { layers, fog },
+          { layers, fog, glare },
           (width, height) => paintBehind(story, width, height),
           encoding,
           onProgress,
@@ -366,7 +371,13 @@ export function EndingSection({
             );
           })}
           <div {...stylex.props(styles.placed, cardBox(layout.card))}>
-            <KeepsakeCard story={story} copy={cardCopy} still={still} onReady={setCard} />
+            <KeepsakeCard
+              story={story}
+              copy={cardCopy}
+              still={still}
+              glare={glare}
+              onReady={setCard}
+            />
           </div>
           {layout.texts.map(({ role, lines, x, y, centred, group }, i) => {
             const Tag = role === 'title' || role === 'narrowTitle' ? 'h2' : 'p';
@@ -417,6 +428,13 @@ export function EndingSection({
               doneLabel={t('annualReview.export.saved', 'Saved')}
               onExport={saveFilm}
             />
+          ) : null}
+          {lit ? (
+            <Button variant="secondary" size="large" onClick={() => setGlare(!glare)}>
+              {glare
+                ? t('annualReview.keepsake.glareOff', 'Turn off the glare')
+                : t('annualReview.keepsake.glareOn', 'Turn on the glare')}
+            </Button>
           ) : null}
           <Button
             variant="secondary"

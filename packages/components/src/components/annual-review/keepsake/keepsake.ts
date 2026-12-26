@@ -1,4 +1,5 @@
 import { SCENE_VERTEX } from '../paint/scene-shaders';
+import { mix } from '../film/timeline';
 import { createProgram, releaseContext, type Program } from '../paint/webgl';
 import { CARD_HEIGHT, Fog, FOG_COLUMNS, FOG_ROWS, rimBreath, type CardPoint } from './fog';
 import type { KeepsakeLayers } from './keepsake-layers';
@@ -27,6 +28,8 @@ export type Shot = {
   readonly aside: Point;
   /** How bright the window's reflection is. */
   readonly gleam: number;
+  /** 0 leaves nothing of the window and the lamp on the card. */
+  readonly glare: number;
   /** 1 shows the whole card with room around it. */
   readonly zoom: number;
   /** What the middle of the picture looks at, in the room. */
@@ -42,6 +45,7 @@ const IN_HAND = {
   eye: EYE,
   aside: [0, 0],
   gleam: 1,
+  glare: 1,
   zoom: 1,
   centre: [0, 0],
   focus: 0,
@@ -265,7 +269,7 @@ export class KeepsakeRenderer {
     return { texture, buffer, develop: createProgram(gl, SCENE_VERTEX, DEVELOP_FRAGMENT) };
   }
 
-  private aim({ tilt, roll, seconds, eye, aside, gleam, zoom, centre, focus }: Shot): void {
+  private aim({ tilt, roll, seconds, eye, aside, gleam, glare, zoom, centre, focus }: Shot): void {
     const { canvas, program } = this;
     const gl = this.gl!;
     gl.useProgram(program.handle);
@@ -283,6 +287,7 @@ export class KeepsakeRenderer {
     gl.uniform1f(program.at('eyeAt'), eye);
     gl.uniform2f(program.at('aside'), aside[0], aside[1]);
     gl.uniform1f(program.at('gleam'), gleam);
+    gl.uniform1f(program.at('glare'), glare);
     gl.uniform2f(program.at('centre'), centre[0], centre[1]);
     gl.uniform1f(program.at('focus'), focus);
     gl.uniform2f(program.at('lens'), 0, 0);
@@ -321,6 +326,8 @@ export class LivingKeepsake {
   private hand: Tilt | null = null;
   private last: CardPoint | null = null;
   private seconds = 2;
+  private glare = 1;
+  private wantedGlare = 1;
   private sinceDrip = 0;
   private frame = 0;
   private before = 0;
@@ -346,6 +353,11 @@ export class LivingKeepsake {
     this.fog.wipe(this.last ?? at, at);
     this.last = at;
     if (!this.still) this.hand = [(0.5 - y) * 2 * LEAN[0], (x - 0.5) * 2 * LEAN[1]];
+  }
+
+  /** The reflections fade rather than jump. */
+  setGlare(on: boolean): void {
+    this.wantedGlare = on ? 1 : 0;
   }
 
   release(): void {
@@ -395,6 +407,9 @@ export class LivingKeepsake {
     const dt = Math.min(0.05, passed / 1000);
     this.fit(passed);
     this.fog.step(dt);
+    this.glare = this.still
+      ? this.wantedGlare
+      : mix(this.wantedGlare, this.glare, Math.exp(-dt * 9));
     if (!this.still) {
       this.seconds += dt;
       this.lean(dt);
@@ -405,7 +420,7 @@ export class LivingKeepsake {
       }
     }
     if (this.fog.changed) this.renderer.soak(this.fog);
-    this.renderer.draw({ ...IN_HAND, tilt: this.tilt, seconds: this.seconds });
+    this.renderer.draw({ ...IN_HAND, tilt: this.tilt, seconds: this.seconds, glare: this.glare });
   };
 
   private lean(dt: number): void {
@@ -455,7 +470,11 @@ export const PORTRAIT: Shot = {
 };
 
 /** Breath is left only along the edges, whatever state the card on screen is in. */
-export function photograph(layers: KeepsakeLayers, fog: Fog | null): HTMLCanvasElement {
+export function photograph(
+  layers: KeepsakeLayers,
+  fog: Fog | null,
+  glare: boolean
+): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
   canvas.width = PICTURE.width;
   canvas.height = PICTURE.height;
@@ -465,7 +484,7 @@ export function photograph(layers: KeepsakeLayers, fog: Fog | null): HTMLCanvasE
       renderer.soak(fog, rimBreath);
       fog.changed = true;
     }
-    renderer.draw(PORTRAIT);
+    renderer.draw({ ...PORTRAIT, glare: glare ? 1 : 0 });
     /* The context is given back below, so what it drew has to be kept elsewhere. */
     const copy = document.createElement('canvas');
     copy.width = canvas.width;

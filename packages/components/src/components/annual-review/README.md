@@ -7,7 +7,8 @@ be warm for someone who arrived a week ago.
 
 ## How it opens
 
-- `annualReviewOpenAtom` opens it from the sidebar, the command and the invitation.
+- `annualReviewOpenAtom` opens it from the invitation and the command. The sidebar has
+  no entry.
   It never opens by itself.
 - Whatever was on screen stays mounted behind it, and closing returns there. It has no
   page of its own: `/$workspaceName/annual-review` leads to the landing and opens it.
@@ -19,8 +20,6 @@ be warm for someone who arrived a week ago.
 - The water is only drawn over the page. Focus, Escape and the workspace never wait for
   it, and a slow device or a lost context ends it at once. With reduced motion or without
   WebGL2 the sheet opens like any large dialog.
-- Its sidebar button is the painted jellyfish, not a line icon, and takes one swimming
-  stroke when pointed at. `jellyfish-small.webp` is cropped from `jellyfish-blue.webp`.
 
 ## The first scene
 
@@ -89,6 +88,8 @@ The card (`keepsake/`) is cast from clear sheets, to wipe, tilt and save.
 - Saved pictures are taken almost straight on, through a longer lens, with the window moved so
   its reflection stays off the words. The card on screen can be tilted out of the glare; a
   picture cannot.
+- One button takes the window and the lamp off the card, on screen and in every picture and
+  film of it. What is saved always matches what is shown.
 - Behind a saved card, and through its film, lies the person's own painting at night
   (`behind-card.ts`), out of focus while the camera is close.
 - The film (`keepsake-clip.ts`) is one move: near the jellyfish, then up and away while the

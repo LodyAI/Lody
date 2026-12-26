@@ -7,21 +7,22 @@
 export const KEEPSAKE_FRAGMENT = `#version 300 es
 precision highp float;in vec2 vv;out vec4 o;
 uniform sampler2D Painting,Days,Jelly,Boats,Words,Breath,Water;
-uniform mat3 R;uniform vec2 view,centre,nudge,lens,aside;uniform float T,eyeAt,focus,gleam;
+uniform mat3 R;uniform vec2 view,centre,nudge,lens,aside;uniform float T,eyeAt,focus,gleam,glare;
 const vec2 H=vec2(.5,.71);const float ROUND=.052;
 float h(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
 float n(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y);}
 float plate(vec2 p,vec2 b,float r){vec2 q=abs(p)-b+r;return length(max(q,0.))+min(max(q.x,q.y),0.)-r;}
 
 /* What stands around the card: a window with six panes, a lamp, and a dim room.
-   "aside" moves all of it, as a photographer turns a glossy thing away from the window. */
+   "aside" moves all of it, as a photographer turns a glossy thing away from the window.
+   "glare" puts out the window and the lamp, and leaves the room. */
 vec3 room(vec3 d){vec2 q=d.xy/max(d.z,.25)+aside;
  vec2 w=(q-vec2(-.36,-.34))/vec2(.21,.29);w.x+=w.y*.10;
  float glass=smoothstep(1.05,.95,abs(w.x))*smoothstep(1.04,.96,abs(w.y));
  glass*=smoothstep(.035,.075,abs(w.x))*smoothstep(.03,.06,abs(w.y-.34))*smoothstep(.03,.06,abs(w.y+.34));
  float around=exp(-dot(w,w)*.55);
  vec2 l=(q-vec2(.56,.10))/vec2(.055,.50);float lamp=smoothstep(1.,.55,length(vec2(l.x,max(0.,abs(l.y)-.85)*7.)))*smoothstep(1.02,.8,abs(l.y));
- return vec3(1.,.97,.90)*glass*(5.4-1.1*w.y)*gleam+vec3(.80,.90,1.)*around*.55+vec3(1.,.83,.62)*lamp*2.6+vec3(.36,.43,.52)*(.5-.35*q.y);}
+ return (vec3(1.,.97,.90)*glass*(5.4-1.1*w.y)*gleam+vec3(.80,.90,1.)*around*.55+vec3(1.,.83,.62)*lamp*2.6)*glare+vec3(.36,.43,.52)*(.5-.35*q.y);}
 
 float fresnel(vec3 d,vec3 m){return .042+.958*pow(1.-clamp(dot(-d,m),0.,1.),5.);}
 /* No sheet is perfectly flat, so each one bends the same window a little differently. */

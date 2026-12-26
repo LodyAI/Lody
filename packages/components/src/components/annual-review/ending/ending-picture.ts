@@ -1,6 +1,6 @@
 import type { SinceYouCameStory } from '@/lib/annual-review';
 import { paperDark } from '../art';
-import type { KeepsakeInHand } from '../keepsake/keepsake-card';
+import type { KeepsakeInPicture } from '../keepsake/keepsake-card';
 import { layBehind, paintBehind } from '../keepsake/behind-card';
 import { photograph } from '../keepsake/keepsake';
 import { pressFlat } from '../keepsake/keepsake-layers';
@@ -51,7 +51,7 @@ function sheet(width: number, height: number): [HTMLCanvasElement, Draw] {
 /** The card alone, in front of their painting. The last frame of its film is the same picture. */
 export async function drawCardPicture(
   story: SinceYouCameStory,
-  card: KeepsakeInHand
+  card: KeepsakeInPicture
 ): Promise<Blob> {
   const [canvas, g] = sheet(1600, 2000);
   layBehind(g, await paintBehind(story, canvas.width, canvas.height));
@@ -66,9 +66,15 @@ async function layPaper(g: Draw): Promise<void> {
 }
 
 /** The photograph is 4:5 and leaves room around the card for its shadow. */
-function drawCard(g: Draw, { layers, fog }: KeepsakeInHand, x: number, y: number, height: number) {
+function drawCard(
+  g: Draw,
+  { layers, fog, glare }: KeepsakeInPicture,
+  x: number,
+  y: number,
+  height: number
+) {
   const scale = height / 2000;
-  if (fog) g.drawImage(photograph(layers, fog), x, y, 1600 * scale, height);
+  if (fog) g.drawImage(photograph(layers, fog, glare), x, y, 1600 * scale, height);
   else {
     const flat = pressFlat(layers);
     g.drawImage(flat, x + 230 * scale, y + 191 * scale, 1140 * scale, 1618.8 * scale);
@@ -83,7 +89,7 @@ const PORTRAIT = { width: 1440, unit: 1440 / 390 } as const;
 export async function drawEnding(
   story: SinceYouCameStory,
   copy: EndingCopy,
-  card: KeepsakeInHand,
+  card: KeepsakeInPicture,
   portrait: boolean
 ): Promise<Blob> {
   await lettersReady();

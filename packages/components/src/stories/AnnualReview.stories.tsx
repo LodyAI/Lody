@@ -15,7 +15,6 @@ import { BlankPaper, EmptyPaper, SinceYouCame } from '@/components/annual-review
 import { EndingSection } from '@/components/annual-review/ending/ending-section';
 import { AnnualReviewSheet } from '@/components/annual-review/annual-review-dialog';
 import { buildDayFrames } from '@/components/annual-review/film/day-frames';
-import { SidebarJellyfish } from '@/components/annual-review/sidebar-jellyfish';
 import { atNight } from '@/components/annual-review/dusk';
 import { paper } from '@/components/annual-review/paper.stylex';
 import { buildStoryCopy } from '@/components/annual-review/story-copy';
@@ -33,7 +32,7 @@ import {
 const styles = stylex.create({
   window: { width: '100vw', height: '100vh' },
   sheet: { width: '100%', height: '100%', minHeight: 0 },
-  behind: { display: 'flex', alignItems: 'flex-end', padding: '12px' },
+  behind: { display: 'flex', alignItems: 'flex-end', justifyContent: 'flex-end', padding: '32px' },
   paper: {
     containerType: 'size',
     overflowY: 'auto',
@@ -99,20 +98,15 @@ const meta: Meta<typeof Page> = {
 export default meta;
 type Story = StoryObj<typeof Page>;
 
-/** Press the jellyfish: the story comes out of it, and closing sends it back there. */
+/** Press the button: the story comes out of it, and closing sends it back there. */
 function OverTheWorkspacePage() {
   const [open, setOpen] = useAtom(annualReviewOpenAtom);
   const origin = useAtomValue(annualReviewOriginAtom);
   const openReview = useSetAtom(openAnnualReviewAtom);
   return (
     <div {...stylex.props(styles.window, styles.behind)}>
-      <Button
-        variant="ghost"
-        icon
-        aria-label="Since you came"
-        onClick={(event) => openReview(event.currentTarget)}
-      >
-        <SidebarJellyfish />
+      <Button variant="primary" size="small" onClick={(event) => openReview(event.currentTarget)}>
+        Take a look
       </Button>
       <AnnualReviewSheet open={open} origin={origin} onClose={() => setOpen(false)}>
         <Page build={yearStory} quotes={YEAR_QUOTES} fill />

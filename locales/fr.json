@@ -10710,6 +10710,8 @@
   "annualReview.painting.savePhone": "Enregistrer en fond d’écran de téléphone",
   "annualReview.keepsake.save": "Enregistrer la carte",
   "annualReview.keepsake.film": "Enregistrer en petit film",
+  "annualReview.keepsake.glareOff": "Enlever les reflets",
+  "annualReview.keepsake.glareOn": "Remettre les reflets",
   "annualReview.ending.title": "Tous ces jours,|sur une seule page",
   "annualReview.ending.titleFirst": "Le premier jour,|sur sa page",
   "annualReview.ending.came": "vous étiez là",

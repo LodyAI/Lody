@@ -10710,6 +10710,8 @@
   "annualReview.painting.savePhone": "휴대폰 배경화면으로 저장",
   "annualReview.keepsake.save": "카드 저장",
   "annualReview.keepsake.film": "짧은 영상으로 저장",
+  "annualReview.keepsake.glareOff": "빛 반사 끄기",
+  "annualReview.keepsake.glareOn": "빛 반사 켜기",
   "annualReview.ending.title": "이 날들이|모두 여기에",
   "annualReview.ending.titleFirst": "첫날이|여기에",
   "annualReview.ending.came": "여기에 온 날",
