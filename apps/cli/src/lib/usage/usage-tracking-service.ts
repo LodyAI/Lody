@@ -239,6 +239,7 @@ export class UsageTrackingService {
     switch (cliType) {
       case 'claude':
         return update;
+      case 'antigravity':
       case 'codex':
       case 'kimi':
         if (!update.modelUsage) return update;

@@ -119,4 +119,25 @@ export const PRICE_DATA: { [key: string]: Price } = {
     cacheReadInputTokenCost: 0.19e-6,
     outputCostPerToken: 8e-6,
   },
+  // https://ai.google.dev/gemini-api/docs/pricing (Standard)
+  'gemini-4-carbon': {
+    inputCostPerToken: 4e-6,
+    cacheReadInputTokenCost: 2e-7,
+    outputCostPerToken: 2e-5,
+  },
+  'gemini-4-neon': {
+    inputCostPerToken: 3e-6,
+    cacheReadInputTokenCost: 1.5e-7,
+    outputCostPerToken: 1.5e-5,
+  },
+  'gemini-4-hydrogen': {
+    inputCostPerToken: 1.5e-6,
+    cacheReadInputTokenCost: 7.5e-8,
+    outputCostPerToken: 7.5e-6,
+  },
+  'gemini-helium': {
+    inputCostPerToken: 1.5e-6,
+    cacheReadInputTokenCost: 7.5e-8,
+    outputCostPerToken: 7.5e-6,
+  },
 };

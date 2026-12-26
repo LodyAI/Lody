@@ -181,7 +181,12 @@ describe('usage delivery', () => {
           contextWindow: 1048576,
         },
         modelUsage: {
-          'gemini-4-hydrogen': { inputTokens: 100, outputTokens: 5, cacheReadInputTokens: 0 },
+          'gemini-4-hydrogen': {
+            inputTokens: 100,
+            outputTokens: 5,
+            cacheReadInputTokens: 0,
+            costUSD: expect.closeTo(0.0001875, 10),
+          },
         },
       }),
     ]);
@@ -330,6 +335,33 @@ describe('usage delivery', () => {
     expect(persisted[0]?.modelUsage?.['gpt-6.3-astra'].costUSD).toBeCloseTo(48.8, 10);
     expect(persisted[0]?.modelUsage?.['gpt-6.3-astra/high'].costUSD).toBeCloseTo(48.8, 10);
     expect(persisted[0]?.modelUsage?.['gpt-6.3-astra/max'].costUSD).toBeUndefined();
+  });
+
+  it('prices Antigravity Gemini 4 usage including effort suffixes and leaves cache-write unpriced', async () => {
+    const usage = {
+      inputTokens: 1_000_000,
+      outputTokens: 400_000,
+      cacheReadInputTokens: 2_000_000,
+      reasoningOutputTokens: 600_000,
+    };
+    const report = input(0, 'antigravity');
+    report.update.usage = { ...usage };
+    report.update.modelUsage = {
+      'gemini-4-carbon': { ...usage },
+      'gemini-4-neon': { ...usage },
+      'gemini-4-neon/high': { ...usage },
+      'gemini-4-hydrogen': { ...usage },
+      'gemini-helium': { ...usage },
+      'gemini-4-neon/xhigh': { ...usage, cacheCreationInputTokens: 10 },
+    };
+    service.recordSessionUsageUpdate(report);
+    await service.flushSessionUsage('s');
+    expect(persisted[0]?.modelUsage?.['gemini-4-carbon'].costUSD).toBeCloseTo(24.4, 10);
+    expect(persisted[0]?.modelUsage?.['gemini-4-neon'].costUSD).toBeCloseTo(18.3, 10);
+    expect(persisted[0]?.modelUsage?.['gemini-4-neon/high'].costUSD).toBeCloseTo(18.3, 10);
+    expect(persisted[0]?.modelUsage?.['gemini-4-hydrogen'].costUSD).toBeCloseTo(9.15, 10);
+    expect(persisted[0]?.modelUsage?.['gemini-helium'].costUSD).toBeCloseTo(9.15, 10);
+    expect(persisted[0]?.modelUsage?.['gemini-4-neon/xhigh'].costUSD).toBeUndefined();
   });
 
   it('forwards native Codex resets after acknowledgement without inventing history or cost', async () => {
