@@ -56,7 +56,7 @@ const anchor: MinimalVisualAnnotationAnchor = {
 };
 
 describe('createDirectWorkspaceWriter', () => {
-  it.each(['enqueue', 'remove'])('withdraws before Stop with a pending native %s', async (held) => {
+  async function openNativeQueue() {
     const dataDir = await mkdtemp(join(tmpdir(), 'lody-queue-'));
     onTestFinished(() => rm(dataDir, { recursive: true, force: true }));
     const sessionId = 'withdraw' as SessionId;
@@ -93,9 +93,20 @@ describe('createDirectWorkspaceWriter', () => {
       return { port: createNativeRemoteHistoryPort(connection.client, 'workspace', roomId), close };
     };
     const { port, close } = await open();
-    const entered = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    let hold = false;
+    let nextPatch: { afterCommit: boolean; wait: () => Promise<void> } | undefined;
+    const holdNextPatch = (phase: 'before' | 'after' = 'before') => {
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      onTestFinished(() => release.resolve());
+      nextPatch = {
+        afterCommit: phase === 'after',
+        wait: () => {
+          entered.resolve();
+          return release.promise;
+        },
+      };
+      return { entered: entered.promise, release: release.resolve, reject: release.reject };
+    };
     let store = await createNativeRemoteSessionStore({
       sessionId,
       roomId,
@@ -103,13 +114,10 @@ describe('createDirectWorkspaceWriter', () => {
       controlPort: {
         ...port,
         async applyPatch(ops, precondition) {
-          if (!hold) return port.applyPatch(ops, precondition);
-          hold = false;
-          // The engine may have accepted the enqueue before its new $cid reaches the row.
-          const accepted =
-            held === 'enqueue' ? await port.applyPatch(ops, precondition) : undefined;
-          entered.resolve();
-          await release.promise;
+          const wait = nextPatch;
+          nextPatch = undefined;
+          const accepted = wait?.afterCommit ? await port.applyPatch(ops, precondition) : undefined;
+          await wait?.wait();
           return accepted ?? port.applyPatch(ops, precondition);
         },
       },
@@ -131,6 +139,90 @@ describe('createDirectWorkspaceWriter', () => {
       },
       releasePreviewVisualCommentStoreRef: () => {},
     });
+    const enqueue = (userTurnId: string) =>
+      writer.enqueueSessionMessage(sessionId, {
+        task: userTurnId,
+        userTurnId,
+        userId: 'user',
+        timestamp: '2026-10-27T00:00:00.000Z',
+      });
+    const reopen = async () => {
+      store.dispose();
+      await close();
+      const reopened = await open();
+      store = await createNativeRemoteSessionStore({
+        sessionId,
+        roomId,
+        workspaceId: 'workspace',
+        controlPort: reopened.port,
+      });
+      return { store, port: reopened.port };
+    };
+    return { store, port, writer, sessionId, repo, enqueue, holdNextPatch, reopen };
+  }
+
+  it.each(['pending', 'confirmed'])(
+    'keeps the %s head visible until the engine has only its sibling',
+    async (identity) => {
+      const { store, port, writer, sessionId, enqueue, holdNextPatch } = await openNativeQueue();
+      const pending = identity === 'pending' ? holdNextPatch('after') : undefined;
+      const drop = enqueue('drop');
+      if (pending) await pending.entered;
+      else await drop;
+      const keepVisible = Promise.withResolvers<void>();
+      const stopWatching = store.subscribe(({ mq }) => {
+        if (mq?.some((row) => row.userTurnId === 'keep')) keepVisible.resolve();
+      });
+      const keep = enqueue('keep');
+      await keepVisible.promise;
+      stopWatching();
+      const cid = store.getState().mq![0]!.$cid;
+      if (pending) expect(cid).toBe('pending:drop');
+      else await keep;
+      const blocked = pending ?? holdNextPatch();
+      let atDisappearance: Promise<unknown> | undefined;
+      const unsubscribe = store.subscribe(({ mq }) => {
+        if (!mq?.some((row) => row.userTurnId === 'drop')) {
+          atDisappearance ??= port.readPath(['mq']);
+        }
+      });
+      onTestFinished(unsubscribe);
+      const removal = writer.removeSessionMessage(sessionId, cid);
+      await blocked.entered;
+      const visible = store.getState().mq?.map((row) => row.userTurnId);
+      blocked.release();
+      await Promise.all([drop, keep, removal]);
+      expect(await atDisappearance).toMatchObject([{ userTurnId: 'keep' }]);
+      expect(visible).toEqual(['drop', 'keep']);
+      expect(store.getState().mq?.map((row) => row.userTurnId)).toEqual(['keep']);
+      expect(store.getState().mq![0]!.paused).not.toBe(true);
+    }
+  );
+
+  it('never hides either row on a rejected removal and accepts a retry', async () => {
+    const { store, port, writer, sessionId, enqueue, holdNextPatch } = await openNativeQueue();
+    await enqueue('drop');
+    await enqueue('keep');
+    const cid = store.getState().mq![0]!.$cid;
+    const blocked = holdNextPatch();
+    const visible: string[][] = [];
+    const unsubscribe = store.subscribe(({ mq }) => {
+      visible.push((mq ?? []).map((row) => row.task));
+    });
+    const removal = writer.removeSessionMessage(sessionId, cid);
+    await blocked.entered;
+    blocked.reject(new Error('rejected'));
+    await expect(removal).rejects.toThrow('remote_write_rejected');
+    unsubscribe();
+    for (const rows of visible) expect(rows).toEqual(['drop', 'keep']);
+    expect(store.getState().mq?.map((row) => row.task)).toEqual(['drop', 'keep']);
+    await writer.removeSessionMessage(sessionId, cid);
+    expect(await port.readPath(['mq'])).toMatchObject([{ userTurnId: 'keep' }]);
+  });
+
+  it.each(['enqueue', 'remove'])('withdraws before Stop with a pending native %s', async (held) => {
+    const { store, port, writer, sessionId, repo, enqueue, holdNextPatch, reopen } =
+      await openNativeQueue();
     const stopEntered = Promise.withResolvers<void>();
     const sendResources = createSessionSendResources({
       acquire: async () => {
@@ -140,29 +232,16 @@ describe('createDirectWorkspaceWriter', () => {
       releaseRef: () => {},
     });
     onTestFinished(() => sendResources.dispose());
-    onTestFinished(() => release.resolve());
-    const enqueue = (userTurnId: string) =>
-      writer.enqueueSessionMessage(sessionId, {
-        task: userTurnId,
-        userTurnId,
-        userId: 'user',
-        timestamp: '2026-10-27T00:00:00.000Z',
-      });
     await enqueue('keep');
-    hold = held === 'enqueue';
+    const pending = held === 'enqueue' ? holdNextPatch('after') : undefined;
     const queued = enqueue('withdrawn');
-    if (held === 'enqueue') await entered.promise;
+    if (pending) await pending.entered;
     else await queued;
     const row = store.getState().mq!.find((item) => item.userTurnId === 'withdrawn')!;
-    hold = held === 'remove';
-    const hidden = Promise.withResolvers<void>();
-    const unsubscribe = store.subscribe((state) => {
-      if (!state.mq?.some((item) => item.userTurnId === 'withdrawn')) hidden.resolve();
-    });
+    if (pending) expect(row.$cid).toBe('pending:withdrawn');
+    const blocked = pending ?? holdNextPatch();
     const removed = writer.removeSessionMessage(sessionId, row.$cid);
-    await hidden.promise;
-    unsubscribe();
-    await entered.promise;
+    await blocked.entered;
     let atCancel: Promise<unknown> | undefined;
     const stopped = cancelSessionTurn(
       {
@@ -182,21 +261,13 @@ describe('createDirectWorkspaceWriter', () => {
       { mode: 'stop' }
     );
     await stopEntered.promise;
-    release.resolve();
+    blocked.release();
     await Promise.all([queued, removed, stopped]);
     await store.waitUntilSynced();
     expect(await atCancel).toMatchObject([{ userTurnId: 'keep', paused: true }]);
     expect(await port.readPath(['mq'])).toMatchObject([{ userTurnId: 'keep', paused: true }]);
-    store.dispose();
-    await close();
-    const reopened = await open();
-    store = await createNativeRemoteSessionStore({
-      sessionId,
-      roomId,
-      workspaceId: 'workspace',
-      controlPort: reopened.port,
-    });
-    expect(store.getState().mq).toMatchObject([{ userTurnId: 'keep', paused: true }]);
+    const reopened = await reopen();
+    expect(reopened.store.getState().mq).toMatchObject([{ userTurnId: 'keep', paused: true }]);
     await enqueue('after');
     const rows = await reopened.port.readPath(['mq']);
     expect(rows).toMatchObject([{ userTurnId: 'keep', paused: true }, { userTurnId: 'after' }]);

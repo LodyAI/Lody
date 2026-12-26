@@ -207,13 +207,16 @@ function diffIdentityList(
   return ops;
 }
 
-/** Live JSON of the small control roots; writes apply optimistically, then commit. */
+/** Live JSON of the small control roots; writes are optimistic by default. */
 export interface RemoteControlState<S> {
   readonly ready: Promise<void>;
   getState(): S;
   subscribe(listener: (state: S) => void): () => void;
-  /** Resolves with the frontiers after the commit. */
-  update(updater: (draft: S) => void): Promise<{ frontiers: unknown }>;
+  /** Resolves with the committed frontiers. Set optimistic to false to show only engine-confirmed changes. */
+  update(
+    updater: (draft: S) => void,
+    options?: { optimistic?: boolean }
+  ): Promise<{ frontiers: unknown }>;
   /** Resolves when every pending write has settled. */
   settled(): Promise<void>;
   close(): void;
@@ -227,7 +230,7 @@ export function createRemoteControlState<S extends Record<string, unknown>>(
   /** The engine's state as last read, and the head each root was read at. */
   let confirmed = initial;
   const readAt = new Map<string, number>();
-  /** Writes not yet settled, replayed over `confirmed` for the optimistic state. */
+  /** Optimistic writes not yet settled, replayed over `confirmed` for the optimistic state. */
   const pending: ((draft: S) => void)[] = [];
   let state = initial;
   const listeners = new Set<(state: S) => void>();
@@ -267,13 +270,15 @@ export function createRemoteControlState<S extends Record<string, unknown>>(
       return () => listeners.delete(listener);
     },
     /**
-     * Applies optimistically now; commits in order, each write diffed from the
-     * state the previous one's reload confirmed and based at the head it was read at.
+     * Even writes omitted from the optimistic view commit in order. Diff each
+     * against the previous reload and use the head that reload observed.
      */
-    update(updater) {
+    update(updater, { optimistic = true } = {}) {
       const write = updater as (draft: S) => void;
-      pending.push(write);
-      project();
+      if (optimistic) {
+        pending.push(write);
+        project();
+      }
       return serial(async () => {
         try {
           const before = confirmed;
@@ -297,8 +302,10 @@ export function createRemoteControlState<S extends Record<string, unknown>>(
           }
           return { frontiers };
         } finally {
-          pending.splice(pending.indexOf(write), 1);
-          project();
+          if (optimistic) {
+            pending.splice(pending.indexOf(write), 1);
+            project();
+          }
         }
       });
     },

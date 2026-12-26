@@ -161,7 +161,10 @@ export type SessionDocStore = {
    * after it. Present on remote documents, whose `setState` only schedules the
    * commit; use `commitSessionState`, which also covers a local replica.
    */
-  commitState?: (updater: SessionDocUpdater) => Promise<{ frontiers: unknown }>;
+  commitState?: (
+    updater: SessionDocUpdater,
+    options?: { optimistic?: boolean }
+  ) => Promise<{ frontiers: unknown }>;
   subscribe: (listener: (state: SessionDocState) => void) => () => void;
   /** Windowed read access to the session's turns; see `lib/conversation-view`. */
   readonly history: ConversationView;

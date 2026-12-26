@@ -359,14 +359,17 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
 
     async removeSessionMessage(sessionId, itemId) {
       const frontiers = await withSessionStore(sessionId, (store) => {
-        const commit = commitSessionState(store, (draft: SessionDocDraft) => {
+        const remove = (draft: SessionDocDraft) => {
           const mq = (draft.mq ?? []) as MessageQueueItem[];
           draft.mq = mq.filter(
             (item) =>
               item.$cid !== itemId &&
               !(store.commitState && item.userTurnId && pendingQueueId(item.userTurnId) === itemId)
           );
-        });
+        };
+        // Natural completion can promote the head without a Stop RPC. Keep it
+        // visible until the engine has actually applied the removal.
+        const commit = commitSessionState(store, remove, { optimistic: false });
         return commit.then(({ frontiers }) => frontiers as ReturnType<LoroDoc['frontiers']>);
       });
       await bumpMessageQueueWatermark(sessionId, frontiers);

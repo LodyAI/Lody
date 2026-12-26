@@ -329,6 +329,7 @@ export type MessageQueueRowProps = {
   /** Another row of this queue is being edited; only one edit runs at a time. */
   editBlocked?: boolean;
   pendingEdit?: QueuedRowPendingEdit;
+  removing?: boolean;
   onStartEdit: (item: MessageQueueItem) => void;
   /** The held row's "Editing" label returns to the composer. */
   onFocusEdit?: (item: MessageQueueItem) => void;
@@ -349,7 +350,7 @@ export type MessageQueueRowProps = {
 export function MessageQueueRow(props: MessageQueueRowProps) {
   const { item, canReorder, isEditing, pendingEdit } = props;
   const touchRow = Boolean(props.touch);
-  const held = isEditing || pendingEdit !== undefined;
+  const held = isEditing || pendingEdit !== undefined || Boolean(props.removing);
   const sortable = useSortable({ id: item.$cid, disabled: !canReorder || held || touchRow });
   const constrainedTransform = sortable.transform
     ? { ...sortable.transform, x: 0, scaleX: 1, scaleY: 1 }
@@ -392,7 +393,9 @@ export function MessageQueueRow(props: MessageQueueRowProps) {
     <div
       ref={setRowRef}
       data-message-queue-row=""
-      data-queue-row-state={isEditing ? 'editing' : pendingEdit ? 'saving' : 'idle'}
+      data-queue-row-state={
+        props.removing ? 'removing' : isEditing ? 'editing' : pendingEdit ? 'saving' : 'idle'
+      }
       {...rowProps}
       style={style}
       className={cn(
@@ -750,8 +753,18 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
   const useMenu = useTouchMenu || Boolean(props.compact);
   const fine = !useTouchMenu && !props.roomy;
 
-  // A held row keeps its place: it offers its details and its edit status only.
-  if (held && useMenu) {
+  const removeAction = (
+    <IconAction
+      roomy={props.roomy}
+      icon={X}
+      label={t('sessions.messageQueue.remove', 'Remove from queue')}
+      destructive
+      busy={props.removing}
+      onClick={() => void onRemove(item.$cid)}
+    />
+  );
+
+  if (props.removing || (held && useMenu)) {
     return (
       <div
         {...stylex.props(
@@ -760,7 +773,7 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
           props.touch && queueSurface.touchActions
         )}
       >
-        <CompactHeldStatus props={props} />
+        {props.removing ? removeAction : <CompactHeldStatus props={props} />}
       </div>
     );
   }
@@ -901,15 +914,7 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
         disabled={editBlocked}
         onClick={() => onStartEdit(item)}
       />
-      <IconAction
-        roomy={props.roomy}
-        icon={X}
-        label={t('sessions.messageQueue.remove', 'Remove from queue')}
-        destructive
-        onClick={() => {
-          void onRemove(item.$cid);
-        }}
-      />
+      {removeAction}
     </div>
   );
 }
@@ -988,6 +993,7 @@ export function IconAction({
   roomy,
   label,
   destructive,
+  busy,
   disabled,
   onClick,
 }: {
@@ -995,6 +1001,7 @@ export function IconAction({
   roomy?: boolean | 'airy';
   label: string;
   destructive?: boolean;
+  busy?: boolean;
   disabled?: boolean;
   onClick: () => void;
 }) {
@@ -1006,7 +1013,8 @@ export function IconAction({
           <button
             type="button"
             aria-label={label}
-            disabled={disabled}
+            aria-busy={busy}
+            disabled={busy || disabled}
             {...stylex.props(
               queueSurface.action,
               queueRowStyles.iconButton,
@@ -1017,7 +1025,7 @@ export function IconAction({
             )}
             onClick={onClick}
           >
-            <Icon size={roomy ? 16 : 14} strokeWidth={1.5} />
+            {busy ? <SessionSendProgressRing /> : <Icon size={roomy ? 16 : 14} strokeWidth={1.5} />}
           </button>
         }
       />

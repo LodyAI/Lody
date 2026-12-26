@@ -19,6 +19,10 @@ While working, native steering serves every row. Without it, unpaused rows keep
 only the first-row interrupt fallback; a paused row can explicitly submit its new
 input and interrupt the current turn without releasing its paused siblings.
 
+A native removal keeps the row visible and busy until the local engine removes it.
+Natural completion may take the head without Stop. Track the pending action by
+user turn across container ID assignment and leave siblings usable.
+
 The queue intentionally stays OUT of the composer info bar's items
 ([.agents/docs/sessions-info-bar.md](../../../../../../.agents/docs/sessions-info-bar.md)).
 It renders through the bar's `queue` slot as an inset sheet (composer fill, rounded
