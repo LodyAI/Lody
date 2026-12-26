@@ -176,6 +176,8 @@ struct SharedPairingCloud {
     pairing_claims: SyncMutex<BTreeMap<String, AccountPairingClaimReply>>,
     members: SyncMutex<member_tests::MemberRelay>,
     fail_next_commit_staged_epoch: std::sync::atomic::AtomicBool,
+    fail_next_fetch_ledger: SyncMutex<Option<BackendError>>,
+    fail_next_fetch_envelopes: SyncMutex<Option<BackendError>>,
     fail_history: std::sync::atomic::AtomicBool,
     claim_gate: SyncMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
@@ -210,6 +212,9 @@ impl E2eeBackend for SharedPairingCloud {
         after_seq: u64,
         limit: u32,
     ) -> Result<loro_e2ee::LedgerPage, BackendError> {
+        if let Some(err) = self.fail_next_fetch_ledger.lock().take() {
+            return Err(err);
+        }
         self.sim.fetch_ledger_events(group, after_seq, limit).await
     }
     async fn append_ledger_event(
@@ -241,6 +246,9 @@ impl E2eeBackend for SharedPairingCloud {
         recipient: &[u8; 32],
         cursor: Option<&str>,
     ) -> Result<loro_e2ee::EnvelopePage, BackendError> {
+        if let Some(err) = self.fail_next_fetch_envelopes.lock().take() {
+            return Err(err);
+        }
         self.sim.fetch_envelopes(group, recipient, cursor).await
     }
     async fn ack_envelopes(
