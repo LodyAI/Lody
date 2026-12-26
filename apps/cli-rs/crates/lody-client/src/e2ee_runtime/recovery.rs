@@ -77,7 +77,7 @@ fn rp_id_from_locator(locator: &str) -> PortResult<String> {
 
 fn custody_scope(engine: &LoroE2eeRuntimeEngine, group_id: GroupId) -> CustodyScope {
     let server_id = engine
-        .control_backend
+        .control_backend()
         .profile()
         .server_id
         .as_str()
@@ -159,7 +159,8 @@ pub(super) fn resolve_locator(
             .filter(|v| !v.is_empty())
             .map(ToOwned::to_owned)
     };
-    let profile = engine.control_backend.profile();
+    let backend = engine.control_backend();
+    let profile = backend.profile();
     let locator = pick(explicit)
         .or_else(|| pick(fallback))
         .unwrap_or_else(|| profile.recovery_service_locator());
@@ -323,7 +324,12 @@ async fn open_vault_with_cred_from_cloud(
 }
 
 fn default_rp_id(engine: &LoroE2eeRuntimeEngine) -> PortResult<String> {
-    rp_id_from_locator(&engine.control_backend.profile().recovery_service_locator())
+    rp_id_from_locator(
+        &engine
+            .control_backend()
+            .profile()
+            .recovery_service_locator(),
+    )
 }
 
 fn ok_res(f: impl FnOnce(&mut E2eeRecoveryResult)) -> PortResult<Value> {

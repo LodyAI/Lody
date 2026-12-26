@@ -2367,3 +2367,278 @@ async fn a_local_workspace_opens_unverified_and_never_gets_a_remote() {
     srv.abort();
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[tokio::test]
+async fn profile_switch_swaps_control_backend_auth_provider_and_e2ee_engine_and_preserves_old_on_error()
+ {
+    use loro_repo_client::AuthTokenProvider as _;
+    use std::sync::atomic::AtomicBool;
+
+    struct ProfiledBackend {
+        profile: ServerProfile,
+        user_id: String,
+        streams_token: String,
+    }
+
+    #[async_trait]
+    impl AuthAndAccessPort for ProfiledBackend {
+        async fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+
+        async fn register_machine(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _machine_id: &lody_ports::MachineId,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(Some(UserId(self.user_id.clone())))
+        }
+    }
+
+    #[async_trait]
+    impl StreamsTokenPort for ProfiledBackend {
+        async fn mint_streams_sync_token(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<StreamsSyncToken> {
+            Ok(StreamsSyncToken {
+                token: self.streams_token.clone(),
+                sync_url: "https://selfhost.example".to_string(),
+                expires_at_epoch_ms: 1_760_000_060_000,
+            })
+        }
+    }
+
+    impl LodyControlBackend for ProfiledBackend {
+        fn profile(&self) -> &ServerProfile {
+            &self.profile
+        }
+        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+            self
+        }
+        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+            self
+        }
+    }
+
+    struct ServerScopedBridge {
+        expected: Mutex<ServerId>,
+    }
+
+    #[async_trait]
+    impl ClientHostBridge for ServerScopedBridge {
+        async fn current_auth_token(&self, server_id: &ServerId) -> PortResult<Option<String>> {
+            Ok(
+                (server_id == &*self.expected.lock())
+                    .then(|| format!("tok-{}", server_id.as_str())),
+            )
+        }
+    }
+
+    struct SwitchFactory {
+        fail_next: AtomicBool,
+        applied_server_ids: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ProfileBackendFactory for SwitchFactory {
+        fn build_for_profile(&self, profile: &ServerProfile) -> PortResult<SwappedProfileBackends> {
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "simulated switch failure",
+                ));
+            }
+            let backend: Arc<dyn LodyControlBackend> = Arc::new(ProfiledBackend {
+                profile: profile.clone(),
+                user_id: format!("user-{}", profile.server_id.as_str()),
+                streams_token: format!("streams-{}", profile.server_id.as_str()),
+            });
+            let sid = profile.server_id.as_str().to_string();
+            let applied = Arc::clone(&self.applied_server_ids);
+            Ok(SwappedProfileBackends {
+                control_backend: backend,
+                cloud_rpc: None,
+                blind_backend_factory: None,
+                on_applied: Some(Box::new(move || {
+                    applied.lock().push(sid);
+                })),
+            })
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!("lody-rt-switch-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&tmp));
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let cloud_profile = test_profile();
+    let selfhost_profile = ServerProfile::from_discovery_json(
+        "https://127.0.0.1:9831",
+        r#"{
+            "schemaVersion": 1,
+            "instanceId": "selfhost-switch",
+            "controlApiUrl": "https://127.0.0.1:9831",
+            "authIssuerUrl": "https://127.0.0.1:9830",
+            "siteOrigin": "https://127.0.0.1:9832"
+        }"#,
+        BackendNetworkPolicy::default(),
+    )
+    .expect("selfhost profile");
+    let failing_profile = ServerProfile::from_discovery_json(
+        "https://127.0.0.1:9999",
+        r#"{
+            "schemaVersion": 1,
+            "instanceId": "failing-switch",
+            "controlApiUrl": "https://127.0.0.1:9999",
+            "authIssuerUrl": "https://127.0.0.1:9998"
+        }"#,
+        BackendNetworkPolicy::default(),
+    )
+    .expect("failing profile");
+
+    let (client_io, _server_io) = duplex(1024);
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let initial_backend: Arc<dyn LodyControlBackend> = Arc::new(ProfiledBackend {
+        profile: cloud_profile.clone(),
+        user_id: "user-lody-cloud".to_string(),
+        streams_token: "streams-lody-cloud".to_string(),
+    });
+    let bridge = Arc::new(ServerScopedBridge {
+        expected: Mutex::new(cloud_profile.server_id.clone()),
+    });
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let store: Arc<dyn loro_e2ee::E2eeStore> = Arc::new(loro_e2ee::MemE2eeStore::new());
+    let e2ee = Arc::new(crate::e2ee_runtime::LoroE2eeRuntimeEngine::new(
+        Arc::clone(&repo_client),
+        Arc::clone(&initial_backend),
+        Arc::clone(&bridge) as Arc<dyn ClientHostBridge>,
+        store,
+        Arc::clone(&clock),
+    ));
+    let applied_ids = Arc::new(Mutex::new(Vec::new()));
+    let factory = Arc::new(SwitchFactory {
+        fail_next: AtomicBool::new(false),
+        applied_server_ids: Arc::clone(&applied_ids),
+    });
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        initial_backend,
+        Arc::clone(&bridge) as Arc<dyn ClientHostBridge>,
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        clock,
+    )
+    .with_profile_backend_factory(Arc::clone(&factory) as Arc<dyn ProfileBackendFactory>);
+
+    // Switch to selfhost profile.
+    *bridge.expected.lock() = selfhost_profile.server_id.clone();
+    runtime
+        .start(ClientStartConfig {
+            server_profile: selfhost_profile.clone(),
+            base_data_dir: tmp.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start switched profile");
+
+    let status = runtime
+        .execute(ClientCommand::Auth {
+            action: "current_token_status".to_string(),
+            payload: json!({}),
+        })
+        .await
+        .expect("auth status");
+    let ClientReply::Json {
+        data: status_data, ..
+    } = status
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(status_data["serverId"], selfhost_profile.server_id.as_str());
+    assert_eq!(status_data["authenticated"], true);
+    assert_eq!(
+        status_data["userId"],
+        format!("user-{}", selfhost_profile.server_id.as_str())
+    );
+
+    let prof = runtime
+        .execute(ClientCommand::Auth {
+            action: "profile".to_string(),
+            payload: json!({}),
+        })
+        .await
+        .expect("auth profile");
+    let ClientReply::Json {
+        data: prof_data, ..
+    } = prof
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(prof_data["serverId"], selfhost_profile.server_id.as_str());
+    assert_eq!(prof_data["serverOrigin"], selfhost_profile.server_origin);
+
+    // Confirm LoroE2eeRuntimeEngine swapped its server_id and pin store binds to selfhost server_id.
+    e2ee.verify_and_pin_mode(
+        &WorkspaceId("ws-pin-selfhost".to_string()),
+        &WorkspaceSecurityMode::Plaintext,
+    )
+    .expect("pin plaintext on selfhost");
+    let pin_file = selfhost_profile
+        .scoped_data_dir(&tmp)
+        .join("workspace_mode_pins.json");
+    let pins_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&pin_file).expect("read pins")).expect("parse pins");
+    assert_eq!(pins_json["server_id"], selfhost_profile.server_id.as_str());
+
+    // Confirm auth_provider now mints from the swapped selfhost control backend.
+    let grant = runtime
+        .auth_provider
+        .fetch_token("ws-pin-selfhost", "origin", None)
+        .await
+        .expect("fetch token on swapped backend");
+    assert_eq!(
+        grant.token.as_str(),
+        format!("streams-{}", selfhost_profile.server_id.as_str())
+    );
+    assert_eq!(
+        applied_ids.lock().as_slice(),
+        [selfhost_profile.server_id.as_str()]
+    );
+
+    // Failed build_for_profile must leave the active selfhost backend untouched.
+    factory.fail_next.store(true, Ordering::SeqCst);
+    let err = runtime
+        .start(ClientStartConfig {
+            server_profile: failing_profile,
+            base_data_dir: tmp.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect_err("failing factory must reject switch");
+    assert_eq!(err.kind, PortErrorKind::InvalidInput);
+    assert_eq!(
+        runtime.control_backend().profile().server_id,
+        selfhost_profile.server_id
+    );
+    assert_eq!(
+        e2ee.control_backend().profile().server_id,
+        selfhost_profile.server_id
+    );
+    assert_eq!(
+        applied_ids.lock().as_slice(),
+        [selfhost_profile.server_id.as_str()]
+    );
+
+    drop(runtime.stop().await);
+    drop(std::fs::remove_dir_all(&tmp));
+}

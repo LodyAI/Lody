@@ -252,6 +252,7 @@ pub struct DaemonSubsystemConfig {
     pub server_profile: Option<ServerProfile>,
     pub host_bridge: Option<Arc<dyn ClientHostBridge>>,
     pub desktop_host_managed: bool,
+    pub(crate) explicit_profile_override: bool,
     pub mirror_workspaces: Vec<WorkspaceId>,
     pub backend: Option<Arc<dyn BackendPort>>,
     #[cfg(feature = "connected")]
@@ -289,6 +290,7 @@ impl DaemonSubsystemConfig {
             server_profile: None,
             host_bridge: None,
             desktop_host_managed: false,
+            explicit_profile_override: false,
             mirror_workspaces: Vec::new(),
             backend: None,
             #[cfg(feature = "connected")]
@@ -303,89 +305,6 @@ impl DaemonSubsystemConfig {
 #[cfg(feature = "connected")]
 fn ca_bundle_from_host_env(host_env: &HostEnv) -> Option<PathBuf> {
     host_env.custom_ca_bundle_path.clone()
-}
-
-/// Builds a [`ServerProfile`] strictly from Electron's trusted `HostEnv` overrides so
-/// DesktopHost-managed mode never trusts endpoints from a persisted `server-profile.json`.
-#[cfg(feature = "connected")]
-fn build_desktop_host_profile_from_env(host_env: &HostEnv) -> Option<ServerProfile> {
-    if host_env.platform != lody_env::InstallationPlatform::Cloud {
-        return None;
-    }
-    let trim_opt = |opt: &Option<String>| {
-        opt.as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.trim_end_matches('/').to_string())
-    };
-    let auth_url = trim_opt(&host_env.auth_url);
-    let auth_site_url = trim_opt(&host_env.auth_site_url);
-    let server_url = trim_opt(&host_env.server_url);
-    let streams_env_url = trim_opt(&host_env.loro_streams_base_url);
-    let desktop_selfhost_origin = trim_opt(&host_env.desktop_selfhost_origin);
-
-    let control_api_url = auth_url
-        .clone()
-        .or_else(|| server_url.clone())
-        .or_else(|| auth_site_url.clone())?;
-    let site_origin = auth_site_url
-        .clone()
-        .unwrap_or_else(|| control_api_url.clone());
-    let auth_issuer_url = site_origin.clone();
-    let streams_sync_url = streams_env_url
-        .or_else(|| server_url.clone())
-        .unwrap_or_else(|| control_api_url.clone());
-    let blob_service_url = server_url
-        .clone()
-        .unwrap_or_else(|| streams_sync_url.clone());
-
-    // Match Electron's `serverId(selfhostOrigin)` rule: explicit selfhost origin derives a
-    // selfhost ServerId, while standard cloud builds (no selfhost override) use `lody-cloud`.
-    let server_origin = desktop_selfhost_origin.unwrap_or_else(|| "https://lody.ai".to_string());
-
-    let discovery_json = serde_json::json!({
-        "schemaVersion": 1,
-        "instanceId": "desktop-host-env",
-        "controlApiUrl": control_api_url,
-        "authIssuerUrl": auth_issuer_url,
-        "siteOrigin": site_origin,
-        "authMethods": [
-            { "kind": "personal_access_token" },
-            { "kind": "browser_token_exchange" }
-        ],
-        "streamsSyncUrl": streams_sync_url,
-        "blobServiceUrl": blob_service_url,
-        "capabilities": {
-            "features": {
-                "capabilities": [
-                    "cloudSync",
-                    "cloudAccount",
-                    "multiWorkspace",
-                    "teamSharing",
-                    "scmIntegration",
-                    "notifications",
-                    "billing"
-                ]
-            },
-            "rpcSecretV2": false
-        }
-    });
-    let network = BackendNetworkPolicy {
-        custom_ca_bundle_path: ca_bundle_from_host_env(host_env),
-        https_proxy: host_env.https_proxy.clone(),
-        no_proxy: host_env.no_proxy.clone(),
-        connect_timeout_ms: Some(10_000),
-    };
-    match ServerProfile::from_discovery_json(&server_origin, &discovery_json.to_string(), network) {
-        Ok(profile) => Some(profile),
-        Err(err) => {
-            lody_telemetry::tracing::warn!(
-                error = %err.message,
-                "failed to synthesize DesktopHost ServerProfile from trusted env overrides"
-            );
-            None
-        }
-    }
 }
 
 #[cfg(feature = "connected")]
@@ -468,8 +387,11 @@ fn resolve_embedded_cloud_profile(config: &DaemonSubsystemConfig) -> Option<Serv
     let ca_from_env = host_env.and_then(ca_bundle_from_host_env);
 
     // In DesktopHost-managed mode, derive profile strictly from Electron's trusted HostEnv
-    // overrides and never trust endpoints from a persisted ServerProfile.
-    let raw_profile = if config.desktop_host_managed {
+    // overrides and never trust endpoints from a persisted ServerProfile, except when
+    // authenticated DesktopHost explicitly switched profiles via `profile/switch`.
+    let raw_profile = if config.explicit_profile_override {
+        config.server_profile.clone()
+    } else if config.desktop_host_managed {
         host_env.and_then(build_desktop_host_profile_from_env)
     } else {
         config.server_profile.clone()
@@ -596,13 +518,20 @@ pub(crate) async fn resolve_embedded_remote_sync(
         .unwrap_or_else(lody_core::ServerId::official_cloud);
 
     let endpoints = if let Some(ref profile) = profile_with_ca {
-        let site_url = profile
-            .discovery
-            .site_origin
-            .clone()
-            .unwrap_or_else(|| profile.discovery.auth_issuer_url.clone())
-            .trim_end_matches('/')
-            .to_string();
+        let site_url = {
+            let auth_issuer = profile.discovery.auth_issuer_url.trim();
+            if !auth_issuer.is_empty() {
+                auth_issuer.to_string()
+            } else {
+                profile
+                    .discovery
+                    .site_origin
+                    .clone()
+                    .unwrap_or_else(|| profile.discovery.control_api_url.clone())
+            }
+        }
+        .trim_end_matches('/')
+        .to_string();
         let convex_url = profile
             .discovery
             .control_api_url
@@ -782,6 +711,7 @@ struct EmbeddedDeferredRemoteSyncResolver {
     server_profile: Option<ServerProfile>,
     host_bridge: Option<Arc<dyn ClientHostBridge>>,
     desktop_host_managed: bool,
+    explicit_profile_override: bool,
     #[cfg(feature = "connected")]
     e2ee_controller: Option<Arc<E2eeMachineLifecycleController>>,
     #[cfg(feature = "connected")]
@@ -819,6 +749,7 @@ impl lody_entry::DeferredRemoteSyncResolver for EmbeddedDeferredRemoteSyncResolv
                 server_profile: self.server_profile.clone(),
                 host_bridge: self.host_bridge.clone(),
                 desktop_host_managed: self.desktop_host_managed,
+                explicit_profile_override: self.explicit_profile_override,
                 storage_lease_mode: StorageLeaseMode::OnlineHost,
                 use_storage_lease: false,
                 preacquired_storage_lease: None,
@@ -854,26 +785,59 @@ impl lody_entry::DeferredRemoteSyncResolver for EmbeddedDeferredRemoteSyncResolv
 /// `DaemonStoreMirrorSink`.
 pub struct LocalDaemonSubsystemFactory {
     config: DaemonSubsystemConfig,
+    switched_profile: Option<SharedSwitchedDaemonProfile>,
 }
 
 impl LocalDaemonSubsystemFactory {
     /// Creates a new factory from `config`.
     pub fn new(config: DaemonSubsystemConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            switched_profile: None,
+        }
+    }
+
+    fn with_switched_profile(mut self, switched_profile: SharedSwitchedDaemonProfile) -> Self {
+        self.switched_profile = Some(switched_profile);
+        self
     }
 }
 
 #[async_trait]
 impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
     async fn start_daemon(&self) -> PortResult<StartedDaemonSubsystem> {
+        let switched = self
+            .switched_profile
+            .as_ref()
+            .and_then(|cell| cell.read().clone());
+        let effective_profile_override =
+            switched.is_some() || self.config.explicit_profile_override;
+        let effective_server_profile = switched
+            .as_ref()
+            .map(|s| s.profile.clone())
+            .or_else(|| self.config.server_profile.clone());
+        let effective_has_isolated = switched
+            .as_ref()
+            .map_or(self.config.has_isolated_backend_profile, |s| {
+                s.has_isolated_backend_profile
+            });
+        let effective_backend = switched
+            .as_ref()
+            .map(|s| s.backend.clone())
+            .unwrap_or_else(|| self.config.backend.clone());
+        #[cfg(feature = "connected")]
+        let effective_convex_control = switched
+            .as_ref()
+            .map(|s| s.convex_control.clone())
+            .unwrap_or_else(|| self.config.convex_control.clone());
         let mut cfg = lody_entry::DaemonHostConfig::new(
             self.config.data_dir.clone(),
             Arc::clone(&self.config.clock),
             Arc::clone(&self.config.ids),
         );
         cfg.host_env = self.config.host_env.clone();
-        cfg.has_isolated_backend_profile = self.config.has_isolated_backend_profile;
-        cfg.backend = self.config.backend.clone();
+        cfg.has_isolated_backend_profile = effective_has_isolated;
+        cfg.backend = effective_backend.clone();
         cfg.storage_lease_mode = self.config.storage_lease_mode;
         cfg.use_storage_lease = self.config.use_storage_lease;
         cfg.preacquired_storage_lease = self.config.preacquired_storage_lease.clone();
@@ -883,7 +847,13 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
 
         #[cfg(feature = "connected")]
         let wired_e2ee = if self.config.e2ee_trust.is_none() {
-            if let Some(cloud_profile) = resolve_embedded_cloud_profile(&self.config)
+            let profile_lookup_cfg = make_profile_lookup_config(
+                &self.config,
+                effective_server_profile.clone(),
+                effective_has_isolated,
+                effective_profile_override,
+            );
+            if let Some(cloud_profile) = resolve_embedded_cloud_profile(&profile_lookup_cfg)
                 .filter(|p| p.supports(lody_ports::PlatformCapability::CloudSync))
             {
                 let data_dir_str = self.config.data_dir.to_string_lossy().into_owned();
@@ -1031,13 +1001,14 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                         Arc::new(EmbeddedDeferredRemoteSyncResolver {
                             data_dir: self.config.data_dir.clone(),
                             host_env: self.config.host_env.clone(),
-                            server_profile: self.config.server_profile.clone(),
+                            server_profile: effective_server_profile.clone(),
                             host_bridge: self.config.host_bridge.clone(),
                             desktop_host_managed: self.config.desktop_host_managed,
+                            explicit_profile_override: effective_profile_override,
                             #[cfg(feature = "connected")]
                             e2ee_controller: wired_e2ee.as_ref().map(|b| Arc::clone(&b.controller)),
                             #[cfg(feature = "connected")]
-                            convex_control: self.config.convex_control.clone(),
+                            convex_control: effective_convex_control.clone(),
                             #[cfg(feature = "connected")]
                             engine_rooms: self.config.engine_rooms.clone().unwrap_or_else(|| {
                                 let client = engine_hub
@@ -1200,7 +1171,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
             #[cfg(feature = "connected")]
             e2ee_bundle: wired_e2ee,
             #[cfg(feature = "connected")]
-            convex_control: self.config.convex_control.clone(),
+            convex_control: effective_convex_control,
         })
     }
 }
@@ -1597,8 +1568,7 @@ impl LocalAgentE2eeControlPort for AgentSubsystemLocalE2eeControl {
 pub struct DaemonAgentRunnerPort {
     controller: Arc<AgentSubsystemController>,
     workspace_root: PathBuf,
-    control_backend: Option<Arc<dyn LodyControlBackend>>,
-    has_backend_profile: bool,
+    control_backend: SharedRunnerControl,
     preview_endpoints: Mutex<HashMap<(String, String), Vec<PreviewEndpointInfo>>>,
     next_endpoint_id: AtomicU64,
 }
@@ -1609,20 +1579,17 @@ impl DaemonAgentRunnerPort {
         Self {
             controller,
             workspace_root,
-            control_backend: None,
-            has_backend_profile: false,
+            control_backend: Arc::new(RwLock::new((None, false))),
             preview_endpoints: Mutex::new(HashMap::new()),
             next_endpoint_id: AtomicU64::new(1),
         }
     }
 
-    pub(crate) fn with_control_backend(
+    pub(crate) fn with_shared_control_backend(
         mut self,
-        control_backend: Arc<dyn LodyControlBackend>,
-        has_backend_profile: bool,
+        control_backend: SharedRunnerControl,
     ) -> Self {
-        self.control_backend = Some(control_backend);
-        self.has_backend_profile = has_backend_profile;
+        self.control_backend = control_backend;
         self
     }
 
@@ -1630,7 +1597,8 @@ impl DaemonAgentRunnerPort {
         &self,
         runtime: &DaemonRuntime,
     ) -> PortResult<UserId> {
-        if let Some(control) = &self.control_backend
+        let (control, has_backend_profile) = self.control_backend.read().clone();
+        if let Some(control) = control
             && let Some(uid) = control.auth_and_access().current_user_id().await?
         {
             let trimmed = uid.0.trim();
@@ -1638,7 +1606,7 @@ impl DaemonAgentRunnerPort {
                 return Ok(UserId(trimmed.to_string()));
             }
         }
-        if self.has_backend_profile || runtime.is_connected_composition() {
+        if has_backend_profile || runtime.is_connected_composition() {
             return Err(PortError::new(
                 PortErrorKind::Unauthorized,
                 "Session tool requires an authenticated account",
@@ -2107,10 +2075,18 @@ impl AuthAndAccessPort for LocalAuthAndAccess {
 
 #[path = "assembly_local_adapters.rs"]
 mod assembly_local_adapters;
+#[path = "assembly_profile_switch.rs"]
+mod assembly_profile_switch;
 use assembly_local_adapters::AppServerControlBackendPortAdapter;
 pub use assembly_local_adapters::LocalAppServerControlBackend;
 #[cfg(test)]
 pub use assembly_local_adapters::disconnected_repo_client_for_tests;
+use assembly_profile_switch::{
+    AppServerProfileBackendFactory, SharedRunnerControl, SharedSwitchedDaemonProfile,
+    network_policy_from_host_env,
+};
+#[cfg(feature = "connected")]
+use assembly_profile_switch::{build_desktop_host_profile_from_env, make_profile_lookup_config};
 
 /// Configuration for assembling the full 4-layer `lody-app-server` runtime
 /// (`LodyClientRuntime::with_e2ee_runtime` + `DaemonRuntime` + `T10` + `agentSubsystem`).
@@ -2575,32 +2551,21 @@ pub async fn build_assembled_server_state(
     let cas = Arc::new(CasStore::new(config.data_dir.join("cas"))?);
     let replays = Arc::new(ReplayRegistry::default());
 
-    #[cfg(feature = "connected")]
     let default_target_origin = resolved_profile
         .as_ref()
-        .and_then(|profile| {
-            profile
-                .discovery
-                .site_origin
-                .as_deref()
-                .and_then(lody_backend::canonical_http_origin)
-                .or_else(|| lody_backend::canonical_http_origin(&profile.discovery.auth_issuer_url))
-                .or_else(|| lody_backend::canonical_http_origin(&profile.discovery.control_api_url))
-        })
+        .and_then(ServerProfile::auth_target_origin)
         .or_else(|| {
             daemon_config.host_env.as_ref().and_then(|env| {
                 env.auth_site_url
                     .as_deref()
-                    .and_then(lody_backend::canonical_http_origin)
+                    .and_then(lody_core::profile::canonical_http_origin)
                     .or_else(|| {
                         env.auth_url
                             .as_deref()
-                            .and_then(lody_backend::canonical_http_origin)
+                            .and_then(lody_core::profile::canonical_http_origin)
                     })
             })
         });
-    #[cfg(not(feature = "connected"))]
-    let default_target_origin: Option<String> = None;
 
     let desktop_host_bridge = Arc::new(
         RemoteDesktopHostBridge::new(Arc::clone(&coordinator))
@@ -2682,6 +2647,9 @@ pub async fn build_assembled_server_state(
         .transpose()?;
     #[cfg(feature = "connected")]
     let mut connected_convex_control: Option<Arc<lody_backend::ConvexControlBackend>> = None;
+    let default_network = network_policy_from_host_env(daemon_config.host_env.as_ref());
+    let has_fixed_control_backend = config.control_backend.is_some();
+    let has_fixed_blind_backend = config.e2ee_blind_backend.is_some();
     let control_backend: Arc<dyn LodyControlBackend> = match config.control_backend {
         Some(backend) => backend,
         None => match resolved_profile.clone() {
@@ -2806,10 +2774,10 @@ pub async fn build_assembled_server_state(
             host_rpc,
         );
         if let Some(http) = rpc_http {
-            desktop_host_bridge.set_rpc_streams_http(Arc::clone(&http));
-            desktop_host_bridge.set_remote_machine_rpc(Arc::new(
+            desktop_host_bridge.set_rpc_streams_http(Some(Arc::clone(&http)));
+            desktop_host_bridge.set_remote_machine_rpc(Some(Arc::new(
                 lody_client::StreamsRemoteMachineRpc::new(&engine, http),
-            ));
+            )));
         }
         (runtime, engine)
     } else {
@@ -2844,6 +2812,24 @@ pub async fn build_assembled_server_state(
             move |ws| hub.workspace_security_mode(ws),
         )));
     }
+    let shared_runner_control: SharedRunnerControl = Arc::new(RwLock::new((
+        Some(Arc::clone(&control_backend)),
+        has_backend_profile,
+    )));
+    let switched_daemon_profile: SharedSwitchedDaemonProfile = Arc::new(RwLock::new(None));
+    if !has_fixed_control_backend {
+        client_runtime.set_profile_backend_factory(Arc::new(AppServerProfileBackendFactory {
+            data_dir: config.data_dir.clone(),
+            desktop_host_managed: config.desktop_host_managed,
+            bearer_token: config.bearer_token.clone(),
+            has_fixed_blind_backend,
+            clock: Arc::clone(&config.clock),
+            desktop_host_bridge: Arc::clone(&desktop_host_bridge),
+            e2ee_engine: Arc::downgrade(&e2ee_engine),
+            runner_control: Arc::clone(&shared_runner_control),
+            switched_daemon_profile: Arc::clone(&switched_daemon_profile),
+        }));
+    }
     let client_port: Arc<dyn LodyClientPort> = Arc::new(AssembledLodyClientPort::with_repo_client(
         client_runtime,
         today_repo_client,
@@ -2852,11 +2838,14 @@ pub async fn build_assembled_server_state(
     let host_control = Arc::new(
         DefaultHostControlPort::new(config.data_dir.clone(), Arc::clone(&client_port))
             .with_profile(resolved_profile)
-            .with_host_bridge(daemon_config.host_bridge.clone()),
+            .with_host_bridge(daemon_config.host_bridge.clone())
+            .with_network_policy(default_network),
     );
 
-    let daemon_factory: Arc<dyn DaemonSubsystemFactory> =
-        Arc::new(LocalDaemonSubsystemFactory::new(daemon_config));
+    let daemon_factory: Arc<dyn DaemonSubsystemFactory> = Arc::new(
+        LocalDaemonSubsystemFactory::new(daemon_config)
+            .with_switched_profile(switched_daemon_profile),
+    );
     let agent_subsystem = Arc::new(AgentSubsystemController::with_factory(daemon_factory));
     e2ee_engine.set_local_agent_control(Some(Arc::new(AgentSubsystemLocalE2eeControl {
         agent_subsystem: Arc::downgrade(&agent_subsystem),
@@ -2870,7 +2859,7 @@ pub async fn build_assembled_server_state(
     }
     let agent_port: Arc<dyn AgentRunnerPort> = Arc::new(
         DaemonAgentRunnerPort::new(Arc::clone(&agent_subsystem), config.data_dir.clone())
-            .with_control_backend(control_backend, has_backend_profile),
+            .with_shared_control_backend(shared_runner_control),
     );
 
     let started_at_ms = config.clock.now_epoch_ms().as_i64();

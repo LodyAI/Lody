@@ -56,6 +56,7 @@ pub use e2ee::{
 pub use profile::{
     AuthIssuerUrl, BackendCapabilities, BackendNetworkPolicy, ControlApiUrl, MAX_SERVER_ID_LENGTH,
     OFFICIAL_CLOUD_SERVER_ID, ServerId, ServerProfile, SiteOrigin, StreamsSyncUrl,
-    WELL_KNOWN_CONFIGURATION_PATH, WellKnownDiscoveryDoc, normalize_server_origin,
+    WELL_KNOWN_CONFIGURATION_PATH, WellKnownDiscoveryDoc, canonical_http_origin,
+    normalize_server_origin,
 };
 pub use workspace_rooms::{EngineRooms, WorkspaceRooms, WorkspaceToken, WorkspaceTokens};

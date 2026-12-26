@@ -418,12 +418,8 @@ impl LoroE2eeRuntimeEngine {
     }
 
     pub(super) async fn resolve_account(&self) -> AccountResolution {
-        match self
-            .control_backend
-            .auth_and_access()
-            .current_user_id()
-            .await
-        {
+        let backend = self.control_backend();
+        match backend.auth_and_access().current_user_id().await {
             Ok(Some(uid)) => {
                 let trimmed = uid.0.trim();
                 if !trimmed.is_empty() {
@@ -444,7 +440,7 @@ impl LoroE2eeRuntimeEngine {
                 );
             }
         }
-        if let Some(uid) = self.control_backend.auth_and_access().cached_user_id() {
+        if let Some(uid) = backend.auth_and_access().cached_user_id() {
             let trimmed = uid.0.trim();
             if !trimmed.is_empty() {
                 return AccountResolution::OfflineCached(trimmed.to_string());
@@ -538,13 +534,9 @@ impl LoroE2eeRuntimeEngine {
     }
 
     pub(super) fn custody_scope(&self, group_id: GroupId) -> CustodyScope {
+        let backend = self.control_backend();
         CustodyScope {
-            server_id: self
-                .control_backend
-                .profile()
-                .server_id
-                .as_str()
-                .to_string(),
+            server_id: backend.profile().server_id.as_str().to_string(),
             group_id,
         }
     }
@@ -839,7 +831,7 @@ impl LoroE2eeRuntimeEngine {
         let temp_ws = WorkspaceId(format!("create-{request_id}-{temp_nonce}"));
         let setup_cloud = Arc::new(SimControlCloud::default());
         let setup_cfg = E2eeRuntimeConfig::new(
-            self.control_backend.profile().server_id.as_str(),
+            self.control_backend().profile().server_id.as_str(),
             temp_ws.0.clone(),
             Arc::clone(&setup_cloud) as Arc<dyn E2eeBackend>,
             Arc::clone(&self.store),
@@ -1072,7 +1064,7 @@ impl LoroE2eeRuntimeEngine {
         if !already_rebound {
             let temp_ws = WorkspaceId(entry.temp_workspace_id.clone());
             let temp_cfg = E2eeRuntimeConfig::new(
-                self.control_backend.profile().server_id.as_str(),
+                self.control_backend().profile().server_id.as_str(),
                 temp_ws.0.clone(),
                 Arc::new(SimControlCloud::default()) as Arc<dyn E2eeBackend>,
                 Arc::clone(&self.store),

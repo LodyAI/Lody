@@ -521,7 +521,8 @@ impl DesktopWindow {
     }
 
     async fn resolve_signed_in_account(&self) -> Option<String> {
-        let auth = self.runtime.control_backend().auth_and_access();
+        let backend = self.runtime.control_backend();
+        let auth = backend.auth_and_access();
         let account = match auth.current_user_id().await {
             Ok(Some(user)) if !user.0.trim().is_empty() => Some(user.0),
             Ok(_) => None,
@@ -596,7 +597,8 @@ impl DesktopWindow {
             return Some(entry.visibility.clone());
         }
 
-        let port = self.runtime.control_backend().workspace_visibility()?;
+        let backend = self.runtime.control_backend();
+        let port = backend.workspace_visibility()?;
         match port.fetch_workspace_visibility(workspace_id).await {
             Ok(facts) => {
                 let visibility =

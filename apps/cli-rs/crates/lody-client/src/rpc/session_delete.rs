@@ -233,7 +233,8 @@ async fn fetch_visibility_for_delete(
             views.iter(),
         ))
     } else {
-        let Some(port) = runtime.control_backend().workspace_visibility() else {
+        let backend = runtime.control_backend();
+        let Some(port) = backend.workspace_visibility() else {
             return Err(session_delete_denied());
         };
         let facts = port

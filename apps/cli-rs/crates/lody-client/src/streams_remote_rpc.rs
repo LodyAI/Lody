@@ -368,7 +368,7 @@ impl StreamsRemoteMachineRpc {
         let (grant, bucket) = match &mode {
             WorkspaceSecurityMode::Plaintext if !encrypted_only => (
                 engine
-                    .control_backend
+                    .control_backend()
                     .streams_tokens()
                     .mint_streams_sync_token(ws)
                     .await?,

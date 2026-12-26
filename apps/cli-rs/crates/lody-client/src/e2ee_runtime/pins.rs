@@ -247,6 +247,13 @@ impl WorkspaceModePins {
             .and_then(|p| p.parent().map(Path::to_path_buf))
     }
 
+    /// Clears in-memory pin cache and store binding without modifying files on disk.
+    pub(super) fn clear_in_memory(&self) {
+        self.pins.write().clear();
+        *self.isolation.write() = PinIsolationState::default();
+        *self.pin_store_path.write() = None;
+    }
+
     /// Returns the number of valid pinned workspaces loaded in memory.
     pub fn len(&self) -> usize {
         self.pins.read().len()
