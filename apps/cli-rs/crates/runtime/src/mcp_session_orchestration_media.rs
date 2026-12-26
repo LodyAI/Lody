@@ -1278,6 +1278,9 @@ impl DaemonRuntime {
                         )
                         .map_err(map_port_err)?;
                     if let Some(obj) = record.as_object_mut() {
+                        if obj.get("transport").and_then(Value::as_str) == Some("e2ee") {
+                            obj.insert("transport".to_string(), json!("r2"));
+                        }
                         obj.insert("storageSessionId".to_string(), json!(sid.0));
                         if item.is_image {
                             obj.insert("type".to_string(), json!("image"));
@@ -1289,6 +1292,7 @@ impl DaemonRuntime {
                             obj.remove("fileId");
                             obj.remove("textPreview");
                             obj.remove("sha256");
+                            obj.remove("uploadedAt");
                         } else {
                             obj.insert("type".to_string(), json!("file"));
                         }

@@ -244,6 +244,9 @@ pub(crate) async fn upload_session_images_core(
                     .upload_encrypted_file(&ws.0, &sid.0, "image", &path, &file_name, mime)
                     .map_err(map_port_upload_error)?;
                 if let Some(obj) = record.as_object_mut() {
+                    if obj.get("transport").and_then(Value::as_str) == Some("e2ee") {
+                        obj.insert("transport".to_string(), Value::String("r2".to_string()));
+                    }
                     if !obj.contains_key("imageId")
                         && let Some(fid) = obj.get("fileId").cloned()
                     {
@@ -253,6 +256,7 @@ pub(crate) async fn upload_session_images_core(
                     obj.remove("type");
                     obj.remove("textPreview");
                     obj.remove("sha256");
+                    obj.remove("uploadedAt");
                 }
                 images.push(record);
             }
@@ -378,9 +382,14 @@ pub(crate) async fn upload_session_files_core(
 
         if encrypted {
             for (path, file_name, mime) in validated {
-                let record = svc
+                let mut record = svc
                     .upload_encrypted_file(&ws.0, &sid.0, "file", &path, &file_name, &mime)
                     .map_err(map_port_upload_error)?;
+                if let Some(obj) = record.as_object_mut()
+                    && obj.get("transport").and_then(Value::as_str) == Some("e2ee")
+                {
+                    obj.insert("transport".to_string(), Value::String("r2".to_string()));
+                }
                 files.push(record);
             }
         } else if !local_ws {

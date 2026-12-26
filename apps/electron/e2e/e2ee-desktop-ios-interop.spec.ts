@@ -219,7 +219,7 @@ async function pairMachine(
     workspaceId,
     operation: 'create',
     deploymentUrl: info.convexUrl,
-    ingressUrl: info.workerUrl
+    ingressUrl: info.siteUrl
   })
   const proc = h.superviseChild(
     spawn(rustBin, ['machine', 'pair', '--e2ee-offer', '-', '--json'], { env, stdio: 'pipe' })

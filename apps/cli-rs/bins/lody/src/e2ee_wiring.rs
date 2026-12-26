@@ -1453,18 +1453,30 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
                 .cloned()
                 .unwrap_or_else(|| manifest.resource_id.clone());
             let uploaded_at = clock.now_epoch_ms().as_u64();
-            Ok(json!({
-                "type": if att_kind == lody_core::e2ee::encrypted_attachment::EncryptedAttachmentKind::Image { "image" } else { "file" },
-                "fileId": file_id,
-                "fileName": manifest.file_name,
-                "mimeType": manifest.mime_type,
-                "sizeBytes": size_bytes,
-                "sha256": sha256,
-                "textPreview": false,
-                "transport": "e2ee",
-                "uploadedAt": uploaded_at,
-                "encryption": manifest,
-            }))
+            if att_kind == lody_core::e2ee::encrypted_attachment::EncryptedAttachmentKind::Image {
+                Ok(json!({
+                    "type": "image",
+                    "imageId": file_id,
+                    "fileName": manifest.file_name,
+                    "mimeType": manifest.mime_type,
+                    "sizeBytes": size_bytes,
+                    "transport": "r2",
+                    "encryption": manifest,
+                }))
+            } else {
+                Ok(json!({
+                    "type": "file",
+                    "fileId": file_id,
+                    "fileName": manifest.file_name,
+                    "mimeType": manifest.mime_type,
+                    "sizeBytes": size_bytes,
+                    "sha256": sha256,
+                    "textPreview": false,
+                    "transport": "r2",
+                    "uploadedAt": uploaded_at,
+                    "encryption": manifest,
+                }))
+            }
         })
     }
 

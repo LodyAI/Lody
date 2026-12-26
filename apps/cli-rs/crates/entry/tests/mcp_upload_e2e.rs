@@ -325,7 +325,7 @@ impl ApplicationService for MockUploadService {
             "sizeBytes": bytes.len() as u64,
             "sha256": sha256,
             "textPreview": false,
-            "transport": "e2ee",
+            "transport": "r2",
             "uploadedAt": 1_700_000_000_000u64,
             "encryption": {
                 "algorithm": "aes-256-gcm",
@@ -862,7 +862,7 @@ async fn session_control_ipc_supports_image_file_upload_and_attachment_only_stee
     let e2ee_img_raw: Value = serde_json::from_str(&e2ee_img_body).expect("json");
     let e2ee_img_resp = &e2ee_img_raw["responses"][0];
     assert_eq!(e2ee_img_resp["success"], true);
-    assert_eq!(e2ee_img_resp["images"][0]["transport"], "e2ee");
+    assert_eq!(e2ee_img_resp["images"][0]["transport"], "r2");
     assert!(e2ee_img_resp["images"][0]["encryption"].is_object());
     assert!(matches!(
         state.lock().calls.as_slice(),
