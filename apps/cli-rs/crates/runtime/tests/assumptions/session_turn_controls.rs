@@ -3552,3 +3552,131 @@ async fn a_turn_offered_before_its_message_arrives_replies_after_it() {
         .collect();
     assert_eq!(roles, ["user", "assistant"]);
 }
+
+/// Non-Roost clients write turns to `mq` and send `session/dispatch-turn`. With the default
+/// 60s offered-message wait active, the daemon must promote `mq` immediately instead of
+/// blocking on `history` before promotion can run (BUG-017).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_mq_backed_non_roost_offer_promotes_without_waiting_60s() {
+    let fx = super::session_fork::Fixture::new();
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    let enqueue_mq = |sid: &str, turn_id: &str| {
+        fx.hub
+            .mutate_loro_session_doc(
+                &fx.ws,
+                sid,
+                false,
+                &lody_ports::LoroSessionDocMutation::EnqueueMqMessage {
+                    item: json!({
+                        "userTurnId": turn_id,
+                        "operationId": format!("queue:{turn_id}"),
+                        "task": turn_id,
+                        "timestamp": "2026-01-01T00:00:00.000Z",
+                        "userId": "user-local",
+                        "acpSessionConfig": { "prompt": turn_id },
+                    }),
+                },
+            )
+            .expect("enqueue mq message");
+    };
+    let make_turn = |turn_id: &str| {
+        serde_json::from_value(json!({
+            "turnId": turn_id, "prompt": turn_id, "configOptionValues": {}, "status": "pending",
+        }))
+        .expect("turn")
+    };
+
+    // Case A: `mq` is already present when `session/dispatch-turn` arrives.
+    let mq_first = "sess-mq-first";
+    fx.seed_session_meta(mq_first, "loro", Vec::new());
+    enqueue_mq(mq_first, "u-mq-first");
+    let disposition = fx
+        .runtime
+        .dispatch_session_turn(
+            &caller,
+            &fx.ws,
+            &SessionId(mq_first.to_string()),
+            make_turn("u-mq-first"),
+        )
+        .expect("offer mq-first");
+    assert_eq!(disposition, "accepted");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fx.wait_roost_turn_handled(mq_first, "u-mq-first"),
+    )
+    .await
+    .expect("mq-first turn must promote and finish without waiting 60s");
+    let history_a = fx
+        .hub
+        .read_loro_session_history_entries(&fx.ws, mq_first)
+        .expect("history_a");
+    let roles_a: Vec<_> = history_a
+        .iter()
+        .map(|entry| entry["role"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(roles_a, ["user", "assistant"]);
+    assert_eq!(history_a[0]["id"], json!("u-mq-first"));
+    assert!(
+        fx.hub
+            .read_loro_session_mq_entries(&fx.ws, mq_first)
+            .expect("mq_a")
+            .is_empty()
+    );
+
+    // Case B: `session/dispatch-turn` arrives before `mq` syncs.
+    let (rpc_first, other) = ("sess-rpc-first", "sess-mq-other");
+    for sid in [rpc_first, other] {
+        fx.seed_session_meta(sid, "loro", Vec::new());
+    }
+    let disposition = fx
+        .runtime
+        .dispatch_session_turn(
+            &caller,
+            &fx.ws,
+            &SessionId(rpc_first.to_string()),
+            make_turn("u-rpc-first"),
+        )
+        .expect("offer rpc-first");
+    assert_eq!(disposition, "accepted");
+    // A whole turn on another session runs meanwhile: still no early reply before `mq` arrives.
+    fx.sync_user_message(other, "u-other");
+    fx.wait_roost_turn_handled(other, "u-other").await;
+    let early_history = fx
+        .hub
+        .read_loro_session_history_entries(&fx.ws, rpc_first)
+        .expect("early history");
+    assert!(
+        early_history.is_empty(),
+        "written too early: {early_history:?}"
+    );
+
+    enqueue_mq(rpc_first, "u-rpc-first");
+    fx.notify_doc(rpc_first);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fx.wait_roost_turn_handled(rpc_first, "u-rpc-first"),
+    )
+    .await
+    .expect("rpc-first turn must promote on mq sync without waiting 60s");
+    let history_b = fx
+        .hub
+        .read_loro_session_history_entries(&fx.ws, rpc_first)
+        .expect("history_b");
+    let roles_b: Vec<_> = history_b
+        .iter()
+        .map(|entry| entry["role"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(roles_b, ["user", "assistant"]);
+    assert_eq!(history_b[0]["id"], json!("u-rpc-first"));
+    assert!(
+        fx.hub
+            .read_loro_session_mq_entries(&fx.ws, rpc_first)
+            .expect("mq_b")
+            .is_empty()
+    );
+
+    fx.runtime.shutdown().await;
+}
