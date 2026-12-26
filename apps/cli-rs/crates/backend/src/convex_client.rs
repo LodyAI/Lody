@@ -176,6 +176,7 @@ fn classify_e2ee_structured_code(
 ) -> Option<PortError> {
     match code {
         "e2ee_device_revoked"
+        | "e2ee_device_unauthorized"
         | "e2ee_member_removed"
         | "e2ee_unauthorized"
         | "e2ee_account_mismatch"
@@ -1829,5 +1830,13 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
         assert_eq!(err.disposition(), ErrorDisposition::ClientInvalid);
         assert_eq!(err.message(), "e2ee_pairing_expired_create_new_command");
         assert!(RemotePairingExpired::is_error(&err));
+    }
+
+    #[test]
+    fn e2ee_device_unauthorized_classifies_as_auth_revoked() {
+        let err = classify_e2ee_structured_code("e2ee_device_unauthorized", "device kicked", None)
+            .expect("e2ee_device_unauthorized should classify");
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+        assert_eq!(err.disposition(), ErrorDisposition::AuthRevoked);
     }
 }
