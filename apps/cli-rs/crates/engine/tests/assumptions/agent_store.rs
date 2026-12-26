@@ -1136,3 +1136,235 @@ fn display_projection_publishes_account_kind_and_uses_managed_runtime_without_se
     assert!(p6.get("customAcp").is_none());
     assert_eq!(p6["env"], json!({}));
 }
+
+#[test]
+fn encrypted_agent_follows_the_machine_device_across_reopen_and_live_replacement() {
+    use lody_engine::e2ee_keyring::{
+        HubKeyringAdapter, HubKeyringSigner, HubKeyringState, KeyringOwner,
+    };
+    use lody_ports::{DataPlaneRoom, MACHINE_WRITER_ID};
+
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("paired-workspace".into());
+    let mid = MachineId("same-host".into());
+    let room_id = format!("{}:mf:{}", ws.0, mid.0);
+    let room = RoomKey::flock(room_id.clone());
+    let apply = |hub: &std::sync::Arc<LoroEngineHub>, owner, device: u8| {
+        let machine = owner == KeyringOwner::Machine;
+        HubKeyringAdapter::for_owner(hub.clone(), owner)
+            .apply_state(
+                &ws,
+                &HubKeyringState {
+                    genesis: [1; 32],
+                    content_version: 1,
+                    admitted_writers: Default::default(),
+                    admitted_devices: vec![],
+                    epoch_keys: vec![(0, [2; 32])],
+                    seal_epoch: Some(0),
+                    local_signer: Some(HubKeyringSigner {
+                        writer: if machine {
+                            MACHINE_WRITER_ID
+                        } else {
+                            "default"
+                        }
+                        .into(),
+                        device_id: [device; 32],
+                        signing_key: vec![device; 48],
+                    }),
+                    sealing_held: false,
+                    receiving_held: false,
+                },
+            )
+            .unwrap();
+    };
+    let open = |device| {
+        let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+        apply(&hub, KeyringOwner::Machine, device);
+        hub
+    };
+    let sync = |hub: &LoroEngineHub| {
+        DataPlaneSyncPort::mark_remote_room_bootstrapped(
+            hub,
+            &ws,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: room_id.clone(),
+            },
+        )
+        .unwrap();
+        hub.ensure_machine_agent_store_migrated(&ws).unwrap();
+    };
+    let save = |hub: &LoroEngineHub, command: &str, revision: Option<u64>, op| {
+        let result = hub
+            .control_machine_agents(
+                &ws,
+                json!({
+                    "action": "save", "expectedRevision": revision,
+                    "operationId": format!("00000000-0000-4000-8000-{op:012}"),
+                    "config": {
+                        "id": "helper", "name": "Helper", "machineId": mid.0,
+                        "cliType": "custom", "agentType": "custom-helper",
+                        "customAcp": {"command": command}, "env": {"TOKEN": "private"}
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        result["revision"].as_u64().unwrap()
+    };
+    let read = |hub: &LoroEngineHub| hub.read_agent_config(&ws, &mid.0, "helper").unwrap();
+    let assert_empty = |hub: &LoroEngineHub| {
+        assert!(read(hub).is_none(), "old command still resolves");
+        assert_eq!(
+            hub.read_private_machine_agent_configs(&ws, &mid.0).unwrap(),
+            Some(vec![])
+        );
+        assert!(
+            hub.read_provider_config(&ws, &mid.0, "helper")
+                .unwrap()
+                .is_none()
+        );
+        let list = hub
+            .control_machine_agents(&ws, json!({"action": "list"}))
+            .unwrap();
+        for key in ["configs", "preparing", "pendingReview"] {
+            assert_eq!(list[key], json!([]));
+        }
+    };
+
+    {
+        let hub = open(3);
+        sync(&hub);
+        let rev = save(&hub, "/first", None, 1);
+        save(&hub, "/edited", Some(rev), 2);
+        let projected = hub
+            .flock_get_optional(&ws, &room, &["agentConfig", "helper"])
+            .unwrap()
+            .unwrap();
+        assert!(projected.get("customAcp").is_none());
+        assert_eq!(projected["env"], json!({}));
+    }
+    {
+        let hub = open(3);
+        assert_eq!(read(&hub).unwrap()["customAcp"]["command"], "/edited");
+    }
+    {
+        let hub = open(4);
+        assert_empty(&hub);
+        sync(&hub);
+        assert_empty(&hub);
+        assert!(
+            hub.flock_get_optional(&ws, &room, &["agentConfig", "helper"])
+                .unwrap()
+                .is_none()
+        );
+        // Reuse the same config and operation IDs. Neither receipts nor revisions transfer.
+        let rev = save(&hub, "/replacement", None, 1);
+        apply(&hub, KeyringOwner::Personal, 5);
+        assert_eq!(read(&hub).unwrap()["customAcp"]["command"], "/replacement");
+        let item = json!({"kind":"mcp-stdio", "id":"tool", "hash":"a".repeat(64)});
+        assert!(
+            !hub.check_shared_execution_approved(&ws, item.clone())
+                .unwrap()
+        );
+        let approval = hub
+            .control_machine_agents(
+                &ws,
+                json!({
+                    "action": "approve", "hash": item["hash"],
+                    "operationId": "00000000-0000-4000-8000-000000000004"
+                }),
+            )
+            .unwrap();
+        assert_eq!(approval["ok"], true);
+        apply(&hub, KeyringOwner::Machine, 6);
+        assert!(
+            !hub.check_shared_execution_approved(&ws, item.clone())
+                .unwrap()
+        );
+        assert_empty(&hub);
+        apply(&hub, KeyringOwner::Machine, 4);
+        assert!(hub.check_shared_execution_approved(&ws, item).unwrap());
+        assert_eq!(read(&hub).unwrap()["customAcp"]["command"], "/replacement");
+        let deleted = hub
+            .control_machine_agents(
+                &ws,
+                json!({
+                    "action": "delete", "id": "helper", "expectedRevision": rev,
+                    "operationId": "00000000-0000-4000-8000-000000000003"
+                }),
+            )
+            .unwrap();
+        assert_eq!(deleted["ok"], true);
+        HubKeyringAdapter::new(hub.clone())
+            .clear_namespace(&ws)
+            .unwrap();
+        assert!(
+            hub.control_machine_agents(&ws, json!({"action": "list"}))
+                .is_err()
+        );
+    }
+    assert_empty(&open(4));
+    assert_eq!(read(&open(3)).unwrap()["customAcp"]["command"], "/edited");
+}
+
+#[test]
+fn encrypted_upgrade_leaves_both_unbound_store_formats_untouched() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("upgrade".into());
+    let mid = MachineId("same-host".into());
+    let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+    let config = json!({
+        "id": "old", "machineId": mid.0, "name": "Old", "cliType": "custom",
+        "agentType": "custom-old", "customAcp": {"command": "/old"}, "env": {}
+    });
+    let unbound = temp.path().join("agent-configs").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(json!([ws.0, mid.0]).to_string()))
+    ));
+    let legacy = temp.path().join("loro").join(format!(
+        "agents-{}.json",
+        hex::encode(Sha256::digest(format!("{}\0{}", ws.0, mid.0)))
+    ));
+    let old_v1 = json!({
+        "version": 1, "migrated": true, "sequence": 1, "revisions": {"old": 1},
+        "rows": [{"key": ["agentConfig", "old"], "value": config}],
+        "deleted": [], "pendingReview": [], "operations": []
+    })
+    .to_string();
+    let old_rust = json!({
+        "sequence": 1, "configs": {"old": config}, "revisions": {"old": 1}, "receipts": []
+    })
+    .to_string();
+    std::fs::create_dir_all(unbound.parent().unwrap()).unwrap();
+    std::fs::write(&unbound, &old_v1).unwrap();
+    std::fs::write(&legacy, &old_rust).unwrap();
+
+    hub.configure_workspace_e2ee(&ws, [1; 32], [2; 32], &[])
+        .unwrap();
+    assert!(hub.read_agent_config(&ws, &mid.0, "old").unwrap().is_none());
+    for room in [
+        lody_ports::DataPlaneRoom::Meta,
+        lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+    ] {
+        DataPlaneSyncPort::mark_remote_room_bootstrapped(&*hub, &ws, &room).unwrap();
+    }
+    let defaults = hub
+        .control_machine_agents(
+            &ws,
+            json!({
+                "action": "_ensure_defaults", "defaults": [{"id": "default", "cliType": "codex"}]
+            }),
+        )
+        .unwrap();
+    assert_eq!(defaults["created"], json!(["default"]));
+    let listed = hub
+        .control_machine_agents(&ws, json!({"action": "list"}))
+        .unwrap();
+    assert_eq!(listed["configs"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["configs"][0]["id"], "default");
+    assert_eq!(listed["pendingReview"], json!([]));
+    assert_eq!(std::fs::read_to_string(unbound).unwrap(), old_v1);
+    assert_eq!(std::fs::read_to_string(legacy).unwrap(), old_rust);
+}

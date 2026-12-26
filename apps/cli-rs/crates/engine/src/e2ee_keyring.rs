@@ -124,6 +124,12 @@ pub(crate) struct WorkspaceKeyringOwners {
 }
 
 impl WorkspaceKeyringOwners {
+    /// The merged namespace may also contain a personal signer.
+    pub(crate) fn machine_device_id(&self) -> Option<[u8; 32]> {
+        let machine = self.owners.get(&KeyringOwner::Machine)?;
+        Some(machine.local_signer.as_ref()?.device_id)
+    }
+
     pub(crate) fn owners(&self) -> Vec<KeyringOwner> {
         self.owners.keys().copied().collect()
     }
