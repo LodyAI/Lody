@@ -220,6 +220,172 @@ mod tests {
         }
     }
 
+    /// Exercise the same engine and long-lived Meta subscription across foreground cycles.
+    #[test]
+    #[ignore = "requires riverrun-sqlite on PATH and a loopback listener"]
+    fn machine_presence_survives_repeated_mobile_resume() {
+        use lody_mobile_projection::{catalog::MACHINE_PRESENCE_TTL_MS, project_machine_presence};
+        use loro_repo_client::{
+            Observed,
+            loro_repo_types::{RoomKey, WireValue},
+        };
+        use loro_repo_engine::RemoteConfig;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::time::timeout;
+
+        let dir = tempfile::tempdir().unwrap();
+        let client =
+            open_mobile_lody_client_production(production_test_config(dir.path(), None)).unwrap();
+        client
+            .start(
+                Box::new(MockAuthBridge {
+                    token: Some("test".into()),
+                }),
+                None,
+                None,
+                Box::new(MockEventListener::default()),
+            )
+            .unwrap();
+        let rt = &client.tokio_runtime;
+        let (mut server, publisher, mut observation, peer) = rt.block_on(async {
+            let mut server = tokio::process::Command::new("riverrun-sqlite")
+                .args(["serve", "--host", "127.0.0.1", "--port", "0", "--json"])
+                .current_dir(dir.path())
+                .args([
+                    "--auth-mode",
+                    "none",
+                    "--db-path",
+                    "streams.sqlite",
+                    "--data-dir",
+                    "streams-data",
+                ])
+                .stdout(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+            let ready = timeout(Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let endpoint: Value = serde_json::from_str(&ready).unwrap();
+            let port = endpoint["data"]["port"].as_u64().unwrap();
+            let base_url = format!("http://127.0.0.1:{port}");
+            let http = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap();
+            for path in ["ds/test", "ds/test/mobile%3Ameta"] {
+                http.put(format!("{base_url}/{path}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+            }
+            let remote = RemoteConfig {
+                remote_id: "default".into(),
+                base_url,
+                encrypted: false,
+                bucket: Some("test".into()),
+                space: None,
+                snapshot_zstd: true,
+                paused: false,
+                auth_token: None,
+                routes: vec![],
+                shard_urls: None,
+                aad_domain: None,
+            };
+            let mobile = client
+                .production_plan
+                .repo_client
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .namespace("mobile", Default::default());
+            let machine = RepoEngine::new_in_memory();
+            let peer = machine.connect_in_process(ClientOptions::default());
+            let publisher = peer.namespace("mobile", Default::default());
+            mobile.configure_remote(remote.clone()).await.unwrap();
+            publisher.configure_remote(remote).await.unwrap();
+            let observation = mobile.ephemeral(RoomKey::meta(), "presence").observe();
+            timeout(Duration::from_secs(10), observation.ready())
+                .await
+                .unwrap()
+                .unwrap();
+            (
+                server,
+                publisher.ephemeral(RoomKey::meta(), "presence"),
+                observation,
+                peer,
+            )
+        });
+
+        let mut publish = |update: Option<Value>| {
+            rt.block_on(async {
+                let expected: Option<WireValue> =
+                    update.map(|v| serde_json::from_value(v).unwrap());
+                publisher
+                    .set(
+                        "machine",
+                        expected.clone().map(|value| value.0),
+                        Default::default(),
+                    )
+                    .await
+                    .unwrap();
+                timeout(Duration::from_secs(10), async {
+                    loop {
+                        let rows = match observation
+                            .next()
+                            .await
+                            .expect("presence subscription ended")
+                        {
+                            Observed::Snapshot(rows) | Observed::Delta(rows) => rows,
+                            Observed::Invalidated => continue,
+                        };
+                        for row in rows {
+                            if row.key == "machine" && row.value == expected {
+                                return row.value.map(|value| serde_json::to_value(value).unwrap());
+                            }
+                        }
+                    }
+                })
+                .await
+            })
+        };
+        // Use synthetic timestamps so the previous sample is already expired.
+        for cycle in 0..=3 {
+            if cycle > 0 {
+                client.suspend(5_000).unwrap();
+                assert_eq!(client.status(), MobileClientStatus::Suspended);
+                client.resume().unwrap();
+                assert!(matches!(client.status(), MobileClientStatus::Ready { .. }));
+            }
+            let now = (cycle + 1) * MACHINE_PRESENCE_TTL_MS;
+            let received = publish(Some(json!({
+                "kind": "machine", "machineId": "m", "instanceId": "i", "updatedAt": now
+            })))
+            .unwrap_or_else(|_| panic!("no new heartbeat after {cycle} resumes"));
+            let project = |at| project_machine_presence([("machine", received.as_ref())], at, true);
+            assert_eq!(project(now).online_machine_ids, ["m"]);
+            assert!(
+                project(now + MACHINE_PRESENCE_TTL_MS)
+                    .online_machine_ids
+                    .is_empty()
+            );
+        }
+        assert_eq!(publish(None).expect("machine withdrawal"), None);
+        rt.block_on(async {
+            observation.release().await.unwrap();
+            peer.close().await.unwrap();
+            server.kill().await.unwrap();
+        });
+        client.stop().unwrap();
+    }
+
     #[test]
     fn production_factory_wires_real_repo_engine_sqlite_store_and_lifecycle() {
         let dir = unique_temp_dir("prod-lifecycle");
