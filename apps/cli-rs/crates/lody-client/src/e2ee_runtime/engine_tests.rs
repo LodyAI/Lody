@@ -76,7 +76,7 @@ fn e2ee_runtime_reaches_convex_only_through_typed_endpoints() {
     assert!(typed_calls > 0);
 }
 
-fn spawn_test_repo_client(
+pub(super) fn spawn_test_repo_client(
     fail_keyring_clear_ns: Option<String>,
 ) -> (Arc<RepoClient>, tokio::task::JoinHandle<()>) {
     use loro_repo_client::loro_repo_types::{

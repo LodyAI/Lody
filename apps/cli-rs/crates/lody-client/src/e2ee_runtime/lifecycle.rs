@@ -1138,6 +1138,78 @@ impl LoroE2eeRuntimeEngine {
         }))
     }
 
+    /// Begin a fresh pairing only after a completed wipe. The durable revision
+    /// fences a delayed confirmation from changing a replacement identity.
+    pub(super) async fn handle_reset_revoked_identity(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        self.pins.check_isolation(workspace_id, true)?;
+        let refused = || PortError::new(PortErrorKind::Conflict, "revoked identity changed");
+        let Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) =
+            self.pinned_mode(workspace_id)
+        else {
+            return Err(refused());
+        };
+        if payload["confirm"] != true || payload["genesisHash"] != genesis_hash {
+            return Err(refused());
+        }
+        let rev = payload["expectedRevision"].as_u64().ok_or_else(refused)?;
+        let gid = decode_hex_32(&genesis_hash, "genesisHash")?;
+        let scope = self.custody_scope(gid);
+        let store_error = |err| map_runtime_err(&RuntimeError::Store(err));
+        let mut row = self
+            .store
+            .load(&scope)
+            .await
+            .map_err(store_error)?
+            .ok_or_else(refused)?;
+        // The SDK scrubs all custody, membership and transient flags before
+        // recording wiped_reason. Never clear a pending wipe or live custody.
+        if row.safety_flags.wiped_reason.take().is_none()
+            || row
+                != (loro_e2ee::GroupLocalState {
+                    rev,
+                    ..Default::default()
+                })
+        {
+            return Err(refused());
+        }
+        let rt = self
+            .resolve_runtime_for_command(workspace_id, Some(gid))
+            .await?;
+        if rt.scope().await.as_ref() != Some(&scope) {
+            return Err(refused());
+        }
+        let locked = rt.lock().await;
+        self.mark_workspace_unlocked(workspace_id, false);
+        locked.map_err(|err| self.handle_runtime_err(workspace_id, err))?;
+        let next = self
+            .store
+            .save_atomic(&scope, Some(rev), &row)
+            .await
+            .map_err(store_error)?;
+        // A wiped runtime can still hold the former member id and safety
+        // flags. Rebuild only this slot, just as on a cold start.
+        {
+            let mut slots = self.workspaces.write();
+            if !matches!(slots.get(workspace_id), Some(WorkspaceE2eeSlot::Encrypted(slot)) if Arc::ptr_eq(&rt, &slot.runtime))
+            {
+                return Err(refused());
+            }
+            slots.remove(workspace_id);
+        }
+        let state = self.refresh_and_emit_status(workspace_id).await?;
+        if state["phase"] != "locked"
+            || state["persistedRevision"] != next
+            || state["genesisHash"] != genesis_hash
+        {
+            return Err(refused());
+        }
+        Ok(json!({ "workspaceId": workspace_id.0, "identityReset": true, "state": state }))
+    }
+
     pub(super) async fn handle_security_code(
         &self,
         workspace_id: &WorkspaceId,

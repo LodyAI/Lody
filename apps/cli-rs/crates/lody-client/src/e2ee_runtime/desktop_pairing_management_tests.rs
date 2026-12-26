@@ -402,6 +402,23 @@ impl E2eeBackend for SharedPairingCloud {
         let mut delivered = Vec::new();
         let mut invitations = Vec::new();
         for inv in req.invitations {
+            // Mirror mobile-selfhost-server: the delivered frame carries the epoch.
+            let mailbox_preview = inv.delivery.as_ref().map(|delivery| {
+                let routing =
+                    loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::envelope_routing(
+                        &hex::decode(&delivery.frame_hex).unwrap(),
+                    )
+                    .unwrap();
+                loro_e2ee::dto::AccountPairingApprovalMailboxPreviewDto {
+                    epoch: routing.epoch,
+                    items: vec![loro_e2ee::dto::AccountPairingMailboxItemDto {
+                        sender: hex::encode(routing.sender_device_id),
+                        frame_hex: delivery.frame_hex.clone(),
+                    }],
+                    next: None,
+                    slot: Value::Null,
+                }
+            });
             if let Some(del) = inv.delivery {
                 self.mailbox
                     .lock()
@@ -414,7 +431,7 @@ impl E2eeBackend for SharedPairingCloud {
                 workspace_id: inv.workspace_id,
                 genesis_hash: inv.genesis_hash,
                 admission_record_hex: inv.admission_record_hex,
-                mailbox_preview: None,
+                mailbox_preview,
             });
         }
         let mut claims = self.pairing_claims.lock();
@@ -457,6 +474,9 @@ impl E2eeBackend for SharedPairingCloud {
 impl E2eeCloudRpcPort for SharedPairingCloud {
     async fn call_e2ee_endpoint(&self, endpoint: E2eeConvexEndpoint) -> PortResult<Value> {
         match endpoint {
+            E2eeConvexEndpoint::E2eeWorkspacesDescribe { workspace_id } => {
+                Ok(json!({ "genesisHash": hex::encode(self.gid_for(&workspace_id)?) }))
+            }
             E2eeConvexEndpoint::E2eeWorkspacesHistory {
                 workspace_id,
                 from_index,

@@ -220,6 +220,16 @@ new device. Mailbox fetch uses `credential`. The self-host server keeps a
 digest for append retries so it can compare requests without retaining the
 signer secret. Never log recovery inputs or file results.
 
+## Mobile device reset after revocation
+
+After a completed wipe, `get_state` reports `phase: "revoked"`. Only on explicit
+confirmation, send the E2EE action `reset_revoked_identity` with `confirm: true`,
+the pinned `genesisHash` and that state's `persistedRevision` as `expectedRevision`.
+Require `supportsRevokedReset` on the state and `identityReset` with a new locked
+revision in the reply. Ordinary lock and pending-wipe completion retain revocation.
+The old device remains revoked. Request a new pairing code and obtain separate
+approval from a current device before opening content.
+
 ## Local namespace storage
 
 Following [whitepaper §1.2](../../specs/e2ee/whitepaper.md#12-scope-and-assumptions),
