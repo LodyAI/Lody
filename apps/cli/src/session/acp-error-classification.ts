@@ -114,7 +114,10 @@ export const isAgentDisconnectedError = (error: unknown): boolean => {
 
 export const isAcpSessionNotFoundError = (error: unknown): boolean => {
   const parsed = parseACPError(error);
-  if (parsed?.code !== ACP_ERROR_CODES.INTERNAL_ERROR) {
+  if (
+    parsed?.code !== ACP_ERROR_CODES.INTERNAL_ERROR &&
+    parsed?.code !== ACP_ERROR_CODES.RESOURCE_NOT_FOUND
+  ) {
     return false;
   }
   return /\bsession not found\b/i.test(getACPDiagnosticText(error, parsed));
@@ -353,6 +356,9 @@ export const mapACPErrorToFailureReason = (error: ParsedACPError): ChatFailedRea
       }
       return 'acp_internal_error';
     case ACP_ERROR_CODES.RESOURCE_NOT_FOUND:
+      if (isAcpSessionNotFoundError(error)) {
+        return 'agent_disconnected';
+      }
       return 'acp_resource_not_found';
     case ACP_ERROR_CODES.REQUEST_CANCELLED:
       return 'acp_request_cancelled';
@@ -373,7 +379,7 @@ export const shouldTerminateOnACPError = (
   error: ParsedACPError,
   failureReason: ChatFailedReason
 ): boolean => {
-  if (failureReason === 'acp_auth_required') {
+  if (failureReason === 'acp_auth_required' || failureReason === 'agent_disconnected') {
     return true;
   }
   if (failureReason === 'acp_upstream_api_error') {

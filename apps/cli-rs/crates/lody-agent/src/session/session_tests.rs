@@ -1162,3 +1162,76 @@ rl.on('line', (line) => {{
         json!(["/tmp/extra-notes"])
     );
 }
+
+#[test]
+fn classify_prompt_rpc_error_maps_missing_session_32002_and_32603_without_catching_non_session_resources()
+ {
+    assert_eq!(
+        classify_prompt_rpc_error(
+            Some("acp-old"),
+            -32002,
+            "Session not found: acp-old".to_string(),
+            None
+        ),
+        AcpFailure::SessionNotFound {
+            session_id: "acp-old".to_string(),
+            detail: "Session not found: acp-old".to_string(),
+        }
+    );
+
+    assert_eq!(
+        classify_prompt_rpc_error(
+            Some("acp-old"),
+            -32002,
+            "Resource not found".to_string(),
+            Some(json!({ "details": "Session not found: acp-old" }))
+        ),
+        AcpFailure::SessionNotFound {
+            session_id: "acp-old".to_string(),
+            detail: "Session not found: acp-old".to_string(),
+        }
+    );
+
+    assert_eq!(
+        classify_prompt_rpc_error(
+            Some("acp-old"),
+            -32603,
+            "Internal error".to_string(),
+            Some(json!({ "details": "Session not found" }))
+        ),
+        AcpFailure::SessionNotFound {
+            session_id: "acp-old".to_string(),
+            detail: "Session not found".to_string(),
+        }
+    );
+
+    assert!(matches!(
+        classify_prompt_rpc_error(
+            Some("acp-old"),
+            -32002,
+            "Resource not found: /missing/file".to_string(),
+            None
+        ),
+        AcpFailure::AgentRpc { code: -32002, .. }
+    ));
+
+    assert!(matches!(
+        classify_prompt_rpc_error(
+            Some("acp-old"),
+            -32002,
+            "Session not found".to_string(),
+            Some(json!({ "details": "OAuth session expired" }))
+        ),
+        AcpFailure::AgentRpc { code: -32002, .. }
+    ));
+
+    assert!(matches!(
+        classify_prompt_rpc_error(
+            Some("acp-old"),
+            -32602,
+            "Session not found".to_string(),
+            None
+        ),
+        AcpFailure::AgentRpc { code: -32602, .. }
+    ));
+}

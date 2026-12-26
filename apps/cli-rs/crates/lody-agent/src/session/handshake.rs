@@ -685,15 +685,22 @@ pub(crate) fn open_session_with_policy(
             // AuthRequired and transient/internal errors MUST NEVER fall back silently to session/new!
             Err(err)
                 if allow_resume_fallback
-                    && matches!(
-                        err,
+                    && match &err {
                         AcpFailure::SessionNotFound { .. }
-                            | AcpFailure::Unsupported(_)
-                            | AcpFailure::AgentRpc {
-                                code: -32001 | -32601,
-                                ..
-                            }
-                    ) =>
+                        | AcpFailure::Unsupported(_)
+                        | AcpFailure::AgentRpc { code: -32601, .. } => true,
+                        AcpFailure::AgentRpc {
+                            code,
+                            message,
+                            data,
+                            ..
+                        } => AcpFailure::is_definitive_session_not_found_rpc(
+                            *code,
+                            message,
+                            data.as_ref(),
+                        ),
+                        _ => false,
+                    } =>
             {
                 lody_telemetry::tracing::warn!(
                     adapter_id = %rpc.supervisor.adapter_id(),
@@ -706,13 +713,22 @@ pub(crate) fn open_session_with_policy(
                 Ok(None)
             }
             Err(AcpFailure::AgentRpc {
-                code: -32001,
+                code,
                 message,
+                data,
                 ..
-            }) if !allow_resume_fallback => Err(AcpFailure::SessionNotFound {
-                session_id: existing_sid.to_string(),
-                detail: message,
-            }),
+            }) if !allow_resume_fallback
+                && AcpFailure::is_definitive_session_not_found_rpc(
+                    code,
+                    &message,
+                    data.as_ref(),
+                ) =>
+            {
+                Err(AcpFailure::SessionNotFound {
+                    session_id: existing_sid.to_string(),
+                    detail: AcpFailure::session_not_found_detail(message, data.as_ref()),
+                })
+            }
             Err(err) => Err(err),
         }
     };

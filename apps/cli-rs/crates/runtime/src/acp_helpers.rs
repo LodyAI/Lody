@@ -107,16 +107,18 @@ pub(crate) fn classify_prompt_failure(
         return PromptFailureDisposition::Cancelled;
     }
 
-    let action = f.user_action();
     if can_retry_pre_event
-        && action == AcpUserAction::Retry
         && matches!(
             f,
-            AcpFailure::ProcessCrashed { .. } | AcpFailure::TransportIo { .. }
+            AcpFailure::ProcessCrashed { .. }
+                | AcpFailure::TransportIo { .. }
+                | AcpFailure::SessionNotFound { .. }
         )
     {
         return PromptFailureDisposition::RetryPreEvent;
     }
+
+    let action = f.user_action();
 
     let (reason_code, formatted_message) = match action {
         AcpUserAction::SignIn => {
@@ -750,10 +752,77 @@ mod tests {
         };
         assert_eq!(
             classify_prompt_failure(Some(&missing_sess), "not found", true),
+            PromptFailureDisposition::RetryPreEvent
+        );
+        assert_eq!(
+            classify_prompt_failure(Some(&missing_sess), "not found", false),
             PromptFailureDisposition::Failed {
                 reason_code: "session_not_found",
                 user_action: Some(AcpUserAction::StartNewSession),
                 formatted_message: "session_not_found (s-1): expired".to_string(),
+            }
+        );
+
+        let (retry_disp, retry_events) = prompt_failure_kernel_events(
+            Some(&missing_sess),
+            "not found",
+            true,
+            false,
+            Generation(7),
+            "ws-1",
+            "sess-1",
+            "test",
+        );
+        assert_eq!(retry_disp, PromptFailureDisposition::RetryPreEvent);
+        assert!(matches!(
+            retry_events.as_slice(),
+            [KernelEvent::AgentDisconnectedBeforeEvents {
+                generation: Generation(7)
+            }]
+        ));
+
+        let (failed_disp, failed_events) = prompt_failure_kernel_events(
+            Some(&missing_sess),
+            "not found",
+            false,
+            false,
+            Generation(7),
+            "ws-1",
+            "sess-1",
+            "test",
+        );
+        assert_eq!(
+            failed_disp,
+            PromptFailureDisposition::Failed {
+                reason_code: "session_not_found",
+                user_action: Some(AcpUserAction::StartNewSession),
+                formatted_message: "session_not_found (s-1): expired".to_string(),
+            }
+        );
+        assert!(matches!(
+            failed_events.as_slice(),
+            [KernelEvent::AgentCrashed {
+                generation: Generation(7),
+                code,
+            }] if code == "session_not_found (s-1): expired"
+        ));
+
+        let non_session_resource = AcpFailure::AgentRpc {
+            method: "session/prompt".to_string(),
+            code: -32002,
+            message: "Resource not found: /missing/file".to_string(),
+            data: None,
+        };
+        assert_eq!(
+            classify_prompt_failure(
+                Some(&non_session_resource),
+                "Resource not found: /missing/file",
+                true
+            ),
+            PromptFailureDisposition::Failed {
+                reason_code: "acp_rpc_error",
+                user_action: Some(AcpUserAction::Retry),
+                formatted_message: "Resource not found: /missing/file".to_string(),
             }
         );
 

@@ -902,7 +902,8 @@ pub trait AcpLauncherPort: Send + Sync {
     ) -> PortResult<Box<dyn AcpSessionPort>>;
     /// Launches an ACP session without silently falling back to `session/new` when
     /// `spec.resume_session_id` cannot be resumed (`SessionNotFound`, `Unsupported`,
-    /// `-32001`, or `-32601`), letting callers sync prior history before opening a new session.
+    /// `-32001`, `-32601`, or definitive `"Session not found"` `-32002` / `-32603`),
+    /// letting callers sync prior history before opening a new session.
     fn launch_session_strict_resume(
         &self,
         spec: &AcpSpawnSpec,

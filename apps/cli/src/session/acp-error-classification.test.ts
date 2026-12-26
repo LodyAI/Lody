@@ -99,6 +99,74 @@ describe('ACP error classification', () => {
     expect(shouldTerminateOnACPError(parsed, 'agent_disconnected')).toBe(true);
   });
 
+  it.each([
+    {
+      label: 'message',
+      error: new RequestError(ACP_ERROR_CODES.RESOURCE_NOT_FOUND, 'Session not found: acp-old'),
+    },
+    {
+      label: 'data.details',
+      error: {
+        code: ACP_ERROR_CODES.RESOURCE_NOT_FOUND,
+        message: 'Resource not found',
+        data: { details: 'Session not found: acp-old' },
+      },
+    },
+  ])(
+    'maps -32002 session-not-found errors ($label) to recoverable terminating agent_disconnected',
+    ({ error }) => {
+      const parsed = parseACPError(error);
+      if (!parsed) {
+        throw new Error('expected ACP error to parse');
+      }
+      expect(isAcpSessionNotFoundError(error)).toBe(true);
+      expect(mapACPErrorToFailureReason(parsed)).toBe('agent_disconnected');
+      expect(shouldTerminateOnACPError(parsed, 'agent_disconnected')).toBe(true);
+      expect(
+        shouldRecoverStaleACPConnectionPrompt({
+          error,
+          alreadyAttempted: false,
+          hasPromptOutput: false,
+        })
+      ).toBe(true);
+      expect(
+        shouldRecoverStaleACPConnectionPrompt({
+          error,
+          alreadyAttempted: true,
+          hasPromptOutput: false,
+        })
+      ).toBe(false);
+      expect(
+        shouldRecoverStaleACPConnectionPrompt({
+          error,
+          alreadyAttempted: false,
+          hasPromptOutput: true,
+        })
+      ).toBe(false);
+    }
+  );
+
+  it('keeps non-session -32002 resource errors non-retried and non-terminating', () => {
+    const error = new RequestError(
+      ACP_ERROR_CODES.RESOURCE_NOT_FOUND,
+      'Resource not found: /missing/file'
+    );
+    const parsed = parseACPError(error);
+    if (!parsed) {
+      throw new Error('expected ACP error to parse');
+    }
+    expect(isAcpSessionNotFoundError(error)).toBe(false);
+    expect(mapACPErrorToFailureReason(parsed)).toBe('acp_resource_not_found');
+    expect(shouldTerminateOnACPError(parsed, 'acp_resource_not_found')).toBe(false);
+    expect(
+      shouldRecoverStaleACPConnectionPrompt({
+        error,
+        alreadyAttempted: false,
+        hasPromptOutput: false,
+      })
+    ).toBe(false);
+  });
+
   it('keeps upstream API failures retryable without terminating the session', () => {
     const parsed = parseACPError({
       code: ACP_ERROR_CODES.INTERNAL_ERROR,

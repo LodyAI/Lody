@@ -2370,6 +2370,64 @@ describe('MessageHandler ACP batching', () => {
     }
   });
 
+  it('recovers a stale ACP router returning -32002 Session not found and finishes in the same turn', async () => {
+    const h = await createRecoveryHarness({
+      resume: true,
+      promptError: new RequestError(-32002, 'Session not found: acp-old'),
+    });
+    const running = h.service.continueSession(h.message);
+    try {
+      await Promise.race([
+        h.retryStarted.promise,
+        running.then(() => {
+          throw new Error('Turn ended before -32002 retry');
+        }),
+      ]);
+      expect(h.submissions).toEqual(['old', 'replacement']);
+      expect(h.originalSession.agentClient).toBeNull();
+      h.emitText('recovered after -32002');
+      await h.host.flushACPUpdatesNow(h.sessionId);
+      h.finishRetry.resolve();
+      await running;
+      const history = await h.doc.sessionData.history.readAll();
+      expect(readItems(history.find((entry) => entry.id === h.turnId))).toEqual([
+        { type: 'text', text: 'recovered after -32002' },
+      ]);
+      expect(history.find((entry) => entry.id === h.message.userTurnId)?.status).toBe('handled');
+      expect(h.manager.getSession(h.sessionId)?.acpSessionId).toBe('acp-replacement');
+    } finally {
+      h.finishRetry.resolve();
+      await running;
+      await h.close();
+    }
+  });
+
+  it('terminates the stale ACP router on non-retryable -32002 Session not found instead of wedging', async () => {
+    vi.useRealTimers();
+    const h = await createRecoveryHarness({
+      resume: true,
+      priorOutput: 'partial before loss',
+      promptError: new RequestError(-32002, 'Session not found: acp-old'),
+    });
+    try {
+      await h.service.continueSession(h.message);
+      await h.service.drainInboxExecutions();
+      expect(h.submissions).toEqual(['old']);
+      expect(h.originalSession.agentClient).toBeNull();
+      expect(h.manager.getSession(h.sessionId)).toBeNull();
+      const history = await h.doc.sessionData.history.readAll();
+      expect(history.flatMap(readItems)).toContainEqual(
+        expect.objectContaining({
+          type: 'system_notice',
+          name: 'chat_failed',
+          meta: expect.objectContaining({ reason: 'agent_disconnected' }),
+        })
+      );
+    } finally {
+      await h.close();
+    }
+  });
+
   it('cancels and drains the replacement prompt after stale recovery', async () => {
     const h = await createRecoveryHarness({ resume: true });
     const running = h.service.continueSession(h.message);

@@ -1549,11 +1549,17 @@ rl.on("line", (line) => {{
       }}
     }}) + "\n");
   }} else if (msg.method === "session/load") {{
-    const code = mode === "not_found" ? -32001 : -32603;
+    const cases = {{
+      not_found: {{ code: -32001, message: "session missing" }},
+      resource_not_found_session: {{ code: -32002, message: "Session not found: missing-sid" }},
+      resource_not_found_file: {{ code: -32002, message: "Resource not found: /missing/file" }},
+      internal: {{ code: -32603, message: "transient internal error" }}
+    }};
+    const err = cases[mode] || cases.internal;
     process.stdout.write(JSON.stringify({{
       jsonrpc: "2.0",
       id: msg.id,
-      error: {{ code, message: mode === "not_found" ? "session missing" : "transient internal error" }}
+      error: err
     }}) + "\n");
   }} else if (msg.method === "session/new") {{
     process.stdout.write(JSON.stringify({{
@@ -1654,6 +1660,75 @@ rl.on("line", (line) => {{
         assert!(
             !calls3.lines().any(|l| l == "session/new"),
             "strict resume must never call session/new on -32001: calls={calls3:?}"
+        );
+
+        // Definitive -32002 "Session not found" follows the same contract as -32001.
+        fs::write(&log_path, "").unwrap();
+        let (tx4, _rx4) = std::sync::mpsc::channel();
+        let err4 = match launcher.launch_session_strict_resume(
+            &AcpSpawnSpec {
+                adapter_id: "custom:a04".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::from([(
+                    "LOAD_ERR_MODE".to_string(),
+                    "resource_not_found_session".to_string(),
+                )]),
+                mcp_mounts: Vec::new(),
+                resume_session_id: Some("missing-sid".to_string()),
+                session_config: None,
+            },
+            Arc::new(ChannelEventSink(tx4)),
+        ) {
+            Ok(_) => panic!("strict resume must not call session/new on -32002 Session not found"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err4.acp_failure(),
+                Some(AcpFailure::SessionNotFound { session_id, .. }) if session_id == "missing-sid"
+            ),
+            "expected SessionNotFound for -32002 Session not found, got {:?}",
+            err4.acp_failure()
+        );
+        let calls4 = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            !calls4.lines().any(|l| l == "session/new"),
+            "strict resume must never call session/new on -32002: calls={calls4:?}"
+        );
+
+        // Non-session -32002 (e.g. missing file) MUST stay AgentRpc(-32002) and never fall back.
+        fs::write(&log_path, "").unwrap();
+        let (tx5, _rx5) = std::sync::mpsc::channel();
+        let err5 = match StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "custom:a04".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::from([(
+                    "LOAD_ERR_MODE".to_string(),
+                    "resource_not_found_file".to_string(),
+                )]),
+                mcp_mounts: Vec::new(),
+                resume_session_id: Some("orig-native-sid".to_string()),
+                session_config: None,
+            },
+            Arc::new(ChannelEventSink(tx5)),
+            Duration::from_secs(10),
+        ) {
+            Ok(_) => panic!("non-session -32002 must not fall back to session/new"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err5, AcpFailure::AgentRpc { code: -32002, .. }),
+            "expected AgentRpc(-32002) for non-session resource error, got {err5:?}"
+        );
+        let calls5 = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            !calls5.lines().any(|l| l == "session/new"),
+            "non-session -32002 must never call session/new: calls={calls5:?}"
         );
     }
 
