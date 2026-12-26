@@ -1058,7 +1058,11 @@ impl LoroE2eeRuntimeEngine {
             .await
             .ok()?;
         if rt.is_locked().await {
+            let guard = self.prepare_at_rest_key_from_custody(ws, &custody);
             Box::pin(rt.unlock()).await.ok()?;
+            self.finish_workspace_unlock_with_guard(ws, guard)
+                .await
+                .ok()?;
         }
         let mut snap = self
             .ensure_desktop_ledger_writer_prefix(ws, cloud.as_ref(), &rt, &mut custody)

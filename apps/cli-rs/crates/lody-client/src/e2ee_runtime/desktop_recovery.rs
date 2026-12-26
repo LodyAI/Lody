@@ -814,6 +814,22 @@ impl LoroE2eeRuntimeEngine {
         }
     }
 
+    async fn ensure_desktop_workspace_unlocked(
+        &self,
+        ws: &WorkspaceId,
+        genesis: GenesisHash,
+        rt: &loro_e2ee::E2eeRuntime,
+    ) -> PortResult<()> {
+        if rt.is_locked().await || !self.is_workspace_unlocked(ws) {
+            let guard = Box::pin(self.unlock_runtime_with_at_rest_key(ws, rt))
+                .await
+                .map_err(|e| self.handle_runtime_err(ws, e))?;
+            self.commit_verified_pin(VerifiedPinProof::from_verified_ledger(ws.clone(), genesis))?;
+            self.finish_workspace_unlock_with_guard(ws, guard).await?;
+        }
+        Ok(())
+    }
+
     async fn desktop_seal_one_workspace(
         &self,
         cloud: &Arc<dyn E2eeCloudRpcPort>,
@@ -832,13 +848,8 @@ impl LoroE2eeRuntimeEngine {
         let rt = self
             .resolve_desktop_runtime_for_command(&ws, Some(gid))
             .await?;
-        if rt.is_locked().await || !self.is_workspace_unlocked(&ws) {
-            Box::pin(rt.unlock())
-                .await
-                .map_err(|e| self.handle_runtime_err(&ws, e))?;
-            self.commit_verified_pin(VerifiedPinProof::from_verified_ledger(ws.clone(), genesis))?;
-            self.finish_workspace_unlock(&ws).await?;
-        }
+        self.ensure_desktop_workspace_unlocked(&ws, genesis, &rt)
+            .await?;
         let mut custody = self.unseal_workspace_custody(&ws).await?;
         drop(
             self.ensure_desktop_ledger_writer_prefix(&ws, cloud.as_ref(), &rt, &mut custody)
@@ -1487,16 +1498,8 @@ impl LoroE2eeRuntimeEngine {
             let rt = self
                 .resolve_desktop_runtime_for_command(&ws, Some(gid))
                 .await?;
-            if rt.is_locked().await || !self.is_workspace_unlocked(&ws) {
-                Box::pin(rt.unlock())
-                    .await
-                    .map_err(|e| self.handle_runtime_err(&ws, e))?;
-                self.commit_verified_pin(VerifiedPinProof::from_verified_ledger(
-                    ws.clone(),
-                    genesis,
-                ))?;
-                self.finish_workspace_unlock(&ws).await?;
-            }
+            self.ensure_desktop_workspace_unlocked(&ws, genesis, &rt)
+                .await?;
             let member = rt
                 .member_id()
                 .await
@@ -1675,16 +1678,8 @@ impl LoroE2eeRuntimeEngine {
                         let rt = self
                             .resolve_desktop_runtime_for_command(&ws, Some(gid))
                             .await?;
-                        if rt.is_locked().await || !self.is_workspace_unlocked(&ws) {
-                            Box::pin(rt.unlock())
-                                .await
-                                .map_err(|e| self.handle_runtime_err(&ws, e))?;
-                            self.commit_verified_pin(VerifiedPinProof::from_verified_ledger(
-                                ws.clone(),
-                                genesis,
-                            ))?;
-                            self.finish_workspace_unlock(&ws).await?;
-                        }
+                        self.ensure_desktop_workspace_unlocked(&ws, genesis, &rt)
+                            .await?;
                         if let Some(member) = rt.member_id().await {
                             Box::pin(revoke_specific_recovery_device(
                                 self, &cloud, &ws, &rt, gid, member, target_r,

@@ -55,6 +55,8 @@ zeroize.workspace = true
 
 [dev-dependencies]
 flock-rs.workspace = true
+loro-repo-engine.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

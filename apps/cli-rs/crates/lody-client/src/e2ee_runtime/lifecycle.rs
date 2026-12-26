@@ -424,6 +424,10 @@ impl LoroE2eeRuntimeEngine {
             slot.unlocked = false;
             slot.revoked_reason.get_or_insert(reason);
         }
+        drop(guard);
+        if let Some(ring) = self.at_rest_keys.as_ref() {
+            ring.forget(&workspace_id.0);
+        }
     }
 
     pub(super) fn group_id_from_pin_or_payload(
@@ -551,6 +555,15 @@ impl LoroE2eeRuntimeEngine {
         if let Some(state) = self.legacy_cutover_reply(workspace_id, &rt).await? {
             return Ok(state);
         }
+        let at_rest_guard = if !self.is_workspace_unlocked(workspace_id)
+            && rt.device_id().await.is_some()
+            && !rt.is_locked().await
+        {
+            self.prepare_at_rest_key_for_unlock(workspace_id, &rt, true)
+                .await
+        } else {
+            super::at_rest::PendingAtRestKeyGuard::noop()
+        };
         match rt.sync_ledger().await {
             Ok(snap) => {
                 let genesis = GenesisHash::from_bytes(snap.genesis);
@@ -571,7 +584,10 @@ impl LoroE2eeRuntimeEngine {
                         .map_err(|e| self.handle_runtime_err(workspace_id, e))?
                         .locked
                 {
-                    self.finish_workspace_unlock(workspace_id).await?;
+                    self.finish_workspace_unlock_with_guard(workspace_id, at_rest_guard)
+                        .await?;
+                } else {
+                    drop(at_rest_guard);
                 }
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
@@ -1043,13 +1059,22 @@ impl LoroE2eeRuntimeEngine {
         if let Some(state) = self.legacy_cutover_reply(workspace_id, &rt).await? {
             return Ok(state);
         }
-        let unlocked = match rt.unlock().await {
+        let mut at_rest_guard = self
+            .prepare_at_rest_key_for_unlock(workspace_id, &rt, false)
+            .await;
+        let unlocked = match Box::pin(rt.unlock()).await {
             // The halt may come from an older version of this app. Only replaying the ledger with
             // this version can tell, and clears the halt if every record is supported now.
-            Err(RuntimeError::UpgradeRequired { .. }) => match rt.sync_ledger().await {
-                Ok(_) => rt.unlock().await,
-                Err(err) => Err(err),
-            },
+            Err(RuntimeError::UpgradeRequired { .. }) => {
+                drop(at_rest_guard);
+                at_rest_guard = self
+                    .prepare_at_rest_key_for_unlock(workspace_id, &rt, true)
+                    .await;
+                match rt.sync_ledger().await {
+                    Ok(_) => Box::pin(rt.unlock()).await,
+                    Err(err) => Err(err),
+                }
+            }
             result => result,
         };
         match unlocked {
@@ -1061,7 +1086,8 @@ impl LoroE2eeRuntimeEngine {
                         genesis,
                     ))?;
                 }
-                self.finish_workspace_unlock(workspace_id).await?;
+                self.finish_workspace_unlock_with_guard(workspace_id, at_rest_guard)
+                    .await?;
                 self.refresh_bound_account_id();
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
@@ -1071,6 +1097,7 @@ impl LoroE2eeRuntimeEngine {
                 }))
             }
             Err(err) => {
+                drop(at_rest_guard);
                 if matches!(err, RuntimeError::CorruptCustody(_))
                     && has_empty_custody_blob(&rt, &self.store).await
                 {
@@ -1120,13 +1147,17 @@ impl LoroE2eeRuntimeEngine {
             .wiped_reason
             .or(before.pending_wipe)
             .or(before.wiped_reason);
-        if let Some(reason) = wiped
-            && let Some(WorkspaceE2eeSlot::Encrypted(slot)) =
+        if let Some(reason) = wiped {
+            if let Some(WorkspaceE2eeSlot::Encrypted(slot)) =
                 self.workspaces.write().get_mut(workspace_id)
-        {
-            slot.unlocked = false;
-            slot.revoked_reason.get_or_insert(reason);
-            slot.pending_pairing = None;
+            {
+                slot.unlocked = false;
+                slot.revoked_reason.get_or_insert(reason);
+                slot.pending_pairing = None;
+            }
+            if let Some(ring) = self.at_rest_keys.as_ref() {
+                ring.forget(&workspace_id.0);
+            }
         }
         *self.cached_recovery_vault.lock().await = None;
         let wipe_completed = after.wiped_reason.is_some();
@@ -1199,6 +1230,9 @@ impl LoroE2eeRuntimeEngine {
             slot.unlocked = false;
             slot.revoked_reason = Some(reason);
             slot.pending_pairing = None;
+        }
+        if let Some(ring) = self.at_rest_keys.as_ref() {
+            ring.forget(&workspace_id.0);
         }
         self.emit_state(E2eeState::PinRejected {
             workspace_id: workspace_id.clone(),

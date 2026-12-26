@@ -77,16 +77,143 @@ pub(super) fn derive_workspace_at_rest_key(
 }
 
 impl LoroE2eeRuntimeEngine {
-    /// Marks an encrypted workspace unlocked and installs its namespace at-rest key before any
-    /// content access can open the namespace database.
+    /// Installs the workspace's legacy at-rest key before `rt.unlock()` can push keyring state
+    /// and open a `schema_version = 2` namespace database, forgetting it again if the guard drops
+    /// uncommitted (unlock failure, early return, or cancellation).
+    pub(super) async fn prepare_at_rest_key_for_unlock(
+        &self,
+        workspace_id: &WorkspaceId,
+        rt: &loro_e2ee::E2eeRuntime,
+        allow_upgrade_halt: bool,
+    ) -> PendingAtRestKeyGuard<'_> {
+        let Some(ring) = self.at_rest_keys.as_deref() else {
+            return PendingAtRestKeyGuard::noop();
+        };
+        if ring.key_for(&workspace_id.0).is_some() && self.is_workspace_unlocked(workspace_id) {
+            return PendingAtRestKeyGuard::noop();
+        }
+        let scope = match rt.scope().await {
+            Some(scope) => scope,
+            None => match self.pinned_mode(workspace_id) {
+                Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => {
+                    let Ok(group_id) = GenesisHash::parse_lowercase_hex(&genesis_hash)
+                        .map(GenesisHash::into_bytes)
+                    else {
+                        return PendingAtRestKeyGuard::noop();
+                    };
+                    CustodyScope {
+                        server_id: self
+                            .control_backend
+                            .profile()
+                            .server_id
+                            .as_str()
+                            .to_string(),
+                        group_id,
+                    }
+                }
+                _ => return PendingAtRestKeyGuard::noop(),
+            },
+        };
+        let Ok(Some(loaded)) = self.store.load(&scope).await else {
+            return PendingAtRestKeyGuard::noop();
+        };
+        if loaded.safety_flags.effective_wipe_reason().is_some()
+            || (!allow_upgrade_halt
+                && (loaded.upgrade_required || !loaded.safety_flags.upgrade_halts.is_empty()))
+            || loaded.custody_blob.is_empty()
+        {
+            return PendingAtRestKeyGuard::noop();
+        }
+        let Ok(custody) = unseal_custody_blob(self, workspace_id, &scope, &loaded, true).await
+        else {
+            return PendingAtRestKeyGuard::noop();
+        };
+        let Ok(key) = derive_workspace_at_rest_key(
+            &scope.server_id,
+            &scope.group_id,
+            &custody.device_id,
+            &custody.secrets.encryption_seed,
+        ) else {
+            return PendingAtRestKeyGuard::noop();
+        };
+        ring.install(&workspace_id.0, key);
+        PendingAtRestKeyGuard {
+            ring: Some(ring),
+            namespace: workspace_id.0.clone(),
+            installed_by_guard: true,
+            committed: false,
+        }
+    }
+
+    /// Variant of [`Self::prepare_at_rest_key_for_unlock`] reusing already-unsealed custody.
+    pub(super) fn prepare_at_rest_key_from_custody(
+        &self,
+        workspace_id: &WorkspaceId,
+        custody: &super::custody::UnsealedWorkspaceCustody,
+    ) -> PendingAtRestKeyGuard<'_> {
+        let Some(ring) = self.at_rest_keys.as_deref() else {
+            return PendingAtRestKeyGuard::noop();
+        };
+        if ring.key_for(&workspace_id.0).is_some() && self.is_workspace_unlocked(workspace_id) {
+            return PendingAtRestKeyGuard::noop();
+        }
+        let Ok(key) = derive_workspace_at_rest_key(
+            &custody.scope.server_id,
+            &custody.scope.group_id,
+            &custody.device_id,
+            &custody.secrets.encryption_seed,
+        ) else {
+            return PendingAtRestKeyGuard::noop();
+        };
+        ring.install(&workspace_id.0, key);
+        PendingAtRestKeyGuard {
+            ring: Some(ring),
+            namespace: workspace_id.0.clone(),
+            installed_by_guard: true,
+            committed: false,
+        }
+    }
+
+    /// Installs the workspace's at-rest migration key (when custody unseals cleanly) and runs
+    /// `rt.unlock()`, rolling back the provisional key if unlock fails.
+    pub(super) async fn unlock_runtime_with_at_rest_key(
+        &self,
+        workspace_id: &WorkspaceId,
+        rt: &loro_e2ee::E2eeRuntime,
+    ) -> Result<PendingAtRestKeyGuard<'_>, loro_e2ee::RuntimeError> {
+        let guard = self
+            .prepare_at_rest_key_for_unlock(workspace_id, rt, false)
+            .await;
+        Box::pin(rt.unlock()).await?;
+        Ok(guard)
+    }
+
+    /// Marks an encrypted workspace unlocked and ensures its namespace at-rest key is installed
+    /// before any content access can open the namespace database.
     pub(super) async fn finish_workspace_unlock(
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<()> {
+        self.finish_workspace_unlock_with_guard(workspace_id, PendingAtRestKeyGuard::noop())
+            .await
+    }
+
+    /// Commits a pre-installed [`PendingAtRestKeyGuard`] on unlock completion, or derives and
+    /// installs the key when no guard had installed one yet (e.g. `create_group` or pairing).
+    pub(super) async fn finish_workspace_unlock_with_guard(
+        &self,
+        workspace_id: &WorkspaceId,
+        guard: PendingAtRestKeyGuard<'_>,
+    ) -> PortResult<()> {
         self.mark_workspace_unlocked(workspace_id, true);
         let Some(ring) = self.at_rest_keys.as_ref() else {
+            guard.commit();
             return Ok(());
         };
+        if guard.installed_by_guard {
+            guard.commit();
+            return Ok(());
+        }
         let key = match self.derive_unlocked_at_rest_key(workspace_id).await {
             Ok(key) => key,
             Err(err) => {
@@ -95,7 +222,44 @@ impl LoroE2eeRuntimeEngine {
             }
         };
         ring.install(&workspace_id.0, key);
+        guard.commit();
         Ok(())
+    }
+}
+
+/// RAII rollback guard for a namespace at-rest key installed before `E2eeRuntime::unlock()`.
+/// Holds only a shared reference to [`AtRestKeyRing`] (never a lock guard) so it is safe across
+/// `.await`.
+pub(super) struct PendingAtRestKeyGuard<'a> {
+    ring: Option<&'a AtRestKeyRing>,
+    namespace: String,
+    installed_by_guard: bool,
+    committed: bool,
+}
+
+impl PendingAtRestKeyGuard<'_> {
+    pub(super) fn noop() -> Self {
+        Self {
+            ring: None,
+            namespace: String::new(),
+            installed_by_guard: false,
+            committed: false,
+        }
+    }
+
+    pub(super) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PendingAtRestKeyGuard<'_> {
+    fn drop(&mut self) {
+        if self.installed_by_guard
+            && !self.committed
+            && let Some(ring) = self.ring
+        {
+            ring.forget(&self.namespace);
+        }
     }
 }
 

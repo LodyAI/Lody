@@ -121,6 +121,7 @@ impl Drop for MergedKeyringState {
 pub(crate) struct WorkspaceKeyringOwners {
     owners: BTreeMap<KeyringOwner, HubKeyringState>,
     last_merged: Option<MergedKeyringState>,
+    machine_room_encrypted: bool,
 }
 
 impl WorkspaceKeyringOwners {
@@ -234,19 +235,27 @@ impl HubKeyringAdapter {
             ));
         }
 
-        let (mut next_owners, prev_merged) = {
+        let (mut next_owners, prev_merged, mut machine_room_encrypted) = {
             let guard = self.hub.keyring_owners.lock();
             match guard.get(workspace_id) {
-                Some(entry) => (entry.owners.clone(), entry.last_merged.clone()),
-                None => (BTreeMap::new(), None),
+                Some(entry) => (
+                    entry.owners.clone(),
+                    entry.last_merged.clone(),
+                    entry.machine_room_encrypted,
+                ),
+                None => (BTreeMap::new(), None, false),
             }
         };
         next_owners.insert(owner, state.clone());
         let merged = merge_owner_states(&next_owners)?;
 
         self.install_merged_state(workspace_id, &merged, prev_merged.as_ref())?;
-        if prev_merged.is_none() {
+        // During an UpgradeRequired halt (`receiving_held == true`), defer opening the namespace
+        // database until receiving resumes so a sealed schema_version = 2 file is not mutated or
+        // rejected before the halt clears.
+        if !merged.receiving_held && !machine_room_encrypted {
             self.encrypt_machine_room(workspace_id)?;
+            machine_room_encrypted = true;
         }
 
         self.hub.keyring_owners.lock().insert(
@@ -254,6 +263,7 @@ impl HubKeyringAdapter {
             WorkspaceKeyringOwners {
                 owners: next_owners,
                 last_merged: Some(merged),
+                machine_room_encrypted,
             },
         );
         Ok(())
@@ -274,10 +284,14 @@ impl HubKeyringAdapter {
         workspace_id: &WorkspaceId,
     ) -> PortResult<()> {
         let _op = self.hub.keyring_op_lock.lock();
-        let (mut next_owners, prev_merged) = {
+        let (mut next_owners, prev_merged, machine_room_encrypted) = {
             let guard = self.hub.keyring_owners.lock();
             match guard.get(workspace_id) {
-                Some(entry) => (entry.owners.clone(), entry.last_merged.clone()),
+                Some(entry) => (
+                    entry.owners.clone(),
+                    entry.last_merged.clone(),
+                    entry.machine_room_encrypted,
+                ),
                 None => {
                     drop(guard);
                     self.hub.clear_workspace_keyring_memory(workspace_id);
@@ -301,6 +315,7 @@ impl HubKeyringAdapter {
             WorkspaceKeyringOwners {
                 owners: next_owners,
                 last_merged: Some(merged),
+                machine_room_encrypted,
             },
         );
         Ok(())

@@ -563,6 +563,78 @@ fn encrypted_namespace_migrates_once_and_reopens_without_storage_keys() {
     assert_eq!(read(&hub).unwrap(), Some(json!("unsynced")));
 }
 
+#[test]
+fn receive_hold_defers_opening_legacy_namespace_until_hold_clears() {
+    use legacy_namespace::{schema, seal_legacy};
+    use lody_engine::hub::AtRestKey;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("loro");
+    let ws = WorkspaceId("ws-hold-v2".into());
+    let notes = RoomKey::flock("notes");
+    let machine = MachineId("device-hold".into());
+    let key = [0x6b; 32];
+
+    let hub = LoroEngineHub::open_dir(dir.path(), machine.clone()).unwrap();
+    hub.configure_workspace_e2ee(&ws, [0x21; 32], [0x92; 32], &[])
+        .unwrap();
+    hub.install_epoch_keys(
+        &ws,
+        &[EpochKeyMaterial {
+            epoch: 0,
+            key_bytes: vec![0xe1; 32],
+        }],
+    )
+    .unwrap();
+    hub.flock_put(&ws, &notes, &["k"], &json!("held-data"))
+        .unwrap();
+    drop(hub);
+
+    seal_legacy(&root, &ws.0, AtRestKey::from_bytes(key));
+    let key_available = Arc::new(AtomicBool::new(false));
+    let key_flag = Arc::clone(&key_available);
+    let hub = LoroEngineHub::open_dir_with_migration_provider(
+        dir.path(),
+        machine,
+        Arc::new(move |ns: &str| {
+            Ok((ns == "ws-hold-v2" && key_flag.load(Ordering::SeqCst))
+                .then(|| AtRestKey::from_bytes(key)))
+        }),
+    )
+    .unwrap();
+    let adapter = HubKeyringAdapter::for_owner(Arc::clone(&hub), KeyringOwner::Personal);
+    let held_state = HubKeyringState {
+        genesis: [0x21; 32],
+        content_version: 0,
+        admitted_writers: BTreeSet::new(),
+        admitted_devices: Vec::new(),
+        epoch_keys: vec![(0, [0xe1; 32])],
+        seal_epoch: None,
+        local_signer: None,
+        sealing_held: true,
+        receiving_held: true,
+    };
+    adapter
+        .apply_state(&ws, &held_state)
+        .expect("receive-held apply must not open sealed schema_version = 2 namespace");
+    assert_eq!(schema(&root, &ws.0), 2);
+    assert!(adapter.lifecycle_state(&ws).receiving_held);
+
+    key_available.store(true, Ordering::SeqCst);
+    let mut active_state = held_state;
+    active_state.sealing_held = false;
+    active_state.receiving_held = false;
+    adapter
+        .apply_state(&ws, &active_state)
+        .expect("clearing receive hold must encrypt machine room and migrate schema_version = 2");
+    assert_eq!(schema(&root, &ws.0), 1);
+    assert_eq!(
+        hub.flock_get_optional(&ws, &notes, &["k"]).unwrap(),
+        Some(json!("held-data"))
+    );
+}
+
 fn derive_p384_pubkey(scalar: [u8; 48]) -> [u8; 97] {
     let tmp = loro_repo_engine::LodyKeyringProtector::new();
     tmp.configure_namespace_v1("tmp", [0x01; 32])
