@@ -1,0 +1,257 @@
+import * as stylex from '@stylexjs/stylex';
+import type { Meta, StoryObj } from '@storybook/react';
+import type {
+  BotCollabRequestDoc,
+  BotWorkItemDoc,
+  MachineId,
+  SessionId,
+  SessionMeta,
+  SessionStatus,
+} from '@lody/shared';
+import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
+import type { ComponentProps } from 'react';
+import { fn, userEvent } from 'storybook/test';
+import { BotTaskBoardView } from '@/components/bot/bot-task-board';
+import {
+  buildBotTaskBoard,
+  type BotTaskConversationContext,
+} from '@/components/bot/bot-task-board-model';
+import { buildChildSessionsByParent } from '@/components/sessions/session-list-rows';
+
+const styles = stylex.create({
+  panel: { height: '100vh', maxWidth: 820 },
+  narrow: { width: 340 },
+});
+
+const coordinatorId = 'bot-coordinator' as SessionId;
+const NOW = Date.now();
+const minutesAgo = (minutes: number) => NOW - minutes * 60_000;
+
+const session = (id: string, minutes: number, overrides: Partial<SessionMeta>): SessionMeta =>
+  ({
+    id: id as SessionId,
+    machineId: 'machine-1' as MachineId,
+    userId: 'user-1',
+    createdAt: new Date(minutesAgo(minutes + 60)).toISOString(),
+    lastMessageAt: minutesAgo(minutes),
+    lastReadAt: NOW,
+    cliType: 'builtin',
+    agentType: 'claude',
+    openedBySessionId: coordinatorId,
+    project: { kind: 'github', repoFullName: 'acme/web' },
+    ...overrides,
+  }) as SessionMeta;
+
+const workItem = (
+  id: string,
+  minutes: number,
+  overrides: Partial<BotWorkItemDoc>
+): BotWorkItemDoc =>
+  ({
+    id,
+    createdAt: minutesAgo(minutes + 60),
+    updatedAt: minutesAgo(minutes),
+    ...overrides,
+  }) as BotWorkItemDoc;
+
+const sessions: SessionMeta[] = [
+  session(coordinatorId, 0, { openedBySessionId: undefined, bot: { version: 1 } }),
+  session('work-1', 1, {
+    title: '排查用户直聊 Worker 后主 Bot 重复派发和打扰',
+    branchName: 'session/268d1bb1',
+  }),
+  session('work-2', 5, { title: '排查官网收录报告大量重定向', branchName: 'session/f311b64d' }),
+  session('work-3', 8, {
+    title: '核对发消息事件变更与日活口径',
+    branchName: 'investigate-dau-event-definition',
+  }),
+  session('review-a', 1380, {
+    workItemId: 'wi-review',
+    workItemRole: 'feedback',
+    title: '核实开发团队查看全部反馈的入口',
+    branchName: 'feedback-view-guide',
+  }),
+  session('review-b', 43, {
+    workItemId: 'wi-review',
+    workItemRole: 'fork',
+    title: '反馈排查：Fork to New Session 是否仅支持 worktree',
+    branchName: 'investigate-fork-session-support',
+    diffStats: { allChange: { add: 1, del: 1 } },
+    pullRequests: [
+      { url: 'https://github.com/acme/web/pull/5216', number: 5216, status: 'merged' },
+    ],
+  } as unknown as Partial<SessionMeta>),
+  session('review-c', 95, { title: '修复深色模式下的对比度', branchName: 'fix-dark-contrast' }),
+  session('done-1', 300, {
+    title: '补齐图片上传链路',
+    isArchived: true,
+    botTaskAcceptedAt: minutesAgo(200),
+  }),
+  session('done-2', 420, {
+    title: '整理发布说明',
+    isArchived: true,
+    botTaskAcceptedAt: minutesAgo(400),
+  }),
+];
+
+const workItems: Record<string, BotWorkItemDoc> = {
+  'wi-review': workItem('wi-review', 43, {
+    title: '用户反馈清单与第 12–14 条排查',
+    stage: 'review',
+    progressNote: '#5216 同步最新 main 后完整 CI 通过，无冲突，待合并决定。',
+    mode: 'direct',
+    externalRefs: [{ kind: 'issue', label: 'Issue #42', uri: 'https://example.com/issues/42' }],
+  } as Partial<BotWorkItemDoc>),
+  'wi-proposed': workItem('wi-proposed', 12, {
+    title: '给导出功能补充 CSV 编码选项',
+    stage: 'proposed',
+  }),
+  'wi-blocked': workItem('wi-blocked', 3, {
+    title: '告警分诊：支付回调偶发超时',
+    stage: 'blocked',
+    pendingAction:
+      '回调在高峰期有 0.4% 超时，可以先把超时放宽到 10 秒止血，再单独排查慢查询。是否同意先放宽？',
+    contextSessionId: 'trigger-context' as SessionId,
+  }),
+};
+
+const liveStatuses = new Map<string, SessionStatus>(
+  ['work-1', 'work-2', 'work-3'].map((id) => [id, { type: 'running' } as SessionStatus])
+);
+
+const taskContextByKey = new Map<string, BotTaskConversationContext>(
+  [...sessions.map((item) => item.id as string), ...Object.keys(workItems)].map((key) => [
+    key,
+    { turnId: `turn-${key}` },
+  ])
+);
+
+const buildBoard = (items: Record<string, BotWorkItemDoc>) =>
+  buildBotTaskBoard({
+    sessions,
+    childSessionsByParent: buildChildSessionsByParent(sessions),
+    coordinatorSessionId: coordinatorId,
+    currentUserId: 'user-1',
+    liveSessionStatuses: liveStatuses,
+    sendStates: {},
+    workItems: items,
+  });
+
+const collabBase = {
+  v: 1,
+  toBotId: 'bot-2',
+  toBotName: 'Alex Bot',
+  toOwnerUserId: 'user-2',
+  fromUserId: 'user-1',
+  fromSessionId: coordinatorId,
+};
+const collabRequests = [
+  {
+    request: {
+      ...collabBase,
+      id: 'collab-1',
+      prompt: '帮忙确认结算页文案的最终版本，下午要合入。',
+      status: 'pending',
+      createdAt: minutesAgo(6),
+      updatedAt: minutesAgo(6),
+    } as unknown as BotCollabRequestDoc,
+    direction: 'outgoing',
+    targetOwnerName: 'Alex',
+    targetAvatarUrl: null,
+    visibleStatus: 'pending',
+  },
+  {
+    request: {
+      ...collabBase,
+      id: 'collab-2',
+      prompt: '发布窗口调整到下午四点。',
+      status: 'running',
+      createdAt: minutesAgo(20),
+      updatedAt: minutesAgo(20),
+    } as unknown as BotCollabRequestDoc,
+    direction: 'outgoing',
+    targetOwnerName: 'Sam',
+    targetAvatarUrl: null,
+    visibleStatus: 'running',
+  },
+] satisfies ComponentProps<typeof BotTaskBoardView>['outgoingCollabRequests'];
+
+const storyPlatform = createLocalPlatformProvider({
+  session: createStaticStore({ status: 'unauthenticated' }),
+  workspaces: createStaticStore({ status: 'ready', workspaces: [], activeWorkspaceId: null }),
+});
+
+const { 'wi-review': reviewItem } = workItems;
+
+const meta = {
+  title: 'Bot/TaskBoard',
+  component: BotTaskBoardView,
+  parameters: { layout: 'fullscreen' },
+  args: {
+    board: buildBoard({ 'wi-review': reviewItem! }),
+    taskContextByKey,
+    getSessionHref: (id) => `/ws/sessions/${id}`,
+    onOpenSession: fn(),
+    onOpenPr: fn(),
+    onJumpToMessage: fn(),
+    onAcceptTasks: fn(),
+    onCompleteStandalone: fn(),
+    onIgnoreTask: fn(),
+    onRestoreTask: fn(),
+    onSendCoordinatorPrompt: fn(),
+    onPrefillCoordinatorPrompt: fn(),
+    hideTitle: true,
+  },
+  decorators: [
+    (Story) => (
+      <PlatformContext.Provider value={storyPlatform}>
+        <Story />
+      </PlatformContext.Provider>
+    ),
+  ],
+  render: (args) => (
+    <div {...stylex.props(styles.panel)}>
+      <BotTaskBoardView {...args} />
+    </div>
+  ),
+} satisfies Meta<typeof BotTaskBoardView>;
+
+export default meta;
+type Story = StoryObj<typeof meta>;
+
+export const Default: Story = {};
+
+/** Every section at once; collapsed rows stay the same height throughout. */
+export const AllSections: Story = {
+  args: {
+    board: buildBoard(workItems),
+    outgoingCollabRequests: collabRequests,
+    onCancelCollabRequest: fn(),
+    onConfirmCollabItems: fn(),
+    onJumpToCollabRequest: fn(),
+  },
+};
+
+export const Narrow: Story = {
+  args: AllSections.args,
+  render: (args) => (
+    <div {...stylex.props(styles.panel, styles.narrow)}>
+      <BotTaskBoardView {...args} />
+    </div>
+  ),
+};
+
+export const DetailsExpanded: Story = {
+  play: async ({ canvasElement }) => {
+    const card = canvasElement.querySelector<HTMLElement>('[data-project-task-card="wi-review"]')!;
+    await userEvent.click(card.querySelector('[data-bot-task-board-details-toggle]')!);
+  },
+};
+
+export const Empty: Story = {
+  args: {
+    board: { needsYou: [], working: [], review: [], accepted: [], ignored: [] },
+    taskContextByKey: null,
+  },
+};
