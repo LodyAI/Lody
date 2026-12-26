@@ -1747,6 +1747,56 @@ describe('recovery vault settings actions', () => {
     }
   });
 
+  it('still runs chained workspace backup after unmounting while password vault creation is in flight', async () => {
+    const createStarted = Promise.withResolvers<void>();
+    const creation = Promise.withResolvers<
+      { outcome: 'cancelled' } | { outcome: 'created'; vaultId: string }
+    >();
+    const setupCalls: unknown[] = [];
+    const port = fakeRecoveryPort(
+      {
+        hasVault: false,
+        replacing: false,
+        covered: [workspace('a', { kind: 'notSet' })],
+        uncovered: [],
+      },
+      {
+        passkeyAvailable: async () => false,
+        createWithPasskey: null,
+        createWithPassword: async () => {
+          createStarted.resolve();
+          return creation.promise;
+        },
+        setupWorkspace: async (id, method, options) => {
+          setupCalls.push([id, method, options]);
+          return { outcome: 'Committed', recoverable: true };
+        },
+      }
+    );
+    const view = await mount(undefined, {}, port, { workspaceId: 'a' });
+    let unmounted = false;
+    try {
+      await view.clickId('e2ee-recovery-backup-here');
+      await typeInput('e2ee-recovery-new-password', 'correct-horse-battery-staple');
+      await typeInput('e2ee-recovery-confirm-password', 'correct-horse-battery-staple');
+      await act(async () => dialogButton('e2ee.recovery.createWithPassword')!.click());
+      await createStarted.promise;
+
+      unmounted = true;
+      view.done();
+
+      await act(async () => {
+        creation.resolve({ outcome: 'created', vaultId: 'v'.repeat(32) });
+      });
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
+
+      expect(setupCalls).toEqual([['a', 'password', { password: 'correct-horse-battery-staple' }]]);
+    } finally {
+      creation.resolve({ outcome: 'cancelled' });
+      if (!unmounted) view.done();
+    }
+  });
+
   it('dismisses E2eeRecoveryNotice immediately once backup completes in RecoveryVaultSection', async () => {
     let planState: RecoveryPlan = {
       hasVault: true,

@@ -1455,25 +1455,27 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
   ): Promise<Result | undefined> => {
     const ticket = operation.current;
     const created = await createFn();
-    if (operation.current !== ticket) return undefined;
     if (created.outcome !== 'created') return undefined;
     // Invalidate any earlier in-flight plan read and record the created vault locally so
     // mode transitions to 'ready' in the same commit without waiting on a slow plan RPC.
-    planRequest.current++;
-    setPlan((prev) =>
-      prev
-        ? {
-            ...prev,
-            hasVault: true,
-            replacing: false,
-            methods: {
-              hasFile: method === 'file',
-              hasPassword: method === 'password',
-              hasPasskey: method === 'passkey',
-            },
-          }
-        : prev
-    );
+    // Guard only the UI patch so leaving the section never drops markChecked or chained backup.
+    if (operation.current === ticket) {
+      planRequest.current++;
+      setPlan((prev) =>
+        prev
+          ? {
+              ...prev,
+              hasVault: true,
+              replacing: false,
+              methods: {
+                hasFile: method === 'file',
+                hasPassword: method === 'password',
+                hasPasskey: method === 'passkey',
+              },
+            }
+          : prev
+      );
+    }
     if (method === 'file') markChecked(Date.now());
     onVaultCreated?.();
     if (!backupWorkspaceId) return { kind: 'created', vaultId: created.vaultId, method };
