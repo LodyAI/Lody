@@ -46,20 +46,36 @@ describe('annual-review policy', () => {
       shouldShowAnnualReviewInvitation({
         now: inSeason,
         workspaceKey: 'ws-1',
+        dayCount: 30,
         year: 2026,
       })
     ).toBe(true);
 
     expect(
-      shouldShowAnnualReviewInvitation({ now: inSeason, workspaceKey: 'ws-1', isE2e: true })
+      shouldShowAnnualReviewInvitation({ now: inSeason, workspaceKey: 'ws-1', dayCount: 6 })
     ).toBe(false);
+
     expect(
-      shouldShowAnnualReviewInvitation({ now: inSeason, workspaceKey: 'ws-1', isEmbedded: true })
+      shouldShowAnnualReviewInvitation({
+        now: inSeason,
+        workspaceKey: 'ws-1',
+        dayCount: 30,
+        isE2e: true,
+      })
     ).toBe(false);
     expect(
       shouldShowAnnualReviewInvitation({
         now: inSeason,
         workspaceKey: 'ws-1',
+        dayCount: 30,
+        isEmbedded: true,
+      })
+    ).toBe(false);
+    expect(
+      shouldShowAnnualReviewInvitation({
+        now: inSeason,
+        workspaceKey: 'ws-1',
+        dayCount: 30,
         hasLandingHint: true,
       })
     ).toBe(false);
@@ -67,6 +83,7 @@ describe('annual-review policy', () => {
       shouldShowAnnualReviewInvitation({
         now: inSeason,
         workspaceKey: 'ws-1',
+        dayCount: 30,
         hasComposerNotice: true,
       })
     ).toBe(false);
@@ -74,6 +91,7 @@ describe('annual-review policy', () => {
       shouldShowAnnualReviewInvitation({
         now: inSeason,
         workspaceKey: 'ws-1',
+        dayCount: 30,
         hasActiveDraft: true,
       })
     ).toBe(false);
@@ -81,6 +99,7 @@ describe('annual-review policy', () => {
       shouldShowAnnualReviewInvitation({
         now: new Date(2026, 4, 10),
         workspaceKey: 'ws-1',
+        dayCount: 30,
       })
     ).toBe(false);
 
@@ -89,6 +108,7 @@ describe('annual-review policy', () => {
       shouldShowAnnualReviewInvitation({
         now: inSeason,
         workspaceKey: 'ws-1',
+        dayCount: 30,
         year: 2026,
       })
     ).toBe(false);

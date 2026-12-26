@@ -2,21 +2,16 @@ export const ANNUAL_REVIEW_DISMISSED_STORAGE_KEY = 'lody:annual-review:dismissed
 
 type DismissedRecord = Record<string, number>;
 
-/**
- * Resolves which calendar year the Annual Review experience features.
- * December highlights the concluding current year; January through November
- * reflect back on the completed previous year.
- */
+/** Someone who came yesterday has nothing to look back on yet. */
+export const ANNUAL_REVIEW_MIN_DAYS = 7;
+
+/** The year an invitation belongs to, so dismissing it holds for one season. */
 export function resolveFeaturedReviewYear(now: Date = new Date()): number {
   const month = now.getMonth();
   return month === 11 ? now.getFullYear() : now.getFullYear() - 1;
 }
 
-/**
- * Annual Review arrival invitations surface passively during year-end / new-year
- * reflection season (December and January). Outside those months, users can still
- * open their review from the sidebar action or command palette at any time.
- */
+/** Invitations only turn up in December and January. The page itself is always open. */
 export function isAnnualReviewSeason(now: Date = new Date()): boolean {
   const month = now.getMonth();
   return month === 11 || month === 0;
@@ -69,6 +64,7 @@ export function shouldShowAnnualReviewInvitation(args: {
   readonly now?: Date;
   readonly workspaceKey: string;
   readonly year?: number;
+  readonly dayCount: number;
   readonly isE2e?: boolean;
   readonly isEmbedded?: boolean;
   readonly hasLandingHint?: boolean;
@@ -79,6 +75,7 @@ export function shouldShowAnnualReviewInvitation(args: {
   const year = args.year ?? resolveFeaturedReviewYear(now);
   if (args.isE2e || args.isEmbedded) return false;
   if (args.hasLandingHint || args.hasComposerNotice || args.hasActiveDraft) return false;
+  if (args.dayCount < ANNUAL_REVIEW_MIN_DAYS) return false;
   if (!isAnnualReviewSeason(now)) return false;
   return !isAnnualReviewDismissed(args.workspaceKey, year);
 }

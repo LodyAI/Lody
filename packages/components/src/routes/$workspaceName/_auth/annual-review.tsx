@@ -1,27 +1,20 @@
-import { createFileRoute } from '@tanstack/react-router';
-import { lazy } from 'react';
-import { RouteSuspense } from '@/components/route-suspense';
-import { loadAnnualReviewPage } from '@/lib/workspace-route-code';
-
-const LazyAnnualReviewPage = lazy(loadAnnualReviewPage);
+import { useEffect } from 'react';
+import { createFileRoute, useNavigate } from '@tanstack/react-router';
+import { useSetAtom } from 'jotai';
+import { annualReviewOpenAtom } from '@/atoms/annual-review';
 
 export const Route = createFileRoute('/$workspaceName/_auth/annual-review')({
-  validateSearch: (search: Record<string, unknown>): { year?: number } => {
-    const raw = search.year;
-    const parsed = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : NaN;
-    if (Number.isInteger(parsed) && parsed >= 2020 && parsed <= 2100) {
-      return { year: parsed };
-    }
-    return {};
-  },
   component: AnnualReviewRoute,
 });
 
+/** The story opens over the workspace; its address leads home and opens it there. */
 function AnnualReviewRoute() {
-  const { year } = Route.useSearch();
-  return (
-    <RouteSuspense>
-      <LazyAnnualReviewPage initialYear={year} />
-    </RouteSuspense>
-  );
+  const { workspaceName } = Route.useParams();
+  const navigate = useNavigate();
+  const setOpen = useSetAtom(annualReviewOpenAtom);
+  useEffect(() => {
+    setOpen(true);
+    void navigate({ to: '/$workspaceName/chat', params: { workspaceName }, replace: true });
+  }, [navigate, setOpen, workspaceName]);
+  return null;
 }

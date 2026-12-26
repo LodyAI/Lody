@@ -1,7 +1,12 @@
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import { currentWorkspaceSlugAtom, settingsDialogOpenAtom, toggleZenLayoutModeAtom } from '@/atoms';
+import {
+  annualReviewOpenAtom,
+  currentWorkspaceSlugAtom,
+  settingsDialogOpenAtom,
+  toggleZenLayoutModeAtom,
+} from '@/atoms';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
 import { isSettingsPath, resolveSettingsCloseTo } from '@/lib/settings-navigation';
@@ -27,6 +32,7 @@ export function AppCommands() {
   const { openSettings, closeSettings } = useOpenSettings();
   const { theme, setTheme } = useTheme();
   const toggleZenLayoutMode = useSetAtom(toggleZenLayoutModeAtom);
+  const setAnnualReviewOpen = useSetAtom(annualReviewOpenAtom);
 
   // window.history.back()/forward() (not router.history — TanStack doesn't expose it);
   // both are safe no-ops at the history boundaries, so no `when` gating is needed.
@@ -92,18 +98,12 @@ export function AppCommands() {
 
   useCommand({
     id: 'annualReview.open',
-    title: t('commands.annualReview.open', 'Open Annual Report'),
+    title: t('commands.annualReview.open', 'Since You Came'),
     titleKey: 'commands.annualReview.open',
     category: 'View',
     keybindings: [],
     when: () => !!workspaceSlug,
-    run: () => {
-      if (workspaceSlug)
-        void router.navigate({
-          to: '/$workspaceName/annual-review',
-          params: { workspaceName: workspaceSlug },
-        });
-    },
+    run: () => setAnnualReviewOpen(true),
   });
 
   // ⌘, toggles settings: open from anywhere (remembering where we came from so the

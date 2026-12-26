@@ -395,6 +395,7 @@ import {
   currentWorkspaceSlugAtom,
   setWorkspaceContextAtom,
 } from '@/atoms';
+import { annualReviewOpenAtom } from '@/atoms/annual-review';
 import { archivedSessionListAtom, docMetaCacheScopeAtom } from '@/atoms/doc-meta';
 import { SidebarSpecialistBotsSection } from '@/components/bot/sidebar-specialist-bots-section';
 import { useWorkspaceBots } from '@/components/bot/use-workspace-bots';
@@ -415,7 +416,6 @@ import {
 } from '@/lib/local-project-import';
 import { useEnableLocalAgent } from '@/hooks/use-enable-local-agent';
 import { importSidebarLocalProject } from '@/components/sidebar-local-project-import';
-import { resolveFeaturedReviewYear } from '@/lib/annual-review/policy';
 import { sessionLiveStatusesAtom } from '@/atoms/presence';
 import { registerActiveStatusViewStateSource } from '@/atoms/status-view-state';
 import { runArchiveActionWithUndo, runStatusActionWithUndo } from '@/lib/session-action-undo';
@@ -763,16 +763,6 @@ function isArchiveRoute(pathname: string, workspaceSlug: string | null): boolean
       : pathname;
 
   return normalizedPath.startsWith('/archive');
-}
-
-function isAnnualReviewRoute(pathname: string, workspaceSlug: string | null): boolean {
-  const workspacePrefix = workspaceSlug ? `/${workspaceSlug}` : '';
-  const normalizedPath =
-    workspaceSlug && pathname.startsWith(workspacePrefix)
-      ? pathname.slice(workspacePrefix.length) || '/'
-      : pathname;
-
-  return normalizedPath.startsWith('/annual-review');
 }
 
 const isElectronMacOS =
@@ -2327,7 +2317,6 @@ export function LoroAppSidebar({
   });
   const activeNav = useMemo(() => {
     if (isArchiveRoute(location.pathname, workspaceSlug)) return 'archive';
-    if (isAnnualReviewRoute(location.pathname, workspaceSlug)) return 'annualReview';
     if (workspaceSlug && location.pathname.startsWith(`/${workspaceSlug}/schedules`))
       return 'schedules';
     if (workspaceSlug && location.pathname.startsWith(`/${workspaceSlug}/today`)) return 'today';
@@ -5123,27 +5112,11 @@ export function LoroAppSidebar({
     void router.navigate({ to: '/$workspaceName/chat', params: { workspaceName: workspaceSlug } });
   }, [closeMobileDrawer, router, workspaceSlug]);
 
-  const featuredReviewYear = useMemo(() => resolveFeaturedReviewYear(new Date()), []);
+  const setAnnualReviewOpen = useSetAtom(annualReviewOpenAtom);
   const handleAnnualReviewClicked = useCallback(() => {
-    if (!workspaceSlug) return;
     closeMobileDrawer();
-    if (activeNav === 'annualReview') {
-      if (typeof window !== 'undefined' && window.history.length > 1) {
-        window.history.back();
-        return;
-      }
-      void router.navigate({
-        to: '/$workspaceName/chat',
-        params: { workspaceName: workspaceSlug },
-      });
-      return;
-    }
-    void router.navigate({
-      to: '/$workspaceName/annual-review',
-      params: { workspaceName: workspaceSlug },
-      search: { year: featuredReviewYear },
-    });
-  }, [activeNav, closeMobileDrawer, featuredReviewYear, router, workspaceSlug]);
+    setAnnualReviewOpen(true);
+  }, [closeMobileDrawer, setAnnualReviewOpen]);
 
   const handleArchiveClicked = useCallback(() => {
     if (!workspaceSlug) return;

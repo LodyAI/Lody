@@ -7,9 +7,9 @@ export const loadTodayPage = () =>
 export const loadArchiveView = () =>
   import('@/components/archive/archive-view').then(({ ArchiveView }) => ({ default: ArchiveView }));
 
-export const loadAnnualReviewPage = () =>
-  import('@/components/annual-review/annual-review-page').then(({ AnnualReviewPage }) => ({
-    default: AnnualReviewPage,
+export const loadAnnualReviewDialog = () =>
+  import('@/components/annual-review/annual-review-dialog').then(({ AnnualReviewDialog }) => ({
+    default: AnnualReviewDialog,
   }));
 
 export const loadPrOverviewView = () =>
@@ -21,7 +21,7 @@ export function* workspaceRouteCode(router: RegisteredRouter): Iterable<() => Pr
   yield preloadSessionDetail;
   yield loadTodayPage;
   yield loadArchiveView;
-  yield loadAnnualReviewPage;
+  yield loadAnnualReviewDialog;
   yield loadPrOverviewView;
   for (const route of Object.values(router.routesById)) {
     // Import the registered module without starting a route match or caching a failed match.

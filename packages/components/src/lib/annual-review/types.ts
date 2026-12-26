@@ -1,220 +1,146 @@
-export type AnnualReviewSource = 'workspace' | 'sample';
-
-export type AnnualReviewChronotype = 'dawn' | 'daylight' | 'twilight' | 'nocturnal' | 'all-hours';
-
-export type AnnualReviewArchetypeId =
-  | 'parallel-conductor'
-  | 'nocturnal-architect'
-  | 'worktree-forger'
-  | 'fleet-automator'
-  | 'deep-craftsman'
-  | 'steady-shipper'
-  | 'dawn-trailblazer'
-  | 'polyglot-weaver';
-
-export type AnnualReviewEditionId = 'sketch' | 'study' | 'folio' | 'archive';
-
-export type AnnualReviewEdition = {
-  readonly level: 1 | 2 | 3 | 4;
-  readonly id: AnnualReviewEditionId;
-  readonly roman: 'I' | 'II' | 'III' | 'IV';
-  readonly score: number;
+/** What the page needs from one session's metadata. */
+export type StorySessionInput = {
+  readonly id: string;
+  readonly title?: string;
+  readonly createdAt: string | number;
+  readonly lastMessageAt?: number;
+  readonly machineId?: string;
+  readonly cliType: string;
+  readonly agentType: string;
+  readonly agentConfigId?: string;
+  readonly modelId?: string;
+  readonly parentSessionId?: string;
+  readonly openedBySessionId?: string;
+  readonly scheduleId?: string;
+  readonly isWorktree?: boolean;
+  /** Display name of the project the session worked in. */
+  readonly project?: string;
+  /** For a folder with no remote, whose name only its machine knows. */
+  readonly localProjectId?: string;
+  readonly lines: number;
+  /** Links of its merged pull requests; one PR may belong to several sessions. */
+  readonly mergedPrUrls: readonly string[];
 };
 
-export type AnnualReviewTraitTagId =
-  | 'dawn-sprinter'
-  | 'daylight-builder'
-  | 'twilight-craftsman'
-  | 'midnight-owl'
-  | 'all-hours'
-  | 'clean-main'
-  | 'pr-closer'
-  | 'cache-whisperer'
-  | 'swarm-driver'
-  | 'multi-machine'
-  | 'unbroken-streak';
+/** Index into the four pigments; the last one is "everything else". */
+export type PigmentIndex = 0 | 1 | 2 | 3;
 
-export type AnnualReviewTraitTag = {
-  readonly id: AnnualReviewTraitTagId;
-  readonly value?: number;
-};
-
-export type AnnualReviewDayCell = {
+export type StoryDay = {
+  /** Local calendar date, `YYYY-MM-DD`. Hours before 5am belong to the evening before. */
   readonly date: string;
-  readonly month: number;
-  readonly dayOfWeek: number;
-  readonly weekIndex: number;
   readonly sessions: number;
   readonly lines: number;
-  readonly linesAdded?: number;
-  readonly linesRemoved?: number;
-  readonly tokens: number;
-  readonly intensity: 0 | 1 | 2 | 3 | 4;
-  readonly topRepo?: string | null;
-  readonly highlightTitle?: string | null;
+  readonly pigment: PigmentIndex;
+  readonly project: string | null;
+  readonly title: string | null;
 };
 
-export type AnnualReviewMonthSummary = {
-  readonly month: number;
-  readonly sessions: number;
-  readonly lines: number;
-  readonly linesAdded?: number;
-  readonly linesRemoved?: number;
-  readonly activeDays: number;
+export type StoryPigments = {
+  readonly basis: 'project' | 'agent';
+  readonly names: readonly string[];
+  readonly hasOther: boolean;
 };
 
-export type AnnualReviewAgentShare = {
+export type StoryCompanion = {
   readonly cliType: string;
   readonly agentType: string;
   readonly label: string;
   readonly sessions: number;
-  readonly share: number;
-  readonly lines: number;
-  readonly topModel: string | null;
 };
 
-export type AnnualReviewModelShare = {
-  readonly modelId: string;
-  readonly label: string;
-  readonly count: number;
-  readonly share: number;
-};
-
-export type AnnualReviewMachineShare = {
-  readonly machineId: string;
-  readonly name: string;
-  readonly sessions: number;
-  readonly share: number;
-};
-
-export type AnnualReviewRepoShare = {
-  readonly name: string;
-  readonly fullName: string;
-  readonly sessions: number;
-  readonly lines: number;
-  readonly mergedPrs: number;
-  readonly share: number;
-};
-
-export type AnnualReviewNamedCount = {
-  readonly name: string;
-  readonly count: number;
-};
-
-export type AnnualReviewTurnSample = {
+export type StoryMoment = {
   readonly sessionId: string;
-  readonly turnTimestampsMs: readonly number[];
-  readonly intervals: ReadonlyArray<{ readonly startMs: number; readonly endMs: number }>;
-  readonly agentActiveMs: number;
-  readonly turnCount: number;
-  readonly inputTokens: number;
-  readonly outputTokens: number;
-  readonly cacheReadTokens: number;
-  readonly costUsd: number | null;
-  readonly tools: Readonly<Record<string, number>>;
-  readonly mcpServers: Readonly<Record<string, number>>;
-  readonly skills: Readonly<Record<string, number>>;
-  readonly shellCommands: number;
-  readonly quotesUsed: number;
-  readonly contextCompactions: number;
-  readonly permissionApprovals: number;
-  readonly subagentRuns: number;
+  readonly at: number;
+  readonly title: string | null;
+  readonly companion: string;
+  readonly lines: number;
 };
 
-export type AnnualReviewSummary = {
-  readonly totalSessions: number;
-  readonly rootSessions: number;
-  readonly delegatedSessions: number;
-  readonly scheduledSessions: number;
-  readonly worktreeSessions: number;
-  readonly archivedSessions: number;
-  readonly linesAdded: number;
-  readonly linesRemoved: number;
-  readonly linesChanged: number;
-  readonly mergedPrs: number;
-  readonly openPrs: number;
-  readonly totalPrs: number;
-  readonly totalTokens: number;
-  readonly cacheReadTokens: number;
-  readonly estimatedCostUsd: number | null;
-  readonly agentActiveMs: number;
-  readonly peakConcurrency: number;
-  readonly turnCount: number;
-  readonly sampledSessionCount: number;
-};
-
-export type AnnualReviewPeakDay = {
+export type StoryPeakDay = {
   readonly date: string;
   readonly sessions: number;
   readonly lines: number;
-  readonly topRepo: string | null;
-  readonly highlightTitle: string | null;
+  readonly moments: readonly StoryMoment[];
+  /** Index in `moments` of the one that changed the most. */
+  readonly highlight: number;
+  /** Last sign of work before the next morning. */
+  readonly stoppedAt: number;
+  /** First session of the following day, if there was one. */
+  readonly nextDayStart: number | null;
+  /** The peak is today, so there is no next day to speak of yet. */
+  readonly isToday: boolean;
 };
 
-export type AnnualReviewArchetypeTrait = {
-  readonly key:
-    | 'peakConcurrency'
-    | 'worktreeRate'
-    | 'nightShare'
-    | 'delegationRate'
-    | 'longestStreak'
-    | 'linesPerSession';
-  readonly value: number;
+/** Minutes of day run from 300 (5:00) to 1739 (4:59 the next morning). */
+export type StoryRoutine = {
+  readonly sitDown: number;
+  readonly leave: number;
+  readonly usualFirst: { readonly project: string; readonly tenths: number } | null;
+  readonly busiestHour: number;
+  readonly busiestTitle: string | null;
+  readonly quietHour: number | null;
+  readonly helpers: { readonly hour: number; readonly most: number } | null;
+  readonly afterMidnight: { readonly nights: number; readonly latestAt: number } | null;
 };
 
-export type AnnualReviewArchetype = {
-  readonly id: AnnualReviewArchetypeId;
-  readonly signatureSeed: number;
-  readonly edition: AnnualReviewEdition;
-  readonly tags: readonly AnnualReviewTraitTag[];
-  readonly traits: readonly AnnualReviewArchetypeTrait[];
+export type StoryDeepest = {
+  readonly sessionId: string;
+  readonly title: string | null;
+  readonly startedAt: number;
+  readonly endedAt: number;
+  readonly lines: number;
+  /** `lines`: it changed the most. `span`: nothing changed lines, so the one returned to longest. */
+  readonly basis: 'lines' | 'span';
 };
 
-export type AnnualReviewModel = {
-  readonly year: number;
-  readonly availableYears: readonly number[];
-  readonly source: AnnualReviewSource;
-  readonly workspaceName: string;
-  readonly dateSpan: {
-    readonly firstDate: string | null;
-    readonly lastDate: string | null;
-  };
-  readonly summary: AnnualReviewSummary;
-  readonly calendar: {
-    readonly days: readonly AnnualReviewDayCell[];
-    readonly totalWeeks: number;
-    readonly activeDays: number;
-    readonly longestStreak: number;
-    readonly currentStreak: number;
-    readonly monthly: readonly AnnualReviewMonthSummary[];
-    readonly peakDay: AnnualReviewPeakDay | null;
-  };
-  readonly fleet: {
-    readonly agents: readonly AnnualReviewAgentShare[];
-    readonly models: readonly AnnualReviewModelShare[];
-    readonly machines: readonly AnnualReviewMachineShare[];
-    readonly maxBranchFanout: number;
-    readonly worktreeRate: number;
-  };
-  readonly rhythm: {
-    readonly hourly: readonly number[];
-    readonly weekday: readonly number[];
-    readonly peakHour: number;
-    readonly weekendShare: number;
-    readonly chronotype: AnnualReviewChronotype;
-  };
-  readonly territories: {
-    readonly topRepos: readonly AnnualReviewRepoShare[];
-    readonly longestSessionTitle: string | null;
-    readonly longestSessionLines: number;
-    readonly topTools: readonly AnnualReviewNamedCount[];
-    readonly topMcpServers: readonly AnnualReviewNamedCount[];
-    readonly topSkills: readonly AnnualReviewNamedCount[];
-    readonly shellCommands: number;
-    readonly quotesUsed: number;
-    readonly contextCompactions: number;
-    readonly permissionApprovals: number;
-    readonly subagentRuns: number;
-  };
-  readonly archetype: AnnualReviewArchetype;
+export type JellyfishId =
+  | 'conductor'
+  | 'night-architect'
+  | 'dawn-walker'
+  | 'branch-gardener'
+  | 'fleet-pilot'
+  | 'ribbon-weaver'
+  | 'deep-craftsman'
+  | 'lighthouse-keeper';
+
+export type StoryJellyfishFacts = {
+  readonly mostHelpers: number;
+  readonly earlyMornings: number;
+  readonly worktreeTenths: number;
+  readonly scheduledSessions: number;
+  readonly companions: number;
+};
+
+export type SinceYouCameStory = {
+  /** Seeds the painting. Stable for one person in one workspace. */
+  readonly seed: number;
+  readonly firstAt: number;
+  readonly now: number;
+  /** One entry per day since the first, today included; `null` is a day off. */
+  readonly days: ReadonlyArray<StoryDay | null>;
+  readonly dayDates: readonly string[];
+  readonly peakIndex: number;
+  readonly activeDays: number;
+  readonly longestStreak: number;
+  readonly sessions: number;
+  readonly mergedPrs: number;
+  readonly pigments: StoryPigments;
+  readonly companions: readonly StoryCompanion[];
+  readonly machines: readonly string[];
+  readonly first: { readonly sessionId: string; readonly title: string | null };
+  readonly peak: StoryPeakDay;
+  readonly routine: StoryRoutine;
+  readonly deepest: StoryDeepest;
+  readonly jellyfish: JellyfishId;
+  readonly facts: StoryJellyfishFacts;
+};
+
+/** The person's own words, read from local history after the page is already up. */
+export type StoryQuotes = {
+  readonly firstWords?: string;
+  readonly deepestFirst?: string;
+  readonly deepestLast?: string;
+  readonly deepestRounds?: number;
+  readonly deepestEndedAt?: number;
+  readonly peakStoppedAt?: number;
 };

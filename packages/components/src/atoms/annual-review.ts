@@ -1,16 +1,19 @@
 import { atom } from 'jotai';
 import { resolveSessionPullRequests, type SessionMeta } from '@lody/shared';
-import type { AnnualReviewSessionInput } from '@/lib/annual-review';
+import type { StorySessionInput } from '@/lib/annual-review';
 import { isSessionInMyScope } from '@/lib/session-visibility';
 import { docMetaCacheReadyAtom } from './doc-meta';
 import { createSessionListAtom } from './session-meta-cache';
 
+/** Whether the story lies open over the workspace. */
+export const annualReviewOpenAtom = atom(false);
+
 /** Bumped whenever an arrival card is dismissed so mounted prompts sync immediately. */
 export const annualReviewDismissedVersionAtom = atom(0);
 
-const EMPTY_SESSIONS: readonly AnnualReviewSessionInput[] = [];
+const EMPTY_SESSIONS: readonly StorySessionInput[] = [];
 
-function annualReviewSessionEqual(left: SessionMeta, right: SessionMeta): boolean {
+function sameStoryInput(left: SessionMeta, right: SessionMeta): boolean {
   if (left === right) return true;
   return (
     left.id === right.id &&
@@ -25,27 +28,42 @@ function annualReviewSessionEqual(left: SessionMeta, right: SessionMeta): boolea
     left.openedBySessionId === right.openedBySessionId &&
     left.scheduleId === right.scheduleId &&
     left.isWorktree === right.isWorktree &&
-    left.isArchived === right.isArchived &&
     left.repoFullName === right.repoFullName &&
+    left.project === right.project &&
+    left.projectRun === right.projectRun &&
     left.lastModel?.modelId === right.lastModel?.modelId &&
-    left.lastModel?.name === right.lastModel?.name &&
     left.diffStats?.allChange?.add === right.diffStats?.allChange?.add &&
     left.diffStats?.allChange?.del === right.diffStats?.allChange?.del &&
-    left.pullRequests?.length === right.pullRequests?.length
+    left.pullRequests === right.pullRequests
   );
 }
 
-function projectAnnualReviewSession(
-  _roomId: string,
-  session: SessionMeta
-): AnnualReviewSessionInput {
-  const resolvedPrs = resolveSessionPullRequests(session);
-  let mergedPrs = 0;
-  let openPrs = 0;
-  for (const pr of resolvedPrs) {
-    if (pr.status === 'merged') mergedPrs += 1;
-    else if (pr.status === 'open' || pr.status === 'draft') openPrs += 1;
-  }
+function projectRunMembers(session: SessionMeta) {
+  return Object.values(session.projectRun?.members ?? {});
+}
+
+function projectName(session: SessionMeta): string | undefined {
+  const { project } = session;
+  const fullName =
+    session.repoFullName ||
+    projectRunMembers(session).find((member) => member.repoFullName)?.repoFullName ||
+    (project?.kind === 'github' && project.repoFullName) ||
+    (project?.kind === 'local' && project.githubRepoFullName) ||
+    (project && project.kind !== 'github' && project.remoteRepo?.repoPath);
+  return (fullName || '').trim().split('/').pop() || undefined;
+}
+
+function changedLines(session: SessionMeta): number {
+  const all = session.diffStats?.allChange;
+  const total = (all?.add ?? 0) + (all?.del ?? 0);
+  if (total > 0) return total;
+  return projectRunMembers(session).reduce(
+    (sum, member) => sum + (member.diff?.add ?? 0) + (member.diff?.del ?? 0),
+    0
+  );
+}
+
+function toStoryInput(_roomId: string, session: SessionMeta): StorySessionInput {
   return {
     id: session.id,
     title: session.title,
@@ -55,34 +73,29 @@ function projectAnnualReviewSession(
     cliType: session.cliType,
     agentType: session.agentType,
     agentConfigId: session.agentConfigId,
-    lastModel: session.lastModel,
+    modelId: session.lastModel?.modelId,
     parentSessionId: session.parentSessionId,
     openedBySessionId: session.openedBySessionId,
     scheduleId: session.scheduleId,
     isWorktree: session.isWorktree,
-    isArchived: session.isArchived,
-    repoFullName: session.repoFullName,
-    project: session.project,
-    diffStats: session.diffStats,
-    projectRun: session.projectRun,
-    mergedPrs,
-    openPrs,
-    totalPrs: resolvedPrs.length,
+    project: projectName(session),
+    localProjectId: session.project?.kind === 'local' ? session.project.localProjectId : undefined,
+    lines: changedLines(session),
+    mergedPrUrls: resolveSessionPullRequests(session)
+      .filter((pr) => pr.status === 'merged')
+      .map((pr) => pr.url),
   };
 }
 
-/**
- * Collects all non-pending sessions in the signed-in user's scope (including
- * child sessions so parallel delegation and fleet orchestration are represented).
- */
-export const createAnnualReviewSessionsAtom = (userId: string | null) => {
+/** Every session of the signed-in user, including the ones agents and schedules opened. */
+export const createStorySessionsAtom = (userId: string | null) => {
   const listAtom = createSessionListAtom(
     (session) => isSessionInMyScope(session, userId),
-    projectAnnualReviewSession,
-    annualReviewSessionEqual,
+    toStoryInput,
+    sameStoryInput,
     { includePending: false }
   );
-  return atom((get): readonly AnnualReviewSessionInput[] => {
+  return atom((get): readonly StorySessionInput[] => {
     if (!userId || !get(docMetaCacheReadyAtom)) return EMPTY_SESSIONS;
     return get(listAtom);
   });

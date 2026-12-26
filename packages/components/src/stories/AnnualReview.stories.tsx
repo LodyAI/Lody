@@ -1,139 +1,134 @@
 import { useState } from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
+import * as stylex from '@stylexjs/stylex';
 import { fn } from 'storybook/test';
+import { Button } from '@lody/ui/button';
+import { AnnualReviewInvitationCard } from '@/components/annual-review/annual-review-prompt';
+import { BlankPaper, EmptyPaper, SinceYouCame } from '@/components/annual-review/since-you-came';
+import { AnnualReviewSheet } from '@/components/annual-review/annual-review-dialog';
+import type { RunExport } from '@/components/annual-review/export-button';
+import type { JellyfishId, SinceYouCameStory, StoryQuotes } from '@/lib/annual-review';
+import { useResolvedTheme } from '@/theme-provider';
 import {
-  AnnualReviewInvitationCard,
-  AnnualReviewReport,
-  AnnualReviewShareCard,
-} from '@/components/annual-review';
-import {
-  buildAnnualReviewModel,
-  buildSampleAnnualReviewModel,
-  type AnnualReviewSource,
-} from '@/lib/annual-review';
+  firstDayStory,
+  NEWCOMER_QUOTES,
+  newcomerStory,
+  YEAR_QUOTES,
+  yearStory,
+} from './since-you-came-fixture';
 
-const sample2026 = {
-  ...buildSampleAnnualReviewModel(2026, 'Lody Studio'),
-  availableYears: [2025, 2026],
-};
-
-const sample2025 = {
-  ...buildSampleAnnualReviewModel(2025, 'Lody Studio'),
-  availableYears: [2025, 2026],
-};
-
-const sparseWorkspace = buildAnnualReviewModel({
-  year: 2026,
-  workspaceName: 'Fresh Workspace',
-  sessions: [
-    {
-      id: 'sess-1',
-      title: 'Bootstrap local agent workflow',
-      createdAt: '2026-11-12T14:20:00.000Z',
-      lastMessageAt: Date.parse('2026-11-12T15:05:00.000Z'),
-      machineId: 'm-1',
-      cliType: 'builtin',
-      agentType: 'claude',
-      isWorktree: true,
-      repoFullName: 'LodyAI/lody',
-      diffStats: { allChange: { add: 420, del: 85 } },
-    },
-  ],
-  machineNames: new Map([['m-1', 'MacBook Air M3']]),
+const styles = stylex.create({
+  window: { width: '100vw', height: '100vh' },
+  sheet: { width: '100%', height: '100%', minHeight: 0 },
+  behind: { padding: '24px' },
 });
 
-const meta: Meta<typeof AnnualReviewReport> = {
-  title: 'Annual Review/Report',
-  component: AnnualReviewReport,
-  parameters: {
-    layout: 'fullscreen',
-  },
-};
+const runExport: RunExport = (operation) =>
+  operation(
+    () => {},
+    async () => {}
+  );
 
-export default meta;
-type Story = StoryObj<typeof AnnualReviewReport>;
-
-function InteractiveReportStory({
-  initialMode = 'workspace',
+function Page({
+  build,
+  quotes = {},
+  jellyfish,
+  fill = false,
 }: {
-  initialMode?: AnnualReviewSource;
+  readonly build: () => SinceYouCameStory;
+  readonly quotes?: StoryQuotes;
+  readonly jellyfish?: JellyfishId;
+  /** Take the size of the sheet around it instead of the window. */
+  readonly fill?: boolean;
 }) {
-  const [year, setYear] = useState(2026);
-  const [mode, setMode] = useState<AnnualReviewSource>(initialMode);
-  const base = year === 2025 ? sample2025 : sample2026;
-  const model = { ...base, source: mode };
-
+  const [story] = useState(() => (jellyfish ? { ...build(), jellyfish } : build()));
   return (
-    <div style={{ height: '100vh' }}>
-      <AnnualReviewReport
-        model={model}
-        hasWorkspaceData={true}
-        mode={mode}
-        onModeChange={setMode}
-        onYearChange={setYear}
+    <div {...stylex.props(fill ? styles.sheet : styles.window)}>
+      <SinceYouCame
+        story={story}
+        quotes={quotes}
+        dark={useResolvedTheme() === 'dark'}
+        noteOwner="storybook"
+        runExport={runExport}
       />
     </div>
   );
 }
 
-export const EditorialMonograph: Story = {
-  render: () => <InteractiveReportStory initialMode="workspace" />,
+const meta: Meta<typeof Page> = {
+  title: 'Annual Review/Since you came',
+  component: Page,
+  parameters: { layout: 'fullscreen' },
+  argTypes: {
+    build: { control: false },
+    jellyfish: {
+      control: 'select',
+      options: [
+        'night-architect',
+        'conductor',
+        'dawn-walker',
+        'ribbon-weaver',
+        'branch-gardener',
+        'fleet-pilot',
+        'deep-craftsman',
+        'lighthouse-keeper',
+      ] satisfies JellyfishId[],
+    },
+  },
 };
+export default meta;
+type Story = StoryObj<typeof Page>;
 
-export const SamplePreviewBanner: Story = {
-  render: () => <InteractiveReportStory initialMode="sample" />,
-};
-
-export const SparseWorkspace: Story = {
-  render: () => (
-    <div style={{ height: '100vh' }}>
-      <AnnualReviewReport
-        model={sparseWorkspace}
-        hasWorkspaceData={true}
-        mode="workspace"
-        onModeChange={fn()}
-        onYearChange={fn()}
-      />
+function OverTheWorkspacePage() {
+  const [open, setOpen] = useState(true);
+  return (
+    <div {...stylex.props(styles.behind)}>
+      <Button variant="secondary" onClick={() => setOpen(true)}>
+        Open
+      </Button>
+      <AnnualReviewSheet open={open} onClose={() => setOpen(false)}>
+        <Page build={yearStory} quotes={YEAR_QUOTES} fill />
+      </AnnualReviewSheet>
     </div>
-  ),
-};
+  );
+}
 
-export const ShareCards: Story = {
-  render: () => (
-    <div
-      style={{
-        display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))',
-        gap: '24px',
-        padding: '32px',
-        background: 'var(--bg-secondary, #f4f4f2)',
-      }}
-    >
-      <AnnualReviewShareCard model={sample2026} locale="en" tone="light" />
-      <AnnualReviewShareCard model={sample2026} locale="en" tone="dark" />
-    </div>
-  ),
-};
+export const OverTheWorkspace: StoryObj = { render: () => <OverTheWorkspacePage /> };
+export const CameThreeWeeksAgo: Story = { args: { build: newcomerStory, quotes: NEWCOMER_QUOTES } };
+export const HereForAYear: Story = { args: { build: yearStory, quotes: YEAR_QUOTES } };
+export const FirstDay: Story = { args: { build: firstDayStory } };
 
-export const InvitationCard: Story = {
-  render: () => (
-    <div style={{ display: 'flex', gap: '24px', padding: '32px', flexWrap: 'wrap' }}>
-      <AnnualReviewInvitationCard
-        year={2026}
-        tone="light"
-        teaserSessions={486}
-        teaserLines={144_200}
-        onOpen={fn()}
-        onDismiss={fn()}
-      />
-      <AnnualReviewInvitationCard
-        year={2026}
-        tone="dark"
-        teaserSessions={486}
-        teaserLines={144_200}
-        onOpen={fn()}
-        onDismiss={fn()}
-      />
+const invitation = { days: 23, sessions: 41, onOpen: fn(), onDismiss: fn() };
+
+function NothingYetPage() {
+  const dark = useResolvedTheme() === 'dark';
+  return (
+    <div {...stylex.props(styles.window)}>
+      <EmptyPaper dark={dark} onStart={fn()} />
     </div>
-  ),
+  );
+}
+
+export const NothingYet: StoryObj = {
+  render: () => <NothingYetPage />,
+};
+function LoadingPage() {
+  const dark = useResolvedTheme() === 'dark';
+  return (
+    <div {...stylex.props(styles.window)}>
+      <BlankPaper dark={dark} />
+    </div>
+  );
+}
+
+export const Loading: StoryObj = {
+  render: () => <LoadingPage />,
+};
+export const Invitation: StoryObj = {
+  parameters: { layout: 'centered' },
+  render: () => <AnnualReviewInvitationCard tone="light" {...invitation} />,
+};
+export const InvitationAtNight: StoryObj = {
+  parameters: { layout: 'centered' },
+  render: () => <AnnualReviewInvitationCard tone="dark" {...invitation} />,
 };

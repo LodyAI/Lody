@@ -69,7 +69,6 @@ import { LodyBotIcon } from '@/components/bot/bot-icon-svg';
 import {
   AppWindow,
   Archive,
-  Droplet,
   CircleHelp,
   BookOpen,
   Bug,
@@ -91,6 +90,7 @@ import {
 } from 'lucide-react';
 import { MynauiEditOne } from '@lody/ui';
 import { SidebarHistoryControls, useNavigationAvailability } from './sidebar-history-controls';
+import { SidebarJellyfish } from './annual-review/sidebar-jellyfish';
 import {
   SessionList,
   type SessionListProps,
@@ -578,14 +578,7 @@ const shellStyles = stylex.create({
   pinnedBottom: { paddingBottom: themeSpace[1] },
 });
 
-export type LoroSidebarNavKey =
-  | 'home'
-  | 'bot'
-  | 'archive'
-  | 'schedules'
-  | 'today'
-  | 'prs'
-  | 'annualReview';
+export type LoroSidebarNavKey = 'home' | 'bot' | 'archive' | 'schedules' | 'today' | 'prs';
 
 export type LoroSidebarChatScope = 'my' | 'team';
 export type LoroSidebarOrganizeMode = SidebarOrganizeMode;
@@ -2688,10 +2681,10 @@ export const LoroSidebar = memo(function LoroSidebar({
               <IconButton
                 label={annualReviewLabel ?? t('annualReview.entry', 'Since you came')}
                 title={annualReviewLabel ?? t('annualReview.entry', 'Since you came')}
-                active={activeNav === 'annualReview'}
+                className={stylex.props(stylex.defaultMarker()).className}
                 onClick={onAnnualReviewClicked}
               >
-                <Droplet {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
+                <SidebarJellyfish />
               </IconButton>
             ) : null}
 

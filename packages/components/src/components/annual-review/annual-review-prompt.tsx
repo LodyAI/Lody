@@ -1,14 +1,14 @@
 import { useCallback, useMemo } from 'react';
-import { useAtom, useAtomValue } from 'jotai';
-import { useRouter } from '@tanstack/react-router';
+import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import { ArrowRight, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
-import { corner, duration, ease, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { Button } from '@lody/ui/button';
+import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   annualReviewDismissedVersionAtom,
-  createAnnualReviewSessionsAtom,
+  annualReviewOpenAtom,
+  createStorySessionsAtom,
 } from '@/atoms/annual-review';
 import { docMetaCacheReadyAtom } from '@/atoms/doc-meta';
 import { conversationWideModeAtom } from '@/atoms/settings';
@@ -16,14 +16,20 @@ import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/worksp
 import type { ChatLandingTone } from '@/components/chat/chat-landing-view';
 import { GitHubStarCardHost } from '@/components/chat/github-star-card';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
-import { formatCompactNumber } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import {
+  dateKeysBetween,
   dismissAnnualReview,
   resolveFeaturedReviewYear,
   shouldShowAnnualReviewInvitation,
-  type AnnualReviewSessionInput,
+  storyDayStart,
+  type StorySessionInput,
 } from '@/lib/annual-review';
+import { useResolvedTheme } from '@/theme-provider';
+import { jellyfishBlue, paperDark, paperLight } from './art';
+import { nightPaper, paper } from './paper.stylex';
+import { createUnits } from './story-copy';
+import { createStoryFormat } from './story-format';
 
 const WIDE_CONTAINER = '@container (min-width: 1024px)';
 
@@ -33,325 +39,131 @@ const cardStyles = stylex.create({
     isolation: 'isolate',
     overflow: 'hidden',
     boxSizing: 'border-box',
-    width: '296px',
-    maxWidth: 'calc(100vw - 32px)',
-    padding: space[4],
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'flex-start',
+    width: '296px',
+    maxWidth: 'calc(100vw - 32px)',
+    padding: space[4],
     borderRadius: radius.large,
     cornerShape: corner.shape,
-    backgroundColor: colors.elevatedBackground,
-    color: colors.label,
-    boxShadow: shadow.card,
+    backgroundColor: paper.ground,
+    backgroundSize: '460px auto',
+    boxShadow: paper.card,
+    color: paper.ink,
     userSelect: 'none',
   },
-  cardDark: {
-    backgroundColor: '#191D26',
-    color: '#F2F0EA',
-    boxShadow:
-      '0 0 0 0.5px rgba(242, 240, 234, 0.10), 0 4px 12px rgba(0, 0, 0, 0.35), 0 18px 40px -12px rgba(0, 0, 0, 0.55)',
-  },
-  pigmentBloomLight: {
+  grain: (image: string) => ({ backgroundImage: image }),
+  jellyfish: {
     position: 'absolute',
-    inset: '0 0 0 42%',
-    zIndex: -2,
-    pointerEvents: 'none',
-    backgroundImage:
-      'radial-gradient(68% 64% at 84% 26%, rgba(59,130,246,0.14), transparent 72%), radial-gradient(58% 58% at 72% 84%, rgba(244,162,97,0.14), transparent 70%)',
-  },
-  pigmentBloomDark: {
-    position: 'absolute',
-    inset: '0 0 0 42%',
-    zIndex: -2,
-    pointerEvents: 'none',
-    backgroundImage:
-      'radial-gradient(68% 64% at 84% 26%, rgba(96,165,250,0.16), transparent 72%), radial-gradient(58% 58% at 72% 84%, rgba(246,173,123,0.12), transparent 70%)',
-  },
-  orbitArt: {
-    position: 'absolute',
-    top: '8px',
-    right: '-14px',
-    width: '124px',
-    height: '124px',
+    top: '14px',
+    right: '-6px',
     zIndex: -1,
+    width: '122px',
+    height: '122px',
+    rotate: '9deg',
     pointerEvents: 'none',
-    opacity: 0.75,
   },
-  close: {
-    position: 'absolute',
-    top: '10px',
-    right: '10px',
-    zIndex: 2,
-    width: '24px',
-    height: '24px',
-    padding: 0,
-    borderWidth: 0,
-    borderRadius: radius.mini,
-    cornerShape: corner.round,
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: {
-      default: 'transparent',
-      ':hover': colors.hoverFill,
-    },
-    color: {
-      default: colors.tertiaryLabel,
-      ':hover': colors.label,
-    },
-    boxShadow: {
-      default: 'none',
-      ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}`,
-    },
-    outlineStyle: 'none',
-    cursor: 'pointer',
-    transitionProperty: 'background-color, color, box-shadow',
-    transitionDuration: duration.fast,
-    transitionTimingFunction: ease.standard,
-  },
-  closeDark: {
-    color: {
-      default: '#7E8696',
-      ':hover': '#F2F0EA',
-    },
-    backgroundColor: {
-      default: 'transparent',
-      ':hover': 'rgba(255, 255, 255, 0.08)',
-    },
-  },
-  eyebrow: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: '6px',
-    fontSize: text.captionSize,
-    lineHeight: 1.2,
-    fontWeight: 500,
-    color: colors.secondaryLabel,
-  },
-  eyebrowDark: {
-    color: '#A3AAB8',
-  },
-  eyebrowDot: {
-    width: '6px',
-    height: '6px',
-    borderRadius: '9999px',
-    backgroundColor: '#3B82F6',
-  },
+  close: { position: 'absolute', top: '8px', right: '8px' },
   title: {
-    margin: '6px 0 0',
-    maxWidth: '185px',
+    margin: 0,
+    maxWidth: '168px',
     fontSize: '15px',
-    lineHeight: 1.3,
+    lineHeight: 1.35,
     fontWeight: 600,
-    letterSpacing: '-0.02em',
-    color: colors.label,
-  },
-  titleDark: {
-    color: '#F2F0EA',
+    letterSpacing: '-0.01em',
   },
   body: {
     margin: '4px 0 0',
-    maxWidth: '205px',
+    maxWidth: '168px',
+    color: paper.softInk,
     fontSize: text.footnoteSize,
-    lineHeight: 1.4,
-    color: colors.secondaryLabel,
+    lineHeight: 1.5,
     fontVariantNumeric: 'tabular-nums',
   },
-  bodyDark: {
-    color: '#A3AAB8',
-  },
-  openBtn: {
-    marginTop: '14px',
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: '6px',
-    height: '28px',
-    paddingInline: '12px',
-    borderWidth: 0,
-    borderRadius: radius.small,
-    cornerShape: corner.shape,
-    backgroundColor: colors.label,
-    color: colors.background,
-    fontFamily: 'inherit',
-    fontSize: text.footnoteSize,
-    fontWeight: 500,
-    cursor: 'pointer',
-    transitionProperty: 'transform, opacity',
-    transitionDuration: duration.fast,
-    transitionTimingFunction: ease.standard,
-    ':active': { transform: 'scale(0.96)' },
-    ':focus-visible': {
-      outline: 'none',
-      boxShadow: `0 0 0 ${focus.ringWidth} ${colors.accent}`,
-    },
-  },
-  openBtnDark: {
-    backgroundColor: '#F2F0EA',
-    color: '#12151B',
-  },
+  open: { marginTop: '14px' },
   compactWrap: {
-    display: {
-      default: 'flex',
-      [WIDE_CONTAINER]: 'none',
-    },
+    display: { default: 'flex', [WIDE_CONTAINER]: 'none' },
     justifyContent: 'center',
   },
-  compactWrapWideMode: {
-    display: 'flex',
-    justifyContent: 'center',
-  },
-  compactPill: {
+  compactWrapWideMode: { display: 'flex', justifyContent: 'center' },
+  compact: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: '8px',
-    height: '30px',
-    padding: '0 6px 0 10px',
+    gap: '2px',
     borderRadius: radius.full,
-    cornerShape: corner.round,
-    backgroundColor: colors.elevatedBackground,
-    boxShadow: shadow.card,
-    color: colors.label,
-    fontSize: text.footnoteSize,
-    fontWeight: 500,
+    backgroundColor: paper.sheet,
+    boxShadow: paper.card,
+    color: paper.ink,
   },
-  compactAction: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: '6px',
-    borderWidth: 0,
-    backgroundColor: 'transparent',
-    color: 'inherit',
-    fontFamily: 'inherit',
-    fontSize: 'inherit',
-    fontWeight: 500,
-    cursor: 'pointer',
-    padding: '2px 4px',
-    borderRadius: radius.full,
-    ':focus-visible': {
-      outline: 'none',
-      boxShadow: `0 0 0 ${focus.ringWidth} ${colors.accent}`,
-    },
-  },
-  compactDismiss: {
-    width: '20px',
-    height: '20px',
-    padding: 0,
-    borderWidth: 0,
-    borderRadius: radius.full,
-    backgroundColor: {
-      default: 'transparent',
-      ':hover': colors.hoverFill,
-    },
-    color: colors.tertiaryLabel,
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    cursor: 'pointer',
-    ':focus-visible': {
-      outline: 'none',
-      boxShadow: `0 0 0 ${focus.ringWidth} ${colors.accent}`,
-    },
-  },
+  compactJellyfish: { width: '20px', height: '20px' },
 });
 
-function summarizeYearTeaser(
-  sessions: readonly AnnualReviewSessionInput[],
-  year: number
-): { readonly sessions: number; readonly lines: number } {
-  const startMs = new Date(year, 0, 1, 0, 0, 0, 0).getTime();
-  const endMs = new Date(year + 1, 0, 1, 0, 0, 0, 0).getTime();
-  let count = 0;
-  let lines = 0;
-  for (const s of sessions) {
-    const createdMs = typeof s.createdAt === 'number' ? s.createdAt : Date.parse(s.createdAt);
-    const inCreated = Number.isFinite(createdMs) && createdMs >= startMs && createdMs < endMs;
-    const inLast =
-      s.lastMessageAt !== undefined && s.lastMessageAt >= startMs && s.lastMessageAt < endMs;
-    if (!inCreated && !inLast) continue;
-    count += 1;
-    lines += (s.diffStats?.allChange?.add ?? 0) + (s.diffStats?.allChange?.del ?? 0);
+/** How long someone has been here, and how much they have said. */
+function measureStay(sessions: readonly StorySessionInput[], now: number) {
+  let first = Number.POSITIVE_INFINITY;
+  let opened = 0;
+  for (const session of sessions) {
+    if (session.parentSessionId || session.openedBySessionId || session.scheduleId) continue;
+    const at =
+      typeof session.createdAt === 'number' ? session.createdAt : Date.parse(session.createdAt);
+    if (!Number.isFinite(at) || at <= 0 || at > now) continue;
+    first = Math.min(first, at);
+    opened += 1;
   }
-  return { sessions: count, lines };
+  return {
+    days: opened > 0 ? dateKeysBetween(storyDayStart(first), storyDayStart(now)).length : 0,
+    sessions: opened,
+  };
 }
 
 export function AnnualReviewInvitationCard({
-  year,
   tone,
-  teaserSessions = 0,
-  teaserLines = 0,
-  locale = 'en',
+  days,
+  sessions,
   onOpen,
   onDismiss,
 }: {
-  readonly year: number;
   readonly tone: ChatLandingTone;
-  readonly teaserSessions?: number;
-  readonly teaserLines?: number;
-  readonly locale?: string;
+  readonly days: number;
+  readonly sessions: number;
   readonly onOpen: () => void;
   readonly onDismiss: () => void;
 }) {
-  const { t } = useTranslation();
-
-  const subtitle =
-    teaserSessions > 0
-      ? t('annualReview.prompt.teaserStats', '{{sessions}} sessions · {{lines}} lines shipped', {
-          sessions: formatCompactNumber(teaserSessions, locale),
-          lines: formatCompactNumber(teaserLines, locale),
-        })
-      : t('annualReview.prompt.teaserReady', 'Your {{year}} annual report is ready.', { year });
-
+  const { t, i18n } = useTranslation();
+  const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
+  const units = createUnits(t, createStoryFormat(locale));
+  const dark = tone === 'dark';
   return (
     <div
       data-testid="annual-review-invitation-card"
-      {...stylex.props(cardStyles.card, tone === 'dark' && cardStyles.cardDark)}
+      {...stylex.props(
+        dark && nightPaper,
+        cardStyles.card,
+        cardStyles.grain(`url(${JSON.stringify(dark ? paperDark : paperLight)})`)
+      )}
     >
-      <div
-        aria-hidden="true"
-        {...stylex.props(
-          tone === 'dark' ? cardStyles.pigmentBloomDark : cardStyles.pigmentBloomLight
-        )}
-      />
-
-      <svg viewBox="0 0 120 120" aria-hidden="true" {...stylex.props(cardStyles.orbitArt)}>
-        <g fill="none" stroke={tone === 'dark' ? '#93C5FD' : '#3B82F6'} strokeWidth="0.9">
-          <circle cx="62" cy="60" r="46" strokeOpacity="0.28" />
-          <circle cx="62" cy="60" r="28.4" strokeOpacity="0.34" strokeDasharray="3 4" />
-          <circle cx="62" cy="60" r="17.5" strokeOpacity="0.4" />
-        </g>
-        <circle cx="96" cy="28" r="2.6" fill="#E68A45" fillOpacity="0.85" />
-        <circle cx="38" cy="96" r="2.2" fill="#14B8A6" fillOpacity="0.8" />
-      </svg>
-
-      <button
-        type="button"
-        aria-label={t('annualReview.prompt.dismiss', 'Dismiss annual review prompt')}
+      <img src={jellyfishBlue} alt="" draggable={false} {...stylex.props(cardStyles.jellyfish)} />
+      <Button
+        variant="ghost"
+        size="mini"
+        icon
+        aria-label={t('annualReview.prompt.dismiss', 'Not now')}
         onClick={onDismiss}
-        {...stylex.props(cardStyles.close, tone === 'dark' && cardStyles.closeDark)}
+        xstyle={cardStyles.close}
       >
         <X size={13} strokeWidth={1.75} />
-      </button>
-
-      <span {...stylex.props(cardStyles.eyebrow, tone === 'dark' && cardStyles.eyebrowDark)}>
-        <span {...stylex.props(cardStyles.eyebrowDot)} />
-        <span>{t('annualReview.arrival.eyebrow', '{{year}} in review', { year })}</span>
-      </span>
-
-      <h3 {...stylex.props(cardStyles.title, tone === 'dark' && cardStyles.titleDark)}>
-        {t('annualReview.prompt.title', 'Your year in Lody')}
-      </h3>
-
-      <p {...stylex.props(cardStyles.body, tone === 'dark' && cardStyles.bodyDark)}>{subtitle}</p>
-
-      <button
-        type="button"
-        onClick={onOpen}
-        {...stylex.props(cardStyles.openBtn, tone === 'dark' && cardStyles.openBtnDark)}
-      >
-        <span>{t('annualReview.prompt.open', 'Open review')}</span>
-        <ArrowRight size={13} strokeWidth={1.75} />
-      </button>
+      </Button>
+      <h3 {...stylex.props(cardStyles.title)}>{t('annualReview.entry', 'Since you came')}</h3>
+      <p {...stylex.props(cardStyles.body)}>
+        {t('annualReview.prompt.body', '{{days}}, {{sessions}}, painted for you', {
+          days: units.days(days),
+          sessions: units.sessions(sessions),
+        })}
+      </p>
+      <Button variant="primary" size="small" onClick={onOpen} xstyle={cardStyles.open}>
+        {t('annualReview.prompt.open', 'Take a look')}
+      </Button>
     </div>
   );
 }
@@ -361,16 +173,13 @@ function useAnnualReviewPromptController(args: {
   readonly hasComposerNotice: boolean;
   readonly hasActiveDraft: boolean;
 }) {
-  const router = useRouter();
+  const setOpen = useSetAtom(annualReviewOpenAtom);
   const currentUserId = useWorkspaceLocalAccountId();
   const metaReady = useAtomValue(docMetaCacheReadyAtom);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const [dismissVersion, setDismissVersion] = useAtom(annualReviewDismissedVersionAtom);
-  const sessionsAtom = useMemo(
-    () => createAnnualReviewSessionsAtom(currentUserId),
-    [currentUserId]
-  );
+  const sessionsAtom = useMemo(() => createStorySessionsAtom(currentUserId), [currentUserId]);
   const sessions = useAtomValue(sessionsAtom);
 
   const now = useMemo(() => new Date(), []);
@@ -378,6 +187,7 @@ function useAnnualReviewPromptController(args: {
   const workspaceKey = workspaceId || workspaceSlug || 'local';
   const isE2e = typeof window !== 'undefined' && window.__LODY_E2E__ === true;
 
+  const stay = useMemo(() => measureStay(sessions, now.getTime()), [now, sessions]);
   const show = useMemo(() => {
     void dismissVersion;
     if (!metaReady) return false;
@@ -385,6 +195,7 @@ function useAnnualReviewPromptController(args: {
       now,
       workspaceKey,
       year,
+      dayCount: stay.days,
       isE2e,
       hasLandingHint: args.hasLandingHint,
       hasComposerNotice: args.hasComposerNotice,
@@ -398,27 +209,19 @@ function useAnnualReviewPromptController(args: {
     isE2e,
     metaReady,
     now,
+    stay.days,
     workspaceKey,
     year,
   ]);
 
-  const teaser = useMemo(() => summarizeYearTeaser(sessions, year), [sessions, year]);
-
-  const handleOpen = useCallback(() => {
-    if (!workspaceSlug) return;
-    void router.navigate({
-      to: '/$workspaceName/annual-review',
-      params: { workspaceName: workspaceSlug },
-      search: { year },
-    });
-  }, [router, workspaceSlug, year]);
+  const handleOpen = useCallback(() => setOpen(true), [setOpen]);
 
   const handleDismiss = useCallback(() => {
     dismissAnnualReview(workspaceKey, year);
     setDismissVersion((v) => v + 1);
   }, [setDismissVersion, workspaceKey, year]);
 
-  return { show, year, teaser, handleOpen, handleDismiss };
+  return { show, stay, handleOpen, handleDismiss };
 }
 
 /**
@@ -437,9 +240,7 @@ export function LandingCornerAccessoryHost({
   readonly hasComposerNotice: boolean;
   readonly hasActiveDraft: boolean;
 }) {
-  const { i18n } = useTranslation();
-  const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
-  const { show, year, teaser, handleOpen, handleDismiss } = useAnnualReviewPromptController({
+  const { show, stay, handleOpen, handleDismiss } = useAnnualReviewPromptController({
     hasLandingHint,
     hasComposerNotice,
     hasActiveDraft,
@@ -448,11 +249,9 @@ export function LandingCornerAccessoryHost({
   if (show) {
     return (
       <AnnualReviewInvitationCard
-        year={year}
         tone={tone}
-        teaserSessions={teaser.sessions}
-        teaserLines={teaser.lines}
-        locale={locale}
+        days={stay.days}
+        sessions={stay.sessions}
         onOpen={handleOpen}
         onDismiss={handleDismiss}
       />
@@ -484,8 +283,9 @@ export function AnnualReviewCompactPillHost({
   readonly hasActiveDraft: boolean;
 }) {
   const { t } = useTranslation();
+  const dark = useResolvedTheme() === 'dark';
   const wideComposer = useAtomValue(conversationWideModeAtom);
-  const { show, year, handleOpen, handleDismiss } = useAnnualReviewPromptController({
+  const { show, handleOpen, handleDismiss } = useAnnualReviewPromptController({
     hasLandingHint,
     hasComposerNotice,
     hasActiveDraft,
@@ -495,19 +295,26 @@ export function AnnualReviewCompactPillHost({
 
   return (
     <div {...stylex.props(wideComposer ? cardStyles.compactWrapWideMode : cardStyles.compactWrap)}>
-      <div {...stylex.props(cardStyles.compactPill)}>
-        <button type="button" onClick={handleOpen} {...stylex.props(cardStyles.compactAction)}>
-          <span {...stylex.props(cardStyles.eyebrowDot)} />
-          <span>{t('annualReview.prompt.compact', '{{year}} in review · Open', { year })}</span>
-        </button>
-        <button
-          type="button"
-          aria-label={t('annualReview.prompt.dismiss', 'Dismiss annual review prompt')}
+      <div {...stylex.props(dark && nightPaper, cardStyles.compact)}>
+        <Button variant="ghost" size="small" shape="pill" onClick={handleOpen}>
+          <img
+            src={jellyfishBlue}
+            alt=""
+            draggable={false}
+            {...stylex.props(cardStyles.compactJellyfish)}
+          />
+          {t('annualReview.entry', 'Since you came')}
+        </Button>
+        <Button
+          variant="ghost"
+          size="small"
+          shape="pill"
+          icon
+          aria-label={t('annualReview.prompt.dismiss', 'Not now')}
           onClick={handleDismiss}
-          {...stylex.props(cardStyles.compactDismiss)}
         >
           <X size={12} strokeWidth={1.75} />
-        </button>
+        </Button>
       </div>
     </div>
   );
