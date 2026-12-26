@@ -1,4 +1,5 @@
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
+import { pageHref } from './site-url.mjs';
 
 export type PageLocale = SiteLocale;
 
@@ -56,7 +57,7 @@ export function normalizeLegalPages(
       slug,
       title: entry.title,
       description: entry.description,
-      url: localizeSitePath(`/${slug}`, locale),
+      url: pageHref(localizeSitePath(`/${slug}`, locale)),
       docPath: entry.info.path,
     });
   }

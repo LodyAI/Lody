@@ -30,14 +30,26 @@ export function getSiteLocalePrefix(language: string | undefined): string {
   return toSiteLocalePrefix(language);
 }
 
+const FILE_EXTENSION_PATH =
+  /\.(?:avif|css|csv|gif|html?|ico|jpe?g|js|json|map|mdx?|mp[34]|pdf|png|svg|tar|tgz|txt|wasm|webm|webp|woff2?|xml|zip)$/iu;
+
+function toCanonicalSitePath(path: string): string {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const pathname = normalizedPath.split(/[?#]/u, 1)[0];
+  if (pathname === '/' || pathname.endsWith('/') || FILE_EXTENSION_PATH.test(pathname)) {
+    return normalizedPath;
+  }
+  return `${pathname}/${normalizedPath.slice(pathname.length)}`;
+}
+
 export function getSiteLocalizedUrl(
   path: string,
   language: string | undefined,
   origin: string = getLodyOrigin()
 ): string {
-  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const canonicalPath = toCanonicalSitePath(path);
   const prefix = getSiteLocalePrefix(language);
-  return new URL(`${prefix}${normalizedPath}`, origin).toString();
+  return new URL(`${prefix}${canonicalPath}`, origin).toString();
 }
 
 export function getDownloadPageUrl(language: string | undefined): string {
@@ -45,7 +57,7 @@ export function getDownloadPageUrl(language: string | undefined): string {
 }
 
 export function getNightlyDownloadPageUrl(language: string | undefined): string {
-  return `${getDownloadPageUrl(language)}/nightly`;
+  return getSiteLocalizedUrl('/download/nightly', language);
 }
 
 export function getChangelogUrl(language: string | undefined): string {
@@ -54,6 +66,6 @@ export function getChangelogUrl(language: string | undefined): string {
 
 export function getWebsiteUrl(language: string | undefined): string {
   const prefix = getSiteLocalePrefix(language);
-  const path = prefix ? `${prefix}/` : '/home';
+  const path = prefix ? `${prefix}/` : '/home/';
   return new URL(path, getLodyOrigin()).toString();
 }
