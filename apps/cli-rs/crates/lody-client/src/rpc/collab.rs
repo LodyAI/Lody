@@ -2326,17 +2326,20 @@ pub(super) async fn expand_turn_references(
     } else {
         Vec::new()
     };
-    let snap = if tokens.iter().any(|t| t.2.starts_with('@')) {
+    let (snap, mut role_pull_error) = if tokens.iter().any(|t| t.2.starts_with('@')) {
         let (ws, ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
         let mut snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
-        if tokens.iter().any(|t| t.2.starts_with("@role:")) {
-            let (ws_rows, ws_synced) = sync_workspace_flock_rows(runtime, &ws, &ns, &coord).await?;
-            snap.workspace_rows = ws_rows;
-            snap.workspace_synced = ws_synced;
-        }
-        Some(snap)
+        let pull_error = if tokens.iter().any(|t| t.2.starts_with("@role:")) {
+            let ws_sync = sync_workspace_flock_rows(runtime, &ws, &ns, &coord, false).await?;
+            snap.workspace_rows = ws_sync.rows;
+            snap.workspace_synced = ws_sync.synced;
+            ws_sync.pull_error
+        } else {
+            None
+        };
+        (Some(snap), pull_error)
     } else {
-        None
+        (None, None)
     };
     let skills = match machine_id.filter(|_| tokens.iter().any(|t| t.2.starts_with('$'))) {
         Some(mid) => match super::require_user_id(runtime, None).await {
@@ -2408,24 +2411,29 @@ pub(super) async fn expand_turn_references(
                 Some((id, m)) => (id, Some(m)),
                 None => (target, None),
             };
-            let name = snap
-                .as_ref()
-                .and_then(|snap| {
-                    snap.workspace_rows.iter().find_map(|row| {
-                        (row.key.len() == 2
-                            && row.key[0].as_str() == Some("agentRole")
-                            && row.key[1].as_str() == Some(id))
-                        .then(|| {
-                            row.value
-                                .as_ref()?
-                                .get("name")?
-                                .as_str()
-                                .map(ToOwned::to_owned)
-                        })
-                        .flatten()
+            let name = match snap.as_ref().and_then(|snap| {
+                snap.workspace_rows.iter().find_map(|row| {
+                    (row.key.len() == 2
+                        && row.key[0].as_str() == Some("agentRole")
+                        && row.key[1].as_str() == Some(id))
+                    .then(|| {
+                        row.value
+                            .as_ref()?
+                            .get("name")?
+                            .as_str()
+                            .map(ToOwned::to_owned)
                     })
+                    .flatten()
                 })
-                .ok_or_else(|| unavailable("role_unavailable"))?;
+            }) {
+                Some(name) => name,
+                None => {
+                    if let Some(err) = role_pull_error.take() {
+                        return Err(err);
+                    }
+                    return Err(unavailable("role_unavailable"));
+                }
+            };
             match machine {
                 Some(m) => {
                     format!("[Agent Role: {name} (agentRoleId: {id}, agentRoleMachineId: {m})]")
@@ -2610,21 +2618,34 @@ fn skill_prompt(item: &SkillMention) -> String {
     format!("use /{} [Skill Path]({destination})", item.token)
 }
 
+pub(super) struct WorkspaceFlockSync {
+    pub(super) rows: Vec<FlockRow>,
+    pub(super) synced: bool,
+    pub(super) pull_error: Option<PortError>,
+}
+
 /// Pulls `{ws}:wf:workspace` when online (outside `publish_gate`), then rescans local SQLite
 /// into the catalog coordinator so MCP defaults and Roles never rely on a stale snapshot cache.
+///
+/// When `strict` is `false` and the initial catalog pull has already completed, transient
+/// `Unavailable` / `Timeout` pull failures fall back to local rows while returning `pull_error`
+/// so callers fail closed only for ids/Roles missing locally. `Forbidden` and E2EE custody errors
+/// always fail closed immediately.
 pub(super) async fn sync_workspace_flock_rows(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
     ns: &Namespace,
     coord: &Arc<WorkspaceCatalogCoordinator>,
-) -> PortResult<(Vec<FlockRow>, bool)> {
+    strict: bool,
+) -> PortResult<WorkspaceFlockSync> {
+    let mut pull_error = None;
     if !runtime.read_only_offline() && runtime.namespace_has_remote(ws) {
         let wf_id = workspace_flock_id(ws);
         let encrypted = matches!(
             runtime.e2ee_engine().workspace_security_mode(ws),
             WorkspaceSecurityMode::Encrypted { .. }
         );
-        super::roost_ops::pull_room_strict_bounded(
+        if let Err(err) = super::roost_ops::pull_room_strict_bounded(
             runtime,
             ns,
             ws,
@@ -2634,9 +2655,27 @@ pub(super) async fn sync_workspace_flock_rows(
             super::roost_ops::ROOST_RECOVERY_PULL_TIMEOUT_MS,
             "workspace_flock_sync_timeout",
         )
-        .await?;
+        .await
+        {
+            if !strict
+                && coord.has_remote_pulled()
+                && matches!(
+                    err.kind,
+                    PortErrorKind::Unavailable | PortErrorKind::Timeout
+                )
+            {
+                pull_error = Some(err);
+            } else {
+                return Err(err);
+            }
+        }
     }
-    coord.refresh_workspace_rows_local().await
+    let (rows, synced) = coord.refresh_workspace_rows_local().await?;
+    Ok(WorkspaceFlockSync {
+        rows,
+        synced,
+        pull_error,
+    })
 }
 
 /// `sessionMcpSelection` in `runtime/mcp.ts`: an explicit list wins; otherwise the
@@ -2685,8 +2724,8 @@ pub(super) async fn session_mcp_selection(
         }
     };
     let (ws, ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
-    let (ws_rows, ws_synced) = sync_workspace_flock_rows(runtime, &ws, &ns, &coord).await?;
-    let catalog = lody_mobile_projection::build_mcp_catalog(&ws_rows, ws_synced);
+    let mut ws_sync = sync_workspace_flock_rows(runtime, &ws, &ns, &coord, false).await?;
+    let catalog = lody_mobile_projection::build_mcp_catalog(&ws_sync.rows, ws_sync.synced);
     let project = session_meta.get("project").cloned().unwrap_or(Value::Null);
     let project_key = match project["kind"].as_str() {
         Some("github") => Some(format!(
@@ -2720,6 +2759,9 @@ pub(super) async fn session_mcp_selection(
     let mut ids: Vec<String> = Vec::new();
     for id in selected {
         let Some(server) = catalog.servers.iter().find(|s| s.id == id) else {
+            if let Some(err) = ws_sync.pull_error.take() {
+                return Err(err);
+            }
             continue;
         };
         if server.connection_summary.is_none() {

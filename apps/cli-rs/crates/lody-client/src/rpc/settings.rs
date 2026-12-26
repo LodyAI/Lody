@@ -754,8 +754,8 @@ pub(super) async fn handle_project_settings(
             )
             .await?;
             let wf_id = workspace_flock_id(&ws);
-            let (ws_rows, ws_synced) =
-                super::collab::sync_workspace_flock_rows(runtime, &ws, &ns, &coord).await?;
+            let ws_sync =
+                super::collab::sync_workspace_flock_rows(runtime, &ws, &ns, &coord, true).await?;
             let key_id = project_mcp_key_json(
                 &project_kind,
                 machine_id.as_deref(),
@@ -771,8 +771,8 @@ pub(super) async fn handle_project_settings(
                 .await
                 .map_err(map_client_err)?;
             build_default_mcp_response(
-                &ws_rows,
-                ws_synced || entry.found,
+                &ws_sync.rows,
+                ws_sync.synced || entry.found,
                 entry
                     .found
                     .then(|| json_from_wire_value(WireValue(entry.value)))

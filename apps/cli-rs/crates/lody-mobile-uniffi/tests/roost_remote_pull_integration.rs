@@ -34,7 +34,9 @@ use base64::engine::general_purpose::STANDARD;
 use lody_client::e2ee::ClientE2eeEngine;
 use lody_client::{ClientCommand, ClientStartConfig, LodyClientPort, LodyClientRuntime};
 use lody_core::ServerProfile;
-use lody_mobile_projection::{CheckTurnQuotaResult, EditSessionResult, SendTurnResult};
+use lody_mobile_projection::{
+    CheckTurnQuotaResult, CreateSessionResult, EditSessionResult, SendTurnResult,
+};
 use lody_ports::{PortErrorKind, SessionId, VirtualClock, WorkspaceId};
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{
@@ -2744,29 +2746,31 @@ fn bug_004_send_turn_pulls_workspace_flock_after_remote_pulled() {
             "sendTurn omitting mcpServerIds must persist project default MCP servers: {doc_val}"
         );
 
-        // A second server pushed afterward is also picked up by `mcpCatalog`.
-        let second_server_id = "mcp-remote-g3-2";
+        // Peer A seeds a second MCP server and an Agent Role; Peer B's `mcpCatalog` pulls both.
+        let second_id = "mcp-remote-g3-2";
+        let role_id = "role-local-g3";
         ns_a.flock(wf_id.clone())
             .batch(
-                vec![FlockOp::Put {
-                    key: flock_key(&["mcpServer", second_server_id]),
-                    value: wire_val(&json!({
-                        "id": second_server_id,
-                        "name": "G3 Remote Docs 2",
-                        "transport": "http",
-                        "enabledByDefault": false,
-                        "connection": {
-                            "transport": "http",
-                            "url": "https://docs2.invalid/mcp",
-                        },
-                    })),
-                }],
+                vec![
+                    FlockOp::Put {
+                        key: flock_key(&["mcpServer", second_id]),
+                        value: wire_val(&json!({
+                            "id": second_id, "name": "G3 Remote Docs 2",
+                            "transport": "http", "enabledByDefault": false,
+                            "connection": { "transport": "http", "url": "https://docs2.invalid/mcp" },
+                        })),
+                    },
+                    FlockOp::Put {
+                        key: flock_key(&["agentRole", role_id]),
+                        value: wire_val(&json!({ "id": role_id, "name": "Local Role" })),
+                    },
+                ],
                 None,
             )
             .await
-            .expect("peer A seed second mcpServer");
+            .expect("peer A seed second mcpServer and role");
         let _ = ns_a
-            .sync_rooms(vec![RoomKey::flock(wf_id)], Some("default"), false)
+            .sync_rooms(vec![RoomKey::flock(wf_id.clone())], Some("default"), false)
             .await
             .expect("peer A push second mcpServer");
         let mcp_cat = rt_b
@@ -2776,55 +2780,182 @@ fn bug_004_send_turn_pulls_workspace_flock_after_remote_pulled() {
         assert!(
             mcp_cat["servers"]
                 .as_array()
-                .is_some_and(|s| s.iter().any(|item| item["id"] == json!(second_server_id))),
+                .is_some_and(|s| s.iter().any(|item| item["id"] == json!(second_id))),
             "mcpCatalog must pull remote mcpServer after remote_pulled is set: {mcp_cat}"
         );
 
-        // Under `%3Awf%3A` HTTP 503, a new session's sendTurn omitting `mcpServerIds` must fail
-        // closed with retryable `session_not_ready` instead of silently dropping defaults.
-        let _ = rt_b
-            .runtime_call(
-                Some(&ws),
-                "createSession",
-                json!({
-                    "workspaceId": ws.0,
-                    "sessionId": sid_fail.0,
-                    "machineId": machine_id,
-                    "agentConfigId": "cfg-codex",
-                    "title": "BUG-004 fail closed",
-                    "projectId": format!("{machine_id}:local:{local_project_id}"),
-                    "preferRoost": false,
-                    "billingEntitlement": null,
-                }),
-            )
-            .await
-            .expect("create sid_fail");
-        cloud
-            .set_sticky_fault(SimOp::Any, "%3Awf%3A", Some(SimFault::Retryable))
-            .await;
-        let fail_res: SendTurnResult = serde_json::from_value(
+        let create_sess = |sid: &SessionId, proj: &str, prompt: Option<&str>| {
+            let mut body = json!({
+                "workspaceId": ws.0, "sessionId": sid.0, "machineId": machine_id,
+                "agentConfigId": "cfg-codex", "title": "BUG-004",
+                "projectId": format!("{machine_id}:local:{proj}"),
+                "preferRoost": false, "billingEntitlement": null,
+            });
+            if let Some(p) = prompt {
+                body["prompt"] = json!(p);
+            }
+            rt_b.runtime_call(Some(&ws), "createSession", body)
+        };
+        let send_text = |sid: &SessionId, id: &str, text: &str| {
             rt_b.runtime_call(
                 Some(&ws),
                 "sendTurn",
+                json!({ "workspaceId": ws.0, "sessionId": sid.0, "machineId": machine_id, "id": id, "text": text }),
+            )
+        };
+        let set_default = |proj: &str, ids: &[&str]| {
+            rt_b.runtime_call(
+                Some(&ws),
+                "projectSettings",
                 json!({
-                    "workspaceId": ws.0,
-                    "sessionId": sid_fail.0,
-                    "machineId": machine_id,
-                    "id": "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c45",
-                    "text": "should fail closed",
+                    "action": "setDefaultMcp", "workspaceId": ws.0, "userId": "user-1",
+                    "projectKind": "local", "machineId": machine_id,
+                    "localProjectId": proj, "serverIds": ids,
+                }),
+            )
+        };
+        let read_mq0 = |sid: &SessionId| {
+            let doc = session_doc(&ns_b, sid);
+            async move {
+                let snap = doc
+                    .read(Vec::new(), ReadMode::LocalOnly)
+                    .await
+                    .expect("read local doc");
+                serde_json::to_value(WireValue(snap.value)).expect("decode local doc")["mq"][0]
+                    .clone()
+            }
+        };
+
+        // Under `%3Awf%3A` HTTP 503 after initial pull: locally known catalog, defaults, and
+        // Roles continue working; unknown defaults/Roles and strict `getDefaultMcp` fail closed.
+        let sid_create = SessionId("44444444-4444-4444-8444-444444444404".to_string());
+        let sid_unknown = SessionId("55555555-5555-4555-8555-555555555505".to_string());
+        let sid_del = SessionId("66666666-6666-4666-8666-666666666606".to_string());
+        let _ = create_sess(&sid_fail, local_project_id, None)
+            .await
+            .expect("create sid_fail");
+        let _ = set_default("lp-unknown", &["mcp-not-local-yet"])
+            .await
+            .expect("set unknown default");
+        let _ = create_sess(&sid_unknown, "lp-unknown", None)
+            .await
+            .expect("create sid_unknown");
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Awf%3A", Some(SimFault::Retryable))
+            .await;
+
+        let cat_503 = rt_b
+            .runtime_call(Some(&ws), "mcpCatalog", json!({}))
+            .await
+            .expect("mcpCatalog under wf 503 returns local cache");
+        assert!(
+            cat_503["servers"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|i| i["id"] == json!(server_id))
+                    && s.iter().any(|i| i["id"] == json!(second_id))),
+            "mcpCatalog must keep known servers under wf 503: {cat_503}"
+        );
+        let created_503: CreateSessionResult = serde_json::from_value(
+            create_sess(&sid_create, local_project_id, Some("hi"))
+                .await
+                .expect("createSession with local default under wf 503"),
+        )
+        .expect("decode created_503");
+        assert!(
+            matches!(created_503, CreateSessionResult::Created { .. }),
+            "createSession with local default must succeed under wf 503: {created_503:?}"
+        );
+        assert_eq!(
+            read_mq0(&sid_create).await["acpSessionConfig"]["mcpServerIds"],
+            json!([server_id])
+        );
+        let local_send: SendTurnResult = serde_json::from_value(
+            send_text(
+                &sid_fail,
+                "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c45",
+                &format!("hello @role:{role_id}"),
+            )
+            .await
+            .expect("sendTurn with local default and local role under wf 503"),
+        )
+        .expect("decode local_send");
+        assert!(
+            matches!(local_send, SendTurnResult::Accepted { .. }),
+            "local default/role must succeed under wf 503: {local_send:?}"
+        );
+        let local_mq0 = read_mq0(&sid_fail).await;
+        assert_eq!(local_mq0["acpSessionConfig"]["mcpServerIds"], json!([server_id]));
+        assert!(
+            local_mq0["acpSessionConfig"]["prompt"]
+                .as_str()
+                .is_some_and(|p| p.contains("[Agent Role: Local Role (agentRoleId: role-local-g3)]"))
+        );
+        let miss_role: SendTurnResult = serde_json::from_value(
+            send_text(&sid_fail, "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c46", "@role:role-missing-g3")
+                .await
+                .expect("missing role under wf 503 returns NotSent"),
+        )
+        .expect("decode miss_role");
+        assert_eq!(
+            miss_role,
+            SendTurnResult::NotSent {
+                reason: "session_not_ready".to_string(),
+                id: Some("0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c46".to_string()),
+            }
+        );
+        let miss_mcp: SendTurnResult = serde_json::from_value(
+            send_text(&sid_unknown, "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c47", "hi")
+                .await
+                .expect("unknown default under wf 503 returns NotSent"),
+        )
+        .expect("decode miss_mcp");
+        assert_eq!(
+            miss_mcp,
+            SendTurnResult::NotSent {
+                reason: "session_not_ready".to_string(),
+                id: Some("0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c47".to_string()),
+            }
+        );
+        let get_err = rt_b
+            .runtime_call(
+                Some(&ws),
+                "projectSettings",
+                json!({
+                    "action": "getDefaultMcp", "workspaceId": ws.0, "userId": "user-1",
+                    "projectKind": "local", "machineId": machine_id, "localProjectId": local_project_id,
                 }),
             )
             .await
-            .expect("sendTurn under wf 503 returns structured NotSent"),
+            .expect_err("getDefaultMcp must stay strict under wf 503");
+        assert_eq!(get_err.kind, PortErrorKind::Unavailable);
+
+        // After a successful pull of a deletion, sendTurn drops only the deleted server id.
+        cloud.clear_faults().await;
+        let _ = set_default(local_project_id, &[server_id, second_id])
+            .await
+            .expect("set two defaults");
+        ns_a.flock(wf_id.clone())
+            .batch(vec![FlockOp::Delete { key: flock_key(&["mcpServer", second_id]) }], None)
+            .await
+            .expect("peer A delete second mcpServer");
+        let _ = ns_a
+            .sync_rooms(vec![RoomKey::flock(wf_id)], Some("default"), false)
+            .await
+            .expect("peer A push deletion");
+        let _ = create_sess(&sid_del, local_project_id, None)
+            .await
+            .expect("create sid_del");
+        let del_res: SendTurnResult = serde_json::from_value(
+            send_text(&sid_del, "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c48", "after delete")
+                .await
+                .expect("sendTurn after deletion"),
         )
-        .expect("decode fail_res");
+        .expect("decode del_res");
+        assert!(matches!(del_res, SendTurnResult::Accepted { .. }));
         assert_eq!(
-            fail_res,
-            SendTurnResult::NotSent {
-                reason: "session_not_ready".to_string(),
-                id: Some("0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c45".to_string()),
-            },
-            "sendTurn omitting mcpServerIds must fail closed under wf:workspace 503"
+            read_mq0(&sid_del).await["acpSessionConfig"]["mcpServerIds"],
+            json!([server_id]),
+            "after successful pull of deletion, sendTurn must drop only the deleted id"
         );
 
         drop(rt_a.stop().await);

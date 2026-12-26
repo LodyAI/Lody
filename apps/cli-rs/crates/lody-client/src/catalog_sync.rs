@@ -1363,6 +1363,10 @@ impl WorkspaceCatalogCoordinator {
         Ok((rows, true))
     }
 
+    pub(crate) fn has_remote_pulled(&self) -> bool {
+        self.remote_pulled.load(Ordering::Acquire)
+    }
+
     pub(crate) fn snapshot(&self) -> CatalogSyncSnapshot {
         self.data.lock().snapshot()
     }
