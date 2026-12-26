@@ -422,6 +422,15 @@ fn dispatch(
             &context.service,
             context.agent_config_exchanges.as_ref(),
             principal,
+            context
+                .requester_transport_key_hex
+                .as_deref()
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2ee_agent_config_invalid_context",
+                    )
+                })?,
             workspace_id,
             &context.machine_id,
             params,
