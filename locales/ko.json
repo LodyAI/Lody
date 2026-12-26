@@ -10569,5 +10569,9 @@
   "bot.triggers.plugins.discord.description": "Chat with your Bot in Discord DMs, channels, and threads over a local Gateway WebSocket connection.",
   "bot.triggers.plugins.discord.title": "Discord",
   "bot.triggers.channel.connectTitle": "{{provider}} 연결",
-  "bot.triggers.channel.editTitle": "{{provider}} 연결 편집"
+  "bot.triggers.channel.editTitle": "{{provider}} 연결 편집",
+  "e2ee.control.omittedRecords": "이전 기록 {{count}}개가 이 기기에 저장되지 않았습니다 (확인된 스냅샷으로 참여)",
+  "e2ee.control.loadFullHistory": "전체 기록 불러오기",
+  "e2ee.control.loadingFullHistory": "불러오는 중…",
+  "e2ee.control.loadFullHistoryFailed": "이전 기록을 불러오지 못했습니다. 연결을 확인하고 다시 시도하세요."
 }
