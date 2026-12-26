@@ -532,6 +532,18 @@ fn pebble_node_to_rust_to_node_sqlite_roundtrip_is_lossless_and_schema_strict() 
         store
             .set_inbox_paused(&ws, &sid, true)
             .expect("pause Node-created inbox_sessions");
+        // A human turn completed from synced history, without an Inbox
+        // batch. Recording it cannot resume or consume Node's queued work.
+        let synced = TurnId("synced".into());
+        store
+            .record_completed_human_input(&ws, &sid, &synced, &uid)
+            .unwrap();
+        assert!(store.is_input_ended(&ws, &sid, &synced).unwrap());
+        assert!(
+            !store
+                .is_input_ended(&ws, &SessionId("other".into()), &synced)
+                .unwrap()
+        );
         assert!(
             store
                 .claim_next_runnable(&ws, &sid)
@@ -608,6 +620,9 @@ fn pebble_node_to_rust_to_node_sqlite_roundtrip_is_lossless_and_schema_strict() 
                 .withdraw_pending_inbox_input(&ws, &sid, &TurnId("t_rust_withdraw".to_string()))
                 .expect("withdraw t_rust_withdraw")
         );
+        store
+            .record_completed_human_input(&ws, &sid, &TurnId("t_rust_withdraw".into()), &uid)
+            .unwrap();
 
         let claimed_settle = store
             .claim_next_runnable(&ws, &sid)

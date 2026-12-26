@@ -1384,6 +1384,32 @@ impl InboxStorePort for SqliteStore {
         Ok(paused.is_some())
     }
 
+    fn record_completed_human_input(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        requester: &UserId,
+    ) -> PortResult<()> {
+        // Unlike admit_turn, this must not unpause the queue, advance its
+        // revision or allocate a batch. Preserve any existing Stop/withdrawal.
+        self.conn
+            .lock()
+            .execute(
+                "INSERT INTO inbox_inputs
+                 (workspace_id, session_id, input_id, user_id, kind, revision, finished)
+                 VALUES (?1, ?2, ?3, ?4, 'human', COALESCE((
+                     SELECT revision FROM inbox_sessions
+                     WHERE workspace_id=?1 AND session_id=?2 AND user_id=?4
+                 ), 0), 1)
+                 ON CONFLICT(workspace_id, session_id, input_id) DO UPDATE SET finished=1
+                 WHERE user_id=excluded.user_id AND kind='human' AND canceled=0 AND finished=0",
+                params![&workspace_id.0, &session_id.0, &turn_id.0, &requester.0],
+            )
+            .map_err(map_sql_err)?;
+        Ok(())
+    }
+
     fn is_input_ended(
         &self,
         workspace_id: &WorkspaceId,
