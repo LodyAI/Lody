@@ -1205,6 +1205,7 @@ void test('e2eeRuntime routes member management channels to lody-app-server with
   const voidMethods = new Set(['removeMember', 'setMemberRole', 'transferOwnership'])
 
   try {
+    assert.equal(router.ownerRemovalRotatesKey, true)
     for (const [method, args, action, payload] of cases) {
       const result = await router.invoke(`e2ee.${method}`, ...args)
       assert.deepEqual(result, voidMethods.has(method) ? undefined : { echo: action }, method)

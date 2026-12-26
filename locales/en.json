@@ -556,6 +556,7 @@
   "e2ee.members.removeEffectDevices": "All of {{name}}’s devices lose access immediately.",
   "e2ee.members.removeEffectFuture": "{{name}} cannot see anything new after this.",
   "e2ee.members.removeEffectHistory": "History already downloaded to {{name}}’s devices cannot be taken back.",
+  "e2ee.members.removeEffectRotate": "The workspace key will be replaced automatically when you remove this member.",
   "e2ee.members.rotateWithRemoval": "Also replace the workspace key (recommended)",
   "e2ee.members.rotateFailed": "Member removed, but the workspace key wasn't replaced yet. Retry when ready.",
   "e2ee.members.rotateRetry": "Retry replacing the workspace key",

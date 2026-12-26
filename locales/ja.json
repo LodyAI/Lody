@@ -387,6 +387,7 @@
   "e2ee.members.removeEffectDevices": "{{name}} のすべてのデバイスが直ちにアクセス権を失います。",
   "e2ee.members.removeEffectFuture": "{{name}} はこれ以降、新しい内容を一切閲覧できなくなります。",
   "e2ee.members.removeEffectHistory": "{{name}} のデバイスにすでにダウンロード済みの履歴は取り消せません。",
+  "e2ee.members.removeEffectRotate": "このメンバーを削除すると、ワークスペースキーが自動的に更新されます。",
   "e2ee.members.rotateWithRemoval": "ワークスペースキーも交換する（推奨）",
   "e2ee.members.rotateFailed": "メンバーを削除しましたが、ワークスペースキーはまだ交換されていません。準備ができたら再試行してください。",
   "e2ee.members.rotateRetry": "ワークスペースキーの交換を再試行",
