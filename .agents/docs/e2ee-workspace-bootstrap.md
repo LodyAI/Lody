@@ -195,6 +195,8 @@ The TypeScript Electron member controls sign ordinary `SetRole` and capability-1
 
 ## Automatic personal-device request
 
+After an engine switch, a workspace creator can retain the genesis pin while the new host reports `missing-binding`. The control page checks the signed history against the pin and any observed checkpoints, fetching more pages as needed. Only then does it offer the existing pairing flow. The pin stays in place and grants no device access.
+
 Native hosts with automatic pairing start a current-workspace request when an unapproved device opens that workspace. The new device shows the existing 128-bit pairing code (28 characters, and a QR code on a computer). An existing same-account personal device asks for that code, typed, pasted or scanned, and labels the requester's device name as unverified; it signs only a request its host verified under the code, for the workspaces left ticked. A wrong code ends nothing. Later retains a Device requests count in desktop and mobile chrome and resumes the same request. The dialog initially focuses its container, never the authorization button; another open dialog defers presentation. Manual invitation and recovery remain under help. Approval does not bypass the existing reader, ledger or current-key installation.
 
 An approved computer can also add a phone in the reverse direction: **Add a phone** shows a one-time QR code, the phone scans it from its home screen or waiting page inside Lody, and the person allows it on the computer. Scanning signs nothing, and closing the computer's dialog drops the code. See [the decision and phone sequence](../notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.md#adding-a-phone-from-a-computer-2026-12-10).

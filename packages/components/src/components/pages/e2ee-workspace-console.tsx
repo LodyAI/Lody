@@ -566,14 +566,31 @@ export function E2eeWorkspaceConsole({
         )
           throw new Error('Not an encrypted workspace');
         retainEncryptedWorkspaceMode(localStorage, accountId, descriptor);
-        const page = await port.history({ workspaceId });
-        if (disposed) return;
-        const history = appendLedgerHistory(null, page, {
-          workspaceId,
-          genesisHash: descriptor.genesisHash,
-          localPin: readE2eeGenesisPin(localStorage, accountId, workspaceId),
-          observed: readObservedLedgerTip(localStorage, accountId, workspaceId),
-        });
+        let history: VerifiedLedgerHistory | null = null;
+        // The full-screen approval page has no Load more action. A previous engine
+        // may have observed a checkpoint beyond the first page of this ledger.
+        do {
+          const page = await port.history({
+            workspaceId,
+            ...(history && {
+              cursor: history.page.nextCursor!,
+              checkpoint: history.page.checkpoint,
+            }),
+          });
+          if (!isCurrent()) return;
+          history = appendLedgerHistory(history, page, {
+            workspaceId,
+            genesisHash: descriptor.genesisHash,
+            localPin: readE2eeGenesisPin(localStorage, accountId, workspaceId),
+            observed: readObservedLedgerTip(localStorage, accountId, workspaceId),
+          });
+        } while (
+          nativeFailure?.code === 'missing-binding' &&
+          history.locallyPinned &&
+          history.continuityPending &&
+          history.upgradeRequiredAt === undefined &&
+          history.page.nextCursor !== null
+        );
         history.continuityPending = !retainObservedLedgerTip(
           localStorage,
           accountId,
@@ -1070,8 +1087,15 @@ export function E2eeWorkspaceConsole({
     // failure keeps the full page with its repair actions.
     (!current.failure || current.failure.kind === 'approval-required') &&
     !current.custodyFailure &&
-    // A revoked device, including the one that created the workspace, pairs again.
+    // A creation pin identifies the ledger, not a device binding in the new engine.
+    // Keep the early unpinned path separate: pinned creators must verify continuity first.
     ((!current.history?.locallyPinned && current.nativeStatus?.deviceKind !== 'personal') ||
+      (authenticated &&
+        current.failure?.code === 'missing-binding' &&
+        current.history?.locallyPinned &&
+        !current.history.continuityPending &&
+        current.history.upgradeRequiredAt === undefined &&
+        (port.runtime.startAutomaticPairing || port.runtime.requestAccountPairing)) ||
       (current.failure?.kind === 'approval-required' && current.failure.code === 'device-revoked'))
   );
   if (
