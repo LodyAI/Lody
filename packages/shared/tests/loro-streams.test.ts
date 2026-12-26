@@ -608,7 +608,7 @@ describe('Lody requests across Streams transports', () => {
     expect(sent[0].headers.get('X-Lody-Client')).toBe('legacy');
     expect(sent[0].redirect).toBe('error');
     expect(sent[0].headers.get('X-Loro-Client')).toBe(
-      'v=1;app=lody;runtime=renderer;platform=web;sdk=js;sdk_version=0.17.2;crdt_version=0.26.2'
+      'v=1;app=lody;runtime=renderer;platform=web;sdk=js;sdk_version=0.19.0;crdt_version=0.28.0'
     );
     const tags = sent.map((request) => request.headers.get('X-Loro-Context'));
     const id = tags[0]?.match(/sync=([0-9a-f]{16});attempt=1$/u)?.[1];
