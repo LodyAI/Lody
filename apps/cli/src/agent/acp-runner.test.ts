@@ -476,6 +476,77 @@ describe('shutdownLocalAcpAgent', () => {
     expect(table.delivered).toEqual([{ target: -leader, signal: 'SIGTERM' }]);
     expect(table.isAlive(leader)).toBe(false);
   });
+
+  it('lets a Windows stdio adapter exit cleanly on stdin EOF without spawning taskkill', async () => {
+    vi.useFakeTimers();
+    const table = new FakeProcessTable('win32');
+    const child = spawnAgent(table);
+    const pid = child.pid ?? -1;
+    child.stdin?.once('finish', () => {
+      setTimeout(() => {
+        table.kill(pid, 'SIGTERM');
+      }, 50);
+    });
+
+    const shutdown = shutdownLocalAcpAgent({
+      agentProcess: child,
+      logger: createSilentLogger(),
+      sessionLabel: 'title-generator:builtin/pi',
+      exitTimeoutMs: 3000,
+      nodeProcess: table.api,
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    await shutdown;
+
+    expect(table.spawned.filter((call) => call.command === 'taskkill')).toEqual([]);
+    expect(table.isAlive(pid)).toBe(false);
+  });
+
+  it('skips the Windows stdin EOF grace wait and force-kills the tree when force is set', async () => {
+    const table = new FakeProcessTable('win32');
+    const child = spawnAgent(table);
+    const pid = child.pid ?? -1;
+    const descendant = table.addDescendant(pid);
+
+    await shutdownLocalAcpAgent({
+      agentProcess: child,
+      logger: createSilentLogger(),
+      sessionLabel: 'title-generator:builtin/pi',
+      exitTimeoutMs: 3000,
+      force: true,
+      nodeProcess: table.api,
+    });
+
+    expect(table.spawned.filter((call) => call.command === 'taskkill').map((c) => c.args)).toEqual([
+      ['/PID', String(pid), '/T', '/F'],
+    ]);
+    expect(table.isAlive(pid)).toBe(false);
+    expect(table.isAlive(descendant)).toBe(false);
+  });
+
+  it('escalates to taskkill on Windows if the stdio adapter does not exit within EOF grace', async () => {
+    vi.useFakeTimers();
+    const table = new FakeProcessTable('win32');
+    const child = spawnAgent(table);
+    const pid = child.pid ?? -1;
+    const descendant = table.addDescendant(pid);
+
+    const shutdown = shutdownLocalAcpAgent({
+      agentProcess: child,
+      logger: createSilentLogger(),
+      sessionLabel: 'title-generator:builtin/pi',
+      exitTimeoutMs: 3000,
+      nodeProcess: table.api,
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    await shutdown;
+
+    expect(
+      table.spawned.filter((call) => call.command === 'taskkill').length
+    ).toBeGreaterThanOrEqual(1);
+    expect(table.isAlive(pid)).toBe(false);
+    expect(table.isAlive(descendant)).toBe(false);
+  });
 });
 
 describe('read-only quota ACP handshake', () => {
@@ -720,6 +791,51 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
       }
     }
   );
+
+  it('strips user piExtensions from standalone archive handshakes while preserving piPath', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-archive-pi-ext-'));
+    const script = path.join(directory, 'agent.js');
+    fs.writeFileSync(
+      script,
+      `
+require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+  const {id, method} = JSON.parse(line);
+  if (id === undefined) return;
+  if (method === 'initialize') {
+    console.log(JSON.stringify({jsonrpc:'2.0', id, result: {protocolVersion: 1, agentCapabilities: {}}}));
+  }
+});
+`
+    );
+    const resolveSpy = vi.spyOn(setting, 'resolveACPProcessLaunchAsync').mockResolvedValue({
+      command: process.execPath,
+      args: [script],
+    });
+    vi.spyOn(loginShell, 'getLoginShellEnvLegacy').mockResolvedValue({});
+    try {
+      const outcome = await setLocalAcpSessionArchived({
+        cliType: 'builtin',
+        agentType: 'pi',
+        runtimeOverrides: {
+          piPath: '/custom/pi',
+          piExtensions: ['/nonexistent/stale-extension.ts'],
+        },
+        nativeSessionId: '/tmp/session.jsonl',
+        archived: true,
+        logger: createSilentLogger(),
+        shouldApply: async () => true,
+      });
+      expect(outcome).toBe('unsupported');
+      expect(resolveSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          runtimeOverrides: { piPath: '/custom/pi' },
+        })
+      );
+    } finally {
+      vi.restoreAllMocks();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('builtin agy quota command', () => {

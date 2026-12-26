@@ -4383,7 +4383,9 @@ export class SessionExecutionService {
           options.sessionId,
           'Failed to finalize ACP state for cancelled turn',
           self.tryPromise(() =>
-            self.handleTurnError(options.sessionId, options.sessionDoc, new Error('cancelled'))
+            self.handleTurnError(options.sessionId, options.sessionDoc, new Error('cancelled'), {
+              promptStarted: false,
+            })
           )
         );
       }
@@ -4943,6 +4945,7 @@ export class SessionExecutionService {
         recordFallbackFailure:
           !options.runtime.prePromptFailureRecorded && !options.runtime.cancelRequested,
         afterNoticeRecorded: markFailedOnce,
+        promptStarted: options.runtime.promptStarted,
       });
     } finally {
       await markFailedOnce();
@@ -5077,6 +5080,7 @@ export class SessionExecutionService {
     options?: {
       readonly recordFallbackFailure?: boolean;
       readonly afterNoticeRecorded?: () => Promise<void>;
+      readonly promptStarted?: boolean;
     }
   ): Promise<void> {
     const acpError = error ? parseACPError(error) : null;
@@ -5199,13 +5203,21 @@ export class SessionExecutionService {
       }
     }
 
-    await this.runWorkspaceFinalization(
-      sessionId,
-      this.turnControl.get(sessionId)?.turnId ?? '',
-      (signal) =>
-        this.deps.turnFinalization.refreshCodeCollabSharedState?.(sessionId, signal) ??
-        Promise.resolve()
-    );
+    const activeTurn = this.turnControl.get(sessionId);
+    const shouldRefreshCodeCollab =
+      options?.promptStarted ?? (activeTurn?.data ? activeTurn.data.promptStarted : true);
+    // Pre-prompt failures (e.g. ACP startup failed before the agent ever ran)
+    // cannot have changed workspace files; match finalizeCancelledTurn and skip
+    // an expensive full directory scan on startup failure.
+    if (shouldRefreshCodeCollab) {
+      await this.runWorkspaceFinalization(
+        sessionId,
+        activeTurn?.turnId ?? '',
+        (signal) =>
+          this.deps.turnFinalization.refreshCodeCollabSharedState?.(sessionId, signal) ??
+          Promise.resolve()
+      );
+    }
     await sessionDoc.waitUntilSynced();
     await sessionDoc.setStatus(SessionStatusFactory.idle());
   }

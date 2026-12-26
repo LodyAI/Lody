@@ -682,6 +682,7 @@ const runIsolatedTitlePrompt = async (
         client,
         acpSessionId,
         deleteSession: true,
+        force: titleAbort.signal.aborted,
         logger: options.logger,
         sessionLabel: `title-generator:${options.cliType}/${options.agentType}`,
       });
