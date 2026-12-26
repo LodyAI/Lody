@@ -227,6 +227,11 @@ const modeOptions: AcpSessionSelectOption[] = [
   },
   { value: 'agent', label: 'Agent', description: 'Read and edit files, and run commands.' },
   {
+    value: 'agent-auto-review',
+    label: 'Auto review',
+    description: 'Codex reviews approval requests automatically.',
+  },
+  {
     value: 'agent-full-access',
     label: 'Full access',
     description:
