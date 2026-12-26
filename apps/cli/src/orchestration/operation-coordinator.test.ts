@@ -9,6 +9,7 @@ import type { CoordinatorHistory, CoordinatorPorts } from './coordinator-ports';
 import { OperationRepository } from './operation-repository';
 import { operationRepositoryLayer } from './platform/operations';
 import Database from 'better-sqlite3';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -536,6 +537,60 @@ describe('LodyOperationCoordinator', () => {
       expect(h.storeLifecycle.closed).toBe(h.storeLifecycle.opened);
     }
   );
+
+  it('handles operation store watcher EMFILE errors without crashing and stays functional', async () => {
+    const completed = Promise.withResolvers<void>();
+    const h = await makeHarness({ afterTurnComplete: completed.resolve });
+    const watcher = Object.assign(new EventEmitter(), { close: vi.fn() });
+    h.coordinatorOptions.operationStoreWatchFactory = () => watcher;
+    const emfile = Object.assign(new Error('EMFILE: too many open files, watch'), {
+      code: 'EMFILE',
+      errno: -24,
+      syscall: 'watch',
+    });
+    try {
+      h.coordinator.start();
+      await h.coordinator.idle();
+
+      expect(() => watcher.emit('error', emfile)).not.toThrow();
+      expect(watcher.close).toHaveBeenCalledTimes(1);
+      expect(h.logger.warn).toHaveBeenCalledWith(expect.stringContaining('EMFILE'));
+
+      const warnCountAfterFirstError = h.logger.warn.mock.calls.length;
+      expect(() => watcher.emit('error', emfile)).not.toThrow();
+      expect(watcher.close).toHaveBeenCalledTimes(1);
+      expect(h.logger.warn).toHaveBeenCalledTimes(warnCountAfterFirstError);
+
+      expect(() => h.coordinator.assertInboxAvailable()).not.toThrow();
+      h.histories.set(h.targetSessionId, [
+        ...(h.histories.get(h.targetSessionId) ?? []),
+        {
+          id: 'assistant:turn-1',
+          role: 'assistant',
+          userTurnId: 'turn-1',
+          timestamp: '2026-07-20T00:00:01.000Z',
+          items: [{ type: 'text', text: 'done' }],
+          fileDiff: [],
+          finished: true,
+        },
+      ]);
+      h.notifyTargetHistory();
+      await completed.promise;
+      await h.coordinator.idle();
+
+      expect(h.continueSession).toHaveBeenCalledTimes(1);
+      const inspectStore = new LodyOperationStore(h.storePath, () => TEST_NOW_MS);
+      try {
+        expect(inspectStore.get(h.requesterSessionId, 'review-round-1').state).toBe('finished');
+      } finally {
+        inspectStore.close();
+      }
+    } finally {
+      await h.coordinator.stop();
+    }
+    expect(watcher.close).toHaveBeenCalledTimes(1);
+    expect(() => watcher.emit('error', emfile)).not.toThrow();
+  });
 
   it('bounds startup backoff and cancels it on stop', async () => {
     vi.useFakeTimers({

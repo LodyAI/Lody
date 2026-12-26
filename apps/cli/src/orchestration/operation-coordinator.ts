@@ -41,6 +41,10 @@ import {
 
 const WORKER_BOOT_ID = randomUUID();
 
+type OperationStoreWatchHandle = Pick<FSWatcher, 'close'> & {
+  on?: (event: 'error', listener: (error: Error) => void) => unknown;
+};
+
 export type LodyOperationCoordinatorOptions = {
   workspaceId: WorkspaceId;
   machineId: MachineId;
@@ -61,7 +65,7 @@ export type LodyOperationCoordinatorOptions = {
   operationStoreWatchFactory?: (
     directory: string,
     onChange: (filename: string | Buffer | null) => void
-  ) => Pick<FSWatcher, 'close'>;
+  ) => OperationStoreWatchHandle;
   workerBootId?: string;
   /** Confirm authoritative input absence before replay; cloud requires remote catch-up. */
   confirmTargetReadable?: (
@@ -84,7 +88,7 @@ export class LodyOperationCoordinator {
   private readonly now: () => number;
   private metaWatch: RepoWatchHandle | null = null;
   private store: LodyOperationStore | null = null;
-  private storeWatch: Pick<FSWatcher, 'close'> | null = null;
+  private storeWatch: OperationStoreWatchHandle | null = null;
   private started = false;
   private startupComplete = false;
   private startupFailure: unknown;
@@ -247,7 +251,7 @@ export class LodyOperationCoordinator {
         watch(directory, (_event, filename) => onChange(filename)));
     const runtime = this.nativeRuntime;
     const ready = this.nativeReady;
-    this.storeWatch = watchOperationStore(path.dirname(storePath), (filename) => {
+    const storeWatch = watchOperationStore(path.dirname(storePath), (filename) => {
       if (!this.started || this.nativeEpoch !== epoch) return;
       if (!filename || !filename.toString().startsWith(storeBasename)) return;
       this.abortTerminalCoordinators();
@@ -257,6 +261,25 @@ export class LodyOperationCoordinator {
           return runtime.runPromise(activity.arm('store', 10, 'operation-store'));
         })
         .catch((cause) => this.options.logger.warn(String(cause)));
+    });
+    this.storeWatch = storeWatch;
+    storeWatch.on?.('error', (error) => {
+      if (this.storeWatch !== storeWatch) return;
+      this.storeWatch = null;
+      try {
+        storeWatch.close();
+      } catch {
+        // Ignore close failures on an already-errored watcher.
+      }
+      const detail = error instanceof Error ? error.message : String(error);
+      const code =
+        error instanceof Error && 'code' in error && typeof error.code === 'string'
+          ? error.code
+          : undefined;
+      const summary = code && !detail.includes(code) ? `${code}: ${detail}` : detail;
+      this.options.logger.warn(
+        `[orchestration] Operation store watcher failed (${summary}); continuing without filesystem watch`
+      );
     });
     this.startupComplete = true;
     this.startupFailure = undefined;
@@ -356,8 +379,19 @@ export class LodyOperationCoordinator {
     this.started = false;
     this.metaWatch?.unsubscribe();
     this.metaWatch = null;
-    this.storeWatch?.close();
+    const storeWatch = this.storeWatch;
     this.storeWatch = null;
+    if (storeWatch) {
+      try {
+        storeWatch.close();
+      } catch (cause) {
+        this.options.logger.warn(
+          `[orchestration] Operation store watcher close failed: ${
+            cause instanceof Error ? cause.message : String(cause)
+          }`
+        );
+      }
+    }
     this.quiesceReceipt = this.inbox?.quiesce() ?? Promise.resolve();
     void this.quiesceReceipt.catch((cause) => {
       this.quiesceFailure = cause;
