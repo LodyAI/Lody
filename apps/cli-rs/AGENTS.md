@@ -42,6 +42,8 @@ Ordinary remote Code Collab saves require encrypted parameters and explicit mach
 
 ## Mobile and E2EE client hard invariants
 
+Desktop member join receipts must match the signed request, relay response and current account, including on retry.
+
 Code outside these modules that touches mobile lifecycle, mode pins, Convex endpoints, E2EE key custody, or Streams remotes must preserve all six invariants below. See module-top `//!` doc comments in `pins.rs`, `runtime.rs`, `e2ee_runtime/mod.rs`, `prod_backend.rs`, and `lody-mobile-uniffi/src/lib.rs`.
 
 1. **Cross-restart pin integrity & corruption quarantine (`R46`)**: Any corrupt entry or parse/schema/server-id failure in `workspace_mode_pins.json` must fail closed and remain quarantined (`corrupt_entries` / `whole_file_error`). Never silently clear valid pins or fall back to `Plaintext`.

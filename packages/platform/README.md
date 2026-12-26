@@ -28,8 +28,9 @@ Returning `undefined` leaves the optional runtime absent; no host is enabled by 
 [Personal-host composition](../e2ee-client/README.md#shared-platform-runtime)
 explains the owned implementation.
 
-For team invitations, `prepareMemberJoin` gives the applicant a `requestId` and
-`state` to track progress. The host verifies admission through `claimMemberJoin`.
+For team invitations, `prepareMemberJoin` returns `requestId` and `state` bound to
+the signed-in applicant's `accountId` and the invitation's `workspaceId`.
+The host verifies admission through `claimMemberJoin`.
 Approvers use `memberJoinRequests` for the applicant account and key package.
 
 The separate `./host-keys` entry adds

@@ -859,7 +859,7 @@ void test('member submit and review require the full relay request even when the
   const submit = (client) =>
     client.memberSubmit({ token: offer.token, keyPackageHex: reply.keyPackageHex })
   const read = (client) => client.memberRead({ ...access, requestId: reply.requestId })
-  const { workspaceId, requestId, state } = reply
+  const { accountId, workspaceId, requestId, state } = reply
   for (const operation of [submit, read]) {
     const run = (value) =>
       Effect.runPromise(
@@ -872,7 +872,7 @@ void test('member submit and review require the full relay request even when the
       )
     assert.deepEqual(await run(reply), reply)
     await assert.rejects(
-      run({ workspaceId, requestId, state }),
+      run({ accountId, workspaceId, requestId, state }),
       (error) => error.reason === 'invalid-response'
     )
   }

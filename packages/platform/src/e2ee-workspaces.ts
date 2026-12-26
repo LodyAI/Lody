@@ -19,11 +19,11 @@ import type {
 import type { ReadonlyStore } from './store';
 import type { PlatformSessionState } from './provider';
 
-/** Applicant progress for claimMemberJoin. Hosts may return more fields, but only
- * memberJoinRequests supplies full requests for review. */
+/** Progress bound to the signed-in applicant and the workspace of the signed request.
+ * Approvers read the full request through memberJoinRequests. */
 export type E2eeMemberJoinReceipt = Pick<
   import('@lody/cloud-api').E2eeMemberRequest,
-  'requestId' | 'state'
+  'accountId' | 'workspaceId' | 'requestId' | 'state'
 >;
 
 /** Synchronous, pure assembly of a borrowed runtime port. The application owns

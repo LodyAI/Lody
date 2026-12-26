@@ -371,6 +371,8 @@ test('E6-MultiUser approved member reads history and loses access on removal and
     })
     expect(request).toMatchObject({
       state: 'pending',
+      accountId: user.id,
+      workspaceId: id,
       requestId: expect.stringMatching(/^[0-9a-f]{32}$/)
     })
     const { requestId } = request

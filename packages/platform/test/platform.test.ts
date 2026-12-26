@@ -27,9 +27,11 @@ import {
   resolvePlatformKind,
 } from '../src/index';
 
-it('requires only join progress from the applicant host and full requests for review', () => {
+it('binds join progress to the applicant and workspace and keeps full requests for review', () => {
   type Receipt = Awaited<ReturnType<NonNullable<E2eeWorkspaceRuntime['prepareMemberJoin']>>>;
   expectTypeOf<Receipt>().toEqualTypeOf<{
+    accountId: string;
+    workspaceId: string;
     requestId: string;
     state: E2eeMemberRequest['state'];
   }>();

@@ -76,8 +76,9 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 
 ## E2EE workspace control
 
-- `prepareMemberJoin` guarantees only `requestId` and `state`. Keep full request validation
-  at the cloud boundary and full requests in `memberJoinRequests` for approvers.
+- `prepareMemberJoin` binds `requestId` and `state` to the signed-in `accountId` and
+  `workspaceId`. Keep full request validation at the cloud boundary and full requests
+  in `memberJoinRequests` for approvers.
 
 - `e2eeWorkspaces` is an optional cloud control port; `prepareCreation` exists only
   with persistent host custody. It is separate from the unconnected `./host-keys`
