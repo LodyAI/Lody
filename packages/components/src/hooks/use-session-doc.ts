@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 
 import { arrayMove } from '@dnd-kit/sortable';
 import {
   getServerNow,
+  getSessionRoomId,
   normalizeSessionInputBlocks,
   normalizeSessionTurnInputConfig,
   type MessageQueueItem,
@@ -15,7 +16,10 @@ import {
 } from '@lody/shared';
 import type { SessionHistory, SessionHistoryInput, SessionId, SessionMeta } from '@lody/shared';
 import { v4 as uuidv4 } from 'uuid';
-import { useAtomValue } from 'jotai';
+import { useAtomValue, useStore } from 'jotai';
+import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
+import { usePostHog } from '@/lib/posthog-context';
+import { captureSessionChatEvent } from '@/lib/session-chat-analytics';
 import {
   activeWorkspaceRuntimeAtom,
   type SessionDocInput,
@@ -145,6 +149,8 @@ export function useSessionDoc(
 ): UseSessionDocResult {
   const enabled = options.enabled ?? true;
   const syncEnabled = options.syncEnabled ?? enabled;
+  const store = useStore();
+  const postHog = usePostHog();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const browserOnline = useAtomValue(browserOnlineAtom);
   const fallbackDoc = useMemo<SessionDocInput>(
@@ -337,6 +343,15 @@ export function useSessionDoc(
           writeOptions?.attachments,
           writeOptions?.onAccepted
         );
+        const sessionMeta = store.get(sessionMetaCacheAtom)[getSessionRoomId(sessionId)];
+        captureSessionChatEvent(postHog, {
+          meta: sessionMeta,
+          workspaceId: runtime.workspaceId,
+          sessionId,
+          isFirstMessage: false,
+          items: entry.items,
+          fallbackUserId: entry.userId,
+        });
         return { entry, accepted };
       }
       if (delivery.kind === 'dispatch') {
@@ -357,7 +372,7 @@ export function useSessionDoc(
       }
       return { entry };
     },
-    [runtime, sessionId]
+    [postHog, runtime, sessionId, store]
   );
 
   const pushMessageQueue = useCallback(
@@ -409,8 +424,17 @@ export function useSessionDoc(
         attachments,
         writeOptions?.onAccepted
       );
+      const sessionMeta = store.get(sessionMetaCacheAtom)[getSessionRoomId(sessionId)];
+      captureSessionChatEvent(postHog, {
+        meta: sessionMeta,
+        workspaceId: runtime.workspaceId,
+        sessionId,
+        isFirstMessage: false,
+        items: pendingTurn.items,
+        fallbackUserId: entry.userId,
+      });
     },
-    [runtime, sessionId]
+    [postHog, runtime, sessionId, store]
   );
 
   const saveMessageQueueEdit = useCallback<UseSessionDocResult['saveMessageQueueEdit']>(

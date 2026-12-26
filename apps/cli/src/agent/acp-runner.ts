@@ -94,7 +94,6 @@ import { truncateLogText } from '@/utils/log-format';
 import {
   type AcpLauncher,
   captureAcpSpawnFailed,
-  captureAcpSpawnStarted,
   classifyCliSpawnReason,
   resolveAcpLauncher,
 } from './acp-analytics';
@@ -799,7 +798,6 @@ async function startLocalAcpProtocol<T>(
       }
     };
 
-    captureAcpSpawnStarted(spawnAnalyticsProps);
     let agentProcess: ChildProcess;
     let preparedLaunch: PreparedProfileLaunch | undefined;
     try {

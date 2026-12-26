@@ -608,7 +608,6 @@ import {
 import {
   latestGoalFromFacts,
   latestProposedPlanFromFacts,
-  permissionRequestsFromFacts,
   schedulingEntriesFromFacts,
   useSessionTurnFacts,
 } from './session-turn-facts';
@@ -1080,11 +1079,9 @@ import type { QuoteSourceNavigator } from '@/components/ai-gui/quote-source-cont
 import { usePostHog } from '@/lib/posthog-context';
 import {
   capturePostHogEvent,
-  capturePostHogOutcome,
   getDurationSinceMs,
   getPerformanceNowMs,
 } from '@/lib/posthog-analytics';
-import type { AnalyticsOutcome } from '@lody/shared';
 import { collectPendingScheduledTasksFromHistory, type PendingScheduledTask } from '@lody/shared';
 import {
   getPullRequestNumber,
@@ -1407,7 +1404,6 @@ export function SessionHistoryButton({
       variant={compact ? 'ghost' : 'secondary'}
       size="small"
       icon={compact}
-
       disabled={historySessions.length === 0}
     >
       <History
@@ -3686,20 +3682,6 @@ export const SessionChatInterface = memo(
     const previousStatusTypeRef = useRef<SessionStatus['type'] | undefined>(session.status?.type);
     const pendingUserInterruptRef = useRef(false);
     const steeringQueueItemIdsRef = useRef(new Set<string>());
-    // requestId -> { shownAtMs, requestKind, toolKind }. Tracks permission
-    // requests already observed so the diff effect emits shown/responded exactly
-    // once per request. shownAtMs uses performance.now() (local-only wait timing).
-    const permissionRequestStateRef = useRef<
-      Map<
-        string,
-        {
-          shownAtMs: number;
-          requestKind: 'ask_user_question' | 'tool_permission';
-          toolKind: ToolKind | null;
-          responded: boolean;
-        }
-      >
-    >(new Map());
     const isArchivedSession = session.isArchived === true;
     const editSkillAgent = useMemo(
       () =>
@@ -7562,7 +7544,6 @@ export const SessionChatInterface = memo(
       directDispatchInFlightRef.current = false;
       previousStatusTypeRef.current = undefined;
       pendingUserInterruptRef.current = false;
-      permissionRequestStateRef.current = new Map();
       setPendingGoalCommand(null);
     }
 
@@ -7607,59 +7588,6 @@ export const SessionChatInterface = memo(
       previousStatusTypeRef.current = currentStatusType;
       return undefined;
     }, [hideMessageArea, session.status?.type, trackUserInterruptEnd]);
-
-    // Permission funnel (spec §5.5): emit shown/responded by diffing the set of
-    // tool-call permission requests in history. A request seen without an outcome
-    // emits `_shown`; the same request later carrying an outcome emits
-    // `_responded` with the local wait_ms. An outcome that appears for a request
-    // we never saw pending is treated as resolved elsewhere and never surfaced
-    // a card to this client.
-    useEffect(() => {
-      if (hideMessageArea) return undefined;
-      const scanned = permissionRequestsFromFacts(turnFacts.ordered);
-      if (scanned.length === 0) return undefined;
-      const state = permissionRequestStateRef.current;
-
-      for (const entry of scanned) {
-        const tracked = state.get(entry.requestId);
-        if (!tracked) {
-          if (entry.hasOutcome) {
-            state.set(entry.requestId, {
-              shownAtMs: getPerformanceNowMs(),
-              requestKind: entry.requestKind,
-              toolKind: entry.toolKind,
-              responded: true,
-            });
-            continue;
-          }
-          capturePostHogEvent(postHog, 'session/permission_request_shown', {
-            ...sessionAnalyticsProperties,
-            request_kind: entry.requestKind,
-            tool_kind: entry.toolKind,
-          });
-          state.set(entry.requestId, {
-            shownAtMs: getPerformanceNowMs(),
-            requestKind: entry.requestKind,
-            toolKind: entry.toolKind,
-            responded: false,
-          });
-          continue;
-        }
-
-        if (entry.hasOutcome && !tracked.responded) {
-          tracked.responded = true;
-          const outcome: AnalyticsOutcome = entry.decision === 'allow' ? 'success' : 'blocked';
-          capturePostHogOutcome(postHog, 'session/permission_request_responded', outcome, {
-            ...sessionAnalyticsProperties,
-            request_kind: tracked.requestKind,
-            tool_kind: tracked.toolKind,
-            decision: entry.decision,
-            wait_ms: getDurationSinceMs(tracked.shownAtMs),
-          });
-        }
-      }
-      return undefined;
-    }, [hideMessageArea, postHog, sessionAnalyticsProperties, turnFacts.ordered]);
 
     const handleStop = useCallback(async () => {
       if (!workspaceId) {

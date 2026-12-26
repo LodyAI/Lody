@@ -132,31 +132,11 @@ function baseAcpProps(props: AcpAgentProps): Record<string, unknown> {
   };
 }
 
-/** acp/agent_spawn_started (tier A — startup funnel step). */
-export function captureAcpSpawnStarted(props: AcpAgentProps): void {
-  captureCli('acp/agent_spawn_started', baseAcpProps(props), { tier: 'A' });
-}
-
 /** acp/agent_spawn_failed (tier A — churn/`*_failed`). reason ∈ CLI_REASONS. */
 export function captureAcpSpawnFailed(props: AcpAgentProps & { reason: CliReason }): void {
   captureCli(
     'acp/agent_spawn_failed',
     { ...baseAcpProps(props), reason: props.reason },
-    { tier: 'A' }
-  );
-}
-
-/** acp/protocol_init_completed (tier A — startup funnel step). */
-export function captureAcpProtocolInitCompleted(
-  props: AcpAgentProps & { initDurationMs: number; supportsResume: boolean }
-): void {
-  captureCli(
-    'acp/protocol_init_completed',
-    {
-      ...baseAcpProps(props),
-      init_duration_ms: Math.round(props.initDurationMs),
-      supports_resume: props.supportsResume,
-    },
     { tier: 'A' }
   );
 }
@@ -172,26 +152,6 @@ export function captureAcpProtocolInitFailed(props: AcpAgentProps & { reason: Ac
 
 export type AcpSessionPath = 'new' | 'load' | 'resume' | 'fork';
 
-/** acp/session_established (tier A — startup funnel step). */
-export function captureAcpSessionEstablished(
-  props: AcpAgentProps & {
-    sessionPath: AcpSessionPath;
-    availableModesCount: number;
-    establishDurationMs: number;
-  }
-): void {
-  captureCli(
-    'acp/session_established',
-    {
-      ...baseAcpProps(props),
-      session_path: props.sessionPath,
-      available_modes_count: props.availableModesCount,
-      establish_duration_ms: Math.round(props.establishDurationMs),
-    },
-    { tier: 'A' }
-  );
-}
-
 /** acp/session_establish_failed (tier A — churn). reason ∈ ACP_REASONS. */
 export function captureAcpSessionEstablishFailed(
   props: AcpAgentProps & { sessionPath: AcpSessionPath; reason: AcpReason }
@@ -199,28 +159,6 @@ export function captureAcpSessionEstablishFailed(
   captureCli(
     'acp/session_establish_failed',
     { ...baseAcpProps(props), session_path: props.sessionPath, reason: props.reason },
-    { tier: 'A' }
-  );
-}
-
-/** acp/startup_completed (tier A — startup funnel terminal). */
-export function captureAcpStartupCompleted(
-  props: AcpAgentProps & {
-    totalStartupMs: number;
-    initDurationMs: number;
-    sessionEstablishDurationMs: number;
-    sessionPath: AcpSessionPath;
-  }
-): void {
-  captureCli(
-    'acp/startup_completed',
-    {
-      ...baseAcpProps(props),
-      total_startup_ms: Math.round(props.totalStartupMs),
-      init_duration_ms: Math.round(props.initDurationMs),
-      session_establish_duration_ms: Math.round(props.sessionEstablishDurationMs),
-      session_path: props.sessionPath,
-    },
     { tier: 'A' }
   );
 }

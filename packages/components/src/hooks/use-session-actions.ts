@@ -47,7 +47,6 @@ import {
   isConvexUnauthenticatedError,
   isLoroRepoDocDeleted,
   readMachineFlockRowsFromFlock,
-  sanitizeMessageTextSpans,
   computeActivityWatermarkPatch,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
@@ -93,6 +92,13 @@ import {
   rpcDeliveredTurnsAtom,
 } from '@/atoms/session-dispatch-delivery';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
+import {
+  captureSessionChatEvent,
+  countSessionMentions,
+  resolveSessionChatType,
+  type SessionChatType,
+  type SessionMentionCounts,
+} from '@/lib/session-chat-analytics';
 import { recordClientError } from '@/lib/client-log';
 import { sendIpc } from '@/lib/electron-ipc-client';
 import { useAuthenticatedConvex } from './use-authenticated-convex';
@@ -111,74 +117,12 @@ const log = debug('lody:session-actions');
 
 type RepoDocMetaPatch = Parameters<WorkspaceRuntime['repo']['upsertDocMeta']>[1];
 
-export type SessionChatType = 'regular' | 'side_chat';
-
-export function resolveSessionChatType(
-  session: Pick<SessionMeta, 'childSessionPlacement'> | null | undefined
-): SessionChatType {
-  return session?.childSessionPlacement === 'side-panel' ? 'side_chat' : 'regular';
-}
-
-const TRACKED_MENTION_KINDS = [
-  'file',
-  'dir',
-  'issue',
-  'pr',
-  'skill',
-  'session',
-  'command',
-  'agent_role',
-  'bot',
-] as const;
-
-export type SessionMentionCounts = {
-  mention_count: number;
-  mention_types: (typeof TRACKED_MENTION_KINDS)[number][];
-  mention_file_count: number;
-  mention_dir_count: number;
-  mention_issue_count: number;
-  mention_pr_count: number;
-  mention_skill_count: number;
-  mention_session_count: number;
-  mention_command_count: number;
-  mention_agent_role_count: number;
-  mention_bot_count: number;
+export {
+  countSessionMentions,
+  resolveSessionChatType,
+  type SessionChatType,
+  type SessionMentionCounts,
 };
-
-export function countSessionMentions(items: SessionHistoryInput['items']): SessionMentionCounts {
-  const counts = Object.fromEntries(TRACKED_MENTION_KINDS.map((kind) => [kind, 0])) as Record<
-    (typeof TRACKED_MENTION_KINDS)[number],
-    number
-  >;
-
-  for (const item of items ?? []) {
-    if (item.type !== 'text' || typeof item.text !== 'string') continue;
-    for (const span of sanitizeMessageTextSpans(item.text, item.spans) ?? []) {
-      if (
-        span.kind === 'pasted_text' ||
-        span.kind === 'message_quote' ||
-        span.kind === 'attachment'
-      )
-        continue;
-      counts[span.kind] += 1;
-    }
-  }
-
-  const mentionTypes = TRACKED_MENTION_KINDS.filter((kind) => counts[kind] > 0);
-  return {
-    mention_count: mentionTypes.reduce((total, kind) => total + counts[kind], 0),
-    mention_types: mentionTypes,
-    mention_file_count: counts.file,
-    mention_dir_count: counts.dir,
-    mention_issue_count: counts.issue,
-    mention_pr_count: counts.pr,
-    mention_skill_count: counts.skill,
-    mention_session_count: counts.session,
-    mention_command_count: counts.command,
-    mention_agent_role_count: counts.agent_role,
-    mention_bot_count: counts.bot,
-  };
-}
 
 /**
  * Local workspace state rejected creating this session for billing reasons
@@ -792,18 +736,12 @@ export function useSessionActions(): SessionActions {
             addRpcDeliveredTurn(previous, getRpcDeliveredTurnKey(sessionId, turnId))
           ),
         recordChat: (meta, sessionId, first, items) =>
-          capturePostHogEvent(postHog, 'session/chat', {
-            user_id: meta?.userId,
-            workspace_id: runtime?.workspaceId,
-            session_id: sessionId,
-            machine_id: meta?.machineId,
-            agent_config_id: meta?.agentConfigId,
-            cli_type: meta?.cliType,
-            agent_type: meta?.agentType,
-            project_kind: meta?.project?.kind ?? null,
-            is_first_message: first,
-            session_type: resolveSessionChatType(meta),
-            ...countSessionMentions(items),
+          captureSessionChatEvent(postHog, {
+            meta,
+            workspaceId: runtime?.workspaceId,
+            sessionId,
+            isFirstMessage: first,
+            items,
           }),
       }),
     [

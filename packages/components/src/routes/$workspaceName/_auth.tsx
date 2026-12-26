@@ -113,7 +113,6 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
   const postHog = usePostHog();
   const authRouteStartMsRef = useRef(getPerformanceNowMs());
   const fireAuthReadyOnce = useFireOncePerKey();
-  const fireCliReadyOnce = useFireOncePerKey();
   const onlineMachineCount = useMemo(() => {
     let count = 0;
     for (const machineId of machineMetaMap.keys()) {
@@ -196,28 +195,6 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
     currentWorkspaceId,
     fireAuthReadyOnce,
     hasLocalToken,
-    onlineMachineCount,
-    postHog,
-  ]);
-
-  useEffect(() => {
-    if (!postHog || !currentUser || !analyticsUserWorkspaceKey || !hasOnlineMachine) {
-      return;
-    }
-    if (!fireCliReadyOnce(analyticsUserWorkspaceKey)) {
-      return;
-    }
-    capturePostHogEvent(postHog, 'onboarding/cli_ready', {
-      user_id: currentUser.id,
-      workspace_id: currentWorkspaceId ?? null,
-      online_machine_count: onlineMachineCount,
-    });
-  }, [
-    analyticsUserWorkspaceKey,
-    currentUser,
-    currentWorkspaceId,
-    fireCliReadyOnce,
-    hasOnlineMachine,
     onlineMachineCount,
     postHog,
   ]);
