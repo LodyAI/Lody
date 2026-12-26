@@ -1893,6 +1893,10 @@ impl LodyClientPort for LodyClientRuntime {
         if needs_backend_swap && let Some(factory) = self.profile_backend_factory.get() {
             let swapped = factory.build_for_profile(&config.server_profile)?;
             self.close_plain_reads();
+            self.e2ee_engine.clear_content_remotes();
+            self.session_sync.stop_all();
+            self.catalog_sync.stop_all();
+            self.doc_bridge.close_all();
             self.e2ee_engine.clear_runtime_secrets().await;
             self.e2ee_engine.replace_profile_backends(
                 Arc::clone(&swapped.control_backend),

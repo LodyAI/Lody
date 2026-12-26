@@ -434,9 +434,36 @@ impl LoroE2eeRuntimeEngine {
 
     /// Commits a verified workspace security-mode pin using a sealed [`VerifiedPinProof`] (`R33`).
     pub(super) fn commit_verified_pin(&self, proof: VerifiedPinProof) -> PortResult<()> {
-        let backend = self.control_backend();
+        let backend = self.control_backend.read();
         self.pins
             .commit_verified_pin(backend.profile().server_id.as_str(), proof)
+    }
+
+    pub(super) fn commit_verified_pin_for_server(
+        &self,
+        expected_server_id: &lody_core::ServerId,
+        proof: VerifiedPinProof,
+    ) -> PortResult<()> {
+        let backend = self.control_backend.read();
+        let current_server_id = &backend.profile().server_id;
+        if current_server_id != expected_server_id {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!(
+                    "server profile changed from '{}' to '{}' before workspace mode pin commit",
+                    expected_server_id.as_str(),
+                    current_server_id.as_str()
+                ),
+            ));
+        }
+        self.pins
+            .commit_verified_pin(current_server_id.as_str(), proof)
+    }
+
+    pub(super) fn remove_pin_for_reset(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        let backend = self.control_backend.read();
+        self.pins
+            .remove_pin_for_reset(backend.profile().server_id.as_str(), workspace_id)
     }
 
     /// Returns `true` when `workspace_id` has an authenticated content remote ready.
@@ -550,21 +577,22 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
         blind_backend_factory: Option<BlindE2eeBackendFactory>,
     ) {
-        let server_changed = {
-            let prev = self.control_backend.read();
-            prev.profile().server_id != control_backend.profile().server_id
-        };
-        *self.control_backend.write() = control_backend;
-        *self.cloud_rpc.write() = cloud_rpc;
-        *self.blind_backend_factory.write() = blind_backend_factory;
+        {
+            let mut backend_guard = self.control_backend.write();
+            let server_changed =
+                backend_guard.profile().server_id != control_backend.profile().server_id;
+            *backend_guard = control_backend;
+            *self.cloud_rpc.write() = cloud_rpc;
+            *self.blind_backend_factory.write() = blind_backend_factory;
+            if server_changed {
+                self.pins.clear_in_memory();
+            }
+        }
         self.workspaces.write().clear();
         self.desktop_ledger_records.write().clear();
         self.desktop_ledger_positions.write().clear();
         self.last_unlocked_epoch.write().clear();
         self.private_rings.lock().clear();
-        if server_changed {
-            self.pins.clear_in_memory();
-        }
     }
 
     async fn content_grant(
@@ -596,7 +624,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
     }
 
     fn set_pin_store_dir(&self, scoped_data_dir: &Path) -> PortResult<()> {
-        let backend = self.control_backend();
+        let backend = self.control_backend.read();
         self.pins
             .load_and_bind(scoped_data_dir, backend.profile().server_id.as_str())
     }

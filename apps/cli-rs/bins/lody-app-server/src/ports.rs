@@ -1320,6 +1320,12 @@ pub trait AgentRunnerPort: Send + Sync {
         &self,
         params: PreviewEndpointRevokeParams,
     ) -> PortResult<PreviewEndpointRevokeResult>;
+    #[cfg(test)]
+    async fn resolve_active_runner_user_id_for_test(&self) -> PortResult<lody_ports::UserId> {
+        Err(PortError::capability_unavailable(
+            "resolve_active_runner_user_id_for_test",
+        ))
+    }
 }
 
 /// Default [`AgentRunnerPort`] stub validating loopback preview hosts, path traversal,

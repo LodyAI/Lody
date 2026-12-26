@@ -786,6 +786,7 @@ impl lody_entry::DeferredRemoteSyncResolver for EmbeddedDeferredRemoteSyncResolv
 pub struct LocalDaemonSubsystemFactory {
     config: DaemonSubsystemConfig,
     switched_profile: Option<SharedSwitchedDaemonProfile>,
+    runner_control: Option<SharedRunnerControl>,
 }
 
 impl LocalDaemonSubsystemFactory {
@@ -794,11 +795,17 @@ impl LocalDaemonSubsystemFactory {
         Self {
             config,
             switched_profile: None,
+            runner_control: None,
         }
     }
 
     fn with_switched_profile(mut self, switched_profile: SharedSwitchedDaemonProfile) -> Self {
         self.switched_profile = Some(switched_profile);
+        self
+    }
+
+    fn with_runner_control(mut self, runner_control: SharedRunnerControl) -> Self {
+        self.runner_control = Some(runner_control);
         self
     }
 }
@@ -1162,6 +1169,15 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
         } else {
             None
         };
+
+        if let Some(ref runner_control) = self.runner_control
+            && let Some(ref switched) = switched
+        {
+            *runner_control.write() = (
+                Some(Arc::clone(&switched.runner_control_backend)),
+                switched.runner_has_backend_profile,
+            );
+        }
 
         Ok(StartedDaemonSubsystem {
             runtime,
@@ -2047,6 +2063,12 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
         };
         Ok(PreviewEndpointRevokeResult { revoked })
     }
+
+    #[cfg(test)]
+    async fn resolve_active_runner_user_id_for_test(&self) -> PortResult<UserId> {
+        let runtime = self.require_runtime()?;
+        self.resolve_session_call_tool_account(&runtime).await
+    }
 }
 
 struct LocalAuthAndAccess;
@@ -2821,12 +2843,14 @@ pub async fn build_assembled_server_state(
         client_runtime.set_profile_backend_factory(Arc::new(AppServerProfileBackendFactory {
             data_dir: config.data_dir.clone(),
             desktop_host_managed: config.desktop_host_managed,
-            bearer_token: config.bearer_token.clone(),
+            startup_bearer_token: resolved_profile
+                .as_ref()
+                .zip(config.bearer_token.as_ref())
+                .map(|(profile, token)| (profile.server_id.clone(), token.clone())),
             has_fixed_blind_backend,
             clock: Arc::clone(&config.clock),
             desktop_host_bridge: Arc::clone(&desktop_host_bridge),
             e2ee_engine: Arc::downgrade(&e2ee_engine),
-            runner_control: Arc::clone(&shared_runner_control),
             switched_daemon_profile: Arc::clone(&switched_daemon_profile),
         }));
     }
@@ -2844,7 +2868,8 @@ pub async fn build_assembled_server_state(
 
     let daemon_factory: Arc<dyn DaemonSubsystemFactory> = Arc::new(
         LocalDaemonSubsystemFactory::new(daemon_config)
-            .with_switched_profile(switched_daemon_profile),
+            .with_switched_profile(switched_daemon_profile)
+            .with_runner_control(Arc::clone(&shared_runner_control)),
     );
     let agent_subsystem = Arc::new(AgentSubsystemController::with_factory(daemon_factory));
     e2ee_engine.set_local_agent_control(Some(Arc::new(AgentSubsystemLocalE2eeControl {

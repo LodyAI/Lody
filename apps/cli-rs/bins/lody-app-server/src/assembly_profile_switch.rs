@@ -10,6 +10,8 @@ pub(super) struct SwitchedDaemonProfile {
     pub(super) backend: Option<Arc<dyn BackendPort>>,
     #[cfg(feature = "connected")]
     pub(super) convex_control: Option<Arc<lody_backend::ConvexControlBackend>>,
+    pub(super) runner_control_backend: Arc<dyn LodyControlBackend>,
+    pub(super) runner_has_backend_profile: bool,
 }
 
 pub(super) type SharedSwitchedDaemonProfile = Arc<RwLock<Option<SwitchedDaemonProfile>>>;
@@ -148,7 +150,7 @@ pub(super) struct AppServerProfileBackendFactory {
     #[cfg_attr(not(feature = "connected"), allow(dead_code))]
     pub(super) desktop_host_managed: bool,
     #[cfg_attr(not(feature = "connected"), allow(dead_code))]
-    pub(super) bearer_token: Option<String>,
+    pub(super) startup_bearer_token: Option<(ServerId, String)>,
     #[cfg_attr(not(feature = "connected"), allow(dead_code))]
     pub(super) has_fixed_blind_backend: bool,
     #[cfg_attr(not(feature = "connected"), allow(dead_code))]
@@ -156,7 +158,6 @@ pub(super) struct AppServerProfileBackendFactory {
     pub(super) desktop_host_bridge: Arc<RemoteDesktopHostBridge>,
     #[cfg_attr(not(feature = "connected"), allow(dead_code))]
     pub(super) e2ee_engine: std::sync::Weak<LoroE2eeRuntimeEngine>,
-    pub(super) runner_control: SharedRunnerControl,
     pub(super) switched_daemon_profile: SharedSwitchedDaemonProfile,
 }
 
@@ -164,7 +165,6 @@ impl ProfileBackendFactory for AppServerProfileBackendFactory {
     fn build_for_profile(&self, profile: &ServerProfile) -> PortResult<SwappedProfileBackends> {
         let target_origin = profile.auth_target_origin();
         let desktop_host_bridge = Arc::clone(&self.desktop_host_bridge);
-        let runner_control = Arc::clone(&self.runner_control);
         let switched_daemon_profile = Arc::clone(&self.switched_daemon_profile);
 
         #[cfg(feature = "connected")]
@@ -172,7 +172,12 @@ impl ProfileBackendFactory for AppServerProfileBackendFactory {
             let has_cloud = profile.supports(lody_ports::PlatformCapability::CloudSync)
                 || profile.supports(lody_ports::PlatformCapability::CloudAccount);
             if has_cloud {
-                let resolved_bearer_token = self.bearer_token.clone().or_else(|| {
+                let startup_bearer_token = self
+                    .startup_bearer_token
+                    .as_ref()
+                    .filter(|(server_id, _)| *server_id == profile.server_id)
+                    .map(|(_, token)| token.clone());
+                let resolved_bearer_token = startup_bearer_token.or_else(|| {
                     if self.desktop_host_managed {
                         return None;
                     }
@@ -318,12 +323,14 @@ impl ProfileBackendFactory for AppServerProfileBackendFactory {
                     }
                 }
                 let daemon_backend: Arc<dyn BackendPort> = Arc::new(adapter);
-                let runner_backend = Arc::clone(&control_backend);
+                let runner_control_backend = Arc::clone(&control_backend);
                 let next_daemon = SwitchedDaemonProfile {
                     profile: profile.clone(),
                     has_isolated_backend_profile: !profile.server_id.is_official_cloud(),
                     backend: Some(daemon_backend),
                     convex_control: Some(convex),
+                    runner_control_backend,
+                    runner_has_backend_profile: true,
                 };
 
                 return Ok(SwappedProfileBackends {
@@ -334,7 +341,6 @@ impl ProfileBackendFactory for AppServerProfileBackendFactory {
                         desktop_host_bridge.set_default_target_origin(target_origin);
                         desktop_host_bridge.set_rpc_streams_http(rpc_http);
                         desktop_host_bridge.set_remote_machine_rpc(remote_rpc);
-                        *runner_control.write() = (Some(runner_backend), true);
                         *switched_daemon_profile.write() = Some(next_daemon);
                     })),
                 });
@@ -343,13 +349,15 @@ impl ProfileBackendFactory for AppServerProfileBackendFactory {
 
         let control_backend: Arc<dyn LodyControlBackend> =
             Arc::new(LocalAppServerControlBackend::new(profile.clone()));
-        let runner_backend = Arc::clone(&control_backend);
+        let runner_control_backend = Arc::clone(&control_backend);
         let next_daemon = SwitchedDaemonProfile {
             profile: profile.clone(),
             has_isolated_backend_profile: !profile.server_id.is_official_cloud(),
             backend: None,
             #[cfg(feature = "connected")]
             convex_control: None,
+            runner_control_backend,
+            runner_has_backend_profile: false,
         };
         Ok(SwappedProfileBackends {
             control_backend,
@@ -362,7 +370,6 @@ impl ProfileBackendFactory for AppServerProfileBackendFactory {
                     desktop_host_bridge.set_rpc_streams_http(None);
                     desktop_host_bridge.set_remote_machine_rpc(None);
                 }
-                *runner_control.write() = (Some(runner_backend), false);
                 *switched_daemon_profile.write() = Some(next_daemon);
             })),
         })
@@ -895,6 +902,537 @@ mod tests {
         state.shutdown_storage().await;
         control_srv.abort();
         auth_srv.abort();
+    }
+
+    #[cfg(feature = "connected")]
+    async fn run_startup_bearer_switch_case(
+        startup_profile: Option<ServerProfile>,
+        startup_token: &str,
+    ) {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use tokio::net::TcpListener;
+
+        let control_b = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind control B");
+        let control_origin_b = format!("http://{}", control_b.local_addr().expect("addr B"));
+        let auth_b = TcpListener::bind("127.0.0.1:0").await.expect("bind auth B");
+        let auth_origin_b = format!("http://{}", auth_b.local_addr().expect("auth addr B"));
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD
+            .encode(json!({ "sub": "user-server-b", "exp": 4_102_444_800u64 }).to_string());
+        let jwt_b = format!("{header}.{payload}.sig");
+
+        let control_auth_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let control_headers_srv = Arc::clone(&control_auth_headers);
+        let control_srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = control_b.accept().await {
+                let hdrs = Arc::clone(&control_headers_srv);
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut stream).await;
+                    if let Some((_, val)) = req
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    {
+                        hdrs.lock().push(val.trim().to_string());
+                    }
+                    let body = r#"{"status":"success","value":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    drop(stream.write_all(resp.as_bytes()).await);
+                });
+            }
+        });
+
+        let auth_srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = auth_b.accept().await {
+                let jwt_b = jwt_b.clone();
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut stream).await;
+                    assert!(
+                        req.to_ascii_lowercase()
+                            .contains("authorization: bearer session-tok-b"),
+                        "unexpected auth exchange request: {req}"
+                    );
+                    let body = json!({ "token": jwt_b }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    drop(stream.write_all(resp.as_bytes()).await);
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("run").join("app-server.sock");
+        let host_secret = "host-secret-bearer-scope-0123456789abcdef".to_string();
+        let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+        let mut cfg = AppServerAssemblyConfig::new(
+            dir.path().to_path_buf(),
+            host_secret.clone(),
+            None,
+            clock,
+            ids,
+        );
+        cfg.desktop_host_managed = true;
+        cfg.server_profile = startup_profile;
+        cfg.bearer_token = Some(startup_token.to_string());
+        cfg.initial_agent_subsystem_enabled = false;
+        cfg.daemon_config.desktop_host_managed = true;
+        cfg.daemon_config.use_storage_lease = false;
+        cfg.daemon_config.enable_local_ipc = false;
+        let state = build_assembled_server_state(cfg)
+            .await
+            .expect("build server state");
+        let server = crate::transport::start_uds_server(&sock_path, Arc::clone(&state))
+            .expect("start uds server");
+
+        let mut host = TestPipe::connect(&sock_path).await;
+        host.handshake(ClientRole::DesktopHost, host_secret, "host-bearer")
+            .await;
+        host.send(
+            &serde_json::to_value(JsonRpcRequest::new(
+                RequestId::Number(2),
+                METHOD_UI_MINT_TOKEN,
+                Some(
+                    serde_json::to_value(UiMintTokenParams {
+                        window_label: Some("w-bearer".to_string()),
+                        ttl_ms: Some(60_000),
+                    })
+                    .expect("ser mint"),
+                ),
+            ))
+            .expect("ser req"),
+        )
+        .await;
+        let mint_resp: JsonRpcResponse = serde_json::from_value(host.recv().await).expect("mint");
+        let ui_token = serde_json::from_value::<UiMintTokenResult>(mint_resp.result.expect("res"))
+            .expect("dto")
+            .ui_token;
+
+        let server_b_id = ServerId::from_origin(&control_origin_b).expect("server B id");
+        let discovery_b = json!({
+            "schemaVersion": 1,
+            "instanceId": "selfhost-b",
+            "controlApiUrl": control_origin_b,
+            "authIssuerUrl": auth_origin_b,
+            "authMethods": [{ "kind": "browser_token_exchange" }],
+            "capabilities": {
+                "features": { "capabilities": ["cloudSync", "cloudAccount"] },
+                "rpcSecretV2": false
+            }
+        })
+        .to_string();
+
+        host.send(
+            &serde_json::to_value(JsonRpcRequest::new(
+                RequestId::Number(3),
+                METHOD_PROFILE_SWITCH,
+                Some(
+                    serde_json::to_value(ProfileSwitchParams {
+                        server_id: server_b_id.as_str().to_string(),
+                        server_origin: Some(control_origin_b.clone()),
+                        discovery_json: Some(discovery_b),
+                        initial_workspace_id: None,
+                        read_only_offline: false,
+                    })
+                    .expect("ser switch"),
+                ),
+            ))
+            .expect("ser req"),
+        )
+        .await;
+
+        let host_auth_calls = Arc::new(AtomicU32::new(0));
+        let host_auth_calls_task = Arc::clone(&host_auth_calls);
+        let expected_sid = server_b_id.as_str().to_string();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut done_tx = Some(done_tx);
+        let host_loop = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    msg = host.recv() => {
+                        if msg.get("method").and_then(Value::as_str) == Some(METHOD_HOST_AUTH_TOKEN) {
+                            let id: RequestId = serde_json::from_value(msg["id"].clone()).expect("id");
+                            let p: HostAuthTokenParams = serde_json::from_value(msg["params"].clone()).expect("params");
+                            host_auth_calls_task.fetch_add(1, Ordering::SeqCst);
+                            let reply = if p.server_id == expected_sid {
+                                json!({ "token": "session-tok-b" })
+                            } else {
+                                json!({})
+                            };
+                            host.send(&serde_json::to_value(JsonRpcResponse::ok(id, reply)).expect("ser resp")).await;
+                        } else if msg.get("id") == Some(&json!(3))
+                            && let Some(tx) = done_tx.take()
+                        {
+                            let resp: JsonRpcResponse = serde_json::from_value(msg).expect("switch resp");
+                            assert!(resp.error.is_none(), "switch error: {:?}", resp.error);
+                            assert!(tx.send(()).is_ok());
+                        }
+                    }
+                }
+            }
+        });
+        done_rx.await.expect("switch done");
+
+        let mut ui = TestPipe::connect(&sock_path).await;
+        ui.handshake(ClientRole::UiClient, ui_token, "ui-bearer")
+            .await;
+
+        let status = decode_json_reply(
+            ui.exec_ui(
+                10,
+                ClientCommandDto::Auth {
+                    action: "current_token_status".to_string(),
+                    payload: json!({}),
+                },
+            )
+            .await,
+        );
+        assert_eq!(status["userId"], "user-server-b");
+
+        drop(decode_json_reply(
+            ui.exec_ui(
+                11,
+                ClientCommandDto::E2ee {
+                    action: "pair_list_pending".to_string(),
+                    workspace_id: WorkspaceId("ws-bearer-b".to_string()),
+                    payload: json!({}),
+                },
+            )
+            .await,
+        ));
+
+        let seen = control_auth_headers.lock().clone();
+        assert!(!seen.is_empty(), "expected control listener B to be hit");
+        for hdr in &seen {
+            assert!(
+                !hdr.contains(startup_token),
+                "server B received startup bearer token: {hdr}"
+            );
+            assert!(hdr.starts_with("Bearer "));
+        }
+        assert!(
+            host_auth_calls.load(Ordering::SeqCst) >= 1,
+            "host_rpc must not be suppressed by startup bearer token"
+        );
+
+        assert!(stop_tx.send(()).is_ok());
+        host_loop.abort();
+        server.shutdown().await;
+        state.shutdown_storage().await;
+        control_srv.abort();
+        auth_srv.abort();
+    }
+
+    #[cfg(feature = "connected")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_bearer_token_is_not_sent_to_switched_server() {
+        let profile_a = ServerProfile::from_discovery_json(
+            "https://127.0.0.1:9811",
+            r#"{
+                "schemaVersion": 1,
+                "instanceId": "selfhost-a",
+                "controlApiUrl": "https://127.0.0.1:9811",
+                "authIssuerUrl": "https://127.0.0.1:9810",
+                "authMethods": [{ "kind": "personal_access_token" }],
+                "capabilities": {
+                    "features": { "capabilities": ["cloudSync", "cloudAccount"] },
+                    "rpcSecretV2": false
+                }
+            }"#,
+            BackendNetworkPolicy::default(),
+        )
+        .expect("profile A");
+        Box::pin(run_startup_bearer_switch_case(
+            Some(profile_a),
+            "secret-startup-token-a",
+        ))
+        .await;
+        Box::pin(run_startup_bearer_switch_case(None, "orphan-startup-token")).await;
+    }
+
+    #[cfg(feature = "connected")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn running_agent_subsystem_keeps_old_runner_user_until_restart() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use tokio::net::TcpListener;
+
+        let control_a = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind control A");
+        let control_origin_a = format!("http://{}", control_a.local_addr().expect("addr A"));
+        let auth_b = TcpListener::bind("127.0.0.1:0").await.expect("bind auth B");
+        let auth_origin_b = format!("http://{}", auth_b.local_addr().expect("auth addr B"));
+        let control_b = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind control B");
+        let control_origin_b = format!("http://{}", control_b.local_addr().expect("addr B"));
+
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload_b = URL_SAFE_NO_PAD
+            .encode(json!({ "sub": "user-server-b", "exp": 4_102_444_800u64 }).to_string());
+        let jwt_b = format!("{header}.{payload_b}.sig");
+
+        let control_a_srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = control_a.accept().await {
+                tokio::spawn(async move {
+                    let _req = read_http_request(&mut stream).await;
+                    let body = json!({
+                        "status": "success",
+                        "value": { "valid": true, "userId": "user-server-a", "workspaces": [] }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    drop(stream.write_all(resp.as_bytes()).await);
+                });
+            }
+        });
+        let control_b_srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = control_b.accept().await {
+                tokio::spawn(async move {
+                    let _req = read_http_request(&mut stream).await;
+                    let body = r#"{"status":"success","value":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    drop(stream.write_all(resp.as_bytes()).await);
+                });
+            }
+        });
+        let auth_b_srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = auth_b.accept().await {
+                let jwt_b = jwt_b.clone();
+                tokio::spawn(async move {
+                    let _req = read_http_request(&mut stream).await;
+                    let body = json!({ "token": jwt_b }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    drop(stream.write_all(resp.as_bytes()).await);
+                });
+            }
+        });
+
+        let profile_a = ServerProfile::from_discovery_json(
+            &control_origin_a,
+            &json!({
+                "schemaVersion": 1,
+                "instanceId": "runner-a",
+                "controlApiUrl": control_origin_a,
+                "authIssuerUrl": control_origin_a,
+                "authMethods": [{ "kind": "personal_access_token" }],
+                "capabilities": {
+                    "features": { "capabilities": ["cloudSync", "cloudAccount"] },
+                    "rpcSecretV2": false
+                }
+            })
+            .to_string(),
+            BackendNetworkPolicy::default(),
+        )
+        .expect("profile A");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("run").join("app-server.sock");
+        let host_secret = "host-secret-runner-switch-0123456789abcdef".to_string();
+        let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+        let mut cfg = AppServerAssemblyConfig::new(
+            dir.path().to_path_buf(),
+            host_secret.clone(),
+            None,
+            clock,
+            ids,
+        );
+        cfg.desktop_host_managed = true;
+        cfg.server_profile = Some(profile_a);
+        cfg.bearer_token = Some("pat-server-a".to_string());
+        cfg.initial_agent_subsystem_enabled = true;
+        cfg.daemon_config.desktop_host_managed = true;
+        cfg.daemon_config.use_storage_lease = false;
+        cfg.daemon_config.enable_local_ipc = false;
+        let state = build_assembled_server_state(cfg)
+            .await
+            .expect("build server state");
+        let server = crate::transport::start_uds_server(&sock_path, Arc::clone(&state))
+            .expect("start uds server");
+
+        assert_eq!(
+            state
+                .ports
+                .agent_port
+                .resolve_active_runner_user_id_for_test()
+                .await
+                .expect("runner user A"),
+            lody_ports::UserId("user-server-a".to_string())
+        );
+
+        let mut host = TestPipe::connect(&sock_path).await;
+        host.handshake(ClientRole::DesktopHost, host_secret, "host-runner")
+            .await;
+        host.send(
+            &serde_json::to_value(JsonRpcRequest::new(
+                RequestId::Number(2),
+                METHOD_UI_MINT_TOKEN,
+                Some(
+                    serde_json::to_value(UiMintTokenParams {
+                        window_label: Some("w-runner".to_string()),
+                        ttl_ms: Some(60_000),
+                    })
+                    .expect("ser mint"),
+                ),
+            ))
+            .expect("ser req"),
+        )
+        .await;
+        let mint_resp: JsonRpcResponse = serde_json::from_value(host.recv().await).expect("mint");
+        let ui_token = serde_json::from_value::<UiMintTokenResult>(mint_resp.result.expect("res"))
+            .expect("dto")
+            .ui_token;
+
+        let server_b_id = ServerId::from_origin(&control_origin_b).expect("server B id");
+        let discovery_b = json!({
+            "schemaVersion": 1,
+            "instanceId": "runner-b",
+            "controlApiUrl": control_origin_b,
+            "authIssuerUrl": auth_origin_b,
+            "authMethods": [{ "kind": "browser_token_exchange" }],
+            "capabilities": {
+                "features": { "capabilities": ["cloudSync", "cloudAccount"] },
+                "rpcSecretV2": false
+            }
+        })
+        .to_string();
+        host.send(
+            &serde_json::to_value(JsonRpcRequest::new(
+                RequestId::Number(3),
+                METHOD_PROFILE_SWITCH,
+                Some(
+                    serde_json::to_value(ProfileSwitchParams {
+                        server_id: server_b_id.as_str().to_string(),
+                        server_origin: Some(control_origin_b.clone()),
+                        discovery_json: Some(discovery_b),
+                        initial_workspace_id: None,
+                        read_only_offline: false,
+                    })
+                    .expect("ser switch"),
+                ),
+            ))
+            .expect("ser req"),
+        )
+        .await;
+
+        let expected_sid = server_b_id.as_str().to_string();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut done_tx = Some(done_tx);
+        let host_loop = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    msg = host.recv() => {
+                        if msg.get("method").and_then(Value::as_str) == Some(METHOD_HOST_AUTH_TOKEN) {
+                            let id: RequestId = serde_json::from_value(msg["id"].clone()).expect("id");
+                            let p: HostAuthTokenParams = serde_json::from_value(msg["params"].clone()).expect("params");
+                            let reply = if p.server_id == expected_sid {
+                                json!({ "token": "session-tok-b" })
+                            } else {
+                                json!({})
+                            };
+                            host.send(&serde_json::to_value(JsonRpcResponse::ok(id, reply)).expect("ser resp")).await;
+                        } else if msg.get("id") == Some(&json!(3))
+                            && let Some(tx) = done_tx.take()
+                        {
+                            let resp: JsonRpcResponse = serde_json::from_value(msg).expect("switch resp");
+                            assert!(resp.error.is_none(), "switch error: {:?}", resp.error);
+                            assert!(tx.send(()).is_ok());
+                        }
+                    }
+                }
+            }
+        });
+        done_rx.await.expect("switch done");
+
+        let mut ui = TestPipe::connect(&sock_path).await;
+        ui.handshake(ClientRole::UiClient, ui_token, "ui-runner")
+            .await;
+        let status = decode_json_reply(
+            ui.exec_ui(
+                10,
+                ClientCommandDto::Auth {
+                    action: "current_token_status".to_string(),
+                    payload: json!({}),
+                },
+            )
+            .await,
+        );
+        assert_eq!(status["userId"], "user-server-b");
+
+        // Running daemon is still on A, so runner must still resolve A's user.
+        assert_eq!(
+            state
+                .ports
+                .agent_port
+                .resolve_active_runner_user_id_for_test()
+                .await
+                .expect("runner still on A"),
+            lody_ports::UserId("user-server-a".to_string())
+        );
+
+        // Restarting the daemon subsystem publishes B's runner control.
+        drop(
+            state
+                .agent_subsystem
+                .disable(AgentSubsystemDisableParams::default(), 1)
+                .await
+                .expect("disable daemon"),
+        );
+        let disabled_err = state
+            .ports
+            .agent_port
+            .resolve_active_runner_user_id_for_test()
+            .await
+            .expect_err("disabled subsystem fails closed");
+        assert_eq!(disabled_err.kind, PortErrorKind::Unavailable);
+
+        drop(
+            state
+                .agent_subsystem
+                .enable(AgentSubsystemEnableParams::default(), 2)
+                .await
+                .expect("re-enable daemon on B"),
+        );
+        assert_eq!(
+            state
+                .ports
+                .agent_port
+                .resolve_active_runner_user_id_for_test()
+                .await
+                .expect("runner now on B"),
+            lody_ports::UserId("user-server-b".to_string())
+        );
+
+        assert!(stop_tx.send(()).is_ok());
+        host_loop.abort();
+        server.shutdown().await;
+        state.shutdown_storage().await;
+        control_a_srv.abort();
+        control_b_srv.abort();
+        auth_b_srv.abort();
     }
 
     #[cfg(not(feature = "connected"))]
