@@ -8,6 +8,7 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import type { E2eeWorkspaceCreateResult } from '@lody/cloud-api';
 import type { WorkspaceId } from '@lody/shared';
 import { setWorkspaceContextAtom } from '@/atoms/workspace-context';
+import { cacheWorkspaceInfo } from '@/lib/local-storage-cache';
 import { e2eeWorkspaceCreationFeatureEnabledAtom } from '@/atoms/settings';
 import { E2eeWorkspaceCreationOption } from '@/components/pages/e2ee-workspace-creation-option';
 import { E2eeSavedCreationRequests } from '@/components/e2ee/e2ee-saved-creation-requests';
@@ -52,6 +53,7 @@ import {
   getPreferredOrdinaryWorkspaceSlug,
   getPreferredWorkspaceSlug,
   readPreferredWorkspaceSlug,
+  writePreferredWorkspaceSlug,
 } from '@/lib/workspace';
 import { RouteMessage } from '@/components/route-message';
 import { useAuthSignOut } from '../../providers/convex-provider';
@@ -300,9 +302,11 @@ function CreateWorkspaceAuthed({
         }
       }
       if ('contentMode' in result) {
-        // The directory and access query can both lag creation. Give RuntimeProvider
-        // the ID of the saved mode proof before the route mounts. Admission still
-        // requires the matching encrypted runtime.
+        // The directory and membership query can lag behind the first chat.
+        // On restart HomeRoute needs the selection and RuntimeProvider needs
+        // its ID to find the saved proof. Neither hint grants access.
+        cacheWorkspaceInfo(result.slug, result.workspaceId, result.name);
+        writePreferredWorkspaceSlug(result.slug);
         setWorkspaceContext({ slug: result.slug, workspaceId: result.workspaceId as WorkspaceId });
       }
       await navigateRef.current({
