@@ -1,5 +1,17 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { LoroRepo } from 'loro-repo';
+import { connectNativeRepo } from '../../shared/src/node/native-repo';
+import { createNativeRemoteHistoryPort } from '../../shared/src/node/native-docs';
+import { createNativeRemoteSessionStore } from '../src/providers/native-remote-session-store';
+import { createSessionSendResources } from '../src/lib/session-send-resources';
+import { cancelSessionTurn } from '../src/lib/session-send-delivery';
 import { createSessionMirror } from '@lody/shared/session-mirror';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { Flock } from '@loro-dev/flock-wasm';
 import { LoroDoc } from 'loro-crdt';
 import { type SessionMeta, type MinimalVisualAnnotationAnchor } from '@lody/shared';
@@ -8,6 +20,11 @@ import { createDirectWorkspaceWriter } from '../src/providers/workspace-writer-i
 import { persistReconciledAgentRole } from '../src/lib/agent-role-schema-reconciliation';
 import {
   AGENT_ROLE_VERSION,
+  CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  getMachineRoomId,
+  getSessionRoomId,
+  type SessionId,
+  type MachineId,
   workspaceFlockKeys,
   type AgentRole,
   type AcpCapabilityCacheEntry,
@@ -39,6 +56,153 @@ const anchor: MinimalVisualAnnotationAnchor = {
 };
 
 describe('createDirectWorkspaceWriter', () => {
+  it.each(['enqueue', 'remove'])('withdraws before Stop with a pending native %s', async (held) => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'lody-queue-'));
+    onTestFinished(() => rm(dataDir, { recursive: true, force: true }));
+    const sessionId = 'withdraw' as SessionId;
+    const roomId = getSessionRoomId(sessionId);
+    const open = async () => {
+      let stopHost: (() => Promise<void>) | undefined;
+      const connection = await connectNativeRepo({
+        dataDir,
+        launcher: () => ({
+          command: process.execPath,
+          args: [
+            fileURLToPath(
+              new URL('../../shared/tests/fixtures/native-repo-host.mjs', import.meta.url)
+            ),
+          ],
+          spawn(command, args, env) {
+            const child = spawn(command, args, { env, stdio: 'ignore' });
+            const exited = once(child, 'exit');
+            stopHost = async () => {
+              child.kill();
+              await exited;
+            };
+            return child.pid!;
+          },
+        }),
+      });
+      const close = async () => {
+        if (!stopHost) return;
+        await connection.close();
+        await stopHost();
+        stopHost = undefined;
+      };
+      onTestFinished(close);
+      return { port: createNativeRemoteHistoryPort(connection.client, 'workspace', roomId), close };
+    };
+    const { port, close } = await open();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let hold = false;
+    let store = await createNativeRemoteSessionStore({
+      sessionId,
+      roomId,
+      workspaceId: 'workspace',
+      controlPort: {
+        ...port,
+        async applyPatch(ops, precondition) {
+          if (!hold) return port.applyPatch(ops, precondition);
+          hold = false;
+          // The engine may have accepted the enqueue before its new $cid reaches the row.
+          const accepted =
+            held === 'enqueue' ? await port.applyPatch(ops, precondition) : undefined;
+          entered.resolve();
+          await release.promise;
+          return accepted ?? port.applyPatch(ops, precondition);
+        },
+      },
+    });
+    onTestFinished(() => store.dispose());
+    const repo = await LoroRepo.create({});
+    onTestFinished(() => repo.destroy());
+    const machineId = 'local' as MachineId;
+    await repo.upsertDocMeta(roomId, { machineId });
+    await repo.upsertDocMeta(getMachineRoomId(machineId), {
+      protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+    });
+    const writer = createDirectWorkspaceWriter({
+      repo,
+      acquireSessionStore: async () => store,
+      releaseSessionStoreRef: () => {},
+      acquirePreviewVisualCommentStore: async () => {
+        throw new Error('unused');
+      },
+      releasePreviewVisualCommentStoreRef: () => {},
+    });
+    const stopEntered = Promise.withResolvers<void>();
+    const sendResources = createSessionSendResources({
+      acquire: async () => {
+        stopEntered.resolve();
+        return store;
+      },
+      releaseRef: () => {},
+    });
+    onTestFinished(() => sendResources.dispose());
+    onTestFinished(() => release.resolve());
+    const enqueue = (userTurnId: string) =>
+      writer.enqueueSessionMessage(sessionId, {
+        task: userTurnId,
+        userTurnId,
+        userId: 'user',
+        timestamp: '2026-10-27T00:00:00.000Z',
+      });
+    await enqueue('keep');
+    hold = held === 'enqueue';
+    const queued = enqueue('withdrawn');
+    if (held === 'enqueue') await entered.promise;
+    else await queued;
+    const row = store.getState().mq!.find((item) => item.userTurnId === 'withdrawn')!;
+    hold = held === 'remove';
+    const hidden = Promise.withResolvers<void>();
+    const unsubscribe = store.subscribe((state) => {
+      if (!state.mq?.some((item) => item.userTurnId === 'withdrawn')) hidden.resolve();
+    });
+    const removed = writer.removeSessionMessage(sessionId, row.$cid);
+    await hidden.promise;
+    unsubscribe();
+    await entered.promise;
+    let atCancel: Promise<unknown> | undefined;
+    const stopped = cancelSessionTurn(
+      {
+        repo,
+        writer,
+        nativeEngine: true,
+        sendResources,
+        requestSessionCancel: async () => {
+          atCancel = port.readPath(['mq']);
+          return null;
+        },
+        requestSessionDispatchTurn: async () => null,
+        requestSessionSteer: async () => null,
+      },
+      sessionId,
+      'slow',
+      { mode: 'stop' }
+    );
+    await stopEntered.promise;
+    release.resolve();
+    await Promise.all([queued, removed, stopped]);
+    await store.waitUntilSynced();
+    expect(await atCancel).toMatchObject([{ userTurnId: 'keep', paused: true }]);
+    expect(await port.readPath(['mq'])).toMatchObject([{ userTurnId: 'keep', paused: true }]);
+    store.dispose();
+    await close();
+    const reopened = await open();
+    store = await createNativeRemoteSessionStore({
+      sessionId,
+      roomId,
+      workspaceId: 'workspace',
+      controlPort: reopened.port,
+    });
+    expect(store.getState().mq).toMatchObject([{ userTurnId: 'keep', paused: true }]);
+    await enqueue('after');
+    const rows = await reopened.port.readPath(['mq']);
+    expect(rows).toMatchObject([{ userTurnId: 'keep', paused: true }, { userTurnId: 'after' }]);
+    expect((rows as { paused?: boolean }[])[1]?.paused).not.toBe(true);
+  });
+
   it('publishes the control version after enqueue, edit, reorder and removal', async () => {
     const doc = new LoroDoc();
     const mirror = createSessionMirror({
