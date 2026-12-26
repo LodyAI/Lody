@@ -91,7 +91,6 @@ import {
   getRpcDeliveredTurnKey,
   rpcDeliveredTurnsAtom,
 } from '@/atoms/session-dispatch-delivery';
-import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import {
   captureSessionChatEvent,
   countSessionMentions,

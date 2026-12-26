@@ -19,7 +19,6 @@ import { getAppCurrentPathWithSearch } from '@/lib/app-location';
 import { deriveConvexSiteUrl } from '@lody/shared';
 import {
   capturePostHogActiveUser,
-  capturePostHogEvent,
   capturePostHogOutcome,
   detectLaunchOsFromEnv,
   getAppLaunchPerformanceProperties,
@@ -122,7 +121,6 @@ function CloudMainLayoutComponent({ workspaceName }: { workspaceName: string }) 
     }
     return count;
   }, [machineMetaMap, onlineMachineIdSet]);
-  const hasOnlineMachine = onlineMachineCount > 0;
   const currentUser = useMemo(() => {
     if (!session?.user) {
       return null;
