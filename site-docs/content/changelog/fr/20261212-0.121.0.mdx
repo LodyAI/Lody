@@ -1,0 +1,21 @@
+---
+title: '20261212-0.121.0'
+version: 0.121.0
+date: 2026-12-12
+description: Ajoutez un téléphone par QR code, gérez le chiffrement de l'espace de travail dans Paramètres, connectez GitLab et démarrez des sessions depuis la feuille de partage Android.
+---
+
+Version 0.121.0
+
+### Nouveautés
+
+- **Ajoutez un téléphone et gérez le chiffrement de l'espace de travail.** Sur votre ordinateur, ouvrez Paramètres → Chiffrement et scannez le QR code avec votre téléphone pour l'ajouter. Vous pouvez également y vérifier votre sauvegarde, contrôler le code de sécurité et remplacer la clé de l'espace de travail. Les paramètres de chiffrement s'appliquent aux espaces de travail déjà chiffrés de bout en bout (E2EE).
+- **Connectez GitLab.** Dans Paramètres → Intégrations Git, connectez GitLab.com ou une instance GitLab auto-hébergée pour chaque machine. Vous pourrez ensuite suivre les merge requests et l'état des pipelines dans vos sessions.
+- **Utilisez plusieurs comptes pour un agent.** Claude, Grok et MiniMax prennent en charge des profils de compte distincts. Choisissez le compte souhaité au démarrage d'une session.
+- **Démarrez une session depuis la feuille de partage Android.** Partagez un lien, du texte, une image ou un fichier vers Lody pour ouvrir un écran Nouvelle session prérempli. Sur les appareils Android 16 prenant en charge Live Updates, vous pouvez aussi suivre l'état de la session dans la notification système.
+
+### Améliorations et correctifs
+
+- Les appareils autorisés peuvent continuer à utiliser les données chiffrées de l'espace de travail disponibles localement hors ligne. L'application desktop affiche désormais le résultat lorsqu'un téléphone est appairé, et un poste desktop en ligne peut renvoyer une clé d'espace de travail manquante.
+- « Tout marquer comme lu » inclut désormais les projets locaux, les conversations sortant de veille et les onglets de sessions enfants. Cliquez sur une citation pour accéder au message d'origine. Correction de problèmes de style et d'interaction dans les fenêtres desktop détachées.
+- Mise à jour des runtimes intégrés Codex, Claude, Grok, Antigravity, Devin et Pi, et amélioration des messages d'erreur lorsqu'un agent échoue au démarrage.

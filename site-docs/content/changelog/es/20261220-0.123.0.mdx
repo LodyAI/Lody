@@ -1,0 +1,34 @@
+---
+title: '20261220-0.123.0'
+version: 0.123.0
+date: 2026-12-20
+description: Añade el centro de comandos con barra en escritorio con búsqueda difusa e indicadores de uso de doble anillo, bloques enriquecidos en Today y barra de herramientas de imagen estilo Notion, mejoras en el estado de GitHub Merge Queue y Auto Delivery, Agent Roles en tareas programadas, filtrado multimáquina en la barra lateral y sugerencias de prompts e integraciones Git nativas en iOS/Android.
+---
+
+Versión 0.123.0
+
+### ✨ Funciones
+
+- **Centro de comandos `/` en escritorio e indicadores de uso**: Se añadió un centro de comandos global `/` con búsqueda difusa estilo VS Code, acciones rápidas de sesión e indicadores adaptativos de doble anillo de cuota y contexto en el editor.
+- **Bloques enriquecidos y flujos de imagen en Today**: Today ahora admite enlaces enriquecidos a nodos, bloques de código con resaltado de sintaxis, tablas estructuradas, progreso de subida de imágenes en línea, una barra de herramientas de imagen estilo Notion, copia de bloques enriquecidos para editores externos y «Convertir en tarea» preservando bloques e imágenes.
+- **GitHub Merge Queue y Auto Delivery**: Muestra el estado de GitHub Merge Queue (`Queued`) en escritorio y móvil nativo, añade un interruptor permanente de Auto Delivery en el menú de la barra de información que marca automáticamente los PR en borrador como listos y repara fallos de comprobación de Merge Queue, marca las sesiones finalizadas con PR abiertos como pendientes de fusión y cierra brechas de paridad de Auto Delivery y paginación de diffs de MR en GitLab.
+- **Tareas programadas con Agent Roles**: Selecciona Agent Roles al crear o editar tareas programadas, consulta las programaciones del espacio de trabajo dirigidas a la conversación actual en la barra de información y visualiza títulos y enlaces de chats destino directamente en los avisos de propuestas de programación.
+- **Filtrado de barra lateral y controles de sesión**: Se añadió un filtro de máquinas de selección múltiple con chips táctiles en la barra lateral, recuperación «Interrumpir y enviar» para turnos bloqueados entre clientes, avisos `session_settled` en el historial de conversación y visibilidad de solo lectura para tarjetas `ask_question` pendientes.
+- **Pi integrado y descubrimiento de habilidades**: Se añadieron los modos de permiso `Ask` y `Full Access` para el proveedor integrado Pi, se mostraron declaraciones `skills-lock.json` de solo lectura para proyectos de GitHub y se habilitó el descubrimiento de habilidades de proyecto locales dentro de directorios ignorados por Git.
+- **Mejoras móviles (iOS y Android)**:
+  - Se añadieron sugerencias de prompts y ajustes de integraciones Git (GitHub y GitLab) en iOS y Android nativos.
+  - Se añadió visualización de PR en cola de GitHub Merge Queue, desplazamiento más fluido durante la sincronización y mejoras de rendimiento al escribir en iOS.
+- **Elementos visuales y editores de archivos de extensiones**: Se añadieron primitivas visuales explicativas y visuales de tabla en línea, y se permitió que las extensiones incluidas en el espacio de trabajo registren editores e iconos de archivos personalizados.
+
+### 🛠️ Mejoras
+
+- **Mayor capacidad de respuesta en sesiones y barra lateral**: Se aceleró el renderizado de finalizar/archivar en escritorio y móvil, se podó el descubrimiento de PR sin cambios y se añadió filtrado de búsqueda local en el selector de proyectos de bienvenida.
+- **Pulido de Ajustes y de la interfaz**: Se refinó la densidad y el espaciado de la lista de Prompts, se mostró de forma coherente el porcentaje usado en cuotas de 5h y semanales, se mantuvieron los modales de escritorio fuera del historial del enrutador y se añadió un enlace de descarga Nightly en `/download`.
+- **Fiabilidad de la CLI**: Se reemplazaron las dependencias del llavero del sistema operativo en la CLI y el demonio por almacenamiento en archivo privado, se mejoró el manejo del umbral de commits en Windows y se añadió un respaldo más seguro del entorno de shell de inicio de sesión.
+
+### 🐛 Correcciones de errores
+
+- Se corrigió que las solicitudes de permiso no se adjuntaran durante continuaciones en segundo plano y turnos en cola, y se combinó la actividad adyacente de envío/finalización en una sola tarjeta por sesión.
+- Se corrigió que Retroceso al inicio de una tarea pendiente de Today desmarcara la casilla antes de fusionar, se mantuvieron abiertos los submenús de menciones de Today al cruzar con el puntero y se citó la narración continua entre filas de actividad del mismo turno.
+- Se corrigió que las notificaciones de terminal en escritorio se descartaran en silencio, se evitó el desbordamiento del popover del navegador de vista previa y la oclusión de tooltips de la barra de herramientas, y se ocultaron las vistas nativas del navegador cuando se abren popovers.
+- Se corrigió la oscilación de las cifras de resumen de Pulse durante ejecuciones activas, se conservaron los selectores de capacidad de Pi tras actualizar, se aplicaron los valores predeterminados guardados del agente destino al cambiar a mitad de sesión y se eliminaron los elementos de pensamiento vacíos que duplicaban el espaciado entre filas de actividad.

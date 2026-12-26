@@ -1,7 +1,7 @@
 ---
-title: Claude Code の 5 時間上限に達したら？Codex や Antigravity に切り替える
+title: Claude Code の 5時間制限に達したら？Codex や Antigravity に切り替える
 date: 2026-12-24
-description: 修正の途中で Claude Code が上限に達し、Codex で新しいチャットを開くとバグの説明をやり直す羽目になります。Lody なら同じ会話のまま Codex に引き継げます。
+description: 修正の途中で Claude Code の 5時間制限（レートリミット）に達しても、Codex で新規チャットから説明し直す必要はありません。Lody なら同じ会話と作業ツリーのまま Codex や Antigravity に引き継げます。
 image: /_docs-assets/switch-agents/clawd-5h-limit.jpg
 imageAlt: X の目をした Claude Code のピクセルマスコットと「You hit your 5h limit」のメッセージ。
 tag: ガイド
@@ -30,7 +30,7 @@ import { playGuideWhenVisible } from '@site/components/guide-video';
 
 2 つのビルドが完了したのにスマホの通知は 1 件だけ。Claude Code がちょうど原因を突き止めたところで、修正に入る前にクオータ切れになりました。
 
-## 上限に達したら、選択肢は 2 つ
+## 5時間制限に達したら、選択肢は 2 つ
 
 - **今すぐ直したい場合** 次のメッセージから同じ会話を Codex または Antigravity に引き継ぎます。ターミナルで始めた場合は、先に[その会話をインポート](#claude-code-または-codex-の会話をインポートする方法)してください。
 - **少し待てる場合** Claude の上限通知に **自動回復を有効にする** が表示されたら、クリックしてそのセッションを実行しているコンピューターをオンラインのままにしておきます。クオータが戻ると、Lody が同じ会話で自動的に再試行します。
