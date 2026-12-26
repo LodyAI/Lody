@@ -82,6 +82,9 @@ The card (`keepsake/`) is cast from clear sheets, to wipe, tilt and save.
 - A mouse wipes without pressing. On a phone the card takes the touch and the paper
   around it scrolls.
 - Saved pictures keep breath only along the edges, whatever state the card is in.
+- Saved pictures are taken almost straight on, through a longer lens, with the window moved so
+  its reflection stays off the words. The card on screen can be tilted out of the glare; a
+  picture cannot.
 - It is lit only while on screen and gives up sharpness before smoothness. Without
   WebGL2 the same sheets are pressed flat, and nothing speaks of fog.
 

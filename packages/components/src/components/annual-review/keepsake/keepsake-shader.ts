@@ -7,14 +7,15 @@
 export const KEEPSAKE_FRAGMENT = `#version 300 es
 precision highp float;in vec2 vv;out vec4 o;
 uniform sampler2D Painting,Days,Jelly,Boats,Words,Breath,Water;
-uniform mat3 R;uniform vec2 view;uniform float T;
+uniform mat3 R;uniform vec2 view,aside;uniform float T,eyeAt;
 const vec2 H=vec2(.5,.71);const float ROUND=.052;
 float h(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
 float n(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y);}
 float plate(vec2 p,vec2 b,float r){vec2 q=abs(p)-b+r;return length(max(q,0.))+min(max(q.x,q.y),0.)-r;}
 
-/* What stands around the card: a window with six panes, a lamp, and a dim room. */
-vec3 room(vec3 d){vec2 q=d.xy/max(d.z,.25);
+/* What stands around the card: a window with six panes, a lamp, and a dim room.
+   "aside" moves all of it, as a photographer turns a glossy thing away from the window. */
+vec3 room(vec3 d){vec2 q=d.xy/max(d.z,.25)+aside;
  vec2 w=(q-vec2(-.36,-.34))/vec2(.21,.29);w.x+=w.y*.10;
  float glass=smoothstep(1.05,.95,abs(w.x))*smoothstep(1.04,.96,abs(w.y));
  glass*=smoothstep(.035,.075,abs(w.x))*smoothstep(.03,.06,abs(w.y-.34))*smoothstep(.03,.06,abs(w.y+.34));
@@ -51,7 +52,7 @@ vec2 onCard(vec2 p){return p/(2.*H)+.5;}
 vec4 boats(vec2 p,float b){vec2 u=onCard(p);u.y+=.0045*sin(T*1.1+floor(u.x*3.)*2.1);return texture(Boats,u,b);}
 
 void main(){
- vec3 eye=vec3(0.,0.,3.2),d=normalize((vec3((vv-.5)*2.*view,0.)-eye)*R),e=eye*R;
+ vec3 eye=vec3(0.,0.,eyeAt),d=normalize((vec3((vv-.5)*2.*view,0.)-eye)*R),e=eye*R;
  #define AT(depth) (e.xy+d.xy*(((depth)-e.z)/d.z))
  vec2 p=AT(0.);float aa=fwidth(p.x)*.8,front=smoothstep(aa,-aa,plate(p,H,ROUND));vec2 u=onCard(p);
 

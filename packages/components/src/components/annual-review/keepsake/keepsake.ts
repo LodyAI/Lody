@@ -12,6 +12,16 @@ const EYE = 3.2;
 type Tilt = readonly [x: number, y: number];
 type Matrix = readonly number[];
 
+/** How the card is looked at. */
+type Shot = {
+  readonly tilt: Tilt;
+  readonly seconds: number;
+  /** From the eye to the card. Farther away is a longer lens: the sides run straighter. */
+  readonly eye: number;
+  /** How far the room is moved, so its reflection falls elsewhere on the card. */
+  readonly aside: readonly [x: number, y: number];
+};
+
 function rotation([x, y]: Tilt): Matrix {
   const [sx, cx, sy, cy] = [Math.sin(x), Math.cos(x), Math.sin(y), Math.cos(y)];
   /* Rows of Ry * Rx: from the card to the room. */
@@ -140,7 +150,7 @@ export class KeepsakeRenderer {
     fog.changed = false;
   }
 
-  draw(tilt: Tilt, seconds: number): void {
+  draw({ tilt, seconds, eye, aside }: Shot): void {
     const { gl, canvas, program } = this;
     if (!gl || !canvas.width || !canvas.height) return;
     gl.useProgram(program.handle);
@@ -155,6 +165,8 @@ export class KeepsakeRenderer {
     gl.uniform2f(program.at('view'), (height * aspect) / 2, height / 2);
     gl.uniformMatrix3fv(program.at('R'), true, rotation(tilt));
     gl.uniform1f(program.at('T'), seconds);
+    gl.uniform1f(program.at('eyeAt'), eye);
+    gl.uniform2f(program.at('aside'), aside[0], aside[1]);
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -255,7 +267,7 @@ export class LivingKeepsake {
       }
     }
     if (this.fog.changed) this.renderer.soak(this.fog);
-    this.renderer.draw(this.tilt, this.seconds);
+    this.renderer.draw({ tilt: this.tilt, seconds: this.seconds, eye: EYE, aside: [0, 0] });
   };
 
   private lean(dt: number): void {
@@ -292,6 +304,11 @@ export class LivingKeepsake {
 }
 
 const PICTURE = { width: 1600, height: 2000 } as const;
+/**
+ * Almost straight on, through a long lens, with the window's reflection kept off the words:
+ * a picture cannot be tilted out of the glare the way the card on screen can.
+ */
+const PORTRAIT: Shot = { tilt: [0.035, -0.075], seconds: 2.6, eye: 6.4, aside: [-0.05, 0.6] };
 
 /** Breath is left only along the edges, whatever state the card on screen is in. */
 export function photograph(layers: KeepsakeLayers, fog: Fog | null): HTMLCanvasElement {
@@ -304,7 +321,7 @@ export function photograph(layers: KeepsakeLayers, fog: Fog | null): HTMLCanvasE
       renderer.soak(fog, rimBreath);
       fog.changed = true;
     }
-    renderer.draw([0.07, -0.19], 2.6);
+    renderer.draw(PORTRAIT);
     /* The context is given back below, so what it drew has to be kept elsewhere. */
     const copy = document.createElement('canvas');
     copy.width = canvas.width;
