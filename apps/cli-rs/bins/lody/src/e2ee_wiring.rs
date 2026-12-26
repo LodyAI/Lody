@@ -501,7 +501,7 @@ pub fn resolve_custody_mode(host_env: &HostEnv) -> ControllerCustodyMode {
     ControllerCustodyMode::OsOrFile
 }
 
-fn build_network_policy(host_env: &HostEnv) -> BackendNetworkPolicy {
+pub(crate) fn build_network_policy(host_env: &HostEnv) -> BackendNetworkPolicy {
     BackendNetworkPolicy {
         custom_ca_bundle_path: crate::env_ca_bundle_path(host_env),
         https_proxy: host_env.https_proxy.clone(),
@@ -554,6 +554,14 @@ fn resolve_profile_with_source(
         }
         return Ok((profile, true));
     }
+    let profile = resolve_profile_from_env_or_canonical(host_env, network)?;
+    Ok((profile, false))
+}
+
+pub(crate) fn resolve_profile_from_env_or_canonical(
+    host_env: &HostEnv,
+    network: &BackendNetworkPolicy,
+) -> PortResult<ServerProfile> {
     fn trim_opt(opt: &Option<String>) -> Option<&str> {
         opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
     }
@@ -586,8 +594,7 @@ fn resolve_profile_with_source(
         discovery["blobServiceUrl"] = json!(blob_origin);
     }
     let discovery_json = discovery.to_string();
-    let profile = ServerProfile::from_discovery_json(origin, &discovery_json, network.clone())?;
-    Ok((profile, false))
+    ServerProfile::from_discovery_json(origin, &discovery_json, network.clone())
 }
 
 // ---------------------------------------------------------------------------

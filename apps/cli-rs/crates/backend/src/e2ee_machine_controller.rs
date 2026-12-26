@@ -17,7 +17,11 @@ mod recovery;
 #[path = "e2ee_machine_controller_store.rs"]
 pub(crate) mod store;
 
-pub use pairing::{PairingConfirmation, PairingEvent};
+pub use pairing::{
+    PairingConfirmation, PairingEvent, is_loopback_http_url_str,
+    validate_discovered_pairing_profile_transport, validate_offer_endpoints_against_profile,
+    validate_pairing_origin_transport,
+};
 pub use store::LocalFsE2eeWipeFence;
 use store::{
     FileE2eeStore, PENDING_WIPE_FILE, RUNTIME_STATE_FILE, atomic_write_private_file,
