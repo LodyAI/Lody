@@ -93,7 +93,8 @@ pub use identity_restore::{
 };
 pub use lody_core::ServerProfile;
 pub use lody_core::profile::{
-    clear_server_profile, load_server_bearer_token, load_server_profile, save_server_profile,
+    clear_server_profile, load_server_bearer_token, load_server_bearer_token_for_flat_layout,
+    load_server_profile, save_server_profile,
 };
 pub use sync_fsm::{CloudSyncEffect, CloudSyncMachine, CloudSyncPhase};
 

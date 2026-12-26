@@ -13,7 +13,7 @@ use lody_backend::{
     E2eeRemovedTombstone, E2eeRpcEnvelope, E2eeRpcLiveMode, E2eeRpcRequestHandler,
     E2eeRpcTokenSource, E2eeStreamsRpcTransport, E2eeWipeFencePort, E2eeWorkspaceAccessProvider,
     LocalFsE2eeWipeFence, ServerProfile, WorkspaceAccessRpcTokenSource, load_server_bearer_token,
-    load_server_profile,
+    load_server_bearer_token_for_flat_layout, load_server_profile,
 };
 use lody_core::e2ee::ledger_authority::LedgerAuthority;
 use lody_core::e2ee::rpc_secret::{
@@ -169,8 +169,13 @@ impl WiredE2eeBundle {
         clock: Arc<dyn ClockPort>,
     ) -> PortResult<Self> {
         let network = build_network_policy(host_env);
-        let profile = resolve_profile(host_env, &network)?;
-        let cli_token = load_server_bearer_token(&host_env.data_dir, &profile);
+        let (profile, has_persisted_profile) = resolve_profile_with_source(host_env, &network)?;
+        let cli_token = load_daemon_cli_token(
+            &host_env.data_dir,
+            effective_data_dir,
+            &profile,
+            has_persisted_profile,
+        );
         Self::prepare_with_profile_and_token(
             host_env,
             effective_data_dir,
@@ -504,15 +509,45 @@ fn build_network_policy(host_env: &HostEnv) -> BackendNetworkPolicy {
     }
 }
 
+fn same_data_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn load_daemon_cli_token(
+    base_data_dir: &Path,
+    effective_data_dir: &Path,
+    profile: &ServerProfile,
+    has_persisted_profile: bool,
+) -> Option<String> {
+    if !has_persisted_profile && same_data_dir(base_data_dir, effective_data_dir) {
+        load_server_bearer_token_for_flat_layout(base_data_dir, profile)
+    } else {
+        load_server_bearer_token(base_data_dir, profile)
+    }
+}
+
 fn resolve_profile(
     host_env: &HostEnv,
     network: &BackendNetworkPolicy,
 ) -> PortResult<ServerProfile> {
+    resolve_profile_with_source(host_env, network).map(|(profile, _)| profile)
+}
+
+fn resolve_profile_with_source(
+    host_env: &HostEnv,
+    network: &BackendNetworkPolicy,
+) -> PortResult<(ServerProfile, bool)> {
     if let Some(mut profile) = load_server_profile(&host_env.data_dir)? {
         if profile.network.custom_ca_bundle_path.is_none() {
             profile.network.custom_ca_bundle_path = network.custom_ca_bundle_path.clone();
         }
-        return Ok(profile);
+        return Ok((profile, true));
     }
     fn trim_opt(opt: &Option<String>) -> Option<&str> {
         opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -547,7 +582,7 @@ fn resolve_profile(
     }
     let discovery_json = discovery.to_string();
     let profile = ServerProfile::from_discovery_json(origin, &discovery_json, network.clone())?;
-    Ok(profile)
+    Ok((profile, false))
 }
 
 // ---------------------------------------------------------------------------
@@ -2809,5 +2844,91 @@ mod tests {
                 "{label} must fail parse_session_input_blocks and fall back to text-only"
             );
         }
+    }
+
+    #[test]
+    fn selfhost_flat_layout_loads_legacy_credentials_with_scoped_precedence_and_origin_isolation() {
+        let data = tempfile::tempdir().unwrap();
+        let data_dir = data.path().to_string_lossy().into_owned();
+        let env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::LODY_DATA_DIR => Some(data_dir.clone()),
+            lody_env::keys::LODY_PLATFORM => Some("cloud".into()),
+            lody_env::keys::LODY_AUTH_URL => Some("https://selfhost.example:8443".into()),
+            lody_env::keys::LODY_SERVER_URL => Some("https://selfhost.example:8443".into()),
+            _ => None,
+        })
+        .unwrap();
+
+        let (profile, has_persisted) =
+            resolve_profile_with_source(&env, &BackendNetworkPolicy::default()).unwrap();
+        assert!(!has_persisted);
+        assert!(!profile.server_id.is_official_cloud());
+
+        // Untagged legacy TS V3 flat credentials accepted in flat-env layout only.
+        std::fs::write(
+            data.path().join("credentials.json"),
+            json!({ "version": 3, "token": "tok-legacy-flat", "user": { "id": "u_1" } })
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_daemon_cli_token(data.path(), data.path(), &profile, has_persisted).as_deref(),
+            Some("tok-legacy-flat")
+        );
+        // Persisted server-profile.json rejects untagged flat credentials.
+        assert_eq!(
+            load_daemon_cli_token(data.path(), data.path(), &profile, true),
+            None
+        );
+
+        // Mismatched-origin flat credentials strictly rejected even in flat-env layout.
+        std::fs::write(
+            data.path().join("credentials.json"),
+            json!({
+                "version": 3,
+                "token": "tok-other-server",
+                "serverOrigin": "https://other.example:8443"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_daemon_cli_token(data.path(), data.path(), &profile, false),
+            None
+        );
+
+        // Explicitly matching flat credentials accepted with persisted profile, and scoped wins.
+        std::fs::write(
+            data.path().join("credentials.json"),
+            json!({
+                "version": 3,
+                "token": "tok-matching-flat",
+                "server": {
+                    "serverId": profile.server_id.as_str(),
+                    "origin": profile.server_origin.as_str(),
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_daemon_cli_token(data.path(), data.path(), &profile, true).as_deref(),
+            Some("tok-matching-flat")
+        );
+        let scoped = profile.scoped_data_dir(data.path());
+        std::fs::create_dir_all(&scoped).unwrap();
+        std::fs::write(
+            scoped.join("credentials.json"),
+            json!({ "version": 3, "token": "tok-scoped" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_daemon_cli_token(data.path(), &scoped, &profile, true).as_deref(),
+            Some("tok-scoped")
+        );
+        assert_eq!(
+            load_daemon_cli_token(data.path(), data.path(), &profile, false).as_deref(),
+            Some("tok-scoped")
+        );
     }
 }

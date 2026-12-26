@@ -1146,7 +1146,17 @@ impl E2eeMachineLifecycleController {
             &prepared_resp.device_id,
             &prepared_req.membership_id,
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            if err.kind == PortErrorKind::Unauthorized && JoinLedgerNotAuthenticated::is_error(&err) {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %req.workspace_id,
+                    "local e2ee activate rejected with e2ee_not_authenticated; CLI bearer token missing or rejected"
+                );
+                return PortError::new(PortErrorKind::Unauthorized, "e2ee_account_unavailable");
+            }
+            err
+        })?;
 
         let ledger_snapshot = view.inspect_state();
         let owner_user_id = ledger_snapshot
@@ -2790,6 +2800,25 @@ fn generate_prepare_material(
     Ok((secrets, device_credential, credential_hash, response))
 }
 
+#[derive(Debug)]
+struct JoinLedgerNotAuthenticated;
+
+impl fmt::Display for JoinLedgerNotAuthenticated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("e2ee_not_authenticated")
+    }
+}
+
+impl std::error::Error for JoinLedgerNotAuthenticated {}
+
+impl JoinLedgerNotAuthenticated {
+    fn is_error(err: &PortError) -> bool {
+        err.source
+            .as_deref()
+            .is_some_and(|source| source.is::<Self>())
+    }
+}
+
 async fn fetch_and_verify_ledger_for_join(
     backend: &dyn E2eeBackend,
     genesis_hash: GroupId,
@@ -2805,11 +2834,24 @@ async fn fetch_and_verify_ledger_for_join(
         let batch = backend
             .fetch_ledger_events(&genesis_hash, after_seq, LEDGER_PAGE_SIZE)
             .await
-            .map_err(|err| {
-                PortError::new(
+            .map_err(|err| match &err {
+                loro_e2ee::BackendError::Unauthorized(detail)
+                    if detail.contains("e2ee_not_authenticated") =>
+                {
+                    PortError::from_source(
+                        PortErrorKind::Unauthorized,
+                        format!("fetch ledger for join failed: {err}"),
+                        JoinLedgerNotAuthenticated,
+                    )
+                }
+                loro_e2ee::BackendError::Unauthorized(_) => PortError::new(
+                    PortErrorKind::Unauthorized,
+                    format!("fetch ledger for join failed: {err}"),
+                ),
+                _ => PortError::new(
                     PortErrorKind::Unavailable,
                     format!("fetch ledger for join failed: {err}"),
-                )
+                ),
             })?;
         if batch.events.is_empty() {
             break;
