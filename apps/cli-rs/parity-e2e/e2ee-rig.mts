@@ -643,8 +643,11 @@ async function setupMachineProjectAndScriptedAcp(input: {
       },
     },
   });
-  assert.equal(saved.status, 200, 'machine/agent-config request failed');
-  assert.ok(saved.data?.ok && saved.data.result?.outcome?.ok, 'scripted Agent save failed');
+  assert.equal(saved.status, 200, `machine/agent-config request failed: ${saved.raw}`);
+  assert.ok(
+    saved.data?.ok && saved.data.result?.outcome?.ok,
+    `scripted Agent save failed: ${saved.raw}`
+  );
 
   const reader = new DataPlaneTestClient(run.dataPlaneSocketPath, run.token);
   await reader.connect();
