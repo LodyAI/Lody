@@ -2577,3 +2577,261 @@ fn p1_4_assert_roost_write_allowed_strict_meta_precedence_and_p1_5_unsynced_loro
         drop(std::fs::remove_dir_all(&dir_b));
     });
 }
+
+#[test]
+fn bug_004_send_turn_pulls_workspace_flock_after_remote_pulled() {
+    shared_test_runtime().block_on(async {
+        let dir_a = make_temp_dir("bug004-a");
+        let dir_b = make_temp_dir("bug004-b");
+        let cloud = SimStreamsCloud::new();
+        let ds_url = "http://sim.test".to_string();
+        let ws = WorkspaceId("ws-bug004".to_string());
+        let seed_sid = SessionId("11111111-1111-4111-8111-111111111101".to_string());
+        let sid_mcp = SessionId("22222222-2222-4222-8222-222222222202".to_string());
+        let sid_fail = SessionId("33333333-3333-4333-8333-333333333303".to_string());
+        let machine_id = "m-bug004";
+        let local_project_id = "lp-bug004";
+        let server_id = "mcp-remote-g3";
+
+        let e2ee_a = Arc::new(PlaintextE2eeEngine::new([0x81u8; 32]));
+        let e2ee_b = Arc::new(PlaintextE2eeEngine::new([0x82u8; 32]));
+        e2ee_a.set_plaintext(&ws);
+        e2ee_b.set_plaintext(&ws);
+
+        let (eng_a, cli_a, rt_a) = start_runtime(
+            &dir_a,
+            Some(ds_url.clone()),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_a),
+        )
+        .await;
+        let (eng_b, cli_b, rt_b) = start_runtime(
+            &dir_b,
+            Some(ds_url),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_b),
+        )
+        .await;
+
+        let _ = rt_a
+            .execute(ClientCommand::Workspace {
+                action: "set_active".to_string(),
+                workspace_id: Some(ws.clone()),
+                payload: json!({}),
+            })
+            .await
+            .expect("attach peer A");
+        let ns_a = cli_a.namespace(&ws.0, NamespaceConfig::default());
+        seed_machine_and_roost_session(
+            &ns_a,
+            &ws,
+            &seed_sid,
+            machine_id,
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )
+        .await;
+        let _ = ns_a
+            .sync_all(None)
+            .await
+            .expect("push initial machine meta");
+
+        // Peer B completes initial catalog sync while `{ws}:wf:workspace` is empty/404,
+        // latching `remote_pulled = true`.
+        let _ = rt_b
+            .execute(ClientCommand::Workspace {
+                action: "set_active".to_string(),
+                workspace_id: Some(ws.clone()),
+                payload: json!({}),
+            })
+            .await
+            .expect("attach peer B");
+        let _ = rt_b
+            .runtime_call(Some(&ws), "requestCatalog", json!({ "workspaceId": ws.0 }))
+            .await
+            .expect("peer B initial requestCatalog");
+        let ns_b = cli_b.namespace(&ws.0, NamespaceConfig::default());
+
+        // Peer A seeds `mcpServer/mcp-remote-g3` into `{ws}:wf:workspace` and pushes it.
+        let wf_id = format!("{}:wf:workspace", ws.0);
+        ns_a.flock(wf_id.clone())
+            .batch(
+                vec![FlockOp::Put {
+                    key: flock_key(&["mcpServer", server_id]),
+                    value: wire_val(&json!({
+                        "id": server_id,
+                        "name": "G3 Remote Docs",
+                        "transport": "http",
+                        "enabledByDefault": false,
+                        "connection": {
+                            "transport": "http",
+                            "url": "https://docs.invalid/mcp",
+                        },
+                    })),
+                }],
+                None,
+            )
+            .await
+            .expect("peer A seed mcpServer");
+        let _ = ns_a
+            .sync_rooms(vec![RoomKey::flock(wf_id.clone())], Some("default"), false)
+            .await
+            .expect("peer A push wf:workspace");
+
+        // Peer B configures the local project default, creates a session, and sends a turn
+        // omitting `mcpServerIds` BEFORE any other call pulls `{ws}:wf:workspace`.
+        let _ = rt_b
+            .runtime_call(
+                Some(&ws),
+                "projectSettings",
+                json!({
+                    "action": "setDefaultMcp",
+                    "workspaceId": ws.0,
+                    "userId": "user-1",
+                    "projectKind": "local",
+                    "machineId": machine_id,
+                    "localProjectId": local_project_id,
+                    "serverIds": [server_id],
+                }),
+            )
+            .await
+            .expect("setDefaultMcp");
+        let _ = rt_b
+            .runtime_call(
+                Some(&ws),
+                "createSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_mcp.0,
+                    "machineId": machine_id,
+                    "agentConfigId": "cfg-codex",
+                    "title": "BUG-004 MCP defaults",
+                    "projectId": format!("{machine_id}:local:{local_project_id}"),
+                    "preferRoost": false,
+                    "billingEntitlement": null,
+                }),
+            )
+            .await
+            .expect("create sid_mcp");
+        let send_res: SendTurnResult = serde_json::from_value(
+            rt_b.runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_mcp.0,
+                    "machineId": machine_id,
+                    "id": "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c44",
+                    "text": "hi",
+                }),
+            )
+            .await
+            .expect("sendTurn without mcpServerIds"),
+        )
+        .expect("decode send_res");
+        assert!(
+            matches!(send_res, SendTurnResult::Accepted { .. }),
+            "expected Accepted, got {send_res:?}"
+        );
+        let doc_snap = session_doc(&ns_b, &sid_mcp)
+            .read(Vec::new(), ReadMode::LocalOnly)
+            .await
+            .expect("read sid_mcp doc");
+        let doc_val: Value =
+            serde_json::to_value(WireValue(doc_snap.value)).expect("decode sid_mcp doc");
+        assert_eq!(
+            doc_val["mq"][0]["acpSessionConfig"]["mcpServerIds"],
+            json!([server_id]),
+            "sendTurn omitting mcpServerIds must persist project default MCP servers: {doc_val}"
+        );
+
+        // A second server pushed afterward is also picked up by `mcpCatalog`.
+        let second_server_id = "mcp-remote-g3-2";
+        ns_a.flock(wf_id.clone())
+            .batch(
+                vec![FlockOp::Put {
+                    key: flock_key(&["mcpServer", second_server_id]),
+                    value: wire_val(&json!({
+                        "id": second_server_id,
+                        "name": "G3 Remote Docs 2",
+                        "transport": "http",
+                        "enabledByDefault": false,
+                        "connection": {
+                            "transport": "http",
+                            "url": "https://docs2.invalid/mcp",
+                        },
+                    })),
+                }],
+                None,
+            )
+            .await
+            .expect("peer A seed second mcpServer");
+        let _ = ns_a
+            .sync_rooms(vec![RoomKey::flock(wf_id)], Some("default"), false)
+            .await
+            .expect("peer A push second mcpServer");
+        let mcp_cat = rt_b
+            .runtime_call(Some(&ws), "mcpCatalog", json!({}))
+            .await
+            .expect("mcpCatalog");
+        assert!(
+            mcp_cat["servers"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|item| item["id"] == json!(second_server_id))),
+            "mcpCatalog must pull remote mcpServer after remote_pulled is set: {mcp_cat}"
+        );
+
+        // Under `%3Awf%3A` HTTP 503, a new session's sendTurn omitting `mcpServerIds` must fail
+        // closed with retryable `session_not_ready` instead of silently dropping defaults.
+        let _ = rt_b
+            .runtime_call(
+                Some(&ws),
+                "createSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_fail.0,
+                    "machineId": machine_id,
+                    "agentConfigId": "cfg-codex",
+                    "title": "BUG-004 fail closed",
+                    "projectId": format!("{machine_id}:local:{local_project_id}"),
+                    "preferRoost": false,
+                    "billingEntitlement": null,
+                }),
+            )
+            .await
+            .expect("create sid_fail");
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Awf%3A", Some(SimFault::Retryable))
+            .await;
+        let fail_res: SendTurnResult = serde_json::from_value(
+            rt_b.runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_fail.0,
+                    "machineId": machine_id,
+                    "id": "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c45",
+                    "text": "should fail closed",
+                }),
+            )
+            .await
+            .expect("sendTurn under wf 503 returns structured NotSent"),
+        )
+        .expect("decode fail_res");
+        assert_eq!(
+            fail_res,
+            SendTurnResult::NotSent {
+                reason: "session_not_ready".to_string(),
+                id: Some("0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c45".to_string()),
+            },
+            "sendTurn omitting mcpServerIds must fail closed under wf:workspace 503"
+        );
+
+        drop(rt_a.stop().await);
+        drop(rt_b.stop().await);
+        drop(eng_a);
+        drop(eng_b);
+        drop(std::fs::remove_dir_all(&dir_a));
+        drop(std::fs::remove_dir_all(&dir_b));
+    });
+}

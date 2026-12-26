@@ -8,6 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use flate2::read::GzDecoder;
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::sync::Arc;
 
 use lody_core::SessionSharePublishRequest;
 use lody_mobile_projection::{
@@ -15,8 +16,8 @@ use lody_mobile_projection::{
     ConversationShareMessage, ConversationShareMessageRole, ConversationShareMessagesParams,
     ConversationShareMessagesResult, DiffBase, DiffResult, DiffSide, DiffSideKind,
     DirectoryListing, DirectoryListingEntry, DirectoryListingEntryType, FileChunk, FileContent,
-    FileContentKind, FileDiffParams, ListDirParams, MentionCatalog, MentionCatalogCategory,
-    MentionCatalogItem, MentionCatalogItemKind, MentionCatalogParams,
+    FileContentKind, FileDiffParams, FlockRow, ListDirParams, MentionCatalog,
+    MentionCatalogCategory, MentionCatalogItem, MentionCatalogItemKind, MentionCatalogParams,
     ParentConversationCandidatesParams, ParentConversationCandidatesResult, PromptShortcut,
     PromptShortcutIndexEntry, PromptShortcutsParams, PromptShortcutsResult, ReadFileChunkParams,
     ReadFileParams, SessionAutomationParams, SessionSharingAction, SessionSharingCandidateItem,
@@ -26,8 +27,10 @@ use lody_mobile_projection::{
     compute_parent_conversation_candidates, merge_workspace_catalog, present_message_text,
     resolve_session_workspace_path, validate_relative_file_path,
 };
-use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
-use loro_repo_client::ReadMode;
+use lody_ports::{
+    MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
+};
+use loro_repo_client::{Namespace, ReadMode};
 use serde_json::{Value, json};
 
 use super::roost_access::{
@@ -42,15 +45,15 @@ use super::{
     resolve_s1_ctx, resolve_s2_ctx, validate_non_empty_session_id,
 };
 use super::{decode_params, encode_result};
-use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
+use crate::catalog_sync::{WorkspaceCatalogCoordinator, map_to_flock_rows, scan_flock_room_all};
 use crate::error::map_client_err;
 use crate::rooms::{
     flock_entry_key_strings, flock_key, flock_put, json_from_wire_value, machine_flock_id,
-    session_doc, session_doc_id, wire_value_from_json,
+    session_doc, session_doc_id, wire_value_from_json, workspace_flock_id,
 };
 use crate::runtime::LodyClientRuntime;
 use loro_repo_client::loro_repo_types::{
-    DocNodeKind, DocRootContainerKind, DocSchema, FlockScanQuery,
+    DocNodeKind, DocRootContainerKind, DocSchema, FlockScanQuery, RoomKey,
 };
 
 fn shortcut_index_flock_id(ws: &WorkspaceId) -> String {
@@ -2324,8 +2327,14 @@ pub(super) async fn expand_turn_references(
         Vec::new()
     };
     let snap = if tokens.iter().any(|t| t.2.starts_with('@')) {
-        let (_ws, _ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
-        Some(coord.ensure_snapshot(!runtime.read_only_offline()).await?)
+        let (ws, ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
+        let mut snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
+        if tokens.iter().any(|t| t.2.starts_with("@role:")) {
+            let (ws_rows, ws_synced) = sync_workspace_flock_rows(runtime, &ws, &ns, &coord).await?;
+            snap.workspace_rows = ws_rows;
+            snap.workspace_synced = ws_synced;
+        }
+        Some(snap)
     } else {
         None
     };
@@ -2601,6 +2610,35 @@ fn skill_prompt(item: &SkillMention) -> String {
     format!("use /{} [Skill Path]({destination})", item.token)
 }
 
+/// Pulls `{ws}:wf:workspace` when online (outside `publish_gate`), then rescans local SQLite
+/// into the catalog coordinator so MCP defaults and Roles never rely on a stale snapshot cache.
+pub(super) async fn sync_workspace_flock_rows(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    ns: &Namespace,
+    coord: &Arc<WorkspaceCatalogCoordinator>,
+) -> PortResult<(Vec<FlockRow>, bool)> {
+    if !runtime.read_only_offline() && runtime.namespace_has_remote(ws) {
+        let wf_id = workspace_flock_id(ws);
+        let encrypted = matches!(
+            runtime.e2ee_engine().workspace_security_mode(ws),
+            WorkspaceSecurityMode::Encrypted { .. }
+        );
+        super::roost_ops::pull_room_strict_bounded(
+            runtime,
+            ns,
+            ws,
+            &SessionId("workspace-flock".to_string()),
+            RoomKey::flock(wf_id),
+            encrypted,
+            super::roost_ops::ROOST_RECOVERY_PULL_TIMEOUT_MS,
+            "workspace_flock_sync_timeout",
+        )
+        .await?;
+    }
+    coord.refresh_workspace_rows_local().await
+}
+
 /// `sessionMcpSelection` in `runtime/mcp.ts`: an explicit list wins; otherwise the
 /// session's previous selection, the project's default, then servers enabled by
 /// default. A session that already ran a user turn without a selection keeps none (`REQ-CONS-01`).
@@ -2646,10 +2684,9 @@ pub(super) async fn session_mcp_selection(
             }
         }
     };
-    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
-    let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
-    let catalog =
-        lody_mobile_projection::build_mcp_catalog(&snap.workspace_rows, snap.workspace_synced);
+    let (ws, ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
+    let (ws_rows, ws_synced) = sync_workspace_flock_rows(runtime, &ws, &ns, &coord).await?;
+    let catalog = lody_mobile_projection::build_mcp_catalog(&ws_rows, ws_synced);
     let project = session_meta.get("project").cloned().unwrap_or(Value::Null);
     let project_key = match project["kind"].as_str() {
         Some("github") => Some(format!(

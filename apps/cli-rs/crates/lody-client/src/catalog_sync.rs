@@ -1329,6 +1329,40 @@ impl WorkspaceCatalogCoordinator {
         Ok(())
     }
 
+    pub(crate) async fn refresh_workspace_rows_local(&self) -> PortResult<(Vec<FlockRow>, bool)> {
+        let _gate = self.publish_gate.lock().await;
+        let wf_id = workspace_flock_id(&self.workspace_id);
+        let ws_room = RoomKey::flock(&wf_id);
+        let ns = self.namespace();
+        if let Err(err) = ns
+            .flock(wf_id)
+            .scan(
+                FlockScanQuery {
+                    limit: Some(1),
+                    ..FlockScanQuery::default()
+                },
+                ReadMode::LocalOnly,
+            )
+            .await
+        {
+            let mapped = map_client_err(err);
+            if mapped.kind != PortErrorKind::NotFound {
+                return Err(mapped);
+            }
+            let data = self.data.lock();
+            return Ok((
+                map_to_flock_rows(&data.workspace_rows),
+                data.workspace_synced,
+            ));
+        }
+        let ws_scan = scan_flock_room_all(&self.repo_client, &self.workspace_id, ws_room).await?;
+        let rows = map_to_flock_rows(&ws_scan.rows);
+        let mut data = self.data.lock();
+        data.workspace_rows = ws_scan.rows;
+        data.workspace_synced = true;
+        Ok((rows, true))
+    }
+
     pub(crate) fn snapshot(&self) -> CatalogSyncSnapshot {
         self.data.lock().snapshot()
     }
