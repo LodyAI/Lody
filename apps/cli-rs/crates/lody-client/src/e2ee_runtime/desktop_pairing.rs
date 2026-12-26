@@ -7,7 +7,10 @@ use super::LoroE2eeRuntimeEngine;
 use super::custody::UnsealedWorkspaceCustody;
 use super::desktop_lifecycle::AccountResolution;
 use super::pins::VerifiedPinProof;
-use super::recovery::{fetch_and_verify_ledger_from_cloud, try_install_custody_from_mailbox};
+use super::recovery::{
+    fetch_and_verify_ledger_from_cloud, fetch_and_verify_ledger_with_position,
+    try_install_custody_from_mailbox,
+};
 use crate::e2ee::{ClientE2eeEngine, E2eeCloudRpcPort};
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use crate::util::{decode_hex_32, optional_str, random_bytes, require_str};
@@ -698,8 +701,8 @@ impl LoroE2eeRuntimeEngine {
         target: &PendingWs,
         admit_hash: &[u8; 32],
     ) -> bool {
-        let Ok((recs, view)) =
-            fetch_and_verify_ledger_from_cloud(self, cloud, &target.hint.id, target.gid).await
+        let Ok((recs, view, position)) =
+            fetch_and_verify_ledger_with_position(self, cloud, &target.hint.id, target.gid).await
         else {
             return false;
         };
@@ -741,11 +744,7 @@ impl LoroE2eeRuntimeEngine {
             .enumerate()
             .map(|(i, b)| (i as u64, hex::encode(b)))
             .collect();
-        drop(self.persist_workspace_records(
-            &ws,
-            map,
-            Some(format!("p1:{}:{}:pair", ws.0, recs.len())),
-        ));
+        drop(self.persist_workspace_records(&ws, map, position));
         self.refresh_bound_account_id();
         true
     }

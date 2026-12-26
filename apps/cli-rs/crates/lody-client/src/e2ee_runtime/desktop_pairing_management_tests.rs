@@ -553,7 +553,7 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                     "recordsHex": records_hex,
                     "checkpoint": { "headHash": last_hash, "length": page.head_seq },
                     "nextCursor": Value::Null,
-                    "position": format!("p1:{}:{}:head", workspace_id, page.head_seq),
+                    "position": format!("p1:{}:{}:offset-{}:0", workspace_id, page.head_seq, page.head_seq),
                 }))
             }
             E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
@@ -819,8 +819,15 @@ async fn desktop_account_pairing_requester_direction_request_install_and_open() 
 
     let (device_a, _ba, dir_a, task_a) =
         build_device_engine("req-a", account_id, Arc::clone(&cloud), Arc::clone(&clock));
-    let (device_b, backend_b, dir_b, task_b) =
-        build_device_engine("req-b", account_id, Arc::clone(&cloud), Arc::clone(&clock));
+    let dir_b = make_temp_dir("req-b");
+    let kek = Arc::new(TestKekPort::default());
+    let (device_b, backend_b, task_b) = build_device_engine_at(
+        &dir_b,
+        kek.clone(),
+        account_id,
+        cloud.clone(),
+        clock.clone(),
+    );
 
     let genesis_hash = create_encrypted_workspace_on_device(
         &device_a,
@@ -904,6 +911,52 @@ async fn desktop_account_pairing_requester_direction_request_install_and_open() 
     assert_eq!(opened["hasCurrentKey"], true);
     assert_eq!(opened["genesisHash"], genesis_hash);
 
+    // The control page reopens with a prior observation and passes status.position
+    // straight back as history.after, even when the ledger hasn't advanced.
+    let history = cloud
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesHistory {
+            workspace_id: ws.0.clone(),
+            from_index: 0,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    let observed = json!({ "genesisHash": genesis_hash, "length": 1, "headHash": genesis_hash });
+    let reopen = json!({ "expectedAccountId": account_id, "observed": observed });
+    let reader = exec_json(&device_b, &ws, "desktop_open", reopen.clone())
+        .await
+        .unwrap();
+    assert_eq!(reader["deviceKind"], "personal");
+    assert_eq!(reader["hasDeviceCredential"], true);
+    let ledger = exec_json(&device_b, &ws, "desktop_ledger_view", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(ledger["recordsHex"], history["recordsHex"]);
+    let status = exec_json(&device_b, &ws, "desktop_status", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(status["position"], history["position"]);
+    let mut suffix = history.clone();
+    suffix["startIndex"] = history["checkpoint"]["length"].clone();
+    suffix["recordsHex"] = json!([]);
+    let synced = exec_json(
+        &device_b,
+        &ws,
+        "desktop_ingest_ledger_records",
+        json!({"page": suffix}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(synced["headHash"], history["checkpoint"]["headHash"]);
+    assert_eq!(synced["hasCurrentKey"], true);
+
+    // Simulate an existing profile whose old pairing wrote a made-up history position.
+    let (records, _) = device_b.load_workspace_records_and_position(&ws);
+    let legacy = format!("p1:{}:{}:pair", ws.0, records.len());
+    device_b
+        .persist_workspace_records(&ws, records, Some(legacy))
+        .unwrap();
+
     // 4. Account switch clears pairing state so a second account never sees Device B's state.
     *backend_b.account_id.lock() = Some("acct-other-user".to_string());
     device_b.clear_runtime_secrets().await;
@@ -917,8 +970,39 @@ async fn desktop_account_pairing_requester_direction_request_install_and_open() 
     .expect("accountPairingRequest after switch");
     assert!(after_switch.is_null());
 
-    task_a.abort();
+    drop(device_b);
     task_b.abort();
+    let (restarted, _, task) = build_device_engine_at(&dir_b, kek, account_id, cloud, clock);
+    let reopened = exec_json(&restarted, &ws, "desktop_open", reopen)
+        .await
+        .unwrap();
+    assert_eq!(reopened["deviceId"], opened["deviceId"]);
+    assert_eq!(reopened["hasCurrentKey"], true);
+    assert!(reopened["position"].is_null());
+    // Forgetting the offset must not discard previously verified originals.
+    let mut conflicting = history.clone();
+    conflicting["recordsHex"][0] = history["recordsHex"][1].clone();
+    let conflict = exec_json(
+        &restarted,
+        &ws,
+        "desktop_ingest_ledger_records",
+        json!({ "page": conflicting }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict.message, "e2ee_local-evidence-conflict");
+    let repaired = exec_json(
+        &restarted,
+        &ws,
+        "desktop_ingest_ledger_records",
+        json!({"page": history}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(repaired["position"], history["position"]);
+    assert_eq!(repaired["headHash"], synced["headHash"]);
+    task.abort();
+    task_a.abort();
     drop(std::fs::remove_dir_all(&dir_a));
     drop(std::fs::remove_dir_all(&dir_b));
 }

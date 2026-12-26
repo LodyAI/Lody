@@ -378,12 +378,17 @@ impl LoroE2eeRuntimeEngine {
                 self.desktop_ledger_records
                     .write()
                     .insert(workspace_id.clone(), parsed.records.clone());
-                if let Some(ref pos) = parsed.position {
+                // Older desktop joins invented a position. Keep every original and let
+                // the control page fetch from genesis to recover the actual offset.
+                let position = parsed.position.filter(|p| {
+                    *p != format!("p1:{}:{}:pair", workspace_id.0, parsed.records.len())
+                });
+                if let Some(ref pos) = position {
                     self.desktop_ledger_positions
                         .write()
                         .insert(workspace_id.clone(), pos.clone());
                 }
-                return (parsed.records, parsed.position);
+                return (parsed.records, position);
             }
         }
         (BTreeMap::new(), cached_pos)
@@ -409,10 +414,11 @@ impl LoroE2eeRuntimeEngine {
         self.desktop_ledger_records
             .write()
             .insert(workspace_id.clone(), records);
+        let mut positions = self.desktop_ledger_positions.write();
         if let Some(pos) = position {
-            self.desktop_ledger_positions
-                .write()
-                .insert(workspace_id.clone(), pos);
+            positions.insert(workspace_id.clone(), pos);
+        } else {
+            positions.remove(workspace_id);
         }
         Ok(())
     }
