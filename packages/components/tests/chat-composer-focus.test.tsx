@@ -13,8 +13,10 @@ vi.mock('../src/components/mentions/mention-agent-role-source', async (importOri
   useAgentRoleMentionItems: () => [],
 }));
 
+import { Toast } from '@lody/ui';
 import { ChatComposer } from '../src/components/chat/chat-composer';
 import { initI18n } from '../src/i18n';
+import { toastManager } from '../src/lib/toast';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -240,5 +242,90 @@ describe('ChatComposer draft attachments', () => {
       retryButton?.click();
     });
     expect(onFileRetry).toHaveBeenCalledWith('file-failed');
+  });
+});
+
+describe('ChatComposer desktop file drop', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+  const invoked: string[] = [];
+
+  beforeEach(async () => {
+    await initI18n('en');
+    invoked.length = 0;
+    Object.assign(window, {
+      __LODY_ELECTRON__: true,
+      __LODY_PLATFORM__: { os: 'darwin' },
+      ipc: {
+        invoke: async (channel: string) => {
+          invoked.push(channel);
+          return { opened: true };
+        },
+      },
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      toastManager.close();
+      root.unmount();
+    });
+    container.remove();
+    for (const key of ['__LODY_ELECTRON__', '__LODY_PLATFORM__', 'ipc'])
+      Reflect.deleteProperty(window, key);
+  });
+
+  it('attaches the readable files and explains the ones macOS refused, with a settings shortcut', async () => {
+    const readable = new File(['png'], 'desktop.png', { type: 'image/png' });
+    const locked = new File(['bytes'], 'wecom.pdf', { type: 'application/pdf' });
+    Object.defineProperty(locked, 'slice', {
+      value: () => ({
+        arrayBuffer: () => Promise.reject(new DOMException('read denied', 'NotReadableError')),
+      }),
+    });
+    let dropped!: (files: File[]) => void;
+    const attached = new Promise<File[]>((resolve) => (dropped = resolve));
+
+    await act(async () => {
+      root.render(
+        createElement(
+          'div',
+          null,
+          createElement(ChatComposer, {
+            promptValue: '',
+            onPromptChange: () => undefined,
+            onImageDrop: dropped,
+          }),
+          createElement(Toast.Provider, { manager: toastManager })
+        )
+      );
+    });
+    await act(async () => {
+      const event = new Event('drop', { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'dataTransfer', {
+        value: {
+          types: ['Files'],
+          files: [readable, locked],
+          items: [readable, locked].map((file) => ({
+            kind: 'file',
+            type: file.type,
+            getAsFile: () => file,
+          })),
+        },
+      });
+      container.querySelector('[data-composer-editor], textarea')!.dispatchEvent(event);
+    });
+
+    expect(await attached).toEqual([readable]);
+    await act(async () => {});
+    expect(document.body.textContent).toContain("Couldn't read wecom.pdf");
+    const openSettings = Array.from(document.body.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Open System Settings'
+    );
+    await act(async () => openSettings!.click());
+    expect(invoked).toEqual(['app.openFilesAndFoldersSettings']);
   });
 });

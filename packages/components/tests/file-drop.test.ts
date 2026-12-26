@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
 import {
+  partitionReadableFiles,
   readDroppedTransfer,
   selectPastedClipboardFiles,
   splitImageAndFileAttachments,
@@ -71,6 +72,44 @@ describe('readDroppedTransfer', () => {
         files: [folder, typelessFile, image],
       })
     ).toEqual({ files: [typelessFile, image], directories: [folder] });
+  });
+});
+
+/** A dropped File whose backing file the OS refuses to open, as Chromium reports it. */
+function lockedFile(name: string, type: string, errorName = 'NotReadableError'): File {
+  const file = new File(['bytes'], name, { type });
+  Object.defineProperty(file, 'slice', {
+    value: () => ({
+      arrayBuffer: () => Promise.reject(new DOMException('read denied', errorName)),
+    }),
+  });
+  return file;
+}
+
+describe('partitionReadableFiles', () => {
+  it('keeps readable files in order and separates the ones the OS refuses to read', async () => {
+    const screenshot = new File(['png'], 'shot.png', { type: 'image/png' });
+    const lockedImage = lockedFile('wecom.png', 'image/png');
+    const notes = new File(['text'], 'notes.txt', { type: 'text/plain' });
+    const lockedPdf = lockedFile('report.pdf', 'application/pdf');
+    const removed = lockedFile('gone.jpg', 'image/jpeg', 'NotFoundError');
+
+    expect(
+      await partitionReadableFiles([screenshot, lockedImage, notes, lockedPdf, removed])
+    ).toEqual({
+      readable: [screenshot, notes],
+      unreadable: [lockedImage, lockedPdf, removed],
+    });
+  });
+
+  it('treats an empty file as readable', async () => {
+    const empty = new File([], 'empty.txt', { type: 'text/plain' });
+    expect(await partitionReadableFiles([empty])).toEqual({ readable: [empty], unreadable: [] });
+  });
+
+  it('does not block a file on a failure that is not about access', async () => {
+    const odd = lockedFile('odd.bin', '', 'AbortError');
+    expect(await partitionReadableFiles([odd])).toEqual({ readable: [odd], unreadable: [] });
   });
 });
 
