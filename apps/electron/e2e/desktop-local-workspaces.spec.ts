@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { channel } from 'node:diagnostics_channel'
-import { appendFile, cp, mkdir, rename, stat, writeFile } from 'node:fs/promises'
+import { appendFile, cp, mkdir, realpath, rename, stat, writeFile } from 'node:fs/promises'
 import type { IncomingMessage } from 'node:http'
 import { join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -161,7 +161,7 @@ test('local workspaces: start without an account, use folders, then move to an e
     await shot('allow')
     await allow.getByRole('button', { name: 'Allow', exact: true }).click()
     const cloud = await ready((id) => id !== '' && !isLocal(id))
-    await expect(d.page.getByTestId('local-workspace-moved')).toContainText(moved, {
+    await expect(d.page.getByTestId('local-workspace-moved')).toContainText(await realpath(moved), {
       timeout: 60000
     })
     await shot('moved')
