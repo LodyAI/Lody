@@ -74,7 +74,6 @@ export {
   deviceIdHex,
   transportKeyHex,
   MAX_ACTIVE_CLOUD_MACHINES,
-  MAX_LIFETIME_CLOUD_MACHINES,
 } from './policy';
 export {
   EMAIL_FIRST_USE_SNAPSHOT_BUDGET_BYTES,

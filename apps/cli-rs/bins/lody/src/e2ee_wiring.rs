@@ -62,7 +62,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -118,20 +118,23 @@ impl lody_runtime::EncryptedPluginRootResolver for ControllerEncryptedPluginRoot
 }
 
 struct RuntimePluginCustodyHook {
-    runtime: DaemonRuntime,
+    runtime: Weak<DaemonRuntime>,
 }
 
 impl E2eePluginCustodyHook for RuntimePluginCustodyHook {
     fn on_workspace_stopped(&self, workspace_id: &str) {
-        self.runtime
-            .stop_encrypted_workspace_plugins(&WorkspaceId(workspace_id.to_string()));
+        if let Some(runtime) = self.runtime.upgrade() {
+            runtime.stop_encrypted_workspace_plugins(&WorkspaceId(workspace_id.to_string()));
+        }
     }
 
     fn on_workspace_erased(&self, workspace_id: &str, plugin_root: &std::path::Path) {
-        drop(self.runtime.erase_encrypted_workspace_plugins(
-            &WorkspaceId(workspace_id.to_string()),
-            plugin_root,
-        ));
+        if let Some(runtime) = self.runtime.upgrade() {
+            drop(runtime.erase_encrypted_workspace_plugins(
+                &WorkspaceId(workspace_id.to_string()),
+                plugin_root,
+            ));
+        }
     }
 }
 
@@ -307,7 +310,7 @@ impl WiredE2eeBundle {
     /// `resume_pending_wipes()` first), and enables remote control.
     pub async fn bind_and_restore(
         &self,
-        runtime: &DaemonRuntime,
+        runtime: &Arc<DaemonRuntime>,
         engine_hub: Arc<LoroEngineHub>,
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
     ) -> PortResult<Vec<String>> {
@@ -317,7 +320,7 @@ impl WiredE2eeBundle {
 
     pub async fn bind_and_restore_selected(
         &self,
-        runtime: &DaemonRuntime,
+        runtime: &Arc<DaemonRuntime>,
         engine_hub: Arc<LoroEngineHub>,
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
         selected: Option<(&str, &str)>,
@@ -325,8 +328,8 @@ impl WiredE2eeBundle {
         let private_keys: Arc<dyn lody_ports::PrivateRoomKeys> = Arc::clone(&self.controller) as _;
         engine_hub.set_private_room_keys(KeyringOwner::Machine, &private_keys);
         self.keyring_bridge.attach_hub(engine_hub);
-        self.keyring_bridge.attach_runtime(runtime.clone());
-        let service = Arc::new(runtime.clone()) as Arc<dyn ApplicationService>;
+        self.keyring_bridge.attach_runtime(runtime);
+        let service = Arc::clone(runtime) as Arc<dyn ApplicationService>;
         let project_control: Arc<dyn E2eeLocalProjectControlPort> =
             Arc::new(EntryLocalProjectControlAdapter {
                 host: lody_entry::ProjectControlHost {
@@ -358,7 +361,7 @@ impl WiredE2eeBundle {
         ));
         self.controller
             .set_plugin_custody_hook(Arc::new(RuntimePluginCustodyHook {
-                runtime: runtime.clone(),
+                runtime: Arc::downgrade(runtime),
             }));
         runtime.set_local_e2ee_control(Arc::clone(&self.local_control));
         runtime.set_realtime_journal(Arc::clone(&self.realtime_journal));
@@ -374,7 +377,7 @@ impl WiredE2eeBundle {
     /// Synchronous counterpart to [`Self::bind_and_restore`] for `StorageOnly` oneshots (e.g. `lody pair --offer`).
     pub fn bind_and_restore_sync(
         &self,
-        runtime: &DaemonRuntime,
+        runtime: &Arc<DaemonRuntime>,
         engine_hub: Arc<LoroEngineHub>,
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
     ) -> PortResult<Vec<String>> {
@@ -511,32 +514,38 @@ fn resolve_profile(
         }
         return Ok(profile);
     }
-    let origin = host_env
-        .server_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    fn trim_opt(opt: &Option<String>) -> Option<&str> {
+        opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+    let server_url = trim_opt(&host_env.server_url);
+    let auth_url = trim_opt(&host_env.auth_url);
+    let auth_site_url = trim_opt(&host_env.auth_site_url);
+    let streams_url = trim_opt(&host_env.loro_streams_base_url);
+
+    let origin = server_url
+        .or(auth_url)
+        .or(auth_site_url)
         .unwrap_or(CANONICAL_LODY_CLOUD_ORIGIN);
-    let control_origin = host_env
-        .auth_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(origin);
-    let auth_origin = host_env
-        .auth_site_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(control_origin);
-    let discovery_json = json!({
+    let control_origin = auth_url.unwrap_or(origin);
+    let auth_origin = auth_site_url.unwrap_or(control_origin);
+    let streams_origin = streams_url.unwrap_or(origin);
+    let streams_is_http = streams_origin.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    });
+    let blob_origin = server_url.filter(|url| {
+        url.trim_end_matches('/') != control_origin.trim_end_matches('/') || !streams_is_http
+    });
+    let mut discovery = json!({
         "schemaVersion": 1,
         "instanceId": "default",
         "controlApiUrl": control_origin,
-        "streamsSyncUrl": origin,
+        "streamsSyncUrl": streams_origin,
         "authIssuerUrl": auth_origin
-    })
-    .to_string();
+    });
+    if let Some(blob_origin) = blob_origin {
+        discovery["blobServiceUrl"] = json!(blob_origin);
+    }
+    let discovery_json = discovery.to_string();
     let profile = ServerProfile::from_discovery_json(origin, &discovery_json, network.clone())?;
     Ok(profile)
 }
@@ -548,7 +557,7 @@ fn resolve_profile(
 /// Bridges the lifecycle controller to the hub keyring and legacy migration keys.
 pub struct HubKeyringBridgeAdapter {
     adapter: OnceLock<(Arc<LoroEngineHub>, HubKeyringAdapter)>,
-    runtime: OnceLock<DaemonRuntime>,
+    runtime: OnceLock<Weak<DaemonRuntime>>,
     _fallback_fence: LocalFsE2eeWipeFence,
 }
 
@@ -567,8 +576,8 @@ impl HubKeyringBridgeAdapter {
         }
     }
 
-    pub fn attach_runtime(&self, runtime: DaemonRuntime) {
-        if self.runtime.set(runtime).is_err() {
+    pub fn attach_runtime(&self, runtime: &Arc<DaemonRuntime>) {
+        if self.runtime.set(Arc::downgrade(runtime)).is_err() {
             lody_telemetry::tracing::debug!("HubKeyringBridgeAdapter runtime already attached");
         }
     }
@@ -630,7 +639,7 @@ impl E2eeKeyringBridgePort for HubKeyringBridgeAdapter {
         adapter.apply_state(&ws, &hub_state)?;
         if !state.receiving_held
             && !state.epoch_keys.is_empty()
-            && let Some(rt) = self.runtime.get()
+            && let Some(rt) = self.runtime.get().and_then(Weak::upgrade)
         {
             rt.notify_e2ee_workspace_unlocked(&ws);
         }
@@ -1288,6 +1297,42 @@ impl Drop for PairingGuard<'_> {
     }
 }
 
+fn build_uploaded_encrypted_attachment_block(
+    manifest: &lody_core::e2ee::encrypted_attachment::EncryptedAttachmentManifest,
+    sha256: &str,
+    size_bytes: u64,
+    uploaded_at: u64,
+) -> Value {
+    let file_id = manifest
+        .parts
+        .first()
+        .cloned()
+        .unwrap_or_else(|| manifest.resource_id.clone());
+    match manifest.kind {
+        lody_core::e2ee::encrypted_attachment::EncryptedAttachmentKind::Image => json!({
+            "type": "image",
+            "imageId": file_id,
+            "fileName": manifest.file_name,
+            "mimeType": manifest.mime_type,
+            "sizeBytes": size_bytes,
+            "transport": "r2",
+            "encryption": manifest,
+        }),
+        lody_core::e2ee::encrypted_attachment::EncryptedAttachmentKind::File => json!({
+            "type": "file",
+            "fileId": file_id,
+            "fileName": manifest.file_name,
+            "mimeType": manifest.mime_type,
+            "sizeBytes": size_bytes,
+            "sha256": sha256,
+            "textPreview": false,
+            "transport": "r2",
+            "uploadedAt": uploaded_at,
+            "encryption": manifest,
+        }),
+    }
+}
+
 impl ControllerLocalControlAdapter {
     pub fn new(
         controller: Arc<E2eeMachineLifecycleController>,
@@ -1447,24 +1492,13 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
                     &mime_owned,
                 )
                 .await?;
-            let file_id = manifest
-                .parts
-                .first()
-                .cloned()
-                .unwrap_or_else(|| manifest.resource_id.clone());
             let uploaded_at = clock.now_epoch_ms().as_u64();
-            Ok(json!({
-                "type": if att_kind == lody_core::e2ee::encrypted_attachment::EncryptedAttachmentKind::Image { "image" } else { "file" },
-                "fileId": file_id,
-                "fileName": manifest.file_name,
-                "mimeType": manifest.mime_type,
-                "sizeBytes": size_bytes,
-                "sha256": sha256,
-                "textPreview": false,
-                "transport": "e2ee",
-                "uploadedAt": uploaded_at,
-                "encryption": manifest,
-            }))
+            Ok(build_uploaded_encrypted_attachment_block(
+                &manifest,
+                &sha256,
+                size_bytes,
+                uploaded_at,
+            ))
         })
     }
 
@@ -2559,6 +2593,86 @@ mod tests {
             profile.discovery.streams_sync_url.as_deref(),
             Some("https://worker.example")
         );
+        assert_eq!(
+            profile.discovery.blob_service_url.as_deref(),
+            Some("https://worker.example")
+        );
+    }
+
+    #[test]
+    fn split_origin_env_respects_streams_base_url_and_server_url() {
+        let data = tempfile::tempdir().unwrap();
+        let data_dir = data.path().to_string_lossy().into_owned();
+
+        // X2 split-origin: LODY_SERVER_URL == LODY_AUTH_URL, distinct streams worker URL.
+        let x2_env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::LODY_DATA_DIR => Some(data_dir.clone()),
+            lody_env::keys::LODY_PLATFORM => Some("cloud".into()),
+            lody_env::keys::LODY_SERVER_URL => Some("https://127.0.0.1:52251".into()),
+            lody_env::keys::LODY_AUTH_URL => Some("https://127.0.0.1:52251".into()),
+            lody_env::keys::LODY_AUTH_SITE_URL => Some("https://127.0.0.1:52252".into()),
+            lody_env::keys::LODY_LORO_STREAMS_BASE_URL => Some("https://127.0.0.1:52253".into()),
+            _ => None,
+        })
+        .unwrap();
+        let x2_profile = resolve_profile(&x2_env, &BackendNetworkPolicy::default()).unwrap();
+        assert_eq!(x2_profile.server_origin, "https://127.0.0.1:52251");
+        assert_eq!(
+            x2_profile.discovery.control_api_url,
+            "https://127.0.0.1:52251"
+        );
+        assert_eq!(
+            x2_profile.discovery.auth_issuer_url,
+            "https://127.0.0.1:52252"
+        );
+        assert_eq!(
+            x2_profile.discovery.streams_sync_url.as_deref(),
+            Some("https://127.0.0.1:52253")
+        );
+        assert_eq!(x2_profile.discovery.blob_service_url, None);
+
+        // 4-origin split with HTTPS streams URL and non-HTTP wss:// streams URL.
+        for streams in ["https://streams.example", "wss://streams.example"] {
+            let split_env = HostEnv::from_lookup(|key| match key {
+                lody_env::keys::LODY_DATA_DIR => Some(data_dir.clone()),
+                lody_env::keys::LODY_PLATFORM => Some("cloud".into()),
+                lody_env::keys::LODY_SERVER_URL => Some("https://worker.example".into()),
+                lody_env::keys::LODY_AUTH_URL => Some("https://convex.example".into()),
+                lody_env::keys::LODY_AUTH_SITE_URL => Some("https://site.example".into()),
+                lody_env::keys::LODY_LORO_STREAMS_BASE_URL => Some(streams.into()),
+                _ => None,
+            })
+            .unwrap();
+            let split_profile =
+                resolve_profile(&split_env, &BackendNetworkPolicy::default()).unwrap();
+            assert_eq!(split_profile.server_origin, "https://worker.example");
+            assert_eq!(
+                split_profile.discovery.streams_sync_url.as_deref(),
+                Some(streams)
+            );
+            assert_eq!(
+                split_profile.discovery.blob_service_url.as_deref(),
+                Some("https://worker.example")
+            );
+        }
+
+        // Omitted LODY_SERVER_URL falls back to LODY_AUTH_URL so selfhost is not misclassified as official cloud.
+        let omitted_server_env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::LODY_DATA_DIR => Some(data_dir.clone()),
+            lody_env::keys::LODY_PLATFORM => Some("cloud".into()),
+            lody_env::keys::LODY_AUTH_URL => Some("https://convex.example".into()),
+            lody_env::keys::LODY_LORO_STREAMS_BASE_URL => Some("https://streams.example".into()),
+            _ => None,
+        })
+        .unwrap();
+        let omitted_profile =
+            resolve_profile(&omitted_server_env, &BackendNetworkPolicy::default()).unwrap();
+        assert!(!omitted_profile.server_id.is_official_cloud());
+        assert_eq!(omitted_profile.server_origin, "https://convex.example");
+        assert_eq!(
+            omitted_profile.discovery.streams_sync_url.as_deref(),
+            Some("https://streams.example")
+        );
     }
 
     #[tokio::test]
@@ -2590,5 +2704,110 @@ mod tests {
         let reaped_current = reap_exited_worker_if_current(&mut workers, "ws_b", 2).await;
         assert!(reaped_current);
         assert!(!workers.contains_key("ws_b"));
+    }
+
+    #[test]
+    fn uploaded_encrypted_attachment_blocks_survive_intent_normalization() {
+        use lody_core::e2ee::encrypted_attachment::{
+            EncryptedAttachmentKind, EncryptedAttachmentManifest,
+        };
+
+        let img_manifest = EncryptedAttachmentManifest {
+            v: 1,
+            key_hex: "11".repeat(32),
+            resource_id: "aa".repeat(16),
+            kind: EncryptedAttachmentKind::Image,
+            size_bytes: 68,
+            file_name: "shot.png".to_string(),
+            mime_type: "image/png".to_string(),
+            parts: vec!["img-part-1".to_string()],
+        };
+        let file_manifest = EncryptedAttachmentManifest {
+            v: 1,
+            key_hex: "22".repeat(32),
+            resource_id: "bb".repeat(16),
+            kind: EncryptedAttachmentKind::File,
+            size_bytes: 128,
+            file_name: "notes.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            parts: vec!["file-part-1".to_string()],
+        };
+        let sha256 = "cc".repeat(32);
+        let uploaded_at = 1_700_000_000_000u64;
+
+        let image_block = build_uploaded_encrypted_attachment_block(
+            &img_manifest,
+            &sha256,
+            img_manifest.size_bytes,
+            uploaded_at,
+        );
+        let file_block = build_uploaded_encrypted_attachment_block(
+            &file_manifest,
+            &sha256,
+            file_manifest.size_bytes,
+            uploaded_at,
+        );
+
+        let expected_img_enc = serde_json::to_value(&img_manifest).expect("img manifest json");
+        let expected_file_enc = serde_json::to_value(&file_manifest).expect("file manifest json");
+
+        let input_config = json!({
+            "prompt": "check attachments",
+            "cliType": "custom",
+            "agentType": "scripted-acp",
+            "inputBlocks": [image_block.clone(), file_block.clone()],
+        });
+        let normalized =
+            lody_core::turn_execution_input_value(&input_config).expect("normalize valid blocks");
+        let blocks = normalized["inputBlocks"]
+            .as_array()
+            .expect("inputBlocks array");
+        assert_eq!(blocks.len(), 2, "normalized={normalized}");
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["imageId"], "img-part-1");
+        assert_eq!(blocks[0]["transport"], "r2");
+        assert_eq!(blocks[0]["encryption"], expected_img_enc);
+        assert_eq!(blocks[1]["type"], "file");
+        assert_eq!(blocks[1]["fileId"], "file-part-1");
+        assert_eq!(blocks[1]["transport"], "r2");
+        assert_eq!(blocks[1]["encryption"], expected_file_enc);
+        let _content =
+            lody_core::turn_execution_content(&input_config, None, None).expect("execution digest");
+
+        let fallback = json!([{ "type": "text", "text": "check attachments" }]);
+        let mut img_legacy_transport = image_block.clone();
+        img_legacy_transport["transport"] = json!("e2ee");
+        let mut file_legacy_transport = file_block.clone();
+        file_legacy_transport["transport"] = json!("e2ee");
+        let mut img_with_file_id = image_block.clone();
+        img_with_file_id["fileId"] = json!("img-part-1");
+        let mut img_with_sha256 = image_block.clone();
+        img_with_sha256["sha256"] = json!(sha256);
+        let mut img_with_text_preview = image_block.clone();
+        img_with_text_preview["textPreview"] = json!(false);
+        let mut img_with_uploaded_at = image_block;
+        img_with_uploaded_at["uploadedAt"] = json!(uploaded_at);
+
+        for (label, bad_block) in [
+            ("image transport=e2ee", img_legacy_transport),
+            ("file transport=e2ee", file_legacy_transport),
+            ("image with fileId", img_with_file_id),
+            ("image with sha256", img_with_sha256),
+            ("image with textPreview", img_with_text_preview),
+            ("image with uploadedAt", img_with_uploaded_at),
+        ] {
+            let bad_input = json!({
+                "prompt": "check attachments",
+                "cliType": "custom",
+                "agentType": "scripted-acp",
+                "inputBlocks": [bad_block],
+            });
+            let bad_normalized = lody_core::turn_execution_input_value(&bad_input)
+                .unwrap_or_else(|e| panic!("{label}: unexpected error: {e}"));
+            assert_eq!(
+                bad_normalized["inputBlocks"], fallback,
+                "{label} must fail parse_session_input_blocks and fall back to text-only"
+            );
+        }
     }
 }

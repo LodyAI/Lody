@@ -105,6 +105,7 @@ import {
   GitBranch,
   GitBranchPlus,
   GitFork,
+  MessageSquarePlus,
   MessageSquareShare,
   Github,
   History,
@@ -1075,6 +1076,7 @@ function getErrorMessage(err: unknown): string {
   return String(err);
 }
 
+import type { QuoteSourceNavigator } from '@/components/ai-gui/quote-source-context';
 import { usePostHog } from '@/lib/posthog-context';
 import {
   capturePostHogEvent,
@@ -1711,6 +1713,7 @@ export function SessionHeaderMenu({
   onFork: requestedFork,
   isForking = false,
   forkWorktreeAvailability = 'hidden',
+  forkNewSessionAvailable = false,
   onForkMenuOpen,
   onRename,
   onSetParentConversation,
@@ -1759,6 +1762,7 @@ export function SessionHeaderMenu({
   onFork?: (destination?: SessionForkDestination) => void | Promise<void>;
   isForking?: boolean;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
+  forkNewSessionAvailable?: boolean;
   onForkMenuOpen?: () => void;
   onRename?: () => void | Promise<void>;
   /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
@@ -2113,7 +2117,9 @@ export function SessionHeaderMenu({
               <Menu.Content minWidth="13rem">
                 {onFork &&
                   !isArchived &&
-                  getSessionForkDestinationOptions(t, forkWorktreeAvailability).map((option) => {
+                  getSessionForkDestinationOptions(t, forkWorktreeAvailability, {
+                    newSessionAvailable: forkNewSessionAvailable,
+                  }).map((option) => {
                     const disabled = option.disabled || isForking;
                     const item = (
                       <Menu.Item
@@ -2125,6 +2131,8 @@ export function SessionHeaderMenu({
                         icon={
                           option.id === 'new-worktree' ? (
                             <WorktreeIcon {...stylex.props(styles.forkWorktreeGlyph)} />
+                          ) : option.id === 'new-session' ? (
+                            <MessageSquarePlus size="100%" />
                           ) : (
                             <Folder size="100%" />
                           )
@@ -2820,6 +2828,7 @@ export interface SessionChatInterfaceProps {
     draft?: string
   ) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
+  forkNewSessionAvailable?: boolean;
   onForkWorktreeMenuOpen?: () => void;
   forkingAssistantMessageId?: string | null;
   /** Opens another session from an in-conversation link (e.g. a fork's origin). */
@@ -2849,6 +2858,7 @@ export type SessionChatToolbar = {
     | 'onRequestRename'
     | 'onForkSession'
     | 'forkWorktreeAvailability'
+    | 'forkNewSessionAvailable'
     | 'onForkWorktreeMenuOpen'
     | 'forkingAssistantMessageId'
     | 'sharing'
@@ -2979,6 +2989,7 @@ export const SessionChatInterface = memo(
       onOpenAllChanges,
       onForkLastAssistant,
       forkWorktreeAvailability = 'hidden',
+      forkNewSessionAvailable = false,
       onForkWorktreeMenuOpen,
       forkingAssistantMessageId,
       onNavigateSession,
@@ -3989,7 +4000,6 @@ export const SessionChatInterface = memo(
     );
 
     const mcpSelection = useSessionMcpSelection(sessionConversationConfig.mcpServerIds, {
-      agent: composerTarget,
       existingSession: true,
       disabled: isArchivedSession,
       scopeKey: session.id,
@@ -5077,6 +5087,11 @@ export const SessionChatInterface = memo(
         suppressStickyAutoScrollRef.current = false;
       };
     }, [activeSearchResult, isSearchOpen]);
+
+    const navigateToQuoteSource = useCallback<QuoteSourceNavigator>(
+      (request) => chatStreamRef.current?.navigateToQuoteSource(request) ?? false,
+      []
+    );
 
     useConversationSearchJump({
       sessionId: session.id,
@@ -8436,6 +8451,9 @@ export const SessionChatInterface = memo(
     const headerForkWorktreeAvailability = toolbarActions
       ? toolbarActions.forkWorktreeAvailability
       : forkWorktreeAvailability;
+    const headerForkNewSessionAvailable = toolbarActions
+      ? Boolean(toolbarActions.forkNewSessionAvailable)
+      : forkNewSessionAvailable;
     const headerForkMenuOpen = toolbarActions
       ? toolbarActions.onForkWorktreeMenuOpen
       : onForkWorktreeMenuOpen;
@@ -8618,7 +8636,8 @@ export const SessionChatInterface = memo(
               isForking: headerIsForking,
               options: getSessionForkDestinationOptions(
                 t,
-                headerForkWorktreeAvailability ?? 'hidden'
+                headerForkWorktreeAvailability ?? 'hidden',
+                { newSessionAvailable: headerForkNewSessionAvailable }
               ).map((opt) => ({
                 id: opt.id,
                 label: opt.label,
@@ -8833,6 +8852,7 @@ export const SessionChatInterface = memo(
       headerDeleteAction,
       headerForkAction,
       headerForkMenuOpen,
+      headerForkNewSessionAvailable,
       headerForkWorktreeAvailability,
       headerIsForking,
       headerOpenSearchAction,
@@ -8944,6 +8964,7 @@ export const SessionChatInterface = memo(
         onFork={headerForkAction}
         isForking={headerIsForking}
         forkWorktreeAvailability={headerForkWorktreeAvailability}
+        forkNewSessionAvailable={headerForkNewSessionAvailable}
         onForkMenuOpen={headerForkMenuOpen}
         onRename={headerRenameAction}
         onSetParentConversation={
@@ -9207,7 +9228,9 @@ export const SessionChatInterface = memo(
                         !shareSelection.active &&
                         !shouldReplaceComposerWithPermission
                       }
-                      onQuote={(text) => inputAreaRef.current?.addMessageQuote(text) ?? false}
+                      onQuote={(text, source) =>
+                        inputAreaRef.current?.addMessageQuote(text, source) ?? false
+                      }
                     />
                     <div
                       ref={setMessageArea}
@@ -9378,6 +9401,7 @@ export const SessionChatInterface = memo(
                                         }
                                         forkDraftUserId={currentUser?.id}
                                         forkWorktreeAvailability={forkWorktreeAvailability}
+                                        forkNewSessionAvailable={forkNewSessionAvailable}
                                         onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
                                         onEditLastUser={
                                           editableLastUserMessageId ? handleEditLastUser : undefined
@@ -9728,6 +9752,8 @@ export const SessionChatInterface = memo(
                             }
                             ref={inputAreaRef}
                             session={session}
+                            quoteRoot={foldMessageArea}
+                            onNavigateToQuote={navigateToQuoteSource}
                             botMentionScope="direct"
                             queueEdit={queuedEditComposer}
                             onQueueEditCancel={handleQueuedEditCancel}

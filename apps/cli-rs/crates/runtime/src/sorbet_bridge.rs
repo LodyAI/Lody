@@ -692,7 +692,6 @@ pub fn build_sorbet_control_command(
             SorbetControlCommand::HostSettingsGet {
                 include_harness_feedback: flag("includeHarnessFeedback"),
                 include_locale: flag("includeLocale"),
-                include_tools: flag("includeTools"),
             },
             false,
         ),
@@ -714,7 +713,6 @@ pub fn build_sorbet_control_command(
                 SorbetControlCommand::HostSettingsUpdate {
                     patch,
                     include_locale: flag("includeLocale"),
-                    include_tools: flag("includeTools"),
                 },
                 true,
             )

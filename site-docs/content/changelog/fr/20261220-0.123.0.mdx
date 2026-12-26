@@ -1,0 +1,34 @@
+---
+title: '20261220-0.123.0'
+version: 0.123.0
+date: 2026-12-20
+description: Ajoute le hub de commandes slash sur desktop avec recherche floue et indicateurs d'utilisation à double anneau, les blocs riches et la barre d'outils d'image façon Notion dans Today, les améliorations d'état GitHub Merge Queue et Auto Delivery, les Agent Roles dans les tâches planifiées, le filtrage multi-machines de la barre latérale ainsi que les suggestions de prompts et intégrations Git natives sur iOS/Android.
+---
+
+Version 0.123.0
+
+### ✨ Nouveautés
+
+- **Hub de commandes slash sur desktop et indicateurs d'utilisation** : Ajout d'un hub global de commandes `/` avec recherche floue façon VS Code, actions rapides de session et indicateurs adaptatifs à double anneau de quota et de contexte dans l'éditeur.
+- **Blocs riches et flux d'images dans Today** : Today prend désormais en charge les liens riches vers des nœuds, les blocs de code avec coloration syntaxique, les tableaux structurés, la progression d'envoi d'images en ligne, une barre d'outils d'image façon Notion, la copie de blocs riches pour éditeurs externes et « Convertir en tâche » avec conservation des blocs et images.
+- **GitHub Merge Queue et Auto Delivery** : Affiche l'état GitHub Merge Queue (`Queued`) sur desktop et mobile natif, ajoute un interrupteur permanent Auto Delivery dans le menu de la barre d'informations qui marque automatiquement les PR brouillons comme prêtes et répare les échecs de vérification Merge Queue, signale les sessions finalisées avec PR ouvertes comme en attente de fusion et comble les écarts de parité GitLab pour Auto Delivery et la pagination des diffs de MR.
+- **Tâches planifiées avec Agent Roles** : Sélectionnez des Agent Roles lors de la création ou de l'édition de tâches planifiées, consultez les planifications de l'espace de travail ciblant la conversation actuelle dans la barre d'informations et voyez directement les titres et liens des discussions cibles dans les avis de proposition de planification.
+- **Filtrage de la barre latérale et contrôles de session** : Ajout d'un filtre de machines à sélection multiple avec pastilles tactiles dans la barre latérale, récupération « Interrompre et envoyer » pour les tours bloqués entre clients, avis `session_settled` dans l'historique de conversation et visibilité en lecture seule des cartes `ask_question` en attente.
+- **Pi intégré et découverte de compétences** : Ajout des modes d'autorisation `Ask` et `Full Access` pour le fournisseur intégré Pi, affichage en lecture seule des déclarations `skills-lock.json` pour les projets GitHub et activation de la découverte des compétences locales de projet dans les répertoires ignorés par Git.
+- **Mises à niveau mobiles (iOS et Android)** :
+  - Ajout des suggestions de prompts et des paramètres d'intégrations Git (GitHub et GitLab) sur iOS et Android natifs.
+  - Ajout de l'affichage des PR en file GitHub Merge Queue, d'un défilement plus fluide pendant la synchronisation et d'améliorations de réactivité de frappe sur iOS.
+- **Visuels et éditeurs de fichiers d'extensions** : Ajout de primitives visuelles explicatives et de visuels de tableaux en ligne, et possibilité pour les extensions intégrées à l'espace de travail d'enregistrer des éditeurs et icônes de fichiers personnalisés.
+
+### 🛠️ Améliorations
+
+- **Réactivité accrue des sessions et de la barre latérale** : Accélération du rendu de finalisation/archivage sur desktop et mobile, élagage de la découverte de PR sans diff et ajout du filtrage de recherche locale dans le sélecteur de projets d'accueil.
+- **Finitions des paramètres et de l'interface** : Affinage de la densité et de l'espacement de la liste Prompts, affichage cohérent du pourcentage utilisé pour les quotas 5h/hebdomadaires, maintien des fenêtres modales desktop hors de l'historique du routeur et ajout d'un lien de téléchargement Nightly sur `/download`.
+- **Fiabilité de la CLI** : Remplacement des dépendances au trousseau du système d'exploitation dans la CLI et le démon par un stockage en fichier privé, amélioration de la gestion du seuil de commits sous Windows et ajout d'un repli plus sûr sur l'environnement du shell de connexion.
+
+### 🐛 Correctifs
+
+- Correction des demandes d'autorisation qui ne s'attachaient pas lors des continuations en arrière-plan et des tours en file d'attente, et fusion des activités adjacentes d'envoi/finalisation en une seule carte par session.
+- Correction de la touche Retour arrière en début de tâche Today qui décochait la case avant la fusion, maintien de l'ouverture des sous-menus de mentions Today lors du passage du pointeur et citation de la narration continue sur les lignes d'activité d'un même tour.
+- Correction de la perte silencieuse des notifications de terminal sur desktop, prévention du débordement de la fenêtre contextuelle du navigateur d'aperçu et du masquage des infobulles de barre d'outils, et masquage des vues de navigateur natives à l'ouverture de fenêtres contextuelles.
+- Correction des variations erratiques des compteurs de récapitulatif Pulse pendant les exécutions actives, conservation des sélecteurs de capacités Pi après actualisation, application des valeurs par défaut enregistrées de l'agent cible lors d'un changement en cours de session et suppression des éléments de réflexion vides qui doublaient l'espacement des lignes d'activité.

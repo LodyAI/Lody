@@ -123,7 +123,7 @@ impl LoroE2eeRuntimeEngine {
             self.finish_workspace_unlock_with_guard(workspace_id, guard)
                 .await?;
         }
-        drop(rt.resume_pending_rotations().await);
+        drop(Box::pin(self.run_resume_pending_rotations(&rt)).await);
         let snap = self
             .ensure_desktop_ledger_writer_prefix(workspace_id, cloud.as_ref(), &rt, &mut custody)
             .await?;
@@ -337,13 +337,14 @@ impl LoroE2eeRuntimeEngine {
         let _guard = ws_lock.lock().await;
         let (_custody, _cloud, rt, snap) = self.prepare_management_write(workspace_id).await?;
         if let Some(target_device_id) = find_device_by_transport_key(&snap, &target_key) {
-            let _ep = Box::pin(
-                rt.rotate_epoch(RotationKind::RevokeDeviceAndPublishEpoch { target_device_id }),
-            )
+            let _ep = Box::pin(self.run_rotate_epoch(
+                &rt,
+                RotationKind::RevokeDeviceAndPublishEpoch { target_device_id },
+            ))
             .await
             .map_err(|e| self.finish_runtime_err(workspace_id, e))?;
         } else if snap.rotation_required {
-            let _ep = Box::pin(rt.rotate_epoch(RotationKind::PublishEpoch))
+            let _ep = Box::pin(self.run_rotate_epoch(&rt, RotationKind::PublishEpoch))
                 .await
                 .map_err(|e| self.finish_runtime_err(workspace_id, e))?;
         }
@@ -360,7 +361,7 @@ impl LoroE2eeRuntimeEngine {
         let _guard = ws_lock.lock().await;
         let (_custody, _cloud, rt, snap) = self.prepare_management_write(workspace_id).await?;
         if snap.rotation_required {
-            let _ep = Box::pin(rt.rotate_epoch(RotationKind::PublishEpoch))
+            let _ep = Box::pin(self.run_rotate_epoch(&rt, RotationKind::PublishEpoch))
                 .await
                 .map_err(|e| self.finish_runtime_err(workspace_id, e))?;
         }

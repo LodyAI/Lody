@@ -75,7 +75,6 @@ export async function runSorbetControlCommand(raw: {
         settings: await sorbet.getHostSettings({
           includeHarnessFeedback: operation.params.includeHarnessFeedback === true,
           includeLocale: operation.params.includeLocale === true,
-          includeTools: operation.params.includeTools === true,
         }),
       };
     case 'sorbet/host-settings-update':
@@ -83,7 +82,6 @@ export async function runSorbetControlCommand(raw: {
         type,
         settings: await sorbet.updateHostSettings(operation.params.patch, undefined, {
           includeLocale: operation.params.includeLocale === true,
-          includeTools: operation.params.includeTools === true,
         }),
       };
     case 'sorbet/plugins-scan':

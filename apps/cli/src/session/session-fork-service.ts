@@ -2,6 +2,7 @@ import { toShared } from '@/platform/process-options';
 import {
   getServerNow,
   isAgentSwitchedEntry,
+  isWorktreeBackedForkSource,
   resolveForkableAcpOrigin,
   resolvePendingAgentSwitchHandover,
   resolveSessionAcpRuntimeConfig,
@@ -649,6 +650,44 @@ export class SessionForkService {
 
     const targetRoomId = getSessionRoomId(targetSessionId);
     const worktreeFork = spec.targetContext?.kind === 'new-worktree';
+    const standaloneFork = spec.targetContext?.kind === 'new-session';
+    let standaloneRootParent: SessionMeta | undefined;
+    if (standaloneFork) {
+      if (spec.targetPlacement) {
+        return sessionForkFailure(
+          spec,
+          'FORK_UNAVAILABLE',
+          'A standalone fork cannot use child-session placement.'
+        );
+      }
+      if (source.parentSessionId) {
+        const parentRecord = await this.deps.workspaceDocument.repo.getDocMeta(
+          getSessionRoomId(source.parentSessionId)
+        );
+        if (!parentRecord || isLoroRepoDocDeleted(parentRecord)) {
+          return sessionForkFailure(
+            spec,
+            'FORK_UNAVAILABLE',
+            'The parent session is unavailable for a standalone fork.'
+          );
+        }
+        standaloneRootParent = parentRecord.meta as SessionMeta | undefined;
+        if (!standaloneRootParent) {
+          return sessionForkFailure(
+            spec,
+            'FORK_UNAVAILABLE',
+            'The parent session is unavailable for a standalone fork.'
+          );
+        }
+      }
+      if (isWorktreeBackedForkSource(source) || isWorktreeBackedForkSource(standaloneRootParent)) {
+        return sessionForkFailure(
+          spec,
+          'FORK_UNAVAILABLE',
+          'Worktree-backed sessions must fork into a new worktree rather than a standalone session.'
+        );
+      }
+    }
     const sourceBackend = await createSessionBackend(sourceDoc, source);
     const [targetExisting, sourceSnapshot, agentConfig, sourceControlState] = await Promise.all([
       this.deps.workspaceDocument.repo.getDocMeta(targetRoomId),
@@ -851,6 +890,8 @@ export class SessionForkService {
       sourceRuntimeConfig,
       agentConfig,
       acpStrategy,
+      standalone: standaloneFork,
+      rootParent: standaloneRootParent,
     });
   }
 
@@ -938,7 +979,7 @@ export class SessionForkService {
       runtimeOverrides: agentConfig.runtimeOverrides,
       magpieGatewayUrl: agentConfig.magpieGatewayUrl,
       env: agentConfig.env,
-      project: worktree ? worktree.project : source.project,
+      project: worktree ? worktree.project : targetMeta.project,
       sessionId: spec.targetSessionId,
       assumeDocExisting: true,
       title: targetMeta.title,
@@ -1227,6 +1268,8 @@ export class SessionForkService {
     sourceRuntimeConfig?: ForkRuntimeConfig;
     agentConfig: NonNullable<Awaited<ReturnType<LoroDocumentManager['getAgentConfigById']>>>;
     acpStrategy: AcpForkStrategy;
+    standalone?: boolean;
+    rootParent?: SessionMeta;
   }): Promise<SessionForkResponse> {
     const {
       spec,
@@ -1237,11 +1280,14 @@ export class SessionForkService {
       sourceRuntimeConfig,
       agentConfig,
       acpStrategy,
+      standalone = false,
+      rootParent,
     } = input;
     const { targetSessionId } = spec;
     const targetRoomId = getSessionRoomId(targetSessionId);
     const now = getServerNow();
-    const parentSessionId = source.parentSessionId ?? source.id;
+    const parentSessionId = standalone ? undefined : (source.parentSessionId ?? source.id);
+    const inheritedProject = standalone ? (rootParent?.project ?? source.project) : source.project;
     const targetMeta: SessionMeta = {
       ...buildForkTargetMetaBase({
         id: targetSessionId,
@@ -1260,16 +1306,18 @@ export class SessionForkService {
         agentConfigId: source.agentConfigId!,
       }),
       ...(source.bot ? { bot: source.bot } : {}),
-      project: source.project,
+      project: inheritedProject,
       repoFullName: source.repoFullName,
       baseBranch: source.baseBranch,
       branchName: source.branchName,
-      isWorktree: source.isWorktree,
-      parentSessionId,
+      ...(standalone ? {} : { isWorktree: source.isWorktree }),
+      ...(parentSessionId ? { parentSessionId } : {}),
       ...(spec.authorizeWorkflow
         ? { agentRoleId: source.agentRoleId, agentRoleRevision: source.agentRoleRevision }
         : {}),
-      ...(spec.targetPlacement ? { childSessionPlacement: spec.targetPlacement } : {}),
+      ...(!standalone && spec.targetPlacement
+        ? { childSessionPlacement: spec.targetPlacement }
+        : {}),
     };
 
     if (spec.authorizeWorkflow) await spec.authorizeWorkflow();

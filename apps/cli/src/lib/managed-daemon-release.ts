@@ -48,6 +48,14 @@ export function getSeaContext(): SeaContext | null {
 export function getCliNodeExecutable(): string {
   return getSeaContext()?.nodePath ?? process.execPath;
 }
+/** Entrypoint script passed to `getCliNodeExecutable()` for internal CLI subprocesses. */
+export function getCliEntrypoint(): string | undefined {
+  const sea = getSeaContext();
+  if (sea) {
+    return path.join(sea.releaseDir, 'index.js');
+  }
+  return process.argv[1];
+}
 /**
  * Packaged/dev Electron runs the embedded CLI through the Electron binary,
  * which needs `ELECTRON_RUN_AS_NODE=1` when invoked from session shells that

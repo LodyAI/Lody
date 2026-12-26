@@ -258,7 +258,7 @@ describe('cloud machines v1 independent vector', () => {
     }
   });
 
-  it('enforces 64 active and 512 lifetime cloud-machine quota boundaries from SnapshotV7', () => {
+  it('enforces 64 active cloud machines and admits a 513th over time from SnapshotV7', () => {
     const q64 = vector.quotaScenarios.active64;
     const view64 = viewFromSnapshot(
       q64.baseSnapshotV7.snapshotHex,
@@ -314,15 +314,12 @@ describe('cloud machines v1 independent vector', () => {
       new Set([q512.history.machineIdUtf8])
     );
 
-    for (const [name, item] of [
-      ['initialAt512LifetimeRejected', q512.initialAt512LifetimeRejected],
-      ['rekeyAt512LifetimeRejected', q512.rekeyAt512LifetimeRejected],
-    ] as const) {
-      const res = extendOne(view512, fromHex(item.recordHex));
-      expect(Result.isFailure(res), name).toBe(true);
-      if (Result.isFailure(res)) {
-        expect(res.failure.code, name).toBe(item.expectedError);
-      }
+    // The vector predates the removal of the 512 lifetime cap, hence its field names.
+    for (const item of [q512.initialAt512LifetimeRejected, q512.rekeyAt512LifetimeRejected]) {
+      const next = ok(extendOne(view512, fromHex(item.recordHex)));
+      const tables = ok(tablesOf(internalViewState(next)! as never));
+      const table = ok(decodeSnapshotV7(ok(encodeSnapshotV7(tables)))).tables.cloudMachines ?? [];
+      expect(table).toHaveLength(513);
     }
   });
 

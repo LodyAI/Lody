@@ -12,8 +12,8 @@ use super::{
 };
 use crate::loro_streams::durable_stream_url;
 use lody_core::e2ee::rpc_secret::{
-    RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS as LIMIT, RpcSecretPublicKeyV2, RpcSecretRecipientV2,
-    agent_config_exchange_context, encrypt_rpc_secret_v2_with_max_chars,
+    RpcSecretPublicKeyV2, RpcSecretRecipientV2, agent_config_exchange_context,
+    encrypt_rpc_secret_v2,
 };
 use lody_ports::{PortError, PortErrorKind};
 use serde_json::{Value, json};
@@ -435,11 +435,8 @@ impl CloudCoordinator {
                 let context = |direction: &str| {
                     agent_config_exchange_context(direction, ws, mid, "", id).ok()
                 };
-                let plain = Zeroizing::new(
-                    recipient
-                        .decrypt_with_max_chars(&envelope, &context("operation")?, LIMIT)
-                        .ok()?,
-                );
+                let plain =
+                    Zeroizing::new(recipient.decrypt(&envelope, &context("operation")?).ok()?);
                 let mut operation: Value = serde_json::from_str(&plain).ok()?;
                 // Ordinary machine RPC has no signed requester field. Keep TS route
                 // authorization, and never forward worker-only operations from the wire.
@@ -483,13 +480,9 @@ impl CloudCoordinator {
                         .notify_room_updated(ws, room.clone());
                     self.flush_room(ws, room).await;
                 }
-                let sealed = encrypt_rpc_secret_v2_with_max_chars(
-                    &reply,
-                    &outcome.to_string(),
-                    &context("outcome")?,
-                    LIMIT,
-                )
-                .ok()?;
+                let sealed =
+                    encrypt_rpc_secret_v2(&reply, &outcome.to_string(), &context("outcome")?)
+                        .ok()?;
                 Some(
                     json!({"type":METHOD,"action":"execute","exchangeId":id,"outcomeEnvelope":sealed}),
                 )

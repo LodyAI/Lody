@@ -7,7 +7,6 @@ import {
   type SnapshotPublicationRow,
   type SnapshotPublicationOriginal,
 } from '../../services/snapshot-publication';
-import { MAX_CONTENT_BYTES } from '../../internal/foundation/content-format';
 import { LocalStoreError } from '../../services/errors';
 import {
   openClientDatabase,
@@ -16,7 +15,6 @@ import {
   BindingSchema,
   sameScope,
   sameBinding,
-  boundedBytes,
   safeInt,
   decode,
   writeRow,
@@ -141,7 +139,7 @@ export const indexedDbSnapshotPublication = (input: IndexedDbSnapshotPublication
             !safeInt(r.expiresAt, r.issuedAt + 1) ||
             (r.phase === 'Pending' && r.body === null) ||
             (r.body !== null &&
-              (!boundedBytes(r.body, MAX_CONTENT_BYTES) ||
+              (!(r.body instanceof Uint8Array && r.body.length > 0) ||
                 snapshotPublicationDigest(r.body) !== r.digest))
           )
             throw failure('SnapshotPublication', 'corrupt');
@@ -239,7 +237,7 @@ export const indexedDbSnapshotPublication = (input: IndexedDbSnapshotPublication
       const capture = (inputRow: SnapshotPublicationOriginal) =>
         Effect.try({
           try: () => {
-            if (!boundedBytes(inputRow.body, MAX_CONTENT_BYTES))
+            if (!(inputRow.body instanceof Uint8Array && inputRow.body.length > 0))
               throw failure('SnapshotPublication', 'corrupt');
             const body = new Uint8Array(inputRow.body),
               r = {

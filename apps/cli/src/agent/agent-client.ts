@@ -1,5 +1,5 @@
 import { readAntigravityPromptUsage } from './antigravity-usage';
-import { getCliNodeExecutable } from '@/lib/managed-daemon-release';
+import { getCliEntrypoint, getCliNodeExecutable } from '@/lib/managed-daemon-release';
 import { daemonLossObserver } from '@/lib/e2ee/client-loss-observer';
 import type { LodyClientExtensionCapabilities, LodyWorktreeProject } from 'acp-extension-core';
 import { randomUUID } from 'crypto';
@@ -904,7 +904,7 @@ export class AgentClient {
       }
     }
 
-    const cliEntrypoint = process.argv[1];
+    const cliEntrypoint = getCliEntrypoint();
     if (!cliEntrypoint) {
       return [];
     }

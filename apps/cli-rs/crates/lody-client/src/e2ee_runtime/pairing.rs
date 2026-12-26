@@ -589,7 +589,7 @@ impl LoroE2eeRuntimeEngine {
         id: &str,
         terminal: E2eeAutoPairState,
     ) -> PortResult<()> {
-        if let Some(rpc) = self.cloud_rpc.as_ref() {
+        if let Some(rpc) = self.cloud_rpc() {
             drop(
                 rpc.call_e2ee_endpoint(E2eeConvexEndpoint::E2eeAutomaticPairingExchangeRespond {
                     workspace_id: workspace_id.map(ToOwned::to_owned),
@@ -607,7 +607,7 @@ impl LoroE2eeRuntimeEngine {
 
     pub(super) async fn s5_e2ee_auto_pair(&self, params: Value) -> PortResult<Value> {
         let p: E2eeAutoPairParams = decode_s5("e2eeAutoPair", params)?;
-        let cloud = self.cloud_rpc.as_ref();
+        let cloud = self.cloud_rpc();
         match p.operation {
             E2eeAutoPairOperation::Announce => {
                 let ws = p.workspace_id.ok_or_else(|| {
@@ -836,7 +836,7 @@ impl LoroE2eeRuntimeEngine {
                     let keys = derive_pairing_keys(secret.as_bytes());
                     let pairing_session_id = hex::encode(keys.lookup_id);
                     let server_id = self
-                        .control_backend
+                        .control_backend()
                         .profile()
                         .server_id
                         .as_str()
@@ -1730,7 +1730,8 @@ impl LoroE2eeRuntimeEngine {
                 let expires_at_ms = now_ms.saturating_add(ttl_ms);
                 // The CLI claims on the site, but fetches the ledger and key delivery
                 // through Convex. A split-origin server refuses RPCs at the site.
-                let profile = self.control_backend.profile();
+                let backend = self.control_backend();
+                let profile = backend.profile();
                 let deployment = profile
                     .control_api_url()?
                     .to_url()?
@@ -2319,9 +2320,10 @@ impl LoroE2eeRuntimeEngine {
             }
             // An earlier approval can have stopped before the replaced machine's rotation.
             if snapshot.rotation_required {
-                let _rotated_epoch = Box::pin(runtime.rotate_epoch(RotationKind::PublishEpoch))
-                    .await
-                    .map_err(|e| map_runtime_err(&e))?;
+                let _rotated_epoch =
+                    Box::pin(self.run_rotate_epoch(runtime, RotationKind::PublishEpoch))
+                        .await
+                        .map_err(|e| map_runtime_err(&e))?;
             }
             let result = cloud
                 .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachinePairingAuthorizeExisting {
@@ -2390,9 +2392,10 @@ impl LoroE2eeRuntimeEngine {
                 return Err(invalid_machine_admission());
             }
             if replaces.is_some() || confirmed.rotation_required {
-                let _rotated_epoch = Box::pin(runtime.rotate_epoch(RotationKind::PublishEpoch))
-                    .await
-                    .map_err(|e| map_runtime_err(&e))?;
+                let _rotated_epoch =
+                    Box::pin(self.run_rotate_epoch(runtime, RotationKind::PublishEpoch))
+                        .await
+                        .map_err(|e| map_runtime_err(&e))?;
             }
         }
         let view = runtime

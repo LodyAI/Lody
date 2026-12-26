@@ -1123,12 +1123,9 @@ async fn get_plaintext_token(
             "plaintext_rpc_token_unavailable",
         ));
     }
+    let backend = runtime.control_backend();
     let raw_sync_url = if grant.sync_url.trim().is_empty() {
-        runtime
-            .control_backend()
-            .profile()
-            .streams_sync_url()
-            .unwrap_or("")
+        backend.profile().streams_sync_url().unwrap_or("")
     } else {
         grant.sync_url.as_str()
     };

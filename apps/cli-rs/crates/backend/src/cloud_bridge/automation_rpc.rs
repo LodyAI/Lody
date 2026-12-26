@@ -3,7 +3,7 @@
 use super::code_collab_envelope::OwnerEnvelopeCipher;
 use super::{CloudCoordinator, WorkspaceCloudLink, WorkspaceId, WorkspaceStreamMode};
 use lody_core::e2ee::rpc_secret::{
-    RpcSecretPublicKeyV2, automation_response_secret_context, encrypt_rpc_secret_v2_with_max_chars,
+    RpcSecretPublicKeyV2, automation_response_secret_context, encrypt_rpc_secret_v2,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -17,7 +17,6 @@ const SESSION_RESPONSE_TYPE: &str = "session/automation-control_response";
 const SESSION_ENCRYPTED_TYPE: &str = "session/automation-control_encrypted";
 const VERIFY_PATH: &str = "/api/session-automation/verify";
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_SEALED_RESPONSE_CHARS: usize = 65_536;
 
 pub type RemoteAutomationControlHook =
     Arc<dyn Fn(&WorkspaceId, &str, &str, &Value) -> Result<Value, String> + Send + Sync>;
@@ -228,13 +227,8 @@ impl CloudCoordinator {
                 .map_err(|e| e.message)?;
         let body = serde_json::to_string(&response)
             .map_err(|_| "AUTOMATION_CONTROL_FAILED".to_string())?;
-        let sealed = encrypt_rpc_secret_v2_with_max_chars(
-            &parsed.response_key,
-            &body,
-            &ctx,
-            MAX_SEALED_RESPONSE_CHARS,
-        )
-        .map_err(|_| "AUTOMATION_CONTROL_FAILED".to_string())?;
+        let sealed = encrypt_rpc_secret_v2(&parsed.response_key, &body, &ctx)
+            .map_err(|_| "AUTOMATION_CONTROL_FAILED".to_string())?;
         let wrapped = json!({
             "type": SESSION_ENCRYPTED_TYPE,
             "payload": sealed,
@@ -597,9 +591,7 @@ mod tests {
                 let env = serde_json::from_value(opened["payload"].clone()).unwrap();
                 let ctx =
                     automation_response_secret_context("ws_1", "m_1", "sess_1", &req_id).unwrap();
-                let decrypted = recipient
-                    .decrypt_with_max_chars(&env, &ctx, MAX_SEALED_RESPONSE_CHARS)
-                    .expect("decrypt inner");
+                let decrypted = recipient.decrypt(&env, &ctx).expect("decrypt inner");
                 serde_json::from_str::<Value>(&decrypted).unwrap()
             }
         };

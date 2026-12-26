@@ -23,8 +23,8 @@ Translation: current
 | **持有证据** | 同账本记录 | `16,384` | `8` | `32` | `4,096` |
 | **状态摘要输入** | 同账本记录 | `8,192` | `8` | `32` | `4,096` |
 | **快照 v7 / 本地保留状态 v7** | 同账本记录 | 无格式上限；受调用方预算约束（快照：下载预算，§7.2；保留状态：本地预算，§8.1）；分块 ≤ `2,097,152` | `8` | `32` | 仅受快照/保留状态总预算约束 |
-| **机器共享外层明文（§18.2）** | 同账本记录 | `269,312`（`256 KiB + 7,168 B`） | `8` | `32` | `262,144` |
-| **机器共享内层策略（§18.2）** | 同账本记录 | `262,144`（`256 KiB`） | `8` | `4,096` | `256` |
+| **机器共享外层明文（§18.2）** | 同账本记录 | 无格式上限；整帧由宿主限制 | `8` | `32` | 只受整帧限制 |
+| **机器共享内层策略（§18.2）** | 同账本记录 | 无格式上限；整帧由宿主限制 | `8` | 无格式上限 | `256` |
 | **恢复保险库 / 客户端托管 AAD** | 完整 DAG-CBOR（增加 UTF-8 `tstr` 与按键规范排序的 `map`） | `262,144`（保险库）/ 由 AAD 字段限定（托管） | `8`（Rust 保险库解码器） | — | — |
 
 ### 1.2 域字符串、整数与标识符
@@ -292,10 +292,11 @@ packet(72) = nonce(24) || XChaCha20-Poly1305(key = K_e, nonce, aad, plaintext = 
   - **写入方行为**：写入方向 v2 账本写入前若处于位置 `1`，须先在位置 `1` 自动补写 `[9, [1, 2]]`，再签署后续操作（如在位置 `2+` 签署成员准入）。
 - **能力 2 规则（0.21 修订）**：
   - 启用 tag 11（`abandonEpoch`）。
-  - 单成员实例上限：最多 **32 台活跃设备**、累计最多 **128 次设备准入**（含创世/加入设备及全部设备类型）。原子机器密钥替换（`tag 4`，`kind = 1`，`replaces != null`）消耗 1 个累计名额、不增加活跃名额，并置 `rotationRequired = true`。超限准入以 `device-quota-exceeded` 失败。
+  - 单成员实例上限：最多 **32 台活跃设备**（含创世/加入设备及全部设备类型）；累计准入次数不设上限。原子机器密钥替换（`tag 4`，`kind = 1`，`replaces != null`）不增加活跃名额，并置 `rotationRequired = true`。超限准入以 `device-quota-exceeded` 失败。
   - **Guest 修订**：在能力 2 下，`guest` 成员可准入个人设备（`0`）与自己的恢复设备 R（`2`），但绝不可准入机器（`1`）。
 - **工作区级活跃设备上限（v1 基础规则）**：任意操作应用后，工作区总活跃设备数必须 `<= 4,096`。原子机器替换不改变活跃数，因此在上限处仍可成功；其他准入在达到 4,096 时以 `device-quota-exceeded` 失败。
-- **工作区级云机器上限（v1 基础规则）**：任意操作应用后，`cloudMachines` 的活跃行数必须 `<= 64`，总行数（含活跃与已退役，即累计准入次数）必须 `<= 512`。原地换钥（tag 14，`replaces != null`）消耗 `0` 个活跃名额和 `1` 个累计名额，因此在 64 台活跃时仍可成功。超限的 tag 14 准入以 `device-quota-exceeded` 失败。这两个上限独立于 4,096 台活跃设备上限，也独立于能力 2 的单成员 `32` / `128` 上限：云机器不属于任何成员实例，不计入上述任何一项。
+- **工作区级云机器上限（v1 基础规则）**：任意操作应用后，`cloudMachines` 的活跃行数必须 `<= 64`；已退役的行数不设上限。原地换钥（tag 14，`replaces != null`）消耗 `0` 个活跃名额，因此在 64 台活跃时仍可成功。超限的 tag 14 准入以 `device-quota-exceeded` 失败。这个上限独立于 4,096 台活跃设备上限，也独立于能力 2 的单成员 `32` 上限：云机器不属于任何成员实例，不计入上述任何一项。
+- **已取消的累计上限**：2026-12-25 之前发布的版本还会拒绝单个成员的第 129 次设备准入和工作区的第 513 次云机器准入，并拒绝含有这类记录的账本或快照。托管后端执行它构建时所用校验器的规则，因此仍带上限的后端会在提交前拒绝这类记录；在受支持的客户端都取消上限之前，后端不得换用没有上限的校验器。
 - **组织密钥收件集合**：纪元密钥暂存与补发的收件人为**所有持钥的活跃设备**；在 v1（基础集及能力 `1`、`2`）下，所有已定义设备种类（`0 = personal`、`1 = machine`、`2 = recovery`）均持钥，语义不变。云机器不是设备：它们永远拿不到组织密钥 `K_e` 或任何 `historyPacket`，也不进入任何暂存收件集合（§15）或补发队列。
 - **云机器登记表的 GA 前切换**：tag 14–16、`cloudMachines`、`cloudMachinesRoot`（§6.3）与 23 元素 `SnapshotV7`（§7.1）直接并入 v1 基础集，版本号不变（`recordVersion = 2`、`stateDigestVersion = 1`、`snapshotVersion = 7`，不新增能力码）。切换前的构建（已发布的 v5 构建，含 `v0.119.0` 与 `nightly.3`；以及截至 `8fe41cf1a`、使用 18 元素 `SnapshotV7` 的开发构建）在相同版本号下会算出不同的摘要与快照，而切换不依赖这些旧版本在本地持久保存停止状态。切换依靠本仓库之外的两个运维步骤：(1) 重建所有切换前的 E2EE 工作区并赋予新的 `genesis`，使旧客户端缓存的只是永不再推进的已退役工作区；(2) 由托管服务设置最低客户端版本门槛，拒绝切换前构建的所有在线请求。本仓库无法证明这两步是否已经执行。
 - **冻结后扩展与失败即停规则**：
@@ -344,9 +345,9 @@ packet(72) = nonce(24) || XChaCha20-Poly1305(key = K_e, nonce, aad, plaintext = 
 - **权限（tag 14、15、16）**：签名者必须是 `owner` 或 `admin` 成员实例的活跃 `personal`（`kind = 0`）设备，否则记录以 `unauthorized` 失败。
 - **Tag 14（`admitCloudMachine`）** `[14, keyBundle, possessionDigest(32), machineId(bstr 1..256), replaces(cloudDeviceId(32) | null)]`：
   - `keyBundle` 按 §3.1 校验，并按 §3.2 由其派生 `cloudDeviceId`。身份与密钥唯一性按 §3.3 在 `devices ∪ cloudMachines` 范围内检查（重复以 `replay` 失败）。`possessionDigest` 绑定 §5.4 的证据。
-  - **首次准入（`replaces == null`）**：`machineId` 不得在活跃的 `kind = 1` 设备中，也不得在活跃云机器中（否则 `invalid-operation`）；准入必须满足 `activeCloudMachines + 1 <= 64` 且 `lifetimeCloudMachines + 1 <= 512`（否则 `device-quota-exceeded`）。插入一条活跃行，`generationId = cloudDeviceId`。
-  - **原地换钥（`replaces == oldCloudDeviceId`）**：`oldCloudDeviceId` 必须是 `cloudMachines` 中已存在的活跃行，且其 `machineId` 等于本记录的 `machineId`（否则 `invalid-operation`）；并且必须满足 `lifetimeCloudMachines + 1 <= 512`（否则 `device-quota-exceeded`）。记录原子地把 `oldCloudDeviceId` 标为非活跃，并以 `generationId = old.generationId` 插入活跃的 `cloudDeviceId`；消耗 `0` 个活跃名额和 `1` 个累计名额。tag 14 不改变 `epoch` 与 `rotationRequired`。
-  - `lifetimeCloudMachines` 是 `cloudMachines` 的总行数（含活跃与已退役）；`activeCloudMachines` 是其中的活跃行数。
+  - **首次准入（`replaces == null`）**：`machineId` 不得在活跃的 `kind = 1` 设备中，也不得在活跃云机器中（否则 `invalid-operation`）；准入必须满足 `activeCloudMachines + 1 <= 64`（否则 `device-quota-exceeded`）。插入一条活跃行，`generationId = cloudDeviceId`。
+  - **原地换钥（`replaces == oldCloudDeviceId`）**：`oldCloudDeviceId` 必须是 `cloudMachines` 中已存在的活跃行，且其 `machineId` 等于本记录的 `machineId`（否则 `invalid-operation`）。记录原子地把 `oldCloudDeviceId` 标为非活跃，并以 `generationId = old.generationId` 插入活跃的 `cloudDeviceId`；消耗 `0` 个活跃名额。tag 14 不改变 `epoch` 与 `rotationRequired`。
+  - `activeCloudMachines` 是 `cloudMachines` 的活跃行数。
 - **Tag 15（`revokeCloudMachine`）** `[15, targetCloudDeviceId(32)]`：`targetCloudDeviceId` 必须是 `cloudMachines` 中已存在的活跃行；目标不存在或已非活跃时以 `invalid-operation` 失败。记录把该行标为非活跃，并置 `rotationRequired = true`（与 tag 5 一致）。
 - **Tag 16（`revokeCloudMachineAndPublishEpoch`）** `[16, targetCloudDeviceId(32), epoch(u32 >= 1), commitment(32), historyPacket(72)]`：当且仅当 tag 15（`[15, targetCloudDeviceId]`）与随后的 tag 7（`[7, epoch, commitment, historyPacket]`）在此位置按序均有效时有效。因此目标不存在或已非活跃时以 `invalid-operation` 失败，其余情况按 tag 7 的规则失败（`epoch == currentEpoch + 1` 且不溢出 `u32`，`commitment` 未曾使用，`historyPacket` 精确 72 字节）。状态迁移：原子地把 `targetCloudDeviceId` 标为非活跃，纪元推进至 `epoch`，记录 `(commitment, historyPacket)`，并将 `rotationRequired` 置为 `false`。新纪元的暂存收件人为持钥的活跃设备，云机器永远不是收件人。
 
@@ -585,7 +586,7 @@ SnapshotV7 = [
    - 按位置对齐的列（`[10]`–`[13]`、`[15]`、`[16]`、`[19]`–`[22]`）**绝不**要求值本身递增，仅核对精确行数（`N_d`、`N_a`、`E + 1`、`E`、`N_c`、`N_ca`，其中 `N_c` 为 `[18]` 的行数，`N_ca` 为其中活跃行数）、对应关系与下文摘要。`N_c == 0` 时 `[18]`–`[22]` 均为空 `bstr`。*（需包含此类测试向量：两台设备的 `deviceId` 升序，但原始公钥字节降序。）*
    - `[9] machineBindingsTable` 必须对 `devicesTable` 中每一行 `kind == 1` 的设备（含已撤销）恰好有一条记录，对其余设备零条记录。
    - `[16] epochHistoryPackets` 第 `e - 1` 个槽位存放纪元 `e` 的 72 字节历史包（无论来自 tag 7、8、11、12 或 16）；当 `[17] abandonmentLinks` 存在 `(e, baseEpoch)` 时，纪元 `e` 的 §6.2 `EpochLeaf` 还原为 112 字节形式 `u32be(e) || commitment || packet || u32be(baseEpoch)`。
-3. **结构不变量**：`N_a <= 4,096`、`N_ca <= 64`、`N_c <= 512`、`N_m >= 1`、唯一 `owner` 且至少有一台活跃个人或恢复设备、活跃 `userId` 唯一、活跃 `machineId` 在活跃 `kind = 1` 设备与 `[18]` 活跃行合并范围内唯一、`epochCommitments` 唯一、`abandonmentLinks` 合法（非空时须已声明能力 2；每条须满足 `baseEpoch < epoch - 1`，且 `baseEpoch` 未被更早的链接放弃），且 `N_j == N_m - 1`。每台设备的 `membershipId` 必须存在于 `[7]`，活跃设备不得属于 `removed` 成员实例，每条已关闭加入的 `deviceId` 必须存在于 `[8]`。*（`N_j == N_m - 1` 的前提：创世记录创建恰好一个无 tag 1 加入记录的成员实例，此后每个新成员实例均由 tag 1 创建并记录恰好一条已关闭加入，且成员实例与已关闭加入记录均永不删除。）*
+3. **结构不变量**：`N_a <= 4,096`、`N_ca <= 64`、`N_m >= 1`、唯一 `owner` 且至少有一台活跃个人或恢复设备、活跃 `userId` 唯一、活跃 `machineId` 在活跃 `kind = 1` 设备与 `[18]` 活跃行合并范围内唯一、`epochCommitments` 唯一、`abandonmentLinks` 合法（非空时须已声明能力 2；每条须满足 `baseEpoch < epoch - 1`，且 `baseEpoch` 未被更早的链接放弃），且 `N_j == N_m - 1`。每台设备的 `membershipId` 必须存在于 `[7]`，活跃设备不得属于 `removed` 成员实例，每条已关闭加入的 `deviceId` 必须存在于 `[8]`。*（`N_j == N_m - 1` 的前提：创世记录创建恰好一个无 tag 1 加入记录的成员实例，此后每个新成员实例均由 tag 1 创建并记录恰好一条已关闭加入，且成员实例与已关闭加入记录均永不删除。）*
 4. 对全部 `N_d` 台设备：按 §2.2 严格校验 `deviceSigningKeys[i]`，并验证 `SHA-256(deviceSigningKeys[i]) == signingP384KeyDigest`。对全部 `N_c` 台云机器同样处理：按 §2.2 严格校验 `cloudMachineSigningKeys[i]`，并验证 `SHA-256(cloudMachineSigningKeys[i])` 等于 `[18]` 第 `i` 行的 `signingP384KeyDigest`。
 5. 对全部 `N_a` 台活跃设备：按 §3.1 校验 `activeControlKeys[a]`、`activeEncryptionKeys[a]` 与 `activeTransportKeys[a]`（含 `controlP384 != signingP384`），验证其余四个分量摘要匹配 `devicesTable`，并验证按 §3.2 重算的 `deviceId` 匹配 `devicesTable`。对全部 `N_ca` 台活跃云机器同样处理：按 §3.1 校验由 `[19]`–`[22]` 组成的完整 `KeyBundle`，验证其余四个分量摘要匹配其 `[18]` 行，并验证按 §3.2 重算的 `cloudDeviceId` 匹配该行。
 6. 验证 `devicesTable` 全部 `N_d` 行与 `cloudMachinesTable` 全部 `N_c` 行合在一起满足全局身份与分量密钥唯一性（§3.3）。
@@ -800,7 +801,7 @@ ClientCustodyAad = encodeDagCbor([
     || tag(16)
     || deviceSignature(96)
   ```
-  固定开销：`39 + 24 + 16 + 96 = 175 B`（原 `143 B`）。最大明文：`MAX_CONTENT_BYTES = 16,777,216 B`（16 MiB）。
+  固定开销：`39 + 24 + 16 + 96 = 175 B`（原 `143 B`）。格式不限制明文大小；传输层和托管服务各自执行自己的限制。
 
 - **快照用途（`2 = doc-snapshot`、`4 = flock-snapshot`）**：
   ```text
@@ -1138,17 +1139,17 @@ PairingApprovalRowV2 = [
   machine-access:<unpadded-base64url(machineIdUtf8)>:<ownerMembershipIdHex>:<generationDeviceIdHex>
   ```
   - 外层设备签名（`96 B` ECDSA-P384）由托管后端在不解密的情况下验签。
-  - 整帧最大长度：`269,487 B`（`256 KiB` 策略 + `7,168 B` 密钥组/签名/CBOR 余量 + `175 B` 内容帧 v1 开销）。
-- **密封明文**（独立外层 CBOR 配置文件见 §1.1：`MAX_BYTES = 269,312`、`MAX_DEPTH = 8`、`MAX_ARRAY_LENGTH = 32`、`MAX_BSTR_BYTES = 262,144`——绝不放宽账本 CBOR 限额）：
+  - 格式不限制整帧大小。托管后端把整帧以十六进制存在一条最多 1 MiB 的记录里，因此一帧最多约 520 KB。2026-12-25 之前发布的版本会拒绝更大的帧，也会拒绝列出超过 4,096 个项目或 4,096 个会话的策略。
+- **密封明文**（独立外层 CBOR 配置文件见 §1.1：`MAX_DEPTH = 8`、`MAX_ARRAY_LENGTH = 32`，无字节上限——绝不放宽账本 CBOR 限额）：
   ```text
   MachineSharingPlaintextV4 = [
-    policyBytes,        // bstr(<= 262,144): 规范 CBOR 编码的 MachineSharingPolicyV4
+    policyBytes,        // bstr: 规范 CBOR 编码的 MachineSharingPolicyV4
     signerKeyBundle,    // KeyBundle（4 元组，§3.1）
     compositeSignature, // bstr(3405): 复合控制签名（§2.3）
   ]
   ```
   - `compositeSignature` 以 `signerKeyBundle[0]` 对 `M = policyBytes` 签名，`ctx = "lody-e2ee/machine-sharing/v4\0"`。
-  - `policyBytes` 使用独立内层机器共享 CBOR 配置文件（§1.1：`MAX_BYTES = 262,144`、`MAX_DEPTH = 8`、`MAX_ARRAY_LENGTH = 4,096`、`MAX_BSTR_BYTES = 256`），沿用 v3 的 15 元素规范 CBOR 元组，将 `policyVersion` 升至 `4`，`signer` 改为 `signerDeviceId(32)`，`generation` 改为 `generationDeviceId(32)`：
+  - `policyBytes` 使用独立内层机器共享 CBOR 配置文件（§1.1：`MAX_DEPTH = 8`、`MAX_BSTR_BYTES = 256`，无字节或数组上限），沿用 v3 的 15 元素规范 CBOR 元组，将 `policyVersion` 升至 `4`，`signer` 改为 `signerDeviceId(32)`，`generation` 改为 `generationDeviceId(32)`：
     ```text
     MachineSharingPolicyV4 = [
       4,                  // [0]  policyVersion = 4
@@ -1219,15 +1220,10 @@ PairingApprovalRowV2 = [
     "type": "rpc-secret-envelope-v2",
     "algorithm": "XWING-HPKE-CHACHA20POLY1305",
     "keyId": "<1..128 位 base64url>",
-    "sealed": "<对 UTF-8 秘密的 XWingSealedBox 之 base64url，上限见下>"
+    "sealed": "<对 UTF-8 秘密的 XWingSealedBox 之 base64url>"
   }
   ```
-- **`sealed` 长度上限**（以 `LodyAI/Lody#3795` 提交 `818b51849` 为准；v2 的 `sealed` 不再受共享 16,384 字符 base64url 校验器上限约束）：
-  - **默认上限（`packages/shared/src/rpc-secret.ts`）**：`1,579..17,984` 字符（`16,384 + 1,600`）。
-  - **自动化加密响应专用上限（`packages/shared/src/automations/control.ts`）**：最高 `67,136` 字符（`65,536 + 1,600`）。
-  - **Sorbet 控制结果（`packages/shared/src/local-machine-rpc.ts`）**：最高 `525,888`（`524,288 + 1,600`）。
-  - **Git 托管控制（`packages/shared/src/git-host.ts`）**：请求最高 `132,672`（`131,072 + 1,600`），结果最高 `4,195,904`（`4,194,304 + 1,600`）。
-  - **Agent 配置控制（`packages/shared/src/agent-config-control.ts`）**：最高 `8,388,608`（8 MiB，不另加开销）。
+- **`sealed` 长度**：至少 `1,579` 个 base64url 字符（空秘密），格式不设上限，完整帧的大小由传输层限制。2026-12-25 之前发布的版本仍会拒绝超过其自带上限的 `sealed`：默认 `17,984`，自动化响应 `67,136`，Sorbet 结果 `525,888`，Git 托管请求 / 结果 `132,672` / `4,195,904`，Agent 配置 `8,388,608`。
 - **HPKE `info`**：`lody-machine-rpc-secret/v2\0`（UTF-8）。
 - **AAD**（同时用于 HPKE 与载荷 AEAD）：UTF-8 `rpc-secret-envelope-v2\0<keyId>\0<context>`，绑定版本标签、`keyId` 与调用点的上下文字符串。
 - **协商与方向规则**（提案 §12）：
@@ -1341,7 +1337,7 @@ PairingApprovalRowV2 = [
 11. **机器 offer/summary/bootstrap 域规范化（§15、§16.1）**：将 `lody-e2ee-machine-{offer,summary,bootstrap}-v1` 统一为 `lody-e2ee/machine-{offer,summary,bootstrap}/v2\0`。
 12. **账号配对 v2 最大请求字节上限（§17.1）**：`MAX_ENCODED_BYTES` 由 `1 MiB` 升至 `2 MiB`，以容纳 64 个工作区 × 单行最多 16 KiB 证据。
 13. **成员邀请 offer v2 检查点字段（§18.1）**：`email` 与 `link` 模式共用固定的 8 元素 `MemberOfferBodyV2`，含 `checkpointPosition` 与 `checkpointHash`（未固定时填 `0` 与 `genesisHash`）。
-14. **机器共享策略帧 v4 上限与版本（§18.2）**：整帧上限 `269,487 B`，`policyVersion = 4`，域 `lody-e2ee/machine-sharing/v4\0`。
+14. **机器共享策略帧 v4（§18.2）**：格式不设大小上限，`policyVersion = 4`，域 `lody-e2ee/machine-sharing/v4\0`。
 
 ---
 

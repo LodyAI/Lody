@@ -8,9 +8,9 @@ use lody_app::{
     SessionGoalOutcome, SessionGoalRequest, SessionTitleGoalPort,
 };
 use lody_core::e2ee::rpc_secret::{
-    RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RpcSecretEnvelopeV2, RpcSecretPublicKeyV2,
-    RpcSecretRecipientV2, agent_config_exchange_context, e2ee_acp_interaction_input_context,
-    e2ee_acp_interaction_response_context, encrypt_rpc_secret_v2_with_max_chars,
+    RpcSecretEnvelopeV2, RpcSecretPublicKeyV2, RpcSecretRecipientV2, agent_config_exchange_context,
+    e2ee_acp_interaction_input_context, e2ee_acp_interaction_response_context,
+    encrypt_rpc_secret_v2,
 };
 use lody_ports::{
     MachineDiskInfo, MachineId, MachineLifecycleCapability, MachineMonitorSampler,
@@ -820,13 +820,8 @@ async fn wired_executor_dispatches_a2_encrypted_methods_with_parity_and_sealed_a
         exchange_id,
     )
     .expect("op ctx");
-    let op_env = encrypt_rpc_secret_v2_with_max_chars(
-        &op_key,
-        &json!({ "action": "list" }).to_string(),
-        &op_ctx,
-        RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-    )
-    .expect("seal operation");
+    let op_env = encrypt_rpc_secret_v2(&op_key, &json!({ "action": "list" }).to_string(), &op_ctx)
+        .expect("seal operation");
     let resp_recipient = RpcSecretRecipientV2::generate().expect("client recipient");
     let executed = executor
         .execute(
@@ -856,11 +851,7 @@ async fn wired_executor_dispatches_a2_encrypted_methods_with_parity_and_sealed_a
     )
     .expect("out ctx");
     let outcome_raw = resp_recipient
-        .decrypt_with_max_chars(
-            &outcome_env,
-            &out_ctx,
-            RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-        )
+        .decrypt(&outcome_env, &out_ctx)
         .expect("decrypt outcome");
     let outcome: serde_json::Value = serde_json::from_str(&outcome_raw).expect("outcome json");
     assert_eq!(outcome["ok"], true);
@@ -1184,7 +1175,7 @@ async fn encrypted_acp_interaction_and_rate_limits_refresh_dispatch() {
         "prompt-1",
     )
     .expect("input ctx");
-    let input_env = encrypt_rpc_secret_v2_with_max_chars(
+    let input_env = encrypt_rpc_secret_v2(
         &input_pk,
         &json!({
             "action": "submit-input",
@@ -1192,7 +1183,6 @@ async fn encrypted_acp_interaction_and_rate_limits_refresh_dispatch() {
         })
         .to_string(),
         &input_ctx,
-        128 * 1024,
     )
     .expect("seal input");
     let (_sub_rid, _submitted) = call_acp(
@@ -1641,13 +1631,7 @@ async fn encrypted_machine_agent_config_sealed_rpc_lists_approves_and_revokes_ex
                 &ex_id,
             )
             .expect("op ctx");
-            let op_env = encrypt_rpc_secret_v2_with_max_chars(
-                &op_key,
-                &op.to_string(),
-                &op_ctx,
-                RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-            )
-            .expect("seal op");
+            let op_env = encrypt_rpc_secret_v2(&op_key, &op.to_string(), &op_ctx).expect("seal op");
             let resp_recipient = RpcSecretRecipientV2::generate().expect("resp recipient");
             let exec = ex
                 .execute(
@@ -1668,11 +1652,7 @@ async fn encrypted_machine_agent_config_sealed_rpc_lists_approves_and_revokes_ex
                 agent_config_exchange_context("outcome", &ws_id.0, &mid.0, &requester_hex, &ex_id)
                     .expect("out ctx");
             let raw = resp_recipient
-                .decrypt_with_max_chars(
-                    &out_env,
-                    &out_ctx,
-                    RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-                )
+                .decrypt(&out_env, &out_ctx)
                 .expect("decrypt outcome");
             Ok::<serde_json::Value, lody_ports::PortError>(
                 serde_json::from_str(&raw).expect("outcome json"),

@@ -759,3 +759,166 @@ async fn a_fork_announces_the_history_and_meta_it_writes() {
         assert!(rooms.contains(&room), "{room:?} not announced: {rooms:?}");
     }
 }
+
+/// A non-worktree session can fork into a standalone top-level session without a
+/// `parentSessionId`: a pure Chat gets its own `<data>/chats/<target>` directory, a
+/// non-worktree local directory (even a Git repo) shares the same local directory without
+/// creating a worktree, and worktree-backed sources (or their child tabs) are rejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_new_session_fork_creates_root_for_chat_and_rejects_worktree_sources() {
+    let fx = Fixture::new();
+    let chat_source = "sess-standalone-chat-src";
+    fx.hub
+        .create_loro_session_meta(
+            &fx.ws,
+            chat_source,
+            &BTreeMap::from([
+                ("id".to_string(), json!(chat_source)),
+                ("machineId".to_string(), json!(MID)),
+                ("userId".to_string(), json!("user-local")),
+                ("agentConfigId".to_string(), json!("cfg-fork")),
+                ("cliType".to_string(), json!("custom")),
+                ("agentType".to_string(), json!("ok")),
+                ("historyBackend".to_string(), json!("loro")),
+                ("title".to_string(), json!("Pure chat")),
+            ]),
+        )
+        .expect("seed pure chat meta");
+    fx.sync_user_message(chat_source, "u1");
+    fx.wait_roost_turn_handled(chat_source, "u1").await;
+
+    let chat_target = "sess-standalone-chat-target";
+    let ok = fx
+        .fork(json!({
+            "sourceSessionId": chat_source,
+            "sourceTurnId": "assistant-u1",
+            "targetSessionId": chat_target,
+            "requestedByUserId": "user-local",
+            "targetContext": { "kind": "new-session" },
+        }))
+        .await;
+    assert!(ok.success, "{ok:?}");
+    let target_meta = fx
+        .hub
+        .read_session_meta_fields_map(&fx.ws, chat_target)
+        .expect("read target meta")
+        .expect("target meta present");
+    assert!(target_meta.get("parentSessionId").is_none());
+    assert!(target_meta.get("isWorktree").is_none());
+    assert!(target_meta.get("childSessionPlacement").is_none());
+
+    // First turn in the standalone chat fork opens native `session/fork` in its OWN
+    // `<data>/chats/<chat_target>` directory, isolated from `<chat_source>`.
+    fx.sync_user_message(chat_target, "u-chat-followup");
+    fx.wait_roost_turn_handled(chat_target, "u-chat-followup")
+        .await;
+    let chat_fork_cwd = fx
+        .acp
+        .forks
+        .lock()
+        .expect("forks")
+        .last()
+        .map(|(_, cwd)| cwd.clone())
+        .expect("chat fork launched");
+    assert!(
+        chat_fork_cwd.ends_with(format!("chats/{chat_target}")),
+        "expected isolated chat dir ending with chats/{chat_target}, got {}",
+        chat_fork_cwd.display()
+    );
+    assert!(!chat_fork_cwd.ends_with(format!("chats/{chat_source}")));
+
+    // Local Git repo WITHOUT worktree enabled shares the local directory across both roots.
+    let local_source = "sess-standalone-local-src";
+    fx.seed_session_meta(
+        local_source,
+        "loro",
+        vec![
+            ("isWorktree", json!(false)),
+            (
+                "project",
+                json!({
+                    "kind": "local",
+                    "localProjectId": fx.project_id,
+                    "name": "project",
+                    "useWorktree": false,
+                }),
+            ),
+        ],
+    );
+    fx.sync_user_message(local_source, "u1");
+    fx.wait_roost_turn_handled(local_source, "u1").await;
+
+    let local_target = "sess-standalone-local-target";
+    let local_ok = fx
+        .fork(json!({
+            "sourceSessionId": local_source,
+            "sourceTurnId": "assistant-u1",
+            "targetSessionId": local_target,
+            "requestedByUserId": "user-local",
+            "targetContext": { "kind": "new-session" },
+        }))
+        .await;
+    assert!(local_ok.success, "{local_ok:?}");
+    let local_meta = fx
+        .hub
+        .read_session_meta_fields_map(&fx.ws, local_target)
+        .expect("read local target meta")
+        .expect("local target meta present");
+    assert!(local_meta.get("parentSessionId").is_none());
+    assert!(local_meta.get("isWorktree").is_none());
+    assert_eq!(
+        local_meta
+            .get("project")
+            .and_then(|p| p.get("localProjectId"))
+            .and_then(Value::as_str),
+        Some(fx.project_id.as_str())
+    );
+    fx.sync_user_message(local_target, "u-local-followup");
+    fx.wait_roost_turn_handled(local_target, "u-local-followup")
+        .await;
+    let local_fork_cwd = fx
+        .acp
+        .forks
+        .lock()
+        .expect("forks")
+        .last()
+        .map(|(_, cwd)| cwd.clone())
+        .expect("local fork launched");
+    assert!(
+        local_fork_cwd.ends_with("project"),
+        "expected shared local project root ending with /project, got {}",
+        local_fork_cwd.display()
+    );
+
+    let worktree_source = "sess-standalone-wt-src";
+    fx.seed_session_meta(
+        worktree_source,
+        "loro",
+        vec![
+            ("isWorktree", json!(true)),
+            (
+                "project",
+                json!({ "kind": "github", "repoFullName": "acme/demo", "branch": "main" }),
+            ),
+            ("repoFullName", json!("acme/demo")),
+        ],
+    );
+    fx.sync_user_message(worktree_source, "u1");
+    fx.wait_roost_turn_handled(worktree_source, "u1").await;
+
+    let rejected = fx
+        .fork(json!({
+            "sourceSessionId": worktree_source,
+            "sourceTurnId": "assistant-u1",
+            "targetSessionId": "sess-standalone-wt-target",
+            "requestedByUserId": "user-local",
+            "targetContext": { "kind": "new-session" },
+        }))
+        .await;
+    assert!(!rejected.success, "{rejected:?}");
+    assert_eq!(
+        rejected.error.as_ref().map(|e| e.code),
+        Some(SessionForkErrorCode::ForkUnavailable)
+    );
+    fx.runtime.shutdown().await;
+}

@@ -53,7 +53,7 @@ use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::{
 use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
     MemberEvidenceFields, decode_member_evidence, sign_member_evidence_with_rnd,
 };
-use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{KeyBundle, Role, UserId};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{DeviceKind, KeyBundle, Role, UserId};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{LedgerView, MembershipId, hash_record_bytes};
 use loro_e2ee::loro_e2ee_core::protocol::pairing::{
     DeviceCredentialBinding, MemberOfferBodyV2, MemberOfferMode, sign_device_credential_binding,
@@ -129,18 +129,13 @@ pub(super) fn encode_s5<T: Serialize>(method: &str, val: T) -> PortResult<Value>
 
 impl LoroE2eeRuntimeEngine {
     pub(super) fn require_cloud_rpc(&self) -> PortResult<Arc<dyn E2eeCloudRpcPort>> {
-        self.cloud_rpc
-            .as_ref()
-            .map(Arc::clone)
+        self.cloud_rpc()
             .ok_or_else(|| PortError::capability_unavailable("e2ee_cloud_rpc"))
     }
 
     pub(super) async fn current_account_id(&self) -> PortResult<String> {
-        let user = self
-            .control_backend
-            .auth_and_access()
-            .current_user_id()
-            .await?;
+        let backend = self.control_backend();
+        let user = backend.auth_and_access().current_user_id().await?;
         let account_id = user
             .map(|u| u.0.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -298,8 +293,9 @@ impl LoroE2eeRuntimeEngine {
         let request_id = hex::encode(random_bytes::<16>()?);
         let temp_ws = WorkspaceId(format!("create-{request_id}"));
         let setup_cloud = Arc::new(SimControlCloud::default());
+        let backend = self.control_backend();
         let setup_cfg = E2eeRuntimeConfig::new(
-            self.control_backend.profile().server_id.as_str(),
+            backend.profile().server_id.as_str(),
             temp_ws.0.clone(),
             Arc::clone(&setup_cloud) as Arc<dyn E2eeBackend>,
             Arc::clone(&self.store),
@@ -327,7 +323,7 @@ impl LoroE2eeRuntimeEngine {
 
         let temp_scope = CustodyScope {
             server_id: self
-                .control_backend
+                .control_backend()
                 .profile()
                 .server_id
                 .as_str()
@@ -970,7 +966,7 @@ pub(super) async fn claim_pending_join_from_anchor(
         .map_err(|_| PortError::new(PortErrorKind::Forbidden, "bad credential length"))?;
 
     let server_id = engine
-        .control_backend
+        .control_backend()
         .profile()
         .server_id
         .as_str()
@@ -1071,7 +1067,8 @@ async fn s5_invite_create(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         .insert(invite_role_key(&p.workspace_id, &token_hex), p.role);
 
     let web_origin = {
-        let profile = engine.control_backend.profile();
+        let backend = engine.control_backend();
+        let profile = backend.profile();
         match profile.typed_site_origin().ok().flatten() {
             Some(site) => site.as_str().trim_end_matches('/').to_string(),
             None => profile
@@ -2431,7 +2428,7 @@ async fn fetch_member_profiles(
     workspace_id: &str,
 ) -> BTreeMap<String, (Option<String>, Option<String>)> {
     let mut out = BTreeMap::new();
-    let Some(cloud) = engine.cloud_rpc.as_ref() else {
+    let Some(cloud) = engine.cloud_rpc() else {
         return out;
     };
     let Ok(list_val) = cloud
@@ -2581,7 +2578,7 @@ async fn s5_manage_list(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
         });
     }
 
-    let delivery_summary = if let Some(cloud) = engine.cloud_rpc.as_ref()
+    let delivery_summary = if let Some(cloud) = engine.cloud_rpc()
         && let Ok(cred_hex) =
             super::custody::resolve_active_device_credential_hex(engine, &ws, None).await
         && let Ok(batch) = cloud
@@ -2651,9 +2648,46 @@ async fn s5_manage_action(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
             )
         }
         E2eeManageActionKind::RotateEpoch => {
-            let (epoch, _state) = engine
-                .rotate_epoch_typed(&ws, loro_e2ee::RotationKind::PublishEpoch)
-                .await?;
+            let rt = engine.resolve_runtime_for_command(&ws, None).await?;
+            let completed = Box::pin(engine.run_resume_pending_rotations(&rt))
+                .await
+                .map_err(|e| engine.finish_runtime_err(&ws, e))?;
+            let snap = rt
+                .sync_ledger()
+                .await
+                .map_err(|e| engine.finish_runtime_err(&ws, e))?;
+            let own_dev = rt.device_id().await.and_then(|did| snap.devices.get(&did));
+            let may_rotate = own_dev.is_some_and(|d| d.kind == DeviceKind::Personal)
+                && own_dev
+                    .and_then(|d| snap.members.get(&d.membership_id))
+                    .is_some_and(|m| matches!(m.role, Role::Owner | Role::Admin));
+            if !may_rotate {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_management_unauthorized",
+                ));
+            }
+            if !snap.rotation_required {
+                let _state = engine.refresh_and_emit_status(&ws).await?;
+                return encode_s5(
+                    "e2eeManageAction",
+                    E2eeManageActionResult {
+                        ok: true,
+                        epoch: Some(i64::from(snap.epoch)),
+                        status: if completed.is_empty() {
+                            "not_required"
+                        } else {
+                            "rotated"
+                        }
+                        .to_string(),
+                    },
+                );
+            }
+            let epoch =
+                Box::pin(engine.run_rotate_epoch(&rt, loro_e2ee::RotationKind::PublishEpoch))
+                    .await
+                    .map_err(|e| engine.finish_runtime_err(&ws, e))?;
+            let _state = engine.refresh_and_emit_status(&ws).await?;
             encode_s5(
                 "e2eeManageAction",
                 E2eeManageActionResult {

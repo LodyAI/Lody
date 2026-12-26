@@ -8,6 +8,7 @@ use super::custody::{
 use super::lifecycle::WorkspaceE2eeSlot;
 use super::lifecycle::map_runtime_err;
 use super::ops::{decode_s5, encode_s5};
+use super::password_wraps::{load_password_wraps, wrap_refs};
 use super::pins::VerifiedPinProof;
 use super::projection::sample_state_event;
 use super::{DEFAULT_KEK_ID, LoroE2eeRuntimeEngine};
@@ -47,10 +48,9 @@ use loro_e2ee::loro_e2ee_core::{
     },
     protocol::pairing::parse_pairing_string,
     protocol::vault::{
-        IndexUpdate, MAX_VAULT_PASSWORD_GENERATIONS, RecoveryVault, VaultCiphertext, VaultError,
-        VerifiedPasskeyPrf, VerifiedPasskeyRegistration, normalize_recovery_password,
-        open_recovery_file, passkey_entry_id, password_wrap_entry_id, verify_passkey_prf,
-        verify_passkey_registration,
+        IndexUpdate, RecoveryVault, VaultCiphertext, VaultError, VerifiedPasskeyPrf,
+        VerifiedPasskeyRegistration, normalize_recovery_password, open_recovery_file,
+        passkey_entry_id, verify_passkey_prf, verify_passkey_registration,
     },
 };
 use loro_e2ee::{
@@ -78,7 +78,7 @@ fn rp_id_from_locator(locator: &str) -> PortResult<String> {
 
 fn custody_scope(engine: &LoroE2eeRuntimeEngine, group_id: GroupId) -> CustodyScope {
     let server_id = engine
-        .control_backend
+        .control_backend()
         .profile()
         .server_id
         .as_str()
@@ -160,7 +160,8 @@ pub(super) fn resolve_locator(
             .filter(|v| !v.is_empty())
             .map(ToOwned::to_owned)
     };
-    let profile = engine.control_backend.profile();
+    let backend = engine.control_backend();
+    let profile = backend.profile();
     let locator = pick(explicit)
         .or_else(|| pick(fallback))
         .unwrap_or_else(|| profile.recovery_service_locator());
@@ -203,18 +204,6 @@ fn decode_vault_ct(val: Value, label: &str) -> PortResult<Option<VaultCiphertext
     dto.to_core()
         .map(Some)
         .map_err(|e| forb(format!("invalid vault ciphertext: {e}")))
-}
-
-pub(super) async fn load_password_slots(
-    cloud: &Arc<dyn E2eeCloudRpcPort>,
-    vault_id: &str,
-) -> PortResult<Vec<Option<VaultCiphertext>>> {
-    let mut owned = Vec::with_capacity(MAX_VAULT_PASSWORD_GENERATIONS as usize);
-    for g in 0..MAX_VAULT_PASSWORD_GENERATIONS {
-        let eid = password_wrap_entry_id(vault_id, g).map_err(map_vault_err)?;
-        owned.push(cloud_read_entry(cloud, vault_id, &eid).await?);
-    }
-    Ok(owned)
 }
 
 async fn assert_passkey_prf(
@@ -288,8 +277,8 @@ async fn open_vault_with_cred_from_cloud(
         let idx = cloud_read_index(cloud, vault_id)
             .await?
             .ok_nf("recovery vault index not found")?;
-        let owned = load_password_slots(cloud, vault_id).await?;
-        let refs: Vec<Option<&VaultCiphertext>> = owned.iter().map(|o| o.as_ref()).collect();
+        let owned = load_password_wraps(cloud, vault_id, Some(idx.revision), 2).await?;
+        let refs = wrap_refs(&owned);
         let has_file = cloud_read_entry(cloud, vault_id, vault_id).await?.is_some();
         let v =
             RecoveryVault::open_with_password(vault_id, locator, pw, &refs, &idx, None, has_file)
@@ -324,7 +313,12 @@ async fn open_vault_with_cred_from_cloud(
 }
 
 fn default_rp_id(engine: &LoroE2eeRuntimeEngine) -> PortResult<String> {
-    rp_id_from_locator(&engine.control_backend.profile().recovery_service_locator())
+    rp_id_from_locator(
+        &engine
+            .control_backend()
+            .profile()
+            .recovery_service_locator(),
+    )
 }
 
 fn ok_res(f: impl FnOnce(&mut E2eeRecoveryResult)) -> PortResult<Value> {
@@ -403,7 +397,7 @@ fn sealed_recovery_entry_json(sealed: &SealedRecoveryEntry) -> Value {
     })
 }
 
-fn map_vault_err(err: VaultError) -> PortError {
+pub(super) fn map_vault_err(err: VaultError) -> PortError {
     forb(format!("recovery vault: {err}"))
 }
 
@@ -1648,14 +1642,10 @@ async fn handle_vault_plan(engine: &LoroE2eeRuntimeEngine) -> PortResult<Value> 
             has_file = cloud_read_entry(&cloud, vid, vid).await?.is_some();
         }
         if !has_password {
-            for g in 0..MAX_VAULT_PASSWORD_GENERATIONS {
-                if let Ok(eid) = password_wrap_entry_id(vid, g)
-                    && cloud_read_entry(&cloud, vid, &eid).await?.is_some()
-                {
-                    has_password = true;
-                    break;
-                }
-            }
+            let revision = cloud_read_index(&cloud, vid).await?.map(|idx| idx.revision);
+            has_password = !load_password_wraps(&cloud, vid, revision, 1)
+                .await?
+                .is_empty();
         }
         if let Some(cached) = refresh_cached_vault(engine, &cloud, vid, None).await? {
             passkey_count = cached.index().passkeys.len() as i64;
@@ -2267,7 +2257,7 @@ async fn revoke_matching_recovery_devices(
     should_revoke: impl Fn(&[u8; 32]) -> bool,
 ) -> PortResult<()> {
     // Finish or clear any staged rotation left by a previous interrupted revoke before reading the ledger.
-    drop(Box::pin(rt.resume_pending_rotations()).await);
+    drop(Box::pin(engine.run_resume_pending_rotations(rt)).await);
     let (_recs, view) = fetch_and_verify_ledger_from_cloud(engine, cloud, &ws.0, gid).await?;
     let snap = view.inspect_state();
     let targets: Vec<[u8; 32]> = snap
@@ -2285,7 +2275,7 @@ async fn revoke_matching_recovery_devices(
     if snap.members.get(&mid).is_some_and(|m| is_mgr(&m.role)) {
         for target_device_id in targets {
             let k = RotationKind::RevokeDeviceAndPublishEpoch { target_device_id };
-            let r = Box::pin(rt.rotate_epoch(k)).await;
+            let r = Box::pin(engine.run_rotate_epoch(rt, k)).await;
             let _rot = r.map_err(|e| engine.handle_runtime_err(ws, e))?;
         }
         return Ok(());

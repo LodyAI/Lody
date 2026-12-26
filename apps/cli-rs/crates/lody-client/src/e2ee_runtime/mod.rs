@@ -21,6 +21,7 @@ mod member_admission;
 mod open_key_round;
 mod ops;
 mod pairing;
+mod password_wraps;
 mod pins;
 mod projection;
 mod recovery;
@@ -163,13 +164,13 @@ pub type BlindE2eeBackendFactory =
 /// consuming `E2eeRuntime::status_snapshot()` as its single source of truth.
 pub struct LoroE2eeRuntimeEngine {
     pub(super) repo_client: Arc<RepoClient>,
-    pub(super) control_backend: Arc<dyn LodyControlBackend>,
+    control_backend: RwLock<Arc<dyn LodyControlBackend>>,
     pub(super) host_bridge: Arc<dyn ClientHostBridge>,
     pub(super) clock: Arc<dyn ClockPort>,
     pub(super) store: Arc<dyn E2eeStore>,
     pub(super) blind_backend: Option<Arc<dyn E2eeBackend>>,
-    pub(super) blind_backend_factory: Option<BlindE2eeBackendFactory>,
-    pub(super) cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
+    blind_backend_factory: RwLock<Option<BlindE2eeBackendFactory>>,
+    cloud_rpc: RwLock<Option<Arc<dyn E2eeCloudRpcPort>>>,
     pub(super) remote_rpc: Option<Arc<dyn RemoteMachineRpcPort>>,
     pub(super) keyring_sync: Arc<dyn loro_e2ee::KeyringSync>,
     pub(super) wiper: Arc<dyn loro_e2ee::NamespaceWiper>,
@@ -218,11 +219,9 @@ pub struct LoroE2eeRuntimeEngine {
 
 impl std::fmt::Debug for LoroE2eeRuntimeEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let backend = self.control_backend();
         f.debug_struct("LoroE2eeRuntimeEngine")
-            .field(
-                "server_id",
-                &self.control_backend.profile().server_id.as_str(),
-            )
+            .field("server_id", &backend.profile().server_id.as_str())
             .field("pinned_workspaces", &self.pins.len())
             .finish()
     }
@@ -244,13 +243,13 @@ impl LoroE2eeRuntimeEngine {
             Arc::new(RepoClientNamespaceWiper::new(Arc::clone(&repo_client)));
         Self {
             repo_client,
-            control_backend,
+            control_backend: RwLock::new(control_backend),
             host_bridge,
             clock,
             store,
             blind_backend: None,
-            blind_backend_factory: None,
-            cloud_rpc: None,
+            blind_backend_factory: RwLock::new(None),
+            cloud_rpc: RwLock::new(None),
             remote_rpc: None,
             keyring_sync,
             wiper,
@@ -335,16 +334,28 @@ impl LoroE2eeRuntimeEngine {
     /// Attaches a workspace-scoped factory constructing a blind [`E2eeBackend`] when no
     /// explicit single-instance `blind_backend` was injected.
     #[must_use]
-    pub fn with_blind_backend_factory(mut self, factory: BlindE2eeBackendFactory) -> Self {
-        self.blind_backend_factory = Some(factory);
+    pub fn with_blind_backend_factory(self, factory: BlindE2eeBackendFactory) -> Self {
+        *self.blind_backend_factory.write() = Some(factory);
         self
     }
 
     /// Attaches a cloud RPC transport for E2EE onboarding, invitation, machine offer, and vault operations.
     #[must_use]
-    pub fn with_cloud_rpc(mut self, cloud_rpc: Arc<dyn E2eeCloudRpcPort>) -> Self {
-        self.cloud_rpc = Some(cloud_rpc);
+    pub fn with_cloud_rpc(self, cloud_rpc: Arc<dyn E2eeCloudRpcPort>) -> Self {
+        *self.cloud_rpc.write() = Some(cloud_rpc);
         self
+    }
+
+    pub(super) fn control_backend(&self) -> Arc<dyn LodyControlBackend> {
+        Arc::clone(&self.control_backend.read())
+    }
+
+    pub(super) fn cloud_rpc(&self) -> Option<Arc<dyn E2eeCloudRpcPort>> {
+        self.cloud_rpc.read().clone()
+    }
+
+    pub(super) fn blind_backend_factory(&self) -> Option<BlindE2eeBackendFactory> {
+        self.blind_backend_factory.read().clone()
     }
 
     /// Attaches an encrypted remote machine RPC transport for `rpc_secret_send` and
@@ -397,12 +408,12 @@ impl LoroE2eeRuntimeEngine {
 
     pub(super) fn control_adapter(&self, workspace_id: &WorkspaceId) -> ControlBackendE2eeAdapter {
         let mut backend_adapter =
-            ControlBackendE2eeAdapter::from_control_backend(Arc::clone(&self.control_backend));
-        let resolved_blind = self.blind_backend.as_ref().map(Arc::clone).or_else(|| {
-            self.blind_backend_factory
-                .as_ref()
-                .and_then(|f| f(workspace_id))
-        });
+            ControlBackendE2eeAdapter::from_control_backend(self.control_backend());
+        let resolved_blind = self
+            .blind_backend
+            .as_ref()
+            .map(Arc::clone)
+            .or_else(|| self.blind_backend_factory().and_then(|f| f(workspace_id)));
         if let Some(blind) = resolved_blind {
             backend_adapter = backend_adapter.with_blind_backend(blind);
         }
@@ -424,8 +435,36 @@ impl LoroE2eeRuntimeEngine {
 
     /// Commits a verified workspace security-mode pin using a sealed [`VerifiedPinProof`] (`R33`).
     pub(super) fn commit_verified_pin(&self, proof: VerifiedPinProof) -> PortResult<()> {
+        let backend = self.control_backend.read();
         self.pins
-            .commit_verified_pin(self.control_backend.profile().server_id.as_str(), proof)
+            .commit_verified_pin(backend.profile().server_id.as_str(), proof)
+    }
+
+    pub(super) fn commit_verified_pin_for_server(
+        &self,
+        expected_server_id: &lody_core::ServerId,
+        proof: VerifiedPinProof,
+    ) -> PortResult<()> {
+        let backend = self.control_backend.read();
+        let current_server_id = &backend.profile().server_id;
+        if current_server_id != expected_server_id {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!(
+                    "server profile changed from '{}' to '{}' before workspace mode pin commit",
+                    expected_server_id.as_str(),
+                    current_server_id.as_str()
+                ),
+            ));
+        }
+        self.pins
+            .commit_verified_pin(current_server_id.as_str(), proof)
+    }
+
+    pub(super) fn remove_pin_for_reset(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        let backend = self.control_backend.read();
+        self.pins
+            .remove_pin_for_reset(backend.profile().server_id.as_str(), workspace_id)
     }
 
     /// Returns `true` when `workspace_id` has an authenticated content remote ready.
@@ -533,6 +572,30 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         }
     }
 
+    fn replace_profile_backends(
+        &self,
+        control_backend: Arc<dyn LodyControlBackend>,
+        cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
+        blind_backend_factory: Option<BlindE2eeBackendFactory>,
+    ) {
+        {
+            let mut backend_guard = self.control_backend.write();
+            let server_changed =
+                backend_guard.profile().server_id != control_backend.profile().server_id;
+            *backend_guard = control_backend;
+            *self.cloud_rpc.write() = cloud_rpc;
+            *self.blind_backend_factory.write() = blind_backend_factory;
+            if server_changed {
+                self.pins.clear_in_memory();
+            }
+        }
+        self.workspaces.write().clear();
+        self.desktop_ledger_records.write().clear();
+        self.desktop_ledger_positions.write().clear();
+        self.last_unlocked_epoch.write().clear();
+        self.private_rings.lock().clear();
+    }
+
     async fn content_grant(
         &self,
         workspace: &WorkspaceId,
@@ -541,8 +604,8 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         let credential = self
             .resolve_active_device_credential_hex(workspace, Some(genesis))
             .await?;
-        let port = self
-            .control_backend
+        let backend = self.control_backend();
+        let port = backend
             .e2ee_control()
             .ok_or_else(|| PortError::capability_unavailable("e2ee_control"))?;
         let grant = port
@@ -562,10 +625,9 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
     }
 
     fn set_pin_store_dir(&self, scoped_data_dir: &Path) -> PortResult<()> {
-        self.pins.load_and_bind(
-            scoped_data_dir,
-            self.control_backend.profile().server_id.as_str(),
-        )
+        let backend = self.control_backend.read();
+        self.pins
+            .load_and_bind(scoped_data_dir, backend.profile().server_id.as_str())
     }
 
     fn mark_legacy_ts_e2ee_workspace(&self, workspace_id: WorkspaceId) -> PortResult<()> {

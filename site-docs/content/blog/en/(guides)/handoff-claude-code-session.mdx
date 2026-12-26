@@ -3,7 +3,7 @@ title: How to Share a Claude Code Session with Your Team (Handoff, Not Just a Li
 date: 2026-09-04
 author: Lody Team
 authorLink: https://lody.ai
-description: A screenshot, export, or Lore-style link is not a handoff. Invite a teammate into the same Lody Claude Code session so they can continue the conversation, diffs, and worktree.
+description: Invite a teammate into the same Lody session so they can continue the conversation, diffs, and worktree — not just read a transcript.
 tag: Guide
 sidebar: false
 aside: false
@@ -13,7 +13,7 @@ You spend an hour in a Claude Code session. The agent already has the repo conte
 
 The usual move is to send a screenshot, export the transcript, or paste a ChatGPT-style share link. Those let someone **read** what happened. They do not let them open the **same** session and keep going.
 
-That is the gap this post is about: how to share a Claude Code session as a handoff, not a souvenir.
+That is the gap this post is about: how to share a Claude Code session so a teammate can keep working in it.
 
 ## Why a share link is not a handoff
 
@@ -21,7 +21,7 @@ Most “share my Claude Code session” workflows publish a record:
 
 - A **screenshot** shows a slice of the chat. The next person cannot search it, continue it, or see the files the agent actually changed.
 - A **Markdown / transcript export** is static text. They can paste it into a new chat and hope the model reconstructs the context. They are starting over.
-- A **ChatGPT-style share link** is a read-only snapshot. Fine for “look at this.” Useless for “you drive the next turn.”
+- A **ChatGPT-style share link** is a read-only snapshot. The next person can read but not continue.
 - A **[Lore](https://lore.link/share)-style link** renders the thread — prompts, tool calls, files touched — and can seed a **new** agent run. The original session stays where it ran. The teammate does not join it.
 
 None of those put a teammate in the live conversation, on the same diffs, in the same worktree. If they have to re-explain the task, the handoff already failed.
@@ -50,8 +50,6 @@ Lody can still [copy a conversation as Markdown](/docs/session) when you only ne
 | ChatGPT-style share link | A read-only conversation snapshot | No |
 | [Lore](https://lore.link/share) | A rendered thread you can view or fork into a **new** agent session | No — the original session stays where it ran |
 | **Lody** | The existing workspace [session](/docs/session) | **Yes** — open it and continue |
-
-Lore is honest about what it is: a viewer, and sometimes a way to start a *new* run from distilled context. Lody is the other job — invite someone into the existing session.
 
 The full comparison, including SpecStory and the permission model, is in [Share a Coding Agent Session](/docs/session-handoff/).
 

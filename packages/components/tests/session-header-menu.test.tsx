@@ -316,6 +316,21 @@ describe('SessionHeaderMenu', () => {
     expect(container?.querySelector('[data-testid="copy-result"]')?.textContent).toBe('copied');
   });
 
+  it('offers Fork to new session in the header submenu alongside new tab and new worktree when eligible', async () => {
+    await act(async () =>
+      root?.render(<ForkMenuHarness forkWorktreeAvailability="available" forkNewSessionAvailable />)
+    );
+    await openForkMenu();
+    expect(menuItem('Fork to new tab').getAttribute('data-disabled')).toBeNull();
+    expect(menuItem('Fork to new worktree').getAttribute('data-disabled')).toBeNull();
+    const newSessionItem = menuItem('Fork to new session');
+    expect(newSessionItem.getAttribute('data-disabled')).toBeNull();
+    await act(async () => newSessionItem.click());
+    expect(container?.querySelector('[data-testid="fork-result"]')?.textContent).toBe(
+      'new-session'
+    );
+  });
+
   it('shows dangling opened-by provenance without a navigation action', async () => {
     const onOpenSession = vi.fn();
     await act(async () => {

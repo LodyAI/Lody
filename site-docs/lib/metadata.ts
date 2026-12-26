@@ -15,6 +15,17 @@ const OG_LOCALE_BY_BCP47: Record<SiteBcp47Locale, string> = {
   ru: 'ru_RU',
 };
 
+const HREFLANG_BY_BCP47: Record<SiteBcp47Locale, string> = {
+  'en-US': 'en',
+  'zh-CN': 'zh-CN',
+  'zh-Hant': 'zh-Hant',
+  ja: 'ja',
+  ko: 'ko',
+  es: 'es',
+  fr: 'fr',
+  ru: 'ru',
+};
+
 /** Append `| Lody` to a document head title unless it is already branded. */
 export function brandTitle(title: string, brand = 'Lody'): string {
   if (!title) return brand;
@@ -99,7 +110,7 @@ export function pageHead(args: {
       ...(canonical ? [{ rel: 'canonical', href: canonical }] : []),
       ...(args.alternates ?? []).map((alternate) => ({
         rel: 'alternate',
-        hrefLang: alternate.lang,
+        hrefLang: HREFLANG_BY_BCP47[alternate.lang],
         href: absolutePageUrl(alternate.path),
       })),
       ...(args.alternates && args.alternates.length > 0

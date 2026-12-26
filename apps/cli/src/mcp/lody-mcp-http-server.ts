@@ -1,5 +1,4 @@
-import path from 'node:path';
-import { getCliNodeExecutable, getSeaContext } from '@/lib/managed-daemon-release';
+import { getCliEntrypoint, getCliNodeExecutable } from '@/lib/managed-daemon-release';
 import { toShared } from '@/platform/process-options';
 import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -70,13 +69,7 @@ export interface McpHttpHostSupervisorOptions {
   readonly now?: () => number;
 }
 
-function resolveDefaultCliEntrypoint(): string | undefined {
-  const sea = getSeaContext();
-  if (sea) {
-    return path.join(sea.releaseDir, 'index.js');
-  }
-  return process.argv[1];
-}
+const resolveDefaultCliEntrypoint = getCliEntrypoint;
 
 export class McpHttpHostSupervisor {
   private readonly logger: Logger;

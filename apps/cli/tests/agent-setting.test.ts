@@ -1420,7 +1420,7 @@ describe('managed Antigravity', () => {
         await resolveACPProcessLaunchAsync({ cliType: 'builtin', agentType: 'antigravity' })
       ).toEqual({
         command: '/managed/agy',
-        args: ['acp', '--process-per-session', '--disable-telemetry'],
+        args: ['acp', '--disable-telemetry'],
         env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
         capabilitySourceVersion: 'builtin-antigravity:1.5.9',
       });
@@ -1440,12 +1440,7 @@ describe('managed Antigravity', () => {
         })
       ).toEqual({
         command: '/managed/agy',
-        args: [
-          'acp',
-          '--process-per-session',
-          '--disable-telemetry',
-          '--dangerously-skip-permissions',
-        ],
+        args: ['acp', '--disable-telemetry', '--dangerously-skip-permissions'],
         env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
         capabilitySourceVersion: 'builtin-antigravity:1.5.9',
       });
@@ -1457,11 +1452,8 @@ describe('managed Antigravity', () => {
             runtimeOverrides: { antigravitySkipPermissions: false },
           })
         ).args
-      ).toEqual(['acp', '--process-per-session', '--disable-telemetry']);
+      ).toEqual(['acp', '--disable-telemetry']);
       expect(REGISTRY_ACP_AGENTS.some((a) => a.id === 'antigravity-acp')).toBe(false);
-      expect(
-        getAcpCapabilitySourceVersion({ cliType: 'registry', agentType: 'antigravity-acp' })
-      ).toBe('antigravity-acp@1.5.0');
     } finally {
       manager.mockRestore();
     }

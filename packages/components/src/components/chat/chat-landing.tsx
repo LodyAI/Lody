@@ -263,7 +263,6 @@ import {
   arePastedTextDraftsEqual,
   createPastedTextFile,
   getPastedTextCharacterCount,
-  getPastedTextDraftsAfterInsertion,
   insertPastedTextDraft,
   isPastedTextTooLarge,
   normalizePastedTextDraft,
@@ -1791,7 +1790,6 @@ function WorkspaceChatLanding({
     (McpSendAttentionRequest & { ids: McpServerId[] }) | null
   >(null);
   const mcpSelection = useSessionMcpSelection(undefined, {
-    agent: selectedConfig,
     disabled: submitting,
     defaultsTarget:
       contextType === 'local' && activeLocalProjectId
@@ -2052,6 +2050,7 @@ function WorkspaceChatLanding({
       const selectionEnd = promptSelection?.end ?? null;
       const result = insertPastedTextDraft({
         currentValue,
+        drafts: pastedTextDrafts,
         pastedText: normalizedText,
         displayText: wrapPastedTextChipLabel(
           t('composer.pastedTextInlineLabel', '[Pasted {{charCount}} chars]', {
@@ -2087,23 +2086,18 @@ function WorkspaceChatLanding({
       setSessionState((prev) => ({
         ...prev,
         prompt: result.nextValue,
-        pastedTextDrafts: getPastedTextDraftsAfterInsertion({
-          drafts: prev.pastedTextDrafts ?? [],
-          draft: result.draft,
-          editStart: result.draft.start,
-          editEnd,
-        }),
+        pastedTextDrafts: result.nextDrafts,
       }));
       setComposerStatus(null);
 
       requestAnimationFrame(() => {
         promptTextareaRef.current?.focus();
-        setComposerSelection(promptTextareaRef.current, result.draft.end, result.draft.end);
+        setComposerSelection(promptTextareaRef.current, result.caret, result.caret);
       });
 
       return true;
     },
-    [numberFormatter, prompt, setSessionState, t]
+    [numberFormatter, pastedTextDrafts, prompt, setSessionState, t]
   );
 
   useEffect(() => {
@@ -4740,6 +4734,14 @@ function WorkspaceChatLanding({
       activeGitLabRepo?.defaultBranch ??
       null)
     : currentBranch;
+  const effectiveBranchValueLabel = useMemo(() => {
+    if (!effectiveBranchValue) return undefined;
+    if (isGitLabBranchMode || contextType !== 'local') return effectiveBranchValue;
+    return getLocalProjectBranchLabel(effectiveBranchValue, {
+      local: t('chat.branchLocal'),
+      remote: t('chat.branchRemote'),
+    });
+  }, [contextType, effectiveBranchValue, isGitLabBranchMode, t]);
   const effectiveBranchOptions = useMemo(() => {
     if (!activeGitLabRepo) return branchOptions;
     const names =
@@ -4789,6 +4791,7 @@ function WorkspaceChatLanding({
       <BranchSelector
         key={branchSelectorKey}
         value={effectiveBranchValue}
+        valueLabel={effectiveBranchValueLabel}
         onChange={handleEffectiveBranchChange}
         options={effectiveBranchOptions}
         placeholder={t('chat.branchPlaceholder')}

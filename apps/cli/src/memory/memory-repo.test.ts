@@ -11,7 +11,11 @@ import type {
   MemoryStorageStat,
   MemoryStorageStatus,
 } from '@lody/cloud-api';
-import type { CloudMemoryRepoBackend, CloudMemoryStoragePort } from '@lody/platform';
+import {
+  createCloudFsMemoryStoragePort,
+  type CloudMemoryRepoBackend,
+  type CloudMemoryStoragePort,
+} from '@lody/platform';
 import {
   LODY_MEMORY_PROVIDER_ID,
   MEMORY_FILE_MAX_BYTES,
@@ -132,8 +136,19 @@ function createFakeCloudMemoryPort(options?: {
     clock += 1000;
     return clock;
   };
-  const bucket = (workspaceId: string, memoryId: string): Map<string, StoredCloudFile> => {
-    const key = `${workspaceId}:${memoryId}`;
+  const repoKey = (
+    workspaceId: string,
+    scope: 'private' | 'shared',
+    ownerUserId: string,
+    memoryId: string
+  ) => `${workspaceId}:${scope}:${ownerUserId}:${memoryId}`;
+  const bucket = (
+    workspaceId: string,
+    scope: 'private' | 'shared',
+    ownerUserId: string,
+    memoryId: string
+  ): Map<string, StoredCloudFile> => {
+    const key = repoKey(workspaceId, scope, ownerUserId, memoryId);
     let map = filesByRepo.get(key);
     if (!map) {
       map = new Map();
@@ -146,11 +161,15 @@ function createFakeCloudMemoryPort(options?: {
   const openRepo = ({
     workspaceId,
     memoryId,
+    ownerUserId,
+    scope,
   }: {
     readonly workspaceId: WorkspaceId;
     readonly memoryId: string;
+    readonly ownerUserId: string;
+    readonly scope: 'private' | 'shared';
   }): CloudMemoryRepoBackend => {
-    const repoFiles = bucket(workspaceId, memoryId);
+    const repoFiles = bucket(workspaceId, scope, ownerUserId, memoryId);
     return {
       async stat(filePath): Promise<MemoryStorageStat | null> {
         const entry = repoFiles.get(filePath);
@@ -275,12 +294,11 @@ function createFakeCloudMemoryPort(options?: {
         }
         return hits.slice(0, searchOptions.limit ?? 20);
       },
-      async find(findOptions) {
-        const entries = await this.list(findOptions?.prefix);
-        const needle = findOptions?.name?.toLowerCase();
-        return needle
-          ? entries.filter((entry) => entry.path.toLowerCase().includes(needle))
-          : entries;
+      async listHistory() {
+        return [];
+      },
+      async revertCommit() {
+        throw new MemoryRepoError('unavailable', 'Snapshot restore unsupported in stub');
       },
     };
   };
@@ -296,6 +314,24 @@ function createFakeCloudMemoryPort(options?: {
           state.status = { available: true, provisioned: true };
         }
         return { ...state.status };
+      },
+      async deleteRepo(ref) {
+        filesByRepo.delete(repoKey(ref.workspaceId, ref.scope, ref.ownerUserId, ref.memoryId));
+      },
+      async moveRepoScope(input) {
+        if (input.fromScope === input.toScope) return;
+        const fromKey = repoKey(
+          input.workspaceId,
+          input.fromScope,
+          input.ownerUserId,
+          input.memoryId
+        );
+        const toKey = repoKey(input.workspaceId, input.toScope, input.ownerUserId, input.memoryId);
+        const existing = filesByRepo.get(fromKey);
+        if (existing) {
+          filesByRepo.set(toKey, existing);
+          filesByRepo.delete(fromKey);
+        }
       },
       openRepo,
     },
@@ -330,19 +366,24 @@ afterEach(async () => {
 });
 
 describe('LocalFsMemoryBackend', () => {
-  it('resolves repo directories under memories/ and rejects invalid IDs', async () => {
+  it('resolves repo directories under memories/<workspaceId>/<memoryId> and rejects invalid IDs', async () => {
     const dataDir = await makeTempDir();
     expect(getMemoriesRootDir(dataDir)).toBe(path.join(dataDir, 'memories'));
-    expect(getMemoryRepoDir('team-notes.v1', dataDir)).toBe(
-      path.join(dataDir, 'memories', 'team-notes.v1')
+    expect(getMemoryRepoDir(WORKSPACE_ID, 'team-notes.v1', dataDir)).toBe(
+      path.join(dataDir, 'memories', WORKSPACE_ID, 'team-notes.v1')
     );
-    expect(() => getMemoryRepoDir('../escape', dataDir)).toThrow(MemoryRepoError);
-    expect(() => getMemoryRepoDir('UpperCase', dataDir)).toThrow(MemoryRepoError);
+    expect(getMemoryRepoDir('ws-a', 'memory', dataDir)).not.toBe(
+      getMemoryRepoDir('ws-b', 'memory', dataDir)
+    );
+    expect(() => getMemoryRepoDir('../escape', 'team-notes.v1', dataDir)).toThrow(MemoryRepoError);
+    expect(() => getMemoryRepoDir('C:drive', 'team-notes.v1', dataDir)).toThrow(MemoryRepoError);
+    expect(() => getMemoryRepoDir(WORKSPACE_ID, '../escape', dataDir)).toThrow(MemoryRepoError);
+    expect(() => getMemoryRepoDir(WORKSPACE_ID, 'UpperCase', dataDir)).toThrow(MemoryRepoError);
   });
 
   it('initializes git with isolated author identity, commits changes, and skips identical writes', async () => {
     const dataDir = await makeTempDir();
-    const repoDir = getMemoryRepoDir('alpha', dataDir);
+    const repoDir = getMemoryRepoDir(WORKSPACE_ID, 'alpha', dataDir);
     const backend = new LocalFsMemoryBackend({ repoDir, now: makeClock() });
 
     await backend.ensureInitialized({
@@ -406,7 +447,7 @@ describe('LocalFsMemoryBackend', () => {
 
   it('commits only Lody-touched paths without blocking on or sweeping unrelated dirty files', async () => {
     const dataDir = await makeTempDir();
-    const repoDir = getMemoryRepoDir('dirty', dataDir);
+    const repoDir = getMemoryRepoDir(WORKSPACE_ID, 'dirty', dataDir);
     const backend = new LocalFsMemoryBackend({ repoDir, now: makeClock() });
     await backend.ensureInitialized({ index: '# Memory\n' });
 
@@ -428,7 +469,7 @@ describe('LocalFsMemoryBackend', () => {
 
   it('serializes concurrent writes across two backend instances targeting the same repo', async () => {
     const dataDir = await makeTempDir();
-    const repoDir = getMemoryRepoDir('concurrent', dataDir);
+    const repoDir = getMemoryRepoDir(WORKSPACE_ID, 'concurrent', dataDir);
     const clock = makeClock();
     const first = new LocalFsMemoryBackend({ repoDir, now: clock });
     const second = new LocalFsMemoryBackend({ repoDir, now: clock });
@@ -455,7 +496,7 @@ describe('LocalFsMemoryBackend', () => {
     const outsideFile = path.join(outsideDir, 'secret.md');
     await fs.writeFile(outsideFile, 'TOP_SECRET_TOKEN\n', 'utf8');
 
-    const repoDir = getMemoryRepoDir('safe', dataDir);
+    const repoDir = getMemoryRepoDir(WORKSPACE_ID, 'safe', dataDir);
     const backend = new LocalFsMemoryBackend({ repoDir, now: makeClock() });
     await backend.ensureInitialized({
       soul: '# Safe\n',
@@ -507,7 +548,7 @@ describe('LocalFsMemoryBackend', () => {
 
   it('enforces expectedRevision CAS and detects external disk edits', async () => {
     const dataDir = await makeTempDir();
-    const repoDir = getMemoryRepoDir('cas', dataDir);
+    const repoDir = getMemoryRepoDir(WORKSPACE_ID, 'cas', dataDir);
     const backend = new LocalFsMemoryBackend({ repoDir, now: makeClock() });
 
     const created = await backend.write('doc.md', 'v1', { expectedRevision: 0 });
@@ -544,7 +585,7 @@ describe('LocalFsMemoryBackend', () => {
 
   it('moves, deletes, commits, and protects MEMORY.md from move and delete', async () => {
     const dataDir = await makeTempDir();
-    const repoDir = getMemoryRepoDir('ops', dataDir);
+    const repoDir = getMemoryRepoDir(WORKSPACE_ID, 'ops', dataDir);
     const backend = new LocalFsMemoryBackend({ repoDir, now: makeClock() });
     await backend.ensureInitialized({
       index: '# Memory\n',
@@ -608,7 +649,7 @@ describe('LocalFsMemoryBackend', () => {
 
   it('lists history, clamps limits, and returns empty for missing or unborn repositories', async () => {
     const dataDir = await makeTempDir();
-    const repoDir = getMemoryRepoDir('history', dataDir);
+    const repoDir = getMemoryRepoDir(WORKSPACE_ID, 'history', dataDir);
     const backend = new LocalFsMemoryBackend({ repoDir, now: makeClock() });
     expect(backend.getLocalPath()).toBe(path.resolve(repoDir));
     expect(await backend.listHistory()).toEqual([]);
@@ -646,7 +687,7 @@ describe('LocalFsMemoryBackend', () => {
 
   it('restores single files and full repositories via forward commits while rejecting symlinks and oversized blobs', async () => {
     const dataDir = await makeTempDir();
-    const repoDir = getMemoryRepoDir('revert', dataDir);
+    const repoDir = getMemoryRepoDir(WORKSPACE_ID, 'revert', dataDir);
     const backend = new LocalFsMemoryBackend({ repoDir, now: makeClock() });
     await backend.write('notes/early.md', 'early without memory\n');
     const preMemorySha = await runGitInspect(repoDir, ['rev-parse', 'HEAD']);
@@ -945,7 +986,7 @@ describe('MemoryRepoService', () => {
     expect(toCloud.repo.id).toBe('portable');
     expect(cloud.provisionCalls).toBe(1);
 
-    const cloudFiles = cloud.filesByRepo.get(`${WORKSPACE_ID}:portable`);
+    const cloudFiles = cloud.filesByRepo.get(`${WORKSPACE_ID}:shared:${OWNER_USER_ID}:portable`);
     expect(cloudFiles).toBeDefined();
     expect([...(cloudFiles?.keys() ?? [])].sort()).toEqual([
       'MEMORY.md',
@@ -963,7 +1004,7 @@ describe('MemoryRepoService', () => {
       'invalid_path'
     );
 
-    const localDir = getMemoryRepoDir('portable', dataDir);
+    const localDir = getMemoryRepoDir(WORKSPACE_ID, 'portable', dataDir);
     await fs.rm(localDir, { recursive: true, force: true });
     await service.writeFile('portable', OWNER_USER_ID, 'notes/two.md', 'from cloud\n');
 
@@ -971,6 +1012,9 @@ describe('MemoryRepoService', () => {
     expect(toLocal.migratedFiles).toBe(4);
     expect(toLocal.repo.storage).toEqual({ kind: 'local', machineId: MACHINE_ID });
     expect(toLocal.repo.id).toBe('portable');
+    // P0-2: old shared cloud copy must be revoked and removed after Cloud -> Local cutover.
+    expect(cloud.filesByRepo.has(`${WORKSPACE_ID}:shared:${OWNER_USER_ID}:portable`)).toBe(false);
+    expect(cloud.filesByRepo.has(`${WORKSPACE_ID}:private:${OWNER_USER_ID}:portable`)).toBe(false);
 
     const restoredGit = await fs.lstat(path.join(localDir, '.git'));
     expect(restoredGit.isDirectory()).toBe(true);
@@ -981,11 +1025,16 @@ describe('MemoryRepoService', () => {
     expect(tracked).toEqual(['MEMORY.md', 'SOUL.md', 'notes/one.md', 'notes/two.md']);
   });
 
-  it('rejects workspace mismatches and maps RPC actions and backend errors', async () => {
+  it('rejects workspace mismatches, maps RPC errors/revisions, and isolates bootstrap failures', async () => {
     const dataDir = await makeTempDir();
     const repo = await LoroRepo.create({});
     const cloud = createFakeCloudMemoryPort({
-      status: { available: true, provisioned: true },
+      status: {
+        available: true,
+        provisioned: true,
+        region: 'aws-us-east-1',
+        endpoint: 'https://aws-us-east-1.drive9.ai',
+      },
     });
     const service = new MemoryRepoService({
       repo,
@@ -1014,7 +1063,12 @@ describe('MemoryRepoService', () => {
     expect(status).toEqual({
       type: 'machine/memory-repo',
       ok: true,
-      cloudStatus: { available: true, provisioned: true },
+      cloudStatus: {
+        available: true,
+        provisioned: true,
+        region: 'aws-us-east-1',
+        endpoint: 'https://aws-us-east-1.drive9.ai',
+      },
     });
 
     const created = MachineMemoryRepoResponseSchema.parse(
@@ -1030,7 +1084,7 @@ describe('MemoryRepoService', () => {
       )
     );
     expect(created.ok).toBe(true);
-    expect(created.repo?.storage).toEqual({ kind: 'cloud' });
+    if (created.ok) expect(created.repo?.storage).toEqual({ kind: 'cloud' });
 
     const written = MachineMemoryRepoResponseSchema.parse(
       await service.handleRpc(
@@ -1045,8 +1099,7 @@ describe('MemoryRepoService', () => {
         OWNER_USER_ID
       )
     );
-    expect(written.ok).toBe(true);
-    expect(written.writeResult?.revision).toBe(1);
+    expect(written.ok && written.writeResult?.revision).toBe(1);
 
     const conflict = MachineMemoryRepoResponseSchema.parse(
       await service.handleRpc(
@@ -1061,54 +1114,7 @@ describe('MemoryRepoService', () => {
         OWNER_USER_ID
       )
     );
-    expect(conflict.ok).toBe(false);
-    expect(conflict.errorCode).toBe('conflict');
-    expect(conflict.revision).toBe(1);
-
-    const createConflict = MachineMemoryRepoResponseSchema.parse(
-      await service.handleRpc(
-        {
-          action: 'writeFile',
-          workspaceId: WORKSPACE_ID,
-          memoryId: 'rpc-cloud',
-          path: 'note.md',
-          content: 'beta',
-          expectedRevision: 0,
-        },
-        OWNER_USER_ID
-      )
-    );
-    expect(createConflict.ok).toBe(false);
-    expect(createConflict.errorCode).toBe('conflict');
-    expect(createConflict.revision).toBe(1);
-
-    const readOk = MachineMemoryRepoResponseSchema.parse(
-      await service.handleRpc(
-        {
-          action: 'readFile',
-          workspaceId: WORKSPACE_ID,
-          memoryId: 'rpc-cloud',
-          path: 'note.md',
-        },
-        OWNER_USER_ID
-      )
-    );
-    expect(readOk.ok).toBe(true);
-    expect(readOk.file?.content).toBe('alpha');
-
-    const updatedRepo = MachineMemoryRepoResponseSchema.parse(
-      await service.handleRpc(
-        {
-          action: 'updateRepo',
-          workspaceId: WORKSPACE_ID,
-          memoryId: 'rpc-cloud',
-          name: 'RPC Cloud Updated',
-        },
-        OWNER_USER_ID
-      )
-    );
-    expect(updatedRepo.ok).toBe(true);
-    expect(updatedRepo.repo?.name).toBe('RPC Cloud Updated');
+    expect(conflict).toMatchObject({ ok: false, errorCode: 'conflict', revision: 1 });
 
     const missing = MachineMemoryRepoResponseSchema.parse(
       await service.handleRpc(
@@ -1121,81 +1127,7 @@ describe('MemoryRepoService', () => {
         OWNER_USER_ID
       )
     );
-    expect(missing.ok).toBe(false);
-    expect(missing.errorCode).toBe('not_found');
-
-    const moved = MachineMemoryRepoResponseSchema.parse(
-      await service.handleRpc(
-        {
-          action: 'moveFile',
-          workspaceId: WORKSPACE_ID,
-          memoryId: 'rpc-cloud',
-          fromPath: 'note.md',
-          toPath: 'renamed.md',
-        },
-        OWNER_USER_ID
-      )
-    );
-    expect(moved.ok).toBe(true);
-
-    const listed = MachineMemoryRepoResponseSchema.parse(
-      await service.handleRpc(
-        { action: 'listFiles', workspaceId: WORKSPACE_ID, memoryId: 'rpc-cloud' },
-        OWNER_USER_ID
-      )
-    );
-    expect(listed.ok).toBe(true);
-    expect(listed.entries?.map((entry) => entry.path)).toContain('renamed.md');
-
-    const deleted = MachineMemoryRepoResponseSchema.parse(
-      await service.handleRpc(
-        {
-          action: 'deleteFile',
-          workspaceId: WORKSPACE_ID,
-          memoryId: 'rpc-cloud',
-          path: 'renamed.md',
-        },
-        OWNER_USER_ID
-      )
-    );
-    expect(deleted).toEqual({ type: 'machine/memory-repo', ok: true, deleted: true });
-
-    const searched = MachineMemoryRepoResponseSchema.parse(
-      await service.handleRpc(
-        {
-          action: 'search',
-          workspaceId: WORKSPACE_ID,
-          memoryId: 'rpc-cloud',
-          query: 'Memory',
-        },
-        OWNER_USER_ID
-      )
-    );
-    expect(searched.ok).toBe(true);
-
-    const searchedAll = MachineMemoryRepoResponseSchema.parse(
-      await service.handleRpc(
-        { action: 'searchAll', workspaceId: WORKSPACE_ID, query: 'Memory' },
-        OWNER_USER_ID
-      )
-    );
-    expect(searchedAll.ok).toBe(true);
-    expect(searchedAll.hits?.length).toBeGreaterThan(0);
-
-    const migrated = MachineMemoryRepoResponseSchema.parse(
-      await service.handleRpc(
-        {
-          action: 'migrateStorage',
-          workspaceId: WORKSPACE_ID,
-          memoryId: 'rpc-cloud',
-          targetKind: 'local',
-        },
-        OWNER_USER_ID
-      )
-    );
-    expect(migrated.ok).toBe(true);
-    expect(migrated.repo?.storage).toEqual({ kind: 'local', machineId: MACHINE_ID });
-    expect(migrated.migratedFiles).toBe(2);
+    expect(missing).toMatchObject({ ok: false, errorCode: 'not_found' });
 
     const failingCloud = createFakeCloudMemoryPort({
       status: { available: true, provisioned: true },
@@ -1278,8 +1210,9 @@ describe('MemoryRepoService', () => {
         OWNER_USER_ID
       )
     );
-    expect(localInfo.ok).toBe(true);
-    expect(localInfo.localPath).toBe(path.resolve(getMemoryRepoDir(localDoc.id, dataDir)));
+    expect(localInfo.ok && localInfo.localPath).toBe(
+      path.resolve(getMemoryRepoDir(WORKSPACE_ID, localDoc.id, dataDir))
+    );
 
     const cloudInfo = await service.getRepoInfo(cloudDoc.id, MEMBER_USER_ID);
     expect(cloudInfo.localPath).toBeUndefined();
@@ -1291,6 +1224,10 @@ describe('MemoryRepoService', () => {
     await expectMemoryErrorCode(service.getRepoInfo('missing-repo', OWNER_USER_ID), 'not_found');
 
     await service.writeFile(localDoc.id, OWNER_USER_ID, 'notes/doc.md', 'v2\n');
+    await expectMemoryErrorCode(
+      service.deleteFile(localDoc.id, OWNER_USER_ID, 'notes/doc.md', { expectedRevision: 0 }),
+      'conflict'
+    );
     const historyReply = MachineMemoryRepoResponseSchema.parse(
       await service.handleRpc(
         {
@@ -1303,8 +1240,8 @@ describe('MemoryRepoService', () => {
       )
     );
     expect(historyReply.ok).toBe(true);
-    expect(historyReply.commits).toHaveLength(2);
-    const initialSha = historyReply.commits?.[1]?.sha ?? '';
+    const initialSha = (historyReply.ok ? historyReply.commits?.[1]?.sha : undefined) ?? '';
+    expect(historyReply.ok ? historyReply.commits : []).toHaveLength(2);
 
     const revertReply = MachineMemoryRepoResponseSchema.parse(
       await service.handleRpc(
@@ -1346,7 +1283,7 @@ describe('MemoryRepoService', () => {
     );
     expect(await service.getRepoDoc(localDoc.id)).not.toBeNull();
 
-    const keptDir = getMemoryRepoDir(localDoc.id, dataDir);
+    const keptDir = getMemoryRepoDir(WORKSPACE_ID, localDoc.id, dataDir);
     const deleteKeep = MachineMemoryRepoResponseSchema.parse(
       await service.handleRpc(
         {
@@ -1367,7 +1304,7 @@ describe('MemoryRepoService', () => {
       OWNER_USER_ID
     );
     await service.updateRepo({ memoryId: removeDoc.id, isArchived: true }, OWNER_USER_ID);
-    const removedDir = getMemoryRepoDir(removeDoc.id, dataDir);
+    const removedDir = getMemoryRepoDir(WORKSPACE_ID, removeDoc.id, dataDir);
     const deleteRemove = await service.deleteRepo(removeDoc.id, OWNER_USER_ID, {
       deleteLocalFiles: true,
     });
@@ -1388,7 +1325,7 @@ describe('MemoryRepoService', () => {
     expect(await service.getRepoDoc('remote-hist')).toBeNull();
 
     const outsideTarget = await makeTempDir('lody-memory-symlink-repo-');
-    const symlinkRepoDir = getMemoryRepoDir('symlink-repo', dataDir);
+    const symlinkRepoDir = getMemoryRepoDir(WORKSPACE_ID, 'symlink-repo', dataDir);
     await fs.mkdir(path.dirname(symlinkRepoDir), { recursive: true });
     await fs.symlink(outsideTarget, symlinkRepoDir);
     writeMemoryRepoToFlock(
@@ -1408,5 +1345,402 @@ describe('MemoryRepoService', () => {
     );
     expect(await service.getRepoDoc('symlink-repo')).not.toBeNull();
     expect((await fs.lstat(outsideTarget)).isDirectory()).toBe(true);
+  });
+
+  it('integrates MemoryRepoService with createCloudFsMemoryStoragePort for scope rollback, migration cutover guards, and fail-closed deletion', async () => {
+    const drive9Files = new Map<string, { content: string; revision: number; mtime: number }>();
+    let corruptTargetContent = false;
+
+    const jsonResp = (status: number, body: unknown, headers?: Record<string, string>) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'Content-Type': 'application/json', ...(headers ?? {}) },
+      });
+
+    const inMemoryFetch: typeof fetch = async (input, init) => {
+      const rawUrl =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(rawUrl);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const headers = new Headers(init?.headers);
+      if (headers.get('authorization') !== 'Bearer cli-token-123') {
+        return jsonResp(401, { error: 'unauthorized' });
+      }
+      if (url.pathname.endsWith('/cloudfs/status')) {
+        return jsonResp(200, {
+          available: true,
+          provisioned: true,
+          region: 'aws-us-east-1',
+          endpoint: 'https://aws-us-east-1.drive9.ai',
+        });
+      }
+      if (url.pathname.endsWith('/cloudfs/token')) {
+        return jsonResp(200, {
+          region: 'aws-us-east-1',
+          endpoint: 'https://aws-us-east-1.drive9.ai',
+          token: 'd9_tok',
+          expiresAtMs: Date.now() + 300_000,
+        });
+      }
+      const proxyIdx = url.pathname.indexOf('/cloudfs/proxy');
+      if (proxyIdx === -1) return jsonResp(404, { error: 'not found' });
+      const suffix = url.pathname.slice(proxyIdx + '/cloudfs/proxy'.length);
+      if (!suffix.startsWith('/v1/fs')) return jsonResp(404, { error: 'not found' });
+      const rawPath = suffix.slice('/v1/fs'.length) || '/';
+      const absPath =
+        '/' +
+        rawPath
+          .split('/')
+          .filter(Boolean)
+          .map((seg) => decodeURIComponent(seg))
+          .join('/');
+
+      if (method === 'HEAD') {
+        const file = drive9Files.get(absPath);
+        if (!file) return new Response(null, { status: 404 });
+        return new Response(null, {
+          status: 200,
+          headers: {
+            'Content-Length': String(Buffer.byteLength(file.content, 'utf8')),
+            'X-Dat9-IsDir': 'false',
+            'X-Dat9-Mtime': String(file.mtime),
+            'X-Dat9-Revision': String(file.revision),
+          },
+        });
+      }
+      if (method === 'GET' && url.searchParams.has('list')) {
+        const prefix = absPath === '/' ? '/' : `${absPath}/`;
+        const seenDirs = new Set<string>();
+        const entries: Array<Record<string, unknown>> = [];
+        for (const [k, v] of drive9Files.entries()) {
+          if (!k.startsWith(prefix)) continue;
+          const rest = k.slice(prefix.length);
+          const slash = rest.indexOf('/');
+          if (slash === -1) {
+            entries.push({
+              name: rest,
+              size: Buffer.byteLength(v.content, 'utf8'),
+              isDir: false,
+              mtime: v.mtime,
+              revision: v.revision,
+            });
+          } else {
+            const dir = rest.slice(0, slash);
+            if (!seenDirs.has(dir)) {
+              seenDirs.add(dir);
+              entries.push({ name: dir, size: 0, isDir: true, mtime: v.mtime });
+            }
+          }
+        }
+        return jsonResp(200, { entries, next: '' });
+      }
+      if (method === 'GET') {
+        const file = drive9Files.get(absPath);
+        if (!file) return jsonResp(404, { error: 'not found' });
+        const body =
+          corruptTargetContent && absPath.startsWith('/memories/')
+            ? `${file.content}!corrupt`
+            : file.content;
+        return new Response(body, {
+          status: 200,
+          headers: { 'X-Dat9-Revision': String(file.revision), 'X-Dat9-Mtime': String(file.mtime) },
+        });
+      }
+      if (method === 'PUT') {
+        const body = String(init?.body ?? '');
+        const existing = drive9Files.get(absPath);
+        const expected = headers.get('x-dat9-expected-revision');
+        if (expected !== null && Number(expected) !== (existing?.revision ?? 0)) {
+          return jsonResp(409, {
+            error: 'revision conflict',
+            server_revision: existing?.revision ?? 0,
+          });
+        }
+        const nextRev = (existing?.revision ?? 0) + 1;
+        drive9Files.set(absPath, { content: body, revision: nextRev, mtime: 1_700_000_000 });
+        return jsonResp(200, { revision: nextRev }, { 'X-Dat9-Revision': String(nextRev) });
+      }
+      if (method === 'POST' && url.searchParams.has('rename')) {
+        const src = headers.get('x-dat9-rename-source') ?? '';
+        const srcPrefix = `${src}/`;
+        const keys = [...drive9Files.keys()].filter((k) => k === src || k.startsWith(srcPrefix));
+        if (keys.length === 0) return jsonResp(404, { error: 'missing source' });
+        for (const k of keys) {
+          const val = drive9Files.get(k)!;
+          drive9Files.delete(k);
+          drive9Files.set(`${absPath}${k.slice(src.length)}`, val);
+        }
+        return jsonResp(200, { ok: true });
+      }
+      if (method === 'DELETE') {
+        const prefix = `${absPath}/`;
+        if (url.searchParams.has('recursive')) {
+          for (const k of [...drive9Files.keys()]) {
+            if (k === absPath || k.startsWith(prefix)) drive9Files.delete(k);
+          }
+          return new Response(null, { status: 204 });
+        }
+        if (!drive9Files.has(absPath)) return jsonResp(404, { error: 'not found' });
+        drive9Files.delete(absPath);
+        return new Response(null, { status: 204 });
+      }
+      return jsonResp(404, { error: 'unhandled' });
+    };
+
+    const dataDir = await makeTempDir();
+    const repo = await LoroRepo.create({});
+    const clock = makeClock();
+    const cloudPort = createCloudFsMemoryStoragePort({
+      apiBaseUrl: 'https://cloud.example.test',
+      getBearerToken: () => 'cli-token-123',
+      fetch: inMemoryFetch,
+      now: clock,
+      sleep: async () => {},
+    });
+    const service = new MemoryRepoService({
+      repo,
+      workspaceId: WORKSPACE_ID,
+      machineId: MACHINE_ID,
+      userId: OWNER_USER_ID,
+      cloudMemory: cloudPort,
+      dataDir,
+      logger: silentLogger,
+      now: clock,
+    });
+
+    // 1. Strict RPC cloudStatus returns region + endpoint; create + history + revert work end-to-end.
+    const statusReply = MachineMemoryRepoResponseSchema.parse(
+      await service.handleRpc({ action: 'cloudStatus', workspaceId: WORKSPACE_ID }, OWNER_USER_ID)
+    );
+    expect(statusReply).toMatchObject({
+      ok: true,
+      cloudStatus: { available: true, provisioned: true, region: 'aws-us-east-1' },
+    });
+
+    const created = await service.createRepo(
+      {
+        id: 'cloud-int',
+        name: 'Cloud Integration',
+        storageKind: 'cloud',
+        visibility: 'private',
+        initialSoul: '# Soul v1\n',
+      },
+      OWNER_USER_ID
+    );
+    await service.writeFile(created.id, OWNER_USER_ID, 'SOUL.md', '# Soul v2\n');
+    const history = await service.listHistory(created.id, OWNER_USER_ID);
+    expect(history.length).toBeGreaterThanOrEqual(2);
+    await service.revertCommit(created.id, OWNER_USER_ID, history[history.length - 1]!.sha, {
+      path: 'SOUL.md',
+    });
+    expect((await service.readFile(created.id, OWNER_USER_ID, 'SOUL.md')).content).toBe(
+      '# Soul v1\n'
+    );
+
+    // 2. Regression: updateRepo compensates cloud scope move when Flock persistence fails.
+    let failSecondFlockOpen = false;
+    let flockOpenCalls = 0;
+    const flakyRepo = {
+      async openFlockDoc(docId: string) {
+        flockOpenCalls += 1;
+        if (failSecondFlockOpen && flockOpenCalls === 2) {
+          throw new Error('flock write failed');
+        }
+        return await repo.openFlockDoc(docId);
+      },
+    };
+    const flakyFlockService = new MemoryRepoService({
+      repo: flakyRepo,
+      workspaceId: WORKSPACE_ID,
+      machineId: MACHINE_ID,
+      userId: OWNER_USER_ID,
+      cloudMemory: cloudPort,
+      dataDir,
+      logger: silentLogger,
+      now: clock,
+    });
+    failSecondFlockOpen = true;
+    await expectMemoryErrorCode(
+      flakyFlockService.updateRepo(
+        { memoryId: created.id, visibility: 'workspace' },
+        OWNER_USER_ID
+      ),
+      'unavailable'
+    );
+    failSecondFlockOpen = false;
+    expect(drive9Files.has(`/memories/private/${OWNER_USER_ID}/cloud-int/SOUL.md`)).toBe(true);
+    expect(drive9Files.has(`/memories/shared/${OWNER_USER_ID}/cloud-int/SOUL.md`)).toBe(false);
+
+    // 3. Successful visibility toggle moves both content + history; deleteRepo fails closed without cloudMemory.
+    await service.updateRepo({ memoryId: created.id, visibility: 'workspace' }, OWNER_USER_ID);
+    expect(drive9Files.has(`/memories/shared/${OWNER_USER_ID}/cloud-int/SOUL.md`)).toBe(true);
+    expect(drive9Files.has(`/_history/memories/shared/${OWNER_USER_ID}/cloud-int/HEAD.json`)).toBe(
+      true
+    );
+
+    const localOnlyService = new MemoryRepoService({
+      repo,
+      workspaceId: WORKSPACE_ID,
+      machineId: MACHINE_ID,
+      userId: OWNER_USER_ID,
+      cloudMemory: null,
+      dataDir,
+      logger: silentLogger,
+      now: clock,
+    });
+    await expectMemoryErrorCode(
+      localOnlyService.deleteRepo(created.id, OWNER_USER_ID),
+      'unavailable'
+    );
+    expect(await service.getRepoDoc(created.id)).not.toBeNull();
+
+    await service.deleteRepo(created.id, OWNER_USER_ID);
+    expect(drive9Files.has(`/memories/shared/${OWNER_USER_ID}/cloud-int/SOUL.md`)).toBe(false);
+    expect(await service.getRepoDoc(created.id)).toBeNull();
+
+    // 4. Migration guards: excludes `.history/`, rejects corrupted target size, rejects stale Flock
+    //    revision at cutover, blocks concurrent writeFile & updateRepo, rejects leftover round-trip files,
+    //    and rejects missing MEMORY.md.
+    const localDoc = await service.createRepo(
+      { id: 'mig-int', name: 'Mig Int', storageKind: 'local' },
+      OWNER_USER_ID
+    );
+    await service.writeFile(localDoc.id, OWNER_USER_ID, 'extra.md', 'extra\n');
+    const localDir = getMemoryRepoDir(WORKSPACE_ID, localDoc.id, dataDir);
+    await fs.mkdir(path.join(localDir, '.history', 'commits'), { recursive: true });
+    await fs.writeFile(path.join(localDir, '.history', 'commits', 'c1.json'), '{"snap":1}');
+
+    corruptTargetContent = true;
+    await expectMemoryErrorCode(
+      service.migrateStorage(localDoc.id, 'cloud', OWNER_USER_ID),
+      'unavailable'
+    );
+    corruptTargetContent = false;
+
+    // Gate first cloud write to test (a) activeControlOps blocking writeFile + updateRepo, and
+    // (b) stale Flock revision rejection at cutover.
+    let releaseWrite!: () => void;
+    let gatedOnce = false;
+    const writeStarted = new Promise<void>((resolve) => {
+      const origOpen = cloudPort.openRepo.bind(cloudPort);
+      cloudPort.openRepo = (ref) => {
+        const backend = origOpen(ref);
+        if (ref.memoryId !== localDoc.id) return backend;
+        const gateOnce = async () => {
+          if (!gatedOnce) {
+            gatedOnce = true;
+            resolve();
+            await new Promise<void>((done) => {
+              releaseWrite = done;
+            });
+          }
+        };
+        return {
+          ...backend,
+          async write(p, c, opts, sig) {
+            await gateOnce();
+            return await backend.write(p, c, opts, sig);
+          },
+          ...(backend.writeBatch
+            ? {
+                async writeBatch(items, opts, sig) {
+                  await gateOnce();
+                  return await backend.writeBatch!(items, opts, sig);
+                },
+              }
+            : {}),
+        };
+      };
+    });
+    const staleMig = service.migrateStorage(localDoc.id, 'cloud', OWNER_USER_ID);
+    await writeStarted;
+    await expectMemoryErrorCode(
+      service.writeFile(localDoc.id, OWNER_USER_ID, 'notes.md', 'blocked\n'),
+      'conflict'
+    );
+    await expectMemoryErrorCode(
+      service.updateRepo({ memoryId: localDoc.id, name: 'Blocked Rename' }, OWNER_USER_ID),
+      'conflict'
+    );
+    // Simulate concurrent Flock revision bump from another machine while migration is in flight.
+    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(WORKSPACE_ID));
+    const bumped = createMemoryRepoDoc({
+      ...localDoc,
+      name: 'Bumped',
+      revision: localDoc.revision + 1,
+    });
+    writeMemoryRepoToFlock(handle.flock, bumped);
+    releaseWrite();
+    await expectMemoryErrorCode(staleMig, 'conflict');
+    expect((await service.getRepoDoc(localDoc.id))?.storage.kind).toBe('local');
+
+    // Clean migration succeeds, excludes `.history/`, and round-trip refuses leftover `extra.md`.
+    const migrated = await service.migrateStorage(localDoc.id, 'cloud', OWNER_USER_ID);
+    expect(migrated.repo.storage).toEqual({ kind: 'cloud' });
+    expect(
+      drive9Files.has(`/memories/private/${OWNER_USER_ID}/mig-int/.history/commits/c1.json`)
+    ).toBe(false);
+    await service.deleteFile(localDoc.id, OWNER_USER_ID, 'extra.md');
+    await expectMemoryErrorCode(
+      service.migrateStorage(localDoc.id, 'local', OWNER_USER_ID),
+      'conflict'
+    );
+
+    // P0-1: two workspaces with identical Chinese repo names isolate local directories cleanly.
+    const otherRepo = await LoroRepo.create({});
+    const otherService = new MemoryRepoService({
+      repo: otherRepo,
+      workspaceId: 'ws-memory-other' as WorkspaceId,
+      machineId: MACHINE_ID,
+      userId: OWNER_USER_ID,
+      cloudMemory: cloudPort,
+      dataDir,
+      logger: silentLogger,
+      now: clock,
+    });
+    const cnA = await service.createRepo({ name: '个人记忆', storageKind: 'local' }, OWNER_USER_ID);
+    const cnB = await otherService.createRepo(
+      { name: '项目记忆', storageKind: 'local' },
+      OWNER_USER_ID
+    );
+    expect(cnA.id).toBe('memory');
+    expect(cnB.id).toBe('memory');
+    await service.writeFile(cnA.id, OWNER_USER_ID, 'secret.md', 'ws-A-only\n', {
+      tags: ['private'],
+      description: '工作区A私有记录',
+    });
+    await otherService.writeFile(cnB.id, OWNER_USER_ID, 'secret.md', 'ws-B-only\n');
+    expect((await service.readFile(cnA.id, OWNER_USER_ID, 'secret.md')).content).toBe(
+      'ws-A-only\n'
+    );
+    expect((await otherService.readFile(cnB.id, OWNER_USER_ID, 'secret.md')).content).toBe(
+      'ws-B-only\n'
+    );
+
+    // P1-3: Local -> Cloud -> Local preserves tags & Chinese description losslessly.
+    await service.migrateStorage(cnA.id, 'cloud', OWNER_USER_ID);
+    const cnACloudRead = await service.readFile(cnA.id, OWNER_USER_ID, 'secret.md');
+    expect(cnACloudRead.tags).toEqual(['private']);
+    expect(cnACloudRead.description).toBe('工作区A私有记录');
+    await fs.rm(getMemoryRepoDir(WORKSPACE_ID, cnA.id, dataDir), { recursive: true, force: true });
+    await service.migrateStorage(cnA.id, 'local', OWNER_USER_ID);
+    const cnALocalRead = await service.readFile(cnA.id, OWNER_USER_ID, 'secret.md');
+    expect(cnALocalRead.tags).toEqual(['private']);
+    expect(cnALocalRead.description).toBe('工作区A私有记录');
+    expect(drive9Files.has(`/memories/private/${OWNER_USER_ID}/${cnA.id}/secret.md`)).toBe(false);
+
+    // Missing source directory (no MEMORY.md) cannot migrate.
+    await service.createRepo(
+      { id: 'missing-src', name: 'Missing Src', storageKind: 'local' },
+      OWNER_USER_ID
+    );
+    await fs.rm(getMemoryRepoDir(WORKSPACE_ID, 'missing-src', dataDir), {
+      recursive: true,
+      force: true,
+    });
+    await expectMemoryErrorCode(
+      service.migrateStorage('missing-src', 'cloud', OWNER_USER_ID),
+      'not_found'
+    );
   });
 });

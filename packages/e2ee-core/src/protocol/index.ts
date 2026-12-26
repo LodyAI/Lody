@@ -284,7 +284,7 @@ export {
   DEFAULT_PASSWORD_KDF,
   MIN_PASSWORD_KDF,
   MAX_PASSWORD_KDF,
-  MAX_VAULT_PASSWORD_GENERATIONS,
+  readLatestPasswordWraps,
   normalizeRecoveryPassword,
   passwordWrapEntryId,
   generateRecoveryVaultId,

@@ -1046,7 +1046,7 @@ describe('SessionChatInputArea submission feedback', () => {
         new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true })
       )
     );
-    expect(textarea.value).toBe('focus regression draft');
+    expect(textarea.value).toBe(' focus regression draft');
     await act(async () =>
       textarea.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true })
@@ -1064,7 +1064,7 @@ describe('SessionChatInputArea submission feedback', () => {
         })
       )
     );
-    expect(textarea.value).toBe('focus regression draft');
+    expect(textarea.value).toBe(' focus regression draft');
     await act(async () =>
       textarea.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true })
@@ -1133,7 +1133,7 @@ describe('SessionChatInputArea submission feedback', () => {
     });
     expect(submitted).toHaveLength(0);
     expect(textarea.value.startsWith('focus ')).toBe(true);
-    expect(textarea.value.endsWith('regression draft')).toBe(true);
+    expect(textarea.value.endsWith(' regression draft')).toBe(true);
     await submit('button');
     const block = submitted[0]![0]!;
     expect(block).toMatchObject({
@@ -1141,7 +1141,7 @@ describe('SessionChatInputArea submission feedback', () => {
       spans: [{ kind: 'message_quote', quoteVersion: 1 }],
     });
     const sent = block.type === 'text' ? block.text : '';
-    expect(sent).toBe('focus ' + formatMessageQuote('Keep this') + 'regression draft');
+    expect(sent).toBe('focus ' + formatMessageQuote('Keep this') + ' regression draft');
   });
 
   it('preserves a quote draft when the target machine loses support', async () => {

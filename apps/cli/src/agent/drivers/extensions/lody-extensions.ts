@@ -11,12 +11,10 @@ import type * as acp from '@agentclientprotocol/sdk/unstable';
 import {
   sanitizeGoalObjective,
   trustsUntaggedAcpSessionTitle,
-  type AcpSessionNotification,
   type AgentConfigCliType,
   type SessionGoalAction,
   type SessionGoalContent,
 } from '@lody/shared';
-import { createAntigravityQuotaReader, isAntigravityRegistryAgent } from '../../antigravity-quota';
 import {
   asAgentWireSessionId,
   readLodyExtensionMeta,
@@ -575,40 +573,14 @@ export const initializeAndQueryAcpRateLimits = (
   options?: {
     readonly versionCache?: ProtocolVersionCacheStore;
     readonly cacheKey?: ProtocolVersionCacheKey;
-    readonly agent?: { cliType: AgentConfigCliType; agentType: string; workdir: string };
   }
-): Promise<RateLimitsSnapshot> => {
-  const antigravity = createAntigravityQuotaReader();
-  return withStandaloneNegotiatedConnection(
+): Promise<RateLimitsSnapshot> =>
+  withStandaloneNegotiatedConnection(
     stream,
     'lody-rate-limits-probe',
     async (handshake) => {
       const capabilities = parseLodyExtensionCapabilities(getHandshakeCapabilitiesMeta(handshake));
       if (capabilities.rateLimits?.query !== true) {
-        if (
-          handshake.protocolVersion === 1 &&
-          options?.agent &&
-          isAntigravityRegistryAgent(options.agent) &&
-          handshake.initResponse.agentInfo?.name === 'antigravity-acp'
-        ) {
-          const conn = handshake.connection;
-          return await antigravity.read(
-            {
-              newSession: (params) => conn.newSession(params),
-              prompt: (params) => conn.prompt(params),
-              deleteSession: (params) => conn.deleteSession(params),
-              closed: new Promise<void>((resolve) => {
-                if (conn.signal.aborted) resolve();
-                else conn.signal.addEventListener('abort', () => resolve(), { once: true });
-              }),
-            },
-            options.agent.workdir,
-            {
-              deleteSession:
-                handshake.initResponse.agentCapabilities?.sessionCapabilities?.delete != null,
-            }
-          );
-        }
         throw new Error('Rate-limit query unsupported');
       }
       return await queryRateLimitsViaWire(handshake.connection);
@@ -617,11 +589,5 @@ export const initializeAndQueryAcpRateLimits = (
       signal,
       versionCache: options?.versionCache,
       cacheKey: options?.cacheKey,
-      v1Callbacks: {
-        sessionUpdate: async (params) => {
-          await antigravity.update(params as unknown as AcpSessionNotification);
-        },
-      },
     }
   );
-};

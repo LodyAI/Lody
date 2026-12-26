@@ -22,7 +22,7 @@ export function isolatedEnvironment(
   extra: NodeJS.ProcessEnv = {}
 ): Record<string, string> {
   const inherited =
-    /^(?:path|pnpm_home|systemroot|windir|comspec|pathext|tmpdir|temp|tmp|lang|lc_all|term|display|xauthority|wayland_display|xdg_runtime_dir|ci|no_color|force_color)$/i;
+    /^(?:path|pnpm_home|systemroot|windir|comspec|pathext|tmpdir|temp|tmp|lang|lc_all|term|display|xauthority|wayland_display|xdg_runtime_dir|ci|no_color|force_color|lody_acp_dist_dir|lody_cli_dist_dir)$/i;
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => inherited.test(key))
   );
@@ -629,6 +629,26 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         'all_proxy',
       ]) {
         assert.ok(!(key in sandbox.env({ [key]: 'ignored' })));
+      }
+      const prevAcpDist = process.env.LODY_ACP_DIST_DIR;
+      const prevCliDist = process.env.LODY_CLI_DIST_DIR;
+      try {
+        process.env.LODY_ACP_DIST_DIR = '/tmp/acp-dist-inherited';
+        process.env.LODY_CLI_DIST_DIR = '/tmp/cli-dist-inherited';
+        const inheritedEnv = sandbox.env();
+        assert.equal(inheritedEnv.LODY_ACP_DIST_DIR, '/tmp/acp-dist-inherited');
+        assert.equal(inheritedEnv.LODY_CLI_DIST_DIR, '/tmp/cli-dist-inherited');
+        const overriddenEnv = sandbox.env({
+          LODY_ACP_DIST_DIR: '/tmp/acp-dist-override',
+          LODY_CLI_DIST_DIR: '/tmp/cli-dist-override',
+        });
+        assert.equal(overriddenEnv.LODY_ACP_DIST_DIR, '/tmp/acp-dist-override');
+        assert.equal(overriddenEnv.LODY_CLI_DIST_DIR, '/tmp/cli-dist-override');
+      } finally {
+        if (prevAcpDist === undefined) delete process.env.LODY_ACP_DIST_DIR;
+        else process.env.LODY_ACP_DIST_DIR = prevAcpDist;
+        if (prevCliDist === undefined) delete process.env.LODY_CLI_DIST_DIR;
+        else process.env.LODY_CLI_DIST_DIR = prevCliDist;
       }
     } finally {
       await sandbox.close();

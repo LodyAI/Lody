@@ -140,14 +140,24 @@ fn to_value(value: impl Serialize) -> PortResult<Value> {
 
 /// Folder workspaces, plus the one Lody keeps in its own data directory.
 fn list(st: &ServerState, port: &dyn LocalWorkspacesPort) -> Vec<Listed> {
+    list_workspaces(&st.data_dir, port)
+}
+
+fn list_workspaces(data_dir: &Path, port: &dyn LocalWorkspacesPort) -> Vec<Listed> {
     let folders = port.list();
-    let catalog = read_catalog(&catalog_path(st)).unwrap_or_default();
-    let listed = |workspace_id: String, name, directory, state| Listed {
-        moving: workspace_move::view(&st.data_dir, &workspace_id),
-        workspace_id,
-        name,
-        directory,
-        state,
+    let catalog = read_catalog(&data_dir.join("workspace-catalog.json")).unwrap_or_default();
+    let listed = |workspace_id: String, name, directory, state| {
+        let moving = workspace_move::view(data_dir, &workspace_id);
+        if moving.as_ref().is_some_and(MoveView::is_moved) {
+            return None;
+        }
+        Some(Listed {
+            moving,
+            workspace_id,
+            name,
+            directory,
+            state,
+        })
     };
     let mut rows: Vec<_> = catalog["workspaces"]
         .as_array()
@@ -155,8 +165,9 @@ fn list(st: &ServerState, port: &dyn LocalWorkspacesPort) -> Vec<Listed> {
         .flatten()
         .filter_map(|row| Some((row["workspaceId"].as_str()?, row)))
         .filter(|(id, _)| is_local_workspace_id(id))
+        .filter(|(id, row)| row["slug"].as_str() != Some(*id))
         .filter(|(id, _)| !folders.iter().any(|ws| ws.workspace_id.0 == *id))
-        .map(|(id, row)| {
+        .filter_map(|(id, row)| {
             let name = row["name"].as_str().unwrap_or_default().to_string();
             listed(id.to_string(), name, None, LocalWorkspaceState::Open)
         })
@@ -164,7 +175,7 @@ fn list(st: &ServerState, port: &dyn LocalWorkspacesPort) -> Vec<Listed> {
     rows.extend(
         folders
             .into_iter()
-            .map(|ws| listed(ws.workspace_id.0, ws.name, Some(ws.directory), ws.state)),
+            .filter_map(|ws| listed(ws.workspace_id.0, ws.name, Some(ws.directory), ws.state)),
     );
     rows
 }
@@ -289,4 +300,156 @@ pub(crate) async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_app::{WorkspaceMove, WorkspaceMoveProgress};
+    use lody_ports::WorkspaceMovePort;
+    use serde_json::json;
+    use std::fs;
+    use tempfile::TempDir;
+
+    struct StubWorkspaces(Vec<LocalWorkspace>);
+
+    impl WorkspaceMovePort for StubWorkspaces {
+        fn move_conversations(
+            &self,
+            _request: &WorkspaceMove,
+            _progress: &mut dyn WorkspaceMoveProgress,
+        ) -> PortResult<usize> {
+            Ok(0)
+        }
+
+        fn check_target(&self, _target: &WorkspaceId) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn move_catalog(&self, _request: &WorkspaceMove) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    impl LocalWorkspacesPort for StubWorkspaces {
+        fn list(&self) -> Vec<LocalWorkspace> {
+            self.0.clone()
+        }
+
+        fn create(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _directory: &Path,
+            _name: &str,
+        ) -> PortResult<LocalWorkspace> {
+            unreachable!()
+        }
+
+        fn open(&self, _directory: &Path) -> PortResult<LocalWorkspace> {
+            unreachable!()
+        }
+
+        fn close(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn set_moved(&self, _workspace_id: &WorkspaceId, _target: &WorkspaceId) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn directory(&self, _workspace_id: &WorkspaceId) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    fn write_move(data_dir: &Path, source: &str, state: &str) {
+        let dir = data_dir.join("workspace-moves");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("{source}.json")),
+            serde_json::to_vec(&json!({
+                "targetWorkspaceId": "cloud-1",
+                "state": state,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn write_catalog(path: &Path, rows: Value) {
+        fs::write(
+            path,
+            serde_json::to_vec(&json!({ "workspaces": rows })).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn detached_folder_row_is_never_listed_without_directory() {
+        let tmp = TempDir::new().unwrap();
+        let catalog = tmp.path().join("workspace-catalog.json");
+        write_catalog(
+            &catalog,
+            json!([{
+                "workspaceId": "lw_default",
+                "name": "Lody",
+                "slug": "local",
+                "role": "owner",
+                "contentMode": "plaintext",
+                "state": "active",
+                "cachedAt": 1,
+            }]),
+        );
+        let folder_ws = LocalWorkspace {
+            workspace_id: WorkspaceId("lw_notes".to_string()),
+            name: "Notes".to_string(),
+            directory: PathBuf::from("/tmp/notes"),
+            state: LocalWorkspaceState::Open,
+        };
+        sync_catalog(&catalog, std::slice::from_ref(&folder_ws), 2);
+        write_move(tmp.path(), "lw_notes", "copying");
+
+        let rows = list_workspaces(tmp.path(), &StubWorkspaces(vec![]));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].workspace_id, "lw_default");
+        assert_eq!(rows[0].directory, None);
+    }
+
+    #[test]
+    fn copying_folder_keeps_directory_and_moved_rows_are_hidden() {
+        let tmp = TempDir::new().unwrap();
+        let catalog = tmp.path().join("workspace-catalog.json");
+        write_catalog(
+            &catalog,
+            json!([{
+                "workspaceId": "lw_default",
+                "name": "Lody",
+                "slug": "local",
+                "role": "owner",
+                "contentMode": "plaintext",
+                "state": "active",
+                "cachedAt": 1,
+            }]),
+        );
+        let folder_ws = LocalWorkspace {
+            workspace_id: WorkspaceId("lw_notes".to_string()),
+            name: "Notes".to_string(),
+            directory: PathBuf::from("/tmp/notes"),
+            state: LocalWorkspaceState::Open,
+        };
+        sync_catalog(&catalog, std::slice::from_ref(&folder_ws), 2);
+        write_move(tmp.path(), "lw_notes", "copying");
+
+        let rows = list_workspaces(tmp.path(), &StubWorkspaces(vec![folder_ws.clone()]));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].workspace_id, "lw_default");
+        assert_eq!(rows[0].directory, None);
+        assert_eq!(rows[1].workspace_id, "lw_notes");
+        assert_eq!(rows[1].directory, Some(PathBuf::from("/tmp/notes")));
+
+        write_move(tmp.path(), "lw_notes", "moved");
+        write_move(tmp.path(), "lw_default", "moved");
+        let rows = list_workspaces(tmp.path(), &StubWorkspaces(vec![folder_ws]));
+        assert!(rows.is_empty());
+    }
 }

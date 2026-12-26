@@ -747,6 +747,141 @@ async fn desktop_member_key_delivery_survives_a_list_poll_during_approval() {
     assert_eq!(approved["keyDelivery"], "delivered");
 }
 
+#[tokio::test]
+async fn desktop_refresh_cold_restart_offline_kicked_fails_not_open_then_wipes_on_open_refresh() {
+    let team = Team::new().await;
+    let bob = team.person(BOB);
+    let bob_id = team.join(&bob).await;
+    let sealed_ep0 = team.seal(&team.owner, "before kick").await;
+    assert_eq!(team.read(&bob, &sealed_ep0).await.unwrap(), "before kick");
+
+    // Owner removes Bob while Bob is offline, then Bob cold-restarts on the same data dir.
+    team.ok(
+        &team.owner,
+        "desktop_remove_member",
+        json!({ "membershipId": bob_id }),
+    )
+    .await;
+    let (restarted_bob, _backend, task) = build_device_engine_at(
+        &bob.dir,
+        Arc::clone(&bob.kek),
+        BOB,
+        Arc::clone(&team.cloud),
+        Arc::clone(&team.clock),
+    );
+
+    // Calling desktop_refresh without desktop_open must fail closed with e2ee_not_open
+    // rather than returning stale epoch 0 / hasCurrentKey: true.
+    let not_open = exec_json(&restarted_bob, &team.ws, "desktop_refresh", json!({}))
+        .await
+        .expect_err("cold desktop_refresh without desktop_open must fail closed");
+    assert_eq!(not_open.kind, PortErrorKind::Unavailable);
+    assert_eq!(not_open.message, "e2ee_not_open");
+
+    // Opening offline succeeds with cached state, then desktop_refresh detects removal
+    // and wipes local custody.
+    exec_json(
+        &restarted_bob,
+        &team.ws,
+        "desktop_open",
+        json!({ "expectedAccountId": BOB }),
+    )
+    .await
+    .expect("offline desktop_open before sync");
+    let removed = exec_json(&restarted_bob, &team.ws, "desktop_refresh", json!({}))
+        .await
+        .expect_err("desktop_refresh after removal must fail closed");
+    assert_eq!(removed.kind, PortErrorKind::Forbidden);
+    assert_eq!(removed.message, "e2ee_member_removed");
+
+    let genesis_hex = match restarted_bob.pinned_mode(&team.ws) {
+        Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => genesis_hash,
+        other => panic!("expected encrypted pin, got {other:?}"),
+    };
+    let gid = decode_hex_32(&genesis_hex, "genesisHash").unwrap();
+    let stored = restarted_bob
+        .store
+        .load(&restarted_bob.custody_scope(gid))
+        .await
+        .expect("load store state")
+        .expect("stored tombstone row");
+    assert!(
+        stored.custody_blob.is_empty(),
+        "removed member custody_blob must be wiped"
+    );
+    assert_eq!(
+        stored.safety_flags.effective_wipe_reason(),
+        Some(WipeReason::MemberRemoved)
+    );
+
+    // Subsequent refresh and status continue failing closed.
+    let refresh_after = exec_json(&restarted_bob, &team.ws, "desktop_refresh", json!({}))
+        .await
+        .expect_err("post-wipe desktop_refresh must stay closed");
+    assert_eq!(refresh_after.kind, PortErrorKind::Forbidden);
+    assert_eq!(refresh_after.message, "e2ee_member_removed");
+
+    let status_after = exec_json(&restarted_bob, &team.ws, "desktop_status", json!({}))
+        .await
+        .expect_err("post-wipe desktop_status must stay closed");
+    assert!(
+        matches!(
+            (status_after.kind, status_after.message.as_str()),
+            (PortErrorKind::Forbidden, "e2ee_member_removed")
+                | (PortErrorKind::Unavailable, "e2ee_not_open")
+        ),
+        "unexpected post-wipe desktop_status error: {status_after:?}"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn desktop_refresh_propagates_unauthorized_and_network_sync_failures() {
+    let team = Team::new().await;
+    let bob = team.person(BOB);
+    team.join(&bob).await;
+
+    // 1. Ledger fetch Unauthorized must fail with PortErrorKind::Unauthorized (never stale Ok).
+    *team.cloud.fail_next_fetch_ledger.lock() = Some(loro_e2ee::BackendError::Unauthorized(
+        "e2ee_device_unauthorized".into(),
+    ));
+    let unauth_ledger = team
+        .run(&bob, "desktop_refresh", json!({}))
+        .await
+        .expect_err("unauthorized ledger sync must propagate");
+    assert_eq!(unauth_ledger.kind, PortErrorKind::Unauthorized);
+
+    // 2. Ledger fetch Network (e.g. HTTP 503) must fail with retryable Unavailable (never stale Ok).
+    *team.cloud.fail_next_fetch_ledger.lock() =
+        Some(loro_e2ee::BackendError::Network("http 503".into()));
+    let net_ledger = team
+        .run(&bob, "desktop_refresh", json!({}))
+        .await
+        .expect_err("network ledger sync must propagate");
+    assert_eq!(net_ledger.kind, PortErrorKind::Unavailable);
+    assert!(net_ledger.disposition.is_retryable());
+
+    // 3. Envelope fetch Unauthorized fails when keyMode is full, but keyMode: "none" skips it.
+    *team.cloud.fail_next_fetch_envelopes.lock() = Some(loro_e2ee::BackendError::Unauthorized(
+        "e2ee_device_unauthorized".into(),
+    ));
+    let unauth_env = team
+        .run(&bob, "desktop_refresh", json!({ "keyMode": "full" }))
+        .await
+        .expect_err("unauthorized envelope sync must propagate");
+    assert_eq!(unauth_env.kind, PortErrorKind::Unauthorized);
+
+    *team.cloud.fail_next_fetch_envelopes.lock() = Some(loro_e2ee::BackendError::Unauthorized(
+        "e2ee_device_unauthorized".into(),
+    ));
+    let none_ok = team
+        .ok(&bob, "desktop_refresh", json!({ "keyMode": "none" }))
+        .await;
+    assert_eq!(none_ok["workspaceId"], team.ws.0.as_str());
+    // Clear unused injected envelope fault before dropping.
+    assert!(team.cloud.fail_next_fetch_envelopes.lock().take().is_some());
+}
+
 #[cfg(test)]
 #[path = "desktop_machine_tests.rs"]
 mod machine_tests;

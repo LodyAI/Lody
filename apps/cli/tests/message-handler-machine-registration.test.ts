@@ -320,6 +320,7 @@ describe('MessageHandler machine registration', () => {
         botSessions: 1,
         sessionTitleRegeneration: 1,
         sessionAgentSwitch: 1,
+        sessionForkNewSession: 1,
         localProjectFileSearch: 1,
         localProjectSkillsFingerprint: 2,
         rpcSecretV2: 1,

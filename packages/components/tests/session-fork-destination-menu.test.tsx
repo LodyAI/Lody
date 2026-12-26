@@ -107,6 +107,61 @@ describe('SessionForkDestinationMenu', () => {
     expect(worktree?.textContent).toContain('Checking Git status…');
   });
 
+  it('offers Fork to new session for non-worktree chats and local Git repos while hiding it when unavailable', async () => {
+    const selected: string[] = [];
+    await renderMenu({
+      worktreeAvailability: 'hidden',
+      newSessionAvailable: true,
+      onSelect: (destination) => {
+        selected.push(destination);
+      },
+    });
+    const chatItems = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+    expect(chatItems.map((item) => item.dataset.testid)).toEqual([
+      'fork-destination-shared',
+      'fork-destination-new-session',
+    ]);
+    await act(async () => chatItems[1]?.click());
+    expect(selected).toEqual(['new-session']);
+
+    // Local Git repo without worktree enabled can offer both new-session and new-worktree.
+    await renderMenu({
+      worktreeAvailability: 'available',
+      newSessionAvailable: true,
+      onSelect: (destination) => {
+        selected.push(destination);
+      },
+    });
+    const localGitItems = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+    expect(localGitItems.map((item) => item.dataset.testid)).toEqual([
+      'fork-destination-shared',
+      'fork-destination-new-session',
+      'fork-destination-new-worktree',
+    ]);
+    await act(async () => localGitItems[1]?.click());
+    expect(selected).toEqual(['new-session', 'new-session']);
+
+    // Worktree-backed sessions or legacy daemons hide new-session while keeping existing options.
+    await renderMenu({
+      worktreeAvailability: 'available',
+      newSessionAvailable: false,
+    });
+    const worktreeOnlyItems = Array.from(
+      document.querySelectorAll<HTMLElement>('[role="menuitem"]')
+    );
+    expect(worktreeOnlyItems.map((item) => item.dataset.testid)).toEqual([
+      'fork-destination-shared',
+      'fork-destination-new-worktree',
+    ]);
+
+    await renderMenu({
+      worktreeAvailability: 'hidden',
+      newSessionAvailable: false,
+    });
+    const legacyChatItems = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+    expect(legacyChatItems.map((item) => item.dataset.testid)).toEqual(['fork-destination-shared']);
+  });
+
   it('offers copying when native fork is unavailable', async () => {
     let copied = false;
     await renderMenu({
@@ -433,6 +488,75 @@ describe('Optimistic fork preview & Send Gate helpers', () => {
       await act(async () => root.unmount());
       setSessionChatInputTextDraft(source.id, '');
       for (const { id } of opened) setSessionChatInputTextDraft(id, '');
+    }
+  });
+
+  it('routes a standalone new-session fork with targetContext new-session and standalone root meta', async () => {
+    const source: SessionMeta = {
+      id: 'chat-source' as SessionId,
+      machineId: 'machine-1' as MachineId,
+      createdAt: '2026-10-01T00:00:00.000Z',
+      userId: 'me',
+      cliType: 'builtin',
+      agentType: 'codex',
+    };
+    const navigated: SessionId[] = [];
+    const tabsActivated: SessionId[] = [];
+    const requests: unknown[] = [];
+    const store = createStore();
+    const runtime = {
+      requestSessionFork: async (_machineId: MachineId, request: unknown) => {
+        requests.push(request);
+        return { success: true, partial: false, warnings: [] };
+      },
+    } as unknown as UseSessionForkControllerOptions['runtime'];
+    let controller!: ReturnType<typeof useSessionForkController>;
+    function Fixture() {
+      controller = useSessionForkController({
+        rootSessionId: source.id,
+        hasRealRootMeta: true,
+        realChildAndSideSessionIds: new Set<SessionId>(),
+        runtime,
+        userId: 'me',
+        workspaceSlug: 'demo',
+        canForkSession: () => true,
+        onActivateTab: (id) => tabsActivated.push(id),
+        onActivateSidePanel: () => {},
+        onDismissTab: () => {},
+        onDismissSidePanel: () => {},
+        onNavigateToSession: (id) => navigated.push(id),
+        t: testI18n.t,
+      });
+      return null;
+    }
+    const root = createRoot(document.createElement('div'));
+    try {
+      await act(async () =>
+        root.render(
+          <Provider store={store}>
+            <Fixture />
+          </Provider>
+        )
+      );
+      await act(async () => controller.startFork(source, 'turn-1', 'new-session'));
+      expect(tabsActivated).toEqual([]);
+      expect(navigated).toHaveLength(1);
+      const targetId = navigated[0]!;
+      expect(requests).toEqual([
+        {
+          sourceSessionId: source.id,
+          sourceTurnId: 'turn-1',
+          targetSessionId: targetId,
+          requestedByUserId: 'me',
+          targetContext: { kind: 'new-session' },
+        },
+      ]);
+      const optimistic = store.get(optimisticForkRegistryAtom).active[targetId];
+      expect(optimistic?.placement).toBe('new-session');
+      expect(optimistic?.optimisticMeta.parentSessionId).toBeUndefined();
+      expect(optimistic?.optimisticMeta.isWorktree).toBeUndefined();
+    } finally {
+      await act(async () => root.unmount());
     }
   });
 

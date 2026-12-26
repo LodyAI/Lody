@@ -71,6 +71,7 @@ export function createLocalPlatformProvider(
     kind: 'local',
     identity: createLocalIdentity(options.session),
     workspaces: createLocalWorkspaces(options.workspaces),
+    cloudMemory: null,
     capabilities: LOCAL_PLATFORM_CAPABILITIES,
     cloudApi: null,
     sync: { mode: 'local' },

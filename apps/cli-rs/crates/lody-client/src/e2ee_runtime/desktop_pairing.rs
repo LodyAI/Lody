@@ -1129,7 +1129,7 @@ impl LoroE2eeRuntimeEngine {
                 (rec, h, custody.device_id)
             };
         if snap.rotation_required
-            && Box::pin(rt.rotate_epoch(RotationKind::PublishEpoch))
+            && Box::pin(self.run_rotate_epoch(&rt, RotationKind::PublishEpoch))
                 .await
                 .is_ok()
             && let Ok(next) = rt.sync_ledger().await

@@ -169,6 +169,8 @@ export function ConfigOptionSelectors({
 
 export interface BranchSelectorProps {
   value: string | null;
+  /** Display label for `value` when `options` does not currently include it. */
+  valueLabel?: string;
   onChange: (value: string) => void;
   options: AcpSessionSelectOption[];
   placeholder?: string;
@@ -195,6 +197,7 @@ export interface BranchSelectorProps {
  */
 export function BranchSelector({
   value,
+  valueLabel,
   onChange,
   options,
   placeholder: placeholderProp,
@@ -254,7 +257,9 @@ export function BranchSelector({
             <GitBranch {...stylex.props(composerSurface.glyph16)} aria-hidden="true" />
           )}
           <span {...stylex.props(composerSurface.truncate)}>
-            {showTriggerLoading ? loadingText : (option?.label ?? value ?? placeholder ?? '')}
+            {showTriggerLoading
+              ? loadingText
+              : (option?.label ?? valueLabel ?? value ?? placeholder ?? '')}
           </span>
         </>
       )}

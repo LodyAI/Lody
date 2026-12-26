@@ -286,8 +286,15 @@ tool fields and text fallback remain authoritative. Consumer audit and limits:
 
 ### Managed Antigravity
 
-Builtin Antigravity launches the pinned official `agy acp --process-per-session
---disable-telemetry` directly, with `AGY_CLI_DISABLE_AUTO_UPDATE=true`. Its only
+Builtin Antigravity launches the pinned official `agy acp --disable-telemetry`
+directly, with `AGY_CLI_DISABLE_AUTO_UPDATE=true`. It intentionally omits
+`--process-per-session`: Lody already owns one `agy` process per session, and
+pinned `agy` supports HTTP MCP (`mcpCapabilities.http`) in single-process mode
+with per-conversation `TurnOverlay` mounting. Under `--process-per-session`,
+a worker booted with a session overlay skips `TurnOverlay`, leaving the injected
+`lody` MCP server only in the global `McpManager` where a mid-session backend
+rebind or global MCP reload drops it (`server name lody not found`) while
+keeping local `mcp_config.json` servers. Its only
 version/archive pins are in `antigravity-runtime-manifest.json`; downloads use the
 same public runtime channel, cache and verification as other managed agents.
 `runtimeOverrides.antigravityPath` selects a user-managed binary.
@@ -315,21 +322,16 @@ re-authenticating does not clear Google's account requirement. Lody does not
 read or persist provider verification URLs/tokens: the failure notice is
 code-only, never saved as assistant text, and never used as the session title.
 
-New Provider discovery omits `registry/antigravity-acp`. Persisted Providers retain
-the old fixed binary launch definition and show a Legacy label; neither Provider
-identity nor native session IDs are rewritten. Create a builtin Provider for new
-work. Compatibility of old server sessions with agy is not assumed.
+New Provider discovery omits `registry/antigravity-acp`; use the builtin
+Antigravity provider instead.
 
 Quota refresh runs the selected agy executable with `--print /usage
 --output-format json` and its launch environment. This command reports zero model
 turns; its model-group weekly and five-hour fractions become the existing Provider
-quota windows. The ACP `/usage` prompt belongs only to the legacy server reader:
-agy does not advertise it and would send that text to the model. The legacy reader
-deletes its scratch `/usage` session when the server advertises `session/delete`, within
-three seconds and without affecting the reading.
+quota windows.
 
 Capability probes and real new/load/resume session snapshots use the same
-normalizer to project the builtin and legacy Antigravity quota readers. Session
+normalizer to project the builtin Antigravity quota reader. Session
 startup must not erase that declaration while updating the Provider cache;
 native Core declarations remain authoritative. Builtin quota display accepts
 only audited proxy and locale environment overrides. Credential/home overrides,
@@ -700,7 +702,7 @@ five seconds. Unconfirmed process release retains its owner and prevents a secon
 
 [Ownership decision](../../../../.agents/notes/implemented/architecture/2026-10-10-effect-login-shell-probe.md).
 
-Provider quota refresh uses `queryLocalAcpRateLimits`: initialize a separately owned ACP process, verify Core `rateLimits.query`, query without a session, and await process-tree cleanup. The official registry Antigravity server uses `antigravity-quota.ts` instead when Core query support is absent: create a scratch session with no MCP servers, wait for its advertised `usage` command, and parse the official `/usage` reply into named weekly and five-hour windows. Its existing launcher and account environment are preserved; no separate CLI or credential reader is used. Missing commands, unavailable/malformed quota, cancellation and timeout preserve cached quota. The session execution service owns Provider coalescing and guarded Flock publication. See the [quota refresh decision](../../../../.agents/notes/implemented/architecture/2026-10-13-provider-quota-refresh.md).
+Provider quota refresh uses `queryLocalAcpRateLimits`: initialize a separately owned ACP process, verify Core `rateLimits.query`, query without a session, and await process-tree cleanup; builtin Antigravity instead runs `agy --print /usage --output-format json` with its launch environment. Missing commands, unavailable/malformed quota, cancellation and timeout preserve cached quota. The session execution service owns Provider coalescing and guarded Flock publication. See the [quota refresh decision](../../../../.agents/notes/implemented/architecture/2026-10-13-provider-quota-refresh.md).
 
 Account eligibility for both renderer display and daemon refresh lives in
 [`subscription-quota.ts`](../../../../packages/shared/src/subscription-quota.ts).

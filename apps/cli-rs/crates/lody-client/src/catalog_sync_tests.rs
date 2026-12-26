@@ -960,3 +960,145 @@ async fn meta_obs_recovers_baseline_and_publishes_after_rescan_failure() {
 
     h.shutdown();
 }
+
+#[tokio::test]
+async fn refresh_workspace_rows_local_updates_snapshot_after_remote_pulled() {
+    use crate::rooms::wire_value_from_json;
+    use serde_json::json;
+
+    let (client_io, server_io) = duplex(256 * 1024);
+    let seed_ws = Arc::new(AtomicBool::new(false));
+    let sync_rooms_calls = Arc::new(AtomicUsize::new(0));
+    let seed_ws_srv = Arc::clone(&seed_ws);
+    let sync_rooms_srv = Arc::clone(&sync_rooms_calls);
+    let ws = WorkspaceId("ws-refresh-local".to_string());
+    let wf_room = RoomKey::flock(workspace_flock_id(&ws));
+    let wf_room_srv = wf_room.clone();
+    let srv_task = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; len];
+            if reader.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
+                continue;
+            };
+            let data = match env.request {
+                ClientRequest::SyncRooms { .. } => {
+                    sync_rooms_srv.fetch_add(1, Ordering::SeqCst);
+                    RpcResult::SyncReport {
+                        tx_id: TxId(0),
+                        pushed_frames: 0,
+                        pulled_frames: 0,
+                        blocked_rooms: 0,
+                        receiving_held: false,
+                    }
+                }
+                ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
+                    tx_id: TxId(0),
+                    room_tx_id: TxId(0),
+                    entries: Vec::new(),
+                },
+                ClientRequest::FlockScanPage { room, .. } => {
+                    let entries = if room == wf_room_srv && seed_ws_srv.load(Ordering::SeqCst) {
+                        vec![FlockStateEntry {
+                            key: crate::rooms::flock_key(&["mcpServer", "mcp-late"]),
+                            value: wire_value_from_json(&json!({
+                                "id": "mcp-late",
+                                "name": "Late MCP",
+                                "transport": "http",
+                                "enabledByDefault": false,
+                                "connection": {
+                                    "transport": "http",
+                                    "url": "https://late.invalid/mcp"
+                                }
+                            }))
+                            .expect("wire"),
+                            deleted: false,
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    RpcResult::FlockPage {
+                        tx_id: TxId(0),
+                        room_tx_id: TxId(1),
+                        page: FlockReadPage {
+                            entries,
+                            cursor: None,
+                            eof: true,
+                            examined_rows: 1,
+                            examined_bytes: 0,
+                        },
+                    }
+                }
+                ClientRequest::GetRemoteStatus { .. } => RpcResult::RemoteStatusSnapshot {
+                    statuses: Vec::new(),
+                },
+                _ => RpcResult::Ack {
+                    tx_id: TxId(0),
+                    room_tx_id: TxId(0),
+                    receiving_held: false,
+                },
+            };
+            let msg = ServerMessage::Ok {
+                req_id: env.req_id,
+                data,
+            };
+            if let Ok(frame) = encode_length_prefixed(&msg) {
+                drop(writer.write_all(&frame).await);
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_000));
+    let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 16));
+    let hub = CatalogSyncHub::new(Arc::clone(&repo_client), clock, bus);
+    let ns = repo_client.namespace(
+        &ws.0,
+        NamespaceConfig {
+            remote_id: Some(DEFAULT_REMOTE_ID.to_string()),
+            ..NamespaceConfig::default()
+        },
+    );
+    let coord = hub.attach_workspace(&ws, ns, true);
+
+    coord
+        .request_catalog(true)
+        .await
+        .expect("initial catalog request");
+    let initial = coord.ensure_snapshot(true).await.expect("initial snapshot");
+    assert!(initial.workspace_rows.is_empty());
+    assert!(coord.remote_pulled.load(Ordering::Acquire));
+    let syncs_after_initial = sync_rooms_calls.load(Ordering::SeqCst);
+    assert!(syncs_after_initial >= 1);
+
+    seed_ws.store(true, Ordering::SeqCst);
+    let (rows, synced) = coord
+        .refresh_workspace_rows_local()
+        .await
+        .expect("refresh workspace rows local");
+    assert!(synced);
+    assert!(rows.iter().any(|r| {
+        r.key == vec![json!("mcpServer"), json!("mcp-late")]
+            && r.value.as_ref().is_some_and(|v| v["id"] == "mcp-late")
+    }));
+    let updated = coord.snapshot();
+    assert!(updated.workspace_synced);
+    assert!(
+        updated
+            .workspace_rows
+            .iter()
+            .any(|r| r.key == vec![json!("mcpServer"), json!("mcp-late")])
+    );
+    assert_eq!(sync_rooms_calls.load(Ordering::SeqCst), syncs_after_initial);
+
+    hub.stop_all();
+    srv_task.abort();
+}

@@ -327,7 +327,28 @@ export async function sendDesktop(
   project?: Awaited<ReturnType<typeof machineProject>>
 ) {
   const turnId = randomUUID()
-  appendSessionUserTurn(session.doc, sid, turnId, prompt, { userId, agentType: 'scripted-acp' })
+  const inputConfig = {
+    prompt,
+    cliType: 'custom',
+    agentType: 'scripted-acp',
+    modelId: 'v2-pro',
+    modeId: 'agent'
+  }
+  const prepared = await ipc('e2ee.prepareDispatch', ws, machineId, {
+    sessionId: sid,
+    userTurnId: turnId,
+    userId,
+    timestamp: new Date().toISOString(),
+    inputConfig
+  })
+  assert.ok(prepared?.e2eeIntent, 'missing e2eeIntent from e2ee.prepareDispatch')
+  appendSessionUserTurn(session.doc, sid, turnId, prompt, {
+    userId,
+    agentType: 'scripted-acp',
+    modelId: 'v2-pro',
+    modeId: 'agent',
+    e2eeIntent: prepared.e2eeIntent
+  })
   await session.sync()
   const meta = await desktopRoom(ipc, ws, null, worker)
   try {

@@ -117,7 +117,7 @@ lody session history <sessionId> --json
 提前配置好可复用的 [Agent 角色](/zh/docs/agent-roles)（如 `Reviewer`、`Frontend`、`Release`），外部 Agent 每次派发时只需传 `--agent-role <名称>`，不必手动拼接 `--machine`、`--agent-config`、`--model` 与 `--mode`。
 </Callout>
 
-## `lody-cli` 内置的安全与可靠性护栏
+## 安全默认行为
 
 直接安装官方 `lody-cli` skill，可以避免外部 Agent 盲猜命令行参数带来的常见踩坑：
 

@@ -6,13 +6,13 @@
 
 use super::LoroE2eeRuntimeEngine;
 use super::custody::write_atomic_0600;
+use super::password_wraps::{load_password_wraps, wrap_refs};
 use super::pins::VerifiedPinProof;
 use super::recovery::{
     cloud_cas_index, cloud_has_account_vault, cloud_put_and_optional_cas, cloud_put_entry,
     cloud_read_entry, cloud_read_index, cloud_replacement_state,
-    fetch_and_verify_ledger_from_cloud, has_installed_custody, load_password_slots,
-    resolve_genesis_record_bytes, resolve_locator, revoke_prior_recovery_devices,
-    revoke_specific_recovery_device,
+    fetch_and_verify_ledger_from_cloud, has_installed_custody, resolve_genesis_record_bytes,
+    resolve_locator, revoke_prior_recovery_devices, revoke_specific_recovery_device,
 };
 use crate::e2ee::E2eeCloudRpcPort;
 use crate::e2ee_endpoints::E2eeConvexEndpoint as Ep;
@@ -26,9 +26,8 @@ use loro_e2ee::dto::RecoveryVaultIndexVersionDto;
 use loro_e2ee::loro_e2ee_core::kdf::Argon2idParams;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{DeviceKind, LedgerView, MembershipId};
 use loro_e2ee::loro_e2ee_core::protocol::vault::{
-    IndexUpdate, MAX_VAULT_PASSWORD_GENERATIONS, RecoveryVault, VaultCiphertext, VaultError,
-    VerifiedPasskeyPrf, VerifiedPasskeyRegistration, normalize_recovery_password,
-    open_recovery_file, passkey_entry_id, password_wrap_entry_id, verify_passkey_prf,
+    IndexUpdate, RecoveryVault, VaultError, VerifiedPasskeyPrf, VerifiedPasskeyRegistration,
+    normalize_recovery_password, open_recovery_file, passkey_entry_id, verify_passkey_prf,
     verify_passkey_registration,
 };
 use serde::{Deserialize, Serialize};
@@ -296,18 +295,14 @@ async fn probe_vault_methods(
         .await
         .map_err(map_cloud_err)?
         .is_some();
-    let mut has_password = false;
-    for g in 0..MAX_VAULT_PASSWORD_GENERATIONS {
-        if let Ok(eid) = password_wrap_entry_id(vault_id, g)
-            && cloud_read_entry(cloud, vault_id, &eid)
-                .await
-                .map_err(map_cloud_err)?
-                .is_some()
-        {
-            has_password = true;
-            break;
-        }
-    }
+    let revision = cloud_read_index(cloud, vault_id)
+        .await
+        .map_err(map_cloud_err)?
+        .map(|idx| idx.revision);
+    let has_password = !load_password_wraps(cloud, vault_id, revision, 1)
+        .await
+        .map_err(map_cloud_err)?
+        .is_empty();
     Ok(DesktopMethodsSummary {
         has_file,
         has_password,
@@ -470,10 +465,10 @@ async fn desktop_unlock_vault(
                 .await
                 .map_err(map_cloud_err)?
                 .ok_or_else(|| rec_err(PortErrorKind::Forbidden, "authentication"))?;
-            let owned = load_password_slots(cloud, &vault_id)
+            let owned = load_password_wraps(cloud, &vault_id, Some(idx.revision), 2)
                 .await
                 .map_err(map_cloud_err)?;
-            let refs: Vec<Option<&VaultCiphertext>> = owned.iter().map(|o| o.as_ref()).collect();
+            let refs = wrap_refs(&owned);
             let has_file = cloud_read_entry(cloud, &vault_id, &vault_id)
                 .await
                 .map_err(map_cloud_err)?

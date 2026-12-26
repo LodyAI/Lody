@@ -195,11 +195,13 @@ export class DataPlaneTestClient {
   private buf = '';
   public readonly messages: DataPlaneMessage[] = [];
   private closed = false;
+  private readonly socketPath: string;
+  private readonly token: string;
 
-  constructor(
-    private readonly socketPath: string,
-    private readonly token: string
-  ) {}
+  constructor(socketPath: string, token: string) {
+    this.socketPath = socketPath;
+    this.token = token;
+  }
 
   async connect(): Promise<void> {
     await new Promise<void>((resolve, reject) => {
@@ -434,9 +436,10 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
 
     hostPort = await getFreePort();
     env = {};
+    const preservedLodyEnv = new Set(['LODY_ACP_DIST_DIR', 'LODY_CLI_DIST_DIR']);
     for (const [k, v] of Object.entries(process.env)) {
       if (v === undefined) continue;
-      if (k.startsWith('LODY_') || k.startsWith('VITE_')) continue;
+      if ((k.startsWith('LODY_') && !preservedLodyEnv.has(k)) || k.startsWith('VITE_')) continue;
       env[k] = v;
     }
     env.HOME = homeDir;

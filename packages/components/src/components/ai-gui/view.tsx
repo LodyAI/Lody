@@ -359,8 +359,8 @@ import {
 import { getMentionKindIcon, MENTION_ICON_CLASS_NAME } from '@/components/mentions/mention-chips';
 import {
   applyQuoteSourceHighlight,
-  findQuoteSourceInMessages,
-  resolveQuoteSourceFromView,
+  findQuoteSource,
+  resolveQuoteSource,
   type QuoteSourceCandidate,
   type QuoteSourceMatch,
 } from './message-quote-navigation';
@@ -368,6 +368,7 @@ import {
   QuoteSourceNavigatorProvider,
   useQuoteExpandedTarget,
   type QuoteSourceNavigationRequest,
+  type QuoteSourceNavigator,
 } from './quote-source-context';
 import { isNativeIOSAppShell } from '@/lib/native-platform';
 import { Popover, Tooltip } from '@/ui/armed-overlays';
@@ -1920,6 +1921,8 @@ export interface SessionChatStreamHandle {
    * reserved below it for the reply, as soon as its row is rendered.
    */
   anchorMessage: (messageId: string) => void;
+  /** Scroll to a quoted passage and flash it; false when it cannot be found. */
+  navigateToQuoteSource: QuoteSourceNavigator;
 }
 
 export type SessionChatUser =
@@ -2082,6 +2085,7 @@ export interface SessionChatStreamViewProps {
     draft?: string
   ) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
+  forkNewSessionAvailable?: boolean;
   onForkWorktreeMenuOpen?: () => void;
   forkingAssistantMessageId?: string | null;
   agentActivityLabel?: string | null;
@@ -3609,6 +3613,7 @@ export const SessionChatStreamView = forwardRef<
       onCopyContext,
       onForkAsText,
       forkWorktreeAvailability = 'hidden',
+      forkNewSessionAvailable = false,
       onForkWorktreeMenuOpen,
       forkingAssistantMessageId,
       agentActivityLabel = null,
@@ -3663,17 +3668,14 @@ export const SessionChatStreamView = forwardRef<
     const [assistantExpansionVersion, setAssistantExpansionVersion] = useState(0);
     const [hoveredAssistantMessageId, setHoveredAssistantMessageId] = useState<string | null>(null);
     const [activeQuoteJump, setActiveQuoteJump] = useState<
-      (QuoteSourceMatch & { jumpId: number; snapshot: string }) | null
+      (QuoteSourceMatch & { jumpId: number; request: QuoteSourceNavigationRequest }) | null
     >(null);
     const quoteJumpCounterRef = useRef(0);
     const quoteNavRequestRef = useRef(0);
-    const quoteMountedRef = useRef(true);
     const quoteHighlightCleanupRef = useRef<(() => void) | null>(null);
     const quoteHydrationLeaseRef = useRef<{ release: () => void } | null>(null);
     const itemsRef = useRef(items);
     itemsRef.current = items;
-    const sessionIdRef = useRef(sessionId);
-    sessionIdRef.current = sessionId;
     const conversationViewRef = useRef(conversationView);
     conversationViewRef.current = conversationView;
     /**
@@ -4562,12 +4564,6 @@ export const SessionChatStreamView = forwardRef<
       [activeSearchBlockId, items, scrollRowToTop, virtualRows]
     );
 
-    useImperativeHandle(ref, () => ({ scrollToBottom, scrollToIndex, anchorMessage }), [
-      scrollToBottom,
-      scrollToIndex,
-      anchorMessage,
-    ]);
-
     const scrollRowToTopRef = useRef(scrollRowToTop);
     scrollRowToTopRef.current = scrollRowToTop;
 
@@ -4612,19 +4608,24 @@ export const SessionChatStreamView = forwardRef<
       []
     );
 
+    /** A jump owns its flash and the lease that keeps its message loaded; they end together. */
+    const disposeQuoteJump = useCallback(() => {
+      quoteHighlightCleanupRef.current?.();
+      quoteHighlightCleanupRef.current = null;
+      quoteHydrationLeaseRef.current?.release();
+      quoteHydrationLeaseRef.current = null;
+    }, []);
+
     const navigateToQuoteSource = useCallback(
-      ({ snapshot, fromMessageId }: QuoteSourceNavigationRequest): boolean | Promise<boolean> => {
+      (request: QuoteSourceNavigationRequest): boolean | Promise<boolean> => {
         const requestToken = ++quoteNavRequestRef.current;
-        const requestSessionId = sessionIdRef.current;
 
         const commitMatch = (
           match: QuoteSourceMatch,
           matchedMessage: SessionHistoryParsed | undefined,
           lease?: { release: () => void }
         ): true => {
-          quoteHighlightCleanupRef.current?.();
-          quoteHighlightCleanupRef.current = null;
-          quoteHydrationLeaseRef.current?.release();
+          disposeQuoteJump();
           quoteHydrationLeaseRef.current = lease ?? null;
           if (matchedMessage) {
             ensureAssistantQuoteTargetExpanded(matchedMessage, match.itemIndices);
@@ -4632,7 +4633,7 @@ export const SessionChatStreamView = forwardRef<
           setActiveQuoteJump({
             ...match,
             jumpId: ++quoteJumpCounterRef.current,
-            snapshot,
+            request,
           });
           return true;
         };
@@ -4651,18 +4652,15 @@ export const SessionChatStreamView = forwardRef<
               items: item.message.items,
             });
           }
-          const immediate = findQuoteSourceInMessages(hydratedCandidates, snapshot, fromMessageId);
+          const immediate = findQuoteSource(hydratedCandidates, request);
           return immediate ? commitMatch(immediate, hydratedById.get(immediate.messageId)) : false;
         }
 
         const isCancelled = () =>
-          !quoteMountedRef.current ||
-          sessionIdRef.current !== requestSessionId ||
-          quoteNavRequestRef.current !== requestToken ||
-          conversationViewRef.current !== view;
+          quoteNavRequestRef.current !== requestToken || conversationViewRef.current !== view;
 
         const applyResolution = (
-          resolution: Awaited<ReturnType<typeof resolveQuoteSourceFromView>>
+          resolution: Awaited<ReturnType<typeof resolveQuoteSource>>
         ): boolean => {
           if (resolution.status === 'cancelled') return true;
           if (resolution.status === 'not-found') return false;
@@ -4678,16 +4676,16 @@ export const SessionChatStreamView = forwardRef<
           return commitMatch(resolution.match, parsed, resolution.lease);
         };
 
-        const resolved = resolveQuoteSourceFromView(view, snapshot, {
-          fromMessageId,
-          isCancelled,
-        });
-        if (resolved && typeof resolved === 'object' && 'then' in resolved) {
-          return resolved.then(applyResolution);
-        }
-        return applyResolution(resolved);
+        const resolved = resolveQuoteSource(view, request, isCancelled);
+        return 'then' in resolved ? resolved.then(applyResolution) : applyResolution(resolved);
       },
-      [ensureAssistantQuoteTargetExpanded]
+      [disposeQuoteJump, ensureAssistantQuoteTargetExpanded]
+    );
+
+    useImperativeHandle(
+      ref,
+      () => ({ scrollToBottom, scrollToIndex, anchorMessage, navigateToQuoteSource }),
+      [scrollToBottom, scrollToIndex, anchorMessage, navigateToQuoteSource]
     );
 
     useEffect(() => {
@@ -4743,34 +4741,26 @@ export const SessionChatStreamView = forwardRef<
         return fallback >= 0 ? { index: fallback, key: rows[fallback]!.key } : null;
       };
 
-      const isVisibleInViewport = (el: HTMLElement): boolean => {
-        const viewport =
-          scrollViewportElementRef.current ??
-          scrollRootRef.current?.querySelector<HTMLElement>('.chat-scrollbar');
-        if (!viewport) return true;
-        const viewportRect = viewport.getBoundingClientRect();
-        const rect = el.getBoundingClientRect();
-        if (viewportRect.height === 0 || rect.height === 0) return true;
-        return rect.top >= viewportRect.top + 16 && rect.bottom <= viewportRect.bottom - 16;
-      };
-
       const highlightTargets = (roots: HTMLElement[]) => {
         if (highlighted) return;
         highlighted = true;
         quoteHighlightCleanupRef.current?.();
         const jumpId = activeQuoteJump.jumpId;
-        const { clear } = applyQuoteSourceHighlight(roots, activeQuoteJump.snapshot, {
+        const { snapshot, source } = activeQuoteJump.request;
+        const { matched, clear } = applyQuoteSourceHighlight(roots, snapshot, {
+          source,
           onClear: () => {
             if (quoteJumpCounterRef.current === jumpId) {
               quoteHydrationLeaseRef.current?.release();
               quoteHydrationLeaseRef.current = null;
             }
-            if (quoteMountedRef.current) {
-              setActiveQuoteJump((current) => (current?.jumpId === jumpId ? null : current));
-            }
+            setActiveQuoteJump((current) => (current?.jumpId === jumpId ? null : current));
           },
         });
         quoteHighlightCleanupRef.current = clear;
+        listRef.current?.revealContent(matched ?? roots[0]!, {
+          smooth: lastScrolledRowKey === null,
+        });
       };
 
       const tryReveal = () => {
@@ -4781,11 +4771,6 @@ export const SessionChatStreamView = forwardRef<
         const allTargetsMounted = targets.length >= activeQuoteJump.itemIndices.length;
 
         if (allTargetsMounted) {
-          const targetRow = resolveTargetRow();
-          if (lastScrolledRowKey === null && !isVisibleInViewport(targets[0]!) && targetRow) {
-            lastScrolledRowKey = targetRow.key;
-            scrollRowToTopRef.current(targetRow.index, true);
-          }
           highlightTargets(targets);
           return;
         }
@@ -4823,26 +4808,15 @@ export const SessionChatStreamView = forwardRef<
       };
     }, [activeQuoteJump]);
 
-    useEffect(() => {
-      quoteNavRequestRef.current += 1;
-      quoteHighlightCleanupRef.current?.();
-      quoteHighlightCleanupRef.current = null;
-      quoteHydrationLeaseRef.current?.release();
-      quoteHydrationLeaseRef.current = null;
-      setActiveQuoteJump(null);
-    }, [sessionId]);
-
-    useEffect(() => {
-      quoteMountedRef.current = true;
-      return () => {
-        quoteMountedRef.current = false;
+    // Leaving the conversation withdraws pending lookups and ends the jump.
+    useEffect(
+      () => () => {
         quoteNavRequestRef.current += 1;
-        quoteHighlightCleanupRef.current?.();
-        quoteHighlightCleanupRef.current = null;
-        quoteHydrationLeaseRef.current?.release();
-        quoteHydrationLeaseRef.current = null;
-      };
-    }, []);
+        disposeQuoteJump();
+        setActiveQuoteJump(null);
+      },
+      [disposeQuoteJump, sessionId]
+    );
 
     const quoteExpandedTarget = useMemo(
       () =>
@@ -5051,6 +5025,7 @@ export const SessionChatStreamView = forwardRef<
               )}
               onFork={canForkAssistantMessage ? onForkLastAssistant : undefined}
               forkWorktreeAvailability={forkWorktreeAvailability}
+              forkNewSessionAvailable={forkNewSessionAvailable}
               onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
               isForking={forkingAssistantMessageId === row.item.message.id}
               onFileDiffClick={onFileDiffClick}
@@ -8861,6 +8836,7 @@ const AssistantForkButton = ({
   xstyle,
   isForking,
   worktreeAvailability,
+  newSessionAvailable = false,
   onFork,
   onWorktreeMenuOpen,
 }: {
@@ -8869,6 +8845,7 @@ const AssistantForkButton = ({
   xstyle?: stylex.StyleXStyles;
   isForking?: boolean;
   worktreeAvailability: SessionForkWorktreeAvailability;
+  newSessionAvailable?: boolean;
   onFork?: (turnId: string, destination?: SessionForkDestination) => void;
   onWorktreeMenuOpen?: () => void;
 }) => {
@@ -8902,6 +8879,7 @@ const AssistantForkButton = ({
         if (open) onWorktreeMenuOpen?.();
       }}
       worktreeAvailability={worktreeAvailability}
+      newSessionAvailable={newSessionAvailable}
       nativeForkAvailable={!!onFork && !isForking}
       onEditInFork={onEditInFork}
       onForkAsText={forkAsText ? () => forkAsText(turnId) : undefined}
@@ -8925,6 +8903,7 @@ export const AssistantTurnFooter = ({
   isLatestTurn = false,
   onFork,
   forkWorktreeAvailability = 'hidden',
+  forkNewSessionAvailable = false,
   onForkWorktreeMenuOpen,
   isForking,
 }: {
@@ -8941,6 +8920,7 @@ export const AssistantTurnFooter = ({
   isLatestTurn?: boolean;
   onFork?: (turnId: string, destination?: SessionForkDestination) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
+  forkNewSessionAvailable?: boolean;
   onForkWorktreeMenuOpen?: () => void;
   isForking?: boolean;
 }) => {
@@ -9163,6 +9143,7 @@ export const AssistantTurnFooter = ({
                   xstyle={viewStyles.forkFooterSpacing}
                   isForking={isForking}
                   worktreeAvailability={forkWorktreeAvailability}
+                  newSessionAvailable={forkNewSessionAvailable}
                   onFork={showFinishedMetadata ? onFork : undefined}
                   onWorktreeMenuOpen={onForkWorktreeMenuOpen}
                 />
@@ -9236,6 +9217,7 @@ interface AssistantChatItemProps {
   assistantActions?: AssistantMessageAction[];
   onFork?: (turnId: string, destination?: SessionForkDestination) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
+  forkNewSessionAvailable?: boolean;
   onForkWorktreeMenuOpen?: () => void;
   isForking?: boolean;
   onFileDiffClick?: (turnId: string, filePath: string) => void;
@@ -9347,6 +9329,7 @@ const areAssistantChatItemPropsEqual = (
   prev.onWorkedGroupExpandedChange === next.onWorkedGroupExpandedChange &&
   prev.onFork === next.onFork &&
   prev.forkWorktreeAvailability === next.forkWorktreeAvailability &&
+  prev.forkNewSessionAvailable === next.forkNewSessionAvailable &&
   prev.onForkWorktreeMenuOpen === next.onForkWorktreeMenuOpen &&
   prev.isForking === next.isForking &&
   prev.isTurnHovered === next.isTurnHovered &&
@@ -9366,6 +9349,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
   assistantActions,
   onFork,
   forkWorktreeAvailability,
+  forkNewSessionAvailable,
   onForkWorktreeMenuOpen,
   isForking,
   onFileDiffClick,
@@ -9518,6 +9502,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
               isLatestTurn={isLatestTurn}
               onFork={onFork}
               forkWorktreeAvailability={forkWorktreeAvailability}
+              forkNewSessionAvailable={forkNewSessionAvailable}
               onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
               isForking={isForking}
             />

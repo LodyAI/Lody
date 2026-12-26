@@ -120,6 +120,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sessionTitleRegeneration: 'sessionTitleRegeneration',
   gitHostControl: 'gitHostControl',
   sessionAgentSwitch: 'sessionAgentSwitch',
+  sessionForkNewSession: 'sessionForkNewSession',
   machineAgentConfig: 'machineAgentConfig',
 } as const;
 
@@ -188,11 +189,9 @@ export const SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION = 2;
 export const SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION = 3;
 /** Host settings carry optional `locale` (nullable in updates to clear to system locale); older daemons reject it. */
 export const SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION = 4;
-/** Get/update carry the `tools` execution policy (read/search/edit); older daemons reject the field and `includeTools`. */
-export const SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION = 5;
 /** The encrypted feature path forwards the same machine-wide host-settings methods. */
 export const SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION =
-  SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION;
+  SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION;
 /** `sorbet/plugins-{scan,config-get,config-update,entry-configure}` over Local Machine RPC. */
 export const SORBET_PLUGINS_PROTOCOL_VERSION = 1;
 /** v2 adds opt-in `includeCompatibility` to `sorbet/plugins-scan` for `'degraded'` status and Pi compatibility reports. */
@@ -297,6 +296,8 @@ export const GIT_HOST_CONTROL_LIST_PROTOCOL_VERSION = 3;
 export const GIT_HOST_CONTROL_PROTOCOL_VERSION = 4;
 /** Daemon supports switching to another Agent Config on the same machine for the next turn. */
 export const SESSION_AGENT_SWITCH_PROTOCOL_VERSION = 1;
+/** Daemon accepts `session/fork` with `targetContext: { kind: 'new-session' }` for non-worktree sessions. */
+export const SESSION_FORK_NEW_SESSION_PROTOCOL_VERSION = 1;
 
 export type MachineProtocolCapabilityCarrier = {
   protocolCapabilities?: MachineProtocolCapabilities;
@@ -525,6 +526,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration]:
     SESSION_TITLE_REGENERATION_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch]: SESSION_AGENT_SWITCH_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.sessionForkNewSession]: SESSION_FORK_NEW_SESSION_PROTOCOL_VERSION,
 };
 
 /**
@@ -1167,6 +1169,16 @@ export function machineSupportsSessionAgentSwitch(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.sessionAgentSwitch,
     SESSION_AGENT_SWITCH_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsSessionForkNewSession(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionForkNewSession,
+    SESSION_FORK_NEW_SESSION_PROTOCOL_VERSION
   );
 }
 

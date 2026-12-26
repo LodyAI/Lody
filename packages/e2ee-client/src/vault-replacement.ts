@@ -13,10 +13,9 @@ import {
   type WorkspaceRecoveryInput,
 } from '@lody/e2ee-core';
 import {
-  MAX_VAULT_PASSWORD_GENERATIONS,
+  readLatestPasswordWraps,
   hashRecordBytes,
   parseRecoveryFile,
-  passwordWrapEntryId,
 } from '@lody/e2ee-core/protocol';
 import { RecoveryVaultLocalStore, type RecoveryVaultStore } from '@lody/e2ee-core/services';
 import type { E2eePasskeyPort } from '@lody/platform/e2ee-passkey';
@@ -96,17 +95,11 @@ export const readVaultMethods = (input: {
   readonly isReplacing?: boolean;
 }): Effect.Effect<RecoveryVaultMethodsSummary, unknown> =>
   Effect.gen(function* () {
-    const slotIds = Array.from({ length: MAX_VAULT_PASSWORD_GENERATIONS }, (_, generation) =>
-      passwordWrapEntryId(input.vaultId, generation)
-    );
-    const [fileEntry, slots, summaryRaw, remoteIndex] = yield* Effect.all(
+    const [fileEntry, firstWraps, summaryRaw, remoteIndex] = yield* Effect.all(
       [
         input.store.readEntry(input.vaultId, input.vaultId),
-        typeof input.store.readEntries === 'function'
-          ? input.store.readEntries(input.vaultId, slotIds)
-          : Effect.forEach(slotIds, (entryId) => input.store.readEntry(input.vaultId, entryId), {
-              concurrency: 4,
-            }),
+        // The first page of password slots does not depend on the index, so read it alongside.
+        readLatestPasswordWraps(input.store, input.vaultId, -1, 1),
         input.local.read(methodsSummaryKey(input.vaultId)),
         typeof input.store.readIndex === 'function'
           ? input.store.readIndex(input.vaultId)
@@ -124,7 +117,9 @@ export const readVaultMethods = (input: {
         hasPasskey: summary.hasPasskey,
       };
     }
-    const hasPassword = slots.some((entry) => entry !== null);
+    const hasPassword =
+      firstWraps.length > 0 ||
+      (yield* readLatestPasswordWraps(input.store, input.vaultId, remoteRevision, 1, 8)).length > 0;
     if (input.isReplacing) {
       if (!hasFile && remoteIndex === null) {
         return { hasFile: false, hasPassword: false, hasPasskey: false };

@@ -113,17 +113,13 @@ describe('fetchAcpCapabilities', () => {
     mocks.startLocalAcpAgent.mockImplementation(async () => createSuccessfulStartupResult());
   });
 
-  it('projects the official registry Antigravity quota reader without enabling custom namesakes', async () => {
-    const official = await fetchAcpCapabilities(
-      'registry',
-      'antigravity-acp',
-      createSilentLogger()
-    );
+  it('projects the builtin Antigravity quota reader without enabling legacy registry or custom namesakes', async () => {
     const builtin = await fetchAcpCapabilities('builtin', 'antigravity', createSilentLogger());
     expect(builtin.rateLimits).toEqual({ version: 1, query: true });
+    const legacy = await fetchAcpCapabilities('registry', 'antigravity-acp', createSilentLogger());
     const custom = await fetchAcpCapabilities('custom', 'antigravity-acp', createSilentLogger());
     const other = await fetchAcpCapabilities('registry', 'another-agent', createSilentLogger());
-    expect(official.rateLimits).toEqual({ version: 1, query: true });
+    expect(legacy.rateLimits).toBeUndefined();
     expect(custom.rateLimits).toBeUndefined();
     expect(other.rateLimits).toBeUndefined();
   });

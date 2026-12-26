@@ -577,7 +577,7 @@ impl LoroE2eeRuntimeEngine {
             return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
         }
         if view.rotation_required {
-            let _rotated_epoch = Box::pin(rt.rotate_epoch(RotationKind::PublishEpoch))
+            let _rotated_epoch = Box::pin(self.run_rotate_epoch(&rt, RotationKind::PublishEpoch))
                 .await
                 .map_err(|e| map_runtime_err(&e))?;
             view = rt.sync_ledger().await.map_err(|e| map_runtime_err(&e))?;

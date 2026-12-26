@@ -108,6 +108,7 @@ struct ProductionStoragePlan {
     repo_client: RwLock<Option<Arc<RepoClient>>>,
     at_rest_keys: Arc<AtRestKeyRing>,
     e2ee_store: Arc<SqliteE2eeStore>,
+    today_asset_http: RwLock<Option<reqwest::Client>>,
 }
 
 enum FacadePhase {
@@ -440,6 +441,7 @@ pub fn open_mobile_lody_client_with_ca(
             repo_client: RwLock::new(Some(repo_client)),
             at_rest_keys,
             e2ee_store,
+            today_asset_http: RwLock::new(None),
         },
         tokio_runtime,
         lifecycle_op_lock: Mutex::new(()),
