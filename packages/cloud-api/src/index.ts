@@ -104,6 +104,28 @@ import type { E2eeMemberRequests, E2eeMemberReplies } from './e2ee-members';
 import type { E2eeMachineSharingRequests, E2eeMachineSharingReplies } from './e2ee-machine-sharing';
 export type * from './e2ee-machine-sharing';
 export type * from './cloud-machines';
+export {
+  CLOUDFS_API_PREFIX,
+  CloudFsFileMetaSchema,
+  CloudFsHistoryCommitSummarySchema,
+  CloudFsHistoryHeadDocSchema,
+  CloudFsSnapshotCommitDocSchema,
+  CloudFsStatusResponseSchema,
+  CloudFsTokenGrantSchema,
+  CloudFsWireErrorBodySchema,
+  CloudFsWireListEntrySchema,
+  CloudFsWireListResponseSchema,
+  CloudFsWirePartUploadResponseSchema,
+  CloudFsWireSearchItemSchema,
+  CloudFsWireSearchListSchema,
+  CloudFsWireUploadPlanV2Schema,
+  CloudFsWireWriteResponseSchema,
+  CloudMemoryHttpError,
+  buildCloudMemoryContentPrefix,
+  buildCloudMemoryHistoryPrefix,
+  cloudFsPaths,
+  resolveMemoryRepoScope,
+} from './memory-storage';
 export type * from './memory-storage';
 import type {
   CloudMachinePowerState,

@@ -50,6 +50,7 @@ import {
   normalizeBaseUrl,
 } from '@lody/shared';
 import {
+  createCloudFsMemoryStoragePort,
   resolveRuntimeArtifactsBaseUrl,
   createLocalCloudPort,
   type CloudE2eePort,
@@ -92,6 +93,7 @@ export interface CloudCliPortOptions {
   serverBaseUrl: string;
   /** Optional operator mirror; the public artifact channel is the default. */
   runtimeArtifactsBaseUrl?: string;
+  /** Explicit override for the cloud memory adapter (`null` disables it). */
   memoryStorage?: CloudMemoryStoragePort | null;
   logger: Logger;
 }
@@ -1143,7 +1145,14 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
       logger: options.logger,
     }),
     attachmentUpload: { serverBaseUrl },
-    memoryStorage: options.memoryStorage ?? null,
+    memoryStorage:
+      options.memoryStorage !== undefined
+        ? options.memoryStorage
+        : createCloudFsMemoryStoragePort({
+            apiBaseUrl: authSiteUrl,
+            getBearerToken: () => options.token,
+            fetch: getCliHttpFetch({ logger: options.logger }),
+          }),
     remoteAutomation: {
       verifyControl: async (input) => {
         const response = await getCliHttpFetch({ logger: options.logger })(
