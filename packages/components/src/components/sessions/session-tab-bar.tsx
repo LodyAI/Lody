@@ -131,12 +131,12 @@ const styles = stylex.create({
     display: 'flex',
     width: '100%',
     minWidth: 0,
-    height: '32px',
+    height: '28px',
     alignItems: 'center',
     gap: space[1.5],
     overflow: 'hidden',
     borderWidth: 0,
-    borderRadius: radius.medium,
+    borderRadius: radius.small,
     paddingInline: space[3],
     fontSize: '0.9em',
     cursor: 'default',
@@ -1093,11 +1093,12 @@ export const SessionTabBar = memo(function SessionTabBar({
         aria-label={t('sessions.tabs.label', 'Session tabs')}
         // max-h-full keeps the strip inside a padded h-11 bar (macOS row pad).
         className={stylex.props(styles.adaptiveStrip).className}
-        // A filled first pill needs more than the 6px inter-tab gap from the
-        // workspace card's left edge, or it hugs the card's 14px corner. A solo tab
-        // has no fill, and a leading slot already supplies its own 8px gap, so
-        // those keep the tight 3px inset that leaves the label where it was.
-        paddingLeft={soloTab || leftSlot ? 3 : 8}
+        // Match the 6px inter-tab gap on a filled first pill: paired with the
+        // 28px tab centered in the 38px row (5px top inset), the top-left inset
+        // reads nearly symmetric and the 8px radius stays concentric with the
+        // card's 14px corner (14 - 6 = 8). A solo tab has no fill, and a leading
+        // slot already supplies its own 8px gap, so those keep 3px.
+        paddingLeft={soloTab || leftSlot ? 3 : 6}
         paddingRight={3}
       >
         {showParentTab && (
