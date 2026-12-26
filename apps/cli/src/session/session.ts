@@ -47,6 +47,10 @@ import {
   createAcpStartupMonitor,
 } from '@/agent/acp-startup-monitor';
 import { runNpxStartupWithRecovery } from '@/agent/acp-npx-startup-policy';
+import {
+  detectAntigravityMcpPreloadTimeout,
+  formatAntigravityMcpPreloadTimeoutWarning,
+} from '@/agent/antigravity-mcp-preload';
 import { runCodexRefreshStartupWithRetry } from './codex-refresh-startup';
 import { ensureLodyDataDir, getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { withLodyNpmCacheForNpx } from '@/agent/npx-cache';
@@ -831,11 +835,22 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
 
       // Use setEncoding to handle UTF-8 multibyte boundaries correctly
       let stderrTail = '';
+      let antigravityMcpPreloadTimeoutWarned = false;
       agentProcess.stderr?.setEncoding('utf8');
       agentProcess.stderr?.on('data', (chunk: string) => {
         if (chunk && !callbacks.withManagedProvider) {
           stderrTail = appendStderrTail(stderrTail, chunk);
           lastStderrTail = stderrTail;
+          // Antigravity preloads MCP servers itself and, on timeout, logs the
+          // failure to stderr but still returns a valid session. Surface it as a
+          // warning so a session without Lody MCP tools is not reported clean.
+          if (!antigravityMcpPreloadTimeoutWarned && detectAntigravityMcpPreloadTimeout(stderrTail)) {
+            antigravityMcpPreloadTimeoutWarned = true;
+            callbacks.onAgentWarning({
+              message: formatAntigravityMcpPreloadTimeoutWarning(),
+              source: 'configWarning',
+            });
+          }
           const preview = truncateLogText(chunk, {
             maxChars: 1200,
             headChars: 900,
