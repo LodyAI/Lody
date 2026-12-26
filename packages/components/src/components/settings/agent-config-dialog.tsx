@@ -157,6 +157,7 @@ import { Field } from './form-primitives';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
 import { BubInstallGuide } from './bub-install-guide';
 import { PiExtensionsField } from './pi-extensions-field';
+import { customProbeLimitation } from './use-provider-refresh';
 import { ProviderSetupRow } from './provider-setup-row';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
@@ -2286,6 +2287,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   // a manual probe, unless a live runtime check just proved the managed binary
   // is missing or incompatible. An available update does not invalidate a usable runtime.
   const customReady = !!parsedCustomAcp && testedCustomKey === customAcpKey;
+  const probeLimitation = customProbeLimitation(formData.cliType, probeError, t);
   const rawCapabilitiesReady = isCustom
     ? customReady
     : manuallyTested ||
@@ -3164,7 +3166,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
         </div>
         {(!waitingForBuiltinSetup || !isNarrowLayout) && (
           <div {...stylex.props(styles.headerActions)}>
-            {!waitingForBuiltinSetup && (
+            {!waitingForBuiltinSetup && !probeLimitation && (
               <ProbeStatus
                 isPreset={isPreset}
                 probing={probing}
@@ -3691,7 +3693,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
           {probeError && !isPreset && (
             <div {...stylex.props(styles.warning)}>
               <AlertTriangle aria-hidden="true" {...stylex.props(styles.warningMark)} />
-              <div {...stylex.props(styles.warningBody)}>{probeError}</div>
+              <div {...stylex.props(styles.warningBody)}>{probeLimitation ?? probeError}</div>
             </div>
           )}
           {probeError && isBubBuiltin && <BubInstallGuide />}
@@ -3825,6 +3827,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
               lower half of the form as one object rather than three captions. */}
           <div {...stylex.props(styles.sectionGroup)}>
             {!isPreset &&
+              !probeLimitation &&
               !acpProvidesSessionTitle &&
               (capabilitiesReady ? titleSelectors.length > 0 : true) && (
                 <Section

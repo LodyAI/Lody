@@ -4381,6 +4381,7 @@
   "settings.agent.provider.binaryReady": "Prêt",
   "settings.agent.provider.binaryRequired": "Téléchargement requis",
   "settings.agent.provider.binaryVerifying": "Vérification",
+  "settings.agent.provider.customProbeUnsupported": "Cette machine ne permet de vérifier à distance que les agents intégrés. Pour tester une commande personnalisée, utilisez la CLI TypeScript sur cette machine.",
   "settings.agent.provider.refreshFailed": "Échec de l'actualisation de {{agent}}",
   "settings.agent.provider.refreshSignIn": "Connectez-vous à ce fournisseur sur la machine sélectionnée, puis actualisez la liste.",
   "settings.agent.provider.previousModelList": "La liste de modèles précédente a été mise en cache {{ago}}.",

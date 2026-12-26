@@ -4381,6 +4381,7 @@
   "settings.agent.provider.binaryReady": "準備完了",
   "settings.agent.provider.binaryRequired": "ダウンロードが必要",
   "settings.agent.provider.binaryVerifying": "検証中",
+  "settings.agent.provider.customProbeUnsupported": "このマシンでリモートから確認できるのは組み込みエージェントのみです。カスタムコマンドをテストするには、このマシンで TypeScript CLI に切り替えてください。",
   "settings.agent.provider.refreshFailed": "{{agent}} の更新に失敗しました",
   "settings.agent.provider.refreshSignIn": "選択したマシンでこのプロバイダーにログインしてから、もう一度更新してください。",
   "settings.agent.provider.previousModelList": "前回のモデル一覧は{{ago}}にキャッシュされました。",

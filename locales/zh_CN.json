@@ -4551,6 +4551,7 @@
   "settings.agent.provider.binaryReady": "就绪",
   "settings.agent.provider.binaryRequired": "需要下载",
   "settings.agent.provider.binaryVerifying": "校验中",
+  "settings.agent.provider.customProbeUnsupported": "这台机器只支持远程检测内置 Agent。要测试自定义命令，请在这台机器上改用 TypeScript CLI。",
   "settings.agent.provider.refreshFailed": "刷新 {{agent}} 失败",
   "settings.agent.provider.refreshSignIn": "请在所选机器上登录这个服务后重试。",
   "settings.agent.provider.previousModelList": "上次的模型列表缓存于 {{ago}}。",

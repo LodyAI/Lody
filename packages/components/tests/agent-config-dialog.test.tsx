@@ -2419,6 +2419,55 @@ describe('AgentConfigDialog', () => {
     }
   );
 
+  it('distinguishes a busy machine from a built-in-only probe and allows a fresh test after switching CLI', async () => {
+    const failures = [
+      'request_failed: Provider checks are busy. Try again shortly.',
+      'request_failed: Could not run the built-in provider. Check the saved configuration, runtime and sign-in method.',
+    ];
+    await renderDialog(
+      {
+        kind: 'create',
+        initialForm: {
+          name: 'Synthetic agent',
+          cliType: 'custom',
+          agentType: 'custom-fixture',
+          customCommandLine: 'fixture-agent --acp',
+        },
+      },
+      createMachine('Workstation'),
+      undefined,
+      undefined,
+      async ({ machineId, configId }) => {
+        const failure = failures.shift();
+        if (failure) throw new Error(failure);
+        return {
+          type: 'machine/acp-capabilities-refresh_response',
+          machineId,
+          configId,
+          cliType: 'custom',
+          agentType: 'custom-fixture',
+          success: true,
+        };
+      }
+    );
+    const action = (label: string) =>
+      document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+    await act(async () => action('Test command')!.click());
+    expect(document.body.textContent).toContain('Provider checks are busy');
+    await act(async () => action('Retry capability probe')!.click());
+    expect(document.body.textContent).toContain('TypeScript CLI');
+    expect(document.body.textContent).not.toContain('request_failed');
+    expect(document.body.textContent).not.toContain('Click Test to refresh available options.');
+    expect(action('Retry capability probe')).toBeNull();
+    expect(action('Ready')).toBeNull();
+    expect(document.querySelector<HTMLInputElement>('#custom-acp-command')?.value).toBe(
+      'fixture-agent --acp'
+    );
+    await act(async () => action('Test command')!.click());
+    expect(action('Ready')).not.toBeNull();
+    expect(document.body.textContent).not.toContain('TypeScript CLI');
+  });
+
   it('saves the selected title model after testing capabilities', async () => {
     const mode: AgentConfigDialogMode = { kind: 'edit', config: createBuiltinConfig() };
     const onSubmit = vi.fn(async () => {});

@@ -4551,6 +4551,7 @@
   "settings.agent.provider.binaryReady": "Ready",
   "settings.agent.provider.binaryRequired": "Download required",
   "settings.agent.provider.binaryVerifying": "Verifying",
+  "settings.agent.provider.customProbeUnsupported": "This machine only supports remote checks for built-in agents. To test a custom command, switch this machine to the TypeScript CLI.",
   "settings.agent.provider.refreshFailed": "Failed to refresh {{agent}}",
   "settings.agent.provider.refreshSignIn": "Sign in to this provider on the selected machine, then refresh again.",
   "settings.agent.provider.previousModelList": "Previous model list cached {{ago}}.",

@@ -4668,6 +4668,7 @@
   "settings.agent.provider.binaryReady": "就緒",
   "settings.agent.provider.binaryRequired": "需要下載",
   "settings.agent.provider.binaryVerifying": "驗證中",
+  "settings.agent.provider.customProbeUnsupported": "這台機器只支援遠端檢測內建 Agent。若要測試自訂命令，請在這台機器上改用 TypeScript CLI。",
   "settings.agent.provider.refreshFailed": "重新整理 {{agent}} 失敗",
   "settings.agent.provider.refreshSignIn": "請在所選機器上登入這個服務後重試。",
   "settings.agent.provider.previousModelList": "上次的模型清單快取於 {{ago}}。",
