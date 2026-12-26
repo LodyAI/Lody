@@ -57,8 +57,8 @@ use loro_e2ee::loro_e2ee_core::protocol::pairing::{
 };
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
 use loro_e2ee::{
-    AccountPairingSummary, CustodyScope, E2eeBackend, E2eeRuntime, LedgerCheckpointPayload,
-    PendingPairingSession, RotationKind, RuntimeError,
+    AccountPairingSummary, CustodyContainer, CustodyScope, E2eeBackend, E2eeRuntime,
+    LedgerCheckpointPayload, PendingPairingSession, RotationKind, RuntimeError,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -71,6 +71,7 @@ use zeroize::Zeroizing;
 struct ApproverShowsRequesterSession {
     workspace_id: WorkspaceId,
     scope: CustodyScope,
+    member_id: MembershipId,
     keys: PairingKeys,
     request_digest: [u8; 32],
     request_id: Option<String>,
@@ -199,7 +200,8 @@ impl LoroE2eeRuntimeEngine {
         let device_name = optional_str(payload, "deviceName").unwrap_or("lody-client");
         let member_id = if let Some(raw) = optional_str(payload, "memberId") {
             decode_hex_16(raw, "memberId")?
-        } else if let Some(existing) = rt.member_id().await {
+        } else if let Some(existing) = local_member_id_if_active(self, workspace_id, gid, &rt).await
+        {
             existing
         } else {
             return Err(PortError::new(
@@ -795,21 +797,196 @@ impl LoroE2eeRuntimeEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn start_direct_requester_pairing(
+        &self,
+        ws: WorkspaceId,
+        gid: GroupId,
+        member_id: MembershipId,
+        account: String,
+        device_name: String,
+        attempt_id: Option<&str>,
+        approver_code: Option<String>,
+    ) -> PortResult<Value> {
+        let (secret_bytes, direction, account_dir, status, pairing_code_out, qr_payload) =
+            match approver_code {
+                Some(normalized_code) => {
+                    let secret = parse_pairing_string(&normalized_code).map_err(|_| {
+                        PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "invalid pairingCode format or checksum",
+                        )
+                    })?;
+                    (
+                        Zeroizing::new(*secret.as_bytes()),
+                        PairingDirection::ApproverShows,
+                        AccountPairingDirection::ApproverShows,
+                        "awaiting_approval",
+                        normalized_code,
+                        None,
+                    )
+                }
+                None => {
+                    let secret = Zeroizing::new(random_bytes::<16>()?);
+                    let raw_code = encode_pairing_secret(&secret);
+                    let qr = format!("lody://pair/{raw_code}");
+                    (
+                        secret,
+                        PairingDirection::RequesterShows,
+                        AccountPairingDirection::RequesterShows,
+                        "pending",
+                        raw_code,
+                        Some(qr),
+                    )
+                }
+            };
+        let keys = derive_pairing_keys(&secret_bytes);
+        let pairing_session_id = hex::encode(keys.lookup_id);
+        let scope = CustodyScope {
+            server_id: self
+                .control_backend()
+                .profile()
+                .server_id
+                .as_str()
+                .to_string(),
+            group_id: gid,
+        };
+        let profile = ProtocolProfile::LODY_V1;
+        let transport_seed = Zeroizing::new(random_bytes::<32>()?);
+        let encryption_seed = Zeroizing::new(random_bytes::<32>()?);
+        let signature_seed = Zeroizing::new(random_bytes::<32>()?);
+        let secrets = NodeDeviceSecrets {
+            transport_seed: *transport_seed,
+            encryption_seed: *encryption_seed,
+            signature_seed: *signature_seed,
+        };
+        let dev_id_info = secrets.derive_identity(&profile).map_err(|e| {
+            PortError::new(PortErrorKind::Internal, format!("derive identity: {e}"))
+        })?;
+        let key_bundle = KeyBundle::from_parts(
+            &dev_id_info.control_public_key,
+            &dev_id_info.signing_public_key,
+            &dev_id_info.encryption_public_key,
+            &dev_id_info.transport_public_key,
+        )
+        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("build key bundle: {e}")))?;
+        let device_id = dev_id_info.device_id;
+        let rnd = random_bytes::<32>()?;
+        let ev_fields = DeviceEvidenceFields {
+            genesis: gid,
+            target_membership_id: member_id,
+            kind: DeviceKind::Personal,
+            key_bundle,
+            machine_id: None,
+        };
+        let (evidence, _) =
+            sign_device_evidence_with_rnd(&secrets.signature_seed, &ev_fields, &rnd, &profile)
+                .map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        format!("sign device evidence: {e}"),
+                    )
+                })?;
+        let expires_at_ms = self
+            .clock
+            .now_epoch_ms()
+            .as_u64()
+            .saturating_add(DEFAULT_PAIRING_TTL_MS);
+        let device_credential = Zeroizing::new(random_bytes::<32>()?);
+        let cred_hash: [u8; 32] = Sha256::digest(device_credential.as_slice()).into();
+        let req = PairingRequestV2 {
+            account,
+            lookup_id: keys.lookup_id,
+            direction,
+            device_name: device_name.clone(),
+            expires_at: expires_at_ms,
+            rows: vec![PairingRequestRowV2 {
+                genesis: gid,
+                possession_evidence: evidence,
+                credential_hash: cred_hash,
+            }],
+        };
+        let req_bytes = encode_pairing_request(&req)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, format!("encode request: {e}")))?;
+        let req_tag = pairing_request_tag(&keys, &req)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, format!("tag request: {e}")))?;
+        let request_digest = pairing_request_digest(&req)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, format!("digest request: {e}")))?;
+        let summary = self
+            .control_adapter(&ws)
+            .pairing_submit(AccountPairingSubmitRequest {
+                lookup_id: pairing_session_id.clone(),
+                request_hex: hex::encode(&req_bytes),
+                request_tag_hex: hex::encode(req_tag),
+                direction: account_dir,
+                device_name,
+                expires_at: expires_at_ms,
+                workspaces: vec![AccountPairingWorkspaceDto {
+                    workspace_id: ws.0.clone(),
+                    genesis_hash: hex::encode(gid),
+                }],
+            })
+            .await
+            .map_err(|e| map_runtime_err(&RuntimeError::Backend(e)))?;
+        let safety_number = format_safety_number_from_bytes(&device_id);
+        approver_shows_requester_map().lock().await.insert(
+            pairing_session_id.clone(),
+            ApproverShowsRequesterSession {
+                workspace_id: ws.clone(),
+                scope,
+                member_id,
+                keys,
+                request_digest,
+                request_id: Some(summary.request_id),
+                secrets,
+                device_id,
+                device_credential,
+                expires_at_ms,
+            },
+        );
+        self.pending_pairing_workspaces
+            .lock()
+            .await
+            .insert(pairing_session_id.clone(), ws.clone());
+        if let Some(id) = attempt_id {
+            requester_attempts_map()
+                .lock()
+                .await
+                .insert(id.to_string(), (ws, pairing_session_id.clone()));
+        }
+        encode_s5(
+            "e2eePairStart",
+            E2eePairStartResult {
+                pairing_session_id,
+                status: status.to_string(),
+                pairing_code: Some(pairing_code_out),
+                qr_payload,
+                safety_number: Some(safety_number),
+                device_label: None,
+            },
+        )
+    }
+
     pub(super) async fn s5_e2ee_pair_start(&self, params: Value) -> PortResult<Value> {
         let p: E2eePairStartParams = decode_s5("e2eePairStart", params)?;
         match p.mode {
             E2eePairStartMode::Requester => {
-                let (ws, gid, member_id_opt) =
-                    resolve_requester_pairing_context(self, p.workspace_id.as_deref()).await?;
+                let (ws, gid, member_id_opt) = Box::pin(resolve_requester_pairing_context(
+                    self,
+                    p.workspace_id.as_deref(),
+                ))
+                .await?;
                 let rt = self.resolve_runtime_for_command(&ws, Some(gid)).await?;
                 let member_id = match member_id_opt {
                     Some(mid) => mid,
-                    None => rt.member_id().await.ok_or_else(|| {
-                        PortError::new(
-                            PortErrorKind::InvalidInput,
-                            "memberId could not be resolved for pair_start requester",
-                        )
-                    })?,
+                    None => local_member_id_if_active(self, &ws, gid, &rt)
+                        .await
+                        .ok_or_else(|| {
+                            PortError::new(
+                                PortErrorKind::InvalidInput,
+                                "memberId could not be resolved for pair_start requester",
+                            )
+                        })?,
                 };
                 let account = self
                     .current_account_id()
@@ -820,163 +997,34 @@ impl LoroE2eeRuntimeEngine {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "lody-mobile".to_string());
 
-                if let Some(raw_code) = p
+                let normalized_code = p
                     .pairing_code
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                {
-                    let normalized_code = normalize_pairing_code(raw_code);
-                    let secret = parse_pairing_string(&normalized_code).map_err(|_| {
-                        PortError::new(
-                            PortErrorKind::InvalidInput,
-                            "invalid pairingCode format or checksum",
-                        )
-                    })?;
-                    let keys = derive_pairing_keys(secret.as_bytes());
-                    let pairing_session_id = hex::encode(keys.lookup_id);
-                    let server_id = self
-                        .control_backend()
-                        .profile()
-                        .server_id
-                        .as_str()
-                        .to_string();
-                    let scope = CustodyScope {
-                        server_id,
-                        group_id: gid,
-                    };
-                    let profile = ProtocolProfile::LODY_V1;
-                    let transport_seed = Zeroizing::new(random_bytes::<32>()?);
-                    let encryption_seed = Zeroizing::new(random_bytes::<32>()?);
-                    let signature_seed = Zeroizing::new(random_bytes::<32>()?);
-                    let secrets = NodeDeviceSecrets {
-                        transport_seed: *transport_seed,
-                        encryption_seed: *encryption_seed,
-                        signature_seed: *signature_seed,
-                    };
-                    let dev_id_info = secrets.derive_identity(&profile).map_err(|e| {
-                        PortError::new(PortErrorKind::Internal, format!("derive identity: {e}"))
-                    })?;
-                    let key_bundle = KeyBundle::from_parts(
-                        &dev_id_info.control_public_key,
-                        &dev_id_info.signing_public_key,
-                        &dev_id_info.encryption_public_key,
-                        &dev_id_info.transport_public_key,
-                    )
-                    .map_err(|e| {
-                        PortError::new(PortErrorKind::Internal, format!("build key bundle: {e}"))
-                    })?;
-                    let device_id = dev_id_info.device_id;
-                    let rnd = random_bytes::<32>()?;
-                    let ev_fields = DeviceEvidenceFields {
-                        genesis: gid,
-                        target_membership_id: member_id,
-                        kind: DeviceKind::Personal,
-                        key_bundle,
-                        machine_id: None,
-                    };
-                    let (evidence, _) = sign_device_evidence_with_rnd(
-                        &secrets.signature_seed,
-                        &ev_fields,
-                        &rnd,
-                        &profile,
-                    )
-                    .map_err(|e| {
-                        PortError::new(
-                            PortErrorKind::Internal,
-                            format!("sign device evidence: {e}"),
-                        )
-                    })?;
-                    let now_ms = self.clock.now_epoch_ms().as_u64();
-                    let expires_at_ms = now_ms.saturating_add(DEFAULT_PAIRING_TTL_MS);
-                    let device_credential = Zeroizing::new(random_bytes::<32>()?);
-                    let cred_hash: [u8; 32] = Sha256::digest(device_credential.as_slice()).into();
-                    let req = PairingRequestV2 {
+                    .map(normalize_pairing_code);
+                if normalized_code.is_some() || local_slot_needs_replacement(self, &ws, gid).await {
+                    return Box::pin(self.start_direct_requester_pairing(
+                        ws,
+                        gid,
+                        member_id,
                         account,
-                        lookup_id: keys.lookup_id,
-                        direction: PairingDirection::ApproverShows,
-                        device_name: device_name.clone(),
-                        expires_at: expires_at_ms,
-                        rows: vec![PairingRequestRowV2 {
-                            genesis: gid,
-                            possession_evidence: evidence,
-                            credential_hash: cred_hash,
-                        }],
-                    };
-                    let req_bytes = encode_pairing_request(&req).map_err(|e| {
-                        PortError::new(PortErrorKind::Internal, format!("encode request: {e}"))
-                    })?;
-                    let req_tag = pairing_request_tag(&keys, &req).map_err(|e| {
-                        PortError::new(PortErrorKind::Internal, format!("tag request: {e}"))
-                    })?;
-                    let request_digest = pairing_request_digest(&req).map_err(|e| {
-                        PortError::new(PortErrorKind::Internal, format!("digest request: {e}"))
-                    })?;
-                    let submit_req = AccountPairingSubmitRequest {
-                        lookup_id: pairing_session_id.clone(),
-                        request_hex: hex::encode(&req_bytes),
-                        request_tag_hex: hex::encode(req_tag),
-                        direction: AccountPairingDirection::ApproverShows,
                         device_name,
-                        expires_at: expires_at_ms,
-                        workspaces: vec![AccountPairingWorkspaceDto {
-                            workspace_id: ws.0.clone(),
-                            genesis_hash: hex::encode(gid),
-                        }],
-                    };
-                    let summary = self
-                        .control_adapter(&ws)
-                        .pairing_submit(submit_req)
-                        .await
-                        .map_err(|e| map_runtime_err(&RuntimeError::Backend(e)))?;
-                    let safety_number = format_safety_number_from_bytes(&device_id);
-                    approver_shows_requester_map().lock().await.insert(
-                        pairing_session_id.clone(),
-                        ApproverShowsRequesterSession {
-                            workspace_id: ws.clone(),
-                            scope,
-                            keys,
-                            request_digest,
-                            request_id: Some(summary.request_id),
-                            secrets,
-                            device_id,
-                            device_credential,
-                            expires_at_ms,
-                        },
-                    );
-                    self.pending_pairing_workspaces
-                        .lock()
-                        .await
-                        .insert(pairing_session_id.clone(), ws.clone());
-                    if let Some(attempt_id) = p.attempt_id.as_deref() {
-                        requester_attempts_map()
-                            .lock()
-                            .await
-                            .insert(attempt_id.to_string(), (ws, pairing_session_id.clone()));
-                    }
-                    return encode_s5(
-                        "e2eePairStart",
-                        E2eePairStartResult {
-                            pairing_session_id,
-                            status: "awaiting_approval".to_string(),
-                            pairing_code: Some(normalized_code),
-                            qr_payload: None,
-                            safety_number: Some(safety_number),
-                            device_label: None,
-                        },
-                    );
+                        p.attempt_id.as_deref(),
+                        normalized_code,
+                    ))
+                    .await;
                 }
 
-                let session = self
-                    .pair_initiate_typed(
-                        &ws,
-                        gid,
-                        &account,
-                        &device_name,
-                        member_id,
-                        DEFAULT_PAIRING_TTL_MS,
-                    )
-                    .await?;
+                let session = Box::pin(self.pair_initiate_typed(
+                    &ws,
+                    gid,
+                    &account,
+                    &device_name,
+                    member_id,
+                    DEFAULT_PAIRING_TTL_MS,
+                ))
+                .await?;
                 drop(self.refresh_and_emit_status(&ws).await?);
                 let pairing_session_id = session.channel_id.clone();
                 let pairing_code =
@@ -1223,29 +1271,31 @@ impl LoroE2eeRuntimeEngine {
                 }
                 AccountPairingStatus::Pending | AccountPairingStatus::Approved => {}
             }
-            let verified_approval = claim.approvals.iter().any(|app_dto| {
-                let Ok(app_bytes) = hex::decode(&app_dto.approval_hex) else {
-                    return false;
-                };
-                let Ok(app_tag) = hex::decode(&app_dto.approval_tag_hex) else {
-                    return false;
-                };
-                verify_pairing_approval_bytes_and_tag(
+            let verified_approval = claim.approvals.iter().find_map(|app_dto| {
+                let app_bytes = hex::decode(&app_dto.approval_hex).ok()?;
+                let app_tag = hex::decode(&app_dto.approval_tag_hex).ok()?;
+                let app = verify_pairing_approval_bytes_and_tag(
                     &sess.keys,
                     &app_bytes,
                     &app_tag,
                     Some(&sess.request_digest),
                     None,
                 )
-                .is_ok()
+                .ok()?;
+                let admit_hash = app
+                    .rows
+                    .iter()
+                    .find(|r| r.genesis == sess.scope.group_id)?
+                    .admission_record_hash;
+                Some((app.approver_device_id, admit_hash))
             });
-            if !verified_approval {
+            let Some((approver_device_id, admit_hash)) = verified_approval else {
                 return poll_status_reply(
                     p.pairing_session_id,
                     "pending",
                     Some(vec![sess.workspace_id.0]),
                 );
-            }
+            };
 
             let cloud = self.require_cloud_rpc()?;
             let (_recs, view) = fetch_and_verify_ledger_from_cloud(
@@ -1255,7 +1305,19 @@ impl LoroE2eeRuntimeEngine {
                 sess.scope.group_id,
             )
             .await?;
-            if !view.inspect_state().devices.contains_key(&sess.device_id) {
+            let device_admitted = view
+                .inspect_state()
+                .devices
+                .get(&sess.device_id)
+                .is_some_and(|dev| {
+                    dev.kind == DeviceKind::Personal && dev.membership_id == sess.member_id
+                });
+            if !view.has_verified_record_hash(&admit_hash)
+                || view
+                    .historical_device_signing_key(&approver_device_id)
+                    .is_none()
+                || !device_admitted
+            {
                 return poll_status_reply(
                     p.pairing_session_id,
                     "pending",
@@ -1266,7 +1328,7 @@ impl LoroE2eeRuntimeEngine {
                 sess.workspace_id.clone(),
                 GenesisHash::from_bytes(sess.scope.group_id),
             ))?;
-            let installed = try_install_custody_from_mailbox(
+            let installed = Box::pin(try_install_custody_from_mailbox(
                 self,
                 &cloud,
                 &sess.workspace_id,
@@ -1274,7 +1336,7 @@ impl LoroE2eeRuntimeEngine {
                 &view,
                 &sess.secrets,
                 &sess.device_credential,
-            )
+            ))
             .await?;
             if installed {
                 approver_shows_requester_map()
@@ -1323,7 +1385,7 @@ impl LoroE2eeRuntimeEngine {
         let ws_id = ws.0.clone();
         let account_id = self.current_account_id().await?;
         let account_user_id = Self::account_user_id_bytes(&account_id);
-        match self.pair_complete_typed(&ws, account_user_id, None).await {
+        match Box::pin(self.pair_complete_typed(&ws, account_user_id, None)).await {
             Ok(done) => {
                 drop(self.refresh_and_emit_status(&ws).await?);
                 self.pending_pairing_workspaces
@@ -2642,17 +2704,58 @@ fn member_id_from_members_list(item: &Value, account_id: Option<&str>) -> Option
     None
 }
 
-async fn resolve_member_id_from_ledger(
+async fn local_slot_needs_replacement(
     engine: &LoroE2eeRuntimeEngine,
-    cloud: &Arc<dyn E2eeCloudRpcPort>,
-    workspace_id: &str,
+    ws: &WorkspaceId,
     gid: GroupId,
+) -> bool {
+    let revoked_in_mem = matches!(
+        engine.workspaces.read().get(ws),
+        Some(WorkspaceE2eeSlot::Encrypted(slot)) if slot.revoked_reason.is_some()
+    );
+    if revoked_in_mem {
+        return true;
+    }
+    matches!(
+        engine.store.load(&engine.custody_scope(gid)).await,
+        Ok(Some(stored))
+            if stored.safety_flags.effective_wipe_reason().is_some()
+                || !stored.custody_blob.is_empty()
+    )
+}
+
+async fn local_member_id_if_active(
+    engine: &LoroE2eeRuntimeEngine,
+    ws: &WorkspaceId,
+    gid: GroupId,
+    rt: &Arc<E2eeRuntime>,
+) -> Option<[u8; 16]> {
+    let revoked_in_mem = matches!(
+        engine.workspaces.read().get(ws),
+        Some(WorkspaceE2eeSlot::Encrypted(slot)) if slot.revoked_reason.is_some()
+    );
+    if revoked_in_mem {
+        return None;
+    }
+    let snap = rt.status_snapshot().await.ok()?;
+    if snap.wiped_reason.is_some() || snap.pending_wipe.is_some() {
+        return None;
+    }
+    let stored = engine.store.load(&engine.custody_scope(gid)).await.ok()??;
+    if stored.safety_flags.effective_wipe_reason().is_some() || stored.custody_blob.is_empty() {
+        return None;
+    }
+    let container = CustodyContainer::decode(&stored.custody_blob).ok()?;
+    if container.wiped {
+        return None;
+    }
+    rt.member_id().await
+}
+
+fn find_member_id_in_snapshot(
+    snap: &LedgerStateSnapshot,
     account_id: Option<&str>,
 ) -> Option<[u8; 16]> {
-    let (_recs, view) = fetch_and_verify_ledger_from_cloud(engine, cloud, workspace_id, gid)
-        .await
-        .ok()?;
-    let snap = view.inspect_state();
     let acct = account_id.map(str::trim).filter(|s| !s.is_empty())?;
     let expected_uid = LoroE2eeRuntimeEngine::account_user_id_bytes(acct);
     snap.members
@@ -2664,87 +2767,155 @@ async fn resolve_member_id_from_ledger(
         .map(|(mid, _)| *mid)
 }
 
+fn pick_member_id(
+    ledger_res: Option<(Option<[u8; 16]>, LedgerStateSnapshot)>,
+    fallback: Option<[u8; 16]>,
+) -> Option<[u8; 16]> {
+    match ledger_res {
+        Some((Some(mid), _)) => Some(mid),
+        Some((None, snap)) => fallback.filter(|mid| snap.members.contains_key(mid)),
+        None => fallback,
+    }
+}
+
+async fn resolve_member_id_from_ledger(
+    engine: &LoroE2eeRuntimeEngine,
+    cloud: &Arc<dyn E2eeCloudRpcPort>,
+    workspace_id: &str,
+    gid: GroupId,
+    account_id: Option<&str>,
+) -> Option<(Option<[u8; 16]>, LedgerStateSnapshot)> {
+    let (_recs, view) = fetch_and_verify_ledger_from_cloud(engine, cloud, workspace_id, gid)
+        .await
+        .ok()?;
+    let snap = view.inspect_state();
+    let mid = find_member_id_in_snapshot(&snap, account_id);
+    Some((mid, snap))
+}
+
 async fn resolve_requester_pairing_context(
     engine: &LoroE2eeRuntimeEngine,
     requested_ws: Option<&str>,
 ) -> PortResult<(WorkspaceId, [u8; 32], Option<[u8; 16]>)> {
-    if let Some(ws_id) = requested_ws {
+    let account_id = engine.current_account_id().await.ok();
+    let pinned_gid = match requested_ws {
+        Some(ws_id) => {
+            engine.group_id_from_pin_or_payload(&WorkspaceId(ws_id.to_string()), &json!({}))?
+        }
+        None => None,
+    };
+    let mut verified_snap: Option<LedgerStateSnapshot> = None;
+    let cloud_opt = engine.cloud_rpc();
+
+    if let (Some(ws_id), Some(gid)) = (requested_ws, pinned_gid) {
         let ws = WorkspaceId(ws_id.to_string());
-        if let Some(gid) = engine.group_id_from_pin_or_payload(&ws, &json!({}))?
-            && let Ok(rt) = engine.resolve_runtime_for_command(&ws, Some(gid)).await
-            && let Some(member_id) = rt.member_id().await
+        if let Some(cloud) = &cloud_opt {
+            if let Ok((_recs, view)) =
+                fetch_and_verify_ledger_from_cloud(engine, cloud, ws_id, gid).await
+            {
+                let snap = view.inspect_state();
+                if let Some(mid) = find_member_id_in_snapshot(&snap, account_id.as_deref()) {
+                    return Ok((ws, gid, Some(mid)));
+                }
+                verified_snap = Some(snap);
+            }
+        } else if let Ok(rt) = engine.resolve_runtime_for_command(&ws, Some(gid)).await
+            && let Some(member_id) = local_member_id_if_active(engine, &ws, gid, &rt).await
         {
             return Ok((ws, gid, Some(member_id)));
         }
     }
 
-    let account_id = engine.current_account_id().await.ok();
-    let cloud = engine.require_cloud_rpc()?;
-    if let Ok(list_val) = cloud
-        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersWorkspaces)
-        .await
-    {
-        let items = list_val
-            .as_array()
-            .or_else(|| list_val.get("workspaces").and_then(Value::as_array))
-            .cloned()
-            .unwrap_or_default();
-        for item in &items {
-            let Some(ws_id) = item["id"].as_str().or_else(|| item["workspaceId"].as_str()) else {
-                continue;
-            };
-            if requested_ws.is_some_and(|wanted| wanted != ws_id) {
-                continue;
-            }
-            if let Some(mode) = item["contentMode"].as_str()
-                && mode != "e2ee"
-            {
-                continue;
-            }
-            let Some(genesis_hex) = item["genesisHash"].as_str() else {
-                continue;
-            };
-            if let Ok(gid) = decode_hex_32(genesis_hex, "genesisHash") {
-                let member_id = match member_id_from_members_list(item, account_id.as_deref())
-                    .or_else(|| item["membershipId"].as_str().and_then(parse_hex_16))
+    if let Some(cloud) = &cloud_opt {
+        if let Ok(list_val) = cloud
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersWorkspaces)
+            .await
+        {
+            let items = list_val
+                .as_array()
+                .or_else(|| list_val.get("workspaces").and_then(Value::as_array))
+                .cloned()
+                .unwrap_or_default();
+            for item in &items {
+                let Some(ws_id) = item["id"].as_str().or_else(|| item["workspaceId"].as_str())
+                else {
+                    continue;
+                };
+                if requested_ws.is_some_and(|wanted| wanted != ws_id) {
+                    continue;
+                }
+                if let Some(mode) = item["contentMode"].as_str()
+                    && mode != "e2ee"
                 {
-                    Some(mid) => Some(mid),
-                    None => {
+                    continue;
+                }
+                let Some(genesis_hex) = item["genesisHash"].as_str() else {
+                    continue;
+                };
+                if let Ok(gid) = decode_hex_32(genesis_hex, "genesisHash") {
+                    let fallback = member_id_from_members_list(item, account_id.as_deref())
+                        .or_else(|| item["membershipId"].as_str().and_then(parse_hex_16));
+                    let ledger_res = if requested_ws == Some(ws_id)
+                        && pinned_gid == Some(gid)
+                        && let Some(snap) = verified_snap.clone()
+                    {
+                        Some((
+                            find_member_id_in_snapshot(&snap, account_id.as_deref()),
+                            snap,
+                        ))
+                    } else {
                         resolve_member_id_from_ledger(
                             engine,
-                            &cloud,
+                            cloud,
                             ws_id,
                             gid,
                             account_id.as_deref(),
                         )
                         .await
-                    }
+                    };
+                    let member_id = pick_member_id(ledger_res, fallback);
+                    return Ok((WorkspaceId(ws_id.to_string()), gid, member_id));
+                }
+            }
+        }
+
+        if let Some(ws_id) = requested_ws {
+            let ws = WorkspaceId(ws_id.to_string());
+            if let Ok(desc) = cloud
+                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesDescribe {
+                    workspace_id: ws_id.to_string(),
+                })
+                .await
+                && let Some(genesis_hex) = desc["genesisHash"].as_str()
+                && let Ok(gid) = decode_hex_32(genesis_hex, "genesisHash")
+            {
+                let fallback = member_id_from_members_list(&desc, account_id.as_deref())
+                    .or_else(|| desc["membershipId"].as_str().and_then(parse_hex_16));
+                let ledger_res = if pinned_gid == Some(gid)
+                    && let Some(snap) = verified_snap.clone()
+                {
+                    Some((
+                        find_member_id_in_snapshot(&snap, account_id.as_deref()),
+                        snap,
+                    ))
+                } else {
+                    resolve_member_id_from_ledger(engine, cloud, ws_id, gid, account_id.as_deref())
+                        .await
                 };
-                return Ok((WorkspaceId(ws_id.to_string()), gid, member_id));
+                let member_id = pick_member_id(ledger_res, fallback);
+                return Ok((ws, gid, member_id));
             }
         }
     }
 
-    if let Some(ws_id) = requested_ws {
+    if verified_snap.is_none()
+        && let (Some(ws_id), Some(gid)) = (requested_ws, pinned_gid)
+    {
         let ws = WorkspaceId(ws_id.to_string());
-        if let Ok(desc) = cloud
-            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesDescribe {
-                workspace_id: ws_id.to_string(),
-            })
-            .await
-            && let Some(genesis_hex) = desc["genesisHash"].as_str()
-            && let Ok(gid) = decode_hex_32(genesis_hex, "genesisHash")
+        if let Ok(rt) = engine.resolve_runtime_for_command(&ws, Some(gid)).await
+            && let Some(member_id) = local_member_id_if_active(engine, &ws, gid, &rt).await
         {
-            let member_id = match member_id_from_members_list(&desc, account_id.as_deref())
-                .or_else(|| desc["membershipId"].as_str().and_then(parse_hex_16))
-            {
-                Some(mid) => Some(mid),
-                None => {
-                    resolve_member_id_from_ledger(engine, &cloud, ws_id, gid, account_id.as_deref())
-                        .await
-                }
-            };
-            return Ok((ws, gid, member_id));
+            return Ok((ws, gid, Some(member_id)));
         }
     }
 

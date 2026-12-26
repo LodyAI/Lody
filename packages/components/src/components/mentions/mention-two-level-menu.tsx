@@ -24,7 +24,7 @@ import { Toggle } from '@lody/ui/toggle';
 import { ToggleGroup } from '@lody/ui/toggle-group';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { control, space, text } from '@lody/ui/tokens/scales.stylex';
-import { useFireOnKeyChange, useFireOncePerCycle } from '@/hooks/use-fire-once';
+import { useFireOncePerCycle } from '@/hooks/use-fire-once';
 import { FileIcon, FolderIcon } from '@/components/icons/file-icons';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
@@ -46,12 +46,7 @@ import {
   type MentionMenuView,
   type MentionSourceKey,
 } from '@/components/mentions/mention-registry';
-import {
-  captureMentionCategoryEnter,
-  captureMentionMenuOpen,
-  captureMentionSelect,
-  type MentionSurface,
-} from '@/components/mentions/mention-analytics';
+import { captureMentionSelect, type MentionSurface } from '@/components/mentions/mention-analytics';
 
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
 
@@ -1475,33 +1470,6 @@ export function MentionTwoLevelMenu({
   const postHog = usePostHog();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const analyticsBase = React.useMemo(() => ({ workspaceId, surface }), [surface, workspaceId]);
-
-  // One `menu_open` per open, reset when it closes.
-  const shouldReportMenuOpen = useFireOncePerCycle<'menu-open'>(open);
-  React.useEffect(() => {
-    if (!open || !shouldReportMenuOpen('menu-open')) return;
-    captureMentionMenuOpen(postHog, analyticsBase, {
-      level: view?.level ?? 'none',
-      categoryCount: categories.length,
-    });
-  }, [analyticsBase, categories.length, open, postHog, shouldReportMenuOpen, view?.level]);
-
-  // The first-to-second-level step. Reported from the resolved view rather than
-  // the row callback: a navigation item never fires `onMentionSelect`, and this
-  // also covers the keyboard route into a category. Leaving a category and
-  // coming back is a real second entry, so this is key-change and not once-only.
-  const shouldReportCategoryEnter = useFireOnKeyChange<string | null>();
-  const scopedCategoryId = view?.level === 'category' ? view.category.id : null;
-  const scopedTermLength = view?.level === 'category' ? view.term.length : 0;
-  React.useEffect(() => {
-    if (!shouldReportCategoryEnter(scopedCategoryId) || !scopedCategoryId) return;
-    captureMentionCategoryEnter(postHog, analyticsBase, {
-      category: scopedCategoryId,
-      termLength: scopedTermLength,
-    });
-    // `scopedTermLength` is read at entry only; it must not re-fire on typing.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [analyticsBase, postHog, scopedCategoryId, shouldReportCategoryEnter]);
 
   const handleCandidateSelect = React.useCallback(
     (category: MentionCategory, rank: number) => {

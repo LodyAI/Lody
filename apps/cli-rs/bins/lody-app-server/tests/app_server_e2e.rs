@@ -7521,6 +7521,9 @@ async fn passkey_assert_waits_without_fixed_timeout_while_availability_probe_tim
     server.shutdown().await;
 }
 
+#[path = "app_server_e2e/e2ee_at_rest_migration.rs"]
+mod e2ee_at_rest_migration;
+
 #[path = "app_server_e2e/reverse_rpc_dispatch.rs"]
 mod reverse_rpc_dispatch;
 

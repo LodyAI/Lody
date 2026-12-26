@@ -73,11 +73,11 @@ catalogs:
       specifier: 0.5.0
       version: 0.5.0
     '@loro-dev/streams-client':
-      specifier: 0.17.2
-      version: 0.17.2
+      specifier: 0.19.0
+      version: 0.19.0
     '@loro-dev/streams-crdt':
-      specifier: 0.26.2
-      version: 0.26.2
+      specifier: 0.28.0
+      version: 0.28.0
     '@tanstack/react-query':
       specifier: 5.108.7
       version: 5.108.7
@@ -185,10 +185,10 @@ overrides:
   '@storybook/react-dom-shim@>=10.6.0 <10.6.2': 10.6.2
   '@storybook/builder-vite@>=10.6.0 <10.6.2': 10.6.2
   '@loro-dev/streams-crdt>@loro-dev/flock-wasm': ^0.5.0
-  '@loro-dev/streams-crdt>@loro-dev/streams-client': 0.17.2
-  '@loro-dev/roost>@loro-dev/streams-client': 0.17.2
+  '@loro-dev/streams-crdt>@loro-dev/streams-client': 0.19.0
+  '@loro-dev/roost>@loro-dev/streams-client': 0.19.0
   loro-repo>@loro-dev/flock-wasm: ^0.5.0
-  loro-repo>@loro-dev/streams-crdt: 0.26.2
+  loro-repo>@loro-dev/streams-crdt: 0.28.0
   '@opencode/codemode>effect': 4.0.2
   '@peculiar/x509>@peculiar/asn1-schema': 2.10.0
   '@sorbetai/acp>undici': 8.14.1
@@ -213,12 +213,9 @@ patchedDependencies:
   '@lobehub/streamdown@1.4.0':
     hash: 8612b888268c5005fef076aaaf07e990520f59477a48a755d63a93eb4a58cda1
     path: patches/@lobehub__streamdown@1.4.0.patch
-  '@loro-dev/streams-client@0.17.2':
-    hash: 7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73
-    path: patches/@loro-dev__streams-client@0.17.2.patch
-  '@loro-dev/streams-crdt@0.26.2':
-    hash: a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777
-    path: patches/@loro-dev__streams-crdt@0.26.2.patch
+  '@loro-dev/streams-client@0.19.0':
+    hash: 9c0701e5818bf1e837f2ab6a260b169688aca0a84ddb633518dd6a0ae45bee7d
+    path: patches/@loro-dev__streams-client@0.19.0.patch
   '@pierre/diffs@1.6.1':
     hash: aab2e41d50fec44724aaa299eea55b766a4ee9e33c044424319b5cecb5e8e6eb
     path: patches/@pierre__diffs@1.6.1.patch
@@ -398,10 +395,10 @@ importers:
         version: 0.5.0
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
+        version: 0.19.0(patch_hash=9c0701e5818bf1e837f2ab6a260b169688aca0a84ddb633518dd6a0ae45bee7d)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
-        version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
+        version: 0.28.0(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
       '@modelcontextprotocol/client':
         specifier: 2.0.0
         version: 2.0.0
@@ -536,7 +533,7 @@ importers:
         version: 2.3.2(loro-crdt@1.21.1)
       loro-repo:
         specifier: 'catalog:'
-        version: 0.29.2(patch_hash=231ed60482a093d3f87fe0b23d7ae5b4d64182c03b33e7c193defa35b8db8295)(@loro-dev/flock-wasm@0.5.0)(@loro-dev/flock@4.4.4)(@loro-dev/streams-crdt@0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1))(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)(effect@4.0.2)(loro-crdt@1.21.1)
+        version: 0.29.2(patch_hash=231ed60482a093d3f87fe0b23d7ae5b4d64182c03b33e7c193defa35b8db8295)(@loro-dev/flock-wasm@0.5.0)(@loro-dev/flock@4.4.4)(@loro-dev/streams-crdt@0.28.0(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1))(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)(effect@4.0.2)(loro-crdt@1.21.1)
       ora:
         specifier: ^8.2.0
         version: 8.2.0
@@ -1529,10 +1526,10 @@ importers:
         version: 0.5.0(effect@4.0.2)
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
+        version: 0.19.0(patch_hash=9c0701e5818bf1e837f2ab6a260b169688aca0a84ddb633518dd6a0ae45bee7d)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
-        version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
+        version: 0.28.0(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
       '@meowdown/core':
         specifier: 0.59.0
         version: 0.59.0(@lezer/common@1.5.2)(@shikijs/types@4.3.1)(@types/hast@3.0.5)(highlight.js@11.11.1)(loro-crdt@1.21.1)(lowlight@3.3.0)(prosemirror-model@1.25.11)(prosemirror-state@1.4.4)(prosemirror-transform@1.12.0)(prosemirror-view@1.42.2)(refractor@5.0.0)
@@ -1694,7 +1691,7 @@ importers:
         version: 2.3.2(loro-crdt@1.21.1)(loro-mirror@2.3.2(loro-crdt@1.21.1))(react@19.2.0)
       loro-repo:
         specifier: 'catalog:'
-        version: 0.29.2(patch_hash=231ed60482a093d3f87fe0b23d7ae5b4d64182c03b33e7c193defa35b8db8295)(@loro-dev/flock-wasm@0.5.0)(@loro-dev/flock@4.4.4)(@loro-dev/streams-crdt@0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1))(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)(effect@4.0.2)(loro-crdt@1.21.1)
+        version: 0.29.2(patch_hash=231ed60482a093d3f87fe0b23d7ae5b4d64182c03b33e7c193defa35b8db8295)(@loro-dev/flock-wasm@0.5.0)(@loro-dev/flock@4.4.4)(@loro-dev/streams-crdt@0.28.0(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1))(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)(effect@4.0.2)(loro-crdt@1.21.1)
       loro-websocket:
         specifier: 'catalog:'
         version: 0.6.2(@loro-dev/flock@4.4.4)(loro-crdt@1.21.1)
@@ -2008,10 +2005,10 @@ importers:
         version: 0.3.0
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
+        version: 0.19.0(patch_hash=9c0701e5818bf1e837f2ab6a260b169688aca0a84ddb633518dd6a0ae45bee7d)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
-        version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
+        version: 0.28.0(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
       '@playwright/test':
         specifier: 1.58.2
         version: 1.58.2
@@ -2053,10 +2050,10 @@ importers:
         version: 0.5.0
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
+        version: 0.19.0(patch_hash=9c0701e5818bf1e837f2ab6a260b169688aca0a84ddb633518dd6a0ae45bee7d)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
-        version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
+        version: 0.28.0(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
       better-sqlite3:
         specifier: 'catalog:'
         version: 13.0.3
@@ -2180,7 +2177,7 @@ importers:
         version: link:../shared
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
+        version: 0.19.0(patch_hash=9c0701e5818bf1e837f2ab6a260b169688aca0a84ddb633518dd6a0ae45bee7d)(effect@4.0.2)
       '@noble/hashes':
         specifier: 2.2.0
         version: 2.2.0
@@ -2269,10 +2266,10 @@ importers:
         version: 0.5.0(effect@4.0.2)
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
+        version: 0.19.0(patch_hash=9c0701e5818bf1e837f2ab6a260b169688aca0a84ddb633518dd6a0ae45bee7d)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
-        version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
+        version: 0.28.0(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
       '@types/semver':
         specifier: ^7.8.0
         version: 7.8.0
@@ -2345,7 +2342,7 @@ importers:
         version: 0.27.0
       loro-repo:
         specifier: 'catalog:'
-        version: 0.29.2(patch_hash=231ed60482a093d3f87fe0b23d7ae5b4d64182c03b33e7c193defa35b8db8295)(@loro-dev/flock-wasm@0.5.0)(@loro-dev/flock@4.4.4)(@loro-dev/streams-crdt@0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1))(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)(effect@4.0.2)(loro-crdt@1.21.1)
+        version: 0.29.2(patch_hash=231ed60482a093d3f87fe0b23d7ae5b4d64182c03b33e7c193defa35b8db8295)(@loro-dev/flock-wasm@0.5.0)(@loro-dev/flock@4.4.4)(@loro-dev/streams-crdt@0.28.0(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1))(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)(effect@4.0.2)(loro-crdt@1.21.1)
       typescript:
         specifier: 'catalog:'
         version: 5.9.3
@@ -5106,8 +5103,8 @@ packages:
     engines: {node: '>=22'}
     hasBin: true
 
-  '@loro-dev/streams-client@0.17.2':
-    resolution: {integrity: sha512-HbCwyxl1hr5V/KmhN5x19QEDeYNb3V0RHnsNUCS0/K0Kh+5gNsaw+8nQo4s7m2O1GSOYyDgxJW8cG2npBVXKXQ==}
+  '@loro-dev/streams-client@0.19.0':
+    resolution: {integrity: sha512-JvSAVOaiT2Y2yIEKy7GJ5uS8pmeGF8vVabeUEnv/Q7E6ZpI63EsM1Pm/x3tTR3h6M0qKwoK1RZaSfV4lbvPkXQ==}
     engines: {node: '>=18'}
     peerDependencies:
       effect: 4.0.2
@@ -5119,8 +5116,8 @@ packages:
     resolution: {integrity: sha512-O+LphfngoJe0g0QmRV2OIQKsiytZuvHoSsQeYxiRK00UYHcpqjiZw2OmcXCU4Q5reuxI5kZJz6du24iAamBVtQ==}
     engines: {node: '>=18'}
 
-  '@loro-dev/streams-crdt@0.26.2':
-    resolution: {integrity: sha512-7tCYdenr8GXABLVr7tUk8yCjiCp6VL2FlZYBkphAOtlq0d6luhSH+0LXdxqJnaU2z9nJKX9aAyJZkSoPcb7WhA==}
+  '@loro-dev/streams-crdt@0.28.0':
+    resolution: {integrity: sha512-LywmyS1beZNKIF5+42I+Wi0rBO0otrs4Zp3Py1+it/6YnCoUQ19d5pY9Yu0cnXfn9x9cF9POtFT5pGiuBI3+Pw==}
     peerDependencies:
       '@loro-dev/flock-wasm': ^0.5.0
       effect: 4.0.2
@@ -11692,7 +11689,7 @@ packages:
     engines: {node: '>=18'}
     peerDependencies:
       '@loro-dev/flock-wasm': ^0.5.0
-      '@loro-dev/streams-crdt': 0.26.2
+      '@loro-dev/streams-crdt': 0.28.0
       '@types/better-sqlite3': ^7.6.0
       better-sqlite3: '>=11'
       effect: ^4.0.2
@@ -18115,7 +18112,7 @@ snapshots:
 
   '@loro-dev/roost@0.5.0(effect@4.0.2)':
     dependencies:
-      '@loro-dev/streams-client': 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
+      '@loro-dev/streams-client': 0.19.0(patch_hash=9c0701e5818bf1e837f2ab6a260b169688aca0a84ddb633518dd6a0ae45bee7d)(effect@4.0.2)
       '@noble/curves': 2.4.0
       '@noble/hashes': 2.4.0
     transitivePeerDependencies:
@@ -18144,15 +18141,15 @@ snapshots:
       '@loro-dev/sqlite-riverrun-linux-x64-gnu': 0.5.0
       '@loro-dev/sqlite-riverrun-win32-x64': 0.5.0
 
-  '@loro-dev/streams-client@0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)':
+  '@loro-dev/streams-client@0.19.0(patch_hash=9c0701e5818bf1e837f2ab6a260b169688aca0a84ddb633518dd6a0ae45bee7d)(effect@4.0.2)':
     optionalDependencies:
       effect: 4.0.2
 
   '@loro-dev/streams-client@0.7.0': {}
 
-  '@loro-dev/streams-crdt@0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)':
+  '@loro-dev/streams-crdt@0.28.0(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)':
     dependencies:
-      '@loro-dev/streams-client': 0.17.2(patch_hash=7fd4997684f14a8256d1100894f397a7298aed1e99105a210a3a2ceb5549bc73)(effect@4.0.2)
+      '@loro-dev/streams-client': 0.19.0(patch_hash=9c0701e5818bf1e837f2ab6a260b169688aca0a84ddb633518dd6a0ae45bee7d)(effect@4.0.2)
       effect: 4.0.2
     optionalDependencies:
       '@loro-dev/flock-wasm': 0.5.0
@@ -25931,7 +25928,7 @@ snapshots:
 
   loro-protocol@0.3.0: {}
 
-  loro-repo@0.29.2(patch_hash=231ed60482a093d3f87fe0b23d7ae5b4d64182c03b33e7c193defa35b8db8295)(@loro-dev/flock-wasm@0.5.0)(@loro-dev/flock@4.4.4)(@loro-dev/streams-crdt@0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1))(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)(effect@4.0.2)(loro-crdt@1.21.1):
+  loro-repo@0.29.2(patch_hash=231ed60482a093d3f87fe0b23d7ae5b4d64182c03b33e7c193defa35b8db8295)(@loro-dev/flock-wasm@0.5.0)(@loro-dev/flock@4.4.4)(@loro-dev/streams-crdt@0.28.0(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1))(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)(effect@4.0.2)(loro-crdt@1.21.1):
     dependencies:
       '@loro-dev/flock-wasm': 0.5.0
       loro-adaptors: 0.6.1(@loro-dev/flock@4.4.4)(loro-crdt@1.21.1)
@@ -25939,7 +25936,7 @@ snapshots:
       loro-protocol: 0.3.0
       loro-websocket: 0.6.2(@loro-dev/flock@4.4.4)(loro-crdt@1.21.1)
     optionalDependencies:
-      '@loro-dev/streams-crdt': 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
+      '@loro-dev/streams-crdt': 0.28.0(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
       '@types/better-sqlite3': 7.6.13
       better-sqlite3: 13.0.3
       effect: 4.0.2

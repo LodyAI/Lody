@@ -1302,10 +1302,10 @@ This list covers shipped production dependencies plus vendored third-party asset
   - Description: Single-node SQLite-backed Durable Streams dev server for local CRDT development.
 - `@loro-dev/sqlite-riverrun-darwin-arm64 @ 0.5.0` — https://github.com/loro-dev/loro-streams#readme
   - Description: Native SQLite Riverrun server for macOS arm64
-- `@loro-dev/streams-client @ 0.17.2` — https://streams.loro.dev
+- `@loro-dev/streams-client @ 0.19.0` — https://streams.loro.dev
   - Author: Loro Team
   - Description: Stream-scoped Durable Streams client for TypeScript.
-- `@loro-dev/streams-crdt @ 0.26.2` — https://streams.loro.dev
+- `@loro-dev/streams-crdt @ 0.28.0` — https://streams.loro.dev
   - Author: Loro Team
   - Description: Transport/runtime layer for synchronizing CRDT state over Durable Streams.
 - `@lydell/node-pty @ 1.2.0-beta.14` — https://github.com/lydell/node-pty#readme

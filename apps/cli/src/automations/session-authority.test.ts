@@ -29,7 +29,10 @@ import type { WorkspaceSummary } from '@/lib/workspace';
 import { createSessionBackend } from '@/session/session-backend';
 import { AutomationLedger } from './storage/ledger';
 import { AutomationSessionActionsLegacy } from './actions/session-actions-legacy';
+import { recheckReceipt } from './actions/authorization';
 import { createAutomationWorkspaceLegacy } from './workspace-legacy';
+import { configureSessionPolicies, internalPolicy } from './policies/session';
+import type { AutomationReceipt } from '@lody/shared/automations';
 
 function required<A>(value: A | undefined): A {
   if (value === undefined) throw new Error('Required value missing');
@@ -55,6 +58,7 @@ function groupFixture() {
     ])
   );
   const barriers = new Set<SessionId>();
+  const activeGoals = new Set<SessionId>();
   const editors = new Set(['user']);
   const writes: string[] = [];
   let failRootWrite = false;
@@ -102,6 +106,9 @@ function groupFixture() {
     repo,
     isEncryptedWorkspace: () => false,
     signMachineInput: async () => undefined,
+    getAcpCapabilities: async () => ({
+      availableCommands: [{ name: 'compact', description: 'Compact', kind: 'command' }],
+    }),
     getOrCreateSessionDoc: async (id: SessionId) => {
       let doc = docs.get(id);
       if (!doc) {
@@ -147,7 +154,8 @@ function groupFixture() {
       },
     } as unknown as SessionExecutionService,
     hasOtherWork: () => false,
-    hasGoal: async () => false,
+    hasOtherWorkExcluding: () => false,
+    hasGoal: async (id) => activeGoals.has(id),
     nativeActivity: () => 'idle',
     author: () => 'user',
     canEdit: async (_sessionId, userId) => (editors.has(userId) ? 'yes' : 'no'),
@@ -162,6 +170,7 @@ function groupFixture() {
     meta,
     writes,
     barriers,
+    activeGoals,
     failRoot: (value: boolean) => {
       failRootWrite = value;
     },
@@ -1371,14 +1380,418 @@ describe('Automation Session authority', () => {
     expect(await f.authority.archived(f.rootId)).toBe(true);
     expect(f.writes.at(-1)).toBe(f.rootId);
   });
-  it('treats retained recovery work as busy without making a maintenance invocation wait for itself', async () => {
+  it('keeps full settlement strict while idle compaction ignores only passive automation work', async () => {
     const f = groupFixture();
-    f.authority.setPendingWork((id, excluding) => id === f.rootId && excluding !== 'compact');
+    f.authority.setPendingWork(
+      (id, _excluding, boundary) => id === f.rootId && boundary === 'settlement'
+    );
     expect(await f.authority.settled(f.rootId, 'user')).toMatchObject({
       value: 'no',
       reason: 'automation_work_pending',
     });
-    expect(await f.authority.settled(f.rootId, 'user', 'compact')).toMatchObject({ value: 'yes' });
+    expect(await f.authority.settledForCompaction(f.rootId, 'user', 'compact')).toMatchObject({
+      value: 'yes',
+    });
+    f.authority.setPendingWork(
+      (id, _excluding, boundary) => id === f.rootId && boundary === 'compaction'
+    );
+    expect(await f.authority.settledForCompaction(f.rootId, 'user', 'compact')).toMatchObject({
+      value: 'no',
+      reason: 'automation_work_pending',
+    });
+  });
+
+  it('rechecks active automation work when a prepared compaction reaches submission', async () => {
+    const f = groupFixture();
+    const ledger = new AutomationLedger({ kind: 'memory' }, 'workspace', 'machine');
+    const sourceUserTurnId = 'source-user-turn';
+    const idleTurnId = 'inbox:completion:1';
+    const now = Date.now();
+    f.meta.set(f.rootId, {
+      ...required(f.meta.get(f.rootId)),
+      latestUserMsgId: sourceUserTurnId,
+      lastHandledUserMsgId: sourceUserTurnId,
+    });
+    const doc = await f.manager.getOrCreateSessionDoc(f.rootId);
+    await doc.sessionData.commands.appendTurn({
+      id: sourceUserTurnId,
+      role: 'user',
+      timestamp: '2026-12-20T00:00:00.000Z',
+      items: [{ type: 'text', text: 'source' }],
+      fileDiff: [],
+    } as never);
+    await doc.sessionData.commands.appendTurn({
+      id: 'assistant-idle',
+      userTurnId: idleTurnId,
+      role: 'assistant',
+      timestamp: '2026-12-20T00:00:01.000Z',
+      items: [{ type: 'text', text: 'done' }],
+      fileDiff: [],
+      finished: true,
+    } as never);
+    configureSessionPolicies(
+      ledger,
+      f.rootId,
+      'user',
+      {
+        compactWhenIdle: {
+          contextTokens: 300_000,
+          cacheTtlMs: 600_000,
+          leadTimeMs: 60_000,
+        },
+      },
+      now
+    );
+    ledger.publish({
+      id: 'idle-event',
+      source: `session/${f.rootId}`,
+      type: 'session.turn.finalized',
+      version: 1,
+      subject: idleTurnId,
+      observedAt: now,
+      scope: { workspaceId: 'workspace', sessionId: f.rootId },
+      data: {
+        turnId: idleTurnId,
+        outcome: 'completed',
+        released: true,
+        finalized: true,
+        context: { size: 1_000_000, used: 400_000 },
+        idleBoundary: {
+          version: 1,
+          assistantTurnId: 'assistant-idle',
+          inputConfig: {},
+          runtime: { cliType: 'builtin', agentType: 'synthetic' },
+          inputPointers: {
+            latestUserMsgId: sourceUserTurnId,
+            lastHandledUserMsgId: sourceUserTurnId,
+          },
+        },
+      },
+      provenance: 'callback',
+      completeness: 'observed',
+      depth: 0,
+    });
+    const delivery = required(ledger.deliveries()[0]);
+    const receipt = ledger.accept(delivery, required(internalPolicy(delivery)[0]), now);
+    const adapter = new AutomationSessionActionsLegacy({
+      lody: {
+        documentManager: f.manager,
+        getAutomationSessionAuthority: () => f.authority,
+        hasAutomationSessionWork: () => false,
+      } as unknown as Lody,
+      auth: { userId: 'user', machineId: 'machine' } as AuthContext,
+      workspace: { id: 'workspace' } as WorkspaceSummary,
+      ledger,
+      admission: allowed,
+      capacity: allowed,
+    });
+    try {
+      const currentMeta = required(f.meta.get(f.rootId));
+      f.meta.set(f.rootId, { ...currentMeta, agentType: 'changed-runtime' });
+      expect(await adapter.authorize(receipt)).toMatchObject({
+        value: 'no',
+        reason: 'guard:maintenance_config_changed',
+        terminalState: 'superseded',
+      });
+      f.meta.set(f.rootId, { ...currentMeta, latestUserMsgId: 'later-user-turn' });
+      expect(await adapter.authorize(receipt)).toMatchObject({
+        value: 'no',
+        reason: 'guard:maintenance_input_changed',
+        terminalState: 'superseded',
+      });
+      f.meta.set(f.rootId, { ...currentMeta, latestUserMsgId: receipt.turnId });
+      const admissionDeps = {
+        ledger,
+        lody: {
+          documentManager: f.manager,
+          getAutomationSessionAuthority: () => f.authority,
+        } as unknown as Lody,
+        manager: f.manager,
+        authority: f.authority,
+        machineId: 'machine' as SessionMeta['machineId'],
+        userId: 'user',
+        workspaceId: 'workspace',
+        logger: f.logger,
+      };
+      await doc.pushMessageQueue({
+        operationId: receipt.id,
+        userTurnId: receipt.turnId,
+        userId: 'user',
+        task: '/compact',
+        timestamp: '2026-12-20T00:00:02.000Z',
+        isEditing: false,
+        editingStartedAt: undefined,
+        acpSessionConfig: { prompt: '/compact', cliType: 'builtin', agentType: 'synthetic' },
+      });
+      expect(await recheckReceipt(admissionDeps, receipt)).toMatchObject({ value: 'yes' });
+      f.barriers.add(f.rootId);
+      expect(await recheckReceipt(admissionDeps, receipt)).toMatchObject({
+        value: 'no',
+        reason: 'session_work_active',
+      });
+      f.barriers.delete(f.rootId);
+      f.meta.set(f.rootId, {
+        ...currentMeta,
+        latestUserMsgId: receipt.turnId,
+        processingUserMsgId: 'other-pending-turn',
+      });
+      expect(await recheckReceipt(admissionDeps, receipt)).toMatchObject({
+        value: 'no',
+        reason: 'guard:maintenance_input_changed',
+        terminalState: 'superseded',
+      });
+      f.meta.set(f.rootId, { ...currentMeta, latestUserMsgId: receipt.turnId });
+      await doc.pushMessageQueue({
+        operationId: 'other-operation',
+        userTurnId: 'later-queued-turn',
+        userId: 'user',
+        task: 'later work',
+        timestamp: '2026-12-20T00:00:03.000Z',
+        isEditing: false,
+        editingStartedAt: undefined,
+        acpSessionConfig: { prompt: 'later work', cliType: 'builtin', agentType: 'synthetic' },
+      });
+      expect(await recheckReceipt(admissionDeps, receipt)).toMatchObject({
+        value: 'no',
+        reason: 'guard:maintenance_input_changed',
+        terminalState: 'superseded',
+      });
+      const backend = await createSessionBackend(doc);
+      for (const item of await backend.getMessageQueue()) {
+        if (item.operationId === 'other-operation') await backend.removeMessageQueueItem(item.$cid);
+      }
+      f.activeGoals.add(f.rootId);
+      expect(await recheckReceipt(admissionDeps, receipt)).toMatchObject({
+        value: 'no',
+        reason: 'goal_active',
+      });
+      f.activeGoals.delete(f.rootId);
+      f.meta.set(f.rootId, currentMeta);
+      const { wait } = ledger.registerWait(
+        { program: '() => false', intervalMs: 1000 },
+        f.rootId,
+        'user',
+        now
+      );
+      expect(await adapter.authorize(receipt)).toMatchObject({ value: 'yes' });
+      ledger.updateWait(wait.id, 'waiting', { state: 'checking' }, now + 1);
+      expect(await adapter.authorize(receipt)).toMatchObject({
+        value: 'no',
+        reason: 'automation_work_pending',
+      });
+      const submitting = required(
+        ledger.update(receipt.id, receipt.state, { state: 'submitting' }, now + 2)
+      );
+      expect(await adapter.submit(submitting)).toEqual({
+        state: 'blocked',
+        reason: 'automation_work_pending',
+      });
+      await doc.sessionData.commands.appendTurn({
+        id: 'assistant-later',
+        userTurnId: idleTurnId,
+        role: 'assistant',
+        timestamp: '2026-12-20T00:00:02.000Z',
+        items: [],
+        fileDiff: [],
+        finished: true,
+      } as never);
+      expect(await adapter.authorize(receipt)).toMatchObject({
+        value: 'no',
+        reason: 'guard:maintenance_input_changed',
+        terminalState: 'superseded',
+      });
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('does not skip an unfinished latest assistant boundary', async () => {
+    const f = groupFixture();
+    const doc = await f.manager.getOrCreateSessionDoc(f.rootId);
+    await doc.sessionData.commands.appendTurn({
+      id: 'user-boundary',
+      role: 'user',
+      timestamp: '2026-12-20T00:00:00.000Z',
+      items: [{ type: 'text', text: 'source' }],
+      fileDiff: [],
+    } as never);
+    await doc.sessionData.commands.appendTurn({
+      id: 'assistant-unfinished',
+      userTurnId: 'user-boundary',
+      role: 'assistant',
+      timestamp: '2026-12-20T00:00:01.000Z',
+      items: [],
+      fileDiff: [],
+      finished: false,
+    } as never);
+    expect(await f.authority.latestAssistantBoundary(f.rootId, 'assistant-unfinished')).toBe(
+      'unavailable'
+    );
+    await doc.sessionData.commands.appendTurn({
+      id: 'assistant-newer',
+      userTurnId: 'user-boundary',
+      role: 'assistant',
+      timestamp: '2026-12-20T00:00:02.000Z',
+      items: [],
+      fileDiff: [],
+      finished: true,
+    } as never);
+    expect(await f.authority.latestAssistantBoundary(f.rootId, 'assistant-unfinished')).toBe(
+      'changed'
+    );
+  });
+
+  it('prepares new compact receipts from the frozen snapshot and keeps legacy source reads', async () => {
+    const f = groupFixture();
+    const ledger = new AutomationLedger({ kind: 'memory' }, 'workspace', 'machine');
+    const idleTurnId = 'idle-source';
+    f.meta.set(f.rootId, {
+      ...required(f.meta.get(f.rootId)),
+      latestUserMsgId: idleTurnId,
+      lastHandledUserMsgId: idleTurnId,
+      acpSessionId: 'native-1' as never,
+      agentConfigId: 'agent-1' as never,
+    });
+    const adapter = new AutomationSessionActionsLegacy({
+      lody: {
+        documentManager: f.manager,
+        getAutomationSessionAuthority: () => f.authority,
+        hasAutomationSessionWork: () => false,
+      } as unknown as Lody,
+      auth: { userId: 'user', machineId: 'machine' } as AuthContext,
+      workspace: { id: 'workspace' } as WorkspaceSummary,
+      ledger,
+      admission: allowed,
+      capacity: allowed,
+    });
+    const receipt = (parameters: Record<string, unknown>, id: string) =>
+      ({
+        id,
+        turnId: `${id}-turn`,
+        rule: { id: 'rule', revision: 1, ownerUserId: 'user' },
+        event: { id: 'event', source: `session/${f.rootId}` },
+        intent: { action: { kind: 'session.compact', parameters } },
+      }) as unknown as AutomationReceipt;
+    try {
+      const frozen = await adapter.prepare(
+        receipt(
+          {
+            sessionId: f.rootId,
+            idleTurnId,
+            expiresAt: Date.now() + 60_000,
+            idleBoundary: {
+              version: 1,
+              assistantTurnId: 'assistant-source',
+              inputConfig: { modelId: 'frozen-model', modeId: 'frozen-mode' },
+              runtime: {
+                cliType: 'builtin',
+                agentType: 'synthetic',
+                agentConfigId: 'agent-1',
+              },
+              inputPointers: {
+                latestUserMsgId: idleTurnId,
+                lastHandledUserMsgId: idleTurnId,
+              },
+            },
+          },
+          'compact-frozen'
+        )
+      );
+      expect(frozen).toMatchObject({
+        state: 'resolved',
+        prepared: {
+          kind: 'queue',
+          config: {
+            prompt: '/compact',
+            modelId: 'frozen-model',
+            modeId: 'frozen-mode',
+            agentConfigId: 'agent-1',
+            resume: 'native-1',
+          },
+        },
+      });
+      const empty = await adapter.prepare(
+        receipt(
+          {
+            sessionId: f.rootId,
+            idleTurnId,
+            expiresAt: Date.now() + 60_000,
+            idleBoundary: {
+              version: 1,
+              assistantTurnId: 'assistant-source',
+              inputConfig: {},
+              runtime: {
+                cliType: 'builtin',
+                agentType: 'synthetic',
+                agentConfigId: 'agent-1',
+              },
+              inputPointers: {
+                latestUserMsgId: idleTurnId,
+                lastHandledUserMsgId: idleTurnId,
+              },
+            },
+          },
+          'compact-empty'
+        )
+      );
+      expect(empty).toMatchObject({
+        state: 'resolved',
+        prepared: {
+          kind: 'queue',
+          config: { prompt: '/compact', agentConfigId: 'agent-1', resume: 'native-1' },
+        },
+      });
+
+      const doc = await f.manager.getOrCreateSessionDoc(f.rootId);
+      await doc.sessionData.commands.appendTurn({
+        id: idleTurnId,
+        role: 'user',
+        timestamp: '2026-12-20T00:00:00.000Z',
+        items: [{ type: 'text', text: 'legacy source' }],
+        fileDiff: [],
+        inputConfig: { modelId: 'legacy-model' },
+      } as never);
+      const legacy = await adapter.prepare(
+        receipt(
+          { sessionId: f.rootId, idleTurnId, expiresAt: Date.now() + 60_000 },
+          'compact-legacy'
+        )
+      );
+      expect(legacy).toMatchObject({
+        state: 'resolved',
+        prepared: { config: { prompt: '/compact', modelId: 'legacy-model' } },
+      });
+      for (const inputConfig of [undefined, {}]) {
+        await doc.sessionData.commands.applyHistoryAction({
+          kind: 'upsert-turn',
+          turn: {
+            id: 'legacy-empty',
+            role: 'user',
+            timestamp: '2026-12-20T00:00:01.000Z',
+            items: [],
+            fileDiff: [],
+            inputConfig,
+          },
+        });
+        expect(
+          await adapter.prepare(
+            receipt(
+              {
+                sessionId: f.rootId,
+                idleTurnId: 'legacy-empty',
+                expiresAt: Date.now() + 60_000,
+              },
+              'compact-legacy-empty'
+            )
+          )
+        ).toMatchObject({
+          state: 'resolved',
+          prepared: { config: { prompt: '/compact' } },
+        });
+      }
+    } finally {
+      ledger.close();
+    }
   });
 
   it('archives a child Tab alone without the root or its other Tabs', async () => {

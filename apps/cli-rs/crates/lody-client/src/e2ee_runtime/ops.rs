@@ -170,11 +170,11 @@ impl LoroE2eeRuntimeEngine {
             "e2eeRefresh" => self.s5_e2ee_refresh(params).await,
             "e2eeCreateWorkspace" => self.s5_e2ee_create_workspace(params).await,
             "e2eeAutoPair" => self.s5_e2ee_auto_pair(params).await,
-            "e2eePairStart" => self.s5_e2ee_pair_start(params).await,
-            "e2eePairPoll" => self.s5_e2ee_pair_poll(params).await,
+            "e2eePairStart" => Box::pin(self.s5_e2ee_pair_start(params)).await,
+            "e2eePairPoll" => Box::pin(self.s5_e2ee_pair_poll(params)).await,
             "e2eePairListPending" => self.s5_e2ee_pair_list_pending(params).await,
-            "e2eePairApprove" => self.s5_e2ee_pair_approve(params).await,
-            "e2eeMachineOffer" => self.s5_e2ee_machine_offer(params).await,
+            "e2eePairApprove" => Box::pin(self.s5_e2ee_pair_approve(params)).await,
+            "e2eeMachineOffer" => Box::pin(self.s5_e2ee_machine_offer(params)).await,
             "e2eeInviteCreate" => s5_invite_create(self, params).await,
             "e2eeInviteJoin" => Box::pin(s5_invite_join(self, params)).await,
             "e2eeInviteListPending" => s5_invite_list_pending(self, params).await,
@@ -418,10 +418,11 @@ impl LoroE2eeRuntimeEngine {
         let real_rt = self
             .resolve_runtime_for_command(&real_ws, Some(gid))
             .await?;
-        Box::pin(real_rt.unlock())
+        let guard = Box::pin(self.unlock_runtime_with_at_rest_key(&real_ws, &real_rt))
             .await
             .map_err(|e| self.handle_runtime_err(&real_ws, e))?;
-        self.finish_workspace_unlock(&real_ws).await?;
+        self.finish_workspace_unlock_with_guard(&real_ws, guard)
+            .await?;
         drop(self.refresh_and_emit_status(&real_ws).await?);
 
         let (recovery_bundle_json, recovery_file_name) =

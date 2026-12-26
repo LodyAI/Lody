@@ -21,6 +21,7 @@ mod member_admission;
 mod open_key_round;
 mod ops;
 mod pairing;
+mod password_wraps;
 mod pins;
 mod projection;
 mod recovery;

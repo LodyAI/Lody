@@ -89,8 +89,7 @@ an existing article without changing its published URL, move its translations
 into `(guides)/` instead. The language menu links to the translated article
 when available and to that language's Guides tab otherwise.
 
-Set `aiWritten: true` only when AI wrote the article and describe what was
-tested in the text. Use `draft: true` for unpublished work.
+Use `draft: true` for unpublished work.
 
 ## Updating screenshots and blog covers
 

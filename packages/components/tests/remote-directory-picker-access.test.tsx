@@ -64,6 +64,20 @@ function createOps() {
   return { listRoots, browseDir, ops };
 }
 
+/**
+ * Installs a fake desktop bridge. Test files share one page, so the local platform's
+ * workspace poll, once another file starts it, can call the bridge at any time. It gets the
+ * reply it has without a bridge and never reaches `invoke`.
+ */
+function installIpc(invoke: (channel: string) => unknown): void {
+  (window as unknown as { ipc?: unknown }).ipc = {
+    invoke: async (channel: string) =>
+      channel === 'localPlatform.getSnapshot' ? undefined : invoke(channel),
+    on: () => () => undefined,
+    send: () => undefined,
+  };
+}
+
 describe('RemoteDirectoryPicker machine ownership', () => {
   let root: Root | undefined;
   let container: HTMLDivElement | undefined;
@@ -160,32 +174,28 @@ describe('RemoteDirectoryPicker machine ownership', () => {
       message: 'The local agent is turned off.',
     });
     const invoked: string[] = [];
-    (window as unknown as { ipc?: unknown }).ipc = {
-      invoke: async (channel: string) => {
-        invoked.push(channel);
-        if (channel === 'cli.setAutoStartEnabled') return { ok: true, enabled: true };
-        if (channel === 'cli.getState') {
-          return {
+    installIpc((channel) => {
+      invoked.push(channel);
+      if (channel === 'cli.setAutoStartEnabled') return { ok: true, enabled: true };
+      if (channel === 'cli.getState') {
+        return {
+          phase: 'running',
+          desiredState: 'running',
+          localAgentEnabled: true,
+          updatedAtMs: 0,
+          preventSleepEnabled: false,
+          startupStage: 'ready',
+          runtime: {
             phase: 'running',
-            desiredState: 'running',
-            localAgentEnabled: true,
+            machineId: ownMachineId,
+            pid: 1,
             updatedAtMs: 0,
-            preventSleepEnabled: false,
-            startupStage: 'ready',
-            runtime: {
-              phase: 'running',
-              machineId: ownMachineId,
-              pid: 1,
-              updatedAtMs: 0,
-              issues: [],
-            },
-          };
-        }
-        throw new Error(`Unexpected ${channel}`);
-      },
-      on: () => () => undefined,
-      send: () => undefined,
-    };
+            issues: [],
+          },
+        };
+      }
+      throw new Error(`Unexpected ${channel}`);
+    });
     try {
       await act(async () =>
         root?.render(
@@ -344,32 +354,28 @@ describe('RemoteDirectoryPicker machine ownership', () => {
       ownership: { kind: 'own' },
     };
     const invoked: string[] = [];
-    (window as unknown as { ipc?: unknown }).ipc = {
-      invoke: async (channel: string) => {
-        invoked.push(channel);
-        if (channel === 'cli.setAutoStartEnabled') return { ok: true, enabled: true };
-        if (channel === 'cli.getState') {
-          return {
+    installIpc((channel) => {
+      invoked.push(channel);
+      if (channel === 'cli.setAutoStartEnabled') return { ok: true, enabled: true };
+      if (channel === 'cli.getState') {
+        return {
+          phase: 'running',
+          desiredState: 'running',
+          localAgentEnabled: true,
+          updatedAtMs: 0,
+          preventSleepEnabled: false,
+          startupStage: 'ready',
+          runtime: {
             phase: 'running',
-            desiredState: 'running',
-            localAgentEnabled: true,
+            machineId: ownMachineId,
+            pid: 1,
             updatedAtMs: 0,
-            preventSleepEnabled: false,
-            startupStage: 'ready',
-            runtime: {
-              phase: 'running',
-              machineId: ownMachineId,
-              pid: 1,
-              updatedAtMs: 0,
-              issues: [],
-            },
-          };
-        }
-        throw new Error(`Unexpected ${channel}`);
-      },
-      on: () => () => undefined,
-      send: () => undefined,
-    };
+            issues: [],
+          },
+        };
+      }
+      throw new Error(`Unexpected ${channel}`);
+    });
     const render = (list: RemoteDirectoryPickerMachine[]) =>
       act(async () =>
         root?.render(
@@ -402,14 +408,10 @@ describe('RemoteDirectoryPicker machine ownership', () => {
   it('names this computer only while Run local agent is off', async () => {
     const seen: (string | null)[] = [];
     const reads: string[] = [];
-    (window as unknown as { ipc?: unknown }).ipc = {
-      invoke: async (channel: string) => {
-        reads.push(channel);
-        return 'machine-this';
-      },
-      on: () => () => undefined,
-      send: () => undefined,
-    };
+    installIpc((channel) => {
+      reads.push(channel);
+      return 'machine-this';
+    });
     const store = createStore();
     function Probe() {
       seen.push(useLocalAgentOffMachineId());

@@ -823,6 +823,46 @@ impl LoroSessionRunner {
         }
         true
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfferedWaitOutcome {
+    Ready,
+    PromotedQueued,
+}
+
+pub(super) enum RpcPendingTurnPick {
+    Offer(Box<RpcOffer>),
+    YieldToDrain,
+    None,
+}
+
+impl LoroSessionRunner {
+    async fn first_ready_mq_matches_turn(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) -> PortResult<bool> {
+        let dp = self.data_plane.clone();
+        let ws = workspace_id.clone();
+        let sid = session_id.to_owned();
+        let entries =
+            tokio::task::spawn_blocking(move || dp.read_loro_session_mq_entries(&ws, &sid))
+                .await
+                .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))??;
+        let first_unpaused = entries
+            .iter()
+            .find(|entry| entry.get("paused").and_then(serde_json::Value::as_bool) != Some(true));
+        Ok(first_unpaused.is_some_and(|entry| {
+            entry.get("isEditing").and_then(serde_json::Value::as_bool) != Some(true)
+                && entry
+                    .get("userTurnId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    == Some(turn_id)
+        }))
+    }
 
     async fn offered_turn_state(
         &self,
@@ -841,46 +881,63 @@ impl LoroSessionRunner {
 
     /// A turn writes its reply as it starts. In Loro history, a reply written before the
     /// client's message arrives is concurrent with it and can sort first on every device.
-    /// So an offered turn waits for its message, until the offer is withdrawn or the
-    /// bound passes (the message may never arrive).
+    /// So an offered turn waits for its message, until the offer is withdrawn, its queue
+    /// entry promotes into history, or the bound passes (the message may never arrive).
     async fn wait_for_offered_message(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
         turn_id: &str,
-    ) -> PortResult<()> {
-        let slot = self.slot_for(workspace_id, session_id);
-        let (is_roost, mut synced) = {
-            let guard = slot.lock();
-            (guard.is_roost, guard.history_sync_tx.subscribe())
-        };
+        is_roost: bool,
+        slot: &Arc<Mutex<SessionSlot>>,
+        skip_auto_promote: bool,
+    ) -> PortResult<OfferedWaitOutcome> {
+        let mut synced = slot.lock().history_sync_tx.subscribe();
         // Roost orders entries by sequence, and its client uploads before the offer.
         // A goal continuation is the daemon's own turn and has no message.
         if is_roost || self.goal_prompt_controls.lock().contains_key(turn_id) {
-            return Ok(());
+            return Ok(OfferedWaitOutcome::Ready);
         }
         let key = (workspace_id.0.clone(), session_id.to_owned());
         let bound = tokio::time::sleep(*self.offered_message_wait.read());
         tokio::pin!(bound);
         loop {
             synced.borrow_and_update();
+            let slot_stopped = {
+                let guard = slot.lock();
+                guard.stopping || guard.ownership_lost || guard.state.is_archived()
+            };
             let offered = self
                 .rpc_pending_turns
                 .lock()
                 .get(&key)
                 .is_some_and(|list| list.iter().any(|offer| offer.turn.turn_id == turn_id));
-            if !offered
+            if slot_stopped
+                || !offered
                 || self
                     .offered_turn_state(workspace_id, session_id, turn_id)
                     .await?
                     != RpcTurnState::AwaitingHistory
             {
-                return Ok(());
+                return Ok(OfferedWaitOutcome::Ready);
+            }
+            if !self.shutdown_token.is_cancelled() {
+                let can_promote = !skip_auto_promote
+                    || self
+                        .first_ready_mq_matches_turn(workspace_id, session_id, turn_id)
+                        .await?;
+                if can_promote
+                    && self
+                        .promote_first_queued(workspace_id, session_id, is_roost, slot)
+                        .await
+                {
+                    return Ok(OfferedWaitOutcome::PromotedQueued);
+                }
             }
             tokio::select! {
                 _ = synced.changed() => {}
-                _ = self.shutdown_token.cancelled() => return Ok(()),
-                _ = &mut bound => return Ok(()),
+                _ = self.shutdown_token.cancelled() => return Ok(OfferedWaitOutcome::Ready),
+                _ = &mut bound => return Ok(OfferedWaitOutcome::Ready),
             }
         }
     }
@@ -891,7 +948,10 @@ impl LoroSessionRunner {
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
-    ) -> PortResult<Option<RpcOffer>> {
+        is_roost: bool,
+        slot: &Arc<Mutex<SessionSlot>>,
+        skip_auto_promote: bool,
+    ) -> PortResult<RpcPendingTurnPick> {
         let key = (workspace_id.0.clone(), session_id.to_owned());
         loop {
             let Some((id, expires_at)) = self
@@ -901,10 +961,29 @@ impl LoroSessionRunner {
                 .and_then(|list| list.front())
                 .map(|offer| (offer.turn.turn_id.clone(), offer.expires_at))
             else {
-                return Ok(None);
+                return Ok(RpcPendingTurnPick::None);
             };
-            self.wait_for_offered_message(workspace_id, session_id, &id)
-                .await?;
+            if self
+                .wait_for_offered_message(
+                    workspace_id,
+                    session_id,
+                    &id,
+                    is_roost,
+                    slot,
+                    skip_auto_promote,
+                )
+                .await?
+                == OfferedWaitOutcome::PromotedQueued
+            {
+                return Ok(RpcPendingTurnPick::YieldToDrain);
+            }
+            let slot_stopped = self.shutdown_token.is_cancelled() || {
+                let guard = slot.lock();
+                guard.stopping || guard.ownership_lost || guard.state.is_archived()
+            };
+            if slot_stopped {
+                return Ok(RpcPendingTurnPick::None);
+            }
             let state = self
                 .offered_turn_state(workspace_id, session_id, &id)
                 .await?;
@@ -929,11 +1008,14 @@ impl LoroSessionRunner {
                 }
             };
             let Some(head_opt) = pop else {
-                return Ok(None);
+                return Ok(RpcPendingTurnPick::None);
             };
             let Some(offer) = head_opt else {
                 continue;
             };
+            if state == RpcTurnState::InHistory {
+                return Ok(RpcPendingTurnPick::YieldToDrain);
+            }
             if state == RpcTurnState::AwaitingHistory
                 && expires_at > self.deps.clock.now_epoch_ms().as_u64()
             {
@@ -973,7 +1055,7 @@ impl LoroSessionRunner {
                     }
                     continue;
                 }
-                return Ok(Some(offer));
+                return Ok(RpcPendingTurnPick::Offer(Box::new(offer)));
             }
         }
     }

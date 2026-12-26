@@ -1,7 +1,16 @@
 import {
+  executeMemoryContentAction,
+  memoryErrorResponse,
+  toCloudMemoryRepoRef,
+  type MemoryContentActionRequest,
+  type PlatformProvider,
+} from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
+import {
   DEFAULT_MEMORY_INDEX_CONTENT,
   LODY_MEMORY_PROVIDER_ID,
   buildDefaultSoulMarkdown,
+  isCloudMemoryRepo,
   isLodyMemoryBinding,
   isMemoryRepoAccessibleToUser,
   normalizeMemoryRepoDoc,
@@ -14,13 +23,20 @@ import {
   type WorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
-import { useAtomValue } from 'jotai';
-import { useCallback, useMemo } from 'react';
+import { useAtomValue, useStore } from 'jotai';
+import { useCallback, useContext, useMemo } from 'react';
+import { userAtom } from '@/atoms';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
-import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
+import {
+  workspaceContentModeAtom,
+  type WorkspaceContentMode,
+} from '@/atoms/workspace-content-mode';
+import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceCatalogSelector } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
+import { resolveLegacyWorkspaceQueryStatus } from '@/lib/legacy-workspace-admission';
+import { useWorkspaceRouteTargetSlug } from '../providers/workspace-route-target';
 
 /** Bots currently linked to a Lody Memory repository. */
 export type MemoryRepoUsage = {
@@ -50,12 +66,90 @@ type ActionInput<Action extends MachineMemoryRepoRequest['action']> = Omit<
   'action' | 'workspaceId'
 >;
 
-const unavailableResponse = (error: string): MachineMemoryRepoResponse => ({
-  type: 'machine/memory-repo',
-  ok: false,
-  errorCode: 'unavailable',
-  error,
-});
+/** Distinct Cloud Memory admission states so local OSS and E2EE workspaces are never conflated. */
+export type CloudMemoryAdmissionStatus = 'allowed' | 'pending' | 'blocked_e2ee' | 'blocked_local';
+
+const DIRECT_CLOUD_ACTIONS = new Set<MachineMemoryRepoRequest['action']>([
+  'cloudStatus',
+  'listFiles',
+  'readFile',
+  'writeFile',
+  'moveFile',
+  'deleteFile',
+  'search',
+  'searchAll',
+  'listHistory',
+  'revertCommit',
+]);
+
+function isDirectCloudAction(
+  request: MachineMemoryRepoRequest
+): request is MemoryContentActionRequest {
+  return DIRECT_CLOUD_ACTIONS.has(request.action);
+}
+
+/**
+ * Evaluates whether hosted plaintext Cloud Memory operations are admitted for `workspaceId`.
+ *
+ * Delegates directly to the authoritative `resolveLegacyWorkspaceQueryStatus` verdict and
+ * requires a confirmed `plaintext` v1 descriptor, so local builds (`blocked_local`), E2EE
+ * workspaces (`blocked_e2ee`), and unverified/unclassified modes (`pending`) all fail closed.
+ */
+export function resolveCloudMemoryAdmissionStatus(input: {
+  readonly workspaceId: string | null | undefined;
+  readonly platform: PlatformProvider | null;
+  readonly mode: WorkspaceContentMode | null;
+  readonly runtime: WorkspaceRuntime | null;
+  readonly accountId: string | null;
+  readonly currentWorkspaceId: string | null;
+  readonly routeSlug: string | null;
+}): CloudMemoryAdmissionStatus {
+  const { workspaceId, platform, mode, runtime, accountId, currentWorkspaceId, routeSlug } = input;
+  if (platform?.kind === 'local') return 'blocked_local';
+  const legacyStatus = resolveLegacyWorkspaceQueryStatus({
+    workspaceId,
+    platformKind: platform?.kind ?? 'cloud',
+    mode,
+    runtime,
+    accountId,
+    currentWorkspaceId,
+    routeSlug,
+    workspacesState: platform?.workspaces.state.get() ?? { status: 'loading' },
+  });
+  if (legacyStatus === 'blocked') return 'blocked_e2ee';
+  if (legacyStatus === 'pending') return 'pending';
+  const descriptor = mode?.descriptor;
+  return descriptor &&
+    'contentMode' in descriptor &&
+    descriptor.contentMode === 'plaintext' &&
+    descriptor.contentModeVersion === 1
+    ? 'allowed'
+    : 'pending';
+}
+
+/** Reactive Cloud Memory admission verdict for the active workspace. */
+export function useCloudMemoryAdmissionStatus(
+  workspaceId?: string | null
+): CloudMemoryAdmissionStatus {
+  const platform = useContext(PlatformContext);
+  const mode = useAtomValue(workspaceContentModeAtom);
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const accountId = useAtomValue(userAtom)?.id ?? null;
+  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const currentWorkspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const routeSlug = useWorkspaceRouteTargetSlug() ?? currentWorkspaceSlug;
+  const targetWorkspaceId = workspaceId ?? currentWorkspaceId ?? runtime?.workspaceId ?? null;
+
+  return resolveCloudMemoryAdmissionStatus({
+    workspaceId: targetWorkspaceId,
+    platform,
+    mode,
+    runtime,
+    accountId,
+    currentWorkspaceId,
+    routeSlug,
+  });
+}
 
 /** Selects the machine that should serve RPC requests for a Lody Memory repository. */
 export function resolveMemoryRepoTargetMachineId(
@@ -143,9 +237,12 @@ export async function createBotMemoryRepo(deps: {
     initialSoul: soul !== undefined ? soul : buildDefaultSoulMarkdown({ name }),
     initialIndex: DEFAULT_MEMORY_INDEX_CONTENT,
   });
-  const repo = response.repo ? normalizeMemoryRepoDoc(response.repo) : null;
-  if (!response.ok || !repo) {
+  if (!response.ok) {
     throw new Error(response.error || 'Could not create memory repository.');
+  }
+  const repo = response.repo ? normalizeMemoryRepoDoc(response.repo) : null;
+  if (!repo) {
+    throw new Error('Could not create memory repository.');
   }
   return {
     binding: { providerId: LODY_MEMORY_PROVIDER_ID, memoryId: repo.id },
@@ -153,64 +250,167 @@ export async function createBotMemoryRepo(deps: {
   };
 }
 
-/** Memoized `machine/memory-repo` RPC helpers bound to the active workspace runtime. */
+/** Memoized `machine/memory-repo` and direct Cloud Memory helpers bound to the active workspace. */
 export function useMemoryRepoActions() {
+  const store = useStore();
+  const platform = useContext(PlatformContext);
+  const cloudMemoryPort =
+    platform && platform.capabilities.has('cloudMemory') ? (platform.cloudMemory ?? null) : null;
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const currentWorkspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const routeSlug = useWorkspaceRouteTargetSlug() ?? currentWorkspaceSlug;
+  const allRepos = useWorkspaceCatalogSelector((snapshot) => snapshot.memoryRepos);
+  const currentUserId = useWorkspaceLocalAccountId();
+  const cloudAdmission = useCloudMemoryAdmissionStatus(
+    currentWorkspaceId ?? runtime?.workspaceId ?? null
+  );
+
+  const reposById = useMemo(
+    () => new Map<MemoryRepoId, MemoryRepoDoc>(allRepos.map((repo) => [repo.id, repo])),
+    [allRepos]
+  );
+
+  const accessibleCloudRepos = useMemo(() => {
+    const userId = currentUserId ?? '';
+    return allRepos.filter(
+      (repo) => isCloudMemoryRepo(repo) && isMemoryRepoAccessibleToUser(repo, userId)
+    );
+  }, [allRepos, currentUserId]);
+
+  const canUseDirectCloud = Boolean(cloudMemoryPort && cloudAdmission === 'allowed');
+
+  const checkLiveCloudAdmission = useCallback(
+    (workspaceId: WorkspaceId): CloudMemoryAdmissionStatus =>
+      resolveCloudMemoryAdmissionStatus({
+        workspaceId,
+        platform,
+        mode: store.get(workspaceContentModeAtom),
+        runtime: store.get(activeWorkspaceRuntimeAtom),
+        accountId: store.get(userAtom)?.id ?? null,
+        currentWorkspaceId: store.get(currentWorkspaceIdAtom),
+        routeSlug,
+      }),
+    [platform, routeSlug, store]
+  );
 
   const request = useCallback(
     async (
-      machineId: MachineId,
+      machineId: MachineId | null,
       payload: MemoryRepoActionPayload
     ): Promise<MachineMemoryRepoResponse> => {
-      const workspaceId = currentWorkspaceId ?? runtime?.workspaceId ?? null;
-      if (!runtime || !workspaceId) {
-        return unavailableResponse('Workspace runtime is unavailable.');
+      const workspaceId = (currentWorkspaceId ??
+        runtime?.workspaceId ??
+        null) as WorkspaceId | null;
+      if (!workspaceId) {
+        return memoryErrorResponse('unavailable', 'Workspace runtime is unavailable.');
       }
-      if (runtime.workspaceId !== workspaceId) {
-        return unavailableResponse('Workspace runtime is switching.');
+      if (runtime && runtime.workspaceId !== workspaceId) {
+        return memoryErrorResponse('unavailable', 'Workspace runtime is switching.');
       }
-      return await runtime.requestMemoryRepo(machineId, {
-        ...payload,
-        workspaceId,
-      } as MachineMemoryRepoRequest);
+
+      const targetRepo = 'memoryId' in payload ? (reposById.get(payload.memoryId) ?? null) : null;
+      const targetsCloud =
+        payload.action === 'cloudStatus' ||
+        (payload.action === 'createRepo' && payload.storageKind === 'cloud') ||
+        (payload.action === 'migrateStorage' && payload.targetKind === 'cloud') ||
+        (targetRepo !== null && isCloudMemoryRepo(targetRepo));
+      const wantsDirectSearchAll =
+        Boolean(cloudMemoryPort) && payload.action === 'searchAll' && machineId === null;
+
+      let admission: CloudMemoryAdmissionStatus | null = null;
+      if (targetsCloud || wantsDirectSearchAll) {
+        admission = checkLiveCloudAdmission(workspaceId);
+        if (targetsCloud && admission !== 'allowed') {
+          return memoryErrorResponse(
+            admission === 'blocked_e2ee' || admission === 'blocked_local'
+              ? 'access_denied'
+              : 'unavailable',
+            admission === 'blocked_e2ee'
+              ? 'Cloud memory is unavailable in end-to-end encrypted workspaces.'
+              : admission === 'blocked_local'
+                ? 'Cloud memory is unavailable in local-only builds.'
+                : 'Workspace security mode is still being verified. Please try again.'
+          );
+        }
+      }
+
+      const fullRequest = { ...payload, workspaceId } as MachineMemoryRepoRequest;
+      if (
+        cloudMemoryPort &&
+        admission === 'allowed' &&
+        isDirectCloudAction(fullRequest) &&
+        (fullRequest.action === 'cloudStatus' ||
+          wantsDirectSearchAll ||
+          (targetRepo !== null && isCloudMemoryRepo(targetRepo)))
+      ) {
+        return await executeMemoryContentAction(fullRequest, {
+          requesterUserId: currentUserId ?? '',
+          getCloudStatus: (sig) => cloudMemoryPort.getStatus(workspaceId, sig),
+          getRepoDoc: (id) => reposById.get(id) ?? null,
+          listAccessibleRepos: () => accessibleCloudRepos,
+          resolveBackend: (repo) =>
+            isCloudMemoryRepo(repo)
+              ? cloudMemoryPort.openRepo(toCloudMemoryRepoRef(workspaceId, repo))
+              : null,
+        });
+      }
+
+      if (!runtime || !machineId) {
+        return memoryErrorResponse(
+          'unavailable',
+          'No online machine is available for this memory repository.'
+        );
+      }
+      return await runtime.requestMemoryRepo(machineId, fullRequest);
     },
-    [currentWorkspaceId, runtime]
+    [
+      accessibleCloudRepos,
+      checkLiveCloudAdmission,
+      cloudMemoryPort,
+      currentUserId,
+      currentWorkspaceId,
+      reposById,
+      runtime,
+    ]
   );
 
   return useMemo(
     () => ({
+      canUseDirectCloud,
+      cloudAdmission,
       request,
-      getCloudStatus: (machineId: MachineId) => request(machineId, { action: 'cloudStatus' }),
+      getCloudStatus: (machineId: MachineId | null) =>
+        request(machineId, { action: 'cloudStatus' }),
       createRepo: (machineId: MachineId, input: ActionInput<'createRepo'>) =>
         request(machineId, { action: 'createRepo', ...input }),
       updateRepo: (machineId: MachineId, input: ActionInput<'updateRepo'>) =>
         request(machineId, { action: 'updateRepo', ...input }),
       migrateStorage: (machineId: MachineId, input: ActionInput<'migrateStorage'>) =>
         request(machineId, { action: 'migrateStorage', ...input }),
-      listFiles: (machineId: MachineId, input: ActionInput<'listFiles'>) =>
+      listFiles: (machineId: MachineId | null, input: ActionInput<'listFiles'>) =>
         request(machineId, { action: 'listFiles', ...input }),
-      readFile: (machineId: MachineId, input: ActionInput<'readFile'>) =>
+      readFile: (machineId: MachineId | null, input: ActionInput<'readFile'>) =>
         request(machineId, { action: 'readFile', ...input }),
-      writeFile: (machineId: MachineId, input: ActionInput<'writeFile'>) =>
+      writeFile: (machineId: MachineId | null, input: ActionInput<'writeFile'>) =>
         request(machineId, { action: 'writeFile', ...input }),
-      moveFile: (machineId: MachineId, input: ActionInput<'moveFile'>) =>
+      moveFile: (machineId: MachineId | null, input: ActionInput<'moveFile'>) =>
         request(machineId, { action: 'moveFile', ...input }),
-      deleteFile: (machineId: MachineId, input: ActionInput<'deleteFile'>) =>
+      deleteFile: (machineId: MachineId | null, input: ActionInput<'deleteFile'>) =>
         request(machineId, { action: 'deleteFile', ...input }),
-      search: (machineId: MachineId, input: ActionInput<'search'>) =>
+      search: (machineId: MachineId | null, input: ActionInput<'search'>) =>
         request(machineId, { action: 'search', ...input }),
-      searchAll: (machineId: MachineId, input: ActionInput<'searchAll'>) =>
+      searchAll: (machineId: MachineId | null, input: ActionInput<'searchAll'>) =>
         request(machineId, { action: 'searchAll', ...input }),
       getRepoInfo: (machineId: MachineId, input: ActionInput<'getRepoInfo'>) =>
         request(machineId, { action: 'getRepoInfo', ...input }),
-      listHistory: (machineId: MachineId, input: ActionInput<'listHistory'>) =>
+      listHistory: (machineId: MachineId | null, input: ActionInput<'listHistory'>) =>
         request(machineId, { action: 'listHistory', ...input }),
-      revertCommit: (machineId: MachineId, input: ActionInput<'revertCommit'>) =>
+      revertCommit: (machineId: MachineId | null, input: ActionInput<'revertCommit'>) =>
         request(machineId, { action: 'revertCommit', ...input }),
       deleteRepo: (machineId: MachineId, input: ActionInput<'deleteRepo'>) =>
         request(machineId, { action: 'deleteRepo', ...input }),
     }),
-    [request]
+    [canUseDirectCloud, cloudAdmission, request]
   );
 }

@@ -5,7 +5,6 @@ description: 修正の途中で Claude Code の 5時間制限（レートリミ�
 image: /_docs-assets/switch-agents/clawd-5h-limit.jpg
 imageAlt: X の目をした Claude Code のピクセルマスコットと「You hit your 5h limit」のメッセージ。
 tag: ガイド
-aiWritten: true
 ---
 
 import { playGuideWhenVisible } from '@site/components/guide-video';
@@ -28,7 +27,7 @@ import { playGuideWhenVisible } from '@site/components/guide-video';
   </figcaption>
 </figure>
 
-2 つのビルドが完了したのにスマホの通知は 1 件だけ。Claude Code がちょうど原因を突き止めたところで、修正に入る前にクオータ切れになりました。
+Claude Code は 2 回のビルドで通知が 1 件しか出ない原因を特定しましたが、修正する前にクオータ切れになりました。
 
 ## 5時間制限に達したら、選択肢は 2 つ
 
@@ -37,11 +36,11 @@ import { playGuideWhenVisible } from '@site/components/guide-video';
 
 メッセージボックス横の[使用量インジケーター](/ja/docs/usage-and-quota/)を開くと、プロバイダーから返される **5h** と **週間** の使用量とリセット時刻を確認できます。**Ctx** はコンテキストウィンドウの使用状況を示します。5 時間上限が 20 分後にリセットされ、週間クオータに余裕があるなら、待つ方が手軽なこともあります。
 
-## Lody はエージェントハーネスのためのハーネス
+## Lody が複数のエージェントを連携させる仕組み
 
-**エージェントハーネス** は、モデルにファイル読み取り、コマンド実行、権限確認といったツールを提供します。Claude Code、Codex、Google Antigravity はそれぞれ独自の方法でそれを行っています。
+Claude Code、Codex、Antigravity はそれぞれ独自の方法でモデルにファイル読み取り、コマンド実行、権限確認といったツールを提供します。Lody はそれらを 1 つの共有ワークスペースと会話の中で連携させます。
 
-Lody はそれらを 1 つの共有ワークスペースと会話の中で連携させます。上の動画では、Claude Code が原因を見つけ、Antigravity が `inbox.test.mjs` にテストを書き、Codex が修正を仕上げています。
+上の動画では、Claude Code が原因を見つけ、Antigravity が `inbox.test.mjs` にテストを書き、Codex が修正を仕上げています。
 
 [エージェントを切り替え](/ja/docs/session/#セッション途中でエージェントを切り替える)て次のメッセージを送ると、Lody は [Agent Client Protocol](/ja/docs/acp-feature-support/) 経由で新しいエージェントとのセッションを新たに開始します。エージェントは同じフォルダーを開き、未コミットのファイルもそのまま残ります。
 
@@ -106,6 +105,3 @@ Mac での修正を[接続済みの Linux サーバー](/ja/docs/machines/)で�
 
 [既存の Claude Code プロジェクトで Lody を試す](/ja/download/)
 
-<footer className="guide-note">
-  この記事は AI によって作成されました。使用量上限やデモの応答は説明用の例です。
-</footer>

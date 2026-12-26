@@ -60,6 +60,7 @@ import {
   type SessionInputBlock,
   type SessionMeta,
   type SessionStatus,
+  type SessionTurnInputConfig,
   type WorkspaceId,
 } from '@lody/shared';
 import { Data, Effect, Result } from 'effect';
@@ -1546,7 +1547,8 @@ function inboxExecutionFixture(
   build?: (blocks: SessionInputBlock[]) => Promise<ContentBlock[]>,
   automaticFinished?: () => void,
   sessionId = 'inbox-session' as SessionId,
-  encryptedExecution?: ReturnType<typeof makeEncryptedAgentExecution>
+  encryptedExecution?: ReturnType<typeof makeEncryptedAgentExecution>,
+  automaticInputConfig?: SessionTurnInputConfig
 ) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-inbox-execution-'));
   const now = () => Date.parse('2026-10-12T00:00:00Z');
@@ -1690,7 +1692,9 @@ function inboxExecutionFixture(
           ...message,
           userTurnId: batch.inputId,
           acpSessionConfig: {
-            ...config,
+            ...(automaticInputConfig ?? config),
+            cliType: config.cliType,
+            agentType: config.agentType,
             prompt: 'The results returned by delegated work follow.',
             chainDepth: batch.chainDepth,
           },

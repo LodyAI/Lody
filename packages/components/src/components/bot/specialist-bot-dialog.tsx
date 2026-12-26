@@ -880,7 +880,7 @@ export function SpecialistBotDialog({
           setInitialLoadedSoul(response.file.content);
           setSoulLoaded(true);
           setSoulUnavailable(false);
-        } else if (response.errorCode === 'not_found') {
+        } else if (!response.ok && response.errorCode === 'not_found') {
           loadedMemoryIdRef.current = selectedMemoryId;
           setSoul('');
           setInitialLoadedSoul('');

@@ -341,7 +341,7 @@ html.light .site-page :is(.pricing-card-featured, .download-card[data-active='tr
   border-radius: 5px;
   font-size: 0.89em;
 }
-:is(.blog-prose, .cl-prose) :not(figure) > pre {
+:is(.blog-prose, .cl-prose) pre:not(figure *) {
   overflow-x: auto;
   padding: 16px;
   border-radius: 12px;

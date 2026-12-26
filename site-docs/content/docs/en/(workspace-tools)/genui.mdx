@@ -5,66 +5,48 @@ description: Turn complex explanations, trade-offs, architecture flows, and chec
 
 # GenUI & Visual Outputs
 
-When you ask an agent to explain a complex architecture, compare options, estimate costs, or summarize a release, walls of plain text can be hard to scan. With **GenUI**, Lody lets agents reply with interactive panels, live calculators, charts, diagrams, and clickable checklists right inside the conversation — automatically matching your light or dark theme.
+GenUI lets agents reply with interactive panels, charts, diagrams, and checklists inside the conversation, matching your light or dark theme.
 
 <GenUiPreview locale="en" />
 
 ## How to use GenUI
 
-You never need to learn any syntax or component names — the agent generates GenUI automatically using Lody's built-in **`genui`** skill:
+The agent generates GenUI automatically using the built-in **`genui`** skill:
 
-1. **Describe the view you want in plain language:** Ask for an interactive estimator, a side-by-side comparison, a visual architecture walkthrough, or a release dashboard.
-2. **Invoke `$genui` explicitly when needed:** If an agent responds with plain Markdown and you want a richer visual layout, mention **`$genui`** (type `$` in the composer) in your prompt.
-3. **Interact and continue straight from the reply:** Adjust sliders, switch tabs, or compare metrics live inside the message. Action buttons inside a GenUI reply can also copy commands, open referenced files, jump to another session or [Today](/docs/today-notes), or draft your chosen settings right back into the composer.
+1. **Describe the view you want:** Ask for an estimator, a side-by-side comparison, an architecture walkthrough, or a release dashboard.
+2. **Invoke `$genui` explicitly:** If an agent responds with plain Markdown and you want a visual layout, mention **`$genui`** (type `$` in the composer) in your prompt.
+3. **Interact from the reply:** Adjust sliders, switch tabs, or compare metrics live. Action buttons can copy commands, open files, jump to another session or [Today](/docs/today-notes), or draft settings back into the composer.
 
 <Callout type="info" title="Platform support & safety">
 GenUI renders safely inside Lody's sandbox (no raw HTML or arbitrary scripts) across the **Desktop App**, **Web App**, and **native iOS and Android apps** (rendered with native UIKit/SwiftUI and Jetpack Compose controls).
 </Callout>
 
-## Recommended scenarios
+## When to use GenUI
 
-GenUI works best whenever exploring visually or tuning parameters beats reading paragraphs of text:
+| Scenario | Example prompt |
+| --- | --- |
+| **Capacity & cost estimators** | *"Build an interactive estimator for our cache cluster — shards, replicas, and memory tier."* |
+| **Architecture walkthroughs** | *"Trace how a request moves from the API gateway to the worker queue."* |
+| **Release readiness** | *"Summarize this branch: tests, latency changes, and rollout steps."* |
+| **Comparing proposals** | *"Compare Redis Streams vs. SQS across cost, latency, and ops overhead."* |
+| **Checklists & triage** | *"Turn this security audit into a checklist with severity labels and file links."* |
 
-| Scenario | Why GenUI helps | What to ask |
-| --- | --- | --- |
-| **Capacity, pricing & trade-off estimators** | Adjust assumptions live and immediately see derived numbers instead of asking the agent to recalculate every combination | *"Build an interactive estimator for our cache cluster so I can tweak shards and replicas live, then draft the rollout plan."* |
-| **Architecture & request-flow walkthroughs** | Understand unfamiliar modules, service boundaries, and retry paths visually in seconds | *"Trace how a request moves from the API gateway to our worker queue and explain the retry path visually."* |
-| **Release & PR readiness dashboards** | Scan test results, before/after latency changes, rollout phases, and remaining blockers in one card | *"Summarize whether this branch is ready to release with a visual breakdown of tests, latency changes, and rollout steps."* |
-| **Comparing technical proposals** | Compare libraries, schemas, or migration approaches side by side and click your pick to move forward | *"Compare Redis Streams vs. SQS for our job queue visually across cost, latency, and ops overhead, with a button to proceed with the option I pick."* |
-| **Interactive checklists & triage** | Review migration steps, security audits, or bug triage with status indicators and quick links to files | *"Turn this security audit into an interactive checklist with severity labels and buttons to open the affected files."* |
-
-## Prompts you can copy and try
-
-<Tabs items={['Interactive estimator', 'Architecture walkthrough', 'Release dashboard']}>
-<Tab value="Interactive estimator">
+## Example prompts
 
 ```text
-$genui Build an interactive capacity and monthly cost estimator for our cache cluster.
-Let me adjust shard count, replica toggle, and memory tier to see total nodes,
-usable RAM, and monthly cost live, plus a button to draft the deployment prompt
-using whatever settings I pick.
+$genui Build a capacity and cost estimator for our cache cluster —
+shard count, replica toggle, memory tier.
 ```
-
-</Tab>
-<Tab value="Architecture walkthrough">
 
 ```text
-$genui Trace how incoming webhooks flow from our API gateway to background workers.
-Show the architecture and retry/dead-letter decision flow visually, and include
-buttons to open the main handler and queue consumer files.
+$genui Trace how incoming webhooks flow from API gateway to workers,
+with retry/dead-letter paths and buttons to open handler files.
 ```
-
-</Tab>
-<Tab value="Release dashboard">
 
 ```text
-$genui Summarize the release readiness of this branch as a visual dashboard:
-show test pass rate, changed packages, before/after latency comparison,
-rollout stages, and any remaining risks to check before shipping.
+$genui Release readiness dashboard for this branch: test pass rate,
+latency before/after, rollout stages, remaining risks.
 ```
-
-</Tab>
-</Tabs>
 
 ## Next
 

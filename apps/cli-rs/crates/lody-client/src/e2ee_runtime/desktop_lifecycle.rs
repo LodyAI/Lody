@@ -1120,12 +1120,15 @@ impl LoroE2eeRuntimeEngine {
             .resolve_desktop_runtime_for_command(&real_ws, Some(gid))
             .await?;
         if real_rt.is_locked().await || !self.is_workspace_unlocked(&real_ws) {
-            Box::pin(real_rt.unlock()).await.map_err(|e| {
-                let mapped = map_desktop_runtime_err(&e);
-                drop(self.handle_runtime_err(&real_ws, e));
-                mapped
-            })?;
-            self.finish_workspace_unlock(&real_ws).await?;
+            let guard = Box::pin(self.unlock_runtime_with_at_rest_key(&real_ws, &real_rt))
+                .await
+                .map_err(|e| {
+                    let mapped = map_desktop_runtime_err(&e);
+                    drop(self.handle_runtime_err(&real_ws, e));
+                    mapped
+                })?;
+            self.finish_workspace_unlock_with_guard(&real_ws, guard)
+                .await?;
             self.refresh_bound_account_id();
         }
 
@@ -1243,12 +1246,15 @@ impl LoroE2eeRuntimeEngine {
             .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
             .await?;
         if rt.is_locked().await || !self.is_workspace_unlocked(workspace_id) {
-            Box::pin(rt.unlock()).await.map_err(|e| {
-                let mapped = map_desktop_runtime_err(&e);
-                drop(self.handle_runtime_err(workspace_id, e));
-                mapped
-            })?;
-            self.finish_workspace_unlock(workspace_id).await?;
+            let guard = Box::pin(self.unlock_runtime_with_at_rest_key(workspace_id, &rt))
+                .await
+                .map_err(|e| {
+                    let mapped = map_desktop_runtime_err(&e);
+                    drop(self.handle_runtime_err(workspace_id, e));
+                    mapped
+                })?;
+            self.finish_workspace_unlock_with_guard(workspace_id, guard)
+                .await?;
             self.refresh_bound_account_id();
         }
 
@@ -1871,7 +1877,12 @@ impl LoroE2eeRuntimeEngine {
         let rt = self
             .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
             .await?;
-        drop(rt.unlock().await);
+        if let Ok(guard) = Box::pin(self.unlock_runtime_with_at_rest_key(workspace_id, &rt)).await {
+            drop(
+                self.finish_workspace_unlock_with_guard(workspace_id, guard)
+                    .await,
+            );
+        }
         self.build_desktop_runtime_status(workspace_id, None, None, None)
             .await
     }

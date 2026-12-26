@@ -1767,7 +1767,7 @@ describe('workspace Streams content boundary', () => {
     }
   );
 
-  it('ignores an unprotected snapshot and replays the available empty history', async () => {
+  it('fails closed on an unprotected offset-0 snapshot instead of saving an empty baseline', async () => {
     const server = createByteServer();
     const tab = await openTab(`bad-snapshot-${++sequence}` as WorkspaceId);
     const source = new LoroDoc();
@@ -1781,9 +1781,11 @@ describe('workspace Streams content boundary', () => {
     const doc = (await tab.repo.openPersistedDoc('doc-a')).doc;
     const cursor = createResilientRemoteCursorStore({ dbName: tab.cursorDbName });
     const result = await transportFor(tab, protectedContent(), cursor).syncDoc('doc-a', doc);
-    expect(result.ok).toBe(true);
+    // This snapshot precedes all history, so a replay could not show that nothing is missing.
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatchObject({ payloadProtectionReason: 'plaintext_forbidden' });
     expect(doc.toJSON()).toEqual({});
-    expect((await cursor.load(url))?.nextOffset).toBe(server.offset(0));
+    expect(await cursor.load(url)).toBeNull();
   });
 
   it.each(['meta', 'flock'] as const)(
