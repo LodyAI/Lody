@@ -17,7 +17,7 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -98,7 +98,7 @@ pub(crate) struct AutoTitleContext {
     root_spawner: Option<TaskSpawner>,
     shutdown_token: CancellationToken,
     in_flight: Arc<Mutex<BTreeSet<(String, String)>>>,
-    owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
+    owned_tokio: Option<Weak<tokio::runtime::Runtime>>,
     data_dir: Option<PathBuf>,
 }
 
@@ -115,7 +115,7 @@ impl AutoTitleContext {
             root_spawner,
             shutdown_token: runtime.root_cancel.clone(),
             in_flight: Arc::clone(&runtime.auto_title_in_flight),
-            owned_tokio: runtime.owned_tokio.clone(),
+            owned_tokio: runtime.owned_tokio.as_ref().map(Arc::downgrade),
             data_dir: runtime.project_catalog_data_dir.clone(),
         }
     }
@@ -1540,7 +1540,7 @@ pub(crate) fn maybe_spawn_auto_title_with_ctx(
             }));
             return;
         }
-        if let Some(rt) = ctx_owned.owned_tokio.clone() {
+        if let Some(rt) = ctx_owned.owned_tokio.as_ref().and_then(Weak::upgrade) {
             let _enter = rt.enter();
             drop(spawner.spawn_cooperative(move |cancel| {
                 run_auto_title_async(ctx_owned, workspace_id, session_id, key, cancel)
@@ -1557,7 +1557,7 @@ pub(crate) fn maybe_spawn_auto_title_with_ctx(
             key,
             cancel,
         )));
-    } else if let Some(rt) = ctx_owned.owned_tokio.clone() {
+    } else if let Some(rt) = ctx_owned.owned_tokio.as_ref().and_then(Weak::upgrade) {
         let cancel = ctx_owned.shutdown_token.clone();
         drop(rt.spawn(run_auto_title_async(
             ctx_owned,

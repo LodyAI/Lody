@@ -677,7 +677,7 @@ fn compose_runtime_connected(
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdGeneratorPort>,
 ) -> PortResult<(
-    DaemonRuntime,
+    Arc<DaemonRuntime>,
     Arc<lody_engine::LoroEngineHub>,
     e2ee_wiring::WiredE2eeBundle,
 )> {
@@ -723,7 +723,7 @@ fn compose_runtime_connected(
         e2ee_remote_control_enabled: true,
     )?;
     let (_machine_id, runtime, _service, engine_hub) = host.into_parts();
-    Ok(((*runtime).clone(), engine_hub, bundle))
+    Ok((runtime, engine_hub, bundle))
 }
 
 #[cfg(any(not(feature = "connected"), test))]
@@ -735,7 +735,7 @@ fn compose_runtime(
     lease_mode: StorageLeaseMode,
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdGeneratorPort>,
-) -> PortResult<(DaemonRuntime, Arc<lody_engine::LoroEngineHub>)> {
+) -> PortResult<(Arc<DaemonRuntime>, Arc<lody_engine::LoroEngineHub>)> {
     let mut cfg = DaemonHostConfig::new(effective_data_dir, clock, ids);
     cfg.has_isolated_backend_profile = has_isolated_backend_profile;
     cfg.host_env = Some(host_env.clone());
@@ -756,7 +756,7 @@ fn compose_runtime(
         e2ee_remote_control_enabled: false,
     )?;
     let (_machine_id, runtime, _service, engine_hub) = host.into_parts();
-    Ok(((*runtime).clone(), engine_hub))
+    Ok((runtime, engine_hub))
 }
 
 /// Validates a stored cloud credential before a background start, unless the caller supplied a
@@ -1453,7 +1453,7 @@ fn main() -> ExitCode {
                     Arc::clone(&clock),
                     Arc::clone(&ids),
                 ) {
-                    Ok((rt, hub, bundle)) => (Arc::new(rt), hub, bundle),
+                    Ok((rt, hub, bundle)) => (rt, hub, bundle),
                     Err(err) => return Err(err.to_string()),
                 };
                 #[cfg(not(feature = "connected"))]
@@ -1466,7 +1466,7 @@ fn main() -> ExitCode {
                     Arc::clone(&clock),
                     Arc::clone(&ids),
                 ) {
-                    Ok((rt, hub)) => (Arc::new(rt), hub),
+                    Ok((rt, hub)) => (rt, hub),
                     Err(err) => return Err(err.to_string()),
                 };
                 #[cfg(feature = "connected")]
@@ -1854,6 +1854,8 @@ fn main() -> ExitCode {
                 };
             }
             #[cfg(feature = "connected")]
+            drop(cloud_bridge.take());
+            #[cfg(feature = "connected")]
             let compose_res = compose_runtime_connected(
                 false,
                 &host_env,
@@ -1865,7 +1867,7 @@ fn main() -> ExitCode {
                 Arc::clone(&ids),
             )
             .and_then(|(rt, hub, bundle)| {
-                bundle.bind_and_restore_sync(&rt, hub, cloud_bridge.as_ref())?;
+                bundle.bind_and_restore_sync(&rt, hub, None)?;
                 Ok(rt)
             });
             #[cfg(not(feature = "connected"))]
@@ -1906,7 +1908,7 @@ fn main() -> ExitCode {
             };
             match action {
                 OneShotAction::Pair(args) if args.start_requested() => {
-                    let outcome = args.execute_outcome(&runtime);
+                    let outcome = args.execute_outcome(runtime.as_ref());
                     // The one-shot runtime holds the storage lease the daemon must take over.
                     drop(runtime);
                     match outcome {
@@ -1937,7 +1939,7 @@ fn main() -> ExitCode {
                     }
                 }
                 action => match execute_offline_oneshot_with_data_dir(
-                    &runtime,
+                    runtime.as_ref(),
                     Some(&effective_data_dir),
                     action,
                 ) {
@@ -2513,5 +2515,149 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
         trap_thread.join().unwrap();
         disc_thread.join().unwrap();
         assert_eq!(disc_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn storage_only_oneshot_drop_releases_storage_lease_and_engine_lock() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let data_dir = tmp.path().join("data");
+        let locks_dir = tmp.path().join("locks");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        std::fs::create_dir_all(&locks_dir).expect("create locks dir");
+
+        let host_env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::LODY_DATA_DIR => Some(data_dir.to_string_lossy().into_owned()),
+            lody_env::keys::LODY_LOCKS_DIR => Some(locks_dir.to_string_lossy().into_owned()),
+            lody_env::keys::HOME => Some(tmp.path().to_string_lossy().into_owned()),
+            lody_env::keys::USER => Some("tester".to_string()),
+            _ => None,
+        })
+        .expect("construct isolated HostEnv");
+
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+        let (runtime, hub) = compose_runtime(
+            &host_env,
+            data_dir.clone(),
+            false,
+            None,
+            StorageLeaseMode::StorageOnly,
+            Arc::clone(&clock),
+            ids,
+        )
+        .expect("compose_runtime");
+
+        let contended = lody_sqlite::FileStorageLease::acquire(
+            &locks_dir,
+            StorageLeaseMode::OnlineHost,
+            std::time::Duration::ZERO,
+            clock.as_ref(),
+        )
+        .err()
+        .expect("OnlineHost lease must fail while StorageOnly runtime is alive");
+        assert_eq!(contended.kind, PortErrorKind::Timeout);
+
+        drop(hub);
+        drop(runtime);
+
+        let lease = lody_sqlite::FileStorageLease::acquire(
+            &locks_dir,
+            StorageLeaseMode::OnlineHost,
+            std::time::Duration::ZERO,
+            clock.as_ref(),
+        )
+        .expect("OnlineHost lease must be acquirable immediately after dropping runtime");
+        let reopened = lody_engine::LoroEngineHub::open_dir(
+            &data_dir,
+            lody_ports::MachineId("after-drop".to_string()),
+        )
+        .expect("LoroEngineHub must reopen immediately after dropping runtime");
+        drop(reopened);
+        drop(lease);
+    }
+
+    #[cfg(feature = "connected")]
+    #[test]
+    fn connected_storage_only_oneshot_drop_releases_storage_lease_and_engine_lock() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let data_root = tmp.path().join("data");
+        let locks_dir = tmp.path().join("locks");
+        std::fs::create_dir_all(&data_root).expect("create data root");
+        std::fs::create_dir_all(&locks_dir).expect("create locks dir");
+
+        let self_hosted_doc = r#"{
+            "schemaVersion": 1,
+            "instanceId": "inst-oneshot-lease",
+            "controlApiUrl": "http://127.0.0.1:46777",
+            "authIssuerUrl": "http://127.0.0.1:46777",
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        }"#;
+        let profile = lody_backend::ServerProfile::from_discovery_json(
+            "http://127.0.0.1:46777",
+            self_hosted_doc,
+            lody_ports::BackendNetworkPolicy::default(),
+        )
+        .expect("self-hosted profile");
+        lody_backend::save_server_profile(&data_root, &profile).expect("save profile");
+        let scoped_dir = profile.scoped_data_dir(&data_root);
+        std::fs::create_dir_all(&scoped_dir).expect("create scoped dir");
+        std::fs::write(
+            scoped_dir.join("credentials.json"),
+            serde_json::json!({
+                "token": "tok_oneshot_lease_test",
+                "user": { "id": "u_oneshot_lease" }
+            })
+            .to_string(),
+        )
+        .expect("write credentials");
+
+        let host_env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::LODY_DATA_DIR => Some(data_root.to_string_lossy().into_owned()),
+            lody_env::keys::LODY_LOCKS_DIR => Some(locks_dir.to_string_lossy().into_owned()),
+            lody_env::keys::HOME => Some(tmp.path().to_string_lossy().into_owned()),
+            lody_env::keys::USER => Some("tester".to_string()),
+            _ => None,
+        })
+        .expect("construct isolated HostEnv");
+
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+        let (resolved, cloud_bridge) =
+            resolve_connected_composition(&host_env, &clock).expect("resolve connected");
+        assert!(cloud_bridge.is_some(), "expected cloud_bridge for profile");
+
+        let (runtime, hub, bundle) = compose_runtime_connected(
+            false,
+            &host_env,
+            resolved.effective_data_dir.clone(),
+            resolved.has_isolated_backend_profile,
+            resolved.backend,
+            StorageLeaseMode::StorageOnly,
+            Arc::clone(&clock),
+            ids,
+        )
+        .expect("compose_runtime_connected");
+        bundle
+            .bind_and_restore_sync(&runtime, hub, None)
+            .expect("bind_and_restore_sync");
+
+        drop(bundle);
+        drop(cloud_bridge);
+        drop(runtime);
+
+        let lease = lody_sqlite::FileStorageLease::acquire(
+            &locks_dir,
+            StorageLeaseMode::OnlineHost,
+            std::time::Duration::ZERO,
+            clock.as_ref(),
+        )
+        .expect("OnlineHost lease must be acquirable immediately after dropping connected runtime");
+        let reopened = lody_engine::LoroEngineHub::open_dir(
+            &resolved.effective_data_dir,
+            lody_ports::MachineId("after-drop".to_string()),
+        )
+        .expect("LoroEngineHub must reopen immediately after dropping connected runtime");
+        drop(reopened);
+        drop(lease);
     }
 }
