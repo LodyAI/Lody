@@ -5,7 +5,7 @@ import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 
 import { AcpBottomBarModeSelector } from '../src/components/shared/acp-inline-selector-group';
-import { ModeSelector } from '../src/components/chat/chat-landing-selectors';
+import { BranchSelector, ModeSelector } from '../src/components/chat/chat-landing-selectors';
 import type {
   AcpConfigOptionSelector,
   AcpConfigOptionValue,
@@ -190,5 +190,49 @@ describe('AcpBottomBarModeSelector UI', () => {
     const unselectedBtn = container.querySelector('button');
     expect(unselectedBtn?.getAttribute('title')).toBe('Mode');
     expect(unselectedBtn?.getAttribute('aria-label')).toBe('Mode');
+  });
+
+  it('keeps displaying valueLabel on BranchSelector when search empties options', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    flushSync(() => {
+      root?.render(
+        createElement(BranchSelector, {
+          value: 'lody:branch:local:main',
+          valueLabel: 'main (Local)',
+          onChange: vi.fn(),
+          options: [],
+          remoteSearchable: true,
+        })
+      );
+    });
+    expect(container.querySelector('button')?.textContent).toBe('main (Local)');
+
+    flushSync(() => {
+      root?.render(
+        createElement(BranchSelector, {
+          value: 'lody:branch:local:literal-name',
+          onChange: vi.fn(),
+          options: [],
+          remoteSearchable: true,
+        })
+      );
+    });
+    expect(container.querySelector('button')?.textContent).toBe('lody:branch:local:literal-name');
+
+    flushSync(() => {
+      root?.render(
+        createElement(BranchSelector, {
+          value: 'lody:branch:local:main',
+          valueLabel: 'main (Local)',
+          onChange: vi.fn(),
+          options: [{ value: 'lody:branch:local:main', label: 'main (option)' }],
+          remoteSearchable: true,
+        })
+      );
+    });
+    expect(container.querySelector('button')?.textContent).toBe('main (option)');
   });
 });

@@ -4734,6 +4734,14 @@ function WorkspaceChatLanding({
       activeGitLabRepo?.defaultBranch ??
       null)
     : currentBranch;
+  const effectiveBranchValueLabel = useMemo(() => {
+    if (!effectiveBranchValue) return undefined;
+    if (isGitLabBranchMode || contextType !== 'local') return effectiveBranchValue;
+    return getLocalProjectBranchLabel(effectiveBranchValue, {
+      local: t('chat.branchLocal'),
+      remote: t('chat.branchRemote'),
+    });
+  }, [contextType, effectiveBranchValue, isGitLabBranchMode, t]);
   const effectiveBranchOptions = useMemo(() => {
     if (!activeGitLabRepo) return branchOptions;
     const names =
@@ -4783,6 +4791,7 @@ function WorkspaceChatLanding({
       <BranchSelector
         key={branchSelectorKey}
         value={effectiveBranchValue}
+        valueLabel={effectiveBranchValueLabel}
         onChange={handleEffectiveBranchChange}
         options={effectiveBranchOptions}
         placeholder={t('chat.branchPlaceholder')}
