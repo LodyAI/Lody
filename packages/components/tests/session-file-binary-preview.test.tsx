@@ -21,9 +21,12 @@ const worksheet = vi.hoisted(() => vi.fn());
 vi.mock('@extend-ai/react-xlsx', () => ({
   setWasmSource: () => {},
   useXlsxViewerController: worksheet,
-  XlsxViewer: () => (
-    <div role="grid">
-      <div role="gridcell" tabIndex={0} />
+  XlsxViewer: (props: { toolbar?: () => React.ReactNode }) => (
+    <div>
+      {props.toolbar?.()}
+      <div role="grid">
+        <div role="gridcell" tabIndex={0} />
+      </div>
     </div>
   ),
 }));
@@ -202,6 +205,8 @@ describe('XLSX worksheet switcher', () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    vi.useRealTimers();
+    worksheet.mockReset();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -251,6 +256,118 @@ describe('XLSX worksheet switcher', () => {
     expect(updatedTabs[2]!.getAttribute('aria-selected')).toBe('true');
 
     await renderBar(0, []);
+    expect(container.querySelector('[data-xlsx-sheet-bar]')).toBeNull();
+  });
+
+  it('orders sheet count before zoom and actions, renders the bottom sheet bar, and auto-clears copy status', async ({
+    onTestFinished,
+  }) => {
+    vi.useFakeTimers();
+    let zoomScale = 100;
+    const tabs = [
+      { id: 'sheet-0', index: 0, kind: 'sheet' as const, name: 'Revenue', sheetIndex: 0 },
+      { id: 'sheet-1', index: 1, kind: 'sheet' as const, name: 'Expenses', sheetIndex: 1 },
+      { id: 'sheet-2', index: 2, kind: 'sheet' as const, name: 'Summary', sheetIndex: 2 },
+    ];
+    class SheetItem {
+      constructor(readonly data: Record<string, Promise<Blob>>) {}
+    }
+    vi.stubGlobal('ClipboardItem', SheetItem);
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    onTestFinished(() => {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+    });
+    const written = Promise.withResolvers<void>();
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        write: async ([item]: SheetItem[]) => {
+          await Promise.all(Object.values(item.data));
+          written.resolve();
+        },
+      },
+    });
+    const baseController = {
+      activeCell: { row: 0, col: 0 },
+      activeSheet: { workbookSheetIndex: 0, rowCount: 1, colCount: 1 },
+      selection: { start: { row: 0, col: 0 }, end: { row: 0, col: 0 } },
+      getActiveWorksheet: () => null,
+      getRowsBatchAsync: async () => [{ index: 0, cells: [{ col: 0, value: 'Revenue' }] }],
+      tabs,
+      activeTabIndex: 0,
+      setActiveTabIndex: () => {},
+      zoomScale,
+      canZoomIn: true,
+      canZoomOut: false,
+      zoomIn: () => {
+        zoomScale += 10;
+      },
+      zoomOut: () => {
+        zoomScale -= 10;
+      },
+      isLoading: false,
+      error: null,
+    };
+    worksheet.mockReturnValue(baseController);
+
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <SessionFileXlsxRenderer buffer={new ArrayBuffer(8)} path="financials.xlsx" />,
+          testI18n
+        )
+      )
+    );
+
+    const toolbar = container.querySelector('[data-document-toolbar]')!;
+    expect(toolbar).not.toBeNull();
+    expect(toolbar.firstElementChild?.textContent).toBe('3 sheets');
+    expect(toolbar.querySelector('[aria-label="Zoom level"]')?.textContent).toBe('100%');
+
+    const zoomOutButton = toolbar.querySelector<HTMLButtonElement>(
+      'button[aria-label="Zoom out"]'
+    )!;
+    const zoomInButton = toolbar.querySelector<HTMLButtonElement>('button[aria-label="Zoom in"]')!;
+    const copyButton = toolbar.querySelector<HTMLButtonElement>(
+      'button[aria-label="Copy selection"]'
+    )!;
+    expect(zoomOutButton.disabled).toBe(true);
+    expect(zoomInButton.disabled).toBe(false);
+    expect(toolbar.querySelector('[role="status"]')).toBeNull();
+
+    await act(async () => zoomInButton.click());
+    expect(zoomScale).toBe(110);
+
+    const sheetBar = container.querySelector('[data-xlsx-sheet-bar]')!;
+    expect(sheetBar).not.toBeNull();
+    expect(Array.from(sheetBar.querySelectorAll('[role="tab"]'), (tab) => tab.textContent)).toEqual(
+      ['Revenue', 'Expenses', 'Summary']
+    );
+
+    await act(async () => {
+      copyButton.click();
+      await written.promise;
+    });
+    expect(toolbar.querySelector('[role="status"]')?.textContent).toBe('Selection copied');
+
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(toolbar.querySelector('[role="status"]')).toBeNull();
+
+    worksheet.mockReturnValue({ ...baseController, isLoading: true });
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <SessionFileXlsxRenderer buffer={new ArrayBuffer(8)} path="financials.xlsx" />,
+          testI18n
+        )
+      )
+    );
     expect(container.querySelector('[data-xlsx-sheet-bar]')).toBeNull();
   });
 });
