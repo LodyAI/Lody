@@ -86,12 +86,14 @@ const styles = stylex.create({
     lineHeight: text.bodyLeading,
     fontWeight: 500,
     color: colors.label,
+    textWrap: 'balance',
   },
   message: {
     margin: 0,
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
     color: colors.secondaryLabel,
+    textWrap: 'pretty',
   },
   actions: {
     display: 'flex',
@@ -106,6 +108,7 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     color: colors.tertiaryLabel,
+    textWrap: 'pretty',
   },
   discordLink: {
     color: { default: colors.secondaryLabel, ':hover': colors.label },

@@ -410,9 +410,6 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: themeSpace[3],
-    borderBottomWidth: '1px',
-    borderBottomStyle: 'solid',
-    borderBottomColor: 'hsl(var(--border) / 0.5)',
     paddingBottom: themeSpace[3],
   },
   headerText: {
@@ -423,7 +420,7 @@ const styles = stylex.create({
   },
   /** The title's own size and weight stay with the primitive that owns them. */
   titleText: {
-    lineHeight: 1.25,
+    lineHeight: themeLineHeight.sm,
     [dialog.titleSize]: 'var(--text-sm)',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -503,6 +500,7 @@ const styles = stylex.create({
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
     color: themeColors.mutedForeground,
+    textWrap: 'pretty',
   },
   markdown: {
     paddingInline: themeSpace[0.5],

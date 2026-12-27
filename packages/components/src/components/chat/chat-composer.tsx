@@ -228,6 +228,7 @@ const styles = stylex.create({
     fontSize: textScale.titleSize,
     lineHeight: textScale.titleLeading,
     fontWeight: 600,
+    textWrap: 'balance',
   },
   column: { display: 'flex', flexDirection: 'column' },
   columnLanding: { gap: themeSpace[2] },
@@ -315,6 +316,7 @@ const styles = stylex.create({
     paddingInline: themeSpace[1],
     paddingBlock: themeSpace[0.5],
     textAlign: 'center',
+    fontVariantNumeric: 'tabular-nums',
     color: media.label,
   },
   imageFailure: {
