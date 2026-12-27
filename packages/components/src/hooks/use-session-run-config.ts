@@ -223,11 +223,9 @@ export function useSessionRunConfig({
   const {
     availableCommands,
     capabilityAuthority,
-    configOptionSelectors,
     defaultModeId,
     machineFlockRows,
     modeOptions,
-    modelOptions,
     selectorOptions,
     sessionMachine,
   } = useSessionAcpSelectorContext({
@@ -250,11 +248,16 @@ export function useSessionRunConfig({
     switchesCommittedAgent,
   });
 
-  const { selectedModeId, selectedModelId, configOptionValues } =
-    useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {
-      cliType: effectiveCliType,
-      agentType: effectiveAgentType,
-    });
+  const {
+    selectedModeId,
+    selectedModelId,
+    modelOptions,
+    configOptionValues,
+    configOptionSelectors,
+  } = useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {
+    cliType: effectiveCliType,
+    agentType: effectiveAgentType,
+  });
 
   return {
     agentSwitch,

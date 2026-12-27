@@ -149,6 +149,7 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
   `formatAgentRateLimitWindowLabel`, even when duration/utilization/reset match.
 - Before creating top-level or child sessions, call `filterAcpSessionConfigOptionValues()`
   so cached values outside the current selector schema are neither dispatched nor persisted.
+- Stage-1 `buildAcpSelectorOptions` stays catalog-only under authoritative capabilities; Stage-2 `resolveAcpSessionConfigSelection` owns unlisted Role-model preservation and enriched selector options.
 
 ## Machine access and Cloud Machine permissions
 

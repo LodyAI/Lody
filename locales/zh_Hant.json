@@ -6209,7 +6209,6 @@
   "settings.agentRoles.unavailable.machineUnknown": "您無法存取其所屬機器",
   "settings.agentRoles.unavailable.agentConfigMissing": "綁定的 Agent 組態已不存在",
   "settings.agentRoles.unavailable.agentConfigMismatch": "綁定的 Agent 組態屬於另一台機器",
-  "settings.agentRoles.unavailable.modelUnavailable": "該 Agent 已不再提供已儲存的模型，請編輯此角色以重新選擇",
   "settings.agentRoles.unavailable.modeUnavailable": "該 Agent 已不再提供已儲存的權限模式，請編輯此角色以重新選擇",
   "settings.agentRoles.form.name": "名稱",
   "settings.agentRoles.form.sectionTarget": "執行於",

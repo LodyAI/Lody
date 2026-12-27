@@ -5922,7 +5922,6 @@
   "settings.agentRoles.unavailable.machineUnknown": "머신을 사용할 수 없습니다",
   "settings.agentRoles.unavailable.agentConfigMissing": "에이전트 설정이 더 이상 존재하지 않습니다",
   "settings.agentRoles.unavailable.agentConfigMismatch": "에이전트 설정이 다른 머신에 속해 있습니다",
-  "settings.agentRoles.unavailable.modelUnavailable": "에이전트가 저장된 모델을 더 이상 제공하지 않습니다. 이 역할을 편집하여 다른 모델을 선택하세요",
   "settings.agentRoles.unavailable.modeUnavailable": "에이전트가 저장된 권한 모드를 더 이상 제공하지 않습니다. 이 역할을 편집하여 다른 모드를 선택하세요",
   "settings.agentRoles.form.name": "이름",
   "settings.agentRoles.form.sectionTarget": "실행 대상",

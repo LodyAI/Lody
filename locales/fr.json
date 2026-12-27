@@ -5923,7 +5923,6 @@
   "settings.agentRoles.unavailable.machineUnknown": "sa machine ne vous est pas accessible",
   "settings.agentRoles.unavailable.agentConfigMissing": "sa configuration d’agent n’existe plus",
   "settings.agentRoles.unavailable.agentConfigMismatch": "sa configuration d’agent appartient à une autre machine",
-  "settings.agentRoles.unavailable.modelUnavailable": "son agent ne propose plus le modèle enregistré. Modifiez ce rôle pour en choisir un autre",
   "settings.agentRoles.unavailable.modeUnavailable": "son agent ne propose plus le mode d’autorisation enregistré. Modifiez ce rôle pour en choisir un autre",
   "settings.agentRoles.form.name": "Nom",
   "settings.agentRoles.form.sectionTarget": "S’exécute sur",
