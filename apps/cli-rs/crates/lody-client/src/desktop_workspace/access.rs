@@ -35,12 +35,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 const VISIBILITY_CACHE_TTL_MS: u64 = 15_000;
+const MAX_VISIBILITY_FETCH_ATTEMPTS: usize = 3;
 const META_PREFIX_SCAN_MAX_ROWS: usize = 512;
 const META_PREFIX_SCAN_MAX_BYTES: usize = 262_144;
 
@@ -104,45 +105,87 @@ struct CachedEncryptedMachine {
     expires_at_ms: u64,
 }
 
+#[derive(Clone)]
+enum PendingVisibilityState {
+    InFlight,
+    Done(Arc<ResolvedVisibility>),
+    TransientErr,
+    PermanentErr,
+    StaleInvalidated,
+}
+
+struct InflightVisibilityEntry {
+    id: u64,
+    tx: watch::Sender<PendingVisibilityState>,
+}
+
 #[derive(Default)]
 struct AccessCacheInner {
     account_id: Option<String>,
+    global_epoch: u64,
+    ws_epochs: HashMap<String, u64>,
     cloud: HashMap<String, CachedCloudVisibility>,
     encrypted_machines: HashMap<(String, String), CachedEncryptedMachine>,
-    e2ee_workspaces: BTreeSet<WorkspaceId>,
+    next_inflight_id: u64,
+    inflight_visibility: HashMap<(String, String), InflightVisibilityEntry>,
 }
 
-/// Per-window access fact cache and invalidation signal.
-pub(super) struct DesktopAccessState {
+fn access_cache_registry() -> &'static Mutex<HashMap<usize, Weak<SharedDesktopAccessCache>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, Weak<SharedDesktopAccessCache>>>> =
+        OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Weakly ref-counted per-runtime access fact cache, single-flight visibility fetcher,
+/// and shared event-bus invalidation watcher.
+pub(super) struct SharedDesktopAccessCache {
+    _runtime: Arc<LodyClientRuntime>,
+    key: usize,
+    cancel: CancellationToken,
     cache: Mutex<AccessCacheInner>,
     changes_tx: watch::Sender<u64>,
+    #[cfg(test)]
+    inflight_joins: std::sync::atomic::AtomicUsize,
 }
 
-impl DesktopAccessState {
-    pub(super) fn new() -> Self {
-        let (changes_tx, _rx) = watch::channel(0u64);
-        Self {
-            cache: Mutex::new(AccessCacheInner::default()),
-            changes_tx,
+impl Drop for SharedDesktopAccessCache {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let mut reg = access_cache_registry().lock();
+        if reg
+            .get(&self.key)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            reg.remove(&self.key);
         }
     }
+}
 
-    pub(super) fn track_e2ee_workspace(&self, workspace_id: &WorkspaceId) {
-        if workspace_id.0.trim().is_empty() {
-            return;
-        }
-        self.cache
-            .lock()
-            .e2ee_workspaces
-            .insert(workspace_id.clone());
+fn acquire_shared_access_cache(runtime: &Arc<LodyClientRuntime>) -> Arc<SharedDesktopAccessCache> {
+    let key = Arc::as_ptr(runtime) as usize;
+    let mut reg = access_cache_registry().lock();
+    if let Some(existing) = reg.get(&key).and_then(Weak::upgrade) {
+        return existing;
     }
+    let (changes_tx, _rx) = watch::channel(0u64);
+    let cancel = CancellationToken::new();
+    let shared = Arc::new(SharedDesktopAccessCache {
+        _runtime: Arc::clone(runtime),
+        key,
+        cancel: cancel.clone(),
+        cache: Mutex::new(AccessCacheInner::default()),
+        changes_tx,
+        #[cfg(test)]
+        inflight_joins: std::sync::atomic::AtomicUsize::new(0),
+    });
+    reg.insert(key, Arc::downgrade(&shared));
+    drop(reg);
+    spawn_shared_invalidation_watcher(runtime, Arc::downgrade(&shared), cancel);
+    shared
+}
 
-    pub(super) fn known_e2ee_workspaces(&self) -> Vec<WorkspaceId> {
-        self.cache.lock().e2ee_workspaces.iter().cloned().collect()
-    }
-
-    /// Returns a receiver whose counter increments whenever workspace access changes.
-    pub(super) fn subscribe(&self) -> watch::Receiver<u64> {
+impl SharedDesktopAccessCache {
+    fn subscribe(&self) -> watch::Receiver<u64> {
         self.changes_tx.subscribe()
     }
 
@@ -154,40 +197,160 @@ impl DesktopAccessState {
 
     /// Drops all cached facts when the signed-in account signs out or switches.
     fn reconcile_account(&self, current_account: Option<&str>) {
-        let changed = {
+        let stale_senders = {
             let mut inner = self.cache.lock();
             if inner.account_id.as_deref() != current_account {
                 inner.account_id = current_account.map(ToOwned::to_owned);
+                inner.global_epoch = inner.global_epoch.saturating_add(1);
+                inner.ws_epochs.clear();
                 inner.cloud.clear();
                 inner.encrypted_machines.clear();
-                true
+                Some(
+                    inner
+                        .inflight_visibility
+                        .drain()
+                        .map(|(_, entry)| entry.tx)
+                        .collect::<Vec<_>>(),
+                )
             } else {
-                false
+                None
             }
         };
-        if changed {
+        if let Some(senders) = stale_senders {
+            for tx in senders {
+                tx.send_replace(PendingVisibilityState::StaleInvalidated);
+            }
             self.notify_change();
         }
     }
 
     pub(super) fn invalidate_workspace(&self, workspace_id: &WorkspaceId) {
-        {
+        let stale_senders = {
             let mut inner = self.cache.lock();
+            let epoch = inner.ws_epochs.entry(workspace_id.0.clone()).or_insert(0);
+            *epoch = epoch.saturating_add(1);
             inner.cloud.remove(&workspace_id.0);
             inner
                 .encrypted_machines
                 .retain(|(ws, _), _| ws != &workspace_id.0);
+            let mut removed = Vec::new();
+            inner.inflight_visibility.retain(|(_, ws), entry| {
+                if ws == &workspace_id.0 {
+                    removed.push(entry.tx.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        };
+        for tx in stale_senders {
+            tx.send_replace(PendingVisibilityState::StaleInvalidated);
         }
         self.notify_change();
     }
 
     pub(super) fn invalidate_all(&self) {
-        {
+        let stale_senders = {
             let mut inner = self.cache.lock();
+            inner.global_epoch = inner.global_epoch.saturating_add(1);
+            inner.ws_epochs.clear();
             inner.cloud.clear();
             inner.encrypted_machines.clear();
+            inner
+                .inflight_visibility
+                .drain()
+                .map(|(_, entry)| entry.tx)
+                .collect::<Vec<_>>()
+        };
+        for tx in stale_senders {
+            tx.send_replace(PendingVisibilityState::StaleInvalidated);
         }
         self.notify_change();
+    }
+}
+
+struct InflightVisibilityGuard {
+    shared: Arc<SharedDesktopAccessCache>,
+    key: (String, String),
+    id: u64,
+    tx: Option<watch::Sender<PendingVisibilityState>>,
+}
+
+impl InflightVisibilityGuard {
+    fn finish(mut self, result: PendingVisibilityState) {
+        {
+            let mut inner = self.shared.cache.lock();
+            if inner
+                .inflight_visibility
+                .get(&self.key)
+                .is_some_and(|e| e.id == self.id)
+            {
+                inner.inflight_visibility.remove(&self.key);
+            }
+        }
+        if let Some(tx) = self.tx.take() {
+            tx.send_replace(result);
+        }
+    }
+}
+
+impl Drop for InflightVisibilityGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut inner = self.shared.cache.lock();
+                if inner
+                    .inflight_visibility
+                    .get(&self.key)
+                    .is_some_and(|e| e.id == self.id)
+                {
+                    inner.inflight_visibility.remove(&self.key);
+                }
+            }
+            tx.send_replace(PendingVisibilityState::StaleInvalidated);
+        }
+    }
+}
+
+/// Per-window handle over the runtime's shared access cache plus per-window tracked
+/// E2EE workspaces for `Lagged` event resync.
+pub(super) struct DesktopAccessState {
+    pub(super) shared: Arc<SharedDesktopAccessCache>,
+    e2ee_workspaces: Mutex<BTreeSet<WorkspaceId>>,
+}
+
+impl DesktopAccessState {
+    pub(super) fn new(runtime: &Arc<LodyClientRuntime>) -> Self {
+        Self {
+            shared: acquire_shared_access_cache(runtime),
+            e2ee_workspaces: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    pub(super) fn track_e2ee_workspace(&self, workspace_id: &WorkspaceId) {
+        if workspace_id.0.trim().is_empty() {
+            return;
+        }
+        self.e2ee_workspaces.lock().insert(workspace_id.clone());
+    }
+
+    pub(super) fn known_e2ee_workspaces(&self) -> Vec<WorkspaceId> {
+        self.e2ee_workspaces.lock().iter().cloned().collect()
+    }
+
+    /// Returns a receiver whose counter increments whenever workspace access changes.
+    pub(super) fn subscribe(&self) -> watch::Receiver<u64> {
+        self.shared.subscribe()
+    }
+
+    fn reconcile_account(&self, current_account: Option<&str>) {
+        self.shared.reconcile_account(current_account);
+    }
+
+    #[cfg(test)]
+    pub(super) fn invalidate_workspace(&self, workspace_id: &WorkspaceId) {
+        self.shared.invalidate_workspace(workspace_id);
     }
 }
 
@@ -288,8 +451,53 @@ async fn resync_e2ee_states_on_lag(
     }
 }
 
-/// Watches runtime E2EE and workspace lifecycle events to invalidate cached access facts,
-/// wake open observations, and push E2EE state changes to the desktop window.
+/// Watches runtime E2EE and workspace lifecycle events once per runtime to invalidate cached
+/// access facts and wake open observations across all desktop windows.
+fn spawn_shared_invalidation_watcher(
+    runtime: &Arc<LodyClientRuntime>,
+    weak_shared: Weak<SharedDesktopAccessCache>,
+    cancel: CancellationToken,
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let mut rx = runtime.event_bus().subscribe();
+    drop(handle.spawn(async move {
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                recv = rx.recv() => {
+                    let Some(shared) = weak_shared.upgrade() else {
+                        break;
+                    };
+                    match recv {
+                        Ok(event) => match event.kind {
+                            ClientEventKind::E2ee(state) => {
+                                if let Some(ws) = e2ee_state_workspace(&state) {
+                                    shared.invalidate_workspace(ws);
+                                }
+                            }
+                            ClientEventKind::Catalog(
+                                CatalogEvent::WorkspaceAttached { workspace_id, .. }
+                                | CatalogEvent::WorkspaceDetached { workspace_id },
+                            ) => {
+                                shared.invalidate_workspace(&workspace_id);
+                            }
+                            _ => {}
+                        },
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            shared.invalidate_all();
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    }));
+}
+
+/// Watches runtime E2EE and workspace lifecycle events to track workspaces for lag resync and
+/// push E2EE state changes to this desktop window's sink.
 pub(super) fn spawn_access_event_watcher(
     runtime: &Arc<LodyClientRuntime>,
     access: Arc<DesktopAccessState>,
@@ -311,7 +519,6 @@ pub(super) fn spawn_access_event_watcher(
                             ClientEventKind::E2ee(state) => {
                                 if let Some(ws) = e2ee_state_workspace(&state) {
                                     access.track_e2ee_workspace(ws);
-                                    access.invalidate_workspace(ws);
                                 }
                                 emit_v1_e2ee_desktop_event(&sink, &state);
                             }
@@ -320,12 +527,10 @@ pub(super) fn spawn_access_event_watcher(
                                 | CatalogEvent::WorkspaceDetached { workspace_id },
                             ) => {
                                 access.track_e2ee_workspace(&workspace_id);
-                                access.invalidate_workspace(&workspace_id);
                             }
                             _ => {}
                         },
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            access.invalidate_all();
                             resync_e2ee_states_on_lag(&runtime, &access, &sink).await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -735,68 +940,203 @@ impl DesktopWindow {
         workspace_id: &WorkspaceId,
         account_id: &str,
     ) -> Option<ResolvedVisibility> {
-        let now_ms = self.runtime.clock().now_epoch_ms().as_u64();
-        let cached = {
-            let inner = self.access.cache.lock();
-            inner.cloud.get(&workspace_id.0).cloned()
-        };
-        if let Some(entry) = &cached
-            && entry.account_id == account_id
-            && now_ms < entry.expires_at_ms
-        {
-            return Some(entry.visibility.clone());
+        let inflight_key = (account_id.to_owned(), workspace_id.0.clone());
+        let shared = Arc::clone(&self.access.shared);
+
+        enum VisibilityFetchRole {
+            Cached(ResolvedVisibility),
+            Follow {
+                cached: Option<CachedCloudVisibility>,
+                rx: watch::Receiver<PendingVisibilityState>,
+            },
+            Lead {
+                cached: Option<CachedCloudVisibility>,
+                id: u64,
+                captured_global: u64,
+                captured_ws: u64,
+                tx: watch::Sender<PendingVisibilityState>,
+            },
         }
 
-        let backend = self.runtime.control_backend();
-        let port = backend.workspace_visibility()?;
-        match port.fetch_workspace_visibility(workspace_id).await {
-            Ok(facts) => {
-                let visibility =
-                    ResolvedVisibility::from_cloud_facts(account_id, &workspace_id.0, &facts);
-                let changed = {
-                    let mut inner = self.access.cache.lock();
-                    if inner.account_id.as_deref() != Some(account_id) {
+        // Retry when a coalesced leader is dropped or invalidated while in flight; fail closed
+        // after a bounded number of attempts.
+        for _attempt in 0..MAX_VISIBILITY_FETCH_ATTEMPTS {
+            let now_ms = self.runtime.clock().now_epoch_ms().as_u64();
+            let role = {
+                let mut inner = shared.cache.lock();
+                let cached = inner.cloud.get(&workspace_id.0).cloned();
+                if let Some(entry) = &cached
+                    && entry.account_id == account_id
+                    && now_ms < entry.expires_at_ms
+                {
+                    VisibilityFetchRole::Cached(entry.visibility.clone())
+                } else if let Some(inflight) = inner.inflight_visibility.get(&inflight_key) {
+                    #[cfg(test)]
+                    shared.inflight_joins.fetch_add(1, Ordering::SeqCst);
+                    VisibilityFetchRole::Follow {
+                        cached,
+                        rx: inflight.tx.subscribe(),
+                    }
+                } else {
+                    inner.next_inflight_id = inner.next_inflight_id.wrapping_add(1);
+                    let id = inner.next_inflight_id;
+                    let captured_global = inner.global_epoch;
+                    let captured_ws = inner.ws_epochs.get(&workspace_id.0).copied().unwrap_or(0);
+                    let (tx, _rx) = watch::channel(PendingVisibilityState::InFlight);
+                    inner.inflight_visibility.insert(
+                        inflight_key.clone(),
+                        InflightVisibilityEntry { id, tx: tx.clone() },
+                    );
+                    VisibilityFetchRole::Lead {
+                        cached,
+                        id,
+                        captured_global,
+                        captured_ws,
+                        tx,
+                    }
+                }
+            };
+
+            let (cached, id, captured_global, captured_ws, tx) = match role {
+                VisibilityFetchRole::Cached(vis) => return Some(vis),
+                VisibilityFetchRole::Follow { cached, mut rx } => {
+                    match rx
+                        .wait_for(|state| !matches!(state, PendingVisibilityState::InFlight))
+                        .await
+                    {
+                        Ok(guard) => match &*guard {
+                            PendingVisibilityState::Done(vis) => return Some((**vis).clone()),
+                            PendingVisibilityState::TransientErr => {
+                                if let Some(entry) = cached
+                                    && entry.account_id == account_id
+                                {
+                                    return Some(entry.visibility);
+                                }
+                                return self.runtime.scoped_data_dir().and_then(|dir| {
+                                    read_persisted_visibility(&dir, account_id, &workspace_id.0)
+                                });
+                            }
+                            PendingVisibilityState::PermanentErr => return None,
+                            PendingVisibilityState::StaleInvalidated
+                            | PendingVisibilityState::InFlight => continue,
+                        },
+                        Err(_) => continue,
+                    }
+                }
+                VisibilityFetchRole::Lead {
+                    cached,
+                    id,
+                    captured_global,
+                    captured_ws,
+                    tx,
+                } => (cached, id, captured_global, captured_ws, tx),
+            };
+            let guard = InflightVisibilityGuard {
+                shared: Arc::clone(&shared),
+                key: inflight_key.clone(),
+                id,
+                tx: Some(tx),
+            };
+            let backend = self.runtime.control_backend();
+            let Some(port) = backend.workspace_visibility() else {
+                guard.finish(PendingVisibilityState::PermanentErr);
+                return None;
+            };
+            match port.fetch_workspace_visibility(workspace_id).await {
+                Ok(facts) => {
+                    let visibility =
+                        ResolvedVisibility::from_cloud_facts(account_id, &workspace_id.0, &facts);
+                    let (account_ok, fence_ok, changed) = {
+                        let mut inner = shared.cache.lock();
+                        if inner.account_id.as_deref() != Some(account_id) {
+                            (false, false, false)
+                        } else {
+                            let current_ws =
+                                inner.ws_epochs.get(&workspace_id.0).copied().unwrap_or(0);
+                            if inner.global_epoch != captured_global || current_ws != captured_ws {
+                                (true, false, false)
+                            } else {
+                                let prev = inner.cloud.insert(
+                                    workspace_id.0.clone(),
+                                    CachedCloudVisibility {
+                                        account_id: account_id.to_owned(),
+                                        visibility: visibility.clone(),
+                                        expires_at_ms: now_ms
+                                            .saturating_add(VISIBILITY_CACHE_TTL_MS),
+                                    },
+                                );
+                                (
+                                    true,
+                                    true,
+                                    prev.is_some_and(|old| old.visibility != visibility),
+                                )
+                            }
+                        }
+                    };
+                    if !account_ok {
+                        guard.finish(PendingVisibilityState::PermanentErr);
                         return None;
                     }
-                    let prev = inner.cloud.insert(
-                        workspace_id.0.clone(),
-                        CachedCloudVisibility {
-                            account_id: account_id.to_owned(),
-                            visibility: visibility.clone(),
-                            expires_at_ms: now_ms.saturating_add(VISIBILITY_CACHE_TTL_MS),
-                        },
-                    );
-                    prev.is_some_and(|old| old.visibility != visibility)
-                };
-                if changed {
-                    self.access.notify_change();
+                    if !fence_ok {
+                        guard.finish(PendingVisibilityState::StaleInvalidated);
+                        continue;
+                    }
+                    guard.finish(PendingVisibilityState::Done(Arc::new(visibility.clone())));
+                    if changed {
+                        shared.notify_change();
+                    }
+                    if let Some(data_dir) = self.runtime.scoped_data_dir() {
+                        write_persisted_visibility(
+                            &data_dir,
+                            account_id,
+                            &workspace_id.0,
+                            now_ms,
+                            &visibility,
+                        );
+                    }
+                    return Some(visibility);
                 }
-                if let Some(data_dir) = self.runtime.scoped_data_dir() {
-                    write_persisted_visibility(
-                        &data_dir,
-                        account_id,
-                        &workspace_id.0,
-                        now_ms,
-                        &visibility,
-                    );
+                Err(err) if is_transient_offline_error(&err) => {
+                    let fence_ok = {
+                        let inner = shared.cache.lock();
+                        let current_ws = inner.ws_epochs.get(&workspace_id.0).copied().unwrap_or(0);
+                        inner.account_id.as_deref() == Some(account_id)
+                            && inner.global_epoch == captured_global
+                            && current_ws == captured_ws
+                    };
+                    if !fence_ok {
+                        guard.finish(PendingVisibilityState::StaleInvalidated);
+                        continue;
+                    }
+                    guard.finish(PendingVisibilityState::TransientErr);
+                    if let Some(entry) = cached
+                        && entry.account_id == account_id
+                    {
+                        return Some(entry.visibility);
+                    }
+                    return self.runtime.scoped_data_dir().and_then(|dir| {
+                        read_persisted_visibility(&dir, account_id, &workspace_id.0)
+                    });
                 }
-                Some(visibility)
-            }
-            Err(err) if is_transient_offline_error(&err) => {
-                if let Some(entry) = cached
-                    && entry.account_id == account_id
-                {
-                    return Some(entry.visibility);
+                Err(_) => {
+                    let fence_ok = {
+                        let inner = shared.cache.lock();
+                        let current_ws = inner.ws_epochs.get(&workspace_id.0).copied().unwrap_or(0);
+                        inner.account_id.as_deref() == Some(account_id)
+                            && inner.global_epoch == captured_global
+                            && current_ws == captured_ws
+                    };
+                    if !fence_ok {
+                        guard.finish(PendingVisibilityState::StaleInvalidated);
+                        continue;
+                    }
+                    guard.finish(PendingVisibilityState::PermanentErr);
+                    shared.invalidate_workspace(workspace_id);
+                    return None;
                 }
-                self.runtime
-                    .scoped_data_dir()
-                    .and_then(|dir| read_persisted_visibility(&dir, account_id, &workspace_id.0))
-            }
-            Err(_) => {
-                self.access.invalidate_workspace(workspace_id);
-                None
             }
         }
+        None
     }
 
     async fn load_encrypted_machine_sharing(
@@ -810,7 +1150,7 @@ impl DesktopWindow {
         let policy_epoch = desktop_sharing_policy_epoch();
         let key = (workspace_id.0.clone(), machine_id.to_owned());
         let cached = {
-            let inner = self.access.cache.lock();
+            let inner = self.access.shared.cache.lock();
             inner.encrypted_machines.get(&key).cloned()
         };
         if let Some(entry) = &cached
@@ -830,7 +1170,7 @@ impl DesktopWindow {
         {
             Ok(view) => {
                 let changed = {
-                    let mut inner = self.access.cache.lock();
+                    let mut inner = self.access.shared.cache.lock();
                     if inner.account_id.as_deref() != Some(account_id) {
                         return unavailable_sharing_view(machine_id);
                     }
@@ -847,7 +1187,7 @@ impl DesktopWindow {
                     prev.is_some_and(|old| old.view != view)
                 };
                 if changed {
-                    self.access.notify_change();
+                    self.access.shared.notify_change();
                 }
                 view
             }

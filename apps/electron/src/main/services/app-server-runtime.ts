@@ -104,7 +104,12 @@ export interface BridgeManagerLike {
   start(): Promise<void>
   reconfigure?(): Promise<void>
   retryRecovery?(): Promise<void>
-  updateAccessFence(accountEpoch: number, workspaceEpoch: number, reason?: string): void
+  updateAccessFence(
+    accountEpoch: number,
+    workspaceEpoch: number,
+    reason?: string,
+    workspaceId?: string
+  ): void
   setDataPlaneEnabled?(enabled: boolean): void
   wakeDataPlane?(): void
   reissueActiveWindowPorts?(
@@ -1830,6 +1835,7 @@ export class AppServerRuntime {
       dataDir: discovery.dataDir,
       channel: desktopInstallationProfile.releaseChannel,
       resolveConfig,
+      resolveWindowScope: () => this.resolveWindowScope(),
       senderValidation: {
         devRendererUrl: this.devRendererUrl,
         isRegisteredSender: (sender: BridgeSenderLike) => {
@@ -1878,12 +1884,27 @@ export class AppServerRuntime {
   /**
    * Pushes a strictly monotonic `(accountEpoch, workspaceEpoch)` fence update to
    * `AppServerBridgeManager` so in-flight RPCs and subscriptions drop at once.
+   * When `kind === 'workspace'` and a `workspaceId` is supplied, only windows
+   * that accessed that workspace are fenced and receive replacement ports.
    */
-  bumpAccessFence(kind: 'account' | 'workspace', reason: string): void {
+  bumpAccessFence(kind: 'account' | 'workspace', reason: string, workspaceId?: string): void {
+    const scopedWorkspaceId =
+      kind === 'workspace' && typeof workspaceId === 'string' && workspaceId.trim().length > 0
+        ? workspaceId.trim()
+        : undefined
     if (kind === 'account') {
       this.accountEpoch += 1
     } else {
       this.workspaceEpoch += 1
+    }
+    if (scopedWorkspaceId) {
+      this.manager?.updateAccessFence(
+        this.accountEpoch,
+        this.workspaceEpoch,
+        reason,
+        scopedWorkspaceId
+      )
+      return
     }
     this.manager?.updateAccessFence(this.accountEpoch, this.workspaceEpoch, reason)
     if (reason !== 'account_signed_out' || localWorkspacesAvailable()) {
@@ -2446,7 +2467,7 @@ export class AppServerRuntime {
     }
 
     const unsubNative = this.subscribeNativeEpoch((event) => {
-      this.bumpAccessFence(event.kind, event.reason)
+      this.bumpAccessFence(event.kind, event.reason, event.workspaceId)
     })
     this.unsubscribers.push(unsubNative)
   }

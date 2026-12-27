@@ -1225,19 +1225,19 @@ void test('two windows own independent sockets: failing or closing one leaves th
       domain: 'extended',
       namespace: 'desktopWorkspace',
       action: 'list',
-      workspaceId: 'ws-1'
+      payload: { workspaceId: 'ws-1' }
     }
   })
-  assert.equal(ws1Res.params.command.workspaceId, 'ws-1')
+  assert.equal(ws1Res.params.command.payload.workspaceId, 'ws-1')
   const ws2Res = await client2.request(METHOD_CLIENT_EXECUTE, {
     command: {
       domain: 'extended',
       namespace: 'desktopWorkspace',
       action: 'list',
-      workspaceId: 'ws-2'
+      payload: { workspaceId: 'ws-2' }
     }
   })
-  assert.equal(ws2Res.params.command.workspaceId, 'ws-2')
+  assert.equal(ws2Res.params.command.payload.workspaceId, 'ws-2')
 
   // Forward desktop-workspace/event unchanged without requiring client/subscribe-events.
   const notes1 = []
@@ -1285,7 +1285,7 @@ void test('two windows own independent sockets: failing or closing one leaves th
       domain: 'extended',
       namespace: 'desktopWorkspace',
       action: 'ping',
-      workspaceId: 'ws-2'
+      payload: { workspaceId: 'ws-2' }
     }
   })
   assert.equal(stillAliveRes.echoMethod, METHOD_CLIENT_EXECUTE)
@@ -1317,7 +1317,7 @@ void test('two windows own independent sockets: failing or closing one leaves th
       domain: 'extended',
       namespace: 'desktopWorkspace',
       action: 'ping',
-      workspaceId: 'ws-1'
+      payload: { workspaceId: 'ws-1' }
     }
   })
   assert.equal(reconnRes.echoMethod, METHOD_CLIENT_EXECUTE)
@@ -2122,4 +2122,330 @@ void test('per-window Loro data plane authenticates over MessagePort, isolates w
   parentPort.deliver({ type: 'bridge:data-plane-control', wake: true })
   await waitUntil(() => status2.at(-1) === true && dpServer2.sockets.size === 1)
   assert.equal(await bridge2.handleInvoke('loro.isConnected', []), true)
+})
+
+void test('authorizeUiClientRpc extracts desktopWorkspace payload workspaceId and enforces window scope', () => {
+  const localScope = {
+    accountId: 'local:u1',
+    workspaceIds: [LOCAL_WORKSPACES_SCOPE],
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  }
+  const explicitScope = {
+    accountId: 'acc-1',
+    workspaceIds: ['ws-allowed'],
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  }
+
+  // camelCase payload.workspaceId
+  assert.deepEqual(
+    authorizeUiClientRpc(
+      METHOD_CLIENT_EXECUTE,
+      {
+        command: {
+          domain: 'extended',
+          namespace: 'desktopWorkspace',
+          action: 'available',
+          payload: { workspaceId: 'lw_local_1' }
+        }
+      },
+      localScope
+    ),
+    { ok: true, workspaceId: 'lw_local_1' }
+  )
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_CLIENT_EXECUTE,
+      {
+        command: {
+          domain: 'extended',
+          namespace: 'desktopWorkspace',
+          action: 'available',
+          payload: { workspaceId: 'ws-cloud-denied' }
+        }
+      },
+      localScope
+    ).ok,
+    false
+  )
+
+  // Non-canonical payload.workspace_id without canonical payload.workspaceId is rejected.
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_CLIENT_EXECUTE,
+      {
+        command: {
+          domain: 'extended',
+          namespace: 'desktopWorkspace',
+          action: 'available',
+          payload: { workspace_id: 'ws-allowed' }
+        }
+      },
+      explicitScope
+    ).ok,
+    false
+  )
+
+  // Matching secondary fields are allowed; conflicting or non-string fields are rejected.
+  assert.deepEqual(
+    authorizeUiClientRpc(
+      METHOD_CLIENT_EXECUTE,
+      {
+        command: {
+          domain: 'extended',
+          namespace: 'desktopWorkspace',
+          action: 'available',
+          workspaceId: 'ws-allowed',
+          payload: { workspaceId: 'ws-allowed' }
+        }
+      },
+      explicitScope
+    ),
+    { ok: true, workspaceId: 'ws-allowed' }
+  )
+  const conflictingDesktopCommands = [
+    {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'available',
+      workspaceId: 'lw_ok',
+      payload: { workspaceId: 'ws-secret' }
+    },
+    {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'available',
+      workspace_id: 'lw_ok',
+      payload: { workspaceId: 'ws-secret' }
+    },
+    {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'available',
+      payload: { workspaceId: 'ws-allowed', workspace_id: 'ws-secret' }
+    },
+    {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'available',
+      workspaceId: 'ws-allowed',
+      payload: {}
+    },
+    {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'available',
+      payload: { workspaceId: 123 }
+    },
+    {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'available',
+      workspaceId: null,
+      payload: { workspaceId: 'ws-allowed' }
+    }
+  ]
+  for (const command of conflictingDesktopCommands) {
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_CLIENT_EXECUTE,
+        { command },
+        { ...explicitScope, workspaceIds: ['*'] }
+      ).ok,
+      false,
+      `expected rejection for desktopWorkspace command: ${JSON.stringify(command)}`
+    )
+  }
+
+  // e2ee commands use cmd.workspace_id as canonical and reject conflicting/non-string fields.
+  const conflictingE2eeCommands = [
+    { domain: 'e2ee', action: 'desktop_status', workspace_id: 'lw_ok', workspaceId: 'ws-secret' },
+    {
+      domain: 'e2ee',
+      action: 'desktop_status',
+      workspace_id: 'lw_ok',
+      payload: { workspaceId: 'ws-secret' }
+    },
+    {
+      domain: 'e2ee',
+      action: 'desktop_status',
+      workspace_id: 'lw_ok',
+      payload: { workspace_id: 'ws-secret' }
+    },
+    { domain: 'e2ee', action: 'desktop_status', workspace_id: 42 },
+    { domain: 'e2ee', action: 'desktop_status', payload: { workspaceId: 'ws-secret' } }
+  ]
+  for (const command of conflictingE2eeCommands) {
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_CLIENT_EXECUTE,
+        { command },
+        { ...explicitScope, workspaceIds: ['*'] }
+      ).ok,
+      false,
+      `expected rejection for e2ee command: ${JSON.stringify(command)}`
+    )
+  }
+})
+
+void test('workspace-scoped bridge:access-fence isolates Window A (ws-a) from Window B (ws-b)', async (t) => {
+  const server = makeFakeUdsServer()
+  await server.start()
+  t.after(() => server.close())
+
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({
+    parentPort,
+    parentPid: process.pid,
+    probePid: () => {},
+    exit: () => {}
+  })
+  t.after(() => runtime.shutdown('test_done'))
+
+  parentPort.deliver({
+    type: 'bridge:configure',
+    endpoint: server.sockPath,
+    uiToken: 'ui-scoped-fence-token',
+    accountEpoch: 5,
+    workspaceEpoch: 3
+  })
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
+
+  const attach = async (windowId, workspaceIds) => {
+    const pair = new MockPortPair()
+    const client = new AppServerBridgeClient()
+    client.attachPort(pair.port1)
+    const fences = []
+    const ready = new Promise((resolve) => client.onReady(resolve))
+    client.onFenceUpdated((ev) => fences.push(ev))
+    parentPort.deliver(
+      {
+        type: 'attach-window',
+        windowId,
+        scope: { accountId: 'acc-1', workspaceIds, accountEpoch: 5, workspaceEpoch: 3 }
+      },
+      [pair.port2]
+    )
+    await ready
+    return { client, fences }
+  }
+
+  const winA = await attach(101, ['*'])
+  const winB = await attach(102, ['*'])
+  t.after(() => {
+    winA.client.close('test_done')
+    winB.client.close('test_done')
+  })
+
+  // Record accessed workspaces and hold one in-flight request per window.
+  const pendingA = winA.client
+    .request(METHOD_CLIENT_EXECUTE, {
+      command: {
+        domain: 'extended',
+        namespace: 'desktopWorkspace',
+        action: 'inspect',
+        schema_version: 1,
+        payload: { workspaceId: 'ws-a' }
+      },
+      defer: true,
+      tag: 'a'
+    })
+    .catch((err) => {
+      throw err
+    })
+  // Attach rejection handler so closing winA during teardown never emits unhandledRejection.
+  pendingA.catch(() => {})
+  const pendingB = winB.client.request(METHOD_CLIENT_EXECUTE, {
+    command: {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'inspect',
+      schema_version: 1,
+      payload: { workspaceId: 'ws-b' }
+    },
+    defer: true,
+    tag: 'b'
+  })
+  await new Promise((r) => {
+    const check = () => {
+      const seenA = server.receivedRpcs.some((rpc) => rpc.params?.tag === 'a')
+      const seenB = server.receivedRpcs.some((rpc) => rpc.params?.tag === 'b')
+      if (seenA && seenB) return r()
+      setImmediate(check)
+    }
+    check()
+  })
+
+  // A spoofed desktopWorkspace call (conflicting top-level workspaceId vs payload.workspaceId)
+  // on Window B must be rejected before forwarding and must never poison accessedWorkspaceIds.
+  await assert.rejects(
+    winB.client.request(METHOD_CLIENT_EXECUTE, {
+      command: {
+        domain: 'extended',
+        namespace: 'desktopWorkspace',
+        action: 'available',
+        schema_version: 1,
+        workspaceId: 'lw_ok',
+        payload: { workspaceId: 'ws-a' }
+      }
+    }),
+    (err) => err.code === -32002
+  )
+
+  const appliedPromise = parentPort.waitForMessage((m) => m.type === 'bridge:access-fence-applied')
+  parentPort.deliver({
+    type: 'bridge:access-fence',
+    accountEpoch: 5,
+    workspaceEpoch: 4,
+    workspaceId: 'ws-a',
+    reason: 'member_removed'
+  })
+  const applied = await appliedPromise
+  assert.deepEqual(applied.fencedWindowIds, [101])
+  assert.equal(applied.workspaceId, 'ws-a')
+
+  server.flushDeferred()
+
+  // Window B completes its in-flight ws-b RPC and subsequent ws-b RPCs uninterrupted.
+  const resB = await pendingB
+  assert.equal(resB.deferred, true)
+  assert.equal(winB.fences.length, 0)
+  const followUpB = await winB.client.request(METHOD_CLIENT_EXECUTE, {
+    command: {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'available',
+      schema_version: 1,
+      payload: { workspaceId: 'ws-b' }
+    }
+  })
+  assert.equal(followUpB.echoMethod, METHOD_CLIENT_EXECUTE)
+
+  // Window A received fence-updated, dropped its in-flight reply, and rejects new RPCs on old port.
+  let settledA = false
+  void pendingA.then(
+    () => {
+      settledA = true
+    },
+    () => {
+      settledA = true
+    }
+  )
+  await new Promise((r) => setImmediate(r))
+  assert.equal(winA.fences.length, 1)
+  assert.equal(winA.fences[0].workspaceEpoch, 4)
+  assert.equal(settledA, false)
+  await assert.rejects(
+    winA.client.request(METHOD_CLIENT_EXECUTE, {
+      command: {
+        domain: 'extended',
+        namespace: 'desktopWorkspace',
+        action: 'available',
+        schema_version: 1,
+        payload: { workspaceId: 'ws-a' }
+      }
+    }),
+    (err) => err.code === -32050
+  )
 })

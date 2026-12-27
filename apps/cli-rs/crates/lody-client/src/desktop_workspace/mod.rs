@@ -197,7 +197,7 @@ struct ReleaseParams {
 impl DesktopWindow {
     pub fn new(runtime: Arc<LodyClientRuntime>, sink: DesktopEventSink) -> Self {
         let closed = CancellationToken::new();
-        let access = Arc::new(access::DesktopAccessState::new());
+        let access = Arc::new(access::DesktopAccessState::new(&runtime));
         access::spawn_access_event_watcher(
             &runtime,
             Arc::clone(&access),

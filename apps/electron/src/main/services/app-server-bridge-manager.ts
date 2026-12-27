@@ -313,6 +313,9 @@ export interface AppServerBridgeManagerOptions {
   zombieProbeDelayMs?: number
   baseEnv?: Record<string, string | undefined>
   resolveConfig: () => Promise<AppServerBridgeConfig> | AppServerBridgeConfig
+  resolveWindowScope?: (
+    sender: BridgeSenderLike
+  ) => AppServerWindowScope | Promise<AppServerWindowScope>
   senderValidation?: BridgeSenderValidationOptions
   forkUtilityProcess?: (spec: UtilityProcessForkSpec) => ManagedUtilityChild
   createMessageChannel?: () => BridgeChannelPair
@@ -413,6 +416,9 @@ export class AppServerBridgeManager {
   private readonly zombieProbeDelayMs: number
   private readonly baseEnv?: Record<string, string | undefined>
   private readonly resolveConfig: () => Promise<AppServerBridgeConfig> | AppServerBridgeConfig
+  private readonly resolveWindowScope?: (
+    sender: BridgeSenderLike
+  ) => AppServerWindowScope | Promise<AppServerWindowScope>
   private readonly senderValidation: BridgeSenderValidationOptions
   private readonly forkUtilityProcess: (spec: UtilityProcessForkSpec) => ManagedUtilityChild
   private readonly createMessageChannel: () => BridgeChannelPair
@@ -463,6 +469,7 @@ export class AppServerBridgeManager {
     this.zombieProbeDelayMs = options.zombieProbeDelayMs ?? BRIDGE_ZOMBIE_PROBE_DELAY_MS
     this.baseEnv = options.baseEnv
     this.resolveConfig = options.resolveConfig
+    this.resolveWindowScope = options.resolveWindowScope
     this.senderValidation = options.senderValidation ?? {
       isRegisteredSender: (sender) => {
         for (const win of productWindows) {
@@ -842,10 +849,19 @@ export class AppServerBridgeManager {
     return reissued
   }
 
-  updateAccessFence(accountEpoch: number, workspaceEpoch: number, reason?: string): void {
+  updateAccessFence(
+    accountEpoch: number,
+    workspaceEpoch: number,
+    reason?: string,
+    workspaceId?: string
+  ): void {
     if (accountEpoch < this.currentAccountEpoch || workspaceEpoch < this.currentWorkspaceEpoch) {
       return
     }
+    const scopedWorkspaceId =
+      typeof workspaceId === 'string' && workspaceId.trim().length > 0
+        ? workspaceId.trim()
+        : undefined
     this.currentAccountEpoch = accountEpoch
     this.currentWorkspaceEpoch = workspaceEpoch
     for (const record of this.activeWindows.values()) {
@@ -859,7 +875,8 @@ export class AppServerBridgeManager {
       type: 'bridge:access-fence',
       accountEpoch,
       workspaceEpoch,
-      ...(reason ? { reason } : {})
+      ...(reason ? { reason } : {}),
+      ...(scopedWorkspaceId ? { workspaceId: scopedWorkspaceId } : {})
     })
   }
 
@@ -1231,6 +1248,19 @@ export class AppServerBridgeManager {
           `Bridge window ${msg.windowId} disconnected (${serviceName}): ${redactDesktopLogText(msg.reason)}`
         )
         this.scheduleWindowReconnect(instance, msg.windowId, msg.portLeaseId)
+        return
+      }
+
+      if (msg.type === 'bridge:access-fence-applied') {
+        if (
+          msg.workspaceId &&
+          msg.reason !== 'account_signed_out' &&
+          Array.isArray(msg.fencedWindowIds)
+        ) {
+          for (const windowId of msg.fencedWindowIds) {
+            void this.reissueWindowPort(windowId, this.resolveWindowScope)
+          }
+        }
         return
       }
 
