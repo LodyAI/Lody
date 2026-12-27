@@ -1,0 +1,111 @@
+---
+title: "모바일로 제어하는 Conductor 대안: Git 워크트리로 클로드 코드 병렬 실행하기"
+date: 2026-12-28
+description: "macOS, Windows, Linux에서 격리된 Git 워크트리로 Claude Code, Codex, Antigravity 세션을 병렬 실행하고, 자리를 비운 사이에도 네이티브 iOS·Android 앱에서 권한 승인 및 수정을 이어가세요."
+image: /_docs-assets/conductor-alternative/cover.jpg
+imageAlt: "병렬로 갈라진 여러 Git 워크트리 브랜치가 점선으로 스마트폰에 연결된 일러스트."
+tag: 가이드
+---
+
+2026년 11월 4일 Meta가 Conductor를 인수하면서 처음에는 Conductor Cloud를 11월 20일에 종료하겠다고 발표했지만, 9일 뒤인 11월 13일 계획을 철회하고 Meta 산하에서 개발을 이어가기로 했습니다. 개발은 계속되고 있지만, 그 9일간의 급선회 이후 오픈소스 Conductor 대안을 찾는 개발자가 크게 늘었습니다. 특히 Linux·Windows 사용자, Android 사용자, 그리고 휴대폰으로 브랜치 상태만 확인하자고 월 50달러 Cloud 플랜을 내고 싶지 않은 경우라면 더 그렇습니다.
+
+우리가 [Lody](https://github.com/LodyAI/Lody)를 계속 만들어 온 이유도 바로 거기에 있습니다. 데스크톱 앱, CLI 데몬, 네이티브 iOS·Android 클라이언트는 모두 Apache 2.0 오픈소스로 공개되어 있고, 호스팅 동기화 서비스와 결합해 VPN 없이도 휴대폰이 내 컴퓨터에 바로 붙도록 구성했습니다.
+
+## 데스크톱 전용 워크트리가 쉽게 멈추는 이유
+
+클로드 코드 워크트리(Claude Code worktree)나 Codex 세션마다 독립된 Git 워크트리를 띄우면 `.git/index.lock` 충돌이나 테스트 도중 다른 에이전트가 `git checkout`을 날리는 사고는 사라집니다. 책상 앞에 앉아 있을 때는 이 정도로도 충분합니다.
+
+하지만 실제 모노레포에서 브랜치 세 개를 동시에 돌리면 사람 손 없이 끝까지 가는 경우가 거의 없습니다. 실제 토큰과 SSH 키가 들어 있는 머신에서 `--dangerously-skip-permissions`를 켜지 않는 한, DB 마이그레이션이나 허용 목록 밖의 `git push`에서 에이전트는 결국 한 번 멈춥니다. 워크트리 관리자가 데스크톱 창 안에만 갇혀 있으면 키보드 앞으로 돌아올 때까지 그 브랜치는 그대로 멈춰 있습니다.
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/readme-hero-en.webp"
+    width="1980"
+    height="1380"
+    alt="사이드바에 병렬 세션 목록을 띄운 Lody 데스크톱과 동일한 활성 세션을 동기화해 보여 주는 iPhone 화면."
+  />
+  <figcaption>
+    Lody 데스크톱의 병렬 세션과 네이티브 iOS 앱의 실시간 동기화.
+  </figcaption>
+</figure>
+
+## Conductor vs. Orca vs. T3 Code vs. Lody
+
+오픈소스 Conductor 대안을 고르고 있다면 Lody와 함께 Orca, T3 Code도 같이 써 볼 만합니다.
+
+| | **Conductor** | **Orca** (`stablyai/orca`) | **T3 Code** (`pingdotgg/t3code`) | **Lody** (`LodyAI/Lody`) |
+| --- | --- | --- | --- | --- |
+| **라이선스** | 독점 소프트웨어 (Meta) | MIT | MIT | Apache 2.0 (클라이언트·CLI) / 호스팅 동기화 |
+| **데스크톱·호스트** | macOS 전용 | macOS, Windows, Linux, 원격 호스트 | macOS, Windows, Linux, 웹 | macOS, Windows, Linux, 웹, 헤드리스 CLI |
+| **모바일·원격** | iOS 앱 (Conductor Cloud 경유, Android 없음) | iOS·Android (터미널 미러링) | iOS, Android, `app.t3.codes` (LAN / Tailscale / T3 Connect) | 네이티브 iOS·Android (아웃바운드 TLS 릴레이) |
+| **워크트리 격리** | 워크스페이스 단위 | 작업 단위 | 스레드 단위 또는 현재 체크아웃 | GitHub/GitLab 자동 생성, 로컬 프로젝트 선택 활성화 |
+| **코딩 에이전트** | Claude Code, Codex, Antigravity, Cursor, OpenCode | Claude Code, Codex, OpenCode, Grok 등 | Claude Code, Codex, Cursor, Copilot 등 | Claude Code, Codex, Antigravity 및 40+ [ACP 호환 에이전트](/ko/docs/ai-providers/) (세션 중 전환 가능) |
+| **가격** | 로컬 Mac 무료, Cloud·모바일은 Pro (월 ~$50) | 무료 (BYOK) | 무료 (BYOK) | 무료 플랜 (워크스페이스당 200세션, 모바일 포함, BYOK), Plus 연 $8/좌석/월 또는 월 $10/좌석/월 |
+
+Orca는 본격적인 데스크톱 IDE에 가깝습니다. 내장 Chromium 뷰에서 DOM 요소를 클릭해 프롬프트로 넘길 수 있고, 모바일 앱은 데스크톱 터미널을 그대로 미러링합니다. T3 Code는 데스크톱, 모바일, `app.t3.codes`를 LAN·Tailscale·T3 Connect로 연결합니다. 이미 모든 머신에 Tailscale을 깔아 두고 있고 호스팅 릴레이 없이 호스트에 직접 붙고 싶다면 T3 Code 쪽이 깔끔합니다.
+
+Lody에서는 코드, Git 저장소, 에이전트 CLI가 전부 내 머신에서 로컬로 실행되고, 데몬이 호스팅 동기화 서버로 아웃바운드 TLS 연결을 유지합니다. 가정용 NAT나 사내 Wi-Fi 뒤에서도 Tailscale이나 포트 포워딩 없이 턴별 구조화 Diff와 잠금 화면 권한 승인을 쓰기 위해, 직접 연결 대신 릴레이를 경유하는 트레이드오프를 택했습니다.
+
+## 실전 워크트리: 포트, 로컬 DB, SSD 정리
+
+Lody의 GitHub 또는 GitLab 연동으로 붙인 저장소는 새 세션을 열 때마다 전용 브랜치(기본 `session/<shortSessionId>`)가 `~/.lody/repos/<repoId>/worktrees/<sessionId>` 아래 자동으로 체크아웃되어 기존 작업 디렉터리를 건드리지 않습니다. 로컬 프로젝트(`lody app .`으로 연 폴더처럼 GitHub·GitLab 원격이 있는 로컬 저장소 포함)는 기본적으로 원본 폴더에서 바로 편집하므로, 병렬 브랜치를 돌릴 때는 입력창에서 Worktree를 켜면 됩니다.
+
+Git 워크트리는 디스크 파일만 격리할 뿐 localhost 포트나 외부 DB까지 나눠 주지는 않습니다. 브랜치 두 개가 동시에 `pnpm dev`로 3000번 포트를 잡으려 하면 그대로 충돌합니다. 설정 → 프로젝트의 **Worktree setup** 훅(macOS/Linux/WSL은 Bash, Windows는 PowerShell)은 체크아웃 직후 `$LODY_SESSION_ID`와 `$LODY_WORKTREE_PATH`를 환경 변수로 담아 실행됩니다. 워크트리마다 포트와 SQLite 파일을 분리하는 기본 스크립트는 다음과 같습니다.
+
+```bash
+[ -f ~/.secrets/myapp.env ] || { echo "missing ~/.secrets/myapp.env" >&2; exit 1; }
+grep -vE '^(PORT|DATABASE_URL)=' ~/.secrets/myapp.env > .env || [ $? -eq 1 ]
+PORT=$((4100 + $(printf '%s' "$LODY_SESSION_ID" | cksum | awk '{print $1 % 900}')))
+printf '\nPORT=%s\nDATABASE_URL="file:%s/dev.db"\n' "$PORT" "$LODY_WORKTREE_PATH" >> .env
+pnpm install --frozen-lockfile && pnpm db:push
+```
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/readme-demos/side-panel.poster.jpg"
+    width="1440"
+    height="922"
+    alt="격리된 워크트리 브랜치에서 git diff --stat을 실행 중인 내장 터미널과 구조화된 Diff 패널을 나란히 보여 주는 Lody 화면."
+  />
+  <figcaption>
+    격리된 워크트리 브랜치에서 내장 터미널과 구조화된 Diff 패널을 나란히 보는 화면.
+  </figcaption>
+</figure>
+
+잊고 쌓아 둔 워크트리에 `.next`, `dist/`, Rust `target/` 캐시가 쌓이면 노트북 SSD 몇 기가는 금방 사라집니다. setup 훅이 워크트리 바깥에 브랜치별 Postgres 스키마나 컨테이너를 띄웠다면 정리 명령은 **Worktree cleanup**에 넣어 두세요. 세션을 보관(Archive)하면 무시 대상이 아닌 변경 사항을 로컬 브랜치에 커밋한 뒤 워크트리 폴더 전체를 삭제합니다(`.env` 같은 Git 무시 파일도 함께 삭제됩니다). 보관을 깜빡해도 [워크트리](/ko/docs/worktrees/)의 유휴 회수 기능이 커밋되지 않거나 추적되지 않은 파일이 없는 깨끗한 유휴 체크아웃을 3일 뒤에 자동 정리합니다. `node_modules`나 `dist` 같은 빌드 캐시는 버리고 `.env` 같은 무시 파일은 보존해 두었다가(보존 대상이 20 MB를 넘으면 회수를 건너뜀) 나중에 다시 메시지를 보내면 자동으로 복원합니다.
+
+## 자리를 비운 사이 휴대폰으로 막힌 브랜치 풀기
+
+Lody 모바일 앱을 만들기 전에 우리도 흔한 DIY 조합(휴대폰 Blink + Mosh로 tmux 접속)을 써 봤습니다. 터치 키보드로 tmux copy-mode를 뒤지면서 50컬럼 폭에서 계속 줄바꿈되는 Claude Code TUI를 따라가다 보면 금방 지칩니다. 덕분에 진짜 필요한 기능도 명확해졌습니다. 6인치 화면에서 1,000줄 리팩터링을 리뷰할 사람은 없습니다. 책상 밖에 있을 때 필요한 건 멈춰 선 명령을 승인하거나 잘못된 파일을 고치기 시작한 에이전트를 막는 일입니다.
+
+물론 가방 속에서 덮개가 닫혀 잠든 MacBook을 휴대폰이 깨울 수는 없습니다. 백그라운드 실행을 유지하려면 잠들지 않는 데스크톱이나 상시 켜 둔 Linux 서버에 데몬을 올려 두어야 합니다.
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/20260611-island.png"
+    width="852"
+    height="492"
+    alt="iPhone Dynamic Island에 파일 편집 권한 요청이 Deny 및 Allow 버튼과 함께 표시된 화면."
+  />
+  <figcaption>
+    iOS Dynamic Island에 표시되는 권한 승인 프롬프트.
+  </figcaption>
+</figure>
+
+[iOS·Android용 Lody](/ko/docs/mobile/)에서는 대기 중인 명령이나 파일 경로가 잠금 화면에 바로 뜹니다(iOS는 Dynamic Island와 실시간 현황, Android는 액션 알림 및 Android 16+ 실시간 업데이트). 단순 조회나 테스트 실행이라면 앱을 열지 않고 바로 Allow 또는 Deny를 누르면 되고, 위험해 보이는 작업은 눌러서 전체 Diff를 먼저 확인할 수 있습니다.
+
+턴이 끝날 때마다 바뀐 파일 목록이 정리됩니다. 작은 수정이라면 [Diff 뷰어](/ko/docs/diff-viewer/)에서 파일을 열고 특정 줄에 댓글을 남겨 그 스레드를 바로 에이전트에게 되돌려 보낼 수 있습니다.
+
+외출 중에 Claude Code 브랜치가 5시간 한도에 걸렸다면 입력창의 에이전트 메뉴에서 같은 머신의 [Codex나 Antigravity로 전환](/ko/blog/guides/switch-claude-code-codex-antigravity/)하면 됩니다. Lody가 원래 요청과 최근 대화 발췌, 수정된 파일 경로를 넘겨주고 디스크의 미커밋 파일은 그대로 둡니다. 다만 새 에이전트가 Claude의 전체 도구 호출 이력이나 이미 걸러낸 막다른 길까지 물려받지는 않으므로, Claude가 20턴 동안 코드베이스를 훑던 대형 리팩터링 한가운데보다는 실패한 테스트를 마무리하는 작업에 잘 맞습니다.
+
+## Conductor나 터미널 탭에서 넘어올 때
+
+기존 Claude Code, Codex 등 에이전트 구독과 API 키는 토큰 마크업 없이 내 머신에서 그대로 쓰이고, `CLAUDE.md`, `AGENTS.md`, `.agents/skills`, `.claude/skills`도 손대지 않고 동작합니다. 기본 설치는 [빠른 시작](/ko/docs/quickstart/)을 참고하면 되고, 옮길 때 미리 알아 두면 좋은 점 세 가지만 정리하면 이렇습니다.
+
+- 저장소에 `conductor.json`(또는 Conductor의 **Settings → Scripts**)이 있다면 setup 명령을 설정 → 프로젝트 → Worktree setup으로 옮기세요. `$CONDUCTOR_WORKSPACE_PATH`는 `$LODY_WORKTREE_PATH`로 바꾸고, `$CONDUCTOR_ROOT_PATH`에 해당하는 변수는 없으므로 공유 `.env` 파일은 절대 경로로 지정합니다.
+- systemd 기반 헤드리스 Linux 서버에서 [CLI 데몬](/ko/docs/machines/)을 돌린다면 SSH 종료 시 데몬과 실행 중인 에이전트가 같이 내려가지 않도록 `loginctl enable-linger "$USER"`를 실행해 두세요.
+- 터미널에서 진행하던 스레드를 이어 가려면 로컬 저장소에서 `lody app .`을 실행해 프로젝트를 등록한 뒤, 프로젝트의 Conversations 탭에서 [기존 Claude Code·Codex 대화를 가져오기](/ko/docs/local-project/#기존-에이전트-기록-동기화) 하면 됩니다.
+
+머신과 로컬 폴더는 무료 플랜에서도 1인 사용 기준으로 기본 비공개로 시작하며, 나중에 동료가 같은 워크트리에 들어와 깨진 테스트를 같이 봐야 할 때만 [실시간 세션 핸드오프](/ko/docs/session-handoff/)를 쓰면 됩니다.
+
+데스크톱·모바일 앱은 [다운로드 페이지](/ko/download/)에서 받을 수 있고, 환경에서 문제가 생기면 [GitHub](https://github.com/LodyAI/Lody)에 이슈를 남겨 주세요.
