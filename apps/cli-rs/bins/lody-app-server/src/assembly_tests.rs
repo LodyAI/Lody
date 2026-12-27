@@ -562,6 +562,7 @@ async fn connected_runtime_derives_per_workspace_credentials_syncs_envelopes_and
             control_backend,
             host_bridge,
             e2ee_store,
+            e2ee_cloud_rpc: None,
             e2ee_verifier: None,
             at_rest_keys: None,
             personal_keyring: None,
@@ -3056,4 +3057,62 @@ fn cli_defer_agent_subsystem_flag_defaults_false_for_standalone_and_parses_for_e
         }
         _ => panic!("expected Serve"),
     }
+}
+
+#[tokio::test]
+async fn agent_subsystem_status_reports_connected_workspaces_and_local_e2ee_control_tracks_lifecycle()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+    let mut cfg = AppServerAssemblyConfig::new(
+        dir.path().to_path_buf(),
+        "test-secret-0123456789abcdef0123456789abcdef".to_string(),
+        None,
+        clock,
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = false;
+    cfg.daemon_config.enable_local_ipc = false;
+
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("build assembled server state");
+
+    let disabled = state
+        .agent_subsystem
+        .status(1)
+        .await
+        .expect("disabled status");
+    assert!(!disabled.enabled);
+    assert!(disabled.connected_workspaces.is_empty());
+
+    let enabled = state
+        .agent_subsystem
+        .enable(AgentSubsystemEnableParams::default(), 2)
+        .await
+        .expect("enable subsystem");
+    assert!(enabled.enabled);
+    assert!(enabled.machine_id.is_some());
+    assert!(enabled.connected_workspaces.is_empty());
+
+    let after_disable = state
+        .agent_subsystem
+        .disable(AgentSubsystemDisableParams::default(), 3)
+        .await
+        .expect("disable subsystem");
+    assert!(!after_disable.enabled);
+    assert!(after_disable.connected_workspaces.is_empty());
+
+    let stub = AgentSubsystemController::stub(false);
+    assert!(
+        stub.status(0)
+            .await
+            .expect("stub status")
+            .connected_workspaces
+            .is_empty()
+    );
+
+    state.agent_subsystem.shutdown().await;
+    state.shutdown_storage().await;
 }

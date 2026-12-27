@@ -44,7 +44,7 @@ use crate::router::{AppServerState, ConnectionDispatchConfig, ShutdownCoordinato
 pub use assembly::{
     AgentSubsystemController, AgentSubsystemDisableParams, AgentSubsystemEnableParams,
     AgentSubsystemStatusResult, AgentSubsystemWorkspace, AppServerAssemblyConfig,
-    AssembledLodyClientPort, DaemonAgentRunnerPort, DaemonSubsystemConfig, DaemonSubsystemFactory,
+    DaemonAgentRunnerPort, DaemonSubsystemConfig, DaemonSubsystemFactory,
     LocalAppServerControlBackend, LocalDaemonSubsystemFactory, METHOD_AGENT_SUBSYSTEM_DISABLE,
     METHOD_AGENT_SUBSYSTEM_ENABLE, METHOD_AGENT_SUBSYSTEM_STATUS, build_assembled_server_state,
     build_client_runtime_with_e2ee,
