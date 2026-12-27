@@ -688,16 +688,6 @@ impl MockControlBackend {
         }
     }
 
-    fn cloud_with_streams_url(
-        user_id: Option<&str>,
-        facts: WorkspaceVisibilityFacts,
-        streams_url: &str,
-    ) -> Self {
-        let mut backend = Self::cloud(user_id, facts);
-        backend.profile.discovery.streams_sync_url = Some(streams_url.to_owned());
-        backend
-    }
-
     fn local_only() -> Self {
         let mut backend = Self::cloud(None, WorkspaceVisibilityFacts::default());
         backend.profile.discovery.capabilities = BackendCapabilities::local_only();
@@ -812,10 +802,6 @@ impl MockE2eeEngine {
             read_calls: RwLock::new(Vec::new()),
             verified_role: RwLock::new(None),
         }
-    }
-
-    fn set_workspace_state_err(&self, err: Option<PortError>) {
-        *self.workspace_state_err.write() = err;
     }
 
     fn set_state_v2_override(&self, val: Option<PortResult<Option<crate::e2ee::E2eeStateV2>>>) {
@@ -1700,977 +1686,159 @@ async fn desktop_meta_delete_doc_on_already_deleted_session_is_noop() {
 }
 
 #[tokio::test]
-async fn client_execute_enforces_session_history_workspace_private_guest_and_extended_auth() {
-    use crate::desktop_workspace::ClientReplyFilter;
-    use crate::port::{ClientCommand, ClientReply};
-    use lody_ports::SessionId;
-
-    let ws = WorkspaceId("ws-client-auth".to_owned());
-    let tmp = TestTempDir::new("client-auth");
-    let clock = Arc::new(VirtualClock::new(20_000));
-    let alice_member = "1".repeat(32);
-    let bob_member = "2".repeat(32);
-    let private_own = format!("ps1_{bob_member}-own");
-    let private_theirs = format!("ps1_{alice_member}-secret");
-    let private_shared = format!("ps1_{alice_member}-shared");
-    let mut rows = synthetic_meta_rows();
-    rows.insert(
-        format!("session-{private_own}"),
-        json!({ "machineId": "b", "userId": "other" }),
-    );
-    rows.insert(
-        format!("session-{private_theirs}"),
-        json!({ "machineId": "a", "userId": "me" }),
-    );
-    rows.insert(
-        format!("session-{private_shared}"),
-        json!({ "machineId": "a", "userId": "me" }),
-    );
-    rows.insert(
-        "session-unbound-open".to_owned(),
-        json!({ "title": "No machine" }),
-    );
-    rows.insert(
-        "session-unbound-alice".to_owned(),
-        json!({ "userId": "alice", "title": "Alice unbound" }),
-    );
-
+async fn desktop_window_forwards_e2ee_events_before_open_and_resyncs_current_state_on_lag() {
+    let tmp = TestTempDir::new("e2ee-push");
+    let ws = WorkspaceId("ws-unopened".to_string());
+    let ws_tracked = WorkspaceId("ws-lag-tracked".to_string());
     let backend = Arc::new(MockControlBackend::cloud(
-        Some("me"),
+        Some("u1"),
         WorkspaceVisibilityFacts::default(),
     ));
     let e2ee = Arc::new(MockE2eeEngine::new(
         &ws,
         WorkspaceSecurityMode::Encrypted {
-            genesis_hash: "a".repeat(64),
+            genesis_hash: "aa".repeat(32),
         },
         DesktopEncryptedWorkspaceState {
-            membership_id: Some(bob_member.clone()),
+            membership_id: Some("mine".to_owned()),
             may_write: true,
             upgrade_required: false,
-            ledger_head_hex: Some("head-client-1".to_owned()),
+            ledger_head_hex: Some("bb".repeat(32)),
         },
     ));
-    // Bob owns machine "b", does NOT own machine "a" (Alice's unshared machine).
-    e2ee.set_view(DesktopEncryptedMachineSharing {
-        owner_membership_id: bob_member.clone(),
-        ..default_e2ee_view("b")
-    });
-    e2ee.set_view(DesktopEncryptedMachineSharing {
-        owner_membership_id: alice_member.clone(),
-        ..default_e2ee_view("a")
-    });
-
-    // Attach via connect_workspace/open_namespace path without requiring desktopWorkspace.available.
-    let repo = spawn_fake_meta_repo(Arc::new(RwLock::new(rows)));
-    let profile = backend.profile().clone();
-    let runtime = Arc::new(LodyClientRuntime::new(
-        repo,
-        backend,
-        Arc::new(StubHostBridge),
-        e2ee.clone(),
-        clock as Arc<dyn ClockPort>,
-    ));
-    runtime
-        .start(ClientStartConfig {
-            server_profile: profile,
-            base_data_dir: tmp.path().to_path_buf(),
-            initial_workspace_id: None,
-            read_only_offline: true,
-        })
-        .await
-        .expect("start runtime");
-    let window = DesktopWindow::new(Arc::clone(&runtime), Arc::new(|_| {}));
-
-    // Session reads on Alice's unshared session ("mine" is on machine "a") fail closed.
-    for action in ["get", "read_meta", "read_presence", "subscribe", "watch"] {
-        let err = window
-            .authorize_client_command(&ClientCommand::Session {
-                action: action.to_owned(),
-                workspace_id: ws.clone(),
-                session_id: Some(SessionId("mine".to_owned())),
-                turn_id: None,
-                payload: json!({}),
-            })
-            .await
-            .expect_err(&format!("session/{action} must deny unshared read"));
-        assert_eq!(err.kind, PortErrorKind::Forbidden);
-        assert_eq!(err.message, "native_doc_read_denied", "session/{action}");
-    }
-
-    // session_id passed inside payload.sessionId is extracted identically.
-    let err = window
-        .authorize_client_command(&ClientCommand::Session {
-            action: "get".to_owned(),
-            workspace_id: ws.clone(),
-            session_id: None,
-            turn_id: None,
-            payload: json!({ "sessionId": "mine" }),
-        })
-        .await
-        .expect_err("payload.sessionId must also be authorized");
-    assert_eq!(err.kind, PortErrorKind::Forbidden);
-    assert_eq!(err.message, "native_doc_read_denied");
-
-    // Prefix confusion ("comment-foo" -> "session-comment-foo") must fail closed.
-    let err = window
-        .authorize_client_command(&ClientCommand::Session {
-            action: "get".to_owned(),
-            workspace_id: ws.clone(),
-            session_id: Some(SessionId("comment-foo".to_owned())),
-            turn_id: None,
-            payload: json!({}),
-        })
-        .await
-        .expect_err("session-comment-* prefix must be denied");
-    assert_eq!(err.kind, PortErrorKind::Forbidden);
-    assert_eq!(err.message, "native_doc_read_denied");
-
-    // History reads on Alice's unshared session fail closed.
-    for action in ["read", "read_turns", "list", "read_turn", "search"] {
-        let err = window
-            .authorize_client_command(&ClientCommand::History {
-                action: action.to_owned(),
-                workspace_id: ws.clone(),
-                session_id: SessionId("mine".to_owned()),
-                payload: json!({ "turnId": "t1", "query": "secret" }),
-            })
-            .await
-            .expect_err(&format!("history/{action} must deny unshared read"));
-        assert_eq!(err.kind, PortErrorKind::Forbidden);
-        assert_eq!(err.message, "native_doc_read_denied", "history/{action}");
-    }
-
-    // Session writes on Alice's unshared session fail closed.
-    for action in [
-        "send_message",
-        "enqueue_message",
-        "queue",
-        "promote_queued_message",
-        "set_queue_paused",
-        "pause_queue",
-        "resume_queue",
-        "steer",
-        "cancel",
-        "stop",
-        "resolve_permission",
-        "rename",
-        "archive",
-        "set_presence",
-        "publish_share",
-        "associate_pr",
-    ] {
-        let err = window
-            .authorize_client_command(&ClientCommand::Session {
-                action: action.to_owned(),
-                workspace_id: ws.clone(),
-                session_id: Some(SessionId("mine".to_owned())),
-                turn_id: None,
-                payload: json!({}),
-            })
-            .await
-            .expect_err(&format!("session/{action} must deny unshared write"));
-        assert_eq!(err.kind, PortErrorKind::Forbidden);
-        assert_eq!(err.message, "native_doc_write_denied", "session/{action}");
-    }
-
-    // History writes on Alice's unshared session fail closed.
-    for action in ["append_turn", "create_turn", "seal_turn"] {
-        let err = window
-            .authorize_client_command(&ClientCommand::History {
-                action: action.to_owned(),
-                workspace_id: ws.clone(),
-                session_id: SessionId("mine".to_owned()),
-                payload: json!({}),
-            })
-            .await
-            .expect_err(&format!("history/{action} must deny unshared write"));
-        assert_eq!(err.kind, PortErrorKind::Forbidden);
-        assert_eq!(err.message, "native_doc_write_denied", "history/{action}");
-    }
-
-    // session/create on unshared machine or existing unshared session fails closed.
-    let err = window
-        .authorize_client_command(&ClientCommand::Session {
-            action: "create".to_owned(),
-            workspace_id: ws.clone(),
-            session_id: Some(SessionId("new-on-alice-machine".to_owned())),
-            turn_id: None,
-            payload: json!({ "machineId": "a" }),
-        })
-        .await
-        .expect_err("create on unshared machine must deny");
-    assert_eq!(err.kind, PortErrorKind::Forbidden);
-    assert_eq!(err.message, "native_doc_write_denied");
-
-    let err = window
-        .authorize_client_command(&ClientCommand::Session {
-            action: "create".to_owned(),
-            workspace_id: ws.clone(),
-            session_id: Some(SessionId("mine".to_owned())),
-            turn_id: None,
-            payload: json!({}),
-        })
-        .await
-        .expect_err("create targeting existing unshared session must deny");
-    assert_eq!(err.kind, PortErrorKind::Forbidden);
-    assert_eq!(err.message, "native_doc_write_denied");
-
-    // Private sessions: non-owner denied read/write/create/delete; owner allowed; shared audience read-only.
-    let err = window
-        .authorize_client_command(&ClientCommand::Session {
-            action: "get".to_owned(),
-            workspace_id: ws.clone(),
-            session_id: Some(SessionId(private_theirs.clone())),
-            turn_id: None,
-            payload: json!({}),
-        })
-        .await
-        .expect_err("non-owner cannot read private session");
-    assert_eq!(err.message, "native_doc_read_denied");
-    let err = window
-        .authorize_client_command(&ClientCommand::Session {
-            action: "delete".to_owned(),
-            workspace_id: ws.clone(),
-            session_id: Some(SessionId(private_theirs.clone())),
-            turn_id: None,
-            payload: json!({}),
-        })
-        .await
-        .expect_err("non-owner cannot delete private session");
-    assert_eq!(err.message, "native_doc_write_denied");
-    let err = window
-        .authorize_client_command(&ClientCommand::Session {
-            action: "create".to_owned(),
-            workspace_id: ws.clone(),
-            session_id: Some(SessionId(format!("ps1_{alice_member}-spoof"))),
-            turn_id: None,
-            payload: json!({}),
-        })
-        .await
-        .expect_err("non-owner cannot create private session under another owner");
-    assert_eq!(err.message, "native_doc_write_denied");
-    window
-        .authorize_client_command(&ClientCommand::Session {
-            action: "send_message".to_owned(),
-            workspace_id: ws.clone(),
-            session_id: Some(SessionId(private_own.clone())),
-            turn_id: None,
-            payload: json!({}),
-        })
-        .await
-        .expect("owner can write own private session");
-    window
-        .authorize_client_command(&ClientCommand::Session {
-            action: "get".to_owned(),
-            workspace_id: ws.clone(),
-            session_id: Some(SessionId(private_shared.clone())),
-            turn_id: None,
-            payload: json!({}),
-        })
-        .await
-        .expect("audience can read shared private session");
-    let err = window
-        .authorize_client_command(&ClientCommand::Session {
-            action: "rename".to_owned(),
-            workspace_id: ws.clone(),
-            session_id: Some(SessionId(private_shared)),
-            turn_id: None,
-            payload: json!({}),
-        })
-        .await
-        .expect_err("audience cannot write shared private session");
-    assert_eq!(err.message, "native_doc_write_denied");
-
-    // Unknown actions fail closed.
-    let err = window
-        .authorize_client_command(&ClientCommand::Session {
-            action: "mystery_action".to_owned(),
-            workspace_id: ws.clone(),
-            session_id: None,
-            turn_id: None,
-            payload: json!({}),
-        })
-        .await
-        .expect_err("unknown session action must fail closed");
-    assert_eq!(err.kind, PortErrorKind::Forbidden);
-
-    // Extended aliases enforce the same rules.
-    for cmd in [
-        ClientCommand::Extended {
-            namespace: "message".to_owned(),
-            action: "send".to_owned(),
-            schema_version: 1,
-            payload: json!({ "workspaceId": ws.0, "sessionId": "mine" }),
-        },
-        ClientCommand::Extended {
-            namespace: "preview".to_owned(),
-            action: "comments_add".to_owned(),
-            schema_version: 1,
-            payload: json!({ "workspaceId": ws.0, "targetId": "mine" }),
-        },
-        ClientCommand::Extended {
-            namespace: "runtime".to_owned(),
-            action: "renameSession".to_owned(),
-            schema_version: 1,
-            payload: json!({ "workspaceId": ws.0, "sessionId": "mine", "title": "x" }),
-        },
-        ClientCommand::Extended {
-            namespace: "runtime".to_owned(),
-            action: "sendTurn".to_owned(),
-            schema_version: 1,
-            payload: json!({ "workspaceId": ws.0, "sessionId": "mine" }),
-        },
-    ] {
-        let err = window
-            .authorize_client_command(&cmd)
-            .await
-            .expect_err("extended write alias must deny unshared session");
-        assert_eq!(err.kind, PortErrorKind::Forbidden);
-        assert_eq!(err.message, "native_doc_write_denied");
-    }
-    let err = window
-        .authorize_client_command(&ClientCommand::Extended {
-            namespace: "runtime".to_owned(),
-            action: "openSession".to_owned(),
-            schema_version: 1,
-            payload: json!({ "workspaceId": ws.0, "sessionId": "mine" }),
-        })
-        .await
-        .expect_err("extended runtime openSession must deny unshared session");
-    assert_eq!(err.message, "native_doc_read_denied");
-
-    // Unbound-machine sessions: ownerless is allowed for unlocked member, other user's denied.
-    window
-        .authorize_client_command(&ClientCommand::Session {
-            action: "send_message".to_owned(),
-            workspace_id: ws.clone(),
-            session_id: Some(SessionId("unbound-open".to_owned())),
-            turn_id: None,
-            payload: json!({}),
-        })
-        .await
-        .expect("unbound ownerless session allowed");
-    let err = window
-        .authorize_client_command(&ClientCommand::Session {
-            action: "get".to_owned(),
-            workspace_id: ws.clone(),
-            session_id: Some(SessionId("unbound-alice".to_owned())),
-            turn_id: None,
-            payload: json!({}),
-        })
-        .await
-        .expect_err("unbound session owned by another user denied");
-    assert_eq!(err.message, "native_doc_read_denied");
-
-    // Reply filtering strips unshared/private sessions and preserves Bob's + unbound-open.
-    let filter = window
-        .authorize_client_command(&ClientCommand::Extended {
-            namespace: "catalog".to_owned(),
-            action: "sessions".to_owned(),
-            schema_version: 1,
-            payload: json!({ "workspaceId": ws.0 }),
-        })
-        .await
-        .expect("catalog/sessions allowed with filter");
-    assert_eq!(
-        filter,
-        ClientReplyFilter::FilterSessions {
-            workspace_id: ws.clone()
-        }
-    );
-    let filtered = window
-        .filter_client_reply(
-            filter,
-            ClientReply::Json {
-                schema_version: 1,
-                data: json!({
-                    "sessions": [
-                        { "id": "mine" },
-                        { "id": "private" },
-                        { "id": private_theirs },
-                        { "id": private_own },
-                        { "id": "unbound-open" },
-                        { "id": "unbound-alice" }
-                    ]
-                }),
-            },
-        )
-        .await
-        .expect("filter sessions reply");
-    let ClientReply::Json { data, .. } = filtered else {
-        panic!("expected json reply");
-    };
-    let ids: HashSet<String> = data["sessions"]
-        .as_array()
-        .expect("sessions array")
-        .iter()
-        .filter_map(|s| s["id"].as_str().map(ToOwned::to_owned))
-        .collect();
-    assert_eq!(ids, set(&["private", &private_own, "unbound-open"]));
-
-    // Extended search query filters groups & sessionMatches.
-    let search_filter = window
-        .authorize_client_command(&ClientCommand::Extended {
-            namespace: "search".to_owned(),
-            action: "query".to_owned(),
-            schema_version: 1,
-            payload: json!({ "workspaceId": ws.0, "query": "hi" }),
-        })
-        .await
-        .expect("search/query allowed with filter");
-    let filtered_search = window
-        .filter_client_reply(
-            search_filter,
-            ClientReply::Json {
-                schema_version: 1,
-                data: json!({
-                    "sessionMatches": ["mine", "private"],
-                    "groups": [
-                        { "room": { "id": "session-mine" } },
-                        { "room": { "id": "session-private" } },
-                        { "room": { "id": "preview-comment-mine" } },
-                        { "room": { "id": format!("{}:sh:mine", ws.0) } },
-                        { "room": { "id": "schedule-1" } },
-                        { "missing": true }
-                    ]
-                }),
-            },
-        )
-        .await
-        .expect("filter search reply");
-    let ClientReply::Json { data, .. } = filtered_search else {
-        panic!("expected json search reply");
-    };
-    assert_eq!(data["sessionMatches"], json!(["private"]));
-    let room_ids: Vec<&str> = data["groups"]
-        .as_array()
-        .expect("groups array")
-        .iter()
-        .filter_map(|g| g["room"]["id"].as_str())
-        .collect();
-    assert_eq!(room_ids, vec!["session-private", "schedule-1"]);
-
-    // Guest member (may_write = false) denied workspace/project/schedule/automation mutations.
-    e2ee.workspace_state.write().may_write = false;
-    for cmd in [
-        ClientCommand::Workspace {
-            action: "set_pin_section".to_owned(),
-            workspace_id: Some(ws.clone()),
-            payload: json!({ "sectionId": "s1" }),
-        },
-        ClientCommand::Project {
-            action: "upsert".to_owned(),
-            workspace_id: ws.clone(),
-            local_project_id: None,
-            payload: json!({ "projectId": "p1" }),
-        },
-        ClientCommand::Schedule {
-            action: "upsert".to_owned(),
-            workspace_id: ws.clone(),
-            schedule_id: Some("sch1".to_owned()),
-            payload: json!({}),
-        },
-        ClientCommand::Automation {
-            action: "upsert".to_owned(),
-            workspace_id: ws.clone(),
-            automation_id: Some("a1".to_owned()),
-            payload: json!({}),
-        },
-        ClientCommand::Extended {
-            namespace: "settings".to_owned(),
-            action: "set".to_owned(),
-            schema_version: 1,
-            payload: json!({ "workspaceId": ws.0, "key": "k", "value": true }),
-        },
-    ] {
-        let err = window
-            .authorize_client_command(&cmd)
-            .await
-            .expect_err("guest mutation must deny");
-        assert_eq!(err.message, "native_doc_write_denied");
-    }
-
-    // upgrade_required precedes guest denial on writes and denies reads.
-    e2ee.workspace_state.write().upgrade_required = true;
-    let err = window
-        .authorize_client_command(&ClientCommand::Workspace {
-            action: "set_pin_section".to_owned(),
-            workspace_id: Some(ws.clone()),
-            payload: json!({ "sectionId": "s1" }),
-        })
-        .await
-        .expect_err("upgrade_required must block write");
-    assert_eq!(err.message, "e2ee_upgrade_required");
-    let err = window
-        .authorize_client_command(&ClientCommand::Session {
-            action: "list".to_owned(),
-            workspace_id: ws,
-            session_id: None,
-            turn_id: None,
-            payload: json!({}),
-        })
-        .await
-        .expect_err("upgrade_required must block read");
-    assert_eq!(err.message, "e2ee_upgrade_required");
-}
-
-#[tokio::test]
-async fn client_execute_review_adversarial_runtime_and_cas_retry() {
-    use crate::port::ClientCommand;
-    use lody_ports::SessionId;
-
-    let tmp = TestTempDir::new("review-adv");
-    let ws = WorkspaceId("ws-review-adv".to_owned());
-    let alice_member = "a".repeat(32);
-    let bob_member = "b".repeat(32);
-    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
-
-    let mut rows = BTreeMap::new();
-    rows.insert("machine-shared".to_owned(), json!({ "id": "shared" }));
-    rows.insert("machine-alice".to_owned(), json!({ "id": "alice-m" }));
-    rows.insert(
-        "session-alice-hidden".to_owned(),
-        json!({ "machineId": "alice-m", "userId": "alice", "title": "Secret" }),
-    );
-    rows.insert(
-        "session-bob-shared".to_owned(),
-        json!({ "machineId": "shared", "userId": "me", "title": "Shared" }),
-    );
-    rows.insert(
-        "session-parent-shared".to_owned(),
-        json!({ "machineId": "shared", "userId": "me", "title": "Parent" }),
-    );
-    rows.insert(
-        "session-child-hidden".to_owned(),
-        json!({
-            "machineId": "alice-m",
-            "userId": "alice",
-            "title": "Hidden Child",
-            "openedBySessionId": "parent-shared",
-            "openedByRootSessionId": "parent-shared",
-        }),
-    );
-    rows.insert(
-        "session-group-seed".to_owned(),
-        json!({
-            "machineId": "shared",
-            "userId": "alice",
-            "projectRun": { "id": "grp-secret", "kind": "group" },
-            "project": { "kind": "local", "localProjectId": "proj-secret" },
-        }),
-    );
-    let rows_arc = Arc::new(RwLock::new(rows));
-
-    let backend = Arc::new(MockControlBackend::cloud(
-        Some("me"),
-        WorkspaceVisibilityFacts::default(),
-    ));
-    let e2ee = Arc::new(MockE2eeEngine::new(
-        &ws,
-        WorkspaceSecurityMode::Encrypted {
-            genesis_hash: "a".repeat(64),
-        },
-        DesktopEncryptedWorkspaceState {
-            membership_id: Some(bob_member.clone()),
-            may_write: true,
-            upgrade_required: false,
-            ledger_head_hex: Some("head-review-1".to_owned()),
-        },
-    ));
-    e2ee.set_view(DesktopEncryptedMachineSharing {
-        owner_membership_id: alice_member.clone(),
-        shared_with_team: true,
-        projects: vec!["proj-shared".to_owned()],
-        ..default_e2ee_view("shared")
-    });
-    e2ee.set_view(DesktopEncryptedMachineSharing {
-        owner_membership_id: alice_member,
-        shared_with_team: false,
-        ..default_e2ee_view("alice-m")
-    });
-
-    let repo = spawn_fake_meta_repo(Arc::clone(&rows_arc));
-    let profile = backend.profile().clone();
-    let runtime = Arc::new(LodyClientRuntime::new(
-        repo,
-        backend,
-        Arc::new(StubHostBridge),
-        e2ee.clone(),
-        clock as Arc<dyn ClockPort>,
-    ));
-    runtime
-        .start(ClientStartConfig {
-            server_profile: profile,
-            base_data_dir: tmp.path().to_path_buf(),
-            initial_workspace_id: None,
-            read_only_offline: true,
-        })
-        .await
-        .expect("start runtime");
-    let window = DesktopWindow::new(Arc::clone(&runtime), Arc::new(|_| {}));
-
-    // Item 3: runtime/createSession resolves projectId (machine:local, local:, group:).
-    for (label, project_id) in [
-        ("machine:local secret", "shared:local:proj-secret"),
-        ("local secret", "local:proj-secret"),
-        ("group secret", "group:grp-secret"),
-    ] {
-        let err = window
-            .authorize_client_command(&ClientCommand::Extended {
-                namespace: "runtime".to_owned(),
-                action: "createSession".to_owned(),
-                schema_version: 1,
-                payload: json!({
-                    "workspaceId": ws.0,
-                    "machineId": "shared",
-                    "agentConfigId": "cfg-1",
-                    "projectId": project_id,
-                }),
-            })
-            .await
-            .expect_err(&format!("createSession must deny {label}"));
-        assert_eq!(err.kind, PortErrorKind::Forbidden, "{label}");
-        assert_eq!(err.message, "native_doc_write_denied", "{label}");
-    }
-    window
-        .authorize_client_command(&ClientCommand::Extended {
-            namespace: "runtime".to_owned(),
-            action: "createSession".to_owned(),
-            schema_version: 1,
-            payload: json!({
-                "workspaceId": ws.0,
-                "machineId": "shared",
-                "agentConfigId": "cfg-1",
-                "projectId": "shared:local:proj-shared",
-            }),
-        })
-        .await
-        .expect("createSession on shared local project allowed");
-
-    // Item 6: statusViewCommand checks target session and includeOpened descendants.
-    for (label, command) in [
-        (
-            "snooze hidden",
-            json!({ "type": "snooze", "sessionId": "alice-hidden", "until": 9999999.0, "includeOpened": false }),
-        ),
-        (
-            "settle hidden",
-            json!({ "type": "settle", "sessionId": "alice-hidden", "includeOpened": false }),
-        ),
-        (
-            "moveToFocus hidden",
-            json!({ "type": "moveToFocus", "sessionId": "alice-hidden", "includeOpened": false }),
-        ),
-        (
-            "setPinned hidden",
-            json!({ "type": "setPinned", "sessionId": "alice-hidden", "pinned": true }),
-        ),
-        (
-            "move hidden",
-            json!({ "type": "move", "sessionId": "alice-hidden", "to": { "area": "focus" } }),
-        ),
-        (
-            "settle includeOpened hidden child",
-            json!({ "type": "settle", "sessionId": "parent-shared", "includeOpened": true }),
-        ),
-    ] {
-        let err = window
-            .authorize_client_command(&ClientCommand::Extended {
-                namespace: "runtime".to_owned(),
-                action: "statusViewCommand".to_owned(),
-                schema_version: 1,
-                payload: json!({ "workspaceId": ws.0, "command": command }),
-            })
-            .await
-            .expect_err(&format!("statusViewCommand must deny {label}"));
-        assert_eq!(err.message, "native_doc_write_denied", "{label}");
-    }
-    for command in [
-        json!({ "type": "createSection", "sectionId": "sec-1", "name": "Team" }),
-        json!({ "type": "deleteSection", "sectionId": "sec-1" }),
-    ] {
-        window
-            .authorize_client_command(&ClientCommand::Extended {
-                namespace: "runtime".to_owned(),
-                action: "statusViewCommand".to_owned(),
-                schema_version: 1,
-                payload: json!({ "workspaceId": ws.0, "command": command }),
-            })
-            .await
-            .expect("member section command allowed");
-    }
-
-    // Item 7: restoreSessions filters ids, current, and reserved instead of rejecting the batch.
-    let filtered_restore = window
-        .filter_restore_sessions_payload(
-            &ws,
-            &json!({
-                "workspaceId": ws.0,
-                "ids": ["bob-shared", "alice-hidden"],
-                "current": "alice-hidden",
-                "reserved": ["bob-shared", "alice-hidden"]
-            }),
-        )
-        .await
-        .expect("restoreSessions filters out hidden sessions");
-    assert_eq!(filtered_restore["ids"], json!(["bob-shared"]));
-    assert_eq!(filtered_restore["reserved"], json!(["bob-shared"]));
-    assert!(filtered_restore["current"].is_null());
-
-    // Item 8: setParentConversation checks parentConversationId (not parentSessionId).
-    let err = window
-        .authorize_client_command(&ClientCommand::Extended {
-            namespace: "runtime".to_owned(),
-            action: "setParentConversation".to_owned(),
-            schema_version: 1,
-            payload: json!({
-                "workspaceId": ws.0,
-                "sessionId": "bob-shared",
-                "parentConversationId": "alice-hidden",
-            }),
-        })
-        .await
-        .expect_err("setParentConversation must deny hidden parentConversationId");
-    assert_eq!(err.message, "native_doc_read_denied");
-
-    // Smaller item #2: client|mobile diagnostics and remote_status require workspace read auth.
-    e2ee.workspace_state.write().upgrade_required = true;
-    for namespace in ["client", "mobile"] {
-        for action in ["diagnostics", "remote_status"] {
-            let err = window
-                .authorize_client_command(&ClientCommand::Extended {
-                    namespace: namespace.to_owned(),
-                    action: action.to_owned(),
-                    schema_version: 1,
-                    payload: json!({ "workspaceId": ws.0 }),
-                })
-                .await
-                .expect_err(&format!("{namespace}/{action} must deny upgrade_required"));
-            assert_eq!(err.message, "e2ee_upgrade_required");
-        }
-    }
-    e2ee.workspace_state.write().upgrade_required = false;
-
-    // Guest denied section mutations.
-    e2ee.workspace_state.write().may_write = false;
-    let err = window
-        .authorize_client_command(&ClientCommand::Extended {
-            namespace: "runtime".to_owned(),
-            action: "statusViewCommand".to_owned(),
-            schema_version: 1,
-            payload: json!({
-                "workspaceId": ws.0,
-                "command": { "type": "createSection", "sectionId": "sec-g", "name": "No" },
-            }),
-        })
-        .await
-        .expect_err("guest cannot createSection");
-    assert_eq!(err.message, "native_doc_write_denied");
-    e2ee.workspace_state.write().may_write = true;
-
-    // Item 2: CAS retry re-authorizes against refreshed Meta when session appears concurrently.
-    let cas_rows = Arc::new(RwLock::new(BTreeMap::from([(
-        "machine-alice".to_owned(),
-        json!({ "id": "alice-m" }),
-    )])));
-    let cas_tx = Arc::new(std::sync::atomic::AtomicU64::new(1));
-    let (client_io, server_io) = duplex(128 * 1024);
-    let (mut reader, mut writer) = tokio::io::split(server_io);
-    let cas_rows_srv = Arc::clone(&cas_rows);
-    let cas_tx_srv = Arc::clone(&cas_tx);
-    drop(tokio::spawn(async move {
-        let mut len_buf = [0u8; 4];
-        while reader.read_exact(&mut len_buf).await.is_ok() {
-            let len = u32::from_be_bytes(len_buf) as usize;
-            let mut body = vec![0u8; len];
-            if reader.read_exact(&mut body).await.is_err() {
-                break;
-            }
-            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
-                break;
-            };
-            let msg = match env.request {
-                ClientRequest::FlockScanPage { query, .. } => {
-                    let tx = cas_tx_srv.load(std::sync::atomic::Ordering::SeqCst);
-                    let all = meta_entries_from_rows(&cas_rows_srv.read());
-                    let filtered: Vec<FlockStateEntry> = if let Some(prefix) = query.prefix {
-                        all.into_iter()
-                            .filter(|entry| {
-                                entry.key.len() >= prefix.len()
-                                    && entry.key.iter().zip(prefix.iter()).all(|(a, b)| a == b)
-                            })
-                            .collect()
-                    } else {
-                        all
-                    };
-                    ServerMessage::Ok {
-                        req_id: env.req_id,
-                        data: RpcResult::FlockPage {
-                            tx_id: TxId(tx),
-                            room_tx_id: TxId(tx),
-                            page: FlockReadPage {
-                                examined_rows: filtered.len(),
-                                examined_bytes: 0,
-                                entries: filtered,
-                                cursor: None,
-                                eof: true,
-                            },
-                        },
-                    }
-                }
-                ClientRequest::FlockReadMany { selectors, .. } => {
-                    let tx = cas_tx_srv.load(std::sync::atomic::Ordering::SeqCst);
-                    let all = meta_entries_from_rows(&cas_rows_srv.read());
-                    let results = selectors
-                        .into_iter()
-                        .map(|sel| match sel {
-                            loro_repo_client::loro_repo_types::FlockReadSelector::Key { key } => {
-                                all.iter().filter(|e| e.key == key).cloned().collect()
-                            }
-                            loro_repo_client::loro_repo_types::FlockReadSelector::Prefix {
-                                prefix,
-                            } => all
-                                .iter()
-                                .filter(|e| {
-                                    e.key.len() >= prefix.len()
-                                        && e.key.iter().zip(prefix.iter()).all(|(a, b)| a == b)
-                                })
-                                .cloned()
-                                .collect(),
-                        })
-                        .collect();
-                    ServerMessage::Ok {
-                        req_id: env.req_id,
-                        data: RpcResult::FlockReadMany {
-                            tx_id: TxId(tx),
-                            room_tx_id: TxId(tx),
-                            results,
-                            read_set: tx.to_string(),
-                        },
-                    }
-                }
-                ClientRequest::FlockBatch { precondition, .. } => {
-                    let current = cas_tx_srv.load(std::sync::atomic::Ordering::SeqCst);
-                    let mismatch = match precondition {
-                        Some(loro_repo_client::loro_repo_types::WritePrecondition::Cas {
-                            expected_room_tx_id,
-                        }) if expected_room_tx_id.0 != current => Some(expected_room_tx_id),
-                        _ => None,
-                    };
-                    if let Some(expected) = mismatch {
-                        ServerMessage::Err {
-                            req_id: env.req_id,
-                            error:
-                                loro_repo_client::loro_repo_types::RepoError::PreconditionFailed {
-                                    expected,
-                                    actual: TxId(current),
-                                },
-                        }
-                    } else {
-                        let next = cas_tx_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                        ServerMessage::Ok {
-                            req_id: env.req_id,
-                            data: RpcResult::Ack {
-                                tx_id: TxId(next),
-                                room_tx_id: TxId(next),
-                                receiving_held: false,
-                            },
-                        }
-                    }
-                }
-                _ => {
-                    let tx = cas_tx_srv.load(std::sync::atomic::Ordering::SeqCst);
-                    ServerMessage::Ok {
-                        req_id: env.req_id,
-                        data: RpcResult::Ack {
-                            tx_id: TxId(tx),
-                            room_tx_id: TxId(tx),
-                            receiving_held: false,
-                        },
-                    }
-                }
-            };
-            if let Ok(frame) = encode_length_prefixed(&msg)
-                && writer.write_all(&frame).await.is_err()
-            {
-                break;
+    let clock = Arc::new(VirtualClock::new(1_000));
+    let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+    let _server = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            match tokio::io::AsyncReadExt::read(&mut server_io, &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
             }
         }
-    }));
-    let cas_repo = RepoClient::new(
+    });
+    let repo = RepoClient::new(
         Box::new(FramedStreamTransport::new(client_io)),
         ClientOptions::default(),
     );
-    let cas_backend = Arc::new(MockControlBackend::cloud(
-        Some("me"),
-        WorkspaceVisibilityFacts::default(),
-    ));
-    let cas_profile = cas_backend.profile().clone();
-    let cas_runtime = Arc::new(LodyClientRuntime::new(
-        cas_repo,
-        cas_backend,
+    let profile = backend.profile().clone();
+    let runtime = Arc::new(LodyClientRuntime::new(
+        repo,
+        backend,
         Arc::new(StubHostBridge),
-        e2ee,
-        Arc::new(VirtualClock::new(1_760_000_000_000)) as Arc<dyn ClockPort>,
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        clock as Arc<dyn ClockPort>,
     ));
-    cas_runtime
+    runtime
         .start(ClientStartConfig {
-            server_profile: cas_profile,
+            server_profile: profile,
             base_data_dir: tmp.path().to_path_buf(),
             initial_workspace_id: None,
-            read_only_offline: true,
+            read_only_offline: false,
         })
         .await
-        .expect("start cas runtime");
-    let cas_window = DesktopWindow::new(Arc::clone(&cas_runtime), Arc::new(|_| {}));
-    let cas_ns = cas_runtime.open_namespace(&ws).await.expect("open cas ns");
-    let cas_sid = SessionId("race-target".to_owned());
-    let cas_payload = json!({ "title": "race-inject", "extraField": "injected" });
-    let err = crate::commands::session_queue::run_session_create_meta_cas_retry_for_test(
-        &cas_runtime,
-        &ws,
-        &cas_ns,
-        &cas_sid,
-        &cas_payload,
-        || {
-            cas_rows.write().insert(
-                "session-race-target".to_owned(),
-                json!({ "machineId": "alice-m", "userId": "alice" }),
-            );
-            cas_tx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        .expect("start runtime");
+
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let sink: crate::desktop_workspace::DesktopEventSink = Arc::new(move |ev| {
+        drop(ev_tx.send(ev));
+    });
+    // Workspace is NOT opened/available via desktopWorkspace yet, matching global listener startup.
+    let window = Arc::new(DesktopWindow::new(Arc::clone(&runtime), sink));
+
+    runtime.event_bus().emit(crate::port::ClientEventKind::E2ee(
+        crate::port::E2eeState::PinRejected {
+            workspace_id: ws.clone(),
+            reason: format!("{}:revoked", crate::e2ee::E2EE_REASON_REVOKED),
         },
-        |existing| {
-            let w = &cas_window;
-            let ws_ref = &ws;
-            let sid_ref = &cas_sid;
-            let payload_ref = &cas_payload;
-            async move {
-                w.authorize_client_session_create_against_meta(
-                    ws_ref,
-                    Some(sid_ref),
-                    payload_ref,
-                    existing.as_ref(),
-                )
-                .await
+    ));
+    let lost_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let ev = ev_rx.recv().await.expect("accessLost ev");
+            if ev.channel == crate::desktop_workspace::DesktopChannel::E2ee {
+                return ev;
             }
-        },
-    )
+        }
+    })
     .await
-    .expect_err("CAS retry must re-authorize and reject after Alice session appears");
-    assert_eq!(err.kind, PortErrorKind::Forbidden);
-    assert_eq!(err.message, "native_doc_write_denied");
-    let final_row = cas_rows
-        .read()
-        .get("session-race-target")
-        .cloned()
-        .expect("alice row preserved");
-    assert!(
-        final_row.get("extraField").is_none(),
-        "extraField must not be injected: {final_row:?}"
+    .expect("accessLost timeout");
+    assert_eq!(
+        lost_ev.payload,
+        json!({ "kind": "accessLost", "workspaceId": "ws-unopened" })
+    );
+
+    runtime.event_bus().emit(crate::port::ClientEventKind::E2ee(
+        crate::port::E2eeState::PinRejected {
+            workspace_id: ws.clone(),
+            reason: format!("{}:awaiting", crate::e2ee::E2EE_REASON_SEALING_HELD),
+        },
+    ));
+    let held_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let ev = ev_rx.recv().await.expect("sealingHeld ev");
+            if ev.channel == crate::desktop_workspace::DesktopChannel::E2ee {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("sealingHeld timeout");
+    assert_eq!(
+        held_ev.payload,
+        json!({ "kind": "sealingHeld", "workspaceId": "ws-unopened", "held": true })
+    );
+
+    runtime.event_bus().emit(crate::port::ClientEventKind::E2ee(
+        crate::port::E2eeState::Unlocked {
+            workspace_id: ws.clone(),
+            genesis_hash: "aa".repeat(32),
+        },
+    ));
+    let unlocked_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let ev = ev_rx.recv().await.expect("unlocked ev");
+            if ev.channel == crate::desktop_workspace::DesktopChannel::E2ee {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("unlocked timeout");
+    assert_eq!(
+        unlocked_ev.payload,
+        json!({ "kind": "sealingHeld", "workspaceId": "ws-unopened", "held": false })
+    );
+
+    // Track workspace touched via e2ee desktop_* actions (never opened in desktopWorkspace),
+    // overflow the client broadcast bus (capacity 256), and verify Lagged resync re-emits E2EE state.
+    window.track_e2ee_workspace(&ws_tracked);
+    e2ee.set_state_v2_override(Some(Ok(Some(crate::e2ee::E2eeStateV2::SealingHeld {
+        workspace_id: ws_tracked.clone(),
+        epoch: Some(1),
+    }))));
+    for i in 0..300 {
+        runtime
+            .event_bus()
+            .emit(crate::port::ClientEventKind::Status(
+                crate::port::ClientStatus::Ready {
+                    active_workspace: Some(WorkspaceId(format!("ws-spam-{i}"))),
+                },
+            ));
+    }
+    let resync_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let ev = ev_rx.recv().await.expect("resync ev");
+            if ev.channel == crate::desktop_workspace::DesktopChannel::E2ee
+                && ev.payload.get("workspaceId") == Some(&json!("ws-lag-tracked"))
+            {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for Lagged E2EE state resync");
+    assert_eq!(
+        resync_ev.payload,
+        json!({ "kind": "sealingHeld", "workspaceId": "ws-lag-tracked", "held": true })
     );
 }
-
-#[cfg(test)]
-#[path = "client_auth_tests.rs"]
-mod client_auth_tests;

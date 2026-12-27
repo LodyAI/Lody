@@ -9,7 +9,6 @@
 //! events keep the TypeScript shapes; bytes travel as `{ "$bytes": "<base64>" }`.
 
 mod access;
-mod client_auth;
 mod docs;
 mod ephemeral;
 mod flock;
@@ -25,7 +24,6 @@ mod search;
 mod test_support;
 pub(crate) mod visibility;
 
-pub use client_auth::ClientReplyFilter;
 pub use visibility::is_session_scoped_doc_id;
 
 use crate::runtime::LodyClientRuntime;
@@ -60,6 +58,7 @@ pub enum DesktopChannel {
     Roost,
     Ephemeral,
     Rpc,
+    E2ee,
 }
 
 impl DesktopChannel {
@@ -73,6 +72,7 @@ impl DesktopChannel {
             Self::Roost => "roost",
             Self::Ephemeral => "ephemeral",
             Self::Rpc => "rpc",
+            Self::E2ee => "e2ee",
         }
     }
 
@@ -120,7 +120,12 @@ impl DesktopWindow {
     pub fn new(runtime: Arc<LodyClientRuntime>, sink: DesktopEventSink) -> Self {
         let closed = CancellationToken::new();
         let access = Arc::new(access::DesktopAccessState::new());
-        access::spawn_access_event_watcher(&runtime, Arc::clone(&access), closed.clone());
+        access::spawn_access_event_watcher(
+            &runtime,
+            Arc::clone(&access),
+            closed.clone(),
+            sink.clone(),
+        );
         Self {
             runtime,
             sink,
@@ -141,6 +146,12 @@ impl DesktopWindow {
         let mut window = Self::new(runtime, sink);
         window.test_access = Some(test_access);
         window
+    }
+
+    /// Records a workspace touched by `client/execute` so `Lagged` event resync covers it
+    /// even before `desktopWorkspace.available` attaches the workspace.
+    pub fn track_e2ee_workspace(&self, workspace_id: &WorkspaceId) {
+        self.access.track_e2ee_workspace(workspace_id);
     }
 
     /// Runs one contract method for this window.

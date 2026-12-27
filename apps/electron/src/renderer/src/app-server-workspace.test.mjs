@@ -28,6 +28,7 @@ function fakeConnection(answer) {
       }
     },
     ready: () => listeners.ready.forEach((listener) => listener({})),
+    fence: () => listeners.fence.forEach((listener) => listener({})),
     push: (channel, payload) =>
       listeners.notification.forEach((listener) =>
         listener({ method: 'desktop-workspace/event', params: { channel, payload } })
@@ -290,4 +291,64 @@ void test('app-server RPC send actions are never replayed after a disconnect', a
     'sendEncryptedFeatureRpc',
     'appendPlaintextRpcRequest'
   ])
+})
+
+void test('reopen stops retrying on permanent error and forgets the closed workspace while fence updates keep valid workspaces', async () => {
+  let failMode = null
+  const connection = fakeConnection(({ action, payload }) => {
+    if (action === 'available') {
+      if (failMode === 'forbidden' && payload.workspaceId === 'ws-perm') {
+        throw new BridgeRpcClientError({ code: -32002, message: 'forbidden: account mismatch' })
+      }
+      if (failMode === 'missing-binding' && payload.workspaceId === 'ws-binding') {
+        throw new Error('e2ee_missing-binding')
+      }
+    }
+    return { ready: true }
+  })
+  const workspace = createAppServerWorkspace({ client: connection.client })
+  connection.ready()
+
+  await call(workspace, 'available', { workspaceId: 'ws-keep' })
+  await call(workspace, 'available', { workspaceId: 'ws-perm' })
+  connection.calls.length = 0
+
+  // Fence update followed by reconnect must keep reopening valid workspaces.
+  connection.fence()
+  connection.ready()
+  await settle()
+  assert.deepEqual(connection.methods(), ['available', 'available'])
+  connection.calls.length = 0
+
+  // Permanent error (forbidden / e2ee_missing-binding) must stop reopen() and forget only that workspace.
+  failMode = 'forbidden'
+  connection.ready()
+  await settle()
+  assert.deepEqual(connection.methods(), ['available', 'available'])
+  connection.calls.length = 0
+
+  // Re-adding ws-perm and triggering e2ee_missing-binding via beforeReopen also forgets it cleanly.
+  failMode = null
+  await call(workspace, 'available', { workspaceId: 'ws-binding' })
+  connection.calls.length = 0
+  failMode = 'missing-binding'
+  connection.ready()
+  await settle()
+  failMode = null
+  connection.ready()
+  await settle()
+  // ws-keep keeps reopening; ws-perm and ws-binding do not retry after permanent failures.
+  assert.deepEqual(
+    connection.calls.map((c) => c.payload.workspaceId),
+    ['ws-keep', 'ws-binding', 'ws-keep']
+  )
+  connection.calls.length = 0
+
+  // Releasing root 'open' observation cleans up workspace tracking too.
+  await call(workspace, 'open', { workspaceId: 'ws-keep', observationId: 'obs-root' })
+  await call(workspace, 'release', { observationId: 'obs-root' })
+  connection.calls.length = 0
+  connection.ready()
+  await settle()
+  assert.deepEqual(connection.calls, [])
 })

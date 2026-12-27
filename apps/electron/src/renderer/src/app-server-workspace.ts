@@ -64,6 +64,8 @@ export interface AppServerWorkspace {
   /** Serves one `nativeWorkspaceMeta.*` call. */
   invoke(channel: string, input: unknown): Promise<unknown>
   on(channel: string, listener: Listener): () => void
+  /** Stops reopen retries and forgets tracked observations for a closed workspace. */
+  forgetWorkspace(workspaceId: string): void
   /** Resolves once this window has a working connection, or rejects after a while without one. */
   whenConnected(): Promise<void>
 }
@@ -101,6 +103,28 @@ function readCells(reply: unknown): unknown {
 const isDisconnect = (error: unknown): boolean =>
   error instanceof BridgePortClosedError ||
   (error instanceof BridgeRpcClientError && error.code === WINDOW_CONNECTION_LOST)
+
+const PERMANENT_REOPEN_RPC_CODES = new Set([
+  -32600, // INVALID_REQUEST
+  -32601, // METHOD_NOT_FOUND
+  -32602, // INVALID_PARAMS
+  -32002, // FORBIDDEN
+  -32004, // CONFLICT
+  -32006, // UNAUTHORIZED
+  -32008 // NOT_FOUND
+])
+
+const PERMANENT_REOPEN_MESSAGE_RE =
+  /\bforbidden\b|account[\s_-]*mismatch|expected[\s_-]*account|signed[\s_-]*in|e2ee[_-]missing[_-]binding|missing[_-]binding|e2ee[_-](?:device[_-]?revoked|pending[_-]?wipe|wiped|not[_-]?member|unauthorized|local[_-]?data[_-]?incompatible|upgrade[_-]?required|invalid[_-]?input)|native_(?:doc_read_denied|doc_write_denied|access_lost)/i
+
+const isPermanentReopenError = (error: unknown): boolean => {
+  if (isDisconnect(error)) return false
+  if (error instanceof BridgeRpcClientError && PERMANENT_REOPEN_RPC_CODES.has(error.code)) {
+    return true
+  }
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  return PERMANENT_REOPEN_MESSAGE_RE.test(message)
+}
 
 /**
  * The workspace data a page shows and edits, served by `lody-app-server` over this window's own
@@ -219,6 +243,17 @@ export function createAppServerWorkspace(options: {
     }
   }
 
+  const forgetWorkspace = (workspaceId: string): void => {
+    if (!workspaceId) return
+    workspaces.delete(workspaceId)
+    reopening.delete(workspaceId)
+    for (const [observationId, obs] of [...observations]) {
+      if (obs.input.workspaceId === workspaceId) {
+        observations.delete(observationId)
+      }
+    }
+  }
+
   const reopen = async (workspaceId: string, on: number, opened: () => void): Promise<void> => {
     while (on === connection && workspaces.has(workspaceId)) {
       try {
@@ -234,6 +269,10 @@ export function createAppServerWorkspace(options: {
         // Calls made meanwhile go ahead and report the workspace's own error.
         opened()
         if (isDisconnect(error)) return
+        if (isPermanentReopenError(error)) {
+          forgetWorkspace(workspaceId)
+          return
+        }
         await new Promise((resolve) => setTimeout(resolve, REOPEN_RETRY_MS))
       }
     }
@@ -255,17 +294,30 @@ export function createAppServerWorkspace(options: {
   client.onNotification(({ method, params }) => {
     if (method !== EVENT_METHOD) return
     const { channel, payload } = params as { channel: string; payload: unknown }
+    if (channel === 'e2ee') return
     emit(channel, decodeBytes(payload))
   })
 
   return {
+    forgetWorkspace,
     whenConnected,
     async invoke(channel, rawInput) {
       const method = channel.slice(WORKSPACE_CHANNEL_PREFIX.length)
       const input = (rawInput ?? {}) as Input
       if (method in NO_OLD_DATA) return NO_OLD_DATA[method]
       if (method === 'release') {
+        const released = input.observationId ? observations.get(input.observationId) : undefined
         if (input.observationId) observations.delete(input.observationId)
+        if (released?.method === 'open' && released.input.workspaceId) {
+          const wsId = released.input.workspaceId
+          const stillObserved = [...observations.values()].some(
+            (obs) => obs.input.workspaceId === wsId
+          )
+          if (!stillObserved) {
+            workspaces.delete(wsId)
+            reopening.delete(wsId)
+          }
+        }
         if (connected) await send(method, input).catch(() => {})
         return undefined
       }

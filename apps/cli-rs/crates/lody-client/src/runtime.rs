@@ -1886,6 +1886,15 @@ impl LodyClientRuntime {
 
 #[async_trait]
 impl LodyClientPort for LodyClientRuntime {
+    fn open_desktop_window(
+        self: Arc<Self>,
+        sink: crate::desktop_workspace::DesktopEventSink,
+    ) -> Option<Arc<crate::desktop_workspace::DesktopWindow>> {
+        Some(Arc::new(crate::desktop_workspace::DesktopWindow::new(
+            self, sink,
+        )))
+    }
+
     async fn start(&self, config: ClientStartConfig) -> PortResult<()> {
         config.server_profile.validate()?;
         let connectivity = config.connectivity_mode()?;

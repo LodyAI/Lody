@@ -1,10 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { EventEmitter } from 'node:events'
-import {
-  METHOD_CLIENT_EXECUTE,
-  METHOD_CLIENT_SUBSCRIBE_EVENTS
-} from '../../shared/app-server-wire.ts'
+import { METHOD_CLIENT_EXECUTE } from '../../shared/app-server-wire.ts'
 import { AppServerBridgeClient } from './app-server-bridge-client.ts'
 import {
   AppServerDocBridgeAdapter,
@@ -83,7 +80,6 @@ void test('e2eeRuntime cutover routes desktop E2EE lifecycle, iroh unavailable, 
   const rustCommands = []
   const fallbackCalls = []
   const fallbackListeners = new Map()
-  let subscribedEvents = false
 
   const sampleStatus = {
     workspaceId: 'ws-e2ee-1',
@@ -108,11 +104,6 @@ void test('e2eeRuntime cutover routes desktop E2EE lifecycle, iroh unavailable, 
 
   port2.on('message', ({ data }) => {
     if (data.type !== 'rpc-request') return
-    if (data.method === 'client/subscribe-events') {
-      subscribedEvents = true
-      port2.postMessage({ type: 'rpc-response', id: data.id, result: { subscribed: true } })
-      return
-    }
     if (data.method === 'client/unsubscribe-events') {
       port2.postMessage({ type: 'rpc-response', id: data.id, result: { unsubscribed: true } })
       return
@@ -346,7 +337,7 @@ void test('e2eeRuntime cutover routes desktop E2EE lifecycle, iroh unavailable, 
       ]
     )
 
-    // Event bridge translates app-server E2EE notifications into e2ee.accessLost / e2ee.sealingHeld
+    // Event bridge translates desktop-workspace/event E2EE notifications into e2ee.accessLost / e2ee.sealingHeld
     const accessLostEvents = []
     const sealingHeldEvents = []
     const stopLost = router.on('e2ee.accessLost', (payload) => accessLostEvents.push(payload))
@@ -354,47 +345,39 @@ void test('e2eeRuntime cutover routes desktop E2EE lifecycle, iroh unavailable, 
     assert.equal(fallbackListeners.has('e2ee.accessLost'), false)
     assert.equal(fallbackListeners.has('e2ee.sealingHeld'), false)
     await new Promise((r) => setTimeout(r, 10))
-    assert.equal(subscribedEvents, true)
 
     port2.postMessage({
       type: 'rpc-notification',
-      method: 'client/event',
+      method: 'desktop-workspace/event',
       params: {
-        seq: 1,
-        timestampMs: 1000,
-        kind: {
-          category: 'e2ee',
-          kind: 'pin_rejected',
-          workspace_id: 'ws-e2ee-1',
-          reason: 'sealing_held:epoch=1'
+        channel: 'e2ee',
+        payload: {
+          kind: 'sealingHeld',
+          workspaceId: 'ws-e2ee-1',
+          held: true
         }
       }
     })
     port2.postMessage({
       type: 'rpc-notification',
-      method: 'client/event',
+      method: 'desktop-workspace/event',
       params: {
-        seq: 2,
-        timestampMs: 1001,
-        kind: {
-          category: 'e2ee',
-          kind: 'unlocked',
-          workspace_id: 'ws-e2ee-1',
-          genesis_hash: 'a'.repeat(64)
+        channel: 'e2ee',
+        payload: {
+          kind: 'sealingHeld',
+          workspaceId: 'ws-e2ee-1',
+          held: false
         }
       }
     })
     port2.postMessage({
       type: 'rpc-notification',
-      method: 'client/event',
+      method: 'desktop-workspace/event',
       params: {
-        seq: 3,
-        timestampMs: 1002,
-        kind: {
-          category: 'e2ee',
-          kind: 'pin_rejected',
-          workspace_id: 'ws-e2ee-1',
-          reason: 'revoked:device_revoked'
+        channel: 'e2ee',
+        payload: {
+          kind: 'accessLost',
+          workspaceId: 'ws-e2ee-1'
         }
       }
     })
@@ -1642,11 +1625,9 @@ void test('E2EE push listeners subscribed before bridge ready receive events and
 
   const attachAndCollectSubscribes = (connectionEpoch) => {
     const { port1, port2 } = createMockRendererPortPair()
-    const subscribes = []
     port2.on('message', (ev) => {
       const msg = ev.data
       if (msg.type === 'rpc-request') {
-        if (msg.method === METHOD_CLIENT_SUBSCRIBE_EVENTS) subscribes.push(msg)
         port2.postMessage({ type: 'rpc-response', id: msg.id, result: { ok: true } })
       }
     })
@@ -1657,47 +1638,34 @@ void test('E2EE push listeners subscribed before bridge ready receive events and
       accountEpoch: 1,
       workspaceEpoch: 1
     })
-    return { port2, subscribes }
+    return { port2 }
   }
 
   try {
-    // 1. Initial port attach -> must issue client/subscribe_events and deliver event.
+    // 1. Initial port attach -> delivers desktop-workspace/event without client/subscribe-events.
     const first = attachAndCollectSubscribes(1)
     await new Promise((r) => setTimeout(r, 10))
-    assert.equal(first.subscribes.length, 1, 'initial ready must send client/subscribe_events')
     first.port2.postMessage({
       type: 'rpc-notification',
-      method: 'client/event',
+      method: 'desktop-workspace/event',
       params: {
-        seq: 1,
-        timestampMs: 1000,
-        kind: { category: 'e2ee', kind: 'pin_rejected', workspace_id: 'ws-1', reason: 'revoked:1' }
+        channel: 'e2ee',
+        payload: { kind: 'accessLost', workspaceId: 'ws-1' }
       }
     })
     await new Promise((r) => setTimeout(r, 10))
     assert.equal(accessLost.length, 1)
     assert.equal(accessLost[0].workspaceId, 'ws-1')
 
-    // 2. Port reissue / reconnect -> must re-issue client/subscribe_events and keep delivering.
+    // 2. Port reissue / reconnect -> keeps delivering without re-subscribe RPC.
     const second = attachAndCollectSubscribes(2)
     await new Promise((r) => setTimeout(r, 10))
-    assert.equal(
-      second.subscribes.length,
-      1,
-      'reconnect ready must re-send client/subscribe_events'
-    )
     second.port2.postMessage({
       type: 'rpc-notification',
-      method: 'client/event',
+      method: 'desktop-workspace/event',
       params: {
-        seq: 2,
-        timestampMs: 1001,
-        kind: {
-          category: 'e2ee',
-          kind: 'pin_rejected',
-          workspace_id: 'ws-2',
-          reason: 'pending_wipe:1'
-        }
+        channel: 'e2ee',
+        payload: { kind: 'accessLost', workspaceId: 'ws-2' }
       }
     })
     await new Promise((r) => setTimeout(r, 10))

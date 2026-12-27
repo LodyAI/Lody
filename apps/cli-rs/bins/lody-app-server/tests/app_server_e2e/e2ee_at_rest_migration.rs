@@ -5,20 +5,24 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lody_app_protocol::ClientReplyDto;
 use lody_app_server::{AppServerAssemblyConfig, build_assembled_server_state};
-use lody_client::{ClientHostBridge, HostBridgeKekAdapter, KekCustodyPort};
+use lody_client::{
+    ClientHostBridge, E2eeCloudRpcPort, E2eeConvexEndpoint, HostBridgeKekAdapter, KekCustodyPort,
+};
 use lody_core::{
     AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, E2eeControlPort,
     LodyControlBackend, ServerId, ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
 };
 use lody_ports::{
     CapabilitySet, IrohRelaySet, MachineAccessCheck, MachineAccessDecision, MachineId,
-    PlatformCapability, PortError, PortResult, StreamsSyncToken, UserId,
+    PlatformCapability, PortError, PortErrorKind, PortResult, StreamsSyncToken, UserId,
 };
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
 use loro_e2ee::loro_e2ee_core::kdf::hkdf_sha256;
 use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceKind;
 use loro_e2ee::{
-    CustodyContainer, CustodyScope, KekCustody as _, SimControlCloud, custody_kek_aad,
+    BackendError, CustodyContainer, CustodyScope, E2eeBackend, KekCustody as _,
+    RecoveryVaultCasOutcome, RecoveryVaultCiphertextDto, RecoveryVaultIndexVersionDto,
+    SimControlCloud, custody_kek_aad,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -166,6 +170,436 @@ struct MapKekBridge {
     wrapped_to_plain: Arc<StdMutex<BTreeMap<String, String>>>,
 }
 
+#[derive(Default)]
+struct MigrationVaultBucket {
+    entries: BTreeMap<String, Value>,
+    index: Option<(u64, String, Value)>,
+}
+
+struct MigrationRecoveryCloud {
+    sim: Arc<SimControlCloud>,
+    workspace_geneses: StdMutex<BTreeMap<String, [u8; 32]>>,
+    current_vault_id: StdMutex<Option<String>>,
+    vaults: StdMutex<BTreeMap<String, MigrationVaultBucket>>,
+}
+
+impl MigrationRecoveryCloud {
+    fn new(sim: Arc<SimControlCloud>) -> Self {
+        Self {
+            sim,
+            workspace_geneses: StdMutex::new(BTreeMap::new()),
+            current_vault_id: StdMutex::new(None),
+            vaults: StdMutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn register_workspace(&self, ws_id: &str, gid: [u8; 32]) {
+        self.workspace_geneses
+            .lock()
+            .expect("geneses lock")
+            .insert(ws_id.to_string(), gid);
+    }
+}
+
+#[async_trait::async_trait]
+impl E2eeBackend for MigrationRecoveryCloud {
+    async fn append_ledger_event(
+        &self,
+        group: &[u8; 32],
+        expected_seq: u64,
+        signed_event_cbor: Vec<u8>,
+    ) -> Result<loro_e2ee::AppendLedgerReceipt, BackendError> {
+        self.sim
+            .append_ledger_event(group, expected_seq, signed_event_cbor)
+            .await
+    }
+    async fn fetch_ledger_events(
+        &self,
+        group: &[u8; 32],
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<loro_e2ee::LedgerPage, BackendError> {
+        self.sim.fetch_ledger_events(group, after_seq, limit).await
+    }
+    async fn fetch_envelopes(
+        &self,
+        group: &[u8; 32],
+        recipient: &[u8; 32],
+        cursor: Option<&str>,
+    ) -> Result<loro_e2ee::EnvelopePage, BackendError> {
+        self.sim.fetch_envelopes(group, recipient, cursor).await
+    }
+    async fn ack_envelopes(
+        &self,
+        group: &[u8; 32],
+        recipient: &[u8; 32],
+        ids: &[String],
+    ) -> Result<(), BackendError> {
+        self.sim.ack_envelopes(group, recipient, ids).await
+    }
+    async fn deliver_envelope(
+        &self,
+        group: &[u8; 32],
+        recipient: &[u8; 32],
+        epoch: u32,
+        envelope_cbor: Vec<u8>,
+    ) -> Result<(), BackendError> {
+        self.sim
+            .deliver_envelope(group, recipient, epoch, envelope_cbor)
+            .await
+    }
+    async fn stage_epoch(
+        &self,
+        group: &[u8; 32],
+        staged: loro_e2ee::StagedEpochBundle,
+    ) -> Result<loro_e2ee::StageToken, BackendError> {
+        self.sim.stage_epoch(group, staged).await
+    }
+    async fn commit_staged_epoch(
+        &self,
+        group: &[u8; 32],
+        stage_token: &loro_e2ee::StageToken,
+        signed_commit_event_cbor: Vec<u8>,
+    ) -> Result<loro_e2ee::AppendLedgerReceipt, BackendError> {
+        self.sim
+            .commit_staged_epoch(group, stage_token, signed_commit_event_cbor)
+            .await
+    }
+    async fn abort_staged_epoch(
+        &self,
+        group: &[u8; 32],
+        stage_token: &loro_e2ee::StageToken,
+    ) -> Result<(), BackendError> {
+        self.sim.abort_staged_epoch(group, stage_token).await
+    }
+    async fn stage_epoch_group(
+        &self,
+        group: &[u8; 32],
+        staged: loro_e2ee::EpochStagedGroupDto,
+    ) -> Result<loro_e2ee::StageToken, BackendError> {
+        self.sim.stage_epoch_group(group, staged).await
+    }
+    async fn pairing_post(&self, channel_id: &str, msg_cbor: Vec<u8>) -> Result<(), BackendError> {
+        self.sim.pairing_post(channel_id, msg_cbor).await
+    }
+    async fn pairing_poll(
+        &self,
+        channel_id: &str,
+        after_seq: u64,
+    ) -> Result<Vec<loro_e2ee::PairingWireMsg>, BackendError> {
+        self.sim.pairing_poll(channel_id, after_seq).await
+    }
+    async fn publish_snapshot(
+        &self,
+        group: &[u8; 32],
+        snapshot: loro_e2ee::SignedSnapshotRecord,
+    ) -> Result<(), BackendError> {
+        self.sim.publish_snapshot(group, snapshot).await
+    }
+    async fn fetch_latest_snapshot(
+        &self,
+        group: &[u8; 32],
+    ) -> Result<Option<loro_e2ee::SignedSnapshotRecord>, BackendError> {
+        self.sim.fetch_latest_snapshot(group).await
+    }
+    async fn vault_put_entry(
+        &self,
+        vault_id: &str,
+        entry: RecoveryVaultCiphertextDto,
+    ) -> Result<(), BackendError> {
+        let mut vaults = self.vaults.lock().expect("vaults");
+        let bucket = vaults.entry(vault_id.to_string()).or_default();
+        let mut cur = self.current_vault_id.lock().expect("vault id");
+        if cur.is_none() {
+            *cur = Some(vault_id.to_string());
+        }
+        let val =
+            serde_json::to_value(&entry).map_err(|e| BackendError::Protocol(e.to_string()))?;
+        bucket.entries.insert(entry.entry_id, val);
+        Ok(())
+    }
+    async fn vault_read_entry(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+    ) -> Result<Option<RecoveryVaultCiphertextDto>, BackendError> {
+        let val = self
+            .vaults
+            .lock()
+            .expect("vaults")
+            .get(vault_id)
+            .and_then(|b| b.entries.get(entry_id).cloned());
+        val.map(|v| serde_json::from_value(v).map_err(|e| BackendError::Protocol(e.to_string())))
+            .transpose()
+    }
+    async fn vault_read_index(
+        &self,
+        vault_id: &str,
+    ) -> Result<Option<RecoveryVaultCiphertextDto>, BackendError> {
+        let val = self
+            .vaults
+            .lock()
+            .expect("vaults")
+            .get(vault_id)
+            .and_then(|b| b.index.as_ref().map(|(_, _, v)| v.clone()));
+        val.map(|v| serde_json::from_value(v).map_err(|e| BackendError::Protocol(e.to_string())))
+            .transpose()
+    }
+    async fn vault_cas_index(
+        &self,
+        vault_id: &str,
+        expected: Option<RecoveryVaultIndexVersionDto>,
+        next: RecoveryVaultCiphertextDto,
+        referenced_entry_ids: Vec<String>,
+    ) -> Result<RecoveryVaultCasOutcome, BackendError> {
+        let mut vaults = self.vaults.lock().expect("vaults");
+        let bucket = vaults.entry(vault_id.to_string()).or_default();
+        for rid in referenced_entry_ids {
+            if !bucket.entries.contains_key(&rid) {
+                return Err(BackendError::Protocol(format!(
+                    "missing referenced entry {rid}"
+                )));
+            }
+        }
+        let matches = match (expected, &bucket.index) {
+            (None, None) => true,
+            (Some(exp), Some((rev, dig, _))) => exp.revision == *rev && exp.digest == *dig,
+            _ => false,
+        };
+        if !matches {
+            return Ok(RecoveryVaultCasOutcome::Conflict);
+        }
+        let digest = next
+            .digest_hex()
+            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+        let rev = next.revision;
+        let val = serde_json::to_value(&next).map_err(|e| BackendError::Protocol(e.to_string()))?;
+        bucket.index = Some((rev, digest, val));
+        let mut cur = self.current_vault_id.lock().expect("vault id");
+        if cur.is_none() {
+            *cur = Some(vault_id.to_string());
+        }
+        Ok(RecoveryVaultCasOutcome::Committed)
+    }
+    async fn vault_delete_entry(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+        expected_index: RecoveryVaultIndexVersionDto,
+    ) -> Result<(), BackendError> {
+        let mut vaults = self.vaults.lock().expect("vaults");
+        let Some(bucket) = vaults.get_mut(vault_id) else {
+            return Err(BackendError::Protocol("missing vault".into()));
+        };
+        match &bucket.index {
+            Some((rev, dig, _))
+                if *rev == expected_index.revision && *dig == expected_index.digest =>
+            {
+                bucket.entries.remove(entry_id);
+                Ok(())
+            }
+            _ => Err(BackendError::Conflict),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl E2eeCloudRpcPort for MigrationRecoveryCloud {
+    async fn call_e2ee_endpoint(&self, endpoint: E2eeConvexEndpoint) -> PortResult<Value> {
+        match endpoint {
+            E2eeConvexEndpoint::E2eeMembersWorkspaces => {
+                let list: Vec<Value> = self
+                    .workspace_geneses
+                    .lock()
+                    .expect("geneses lock")
+                    .iter()
+                    .map(|(ws, gid)| {
+                        json!({
+                            "id": ws,
+                            "workspaceId": ws,
+                            "name": ws,
+                            "contentMode": "e2ee",
+                            "genesisHash": hex::encode(gid),
+                        })
+                    })
+                    .collect();
+                Ok(Value::Array(list))
+            }
+            E2eeConvexEndpoint::E2eeWorkspacesDescribe { workspace_id } => {
+                let gid = *self
+                    .workspace_geneses
+                    .lock()
+                    .expect("geneses lock")
+                    .get(&workspace_id)
+                    .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "unknown workspace"))?;
+                Ok(json!({
+                    "workspaceId": workspace_id,
+                    "contentMode": "e2ee",
+                    "genesisHash": hex::encode(gid),
+                }))
+            }
+            E2eeConvexEndpoint::E2eeWorkspacesHistory {
+                workspace_id,
+                from_index,
+                limit,
+            } => {
+                let gid = *self
+                    .workspace_geneses
+                    .lock()
+                    .expect("geneses lock")
+                    .get(&workspace_id)
+                    .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "unknown workspace"))?;
+                let all =
+                    loro_e2ee::E2eeBackend::fetch_ledger_events(self.sim.as_ref(), &gid, 0, 512)
+                        .await
+                        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+                let start = from_index as usize;
+                let max_len = limit.unwrap_or(500) as usize;
+                let slice: Vec<String> = all
+                    .events
+                    .iter()
+                    .skip(start)
+                    .take(max_len)
+                    .map(|ev| hex::encode(&ev.signed_event_cbor))
+                    .collect();
+                let next_index = start + slice.len();
+                Ok(json!({
+                    "recordsHex": slice,
+                    "hasMore": next_index < all.events.len(),
+                    "nextIndex": next_index,
+                    "totalLength": all.events.len(),
+                }))
+            }
+            E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
+                workspace_id,
+                record_hex,
+                ..
+            } => {
+                let gid = *self
+                    .workspace_geneses
+                    .lock()
+                    .expect("geneses lock")
+                    .get(&workspace_id)
+                    .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "unknown workspace"))?;
+                let bytes = hex::decode(&record_hex)
+                    .map_err(|e| PortError::new(PortErrorKind::InvalidInput, e.to_string()))?;
+                let cur =
+                    loro_e2ee::E2eeBackend::fetch_ledger_events(self.sim.as_ref(), &gid, 0, 512)
+                        .await
+                        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+                loro_e2ee::E2eeBackend::append_ledger_event(
+                    self.sim.as_ref(),
+                    &gid,
+                    cur.events.len() as u64,
+                    bytes,
+                )
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Conflict, e.to_string()))?;
+                Ok(json!({ "status": "committed" }))
+            }
+            E2eeConvexEndpoint::E2eeRecoveryVaultHasAccountVault => Ok(json!({
+                "exists": self.current_vault_id.lock().expect("vault id").is_some(),
+            })),
+            E2eeConvexEndpoint::E2eeRecoveryVaultReplacementState => Ok(json!({
+                "current": *self.current_vault_id.lock().expect("vault id"),
+                "replacing": Value::Null,
+            })),
+            E2eeConvexEndpoint::E2eeRecoveryVaultPutImmutable { vault_id, entry } => {
+                let mut vaults = self.vaults.lock().expect("vaults");
+                let bucket = vaults.entry(vault_id.clone()).or_default();
+                let mut cur = self.current_vault_id.lock().expect("vault id");
+                if cur.is_none() {
+                    *cur = Some(vault_id);
+                }
+                let val = serde_json::to_value(&entry)
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                bucket.entries.insert(entry.entry_id, val);
+                Ok(json!({ "ok": true }))
+            }
+            E2eeConvexEndpoint::E2eeRecoveryVaultReadEntry { vault_id, entry_id } => {
+                let val = self
+                    .vaults
+                    .lock()
+                    .expect("vaults")
+                    .get(&vault_id)
+                    .and_then(|b| b.entries.get(&entry_id).cloned())
+                    .unwrap_or(Value::Null);
+                Ok(val)
+            }
+            E2eeConvexEndpoint::E2eeRecoveryVaultReadIndex { vault_id } => {
+                let val = self
+                    .vaults
+                    .lock()
+                    .expect("vaults")
+                    .get(&vault_id)
+                    .and_then(|b| b.index.as_ref().map(|(_, _, v)| v.clone()))
+                    .unwrap_or(Value::Null);
+                Ok(val)
+            }
+            E2eeConvexEndpoint::E2eeRecoveryVaultCompareAndSwapIndex {
+                vault_id,
+                expected,
+                next,
+                referenced_entry_ids,
+            } => {
+                let mut vaults = self.vaults.lock().expect("vaults");
+                let bucket = vaults.entry(vault_id.clone()).or_default();
+                for rid in referenced_entry_ids {
+                    if !bucket.entries.contains_key(&rid) {
+                        return Err(PortError::new(
+                            PortErrorKind::NotFound,
+                            format!("missing referenced entry {rid}"),
+                        ));
+                    }
+                }
+                let matches = match (expected, &bucket.index) {
+                    (None, None) => true,
+                    (Some(exp), Some((rev, dig, _))) => exp.revision == *rev && exp.digest == *dig,
+                    _ => false,
+                };
+                if !matches {
+                    return Ok(json!({ "outcome": "Conflict" }));
+                }
+                let digest = next
+                    .digest_hex()
+                    .map_err(|e| PortError::new(PortErrorKind::InvalidInput, e.to_string()))?;
+                let rev = next.revision;
+                let val = serde_json::to_value(&next)
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                bucket.index = Some((rev, digest, val));
+                let mut cur = self.current_vault_id.lock().expect("vault id");
+                if cur.is_none() {
+                    *cur = Some(vault_id);
+                }
+                Ok(json!({ "outcome": "Committed" }))
+            }
+            E2eeConvexEndpoint::E2eeRecoveryVaultDeleteUnreferenced {
+                vault_id,
+                entry_id,
+                expected_index,
+            } => {
+                let mut vaults = self.vaults.lock().expect("vaults");
+                let Some(bucket) = vaults.get_mut(&vault_id) else {
+                    return Err(PortError::new(PortErrorKind::NotFound, "missing vault"));
+                };
+                match &bucket.index {
+                    Some((rev, dig, _))
+                        if *rev == expected_index.revision && *dig == expected_index.digest =>
+                    {
+                        bucket.entries.remove(&entry_id);
+                        Ok(json!({ "ok": true }))
+                    }
+                    _ => Err(PortError::new(PortErrorKind::Conflict, "index mismatch")),
+                }
+            }
+            other => Err(PortError::new(
+                PortErrorKind::Unavailable,
+                format!("unexpected test cloud endpoint {other:?}"),
+            )),
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl KekCustodyPort for MapKekBridge {
     async fn load_kek(&self, _ns: &str, _key_id: &str) -> PortResult<Option<Vec<u8>>> {
@@ -231,6 +665,23 @@ impl RunningServer {
         kek_map: Arc<StdMutex<BTreeMap<String, String>>>,
         reject_unwrap: bool,
     ) -> Self {
+        Box::pin(Self::boot_with_backend(
+            data_dir,
+            cloud,
+            None,
+            kek_map,
+            reject_unwrap,
+        ))
+        .await
+    }
+
+    async fn boot_with_backend(
+        data_dir: &Path,
+        cloud: Arc<SimControlCloud>,
+        recovery_cloud: Option<Arc<MigrationRecoveryCloud>>,
+        kek_map: Arc<StdMutex<BTreeMap<String, String>>>,
+        reject_unwrap: bool,
+    ) -> Self {
         let sock_path = data_dir.join("run").join("at-rest.sock");
         if sock_path.exists() {
             drop(fs::remove_file(&sock_path));
@@ -245,7 +696,12 @@ impl RunningServer {
             ids,
         );
         cfg.control_backend = Some(MigrationTestBackend::new());
-        cfg.e2ee_blind_backend = Some(cloud);
+        if let Some(rc) = recovery_cloud {
+            cfg.e2ee_blind_backend = Some(Arc::clone(&rc) as Arc<dyn E2eeBackend>);
+            cfg.e2ee_cloud_rpc = Some(rc as Arc<dyn E2eeCloudRpcPort>);
+        } else {
+            cfg.e2ee_blind_backend = Some(cloud);
+        }
         cfg.initial_agent_subsystem_enabled = false;
 
         let state = build_assembled_server_state(cfg)
@@ -407,10 +863,35 @@ impl RunningServer {
             .await;
         loop {
             let val = self.ui.recv_text_json().await;
-            if val.get("method").and_then(Value::as_str) == Some(METHOD_CLIENT_EVENT) {
+            if val.get("method").and_then(Value::as_str) == Some(METHOD_DESKTOP_WORKSPACE_EVENT) {
                 continue;
             }
             return serde_json::from_value(val).expect("rpc response");
+        }
+    }
+
+    async fn exec_with_events(
+        &mut self,
+        command: ClientCommandDto,
+    ) -> (JsonRpcResponse, Vec<Value>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.ui
+            .send_json(&JsonRpcRequest::new(
+                RequestId::Number(id),
+                METHOD_CLIENT_EXECUTE,
+                Some(serde_json::to_value(ClientExecuteParams { command }).expect("ser")),
+            ))
+            .await;
+        let mut events = Vec::new();
+        loop {
+            let val = self.ui.recv_text_json().await;
+            if val.get("method").and_then(Value::as_str) == Some(METHOD_DESKTOP_WORKSPACE_EVENT) {
+                events.push(val["params"].clone());
+                continue;
+            }
+            let resp = serde_json::from_value(val).expect("rpc response");
+            return (resp, events);
         }
     }
 
@@ -525,34 +1006,157 @@ fn e2ee_cmd(action: &str, ws: &WorkspaceId, payload: Value) -> ClientCommandDto 
     }
 }
 
-fn today_open_cmd(ws: &WorkspaceId) -> ClientCommandDto {
+fn desktop_ws_cmd(action: &str, payload: Value) -> ClientCommandDto {
     ClientCommandDto::Extended {
-        namespace: "today".to_string(),
-        action: "open_page".to_string(),
+        namespace: "desktopWorkspace".to_string(),
+        action: action.to_string(),
         schema_version: 1,
-        payload: json!({
-            "workspaceId": ws.0,
-            "userId": TEST_ACCOUNT_HEX,
-            "date": TEST_DATE,
-        }),
+        payload,
     }
 }
 
-fn today_insert_cmd(ws: &WorkspaceId, canary: &str) -> ClientCommandDto {
-    ClientCommandDto::Extended {
-        namespace: "today".to_string(),
-        action: "command".to_string(),
-        schema_version: 1,
-        payload: json!({
-            "workspaceId": ws.0,
-            "userId": TEST_ACCOUNT_HEX,
-            "date": TEST_DATE,
-            "command": {
-                "type": "insertFirst",
-                "text": canary,
-            },
-        }),
+fn today_doc_id() -> String {
+    format!("today-{TEST_ACCOUNT_HEX}-{TEST_DATE}")
+}
+
+fn decode_hex_str(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex byte"))
+        .collect()
+}
+
+async fn desktop_create_workspace(
+    srv: &mut RunningServer,
+    cloud: &SimControlCloud,
+    ws: &WorkspaceId,
+) {
+    let req_id = format!("req-create-{}", ws.0);
+    let prep = srv
+        .exec_json(e2ee_cmd(
+            "desktop_prepare_creation",
+            ws,
+            json!({
+                "accountId": TEST_ACCOUNT_HEX,
+                "requestId": req_id,
+                "name": ws.0,
+                "slug": ws.0,
+            }),
+        ))
+        .await;
+    let genesis_hash_hex = prep["genesisHashHex"]
+        .as_str()
+        .expect("genesisHashHex")
+        .to_string();
+    let genesis_rec = decode_hex_str(prep["genesisRecordHex"].as_str().expect("genesisRecordHex"));
+    let gid: [u8; 32] = decode_hex_str(&genesis_hash_hex)
+        .try_into()
+        .expect("32-byte gid");
+    loro_e2ee::E2eeBackend::append_ledger_event(cloud, &gid, 0, genesis_rec)
+        .await
+        .expect("append genesis record to sim cloud");
+    let _created = srv
+        .exec_json(e2ee_cmd(
+            "desktop_record_created",
+            ws,
+            json!({
+                "workspaceId": ws.0,
+                "genesisHash": genesis_hash_hex,
+                "requestId": format!("req-create-{}", ws.0),
+            }),
+        ))
+        .await;
+    let _ = srv.exec_json(e2ee_cmd("desktop_open", ws, json!({}))).await;
+    let status = srv
+        .exec_json(e2ee_cmd("desktop_status", ws, json!({})))
+        .await;
+    assert_eq!(status["hasCurrentKey"], json!(true));
+    assert_eq!(status["writeEpoch"], json!(0));
+}
+
+async fn seed_today_canary(srv: &mut RunningServer, ws: &WorkspaceId, canary: &str) {
+    let today = lody_client::today::TodayManager::new(
+        Arc::clone(&srv.state.ports.clock) as Arc<dyn lody_ports::ClockPort>
+    );
+    today
+        .open_page(&ws.0, TEST_ACCOUNT_HEX, TEST_DATE, None)
+        .expect("open in-memory today page");
+    let cmd: lody_client::today::TodayCommand = serde_json::from_value(json!({
+        "type": "insertFirst",
+        "text": canary,
+    }))
+    .expect("today insertFirst command");
+    today
+        .run_command(&ws.0, TEST_ACCOUNT_HEX, TEST_DATE, cmd)
+        .expect("run in-memory today command");
+    let snapshot_bytes = today
+        .export_snapshot_bytes(&ws.0, TEST_ACCOUNT_HEX, TEST_DATE)
+        .expect("export today snapshot");
+    let avail = srv
+        .exec_json(desktop_ws_cmd("available", json!({ "workspaceId": ws.0 })))
+        .await;
+    assert_eq!(avail, json!(true));
+    let _ = srv
+        .exec_json(desktop_ws_cmd(
+            "commitDoc",
+            json!({
+                "workspaceId": ws.0,
+                "docId": format!("today-{TEST_ACCOUNT_HEX}-{TEST_DATE}"),
+                "updates": [{ "$bytes": BASE64_STANDARD.encode(&snapshot_bytes) }],
+            }),
+        ))
+        .await;
+}
+
+async fn open_today_doc_via_desktop_workspace(
+    srv: &mut RunningServer,
+    ws: &WorkspaceId,
+    obs_id: &str,
+) -> Result<Vec<u8>, Box<JsonRpcResponse>> {
+    let avail = srv
+        .exec(desktop_ws_cmd("available", json!({ "workspaceId": ws.0 })))
+        .await;
+    if avail.error.is_some() {
+        return Err(Box::new(avail));
     }
+    let (resp, mut events) = srv
+        .exec_with_events(desktop_ws_cmd(
+            "openDoc",
+            json!({
+                "workspaceId": ws.0,
+                "docId": today_doc_id(),
+                "observationId": obs_id,
+            }),
+        ))
+        .await;
+    if resp.error.is_some() {
+        return Err(Box::new(resp));
+    }
+    loop {
+        if let Some(bytes) = events.drain(..).find_map(|ev| {
+            if ev.get("channel").and_then(Value::as_str) == Some("doc") {
+                ev["payload"]["event"]["file"]["$bytes"]
+                    .as_str()
+                    .map(|b| BASE64_STANDARD.decode(b).expect("decode doc snapshot"))
+            } else {
+                None
+            }
+        }) {
+            return Ok(bytes);
+        }
+        let val = srv.ui.recv_text_json().await;
+        if val.get("method").and_then(Value::as_str) == Some(METHOD_DESKTOP_WORKSPACE_EVENT) {
+            events.push(val["params"].clone());
+        } else {
+            panic!("unexpected message while waiting for openDoc snapshot: {val}");
+        }
+    }
+}
+
+fn doc_contains_canary(doc_bytes: &[u8], canary: &str) -> bool {
+    doc_bytes
+        .windows(canary.len())
+        .any(|w| w == canary.as_bytes())
 }
 
 #[tokio::test]
@@ -564,7 +1168,7 @@ async fn e2ee_schema_v2_migrates_to_v1_on_unlock_and_fails_closed_on_wrong_kek()
     let cloud = Arc::new(SimControlCloud::new(ProtocolProfile::lody_v1()));
     let kek_map = Arc::new(StdMutex::new(BTreeMap::new()));
 
-    // Boot 1: create workspace, write Today canary, shut down cleanly.
+    // Boot 1: create workspace via desktop_* path, write Today canary, verify via desktopWorkspace, shut down.
     let mut srv1 = Box::pin(RunningServer::boot(
         dir.path(),
         Arc::clone(&cloud),
@@ -572,16 +1176,16 @@ async fn e2ee_schema_v2_migrates_to_v1_on_unlock_and_fails_closed_on_wrong_kek()
         false,
     ))
     .await;
-    let created = srv1
-        .exec_json(e2ee_cmd(
-            "create_group",
-            &ws,
-            json!({ "userIdHex": TEST_ACCOUNT_HEX }),
-        ))
-        .await;
-    assert_eq!(created["state"]["phase"], json!("unlocked"));
-    drop(srv1.exec_json(today_open_cmd(&ws)).await);
-    drop(srv1.exec_json(today_insert_cmd(&ws, canary)).await);
+    desktop_create_workspace(&mut srv1, cloud.as_ref(), &ws).await;
+    seed_today_canary(&mut srv1, &ws, canary).await;
+    let boot1_bytes = open_today_doc_via_desktop_workspace(
+        &mut srv1,
+        &ws,
+        "11111111-1111-4111-8111-111111111111",
+    )
+    .await
+    .expect("Boot 1 desktopWorkspace/openDoc");
+    assert!(doc_contains_canary(&boot1_bytes, canary));
     srv1.shutdown().await;
     assert_eq!(legacy_namespace::schema(&loro_dir, &ws.0), 1);
 
@@ -602,21 +1206,27 @@ async fn e2ee_schema_v2_migrates_to_v1_on_unlock_and_fails_closed_on_wrong_kek()
         true,
     ))
     .await;
-    let wrong_unlock = srv_wrong.exec(e2ee_cmd("unlock", &ws, json!({}))).await;
+    let wrong_open = srv_wrong
+        .exec(e2ee_cmd("desktop_open", &ws, json!({})))
+        .await;
     assert!(
-        wrong_unlock.error.is_some(),
-        "wrong KEK unlock must fail closed"
+        wrong_open.error.is_some(),
+        "wrong KEK desktop_open must fail closed"
     );
     let wrong_state = srv_wrong
-        .exec_json(e2ee_cmd("get_state", &ws, json!({})))
+        .exec(e2ee_cmd("desktop_status", &ws, json!({})))
         .await;
-    assert_eq!(wrong_state["phase"], json!("locked"));
-    assert_eq!(wrong_state["canSealWrites"], json!(false));
-    let wrong_page = srv_wrong.exec(today_open_cmd(&ws)).await;
     assert!(
-        wrong_page.error.is_some(),
-        "locked workspace today/open_page must fail closed"
+        wrong_state.error.is_some(),
+        "locked workspace desktop_status must fail closed"
     );
+    let wrong_page = open_today_doc_via_desktop_workspace(
+        &mut srv_wrong,
+        &ws,
+        "22222222-2222-4222-8222-222222222222",
+    )
+    .await
+    .expect_err("locked workspace desktopWorkspace/openDoc must fail closed");
     assert!(
         !serde_json::to_string(&wrong_page)
             .expect("ser")
@@ -635,15 +1245,24 @@ async fn e2ee_schema_v2_migrates_to_v1_on_unlock_and_fails_closed_on_wrong_kek()
         false,
     ))
     .await;
-    let unlocked = srv_right
-        .exec_json(e2ee_cmd("unlock", &ws, json!({})))
+    let _ = srv_right
+        .exec_json(e2ee_cmd("desktop_open", &ws, json!({})))
         .await;
-    assert_eq!(unlocked["state"]["phase"], json!("unlocked"));
-    assert_eq!(unlocked["state"]["canSealWrites"], json!(true));
-    let page = srv_right.exec_json(today_open_cmd(&ws)).await;
+    let unlocked = srv_right
+        .exec_json(e2ee_cmd("desktop_status", &ws, json!({})))
+        .await;
+    assert_eq!(unlocked["hasCurrentKey"], json!(true));
+    assert_eq!(unlocked["writeEpoch"], json!(0));
+    let migrated_bytes = open_today_doc_via_desktop_workspace(
+        &mut srv_right,
+        &ws,
+        "33333333-3333-4333-8333-333333333333",
+    )
+    .await
+    .expect("post-migration desktopWorkspace/openDoc");
     assert!(
-        serde_json::to_string(&page).expect("ser").contains(canary),
-        "canary must survive schema_version 2 -> 1 migration: {page}"
+        doc_contains_canary(&migrated_bytes, canary),
+        "canary must survive schema_version 2 -> 1 migration"
     );
     srv_right.shutdown().await;
     assert_eq!(legacy_namespace::schema(&loro_dir, &ws.0), 1);
@@ -656,15 +1275,23 @@ async fn e2ee_schema_v2_migrates_to_v1_on_unlock_and_fails_closed_on_wrong_kek()
         false,
     ))
     .await;
-    let reopened_unlock = srv_reopen
-        .exec_json(e2ee_cmd("unlock", &ws, json!({})))
+    let _ = srv_reopen
+        .exec_json(e2ee_cmd("desktop_open", &ws, json!({})))
         .await;
-    assert_eq!(reopened_unlock["state"]["phase"], json!("unlocked"));
-    let reopened_page = srv_reopen.exec_json(today_open_cmd(&ws)).await;
+    let reopened = srv_reopen
+        .exec_json(e2ee_cmd("desktop_status", &ws, json!({})))
+        .await;
+    assert_eq!(reopened["hasCurrentKey"], json!(true));
+    assert_eq!(reopened["writeEpoch"], json!(0));
+    let reopened_bytes = open_today_doc_via_desktop_workspace(
+        &mut srv_reopen,
+        &ws,
+        "44444444-4444-4444-8444-444444444444",
+    )
+    .await
+    .expect("Boot 4 desktopWorkspace/openDoc");
     assert!(
-        serde_json::to_string(&reopened_page)
-            .expect("ser")
-            .contains(canary),
+        doc_contains_canary(&reopened_bytes, canary),
         "canary must remain readable after post-migration reopen"
     );
     srv_reopen.shutdown().await;
@@ -678,42 +1305,42 @@ async fn e2ee_schema_v2_migrates_to_v1_on_recovery_restore_and_desktop_open() {
     let ws = WorkspaceId("ws-at-rest-recovery".to_string());
     let canary = "BUG021_RECOVERY_CANARY_4719";
     let cloud = Arc::new(SimControlCloud::new(ProtocolProfile::lody_v1()));
+    let recovery_cloud = Arc::new(MigrationRecoveryCloud::new(Arc::clone(&cloud)));
     let kek_map = Arc::new(StdMutex::new(BTreeMap::new()));
 
-    // Boot 1: create workspace, write Today canary, export v2 recovery bundle.
-    let mut srv1 = Box::pin(RunningServer::boot(
+    // Boot 1: create workspace, write Today canary, set up password recovery vault via desktop_*.
+    let mut srv1 = Box::pin(RunningServer::boot_with_backend(
         dir.path(),
         Arc::clone(&cloud),
+        Some(Arc::clone(&recovery_cloud)),
         Arc::clone(&kek_map),
         false,
     ))
     .await;
-    let created = srv1
+    desktop_create_workspace(&mut srv1, cloud.as_ref(), &ws).await;
+    let boot1_status = srv1
+        .exec_json(e2ee_cmd("desktop_status", &ws, json!({})))
+        .await;
+    let gid: [u8; 32] = decode_hex_str(boot1_status["genesisHash"].as_str().expect("genesisHash"))
+        .try_into()
+        .expect("32-byte gid");
+    recovery_cloud.register_workspace(&ws.0, gid);
+    seed_today_canary(&mut srv1, &ws, canary).await;
+    let created_vault = srv1
         .exec_json(e2ee_cmd(
-            "create_group",
+            "desktop_create_recovery_vault",
             &ws,
-            json!({ "userIdHex": TEST_ACCOUNT_HEX }),
+            json!({ "method": "password", "password": TEST_RECOVERY_PASSWORD }),
         ))
         .await;
-    assert_eq!(created["state"]["phase"], json!("unlocked"));
-    drop(srv1.exec_json(today_open_cmd(&ws)).await);
-    drop(srv1.exec_json(today_insert_cmd(&ws, canary)).await);
-    let exported = srv1
-        .exec_json(ClientCommandDto::Extended {
-            namespace: "runtime".to_string(),
-            action: "e2eeRecovery".to_string(),
-            schema_version: 1,
-            payload: json!({
-                "operation": "export",
-                "workspaceId": ws.0,
-                "password": TEST_RECOVERY_PASSWORD,
-            }),
-        })
+    assert_eq!(created_vault["outcome"], json!("created"));
+    let _ = srv1
+        .exec_json(e2ee_cmd(
+            "desktop_setup_workspace_recovery",
+            &ws,
+            json!({ "method": "password", "options": { "password": TEST_RECOVERY_PASSWORD } }),
+        ))
         .await;
-    let bundle_json = exported["bundleJson"]
-        .as_str()
-        .expect("exported bundleJson")
-        .to_string();
     srv1.shutdown().await;
     assert_eq!(legacy_namespace::schema(&loro_dir, &ws.0), 1);
 
@@ -723,61 +1350,77 @@ async fn e2ee_schema_v2_migrates_to_v1_on_recovery_restore_and_desktop_open() {
     assert_eq!(legacy_namespace::schema(&loro_dir, &ws.0), 2);
     assert!(!ns_files_contain_canary(&loro_dir, &ws, canary));
 
-    // Boot 2: recovery restore (existing-custody unlock path) migrates 2 -> 1.
-    let mut srv_restore = Box::pin(RunningServer::boot(
+    // Boot 2: desktop recovery restore migrates 2 -> 1.
+    let mut srv_restore = Box::pin(RunningServer::boot_with_backend(
         dir.path(),
         Arc::clone(&cloud),
+        Some(Arc::clone(&recovery_cloud)),
         Arc::clone(&kek_map),
         false,
     ))
     .await;
     let restored = srv_restore
-        .exec_json(ClientCommandDto::Extended {
-            namespace: "runtime".to_string(),
-            action: "e2eeRecovery".to_string(),
-            schema_version: 1,
-            payload: json!({
-                "operation": "restore",
-                "workspaceId": ws.0,
-                "bundleJson": bundle_json,
-                "password": TEST_RECOVERY_PASSWORD,
-            }),
-        })
+        .exec_json(e2ee_cmd(
+            "desktop_restore_from_recovery_file",
+            &ws,
+            json!({ "method": "password", "options": { "password": TEST_RECOVERY_PASSWORD } }),
+        ))
         .await;
-    assert_eq!(restored["workspaceId"], json!(ws.0));
-    let restored_page = srv_restore.exec_json(today_open_cmd(&ws)).await;
+    assert_eq!(restored["outcome"], json!("restored"));
+    let _ = srv_restore
+        .exec_json(e2ee_cmd("desktop_open", &ws, json!({})))
+        .await;
+    let status_after_restore = srv_restore
+        .exec_json(e2ee_cmd("desktop_status", &ws, json!({})))
+        .await;
+    assert_eq!(status_after_restore["hasCurrentKey"], json!(true));
+    assert_eq!(status_after_restore["writeEpoch"], json!(0));
+    let restored_bytes = open_today_doc_via_desktop_workspace(
+        &mut srv_restore,
+        &ws,
+        "55555555-5555-4555-8555-555555555555",
+    )
+    .await
+    .expect("post-restore desktopWorkspace/openDoc");
     assert!(
-        serde_json::to_string(&restored_page)
-            .expect("ser")
-            .contains(canary),
-        "canary must survive recovery restore migration: {restored_page}"
+        doc_contains_canary(&restored_bytes, canary),
+        "canary must survive recovery restore migration"
     );
     srv_restore.shutdown().await;
     assert_eq!(legacy_namespace::schema(&loro_dir, &ws.0), 1);
 
-    // Re-seal namespace database to schema_version = 2 and verify desktop_open path.
+    // Re-seal namespace database to schema_version = 2 and verify direct desktop_open path.
     legacy_namespace::seal_legacy(&loro_dir, &ws.0, at_rest_key);
     assert_eq!(legacy_namespace::schema(&loro_dir, &ws.0), 2);
 
     // Boot 3: e2ee/desktop_open migrates 2 -> 1.
-    let mut srv_open = Box::pin(RunningServer::boot(
+    let mut srv_open = Box::pin(RunningServer::boot_with_backend(
         dir.path(),
         Arc::clone(&cloud),
+        Some(Arc::clone(&recovery_cloud)),
         Arc::clone(&kek_map),
         false,
     ))
     .await;
-    let opened = srv_open
+    let _ = srv_open
         .exec_json(e2ee_cmd("desktop_open", &ws, json!({})))
         .await;
-    assert_eq!(opened["workspaceId"], json!(ws.0));
-    assert_eq!(opened["hasCurrentKey"], json!(true));
-    let opened_page = srv_open.exec_json(today_open_cmd(&ws)).await;
+    let opened_status = srv_open
+        .exec_json(e2ee_cmd("desktop_status", &ws, json!({})))
+        .await;
+    assert_eq!(opened_status["workspaceId"], json!(ws.0));
+    assert_eq!(opened_status["hasCurrentKey"], json!(true));
+    assert_eq!(opened_status["writeEpoch"], json!(0));
+    let opened_bytes = open_today_doc_via_desktop_workspace(
+        &mut srv_open,
+        &ws,
+        "66666666-6666-4666-8666-666666666666",
+    )
+    .await
+    .expect("Boot 3 desktopWorkspace/openDoc");
     assert!(
-        serde_json::to_string(&opened_page)
-            .expect("ser")
-            .contains(canary),
-        "canary must survive desktop_open migration: {opened_page}"
+        doc_contains_canary(&opened_bytes, canary),
+        "canary must survive desktop_open migration"
     );
     srv_open.shutdown().await;
     assert_eq!(legacy_namespace::schema(&loro_dir, &ws.0), 1);

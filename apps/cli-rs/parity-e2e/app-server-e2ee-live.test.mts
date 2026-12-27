@@ -10,10 +10,11 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { request } from 'node:https';
+import { createRequire } from 'node:module';
 import { dirname, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
@@ -34,7 +35,11 @@ import { startMobileSelfhostServer } from './mobile-selfhost-server.mts';
 
 type Json = Record<string, any>;
 
+const cliReq = createRequire(new URL('../../cli/package.json', import.meta.url));
+const { LoroDoc } = cliReq('loro-crdt');
+
 const TODAY_DATE = '2026-12-17';
+const E2EE_ACCOUNT_WORKSPACE = '__account__';
 
 async function resolveAppServerBinary() {
   const override = process.env.LODY_APP_SERVER_BIN?.trim();
@@ -106,7 +111,8 @@ function hostHandlers(
 function httpsJson(
   url: string,
   ca: Buffer,
-  body?: unknown
+  body?: unknown,
+  extraHeaders?: Record<string, string>
 ): Promise<{ status: number; json: any }> {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
@@ -115,9 +121,12 @@ function httpsJson(
       {
         method: payload ? 'POST' : 'GET',
         ca,
-        headers: payload
-          ? { 'content-type': 'application/json', 'content-length': payload.length }
-          : {},
+        headers: {
+          ...extraHeaders,
+          ...(payload
+            ? { 'content-type': 'application/json', 'content-length': payload.length }
+            : {}),
+        },
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -168,6 +177,7 @@ interface Launch {
   ui: AppServerPipeConnection;
   calls: { wrap: number; unwrap: number };
   exec: (command: Json) => Promise<any>;
+  dw: (action: string, payload: Json) => Promise<any>;
   shutdown: () => Promise<void>;
 }
 
@@ -243,6 +253,14 @@ async function launchAppServer(args: {
     const out = await ui.request<{ reply: Json }>('client/execute', { command });
     return out.reply.kind === 'json' ? out.reply.data : out.reply;
   };
+  const dw = (action: string, payload: Json) =>
+    exec({
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action,
+      schema_version: 1,
+      payload,
+    });
 
   const shutdown = async () => {
     await ui.close('test_done').catch(() => {});
@@ -270,7 +288,89 @@ async function launchAppServer(args: {
     }
   };
 
-  return { pid: proc.pid!, host, ui, calls, exec, shutdown };
+  return { pid: proc.pid!, host, ui, calls, exec, dw, shutdown };
+}
+
+async function openDocSnapshot(s: Launch, workspaceId: string, docId: string): Promise<Buffer> {
+  const observationId = randomUUID();
+  let resolveSnap!: (buf: Buffer) => void;
+  let rejectSnap!: (err: Error) => void;
+  const snapPromise = new Promise<Buffer>((resolve, reject) => {
+    resolveSnap = resolve;
+    rejectSnap = reject;
+  });
+  const timer = setTimeout(() => {
+    rejectSnap(new Error(`timed out waiting for openDoc snapshot on ${docId}`));
+  }, 30_000);
+  const stop = s.ui.onNotification((note) => {
+    if (note.method !== 'desktop-workspace/event') return;
+    const p = note.params as Json | undefined;
+    if (p?.channel !== 'doc') return;
+    if (p.payload?.observationId !== observationId) return;
+    const ev = p.payload?.event;
+    if (ev?.kind === 'snapshot' && typeof ev.file?.$bytes === 'string') {
+      clearTimeout(timer);
+      resolveSnap(Buffer.from(ev.file.$bytes, 'base64'));
+    }
+  });
+  try {
+    await s.dw('openDoc', { workspaceId, docId, observationId });
+    return await snapPromise;
+  } finally {
+    clearTimeout(timer);
+    stop();
+    await s.dw('release', { observationId }).catch(() => {});
+  }
+}
+
+async function createEncryptedWorkspace(
+  s: Launch,
+  ready: { convexUrl: string; siteUrl: string },
+  ca: Buffer,
+  userId: string,
+  sessionToken: string,
+  name: string,
+  slug: string
+): Promise<string> {
+  const requestId = randomUUID();
+  const { genesisHashHex, ...intent } = await s.exec({
+    domain: 'e2ee',
+    action: 'desktop_prepare_creation',
+    workspace_id: E2EE_ACCOUNT_WORKSPACE,
+    payload: { accountId: userId, requestId, name, slug },
+  });
+  const tokRes = await httpsJson(ready.siteUrl + '/api/auth/convex/token', ca, undefined, {
+    authorization: `Bearer ${sessionToken}`,
+  });
+  assert.equal(tokRes.status, 200);
+  const convexToken: string = tokRes.json.token;
+  const createRes = await httpsJson(
+    ready.convexUrl + '/api/action',
+    ca,
+    {
+      path: 'e2eeWorkspaces:create',
+      args: [{ ...intent, developerMode: true }],
+      format: 'json',
+    },
+    { authorization: `Bearer ${convexToken}` }
+  );
+  assert.equal(createRes.status, 200);
+  assert.equal(createRes.json.status, 'success', JSON.stringify(createRes.json));
+  const workspaceId: string = createRes.json.value.workspaceId;
+  assert.match(workspaceId, /\S/);
+  await s.exec({
+    domain: 'e2ee',
+    action: 'desktop_record_created',
+    workspace_id: workspaceId,
+    payload: { requestId, genesisHash: genesisHashHex },
+  });
+  await s.exec({
+    domain: 'e2ee',
+    action: 'desktop_open',
+    workspace_id: workspaceId,
+    payload: {},
+  });
+  return workspaceId;
 }
 
 test('lody-app-server runs a live encrypted workspace over UDS with standard local SQLite', async (t) => {
@@ -345,73 +445,83 @@ test('lody-app-server runs a live encrypted workspace over UDS with standard loc
         profile,
         own,
       });
-    const todayPage = (s: Launch, workspaceId: string) =>
-      s.exec({
-        domain: 'extended',
-        namespace: 'today',
-        action: 'open_page',
-        schema_version: 1,
-        payload: { workspaceId, userId, date: TODAY_DATE },
+    const todayDocId = `today-${encodeURIComponent(userId)}-${TODAY_DATE}`;
+    const readTodayText = async (s: Launch, workspaceId: string) => {
+      const snap = await openDocSnapshot(s, workspaceId, todayDocId);
+      const doc = new LoroDoc();
+      if (snap.byteLength > 0) doc.import(snap);
+      return doc.getText('body').toString() as string;
+    };
+    const appendTodayText = async (s: Launch, workspaceId: string, text: string) => {
+      const snap = await openDocSnapshot(s, workspaceId, todayDocId);
+      const doc = new LoroDoc();
+      if (snap.byteLength > 0) doc.import(snap);
+      doc.getText('body').insert(0, text);
+      const update: Uint8Array = doc.export({ mode: 'update' });
+      await s.dw('commitDoc', {
+        workspaceId,
+        docId: todayDocId,
+        updates: [{ $bytes: Buffer.from(update).toString('base64') }],
       });
+      return doc.getText('body').toString() as string;
+    };
 
     const first = await launch(hostKey);
-    const created = await first.exec({
-      domain: 'extended',
-      namespace: 'runtime',
-      action: 'e2eeCreateWorkspace',
-      schema_version: 1,
-      payload: { name: 'App Server Vault' },
+    const ews = await createEncryptedWorkspace(
+      first,
+      ready,
+      ca,
+      userId,
+      sessionToken,
+      'App Server Vault',
+      `app-server-vault-${run.slice(0, 8)}`
+    );
+    const status = await first.exec({
+      domain: 'e2ee',
+      action: 'desktop_status',
+      workspace_id: ews,
+      payload: {},
     });
-    const ews: string = created.workspaceId;
-    assert.match(ews, /\S/);
-    await first.exec({ domain: 'e2ee', action: 'sync_ledger', workspace_id: ews, payload: {} });
-    const status = await first.exec({ domain: 'e2ee', action: 'status', workspace_id: ews });
     t.diagnostic(
       `e2ee status: ${JSON.stringify({
-        phase: status.phase,
-        canSealWrites: status.canSealWrites,
-        installedEpochs: status.installedEpochs,
+        epoch: status.epoch,
+        hasCurrentKey: status.hasCurrentKey,
+        writeEpoch: status.writeEpoch,
       })}`
     );
-    assert.equal(status.phase, 'unlocked');
-    assert.equal(status.canSealWrites, true);
-    assert.deepEqual(status.installedEpochs, [0]);
+    assert.equal(status.workspaceId, ews);
+    assert.equal(status.hasCurrentKey, true);
+    assert.equal(status.writeEpoch, 0);
+    assert.equal(status.epoch, 0);
     assert.ok(first.calls.wrap > 0, 'custody must go through DesktopHost host/kek-wrap');
 
-    const attached = await first.exec({ domain: 'workspace', action: 'attach', workspace_id: ews });
-    assert.equal(attached.securityMode.mode, 'encrypted');
-    await todayPage(first, ews);
-    const written = await first.exec({
-      domain: 'extended',
-      namespace: 'today',
-      action: 'command',
-      schema_version: 1,
-      payload: {
-        workspaceId: ews,
-        userId,
-        date: TODAY_DATE,
-        command: { type: 'insertFirst', text: canaries.today },
+    await assert.rejects(
+      first.exec({ domain: 'workspace', action: 'attach', workspace_id: ews }),
+      AppServerRpcError
+    );
+    await assert.rejects(
+      first.exec({ domain: 'auth', action: 'current_token_status' }),
+      AppServerRpcError
+    );
+    await assert.rejects(
+      first.exec({ domain: 'e2ee', action: 'unlock', workspace_id: ews, payload: {} }),
+      AppServerRpcError
+    );
+
+    assert.equal(await first.dw('available', { workspaceId: ews }), true);
+    assert.equal(await first.dw('ownsTodayPages', { workspaceId: ews }), true);
+    const written = await appendTodayText(first, ews, canaries.today);
+    assert.ok(written.includes(canaries.today));
+    const sid = '2b1f0c6e-7a3d-4e59-9c41-0d8e6f5a3b72';
+    await first.dw('commit', {
+      workspaceId: ews,
+      command: {
+        kind: 'upsert-doc',
+        docId: `session-${sid}`,
+        patch: { title: canaries.chat },
       },
     });
-    assert.ok(JSON.stringify(written).includes(canaries.today));
-    const sid = '2b1f0c6e-7a3d-4e59-9c41-0d8e6f5a3b72';
-    await first.exec({
-      domain: 'session',
-      action: 'create',
-      workspace_id: ews,
-      session_id: sid,
-      payload: { title: 'Encrypted chat' },
-    });
-    await first.exec({
-      domain: 'session',
-      action: 'send_message',
-      workspace_id: ews,
-      session_id: sid,
-      turn_id: 'encrypted-turn',
-      payload: { prompt: canaries.chat, userId },
-    });
-    const synced = await first.exec({ domain: 'workspace', action: 'sync', workspace_id: ews });
-    assert.equal(synced.blockedRooms, 0, JSON.stringify(synced));
+    await first.dw('waitForContentRemote', { workspaceId: ews, timeoutMs: 30_000 });
     const streamBytes = (bucket: string, id: string) =>
       waitFor(async () => {
         const res = await fetch(
@@ -421,33 +531,15 @@ test('lody-app-server runs a live encrypted workspace over UDS with standard loc
         return size > 0 ? size : undefined;
       }, 30_000);
     const encryptedStreams = {
-      session: await streamBytes('lody-ec', `${ews}:s:${sid}`),
+      meta: await streamBytes('lody-ec', `${ews}:meta`),
       today: await streamBytes('lody-ec', `${ews}:td:${userId}:${TODAY_DATE}`),
     };
     t.diagnostic(`encrypted Riverrun stream bytes: ${JSON.stringify(encryptedStreams)}`);
 
     const pws = ready.workspaceId;
-    await first.exec({
-      domain: 'workspace',
-      action: 'attach',
-      workspace_id: pws,
-      payload: { mode: 'plaintext' },
-    });
-    await todayPage(first, pws);
-    await first.exec({
-      domain: 'extended',
-      namespace: 'today',
-      action: 'command',
-      schema_version: 1,
-      payload: {
-        workspaceId: pws,
-        userId,
-        date: TODAY_DATE,
-        command: { type: 'insertFirst', text: control },
-      },
-    });
-    const plainSync = await first.exec({ domain: 'workspace', action: 'sync', workspace_id: pws });
-    assert.equal(plainSync.blockedRooms, 0, JSON.stringify(plainSync));
+    assert.equal(await first.dw('available', { workspaceId: pws }), true);
+    assert.ok((await appendTodayText(first, pws, control)).includes(control));
+    await first.dw('waitForContentRemote', { workspaceId: pws, timeoutMs: 30_000 });
     await streamBytes('lody', `${pws}:td:${userId}:${TODAY_DATE}`);
 
     const loroDir = join(dataDir, 'loro');
@@ -493,25 +585,37 @@ test('lody-app-server runs a live encrypted workspace over UDS with standard loc
     assert.equal(await namespaceSchemaVersion(nsFile(pws), scratch), 1);
 
     const second = await launch(hostKey);
-    await second.exec({ domain: 'e2ee', action: 'unlock', workspace_id: ews, payload: {} });
-    const reopened = await second.exec({ domain: 'e2ee', action: 'status', workspace_id: ews });
-    assert.equal(reopened.canSealWrites, true);
+    await second.exec({ domain: 'e2ee', action: 'desktop_open', workspace_id: ews, payload: {} });
+    const reopened = await second.exec({
+      domain: 'e2ee',
+      action: 'desktop_status',
+      workspace_id: ews,
+      payload: {},
+    });
+    assert.equal(reopened.hasCurrentKey, true);
+    assert.equal(reopened.writeEpoch, 0);
     assert.ok(second.calls.unwrap > 0, 'unlock must unwrap through DesktopHost');
-    await second.exec({ domain: 'workspace', action: 'attach', workspace_id: ews });
-    const readBack = await todayPage(second, ews);
-    assert.deepEqual(readBack.visible.map((row: Json) => row.text), [canaries.today]);
+    assert.equal(await second.dw('available', { workspaceId: ews }), true);
+    const readBack = await readTodayText(second, ews);
+    assert.equal(readBack, canaries.today);
     await second.shutdown();
     assert.equal(await namespaceSchemaVersion(encryptedDb, scratch), 1);
 
     const third = await launch(randomBytes(32));
     await assert.rejects(
-      third.exec({ domain: 'e2ee', action: 'unlock', workspace_id: ews, payload: {} })
+      third.exec({ domain: 'e2ee', action: 'desktop_open', workspace_id: ews, payload: {} })
     );
-    const locked = await third.exec({ domain: 'e2ee', action: 'status', workspace_id: ews });
-    t.diagnostic(`wrong-KEK status: ${JSON.stringify({ phase: locked.phase })}`);
-    assert.equal(locked.canSealWrites, false);
-    const denied = await todayPage(third, ews).then(
-      (page) => JSON.stringify(page),
+    await assert.rejects(
+      third.exec({
+        domain: 'e2ee',
+        action: 'desktop_status',
+        workspace_id: ews,
+        payload: {},
+      }),
+      AppServerRpcError
+    );
+    const denied = await readTodayText(third, ews).then(
+      (text) => text,
       (error: Error) => `rejected: ${error.message}`
     );
     assert.ok(!denied.includes(canaries.today), 'wrong KEK exposed the encrypted canary');
@@ -519,28 +623,26 @@ test('lody-app-server runs a live encrypted workspace over UDS with standard loc
 
     await rm(join(dataDir, 'servers', serverId, 'credentials.json'));
     const live = await launch(hostKey);
-    const fresh = await live.exec({
-      domain: 'extended',
-      namespace: 'runtime',
-      action: 'e2eeCreateWorkspace',
-      schema_version: 1,
-      payload: { name: 'Desktop Host Vault' },
-    });
-    assert.ok(fresh.workspaceId && fresh.workspaceId !== ews);
-    await live.exec({
-      domain: 'e2ee',
-      action: 'sync_ledger',
-      workspace_id: fresh.workspaceId,
-      payload: {},
-    });
+    const freshWorkspaceId = await createEncryptedWorkspace(
+      live,
+      ready,
+      ca,
+      userId,
+      sessionToken,
+      'Desktop Host Vault',
+      `desktop-host-vault-${run.slice(0, 8)}`
+    );
+    assert.ok(freshWorkspaceId && freshWorkspaceId !== ews);
     const dynamic = await live.exec({
       domain: 'e2ee',
-      action: 'status',
-      workspace_id: fresh.workspaceId,
+      action: 'desktop_status',
+      workspace_id: freshWorkspaceId,
+      payload: {},
     });
-    assert.equal(dynamic.phase, 'unlocked');
-    assert.equal(dynamic.canSealWrites, true);
-    assert.deepEqual(dynamic.installedEpochs, [0]);
+    assert.equal(dynamic.workspaceId, freshWorkspaceId);
+    assert.equal(dynamic.hasCurrentKey, true);
+    assert.equal(dynamic.writeEpoch, 0);
+    assert.equal(dynamic.epoch, 0);
     await live.shutdown();
   } finally {
     for (const fn of cleanups.reverse()) await fn().catch(() => {});

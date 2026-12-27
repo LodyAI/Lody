@@ -35,43 +35,35 @@ pub use jsonrpc::{
 };
 pub use methods::{
     AGENT_RUNNER_ALLOWED_MACHINE_RPC_METHODS, APP_SERVER_UI_FORBIDDEN_METHODS,
-    ActiveConnectionSnapshot, CatalogEventDto, ClientCommandDto, ClientEventDto,
-    ClientEventKindDto, ClientExecuteParams, ClientExecuteResult, ClientReplyDto, ClientStatusDto,
-    ClientSubscribeEventsParams, ClientSubscribeEventsResult, ClientUnsubscribeEventsParams,
-    ClientUnsubscribeEventsResult, DESKTOP_HOST_ALLOWED_E2EE_ACTIONS, DaemonDebugSnapshot,
+    ActiveConnectionSnapshot, ClientCommandDto, ClientExecuteParams, ClientExecuteResult,
+    ClientReplyDto, DESKTOP_HOST_ALLOWED_E2EE_ACTIONS, DaemonDebugSnapshot,
     DaemonDebugSnapshotParams, DaemonStartParams, DaemonStatusParams, DaemonStatusResult,
-    DaemonStopParams, DaemonStopResult, DesktopWorkspaceEventDto, DocBridgeApplyLocalUpdateParams,
-    DocBridgeApplyLocalUpdateResult, DocBridgeCloseParams, DocBridgeCloseResult,
-    DocBridgeNeedsResyncNotification, DocBridgeOpenParams, DocBridgeOpenResult,
-    DocBridgeSubscribeParams, DocBridgeSubscribeResult, E2eeStateDto, FileResolveLocalParams,
+    DaemonStopParams, DaemonStopResult, DesktopWorkspaceEventDto, FileResolveLocalParams,
     FileResolveLocalResult, HostAuthTokenParams, HostAuthTokenResult, HostKekUnwrapParams,
     HostKekUnwrapResult, HostKekWrapParams, HostKekWrapResult, HostPasskeyAssertParams,
     HostPasskeyAssertResult, HostPreemptedNotification, HostRecoveryFileDialogParams,
-    HostRecoveryFileDialogResult, METHOD_CATALOG, METHOD_CLIENT_EVENT, METHOD_CLIENT_EXECUTE,
-    METHOD_CLIENT_SUBSCRIBE_EVENTS, METHOD_CLIENT_UNSUBSCRIBE_EVENTS, METHOD_DAEMON_DEBUG_SNAPSHOT,
-    METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP, METHOD_DESKTOP_WORKSPACE_EVENT,
-    METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, METHOD_DOC_BRIDGE_CLOSE, METHOD_DOC_BRIDGE_NEEDS_RESYNC,
-    METHOD_DOC_BRIDGE_OPEN, METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, METHOD_E2EE_APPROVE_DEVICE,
-    METHOD_E2EE_EXPORT_PRIVATE_KEY, METHOD_E2EE_PAIR_DEVICE, METHOD_E2EE_READ_KEK,
-    METHOD_E2EE_READ_MACHINE_CREDENTIALS, METHOD_E2EE_RECOVER_VAULT, METHOD_E2EE_UNWRAP_KEK,
-    METHOD_E2EE_WRAP_KEK, METHOD_FILE_RESOLVE_LOCAL, METHOD_HOST_AUTH_TOKEN,
-    METHOD_HOST_KEK_UNWRAP, METHOD_HOST_KEK_WRAP, METHOD_HOST_PASSKEY_ASSERT,
-    METHOD_HOST_PREEMPTED, METHOD_HOST_RECOVERY_FILE_DIALOG, METHOD_MACHINE_RPC,
-    METHOD_MCP_CALL_TOOL, METHOD_MCP_INITIALIZE, METHOD_MCP_LIST_TOOLS,
-    METHOD_PREVIEW_ENDPOINT_REPORT, METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS,
-    METHOD_PROFILE_SWITCH, METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN,
-    METHOD_SESSION_CALL_TOOL, METHOD_UI_MINT_TOKEN, MachineRpcParams, MachineRpcResult,
-    McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
-    McpToolDescriptor, MethodDescriptor, MethodDirection, PreviewEndpointInfo,
-    PreviewEndpointReportParams, PreviewEndpointReportResult, PreviewEndpointRevokeParams,
-    PreviewEndpointRevokeResult, PreviewEndpointStatusParams, PreviewEndpointStatusResult,
-    ProfileSwitchParams, ProfileSwitchResult, RecentDiagnosticEvent, RunnerMintTokenParams,
-    RunnerMintTokenResult, ServerShutdownDisposition, ServerShutdownParams, ServerShutdownReason,
-    ServerShutdownResult, SessionCallToolParams, SessionCallToolResult, SessionEventDto,
-    SyncLogFileEntry, UI_CLIENT_ALLOWED_E2EE_ACTIONS, UI_CLIENT_ALLOWED_MACHINE_ACTIONS,
-    UiMintTokenParams, UiMintTokenResult, authorize_agent_runner_machine_rpc,
-    authorize_e2ee_action, authorize_role_method, authorize_ui_client_command,
-    authorize_wire_frame, is_app_server_ui_forbidden_method, is_handshake_method,
+    HostRecoveryFileDialogResult, METHOD_CATALOG, METHOD_CLIENT_EXECUTE,
+    METHOD_DAEMON_DEBUG_SNAPSHOT, METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP,
+    METHOD_DESKTOP_WORKSPACE_EVENT, METHOD_E2EE_APPROVE_DEVICE, METHOD_E2EE_EXPORT_PRIVATE_KEY,
+    METHOD_E2EE_PAIR_DEVICE, METHOD_E2EE_READ_KEK, METHOD_E2EE_READ_MACHINE_CREDENTIALS,
+    METHOD_E2EE_RECOVER_VAULT, METHOD_E2EE_UNWRAP_KEK, METHOD_E2EE_WRAP_KEK,
+    METHOD_FILE_RESOLVE_LOCAL, METHOD_HOST_AUTH_TOKEN, METHOD_HOST_KEK_UNWRAP,
+    METHOD_HOST_KEK_WRAP, METHOD_HOST_PASSKEY_ASSERT, METHOD_HOST_PREEMPTED,
+    METHOD_HOST_RECOVERY_FILE_DIALOG, METHOD_MACHINE_RPC, METHOD_MCP_CALL_TOOL,
+    METHOD_MCP_INITIALIZE, METHOD_MCP_LIST_TOOLS, METHOD_PREVIEW_ENDPOINT_REPORT,
+    METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_PROFILE_SWITCH,
+    METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN, METHOD_SESSION_CALL_TOOL,
+    METHOD_UI_MINT_TOKEN, MachineRpcParams, MachineRpcResult, McpCallToolParams, McpCallToolResult,
+    McpListToolsParams, McpListToolsResult, McpToolDescriptor, MethodDescriptor, MethodDirection,
+    PreviewEndpointInfo, PreviewEndpointReportParams, PreviewEndpointReportResult,
+    PreviewEndpointRevokeParams, PreviewEndpointRevokeResult, PreviewEndpointStatusParams,
+    PreviewEndpointStatusResult, ProfileSwitchParams, ProfileSwitchResult, RecentDiagnosticEvent,
+    RunnerMintTokenParams, RunnerMintTokenResult, ServerShutdownDisposition, ServerShutdownParams,
+    ServerShutdownReason, ServerShutdownResult, SessionCallToolParams, SessionCallToolResult,
+    SyncLogFileEntry, UI_CLIENT_ALLOWED_E2EE_ACTIONS, UiMintTokenParams, UiMintTokenResult,
+    authorize_agent_runner_machine_rpc, authorize_e2ee_action, authorize_role_method,
+    authorize_ui_client_command, authorize_wire_frame, is_app_server_ui_forbidden_method,
+    is_handshake_method,
 };
 
 #[cfg(test)]
@@ -195,7 +187,8 @@ mod tests {
 
         // UiClient allowed vs forbidden
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_CLIENT_EXECUTE).is_ok());
-        assert!(authorize_role_method(ClientRole::UiClient, METHOD_DOC_BRIDGE_OPEN).is_ok());
+        assert!(authorize_role_method(ClientRole::UiClient, "doc-bridge/open").is_err());
+        assert!(authorize_role_method(ClientRole::UiClient, "client/subscribe-events").is_err());
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_PROFILE_SWITCH).is_err());
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_DAEMON_STOP).is_err());
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_SERVER_SHUTDOWN).is_err());
@@ -204,15 +197,63 @@ mod tests {
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_HOST_KEK_UNWRAP).is_err());
         assert!(authorize_role_method(ClientRole::UiClient, "e2ee/read-kek").is_err());
 
-        // UiClient zero-key guard inside client/execute
-        let safe_cmd = ClientCommandDto::Session {
-            action: "list".to_string(),
-            workspace_id: WorkspaceId("ws-1".to_string()),
-            session_id: None,
-            turn_id: None,
+        // UiClient entry-point narrowing inside client/execute
+        let desktop_ws_cmd = ClientCommandDto::Extended {
+            namespace: "desktopWorkspace".to_string(),
+            action: "available".to_string(),
+            schema_version: 1,
             payload: serde_json::json!({}),
         };
-        assert!(authorize_ui_client_command(&safe_cmd).is_ok());
+        assert!(authorize_ui_client_command(&desktop_ws_cmd).is_ok());
+
+        for disallowed_cmd in [
+            ClientCommandDto::Auth {
+                action: "current_token_status".to_string(),
+                payload: serde_json::json!({}),
+            },
+            ClientCommandDto::Workspace {
+                action: "sync".to_string(),
+                workspace_id: Some(WorkspaceId("ws-1".to_string())),
+                payload: serde_json::json!({}),
+            },
+            ClientCommandDto::Session {
+                action: "list".to_string(),
+                workspace_id: WorkspaceId("ws-1".to_string()),
+                session_id: None,
+                turn_id: None,
+                payload: serde_json::json!({}),
+            },
+            ClientCommandDto::Machine {
+                action: "read_presence".to_string(),
+                workspace_id: None,
+                machine_id: None,
+                payload: serde_json::json!({}),
+            },
+            ClientCommandDto::Extended {
+                namespace: "today".to_string(),
+                action: "open_page".to_string(),
+                schema_version: 1,
+                payload: serde_json::json!({}),
+            },
+            ClientCommandDto::E2ee {
+                action: "rewrap_kek".to_string(),
+                workspace_id: WorkspaceId("ws-1".to_string()),
+                payload: serde_json::json!({}),
+            },
+            ClientCommandDto::E2ee {
+                action: "get_state".to_string(),
+                workspace_id: WorkspaceId("ws-1".to_string()),
+                payload: serde_json::json!({}),
+            },
+        ] {
+            assert_eq!(
+                authorize_ui_client_command(&disallowed_cmd)
+                    .unwrap_err()
+                    .kind,
+                PortErrorKind::Forbidden,
+                "UiClient must reject non-desktop command {disallowed_cmd:?}"
+            );
+        }
 
         let leak_kek = ClientCommandDto::E2ee {
             action: "read_kek".to_string(),
@@ -248,7 +289,6 @@ mod tests {
         assert!(authorize_role_method(ClientRole::AgentRunner, "mcp/unknown").is_err());
         assert!(authorize_role_method(ClientRole::AgentRunner, "preview-endpoint-report").is_err());
         assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_CLIENT_EXECUTE).is_err());
-        assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_DOC_BRIDGE_OPEN).is_err());
         assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_UI_MINT_TOKEN).is_err());
         assert!(authorize_role_method(ClientRole::AgentRunner, METHOD_SERVER_SHUTDOWN).is_err());
         assert!(authorize_agent_runner_machine_rpc("session/live-status").is_ok());
@@ -271,7 +311,7 @@ mod tests {
         assert!(authorize_agent_runner_machine_rpc("daemon/debug-snapshot").is_err());
 
         // 18B wire frame authorization
-        assert!(authorize_wire_frame(ClientRole::UiClient, WireFrameKind::DocLocalUpdate).is_ok());
+        assert!(authorize_wire_frame(ClientRole::UiClient, WireFrameKind::DocLocalUpdate).is_err());
         assert!(
             authorize_wire_frame(ClientRole::AgentRunner, WireFrameKind::DocLocalUpdate).is_err()
         );
@@ -709,7 +749,7 @@ mod tests {
             PortErrorKind::Forbidden
         );
         let ui_safe_e2ee = ClientCommandDto::E2ee {
-            action: "get_state".to_string(),
+            action: "desktop_status".to_string(),
             workspace_id: WorkspaceId("ws-1".to_string()),
             payload: serde_json::json!({}),
         };
