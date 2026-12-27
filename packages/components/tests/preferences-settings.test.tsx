@@ -292,6 +292,102 @@ describe('Preferences page', () => {
     expect(text()).toContain('Clear local cache');
   });
 
+  it('smoothly scrolls newly expanded Advanced content into view without jumping past the toggle', async () => {
+    let rafCallback: FrameRequestCallback | null = null;
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      rafCallback = cb;
+      return 1;
+    });
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+    const stubReducedMotion = (reduced: boolean) => {
+      vi.stubGlobal('matchMedia', (query: string) => ({
+        matches: reduced && query.includes('prefers-reduced-motion'),
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }));
+    };
+    stubReducedMotion(false);
+
+    const scroller = document.createElement('div');
+    scroller.style.overflowY = 'auto';
+    Object.defineProperty(scroller, 'scrollHeight', { value: 1200, configurable: true });
+    Object.defineProperty(scroller, 'clientHeight', { value: 500, configurable: true });
+    scroller.scrollTop = 100;
+    const scrollBehaviors: Array<ScrollBehavior | undefined> = [];
+    Object.defineProperty(scroller, 'scrollTo', {
+      value: (options?: ScrollToOptions) => {
+        scrollBehaviors.push(options?.behavior);
+        if (typeof options?.top === 'number') scroller.scrollTop = options.top;
+      },
+      configurable: true,
+    });
+    scroller.getBoundingClientRect = () => new DOMRect(0, 0, 700, 500);
+
+    container = document.createElement('div');
+    scroller.appendChild(container);
+    document.body.appendChild(scroller);
+    root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root?.render(
+          <PlatformContext.Provider value={platform}>
+            <Provider store={createStore()}>
+              <ForceDesktopLayoutProvider>
+                <GeneralSettingsComponent />
+              </ForceDesktopLayoutProvider>
+            </Provider>
+          </PlatformContext.Provider>
+        );
+      });
+
+      const advanced = [...container.querySelectorAll('button')].find(
+        (button) => button.textContent === 'Advanced'
+      )!;
+      // Place toggle near the bottom of the 500px viewport.
+      advanced.getBoundingClientRect = () => new DOMRect(0, 440, 120, 28);
+
+      await act(async () => advanced.click());
+      // Expanded content sits below the fold (bottom = 920 > 500 - 24).
+      const content = advanced.nextElementSibling;
+      expect(content).toBeInstanceOf(HTMLElement);
+      if (content instanceof HTMLElement) {
+        content.getBoundingClientRect = () => new DOMRect(0, 476, 680, 444);
+      }
+
+      expect(rafCallback).not.toBeNull();
+      act(() => rafCallback?.(16));
+
+      // Clamped to maxScrollTop = 100 + (440 - 0) - 16 = 524 so the toggle stays in view.
+      expect(scroller.scrollTop).toBe(524);
+      expect(scrollBehaviors).toEqual(['smooth']);
+
+      // Collapsing does not trigger another scroll.
+      scrollBehaviors.length = 0;
+      rafCallback = null;
+      await act(async () => advanced.click());
+      expect(rafCallback).toBeNull();
+      expect(scroller.scrollTop).toBe(524);
+      expect(scrollBehaviors).toEqual([]);
+
+      // Re-expanding with prefers-reduced-motion uses behavior: 'auto'.
+      stubReducedMotion(true);
+      scroller.scrollTop = 100;
+      await act(async () => advanced.click());
+      const contentAgain = advanced.nextElementSibling;
+      expect(contentAgain).toBeInstanceOf(HTMLElement);
+      if (contentAgain instanceof HTMLElement) {
+        contentAgain.getBoundingClientRect = () => new DOMRect(0, 476, 680, 444);
+      }
+      act(() => rafCallback?.(32));
+      expect(scroller.scrollTop).toBe(524);
+      expect(scrollBehaviors).toEqual(['auto']);
+    } finally {
+      scroller.remove();
+    }
+  });
+
   it('moves the experimental switch to About', async () => {
     await render(<GeneralSettingsComponent />);
     const advanced = [...container!.querySelectorAll('button')].find(

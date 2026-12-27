@@ -1,8 +1,9 @@
-import { useId, useMemo, useState, useEffect, type ReactNode } from 'react';
+import { useId, useMemo, useRef, useState, useEffect, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronRight, Trash2 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
+import { corner, duration, ease, focus, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { Spinner } from '@lody/ui/spinner';
 import { Button } from '@lody/ui/button';
 import { Switch } from '@lody/ui/switch';
@@ -26,6 +27,7 @@ import { useAtom, useAtomValue } from 'jotai';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { usePlatformCapability } from '@lody/platform/react';
 import { CompactRow, CompactSection } from './compact-layout';
+import { settingsMaterial as material } from './material.stylex';
 import { settingContainerClass } from '.';
 import { DesktopAppearanceSettings } from './appearance-setting';
 import { ConversationSearchSettingRow } from './conversation-search-setting-row';
@@ -63,27 +65,100 @@ const styles = stylex.create({
   advancedToggle: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: '4px',
+    gap: space[1],
     alignSelf: 'flex-start',
     margin: 0,
-    padding: 0,
+    marginInlineStart: `calc(-1 * ${space[1.5]})`,
+    paddingBlock: space[1],
+    paddingInline: space[1.5],
     borderWidth: 0,
-    backgroundColor: 'transparent',
+    borderRadius: radius.small,
+    cornerShape: corner.shape,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': `color-mix(in oklab, transparent, ${colors.label} 4%)`,
+    },
     fontFamily: 'inherit',
     fontSize: 'inherit',
     fontWeight: 500,
     color: { default: colors.secondaryLabel, ':hover': colors.label },
     cursor: 'pointer',
+    outline: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
+    scrollMarginTop: space[4],
+    transitionProperty: 'background-color, color',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
   },
   advancedChevron: {
     width: '14px',
     height: '14px',
     flexShrink: 0,
     transitionProperty: 'transform',
-    transitionDuration: '120ms',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
   },
   advancedChevronOpen: { transform: 'rotate(90deg)' },
+  advancedContent: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: material.pageGap,
+    minWidth: 0,
+  },
 });
+
+function findScrollContainer(element: HTMLElement): HTMLElement | null {
+  let parent = element.parentElement;
+  while (parent && parent !== document.body && parent !== document.documentElement) {
+    const { overflowY } = window.getComputedStyle(parent);
+    if (
+      (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') &&
+      parent.scrollHeight > parent.clientHeight
+    ) {
+      return parent;
+    }
+    parent = parent.parentElement;
+  }
+  return null;
+}
+
+function scrollAdvancedIntoView(toggleEl: HTMLElement, contentEl: HTMLElement) {
+  const reducedMotion =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const behavior: ScrollBehavior = reducedMotion ? 'auto' : 'smooth';
+  const scroller = findScrollContainer(toggleEl);
+  if (scroller) {
+    const scrollerRect = scroller.getBoundingClientRect();
+    const toggleRect = toggleEl.getBoundingClientRect();
+    const contentRect = contentEl.getBoundingClientRect();
+    const topMargin = 16;
+    const bottomMargin = 24;
+    const maxScrollTop = Math.max(
+      0,
+      scroller.scrollTop + (toggleRect.top - scrollerRect.top) - topMargin
+    );
+    const overflowBottom = contentRect.bottom - (scrollerRect.bottom - bottomMargin);
+    if (overflowBottom > 0) {
+      const nextScrollTop = Math.min(scroller.scrollTop + overflowBottom, maxScrollTop);
+      if (nextScrollTop > scroller.scrollTop) {
+        if (typeof scroller.scrollTo === 'function') {
+          scroller.scrollTo({ top: nextScrollTop, behavior });
+        } else {
+          scroller.scrollTop = nextScrollTop;
+        }
+      }
+    }
+    return;
+  }
+  if (typeof toggleEl.scrollIntoView === 'function') {
+    toggleEl.scrollIntoView({ behavior, block: 'start' });
+  }
+}
 
 /**
  * Fetches a boolean "enabled" Electron setting from the main process on mount and
@@ -167,6 +242,8 @@ function DesktopGeneralSettings() {
   const [prImagesEnabled, setPrImagesEnabled] = useAtom(prRemoteImagesEnabledAtom);
   const [preventSleepEnabled, setPreventSleepEnabled] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const advancedToggleRef = useRef<HTMLButtonElement>(null);
+  const advancedContentRef = useRef<HTMLDivElement>(null);
   const [cliAutoStartEnabled, setCliAutoStartEnabled] = useState(true);
   const [cliAutoStartLoading, setCliAutoStartLoading] = useState(false);
   const clearCache = useClearCache();
@@ -214,6 +291,22 @@ function DesktopGeneralSettings() {
 
   useElectronEnabledSetting(isElectron, 'getPreventSleepEnabled', setPreventSleepEnabled);
   useElectronEnabledSetting(isElectron, 'getCliAutoStartEnabled', setCliAutoStartEnabled);
+
+  useEffect(() => {
+    if (!advancedOpen || typeof window === 'undefined') {
+      return undefined;
+    }
+    const frameId = window.requestAnimationFrame(() => {
+      const toggleEl = advancedToggleRef.current;
+      const contentEl = advancedContentRef.current;
+      if (toggleEl && contentEl) {
+        scrollAdvancedIntoView(toggleEl, contentEl);
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(frameId);
+    };
+  }, [advancedOpen]);
 
   // The switch already says whether notifications are on. The helper speaks
   // only when something stops them from working, and says what to do about it.
@@ -442,7 +535,13 @@ function DesktopGeneralSettings() {
           <SettingsSubpageRow tabId="keyboard-shortcuts" />
         </CompactSection>
 
-        <CompactSection title={t('settings.general.sections.sidebar', 'Sidebar')}>
+        <CompactSection
+          title={t('settings.general.sections.sidebar', 'Sidebar')}
+          description={t(
+            'settings.general.sidebar.description',
+            'Choose which navigation items appear in the sidebar.'
+          )}
+        >
           {botModeEnabled ? (
             <CompactRow labelId={sidebarBotLabelId} label={t('bot.nav', 'Bot')}>
               <Switch
@@ -513,6 +612,7 @@ function DesktopGeneralSettings() {
         )}
 
         <button
+          ref={advancedToggleRef}
           type="button"
           aria-expanded={advancedOpen}
           onClick={() => setAdvancedOpen((open) => !open)}
@@ -525,7 +625,7 @@ function DesktopGeneralSettings() {
           {t('settings.general.sections.advanced', 'Advanced')}
         </button>
         {advancedOpen ? (
-          <>
+          <div ref={advancedContentRef} {...stylex.props(styles.advancedContent)}>
             <DesktopAppearanceSettings part="display" />
             <CompactSection title={t('settings.general.sections.other', 'Other')}>
               <CompactRow
@@ -603,7 +703,7 @@ function DesktopGeneralSettings() {
               </CompactRow>
             </CompactSection>
             <GitCommitIdentitySection />
-          </>
+          </div>
         ) : null}
       </div>
       <ClearCacheConfirmDialog
