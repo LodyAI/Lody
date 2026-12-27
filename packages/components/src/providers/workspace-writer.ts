@@ -109,7 +109,7 @@ export interface WorkspaceWriter {
     sessionId: SessionId,
     itemId: string
   ): Promise<void>;
-  removeSessionMessage(sessionId: string, itemId: string): Promise<void>;
+  removeSessionMessage(sessionId: string, itemId: string, reason?: 'after-send'): Promise<void>;
   updateSessionMessage(
     sessionId: string,
     itemId: string,

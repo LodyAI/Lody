@@ -11,7 +11,7 @@ import type { SessionDocDraft } from '../src/atoms/runtime';
 import { createNativeRemoteSessionStore } from '../src/providers/native-remote-session-store';
 import { QueueSignalError } from '../src/lib/session-accepted-inputs';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
-import { cancelSessionTurn } from '../src/lib/session-send-delivery';
+import { cancelSessionTurn, replaceQueueItem } from '../src/lib/session-send-delivery';
 import { createSessionMirror } from '@lody/shared/session-mirror';
 import { RemoteWriteIndeterminateError } from '@lody/shared/session-data';
 import { describe, expect, it, onTestFinished } from 'vitest';
@@ -208,6 +208,86 @@ describe('createDirectWorkspaceWriter', () => {
     blocked.release();
     await removed;
     expect(await port.readPath(['mq'])).toMatchObject([{ userTurnId: 'keep' }]);
+  });
+
+  it.each([false, true])(
+    'refuses a withdrawal lost to promotion (compact=%s)',
+    async (compactBase) => {
+      const { store, port, writer, sessionId, repo, enqueue, holdNextPatch, compact } =
+        await openNativeQueue();
+      await enqueue('started');
+      await enqueue('keep');
+      const meta = () => repo.getDocMeta(getSessionRoomId(sessionId));
+      const before = await meta();
+      const blocked = holdNextPatch();
+      const cid = store.getState().mq![0]!.$cid;
+      const removal = writer.removeSessionMessage(sessionId, cid);
+      await blocked.entered;
+      const { roomTxId } = await port.readPathAt(['mq']);
+      await port.applyPatch([{ op: 'arr_splice', path: ['mq'], at: 0, del: 1, items: [] }], {
+        mode: 'cas',
+        expected_room_tx_id: roomTxId,
+      });
+      if (compactBase) await compact();
+      blocked.release();
+      await expect(removal).rejects.toThrow('remote_write_rejected');
+      await expect(writer.removeSessionMessage(sessionId, cid)).rejects.toThrow(
+        'no longer available'
+      );
+      await writer.removeSessionMessage(sessionId, cid, 'after-send');
+      expect(await port.readPath(['mq'])).toMatchObject([{ userTurnId: 'keep' }]);
+      expect(await meta()).toEqual(before);
+    }
+  );
+
+  it('retries an editing lock without restoring an older prompt after compaction', async () => {
+    const { store, port, writer, sessionId, repo, enqueue, holdNextPatch, compact } =
+      await openNativeQueue();
+    await enqueue('original');
+    await writer.updateSessionMessage(sessionId, store.getState().mq![0]!.$cid, {
+      acpSessionConfig: { prompt: 'original' },
+    });
+    const row = store.getState().mq![0]!;
+    const sendResources = createSessionSendResources({
+      acquire: async () => store,
+      releaseRef: () => {},
+    });
+    onTestFinished(() => sendResources.dispose());
+    const blocked = holdNextPatch();
+    const lock = replaceQueueItem(
+      {
+        repo,
+        writer,
+        sendResources,
+        requestSessionDispatchTurn: async () => null,
+        requestSessionSteer: async () => null,
+      },
+      sessionId,
+      row.$cid,
+      row,
+      { ...row, isEditing: true, editingStartedAt: 12 }
+    );
+    await blocked.entered;
+    const { roomTxId } = await port.readPathAt(['mq']);
+    await port.applyPatch(
+      [
+        { op: 'set', path: ['mq', 0, 'task'], value: 'new prompt' },
+        { op: 'set', path: ['mq', 0, 'acpSessionConfig', 'prompt'], value: 'new prompt' },
+      ],
+      {
+        mode: 'cas',
+        expected_room_tx_id: roomTxId,
+      }
+    );
+    await compact();
+    blocked.release();
+    await lock;
+    expect(await port.readPath(['mq'])).toMatchObject([
+      { task: 'new prompt', acpSessionConfig: { prompt: 'new prompt' }, isEditing: true },
+    ]);
+    const before = await repo.getDocMeta(getSessionRoomId(sessionId));
+    await writer.updateSessionMessage(sessionId, row.$cid, { isEditing: true });
+    expect(await repo.getDocMeta(getSessionRoomId(sessionId))).toEqual(before);
   });
 
   it('does not append twice when the native commit reply is lost', async () => {

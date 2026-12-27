@@ -96,7 +96,7 @@ export type UseSessionDocResult = {
     patch: QueuedMessageEditPatch,
     options?: { attachments?: SessionAttachmentDraft[]; onAccepted?: () => void }
   ) => Promise<void>;
-  removeMessageQueueItem: (cid: string) => Promise<void>;
+  removeMessageQueueItem: (cid: string, reason?: 'after-send') => Promise<void>;
   updateMessageQueueItem: (
     cid: string,
     updater: (item: MessageQueueItem) => MessageQueueItem
@@ -476,11 +476,11 @@ export function useSessionDoc(
   );
 
   const removeMessageQueueItem = useCallback(
-    async (cid: string) => {
+    async (cid: string, reason?: 'after-send') => {
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
-      await runtime.writer.removeSessionMessage(sessionId, cid);
+      await runtime.writer.removeSessionMessage(sessionId, cid, reason);
     },
     [runtime, sessionId]
   );
@@ -491,8 +491,7 @@ export function useSessionDoc(
       // skip the CRDT write AND the messageQueueUpdatedAt bump so the dispatch
       // watcher isn't woken for a write that didn't change anything. The updater
       // is a function that can't cross the intent wire, so we apply it against the
-      // current snapshot renderer-side and send the resulting full item as a
-      // replacement patch.
+      // current snapshot renderer-side and send only the fields it changed.
       const mq = await withStore((store) => (store.getState().mq ?? []) as MessageQueueItem[]);
       const idx = mq.findIndex((item) => item.$cid === cid);
       if (idx < 0) {

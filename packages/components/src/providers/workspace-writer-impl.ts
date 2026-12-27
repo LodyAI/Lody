@@ -18,7 +18,6 @@ import {
 import type { SessionId } from '@lody/shared/ids';
 import type { SessionTurn } from '@lody/shared/session-data';
 import type { LoroRepo } from 'loro-repo';
-import type { LoroDoc } from 'loro-crdt';
 import type {
   PreviewVisualCommentDocStore,
   SessionDocDraft,
@@ -135,8 +134,11 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
   // so the CLI dispatch watcher re-evaluates.
   const bumpMessageQueueWatermark = async (
     sessionId: string,
-    frontiers: ReturnType<LoroDoc['frontiers']>
+    frontiers: unknown
   ): Promise<void> => {
+    // An idempotent edit or reorder did not advance the document. Preserve
+    // the previous receipt instead of publishing a version without frontiers.
+    if (!Array.isArray(frontiers)) return;
     const updatedAt = getServerNow();
     await deps.repo.upsertDocMeta(getSessionRoomId(sessionId as SessionId), {
       messageQueueUpdatedAt: updatedAt,
@@ -146,10 +148,7 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
 
   // The row is already committed, so a transient metadata failure must not strand it:
   // an idle Session is not watched, and this signal is what brings its machine back.
-  const signalQueuedRow = async (
-    sessionId: string,
-    frontiers: ReturnType<LoroDoc['frontiers']>
-  ): Promise<void> => {
+  const signalQueuedRow = async (sessionId: string, frontiers: unknown): Promise<void> => {
     for (const delayMs of QUEUE_SIGNAL_RETRY_DELAYS_MS) {
       try {
         await bumpMessageQueueWatermark(sessionId, frontiers);
@@ -344,11 +343,11 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
           ];
         });
         written = true;
-        return commit.then(({ frontiers }) => frontiers as ReturnType<LoroDoc['frontiers']>);
+        return commit;
       });
-      let frontiers: ReturnType<LoroDoc['frontiers']>;
+      let frontiers: unknown;
       try {
-        frontiers = await row;
+        ({ frontiers } = await row);
       } catch (cause) {
         if (written && !(cause instanceof RemoteWriteRejectedError))
           throw new QueueSignalError(QUEUE_SIGNAL_FAILURE, { cause });
@@ -357,27 +356,34 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
       await signalQueuedRow(sessionId, frontiers);
     },
 
-    async removeSessionMessage(sessionId, itemId) {
-      const frontiers = await withSessionStore(sessionId, (store) => {
+    async removeSessionMessage(sessionId, itemId, reason) {
+      const { frontiers } = await withSessionStore(sessionId, (store) => {
         const remove = (draft: SessionDocDraft) => {
           const mq = (draft.mq ?? []) as MessageQueueItem[];
-          draft.mq = mq.filter(
+          const remaining = mq.filter(
             (item) =>
               item.$cid !== itemId &&
               !(store.commitState && item.userTurnId && pendingQueueId(item.userTurnId) === itemId)
           );
+          if (remaining.length === mq.length) {
+            // After an explicit send the history write already owns the turn.
+            // A withdrawal, however, must prove it beat promotion.
+            if (store.commitState && reason !== 'after-send')
+              throw new Error('Queued message is no longer available.');
+            return;
+          }
+          draft.mq = remaining;
         };
         // Natural completion can promote the head without a Stop RPC. Keep it
         // visible until the engine has actually applied the removal.
-        const commit = commitSessionState(store, remove, { optimistic: false });
-        return commit.then(({ frontiers }) => frontiers as ReturnType<LoroDoc['frontiers']>);
+        return commitSessionState(store, remove, { optimistic: false });
       });
       await bumpMessageQueueWatermark(sessionId, frontiers);
     },
 
     async updateSessionMessage(sessionId, itemId, patch) {
-      const frontiers = await withSessionStore(sessionId, (store) => {
-        const commit = commitSessionState(store, (draft: SessionDocDraft) => {
+      const { frontiers } = await withSessionStore(sessionId, (store) => {
+        return commitSessionState(store, (draft: SessionDocDraft) => {
           const mq = (draft.mq ?? []) as MessageQueueItem[];
           draft.mq = mq.map((item) =>
             item.$cid === itemId
@@ -385,14 +391,13 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
               : item
           );
         });
-        return commit.then(({ frontiers }) => frontiers as ReturnType<LoroDoc['frontiers']>);
       });
       await bumpMessageQueueWatermark(sessionId, frontiers);
     },
 
     async reorderSessionMessages(sessionId, orderedItemIds) {
-      const frontiers = await withSessionStore(sessionId, (store) => {
-        const commit = commitSessionState(store, (draft: SessionDocDraft) => {
+      const { frontiers } = await withSessionStore(sessionId, (store) => {
+        return commitSessionState(store, (draft: SessionDocDraft) => {
           const mq = (draft.mq ?? []) as MessageQueueItem[];
           const byCid = new Map(mq.map((item) => [item.$cid, item] as const));
           const ordered: MessageQueueItem[] = [];
@@ -410,7 +415,6 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
           }
           draft.mq = ordered;
         });
-        return commit.then(({ frontiers }) => frontiers as ReturnType<LoroDoc['frontiers']>);
       });
       await bumpMessageQueueWatermark(sessionId, frontiers);
     },

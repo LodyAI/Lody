@@ -212,7 +212,7 @@ export interface RemoteControlState<S> {
   readonly ready: Promise<void>;
   getState(): S;
   subscribe(listener: (state: S) => void): () => void;
-  /** Resolves with the committed frontiers. Set optimistic to false to show only engine-confirmed changes. */
+  /** Non-optimistic writes require the current head. An unchanged root has no new frontiers. */
   update(
     updater: (draft: S) => void,
     options?: { optimistic?: boolean }
@@ -254,13 +254,23 @@ export function createRemoteControlState<S extends Record<string, unknown>>(
     confirmed = next as S;
     project();
   };
-  const applyRoot = async (root: string, ops: RemotePatchOp[], write: (draft: S) => void) => {
+  const applyRoot = async (
+    root: string,
+    ops: RemotePatchOp[],
+    write: (draft: S) => void,
+    optimistic: boolean
+  ) => {
     for (let attempt = 1; ops.length; attempt++) {
       try {
-        return await port.applyPatch(ops, {
-          mode: 'rebase',
-          base_room_tx_id: readAt.get(root) ?? 0,
-        });
+        const base = readAt.get(root) ?? 0;
+        // Rebasing a deletion onto an already promoted row can succeed without
+        // removing anything. Confirmed writes must win at the head they read.
+        return await port.applyPatch(
+          ops,
+          optimistic
+            ? { mode: 'rebase', base_room_tx_id: base }
+            : { mode: 'cas', expected_room_tx_id: base }
+        );
       } catch (error) {
         if (!(error instanceof RemoteWriteConflictError) || attempt >= MAX_ATTEMPTS) throw error;
         // A receipt can advance the room past the queue's last read and compaction
@@ -305,7 +315,7 @@ export function createRemoteControlState<S extends Record<string, unknown>>(
             const ops = diffJson(before[root], after[root], [root]);
             if (!ops.length) continue;
             try {
-              const result = await applyRoot(root, ops, write);
+              const result = await applyRoot(root, ops, write, optimistic);
               if (result) frontiers = result.frontiers;
             } catch (error) {
               if (error instanceof RemoteWriteIndeterminateError) throw error;

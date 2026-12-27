@@ -7704,7 +7704,7 @@ export const SessionChatInterface = memo(
             },
             { delivery }
           );
-          await removeMessageQueueItem(item.$cid);
+          await removeMessageQueueItem(item.$cid, 'after-send');
           trackMessageSend(entry.id);
           void touchSessionActivity(session.id).catch((error: unknown) => {
             console.warn('Failed to update session activity for queued send', error);

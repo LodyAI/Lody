@@ -410,11 +410,14 @@ export async function replaceQueueItem(
   next: MessageQueueItem
 ): Promise<void> {
   const sealed = await sealEditedQueueItem(runtime, sessionId, current, next);
-  await runtime.writer.updateSessionMessage(
-    sessionId,
-    cid,
-    sealed as unknown as Record<string, unknown>
+  // Replaying the whole snapshot to acquire or renew an editing lock would
+  // restore stale content if another device saved an edit in the meantime.
+  const patch = Object.fromEntries(
+    Object.entries(sealed).filter(
+      ([key, value]) => key !== '$cid' && !Object.is(current[key as keyof MessageQueueItem], value)
+    )
   );
+  await runtime.writer.updateSessionMessage(sessionId, cid, patch);
 }
 
 /**
