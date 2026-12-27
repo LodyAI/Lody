@@ -196,8 +196,12 @@ For `e2ee_pairing_storage_incompatible` or `e2ee_pairing_storage_unconfirmed`, k
 the existing profile and run `lody start --paired-workspace <account/workspace>`
 with the original TS CLI. No new approval is needed for an active TS device. Changing
 the server bucket does not move history. After a compatible upgrade Rust keeps the TS
-activation, device, signed routing record and matching binding intact. It writes
-`rust-remote-bootstrap.json` and restores only its own indexed device. Returning to TS
+activation, device, signed routing record and matching binding intact. Alongside TS
+custody, local pairing writes `rust-activation.json` and remote pairing writes
+`rust-remote-bootstrap.json`. Rust records the pairing source in its device index
+so a TS routing record cannot redirect a local restart. Remote restart requires
+the Rust device's signed record. Older indexes select remote verification when a
+routing record exists and otherwise require a matching local `activation.json`. Returning to TS
 after replacement requires new approval. See the [pairing decision](../../.agents/notes/implemented/feature/2026-10-27-e2ee-remote-machine-pairing.md#rust-cli-upgrades).
 
 After a rotation, the paired daemon can receive its encrypted key directly from the

@@ -1409,6 +1409,10 @@ const LEDGER_READ_WS: &str = "ws_e2ee_reads";
 
 impl LedgerReadFixture {
     async fn new() -> Self {
+        Self::with_profile(|_, _| {}).await
+    }
+
+    async fn with_profile(seed: impl FnOnce(&std::path::Path, &OwnerGroupFixture)) -> Self {
         let account_id = "acc-e2ee-reads";
         let machine_id = "machine-e2ee-reads";
         let tmp = tempfile::tempdir().unwrap();
@@ -1423,6 +1427,8 @@ impl LedgerReadFixture {
         }));
         owner.sync_into_cloud(&mut cloud.lock());
         let (origin, _srv) = spawn_mock_cloud(Arc::clone(&cloud)).await;
+        let dir = identity_directory(tmp.path(), account_id, LEDGER_READ_WS).unwrap();
+        seed(&dir, &owner);
         let controller = Self::start_controller(&tmp, &clock, &origin);
         let psid = [0x44u8; 16];
         let prepared = controller
@@ -1511,6 +1517,133 @@ impl LedgerReadFixture {
     fn outage(&self) {
         self.fail_history(StatusCode::SERVICE_UNAVAILABLE, json!("upstream down"));
     }
+}
+
+fn ts_originals(
+    id_dir: &std::path::Path,
+    account_id: &str,
+    ws_id: &str,
+    machine_id: &str,
+    owner: &OwnerGroupFixture,
+) -> [(std::path::PathBuf, Vec<u8>); 4] {
+    let genesis = hex::encode(owner.genesis_hash);
+    let ts_boot = MachineBootstrapV2::sign(
+        UnsignedMachineBootstrapV2 {
+            account_id: account_id.into(),
+            workspace_id: ws_id.into(),
+            genesis_hash: owner.genesis_hash,
+            device_id: owner.owner_device_id,
+            machine_id: machine_id.into(),
+            deployment_url: "https://convex.lody.invalid".into(),
+            ingress_url: Some("https://app.lody.invalid".into()),
+        },
+        &SignatureSeed::from_bytes(owner.owner_secrets.signature_seed),
+        &ProtocolProfile::LODY_V1,
+    )
+    .unwrap();
+    let binding = json!({"workspaceId":ws_id, "genesisHash":genesis});
+    let activation = json!({
+        "genesisHash":genesis,
+        "signingPublicKey":hex::encode(owner.owner_secrets.derive_identity(&ProtocolProfile::LODY_V1).unwrap().control_public_key),
+    });
+    [
+        (
+            id_dir.join("remote-bootstrap.json"),
+            serde_json::to_vec(&ts_boot).unwrap(),
+        ),
+        (
+            id_dir.join("binding.json"),
+            serde_json::to_vec(&binding).unwrap(),
+        ),
+        (
+            id_dir.join("activation.json"),
+            serde_json::to_vec(&activation).unwrap(),
+        ),
+        (
+            id_dir.join(format!("custody/{genesis}.machine.device")),
+            b"opaque TS original".to_vec(),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn local_pairing_after_ts_restores_the_rust_device_and_preserves_ts_files() {
+    let machine = "machine-e2ee-reads";
+    let account = "acc-e2ee-reads";
+    let mut originals = Vec::new();
+    let fx = LedgerReadFixture::with_profile(|dir, owner| {
+        std::fs::create_dir_all(dir.join("custody")).unwrap();
+        originals = ts_originals(dir, account, LEDGER_READ_WS, machine, owner).into();
+        for (path, bytes) in &originals {
+            std::fs::write(path, bytes).unwrap();
+        }
+    })
+    .await;
+    fx.controller
+        .verify_machine_registration(LEDGER_READ_WS, machine)
+        .await
+        .unwrap();
+    drop(fx.controller);
+    let restart = || LedgerReadFixture::start_controller(&fx.tmp, &fx.clock, &fx.origin);
+    let restored = restart();
+    assert_eq!(
+        restored.restore_persisted_workspaces().await.unwrap(),
+        [LEDGER_READ_WS]
+    );
+    assert_eq!(
+        restored.workspace_device_id(LEDGER_READ_WS),
+        Some(fx.prepared.device_id)
+    );
+    restored
+        .verify_machine_registration(LEDGER_READ_WS, machine)
+        .await
+        .unwrap();
+    for (path, bytes) in originals {
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "overwrote {path:?}");
+    }
+    let dir = identity_directory(fx.tmp.path(), account, LEDGER_READ_WS).unwrap();
+    let receipt = dir.join("rust-activation.json");
+    let mut activation: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+    activation["deviceId"] = json!(hex::encode(fx.owner.owner_device_id));
+    std::fs::write(&receipt, activation.to_string()).unwrap();
+    assert!(
+        restored
+            .verify_machine_registration(LEDGER_READ_WS, machine)
+            .await
+            .is_err()
+    );
+    assert!(
+        restart()
+            .restore_persisted_workspaces()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn pre_upgrade_local_activation_with_ts_custody_needs_no_remote_bootstrap() {
+    let fx = LedgerReadFixture::new().await;
+    drop(fx.controller);
+    let dir = identity_directory(fx.tmp.path(), "acc-e2ee-reads", LEDGER_READ_WS).unwrap();
+    let index = fx.tmp.path().join("e2ee/controller-index.json");
+    let mut old: Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    old["workspaces"][LEDGER_READ_WS]
+        .as_object_mut()
+        .unwrap()
+        .remove("pairingProof");
+    std::fs::write(index, old.to_string()).unwrap();
+    let genesis = hex::encode(fx.owner.genesis_hash);
+    std::fs::write(dir.join(format!("custody/{genesis}.machine.device")), b"TS").unwrap();
+    let restarted = LedgerReadFixture::start_controller(&fx.tmp, &fx.clock, &fx.origin);
+    assert_eq!(
+        restarted.restore_persisted_workspaces().await.unwrap(),
+        [LEDGER_READ_WS]
+    );
+    restarted
+        .verify_machine_registration(LEDGER_READ_WS, "machine-e2ee-reads")
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1796,17 +1929,17 @@ fn find_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
 
 #[tokio::test]
 async fn e2ee_controller_pair_remote_offer_end_to_end() {
-    check_remote_offer(false, false).await;
+    Box::pin(check_remote_offer(false, false)).await;
 }
 
 #[tokio::test]
 async fn pair_remote_offer_after_ts_preserves_rollback_and_restores_only_rust() {
-    check_remote_offer(true, false).await;
+    Box::pin(check_remote_offer(true, false)).await;
 }
 
 #[tokio::test]
 async fn pair_remote_offer_after_ts_resumes_before_key_delivery() {
-    check_remote_offer(true, true).await;
+    Box::pin(check_remote_offer(true, true)).await;
 }
 
 async fn check_remote_offer(upgrade: bool, hold_mail: bool) {
@@ -1891,44 +2024,7 @@ async fn check_remote_offer(upgrade: bool, hold_mail: bool) {
     cfg.remote_pair_poll_interval_ms = 0; // deterministic zero-sleep polling in tests!
     cfg.remote_pair_max_polls = 5;
     let id_dir = identity_directory(tmp.path(), account_id, ws_id).unwrap();
-    let genesis = hex::encode(owner.genesis_hash);
-    let ts_boot = MachineBootstrapV2::sign(
-        UnsignedMachineBootstrapV2 {
-            account_id: account_id.into(),
-            workspace_id: ws_id.into(),
-            genesis_hash: owner.genesis_hash,
-            device_id: owner.owner_device_id,
-            machine_id: machine_id.into(),
-            deployment_url: command.offer.deployment_url.clone(),
-            ingress_url: Some(command.offer.ingress_url.clone()),
-        },
-        &owner_seed,
-        &ProtocolProfile::LODY_V1,
-    )
-    .unwrap();
-    let binding = json!({"workspaceId":ws_id, "genesisHash":genesis});
-    let activation = json!({
-        "genesisHash":genesis,
-        "signingPublicKey":hex::encode(owner.owner_secrets.derive_identity(&ProtocolProfile::LODY_V1).unwrap().control_public_key),
-    });
-    let originals = [
-        (
-            id_dir.join("remote-bootstrap.json"),
-            serde_json::to_vec(&ts_boot).unwrap(),
-        ),
-        (
-            id_dir.join("binding.json"),
-            serde_json::to_vec(&binding).unwrap(),
-        ),
-        (
-            id_dir.join("activation.json"),
-            serde_json::to_vec(&activation).unwrap(),
-        ),
-        (
-            id_dir.join(format!("custody/{genesis}.machine.device")),
-            b"opaque TS original".to_vec(),
-        ),
-    ];
+    let originals = ts_originals(&id_dir, account_id, ws_id, machine_id, &owner);
     let restart = || E2eeMachineLifecycleController::new(cfg.clone()).unwrap();
     let restore = async |controller: &E2eeMachineLifecycleController| {
         controller
@@ -2141,6 +2237,15 @@ async fn check_remote_offer(upgrade: bool, hold_mail: bool) {
         assert!(restore(&restart()).await.is_empty());
         std::fs::write(&originals[0].0, signed).unwrap();
         assert_eq!(restore(&restart()).await, [ws_id]);
+    } else {
+        // A remote device cannot switch to local registration by losing its bootstrap.
+        std::fs::remove_file(&boot_path).unwrap();
+        let receipt = json!({
+            "machineId": machine_id, "accountId": account_id, "workspaceId": ws_id,
+            "deviceId": hex::encode(dev_id_bytes), "genesisHash": hex::encode(owner.genesis_hash)
+        });
+        std::fs::write(id_dir.join("activation.json"), receipt.to_string()).unwrap();
+        assert!(restore(&restart()).await.is_empty());
     }
 }
 

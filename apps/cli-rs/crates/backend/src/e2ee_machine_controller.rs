@@ -97,6 +97,7 @@ const PREPARED_KEK_ID_PREFIX: &str = "e2ee-prepared-secret-v1";
 const CONTROLLER_INDEX_FILE: &str = "controller-index.json";
 const PREPARED_DIR_NAME: &str = "prepared";
 const ACTIVATION_FILE: &str = "activation.json";
+const RUST_ACTIVATION_FILE: &str = "rust-activation.json";
 const CUSTODY_SUBDIR_NAME: &str = "custody";
 const E2EE_DIR_NAME: &str = "e2ee";
 
@@ -467,9 +468,26 @@ impl E2eeClock for ClockPortE2eeClock {
 // 4. Persisted Index & Prepared Secrets (Sealed Under KEK, Zero Plaintext)
 // ---------------------------------------------------------------------------
 
+/// Selects the receipt to verify for this Rust device, independent of older TS files.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum PairingProof {
+    Local { alongside_ts: bool },
+    Remote,
+}
+
+fn activation_file(alongside_ts: bool) -> &'static str {
+    if alongside_ts {
+        RUST_ACTIVATION_FILE
+    } else {
+        ACTIVATION_FILE
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedWorkspaceIndexEntry {
+    pairing_proof: Option<PairingProof>,
     account_id: String,
     workspace_id: String,
     genesis_hex: String,
@@ -518,6 +536,7 @@ pub(super) struct IncompatibleWorkspaceRecord {
 }
 
 struct ManagedWorkspace {
+    pairing_proof: PairingProof,
     private_rooms: BTreeMap<String, Arc<private::Rooms>>,
     workspace_id: String,
     account_id: String,
@@ -1051,6 +1070,43 @@ impl E2eeMachineLifecycleController {
         Ok(LocalE2eePrepareReplyV2::Prepare(prepare_response))
     }
 
+    fn retain_pairing_binding(
+        &self,
+        account_id: &str,
+        workspace_id: &str,
+        genesis_hash: &[u8; 32],
+        genesis_record_hex: String,
+    ) -> PortResult<()> {
+        // V2 TS bindings pin the hash without embedding the genesis record.
+        // Recheck after admission and leave a matching original byte-for-byte intact.
+        match read_retained_binding(&self.cfg.data_dir, account_id, workspace_id)? {
+            Some(binding)
+                if binding.genesis_hash != to_lower_hex(genesis_hash)
+                    || binding
+                        .genesis_record_hex
+                        .as_ref()
+                        .is_some_and(|record| record != &genesis_record_hex) =>
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "e2ee_binding_conflict",
+                ));
+            }
+            Some(_) => {}
+            None => write_retained_binding(
+                &self.cfg.data_dir,
+                account_id,
+                &RetainedBinding {
+                    workspace_id: workspace_id.to_string(),
+                    genesis_hash: to_lower_hex(genesis_hash),
+                    genesis_record_hex: Some(genesis_record_hex),
+                },
+            )?,
+        }
+
+        Ok(())
+    }
+
     async fn handle_activate(&self, req: LocalE2eeActivateRequestV2) -> PortResult<()> {
         req.validate()?;
         if req.machine_id != self.cfg.machine_id {
@@ -1165,19 +1221,19 @@ impl E2eeMachineLifecycleController {
             .map(|m| m.user_id)
             .unwrap_or_else(|| hash_account_id(&req.account_id));
 
-        // Write anti-downgrade binding.json before unlocking local custody.
-        write_retained_binding(
-            &self.cfg.data_dir,
+        self.retain_pairing_binding(
             &req.account_id,
-            &RetainedBinding {
-                workspace_id: req.workspace_id.clone(),
-                genesis_hash: to_lower_hex(&req.genesis_hash),
-                genesis_record_hex: Some(genesis_record_hex),
-            },
+            &req.workspace_id,
+            &req.genesis_hash,
+            genesis_record_hex,
         )?;
+        let id_dir = identity_directory(&self.cfg.data_dir, &req.account_id, &req.workspace_id)?;
+        let alongside_ts = recovery::has_ts_device(&id_dir).map_err(map_io_err)?;
+        let pairing_proof = PairingProof::Local { alongside_ts };
 
         // Seal custody container & persist into FileE2eeStore, then unlock + sync mailbox + keyring.
         Box::pin(self.install_custody_and_unlock(
+            pairing_proof,
             &req.account_id,
             &req.workspace_id,
             req.genesis_hash,
@@ -1201,8 +1257,7 @@ impl E2eeMachineLifecycleController {
                 rec.latest_pending_session = None;
             }
         }
-        // Persist activation marker alongside binding.json.
-        let id_dir = identity_directory(&self.cfg.data_dir, &req.account_id, &req.workspace_id)?;
+
         let activation_json = serde_json::to_vec(&json!({
             "machineId": self.cfg.machine_id,
             "accountId": req.account_id,
@@ -1212,7 +1267,10 @@ impl E2eeMachineLifecycleController {
             "pairingSessionId": hex::encode(req.pairing_session_id),
         }))
         .map_err(|e| PortError::new(PortErrorKind::Internal, format!("encode activation: {e}")))?;
-        atomic_write_private_file(&id_dir.join(ACTIVATION_FILE), &activation_json)?;
+        atomic_write_private_file(
+            &id_dir.join(activation_file(alongside_ts)),
+            &activation_json,
+        )?;
         self.persist_workspace_index_entry(
             &req.account_id,
             &req.workspace_id,
@@ -1220,7 +1278,7 @@ impl E2eeMachineLifecycleController {
             prepared_req.membership_id,
             owner_user_id,
             prepared_resp.device_id,
-            true,
+            pairing_proof,
         )?;
         self.bump_state_watch();
         Ok(())
@@ -1229,6 +1287,7 @@ impl E2eeMachineLifecycleController {
     #[allow(clippy::too_many_arguments)]
     async fn install_custody_and_unlock(
         &self,
+        pairing_proof: PairingProof,
         account_id: &str,
         workspace_id: &str,
         genesis_hash: [u8; 32],
@@ -1375,6 +1434,7 @@ impl E2eeMachineLifecycleController {
             .unwrap_or_default();
 
         let managed = ManagedWorkspace {
+            pairing_proof,
             private_rooms: BTreeMap::new(),
             workspace_id: workspace_id.to_string(),
             account_id: account_id.to_string(),
@@ -1680,34 +1740,15 @@ impl E2eeMachineLifecycleController {
             .map(|m| m.user_id)
             .unwrap_or_else(|| hash_account_id(&offer.account_id));
 
-        // V2 TS bindings pin the hash without embedding the genesis record.
-        // Recheck after admission and leave a matching original byte-for-byte intact.
-        match read_retained_binding(&self.cfg.data_dir, &offer.account_id, &offer.workspace_id)? {
-            Some(binding)
-                if binding.genesis_hash != to_lower_hex(&offer.genesis_hash)
-                    || binding
-                        .genesis_record_hex
-                        .as_ref()
-                        .is_some_and(|record| record != &genesis_record_hex) =>
-            {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "e2ee_binding_conflict",
-                ));
-            }
-            Some(_) => {}
-            None => write_retained_binding(
-                &self.cfg.data_dir,
-                &offer.account_id,
-                &RetainedBinding {
-                    workspace_id: offer.workspace_id.clone(),
-                    genesis_hash: to_lower_hex(&offer.genesis_hash),
-                    genesis_record_hex: Some(genesis_record_hex),
-                },
-            )?,
-        }
+        self.retain_pairing_binding(
+            &offer.account_id,
+            &offer.workspace_id,
+            &offer.genesis_hash,
+            genesis_record_hex,
+        )?;
 
         let mount_state = Box::pin(self.install_custody_and_unlock(
+            PairingProof::Remote,
             &offer.account_id,
             &offer.workspace_id,
             offer.genesis_hash,
@@ -1756,7 +1797,7 @@ impl E2eeMachineLifecycleController {
             offer.membership_id,
             owner_user_id,
             material.device_id,
-            true,
+            PairingProof::Remote,
         )?;
         self.remove_prepared_sealed(
             &offer.account_id,
@@ -2272,6 +2313,7 @@ impl E2eeMachineLifecycleController {
         for file_name in [
             RUNTIME_STATE_FILE,
             ACTIVATION_FILE,
+            RUST_ACTIVATION_FILE,
             REMOTE_BOOTSTRAP_FILE,
             RUST_REMOTE_BOOTSTRAP_FILE,
         ] {
@@ -2415,6 +2457,7 @@ impl E2eeMachineLifecycleController {
                 "binding.json",
                 RUNTIME_STATE_FILE,
                 ACTIVATION_FILE,
+                RUST_ACTIVATION_FILE,
                 REMOTE_BOOTSTRAP_FILE,
                 RUST_REMOTE_BOOTSTRAP_FILE,
                 PENDING_WIPE_FILE,

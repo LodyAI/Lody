@@ -8,9 +8,9 @@ use super::store::{
 use super::{
     ACTIVATION_FILE, CONTROLLER_INDEX_FILE, CUSTODY_SUBDIR_NAME, ControllerIndexDisk,
     E2EE_DIR_NAME, E2eeMachineLifecycleController, IncompatibleWorkspaceRecord, ManagedWorkspace,
-    MembershipId, PREPARED_DIR_NAME, PersistedWorkspaceIndexEntry, VerifiedWorkspaceLedgerSnapshot,
-    derive_mount_state_from_snapshot, open_device_credential, open_device_secrets,
-    open_installed_epoch, wipe_reason_to_str,
+    MembershipId, PREPARED_DIR_NAME, PairingProof, PersistedWorkspaceIndexEntry,
+    VerifiedWorkspaceLedgerSnapshot, derive_mount_state_from_snapshot, open_device_credential,
+    open_device_secrets, open_installed_epoch, wipe_reason_to_str,
 };
 use crate::cloud_link::SecretString;
 use crate::e2ee_machine_backend::{E2eeDeviceAccessArgs, MachineSharingReadResult};
@@ -23,8 +23,7 @@ use lody_core::e2ee::encrypted_attachment::{
 use lody_core::e2ee::machine_custody::{MachineKekCustody, WrappedKekBlob as CoreWrappedKekBlob};
 use lody_core::e2ee::private_session::{BRANCH_ENVELOPE_BYTES, MachineBranch, PairScope};
 use lody_core::e2ee::retained_binding::{
-    RUST_REMOTE_BOOTSTRAP_FILE, RetainedModeVerdict, classify_retained_e2ee_mode,
-    identity_directory, remote_bootstrap_path,
+    RetainedModeVerdict, classify_retained_e2ee_mode, identity_directory, remote_bootstrap_path,
 };
 use lody_core::{
     MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4, RpcSecretPublicKeyV2,
@@ -337,12 +336,17 @@ impl E2eeMachineLifecycleController {
             .await;
             return Ok(false);
         };
-        if container.wiped || container.device_id != expected_device_id {
+        if container.wiped
+            || container.device_id != expected_device_id
+            || entry.workspace_id != ws_id
+            || container.member_id != membership_id
+            || entry.user_id_hex != hex::encode(container.user_id)
+        {
             self.record_incompatible_workspace(
                 ws_id,
                 acc_prefix,
                 "local_data_incompatible",
-                "custody container device mismatch or wiped".to_string(),
+                "custody container identity mismatch or wiped".to_string(),
                 false,
             )
             .await;
@@ -372,14 +376,36 @@ impl E2eeMachineLifecycleController {
             }
         };
 
-        // Earlier Rust pairings wrote the shared filename even on TS upgrades.
-        // Accept either location only under the restored Rust device's signing key.
-        if has_ts_device(&id_dir).unwrap_or(true)
-            || id_dir
-                .join(RUST_REMOTE_BOOTSTRAP_FILE)
-                .try_exists()
-                .unwrap_or(true)
-        {
+        // Older indexes have no source. Any existing routing record must verify
+        // as remote. Only its absence permits the original Rust local receipt.
+        let pairing_proof = entry.pairing_proof.unwrap_or_else(|| {
+            match remote_bootstrap_path(&id_dir).symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => PairingProof::Local {
+                    alongside_ts: false,
+                },
+                _ => PairingProof::Remote,
+            }
+        });
+        if let PairingProof::Local { alongside_ts } = pairing_proof {
+            if let Err(err) = super::pairing::verify_local_activation(
+                &id_dir.join(super::activation_file(alongside_ts)),
+                &entry.account_id,
+                ws_id,
+                &self.cfg.machine_id,
+                &expected_device_id,
+                &genesis_hash,
+            ) {
+                self.record_incompatible_workspace(
+                    ws_id,
+                    acc_prefix,
+                    "local_data_incompatible",
+                    err.to_string(),
+                    false,
+                )
+                .await;
+                return Ok(false);
+            }
+        } else {
             let verified = unsealed
                 .ledger_view
                 .as_ref()
@@ -390,10 +416,7 @@ impl E2eeMachineLifecycleController {
                     super::MachineBootstrapV2::verify_from_json_value(value, pk).ok()
                 });
             if !verified.is_some_and(|boot| {
-                entry.workspace_id == ws_id
-                    && container.member_id == membership_id
-                    && entry.user_id_hex == hex::encode(container.user_id)
-                    && boot.data.device_id == expected_device_id
+                boot.data.device_id == expected_device_id
                     && boot.data.machine_id == self.cfg.machine_id
                     && boot.data.account_id == entry.account_id
                     && boot.data.workspace_id == ws_id
@@ -502,6 +525,7 @@ impl E2eeMachineLifecycleController {
         let p384_scalar = *p384_key.private_scalar();
 
         let managed = ManagedWorkspace {
+            pairing_proof,
             private_rooms: BTreeMap::new(),
             workspace_id: ws_id.to_string(),
             account_id: entry.account_id.clone(),
@@ -634,14 +658,15 @@ impl E2eeMachineLifecycleController {
         account_hash: &str,
         workspace_id: &str,
     ) -> Option<String> {
-        let act_path = self
+        let dir = self
             .cfg
             .data_dir
             .join(E2EE_DIR_NAME)
             .join(account_hash)
-            .join(workspace_id)
-            .join(ACTIVATION_FILE);
-        let bytes = fs::read(act_path).ok()?;
+            .join(workspace_id);
+        let bytes = fs::read(dir.join(super::RUST_ACTIVATION_FILE))
+            .or_else(|_| fs::read(dir.join(ACTIVATION_FILE)))
+            .ok()?;
         let val: Value = serde_json::from_slice(&bytes).ok()?;
         val.get("accountId")
             .and_then(Value::as_str)
@@ -1532,7 +1557,7 @@ impl E2eeMachineLifecycleController {
         membership_id: MembershipId,
         user_id: [u8; 32],
         device_id: DeviceId,
-        activated: bool,
+        pairing_proof: PairingProof,
     ) -> PortResult<()> {
         let mut idx = self.read_controller_index();
         idx.workspaces.insert(
@@ -1546,7 +1571,8 @@ impl E2eeMachineLifecycleController {
                 device_id_hex: hex::encode(device_id),
                 active_pairing_session_hex: None,
                 superseded_sessions_hex: Vec::new(),
-                activated,
+                pairing_proof: Some(pairing_proof),
+                activated: true,
             },
         );
         let dir = self.cfg.data_dir.join(E2EE_DIR_NAME);

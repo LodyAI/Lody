@@ -37,6 +37,29 @@ const LEDGER_PAGE_SIZE: u32 = 128;
 /// after the server accepted the claim does not regenerate device keys and conflict.
 const PAIRING_CLAIM_TIMEOUT_RETRIES: u32 = 3;
 
+pub(super) fn verify_local_activation(
+    path: &std::path::Path,
+    account: &str,
+    workspace_id: &str,
+    machine_id: &str,
+    device: &[u8; 32],
+    genesis: &[u8; 32],
+) -> PortResult<()> {
+    let activation: serde_json::Value = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(|| PortError::auth_revoked("missing machine activation"))?;
+    if activation["accountId"] != account
+        || activation["workspaceId"] != workspace_id
+        || activation["machineId"] != machine_id
+        || activation["deviceId"] != hex::encode(device)
+        || activation["genesisHash"] != hex::encode(genesis)
+    {
+        return Err(PortError::auth_revoked("machine activation mismatch"));
+    }
+    Ok(())
+}
+
 pub(super) fn prepare_contexts_match(
     a: &LocalE2eePrepareRequestV2,
     b: &LocalE2eePrepareRequestV2,
@@ -566,7 +589,7 @@ impl E2eeMachineLifecycleController {
         workspace_id: &str,
         machine_id: &str,
     ) -> PortResult<()> {
-        use super::{ACTIVATION_FILE, E2eeWorkspaceAccessProvider, SecretString};
+        use super::{E2eeWorkspaceAccessProvider, SecretString};
         if machine_id != self.cfg.machine_id || !self.allows_remote_pulls(workspace_id)? {
             return Err(PortError::auth_revoked(
                 "encrypted machine binding is not active",
@@ -578,46 +601,31 @@ impl E2eeMachineLifecycleController {
             .get(workspace_id)
             .cloned()
             .ok_or_else(|| PortError::auth_revoked("encrypted machine is not mounted"))?;
-        let (account, genesis, device, credential) = {
+        let (account, genesis, device, credential, proof) = {
             let w = slot.lock();
             (
                 w.account_id.clone(),
                 w.genesis_hash,
                 w.device_id,
                 SecretString::new(hex::encode(*w.device_credential)),
+                w.pairing_proof,
             )
         };
-        let dir = identity_directory(&self.cfg.data_dir, &account, workspace_id)?;
-        if lody_core::e2ee::retained_binding::remote_bootstrap_path(&dir)
-            .try_exists()
-            .map_err(|e| {
-                PortError::from_source(
-                    PortErrorKind::Unavailable,
-                    "cannot inspect machine bootstrap",
-                    e,
-                )
-            })?
-        {
+        if let super::PairingProof::Local { alongside_ts } = proof {
+            let dir = identity_directory(&self.cfg.data_dir, &account, workspace_id)?;
+            verify_local_activation(
+                &dir.join(super::activation_file(alongside_ts)),
+                &account,
+                workspace_id,
+                machine_id,
+                &device,
+                &genesis,
+            )?;
+        } else {
             self.machine_backend
                 .pairing_bootstrap(workspace_id, &credential, machine_id)
                 .await?
                 .verify_workspace_scope(Some(&account), workspace_id, Some(genesis))?;
-        } else {
-            // A locally paired host has an activation receipt instead of a remote
-            // service bootstrap. Require it to match the mounted device that
-            // obtained the workspace grant, even if a bootstrap file disappeared.
-            let activation: serde_json::Value = fs::read(dir.join(ACTIVATION_FILE))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .ok_or_else(|| PortError::auth_revoked("missing machine activation"))?;
-            if activation["accountId"] != account
-                || activation["workspaceId"] != workspace_id
-                || activation["machineId"] != machine_id
-                || activation["deviceId"] != hex::encode(device)
-                || activation["genesisHash"] != hex::encode(genesis)
-            {
-                return Err(PortError::auth_revoked("machine activation mismatch"));
-            }
         }
         if !self
             .workspaces
