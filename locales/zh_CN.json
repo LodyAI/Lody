@@ -3538,6 +3538,7 @@
   "sessions.pr.historyCurrent": "当前",
   "sessions.prLinks.checking": "正在向 GitHub 确认…",
   "sessions.prLinks.checkingShort": "确认中",
+  "sessions.prLinks.empty": "暂无关联的拉取请求。",
   "sessions.prLinks.primary": "主要",
   "sessions.prLinks.title": "关联的拉取请求",
   "sessions.prLinks.unlink": "取消关联",

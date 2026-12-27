@@ -3370,6 +3370,7 @@
   "sessions.pr.historyCurrent": "Текущий",
   "sessions.prLinks.checking": "Проверка в GitHub…",
   "sessions.prLinks.checkingShort": "Проверка",
+  "sessions.prLinks.empty": "Нет связанных pull-запросов.",
   "sessions.prLinks.primary": "Основной",
   "sessions.prLinks.title": "Связанные pull-запросы",
   "sessions.prLinks.unlink": "Отвязать",
