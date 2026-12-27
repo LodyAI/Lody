@@ -24,6 +24,7 @@ import { useAtomValue } from 'jotai';
 import { currentWorkspaceIdAtom } from '@/atoms';
 import { useComposerInlineAttachmentsPolicy } from '../../plugins/composer-contributions';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
+import { isMac } from '@/lib/commands/platform';
 import type { Mention as MentionRange } from '@/ui/mention/index';
 import type { MentionProjectSource } from '@/components/mentions/mention-project-file-source';
 import type { SkillMentionAgent } from '@/components/mentions/mention-skill-source';
@@ -67,10 +68,10 @@ const styles = stylex.create({
     '--mention-chip-surface': card.background,
     '--mention-chip-overlay': 'none',
     paddingInline: themeSpace[3],
-    paddingBlock: themeSpace[2.5],
+    paddingBlock: themeSpace[2],
     boxShadow: {
       default: card.shadow,
-      ':has(textarea:focus)': `0 0 0 2px ${colors.accent}, ${card.shadow}`,
+      ':focus-within': `0 0 0 2px ${colors.accent}, ${card.shadow}`,
     },
     transitionProperty: 'background-color, box-shadow',
     transitionDuration: duration.fast,
@@ -84,11 +85,33 @@ const styles = stylex.create({
   },
   inputSaving: { color: colors.secondaryLabel },
   actions: {
-    marginTop: themeSpace[2],
+    marginTop: themeSpace[1.5],
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'flex-end',
     gap: themeSpace[1],
+    containerType: 'inline-size',
+  },
+  shortcutHint: {
+    marginInlineEnd: 'auto',
+    display: {
+      default: 'inline-flex',
+      '@media (pointer: coarse)': 'none',
+      '@container (max-width: 359px)': 'none',
+    },
+    alignItems: 'center',
+    gap: themeSpace[1],
+    fontSize: textScale.captionSize,
+    lineHeight: textScale.captionLeading,
+    color: colors.tertiaryLabel,
+    userSelect: 'none',
+    whiteSpace: 'nowrap',
+  },
+  shortcutKey: {
+    fontFamily: 'inherit',
+    fontSize: 'inherit',
+    lineHeight: 'inherit',
+    color: colors.secondaryLabel,
   },
 });
 
@@ -257,8 +280,7 @@ function UserMessageEditorContent({
           }
           const meta = readPastedTextMentionMeta(range.meta);
           const isQuote =
-            meta?.kind === 'message_quote' ||
-            quoteDrafts.some((draft) => draft.id === range.value);
+            meta?.kind === 'message_quote' || quoteDrafts.some((draft) => draft.id === range.value);
           return getComposerMentionChip(
             isQuote ? { ...range, kind: 'message_quote' } : range,
             text
@@ -342,6 +364,11 @@ function UserMessageEditorContent({
         </Dialog.Content>
       </Dialog.Root>
       <div {...stylex.props(styles.actions)}>
+        <span aria-hidden="true" {...stylex.props(styles.shortcutHint)}>
+          <kbd {...stylex.props(styles.shortcutKey)}>Esc</kbd>
+          <span>/</span>
+          <kbd {...stylex.props(styles.shortcutKey)}>{isMac() ? '⌘↵' : 'Ctrl+↵'}</kbd>
+        </span>
         <Button
           type="button"
           variant="ghost"
