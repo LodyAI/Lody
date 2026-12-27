@@ -776,9 +776,6 @@ describe('CustomSnoozeDialog', () => {
           onConfirm,
         })
       );
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
-      );
     });
 
     const input = document.body.querySelector<HTMLInputElement>('input[type="datetime-local"]');
@@ -853,9 +850,6 @@ describe('CustomSnoozeDialog', () => {
           onConfirm: vi.fn(),
         })
       );
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
-      );
     });
     const lightClassName = document.body.querySelector<HTMLInputElement>(
       'input[type="datetime-local"]'
@@ -870,9 +864,6 @@ describe('CustomSnoozeDialog', () => {
           onClose: vi.fn(),
           onConfirm: vi.fn(),
         })
-      );
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
       );
     });
     const darkClassName = document.body.querySelector<HTMLInputElement>(
