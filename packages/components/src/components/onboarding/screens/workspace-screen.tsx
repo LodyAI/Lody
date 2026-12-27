@@ -5,7 +5,7 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import { e2eeWorkspaceCreationFeatureEnabledAtom } from '@/atoms/settings';
 import { motion, AnimatePresence } from 'framer-motion';
 import * as stylex from '@stylexjs/stylex';
-import { ArrowRight, Building2, Check, Plus, RotateCcw } from 'lucide-react';
+import { ArrowRight, Check, Layers, Plus, RotateCcw } from 'lucide-react';
 import { Spinner } from '@/ui/spinner';
 import type { WorkspaceId } from '@lody/shared';
 import { setWorkspaceContextAtom } from '@/atoms/workspace-context';
@@ -550,7 +550,7 @@ export function WorkspaceScreenView({
                         )}
                       >
                         <span {...stylex.props(surface.glyphBox)}>
-                          <Building2 {...stylex.props(surface.icon20)} />
+                          <Layers {...stylex.props(surface.icon20)} />
                         </span>
                         <span {...stylex.props(surface.textColumn)}>
                           <span {...stylex.props(surface.title)}>

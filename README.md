@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  Run Claude Code, Codex, and others on your machines — multiplayer, multi-device, any agent.
+  Run Claude Code, Codex, and others on your machines — multi-device, multi-agent. Collaborate when you're ready.
 </p>
 
 <p align="center">
@@ -36,14 +36,14 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-hero-en.webp" />
     <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-hero-en-light.webp" />
-    <img src="./site-docs/public/_docs-assets/readme-hero-en.webp" alt="Lody desktop and iPhone showing the same live team session with Alex Park and Maya Chen collaborating on underwater light shaders" width="100%" />
+    <img src="./site-docs/public/_docs-assets/readme-hero-en.webp" alt="Lody desktop and iPhone showing a live coding session with parallel agents" width="100%" />
   </picture>
 </p>
 
-- **Multiplayer on your machines.** Keep threads private, share with teammates, or open live sessions to your workspace.
 - **Every device, connected.** One command adds a machine. Continue on native iOS or Android.
 - **Different agents, different machines.** Switch mid-chat, or let one agent delegate to others with `@Role`.
 - **Test beside the chat.** Operate a remote iOS or Android simulator, or annotate a live web page directly.
+- **Multiplayer when you need it.** Keep threads private, share with teammates, or open live sessions to your workspace.
 
 <p align="center">
   <a href="https://lody.ai/docs/ai-providers/">

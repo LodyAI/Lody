@@ -2,7 +2,7 @@ import { absolutePageUrl, SITE_URL } from './site-url.mjs';
 import type { SiteBcp47Locale } from '../src/site-pages/shared';
 
 const DEFAULT_DESCRIPTION =
-  'Lody is a team workspace for running AI coding agents in parallel with isolated Git worktrees, live diff review, GitHub integration, and mobile access.';
+  'Lody is a workspace for running AI coding agents in parallel with isolated Git worktrees, live diff review, GitHub integration, and mobile access.';
 
 const OG_LOCALE_BY_BCP47: Record<SiteBcp47Locale, string> = {
   'en-US': 'en_US',
