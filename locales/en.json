@@ -7400,6 +7400,8 @@
   "workspace.projects.editProjectHint": "Add more repositories or folders to work on together",
   "storageGuard.checkFailed": "Could not check disk space. Try again, or quit Lody and restart it after freeing space.",
   "storageGuard.title": "Your disk is full",
+  "storageGuard.availableSpace": "Available disk space",
+  "storageGuard.spaceNeeded": "{{needed}} needed",
   "storageGuard.description": "The disk holding Lody's data has only {{free}} free, so Lody can no longer save synced data on this device. Free up space until at least {{needed}} is available — empty the Trash or delete large files you no longer need — then check again and restart Lody.",
   "storageGuard.descriptionUnknownSpace": "Lody could not save data to this device because the disk is full. Free up space — empty the Trash or delete large files you no longer need — then check again and restart Lody.",
   "storageGuard.agentsKeepRunning": "Agents already running in the background are not interrupted. Restarting or quitting Lody stops them.",
