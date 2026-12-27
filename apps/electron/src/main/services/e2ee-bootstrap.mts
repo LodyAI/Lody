@@ -743,6 +743,14 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
       return false
     return yield* withLock(eraseRemoved(input.workspaceId))
   })
+  const clearRemovalReceipt = (workspaceId: string, genesis: string, signingKey: string) => {
+    db.prepare(
+      'DELETE FROM removed_workspaces WHERE workspace_id=? AND genesis=? AND signing_key=?'
+    ).run(workspaceId, genesis, signingKey)
+    db.prepare(
+      'DELETE FROM revoked_devices WHERE workspace_id=? AND genesis=? AND signing_key=?'
+    ).run(workspaceId, genesis, signingKey)
+  }
   const acceptJoin = (
     workspaceId: string,
     accept: (device: ActiveDevice) => Effect.Effect<void, unknown>,
@@ -764,12 +772,7 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
             previous?.genesis === origin.genesisHash &&
             previous.signing_key !== hex(device.publicKey.toBytes())
           ) {
-            db.prepare(
-              'DELETE FROM removed_workspaces WHERE workspace_id=? AND genesis=? AND signing_key=?'
-            ).run(workspaceId, previous.genesis, previous.signing_key)
-            db.prepare(
-              'DELETE FROM revoked_devices WHERE workspace_id=? AND genesis=? AND signing_key=?'
-            ).run(workspaceId, previous.genesis, previous.signing_key)
+            clearRemovalReceipt(workspaceId, previous.genesis, previous.signing_key)
           }
         })
       })
@@ -922,7 +925,21 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
       yield* selected.prepare(offer)
       if ('pages' in proof) yield* selected.acceptHistory(workspaceId, proof.pages)
       else yield* selected.acceptCheckpoint(workspaceId, proof.joined)
-      yield* sql(() => db.exec('COMMIT'))
+      yield* sql(() => {
+        // Cleanup may have stopped after recording the predecessor's revocation.
+        const previous = removedRow(workspaceId)
+        if (previous) {
+          if (
+            previous.genesis !== genesisHash ||
+            previous.signing_key !== hex(old.publicKey.toBytes()) ||
+            previous.signing_key === hex(device.publicKey.toBytes()) ||
+            removedReason(workspaceId) !== 'device_revoked'
+          )
+            throw fail('conflict')
+          clearRemovalReceipt(workspaceId, genesisHash, previous.signing_key)
+        }
+        db.exec('COMMIT')
+      })
     }).pipe(
       Effect.onExit((exit) =>
         Exit.isFailure(exit) && db.isTransaction

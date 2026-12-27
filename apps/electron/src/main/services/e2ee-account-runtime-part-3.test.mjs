@@ -3133,8 +3133,14 @@ void test(
   }
 )
 
-for (const source of ['history', 'checkpoint']) {
-  void test(`a revoked desktop pairs again in the same profile only after fresh approval (${source})`, async (t) => {
+for (const [source, receipt] of [
+  ['history', false],
+  ['checkpoint', false],
+  ['history', true],
+  ['checkpoint', true]
+]) {
+  const scenario = receipt ? 'interrupted cleanup' : 'ledger only'
+  void test(`a revoked desktop pairs again only after fresh approval (${source}, ${scenario})`, async (t) => {
     const { f, approver, newDevice, genesisHash, requester, approving, cloud, hostFor, appended } =
       await accountPairingFixture(t)
     const { workspaceId } = f
@@ -3260,6 +3266,21 @@ for (const source of ['history', 'checkpoint']) {
     await assert.rejects(read(newDevice.host, newFrame))
     await newDevice.create('other-workspace')
     const other = await run(newDevice.host.status('other-workspace'))
+    if (receipt) {
+      // Stop after the authenticated receipt is durable, before custody is erased.
+      assert.equal(
+        await run(
+          newDevice.bootstrap.recordRemovedWorkspace({
+            workspaceId,
+            genesisHash,
+            signingPublicKey: original.signingPublicKey,
+            credential,
+            reason: 'device_revoked'
+          })
+        ),
+        true
+      )
+    }
     await newDevice.close()
     if (source === 'checkpoint') {
       cloud.joinSource = () => ({
@@ -3284,6 +3305,10 @@ for (const source of ['history', 'checkpoint']) {
       })
     }
     const peer = await f.open('new-device')
+    if (receipt) {
+      await peer.attach('other-workspace')
+      await assert.rejects(run(peer.host.open(workspaceId)), { code: 'device_revoked' })
+    }
     const retry = hostFor(peer, 'account-pairing.sqlite')
     const history = cloud.history
     cloud.history = (request) =>
@@ -3328,7 +3353,7 @@ for (const source of ['history', 'checkpoint']) {
     cloud.pairingClaim = () => Effect.succeed({ status: 'declined', approvals: [] })
     assert.equal((await run(retry.accountPairingRequest())).status, 'declined')
     cloud.pairingClaim = claim
-    const request = await run(retry.requestAccountPairing({ workspaceId }))
+    const request = await run(retry.requestAccountPairing(receipt ? {} : { workspaceId }))
     assert.notEqual(request.pairingString, cancelled.pairingString)
     assert.equal(await run(peer.bootstrap.deviceCredential(workspaceId)), credential)
     assert.equal((await run(retry.accountPairingRequest())).status, 'waiting')
@@ -3351,9 +3376,10 @@ for (const source of ['history', 'checkpoint']) {
     await assert.rejects(run(retry.accountPairingRequest()))
     cloud.pairingClaim = claim
     const table = source === 'history' ? 'personal_join_histories' : 'personal_join_checkpoints'
+    const interrupt = receipt ? 'DELETE ON revoked_devices' : `INSERT ON ${table}`
     f.db(peer, 'creations.sqlite', (db) =>
       db.exec(
-        `CREATE TRIGGER interrupt_install BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT, 'disk full'); END`
+        `CREATE TRIGGER interrupt_install BEFORE ${interrupt} BEGIN SELECT RAISE(ABORT, 'disk full'); END`
       )
     )
     assert.equal((await run(retry.accountPairingRequest())).status, 'waiting')
@@ -3367,8 +3393,11 @@ for (const source of ['history', 'checkpoint']) {
     )
     assert.equal(await run(peer.bootstrap.deviceCredential(workspaceId)), credential)
     f.db(peer, 'creations.sqlite', (db) => db.exec('DROP TRIGGER interrupt_install'))
-    await peer.attach(workspaceId)
+    if (receipt)
+      assert.equal(await run(peer.bootstrap.removedReason(workspaceId)), 'device_revoked')
+    else await peer.attach(workspaceId)
     assert.equal((await run(retry.accountPairingRequest())).status, 'joined')
+    assert.equal(await run(peer.bootstrap.removedReason(workspaceId)), null)
     assert.equal(peer.readers.has(workspaceId), false)
     const replacement = await run(peer.host.open(workspaceId))
     assert.equal(replacement.epoch, 1)
