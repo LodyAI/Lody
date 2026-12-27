@@ -148,7 +148,6 @@ describe('the Lody Rust Engine setting in Beta features', () => {
   });
 
   it('stores the choice for the whole engine and offers a restart', async () => {
-    window.localStorage.setItem('lody:lastLocalWorkspace', 'lw_stale');
     ipc.view = nightlyOff;
     ipc.setEnabled.mockResolvedValueOnce({
       ...nightlyOff,
@@ -162,7 +161,6 @@ describe('the Lody Rust Engine setting in Beta features', () => {
 
     await act(async () => toggle()?.click());
     expect(ipc.setEnabled).toHaveBeenCalledWith(true);
-    expect(window.localStorage.getItem('lody:lastLocalWorkspace')).toBeNull();
     expect(toggle()?.getAttribute('aria-checked')).toBe('true');
     expect(container.textContent).toContain('Restart Lody to apply this change.');
 

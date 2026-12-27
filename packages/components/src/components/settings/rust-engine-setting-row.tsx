@@ -1,10 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { usePlatformCapability } from '@lody/platform/react';
 import { Button } from '@lody/ui/button';
 import { Switch } from '@lody/ui/switch';
 import { getIpcServices } from '@/lib/electron-ipc-client';
-import { writeLastLocalWorkspace } from '@/lib/app-composition';
 import { CompactRow } from './compact-layout';
 
 type RustEngineView = Awaited<
@@ -19,7 +17,6 @@ type RustEngineView = Awaited<
  */
 export function RustEngineSettingRow() {
   const { t } = useTranslation();
-  const cloudAccount = usePlatformCapability('cloudAccount');
   const [view, setView] = useState<RustEngineView | null>(null);
 
   useEffect(() => {
@@ -66,9 +63,6 @@ export function RustEngineSettingRow() {
         disabled={locked}
         aria-label={label}
         onCheckedChange={(enabled) => {
-          if (enabled && cloudAccount) {
-            writeLastLocalWorkspace(null);
-          }
           void getIpcServices()?.app.setAppServerCutoverEnabled(enabled).then(setView);
         }}
       />
