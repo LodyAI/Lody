@@ -6320,6 +6320,7 @@
   "schedules.chatOnly": "僅對話",
   "schedules.chatOnlyHelp": "未選擇專案時，每次執行都會是與 Agent 的一般對話，不會檢出任何儲存庫。",
   "schedules.nextRuns": "接下來的執行時間",
+  "schedules.clearSearch": "清除搜尋",
   "schedules.noMatches": "沒有符合搜尋條件的排程",
   "schedules.machineOfflineHint": "目標機器目前未連線。",
   "schedules.column.name": "名稱",

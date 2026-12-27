@@ -1,4 +1,4 @@
-import { control } from '@lody/ui/tokens/scales.stylex';
+import { control, text } from '@lody/ui/tokens/scales.stylex';
 import type { ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { settingsCard } from '@/components/settings/compact-layout';
@@ -41,7 +41,10 @@ const styles = stylex.create({
         'color-mix(in oklab, var(--color-white) 8%, transparent)',
     },
     paddingInline: themeSpace[2],
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    letterSpacing: text.controlTracking,
+    fontVariantNumeric: 'tabular-nums',
     fontWeight: themeFontWeight.normal,
     color: themeColors.foreground,
     transitionProperty:
@@ -72,7 +75,8 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     color: themeColors.mutedForeground,
   },
   labelStart: { paddingTop: { default: null, '@media (min-width: 40rem)': themeSpace[1] } },
@@ -81,7 +85,7 @@ const styles = stylex.create({
     display: 'flex',
     minWidth: 0,
     flexDirection: 'column',
-    alignItems: 'flex-end',
+    alignItems: { default: 'flex-start', '@media (min-width: 40rem)': 'flex-end' },
     gap: themeSpace[0.5],
   },
   controls: {
@@ -91,13 +95,13 @@ const styles = stylex.create({
     maxWidth: '100%',
     flexWrap: 'wrap',
     alignItems: 'center',
-    justifyContent: 'flex-end',
+    justifyContent: { default: 'flex-start', '@media (min-width: 40rem)': 'flex-end' },
   },
   hint: {
     paddingBottom: themeSpace[1],
-    textAlign: 'right',
-    fontSize: '0.8em',
-    lineHeight: 1.45,
+    textAlign: { default: 'left', '@media (min-width: 40rem)': 'right' },
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: themeColors.mutedForeground,
     textWrap: 'pretty',
   },
@@ -122,7 +126,7 @@ const styles = stylex.create({
   wideControls: {
     display: 'flex',
     minWidth: 0,
-    justifyContent: 'flex-end',
+    justifyContent: { default: 'flex-start', '@media (min-width: 40rem)': 'flex-end' },
     ':is(*) > *': { minWidth: 0, maxWidth: '100%' },
   },
 });
