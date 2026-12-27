@@ -21,6 +21,7 @@ export async function listenForDesktopHost(dir) {
   let id = 0
   const server = createServer((socket) => {
     sockets.add(socket)
+    socket.on('error', () => {})
     socket.on('close', () => {
       sockets.delete(socket)
       if (activeHostSocket === socket) {
@@ -37,8 +38,9 @@ export async function listenForDesktopHost(dir) {
     const assembler = new WireFrameReassembler()
     let role
     let seq = 0
-    const send = (message) =>
-      socket.write(
+    const send = (message) => {
+      if (socket.destroyed || !socket.writable) return false
+      return socket.write(
         encodeWireFrame({
           kind: 'rpc_json',
           flags: WIRE_FLAG_FIN,
@@ -48,6 +50,7 @@ export async function listenForDesktopHost(dir) {
           payload: encodeWireText(JSON.stringify({ jsonrpc: '2.0', ...message }))
         })
       )
+    }
     socket.on('data', (chunk) => {
       for (const frame of decoder.pushChunk(chunk)) {
         if (frame.kind === 'close') return socket.end()

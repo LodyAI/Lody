@@ -387,6 +387,12 @@ export class AppServerRuntime {
   private bridgeRestartedCount = 0
   private readonly serverCrashTracker: BridgeCrashTracker
   private recoveryRequired: BridgeRecoveryEvent | null = null
+  /**
+   * Live workspace client/agent session state: `null` when stopped or not yet started,
+   * `{ accountId: null }` when started unauthenticated (local-only or pre-session-resolution),
+   * or `{ accountId }` when started for an authenticated account.
+   */
+  private workspaceClientSession: { readonly accountId: string | null } | null = null
 
   constructor(options: AppServerRuntimeOptions = {}) {
     this.getCutoverSwitch = options.getCutoverSwitch ?? (() => initAppServerCutoverSwitch())
@@ -1276,8 +1282,45 @@ export class AppServerRuntime {
             )
           })
         }
+        if (owner === this.hostControl) {
+          this.workspaceClientSession = null
+        }
       })
     }
+  }
+
+  private async resumeWorkspaceClientLocked(
+    owner: HostControlLike,
+    nextUserId: string | null
+  ): Promise<void> {
+    const confirmedUserId = this.authService?.getCachedSessionIdentity().userId ?? null
+    // Without an account the Agent goes on in the local workspaces.
+    if (confirmedUserId !== nextUserId) return
+    if (this.getLocalAgentAutoStartEnabled()) {
+      await this.runAgentSubsystemToggle(true).catch((error) => {
+        this.logWarn(
+          '[app-server-runtime] failed to resume embedded agent for current account',
+          error
+        )
+      })
+    } else {
+      await this.startWorkspaceClientLocked(owner, nextUserId ?? undefined)
+    }
+  }
+
+  /**
+   * Ensures local-workspace services are running again after sign-out completes,
+   * even when the account identity already transitioned to `null` before
+   * `prepareSignOut()` ran (for example after automatic session expiry).
+   */
+  async finishSignOut(): Promise<void> {
+    if (!this.isHostControlActive || !localWorkspacesAvailable()) return
+    await this.enqueueAgentControl(async () => {
+      const owner = this.hostControl
+      if (!this.isHostControlActive || !owner) return
+      if (this.workspaceClientSession !== null) return
+      await this.resumeWorkspaceClientLocked(owner, null)
+    })
   }
 
   private async handleAccountIdentityChange(nextUserId: string | null): Promise<void> {
@@ -1285,6 +1328,7 @@ export class AppServerRuntime {
     await this.enqueueAgentControl(async () => {
       const owner = this.hostControl
       if (!this.isHostControlActive || !owner) return
+      if (this.workspaceClientSession?.accountId === nextUserId) return
       await owner.agentSubsystem.setEnabled(false).catch((error) => {
         this.logWarn('[app-server-runtime] failed to stop embedded agent on account change', error)
       })
@@ -1297,6 +1341,7 @@ export class AppServerRuntime {
         })
       }
       if (owner !== this.hostControl) return
+      this.workspaceClientSession = null
       this.daemonPid = null
       this.agentSubsystemMachineId = null
       this.agentSubsystemCloudSyncActive = false
@@ -1306,20 +1351,7 @@ export class AppServerRuntime {
       this.agentSubsystemUpdatedAtMs = Date.now()
       this.onAgentSubsystemStateChanged?.()
 
-      const confirmedUserId = this.authService?.getCachedSessionIdentity().userId ?? null
-      // Without an account the Agent goes on in the local workspaces.
-      if (confirmedUserId === nextUserId) {
-        if (this.getLocalAgentAutoStartEnabled()) {
-          await this.runAgentSubsystemToggle(true).catch((error) => {
-            this.logWarn(
-              '[app-server-runtime] failed to resume embedded agent for new account',
-              error
-            )
-          })
-        } else {
-          await this.startWorkspaceClientLocked(owner, nextUserId ?? undefined)
-        }
-      }
+      await this.resumeWorkspaceClientLocked(owner, nextUserId)
     })
   }
 
@@ -1854,7 +1886,7 @@ export class AppServerRuntime {
       this.workspaceEpoch += 1
     }
     this.manager?.updateAccessFence(this.accountEpoch, this.workspaceEpoch, reason)
-    if (reason !== 'account_signed_out') {
+    if (reason !== 'account_signed_out' || localWorkspacesAvailable()) {
       void this.manager?.reissueActiveWindowPorts?.(() => this.resolveWindowScope())
     }
   }
@@ -2107,7 +2139,12 @@ export class AppServerRuntime {
     if (!owner.startDaemon || owner !== this.hostControl || owner.isPreempted) return
     const accountId = explicitAccountId ?? this.resolveVerifiedAccountId()
     const params: DaemonStartParams = accountId ? { accountId } : {}
+    const session = { accountId: accountId ?? null }
+    this.workspaceClientSession = session
     await owner.startDaemon(params).catch((error) => {
+      if (owner === this.hostControl && this.workspaceClientSession === session) {
+        this.workspaceClientSession = null
+      }
       this.logWarn('[app-server-runtime] failed to start workspace client runtime', error)
     })
   }
@@ -2152,19 +2189,17 @@ export class AppServerRuntime {
     this.agentSubsystemMessage = undefined
     this.agentSubsystemUpdatedAtMs = Date.now()
     this.onAgentSubsystemStateChanged?.()
-    const verifiedAccountId =
-      enabled && !this.checkLocalPlatform() && this.authService && options?.accountId === undefined
-        ? this.authService.getVerifiedSessionAccountId
-          ? this.authService.getVerifiedSessionAccountId()
-          : this.authService.getCachedSessionIdentity().userId
-        : undefined
-    const effectiveOptions =
-      typeof verifiedAccountId === 'string' && verifiedAccountId.trim().length > 0
-        ? {
-            ...options,
-            accountId: verifiedAccountId
-          }
-        : options
+    const effectiveAccountId = enabled
+      ? (options?.accountId ?? this.resolveVerifiedAccountId())
+      : undefined
+    const session = enabled ? { accountId: effectiveAccountId ?? null } : null
+    if (session) this.workspaceClientSession = session
+    const effectiveOptions = effectiveAccountId
+      ? {
+          ...options,
+          accountId: effectiveAccountId
+        }
+      : options
     try {
       const result = await owner.agentSubsystem.setEnabled(enabled, effectiveOptions)
       if (owner === this.hostControl) {
@@ -2183,6 +2218,9 @@ export class AppServerRuntime {
             : this.agentSubsystemConnectedWorkspaces
           this.agentSubsystemPhase = 'running'
         } else {
+          if (enabled && this.workspaceClientSession === session) {
+            this.workspaceClientSession = null
+          }
           this.daemonPid = null
           this.agentSubsystemMachineId = null
           this.agentSubsystemCloudSyncActive = false
@@ -2195,6 +2233,9 @@ export class AppServerRuntime {
       return result
     } catch (error) {
       if (owner === this.hostControl) {
+        if (enabled && this.workspaceClientSession === session) {
+          this.workspaceClientSession = null
+        }
         this.agentSubsystemPhase = enabled ? 'offline' : 'stopped'
         this.agentSubsystemCloudSyncActive = false
         this.agentSubsystemConnectedWorkspaces = undefined
@@ -2261,6 +2302,7 @@ export class AppServerRuntime {
       this.spawnedServer !== null
     this.active = false
     this.started = false
+    this.workspaceClientSession = null
     this.setRecoveryRequired(null)
 
     for (const unsub of this.unsubscribers.splice(0, this.unsubscribers.length)) {
@@ -2391,7 +2433,12 @@ export class AppServerRuntime {
         const reason = next.userId === null ? 'account_signed_out' : 'account_switched'
         lastIdentity = next
         this.bumpAccessFence('account', reason)
-        if (previousUserId !== null && next.userId !== previousUserId && this.isHostControlActive) {
+        const needsClientReauth =
+          previousUserId !== null ||
+          (next.userId !== null &&
+            this.workspaceClientSession !== null &&
+            this.workspaceClientSession.accountId !== next.userId)
+        if (next.userId !== previousUserId && this.isHostControlActive && needsClientReauth) {
           void this.handleAccountIdentityChange(next.userId)
         }
       })

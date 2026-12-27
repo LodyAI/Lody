@@ -1486,57 +1486,6 @@ pub(crate) fn read_cached_remote_workspace_catalog(
     })
 }
 
-pub(crate) fn ensure_local_catalog(
-    data_dir: &Path,
-    catalog_path: &Path,
-    machine_id: &str,
-    default_machine_name: &str,
-    uid: &str,
-    derived_workspace_id: &str,
-    now_ms: u64,
-) {
-    if !catalog_path.exists() {
-        let tmp_catalog = data_dir.join("workspace-catalog.json.tmp");
-        let default_catalog = json!({
-            "version": 1,
-            "identity": { "userId": uid },
-            "machine": {
-                "machineId": machine_id,
-                "machineName": default_machine_name
-            },
-            "workspaces": [
-                {
-                    "workspaceId": derived_workspace_id,
-                    "name": "Lody",
-                    "slug": "local",
-                    "role": "owner",
-                    "contentMode": "plaintext",
-                    "state": "active",
-                    "cachedAt": now_ms,
-                    "machine": {
-                        "machineId": machine_id,
-                        "machineName": default_machine_name,
-                        "cachedAt": now_ms
-                    }
-                }
-            ],
-            "sessions": []
-        });
-        if let Ok(raw_cat) = serde_json::to_vec_pretty(&default_catalog)
-            && fs::write(&tmp_catalog, raw_cat).is_ok()
-        {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&tmp_catalog, fs::Permissions::from_mode(0o600))
-                    .log_debug_if_err("data_plane.chmod_default_catalog");
-            }
-            fs::rename(&tmp_catalog, catalog_path)
-                .log_warn_if_err("data_plane.rename_default_catalog");
-        }
-    }
-}
-
 const DATA_PLANE_PAYLOAD_WRAPPER_OVERHEAD_BYTES: usize = 256;
 
 fn build_data_plane_envelope(

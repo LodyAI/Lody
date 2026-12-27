@@ -151,6 +151,8 @@ export const E2EE_CLIENT_LOSS_PROBE = {
 export const NATIVE_WORKSPACE_META_IPC_ARGUMENT = '--lody-native-workspace-meta-ipc';
 /** Set in a cloud build that runs the Rust engine: local workspaces open next to cloud ones. */
 export const LOCAL_WORKSPACES_ARGUMENT = '--lody-local-workspaces';
+/** Set when Electron main holds a stored cloud auth session at window creation time. */
+export const DESKTOP_SIGNED_IN_ARGUMENT = '--lody-desktop-signed-in';
 
 const PUSH_CHANNEL_VALUES: readonly string[] = Object.values(IPC_PUSH_CHANNELS);
 const SEND_CHANNEL_VALUES: readonly string[] = Object.values(IPC_SEND_CHANNELS);

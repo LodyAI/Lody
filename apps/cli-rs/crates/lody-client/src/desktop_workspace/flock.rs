@@ -153,6 +153,23 @@ pub(super) fn is_native_file_index_flock_doc_id(workspace_id: &str, flock_doc_id
     file_index_session_doc_id(workspace_id, flock_doc_id).is_some()
 }
 
+pub(super) fn is_bot_workspace_flock_doc_id(workspace_id: &str, flock_doc_id: &str) -> bool {
+    if flock_doc_id == format!("{workspace_id}:br") || flock_doc_id == format!("{workspace_id}:ba")
+    {
+        return true;
+    }
+    let prefix = format!("{workspace_id}:bot:");
+    let Some(key) = flock_doc_id.strip_prefix(&prefix) else {
+        return false;
+    };
+    !key.is_empty()
+        && key.len() <= 320
+        && key.len() % 4 != 1
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
 pub(super) fn is_native_flock_doc_id(workspace_id: &str, flock_doc_id: &str) -> bool {
     let machine_prefix = format!("{workspace_id}:mf:");
     flock_doc_id == format!("{workspace_id}:wf:workspace")
@@ -161,6 +178,7 @@ pub(super) fn is_native_flock_doc_id(workspace_id: &str, flock_doc_id: &str) -> 
         || flock_doc_id == format!("{workspace_id}:dn")
         || is_native_shortcut_flock_doc_id(workspace_id, flock_doc_id)
         || is_native_file_index_flock_doc_id(workspace_id, flock_doc_id)
+        || is_bot_workspace_flock_doc_id(workspace_id, flock_doc_id)
 }
 
 fn scope_denied() -> PortError {
