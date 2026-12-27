@@ -22,6 +22,7 @@ const styles = stylex.create({
     backgroundColor: 'rgba(0, 0, 0, 0.86)',
     backdropFilter: 'blur(16px)',
     color: colors.label,
+    outlineStyle: 'none',
   },
   status: {
     position: 'absolute',
