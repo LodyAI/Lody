@@ -7,7 +7,7 @@ import { Popover } from '@lody/ui/popover';
 import { Spinner } from '@lody/ui/spinner';
 import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { radius, space } from '@lody/ui/tokens/scales.stylex';
+import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import type { ElectronPublicBrowserExternalProfile } from '@lody/shared/electron-ipc';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import { toast } from '@/lib/toast';
@@ -52,8 +52,8 @@ const styles = stylex.create({
   },
   profileText: { display: 'flex', flexDirection: 'column', minWidth: 0, flex: 1 },
   profileBrowser: {
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     fontWeight: 500,
     color: colors.label,
     overflow: 'hidden',
@@ -61,7 +61,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
   },
   profileName: {
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: '14px',
     color: colors.secondaryLabel,
     overflow: 'hidden',
@@ -74,15 +74,15 @@ const styles = stylex.create({
     gap: space[2],
     minWidth: 0,
     paddingBlock: space[2],
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
   stateText: { minWidth: 0, overflowWrap: 'anywhere' },
   note: {
     margin: 0,
     minWidth: 0,
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: '15px',
     color: colors.secondaryLabel,
     overflowWrap: 'anywhere',
@@ -97,8 +97,8 @@ const styles = stylex.create({
     borderColor: `color-mix(in oklab, ${colors.destructive} 35%, transparent)`,
     backgroundColor: `color-mix(in oklab, ${colors.destructive} 8%, transparent)`,
     color: colors.destructive,
-    fontSize: '11.5px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     overflowWrap: 'anywhere',
   },
   divider: { height: '1px', backgroundColor: colors.separator, marginBlock: '2px' },

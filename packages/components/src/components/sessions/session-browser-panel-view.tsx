@@ -41,7 +41,7 @@ const s = stylex.create({
     borderColor: 'color-mix(in oklab, hsl(var(--primary)) 48%, transparent)',
   },
   bg: { backgroundColor: colors.background },
-  t12: { fontSize: 12, lineHeight: '16px' },
+  t12: { fontSize: text.footnoteSize, lineHeight: text.footnoteLeading },
   err: { display: 'flex', alignItems: 'flex-start', gap: 8, paddingInline: 12, paddingBlock: 8 },
   errB: { borderBottomWidth: 1, borderBottomStyle: 'solid', color: colors.destructive },
   errC: { borderBottomColor: `color-mix(in oklab, ${colors.destructive} 30%, transparent)` },
@@ -51,7 +51,7 @@ const s = stylex.create({
   note: { margin: 0, paddingInline: 12, paddingBlock: 8, color: colors.secondaryLabel },
   pane: { display: 'flex', flex: 1, minHeight: 0, alignItems: 'center', justifyContent: 'center' },
   muted: { gap: 8, color: colors.secondaryLabel },
-  prog: { fontSize: 14, lineHeight: '20px' },
+  prog: { fontSize: text.bodySize, lineHeight: text.bodyLeading },
   empty: {
     flexDirection: 'column',
     paddingInline: space[6],
