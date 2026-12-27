@@ -30,9 +30,10 @@ use lody_ports::{
     is_local_workspace_id,
 };
 use loro_repo_client::loro_repo_types::{
-    ClientRequest, FlockPageCursor, FlockReadBudget, FlockScanQuery, RoomKey, RpcResult, WireValue,
+    ClientRequest, FlockPageCursor, FlockReadBudget, FlockScanQuery, RemoteHealthState, RepoError,
+    RoomKey, RpcResult, WireValue,
 };
-use loro_repo_client::{Namespace, NamespaceConfig, RepoClient};
+use loro_repo_client::{ClientError, Namespace, NamespaceConfig, RepoClient};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -915,19 +916,45 @@ impl DesktopWindow {
         machine_ids: &HashSet<String>,
         machines_in_meta: &HashSet<String>,
     ) -> ResolvedVisibility {
+        self.resolve_encrypted_visibility_checked(
+            workspace_id,
+            account_id,
+            membership_id,
+            ledger_head_hex,
+            machine_ids,
+            machines_in_meta,
+        )
+        .await
+        .0
+    }
+
+    async fn resolve_encrypted_visibility_checked(
+        &self,
+        workspace_id: &WorkspaceId,
+        account_id: &str,
+        membership_id: Option<&str>,
+        ledger_head_hex: Option<&str>,
+        machine_ids: &HashSet<String>,
+        machines_in_meta: &HashSet<String>,
+    ) -> (ResolvedVisibility, bool) {
         let mut views = Vec::with_capacity(machine_ids.len());
+        let mut any_unavailable = false;
         for machine_id in machine_ids {
-            views.push(
-                self.load_encrypted_machine_sharing(
+            let view = self
+                .load_encrypted_machine_sharing(
                     workspace_id,
                     account_id,
                     ledger_head_hex,
                     machine_id,
                 )
-                .await,
-            );
+                .await;
+            any_unavailable |= view.unavailable;
+            views.push(view);
         }
-        ResolvedVisibility::from_encrypted_views(membership_id, machines_in_meta, views.iter())
+        (
+            ResolvedVisibility::from_encrypted_views(membership_id, machines_in_meta, views.iter()),
+            any_unavailable,
+        )
     }
 
     /// [`Self::authorize_session`] for one Roost chat, with proof of it for the code that follows.
@@ -1258,6 +1285,8 @@ impl DesktopWindow {
         ns: &Namespace,
     ) -> PortResult<()> {
         if !self.runtime.read_only_offline() && self.runtime.namespace_has_remote(workspace_id) {
+            crate::commands::session_queue::ensure_local_meta_room(&self.runtime, workspace_id, ns)
+                .await?;
             #[cfg(test)]
             let timeout = self
                 .access
@@ -1266,7 +1295,7 @@ impl DesktopWindow {
                 .unwrap_or_else(|| NamespaceConfig::default().cold_pull_timeout);
             #[cfg(not(test))]
             let timeout = NamespaceConfig::default().cold_pull_timeout;
-            let report =
+            let sync_res =
                 tokio::time::timeout(timeout, ns.sync_rooms(vec![RoomKey::meta()], None, true))
                     .await
                     .map_err(|_elapsed| {
@@ -1274,10 +1303,11 @@ impl DesktopWindow {
                             PortErrorKind::Unavailable,
                             "timed out cold-pulling workspace meta room",
                         )
-                    })?
-                    .map_err(map_client_err)?;
-            if report.blocked_rooms > 0 {
-                if self.runtime.is_workspace_receive_halted(workspace_id) {
+                    })?;
+            let report = match sync_res {
+                Ok(report) => report,
+                Err(ClientError::Rpc(RepoError::ReceiveHalted { .. })) => {
+                    ns.set_receive_halted(true);
                     let reason = crate::rpc::roost_access::resolve_terminal_receive_halted_reason(
                         &self.runtime,
                         workspace_id,
@@ -1285,10 +1315,68 @@ impl DesktopWindow {
                     .await;
                     return Err(PortError::new(PortErrorKind::Forbidden, reason));
                 }
+                Err(err) => {
+                    if ns.is_receive_halted()
+                        || self.runtime.is_workspace_receive_halted(workspace_id)
+                    {
+                        let reason =
+                            crate::rpc::roost_access::resolve_terminal_receive_halted_reason(
+                                &self.runtime,
+                                workspace_id,
+                            )
+                            .await;
+                        return Err(PortError::new(PortErrorKind::Forbidden, reason));
+                    }
+                    return Err(map_client_err(err));
+                }
+            };
+            if ns.is_receive_halted() || self.runtime.is_workspace_receive_halted(workspace_id) {
+                let reason = crate::rpc::roost_access::resolve_terminal_receive_halted_reason(
+                    &self.runtime,
+                    workspace_id,
+                )
+                .await;
+                return Err(PortError::new(PortErrorKind::Forbidden, reason));
+            }
+            if report.blocked_rooms > 0 {
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     "workspace meta room sync is blocked; refusing unverified metadata operation",
                 ));
+            }
+            let statuses = ns.remote_status(None).await.map_err(map_client_err)?;
+            if let Some(status) =
+                crate::session_sync_recovery::find_workspace_remote_status(workspace_id, &statuses)
+            {
+                if status.paused || status.health == RemoteHealthState::Paused {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        status
+                            .last_error
+                            .clone()
+                            .unwrap_or_else(|| "sync_paused".to_owned()),
+                    ));
+                }
+                if status.health == RemoteHealthState::AuthRequired {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        status
+                            .last_error
+                            .clone()
+                            .unwrap_or_else(|| "sync_auth_required".to_owned()),
+                    ));
+                }
+                if status.health == RemoteHealthState::ProtectionBlocked
+                    && status.blocked_rooms.is_empty()
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        status
+                            .last_error
+                            .clone()
+                            .unwrap_or_else(|| "e2ee_key_pending".to_owned()),
+                    ));
+                }
             }
         }
         Ok(())
@@ -1849,20 +1937,14 @@ impl DesktopWindow {
         if sessions.is_empty() {
             return Ok(HashSet::new());
         }
-        if let WorkspaceAccessMode::PlaintextCloud { account_id, .. } = &mode
-            && self
-                .load_cloud_visibility(workspace_id, account_id)
-                .await
-                .is_none()
-        {
-            return Err(denied_error(SessionAccess::Read));
-        }
-        self.filter_readable_sessions_with_options(
+        self.filter_readable_sessions_for_mode(
             workspace_id,
+            mode,
             &sessions,
             &sessions_by_id,
             &machines_in_meta,
             CLIENT_EXECUTE_ACCESS,
+            true,
         )
         .await
     }
@@ -2059,6 +2141,32 @@ impl DesktopWindow {
         let Ok(mode) = self.resolve_workspace_access_mode(workspace_id).await else {
             return Ok(HashSet::new());
         };
+        self.filter_readable_sessions_for_mode(
+            workspace_id,
+            mode,
+            sessions,
+            sessions_by_id,
+            machines_in_meta,
+            opts,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn filter_readable_sessions_for_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+        mode: WorkspaceAccessMode,
+        sessions: &[SessionMachineRecord],
+        sessions_by_id: &HashMap<String, SessionMachineRecord>,
+        machines_in_meta: &HashSet<String>,
+        opts: AccessCheckOptions,
+        fail_on_unavailable: bool,
+    ) -> PortResult<HashSet<String>> {
+        if sessions.is_empty() {
+            return Ok(HashSet::new());
+        }
         let member = mode.membership_id().map(ToOwned::to_owned);
         let (account_id, vis) = match mode {
             WorkspaceAccessMode::LocalOnly => {
@@ -2073,6 +2181,12 @@ impl DesktopWindow {
             }
             WorkspaceAccessMode::PlaintextCloud { account_id, .. } => {
                 let Some(vis) = self.load_cloud_visibility(workspace_id, &account_id).await else {
+                    if fail_on_unavailable {
+                        return Err(PortError::new(
+                            PortErrorKind::Unavailable,
+                            "cloud_visibility_unavailable",
+                        ));
+                    }
                     return Ok(HashSet::new());
                 };
                 (account_id, vis)
@@ -2085,6 +2199,12 @@ impl DesktopWindow {
                 ..
             } => {
                 if upgrade_required {
+                    if fail_on_unavailable {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "e2ee_upgrade_required",
+                        ));
+                    }
                     return Ok(HashSet::new());
                 }
                 let mut machine_ids = HashSet::new();
@@ -2099,8 +2219,8 @@ impl DesktopWindow {
                         machine_ids.insert(mid.to_owned());
                     }
                 }
-                let vis = self
-                    .resolve_encrypted_visibility(
+                let (vis, any_unavailable) = self
+                    .resolve_encrypted_visibility_checked(
                         workspace_id,
                         &account_id,
                         membership_id.as_deref(),
@@ -2109,6 +2229,12 @@ impl DesktopWindow {
                         machines_in_meta,
                     )
                     .await;
+                if fail_on_unavailable && any_unavailable {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "e2ee_sharing_unavailable",
+                    ));
+                }
                 (account_id, vis)
             }
         };

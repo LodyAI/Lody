@@ -205,7 +205,7 @@ fn session_mq_meta_selectors(doc_id: &str) -> PortResult<Vec<FlockReadSelector>>
     ])
 }
 
-async fn ensure_local_meta_room(
+pub(crate) async fn ensure_local_meta_room(
     runtime: &LodyClientRuntime,
     workspace_id: &WorkspaceId,
     ns: &Namespace,
