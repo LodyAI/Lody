@@ -4,7 +4,7 @@ import { useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Field as UiField } from '@lody/ui/field';
@@ -16,7 +16,7 @@ import { CompactRow } from './compact-layout';
 const styles = stylex.create({
   form: { display: 'flex', flexDirection: 'column', gap: space[4] },
   field: { display: 'flex', flexDirection: 'column', gap: space[1.5] },
-  error: { margin: 0, fontSize: '12px', lineHeight: 1.375, color: colors.destructive },
+  error: { margin: 0, fontSize: text.footnoteSize, lineHeight: 1.375, color: colors.destructive },
 });
 
 export function WorkspaceOwnershipTransfer({

@@ -404,17 +404,32 @@ it.each([
       await ctx.settle();
       expect(button.getAttribute('aria-expanded')).toBe('false');
       expect(button.getBoundingClientRect().top).toBe(before - shift);
+      const replyRoom = ctx.viewport().querySelector<HTMLElement>('[data-conversation-reply-room]');
+      expect(replyRoom?.hasAttribute('data-conversation-disclosure-space')).toBe(shift > 0);
       act(() => ctx.handle.current?.scrollToBottom());
       await ctx.settle();
       expect(ctx.state.current?.isSticky).toBe(true);
-      expect(
-        ctx.viewport().querySelector<HTMLElement>('[data-conversation-reply-room]')?.style.height
-      ).toBe('0px');
+      expect(replyRoom?.style.height).toBe('0px');
+      expect(replyRoom?.hasAttribute('data-conversation-disclosure-space')).toBe(false);
     } finally {
       unmount(ctx);
     }
   }
 );
+
+it('marks reply room with disclosure-space only for disclosures, never for sent-message anchoring', async () => {
+  const ctx = mount('sent-reply-room-attr' as SessionId, rowKeys(30));
+  try {
+    await ctx.settle();
+    act(() => ctx.handle.current?.anchorToRow(29));
+    await ctx.settle();
+    const replyRoom = ctx.viewport().querySelector<HTMLElement>('[data-conversation-reply-room]');
+    expect(parseInt(replyRoom?.style.height ?? '0', 10)).toBeGreaterThan(0);
+    expect(replyRoom?.hasAttribute('data-conversation-disclosure-space')).toBe(false);
+  } finally {
+    unmount(ctx);
+  }
+});
 
 it('reveals mobile details that commit after the list captured the click', async () => {
   const ctx = mount('deferred-mobile-disclosure' as SessionId, rowKeys(60), undefined, {

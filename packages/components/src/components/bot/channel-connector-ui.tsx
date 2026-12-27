@@ -57,7 +57,7 @@ export interface SchemaDrivenChannelConnectFormProps {
   readonly onDispatchAction: (
     action: BotTriggerAction
   ) => Promise<SessionBotTriggersResponse | null>;
-  readonly onConnected: (connectionId: string) => void;
+  readonly onConnected: (connectionId: string, info?: { readonly remoteBotName?: string }) => void;
   readonly onCancel: () => void;
 }
 
@@ -78,6 +78,7 @@ export interface ChannelConnectionDetailViewProps {
   readonly onRefreshStatus: () => Promise<void>;
   readonly onEditCredentials: () => void;
   readonly onOpenSession?: (sessionId: SessionId) => void;
+  readonly onPaired?: (connectionId: string, info?: { readonly remoteBotName?: string }) => void;
   readonly onDeleted: () => void;
 }
 
@@ -105,7 +106,7 @@ const styles = stylex.create({
   },
   guideCode: {
     fontFamily: 'var(--font-mono, ui-monospace, monospace)',
-    fontSize: 11,
+    fontSize: text.captionSize,
     paddingInline: space[1],
     paddingBlock: 1,
     borderRadius: 4,
@@ -141,6 +142,7 @@ const styles = stylex.create({
   metaVal: {
     color: colors.label,
     fontWeight: 500,
+    fontVariantNumeric: 'tabular-nums',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
@@ -185,6 +187,7 @@ const styles = stylex.create({
   pairInput: {
     flex: 1,
     minWidth: 0,
+    fontVariantNumeric: 'tabular-nums',
   },
   identityList: {
     display: 'flex',
@@ -215,7 +218,8 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
   },
   identitySub: {
-    fontSize: 11,
+    fontSize: text.captionSize,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   contextBtn: {
@@ -306,6 +310,7 @@ export function ChannelConnectionDetailView({
   onRefreshStatus,
   onEditCredentials,
   onOpenSession,
+  onPaired,
   onDeleted,
 }: ChannelConnectionDetailViewProps) {
   const { t } = useTranslation();
@@ -320,7 +325,8 @@ export function ChannelConnectionDetailView({
   const effectiveError = status.detail ?? runtimeStatus?.lastError ?? connection.lastError;
   const boundIdentityCount = getBotConnectionBoundIdentityCount(connection);
   const accountFieldLabel = manifest?.channelUi?.accountFieldLabel ?? 'Account';
-  const currentGroupScope: BotChannelGroupSessionScope = connection.config.channel.groupSessionScope;
+  const currentGroupScope: BotChannelGroupSessionScope =
+    connection.config.channel.groupSessionScope;
   const supportsThreads = manifest?.channelUi?.supportsThreads !== false;
 
   const handleToggleEnabled = (enabled: boolean) =>
@@ -361,9 +367,13 @@ export function ChannelConnectionDetailView({
     const cleaned = pairingCode.replace(/\s+/g, '').trim();
     if (!/^\d{6}$/.test(cleaned)) {
       toast.error(
-        t('bot.triggers.channel.invalidCode', 'Enter the 6-digit pairing code shown in {{provider}}.', {
-          provider: providerLabel,
-        })
+        t(
+          'bot.triggers.channel.invalidCode',
+          'Enter the 6-digit pairing code shown in {{provider}}.',
+          {
+            provider: providerLabel,
+          }
+        )
       );
       return;
     }
@@ -382,6 +392,9 @@ export function ChannelConnectionDetailView({
             { provider: providerLabel }
           )
         );
+        onPaired?.(connection.id, {
+          remoteBotName: reply.remoteBotName ?? connection.remoteBotName,
+        });
       } else {
         void onRefreshStatus();
       }
@@ -437,7 +450,12 @@ export function ChannelConnectionDetailView({
   }> = [
     { value: 'per_chat', label: t('bot.triggers.channel.scopePerChat', 'Per channel') },
     ...(supportsThreads
-      ? [{ value: 'per_thread' as const, label: t('bot.triggers.channel.scopePerThread', 'Per thread') }]
+      ? [
+          {
+            value: 'per_thread' as const,
+            label: t('bot.triggers.channel.scopePerThread', 'Per thread'),
+          },
+        ]
       : []),
     { value: 'per_user', label: t('bot.triggers.channel.scopePerUser', 'Per member') },
   ];
@@ -561,15 +579,25 @@ export function ChannelConnectionDetailView({
               <Input
                 value={pairingCode}
                 onChange={(event) => setPairingCode(event.target.value)}
+                onKeyDown={(event) => {
+                  if (
+                    event.key === 'Enter' &&
+                    !saving &&
+                    pairingCode.replace(/\s+/g, '').length >= 6
+                  ) {
+                    event.preventDefault();
+                    void handleConfirmPairing();
+                  }
+                }}
                 placeholder={t('bot.triggers.channel.pairingPlaceholder', '6-digit pairing code')}
-                maxLength={6}
+                maxLength={12}
                 inputMode="numeric"
                 data-testid="channel-pairing-code-input"
               />
             </div>
             <Button
               variant="primary"
-              disabled={saving || pairingCode.trim().length < 6}
+              disabled={saving || pairingCode.replace(/\s+/g, '').length < 6}
               onClick={() => void handleConfirmPairing()}
               data-testid="channel-pairing-confirm-btn"
             >
@@ -656,7 +684,9 @@ export function ChannelConnectionDetailView({
                     label={opt.label}
                     active={currentGroupScope === opt.value}
                     disabled={saving}
-                    onClick={() => void handleUpdateChannelSetting({ groupSessionScope: opt.value })}
+                    onClick={() =>
+                      void handleUpdateChannelSetting({ groupSessionScope: opt.value })
+                    }
                   />
                 ))}
               </div>
@@ -807,13 +837,10 @@ function buildInitialFieldValues(
         break;
       case 'select':
         initial[field.key] =
-          typeof stored === 'string'
-            ? stored
-            : (field.defaultValue ?? field.options[0]!.value);
+          typeof stored === 'string' ? stored : (field.defaultValue ?? field.options[0]!.value);
         break;
       case 'text':
-        initial[field.key] =
-          typeof stored === 'string' ? stored : (field.defaultValue ?? '');
+        initial[field.key] = typeof stored === 'string' ? stored : (field.defaultValue ?? '');
         break;
     }
   }
@@ -916,7 +943,7 @@ export function SchemaDrivenChannelConnectForm({
             name: reply.remoteBotName || botName,
           })
         );
-        onConnected(reply.connectionId);
+        onConnected(reply.connectionId, { remoteBotName: reply.remoteBotName });
       }
     });
   };

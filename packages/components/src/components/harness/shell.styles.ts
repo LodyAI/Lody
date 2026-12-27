@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { hx } from './harness.tokens.stylex';
 
 /**
@@ -22,7 +23,7 @@ export const shell = stylex.create({
     flexDirection: 'column',
     color: hx.text,
     fontFamily: 'var(--font-sans, ui-sans-serif, system-ui, -apple-system, sans-serif)',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: 1.45,
     fontFeatureSettings: "'cv11', 'ss01', 'ss03'",
     /**

@@ -1000,13 +1000,31 @@ export function createGitFixtureRepo(rootDir: string): string {
   return repoDir;
 }
 
+const AGENT_CONFIG_PREPARE_RETRY_TIMEOUT_MS = 15_000;
+const AGENT_CONFIG_PREPARE_RETRY_INTERVAL_MS = 100;
+
+function isTransientAgentConfigPreparingResponse(saved: { status: number; json: any }): boolean {
+  if (saved.status !== 200 || saved.json?.ok !== true) return false;
+  const outcome = saved.json?.result?.outcome;
+  return (
+    outcome?.ok === false &&
+    outcome?.code === 'unavailable' &&
+    typeof outcome?.error === 'string' &&
+    /still preparing/i.test(outcome.error)
+  );
+}
+
 export async function registerMockAcpV2(
   daemon: DaemonHandle,
   dp: DataPlaneTestClient,
   agents: readonly { id: string; name: string; args: string[] }[] = [
     { id: 'cfg-parity-v2', name: 'Mock Parity V2', args: [createMockAcpV2Script(daemon.tmpRoot)] },
   ],
-  options: { mode?: 'auto' | 'rpc' } = {}
+  options: {
+    mode?: 'auto' | 'rpc';
+    rpcReadyTimeoutMs?: number;
+    rpcRetryIntervalMs?: number;
+  } = {}
 ) {
   const { machineId, workspaceId } = daemon;
   const room = { scope: 'flock-doc' as const, flockDocId: `${workspaceId}:mf:${machineId}` };
@@ -1025,20 +1043,44 @@ export async function registerMockAcpV2(
 
   const useRpc = options.mode === 'rpc';
   if (useRpc) {
+    const rpcReadyTimeoutMs = options.rpcReadyTimeoutMs ?? AGENT_CONFIG_PREPARE_RETRY_TIMEOUT_MS;
+    const rpcRetryIntervalMs = options.rpcRetryIntervalMs ?? AGENT_CONFIG_PREPARE_RETRY_INTERVAL_MS;
     for (const config of configs) {
-      const saved = await daemon.machineRpc({
-        workspaceId,
-        machineId,
-        method: 'machine/agent-config',
-        params: {
-          action: 'save',
-          operationId: crypto.randomUUID(),
-          expectedRevision: null,
-          config,
-        },
-      });
-      if (saved.status !== 200 || !saved.json?.ok || !saved.json?.result?.outcome?.ok) {
-        throw new Error(`Failed to save mock Agent ${config.id}: ${JSON.stringify(saved.json)}`);
+      const operationId = crypto.randomUUID();
+      const deadline = Date.now() + rpcReadyTimeoutMs;
+      let attempts = 0;
+      while (true) {
+        attempts += 1;
+        const saved = await daemon.machineRpc({
+          workspaceId,
+          machineId,
+          method: 'machine/agent-config',
+          params: {
+            action: 'save',
+            operationId,
+            expectedRevision: null,
+            config,
+          },
+        });
+        if (
+          saved.status === 200 &&
+          saved.json?.ok === true &&
+          saved.json?.result?.outcome?.ok === true
+        ) {
+          break;
+        }
+        if (!isTransientAgentConfigPreparingResponse(saved)) {
+          throw new Error(
+            `Failed to save mock Agent ${config.id} (status=${saved.status}): ${JSON.stringify(saved.json)}`
+          );
+        }
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          throw new Error(
+            `Timed out after ${rpcReadyTimeoutMs}ms (${attempts} attempts) waiting for Agent store readiness while saving mock Agent ${config.id}: ${JSON.stringify(saved.json)}`
+          );
+        }
+        await sleep(Math.min(rpcRetryIntervalMs, remainingMs));
       }
     }
   } else {

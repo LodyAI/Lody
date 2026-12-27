@@ -678,6 +678,7 @@ const viewStyles = stylex.create({
     flexGrow: 0,
     flexShrink: 1,
     flexBasis: 'auto',
+    fontVariantNumeric: 'tabular-nums',
   },
   activityGroupLabelDesktop: {
     minWidth: 0,
@@ -685,6 +686,7 @@ const viewStyles = stylex.create({
     flexShrink: 1,
     flexBasis: 'auto',
     fontWeight: themeFontWeight.normal,
+    fontVariantNumeric: 'tabular-nums',
   },
 
   emptyState: {
@@ -3442,19 +3444,21 @@ const SCROLL_TO_LATEST_REDUCED_EXIT_MS = 20;
  * content beyond the threshold (excluding any synthetic reply-room spacer) AND
  * either the reader has scrolled meaningfully away from the bottom or temporary
  * disclosure-collapse reply room is holding follow open near the end of a long
- * conversation.
+ * conversation. Residual sent-message reply room never counts as content below.
  */
 export function shouldShowScrollToLatestFab({
   scrollHeight,
   clientHeight,
   scrollTop,
   replyRoomHeight = 0,
+  disclosureSpace = false,
   isSticky,
 }: {
   scrollHeight: number;
   clientHeight: number;
   scrollTop: number;
   replyRoomHeight?: number;
+  disclosureSpace?: boolean;
   isSticky: boolean;
 }): boolean {
   if (isSticky) return false;
@@ -3472,7 +3476,7 @@ export function shouldShowScrollToLatestFab({
   if (effectiveScrollHeight <= clientHeight + SCROLL_TO_LATEST_THRESHOLD_PX) {
     return false;
   }
-  if (safeReplyRoom > 0) {
+  if (disclosureSpace && safeReplyRoom > 0) {
     return true;
   }
   const distanceFromBottom = effectiveScrollHeight - Math.max(0, scrollTop) - clientHeight;
@@ -4267,6 +4271,8 @@ export const SessionChatStreamView = forwardRef<
       const clientHeight = viewport.clientHeight;
       const scrollTop = viewport.scrollTop;
       const replyRoomHeight = replyRoom?.offsetHeight ?? 0;
+      const disclosureSpace =
+        replyRoom?.hasAttribute('data-conversation-disclosure-space') ?? false;
       const below = scrollHeight - scrollTop - clientHeight - replyRoomHeight;
       setHasContentBelow(below > 1);
       setCanShowScrollToLatest(
@@ -4275,6 +4281,7 @@ export const SessionChatStreamView = forwardRef<
           clientHeight,
           scrollTop,
           replyRoomHeight,
+          disclosureSpace,
           isSticky: isStickyRef.current,
         })
       );
@@ -4512,8 +4519,17 @@ export const SessionChatStreamView = forwardRef<
       const content = scrollViewportElement.firstElementChild;
       if (content) observer.observe(content);
       if (replyRoom) observer.observe(replyRoom);
+      let attrObserver: MutationObserver | null = null;
+      if (replyRoom && typeof MutationObserver !== 'undefined') {
+        attrObserver = new MutationObserver(() => syncHasContentBelow());
+        attrObserver.observe(replyRoom, {
+          attributes: true,
+          attributeFilter: ['data-conversation-disclosure-space'],
+        });
+      }
       return () => {
         observer.disconnect();
+        attrObserver?.disconnect();
         replyRoomRef.current = null;
       };
     }, [scrollViewportElement, syncHasContentBelow, syncStickyWorkGroupRef]);

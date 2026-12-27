@@ -25,12 +25,14 @@ import { AgentIcon } from '@/components/icons/agent-icon';
 import { useAcpSelectorOptions } from '@/hooks/use-acp-selector-options';
 import { orderAcpConfigOptionSelectors } from '@/lib/acp-selector-order';
 import { permissionModeControlLabel, resolvePermissionModeFace } from '@/lib/permission-mode-face';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
   themeDuration,
   themeEasing,
   themeFontSize,
   themeFontWeight,
+  themeLineHeight,
   themeRadius,
   themeSpace,
 } from '../../style/theme-scale.stylex';
@@ -80,7 +82,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: themeFontSize.sm,
-    lineHeight: 1.25,
+    lineHeight: themeLineHeight.sm,
     fontWeight: themeFontWeight.semibold,
     color: themeColors.foreground,
   },
@@ -90,7 +92,7 @@ const styles = stylex.create({
     minWidth: 0,
     alignItems: 'center',
     gap: themeSpace[1.5],
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: themeColors.mutedForeground,
   },
   agentIcon: {
@@ -135,17 +137,16 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: themeSpace[1.5],
-    fontSize: '10px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontWeight: themeFontWeight.medium,
-    textTransform: 'uppercase',
-    letterSpacing: '0.08em',
     color: 'hsl(var(--muted-foreground) / 0.7)',
   },
   promptText: {
     marginTop: themeSpace[1.5],
     whiteSpace: 'pre-wrap',
     overflowWrap: 'break-word',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: 1.7,
     color: themeColors.mutedForeground,
   },
@@ -170,7 +171,7 @@ const styles = stylex.create({
     },
     paddingInline: themeSpace[2.5],
     paddingBlock: themeSpace[1.5],
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: themeFontWeight.medium,
     color: themeColors.foreground,
     transitionProperty:
@@ -196,8 +197,8 @@ const styles = stylex.create({
   rowGlyphMuted: { color: 'hsl(var(--muted-foreground) / 0.7)' },
   rowLabel: {
     flexShrink: 0,
-    fontSize: '10.5px',
-    lineHeight: 1.25,
+    fontSize: text.captionSize,
+    lineHeight: 1.4,
     color: 'hsl(var(--muted-foreground) / 0.7)',
   },
   rowValue: {
@@ -207,7 +208,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: '0.8rem',
-    lineHeight: 1.25,
+    lineHeight: 1.4,
   },
   rowValueWarning: {
     fontWeight: themeFontWeight.medium,

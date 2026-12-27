@@ -82,6 +82,7 @@ const styles = stylex.create({
     fontSize: '1em',
     fontWeight: themeFontWeight.medium,
     color: themeColors.foreground,
+    textWrap: 'balance',
   },
   /* The stack's gap: Tailwind's `space-y-1` put the space under the title,
      which is the only child before the description. */
@@ -92,6 +93,7 @@ const styles = stylex.create({
     fontSize: '0.8em',
     lineHeight: '1.25rem',
     color: themeColors.mutedForeground,
+    textWrap: 'pretty',
   },
   action: { paddingTop: themeSpace[1] },
 });

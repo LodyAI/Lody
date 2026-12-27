@@ -133,6 +133,7 @@ const styles = stylex.create({
     lineHeight: field.labelLeading,
     fontWeight: 400,
     letterSpacing: text.controlTracking,
+    fontVariantNumeric: 'tabular-nums',
     whiteSpace: 'nowrap',
     color: { default: field.hint, ':hover:not(:disabled)': field.value },
     cursor: { default: 'pointer', ':disabled': 'default' },

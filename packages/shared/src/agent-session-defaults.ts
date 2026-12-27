@@ -22,6 +22,7 @@ export type ModelScopedSessionDefaultConfigId =
  * and Bot-level `BotRunConfig`.
  */
 export type SessionRunConfigDefaults = {
+  readonly modeId?: string;
   readonly modelId?: string;
   readonly configOptionValues?: Readonly<Record<string, AcpConfigOptionValue | undefined>>;
   readonly modelConfigOptionValues?: Readonly<
@@ -40,6 +41,25 @@ export const isModelScopedSessionDefaultConfigId = (
   isPerModelControlConfigId(configId) || configId === ACP_THOUGHT_LEVEL_CATEGORY;
 
 /**
+ * Resolves the explicitly configured model id from `modelId` or
+ * `configOptionValues[modelConfigId]` (default `'model'`).
+ */
+export function resolveConfiguredModelId(
+  config:
+    | {
+        readonly modelId?: string;
+        readonly configOptionValues?: Readonly<Record<string, AcpConfigOptionValue | undefined>>;
+      }
+    | undefined,
+  modelConfigId = 'model'
+): string | undefined {
+  const direct = config?.modelId?.trim();
+  if (direct) return direct;
+  const option = config?.configOptionValues?.[modelConfigId];
+  return typeof option === 'string' ? option.trim() || undefined : undefined;
+}
+
+/**
  * Resolves the effective `configOptionValues` from `SessionRunConfigDefaults` for
  * a specific `targetModelId`:
  * - Session-wide defaults (`mode`, `permission_mode`, `plan_mode`, etc.) always apply.
@@ -54,9 +74,7 @@ export function resolveSessionDefaultConfigOptionValues(
 ): Record<string, AcpConfigOptionValue> {
   if (!defaults) return {};
   const rawConfigOptionValues = defaults.configOptionValues ?? {};
-  const defaultsModelId =
-    defaults.modelId ??
-    (typeof rawConfigOptionValues.model === 'string' ? rawConfigOptionValues.model : undefined);
+  const defaultsModelId = resolveConfiguredModelId(defaults);
   const matchesDefaultsModel =
     !defaultsModelId || !targetModelId || targetModelId === defaultsModelId;
   const resolved: Record<string, AcpConfigOptionValue> = {};
@@ -87,24 +105,25 @@ export function resolveSessionDefaultConfigOptionValues(
  * request left out, and model-scoped defaults never bleed across different models.
  */
 export function withAgentSessionDefaults<
-  T extends { modelId?: string; configOptionValues?: Record<string, AcpConfigOptionValue> },
+  T extends {
+    modeId?: string;
+    modelId?: string;
+    configOptionValues?: Record<string, AcpConfigOptionValue>;
+  },
 >(config: T, defaults: SessionRunConfigDefaults | undefined): T {
   if (!defaults) return config;
-  const explicitModelId =
-    config.modelId ??
-    (typeof config.configOptionValues?.model === 'string'
-      ? config.configOptionValues.model
+  const explicitModeId =
+    config.modeId ??
+    (typeof config.configOptionValues?.mode === 'string'
+      ? config.configOptionValues.mode
       : undefined);
-  const effectiveModelId =
-    explicitModelId ??
-    defaults.modelId ??
-    (typeof defaults.configOptionValues?.model === 'string'
-      ? defaults.configOptionValues.model
-      : undefined);
+  const explicitModelId = resolveConfiguredModelId(config);
+  const effectiveModelId = explicitModelId ?? resolveConfiguredModelId(defaults);
   const baseValues = resolveSessionDefaultConfigOptionValues(defaults, effectiveModelId);
   const configOptionValues = { ...baseValues, ...config.configOptionValues };
   return {
     ...config,
+    ...(explicitModeId || !defaults.modeId ? {} : { modeId: defaults.modeId }),
     ...(explicitModelId || !defaults.modelId ? {} : { modelId: defaults.modelId }),
     ...(Object.keys(configOptionValues).length ? { configOptionValues } : {}),
   };

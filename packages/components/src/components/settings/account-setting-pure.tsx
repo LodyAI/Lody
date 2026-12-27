@@ -11,7 +11,7 @@ import { Input } from '@lody/ui/input';
 import { Field as UiField } from '@lody/ui/field';
 import { Alert } from '@lody/ui/alert';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { duration, space } from '@lody/ui/tokens/scales.stylex';
+import { duration, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Menu } from '@/ui/menu';
 import type { OrganizationMemberRef, OrganizationMemberRole } from '@/lib/organization-member-role';
 import { Dialog } from '@/ui/dialog';
@@ -78,7 +78,12 @@ const styles = stylex.create({
   dialogBody: { display: 'flex', flexDirection: 'column', gap: space[3] },
   dialogForm: { display: 'flex', flexDirection: 'column', gap: space[4] },
   field: { display: 'flex', flexDirection: 'column', gap: space[1.5] },
-  prose: { margin: 0, fontSize: '13px', lineHeight: 1.5, color: colors.secondaryLabel },
+  prose: {
+    margin: 0,
+    fontSize: text.subheadlineSize,
+    lineHeight: 1.5,
+    color: colors.secondaryLabel,
+  },
   alignSelfStart: { alignSelf: 'flex-start' },
 });
 

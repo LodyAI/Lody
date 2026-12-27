@@ -178,7 +178,8 @@ const styles = stylex.create({
   },
   tabSaveTag: {
     marginLeft: space[1.5],
-    fontSize: '11px',
+    fontSize: uiText.captionSize,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.accent,
   },
   priceUnit: { fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
@@ -232,6 +233,7 @@ const styles = stylex.create({
     color: colors.label,
     fontSize: '1.125em',
     lineHeight: 1.3,
+    fontVariantNumeric: 'tabular-nums',
   },
   chargeAmount: {
     color: colors.label,

@@ -10,7 +10,7 @@ import {
 import { Check, Monitor, Search, X } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { Popover } from '@lody/ui/popover';
 import { Tooltip } from '@lody/ui/tooltip';
 import { filterFuzzyOptions } from '@/lib/fuzzy-option-filter';
@@ -111,7 +111,7 @@ const styles = stylex.create({
   hint: {
     flexShrink: 0,
     color: themeColors.mutedForeground,
-    fontSize: 'calc(var(--ui-font-size, 14px) * 11 / 14)',
+    fontSize: text.captionSize,
   },
   statusSlot: {
     display: 'inline-flex',

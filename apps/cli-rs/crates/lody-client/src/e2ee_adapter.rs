@@ -134,6 +134,26 @@ impl ControlBackendE2eeAdapter {
     }
 }
 
+// The runtime accepts envelopes only via its backend. Scope the staged page to this
+// one receive future so cancellation and concurrent mailbox reads cannot inherit it.
+tokio::task_local! {
+    static STAGED_PAGE: (GroupId, DeviceId, loro_e2ee::EnvelopeRecord);
+}
+
+pub(crate) async fn receive_staged_envelope(
+    runtime: &loro_e2ee::E2eeRuntime,
+    group: GroupId,
+    recipient: DeviceId,
+    envelope: loro_e2ee::EnvelopeRecord,
+) -> Result<loro_e2ee::EnvelopeSyncReport, RuntimeError> {
+    let mut report = STAGED_PAGE
+        .scope((group, recipient, envelope), runtime.sync_envelopes())
+        .await?;
+    // A staged row never acknowledges a mailbox delivery.
+    report.acked_ids.clear();
+    Ok(report)
+}
+
 /// Implements [`E2eeBackend`] by forwarding each listed method to the attached blind
 /// backend; without one, fails with `BackendError::Unsupported(op)`, which callers use for
 /// feature detection, so each `op` literal is part of the contract.
@@ -141,6 +161,25 @@ macro_rules! forward_to_blind_backend {
     ($($op:literal => fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty;)*) => {
         #[async_trait]
         impl E2eeBackend for ControlBackendE2eeAdapter {
+            async fn fetch_envelopes(&self, group: &GroupId, recipient: &DeviceId, cursor: Option<&str>) -> Result<EnvelopePage, BackendError> {
+                if let Ok(page) = STAGED_PAGE.try_with(|(gid, device, envelope)| {
+                    if gid != group || device != recipient || cursor.is_some() {
+                        return Err(BackendError::Protocol("staged recipient changed".into()));
+                    }
+                    Ok(EnvelopePage { envelopes: vec![envelope.clone()], next_cursor: None })
+                }) {
+                    return page;
+                }
+                self.require_blind("fetch_envelopes")?.fetch_envelopes(group, recipient, cursor).await
+            }
+
+            async fn ack_envelopes(&self, group: &GroupId, recipient: &DeviceId, ids: &[String]) -> Result<(), BackendError> {
+                if STAGED_PAGE.try_with(|_| ()).is_ok() {
+                    return Ok(());
+                }
+                self.require_blind("ack_envelopes")?.ack_envelopes(group, recipient, ids).await
+            }
+
             $(
                 async fn $name(&self, $($arg: $ty),*) -> Result<$ret, BackendError> {
                     self.require_blind($op)?.$name($($arg),*).await
@@ -156,8 +195,6 @@ forward_to_blind_backend! {
     "append_ledger_event" => fn append_ledger_event_with_metadata(group: &GroupId, expected_head_seq: u64, signed_event_cbor: Vec<u8>, metadata: AppendLedgerEventMetadata) -> AppendLedgerReceipt;
     "fetch_latest_snapshot" => fn fetch_latest_snapshot(group: &GroupId) -> Option<SignedSnapshotRecord>;
     "publish_snapshot" => fn publish_snapshot(group: &GroupId, snapshot: SignedSnapshotRecord) -> ();
-    "fetch_envelopes" => fn fetch_envelopes(group: &GroupId, recipient: &DeviceId, cursor: Option<&str>) -> EnvelopePage;
-    "ack_envelopes" => fn ack_envelopes(group: &GroupId, recipient: &DeviceId, ids: &[String]) -> ();
     "envelope_delivery" => fn deliver_envelope(group: &GroupId, recipient: &DeviceId, epoch: u32, envelope_cbor: Vec<u8>) -> ();
     "fetch_envelopes" => fn fetch_recovery_envelopes(group: &GroupId, recovery_device_id: &DeviceId, access_credential: &[u8; 32], cursor: Option<&str>) -> EnvelopePage;
     "stage_epoch" => fn stage_epoch(group: &GroupId, staged: StagedEpochBundle) -> StageToken;

@@ -51,7 +51,7 @@ const styles = stylex.create({
     justifyContent: 'flex-end',
     gap: space[1.5],
     minWidth: 0,
-    fontSize: '11px',
+    fontSize: uiText.captionSize,
     color: colors.secondaryLabel,
   },
   /** In the row the summary shares one line with the name, and gives way first. */

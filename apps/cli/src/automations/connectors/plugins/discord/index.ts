@@ -33,6 +33,7 @@ import {
   DiscordGatewayClient,
   type DiscordWsFactory,
 } from './ws';
+import { discordSetupKit } from './setup';
 
 export const DiscordConnectionSettingsSchema = z.object({
   applicationId: z
@@ -265,6 +266,7 @@ export function createDiscordConnectorPlugin(options?: {
     pluginId: 'discord',
     manifest: DISCORD_CONNECTOR_MANIFEST,
     displayName: 'Discord',
+    setupKit: discordSetupKit,
     deliveryMode: 'push',
     capabilities: ['channel'],
     requiredSecretKeys: ['botToken'],

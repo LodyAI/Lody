@@ -3318,7 +3318,19 @@ describe('Today links and embeds', () => {
   function captureOpened() {
     const opened: string[] = [];
     const original = window.open;
-    window.open = ((url?: string | URL) => {
+    window.open = ((url?: string | URL, _target?: string, features?: string) => {
+      if (features?.includes('noopener') || features?.includes('noreferrer')) return null;
+      if (url === '' || url === 'about:blank') {
+        return {
+          opener: window as Window | null,
+          document: document.implementation.createHTMLDocument(''),
+          location: {
+            replace: (next: string) => {
+              opened.push(next);
+            },
+          },
+        } as unknown as Window;
+      }
       opened.push(String(url));
       return null;
     }) as typeof window.open;

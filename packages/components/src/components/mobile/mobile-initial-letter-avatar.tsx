@@ -82,10 +82,11 @@ export function MobileInitialLetterAvatar({
   const trimmed = name.trim();
   const initial = trimmed.length > 0 ? Array.from(trimmed)[0]!.toUpperCase() : null;
   const hue = stringToHue(hashSeed || name);
+  const props = withClassName(stylex.props(styles.base, styles[size]), className);
   return (
     <span
-      style={{ backgroundColor: `hsl(${hue} 62% 52%)` }}
-      {...withClassName(stylex.props(styles.base, styles[size]), className)}
+      {...props}
+      style={{ ...props.style, backgroundColor: `hsl(${hue} 62% 52%)` }}
       aria-hidden="true"
     >
       {initial ?? fallbackIcon}

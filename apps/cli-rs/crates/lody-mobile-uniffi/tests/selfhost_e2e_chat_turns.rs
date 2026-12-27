@@ -320,12 +320,12 @@ fn attach(client: &MobileLodyClient, events: &Events, ws: &str, generation: u64)
 }
 
 /// Decode the same nested session payload consumed by the native shells.
-fn projected_assistant_item(
+fn projected_session<T>(
     events: &Events,
     from: usize,
     sid: &str,
-    matches: impl Fn(&Value) -> bool,
-) -> Option<Value> {
+    probe: impl Fn(&Value) -> Option<T>,
+) -> Option<T> {
     let log = events.log.lock().expect("events");
     log.iter()
         .skip(from)
@@ -336,15 +336,24 @@ fn projected_assistant_item(
         .filter_map(|event| {
             serde_json::from_str::<Value>(event["payload"]["session"].as_str()?).ok()
         })
-        .find_map(|session| {
-            session["entries"]
-                .as_array()?
-                .iter()
-                .filter(|entry| entry["role"] == "assistant")
-                .flat_map(|entry| entry["items"].as_array().into_iter().flatten())
-                .find(|item| matches(item))
-                .cloned()
-        })
+        .find_map(|session| probe(&session))
+}
+
+fn projected_assistant_item(
+    events: &Events,
+    from: usize,
+    sid: &str,
+    matches: impl Fn(&Value) -> bool,
+) -> Option<Value> {
+    projected_session(events, from, sid, |session| {
+        session["entries"]
+            .as_array()?
+            .iter()
+            .filter(|entry| entry["role"] == "assistant")
+            .flat_map(|entry| entry["items"].as_array().into_iter().flatten())
+            .find(|item| matches(item))
+            .cloned()
+    })
 }
 
 /// Request IDs are assigned by the daemon and differ between implementations.
@@ -1091,7 +1100,15 @@ impl Drop for Peer {
 const PROMPT: &str = "roost-prompt-46d55978dae5494d9d13e19657691c80";
 const TOOL: &str = "roost-tool-79ab135d52444528bf83d14f72ad1b52";
 const REPLY: &str = "roost-reply-79352318bc9c436faa46ea9dfdfa413a";
-const ROOST_CANARIES: [(&str, &str); 3] = [("prompt", PROMPT), ("tool", TOOL), ("reply", REPLY)];
+const REMOVED: &str = "roost-removed-0a9be887775e4388ad53747d3b641fbf";
+const RETAINED: &str = "roost-retained-58943b59ed4c4700ae7a866fecb2627d";
+const ROOST_CANARIES: [(&str, &str); 5] = [
+    ("prompt", PROMPT),
+    ("tool", TOOL),
+    ("reply", REPLY),
+    ("removed", REMOVED),
+    ("retained", RETAINED),
+];
 
 /// A fresh client and listener must recover the visible session without the
 /// daemon, a network grant, a preload via history.read, or a retained snapshot.
@@ -1350,6 +1367,44 @@ fn pair_daemon(
     }
 }
 
+fn withdraw_first_queued_message(client: &MobileLodyClient, events: &Events, ws: &str, sid: &str) {
+    let from = events.len();
+    let remove = "0f1e2d3c-4b5a-4968-8776-655443322191";
+    let keep = "0f1e2d3c-4b5a-4968-8776-655443322192";
+    for (id, marker) in [(remove, REMOVED), (keep, RETAINED)] {
+        let queued = must(
+            client,
+            "sendTurn",
+            json!({
+                "workspaceId":ws, "machineId":MACHINE, "sessionId":sid, "id":id, "queue":true,
+                "text":format!("[MARK:{marker}] [SCRIPTED:REPLY:{marker}]")
+            }),
+        );
+        assert_eq!(queued["state"], "queued", "{queued}");
+    }
+    let visible_queue = |from, ids: &[&str]| {
+        events.try_wait(|| {
+            projected_session(events, from, sid, |session| {
+                let items = session["queuedMessages"].as_array()?;
+                let visible = items.iter().filter_map(|item| item["id"].as_str());
+                if !visible.eq(ids.iter().copied()) {
+                    return None;
+                }
+                items.first()?["cid"].as_str().map(str::to_owned)
+            })
+        })
+    };
+    let cid = visible_queue(from, &[remove, keep]).expect("both drafts visible on the phone");
+    let before_remove = events.len();
+    let result = must(
+        client,
+        "manageMessageQueue",
+        json!({"action":"remove", "sessionId":sid, "itemId":cid}),
+    );
+    assert_eq!(result["state"], "ok", "{result}");
+    visible_queue(before_remove, &[keep]).expect("phone shows only the retained draft");
+}
+
 fn encrypted_roost(
     client: &MobileLodyClient,
     events: &Events,
@@ -1433,6 +1488,11 @@ fn encrypted_roost(
     let request_id = request["permission"]["requestId"]
         .as_str()
         .expect("permission id");
+    if rust {
+        // The pending permission keeps the first turn open until the phone
+        // has withdrawn one of two messages from the real session queue.
+        withdraw_first_queued_message(client, events, ws, sid);
+    }
     let approve = || {
         let answer = must(
             client,
@@ -1453,6 +1513,15 @@ fn encrypted_roost(
             })
         })
         .expect("daemon verified permission response");
+    if rust {
+        events
+            .try_wait(|| {
+                projected_assistant_item(events, from, sid, |item| {
+                    item.to_string().contains(RETAINED)
+                })
+            })
+            .expect("retained message ran after approval");
+    }
 
     // A follow-up must execute via the normal mobile send path. Check an assistant
     // item specifically so the optimistic local echo cannot satisfy this assertion.
@@ -1494,6 +1563,15 @@ fn encrypted_roost(
         .lines()
         .map(|s| serde_json::from_str(s).expect("ACP event"))
         .collect();
+    if rust {
+        let delivered: Vec<_> = records
+            .iter()
+            .filter(|e| e["event"] == "prompt-start" && e["mode"] != "title")
+            .filter_map(|e| e["marker"].as_str())
+            .filter(|marker| matches!(*marker, REMOVED | RETAINED))
+            .collect();
+        assert_eq!(delivered, [RETAINED], "agent saw the wrong queue");
+    }
     for (marker, expected) in [(PROMPT, "permission"), (REPLY, "reply")] {
         // The separate title generator also sees the original prompt's marker.
         let starts: Vec<_> = records

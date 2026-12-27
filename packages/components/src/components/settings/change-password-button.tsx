@@ -4,7 +4,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { ArrowLeft } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { Spinner } from '@lody/ui/spinner';
 import { toast } from '@/lib/toast';
 import { describeAccountActionError } from '@/lib/account-action-error';
@@ -39,7 +39,7 @@ const styles = stylex.create({
   steps: { position: 'relative', overflow: 'hidden', paddingBlock: space[1] },
   field: { display: 'flex', flexDirection: 'column', gap: space[1.5] },
   fields: { display: 'flex', flexDirection: 'column', gap: space[3] },
-  error: { margin: 0, fontSize: '12px', lineHeight: 1.375, color: colors.destructive },
+  error: { margin: 0, fontSize: text.footnoteSize, lineHeight: 1.375, color: colors.destructive },
   icon: { width: '14px', height: '14px', flexShrink: 0 },
 });
 

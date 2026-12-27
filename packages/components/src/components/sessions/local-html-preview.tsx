@@ -4,6 +4,7 @@ import { getIpcServices } from '@/lib/electron-ipc-client';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { Checkbox } from '@lody/ui/checkbox';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { AlertDialog } from '@/ui/dialog';
 
 const styles = stylex.create({
@@ -20,11 +21,11 @@ const styles = stylex.create({
     alignItems: 'flex-start',
     gap: 8,
     cursor: 'pointer',
-    fontSize: 13,
+    fontSize: text.subheadlineSize,
     lineHeight: 1.45,
   },
   optionText: { display: 'flex', flexDirection: 'column', gap: 2 },
-  optionHint: { color: 'hsl(var(--muted-foreground))', fontSize: 12 },
+  optionHint: { color: 'hsl(var(--muted-foreground))', fontSize: text.footnoteSize },
 });
 
 /**

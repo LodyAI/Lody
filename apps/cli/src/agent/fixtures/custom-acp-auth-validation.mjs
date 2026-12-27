@@ -21,6 +21,9 @@ const agent = acp
     if (process.env.TERM !== undefined) {
       throw new Error('TERM must not reach a headless ACP protocol process');
     }
+    if (process.env.BROWSER !== 'none') {
+      throw new Error('BROWSER=none must reach an ACP protocol authentication process');
+    }
     return {
       protocolVersion: params.protocolVersion,
       authMethods: [

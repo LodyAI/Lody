@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 
 /**
  * The ONE panel treatment for framed conversation content: the plan-exit card's
@@ -71,7 +72,7 @@ export const conversationPanelStyles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: 'hsl(var(--muted-foreground) / 1)',
   },
   body: {

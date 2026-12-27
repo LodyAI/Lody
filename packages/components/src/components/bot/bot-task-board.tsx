@@ -184,8 +184,9 @@ const styles = stylex.create({
     lineHeight: text.bodyLeading,
     fontWeight: 600,
     color: colors.label,
+    textWrap: 'balance',
   },
-  emptyBody: { margin: 0, maxWidth: '22rem' },
+  emptyBody: { margin: 0, maxWidth: '22rem', textWrap: 'pretty' },
 });
 
 const BUCKET_LABELS: Record<BotTaskBoardBucket, [key: string, fallback: string]> = {

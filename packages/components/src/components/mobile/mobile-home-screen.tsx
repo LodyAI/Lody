@@ -1,3 +1,5 @@
+import type { TFunction } from 'i18next';
+import { useTranslation } from 'react-i18next';
 import { SchedulesWorkspace } from '../schedules/schedules-workspace';
 import { Button } from '@lody/ui/button';
 import {
@@ -125,6 +127,7 @@ const styles = stylex.create({
     fontSize: 'var(--text-base)',
     lineHeight: 'var(--text-base--line-height)',
     fontWeight: 'var(--font-weight-semibold)',
+    textWrap: 'balance',
     color: 'hsl(var(--foreground))',
   },
   helpDescription: {
@@ -132,6 +135,7 @@ const styles = stylex.create({
     maxWidth: '24rem',
     fontSize: 'var(--text-sm)',
     lineHeight: 'var(--leading-relaxed)',
+    textWrap: 'pretty',
     color: 'hsl(var(--muted-foreground))',
   },
   /* The Material-icon wrapper: a sized box the icon fills. */
@@ -242,7 +246,7 @@ const styles = stylex.create({
     display: 'block',
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.semibold,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
   sheetOptionHint: {
     marginTop: themeSpace[0.5],
@@ -452,8 +456,6 @@ const styles = stylex.create({
     paddingTop: themeSpace[3],
     fontSize: '0.72rem',
     fontWeight: themeFontWeight.semibold,
-    textTransform: 'uppercase',
-    letterSpacing: '0.025em',
     color: themeColors.mutedForeground,
   },
   machineGroupHeading: {
@@ -471,7 +473,6 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.78rem',
     fontWeight: themeFontWeight.semibold,
-    letterSpacing: '-0.025em',
     color: themeColors.foreground,
   },
   machinePrivateButton: {
@@ -567,7 +568,7 @@ const styles = stylex.create({
   listRowTitle: {
     fontSize: '1.02rem',
     fontWeight: themeFontWeight.semibold,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
   listRowTitleWrap: {
     minWidth: 0,
@@ -582,7 +583,7 @@ const styles = stylex.create({
   listRowSuffix: {
     fontSize: '0.78rem',
     fontWeight: themeFontWeight.normal,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     color: themeColors.mutedForeground,
   },
   listRowSuffixWrap: {
@@ -608,8 +609,6 @@ const styles = stylex.create({
     paddingBottom: themeSpace[1],
     fontSize: '0.72rem',
     fontWeight: themeFontWeight.semibold,
-    textTransform: 'uppercase',
-    letterSpacing: '0.025em',
     color: themeColors.mutedForeground,
   },
   recentsScroller: {
@@ -646,7 +645,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: '0.7rem',
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     color: themeColors.mutedForeground,
   },
   recentCardName: {
@@ -655,7 +654,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.85rem',
     fontWeight: themeFontWeight.semibold,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
   recentAvatar: {
     height: themeSpace[8],
@@ -936,6 +935,7 @@ const styles = stylex.create({
     fontSize: '0.9rem',
     fontWeight: themeFontWeight.semibold,
     lineHeight: 1.375,
+    textWrap: 'balance',
     color: themeColors.foreground,
   },
   inboxCardDescription: {
@@ -943,6 +943,7 @@ const styles = stylex.create({
     display: 'block',
     fontSize: '0.78rem',
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   inboxCardAction: {
@@ -1045,6 +1046,7 @@ const styles = stylex.create({
     marginBlockEnd: { default: themeSpace[1], ':last-child': 0 },
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
+    textWrap: 'balance',
     color: themeColors.foreground,
   },
   onboardingBody: {
@@ -1052,6 +1054,7 @@ const styles = stylex.create({
     marginBlockEnd: { default: themeSpace[1], ':last-child': 0 },
     fontSize: '0.8rem',
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   onboardingCard: {
@@ -1082,6 +1085,7 @@ const styles = stylex.create({
     marginTop: themeSpace[2.5],
     fontSize: '0.75rem',
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   onboardingShareButton: {
@@ -1130,8 +1134,6 @@ const styles = stylex.create({
   onboardingStepsHeading: {
     fontSize: '0.72rem',
     fontWeight: themeFontWeight.medium,
-    textTransform: 'uppercase',
-    letterSpacing: '0.025em',
     color: themeColors.mutedForeground,
   },
   onboardingStepList: {
@@ -1157,11 +1159,13 @@ const styles = stylex.create({
     backgroundColor: themeColors.muted,
     fontSize: '0.68rem',
     fontWeight: themeFontWeight.medium,
+    fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
   onboardingStepText: {
     fontSize: '0.78rem',
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   onboardingInlineIcon: {
@@ -1236,6 +1240,7 @@ const styles = stylex.create({
     textAlign: 'center',
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   tabEmptyAction: {
@@ -2213,6 +2218,7 @@ function RecentItemsRow<TItem extends { id: string }>({
    render of the parent, and the tab callbacks are passed to
    `<MobileWorkspaceTabBar>` via plain props, not closures. */
 function workspaceTabSpecs(
+  t: TFunction,
   labels: MobileHomeScreenLabels,
   showInboxTab = false
 ): ReadonlyArray<MobileBottomTabBarTabSpec<MobileHomeTab>> {
@@ -2228,7 +2234,7 @@ function workspaceTabSpecs(
             material: (
               <BellRing className={stylex.props(styles.icon6).className} strokeWidth={1.75} />
             ),
-            label: labels.inboxTab ?? 'Inbox',
+            label: labels.inboxTab ?? t('chat.contextSwitch.inbox', 'Inbox'),
           },
         ]
       : []),
@@ -2236,13 +2242,13 @@ function workspaceTabSpecs(
       key: 'chat',
       ios: <MessageCircle className={stylex.props(styles.icon6).className} strokeWidth={1.75} />,
       material: <MobileReactIcon icon={MdChat} className={stylex.props(styles.icon6).className} />,
-      label: labels.chatTab ?? 'Chat',
+      label: labels.chatTab ?? t('chat.contextSwitch.chat', 'Chat'),
     },
     {
       key: 'schedules',
       ios: <Clock3 className={stylex.props(styles.icon6).className} />,
       material: <Clock3 className={stylex.props(styles.icon6).className} />,
-      label: labels.schedulesTab ?? 'Schedules',
+      label: labels.schedulesTab ?? t('schedules.title', 'Schedules'),
     },
     {
       key: 'projects',
@@ -2250,27 +2256,21 @@ function workspaceTabSpecs(
       material: (
         <MobileReactIcon icon={MdFolderCopy} className={stylex.props(styles.icon6).className} />
       ),
-      label: labels.projectsTab ?? '项目',
+      label: labels.projectsTab ?? t('chat.contextSwitch.projects', 'Projects'),
     },
   ];
 }
 
-/* Storybook / unconfigured callers see hard-coded Chinese fallbacks
-   here — in production every caller threads through chat-landing,
-   which supplies its own localized `labels.searchPlaceholder` (see
-   the `useMemo` in chat-landing that picks the per-tab i18n key).
-   Keep the fallbacks Chinese to match this repo's dev language; the
-   i18n scanner can't reach inline literals like these because they
-   aren't wrapped in `t()`. */
 function defaultSearchPlaceholder(
+  t: TFunction,
   tab: MobileHomeTab,
   sub: MobileProjectsSubTab | undefined
 ): string {
-  if (tab === 'inbox') return '搜索';
-  if (tab === 'chat') return '搜索对话';
-  if (tab === 'schedules') return '搜索定时任务';
-  if (sub === 'github') return '搜索仓库';
-  return '搜索项目';
+  if (tab === 'inbox') return t('chat.mobileHome.searchPlaceholderInbox', 'Search');
+  if (tab === 'chat') return t('chat.mobileHome.searchPlaceholderChat', 'Search conversations');
+  if (tab === 'schedules') return t('schedules.search', 'Search schedules');
+  if (sub === 'github') return t('chat.mobileHome.searchPlaceholderGithub', 'Search repositories');
+  return t('chat.mobileHome.searchPlaceholderLocal', 'Search projects');
 }
 
 /* Merge the two recent arrays into a single newest-first sorted list,
@@ -2523,6 +2523,7 @@ export function MobileHomeScreen({
   showArchived = false,
   onShowArchivedToggle,
 }: MobileHomeScreenProps) {
+  const { t } = useTranslation();
   /* `workspaceOptions` was the source for the inline workspace dropdown
      menu — that's now handled by `MobileWorkspaceSwitcherSheet` rendered
      by the parent. The prop stays on the type for backward compatibility
@@ -2624,7 +2625,7 @@ export function MobileHomeScreen({
     theme ?? (isIOSRuntimeEnvironment() ? 'ios' : 'material');
 
   const searchPlaceholder =
-    labels.searchPlaceholder ?? defaultSearchPlaceholder(selectedTab, selectedProjectsSubTab);
+    labels.searchPlaceholder ?? defaultSearchPlaceholder(t, selectedTab, selectedProjectsSubTab);
 
   /* Unified recents list for the Projects tab. Merged inside the
      component so callers stay close to their own per-kind data. The
@@ -2637,7 +2638,7 @@ export function MobileHomeScreen({
     selectedTab === 'projects' && homeFold && !normalizedQuery && recentProjectsMerged.length > 0
   );
   const searchAriaLabel = labels.searchAriaLabel ?? searchPlaceholder;
-  const clearSearchAriaLabel = labels.clearSearchAriaLabel ?? 'Clear search';
+  const clearSearchAriaLabel = labels.clearSearchAriaLabel ?? t('common.clear', 'Clear');
 
   /* Status/pull owns the middle chrome while pulling, refreshing, or
      ambient connection needs attention. Search and status must never
@@ -2906,9 +2907,7 @@ export function MobileHomeScreen({
                heading's trailing chip. Stays ABOVE the list scroll region
                (pinned) and rides pull-to-refresh with the list. */}
             <AnimatePresence initial={false}>
-              {selectedTab === 'chat' &&
-              chatFiltersOpen &&
-              effectiveChatFilterPills.length > 0 ? (
+              {selectedTab === 'chat' && chatFiltersOpen && effectiveChatFilterPills.length > 0 ? (
                 <motion.div
                   key="chat-filter-pills"
                   initial={{ height: 0, opacity: 0 }}
@@ -2932,7 +2931,7 @@ export function MobileHomeScreen({
             >
               {selectedTab === 'inbox' ? (
                 <InboxTabView
-                  label={labels.inboxTab ?? 'Inbox'}
+                  label={labels.inboxTab ?? t('chat.contextSwitch.inbox', 'Inbox')}
                   placeholder={labels.inboxPlaceholder}
                   loadingLabel={labels.inboxLoading ?? 'Loading…'}
                   dismissAriaLabel={labels.inboxDismissAriaLabel ?? 'Dismiss'}
@@ -3058,14 +3057,15 @@ export function MobileHomeScreen({
             bottom tabs. Tabs are built locally so the translations stay
             co-located with the other screen copy. */}
         <MobileWorkspaceTabBar<MobileHomeTab>
-          tabs={workspaceTabSpecs(labels, showInboxTab)}
+          tabs={workspaceTabSpecs(t, labels, showInboxTab)}
           selectedTab={selectedTab}
           onTabSelect={(tab) => onTabSelect?.(tab)}
           onNewChat={scheduleTabActive ? () => createScheduleRef.current?.() : onNewChat}
           newChatAriaLabel={
-            scheduleTabActive ? (labels.newSchedule ?? '新建定时任务') : labels.newChatAriaLabel
+            scheduleTabActive
+              ? (labels.newSchedule ?? t('schedules.new', 'New schedule'))
+              : labels.newChatAriaLabel
           }
-          ariaLabel={labels.chatTab ?? '导航'}
           theme={resolvedTheme}
           scrollContainerRef={listScrollRef}
         />

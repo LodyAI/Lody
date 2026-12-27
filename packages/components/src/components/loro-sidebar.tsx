@@ -1,5 +1,5 @@
 import { PluginSidebar } from '../plugins/shell-surfaces';
-import { duration, radius, space } from '@lody/ui/tokens/scales.stylex';
+import { duration, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { avatar as avatarTokens } from '@lody/ui/avatar/avatar.tokens.stylex';
 import { EncryptedWorkspaceMark } from '@/components/e2ee/encrypted-workspace-mark';
@@ -296,7 +296,7 @@ const shellStyles = stylex.create({
     borderRadius: themeRadius.full,
     backgroundColor: themeColors.primary,
     color: themeColors.primaryForeground,
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: themeFontWeight.semibold,
     lineHeight: 1,
     fontVariantNumeric: 'tabular-nums',
@@ -401,11 +401,13 @@ const shellStyles = stylex.create({
     maxWidth: '220px',
     fontWeight: themeFontWeight.medium,
     color: themeColors.sidebarForeground,
+    textWrap: 'balance',
   },
   emptyDescription: {
     marginTop: themeSpace[0.5],
     maxWidth: '220px',
     color: themeColors.sidebarForegroundMuted,
+    textWrap: 'pretty',
   },
   /** A floating panel above the bottom dock. */
   floating: {

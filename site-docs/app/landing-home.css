@@ -188,12 +188,14 @@ html.light .landing-home .underwater-footer__inner {
   font-size: 0.72rem;
   font-weight: 650;
   letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
 .landing-promo-banner__text {
   color: hsl(var(--landing-ink) / 0.92);
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
 .landing-promo-banner__cta {
@@ -273,6 +275,10 @@ html.light .landing-home .underwater-footer__inner {
   text-wrap: balance;
 }
 
+.landing-home:is([data-locale^='zh'], [data-locale='ja'], [data-locale='ko']) .landing-agents h2 {
+  letter-spacing: 0;
+}
+
 .landing-agents ul {
   display: grid;
   max-width: 920px;
@@ -340,11 +346,18 @@ html.light .landing-home .underwater-footer__inner {
 }
 
 .landing-home:is([data-locale^='zh'], [data-locale='ja'])
-  :is(.landing-feature__copy, .landing-community, .landing-tools)
+  :is(.landing-feature__copy, .landing-community, .landing-tools, .landing-close)
   h2 {
   word-break: normal;
   line-height: 1.23;
-  letter-spacing: -0.035em;
+  letter-spacing: -0.02em;
+}
+
+.landing-home[data-locale='ko']
+  :is(.landing-feature__copy, .landing-community, .landing-tools, .landing-close)
+  h2 {
+  line-height: 1.23;
+  letter-spacing: -0.01em;
 }
 
 .landing-feature__copy p {
@@ -1140,6 +1153,10 @@ html.light .flow-diagram {
   text-wrap: balance;
 }
 
+.landing-home:is([data-locale^='zh'], [data-locale='ja'], [data-locale='ko']) .landing-tools h3 {
+  letter-spacing: 0;
+}
+
 .landing-tools > h2 {
   margin-bottom: 48px;
 }
@@ -1401,6 +1418,12 @@ html.light .landing-home {
     font-size: clamp(32px, 10vw, 44px);
     font-weight: 550;
     letter-spacing: -0.04em;
+  }
+
+  .landing-home:not([data-memphis]):is([data-locale^='zh'], [data-locale='ja'], [data-locale='ko'])
+    .landing-close
+    h2 {
+    letter-spacing: -0.01em;
   }
 
   .landing-home:not([data-memphis]) .landing-close .landing-button {

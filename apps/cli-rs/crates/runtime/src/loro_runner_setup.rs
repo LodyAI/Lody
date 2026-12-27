@@ -357,6 +357,12 @@ impl DaemonRuntime {
         }
     }
 
+    pub fn set_degraded_retry_delay(&self, delay: Duration) {
+        if let Some(runner) = &self.loro_runner {
+            runner.set_degraded_retry_delay(delay);
+        }
+    }
+
     /// How long a turn offered ahead of its message waits for that message.
     pub fn set_offered_message_wait(&self, wait: Duration) {
         if let Some(runner) = &self.loro_runner {

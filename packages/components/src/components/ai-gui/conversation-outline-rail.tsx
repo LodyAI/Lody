@@ -1,3 +1,4 @@
+import { text } from '@lody/ui/tokens/scales.stylex';
 import {
   memo,
   useCallback,
@@ -232,7 +233,7 @@ const styles = stylex.create({
     display: '-webkit-box',
     WebkitBoxOrient: 'vertical',
     WebkitLineClamp: 3,
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     fontWeight: themeFontWeight.medium,
     lineHeight: '1.375',
     color: themeColors.foreground,
@@ -243,7 +244,7 @@ const styles = stylex.create({
     display: '-webkit-box',
     WebkitBoxOrient: 'vertical',
     WebkitLineClamp: 6,
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     lineHeight: '1.625',
     color: themeColors.mutedForeground,
   },

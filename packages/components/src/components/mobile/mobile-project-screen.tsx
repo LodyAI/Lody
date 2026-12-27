@@ -270,10 +270,9 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '15px',
+    fontSize: textScale.calloutSize,
     fontWeight: themeFontWeight.medium,
     lineHeight: 1.375,
-    letterSpacing: '-0.01em',
     color: themeColors.foreground,
   },
   /** An archived row's title. */
@@ -288,7 +287,7 @@ const styles = stylex.create({
   /** The line-diff numbers. */
   rowDiff: {
     flexShrink: 0,
-    fontSize: '11px',
+    fontSize: textScale.captionSize,
     lineHeight: 1,
     letterSpacing: '-0.025em',
     fontVariantNumeric: 'tabular-nums',
@@ -372,11 +371,13 @@ const styles = stylex.create({
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
     fontWeight: themeFontWeight.medium,
+    textWrap: 'balance',
     color: themeColors.foreground,
   },
   placeholderBody: {
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
 
@@ -421,7 +422,6 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.98rem',
     fontWeight: themeFontWeight.semibold,
-    letterSpacing: '-0.025em',
   },
 
   /** A chip in the header's corner. */
@@ -647,6 +647,7 @@ const styles = stylex.create({
     backgroundColor: themeColors.card,
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
 });

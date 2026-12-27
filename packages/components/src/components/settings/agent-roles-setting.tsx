@@ -39,7 +39,7 @@ import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { duration, ease } from '@lody/ui/tokens/scales.stylex';
+import { duration, ease, text } from '@lody/ui/tokens/scales.stylex';
 import { withClassName } from '@/lib/stylex';
 import { SettingsPageActions, SettingsPageLead } from './settings-page-header';
 import { SettingsEmptyState, settingsRecordsCard } from './compact-layout';
@@ -608,8 +608,8 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: '6px',
     minWidth: 0,
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
     cursor: 'default',
   },

@@ -5,6 +5,25 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     #[test]
+    fn native_pairing_keeps_unrelated_conflicts_distinct_from_direction_changes() {
+        use lody_ports::{PortError, PortErrorKind};
+
+        let conflict = PortError::new(PortErrorKind::Conflict, "pairing request already used");
+        assert_eq!(
+            map_runtime_call_error("e2eePairStart", conflict),
+            MobileClientError::conflict("pairing request already used")
+        );
+        let direction = lody_client::e2ee::E2EE_PAIRING_SHOWN_BY_NEW_DEVICE;
+        assert_eq!(
+            map_runtime_call_error(
+                "e2eePairApprove",
+                PortError::new(PortErrorKind::Conflict, direction)
+            ),
+            MobileClientError::conflict(direction)
+        );
+    }
+
+    #[test]
     fn native_file_continuation_distinguishes_refresh_from_conflict_and_denial() {
         use lody_ports::{PortError, PortErrorKind};
         let stale = || PortError::new(PortErrorKind::Conflict, "stale");

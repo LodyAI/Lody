@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { button } from '@lody/ui/button/button.tokens.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { control, space } from '@lody/ui/tokens/scales.stylex';
+import { control, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   SessionSettledMetaSchema,
   type MessageContent,
@@ -96,7 +96,8 @@ const styles = stylex.create({
     paddingInline: button.paddingXSmall,
     fontFamily: 'inherit',
     fontSize: button.text,
-    lineHeight: 1,
+    lineHeight: 1.35,
+    fontVariantNumeric: 'tabular-nums',
     textAlign: 'start',
     userSelect: 'none',
     color: colors.secondaryLabel,
@@ -112,7 +113,6 @@ const styles = stylex.create({
   headerText: {
     display: 'inline-flex',
     alignItems: 'center',
-    lineHeight: 1,
   },
   listCollapsed: {
     minWidth: 0,
@@ -177,7 +177,7 @@ const styles = stylex.create({
     flexShrink: 0,
     width: '14px',
     height: '14px',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: 1,
   },
   agentName: {
@@ -205,7 +205,7 @@ const styles = stylex.create({
     width: '100%',
     color: colors.secondaryLabel,
     fontWeight: 400,
-    lineHeight: 1,
+    lineHeight: 1.35,
   },
   footerChevron: {
     width: '14px',
@@ -216,7 +216,6 @@ const styles = stylex.create({
   footerText: {
     display: 'inline-flex',
     alignItems: 'center',
-    lineHeight: 1,
   },
   // Inline dashed notice — mirrors `session_fork_origin` in `view.tsx`.
   noticeRow: {

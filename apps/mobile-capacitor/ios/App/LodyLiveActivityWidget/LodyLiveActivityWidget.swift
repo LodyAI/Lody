@@ -109,6 +109,7 @@ private struct LodyLockScreenActivityView: View {
                     )
                 )
                     .font(.caption2.weight(.medium))
+                    .monospacedDigit()
                     .foregroundStyle(.white.opacity(0.54))
             }
         }
@@ -328,8 +329,9 @@ private struct LodyConversationRow: View {
             Text(lodyLiveActivityConversationLabel(item))
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(statusColor(item.status))
-                .frame(width: 54, alignment: .leading)
+                .frame(width: 56, alignment: .leading)
                 .lineLimit(1)
+                .minimumScaleFactor(0.75)
 
             LodyAgentLogo(kind: item.agentLogoKind, text: item.agentLogoText)
 

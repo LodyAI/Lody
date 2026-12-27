@@ -129,6 +129,7 @@ const styles = stylex.create({
     color: 'hsl(var(--muted-foreground))',
     fontSize: '0.875rem',
     lineHeight: '1.25rem',
+    textWrap: 'pretty',
   },
   tooltip: {
     minWidth: '180px',
@@ -150,6 +151,7 @@ const styles = stylex.create({
     marginBlockStart: space[1],
     color: 'hsl(var(--muted-foreground))',
     fontFamily: 'var(--font-mono)',
+    fontVariantNumeric: 'tabular-nums',
   },
   tooltipRows: { display: 'flex', flexDirection: 'column', gap: space[1], marginBlockStart: '6px' },
   tooltipRow: {
@@ -167,7 +169,12 @@ const styles = stylex.create({
     color: 'hsl(var(--muted-foreground))',
   },
   truncate: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-  tooltipValue: { flexShrink: 0, color: 'hsl(var(--foreground))', fontFamily: 'var(--font-mono)' },
+  tooltipValue: {
+    flexShrink: 0,
+    color: 'hsl(var(--foreground))',
+    fontFamily: 'var(--font-mono)',
+    fontVariantNumeric: 'tabular-nums',
+  },
   marker: { display: 'inline-block', flexShrink: 0, borderRadius: 'var(--radius-xs)' },
   markerSmall: { width: space[2], height: space[2] },
   markerMedium: { width: '10px', height: '10px' },
@@ -214,6 +221,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     color: 'hsl(var(--foreground))',
     fontFamily: 'var(--font-mono)',
+    fontVariantNumeric: 'tabular-nums',
   },
   perspectivePlot: {
     position: 'relative',

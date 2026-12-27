@@ -1,4 +1,4 @@
-import { control } from '@lody/ui/tokens/scales.stylex';
+import { control, text } from '@lody/ui/tokens/scales.stylex';
 import { Fragment, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -237,9 +237,8 @@ const groupHeadingBox = {
 /* Group label type size — slightly under session-row 15px so sections
    stay secondary, but large enough to scan. */
 const groupHeadingText = {
-  fontSize: '14px',
+  fontSize: text.bodySize,
   fontWeight: themeFontWeight.semibold,
-  letterSpacing: '-0.025em',
   color: themeColors.mutedForeground,
 };
 
@@ -385,7 +384,7 @@ const styles = stylex.create({
     paddingInline: themeSpace[4],
     paddingBlock: themeSpace[2],
     textAlign: 'left',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     fontWeight: themeFontWeight.medium,
     color: themeColors.mutedForeground,
     backgroundColor: {
@@ -445,6 +444,7 @@ const styles = stylex.create({
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
     fontWeight: themeFontWeight.medium,
+    fontVariantNumeric: 'tabular-nums',
     color: themeColors.foreground,
   },
   selectionActions: {
@@ -1952,16 +1952,24 @@ export function MobileChatList({
           items.find((it) => it.projectKey === id && it.projectLabel != null)
         : undefined;
     const projectLabel = labeledItem?.projectLabel ?? null;
-    const heading = label
-      ? label
-      : tier
-        ? t(
-            `sidebar.status.${tier}`,
-            tier === 'focus' ? 'Focus' : tier === 'later' ? 'Later' : 'Settled'
-          )
-        : id === PINNED_BUCKET_ID || groupBy === 'date'
-          ? resolveDateBucketLabel(id, groupLabels)
-          : (projectLabel ?? groupLabels[id] ?? id);
+    let heading = label;
+    if (!heading) {
+      if (tier) {
+        heading = t(
+          `sidebar.status.${tier}`,
+          tier === 'focus' ? 'Focus' : tier === 'later' ? 'Later' : 'Settled'
+        );
+      } else if (isPinnedBucketId(id)) {
+        heading = groupLabels[id] ?? t('chat.mobileHome.groupLabels.pinned', 'Pinned');
+      } else if (id === NO_PROJECT_BUCKET_ID) {
+        heading = groupLabels[id] ?? t('chat.mobileHome.groupLabels.chat', 'Chat');
+      } else {
+        heading =
+          groupBy === 'date'
+            ? resolveDateBucketLabel(id, groupLabels)
+            : (projectLabel ?? groupLabels[id] ?? id);
+      }
+    }
 
     const isLocalBucket =
       labeledItem != null &&
@@ -2192,7 +2200,8 @@ const statusStyles = stylex.create({
   hiddenCount: {
     paddingInline: space[4],
     paddingBottom: space[2],
-    fontSize: 13,
+    fontSize: text.subheadlineSize,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   trailingCluster: { display: 'flex', alignItems: 'center', gap: space[1] },

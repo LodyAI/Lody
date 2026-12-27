@@ -21,6 +21,7 @@ const styles = stylex.create({
     margin: 0,
     fontSize: text.bodySize,
     lineHeight: text.bodyLeading,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
 });

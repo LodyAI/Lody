@@ -1,5 +1,6 @@
 import { useMemo, useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
+import { ChevronRight } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtom, useAtomValue } from 'jotai';
 import { Spinner } from '@lody/ui/spinner';
@@ -44,11 +45,12 @@ import { useElectronAutoLaunch } from '@/hooks/use-electron-auto-launch';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeSpace } from '../../style/theme-scale.stylex';
 import { MobileAppearanceSettings } from './mobile-appearance-settings';
+import { mobileSurface } from './surface';
 
 const styles = stylex.create({
-  queuedBehavior: { width: '100%' },
+  queuedBehavior: { width: '100%', height: themeSpace[9] },
   /** A row's helper copy: one line per reason. */
-  helper: { display: 'flex', flexDirection: 'column', gap: themeSpace[0.5] },
+  helper: { display: 'flex', flexDirection: 'column', gap: themeSpace[1] },
   /** The line that says a thing cannot be done. */
   helperError: { color: themeColors.destructive },
   /** The box a spinner sits in, so the row does not resize while it works. */
@@ -63,7 +65,7 @@ const styles = stylex.create({
   rowLabel: {
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
 });
 
@@ -374,6 +376,9 @@ export function MobileGeneralSettings() {
                   }
                   helper={t('settings.cache.clearCache.description')}
                   onClick={() => clearCache.setDialogOpen(true)}
+                  trailing={
+                    <ChevronRight {...stylex.props(mobileSurface.chevron)} aria-hidden="true" />
+                  }
                 />
               </MobileSettingsRowGroup>
             </MobileSettingsSection>

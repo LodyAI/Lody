@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { corner, space } from '@lody/ui/tokens/scales.stylex';
 import { cn } from '@lody/views/lib/cn';
 import { LockKeyhole, MonitorPlay, Smartphone } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -20,6 +21,7 @@ import { composerSurfaceStyles } from '@/components/chat/composer-surface';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { INFO_BAR_TEXT_CLASS } from './info-bar-type';
 import { ActionChip, PopoverActionChip } from './info-chip';
+import { QueueDockContext } from './message-queue/surface';
 import {
   ContextChip,
   GoalChip,
@@ -186,7 +188,44 @@ const styles = stylex.create({
     width: '100%',
     flexShrink: 0,
     backgroundColor: themeColors.background,
+    paddingTop: '1px',
     paddingBottom: themeSpace[2],
+  },
+  /** Standalone inset queue sits 0px flush directly onto the composer below. */
+  barFlush: { paddingBottom: 0 },
+  /** Unified 2-tier dock aligning the queue and info bar to one shared width. */
+  unifiedDock: {
+    width: '100%',
+    display: 'flex',
+    flexDirection: 'column',
+    overflow: 'hidden',
+    borderRadius: themeRadius.xl,
+    cornerShape: corner.round,
+    borderWidth: '0.5px',
+    borderStyle: 'solid',
+    borderColor: {
+      default: 'hsl(var(--foreground) / 0.085)',
+      [DARK]: 'hsl(0 0% 100% / 0.08)',
+    },
+    // Whisper-fine 0.5px border painted inside border-box so the top edge never
+    // clips against the scroll viewport above, paired with calm elevation below
+    // the pure-white shadowed Composer hero.
+    boxShadow: {
+      default: '0 1px 2px hsl(var(--foreground) / 0.025)',
+      [DARK]: 'inset 0 1px 0 hsl(0 0% 100% / 0.04)',
+    },
+    backgroundColor: {
+      default: 'color-mix(in oklab, hsl(var(--background)) 55%, hsl(var(--card)))',
+      [DARK]: colors.elevatedBackground,
+    },
+  },
+  unifiedQueueSlot: {
+    borderBottomWidth: { default: '1px', ':empty': 0 },
+    borderBottomStyle: 'solid',
+    borderBottomColor: {
+      default: 'hsl(var(--foreground) / 0.055)',
+      [DARK]: 'hsl(0 0% 100% / 0.07)',
+    },
   },
   /** The native session drawer's transparent edge-back strip is z-30 and spans
    *  the body's left 48px. Elevating this band keeps the leading chip
@@ -222,8 +261,16 @@ const styles = stylex.create({
   /** The machine button carries its own 8px padding (chips carry 4px): trim
    *  the leading inset so the first glyph sits where a chip's would. */
   surfaceWithMachine: { paddingLeft: themeSpace[1] },
-  /** Keep the queue sheet's top seam free of upward shadow bleed. */
-  surfaceWithQueue: { clipPath: 'inset(0 -6px -6px -6px)' },
+  /** Flat-topped lower chrome strip inside the unified queue+info-bar dock. */
+  surfaceDocked: {
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: 0,
+    backgroundColor: {
+      default: colors.secondaryBackground,
+      [DARK]: 'color-mix(in oklab, hsl(var(--input) / 1) 70%, transparent)',
+    },
+  },
   privateAccessButton: {
     display: 'inline-flex',
     height: themeSpace[6],
@@ -431,7 +478,14 @@ export function SessionInfoBar({
   );
   if (!hasSurfaceContent && !hasMachine) {
     return queue || hasRoostHistorySyncNotice(historySync) ? (
-      <div {...stylex.props(styles.bar)}>
+      <div
+        data-info-bar-flush={queue ? '' : undefined}
+        {...stylex.props(
+          styles.bar,
+          Boolean(queue) && styles.barFlush,
+          protectFromEdgeBackZone && styles.barEdgeGuard
+        )}
+      >
         <ConversationColumn>
           {historySync && <RoostHistorySyncIndicator state={historySync} />}
           {queue ? <div {...stylex.props(styles.queueSheet)}>{queue}</div> : null}
@@ -531,11 +585,11 @@ export function SessionInfoBar({
     !!onOpenIosSimulator ||
     !!onOpenAndroidEmulator;
 
+  const hasUnifiedDock = Boolean(queue);
   const surfaceStyleProps = stylex.props(
     styles.surface,
-    composerSurfaceStyles.infoBarElevation,
-    hasMachine && styles.surfaceWithMachine,
-    Boolean(queue) && styles.surfaceWithQueue
+    hasUnifiedDock ? styles.surfaceDocked : composerSurfaceStyles.infoBarElevation,
+    hasMachine && styles.surfaceWithMachine
   );
   const surfaceProps = {
     ...surfaceStyleProps,
@@ -546,133 +600,144 @@ export function SessionInfoBar({
   const privateAccessButtonProps = stylex.props(styles.privateAccessButton);
   const privateAccessLabelProps = stylex.props(styles.privateAccessLabel);
 
+  const infoBarSurfaceNode = (
+    <div data-info-bar-surface="" {...surfaceProps}>
+      {hasMachine && machine ? (
+        <SessionMachineInfo
+          key={machine.machineId}
+          machine={machine}
+          compact={compactMachineInfo}
+          onWake={onWakeCloudMachine}
+        />
+      ) : null}
+      {privateAccessStatus ? (
+        <button
+          type="button"
+          {...privateAccessButtonProps}
+          title={privateAccessStatus.description}
+          aria-label={privateAccessStatus.description}
+          onClick={privateAccessStatus.onAction}
+        >
+          <LockKeyhole {...stylex.props(styles.privateAccessGlyph)} aria-hidden="true" />
+          <span
+            {...privateAccessLabelProps}
+            className={cn(
+              privateAccessLabelProps.className,
+              compactMachineInfo && stylex.props(styles.compactPrivateLabel).className
+            )}
+          >
+            {privateAccessStatus.label}
+          </span>
+        </button>
+      ) : null}
+      {privateAccessStatus &&
+      (clusterKeys.length > 0 ||
+        projectMembers ||
+        relations ||
+        onOpenBrowser ||
+        onOpenIosSimulator ||
+        onOpenAndroidEmulator ||
+        stagedKey) ? (
+        <span aria-hidden="true" {...stylex.props(styles.divider)} />
+      ) : null}
+      {clusterKeys.map((key) => renderItem(key, 'cluster'))}
+      {/* Repositories, Relations and Browser are plain actions with no stage form. */}
+      {projectMembers}
+      {relations}
+      {onOpenBrowser ? (
+        <ActionChip
+          icon={MonitorPlay}
+          label={t('sessions.browser.openPreview', 'Open preview')}
+          textClassName={stylex.props(styles.previewActionInk).className}
+          onAction={onOpenBrowser}
+        />
+      ) : null}
+      {onOpenIosSimulator && onOpenAndroidEmulator ? (
+        <PopoverActionChip
+          sizing="content"
+          icon={Smartphone}
+          label={`${t('sessions.detailTabs.iosSimulator', 'iOS Simulator')} / ${t('sessions.detailTabs.androidEmulator', 'Android Emulator')}`}
+          content={(close) => (
+            <div {...stylex.props(styles.simulatorChoices)}>
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  close();
+                  onOpenIosSimulator();
+                }}
+              >
+                {t('sessions.detailTabs.iosSimulator', 'iOS Simulator')}
+              </Button>
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  close();
+                  onOpenAndroidEmulator();
+                }}
+              >
+                {t('sessions.detailTabs.androidEmulator', 'Android Emulator')}
+              </Button>
+            </div>
+          )}
+        />
+      ) : onOpenIosSimulator || onOpenAndroidEmulator ? (
+        <ActionChip
+          icon={Smartphone}
+          label={
+            onOpenIosSimulator
+              ? t('sessions.detailTabs.iosSimulator', 'iOS Simulator')
+              : t('sessions.detailTabs.androidEmulator', 'Android Emulator')
+          }
+          textClassName={stylex.props(styles.previewActionInk).className}
+          onAction={(onOpenIosSimulator ?? onOpenAndroidEmulator)!}
+        />
+      ) : null}
+      {/* The divider is what marks the staged item as active (the stage
+          icon has no highlight bg), so it must stay clearly visible —
+          plain bg-border melts into the pill in light theme. */}
+      {stagedKey && clusterNonEmpty ? (
+        <span aria-hidden="true" {...stylex.props(styles.divider)} />
+      ) : null}
+      {/* key remounts the stage per item so any open popover state resets
+          on hand-off. */}
+      {stagedKey ? (
+        <div key={stagedKey} {...stylex.props(styles.stage)}>
+          {renderItem(stagedKey, 'stage')}
+        </div>
+      ) : null}
+      {/* Ambient sync state hugs the right edge, outside the
+          cluster/stage model. Under squeeze the label yields first
+          (spinner stays) so the stage's diffstat never clips. In
+          sync-only mode nothing else consumes the row's free space, so
+          ml-auto keeps the spinner pinned right; with a stage present
+          its flex-1 has already eaten the space (no-op). */}
+      {ambientSync ? (
+        <span {...stylex.props(styles.ambientSync)}>
+          <SessionSyncingIndicator
+            variant={ambientSync}
+            labelClassName={stylex.props(styles.ambientSyncLabel).className}
+          />
+        </span>
+      ) : null}
+    </div>
+  );
+
   return (
-    // Light: same fill and lift as the session composer. Dark: recessed input.
     <div {...barProps}>
-      {/* Same centered width as the composer content, so the bar and the
+      {/* Same centered width as the composer content, so the dock and the
           input box share edges. */}
       <ConversationColumn>
         {historySync && <RoostHistorySyncIndicator state={historySync} />}
-        {queue ? <div {...stylex.props(styles.queueSheet)}>{queue}</div> : null}
-        <div data-info-bar-surface="" {...surfaceProps}>
-          {hasMachine && machine ? (
-            <SessionMachineInfo
-              key={machine.machineId}
-              machine={machine}
-              compact={compactMachineInfo}
-              onWake={onWakeCloudMachine}
-            />
-          ) : null}
-          {privateAccessStatus ? (
-            <button
-              type="button"
-              {...privateAccessButtonProps}
-              title={privateAccessStatus.description}
-              aria-label={privateAccessStatus.description}
-              onClick={privateAccessStatus.onAction}
-            >
-              <LockKeyhole {...stylex.props(styles.privateAccessGlyph)} aria-hidden="true" />
-              <span
-                {...privateAccessLabelProps}
-                className={cn(
-                  privateAccessLabelProps.className,
-                  compactMachineInfo && stylex.props(styles.compactPrivateLabel).className
-                )}
-              >
-                {privateAccessStatus.label}
-              </span>
-            </button>
-          ) : null}
-          {privateAccessStatus &&
-          (clusterKeys.length > 0 ||
-            projectMembers ||
-            relations ||
-            onOpenBrowser ||
-            onOpenIosSimulator ||
-            onOpenAndroidEmulator ||
-            stagedKey) ? (
-            <span aria-hidden="true" {...stylex.props(styles.divider)} />
-          ) : null}
-          {clusterKeys.map((key) => renderItem(key, 'cluster'))}
-          {/* Repositories, Relations and Browser are plain actions with no stage form. */}
-          {projectMembers}
-          {relations}
-          {onOpenBrowser ? (
-            <ActionChip
-              icon={MonitorPlay}
-              label={t('sessions.browser.openPreview', 'Open preview')}
-              textClassName={stylex.props(styles.previewActionInk).className}
-              onAction={onOpenBrowser}
-            />
-          ) : null}
-          {onOpenIosSimulator && onOpenAndroidEmulator ? (
-            <PopoverActionChip
-              sizing="content"
-              icon={Smartphone}
-              label={`${t('sessions.detailTabs.iosSimulator', 'iOS Simulator')} / ${t('sessions.detailTabs.androidEmulator', 'Android Emulator')}`}
-              content={(close) => (
-                <div {...stylex.props(styles.simulatorChoices)}>
-                  <Button
-                    variant="ghost"
-                    onClick={() => {
-                      close();
-                      onOpenIosSimulator();
-                    }}
-                  >
-                    {t('sessions.detailTabs.iosSimulator', 'iOS Simulator')}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    onClick={() => {
-                      close();
-                      onOpenAndroidEmulator();
-                    }}
-                  >
-                    {t('sessions.detailTabs.androidEmulator', 'Android Emulator')}
-                  </Button>
-                </div>
-              )}
-            />
-          ) : onOpenIosSimulator || onOpenAndroidEmulator ? (
-            <ActionChip
-              icon={Smartphone}
-              label={
-                onOpenIosSimulator
-                  ? t('sessions.detailTabs.iosSimulator', 'iOS Simulator')
-                  : t('sessions.detailTabs.androidEmulator', 'Android Emulator')
-              }
-              textClassName={stylex.props(styles.previewActionInk).className}
-              onAction={(onOpenIosSimulator ?? onOpenAndroidEmulator)!}
-            />
-          ) : null}
-          {/* The divider is what marks the staged item as active (the stage
-              icon has no highlight bg), so it must stay clearly visible —
-              plain bg-border melts into the pill in light theme. */}
-          {stagedKey && clusterNonEmpty ? (
-            <span aria-hidden="true" {...stylex.props(styles.divider)} />
-          ) : null}
-          {/* key remounts the stage per item so any open popover state resets
-              on hand-off. */}
-          {stagedKey ? (
-            <div key={stagedKey} {...stylex.props(styles.stage)}>
-              {renderItem(stagedKey, 'stage')}
+        {hasUnifiedDock ? (
+          <div data-info-bar-dock="unified" {...stylex.props(styles.unifiedDock)}>
+            <div {...stylex.props(styles.unifiedQueueSlot)}>
+              <QueueDockContext.Provider value="infobar">{queue}</QueueDockContext.Provider>
             </div>
-          ) : null}
-          {/* Ambient sync state hugs the right edge, outside the
-              cluster/stage model. Under squeeze the label yields first
-              (spinner stays) so the stage's diffstat never clips. In
-              sync-only mode nothing else consumes the row's free space, so
-              ml-auto keeps the spinner pinned right; with a stage present
-              its flex-1 has already eaten the space (no-op). */}
-          {ambientSync ? (
-            <span {...stylex.props(styles.ambientSync)}>
-              <SessionSyncingIndicator
-                variant={ambientSync}
-                labelClassName={stylex.props(styles.ambientSyncLabel).className}
-              />
-            </span>
-          ) : null}
-        </div>
+            {infoBarSurfaceNode}
+          </div>
+        ) : (
+          infoBarSurfaceNode
+        )}
       </ConversationColumn>
     </div>
   );

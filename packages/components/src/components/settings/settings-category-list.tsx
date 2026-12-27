@@ -107,7 +107,11 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
   },
   foldUsageValue: { fontSize: '1.5em', fontWeight: 600, fontVariantNumeric: 'tabular-nums' },
-  foldUsageCost: { color: colors.secondaryLabel, fontSize: uiText.footnoteSize },
+  foldUsageCost: {
+    color: colors.secondaryLabel,
+    fontSize: uiText.footnoteSize,
+    fontVariantNumeric: 'tabular-nums',
+  },
   foldUsageVisuals: { display: 'flex', alignItems: 'end', gap: space[3], marginTop: space[2] },
   foldUsageModel: {
     display: 'flex',
@@ -139,6 +143,7 @@ const styles = stylex.create({
     minWidth: 0,
     fontSize: '10px',
     lineHeight: 1.4,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   foldUsageModelName: {
@@ -170,6 +175,7 @@ const styles = stylex.create({
     color: colors.tertiaryLabel,
     fontSize: '10px',
     lineHeight: 1,
+    fontVariantNumeric: 'tabular-nums',
   },
   inset: { marginInline: space[3] },
   heading: {
@@ -180,21 +186,30 @@ const styles = stylex.create({
     fontWeight: 400,
     color: colors.secondaryLabel,
   },
-  /** A category is one line of the section's card; the whole line is the button. */
+  /** A compact single-line category row (46px target) matching Linear iOS Settings. */
   row: {
+    boxSizing: 'border-box',
     display: 'flex',
     alignItems: 'center',
     gap: space[3],
     width: '100%',
+    minHeight: '46px',
     margin: 0,
     paddingInline: space[4],
-    paddingBlock: space[3],
+    paddingBlock: '11px',
     borderWidth: 0,
     color: colors.label,
     fontFamily: 'inherit',
     fontSize: '1em',
     textAlign: 'start',
     cursor: 'pointer',
+  },
+  /** Subtle inset hairline starting under the label's left edge (16 + 24 + 12 = 52px). */
+  rowDivider: {
+    backgroundImage: `linear-gradient(to right, color-mix(in oklab, transparent, ${colors.label} 5.5%), color-mix(in oklab, transparent, ${colors.label} 5.5%))`,
+    backgroundRepeat: 'no-repeat',
+    backgroundSize: 'calc(100% - 68px) 1px',
+    backgroundPosition: '52px 0',
   },
   /** The whole line answers the pointer, and the finger on a phone. */
   rowPressed: {
@@ -203,39 +218,32 @@ const styles = stylex.create({
     transitionTimingFunction: ease.standard,
     backgroundColor: {
       default: 'transparent',
-      ':hover': `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.label} 4%)`,
-      ':active': `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.label} 6%)`,
+      ':hover': `color-mix(in oklab, transparent, ${colors.label} 3%)`,
+      ':active': `color-mix(in oklab, transparent, ${colors.label} 5%)`,
     },
   },
-  /** The category's glyph, a hint at rest like every other icon in a row. */
+  /** Fixed 24px icon slot centering an 18px glyph so label x-origin stays locked at 52px. */
   rowIcon: {
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
     flexShrink: 0,
-    width: '28px',
-    height: '28px',
+    width: '24px',
+    height: '24px',
     color: colors.secondaryLabel,
   },
   glyph: { width: '18px', height: '18px' },
-  rowText: { flexGrow: 1, minWidth: 0 },
   rowLabel: {
+    flexGrow: 1,
+    minWidth: 0,
     margin: 0,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '0.95em',
+    fontSize: uiText.calloutSize,
     fontWeight: 400,
+    lineHeight: uiText.calloutLeading,
     color: colors.label,
-  },
-  rowDescription: {
-    margin: 0,
-    marginTop: '2px',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    fontSize: uiText.footnoteSize,
-    color: colors.secondaryLabel,
   },
   chevron: { flexShrink: 0, width: '16px', height: '16px', color: colors.tertiaryLabel },
   grid: {
@@ -382,7 +390,6 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
                   key={tab.id}
                   tab={tab}
                   label={t(tab.labelKey)}
-                  description={t(tab.descriptionKey)}
                   hasDivider={index > 0}
                   onSelect={() => openCategory(tab)}
                 />
@@ -544,13 +551,11 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
 function SettingsCategoryRow({
   tab,
   label,
-  description,
   hasDivider,
   onSelect,
 }: {
   tab: SettingsTabConfig;
   label: string;
-  description: string;
   hasDivider: boolean;
   onSelect: () => void;
 }) {
@@ -564,15 +569,12 @@ function SettingsCategoryRow({
       onPointerEnter={() => void preloadSettingsPanel(tab.id).catch(() => {})}
       onFocus={() => void preloadSettingsPanel(tab.id).catch(() => {})}
       onClick={onSelect}
-      {...stylex.props(styles.row, styles.rowPressed, hasDivider && surface.lineRuled)}
+      {...stylex.props(styles.row, styles.rowPressed, hasDivider && styles.rowDivider)}
     >
       <span {...stylex.props(styles.rowIcon)}>
         <Icon {...stylex.props(styles.glyph)} aria-hidden="true" />
       </span>
-      <div {...stylex.props(styles.rowText)}>
-        <h3 {...stylex.props(styles.rowLabel)}>{label}</h3>
-        <p {...stylex.props(styles.rowDescription)}>{description}</p>
-      </div>
+      <span {...stylex.props(styles.rowLabel)}>{label}</span>
       <ChevronRight {...stylex.props(styles.chevron)} aria-hidden="true" />
     </button>
   );

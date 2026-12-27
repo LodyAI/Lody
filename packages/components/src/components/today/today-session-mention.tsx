@@ -210,7 +210,7 @@ const styles = stylex.create({
     marginInlineEnd: 4,
   },
   mobileCountdown: {
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     fontWeight: 600,
     marginInlineEnd: 4,
     color: colors.accent,

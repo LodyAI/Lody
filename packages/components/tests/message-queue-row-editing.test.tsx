@@ -163,6 +163,26 @@ describe('queued message editing commits', () => {
     expect(steered).toEqual(['cid-0']);
   });
 
+  it('shows a disabled Sending state without firing onSteer while pendingSendCid matches the row', async () => {
+    const steered: string[] = [];
+    const view = await renderQueue({
+      showSteerAction: false,
+      nativeSteerAvailable: false,
+      sendWhileIdle: false,
+      pendingSendCid: 'cid-0',
+      onSteer: (item) => {
+        steered.push(item.$cid);
+      },
+    });
+    const sendingButton = view.querySelector<HTMLButtonElement>('[data-message-queue-sending]');
+    expect(sendingButton).not.toBeNull();
+    expect(sendingButton?.disabled).toBe(true);
+    expect(sendingButton?.textContent).toContain('Sending…');
+    expect(view.querySelector('[aria-label="Send"]')).toBeNull();
+    await act(async () => sendingButton!.click());
+    expect(steered).toEqual([]);
+  });
+
   it('hides later-row steering and labels fallback when !isSessionActive gates native steering off', async () => {
     const isSessionActive = false;
     const nativeSteerAvailable = true;

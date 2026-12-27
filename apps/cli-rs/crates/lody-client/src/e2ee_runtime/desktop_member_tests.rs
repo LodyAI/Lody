@@ -548,6 +548,183 @@ async fn desktop_member_removal_rotates_keys_for_the_remaining_members() {
 }
 
 #[tokio::test]
+async fn mobile_owner_recovers_committed_epochs_without_mailbox_across_restarts() {
+    let team = Team::new().await;
+    let publisher = team.person(OWNER);
+    let gid = team.cloud.gid_for(&team.ws.0).unwrap();
+    let hints =
+        json!([{"workspaceId": team.ws.0, "name": "Vault", "genesisHash": hex::encode(gid)}]);
+    let account = WorkspaceId("__account__".into());
+    let request = exec_json(
+        &publisher.engine,
+        &account,
+        "desktop_request_account_pairing",
+        json!({"hints": hints}),
+    )
+    .await
+    .unwrap();
+    let code = &request["pairingString"];
+    let preview = exec_json(
+        &team.owner.engine,
+        &account,
+        "desktop_inspect_account_pairing",
+        json!({"pairingString": code, "hints": hints}),
+    )
+    .await
+    .unwrap();
+    exec_json(&team.owner.engine, &account, "desktop_approve_account_pairing", json!({
+        "pairingString": code, "requestId": preview["requestId"], "workspaceIds": [team.ws.0], "hints": hints,
+    })).await.unwrap();
+    let joined = exec_json(
+        &publisher.engine,
+        &account,
+        "desktop_account_pairing_request",
+        json!({"hints": hints}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(joined["status"], "joined");
+    team.open(&publisher).await;
+
+    let bob = team.person(BOB);
+    let carol = team.person(CAROL);
+    let first = team.join(&bob).await;
+    let second = team.join(&carol).await;
+    team.ok(&publisher, "desktop_refresh", json!({})).await;
+    let old = team.seal(&publisher, "original").await;
+    let device = team
+        .owner
+        .engine
+        .resolve_runtime_for_command(&team.ws, None)
+        .await
+        .unwrap()
+        .device_id()
+        .await
+        .unwrap();
+    let restart = || {
+        build_device_engine_at(
+            &team.owner.dir,
+            Arc::clone(&team.owner.kek),
+            OWNER,
+            Arc::clone(&team.cloud),
+            Arc::clone(&team.clock),
+        )
+    };
+    team.ok(&team.owner, "lock", json!({})).await;
+    for (epoch, member) in [(1, first), (2, second)] {
+        team.ok(
+            &publisher,
+            "desktop_remove_member",
+            json!({"membershipId":member}),
+        )
+        .await;
+        team.cloud
+            .sim
+            .drop_envelopes_for_epoch(&gid, &device, epoch);
+        let tip = team.cloud.sim.ledger_len(&gid);
+        let (phone, _, task) = restart();
+        exec_json(&phone, &team.ws, "unlock", json!({}))
+            .await
+            .unwrap();
+        if epoch == 1 {
+            let reply = exec_json(&phone, &team.ws, "sync_ledger", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(reply["state"]["phase"], "unlocked");
+        } else {
+            let group = team.cloud.staged.lock().take().unwrap();
+            let waiting = exec_json(&phone, &team.ws, "sync_ledger", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(waiting["state"]["phase"], "awaiting_keys");
+            let params = json!({"workspaceId":team.ws.0});
+            let mut others_only = group.clone();
+            others_only
+                .envelopes
+                .retain(|row| row.recipient != hex::encode(device));
+            *team.cloud.staged.lock() = Some(others_only);
+            let no_delivery = exec_json(&phone, &team.ws, "sync_envelopes", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(no_delivery["state"]["phase"], "awaiting_keys");
+            assert_eq!(no_delivery["failedIds"], json!([]));
+
+            // Even damage to a sibling's signature invalidates this whole staged group.
+            let mut damaged = group.clone();
+            let other = damaged
+                .envelopes
+                .iter_mut()
+                .find(|row| row.recipient != hex::encode(device))
+                .unwrap();
+            let mut frame = hex::decode(&other.frame_hex).unwrap();
+            *frame.last_mut().unwrap() ^= 1;
+            other.frame_hex = hex::encode(frame);
+            *team.cloud.staged.lock() = Some(damaged);
+            let still_waiting = phone
+                .execute_s5_rpc("e2eeRefresh", params.clone())
+                .await
+                .unwrap();
+            assert_eq!(still_waiting["state"], "awaiting_keys");
+            *team.cloud.staged.lock() = Some(group);
+            let refreshed = phone.execute_s5_rpc("e2eeRefresh", params).await.unwrap();
+            assert_eq!(refreshed["state"], "unlocked");
+            assert_eq!(refreshed["epoch"], 2);
+        }
+        assert_eq!(team.cloud.sim.ledger_len(&gid), tip);
+        exec_json(&phone, &team.ws, "lock", json!({}))
+            .await
+            .unwrap();
+        task.abort();
+    }
+    let latest = team.seal(&publisher, "after two removals").await;
+    let reopened = team.ok(&team.owner, "unlock", json!({})).await;
+    assert_eq!(reopened["state"]["installedEpochs"], json!([0, 1, 2]));
+    assert_eq!(reopened["state"]["deviceId"], hex::encode(device));
+    assert_eq!(team.read(&team.owner, &old).await.unwrap(), "original");
+    assert_eq!(
+        team.read(&team.owner, &latest).await.unwrap(),
+        "after two removals"
+    );
+}
+
+#[tokio::test]
+async fn mobile_activation_and_refresh_use_mailbox_when_staging_is_unsupported() {
+    let team = Team::new().await;
+    let bob = team.person(BOB);
+    let phone = team.person(CAROL);
+    let returning = team.person("3123456789abcdefghjkmnpqrstvwxyz");
+    let removed = team.join(&bob).await;
+    team.join(&phone).await;
+    team.join(&returning).await;
+    team.ok(&returning, "lock", json!({})).await;
+    team.ok(
+        &team.owner,
+        "desktop_remove_member",
+        json!({"membershipId": removed}),
+    )
+    .await;
+    let latest = team.seal(&team.owner, "mailbox only").await;
+    *team.cloud.staged.lock() = None;
+    let refreshed = phone
+        .engine
+        .execute_s5_rpc("e2eeRefresh", json!({"workspaceId": team.ws.0}))
+        .await
+        .unwrap();
+    assert_eq!(refreshed["state"], "unlocked");
+    assert_eq!(refreshed["epoch"], 1);
+    assert_eq!(team.read(&phone, &latest).await.unwrap(), "mailbox only");
+
+    // iOS activates with unlock + syncLedger, without an explicit refresh.
+    team.ok(&returning, "unlock", json!({})).await;
+    let ready = team.ok(&returning, "sync_ledger", json!({})).await;
+    assert_eq!(ready["state"]["phase"], "unlocked");
+    assert_eq!(
+        team.read(&returning, &latest).await.unwrap(),
+        "mailbox only"
+    );
+}
+
+#[tokio::test]
 async fn desktop_member_role_change_and_ownership_transfer() {
     let team = Team::new().await;
     let bob = team.person(BOB);

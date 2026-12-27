@@ -1233,6 +1233,7 @@ impl SessionActor {
                             mcp_selection_digest,
                             owner_user_id: self.state.default_requester_user_id.clone(),
                             advertises_session_activity,
+                            reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
                         };
                         let relay_leases = self
                             .claimed_mcp_mounts
@@ -2341,6 +2342,7 @@ impl SessionActor {
                     mcp_selection_digest: self.state.default_mcp_selection_digest.clone(),
                     owner_user_id: self.state.default_requester_user_id.clone(),
                     advertises_session_activity,
+                    reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
                 };
                 follow_ups.push_back(KernelEvent::AgentPrepared {
                     generation,

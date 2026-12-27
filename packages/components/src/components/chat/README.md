@@ -42,16 +42,15 @@ The Now summary and running session rows reuse the sidebar's
 running count keeps a muted static grid, without the active accent colour.
 
 [`home/home-dashboard.tsx`](home/home-dashboard.tsx) owns board selection, the summary
-segments and their typed View Transition; [`home/home-dashboard-host.tsx`](home/home-dashboard-host.tsx)
-supplies the live models and device-local preference. The landing stage in
-[`web-chat-landing-screen.tsx`](web-chat-landing-screen.tsx) re-centres when board height changes.
-The transition rules in [`../../style/index.css`](../../style/index.css) move the
-segments, labels, fold control and pill with that same stage change. Snapshot stacking
-is explicit: pill below segments, persistent labels above both. Changing summaries
-cross-fade at natural size inside the segments' animated bounds, so their text never
-scales or covers a neighbouring label. DOM z-index alone cannot order extracted snapshots.
-The [owning note](../../../../../.agents/notes/implemented/feature/2026-10-16-home-week-tiles.md#transition-layering-correction-2026-10-18)
-records the failure and browser verification.
+segments, the shared sliding pill, and the live-DOM WAAPI transitions; [`home/home-dashboard-host.tsx`](home/home-dashboard-host.tsx)
+supplies the live models and device-local preference. On the landing stage in
+[`web-chat-landing-screen.tsx`](web-chat-landing-screen.tsx) the open board hangs out of flow
+under the line while the section keeps a steady reserve margin (`HOME_FOLDED_LIFT`), so folding,
+unfolding, and switching boards keep the heading and line still on desktop windows and only lift
+smoothly (via `landing.group` FLIP) when a short window would crowd the composer. Removing the
+whole-document View Transition avoids full-viewport snapshot stalls, pointer-event locks, and
+hover-pill flicker. The [owning note](../../../../../.agents/notes/implemented/feature/2026-10-16-home-week-tiles.md#live-dom-waapi-transitions-and-zero-shift-stage-2026-12-27)
+records the rationale and browser verification.
 
 [`home/week-bento.tsx`](home/week-bento.tsx) keeps each agent's icon beside its name and
 session share, above its own meter, rather than collecting icons in the tile header.

@@ -225,8 +225,15 @@ export function EngineConversationScroller({
       setExtent: (px) => {
         if (containerRef.current) containerRef.current.style.height = `${Math.max(0, px)}px`;
       },
-      setReplyRoom: (px) => {
-        if (spacerRef.current) spacerRef.current.style.height = `${Math.max(0, Math.round(px))}px`;
+      setReplyRoom: (px, disclosureSpace = false) => {
+        const spacer = spacerRef.current;
+        if (!spacer) return;
+        spacer.style.height = `${Math.max(0, Math.round(px))}px`;
+        if (disclosureSpace && px > 0) {
+          spacer.setAttribute('data-conversation-disclosure-space', '');
+        } else {
+          spacer.removeAttribute('data-conversation-disclosure-space');
+        }
       },
       writeScrollTop: (value) => {
         const element = viewport();

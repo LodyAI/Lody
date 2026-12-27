@@ -85,6 +85,9 @@
   letter-spacing: -0.032em;
   text-wrap: balance;
 }
+:is(.blog-lead__title, .blog-row__title, .blog-empty h2):is(:lang(zh), :lang(ja), :lang(ko)) {
+  letter-spacing: 0;
+}
 .blog-lead__title {
   margin: 16px 0 12px;
 }

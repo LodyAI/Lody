@@ -492,6 +492,7 @@ export const localProjectsSurface = stylex.create({
     textAlign: 'center',
     fontSize: '0.95rem',
     color: themeColors.mutedForeground,
+    textWrap: 'pretty',
   },
 
   /**
@@ -561,12 +562,14 @@ export const localProjectsSurface = stylex.create({
     fontSize: '1.0625rem',
     fontWeight: themeFontWeight.medium,
     color: themeColors.foreground,
+    textWrap: 'balance',
   },
   /** The status panel's description. */
   statusDescription: {
     maxWidth: '20rem',
     fontSize: '0.9rem',
     color: themeColors.mutedForeground,
+    textWrap: 'pretty',
   },
   /** The status panel's action. */
   statusAction: { marginTop: themeSpace[1] },

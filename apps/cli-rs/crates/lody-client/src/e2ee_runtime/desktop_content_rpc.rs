@@ -464,6 +464,10 @@ impl LoroE2eeRuntimeEngine {
                 "e2ee_upgrade-required",
             ));
         }
+        self.load_retained_ledger_view(gid).await
+    }
+
+    pub(super) async fn load_retained_ledger_view(&self, gid: [u8; 32]) -> PortResult<LedgerView> {
         let scope = self.custody_scope(gid);
         let stored = self
             .store

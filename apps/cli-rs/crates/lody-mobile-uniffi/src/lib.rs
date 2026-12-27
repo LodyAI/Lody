@@ -470,6 +470,15 @@ fn map_client_event_kind(
 }
 
 fn map_runtime_call_error(method: &str, err: lody_ports::PortError) -> MobileClientError {
+    if method == "e2eePairStart"
+        && err.code == lody_ports::ErrorCode::Conflict
+        && err.message == lody_client::e2ee::E2EE_PAIRING_SHOWN_BY_NEW_DEVICE
+    {
+        return MobileClientError::new(
+            lody_client::e2ee::E2EE_PAIRING_SHOWN_BY_NEW_DEVICE,
+            err.message,
+        );
+    }
     // The native bridges may discard the error message. A stale page needs
     // a fresh first request, whereas a generic conflict may indicate cancellation.
     if matches!(

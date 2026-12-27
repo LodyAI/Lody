@@ -69,9 +69,17 @@ pub(crate) struct WarmLoroAgent {
     pub events_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<TaggedAcpEvent>>>,
     pub exited: Arc<AtomicBool>,
     pub is_builtin_grok: bool,
+    pub reuse_policy: lody_kernel::WarmAgentReusePolicy,
     pub github_credential_lease: Option<Arc<crate::git_credential_broker::GitCredentialLease>>,
     pub credential_owner_user_id: Option<String>,
     pub _mcp_relay_leases: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl WarmLoroAgent {
+    pub(crate) fn is_reusable(&self) -> bool {
+        !self.exited.load(Ordering::SeqCst)
+            && self.reuse_policy == lody_kernel::WarmAgentReusePolicy::Reusable
+    }
 }
 
 impl Drop for WarmLoroAgent {
@@ -340,6 +348,48 @@ impl SessionSlot {
         }
     }
 
+    pub(crate) async fn retire_warm_from_slot_bounded(
+        slot: &Arc<Mutex<SessionSlot>>,
+        expected_instance_id: Option<&str>,
+        timeout: Duration,
+    ) {
+        let (pump, warm) = {
+            let mut guard = slot.lock();
+            let matches = match expected_instance_id {
+                Some(id) => guard.warm.as_ref().is_some_and(|w| w.instance_id == id),
+                None => guard.warm.is_some(),
+            };
+            if !matches {
+                return;
+            }
+            (guard.idle_pump.take(), guard.warm.take())
+        };
+        if let Some(p) = pump {
+            p.stop_notify.notify_one();
+            drop(p.join.await);
+        }
+        if let Some(w) = warm {
+            w.active_generation.store(0, Ordering::SeqCst);
+            let port = Arc::clone(&w.port);
+            let handle = tokio::task::spawn_blocking(move || port.terminate());
+            match tokio::time::timeout(timeout, handle).await {
+                Ok(join_res) => {
+                    if let Some(res) = join_res.warn_on_err("loro_runner.drop_warm_terminate_join")
+                    {
+                        res.log_debug_if_err("loro_runner.drop_warm_terminate");
+                    }
+                }
+                Err(_) => {
+                    lody_telemetry::tracing::warn!(
+                        timeout_ms = timeout.as_millis() as u64,
+                        instance_id = %w.instance_id,
+                        "loro_runner.drop_warm_terminate timed out; continuing without blocking slot"
+                    );
+                }
+            }
+        }
+    }
+
     pub(crate) fn detach_warm_from_slot(slot: &Arc<Mutex<SessionSlot>>, agent_instance_id: &str) {
         let (pump, warm) = {
             let mut guard = slot.lock();
@@ -385,7 +435,7 @@ impl SessionSlot {
             .is_err()
         });
         if let Some(warm) = &self.warm
-            && (warm.exited.load(Ordering::SeqCst) || warm.cwd != cwd || credentials_stale)
+            && (!warm.is_reusable() || warm.cwd != cwd || credentials_stale)
         {
             // Retire dead warm handle inside kernel phase if still cached.
             if let Some(w) = self.warm.take() {
@@ -421,6 +471,7 @@ impl SessionSlot {
                         owner_uid
                     },
                     advertises_session_activity: warm.port.advertises_session_activity(),
+                    reuse_policy: warm.reuse_policy,
                 }),
             };
         }
@@ -1770,6 +1821,7 @@ pub(crate) async fn install_warm_acp_port(
     port: Arc<dyn AcpSessionPort>,
     active_generation: Arc<AtomicU64>,
     ev_rx: mpsc::UnboundedReceiver<TaggedAcpEvent>,
+    reuse_policy: lody_kernel::WarmAgentReusePolicy,
 ) -> Result<WarmAgentHandle, String> {
     let seq = req.warm_agent_seq.fetch_add(1, Ordering::Relaxed);
     let instance_id = format!("loro-warm-{seq}");
@@ -1793,6 +1845,7 @@ pub(crate) async fn install_warm_acp_port(
                 events_rx: Arc::new(tokio::sync::Mutex::new(ev_rx)),
                 exited,
                 is_builtin_grok: req.cfg.cli_type == "builtin" && req.cfg.agent_type == "grok",
+                reuse_policy,
                 github_credential_lease: req
                     .github_cred_launch
                     .and_then(|g| g.lease.as_ref().map(Arc::clone)),
@@ -1838,6 +1891,7 @@ pub(crate) async fn install_warm_acp_port(
         mcp_selection_digest: req.mcp_selection_digest.to_string(),
         owner_user_id: requester_uid,
         advertises_session_activity: port.advertises_session_activity(),
+        reuse_policy,
     })
 }
 

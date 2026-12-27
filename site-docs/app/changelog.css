@@ -22,12 +22,14 @@
   font-size: 15px;
   color: hsl(var(--landing-ink-muted));
   line-height: 1.75;
+  font-variant-numeric: tabular-nums;
 }
 .cl-version {
   font-weight: 540;
   font-size: 21px;
   line-height: 1.35;
   letter-spacing: -0.025em;
+  font-variant-numeric: tabular-nums;
 }
 .cl-latest {
   font-size: 12px;
@@ -81,6 +83,7 @@
 }
 .cl-detail-tags {
   font-size: 15px;
+  font-variant-numeric: tabular-nums;
   color: hsl(var(--landing-ink-muted));
 }
 .cl-archive {
@@ -91,7 +94,11 @@
   font-size: clamp(22px, 2.1vw, 28px);
   font-weight: 550;
   letter-spacing: -0.03em;
+  text-wrap: balance;
   margin-bottom: 26px;
+}
+.cl-archive h2:is(:lang(zh), :lang(ja), :lang(ko)) {
+  letter-spacing: 0;
 }
 .cl-archive details {
   border-bottom: 1px solid var(--page-rule);
@@ -114,6 +121,7 @@
   color: hsl(var(--landing-ink-muted));
   font-size: 14px;
   font-weight: 400;
+  font-variant-numeric: tabular-nums;
 }
 .cl-archive summary span {
   margin-inline-start: auto;
@@ -135,6 +143,9 @@
   font-size: 15px;
   line-height: 1.65;
   border-top: 1px solid var(--page-rule);
+}
+.cl-archive a > span {
+  font-variant-numeric: tabular-nums;
 }
 .cl-archive a p {
   color: hsl(var(--landing-ink-muted));

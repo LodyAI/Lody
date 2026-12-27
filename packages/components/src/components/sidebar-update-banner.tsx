@@ -5,7 +5,8 @@ import { Spinner } from '@lody/ui/spinner';
 import { Button } from '@lody/ui/button';
 import { Progress } from '@lody/ui/progress';
 import { Tooltip } from '@lody/ui/tooltip';
-import { corner, duration, ease, focus } from '@lody/ui/tokens/scales.stylex';
+import { colors as uiColors, shadow as uiShadow } from '@lody/ui/tokens/colors.stylex';
+import { corner, duration, ease, focus, text } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
 import { button } from '@lody/ui/button/button.tokens.stylex';
 import { useElectronUpdater } from '@/hooks/use-electron-updater-state';
@@ -26,7 +27,6 @@ import {
   themeFontWeight,
   themeLineHeight,
   themeRadius,
-  themeShadow,
   themeSpace,
 } from '../style/theme-scale.stylex';
 
@@ -38,22 +38,28 @@ const styles = stylex.create({
   progress: { height: 'calc(var(--spacing) * 1)', flex: '1 1 0%' },
   actionSpacing: {
     [button.paddingXSmall]: 'calc(var(--spacing) * 2.5)',
+    maxWidth: '100%',
   },
-  pendingSpinnerSpacing: { marginRight: 'calc(var(--spacing) * 1.5)' },
+  actionLabel: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+  },
+  pendingSpinnerSpacing: { marginRight: 'calc(var(--spacing) * 1.5)', flexShrink: 0 },
   banner: {
     borderRadius: themeRadius.lg,
     borderWidth: '1px',
     borderStyle: 'solid',
-    borderColor: 'hsl(var(--border) / 0.8)',
+    borderColor: uiColors.separator,
     // A frosted panel: opaque where the platform cannot blur, translucent where
     // it can.
     backgroundColor: {
-      default: 'hsl(var(--background) / 0.95)',
-      '@supports (backdrop-filter: var(--tw))': 'hsl(var(--background) / 0.85)',
+      default: 'hsl(var(--background) / 0.96)',
+      '@supports (backdrop-filter: blur(8px))': 'hsl(var(--background) / 0.88)',
     },
     paddingInline: themeSpace[3],
-    paddingBlock: themeSpace[2],
-    boxShadow: themeShadow.lg,
+    paddingBlock: themeSpace[2.5],
+    boxShadow: uiShadow.popover,
     backdropFilter: 'blur(8px)',
   },
   title: {
@@ -65,7 +71,7 @@ const styles = stylex.create({
   description: {
     marginTop: themeSpace[1],
     fontSize: themeFontSize.xs,
-    lineHeight: 1.625,
+    lineHeight: 1.55,
     color: themeColors.mutedForeground,
   },
   progressRow: {
@@ -75,26 +81,49 @@ const styles = stylex.create({
     marginTop: themeSpace[2],
   },
   percent: {
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
+  footer: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+    marginTop: themeSpace[2],
+  },
   changelog: {
     display: 'inline-flex',
-    marginTop: themeSpace[1],
+    alignItems: 'center',
+    maxWidth: '100%',
+    padding: 0,
+    borderWidth: 0,
+    borderRadius: themeRadius.sm,
+    backgroundColor: 'transparent',
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
     fontWeight: themeFontWeight.medium,
     color: themeColors.primary,
+    textAlign: 'left',
+    overflowWrap: 'break-word',
+    cursor: 'pointer',
+    outlineStyle: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 ${focus.ringWidth} ${uiColors.accent}`,
+    },
     textUnderlineOffset: '2px',
     textDecorationLine: { default: 'none', ':hover': 'underline' },
   },
   actions: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'flex-end',
-    gap: themeSpace[2],
-    marginTop: themeSpace[2],
+    gap: themeSpace[1.5],
+    marginLeft: 'auto',
+    maxWidth: '100%',
   },
   /**
    * Tactile blue download trigger replacing Help once a desktop update is
@@ -190,21 +219,23 @@ export function SidebarUpdateBanner(props: SidebarUpdateBannerProps) {
 
   return (
     <div {...stylex.props(styles.banner)}>
-      <div {...stylex.props(styles.title)}>
-        {isDownloading
-          ? t('sidebar.updateDownloading.title', 'Downloading update')
-          : t('sidebar.updateReady.title', 'Update ready')}
-      </div>
-      <div {...stylex.props(styles.description)}>
-        {isDownloading
-          ? t(
-              'sidebar.updateDownloading.description',
-              'Version {{version}} is downloading in the background.',
-              { version: props.version }
-            )
-          : t('sidebar.updateReady.description', 'Restart to update to {{version}}.', {
-              version: props.version,
-            })}
+      <div role="status" aria-live="polite">
+        <div {...stylex.props(styles.title)}>
+          {isDownloading
+            ? t('sidebar.updateDownloading.title', 'Downloading update')
+            : t('sidebar.updateReady.title', 'Update ready')}
+        </div>
+        <div {...stylex.props(styles.description)}>
+          {isDownloading
+            ? t(
+                'sidebar.updateDownloading.description',
+                'Version {{version}} is downloading in the background.',
+                { version: props.version }
+              )
+            : t('sidebar.updateReady.description', 'Restart to update to {{version}}.', {
+                version: props.version,
+              })}
+        </div>
       </div>
       {props.stage === 'downloading' && props.percent != null ? (
         <div {...stylex.props(styles.progressRow)}>
@@ -214,39 +245,46 @@ export function SidebarUpdateBanner(props: SidebarUpdateBannerProps) {
           </span>
         </div>
       ) : null}
-      <button type="button" onClick={props.onViewChangelog} {...stylex.props(styles.changelog)}>
-        {t('sidebar.updateReady.changelog', 'View changelog')}
-      </button>
-      <div {...stylex.props(styles.actions)}>
-        <Button
-          type="button"
-          variant="ghost"
-          size="small"
-          height="calc(var(--spacing) * 7)"
-          xstyle={styles.actionSpacing}
-          onClick={props.onLater}
-        >
-          {t('sidebar.updateReady.later', 'Later')}
-        </Button>
-        {isDownloading ? null : (
+      <div {...stylex.props(styles.footer)}>
+        <button type="button" onClick={props.onViewChangelog} {...stylex.props(styles.changelog)}>
+          {t('sidebar.updateReady.changelog', 'View changelog')}
+        </button>
+        <div {...stylex.props(styles.actions)}>
           <Button
             type="button"
+            variant="ghost"
             size="small"
             height="calc(var(--spacing) * 7)"
             xstyle={styles.actionSpacing}
-            disabled={props.isRestarting}
-            aria-busy={props.isRestarting || undefined}
-            onClick={props.onRestart}
+            onClick={props.onLater}
           >
-            {props.isRestarting ? (
-              <Spinner
-                diameter="calc(var(--spacing) * 3.5)"
-                className={stylex.props(styles.pendingSpinnerSpacing).className}
-              />
-            ) : null}
-            {t('sidebar.updateReady.restart', 'Update & Restart')}
+            <span {...stylex.props(styles.actionLabel)}>
+              {t('sidebar.updateReady.later', 'Later')}
+            </span>
           </Button>
-        )}
+          {isDownloading ? null : (
+            <Button
+              type="button"
+              size="small"
+              height="calc(var(--spacing) * 7)"
+              xstyle={styles.actionSpacing}
+              disabled={props.isRestarting}
+              aria-busy={props.isRestarting || undefined}
+              onClick={props.onRestart}
+            >
+              {props.isRestarting ? (
+                <Spinner
+                  diameter="calc(var(--spacing) * 3.5)"
+                  label={null}
+                  className={stylex.props(styles.pendingSpinnerSpacing).className}
+                />
+              ) : null}
+              <span {...stylex.props(styles.actionLabel)}>
+                {t('sidebar.updateReady.restart', 'Update & Restart')}
+              </span>
+            </Button>
+          )}
+        </div>
       </div>
     </div>
   );

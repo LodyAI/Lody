@@ -805,7 +805,7 @@ const detailStyles = stylex.create({
     minWidth: 0,
     flexDirection: 'column',
     justifyContent: 'center',
-    lineHeight: 1.25,
+    lineHeight: 1.4,
   },
   projectPrimaryRow: {
     display: 'flex',

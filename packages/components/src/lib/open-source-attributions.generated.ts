@@ -4,7 +4,7 @@ import type { OpenSourceAttributionBundle } from './open-source-attributions';
 // Do not edit manually.
 export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-25T11:27:42.130Z",
+  "generatedAt": "2026-12-27T04:41:26.909Z",
   "entries": [
     {
       "id": "bundled-theme-ayu",
@@ -2587,16 +2587,16 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-fontsource-inter-ofl-1-1",
+      "id": "pkg-fontsource-variable-inter-ofl-1-1",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "@fontsource/inter",
+      "name": "@fontsource-variable/inter",
       "license": "OFL-1.1",
       "homepage": "https://fontsource.org/fonts/inter",
       "author": "Google Inc.",
       "description": "Self-host the Inter font in a neatly bundled NPM package.",
       "versions": [
-        "5.2.8"
+        "5.3.2"
       ]
     },
     {
@@ -5045,7 +5045,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "ACP protocol runtime for Sorbet",
       "versions": [
-        "0.1.0-alpha.53"
+        "0.1.0-alpha.54"
       ]
     },
     {
@@ -5057,7 +5057,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Prebuilt sorbet-acp-connector binary for macOS arm64",
       "versions": [
-        "0.1.0-alpha.53"
+        "0.1.0-alpha.54"
       ]
     },
     {
@@ -5069,7 +5069,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Immutable artifact storage contracts for Sorbet",
       "versions": [
-        "0.1.0-alpha.53"
+        "0.1.0-alpha.54"
       ]
     },
     {
@@ -5081,7 +5081,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Provider-neutral Context assembly for Sorbet",
       "versions": [
-        "0.1.0-alpha.53"
+        "0.1.0-alpha.54"
       ]
     },
     {
@@ -5093,7 +5093,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Headless control plane for one local Sorbet installation",
       "versions": [
-        "0.1.0-alpha.53"
+        "0.1.0-alpha.54"
       ]
     },
     {
@@ -5105,7 +5105,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Host-facing error messages for Sorbet SDK consumers",
       "versions": [
-        "0.1.0-alpha.53"
+        "0.1.0-alpha.54"
       ]
     },
     {
@@ -5117,7 +5117,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Effect-owned Plugin composition and request borrowing for Sorbet",
       "versions": [
-        "0.1.0-alpha.53"
+        "0.1.0-alpha.54"
       ]
     },
     {
@@ -5129,7 +5129,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Sorbet provider runtime, authentication and model discovery",
       "versions": [
-        "0.1.0-alpha.53"
+        "0.1.0-alpha.54"
       ]
     },
     {
@@ -5141,7 +5141,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Core package for Sorbet",
       "versions": [
-        "0.1.0-alpha.53"
+        "0.1.0-alpha.54"
       ]
     },
     {
@@ -5153,7 +5153,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/Sorbet#readme",
       "description": "Strict JSON Schema boundaries for Sorbet",
       "versions": [
-        "0.1.0-alpha.53"
+        "0.1.0-alpha.54"
       ]
     },
     {

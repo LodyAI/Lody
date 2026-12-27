@@ -5,7 +5,7 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import { e2eeWorkspaceCreationFeatureEnabledAtom } from '@/atoms/settings';
 import { motion, AnimatePresence } from 'framer-motion';
 import * as stylex from '@stylexjs/stylex';
-import { ArrowRight, Building2, Check, Plus, RotateCcw } from 'lucide-react';
+import { ArrowRight, Check, Layers, Plus, RotateCcw } from 'lucide-react';
 import { Spinner } from '@/ui/spinner';
 import type { WorkspaceId } from '@lody/shared';
 import { setWorkspaceContextAtom } from '@/atoms/workspace-context';
@@ -550,7 +550,7 @@ export function WorkspaceScreenView({
                         )}
                       >
                         <span {...stylex.props(surface.glyphBox)}>
-                          <Building2 {...stylex.props(surface.icon20)} />
+                          <Layers {...stylex.props(surface.icon20)} />
                         </span>
                         <span {...stylex.props(surface.textColumn)}>
                           <span {...stylex.props(surface.title)}>
@@ -609,6 +609,8 @@ export function WorkspaceScreenView({
 interface WorkspaceScreenProps {
   onBack: () => void;
   onNext: () => void;
+  /** The account's only workspace: enter it once without asking. */
+  autoConfirmWorkspaceId?: string | null;
 }
 
 /** Wraps a failed content-mode check so the toast keeps the generic switch copy. */
@@ -620,7 +622,7 @@ class WorkspaceModeCheckError extends Error {
 }
 
 /** Unreadable local records cannot prove plaintext, so they count as evidence. */
-function hasLocalEncryptedEvidence(accountId: string, workspaceId: string): boolean {
+export function hasLocalEncryptedEvidence(accountId: string, workspaceId: string): boolean {
   try {
     const evidence = readWorkspaceModeEvidence(localStorage, accountId, workspaceId);
     return evidence.encrypted || evidence.rejected;
@@ -679,7 +681,7 @@ function WorkspaceSlugAvailabilityProbe({
   return null;
 }
 
-export function WorkspaceScreen({ onBack, onNext }: WorkspaceScreenProps) {
+export function WorkspaceScreen({ onBack, onNext, autoConfirmWorkspaceId }: WorkspaceScreenProps) {
   const navigate = useNavigate();
   const { t } = useTranslation();
   const analytics = useOnboardingAnalytics();
@@ -916,8 +918,12 @@ export function WorkspaceScreen({ onBack, onNext }: WorkspaceScreenProps) {
     return null;
   }, [creating, matchingSlugAvailability?.status, newSlug]);
 
+  // One attempt per mount, spent by a manual confirm too; a failure leaves the list and its
+  // toast for a manual retry.
+  const autoConfirmedRef = useRef(false);
   const handleConfirmSelection = useCallback(() => {
     if (selectedWorkspaceId === null || writePending) return;
+    autoConfirmedRef.current = true;
     const target = workspaces.find((workspace) => workspace.id === selectedWorkspaceId);
     if (!target?.slug) return;
     // Only a workspace that may be encrypted needs its mode before activation;
@@ -1047,6 +1053,25 @@ export function WorkspaceScreen({ onBack, onNext }: WorkspaceScreenProps) {
     t,
     writePending,
     workspaces,
+  ]);
+
+  useEffect(() => {
+    if (autoConfirmedRef.current || !autoConfirmWorkspaceId || writePending) return;
+    if (creating || repairingWorkspaceId !== null) return;
+    if (!workspaces.some((workspace) => workspace.id === autoConfirmWorkspaceId)) return;
+    if (selectedWorkspaceId !== autoConfirmWorkspaceId) {
+      setSelectedWorkspaceId(autoConfirmWorkspaceId);
+      return;
+    }
+    handleConfirmSelection();
+  }, [
+    autoConfirmWorkspaceId,
+    creating,
+    handleConfirmSelection,
+    repairingWorkspaceId,
+    selectedWorkspaceId,
+    workspaces,
+    writePending,
   ]);
 
   const handleSubmitCreate = useCallback(() => {
