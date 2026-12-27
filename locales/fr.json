@@ -6162,6 +6162,7 @@
   "sessions.fileViewer.spreadsheet.copyTooLarge": "Sélectionnez une plage plus petite à copier",
   "sessions.fileViewer.spreadsheet.resizeColumn": "Redimensionner la colonne {{column}}",
   "sessions.fileViewer.csv.dimensions": "{{rows}} lignes · {{columns}} colonnes",
+  "sessions.fileViewer.csv.empty": "Aucune ligne dans ce tableau",
   "sessions.fileViewer.csv.failed": "Ce tableau n'a pas pu être prévisualisé. Passez en vue source.",
   "sessions.fileViewer.csv.loading": "Chargement du tableau…",
   "sessions.fileViewer.csv.nextMatch": "Occurrence suivante",

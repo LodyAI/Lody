@@ -6161,6 +6161,7 @@
   "sessions.fileViewer.spreadsheet.copyTooLarge": "コピーする範囲を小さくしてください",
   "sessions.fileViewer.spreadsheet.resizeColumn": "列 {{column}} の幅を変更",
   "sessions.fileViewer.csv.dimensions": "{{rows}} 行 · {{columns}} 列",
+  "sessions.fileViewer.csv.empty": "このテーブルに行はありません",
   "sessions.fileViewer.csv.failed": "このテーブルをプレビューできませんでした。ソース表示に切り替えてください。",
   "sessions.fileViewer.csv.loading": "テーブルを読み込み中…",
   "sessions.fileViewer.csv.nextMatch": "次の一致",

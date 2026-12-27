@@ -6451,6 +6451,7 @@
   "sessions.fileViewer.spreadsheet.copyTooLarge": "Select a smaller range to copy",
   "sessions.fileViewer.spreadsheet.resizeColumn": "Resize column {{column}}",
   "sessions.fileViewer.csv.dimensions": "{{rows}} rows · {{columns}} columns",
+  "sessions.fileViewer.csv.empty": "No rows in this table",
   "sessions.fileViewer.csv.failed": "This table could not be previewed. Switch to source view.",
   "sessions.fileViewer.csv.loading": "Loading table…",
   "sessions.fileViewer.csv.nextMatch": "Next match",

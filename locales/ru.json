@@ -6168,6 +6168,7 @@
   "sessions.fileViewer.spreadsheet.copyTooLarge": "Выберите меньший диапазон для копирования",
   "sessions.fileViewer.spreadsheet.resizeColumn": "Изменить ширину столбца {{column}}",
   "sessions.fileViewer.csv.dimensions": "Строк: {{rows}} · Столбцов: {{columns}}",
+  "sessions.fileViewer.csv.empty": "В этой таблице нет строк",
   "sessions.fileViewer.csv.failed": "Не удалось отобразить эту таблицу. Переключитесь в режим исходного кода.",
   "sessions.fileViewer.csv.loading": "Загрузка таблицы…",
   "sessions.fileViewer.csv.nextMatch": "Следующее совпадение",

@@ -6448,6 +6448,7 @@
   "sessions.fileViewer.spreadsheet.copyTooLarge": "請選取較小的範圍再複製",
   "sessions.fileViewer.spreadsheet.resizeColumn": "調整第 {{column}} 欄寬度",
   "sessions.fileViewer.csv.dimensions": "{{rows}} 列 · {{columns}} 欄",
+  "sessions.fileViewer.csv.empty": "此表格沒有資料列",
   "sessions.fileViewer.csv.failed": "無法預覽此表格。請切換至原始碼檢視。",
   "sessions.fileViewer.csv.loading": "正在載入表格…",
   "sessions.fileViewer.csv.nextMatch": "下一個符合項目",
