@@ -101,7 +101,7 @@ const styles = stylex.create({
   scopeNote: {
     margin: 0,
     fontSize: text.footnoteSize,
-    lineHeight: 1.375,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
   scopeNoteWithAction: {
@@ -114,7 +114,7 @@ const styles = stylex.create({
   scopeError: {
     margin: 0,
     fontSize: text.footnoteSize,
-    lineHeight: 1.375,
+    lineHeight: text.footnoteLeading,
     color: colors.destructive,
   },
   default: {
@@ -122,6 +122,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1.5],
     fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
     cursor: 'pointer',
   },
@@ -154,6 +155,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     fontWeight: 600,
     color: colors.label,
   },
@@ -162,11 +164,12 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1],
     fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
   contextNote: {
     fontSize: text.footnoteSize,
-    lineHeight: 1.4,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
   /** The word beside the switch is dropped on a narrow panel; the switch keeps its label. */
@@ -603,19 +606,22 @@ export function McpSetting() {
     <div {...stylex.props(surface.container)}>
       <SettingsPageLead>{t('settings.mcp.description')}</SettingsPageLead>
 
-      <SettingsPageActions>
-        {!synced ? (
-          <span {...stylex.props(catalog.syncing)}>
-            <Spinner size="small" aria-hidden="true" />
-            {t('settings.mcp.syncing')}
-          </span>
-        ) : null}
-        {addButton}
-      </SettingsPageActions>
+      {!synced || servers.length > 0 ? (
+        <SettingsPageActions>
+          {!synced ? (
+            <span {...stylex.props(catalog.syncing)}>
+              <Spinner size="small" aria-hidden="true" />
+              {t('settings.mcp.syncing')}
+            </span>
+          ) : null}
+          {servers.length > 0 ? addButton : null}
+        </SettingsPageActions>
+      ) : null}
 
       {machinePills.length > 1 && selectedMachine ? (
         inPane ? (
           <SettingsLineTabs
+            ruled
             tabs={machinePills.map((pill) => ({
               ...pill,
               leading: (
@@ -631,6 +637,10 @@ export function McpSetting() {
               setSelectedMachineIdState(id as MachineId);
             }}
             label={t('settings.mcp.machineSelectorLabel')}
+            overflow={{
+              label: (count) => t('settings.agent.machineTabs.more', '{{count}} more', { count }),
+              searchPlaceholder: t('settings.agent.machineTabs.search', 'Search machines'),
+            }}
           />
         ) : (
           <MachinePills

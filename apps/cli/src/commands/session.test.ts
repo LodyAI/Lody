@@ -3423,6 +3423,81 @@ describe('Machine Flock freshness fallback validation', () => {
     }
   });
 
+  it('allows Agent Role creation with an unlisted modelId or generic model option', async () => {
+    const confirmed = readFixture(createAcpCapability()).manager;
+    const roleResult = await resolve(
+      confirmed,
+      { modelId: 'unlisted-role-model' },
+      { agentRoleId: 'role-1' }
+    );
+    expect(roleResult.modelId).toBe('unlisted-role-model');
+
+    const effortOnlyCapability: AcpCapabilityCacheEntry = {
+      ...createAcpCapability(),
+      provenance: 'runtime',
+      configOptions: [
+        {
+          id: 'thought_level',
+          name: 'Thinking Level',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'medium',
+          options: [{ value: 'medium', name: 'Medium' }],
+        },
+      ],
+    };
+    const customNoSelectorResult = await resolve(
+      readFixture(effortOnlyCapability).manager,
+      { configOptionValues: { model: 'unlisted-custom', thought_level: 'xhigh' } },
+      { agentRoleId: 'role-1' }
+    );
+    expect(customNoSelectorResult.configOptionValues).toEqual({
+      model: 'unlisted-custom',
+      thought_level: 'xhigh',
+    });
+
+    const genericCapability: AcpCapabilityCacheEntry = {
+      ...createAcpCapability(),
+      provenance: 'runtime',
+      configOptions: [
+        ...(createAcpCapability().configOptions ?? []),
+        {
+          id: 'agent_model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'model-a',
+          options: [{ value: 'model-a', name: 'Model A' }],
+        },
+        {
+          id: 'thought_level',
+          name: 'Thinking Level',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'medium',
+          options: [{ value: 'medium', name: 'Medium' }],
+        },
+      ],
+    };
+    const genericConfirmed = readFixture(genericCapability).manager;
+    const genericRoleResult = await resolve(
+      genericConfirmed,
+      { configOptionValues: { agent_model: 'unlisted-generic-model', thought_level: 'xhigh' } },
+      { agentRoleId: 'role-1' }
+    );
+    expect(genericRoleResult.configOptionValues).toEqual({
+      agent_model: 'unlisted-generic-model',
+      thought_level: 'xhigh',
+    });
+    await expect(
+      resolve(
+        confirmed,
+        { modeId: 'unknown-mode', modelId: 'unlisted-role-model' },
+        { agentRoleId: 'role-1' }
+      )
+    ).rejects.toThrow('Unsupported ACP mode');
+  });
+
   it('does not classify explicit Plan/permission conflicts as stale capability data', async () => {
     const capability = {
       ...createAcpCapability(),

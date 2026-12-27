@@ -74,6 +74,7 @@ export type SessionSwitchConversationConfig = Pick<
   | 'modeId'
   | 'modelId'
   | 'configOptionValues'
+  | 'agentRoleId'
 >;
 
 function hasSessionSwitchConversationConfig(
@@ -122,6 +123,7 @@ export function resolveSessionAgentSwitchPreferences(args: {
     return {
       modeId: conversationConfig.modeId,
       modelId: conversationConfig.modelId,
+      ...(conversationConfig.agentRoleId ? { preserveUnlistedModel: true } : {}),
       configOptionValues: conversationConfig.configOptionValues,
     };
   }

@@ -1,6 +1,6 @@
 import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { workspaceTransferErrorKey } from './workspace-transfer-errors';
-import { useId, useMemo, useState } from 'react';
+import { useId, useMemo, useState, type KeyboardEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -16,7 +16,13 @@ import { CompactRow } from './compact-layout';
 const styles = stylex.create({
   form: { display: 'flex', flexDirection: 'column', gap: space[4] },
   field: { display: 'flex', flexDirection: 'column', gap: space[1.5] },
-  error: { margin: 0, fontSize: text.footnoteSize, lineHeight: 1.375, color: colors.destructive },
+  error: {
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    overflowWrap: 'anywhere',
+    color: colors.destructive,
+  },
 });
 
 export function WorkspaceOwnershipTransfer({
@@ -35,6 +41,7 @@ export function WorkspaceOwnershipTransfer({
   const [open, setOpen] = useState(false);
   const [targetId, setTargetId] = useState('');
   const [confirmation, setConfirmation] = useState('');
+  const [confirmTouched, setConfirmTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const candidates = members.filter(
     (member) =>
@@ -54,10 +61,13 @@ export function WorkspaceOwnershipTransfer({
     [candidates]
   );
   const canConfirm = Boolean(target) && confirmation === workspaceName && !busy;
+  const showConfirmMismatch =
+    confirmTouched && confirmation.length > 0 && confirmation !== workspaceName;
   const changeOpen = (value: boolean) => {
     setOpen(value);
     setTargetId('');
     setConfirmation('');
+    setConfirmTouched(false);
   };
   const submit = () => {
     if (!canConfirm || !target) return;
@@ -76,6 +86,17 @@ export function WorkspaceOwnershipTransfer({
       },
       { pendingTitle: t('workspace.transfer.transferring'), offerRetry: false }
     ).finally(() => setBusy(false));
+  };
+  const handleConfirmKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    if (canConfirm) {
+      submit();
+      return;
+    }
+    if (confirmation.length > 0 && confirmation !== workspaceName) {
+      setConfirmTouched(true);
+    }
   };
   return (
     // One line of the danger zone's card: the same row as leaving or deleting.
@@ -132,12 +153,23 @@ export function WorkspaceOwnershipTransfer({
               <Input
                 id={`${id}-confirm`}
                 value={confirmation}
+                placeholder={workspaceName}
                 autoCapitalize="none"
                 autoCorrect="off"
                 spellCheck={false}
                 autoComplete="off"
+                aria-describedby={showConfirmMismatch ? `${id}-confirm-hint` : undefined}
                 onChange={(event) => setConfirmation(event.target.value)}
+                onBlur={() => {
+                  if (confirmation.length > 0) setConfirmTouched(true);
+                }}
+                onKeyDown={handleConfirmKeyDown}
               />
+              {showConfirmMismatch ? (
+                <UiField.Description id={`${id}-confirm-hint`} role="status">
+                  {t('workspace.transfer.confirmMismatch', { workspace: workspaceName })}
+                </UiField.Description>
+              ) : null}
             </div>
           </div>
           <Dialog.Footer>

@@ -11,7 +11,14 @@ import { Button } from '@lody/ui/button';
 import { Popover } from '@lody/ui/popover';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
+import {
+  corner,
+  duration,
+  ease,
+  radius,
+  space,
+  text as uiText,
+} from '@lody/ui/tokens/scales.stylex';
 import { OfficialMcpIcon } from './mcp-official-icons';
 import type { McpLocalState, McpToolSummary } from './mcp-row-state';
 import { settingsCatalog as catalog } from './surface';
@@ -30,24 +37,43 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: space[1.5],
-    paddingBlock: space[2],
+    paddingBlock: '10px',
     paddingInline: space[3],
-    borderRadius: '10px',
-    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 4%)`,
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: {
+      default: `color-mix(in oklab, transparent, ${colors.label} 3.5%)`,
+      '@media (hover: hover)': {
+        ':hover': `color-mix(in oklab, transparent, ${colors.label} 6.5%)`,
+      },
+    },
+    transitionProperty: 'background-color',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
   },
   head: { display: 'flex', alignItems: 'center', gap: space[2], minWidth: 0 },
   identity: { display: 'flex', flexDirection: 'column', gap: '1px', flexGrow: 1, minWidth: 0 },
-  publisher: { fontSize: uiText.footnoteSize, color: colors.tertiaryLabel },
+  publisher: {
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
   description: {
     margin: 0,
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
     display: '-webkit-box',
     WebkitLineClamp: 2,
     WebkitBoxOrient: 'vertical',
     overflow: 'hidden',
   },
-  status: { fontSize: uiText.footnoteSize, color: colors.secondaryLabel, whiteSpace: 'nowrap' },
+  status: {
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+    whiteSpace: 'nowrap',
+  },
   statusError: { color: colors.destructive },
   toolsHead: {
     display: 'flex',
@@ -56,8 +82,18 @@ const styles = stylex.create({
     gap: space[2],
     marginBottom: space[1.5],
   },
-  toolsTitle: { fontSize: uiText.footnoteSize, fontWeight: 600, color: colors.label },
-  toolsHint: { margin: 0, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
+  toolsTitle: {
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontWeight: 600,
+    color: colors.label,
+  },
+  toolsHint: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
   toolsList: {
     display: 'flex',
     flexDirection: 'column',
@@ -72,11 +108,13 @@ const styles = stylex.create({
   toolName: {
     fontFamily: 'var(--font-mono, ui-monospace, monospace)',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.label,
     overflowWrap: 'anywhere',
   },
   toolDescription: {
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
     display: '-webkit-box',
     WebkitLineClamp: 2,

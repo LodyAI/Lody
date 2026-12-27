@@ -887,8 +887,12 @@ export interface SessionChatInputAreaProps {
   hideTopSpacer?: boolean;
   firstTurnPromptPrefix?: string;
   onModeChange?: (value: string) => void;
-  onModelChange: (value: string) => void;
-  onConfigOptionChange?: (configId: string, value: AcpConfigOptionValue) => void;
+  onModelChange: (value: string, options?: { preserveUnlisted?: boolean }) => void;
+  onConfigOptionChange?: (
+    configId: string,
+    value: AcpConfigOptionValue,
+    options?: { preserveUnlisted?: boolean }
+  ) => void;
   onSendMessage: (
     inputBlocks: SessionInputBlock[],
     agentRole: SessionTurnAgentRoleSelection,
@@ -3251,7 +3255,6 @@ export const SessionChatInputArea = memo(
       durableRoleReady: durableAgentRoleReady,
       machineId: session.machineId,
       agentConfigId: activeAgentConfigId,
-      modelOptions,
       selectedModelId,
       onModelChange,
       modeOptions,

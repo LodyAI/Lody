@@ -52,6 +52,8 @@ const styles = stylex.create({
     gap: space[1.5],
     minWidth: 0,
     fontSize: uiText.captionSize,
+    lineHeight: uiText.captionLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   /** In the row the summary shares one line with the name, and gives way first. */
@@ -112,7 +114,8 @@ const styles = stylex.create({
     backgroundColor: 'transparent',
     color: 'inherit',
     fontFamily: 'inherit',
-    fontSize: '1em',
+    fontSize: uiText.bodySize,
+    lineHeight: uiText.bodyLeading,
     textAlign: 'start',
     cursor: 'pointer',
     outlineStyle: 'none',
@@ -158,6 +161,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     fontWeight: 400,
     color: colors.label,
   },
@@ -235,6 +239,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
     fontWeight: 500,
     color: colors.label,
   },
@@ -245,6 +250,7 @@ const styles = stylex.create({
   fleetMeta: {
     minWidth: 0,
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -252,13 +258,19 @@ const styles = stylex.create({
   },
   fleetMetaSep: { paddingInline: space[1], color: colors.tertiaryLabel },
   fleetMetaError: { color: colors.destructive },
-  fleetMono: { fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: '0.95em' },
+  fleetMono: {
+    fontFamily: 'var(--font-mono, ui-monospace, monospace)',
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
+  },
   fleetOwner: {
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
     minWidth: 0,
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   fleetOwnerName: {
@@ -274,13 +286,17 @@ const styles = stylex.create({
     minWidth: 0,
   },
   fleetPingOk: {
-    color: colors.success,
+    color: {
+      default: `color-mix(in oklab, ${colors.success} 82%, ${colors.label})`,
+      ':hover': `color-mix(in oklab, ${colors.success} 82%, ${colors.label})`,
+    },
     fontVariantNumeric: 'tabular-nums',
   },
   /** Status text sits where a small button's label does, so the column has one edge. */
   fleetStatusText: {
     paddingInline: FLEET_STATUS_INSET,
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.tertiaryLabel,
     whiteSpace: 'nowrap',
   },

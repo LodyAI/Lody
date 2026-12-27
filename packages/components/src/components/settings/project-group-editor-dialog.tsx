@@ -506,7 +506,7 @@ export function ProjectGroupEditorDialog({
           width={SETTINGS_EDITOR_DIALOG_WIDTH}
           centerOn={settingsPane}
           xstyle={settingsEditorDialogStyles.panel}
-          style={{ height: 'min(680px, 88dvh)' }}
+          style={readOnly ? undefined : { height: 'min(680px, 88dvh)' }}
         >
           {/* Creating and editing walk the same questions; only someone who
               may not change the project sees it read-only in the form. */}

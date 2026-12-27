@@ -1,6 +1,7 @@
 import {
   getLoroSessionHistoryStreamId,
   getSessionRoomId,
+  parseSessionNotification,
   SessionHistoryChangesSchema,
   SessionStatusFactory,
   type SessionId,
@@ -15,6 +16,7 @@ import { LoroRepo } from 'loro-repo';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { SessionDocument } from '../src/lib/loro/doc';
+import { handleACPUpdateMessage } from '../src/lib/acp/history';
 import { createSessionBackend } from '../src/session/session-backend';
 import { RoostStreamsSyncLegacy } from '../src/session/roost-streams-sync';
 import { RoostDispatchIndex } from '../src/session/roost-dispatch-index';
@@ -123,6 +125,80 @@ describe('Production Roost history semantics (projections, patches and goals)', 
       allowFirstAppend.resolve();
       await Promise.all([first.close(), resumed.close()]);
     }
+  });
+
+  it('summarizes successful child commands without losing diagnostics for a parent with the same tool id', async () => {
+    const { doc, backend } = await nativeFixture();
+    await backend.appendHistoryTurn(nativeAssistant('turn'));
+    const run = (payload: object) => ({
+      sessionUpdate: 'subagent_event',
+      event: { version: 1, sessionId: 'root', runId: 'child', ...payload },
+    });
+    const start = (command: string) => ({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'shell',
+      title: command,
+      kind: 'execute',
+      status: 'in_progress',
+      rawInput: { command },
+      _meta: { lody: { toolName: 'exec_command' } },
+    });
+    const updates = [
+      start('pnpm test'),
+      run({
+        type: 'snapshot',
+        snapshot: {
+          state: 'running',
+          parentRunId: null,
+          support: { stream: ['tool'], progress: false, cancel: false, outputRead: 'none' },
+        },
+      }),
+      run({ type: 'output', nativeTurnId: 'nested', update: start('git status') }),
+      run({
+        type: 'output',
+        nativeTurnId: 'nested',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'shell',
+          status: 'completed',
+          rawOutput: { exit_code: 0, aggregated_output: 'unneeded output' },
+        },
+      }),
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'shell',
+        status: 'failed',
+        rawOutput: { exit_code: 1, aggregated_output: 'test failed' },
+      },
+    ];
+    await handleACPUpdateMessage(
+      doc,
+      updates.map((update) => parseSessionNotification({ sessionId: 'root', update })),
+      { backend, targetAssistantEntryId: 'turn', operationIds: updates.map((_, i) => `op-${i}`) }
+    );
+    const read = await backend.readTurn('turn');
+    if (read.state !== 'ready') throw new Error('Missing turn');
+    expect(read.turn.items).toMatchObject([
+      {
+        title: 'pnpm test',
+        status: 'failed',
+        content: [{ command: 'pnpm test' }, { output: 'test failed', exitStatus: { exitCode: 1 } }],
+      },
+      {
+        type: 'subagent_task',
+        run: {
+          items: [
+            {
+              toolCallId: 'shell',
+              title: 'git status',
+              status: 'completed',
+              nativeTurnId: 'nested',
+            },
+          ],
+        },
+      },
+    ]);
+    expect(read.turn.items).not.toHaveProperty('1.run.items.0.content');
   });
 
   it('keeps retained projections isolated and refreshes peer corrections before a local patch', async () => {

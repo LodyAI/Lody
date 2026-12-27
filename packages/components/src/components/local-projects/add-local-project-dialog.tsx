@@ -64,6 +64,7 @@ import {
   RemoteDirectoryNewFolderAction,
   RemoteDirectoryNewFolderControl,
 } from './remote-directory-new-folder-control';
+import { useSettingsPane } from '../settings/settings-page-header';
 
 export type {
   RemoteDirectoryOpResult,
@@ -77,6 +78,25 @@ const REGION = `color-mix(in oklab, transparent, ${colors.label} 3%)`;
 /** A row's answer to the pointer, a film over whatever it sits on. */
 const ROW_HOVER = `color-mix(in oklab, transparent, ${colors.label} 5%)`;
 const LIST_MAX_HEIGHT = 'min(52vh, 420px)';
+const MONO = 'var(--font-mono, ui-monospace, monospace)';
+
+/**
+ * Moves a trailing path separator from the ellipsizable `head` onto the start
+ * of the non-shrinking `tail`, so CSS truncation on `head` never swallows the
+ * separator between the truncated prefix and the visible tail segments.
+ */
+export function formatTailPriorityPathParts(
+  parts: { head: string; tail: string },
+  sep: '/' | '\\'
+): { head: string; tail: string } {
+  if (parts.head.endsWith(sep)) {
+    return {
+      head: parts.head.slice(0, -sep.length),
+      tail: `${sep}${parts.tail}`,
+    };
+  }
+  return parts;
+}
 
 const styles = stylex.create({
   mobileSheet: { height: '92dvh', maxHeight: '92dvh' },
@@ -127,6 +147,7 @@ const styles = stylex.create({
     margin: 0,
     fontSize: text.headlineSize,
     lineHeight: text.headlineLeading,
+    letterSpacing: text.headingTracking,
     fontWeight: 600,
     color: colors.label,
   },
@@ -199,9 +220,21 @@ const styles = stylex.create({
     gap: space[1],
     flexShrink: 0,
   },
-  machineOnline: { fontSize: text.footnoteSize, color: colors.success },
-  machineOffline: { fontSize: text.footnoteSize, color: colors.secondaryLabel },
-  ownerOnly: { fontSize: text.captionSize, color: colors.secondaryLabel },
+  machineOnline: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.success,
+  },
+  machineOffline: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
+  ownerOnly: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+  },
   machineAgentActions: { paddingInline: space[3], paddingBlock: space[1.5] },
 
   /** A message is a tint and a mark, never a bordered box. */
@@ -240,6 +273,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     whiteSpace: 'nowrap',
     fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
   crumbEllipsis: {
@@ -262,6 +296,11 @@ const styles = stylex.create({
     borderRadius: radius.mini,
     cornerShape: corner.shape,
     backgroundColor: { default: 'transparent', ':hover': ROW_HOVER },
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
+    outlineStyle: 'none',
     color: { default: 'inherit', ':hover': colors.label },
     fontFamily: 'inherit',
     fontSize: 'inherit',
@@ -304,6 +343,10 @@ const styles = stylex.create({
       ':hover': ROW_HOVER,
       ':focus-visible': ROW_HOVER,
     },
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
     outlineStyle: 'none',
     color: colors.label,
     fontFamily: 'inherit',
@@ -322,13 +365,19 @@ const styles = stylex.create({
   },
   entryName: { flexGrow: 1 },
   emptyFolder: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: space[3],
     paddingInline: space[4],
     paddingBlock: '40px',
     textAlign: 'center',
     fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     color: colors.secondaryLabel,
     textWrap: 'pretty',
   },
+  emptyFolderText: { margin: 0 },
   loadMore: { paddingInline: space[3], paddingBlock: space[2] },
   fullWidth: { width: '100%' },
 
@@ -344,6 +393,7 @@ const styles = stylex.create({
   currentFolderLabel: {
     margin: 0,
     fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: colors.tertiaryLabel,
   },
   currentPath: {
@@ -352,7 +402,9 @@ const styles = stylex.create({
     minWidth: 0,
     margin: 0,
     overflow: 'hidden',
+    fontFamily: MONO,
     fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     fontWeight: 500,
     color: colors.label,
   },
@@ -688,7 +740,12 @@ function BrowseStep({
   const { t } = useTranslation();
   const crumbs = current ? splitBreadcrumbs(current.path, sep) : [];
   const breadcrumbTrail = getTailPriorityBreadcrumbs(crumbs);
-  const currentPathParts = current ? splitPathForTailPriority(crumbs, sep) : null;
+  const hiddenPrefixPath = breadcrumbTrail.hiddenPrefix
+    ? crumbs[breadcrumbTrail.startIndex - 1]?.path
+    : undefined;
+  const currentPathParts = current
+    ? formatTailPriorityPathParts(splitPathForTailPriority(crumbs, sep), sep)
+    : null;
   const initialLoading = status === 'loading' && !current;
   const navigating = status === 'loading' && !!current;
 
@@ -717,6 +774,7 @@ function BrowseStep({
               variant="ghost"
               size="small"
               icon
+              aria-label={t('localProjects.add.go', 'Go')}
               title={t('localProjects.add.go', 'Go')}
               onClick={onPathSubmit}
             >
@@ -727,7 +785,9 @@ function BrowseStep({
           <>
             <div {...stylex.props(styles.crumbs)}>
               {breadcrumbTrail.hiddenPrefix ? (
-                <span {...stylex.props(styles.crumbEllipsis)}>…</span>
+                <span {...stylex.props(styles.crumbEllipsis)} title={hiddenPrefixPath}>
+                  …
+                </span>
               ) : null}
               {breadcrumbTrail.visibleCrumbs.map((crumb, index) => {
                 const originalIndex = breadcrumbTrail.startIndex + index;
@@ -765,6 +825,7 @@ function BrowseStep({
               variant="ghost"
               size="small"
               icon
+              aria-label={t('localProjects.add.editPath', 'Edit path')}
               title={t('localProjects.add.editPath', 'Edit path')}
               onClick={onStartEditPath}
               disabled={!current}
@@ -868,15 +929,25 @@ function BrowseStep({
               </li>
             ) : visibleEntries.length === 0 ? (
               <li {...stylex.props(styles.emptyFolder)} role="status">
-                {current.truncated
-                  ? t(
-                      'localProjects.add.noMatchingFoldersLoaded',
-                      'No loaded folders match “{{query}}”. Load more to search the rest.',
-                      { query: entryQuery.trim() }
-                    )
-                  : t('localProjects.add.noMatchingFolders', 'No folders match “{{query}}”.', {
-                      query: entryQuery.trim(),
-                    })}
+                <p {...stylex.props(styles.emptyFolderText)}>
+                  {current.truncated
+                    ? t(
+                        'localProjects.add.noMatchingFoldersLoaded',
+                        'No loaded folders match “{{query}}”. Load more to search the rest.',
+                        { query: entryQuery.trim() }
+                      )
+                    : t('localProjects.add.noMatchingFolders', 'No folders match “{{query}}”.', {
+                        query: entryQuery.trim(),
+                      })}
+                </p>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="small"
+                  onClick={() => onEntryQueryChange('')}
+                >
+                  {t('common.clear', 'Clear')}
+                </Button>
               </li>
             ) : (
               visibleEntries.map((entry) => (
@@ -1101,6 +1172,7 @@ export function AddLocalProjectDialog({
   onLocateRegistered,
 }: AddLocalProjectDialogProps) {
   const { t } = useTranslation();
+  const settingsPane = useSettingsPane();
   const close = useCallback(() => onOpenChange(false), [onOpenChange]);
   const a11yTitle = selectionOnly
     ? t('settings.projectGroups.selectFolders')
@@ -1140,7 +1212,7 @@ export function AddLocalProjectDialog({
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Content>
+      <Dialog.Content centerOn={settingsPane}>
         <Dialog.Title {...stylex.props(styles.srOnly)}>{a11yTitle}</Dialog.Title>
         <Dialog.Description {...stylex.props(styles.srOnly)}>{a11yDescription}</Dialog.Description>
         <RemoteDirectoryPicker

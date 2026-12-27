@@ -370,7 +370,6 @@ export class ResourceDiscovery {
         pending &&
         (state.reason === 'agent_config_missing' ||
           state.reason === 'capabilities_unreported' ||
-          state.reason === 'model_unavailable' ||
           state.reason === 'mode_unavailable' ||
           (state.reason === 'machine_inaccessible_or_missing' &&
             !catalogState.metadata &&

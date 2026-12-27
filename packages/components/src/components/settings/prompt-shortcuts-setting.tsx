@@ -2,7 +2,6 @@ import { getGithubProjectKey } from '@lody/shared/session-visibility';
 import { useGithubWorkspaceQuery } from '@/hooks/use-github-workspace';
 import { WorkspaceFeatureNotice } from '@/components/workspace-feature-notice';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
-import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { dialog as dialogTokens } from '@lody/ui/dialog/dialog.tokens.stylex';
@@ -43,8 +42,16 @@ import { Button } from '@lody/ui/button';
 import { Dialog } from '@/ui/dialog';
 import { Dialog as UiDialog } from '@lody/ui/dialog';
 import { AlertDialog } from '@/ui/dialog';
-import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
-import { corner, duration, ease, radius, space } from '@lody/ui/tokens/scales.stylex';
+import { field } from '@lody/ui/field/field.tokens.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import {
+  corner,
+  duration,
+  ease,
+  radius,
+  space,
+  text as uiText,
+} from '@lody/ui/tokens/scales.stylex';
 import { Section } from './form-primitives';
 import {
   PromptShortcutForm,
@@ -63,7 +70,6 @@ import {
 import { settingsType as type } from './type.stylex';
 
 const styles = stylex.create({
-  page: { paddingTop: space[3] },
   rowMain: {
     alignItems: 'center',
     flexWrap: 'wrap',
@@ -92,11 +98,12 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: uiText.subheadlineSize,
     fontWeight: type.headingWeight,
-    lineHeight: type.leading,
+    lineHeight: uiText.subheadlineLeading,
     color: colors.label,
   },
   readOnlyCommand: {
     fontSize: uiText.bodySize,
+    lineHeight: uiText.bodyLeading,
   },
   slash: {
     fontWeight: 400,
@@ -119,8 +126,8 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: uiText.footnoteSize,
     fontWeight: 400,
-    lineHeight: type.leading,
-    color: `color-mix(in oklab, ${colors.label} 76%, transparent)`,
+    lineHeight: uiText.footnoteLeading,
+    color: `color-mix(in oklab, ${colors.label} 82%, ${colors.secondaryLabel})`,
   },
   nameWithDescription: {
     maxWidth: '45%',
@@ -128,7 +135,7 @@ const styles = stylex.create({
   separator: {
     flexShrink: 0,
     fontSize: uiText.footnoteSize,
-    lineHeight: type.leading,
+    lineHeight: uiText.footnoteLeading,
     color: colors.tertiaryLabel,
   },
   rowDescription: {
@@ -140,7 +147,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: uiText.footnoteSize,
     fontWeight: 400,
-    lineHeight: type.leading,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   badges: {
@@ -189,16 +196,16 @@ const styles = stylex.create({
   description: {
     margin: 0,
     fontSize: uiText.footnoteSize,
-    lineHeight: type.leading,
+    lineHeight: uiText.footnoteLeading,
     textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
   /** A saved prompt read back: the region rung, the editor's own type, no edge. */
   promptText: {
     whiteSpace: 'pre-wrap',
-    overflowWrap: 'break-word',
+    overflowWrap: 'anywhere',
     fontSize: uiText.bodySize,
-    lineHeight: 1.6,
+    lineHeight: uiText.bodyLeading,
     color: colors.label,
   },
   /**
@@ -217,15 +224,15 @@ const styles = stylex.create({
     width: '100%',
     paddingInline: space[3],
     paddingBlock: '10px',
-    backgroundColor: colors.wellBackground,
+    backgroundColor: field.background,
     boxShadow: {
-      default: shadow.inset,
-      ':focus-within': `${shadow.inset}, 0 0 0 2px ${colors.accent}`,
+      default: field.well,
+      ':focus-within': `inset 0 0 0 ${field.ringWidth} ${field.ring}`,
     },
     borderRadius: radius.medium,
     cornerShape: corner.round,
     '--mention-chip-surface': dialogTokens.background,
-    '--mention-chip-overlay': `linear-gradient(${colors.wellBackground},${colors.wellBackground})`,
+    '--mention-chip-overlay': `linear-gradient(${field.background},${field.background})`,
   },
   promptInput: {
     boxShadow: { default: null, ':focus-visible': 'none' },
@@ -235,7 +242,7 @@ const styles = stylex.create({
     borderWidth: 0,
     outline: 'none',
     fontSize: uiText.bodySize,
-    lineHeight: 1.6,
+    lineHeight: uiText.bodyLeading,
     color: colors.label,
     '::placeholder': { color: colors.tertiaryLabel },
   },
@@ -340,7 +347,7 @@ function PromptShortcutsSettingContent({
     create();
   });
   return (
-    <div {...stylex.props(surface.container, styles.page)}>
+    <div {...stylex.props(surface.container)}>
       <SettingsPageLead>
         {t('settings.promptShortcuts.intro', 'Saved Prompts you can call with a slash command.')}
       </SettingsPageLead>

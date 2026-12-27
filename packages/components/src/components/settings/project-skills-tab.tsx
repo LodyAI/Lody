@@ -65,9 +65,15 @@ const styles = stylex.create({
     gap: space[2],
     paddingBlock: space[8],
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
-  unreachable: { margin: 0, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
+  unreachable: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
   unreachableWithAction: {
     display: 'flex',
     flexWrap: 'wrap',
@@ -88,6 +94,7 @@ const styles = stylex.create({
     gap: space[2],
     minWidth: 0,
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   truncate: TRUNCATE,
@@ -108,7 +115,13 @@ const styles = stylex.create({
     paddingInline: space[3],
     color: colors.secondaryLabel,
   },
-  groupDir: { ...TRUNCATE, fontFamily: MONO, fontSize: uiText.footnoteSize, color: colors.label },
+  groupDir: {
+    ...TRUNCATE,
+    fontFamily: MONO,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.label,
+  },
   /** A block inside the card is the region rung: a fill with no edge. */
   groupBody: {
     minWidth: 0,
@@ -125,14 +138,16 @@ const styles = stylex.create({
     paddingInline: space[3],
     paddingBlock: space[2],
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.destructive,
   },
   groupErrorIcon: { marginTop: '1px' },
-  breakWords: { minWidth: 0, overflowWrap: 'break-word' },
+  breakWords: { minWidth: 0, overflowWrap: 'anywhere' },
   groupFootnote: {
     paddingInline: space[3],
     paddingBlock: space[1.5],
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   groupFootnoteWithAction: {
@@ -145,6 +160,7 @@ const styles = stylex.create({
     paddingInline: space[3],
     paddingBlock: space[2],
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   groupFootnoteCopy: {
@@ -163,7 +179,12 @@ const styles = stylex.create({
     rowGap: space[1],
     minWidth: 0,
   },
-  rowName: { ...TRUNCATE, fontSize: uiText.footnoteSize, color: colors.label },
+  rowName: {
+    ...TRUNCATE,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.label,
+  },
   rowDescription: {
     display: '-webkit-box',
     WebkitBoxOrient: 'vertical',
@@ -172,6 +193,7 @@ const styles = stylex.create({
     margin: 0,
     marginTop: '2px',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   rowMeta: {
@@ -183,6 +205,7 @@ const styles = stylex.create({
     minWidth: 0,
     marginTop: space[1],
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   author: { display: 'inline-flex', alignItems: 'center', gap: space[1] },
@@ -190,19 +213,26 @@ const styles = stylex.create({
   empty: {
     display: 'flex',
     flexDirection: 'column',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: space[2],
-    paddingInline: space[4],
-    paddingBlock: space[8],
-    textAlign: 'center',
+    alignItems: 'flex-start',
+    gap: space[1.5],
+    paddingBlock: space[4],
+    textAlign: 'start',
   },
-  emptyTitle: { margin: 0, fontSize: uiText.footnoteSize, color: colors.label },
+  emptyTitle: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.label,
+  },
   emptyBody: {
     margin: 0,
-    maxWidth: '384px',
+    maxWidth: '460px',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
+  },
+  emptyAction: {
+    marginTop: space[2],
   },
 });
 import { capturePickerSearchSelected } from '@/lib/picker-search-analytics';
@@ -435,6 +465,7 @@ export function ProjectSkillsView({
 
       <Input
         type="search"
+        size="small"
         value={searchQuery}
         onChange={(event) => setSearchQuery(event.target.value)}
         aria-label={t('workspace.projects.skills.searchLabel', 'Search skills')}
@@ -442,7 +473,7 @@ export function ProjectSkillsView({
           'workspace.projects.skills.searchPlaceholder',
           'Search by name, description, author, or path'
         )}
-        leading={<Search {...stylex.props(styles.icon16)} />}
+        leading={<Search aria-hidden="true" {...stylex.props(styles.icon14)} />}
       />
 
       {normalizedSearchQuery && !hasMatches ? (
@@ -453,6 +484,16 @@ export function ProjectSkillsView({
             'workspace.projects.skills.noSearchResultsHint',
             'Try another name, description, author, or path.'
           )}
+          action={
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              onClick={() => setSearchQuery('')}
+            >
+              {t('common.clear', 'Clear')}
+            </Button>
+          }
         />
       ) : (
         <div {...stylex.props(styles.groups)}>
@@ -634,7 +675,7 @@ function SkillsEmptyShell({
       {icon}
       <p {...stylex.props(styles.emptyTitle)}>{title}</p>
       {body ? <p {...stylex.props(styles.emptyBody)}>{body}</p> : null}
-      {action}
+      {action ? <div {...stylex.props(styles.emptyAction)}>{action}</div> : null}
     </div>
   );
 }
