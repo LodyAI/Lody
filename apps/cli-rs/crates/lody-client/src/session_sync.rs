@@ -1593,7 +1593,7 @@ impl WorkspaceSessionCoordinator {
             return Err(PortError::new(PortErrorKind::Forbidden, reason));
         }
 
-        let (was_halted, schedule_epoch_catchup, sibling_halted_ids) = {
+        let (was_halted, schedule_epoch_catchup, sibling_halted_ids, defer_roost) = {
             let mut store = self.store.lock();
             let ws_was_halted = store.workspace_e2ee_halt.is_some();
             let Some(st) = store.sessions.get_mut(session_id) else {
@@ -1610,17 +1610,14 @@ impl WorkspaceSessionCoordinator {
             }
             // The first Roost page needs unabridged Loro rows. If a local
             // observation won the race, leave the indexed display intact and
-            // request a local follow-up through the existing refresh gate.
-            if roost_page.non_empty
+            // defer only the merge. The local retry cannot establish remote
+            // readiness or record a remote failure on behalf of this pull.
+            let defer_roost = roost_page.non_empty
                 && st.display.indexed
                 && st.has_loro_history()
-                && st.display.room > doc_opt.as_ref().map(|(tx, _)| *tx)
-            {
-                drop(store);
-                self.session_refresh_gate(session_id).mark_dirty(false);
-                return Ok(());
-            }
-            if st.merge_roost_head(roost_page, roost_cursor_watermark)
+                && st.display.room > doc_opt.as_ref().map(|(tx, _)| *tx);
+            if !defer_roost
+                && st.merge_roost_head(roost_page, roost_cursor_watermark)
                 && let Some(mcp_override) = fallback_user_mcp_ids
             {
                 st.last_known_user_mcp_server_ids = mcp_override;
@@ -1670,9 +1667,12 @@ impl WorkspaceSessionCoordinator {
                 } else {
                     Vec::new()
                 };
-            (prev_halted, epoch_catchup, sibling_halted)
+            (prev_halted, epoch_catchup, sibling_halted, defer_roost)
         };
 
+        if defer_roost {
+            self.session_refresh_gate(session_id).mark_dirty(false);
+        }
         if was_halted {
             self.spawn_remote_status_observer();
             self.spawn_session_observers(session_id);
