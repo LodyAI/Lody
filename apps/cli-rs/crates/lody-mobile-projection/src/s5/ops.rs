@@ -1151,6 +1151,13 @@ pub fn plan_status_view_writes_with_scope(
 ) -> Vec<PlannedStatusViewWrite> {
     let mut writes = Vec::new();
     let by_id: HashMap<&str, &Session> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+    fn logical_parent_of(s: &Session) -> Option<&str> {
+        let raw = match &s.parent_conversation_id {
+            Some(explicit) => explicit.as_deref(),
+            None => s.opened_by_session_id.as_deref(),
+        };
+        raw.map(str::trim).filter(|v| !v.is_empty())
+    }
     let opened_descendants = |root_id: &str| -> Vec<String> {
         let mut ids = vec![root_id.to_string()];
         let mut idx = 0;
@@ -1159,7 +1166,7 @@ pub fn plan_status_view_writes_with_scope(
             idx += 1;
             for s in sessions {
                 if !s.archived
-                    && s.opened_by_session_id.as_deref() == Some(parent.as_str())
+                    && logical_parent_of(s) == Some(parent.as_str())
                     && !ids.contains(&s.id)
                 {
                     ids.push(s.id.clone());
@@ -1264,6 +1271,12 @@ pub fn plan_status_view_writes_with_scope(
             until,
             include_opened,
         } => {
+            if !by_id.contains_key(session_id.as_str())
+                || !until.is_finite()
+                || *until <= now_ms as f64
+            {
+                return writes;
+            }
             let targets = if *include_opened {
                 visible_status_targets(session_id)
             } else {
@@ -1290,6 +1303,9 @@ pub fn plan_status_view_writes_with_scope(
             session_id,
             include_opened,
         } => {
+            if !by_id.contains_key(session_id.as_str()) {
+                return writes;
+            }
             let targets = if *include_opened {
                 visible_status_targets(session_id)
             } else {
@@ -1301,10 +1317,14 @@ pub fn plan_status_view_writes_with_scope(
                 let last_msg = s
                     .and_then(|sess| sess.last_message_at.as_ref().and_then(|n| n.as_i64()))
                     .unwrap_or(0);
+                let activity_at = status_view_layout_row(layout_of(&sid), &sid)
+                    .map(|row| row.activity_at as i64)
+                    .unwrap_or(last_msg)
+                    .max(last_msg);
                 writes.push(PlannedStatusViewWrite::MetaField {
                     session_id: sid.clone(),
                     field: "settledAt".to_string(),
-                    value: json!(now_ms.max(last_msg)),
+                    value: json!(now_ms.max(activity_at)),
                 });
                 writes.push(PlannedStatusViewWrite::MetaField {
                     session_id: sid.clone(),
@@ -1317,6 +1337,9 @@ pub fn plan_status_view_writes_with_scope(
             session_id,
             include_opened,
         } => {
+            if !by_id.contains_key(session_id.as_str()) {
+                return writes;
+            }
             let targets = if *include_opened {
                 opened_descendants(session_id)
             } else {
@@ -1327,17 +1350,11 @@ pub fn plan_status_view_writes_with_scope(
                     continue;
                 }
                 leave_section(&sid, &mut writes);
-                let expired = by_id
-                    .get(sid.as_str())
-                    .and_then(|s| s.snoozed_until.as_ref().and_then(|n| n.as_i64()))
-                    .is_some_and(|u| u <= now_ms);
-                if !expired {
-                    writes.push(PlannedStatusViewWrite::MetaField {
-                        session_id: sid.clone(),
-                        field: "snoozedUntil".to_string(),
-                        value: Value::Null,
-                    });
-                }
+                writes.push(PlannedStatusViewWrite::MetaField {
+                    session_id: sid.clone(),
+                    field: "snoozedUntil".to_string(),
+                    value: Value::Null,
+                });
                 writes.push(PlannedStatusViewWrite::MetaField {
                     session_id: sid.clone(),
                     field: "settledAt".to_string(),
@@ -1351,6 +1368,9 @@ pub fn plan_status_view_writes_with_scope(
             }
         }
         StatusViewCommand::SetPinned { session_id, pinned } => {
+            if !by_id.contains_key(session_id.as_str()) {
+                return writes;
+            }
             clear_prior_status(session_id, &mut writes);
             writes.push(PlannedStatusViewWrite::MetaField {
                 session_id: session_id.clone(),
@@ -1395,133 +1415,138 @@ pub fn plan_status_view_writes_with_scope(
             session_id,
             to,
             before_id,
-        } => match to {
-            StatusViewMoveTarget::Focus {} => {
-                let layout = layout_of(session_id);
-                // A root without a key of its own sorts by its nearest ancestor's.
-                let order_key_of = |id: &str| -> Option<String> {
-                    let mut seen = HashSet::new();
-                    let mut cursor = Some(id);
-                    while let Some(at) = cursor.filter(|at| seen.insert(*at)) {
-                        status_view_layout_row(layout, at)?;
-                        let key = by_id.get(at)?.order_key.as_deref();
-                        if let Some(key) = key.filter(|key| is_pin_order_key(key)) {
-                            return Some(key.to_string());
-                        }
-                        cursor = view.parents.as_ref()?.get(at).map(String::as_str);
-                    }
-                    None
-                };
-                let mut focus_peers: Vec<(&str, Option<String>)> = layout
-                    .focus
-                    .iter()
-                    .filter(|row| row.id != *session_id)
-                    .map(|row| (row.id.as_str(), order_key_of(&row.id)))
-                    .collect();
-                focus_peers.sort_by(|a, b| match (&a.1, &b.1) {
-                    (Some(lk), Some(rk)) => {
-                        compare_fractional_indices(lk, rk).then_with(|| a.0.cmp(b.0))
-                    }
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => a.0.cmp(b.0),
-                });
-                let idx = before_id
-                    .as_deref()
-                    .and_then(|bid| focus_peers.iter().position(|peer| peer.0 == bid))
-                    .unwrap_or(focus_peers.len());
-                let mut keys = plan_manual_order_move(&focus_peers, session_id, idx);
-                let new_key = keys.remove(session_id.as_str()).unwrap_or_default();
-                for (id, _) in &focus_peers {
-                    if let Some(key) = keys.remove(*id) {
-                        writes.push(PlannedStatusViewWrite::MetaField {
-                            session_id: (*id).to_string(),
-                            field: "orderKey".to_string(),
-                            value: json!(key),
-                        });
-                    }
-                }
-
-                writes.push(PlannedStatusViewWrite::MetaField {
-                    session_id: session_id.clone(),
-                    field: "isPinned".to_string(),
-                    value: json!(false),
-                });
-                writes.push(PlannedStatusViewWrite::MetaField {
-                    session_id: session_id.clone(),
-                    field: "pinSectionId".to_string(),
-                    value: Value::Null,
-                });
-                writes.push(PlannedStatusViewWrite::MetaField {
-                    session_id: session_id.clone(),
-                    field: "snoozedUntil".to_string(),
-                    value: Value::Null,
-                });
-                writes.push(PlannedStatusViewWrite::MetaField {
-                    session_id: session_id.clone(),
-                    field: "settledAt".to_string(),
-                    value: Value::Null,
-                });
-                writes.push(PlannedStatusViewWrite::MetaField {
-                    session_id: session_id.clone(),
-                    field: "focusRestoredAt".to_string(),
-                    value: json!(now_ms),
-                });
-                writes.push(PlannedStatusViewWrite::MetaField {
-                    session_id: session_id.clone(),
-                    field: "orderKey".to_string(),
-                    value: json!(new_key),
-                });
+        } => {
+            if !by_id.contains_key(session_id.as_str()) {
+                return writes;
             }
-            StatusViewMoveTarget::Pinned { section_id } => {
-                clear_prior_status(session_id, &mut writes);
-                let mut peers: Vec<&Session> = sessions
-                    .iter()
-                    .filter(|s| {
-                        !s.archived
-                            && s.pinned
-                            && s.id != *session_id
-                            && s.pin_section_id.as_deref() == section_id.as_deref()
-                            && !follows_parent(session_id, &s.id)
-                    })
-                    .collect();
-                peers.sort_by(
-                    |a, b| match (a.order_key.as_deref(), b.order_key.as_deref()) {
+            match to {
+                StatusViewMoveTarget::Focus {} => {
+                    let layout = layout_of(session_id);
+                    // A root without a key of its own sorts by its nearest ancestor's.
+                    let order_key_of = |id: &str| -> Option<String> {
+                        let mut seen = HashSet::new();
+                        let mut cursor = Some(id);
+                        while let Some(at) = cursor.filter(|at| seen.insert(*at)) {
+                            status_view_layout_row(layout, at)?;
+                            let key = by_id.get(at)?.order_key.as_deref();
+                            if let Some(key) = key.filter(|key| is_pin_order_key(key)) {
+                                return Some(key.to_string());
+                            }
+                            cursor = view.parents.as_ref()?.get(at).map(String::as_str);
+                        }
+                        None
+                    };
+                    let mut focus_peers: Vec<(&str, Option<String>)> = layout
+                        .focus
+                        .iter()
+                        .filter(|row| row.id != *session_id)
+                        .map(|row| (row.id.as_str(), order_key_of(&row.id)))
+                        .collect();
+                    focus_peers.sort_by(|a, b| match (&a.1, &b.1) {
                         (Some(lk), Some(rk)) => {
-                            compare_fractional_indices(lk, rk).then_with(|| a.id.cmp(&b.id))
+                            compare_fractional_indices(lk, rk).then_with(|| a.0.cmp(b.0))
                         }
                         (Some(_), None) => std::cmp::Ordering::Less,
                         (None, Some(_)) => std::cmp::Ordering::Greater,
-                        (None, None) => a.id.cmp(&b.id),
-                    },
-                );
-                let idx = before_id
-                    .as_deref()
-                    .and_then(|bid| peers.iter().position(|s| s.id == bid))
-                    .unwrap_or(peers.len());
-                let prev_key = idx
-                    .checked_sub(1)
-                    .and_then(|i| peers[i].order_key.as_deref());
-                let next_key = peers.get(idx).and_then(|s| s.order_key.as_deref());
-                let new_key = order_key_between(prev_key, next_key);
+                        (None, None) => a.0.cmp(b.0),
+                    });
+                    let idx = before_id
+                        .as_deref()
+                        .and_then(|bid| focus_peers.iter().position(|peer| peer.0 == bid))
+                        .unwrap_or(focus_peers.len());
+                    let mut keys = plan_manual_order_move(&focus_peers, session_id, idx);
+                    let new_key = keys.remove(session_id.as_str()).unwrap_or_default();
+                    for (id, _) in &focus_peers {
+                        if let Some(key) = keys.remove(*id) {
+                            writes.push(PlannedStatusViewWrite::MetaField {
+                                session_id: (*id).to_string(),
+                                field: "orderKey".to_string(),
+                                value: json!(key),
+                            });
+                        }
+                    }
 
-                writes.push(PlannedStatusViewWrite::MetaField {
-                    session_id: session_id.clone(),
-                    field: "isPinned".to_string(),
-                    value: json!(true),
-                });
-                writes.push(PlannedStatusViewWrite::MetaField {
-                    session_id: session_id.clone(),
-                    field: "pinSectionId".to_string(),
-                    value: section_id.as_ref().map(|s| json!(s)).unwrap_or(Value::Null),
-                });
-                writes.push(PlannedStatusViewWrite::MetaField {
-                    session_id: session_id.clone(),
-                    field: "orderKey".to_string(),
-                    value: json!(new_key),
-                });
+                    writes.push(PlannedStatusViewWrite::MetaField {
+                        session_id: session_id.clone(),
+                        field: "isPinned".to_string(),
+                        value: json!(false),
+                    });
+                    writes.push(PlannedStatusViewWrite::MetaField {
+                        session_id: session_id.clone(),
+                        field: "pinSectionId".to_string(),
+                        value: Value::Null,
+                    });
+                    writes.push(PlannedStatusViewWrite::MetaField {
+                        session_id: session_id.clone(),
+                        field: "snoozedUntil".to_string(),
+                        value: Value::Null,
+                    });
+                    writes.push(PlannedStatusViewWrite::MetaField {
+                        session_id: session_id.clone(),
+                        field: "settledAt".to_string(),
+                        value: Value::Null,
+                    });
+                    writes.push(PlannedStatusViewWrite::MetaField {
+                        session_id: session_id.clone(),
+                        field: "focusRestoredAt".to_string(),
+                        value: json!(now_ms),
+                    });
+                    writes.push(PlannedStatusViewWrite::MetaField {
+                        session_id: session_id.clone(),
+                        field: "orderKey".to_string(),
+                        value: json!(new_key),
+                    });
+                }
+                StatusViewMoveTarget::Pinned { section_id } => {
+                    clear_prior_status(session_id, &mut writes);
+                    let mut peers: Vec<&Session> = sessions
+                        .iter()
+                        .filter(|s| {
+                            !s.archived
+                                && s.pinned
+                                && s.id != *session_id
+                                && s.pin_section_id.as_deref() == section_id.as_deref()
+                                && !follows_parent(session_id, &s.id)
+                        })
+                        .collect();
+                    peers.sort_by(
+                        |a, b| match (a.order_key.as_deref(), b.order_key.as_deref()) {
+                            (Some(lk), Some(rk)) => {
+                                compare_fractional_indices(lk, rk).then_with(|| a.id.cmp(&b.id))
+                            }
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, Some(_)) => std::cmp::Ordering::Greater,
+                            (None, None) => a.id.cmp(&b.id),
+                        },
+                    );
+                    let idx = before_id
+                        .as_deref()
+                        .and_then(|bid| peers.iter().position(|s| s.id == bid))
+                        .unwrap_or(peers.len());
+                    let prev_key = idx
+                        .checked_sub(1)
+                        .and_then(|i| peers[i].order_key.as_deref());
+                    let next_key = peers.get(idx).and_then(|s| s.order_key.as_deref());
+                    let new_key = order_key_between(prev_key, next_key);
+
+                    writes.push(PlannedStatusViewWrite::MetaField {
+                        session_id: session_id.clone(),
+                        field: "isPinned".to_string(),
+                        value: json!(true),
+                    });
+                    writes.push(PlannedStatusViewWrite::MetaField {
+                        session_id: session_id.clone(),
+                        field: "pinSectionId".to_string(),
+                        value: section_id.as_ref().map(|s| json!(s)).unwrap_or(Value::Null),
+                    });
+                    writes.push(PlannedStatusViewWrite::MetaField {
+                        session_id: session_id.clone(),
+                        field: "orderKey".to_string(),
+                        value: json!(new_key),
+                    });
+                }
             }
-        },
+        }
         StatusViewCommand::CreateSection { section_id, name } => {
             let trimmed = name.trim();
             if !trimmed.is_empty() && !pin_sections.iter().any(|s| s.id == *section_id) {
@@ -1896,5 +1921,69 @@ mod status_view_visible_targets_tests {
             written_session_ids(&snooze_team),
             HashSet::from(["root".to_string()])
         );
+    }
+
+    #[test]
+    fn planner_guards_unknown_past_snooze_detached_descendants_and_woken_move() {
+        let mut root = make_session("root");
+        root.snoozed_until = Some(Number::from(NOW - 5_000));
+        let mut detached = opened("detached", "root");
+        detached.parent_conversation_id = Some(None);
+        let sessions = vec![root, detached];
+
+        // Unknown session and past snooze produce no writes.
+        assert!(
+            plan_status_view_writes(
+                &sessions,
+                &StatusViewCommand::Settle {
+                    session_id: "missing".to_string(),
+                    include_opened: false,
+                },
+                NOW
+            )
+            .is_empty()
+        );
+        assert!(
+            plan_status_view_writes(
+                &sessions,
+                &StatusViewCommand::Snooze {
+                    session_id: "root".to_string(),
+                    until: NOW as f64,
+                    include_opened: false,
+                },
+                NOW
+            )
+            .is_empty()
+        );
+
+        // Detached descendant is skipped by MoveToFocus(includeOpened: true).
+        let restored = plan_status_view_writes(
+            &sessions,
+            &StatusViewCommand::MoveToFocus {
+                session_id: "root".to_string(),
+                include_opened: true,
+            },
+            NOW,
+        );
+        assert_eq!(
+            written_session_ids(&restored),
+            HashSet::from(["root".to_string()])
+        );
+
+        // Moving a woken row into Focus clears its expired snoozedUntil and records focusRestoredAt.
+        let moved = plan_status_view_writes(
+            &sessions,
+            &StatusViewCommand::Move {
+                session_id: "root".to_string(),
+                to: StatusViewMoveTarget::Focus {},
+                before_id: None,
+            },
+            NOW,
+        );
+        assert!(moved.iter().any(|w| matches!(
+            w,
+            PlannedStatusViewWrite::MetaField { session_id, field, value }
+                if session_id == "root" && field == "snoozedUntil" && value.is_null()
+        )));
     }
 }

@@ -10612,5 +10612,14 @@
   "bot.triggers.channel.pairTitle": "{{provider}} の所有者をペアリング",
   "bot.triggers.channel.manageTitle": "{{provider}} を管理",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
-  "bot.triggers.channel.unsupportedPlugin": "コネクター「{{pluginId}}」はこのマシンでの対話型チャネル設定に対応していません。"
+  "bot.triggers.channel.unsupportedPlugin": "コネクター「{{pluginId}}」はこのマシンでの対話型チャネル設定に対応していません。",
+  "chat.mobileHome.section.archiveConfirmDescription": "{{count}} 件の会話をアーカイブしますか？アーカイブから復元できます。",
+  "chat.mobileHome.section.archiveConfirmTitle": "会話をアーカイブしますか？",
+  "chat.mobileHome.swipeActions.focus": "フォーカス",
+  "sessions.infoCard.settled": "完了",
+  "sessions.infoCard.snoozed": "スヌーズ中",
+  "sessions.infoCard.snoozedUntil": "{{time}} まで",
+  "sessions.infoCard.status": "ステータス",
+  "sessions.infoCard.woken": "スヌーズが終了",
+  "sidebar.status.woken": "スヌーズが終了"
 }

@@ -329,7 +329,12 @@ describe('phone Status grouping', () => {
         rowElement(id).querySelectorAll<HTMLButtonElement>('[data-status-swipe-row] > div button')
       ).map((button) => button.getAttribute('aria-label'));
     expect(actionsOf('focus-a')).toEqual(['Pin', 'Settle', 'Later']);
-    expect(actionsOf('settled')).toEqual(['Pin', 'Archive']);
+    expect(actionsOf('settled')).toEqual(['Pin', 'Archive', 'Focus']);
+    const focusButton = rowElement('settled').querySelector<HTMLButtonElement>(
+      '[data-status-swipe-action][aria-label="Focus"]'
+    )!;
+    act(() => focusButton.click());
+    expect(currentHost.chats.find((chat) => chat.id === 'settled')?.focusRestoredAt).toBe(NOW);
   });
 
   it('long press opens the action menu; Settle moves the row to Settled', () => {
@@ -542,7 +547,8 @@ describe('phone Status grouping', () => {
       ],
       sections: [],
     });
-    expect(rowElement('woken').querySelector('[data-unread-dot]')).not.toBeNull();
+    expect(rowElement('woken').querySelector('[data-unread-dot]')).toBeNull();
+    expect(rowElement('woken').querySelector('[data-woken-mark]')).not.toBeNull();
     for (const [title, count, unreadRow] of [
       ['Later', 2, 'l2'],
       ['Settled', 1, 's1'],
@@ -699,7 +705,7 @@ describe('Settled in every grouping', () => {
     const actions = Array.from(
       rowElement('alpha-done').querySelectorAll<HTMLButtonElement>('[data-status-swipe-action]')
     ).map((button) => button.getAttribute('aria-label'));
-    expect(actions).toEqual(['Pin', 'Archive']);
+    expect(actions).toEqual(['Pin', 'Archive', 'Focus']);
     longPress('alpha-done');
     expect(sheetButtons()).toEqual(
       expect.arrayContaining(['Move to Focus', 'Later', 'Pin Session', 'Archive Session'])
@@ -1191,5 +1197,271 @@ describe('phone Later sheet and Undo', () => {
       addSpy.mockRestore();
       closeSpy.mockRestore();
     }
+  });
+});
+
+describe('cross-platform parity invariants', () => {
+  const listed = () =>
+    Array.from(container.querySelectorAll('[data-chat-row-id]')).map(
+      (row) => row.getAttribute('data-chat-row-id') ?? ''
+    );
+
+  it.each(['project', 'date', 'none'] as const)(
+    'extracts Later before Settled with countdown icon in %s mode and hides empty named pins in none',
+    (groupBy) => {
+      render(
+        {
+          chats: [
+            item({
+              id: 'active',
+              projectKey: 'p1',
+              projectLabel: 'Alpha',
+              latestMessageAt: NOW - HOUR,
+            }),
+            item({
+              id: 'later-parent',
+              projectKey: 'p2',
+              projectLabel: 'Beta',
+              snoozedUntil: NOW + 3 * HOUR,
+            }),
+            item({
+              id: 'later-child',
+              projectKey: 'p2',
+              projectLabel: 'Beta',
+              openedBySessionId: 'later-parent',
+              openedByRowSessionId: 'later-parent',
+              snoozedUntil: NOW + 5 * HOUR,
+            }),
+            item({
+              id: 'later-waiting-child',
+              projectKey: 'p2',
+              projectLabel: 'Beta',
+              openedBySessionId: 'later-parent',
+              openedByRowSessionId: 'later-parent',
+              isWaitingPermission: true,
+            }),
+            item({
+              id: 'settled',
+              projectKey: 'p1',
+              projectLabel: 'Alpha',
+              settledAt: NOW,
+            }),
+          ],
+          sections: [{ id: 'empty-sec', name: 'Empty Section', orderKey: '80' }],
+        },
+        { groupBy }
+      );
+
+      if (groupBy === 'none') {
+        expect(text()).not.toContain('Empty Section');
+      } else {
+        expect(text()).toContain('Empty Section');
+      }
+
+      // Active row and permission-waiting child remain visible; snoozed rows leave for Later.
+      expect(listed()).toEqual(expect.arrayContaining(['active', 'later-waiting-child']));
+      expect(listed()).not.toContain('later-parent');
+      expect(listed()).not.toContain('later-child');
+
+      const laterHeading = heading('Later');
+      expect(laterHeading.getAttribute('aria-expanded')).toBe('false');
+      expect(laterHeading.textContent).toContain('Later2');
+      // Later appears immediately before Settled.
+      const headings = Array.from(container.querySelectorAll('button[aria-expanded]')).map(
+        (button) => button.textContent?.trim() ?? ''
+      );
+      expect(headings.slice(-2)[0]).toContain('Later');
+      expect(headings.slice(-1)[0]).toContain('Settled');
+
+      act(() => laterHeading.click());
+      const parentRow = rowElement('later-parent');
+      expect(parentRow.querySelector('[data-snooze-countdown] svg')).not.toBeNull();
+      expect(parentRow.textContent).toContain('3h');
+      if (groupBy === 'none') {
+        expect(parentRow.textContent).not.toContain('Beta');
+      } else {
+        expect(parentRow.textContent).toContain('Beta');
+      }
+      // Child following snoozed parent does not duplicate countdown.
+      expect(rowElement('later-child').querySelector('[data-snooze-countdown]')).toBeNull();
+
+      // Long-press menu works on Later row in non-status modes.
+      longPress('later-parent');
+      expect(sheetButtons()).toContain('Move to Focus');
+      clickSheet('Move to Focus');
+      expect(currentHost.chats.find((chat) => chat.id === 'later-parent')?.focusRestoredAt).toBe(
+        NOW
+      );
+    }
+  );
+
+  it('caps Pinned rows at five behind Show more / Show less and hides pinned/tiers/idle when archived', () => {
+    const pinned = Array.from({ length: 7 }, (_, index) =>
+      item({ id: `pin-${index}`, isPinned: true, orderKey: `8${index}` })
+    );
+    render({ chats: pinned, sections: [] }, { groupBy: 'project' });
+    expect(listed()).toHaveLength(5);
+    const showMore = container.querySelector<HTMLButtonElement>('[data-chat-list-preview-toggle]')!;
+    expect(showMore).not.toBeNull();
+    act(() => showMore.click());
+    expect(listed()).toHaveLength(7);
+    const showLess = container.querySelector<HTMLButtonElement>(
+      '[data-chat-list-preview-collapse]'
+    )!;
+    expect(showLess).not.toBeNull();
+    act(() => showLess.click());
+    expect(listed()).toHaveLength(5);
+
+    // Archived mode skips Pinned, Focus/Later/Settled, and idle marks even in status mode.
+    act(() => {
+      root.render(
+        withTestI18n(
+          <Provider store={createStore()}>
+            <MobileChatList
+              chats={[
+                item({
+                  id: 'arch-pin',
+                  isPinned: true,
+                  snoozedUntil: NOW + HOUR,
+                  latestMessageAt: NOW - 10 * DAY,
+                }),
+              ]}
+              groupBy="status"
+              archived
+              pinSections={[{ id: 'work', name: 'Work', orderKey: '80' }]}
+              pinSectionsLoaded
+            />
+          </Provider>
+        )
+      );
+    });
+    expect(listed()).toEqual(['arch-pin']);
+    expect(text()).not.toContain('Pinned');
+    expect(text()).not.toContain('Work');
+    expect(text()).not.toContain('Focus');
+    expect(text()).not.toContain('Later');
+    expect(text()).not.toContain('Settled');
+    expect(container.querySelector('[data-idle-mark]')).toBeNull();
+  });
+
+  it('renders a dimmed placeholder parent in Settled without counting it and opens the real parent', () => {
+    const onSelect = vi.fn();
+    const chats: MobileConversationItem[] = [
+      item({ id: 'parent', title: 'Live parent' }),
+      item({
+        id: 'done-1',
+        title: 'Settled child 1',
+        openedByRowSessionId: 'parent',
+        settledAt: NOW - 1000,
+      }),
+      item({
+        id: 'done-2',
+        title: 'Settled child 2',
+        openedByRowSessionId: 'parent',
+        settledAt: NOW - 2000,
+      }),
+    ];
+    act(() => {
+      root.render(
+        withTestI18n(
+          <Provider store={createStore()}>
+            <MobileChatList
+              chats={chats}
+              groupBy="status"
+              onSelect={onSelect}
+              pinSections={[]}
+              pinSectionsLoaded
+              statusCommands={{
+                run: async () => {},
+                snooze: () => {},
+                settle: () => {},
+                moveToFocus: () => {},
+                report: () => {},
+              }}
+            />
+          </Provider>
+        )
+      );
+    });
+    expect(heading('Settled').textContent).toContain('Settled2');
+    act(() => heading('Settled').click());
+    const placeholder = container.querySelector<HTMLButtonElement>(
+      '[data-placeholder-for="parent"]'
+    )!;
+    expect(placeholder).not.toBeNull();
+    expect(placeholder.getAttribute('aria-label')).toContain('not settled yet');
+    expect(placeholder.closest('[data-status-swipe-row]')).toBeNull();
+    act(() => placeholder.click());
+    expect(onSelect).toHaveBeenCalledWith('parent');
+    expect(listed()).toEqual(['parent', 'done-1', 'done-2']);
+  });
+
+  it('renders section header More menus across active sections with Mark all as read, New chat, and Settled archive confirmation', () => {
+    const onMarkSectionRead = vi.fn();
+    const onArchiveSettled = vi.fn();
+    const onNewChatInProject = vi.fn();
+    const chats: MobileConversationItem[] = [
+      item({
+        id: 'proj-unread',
+        kind: 'local',
+        projectKey: 'm1:p1',
+        projectLabel: 'Alpha',
+        hasUnreadMessages: true,
+      }),
+      item({
+        id: 'done-old',
+        settledAt: NOW - 40 * DAY,
+        latestMessageAt: NOW - 40 * DAY,
+      }),
+    ];
+    act(() => {
+      root.render(
+        withTestI18n(
+          <Provider store={createStore()}>
+            <MobileChatList
+              chats={chats}
+              groupBy="project"
+              onMarkSectionRead={onMarkSectionRead}
+              onArchiveSettled={onArchiveSettled}
+              onNewChatInProject={onNewChatInProject}
+              canCreateChat
+              pinSections={[]}
+              pinSectionsLoaded
+              statusCommands={{
+                run: async () => {},
+                snooze: () => {},
+                settle: () => {},
+                moveToFocus: () => {},
+                report: () => {},
+              }}
+            />
+          </Provider>
+        )
+      );
+    });
+    const projectMenuBtn = container.querySelector<HTMLButtonElement>(
+      '[data-section-menu="m1:p1"]'
+    )!;
+    expect(projectMenuBtn).not.toBeNull();
+    act(() => projectMenuBtn.click());
+    expect(sheetButtons()).toEqual(expect.arrayContaining(['New chat', 'Mark all as read']));
+    clickSheet('Mark all as read');
+    expect(onMarkSectionRead).toHaveBeenCalledWith(['proj-unread']);
+
+    act(() => projectMenuBtn.click());
+    clickSheet('New chat');
+    expect(onNewChatInProject).toHaveBeenCalledWith({ kind: 'local', projectKey: 'm1:p1' });
+
+    const settledMenuBtn = container.querySelector<HTMLButtonElement>(
+      '[data-section-menu="status:settled"]'
+    )!;
+    expect(settledMenuBtn).not.toBeNull();
+    act(() => settledMenuBtn.click());
+    clickSheet('Archive all conversations');
+    const confirmBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+      (button) => button.textContent?.trim() === 'Archive'
+    )!;
+    act(() => confirmBtn.click());
+    expect(onArchiveSettled).toHaveBeenCalledWith([{ id: 'done-old', settledAt: NOW - 40 * DAY }]);
   });
 });

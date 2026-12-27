@@ -10611,5 +10611,14 @@
   "bot.triggers.channel.pairTitle": "Pair {{provider}} Owner",
   "bot.triggers.channel.manageTitle": "Manage {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
-  "bot.triggers.channel.unsupportedPlugin": "Connector \"{{pluginId}}\" does not support interactive channel setup on this machine."
+  "bot.triggers.channel.unsupportedPlugin": "Connector \"{{pluginId}}\" does not support interactive channel setup on this machine.",
+  "chat.mobileHome.section.archiveConfirmDescription": "Archive {{count}} conversations? You can restore them from Archived.",
+  "chat.mobileHome.section.archiveConfirmTitle": "Archive conversations?",
+  "chat.mobileHome.swipeActions.focus": "Focus",
+  "sessions.infoCard.settled": "Settled",
+  "sessions.infoCard.snoozed": "Snoozed",
+  "sessions.infoCard.snoozedUntil": "until {{time}}",
+  "sessions.infoCard.status": "Status",
+  "sessions.infoCard.woken": "Returned from snooze",
+  "sidebar.status.woken": "Returned from snooze"
 }

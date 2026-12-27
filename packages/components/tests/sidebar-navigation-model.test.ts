@@ -236,10 +236,18 @@ describe('sidebar navigation model', () => {
     expect(expandedIds[5]).toBe('settled-0');
   });
 
-  it('ends the Workspace and Updated walks with the Settled section once it is expanded', () => {
+  it('ends the Workspace and Updated walks with Later and Settled once expanded', () => {
     const nowMs = Date.parse('2026-07-16T12:00:00Z');
     const items: SidebarUpdatedItem[] = [
       updatedItem('open-chat', '2026-07-16T11:00:00Z'),
+      {
+        ...updatedItem('later-far', '2026-07-16T10:30:00Z'),
+        snoozedUntil: nowMs + 3 * 86_400_000,
+      },
+      {
+        ...updatedItem('later-soon', '2026-07-16T10:00:00Z'),
+        snoozedUntil: nowMs + 2 * 3_600_000,
+      },
       {
         ...updatedItem('settled-early', '2026-07-01T09:00:00Z'),
         settledAt: Date.parse('2026-07-02T09:00:00Z'),
@@ -254,7 +262,10 @@ describe('sidebar navigation model', () => {
       ...baseOptions.workspace,
       chatSessions: [sessionRow('open-chat', '2026-07-16T11:00:00Z')],
     };
-    const walk = (organizeMode: 'workspace' | 'updated', settledCollapsed?: boolean) =>
+    const walk = (
+      organizeMode: 'workspace' | 'updated',
+      collapsedBuckets: Partial<Record<'later' | 'settled', boolean>> = {}
+    ) =>
       sessionIds(
         buildSidebarNavigationItems({
           ...baseOptions,
@@ -263,15 +274,27 @@ describe('sidebar navigation model', () => {
           updated: {
             items,
             statusTiers,
-            collapsedBuckets: settledCollapsed === undefined ? {} : { settled: settledCollapsed },
+            collapsedBuckets,
             revealedRowsByBucket: {},
           },
         })
       );
     expect(walk('workspace')).toEqual(['open-chat']);
     expect(walk('updated')).toEqual(['open-chat']);
-    expect(walk('workspace', false)).toEqual(['open-chat', 'settled-late', 'settled-early']);
-    expect(walk('updated', false)).toEqual(['open-chat', 'settled-late', 'settled-early']);
+    expect(walk('workspace', { later: false, settled: false })).toEqual([
+      'open-chat',
+      'later-soon',
+      'later-far',
+      'settled-late',
+      'settled-early',
+    ]);
+    expect(walk('updated', { later: false, settled: false })).toEqual([
+      'open-chat',
+      'later-soon',
+      'later-far',
+      'settled-late',
+      'settled-early',
+    ]);
   });
 
   it('matches collapsed sections and each list preview limit', () => {
@@ -351,6 +374,25 @@ describe('sidebar navigation model pin sections', () => {
     expect(
       items.find((item) => item.kind === 'session' && item.sessionId === 'deps-bump')
     ).toMatchObject({ groupKey: '__pinned__' });
+  });
+
+  it('caps pin sections at five roots and emits show-more / show-less nav items', () => {
+    const seven = Array.from({ length: 7 }, (_, i) =>
+      updatedItem(`p-${i}`, `2026-07-16T1${i}:00:00Z`)
+    );
+    const collapsed = buildSidebarNavigationItems({
+      ...baseOptions,
+      pinnedSections: [{ id: null, items: seven, collapsed: false }],
+    });
+    expect(sessionIds(collapsed)).toEqual(['p-0', 'p-1', 'p-2', 'p-3', 'p-4']);
+    expect(collapsed.at(-1)).toEqual({ kind: 'show-more', groupKey: 'pin-section:default' });
+
+    const expanded = buildSidebarNavigationItems({
+      ...baseOptions,
+      pinnedSections: [{ id: null, items: seven, collapsed: false, revealedRows: 5 }],
+    });
+    expect(sessionIds(expanded)).toHaveLength(7);
+    expect(expanded.at(-1)).toEqual({ kind: 'show-less', groupKey: 'pin-section:default' });
   });
 });
 

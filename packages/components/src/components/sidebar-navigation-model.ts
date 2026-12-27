@@ -13,6 +13,7 @@ import {
 } from '@/components/session-list';
 import { buildOpenedBySessionTree, countOpenedByTreeRoots } from '@/lib/session-opened-by-tree';
 import { isSidebarBucketCollapsed } from '@/lib/sidebar-status-group';
+import { pinSectionKey } from '@/components/pinned-rows-dnd';
 import {
   buildSidebarUpdatedBuckets,
   getVisibleUpdatedItems,
@@ -90,7 +91,7 @@ export type SidebarNavigationModelOptions = {
   };
   /**
    * Rows of the Updated and Status organize modes, which split them differently,
-   * and of the Settled section every organize mode ends with.
+   * and of the Later and Settled sections every organize mode ends with.
    */
   updated: {
     items: SidebarUpdatedItem[];
@@ -207,6 +208,7 @@ export type SidebarNavPinSection = {
   id: string | null;
   items: SidebarUpdatedItem[];
   collapsed: boolean;
+  revealedRows?: number;
 };
 
 export function buildSidebarNavigationItems({
@@ -224,24 +226,55 @@ export function buildSidebarNavigationItems({
   if (pinnedSections) {
     for (const section of pinnedSections) {
       if (section.collapsed) continue;
+      const groupKey = `pin-section:${pinSectionKey(section.id)}`;
+      const revealedRows = section.revealedRows ?? revealedRowsByGroup[groupKey] ?? 0;
+      const rootCount = countOpenedByTreeRoots(
+        section.items,
+        SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS
+      );
+      const overflows = rootCount > MAX_VISIBLE_SESSIONS;
+      const hasMore = rootCount > MAX_VISIBLE_SESSIONS + revealedRows;
       // Manual order: roots stay where the user put them, nesting as rendered.
       const nodes = buildOpenedBySessionTree(section.items, {
         ...SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS,
         isCollapsed: (openerId) => collapsedOpenedBySessions[openerId] === true,
+        ...(overflows ? { maxRoots: MAX_VISIBLE_SESSIONS + revealedRows } : {}),
       });
       for (const node of nodes) {
         items.push({ kind: 'session', sessionId: node.item.id, groupKey: '__pinned__' });
       }
+      if (overflows && hasMore) {
+        items.push({ kind: 'show-more', groupKey });
+      }
+      if (overflows && revealedRows > 0) {
+        items.push({ kind: 'show-less', groupKey });
+      }
     }
   } else if (!pinnedSectionCollapsed) {
+    const groupKey = `pin-section:${pinSectionKey(null)}`;
+    const revealedRows = revealedRowsByGroup[groupKey] ?? 0;
+    const sortedPinned = sortUpdatedItems(pinnedItems);
+    const rootCount = countOpenedByTreeRoots(
+      sortedPinned,
+      SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS
+    );
+    const overflows = rootCount > MAX_VISIBLE_SESSIONS;
+    const hasMore = rootCount > MAX_VISIBLE_SESSIONS + revealedRows;
     // The Pinned section renders through the same list component, so it gets the
     // same opened-by tree, including descendants placed here with a pinned opener.
-    const pinnedNodes = buildOpenedBySessionTree(sortUpdatedItems(pinnedItems), {
+    const pinnedNodes = buildOpenedBySessionTree(sortedPinned, {
       ...SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS,
       isCollapsed: (openerId) => collapsedOpenedBySessions[openerId] === true,
+      ...(overflows ? { maxRoots: MAX_VISIBLE_SESSIONS + revealedRows } : {}),
     });
     for (const node of pinnedNodes) {
       items.push({ kind: 'session', sessionId: node.item.id, groupKey: '__pinned__' });
+    }
+    if (overflows && hasMore) {
+      items.push({ kind: 'show-more', groupKey });
+    }
+    if (overflows && revealedRows > 0) {
+      items.push({ kind: 'show-less', groupKey });
     }
   }
 
@@ -292,6 +325,6 @@ export function buildSidebarNavigationItems({
     emitSessionGroup(items, group, revealedRowsByGroup, collapsedOpenedBySessions);
   }
 
-  emitUpdatedBuckets('settled');
+  emitUpdatedBuckets('status-tail');
   return items;
 }

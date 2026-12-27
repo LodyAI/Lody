@@ -60,7 +60,7 @@ describe('session-read-receipt', () => {
       expect(shouldMarkSessionRead({ ...visibleUnread, hasPageInteraction: false })).toBe(false);
     });
 
-    it('marks an expired-snooze session read even when lastMessageAt is already read or absent', () => {
+    it('clears an expired snooze mark on foreground open without marking the session unread', () => {
       const expiredSnoozeAt = 500;
       const nowMs = 600;
       expect(
@@ -68,7 +68,7 @@ describe('session-read-receipt', () => {
           { lastMessageAt: 200, lastReadAt: 200, snoozedUntil: expiredSnoozeAt },
           nowMs
         )
-      ).toBe(true);
+      ).toBe(false);
       const effectiveWithMessage = getEffectiveSessionLastMessageAt(
         { lastMessageAt: 200, snoozedUntil: expiredSnoozeAt },
         nowMs

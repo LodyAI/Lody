@@ -16,7 +16,7 @@ import type {
   SidebarPinnedSection,
 } from '@/components/sidebar-pinned-sections';
 import type { SidebarUpdatedItem } from '@/components/sidebar-updated-session-list';
-import { sidebarIdleSessionIds } from '@/lib/sidebar-status-group';
+import { sidebarIdleSessionIds, sidebarWokenSessionIds } from '@/lib/sidebar-status-group';
 import {
   focusDropBeforeId,
   pinnedDropBeforeId,
@@ -143,9 +143,14 @@ export function useStatusViewStoryState<T extends StoryConversation>(
       ];
       const row = flattenStatusViewRows(rows).find((entry) => entry.id === conversation.id);
       const item = toItem(conversation);
+      const withReadAt = {
+        ...item,
+        lastReadAt:
+          item.lastReadAt ?? (conversation.hasUnreadMessages ? null : conversation.latestMessageAt),
+      };
       return row?.followsParent
-        ? { ...item, followsParent: true, isPinned: false, snoozedUntil: null }
-        : item;
+        ? { ...withReadAt, followsParent: true, isPinned: false, snoozedUntil: null }
+        : withReadAt;
     },
     [layout, toItem]
   );
@@ -233,6 +238,8 @@ export function useStatusViewStoryState<T extends StoryConversation>(
     },
     /** The idle mark the desktop sidebar provides from the same layout. */
     idleSessionIds: sidebarIdleSessionIds(layout, input.sessions, 'status', input.nowMs),
+    /** The quiet woken alarm mark the desktop sidebar provides from the same layout. */
+    wokenSessionIds: sidebarWokenSessionIds(layout),
     pinSectionActions,
     onDropFocusItem,
     togglePin: (sessionId: string, pinned: boolean) =>

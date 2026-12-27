@@ -10612,5 +10612,14 @@
   "bot.triggers.channel.pairTitle": "{{provider}} 소유자 페어링",
   "bot.triggers.channel.manageTitle": "{{provider}} 관리",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
-  "bot.triggers.channel.unsupportedPlugin": "커넥터 \"{{pluginId}}\"은(는) 이 머신에서 대화형 채널 설정을 지원하지 않습니다."
+  "bot.triggers.channel.unsupportedPlugin": "커넥터 \"{{pluginId}}\"은(는) 이 머신에서 대화형 채널 설정을 지원하지 않습니다.",
+  "chat.mobileHome.section.archiveConfirmDescription": "{{count}}개의 대화를 보관할까요? 보관함에서 복원할 수 있습니다.",
+  "chat.mobileHome.section.archiveConfirmTitle": "대화를 보관할까요?",
+  "chat.mobileHome.swipeActions.focus": "집중",
+  "sessions.infoCard.settled": "정리됨",
+  "sessions.infoCard.snoozed": "보류 중",
+  "sessions.infoCard.snoozedUntil": "{{time}}까지",
+  "sessions.infoCard.status": "상태",
+  "sessions.infoCard.woken": "다시 알림 만료됨",
+  "sidebar.status.woken": "다시 알림 만료됨"
 }

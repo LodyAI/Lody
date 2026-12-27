@@ -2233,6 +2233,8 @@ fn fallback_status_now_ms(sessions: &[Session]) -> u64 {
     best.max(0.0) as u64
 }
 
+const STATUS_VIEW_WOKEN_DURATION_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+
 fn expired_snooze_ts(snoozed_until: Option<f64>, now_ms: f64) -> Option<f64> {
     snoozed_until.filter(|u| u.is_finite() && *u <= now_ms)
 }
@@ -2241,35 +2243,33 @@ fn status_view_woken_at(
     snoozed_until: Option<f64>,
     focus_restored_at: Option<f64>,
     now_ms: f64,
+    last_read_at: Option<f64>,
 ) -> Option<f64> {
     let woke = expired_snooze_ts(snoozed_until, now_ms)?;
-    if woke > focus_restored_at.unwrap_or(0.0) {
-        Some(woke)
-    } else {
-        None
+    if now_ms - woke >= STATUS_VIEW_WOKEN_DURATION_MS {
+        return None;
     }
+    if woke <= focus_restored_at.unwrap_or(0.0) {
+        return None;
+    }
+    if last_read_at
+        .filter(|r| r.is_finite())
+        .is_some_and(|r| r >= woke)
+    {
+        return None;
+    }
+    Some(woke)
 }
 
-fn sv_row_activity(session: &StatusViewSessionInput, now_ms: f64) -> f64 {
-    let base = session.activity_at.max(0.0);
-    match expired_snooze_ts(session.snoozed_until, now_ms) {
-        Some(u) => base.max(u),
-        None => base,
-    }
+fn sv_row_activity(session: &StatusViewSessionInput, _now_ms: f64) -> f64 {
+    session.activity_at.max(0.0)
 }
 
-fn sv_unread(session: &StatusViewSessionInput, now_ms: f64) -> bool {
-    let message = match session.unread_message_at {
+fn sv_unread(session: &StatusViewSessionInput, _now_ms: f64) -> bool {
+    let effective = match session.unread_message_at {
         Some(None) => None,
         Some(Some(ts)) if ts.is_finite() => Some(ts),
         _ => session.last_message_at.filter(|n| n.is_finite()),
-    };
-    let woken = expired_snooze_ts(session.snoozed_until, now_ms);
-    let effective = match (message, woken) {
-        (Some(m), Some(w)) => Some(m.max(w)),
-        (Some(m), None) => Some(m),
-        (None, Some(w)) => Some(w),
-        (None, None) => None,
     };
     let Some(eff) = effective else {
         return false;
@@ -2290,7 +2290,10 @@ fn sv_tier(session: &StatusViewSessionInput, now_ms: f64) -> RawTier {
     {
         return RawTier::Later;
     }
-    let effective_msg = sv_row_activity(session, now_ms);
+    let effective_msg = session
+        .activity_at
+        .max(0.0)
+        .max(expired_snooze_ts(session.snoozed_until, now_ms).unwrap_or(0.0));
     if let Some(settled) = session.settled_at
         && settled.is_finite()
         && settled > 0.0
@@ -2302,7 +2305,11 @@ fn sv_tier(session: &StatusViewSessionInput, now_ms: f64) -> RawTier {
 }
 
 fn sv_attention_at(session: &StatusViewSessionInput, now_ms: f64) -> f64 {
-    sv_row_activity(session, now_ms).max(session.focus_restored_at.unwrap_or(0.0))
+    session
+        .activity_at
+        .max(0.0)
+        .max(expired_snooze_ts(session.snoozed_until, now_ms).unwrap_or(0.0))
+        .max(session.focus_restored_at.unwrap_or(0.0))
 }
 
 fn sv_idle(session: &StatusViewSessionInput, now_ms: f64) -> bool {
@@ -2323,18 +2330,30 @@ fn sv_tier_change_at(session: &StatusViewSessionInput, now_ms: f64) -> Option<f6
     {
         return Some(until);
     }
-    if session.is_waiting_permission || session.is_working {
-        return None;
-    }
     if sv_tier(session, now_ms) != RawTier::Focus {
         return None;
     }
-    let at = sv_attention_at(session, now_ms);
-    if at <= 0.0 {
-        return None;
+    let mut next: Option<f64> = None;
+    let mut consider = |at: f64| {
+        if at.is_finite() && at > now_ms && next.is_none_or(|cur| at < cur) {
+            next = Some(at);
+        }
+    };
+    if let Some(woke) = status_view_woken_at(
+        session.snoozed_until,
+        session.focus_restored_at,
+        now_ms,
+        session.last_read_at,
+    ) {
+        consider(woke + STATUS_VIEW_WOKEN_DURATION_MS);
     }
-    let idle_at = at + STATUS_VIEW_IDLE_AFTER_MS;
-    (idle_at > now_ms).then_some(idle_at)
+    if !session.is_waiting_permission && !session.is_working {
+        let at = sv_attention_at(session, now_ms);
+        if at > 0.0 {
+            consider(at + STATUS_VIEW_IDLE_AFTER_MS);
+        }
+    }
+    next
 }
 
 fn normalize_row_id(val: Option<&str>) -> Option<String> {
@@ -2611,28 +2630,12 @@ fn build_status_view_layout_for_scope(
         }
     }
 
-    let mut woken: Vec<&StatusViewSessionInput> = Vec::new();
-    let mut regular: Vec<&StatusViewSessionInput> = Vec::new();
-    for s in focus_raw {
-        if sv_woken(s, &placements[s.id.as_str()], now_ms) {
-            woken.push(s);
-        } else {
-            regular.push(s);
-        }
-    }
-    woken.sort_by(|a, b| {
-        b.snoozed_until
-            .unwrap_or(0.0)
-            .total_cmp(&a.snoozed_until.unwrap_or(0.0))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    regular.sort_by(|a, b| {
+    focus_raw.sort_by(|a, b| {
         compare_manual_order(
             (placements[a.id.as_str()].order_key, &a.id),
             (placements[b.id.as_str()].order_key, &b.id),
         )
     });
-    woken.extend(regular);
 
     let later_until = |s: &StatusViewSessionInput| {
         placements[s.id.as_str()]
@@ -2665,7 +2668,6 @@ fn build_status_view_layout_for_scope(
         }
     };
     for s in sessions {
-        // An elapsed snooze marks its own row unread wherever the row stands.
         consider(s.snoozed_until);
         if !pinned_ids.contains(s.id.as_str()) {
             let input = placed_input(s, &placements[s.id.as_str()], now_ms);
@@ -2675,7 +2677,7 @@ fn build_status_view_layout_for_scope(
 
     StatusViewLayout {
         pinned,
-        focus: tree_rows(&woken, StatusViewRowTier::Focus, &placements, now_ms),
+        focus: tree_rows(&focus_raw, StatusViewRowTier::Focus, &placements, now_ms),
         later: tree_rows(&later_raw, StatusViewRowTier::Later, &placements, now_ms),
         settled: group_by_placeholder(
             tree_rows(
@@ -2707,17 +2709,70 @@ pub fn build_catalog_status_view(
         .collect();
     let is_visible = |s: &Session| s.parent_session_id.is_none() && !s.archived;
 
+    let is_live_status = |st: &str| {
+        matches!(
+            st,
+            "running" | "initializing" | "processing" | "in_progress" | "queued"
+        )
+    };
+    let is_waiting_status = |st: &str, awaiting: Option<&Number>| {
+        matches!(st, "requestPermission" | "waiting") || awaiting.is_some()
+    };
+    let root_of_tab = |start: &Session| -> Option<String> {
+        let mut current = start;
+        let mut seen = HashSet::new();
+        seen.insert(start.id.as_str());
+        loop {
+            let Some(parent_id) = normalize_row_id(current.parent_session_id.as_deref()) else {
+                return Some(current.id.clone());
+            };
+            let parent = by_id.get(parent_id.as_str()).copied()?;
+            if !seen.insert(parent.id.as_str()) {
+                return Some(current.id.clone());
+            }
+            current = parent;
+        }
+    };
     let mut tab_max_by_owner: HashMap<String, f64> = HashMap::new();
+    let mut tab_live_by_owner: HashSet<String> = HashSet::new();
+    let mut tab_waiting_by_owner: HashSet<String> = HashSet::new();
     for s in &catalog.sessions {
         if s.archived {
             continue;
         }
-        if let Some(owner_id) = normalize_row_id(s.parent_session_id.as_deref())
-            && let Some(msg_at) = s.last_message_at.as_ref().and_then(|n| n.as_f64())
-        {
+        if let Some(owner_id) = normalize_row_id(s.parent_session_id.as_deref()) {
+            let msg_at = s
+                .last_message_at
+                .as_ref()
+                .and_then(|n| n.as_f64())
+                .unwrap_or_else(|| parse_session_created_ms(&s.created_at));
             let entry = tab_max_by_owner.entry(owner_id).or_insert(0.0);
             if msg_at > *entry {
                 *entry = msg_at;
+            }
+            if s.child_session_placement.as_deref() != Some("side-panel")
+                && let Some(root_id) = root_of_tab(s)
+                && let Some(owner) = by_id.get(root_id.as_str())
+                && is_visible(owner)
+                && owner.machine_id == s.machine_id
+            {
+                let live_banner = crate::session::resolve_session_presence_banner(
+                    ctx.presence_entries
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), Some(v))),
+                    &s.id,
+                    ctx.now_ms,
+                );
+                let tab_status = live_banner
+                    .as_ref()
+                    .map(|b| b.status_type.as_str())
+                    .unwrap_or(s.status.as_str());
+                let tab_live = is_live_status(tab_status);
+                if tab_live {
+                    tab_live_by_owner.insert(root_id);
+                } else if is_waiting_status(tab_status, s.awaiting_user_since.as_ref()) {
+                    tab_waiting_by_owner.insert(root_id);
+                }
             }
         }
     }
@@ -2725,7 +2780,7 @@ pub fn build_catalog_status_view(
     let mut parents = BTreeMap::new();
     let mut team_inputs = Vec::new();
     let mut mine_inputs = Vec::new();
-    let mut scope_hidden_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut mine_ids = HashSet::new();
 
     for s in &catalog.sessions {
         if !is_visible(s) {
@@ -2747,17 +2802,17 @@ pub fn build_catalog_status_view(
             .as_ref()
             .map(|b| b.status_type.as_str())
             .unwrap_or(s.status.as_str());
-        let is_waiting_permission = matches!(eff_status, "requestPermission" | "waiting");
-        let is_working = matches!(eff_status, "running" | "initializing");
+        let root_live = is_live_status(eff_status);
+        let root_waiting =
+            !root_live && is_waiting_status(eff_status, s.awaiting_user_since.as_ref());
+        let is_working = root_live || tab_live_by_owner.contains(&s.id);
+        let is_waiting_permission =
+            !is_working && (root_waiting || tab_waiting_by_owner.contains(&s.id));
 
         let last_msg = s.last_message_at.as_ref().and_then(|n| n.as_f64());
+        let own_base = last_msg.unwrap_or_else(|| parse_session_created_ms(&s.created_at));
         let tab_max = tab_max_by_owner.get(&s.id).copied();
-        let activity_at = match (last_msg, tab_max) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => parse_session_created_ms(&s.created_at),
-        };
+        let activity_at = tab_max.map_or(own_base, |t| own_base.max(t));
         let unread_message_at = match &s.unread_message_at {
             Some(None) => Some(None),
             Some(Some(n)) => Some(n.as_f64()),
@@ -2765,7 +2820,7 @@ pub fn build_catalog_status_view(
         };
         let is_mine = ctx
             .current_user_id
-            .is_none_or(|uid| s.user_id.as_deref().is_none_or(|owner| owner == uid));
+            .is_some_and(|uid| s.user_id.as_deref() == Some(uid));
 
         let row_input = StatusViewSessionInput {
             id: s.id.clone(),
@@ -2787,25 +2842,13 @@ pub fn build_catalog_status_view(
             can_prefer: ctx.can_prefer,
         };
         if is_mine {
+            mine_ids.insert(s.id.clone());
             mine_inputs.push(row_input.clone());
-        } else if row_input.is_pinned
-            && matches!(sv_tier(&row_input, ctx.now_ms as f64), RawTier::Focus)
-        {
-            let key = row_input.pin_section_id.clone().unwrap_or_default();
-            *scope_hidden_counts.entry(key).or_insert(0) += 1;
         }
         team_inputs.push(row_input);
     }
 
     let can_manage_sections = ctx.can_manage_workspace && ctx.sections_loaded;
-    let mine = build_status_view_layout_for_scope(
-        &mine_inputs,
-        sections,
-        ctx.sections_loaded,
-        can_manage_sections,
-        &scope_hidden_counts,
-        now_ms,
-    );
     let empty_hidden = BTreeMap::new();
     let team = build_status_view_layout_for_scope(
         &team_inputs,
@@ -2813,6 +2856,26 @@ pub fn build_catalog_status_view(
         ctx.sections_loaded,
         can_manage_sections,
         &empty_hidden,
+        now_ms,
+    );
+    let mut scope_hidden_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for section in &team.pinned {
+        let hidden = section
+            .rows
+            .iter()
+            .flat_map(|row| std::iter::once(row).chain(&row.children))
+            .filter(|row| !mine_ids.contains(&row.id))
+            .count();
+        if hidden > 0 {
+            scope_hidden_counts.insert(section.section_id.clone().unwrap_or_default(), hidden);
+        }
+    }
+    let mine = build_status_view_layout_for_scope(
+        &mine_inputs,
+        sections,
+        ctx.sections_loaded,
+        can_manage_sections,
+        &scope_hidden_counts,
         now_ms,
     );
 
@@ -2871,45 +2934,5 @@ pub fn status_view_visible_child_ids(layout: &StatusViewLayout, session_id: &str
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn simulator_and_emulator_capabilities_never_project_available_in_rust() {
-        let meta_rows = vec![
-            FlockRow {
-                key: vec![json!("e"), json!("machine-mac")],
-                value: Some(json!(true)),
-            },
-            FlockRow {
-                key: vec![json!("m"), json!("machine-mac")],
-                value: Some(json!({
-                    "name": "Mac",
-                    "os": "darwin",
-                    "protocolCapabilities": {
-                        "iosSimulator": 1,
-                        "androidEmulator": 1,
-                    }
-                })),
-            },
-        ];
-        let cat = project_rows(&meta_rows, "meta", &CatalogLabels::default());
-        assert_ne!(
-            cat.machine_simulators
-                .as_ref()
-                .and_then(|m| m.get("machine-mac"))
-                .map(String::as_str),
-            Some("available"),
-            "machine_simulators must not project available before Rust supports iosSimulatorControl"
-        );
-        assert_ne!(
-            cat.machine_emulators
-                .as_ref()
-                .and_then(|m| m.get("machine-mac"))
-                .map(String::as_str),
-            Some("available"),
-            "machine_emulators must not project available before Rust supports androidEmulatorControl"
-        );
-    }
-}
+#[path = "catalog/tests.rs"]
+mod tests;

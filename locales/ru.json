@@ -10760,5 +10760,14 @@
   "bot.triggers.channel.pairTitle": "Привязать владельца {{provider}}",
   "bot.triggers.channel.manageTitle": "Управление {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
-  "bot.triggers.channel.unsupportedPlugin": "Коннектор «{{pluginId}}» не поддерживает интерактивную настройку канала на этой машине."
+  "bot.triggers.channel.unsupportedPlugin": "Коннектор «{{pluginId}}» не поддерживает интерактивную настройку канала на этой машине.",
+  "chat.mobileHome.section.archiveConfirmDescription": "Архивировать диалогов: {{count}}? Их можно восстановить из архива.",
+  "chat.mobileHome.section.archiveConfirmTitle": "Архивировать диалоги?",
+  "chat.mobileHome.swipeActions.focus": "Фокус",
+  "sessions.infoCard.settled": "Готово",
+  "sessions.infoCard.snoozed": "Отложено",
+  "sessions.infoCard.snoozedUntil": "до {{time}}",
+  "sessions.infoCard.status": "Статус",
+  "sessions.infoCard.woken": "Отложенное вернулось",
+  "sidebar.status.woken": "Отложенное вернулось"
 }
