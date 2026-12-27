@@ -1459,7 +1459,180 @@ export function parsePortServerMessage(raw: unknown): AppServerPortServerMessage
   }
 }
 
-/** Measure exact byte-credit cost of a `MessagePort` message using canonical encoding once. */
+const MAX_ESTIMATE_DEPTH = 64;
+const LAZY_CYCLE_SET_DEPTH = 8;
+
+function estimateJsonStringBytes(value: string, cap: number): number {
+  let total = 2;
+  for (let i = 0; i < value.length && total < cap; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) {
+      if (
+        code === 0x22 ||
+        code === 0x5c ||
+        code === 0x08 ||
+        code === 0x09 ||
+        code === 0x0a ||
+        code === 0x0c ||
+        code === 0x0d
+      ) {
+        total += 2;
+      } else if (code < 0x20) {
+        total += 6;
+      } else {
+        total += 1;
+      }
+    } else if (code < 0x800) {
+      total += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < value.length) {
+        const next = value.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          total += 4;
+          i += 1;
+        } else {
+          total += 6;
+        }
+      } else {
+        total += 6;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      total += 6;
+    } else {
+      total += 3;
+    }
+  }
+  return total;
+}
+
+function estimateJsonNumberBytes(value: number): number {
+  if (!Number.isFinite(value)) return 4;
+  if (value === 0) return 1;
+  if (Number.isSafeInteger(value)) {
+    let n = value < 0 ? -value : value;
+    let digits = value < 0 ? 1 : 0;
+    while (n >= 10) {
+      n = Math.floor(n / 10);
+      digits += 1;
+    }
+    return digits + 1;
+  }
+  // Conservative non-allocating upper bound for shortest IEEE-754 decimal output.
+  return value < 0 ? 25 : 24;
+}
+
+function estimateJsonValueBytes(
+  value: unknown,
+  cap: number,
+  depth: number,
+  seen: Set<object> | null,
+  strictJson: boolean
+): number {
+  if (cap <= 0 && !strictJson) return 0;
+  if (value === null) return 4;
+  switch (typeof value) {
+    case 'string':
+      return cap <= 0 ? 0 : estimateJsonStringBytes(value, cap);
+    case 'number':
+      return estimateJsonNumberBytes(value);
+    case 'boolean':
+      return value ? 4 : 5;
+    case 'undefined':
+    case 'function':
+    case 'symbol':
+      return 0;
+    case 'bigint':
+      if (strictJson) {
+        throw new TypeError('Do not know how to serialize a BigInt');
+      }
+      return 24;
+    case 'object':
+      break;
+  }
+
+  if (value instanceof Uint8Array) return value.byteLength;
+  if (value instanceof ArrayBuffer) return value.byteLength;
+  if (ArrayBuffer.isView(value)) return value.byteLength;
+  if (value instanceof Date) return 26;
+
+  if (depth >= MAX_ESTIMATE_DEPTH) return 2;
+
+  let activeSeen = seen;
+  let addedToSeen = false;
+  if (strictJson || activeSeen !== null || depth >= LAZY_CYCLE_SET_DEPTH) {
+    if (activeSeen === null) activeSeen = new Set<object>();
+    if (activeSeen.has(value)) {
+      if (strictJson) {
+        throw new TypeError('Converting circular structure to JSON');
+      }
+      return 4;
+    }
+    activeSeen.add(value);
+    addedToSeen = true;
+  }
+
+  try {
+    if (Array.isArray(value)) {
+      let total = 2;
+      for (let i = 0; i < value.length && (strictJson || total < cap); i += 1) {
+        if (i > 0) total += 1;
+        const item = value[i];
+        if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
+          total += 4;
+        } else {
+          total += estimateJsonValueBytes(item, cap - total, depth + 1, activeSeen, strictJson);
+        }
+      }
+      return total;
+    }
+
+    let total = 2;
+    let first = true;
+    const record = value as Record<string, unknown>;
+    for (const key in record) {
+      if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+      const prop = record[key];
+      if (prop === undefined || typeof prop === 'function' || typeof prop === 'symbol') continue;
+      if (!first) total += 1;
+      first = false;
+      total += (cap - total > 0 ? estimateJsonStringBytes(key, cap - total) : 0) + 1;
+      if (!strictJson && total >= cap) break;
+      total += estimateJsonValueBytes(prop, cap - total, depth + 1, activeSeen, strictJson);
+      if (!strictJson && total >= cap) break;
+    }
+    return total;
+  } finally {
+    if (addedToSeen) activeSeen!.delete(value);
+  }
+}
+
+export interface EstimateJsonWireBytesOptions {
+  /** Reject `bigint` and circular object references with `TypeError`, matching `JSON.stringify`. */
+  readonly strictJson?: boolean;
+}
+
+/**
+ * Estimate the UTF-8 JSON wire size of `value` without calling `JSON.stringify` or
+ * `TextEncoder.encode`. Exact for strings, safe integers, booleans, null, arrays,
+ * and plain objects; conservative for non-integer floats; counts raw `byteLength` for
+ * `Uint8Array`/`ArrayBuffer`/views; stops early at `maxBytes` and guards cycles/depth.
+ * When `options.strictJson` is `true`, throws `TypeError` on `bigint` or circular objects.
+ */
+export function estimateJsonWireBytes(
+  value: unknown,
+  maxBytes: number = MAX_REASSEMBLED_MESSAGE_BYTES,
+  options?: EstimateJsonWireBytesOptions
+): number {
+  const cap =
+    Number.isFinite(maxBytes) && maxBytes > 0
+      ? Math.trunc(maxBytes)
+      : MAX_REASSEMBLED_MESSAGE_BYTES;
+  const strictJson = options?.strictJson === true;
+  const estimated = estimateJsonValueBytes(value, cap, 0, null, strictJson);
+  return estimated > cap ? cap : estimated;
+}
+
+/** Measure exact or estimated byte-credit cost of a `MessagePort` message without serialization. */
 export function measurePortMessageBytes(
   msg: AppServerPortClientMessage | AppServerPortServerMessage
 ): number {
@@ -1472,7 +1645,7 @@ export function measurePortMessageBytes(
   if (msg.type === 'binary') {
     return Math.max(1, msg.payload.byteLength);
   }
-  return Math.max(1, wireTextEncoder.encode(JSON.stringify(msg)).byteLength);
+  return Math.max(1, estimateJsonWireBytes(msg));
 }
 
 /** Estimate byte-credit cost of a server-to-renderer `MessagePort` payload. */

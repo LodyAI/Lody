@@ -838,16 +838,18 @@ class WindowBridgeConnection {
     const sock = targetSocket ?? this.socket
     if (!sock) return
     const bytes = encodeWireText(JSON.stringify(payloadObj))
+    const ackId = this.seqAck.lastReceivedSeqId
     const frames = splitIntoWireChunks({
       kind: 'rpc_json',
       streamId: bytes.byteLength > 64 * 1024 ? this.allocateStreamId() : 0,
-      ackId: this.seqAck.lastReceivedSeqId,
+      ackId,
       payload: bytes,
       nextSeq: () => this.allocateSeq()
     })
     for (const frame of frames) {
       sock.write(encodeWireFrame(frame))
     }
+    this.seqAck.markAckSent(ackId)
   }
 
   private postToWindowWithBackpressure(
@@ -905,7 +907,11 @@ class WindowBridgeConnection {
   private handleServerMessage(raw: WireFrame): void {
     this.seqAck.recordIncoming(raw.seqId, raw.ackId)
     if (raw.kind === 'ping') {
-      this.writeWireFramesToSocket([createControlWireFrame('pong', this.seqAck.lastReceivedSeqId)])
+      const ackId = this.seqAck.lastReceivedSeqId
+      const res = this.writeWireFramesToSocket([createControlWireFrame('pong', ackId)])
+      if (res.wrote) {
+        this.seqAck.markAckSent(ackId)
+      }
       return
     }
     if (raw.kind === 'close') {
@@ -914,6 +920,13 @@ class WindowBridgeConnection {
     }
     if (raw.kind === 'ack' || raw.kind === 'pong') {
       return
+    }
+    if (this.handshakePhase === 'ready' && this.seqAck.shouldSendAck()) {
+      const ackId = this.seqAck.lastReceivedSeqId
+      const res = this.writeWireFramesToSocket([createControlWireFrame('ack', ackId)])
+      if (res.wrote) {
+        this.seqAck.markAckSent(ackId)
+      }
     }
 
     const assembled = this.reassembler.push(raw)
@@ -1247,30 +1260,44 @@ class WindowBridgeConnection {
         this.recordAccessedWorkspace(authz.workspaceId)
 
         const bridgeId = `w${this.windowId}:${this.nextRpcSeq++}`
-        this.pendingRpcs.set(bridgeId, {
-          originalId: msg.id,
-          method: msg.method,
-          accountEpoch: currentAccountEpoch,
-          workspaceEpoch: currentWorkspaceEpoch
-        })
-
         const req: JsonRpcRequest = {
           jsonrpc: JSONRPC_VERSION,
           id: bridgeId,
           method: msg.method,
           ...(msg.params !== undefined ? { params: msg.params } : {})
         }
-        const reqBytes = encodeWireText(JSON.stringify(req))
+        let reqJson: string
+        try {
+          reqJson = JSON.stringify(req)
+        } catch {
+          this.postToWindowWithBackpressure({
+            type: 'rpc-response',
+            id: msg.id,
+            error: { code: -32602, message: 'Invalid JSON-RPC request payload' }
+          })
+          return
+        }
+        this.pendingRpcs.set(bridgeId, {
+          originalId: msg.id,
+          method: msg.method,
+          accountEpoch: currentAccountEpoch,
+          workspaceEpoch: currentWorkspaceEpoch
+        })
+        const reqBytes = encodeWireText(reqJson)
+        const ackId = this.seqAck.lastReceivedSeqId
         const frames = splitIntoWireChunks({
           kind: 'rpc_json',
           streamId: reqBytes.byteLength > 64 * 1024 ? this.allocateStreamId() : 0,
-          ackId: this.seqAck.lastReceivedSeqId,
+          ackId,
           payload: reqBytes,
           nextSeq: () => this.allocateSeq()
         })
         const res = this.writeWireFramesToSocket(frames, true)
         wroteToSocket = res.wrote
         writeOk = res.allOk
+        if (res.wrote) {
+          this.seqAck.markAckSent(ackId)
+        }
         return
       }
 
@@ -1290,17 +1317,32 @@ class WindowBridgeConnection {
           method: msg.method,
           ...(msg.params !== undefined ? { params: msg.params } : {})
         }
-        const noteBytes = encodeWireText(JSON.stringify(note))
+        let noteJson: string
+        try {
+          noteJson = JSON.stringify(note)
+        } catch {
+          this.postToWindowWithBackpressure({
+            type: 'error',
+            code: 'invalid_message',
+            message: 'Invalid JSON-RPC notification payload'
+          })
+          return
+        }
+        const noteBytes = encodeWireText(noteJson)
+        const ackId = this.seqAck.lastReceivedSeqId
         const frames = splitIntoWireChunks({
           kind: 'rpc_json',
           streamId: noteBytes.byteLength > 64 * 1024 ? this.allocateStreamId() : 0,
-          ackId: this.seqAck.lastReceivedSeqId,
+          ackId,
           payload: noteBytes,
           nextSeq: () => this.allocateSeq()
         })
         const res = this.writeWireFramesToSocket(frames, true)
         wroteToSocket = res.wrote
         writeOk = res.allOk
+        if (res.wrote) {
+          this.seqAck.markAckSent(ackId)
+        }
         return
       }
     } finally {
@@ -1423,15 +1465,20 @@ class WindowBridgeConnection {
     return true
   }
 
-  private writeTerminalMessage(message: Record<string, unknown>): boolean {
-    if (!this.ensureTerminalSocket()) return false
-    const line = `${JSON.stringify(message)}\n`
+  private writeTerminalMessage(message: Record<string, unknown>): 'ok' | 'unavailable' | 'invalid' {
+    let line: string
+    try {
+      line = `${JSON.stringify(message)}\n`
+    } catch {
+      return 'invalid'
+    }
+    if (!this.ensureTerminalSocket()) return 'unavailable'
     if (this.terminalConnected && this.terminalSocket && !this.terminalConnecting) {
       this.terminalSocket.write(encodeWireText(line))
     } else {
       this.pendingTerminalWrites.push(line)
     }
-    return true
+    return 'ok'
   }
 
   private handleTerminalRequest(
@@ -1474,13 +1521,17 @@ class WindowBridgeConnection {
       workspaceEpoch
     })
 
-    if (!this.writeTerminalMessage(wireMsg)) {
+    const writeResult = this.writeTerminalMessage(wireMsg)
+    if (writeResult !== 'ok') {
       this.pendingTerminalRpcs.delete(requestId)
       clearTimeout(timeout)
       this.postToWindowWithBackpressure({
         type: 'rpc-response',
         id: originalId,
-        error: { code: -32005, message: 'daemon_unavailable:terminal_socket_unavailable' }
+        error:
+          writeResult === 'invalid'
+            ? { code: -32602, message: 'Invalid terminal request payload' }
+            : { code: -32005, message: 'daemon_unavailable:terminal_socket_unavailable' }
       })
     }
   }
@@ -1518,7 +1569,14 @@ class WindowBridgeConnection {
       wireMsg = { type: 'close_session', sessionId: params.sessionId }
     }
 
-    if (!this.writeTerminalMessage(wireMsg)) {
+    const writeResult = this.writeTerminalMessage(wireMsg)
+    if (writeResult === 'invalid') {
+      this.postToWindowWithBackpressure({
+        type: 'error',
+        code: 'invalid_message',
+        message: 'Invalid terminal notification payload'
+      })
+    } else if (writeResult !== 'ok') {
       this.postToWindowWithBackpressure({
         type: 'rpc-notification',
         method: METHOD_TERMINAL_EVENT,
@@ -1670,7 +1728,17 @@ class WindowBridgeConnection {
       this.ensureDataPlaneConnected()
       return
     }
-    const line = `${JSON.stringify(message)}\n`
+    let line: string
+    try {
+      line = `${JSON.stringify(message)}\n`
+    } catch {
+      this.postToWindowWithBackpressure({
+        type: 'error',
+        code: 'invalid_message',
+        message: 'Invalid Loro data-plane message payload'
+      })
+      return
+    }
     if (this.dataPlaneWriteBlocked || this.pendingDataPlaneWrites.length > 0) {
       if (this.pendingDataPlaneBytes + line.length > DATA_PLANE_PENDING_WRITES_MAX_BYTES) {
         this.dropDataPlaneSocket(new Error('loro_data_plane_socket_backpressure'))

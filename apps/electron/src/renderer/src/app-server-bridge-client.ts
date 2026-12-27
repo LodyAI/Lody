@@ -3,14 +3,21 @@ import {
   APP_SERVER_PORT_REPLENISH_THRESHOLD,
   APP_SERVER_PORT_WINDOW_BYTES,
   CreditChannel,
-  JSONRPC_VERSION,
-  encodeWireText,
+  MAX_REASSEMBLED_MESSAGE_BYTES,
+  estimateJsonWireBytes,
   measurePortMessageBytes,
   parsePortServerMessage,
   type AppServerPortClientMessage,
   type JsonRpcError,
   type RequestId
 } from '@lody/shared/app-server-wire'
+
+// Precomputed UTF-8 byte lengths of fixed JSON-RPC 2.0 envelope framing:
+// '{"jsonrpc":"2.0","id":' (22) + id + ',"method":' (10) + method + [',"params":' (10) + params] + '}' (1)
+const RPC_REQUEST_ENVELOPE_BASE_BYTES = 22 + 10 + 1
+// '{"jsonrpc":"2.0","method":' (26) + method + [',"params":' (10) + params] + '}' (1)
+const RPC_NOTIFICATION_ENVELOPE_BASE_BYTES = 26 + 1
+const RPC_PARAMS_KEY_BYTES = 10
 
 export interface RendererMessagePortLike {
   onmessage: ((event: { data: unknown }) => void) | null
@@ -386,17 +393,25 @@ export class AppServerBridgeClient {
     }
     const id: RequestId = this.nextRpcId++
     const key = String(id)
-    const byteCost = Math.max(
-      1,
-      encodeWireText(
-        JSON.stringify({
-          jsonrpc: JSONRPC_VERSION,
-          id,
-          method,
-          ...(params !== undefined ? { params } : {})
-        })
-      ).byteLength
-    )
+    const baseCost =
+      RPC_REQUEST_ENVELOPE_BASE_BYTES + estimateJsonWireBytes(id) + estimateJsonWireBytes(method)
+    let rawCost = baseCost
+    if (params !== undefined) {
+      try {
+        const paramsCost = estimateJsonWireBytes(
+          params,
+          Math.max(1, MAX_REASSEMBLED_MESSAGE_BYTES - baseCost - RPC_PARAMS_KEY_BYTES),
+          { strictJson: true }
+        )
+        rawCost =
+          baseCost + RPC_PARAMS_KEY_BYTES < MAX_REASSEMBLED_MESSAGE_BYTES
+            ? baseCost + RPC_PARAMS_KEY_BYTES + paramsCost
+            : MAX_REASSEMBLED_MESSAGE_BYTES
+      } catch (err) {
+        return Promise.reject(err instanceof Error ? err : new Error(String(err)))
+      }
+    }
+    const byteCost = Math.max(1, Math.min(MAX_REASSEMBLED_MESSAGE_BYTES, rawCost))
 
     return new Promise<TResult>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -434,16 +449,20 @@ export class AppServerBridgeClient {
     if (this.closed || !this.port) {
       throw new BridgePortClosedError()
     }
-    const byteCost = Math.max(
-      1,
-      encodeWireText(
-        JSON.stringify({
-          jsonrpc: JSONRPC_VERSION,
-          method,
-          ...(params !== undefined ? { params } : {})
-        })
-      ).byteLength
-    )
+    const baseCost = RPC_NOTIFICATION_ENVELOPE_BASE_BYTES + estimateJsonWireBytes(method)
+    let rawCost = baseCost
+    if (params !== undefined) {
+      const paramsCost = estimateJsonWireBytes(
+        params,
+        Math.max(1, MAX_REASSEMBLED_MESSAGE_BYTES - baseCost - RPC_PARAMS_KEY_BYTES),
+        { strictJson: true }
+      )
+      rawCost =
+        baseCost + RPC_PARAMS_KEY_BYTES < MAX_REASSEMBLED_MESSAGE_BYTES
+          ? baseCost + RPC_PARAMS_KEY_BYTES + paramsCost
+          : MAX_REASSEMBLED_MESSAGE_BYTES
+    }
+    const byteCost = Math.max(1, Math.min(MAX_REASSEMBLED_MESSAGE_BYTES, rawCost))
     this.enqueueOrSend(
       {
         type: 'rpc-notification',

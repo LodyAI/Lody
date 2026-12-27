@@ -15,7 +15,7 @@ use crate::router_helpers::{
 use lody_app_protocol::{
     APP_PROTOCOL_VERSION, ClientExecuteParams, ClientExecuteResult, ClientRole,
     DaemonDebugSnapshot, DaemonDebugSnapshotParams, DaemonStartParams, DaemonStopParams,
-    JsonRpcNotification, JsonRpcResponse, METHOD_CLIENT_EXECUTE, METHOD_DAEMON_DEBUG_SNAPSHOT,
+    JSONRPC_VERSION, JsonRpcResponse, METHOD_CLIENT_EXECUTE, METHOD_DAEMON_DEBUG_SNAPSHOT,
     METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP, METHOD_DESKTOP_WORKSPACE_EVENT,
     METHOD_MACHINE_RPC, METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN, METHOD_UI_MINT_TOKEN,
     ReassembledWireMessage, RequestId, RunnerInvocationScope, RunnerMintTokenParams,
@@ -1144,19 +1144,33 @@ impl ReadySessionContext {
     }
 
     fn desktop_event_sink(&self) -> DesktopEventSink {
+        #[derive(Serialize)]
+        struct JsonRpcNotificationRef<'a, P: Serialize> {
+            jsonrpc: &'static str,
+            method: &'a str,
+            params: P,
+        }
+
+        #[derive(Serialize)]
+        struct DesktopWorkspaceEventParamsRef<'a> {
+            channel: &'a str,
+            payload: &'a Value,
+        }
+
         let outbound = Arc::clone(&self.outbound);
         let clock = Arc::clone(&self.server.ports.clock);
         let diagnostics = Arc::clone(&self.server.diagnostics);
         let conn_id = self.connection_id.clone();
         Arc::new(move |event| {
-            let body = json!({
-                "channel": event.channel.as_str(),
-                "payload": event.payload,
-            });
-            let Ok(bytes) = serde_json::to_vec(&JsonRpcNotification::new(
-                METHOD_DESKTOP_WORKSPACE_EVENT,
-                Some(body),
-            )) else {
+            let note = JsonRpcNotificationRef {
+                jsonrpc: JSONRPC_VERSION,
+                method: METHOD_DESKTOP_WORKSPACE_EVENT,
+                params: DesktopWorkspaceEventParamsRef {
+                    channel: event.channel.as_str(),
+                    payload: &event.payload,
+                },
+            };
+            let Ok(bytes) = serde_json::to_vec(&note) else {
                 return;
             };
             let res = outbound.try_enqueue_message(OutboundMessageSpec {
@@ -1371,13 +1385,7 @@ impl ReadySessionContext {
         id: RequestId,
         value: &T,
     ) {
-        match serde_json::to_value(value) {
-            Ok(v) => self.send_response_with_priority(priority, JsonRpcResponse::ok(id, v)),
-            Err(err) => self.send_response_with_priority(
-                priority,
-                JsonRpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
-            ),
-        }
+        self.outbound.enqueue_json_ok_response(priority, &id, value);
     }
 
     fn send_port_err(&self, id: RequestId, err: &PortError) {
