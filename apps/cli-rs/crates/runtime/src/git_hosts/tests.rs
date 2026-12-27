@@ -592,6 +592,214 @@ hosts:
     }
 
     #[tokio::test]
+    async fn discovery_resolves_ssh_aliases_and_remotes_to_existing_http_and_ssh_host_instances() {
+        let (http_base_url, server_task) = spawn_fake_server(move |method, path, _auth| {
+            let json_hdr = vec![("Content-Type", "application/json".to_owned())];
+            match (method, path) {
+                ("GET", "/api/v4/version") => (200, json_hdr, r#"{"version":"17.8.0"}"#.to_owned()),
+                ("GET", "/api/v4/user") => {
+                    (200, json_hdr, r#"{"id":11,"username":"alice"}"#.to_owned())
+                }
+                ("GET", "/api/v4/personal_access_tokens/self") => {
+                    (200, json_hdr, r#"{"scopes":["api"]}"#.to_owned())
+                }
+                ("POST", "/api/graphql") => (
+                    200,
+                    json_hdr,
+                    r#"{"data":{"__typename":"Query"}}"#.to_owned(),
+                ),
+                _ => (404, json_hdr, r#"{"message":"Not Found"}"#.to_owned()),
+            }
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ssh_dir = tmp.path().join(".ssh");
+        fs::create_dir_all(&ssh_dir).expect("mkdir .ssh");
+        fs::write(
+            ssh_dir.join("config"),
+            "\
+Host gitlab-local
+  HostName 127.0.0.1
+Host gitlab-ssh-alias
+  HostName gitlab-ssh.corp.internal
+",
+        )
+        .expect("write ssh config");
+
+        let repo_dir = tmp.path().join("demo-repo");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["remote", "add", "origin", "git@gitlab-local:team/demo.git"]);
+        run_git(&[
+            "remote",
+            "add",
+            "corp",
+            "git@gitlab-ssh.corp.internal:team/core.git",
+        ]);
+
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let store = GitHostStore::new(tmp.path().to_path_buf(), clock.clone()).with_overrides(
+            BTreeMap::new(),
+            tmp.path().to_path_buf(),
+            true,
+        );
+        let service = GitHostService::with_store(store, clock);
+
+        let upsert_http = service
+            .execute_control_operation(
+                json!({
+                    "action": "upsert",
+                    "input": {
+                        "kind": "gitlab",
+                        "baseUrl": http_base_url,
+                        "token": "glpat-http-only"
+                    }
+                }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(upsert_http["ok"], true);
+
+        let upsert_ssh_host = service
+            .execute_control_operation(
+                json!({
+                    "action": "upsert",
+                    "input": {
+                        "kind": "gitlab",
+                        "baseUrl": "https://git-web.corp.internal",
+                        "sshHosts": ["gitlab-ssh.corp.internal"]
+                    }
+                }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(upsert_ssh_host["ok"], true);
+
+        let projects = [LocalProjectDiscoveryHint {
+            name: "demo".to_owned(),
+            root_path: repo_dir.display().to_string(),
+        }];
+
+        let disc = service
+            .execute_control_operation(
+                json!({ "action": "discover", "probe": false }),
+                &projects,
+                true,
+            )
+            .await;
+        assert_eq!(disc["ok"], true);
+        let discovered = disc["discovered"].as_array().expect("discovered array");
+        let urls: Vec<&str> = discovered
+            .iter()
+            .filter_map(|item| item["baseUrl"].as_str())
+            .collect();
+        assert!(
+            !urls.contains(&"https://127.0.0.1"),
+            "must not fabricate https://127.0.0.1 when HTTP manual instance is configured: {urls:?}"
+        );
+        assert!(
+            !urls.contains(&"https://gitlab-ssh.corp.internal"),
+            "must not fabricate https://gitlab-ssh.corp.internal when matched by sshHosts: {urls:?}"
+        );
+
+        let http_candidate = discovered
+            .iter()
+            .find(|item| item["baseUrl"].as_str() == Some(http_base_url.as_str()))
+            .expect("HTTP manual instance matched by SSH discovery");
+        assert_eq!(http_candidate["alreadyConfigured"], true);
+        assert_eq!(http_candidate["sshHosts"], json!(["gitlab-local"]));
+        assert_eq!(http_candidate["projectNames"], json!(["demo"]));
+
+        let corp_candidate = discovered
+            .iter()
+            .find(|item| item["baseUrl"].as_str() == Some("https://git-web.corp.internal"))
+            .expect("separate sshHosts instance matched by SSH discovery");
+        assert_eq!(corp_candidate["alreadyConfigured"], true);
+        assert_eq!(
+            corp_candidate["sshHosts"],
+            json!(["gitlab-ssh-alias", "gitlab-ssh.corp.internal"])
+        );
+        assert_eq!(corp_candidate["projectNames"], json!(["demo"]));
+
+        // Removing a previously added https://127.0.0.1 entry must not cause discovery to
+        // re-synthesize it while the HTTP instance remains configured.
+        let _ = service
+            .execute_control_operation(
+                json!({
+                    "action": "upsert",
+                    "input": { "kind": "gitlab", "baseUrl": "https://127.0.0.1" }
+                }),
+                &[],
+                true,
+            )
+            .await;
+        let removed = service
+            .execute_control_operation(
+                json!({ "action": "remove", "instanceId": "gitlab:127.0.0.1" }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(removed["ok"], true);
+        assert_eq!(removed["removed"], true);
+
+        // Keep only the loopback HTTP host active before running a live probe so the test never
+        // performs external DNS lookups.
+        run_git(&["remote", "remove", "corp"]);
+        fs::write(
+            ssh_dir.join("config"),
+            "\
+Host gitlab-local
+  HostName 127.0.0.1
+",
+        )
+        .expect("update ssh config");
+        let _ = service
+            .execute_control_operation(
+                json!({ "action": "remove", "instanceId": "gitlab:git-web.corp.internal" }),
+                &[],
+                true,
+            )
+            .await;
+
+        let after_remove = service
+            .execute_control_operation(
+                json!({ "action": "discover", "probe": true }),
+                &projects,
+                true,
+            )
+            .await;
+        assert_eq!(after_remove["ok"], true);
+        let after_discovered = after_remove["discovered"]
+            .as_array()
+            .expect("after remove discovered");
+        assert!(
+            !after_discovered
+                .iter()
+                .any(|item| item["baseUrl"].as_str() == Some("https://127.0.0.1")),
+            "removed https duplicate must not reappear"
+        );
+        let http_probed = after_discovered
+            .iter()
+            .find(|item| item["baseUrl"].as_str() == Some(http_base_url.as_str()))
+            .expect("HTTP candidate retained and probed");
+        assert_eq!(http_probed["probeStatus"], "gitlab-ready");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
     async fn v2_and_v3_repos_branches_mr_review_actions_and_pr_listing_against_fake_servers() {
         use super::super::github_prs::GhTokenHarvest;
 
