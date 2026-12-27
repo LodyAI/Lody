@@ -28,6 +28,7 @@ import {
   UserRound,
 } from 'lucide-react';
 import { getServerNow, type ScheduleRegistryRow, type ScheduleRuntimeRow } from '@lody/shared';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
 import { ContextMenu } from '@lody/ui/context-menu';
 import { Input } from '@lody/ui/input';
@@ -130,7 +131,9 @@ const styles = stylex.create({
     marginRight: 'auto',
     flexShrink: 0,
     whiteSpace: 'nowrap',
-    fontSize: '1.15em',
+    fontSize: text.headlineSize,
+    lineHeight: text.headlineLeading,
+    letterSpacing: text.headingTracking,
     fontWeight: 600,
     color: 'hsl(var(--foreground))',
   },
@@ -155,9 +158,10 @@ const styles = stylex.create({
     columnGap: '6px',
     paddingTop: '2px',
     paddingBottom: '4px',
-    overflowX: 'auto',
-    scrollbarWidth: 'none',
+    flexWrap: 'wrap',
+    rowGap: '4px',
   },
+  filterButton: { maxWidth: '100%', minWidth: 0, flexShrink: 0 },
   spacer: { flex: '1 1 0%' },
   section: { marginTop: '18px' },
   sectionHead: {
@@ -167,7 +171,8 @@ const styles = stylex.create({
     minHeight: '28px',
     paddingLeft: '4px',
     paddingBottom: '6px',
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
   },
   sectionTitle: { fontWeight: 500, color: 'hsl(var(--foreground))' },
   sectionCount: {
@@ -178,8 +183,8 @@ const styles = stylex.create({
   infoText: {
     margin: 0,
     maxWidth: '300px',
-    fontSize: '0.9em',
-    lineHeight: 1.55,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: 'hsl(var(--muted-foreground))',
     textWrap: 'pretty',
   },
@@ -200,9 +205,11 @@ const styles = stylex.create({
     display: 'grid',
     alignItems: 'center',
     columnGap: '16px',
+    rowGap: '4px',
     gridTemplateColumns: {
-      default: 'minmax(0, 1fr) auto',
-      '@media (min-width: 640px)': 'minmax(0, 1fr) minmax(0, 220px) 168px 64px',
+      default: 'minmax(0, 1fr)',
+      '@media (min-width: 640px)':
+        'minmax(0, 1fr) minmax(0, min(25%, 220px)) minmax(168px, 232px) 64px',
     },
   },
   // The mobile home tab can be a narrow pane inside a wide viewport.
@@ -210,8 +217,11 @@ const styles = stylex.create({
     display: 'grid',
     alignItems: 'center',
     columnGap: '16px',
-    rowGap: { default: 0, '@media (min-width: 640px)': '4px' },
-    gridTemplateColumns: 'minmax(0, 1fr) auto',
+    rowGap: '4px',
+    gridTemplateColumns: {
+      default: 'minmax(0, 1fr)',
+      '@media (min-width: 640px)': 'minmax(0, 1fr) auto',
+    },
   },
   columns: {
     display: { default: 'none', '@media (min-width: 640px)': 'grid' },
@@ -219,7 +229,8 @@ const styles = stylex.create({
     paddingRight: '10px',
     paddingTop: '8px',
     paddingBottom: '6px',
-    fontSize: '0.8em',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   alignEnd: { textAlign: 'right' },
@@ -230,7 +241,8 @@ const styles = stylex.create({
     paddingRight: { default: '14px', '@media (min-width: 640px)': '10px' },
     paddingTop: '8px',
     paddingBottom: '8px',
-    fontSize: '0.95em',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     // The column header is always the first child (hidden on a phone), so the
     // first row rules above itself only where that header shows.
     borderTopWidth: {
@@ -269,13 +281,15 @@ const styles = stylex.create({
   },
   nameEnded: { color: 'hsl(var(--muted-foreground))', fontWeight: 400 },
   summary: {
-    display: 'flex',
+    display: { default: 'block', '@media (min-width: 640px)': 'flex' },
+    textOverflow: 'ellipsis',
     minWidth: 0,
     alignItems: 'center',
     marginTop: '1px',
     overflow: 'hidden',
     whiteSpace: 'nowrap',
-    fontSize: '0.88em',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground))',
   },
@@ -296,7 +310,8 @@ const styles = stylex.create({
     minWidth: 0,
     alignItems: 'center',
     columnGap: '6px',
-    fontSize: '0.88em',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   compactDestination: {
@@ -309,30 +324,25 @@ const styles = stylex.create({
   status: {
     display: 'flex',
     minWidth: 0,
-    // A long reason must not squeeze the name on a phone.
-    maxWidth: { default: '45vw', '@media (min-width: 640px)': 'none' },
     overflow: 'hidden',
-    flexDirection: 'column',
-    alignItems: 'flex-end',
-    textAlign: 'right',
+    columnGap: '6px',
+    flexDirection: { default: 'row', '@media (min-width: 640px)': 'column' },
+    alignItems: { default: 'center', '@media (min-width: 640px)': 'flex-end' },
+    textAlign: { default: 'left', '@media (min-width: 640px)': 'right' },
   },
   compactStatus: {
-    display: 'flex',
-    minWidth: 0,
-    maxWidth: { default: '45vw', '@media (min-width: 640px)': 'none' },
-    overflow: 'hidden',
-    flexDirection: 'column',
-    alignItems: { default: 'flex-end', '@media (min-width: 640px)': 'flex-start' },
-    textAlign: { default: 'right', '@media (min-width: 640px)': 'left' },
-    gridColumnStart: { default: null, '@media (min-width: 640px)': 1 },
-    gridRowStart: { default: null, '@media (min-width: 640px)': 3 },
+    alignItems: { default: 'center', '@media (min-width: 640px)': 'flex-start' },
+    textAlign: 'left',
+    gridColumnStart: 1,
+    gridRowStart: { default: 2, '@media (min-width: 640px)': 3 },
   },
   statusMain: {
     display: 'inline-flex',
     alignItems: 'center',
     columnGap: '5px',
     whiteSpace: 'nowrap',
-    fontSize: '0.92em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--foreground))',
   },
@@ -344,7 +354,8 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '0.82em',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground))',
   },
@@ -374,7 +385,9 @@ const styles = stylex.create({
   error: {
     paddingTop: '24px',
     paddingBottom: '8px',
-    fontSize: '1em',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    overflowWrap: 'anywhere',
     color: 'hsl(var(--destructive))',
   },
   skeletonRow: {
@@ -399,13 +412,31 @@ const styles = stylex.create({
     textAlign: 'center',
   },
   emptyIcon: { width: '20px', height: '20px', color: 'hsl(var(--muted-foreground))' },
-  emptyTitle: { fontSize: '1em', fontWeight: 400, textWrap: 'balance' },
-  emptyHelp: { fontSize: '0.9em', color: 'hsl(var(--muted-foreground))', textWrap: 'pretty' },
+  emptyTitle: {
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    fontWeight: 500,
+    textWrap: 'balance',
+  },
+  criteria: {
+    overflowWrap: 'anywhere',
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: 'hsl(var(--muted-foreground))',
+  },
+  emptyHelp: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: 'hsl(var(--muted-foreground))',
+    textWrap: 'pretty',
+  },
   emptyAction: { marginTop: '8px' },
   sectionEmpty: {
     margin: 0,
     padding: '16px',
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     color: 'hsl(var(--muted-foreground))',
   },
   visuallyHidden: {
@@ -478,9 +509,13 @@ export function ScheduleStatusText({
       </span>
     );
   return (
-    <div {...stylex.props(compact ? styles.compactStatus : styles.status)}>
+    <div {...stylex.props(styles.status, compact && styles.compactStatus)}>
       {main}
-      {status.detail ? <span {...stylex.props(styles.statusDetail)}>{status.detail}</span> : null}
+      {status.detail ? (
+        <span {...stylex.props(styles.statusDetail)} title={status.detail}>
+          {status.detail}
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -838,12 +873,12 @@ function FilterMenu<T extends string>({
             variant={active ? 'secondary' : 'ghost'}
             size="small"
             aria-label={`${label}: ${current.label}`}
-            xstyle={styles.shrinkless}
+            xstyle={styles.filterButton}
           />
         }
       >
         {icon}
-        {current.label}
+        <span {...stylex.props(styles.truncate)}>{current.label}</span>
         <ChevronDown {...stylex.props(styles.mutedIcon)} aria-hidden="true" />
       </Menu.Trigger>
       <Menu.Content align="start">
@@ -950,7 +985,9 @@ export function ScheduleListView({
   const showSidebarToggle = !isMobile && isLeftSidebarHidden;
   const besideTrafficLights = showSidebarToggle && hasMacOSTitlebarInset;
   const [localQuery, setLocalQuery] = useState('');
-  const query = (controlledQuery ?? localQuery).trim().toLowerCase();
+  const searchText = (controlledQuery ?? localQuery).trim();
+  const query = searchText.toLowerCase();
+  const empty = ready && rows.length === 0 && !error;
   const [project, setProject] = useState<ScheduleListProjectFilter>(
     initialFilters?.project ?? { kind: 'all' }
   );
@@ -1074,6 +1111,15 @@ export function ScheduleListView({
     ] as const
   ).map(([value, label]) => ({ value, label }));
 
+  const noMatches = visible.length === 0 && (filtering || !!query);
+  const noMatchesLabel = query
+    ? t('schedules.noMatches', 'No schedules match your search')
+    : t('schedules.filter.noMatches', 'Nothing here matches the filters.');
+  const clearFilters = () => {
+    setProject({ kind: 'all' });
+    setStatusFilter('all');
+    setOwnerFilter('all');
+  };
   const sections: {
     key: 'tasks' | 'messages';
     title: string;
@@ -1130,17 +1176,19 @@ export function ScheduleListView({
               />
             ) : null}
             <h1 {...stylex.props(styles.pageTitle)}>{t('schedules.title', 'Schedules')}</h1>
-            <Input
-              size="small"
-              leading={<Search {...stylex.props(styles.mutedIcon)} aria-hidden="true" />}
-              aria-label={t('schedules.search', 'Search schedules')}
-              placeholder={t('schedules.search', 'Search schedules')}
-              xstyle={styles.search}
-              className={WINDOW_DRAG_EXEMPT_CLASS}
-              value={localQuery}
-              onChange={(event) => setLocalQuery(event.target.value)}
-            />
-            {canCreate ? (
+            {!empty ? (
+              <Input
+                size="small"
+                leading={<Search {...stylex.props(styles.mutedIcon)} aria-hidden="true" />}
+                aria-label={t('schedules.search', 'Search schedules')}
+                placeholder={t('schedules.search', 'Search schedules')}
+                xstyle={styles.search}
+                className={WINDOW_DRAG_EXEMPT_CLASS}
+                value={localQuery}
+                onChange={(event) => setLocalQuery(event.target.value)}
+              />
+            ) : null}
+            {!empty && canCreate ? (
               <Button
                 variant="primary"
                 size="small"
@@ -1196,13 +1244,8 @@ export function ScheduleListView({
                   'Choose a prompt and a time. Your machine will start a new chat for each run.'
                 )}
               </p>
-              {canCreate ? (
-                <Button
-                  variant="secondary"
-                  size="small"
-                  xstyle={styles.emptyAction}
-                  onClick={onNew}
-                >
+              {canCreate && !hideHeader ? (
+                <Button variant="primary" size="small" xstyle={styles.emptyAction} onClick={onNew}>
                   <Plus {...stylex.props(styles.icon14)} />
                   {t('schedules.new', 'New schedule')}
                 </Button>
@@ -1247,16 +1290,12 @@ export function ScheduleListView({
                   active={statusFilter !== 'all'}
                   onChange={setStatusFilter}
                 />
-                {filtering ? (
+                {filtering && !noMatches ? (
                   <Button
                     variant="ghost"
                     size="small"
                     xstyle={styles.shrinkless}
-                    onClick={() => {
-                      setProject({ kind: 'all' });
-                      setStatusFilter('all');
-                      setOwnerFilter('all');
-                    }}
+                    onClick={clearFilters}
                   >
                     {t('schedules.filter.clear', 'Clear filters')}
                   </Button>
@@ -1271,8 +1310,49 @@ export function ScheduleListView({
                   onChange={setSort}
                 />
               </div>
+              {noMatches ? (
+                <div {...stylex.props(styles.section, styles.card)}>
+                  <div {...stylex.props(styles.empty)}>
+                    <Search {...stylex.props(styles.emptyIcon)} aria-hidden="true" />
+                    <p role="status" {...stylex.props(styles.emptyTitle)}>
+                      {noMatchesLabel}
+                    </p>
+                    <p {...stylex.props(styles.criteria)}>
+                      {[
+                        searchText,
+                        currentUserId &&
+                          ownerFilter !== 'all' &&
+                          ownerOptions.find((option) => option.value === ownerFilter)?.label,
+                        project.kind !== 'all' &&
+                          projectOptions.find((option) => option.value === projectKey(project))
+                            ?.label,
+                        statusFilter !== 'all' &&
+                          statusOptions.find((option) => option.value === statusFilter)?.label,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </p>
+                    {/* The home header owns its search field and its clear action. */}
+                    {filtering || controlledQuery === undefined ? (
+                      <Button
+                        variant="secondary"
+                        size="small"
+                        xstyle={styles.emptyAction}
+                        onClick={() => {
+                          clearFilters();
+                          setLocalQuery('');
+                        }}
+                      >
+                        {filtering
+                          ? t('schedules.filter.clear', 'Clear filters')
+                          : t('schedules.clearSearch', 'Clear search')}
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
               {sections
-                .filter((section) => section.total > 0)
+                .filter((section) => !noMatches && section.total > 0)
                 .map((section) => {
                   const ended = section.entries.filter(
                     (entry) =>
@@ -1303,14 +1383,7 @@ export function ScheduleListView({
                       </div>
                       <div {...stylex.props(styles.card)}>
                         {section.entries.length === 0 ? (
-                          <p {...stylex.props(styles.sectionEmpty)}>
-                            {query
-                              ? t('schedules.noMatches', 'No schedules match your search')
-                              : t(
-                                  'schedules.filter.noMatches',
-                                  'Nothing here matches the filters.'
-                                )}
-                          </p>
+                          <p {...stylex.props(styles.sectionEmpty)}>{noMatchesLabel}</p>
                         ) : (
                           <>
                             <div

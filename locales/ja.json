@@ -6042,6 +6042,7 @@
   "schedules.chatOnly": "チャットのみ",
   "schedules.chatOnlyHelp": "プロジェクトを指定しない場合、各実行はエージェントとの通常のチャットとなり、リポジトリはチェックアウトされません。",
   "schedules.nextRuns": "次回の実行",
+  "schedules.clearSearch": "検索をクリア",
   "schedules.noMatches": "検索に一致するスケジュールはありません",
   "schedules.machineOfflineHint": "対象マシンは現在接続されていません。",
   "schedules.column.name": "名前",

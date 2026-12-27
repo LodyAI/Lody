@@ -6047,6 +6047,7 @@
   "schedules.chatOnly": "Только чат",
   "schedules.chatOnlyHelp": "Без проекта каждый запуск — это обычный чат с агентом без открытия репозитория.",
   "schedules.nextRuns": "Следующие запуски",
+  "schedules.clearSearch": "Очистить поиск",
   "schedules.noMatches": "Нет расписаний, подходящих под запрос",
   "schedules.machineOfflineHint": "Целевая машина сейчас не подключена.",
   "schedules.column.name": "Название",

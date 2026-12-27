@@ -6332,6 +6332,7 @@
   "schedules.chatOnly": "Chat only",
   "schedules.chatOnlyHelp": "Without a project each run is a plain chat with the Agent — no repository is checked out.",
   "schedules.nextRuns": "Next runs",
+  "schedules.clearSearch": "Clear search",
   "schedules.noMatches": "No schedules match your search",
   "schedules.machineOfflineHint": "The target machine is not connected right now.",
   "schedules.column.name": "Name",

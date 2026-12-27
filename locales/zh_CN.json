@@ -6331,6 +6331,7 @@
   "schedules.chatOnly": "仅对话",
   "schedules.chatOnlyHelp": "不选择项目时，每次运行都是与 Agent 的普通对话，不会检出任何仓库。",
   "schedules.nextRuns": "接下来的运行",
+  "schedules.clearSearch": "清除搜索",
   "schedules.noMatches": "没有匹配的定时任务",
   "schedules.machineOfflineHint": "目标机器当前未连接。",
   "schedules.column.name": "名称",

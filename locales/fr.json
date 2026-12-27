@@ -6043,6 +6043,7 @@
   "schedules.chatOnly": "Discussion uniquement",
   "schedules.chatOnlyHelp": "Sans projet, chaque exécution est une simple discussion avec l’agent : aucun dépôt n’est extrait.",
   "schedules.nextRuns": "Prochaines exécutions",
+  "schedules.clearSearch": "Effacer la recherche",
   "schedules.noMatches": "Aucune planification ne correspond à votre recherche",
   "schedules.machineOfflineHint": "La machine cible n’est pas connectée pour le moment.",
   "schedules.column.name": "Nom",

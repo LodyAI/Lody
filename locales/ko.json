@@ -6042,6 +6042,7 @@
   "schedules.chatOnly": "채팅 전용",
   "schedules.chatOnlyHelp": "프로젝트가 없으면 저장소를 체크아웃하지 않고 에이전트와의 일반 채팅으로 실행됩니다.",
   "schedules.nextRuns": "다음 실행",
+  "schedules.clearSearch": "검색어 지우기",
   "schedules.noMatches": "검색 결과와 일치하는 스케줄이 없습니다",
   "schedules.machineOfflineHint": "대상 머신이 현재 연결되어 있지 않습니다.",
   "schedules.column.name": "이름",

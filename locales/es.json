@@ -6043,6 +6043,7 @@
   "schedules.chatOnly": "Solo chat",
   "schedules.chatOnlyHelp": "Sin un proyecto, cada ejecución es un chat simple con el agente; no se abre ningún repositorio.",
   "schedules.nextRuns": "Próximas ejecuciones",
+  "schedules.clearSearch": "Borrar búsqueda",
   "schedules.noMatches": "Ninguna programación coincide con tu búsqueda",
   "schedules.machineOfflineHint": "La máquina de destino no está conectada en este momento.",
   "schedules.column.name": "Nombre",
