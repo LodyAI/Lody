@@ -148,6 +148,44 @@ describe('MobileRunConfigSheet', () => {
     });
   };
 
+  it('translates the generic Mode selector and activates Plan from its row label', async () => {
+    await initI18n('zh_CN');
+    let selection: { id: string; value: unknown } | undefined;
+    const view = await render({
+      configOptionSelectors: [
+        {
+          type: 'select',
+          configId: 'mode',
+          category: 'mode',
+          label: 'Mode',
+          currentValue: 'agent',
+          options: [
+            { value: 'agent', label: 'Agent' },
+            { value: 'read-only', label: 'Read-only' },
+          ],
+        },
+        {
+          type: 'select',
+          configId: 'collaboration_mode',
+          category: 'collaboration_mode',
+          label: 'Collaboration mode',
+          currentValue: 'default',
+          options: [
+            { value: 'default', label: 'Default' },
+            { value: 'plan', label: 'Plan' },
+          ],
+        },
+      ],
+      onConfigOptionChange: (id, value) => {
+        selection = { id, value };
+      },
+    });
+    expect(view.querySelector('button[aria-label="模式"]')?.textContent).toContain('Agent');
+    const plan = view.querySelector('button[aria-label="计划"]')!;
+    await act(async () => plan.closest('label')!.click());
+    expect(selection).toEqual({ id: 'collaboration_mode', value: 'plan' });
+  });
+
   it('keeps an unavailable Role listed, disabled, and says why', async () => {
     const onSelect = vi.fn();
     const view = await render({
