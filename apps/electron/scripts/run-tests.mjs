@@ -69,7 +69,6 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/services/loro-data-plane-relay.test.mjs',
       'src/main/services/storage-guard.test.mjs',
       'src/main/services/workspace-bundle-service.test.mjs',
-      'src/shared/app-server-wire.test.mjs',
       'src/main/app-server-bridge.test.mjs',
       'src/main/app-server-cutover-switch.test.mjs',
       'src/main/services/app-server-bridge-manager.test.mjs',

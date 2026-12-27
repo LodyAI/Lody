@@ -10,7 +10,7 @@ import {
   type AppServerPortClientMessage,
   type JsonRpcError,
   type RequestId
-} from '../../shared/app-server-wire'
+} from '@lody/shared/app-server-wire'
 
 export interface RendererMessagePortLike {
   onmessage: ((event: { data: unknown }) => void) | null

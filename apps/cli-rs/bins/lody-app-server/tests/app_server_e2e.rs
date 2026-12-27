@@ -11,17 +11,15 @@ use lody_app_protocol::{
     METHOD_HOST_KEK_UNWRAP, METHOD_HOST_KEK_WRAP, METHOD_HOST_PASSKEY_ASSERT,
     METHOD_HOST_PREEMPTED, METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_MACHINE_RPC,
     METHOD_MCP_CALL_TOOL, METHOD_MCP_LIST_TOOLS, METHOD_PREVIEW_ENDPOINT_REPORT,
-    METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_PROFILE_SWITCH,
-    METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN, METHOD_SESSION_CALL_TOOL,
-    METHOD_UI_MINT_TOKEN, MachineRpcParams, McpCallToolParams, McpListToolsParams,
-    OUTBOUND_BYTE_BUDGET_BYTES, PreviewEndpointReportParams, PreviewEndpointRevokeParams,
-    PreviewEndpointStatusParams, ProfileSwitchParams, ReassembledWireMessage, RequestId,
+    METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_RUNNER_MINT_TOKEN,
+    METHOD_SERVER_SHUTDOWN, METHOD_SESSION_CALL_TOOL, METHOD_UI_MINT_TOKEN, MachineRpcParams,
+    McpCallToolParams, McpListToolsParams, OUTBOUND_BYTE_BUDGET_BYTES, PreviewEndpointReportParams,
+    PreviewEndpointRevokeParams, PreviewEndpointStatusParams, ReassembledWireMessage, RequestId,
     RunnerMintTokenParams, RunnerMintTokenResult, ServerShutdownDisposition, ServerShutdownParams,
     ServerShutdownReason, ServerShutdownResult, SessionCallToolParams, UiMintTokenParams,
     UiMintTokenResult, WIRE_FLAG_CAS_REF, WIRE_FLAG_FIN, WireFrame, WireFrameKind,
     WireFrameReassembler, WirePriority, error_codes, split_into_wire_chunks,
 };
-use lody_app_server::lock::ERROR_CODE_LOCKED_SAME_OR_NEWER;
 use lody_app_server::ports::{
     AppServerPorts, DefaultHostControlPort, RemoteDesktopHostBridge, StubAgentRunnerPort,
     StubLodyClientPort,
@@ -36,6 +34,7 @@ use lody_app_server::transport::{
 use lody_app_server::{APP_SERVER_VERSION, build_default_server_state};
 use lody_client::LodyClientPort;
 use lody_ports::{PortErrorKind, SequentialIdGenerator, VirtualClock, WorkspaceId};
+use lody_runtime::lock::ERROR_CODE_LOCKED_SAME_OR_NEWER;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -630,26 +629,6 @@ async fn desktop_host_single_master_epoch_preemption_and_reverse_kek_passkey_aut
     // Host B exercises DesktopHost control-plane methods.
     host_b
         .send_json(&JsonRpcRequest::new(
-            RequestId::Number(20),
-            METHOD_PROFILE_SWITCH,
-            Some(
-                serde_json::to_value(ProfileSwitchParams {
-                    server_id: "acme-corp".to_string(),
-                    server_origin: Some("https://acme.example".to_string()),
-                    discovery_json: None,
-                    initial_workspace_id: Some(WorkspaceId("ws-corp".to_string())),
-                    read_only_offline: false,
-                })
-                .expect("serialize"),
-            ),
-        ))
-        .await;
-    let profile_resp: JsonRpcResponse =
-        serde_json::from_value(host_b.recv_text_json().await).expect("profile resp");
-    assert!(profile_resp.error.is_none());
-
-    host_b
-        .send_json(&JsonRpcRequest::new(
             RequestId::Number(21),
             METHOD_DAEMON_START,
             Some(
@@ -815,7 +794,7 @@ async fn ui_client_text_events_binary_doc_bridge_and_privilege_isolation() {
 
     // 4. Negative security tests: UiClient zero-key & cross-role isolation.
     let forbidden_requests = vec![
-        (METHOD_PROFILE_SWITCH, json!({ "serverId": "evil" })),
+        ("profile/switch", json!({ "serverId": "evil" })),
         (METHOD_DAEMON_STOP, json!({})),
         (METHOD_UI_MINT_TOKEN, json!({})),
         (METHOD_MCP_LIST_TOOLS, json!({})),
@@ -1065,7 +1044,7 @@ async fn agent_runner_scope_binding_and_privilege_isolation() {
     }
 
     let forbidden_calls = vec![
-        (METHOD_PROFILE_SWITCH, json!({ "serverId": "lody-cloud" })),
+        ("profile/switch", json!({ "serverId": "lody-cloud" })),
         (METHOD_UI_MINT_TOKEN, json!({})),
         (
             METHOD_CLIENT_EXECUTE,
@@ -1322,105 +1301,6 @@ async fn stdio_ndjson_duplex_and_binary_subprocess_roundtrip() {
     drop(stdin);
     let status = child.wait().expect("wait child");
     assert!(status.success(), "stdio server exited with {status}");
-}
-
-#[test]
-fn cli_generate_ts_and_generate_json_schema_are_deterministic_snapshots() {
-    let bin = env!("CARGO_BIN_EXE_lody-app-server");
-    let out_dir_a = tempfile::tempdir().expect("tempdir A");
-    let out_dir_b = tempfile::tempdir().expect("tempdir B");
-
-    let ts_stdout = Command::new(bin)
-        .args(["generate-ts"])
-        .output()
-        .expect("run generate-ts");
-    assert!(ts_stdout.status.success());
-    let ts_text = String::from_utf8(ts_stdout.stdout).expect("utf8 ts");
-    assert!(ts_text.contains("export type ClientRole"));
-    assert!(ts_text.contains("export interface HostKekWrapParams"));
-    assert!(ts_text.contains("export const APP_SERVER_UI_FORBIDDEN_METHODS"));
-    assert!(ts_text.contains("export function encodeWireFrame"));
-    assert!(ts_text.contains("export class WireFrameReassembler"));
-
-    let ts_dir_a = out_dir_a.path().join("ts");
-    let ts_dir_b = out_dir_b.path().join("ts");
-    assert!(
-        Command::new(bin)
-            .args(["generate-ts", "--out"])
-            .arg(&ts_dir_a)
-            .status()
-            .expect("run generate-ts --out A")
-            .success()
-    );
-    assert!(
-        Command::new(bin)
-            .args(["generate-ts", "--out"])
-            .arg(&ts_dir_b)
-            .status()
-            .expect("run generate-ts --out B")
-            .success()
-    );
-
-    for name in [
-        "index.ts",
-        "jsonrpc.ts",
-        "handshake.ts",
-        "wire.ts",
-        "host.ts",
-        "client.ts",
-        "agent.ts",
-        "methods.ts",
-    ] {
-        let a = fs::read_to_string(ts_dir_a.join(name)).expect("read ts A");
-        let b = fs::read_to_string(ts_dir_b.join(name)).expect("read ts B");
-        assert_eq!(a, b, "TS file {name} must be deterministic");
-    }
-
-    let js_stdout = Command::new(bin)
-        .args(["generate-json-schema"])
-        .output()
-        .expect("run generate-json-schema");
-    assert!(js_stdout.status.success());
-    let js_doc: Value = serde_json::from_slice(&js_stdout.stdout).expect("valid JSON schema");
-    assert_eq!(
-        js_doc["$schema"],
-        "https://json-schema.org/draft/2020-12/schema"
-    );
-
-    let js_dir_a = out_dir_a.path().join("schema");
-    let js_dir_b = out_dir_b.path().join("schema");
-    assert!(
-        Command::new(bin)
-            .args(["generate-json-schema", "--out"])
-            .arg(&js_dir_a)
-            .status()
-            .expect("run generate-json-schema --out A")
-            .success()
-    );
-    assert!(
-        Command::new(bin)
-            .args(["generate-json-schema", "--out"])
-            .arg(&js_dir_b)
-            .status()
-            .expect("run generate-json-schema --out B")
-            .success()
-    );
-
-    for name in [
-        "protocol.schema.json",
-        "handshake.schema.json",
-        "jsonrpc.schema.json",
-        "wire.schema.json",
-        "host.schema.json",
-        "client.schema.json",
-        "agent.schema.json",
-    ] {
-        let a = fs::read_to_string(js_dir_a.join(name)).expect("read schema A");
-        let b = fs::read_to_string(js_dir_b.join(name)).expect("read schema B");
-        assert_eq!(a, b, "JSON Schema file {name} must be deterministic");
-        let parsed: Value = serde_json::from_str(&a).expect("valid JSON");
-        assert!(parsed.get("$schema").is_some());
-    }
 }
 
 #[tokio::test]
@@ -5836,8 +5716,8 @@ async fn daemon_debug_snapshot_all_roles_and_redaction_e2e() {
 #[tokio::test]
 async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
     use lody_app::{AppCommand, AppQuery, AppResponse, ApplicationService, MachineId};
-    use lody_app_server::lock::DataDirLock;
     use lody_entry::{DaemonRunMetadata, LocalDaemonOptions, send_unix_http, serve_local_daemon};
+    use lody_runtime::lock::DataDirLock;
 
     struct StubDaemonService {
         ready_tx: tokio::sync::watch::Sender<bool>,

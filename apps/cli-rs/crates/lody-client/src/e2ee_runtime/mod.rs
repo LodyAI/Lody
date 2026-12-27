@@ -579,30 +579,6 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         }
     }
 
-    fn replace_profile_backends(
-        &self,
-        control_backend: Arc<dyn LodyControlBackend>,
-        cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
-        blind_backend_factory: Option<BlindE2eeBackendFactory>,
-    ) {
-        {
-            let mut backend_guard = self.control_backend.write();
-            let server_changed =
-                backend_guard.profile().server_id != control_backend.profile().server_id;
-            *backend_guard = control_backend;
-            *self.cloud_rpc.write() = cloud_rpc;
-            *self.blind_backend_factory.write() = blind_backend_factory;
-            if server_changed {
-                self.pins.clear_in_memory();
-            }
-        }
-        self.workspaces.write().clear();
-        self.desktop_ledger_records.write().clear();
-        self.desktop_ledger_positions.write().clear();
-        self.last_unlocked_epoch.write().clear();
-        self.private_rings.lock().clear();
-    }
-
     async fn content_grant(
         &self,
         workspace: &WorkspaceId,

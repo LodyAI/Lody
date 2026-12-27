@@ -1,8 +1,8 @@
 /**
  * Pure TypeScript 18-byte big-endian hybrid wire frame codec, streaming
- * reassembler, P0/P1/P2 outbound scheduler, seq/ack replay window, and
- * MessagePort bridge protocol shared across CLI, Electron Main, utilityProcess
- * (`app-server-bridge`), Preload, and Renderer.
+ * reassembler, seq/ack replay window, and MessagePort bridge protocol shared
+ * across CLI, Electron Main, utilityProcess (`app-server-bridge`), Preload,
+ * and Renderer.
  *
  * Matches `apps/cli-rs/crates/lody-app-protocol/src/{frame,handshake,jsonrpc}.rs`
  * byte-for-byte with zero Node-specific dependencies.
@@ -134,7 +134,6 @@ export const METHOD_INITIALIZE = 'initialize' as const;
 export const METHOD_INITIALIZED = 'initialized' as const;
 export const METHOD_INITIALIZED_LEGACY = 'notifications/initialized' as const;
 
-export const METHOD_PROFILE_SWITCH = 'profile/switch' as const;
 export const METHOD_DAEMON_START = 'daemon/start' as const;
 export const METHOD_DAEMON_STOP = 'daemon/stop' as const;
 export const METHOD_DAEMON_STATUS = 'daemon/status' as const;
@@ -143,14 +142,7 @@ export const METHOD_UI_MINT_TOKEN = 'ui/mint-token' as const;
 export const METHOD_RUNNER_MINT_TOKEN = 'runner/mint-token' as const;
 
 export const METHOD_CLIENT_EXECUTE = 'client/execute' as const;
-export const METHOD_CLIENT_SUBSCRIBE_EVENTS = 'client/subscribe-events' as const;
-export const METHOD_CLIENT_UNSUBSCRIBE_EVENTS = 'client/unsubscribe-events' as const;
-export const METHOD_CLIENT_EVENT = 'client/event' as const;
 export const METHOD_DESKTOP_WORKSPACE_EVENT = 'desktop-workspace/event' as const;
-export const METHOD_DOC_BRIDGE_OPEN = 'doc-bridge/open' as const;
-export const METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE = 'doc-bridge/apply-local-update' as const;
-export const METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES = 'doc-bridge/subscribe-updates' as const;
-export const METHOD_DOC_BRIDGE_CLOSE = 'doc-bridge/close' as const;
 
 export type ClientRole = 'desktop_host' | 'ui_client' | 'agent_runner';
 
@@ -1028,137 +1020,11 @@ export class WireMessageStreamDecoder {
   }
 }
 
-interface QueuedWireFrameEntry {
-  frame: WireFrame;
-  priority: WirePriority;
-  bytes: number;
-}
-
 function estimateWireFrameBytes(frame: WireFrame): number {
   const headerEstimate = isHybridHeaderEmpty(frame.header)
     ? 0
     : wireTextEncoder.encode(JSON.stringify(frame.header)).byteLength;
   return WIRE_FRAME_HEADER_BYTES + headerEstimate + frame.payload.byteLength;
-}
-
-function resolveFramePriority(frame: WireFrame, explicit?: WirePriority): WirePriority {
-  if (explicit) return explicit;
-  if (frame.header?.priority) return frame.header.priority;
-  return isControlWireFrameKind(frame.kind) ? 'p0' : 'p1';
-}
-
-/**
- * Priority-aware (`p0` > `p1` > `p2`) outbound frame queue enforcing the
- * 16 MiB byte budget and 4,096 message budget without head-of-line blocking.
- */
-export class WireOutboundScheduler {
-  private readonly maxBytes: number;
-  private readonly maxMessages: number;
-  private readonly lanes: Record<WirePriority, QueuedWireFrameEntry[]> = {
-    p0: [],
-    p1: [],
-    p2: [],
-  };
-  private totalBytes = 0;
-  private totalMessages = 0;
-
-  constructor(options: { maxBytes?: number; maxMessages?: number } = {}) {
-    this.maxBytes = options.maxBytes ?? OUTBOUND_BYTE_BUDGET_BYTES;
-    this.maxMessages = options.maxMessages ?? OUTBOUND_MESSAGE_BUDGET;
-  }
-
-  get bufferedBytes(): number {
-    return this.totalBytes;
-  }
-
-  get queuedCount(): number {
-    return this.totalMessages;
-  }
-
-  get byteBudgetRemaining(): number {
-    return Math.max(0, this.maxBytes - this.totalBytes);
-  }
-
-  get messageBudgetRemaining(): number {
-    return Math.max(0, this.maxMessages - this.totalMessages);
-  }
-
-  enqueue(frame: WireFrame, priority?: WirePriority): number {
-    const resolvedPriority = resolveFramePriority(frame, priority);
-    const bytes = estimateWireFrameBytes(frame);
-    if (this.totalMessages + 1 > this.maxMessages) {
-      throw new WireProtocolError(`outbound queue message budget exceeded (${this.maxMessages})`);
-    }
-    if (this.totalBytes + bytes > this.maxBytes) {
-      throw new WireProtocolError(`outbound queue 16 MiB byte budget exceeded (${this.maxBytes})`);
-    }
-    this.lanes[resolvedPriority].push({ frame, priority: resolvedPriority, bytes });
-    this.totalBytes += bytes;
-    this.totalMessages += 1;
-    return bytes;
-  }
-
-  enqueueMany(frames: readonly WireFrame[], priority?: WirePriority): number {
-    if (frames.length === 0) return 0;
-    const entries: QueuedWireFrameEntry[] = [];
-    let batchBytes = 0;
-    for (const frame of frames) {
-      const resolvedPriority = resolveFramePriority(frame, priority);
-      const bytes = estimateWireFrameBytes(frame);
-      entries.push({ frame, priority: resolvedPriority, bytes });
-      batchBytes += bytes;
-    }
-    if (this.totalMessages + entries.length > this.maxMessages) {
-      throw new WireProtocolError(`outbound queue message budget exceeded (${this.maxMessages})`);
-    }
-    if (this.totalBytes + batchBytes > this.maxBytes) {
-      throw new WireProtocolError(`outbound queue 16 MiB byte budget exceeded (${this.maxBytes})`);
-    }
-    for (const entry of entries) {
-      this.lanes[entry.priority].push(entry);
-    }
-    this.totalBytes += batchBytes;
-    this.totalMessages += entries.length;
-    return batchBytes;
-  }
-
-  dequeue(): QueuedWireFrameEntry | null {
-    for (const priority of ['p0', 'p1', 'p2'] as const) {
-      const lane = this.lanes[priority];
-      if (lane.length > 0) {
-        const entry = lane.shift()!;
-        this.totalBytes -= entry.bytes;
-        this.totalMessages -= 1;
-        return entry;
-      }
-    }
-    return null;
-  }
-
-  drain(limitBytes = Number.POSITIVE_INFINITY): WireFrame[] {
-    const drained: WireFrame[] = [];
-    let emittedBytes = 0;
-    while (this.totalMessages > 0) {
-      const peek = this.lanes.p0[0] ?? this.lanes.p1[0] ?? this.lanes.p2[0];
-      if (!peek) break;
-      if (drained.length > 0 && emittedBytes + peek.bytes > limitBytes) {
-        break;
-      }
-      const next = this.dequeue();
-      if (!next) break;
-      drained.push(next.frame);
-      emittedBytes += next.bytes;
-    }
-    return drained;
-  }
-
-  clear(): void {
-    this.lanes.p0.length = 0;
-    this.lanes.p1.length = 0;
-    this.lanes.p2.length = 0;
-    this.totalBytes = 0;
-    this.totalMessages = 0;
-  }
 }
 
 interface ReplayEntry {

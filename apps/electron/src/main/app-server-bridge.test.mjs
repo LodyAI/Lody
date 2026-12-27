@@ -30,7 +30,7 @@ import {
   encodeWireFrame,
   encodeWireText,
   splitIntoWireChunks
-} from '../shared/app-server-wire.ts'
+} from '@lody/shared/app-server-wire'
 import {
   authorizeUiClientRpc,
   isWorkspaceAuthorizedForScope,

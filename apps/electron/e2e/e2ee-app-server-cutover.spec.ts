@@ -633,7 +633,8 @@ test('Rust engine creates, syncs and reopens an encrypted Today page through the
 
 test('Electron DesktopHost serves KEKs and the current Better Auth session to a UDS test peer', async () => {
   const { createDesktop } = await fixture()
-  const { listenForDesktopHost } = await import('../src/main/services/app-server-host-peer.mjs')
+  const { listenForDesktopHost } =
+    await import('../src/main/services/app-server-host-peer-test-helpers.mjs')
   const d = await createDesktop({
     binary,
     attach: async () => ({ endpoint: peer.endpoint, uiToken: 'test-ui' })
@@ -703,7 +704,8 @@ test('Electron LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-only ser
   test.setTimeout(300000)
   const { channel } = await import('node:diagnostics_channel')
   const { createDesktop } = await fixture()
-  const { listenForDesktopHost } = await import('../src/main/services/app-server-host-peer.mjs')
+  const { listenForDesktopHost } =
+    await import('../src/main/services/app-server-host-peer-test-helpers.mjs')
   const d = await createDesktop(
     {
       binary,

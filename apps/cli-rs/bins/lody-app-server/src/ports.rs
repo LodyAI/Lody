@@ -11,8 +11,8 @@ use lody_app_protocol::{
     McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
     McpToolDescriptor, PreviewEndpointInfo, PreviewEndpointReportParams,
     PreviewEndpointReportResult, PreviewEndpointRevokeParams, PreviewEndpointRevokeResult,
-    PreviewEndpointStatusParams, PreviewEndpointStatusResult, ProfileSwitchParams,
-    ProfileSwitchResult, RunnerInvocationScope, SessionCallToolParams, SessionCallToolResult,
+    PreviewEndpointStatusParams, PreviewEndpointStatusResult, RunnerInvocationScope,
+    SessionCallToolParams, SessionCallToolResult,
 };
 use lody_client::{
     ClientCommand, ClientEvent, ClientEventKind, ClientHostBridge, ClientReply, ClientStartConfig,
@@ -34,61 +34,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
-struct SwappableRemoteMachineRpc {
-    inner: RwLock<Option<Arc<dyn lody_client::RemoteMachineRpcPort>>>,
-}
-
-impl SwappableRemoteMachineRpc {
-    fn new() -> Self {
-        Self {
-            inner: RwLock::new(None),
-        }
-    }
-
-    fn set(&self, rpc: Option<Arc<dyn lody_client::RemoteMachineRpcPort>>) {
-        *self.inner.write() = rpc;
-    }
-
-    fn is_configured(&self) -> bool {
-        self.inner.read().is_some()
-    }
-}
-
-#[async_trait]
-impl lody_client::RemoteMachineRpcPort for SwappableRemoteMachineRpc {
-    async fn send_feature_rpc(
-        &self,
-        workspace_id: &WorkspaceId,
-        machine_id: &lody_ports::MachineId,
-        request_id: &str,
-        method: &str,
-        params: serde_json::Value,
-        e2ee_intent: Option<String>,
-    ) -> PortResult<lody_client::RemoteFeatureRpcReply> {
-        let rpc = self
-            .inner
-            .read()
-            .clone()
-            .ok_or_else(|| PortError::capability_unavailable("e2eeRemoteMachineRpc"))?;
-        rpc.send_feature_rpc(
-            workspace_id,
-            machine_id,
-            request_id,
-            method,
-            params,
-            e2ee_intent,
-        )
-        .await
-    }
-}
-
 /// Remote [`ClientHostBridge`], [`KekCustodyPort`], and [`PasskeyAssertionPort`]
 /// backed by reverse JSON-RPC requests to the active `DesktopHost` connection.
 pub struct RemoteDesktopHostBridge {
     coordinator: Arc<DesktopHostCoordinator>,
     default_target_origin: RwLock<Option<String>>,
     rpc_streams_http: RwLock<Option<Arc<dyn lody_client::streams_remote_rpc::RpcStreamsHttp>>>,
-    remote_machine_rpc: SwappableRemoteMachineRpc,
+    remote_machine_rpc: std::sync::OnceLock<Arc<dyn lody_client::RemoteMachineRpcPort>>,
 }
 
 impl RemoteDesktopHostBridge {
@@ -98,7 +50,7 @@ impl RemoteDesktopHostBridge {
             coordinator,
             default_target_origin: RwLock::new(None),
             rpc_streams_http: RwLock::new(None),
-            remote_machine_rpc: SwappableRemoteMachineRpc::new(),
+            remote_machine_rpc: std::sync::OnceLock::new(),
         }
     }
 
@@ -110,9 +62,11 @@ impl RemoteDesktopHostBridge {
         *self.rpc_streams_http.write() = http;
     }
 
-    /// Attaches, replaces, or clears the remote machine RPC port backed by `StreamsRemoteMachineRpc`.
+    /// Attaches the remote machine RPC port backed by `StreamsRemoteMachineRpc`.
     pub fn set_remote_machine_rpc(&self, rpc: Option<Arc<dyn lody_client::RemoteMachineRpcPort>>) {
-        self.remote_machine_rpc.set(rpc);
+        if let Some(rpc) = rpc {
+            drop(self.remote_machine_rpc.set(rpc));
+        }
     }
 
     /// Sets the default canonical origin attached to `host/auth-token` requests that do not pass
@@ -120,11 +74,6 @@ impl RemoteDesktopHostBridge {
     pub fn with_default_target_origin(self, origin: Option<String>) -> Self {
         *self.default_target_origin.write() = origin;
         self
-    }
-
-    /// Updates the default target origin (e.g. after `profile/switch`).
-    pub fn set_default_target_origin(&self, origin: Option<String>) {
-        *self.default_target_origin.write() = origin;
     }
 
     /// Sends a direct `host/kek-wrap` reverse request to `DesktopHost`.
@@ -642,9 +591,7 @@ impl ClientHostBridge for RemoteDesktopHostBridge {
     }
 
     fn remote_machine_rpc(&self) -> Option<&dyn lody_client::RemoteMachineRpcPort> {
-        self.remote_machine_rpc
-            .is_configured()
-            .then_some(&self.remote_machine_rpc as &dyn lody_client::RemoteMachineRpcPort)
+        self.remote_machine_rpc.get().map(Arc::as_ref)
     }
 }
 
@@ -991,10 +938,9 @@ impl LodyClientPort for StubLodyClientPort {
     }
 }
 
-/// Host control-plane port serving `DesktopHost` lifecycle RPCs (`profile/switch`, `daemon/*`).
+/// Host control-plane port serving `DesktopHost` lifecycle RPCs (`daemon/*`).
 #[async_trait]
 pub trait HostControlPort: Send + Sync {
-    async fn switch_profile(&self, params: ProfileSwitchParams) -> PortResult<ProfileSwitchResult>;
     async fn start_daemon(
         &self,
         params: DaemonStartParams,
@@ -1088,27 +1034,14 @@ impl DefaultHostControlPort {
         }
     }
 
-    fn build_profile(&self, params: &ProfileSwitchParams) -> PortResult<ServerProfile> {
-        if let (Some(origin), Some(raw_json)) = (&params.server_origin, &params.discovery_json) {
-            return ServerProfile::from_discovery_json(
-                origin,
-                raw_json,
-                self.default_network.clone(),
-            );
-        }
-        let server_id = ServerId::new(&params.server_id)?;
-        let origin = params.server_origin.clone().unwrap_or_else(|| {
-            if server_id.is_official_cloud() {
-                "https://api.lody.ai".to_string()
-            } else {
-                format!("https://{}.example", server_id.as_str())
-            }
-        });
+    fn build_default_local_profile(&self) -> PortResult<ServerProfile> {
+        let server_id = ServerId::new(OFFICIAL_CLOUD_SERVER_ID)?;
+        let origin = "https://api.lody.ai".to_string();
         let discovery = WellKnownDiscoveryDoc {
             schema_version: 1,
             instance_id: server_id.as_str().to_string(),
-            control_api_url: format!("{}/api", origin.trim_end_matches('/')),
-            auth_issuer_url: origin.trim_end_matches('/').to_string(),
+            control_api_url: format!("{origin}/api"),
+            auth_issuer_url: origin.clone(),
             site_origin: None,
             auth_methods: vec![],
             streams_sync_url: None,
@@ -1129,40 +1062,6 @@ impl DefaultHostControlPort {
 
 #[async_trait]
 impl HostControlPort for DefaultHostControlPort {
-    async fn switch_profile(&self, params: ProfileSwitchParams) -> PortResult<ProfileSwitchResult> {
-        let _guard = self.transition_lock.lock().await;
-        let profile = self.build_profile(&params)?;
-        let scoped_dir = profile.scoped_data_dir(&self.base_data_dir);
-        let server_id_str = profile.server_id.as_str().to_string();
-        let initial_ws = params.initial_workspace_id.clone();
-        let current_account_key = self.resolve_account_key(&profile).await;
-
-        self.client_port
-            .start(ClientStartConfig {
-                server_profile: profile.clone(),
-                base_data_dir: self.base_data_dir.clone(),
-                initial_workspace_id: initial_ws.clone(),
-                read_only_offline: params.read_only_offline,
-            })
-            .await?;
-
-        {
-            let mut guard = self.state.lock();
-            guard.running = true;
-            guard.read_only_offline = params.read_only_offline;
-            guard.active_server_id = server_id_str.clone();
-            guard.profile = Some(profile);
-            guard.active_workspace_id = initial_ws.clone();
-            guard.active_account_key = current_account_key;
-        }
-
-        Ok(ProfileSwitchResult {
-            server_id: server_id_str,
-            scoped_data_dir: scoped_dir.to_string_lossy().into_owned(),
-            active_workspace_id: initial_ws,
-        })
-    }
-
     async fn start_daemon(
         &self,
         params: DaemonStartParams,
@@ -1173,13 +1072,7 @@ impl HostControlPort for DefaultHostControlPort {
             let guard = self.state.lock();
             match guard.profile.clone() {
                 Some(profile) => profile,
-                None => self.build_profile(&ProfileSwitchParams {
-                    server_id: OFFICIAL_CLOUD_SERVER_ID.to_string(),
-                    server_origin: None,
-                    discovery_json: None,
-                    initial_workspace_id: params.workspace_id.clone(),
-                    read_only_offline: params.read_only_offline,
-                })?,
+                None => self.build_default_local_profile()?,
             }
         };
         let current_account_key = if !profile.supports(lody_ports::PlatformCapability::CloudSync) {

@@ -1304,9 +1304,9 @@ void test('preload exposes only the filtered IPC bridge, the dropped-file path b
       )
       return exports
     }
-    const wire = await import('../../shared/app-server-wire.ts')
+    const wire = await import('@lody/shared/app-server-wire')
     const preloadBridge = await load('../../preload/app-server-bridge.ts', {
-      '../shared/app-server-wire': wire
+      '@lody/shared/app-server-wire': wire
     })
     const bridge = await load('../../preload/ipc-bridge.ts', {
       electron,

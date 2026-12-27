@@ -38,7 +38,7 @@ import {
   type JsonRpcRequest,
   type RequestId,
   type WireFrame
-} from '../shared/app-server-wire'
+} from '@lody/shared/app-server-wire'
 
 export { assertLocalPipeEndpoint }
 

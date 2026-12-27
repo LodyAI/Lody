@@ -14,7 +14,7 @@ import Conf from 'conf'
 import ts from 'typescript'
 import { AppServerHostControl } from './app-server-host-control.ts'
 import { createHostRequestHandlers } from './app-server-host-handlers.ts'
-import { listenForDesktopHost } from './app-server-host-peer.mjs'
+import { listenForDesktopHost } from './app-server-host-peer-test-helpers.mjs'
 
 const require = createRequire(import.meta.url)
 
@@ -53,7 +53,7 @@ async function loadRuntimeModules(options = {}) {
     readFile(new URL('./app-server-host-control.ts', import.meta.url), 'utf8')
   ])
   const [wire, sharedDiscovery, sharedPipe] = await Promise.all([
-    import('../../shared/app-server-wire.ts'),
+    import('@lody/shared/app-server-wire'),
     import('@lody/shared/node/app-server-discovery'),
     import('@lody/shared/node/app-server-pipe')
   ])
@@ -77,13 +77,13 @@ async function loadRuntimeModules(options = {}) {
       '../desktop-log-core': { redactDesktopLogText: (s) => s },
       '../ipc/product-renderer-url': await import('../ipc/product-renderer-url.ts'),
       '../window-state': { productWindows: new Set() },
-      '../../shared/app-server-wire': wire
+      '@lody/shared/app-server-wire': wire
     }
   )
   const hostExports = transpileIntoRealm(hostSource, {
     '@lody/shared/node/app-server-discovery': sharedDiscovery,
     '@lody/shared/node/app-server-pipe': sharedPipe,
-    '../../shared/app-server-wire': wire
+    '@lody/shared/app-server-wire': wire
   })
   const discoveryExports = transpileIntoRealm(discoverySource, {
     '@lody/shared/app-server-wire': wire,
@@ -107,7 +107,7 @@ async function loadRuntimeModules(options = {}) {
           throw new Error('unexpected spawn')
         })
     },
-    '../../shared/app-server-wire': wire,
+    '@lody/shared/app-server-wire': wire,
     '../app-server-cutover-switch': {
       initAppServerCutoverSwitch: () => ({
         enabled: false,
@@ -2023,7 +2023,7 @@ void test('P0: prepareSignOut and direct account switch stop lody-client via dae
     encodeWireFrame,
     encodeWireText,
     splitIntoWireChunks
-  } = await import('../../shared/app-server-wire.ts')
+  } = await import('@lody/shared/app-server-wire')
 
   const dir = await mkdtemp(join(tmpdir(), 'lody-r5-signout-stop-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
@@ -2187,7 +2187,7 @@ void test('Round 6 P1-1 & P2: session host/auth-token returns verified userId an
     encodeWireFrame,
     encodeWireText,
     splitIntoWireChunks
-  } = await import('../../shared/app-server-wire.ts')
+  } = await import('@lody/shared/app-server-wire')
 
   const dir = await mkdtemp(join(tmpdir(), 'lody-r6-p1-1-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
@@ -2341,7 +2341,7 @@ void test('Round 7 P0: unverified fallback cookie is never paired with cached us
     encodeWireFrame,
     encodeWireText,
     splitIntoWireChunks
-  } = await import('../../shared/app-server-wire.ts')
+  } = await import('@lody/shared/app-server-wire')
 
   const dir = await mkdtemp(join(tmpdir(), 'lody-r7-p0-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
