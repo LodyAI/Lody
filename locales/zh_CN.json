@@ -3200,7 +3200,6 @@
   "sessions.continuation.tweaks.compact": "空闲时自动压缩",
   "sessions.continuation.tweaks.compactDescription": "达到配置的上下文阈值后压缩",
   "sessions.continuation.tweaks.unsupported": "当前会话不支持",
-  "sessions.continuation.tweaks.footer": "设置立即生效。关闭设置不会取消已触发的操作。",
   "sessions.continuation.tweaks.autoDeliver": "自动交付",
   "sessions.continuation.tweaks.autoDeliverDescription": "自动推进当前 PR，合入后关闭",
   "sessions.autoDelivery.title": "自动交付",

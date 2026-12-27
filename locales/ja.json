@@ -3030,7 +3030,6 @@
   "sessions.continuation.tweaks.compact": "アイドル時に圧縮",
   "sessions.continuation.tweaks.compactDescription": "設定されたコンテキストしきい値に達した後に圧縮します",
   "sessions.continuation.tweaks.unsupported": "このチャットではサポートされていません",
-  "sessions.continuation.tweaks.footer": "変更は即座に適用されます。設定をオフにしても、すでに開始されたアクションはキャンセルされません。",
   "sessions.continuation.tweaks.autoDeliver": "自動デリバリー",
   "sessions.continuation.tweaks.autoDeliverDescription": "現在の PR を進行させ続けます（マージ後にオフになります）",
   "sessions.autoDelivery.title": "自動デリバリー",

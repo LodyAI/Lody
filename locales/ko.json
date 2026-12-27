@@ -3030,7 +3030,6 @@
   "sessions.continuation.tweaks.compact": "유휴 상태일 때 압축",
   "sessions.continuation.tweaks.compactDescription": "설정한 컨텍스트 임계값에 도달하면 압축합니다",
   "sessions.continuation.tweaks.unsupported": "이 채팅에서는 지원되지 않습니다",
-  "sessions.continuation.tweaks.footer": "변경 사항은 즉시 적용됩니다. 설정을 꺼도 이미 트리거된 작업은 취소되지 않습니다.",
   "sessions.continuation.tweaks.autoDeliver": "자동 전달",
   "sessions.continuation.tweaks.autoDeliverDescription": "현재 PR을 계속 진행하며 병합 후 꺼집니다",
   "sessions.autoDelivery.title": "자동 전달",

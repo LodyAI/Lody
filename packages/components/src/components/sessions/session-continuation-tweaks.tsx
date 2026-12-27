@@ -10,7 +10,6 @@ import {
 } from 'lucide-react';
 import type { AutoDeliverOptions } from '@lody/shared/automations';
 import { AutoDeliveryOptionsFields } from './session-auto-delivery';
-import { Separator } from '@lody/ui/separator';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { cn } from '@lody/views/lib/cn';
@@ -83,9 +82,8 @@ const styles = stylex.create({
     paddingInlineStart: 34,
     paddingBottom: space[1.5],
   },
-  footer: {
+  unavailable: {
     marginTop: space[2],
-    paddingTop: space[2],
     color: colors.tertiaryLabel,
     fontSize: text.captionSize,
     lineHeight: text.captionLeading,
@@ -202,18 +200,14 @@ export function SessionContinuationTweaks({
         );
       })}
 
-      <Separator />
-      <div {...stylex.props(styles.footer)} role={unavailable ? 'status' : undefined}>
-        {unavailable
-          ? t(
-              'sessions.continuation.tweaks.unavailable',
-              'Settings are temporarily unavailable. Retrying…'
-            )
-          : t(
-              'sessions.continuation.tweaks.footer',
-              '设置立即生效。关闭设置不会取消已触发的操作。'
-            )}
-      </div>
+      {unavailable ? (
+        <div {...stylex.props(styles.unavailable)} role="status">
+          {t(
+            'sessions.continuation.tweaks.unavailable',
+            'Settings are temporarily unavailable. Retrying…'
+          )}
+        </div>
+      ) : null}
     </div>
   );
 }

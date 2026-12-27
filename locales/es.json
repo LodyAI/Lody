@@ -3030,7 +3030,6 @@
   "sessions.continuation.tweaks.compact": "Compactar en inactividad",
   "sessions.continuation.tweaks.compactDescription": "Compacta al alcanzar el umbral de contexto configurado",
   "sessions.continuation.tweaks.unsupported": "No compatible en este chat",
-  "sessions.continuation.tweaks.footer": "Los cambios se aplican de inmediato. Desactivar una opción no cancela las acciones ya iniciadas.",
   "sessions.continuation.tweaks.autoDeliver": "Entrega automática",
   "sessions.continuation.tweaks.autoDeliverDescription": "Mantiene activo el PR actual; se desactiva tras el merge",
   "sessions.autoDelivery.title": "Entrega automática",
