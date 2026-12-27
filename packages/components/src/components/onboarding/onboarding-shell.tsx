@@ -10,9 +10,9 @@ import {
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { PlatformContext } from '@lody/platform/react';
-import { ArrowLeft, Check } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { Button } from '@lody/ui/button';
 import * as stylex from '@stylexjs/stylex';
 import { cn } from '@lody/views/lib/cn';
@@ -22,7 +22,11 @@ import type { TourAppTracks, TourConfigurationState } from './tour/tour-app';
 import type { CameraShot } from './tour/camera';
 import { applyOnboardingDebugShot, onboardingDebugAtom } from './onboarding-debug';
 import { playBack, playClick, playHover, playSelect } from './ceremony/ui-sounds';
-import type { OnboardingStepKey } from './onboarding-steps';
+import {
+  getOnboardingStepOrderIndex,
+  useOnboardingStepPosition,
+  type OnboardingStepKey,
+} from './onboarding-steps';
 import { onboardingShellSurface } from './onboarding-shell.surface';
 
 // The configuration screens and the product are two layers on one stage.
@@ -81,8 +85,6 @@ interface FormPose {
   top: string;
   bottom: string;
   width: string;
-  /** Nearest viewport edge used for the sequential leave/enter move. */
-  edge: 'left' | 'right';
 }
 
 interface StageComposition {
@@ -123,7 +125,6 @@ const STEP_COMPOSITION: Partial<Record<OnboardingStepKey, StageComposition>> = {
       top: '16%',
       bottom: '11%',
       width: 'min(430px, 38%)',
-      edge: 'left',
     },
     cameraOpacity: 0.65,
     veil: 'left',
@@ -134,7 +135,6 @@ const STEP_COMPOSITION: Partial<Record<OnboardingStepKey, StageComposition>> = {
       top: '10%',
       bottom: '8%',
       width: 'min(455px, 39%)',
-      edge: 'right',
     },
     cameraOpacity: 0.65,
     veil: 'right',
@@ -145,7 +145,6 @@ const STEP_COMPOSITION: Partial<Record<OnboardingStepKey, StageComposition>> = {
       top: '10%',
       bottom: '7%',
       width: 'min(470px, 40%)',
-      edge: 'left',
     },
     cameraOpacity: 0.6,
     veil: 'left',
@@ -156,7 +155,6 @@ const STEP_COMPOSITION: Partial<Record<OnboardingStepKey, StageComposition>> = {
       top: '11%',
       bottom: '8%',
       width: 'min(455px, 39%)',
-      edge: 'left',
     },
     cameraOpacity: 0.55,
     veil: 'left',
@@ -167,7 +165,6 @@ const STEP_COMPOSITION: Partial<Record<OnboardingStepKey, StageComposition>> = {
       top: '13%',
       bottom: '10%',
       width: 'min(465px, 40%)',
-      edge: 'left',
     },
     cameraOpacity: 0.6,
     veil: 'left',
@@ -178,7 +175,6 @@ const STEP_COMPOSITION: Partial<Record<OnboardingStepKey, StageComposition>> = {
       top: '18%',
       bottom: '14%',
       width: 'min(460px, 42%)',
-      edge: 'left',
     },
     cameraOpacity: 0.48,
     veil: 'left',
@@ -189,7 +185,6 @@ const STEP_COMPOSITION: Partial<Record<OnboardingStepKey, StageComposition>> = {
       top: '13%',
       bottom: '10%',
       width: 'min(450px, 40%)',
-      edge: 'right',
     },
     cameraOpacity: 0.5,
     veil: 'right',
@@ -200,7 +195,6 @@ const STEP_COMPOSITION: Partial<Record<OnboardingStepKey, StageComposition>> = {
       top: '13%',
       bottom: '10%',
       width: 'min(450px, 40%)',
-      edge: 'right',
     },
     cameraOpacity: 0.5,
     veil: 'right',
@@ -211,7 +205,6 @@ const STEP_COMPOSITION: Partial<Record<OnboardingStepKey, StageComposition>> = {
       top: '13%',
       bottom: '10%',
       width: 'min(450px, 40%)',
-      edge: 'right',
     },
     cameraOpacity: 0.5,
     veil: 'right',
@@ -222,7 +215,6 @@ const STEP_COMPOSITION: Partial<Record<OnboardingStepKey, StageComposition>> = {
       top: '16%',
       bottom: '12%',
       width: 'min(560px, 86%)',
-      edge: 'right',
     },
     cameraOpacity: 0.2,
     veil: 'centre',
@@ -435,6 +427,8 @@ function OnboardingShellSurface({
   previewDebug,
   previewEnabled = false,
 }: OnboardingShellProps & { previewEnabled?: boolean }) {
+  const { t } = useTranslation();
+  const shouldReduceMotion = useReducedMotion();
   const platform = useContext(PlatformContext);
   const showsSession =
     previewEnabled && platform !== null && (STEP_SHOWS_SESSION[stepKey] ?? false);
@@ -452,9 +446,57 @@ function OnboardingShellSurface({
       : stepKey;
   const baseConfigurationState =
     STEP_CONFIGURATION_STATE[stepKey] ?? STEP_CONFIGURATION_STATE.appearance!;
-  // Direction is a small spatial cue; opacity carries the step change. Keep
-  // this distance fixed so a wider form never travels farther than a narrow one.
-  const formOffsetX = composition.form.edge === 'left' ? -72 : 72;
+  const stepPosition = useOnboardingStepPosition(stepKey);
+  const showProgress = stepKey !== 'ceremony' && stepPosition.total > 1;
+  const stepOrderIndex = showProgress ? stepPosition.current : getOnboardingStepOrderIndex(stepKey);
+
+  const [stepTransition, setStepTransition] = useState<{
+    index: number;
+    direction: 1 | -1;
+  }>({ index: stepOrderIndex, direction: 1 });
+  const direction: 1 | -1 =
+    stepTransition.index === stepOrderIndex
+      ? stepTransition.direction
+      : stepOrderIndex >= stepTransition.index
+        ? 1
+        : -1;
+  if (stepTransition.index !== stepOrderIndex) {
+    setStepTransition({ index: stepOrderIndex, direction });
+  }
+
+  const stepVariants = useMemo(
+    () => ({
+      enter: (dir: 1 | -1) => ({
+        x: shouldReduceMotion ? 0 : dir * 24,
+        opacity: 0,
+      }),
+      center: {
+        x: 0,
+        opacity: 1,
+        transition: {
+          x: { duration: 0.22, ease: [0.22, 1, 0.36, 1] as const },
+          opacity: { duration: 0.22, ease: [0.22, 1, 0.36, 1] as const },
+        },
+      },
+      exit: (dir: 1 | -1) => ({
+        x: shouldReduceMotion ? 0 : dir * -16,
+        opacity: 0,
+        transition: {
+          x: { duration: 0.15, ease: [0.22, 1, 0.36, 1] as const },
+          opacity: { duration: 0.15, ease: [0.22, 1, 0.36, 1] as const },
+        },
+      }),
+    }),
+    [shouldReduceMotion]
+  );
+
+  const stepCounterLabel = showProgress
+    ? t('onboarding.shell.stepCounter', 'Step {{current}} of {{total}}', {
+        current: stepPosition.current,
+        total: stepPosition.total,
+      })
+    : null;
+  const resolvedEyebrow = eyebrow ?? stepCounterLabel;
 
   const stage = stylex.props(onboardingShellSurface.stage);
   const camera = stylex.props(onboardingShellSurface.camera);
@@ -462,15 +504,18 @@ function OnboardingShellSurface({
   const veil = stylex.props(onboardingShellSurface.veil);
   const scroller = stylex.props(onboardingShellSurface.scroller);
   const column = stylex.props(onboardingShellSurface.column);
-  const actions = stylex.props(onboardingShellSurface.actions);
+  const actions = stylex.props(
+    onboardingShellSurface.actions,
+    secondaryAction != null && onboardingShellSurface.actionsSplit
+  );
 
   return (
     <div data-onboarding-stage={stepKey} {...stage} className={stage.className}>
       <motion.div
         aria-hidden
-        initial={{ opacity: 0 }}
+        initial={{ opacity: shouldReduceMotion ? 0.82 : 0 }}
         animate={{ opacity: 0.82 }}
-        transition={{ duration: 0.72, ease: [0.22, 1, 0.36, 1] }}
+        transition={{ duration: shouldReduceMotion ? 0 : 0.72, ease: [0.22, 1, 0.36, 1] }}
         style={{
           position: 'absolute',
           inset: 0,
@@ -483,9 +528,13 @@ function OnboardingShellSurface({
       {showsSession ? (
         <>
           <motion.div
-            initial={{ opacity: 0 }}
+            initial={{ opacity: shouldReduceMotion ? 1 : 0 }}
             animate={{ opacity: 1 }}
-            transition={{ delay: 0.12, duration: 0.68, ease: [0.22, 1, 0.36, 1] }}
+            transition={{
+              delay: shouldReduceMotion ? 0 : 0.12,
+              duration: shouldReduceMotion ? 0 : 0.68,
+              ease: [0.22, 1, 0.36, 1],
+            }}
             style={{ position: 'absolute', inset: 0, zIndex: 0, pointerEvents: 'none' }}
           >
             <div
@@ -521,9 +570,9 @@ function OnboardingShellSurface({
             aria-hidden
             {...veil}
             className={veil.className}
-            initial={{ opacity: 0 }}
+            initial={{ opacity: shouldReduceMotion ? 1 : 0 }}
             animate={{ opacity: 1 }}
-            transition={{ duration: 0.56, ease: [0.22, 1, 0.36, 1] }}
+            transition={{ duration: shouldReduceMotion ? 0 : 0.56, ease: [0.22, 1, 0.36, 1] }}
             style={{
               backgroundImage: VEIL_BACKGROUND[composition.veil],
               backdropFilter: 'blur(40px)',
@@ -535,21 +584,23 @@ function OnboardingShellSurface({
       ) : null}
 
       <motion.div
-        initial={{ opacity: 0 }}
+        initial={{ opacity: shouldReduceMotion ? 1 : 0 }}
         animate={{ opacity: 1 }}
-        transition={{ delay: 0.3, duration: 0.58, ease: [0.22, 1, 0.36, 1] }}
+        transition={{
+          delay: shouldReduceMotion ? 0 : 0.3,
+          duration: shouldReduceMotion ? 0 : 0.58,
+          ease: [0.22, 1, 0.36, 1],
+        }}
         style={{ position: 'absolute', inset: 0, zIndex: 10, pointerEvents: 'none' }}
       >
-        <AnimatePresence mode="wait" initial={false}>
+        <AnimatePresence mode="wait" initial={false} custom={direction}>
           <motion.section
             key={stepKey}
-            initial={{ x: formOffsetX, opacity: 0 }}
-            animate={{ x: 0, opacity: 1 }}
-            exit={{ x: formOffsetX, opacity: 0 }}
-            transition={{
-              x: { type: 'spring', stiffness: 260, damping: 28, mass: 0.8 },
-              opacity: { duration: 0.2, ease: 'easeOut' },
-            }}
+            custom={direction}
+            variants={stepVariants}
+            initial="enter"
+            animate="center"
+            exit="exit"
             {...form}
             className={form.className}
             style={{
@@ -562,9 +613,40 @@ function OnboardingShellSurface({
           >
             <div {...scroller} className={cn(scroller.className, 'scrollbar-pro')}>
               <div {...column} className={column.className}>
-                {eyebrow == null ? null : (
-                  <div {...stylex.props(onboardingShellSurface.eyebrow)}>{eyebrow}</div>
-                )}
+                {showProgress || resolvedEyebrow != null ? (
+                  <div {...stylex.props(onboardingShellSurface.progressHeader)}>
+                    {showProgress ? (
+                      <div
+                        role="progressbar"
+                        aria-valuenow={stepPosition.current}
+                        aria-valuemin={1}
+                        aria-valuemax={stepPosition.total}
+                        aria-label={stepCounterLabel ?? undefined}
+                        {...stylex.props(onboardingShellSurface.progressTrack)}
+                      >
+                        {Array.from({ length: stepPosition.total }, (_, index) => {
+                          const stepNumber = index + 1;
+                          const stateStyle =
+                            stepNumber < stepPosition.current
+                              ? onboardingShellSurface.progressSegmentCompleted
+                              : stepNumber === stepPosition.current
+                                ? onboardingShellSurface.progressSegmentCurrent
+                                : onboardingShellSurface.progressSegmentUpcoming;
+                          return (
+                            <span
+                              key={stepNumber}
+                              aria-hidden
+                              {...stylex.props(onboardingShellSurface.progressSegment, stateStyle)}
+                            />
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                    {resolvedEyebrow != null ? (
+                      <div {...stylex.props(onboardingShellSurface.eyebrow)}>{resolvedEyebrow}</div>
+                    ) : null}
+                  </div>
+                ) : null}
                 <h1 {...stylex.props(onboardingShellSurface.title)}>{title}</h1>
                 {description == null ? null : (
                   <div {...stylex.props(onboardingShellSurface.description)}>{description}</div>
@@ -651,6 +733,9 @@ export function OnboardingNextButton({
         <Check {...stylex.props(onboardingShellSurface.glyph)} />
       ) : null}
       {text}
+      {loading !== true && !isFinish ? (
+        <ArrowRight {...stylex.props(onboardingShellSurface.glyph)} />
+      ) : null}
     </Button>
   );
 }
