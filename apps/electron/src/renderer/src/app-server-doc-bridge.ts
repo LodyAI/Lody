@@ -1,5 +1,6 @@
 import { formatE2eeDeviceLabel } from '@lody/shared/e2ee-device-notes'
-import { METHOD_CLIENT_EXECUTE } from '../../shared/app-server-wire'
+import { METHOD_CLIENT_EXECUTE } from '@lody/shared/app-server-wire'
+import { base64ToBytes, bytesToBase64 } from '@lody/shared/local-loro-data-plane'
 import { AppServerBridgeClient, type BridgeNotificationEvent } from './app-server-bridge-client'
 import { createAppServerTerminalAndFilesBridge } from './app-server-terminal-files'
 import { createAppServerWorkspace, WORKSPACE_CHANNEL_PREFIX } from './app-server-workspace'
@@ -31,257 +32,73 @@ export interface RendererIpcFallback {
   subscribeBridgePortReissue?: () => () => void
 }
 
-export interface AppServerDocBridgeAdapterOptions {
-  readonly client: AppServerBridgeClient
-  readonly isModeActive?: () => boolean
-}
-
 function toUint8ArrayView(bytes: ArrayBufferView): Uint8Array {
   return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 }
 
-/** Typed `client/execute` commands and server events over this window's connection. */
-export class AppServerDocBridgeAdapter {
-  private readonly client: AppServerBridgeClient
-  private readonly isModeActive: () => boolean
-  private readonly eventListeners = new Set<(event: BridgeNotificationEvent) => void>()
-  private stopNotifications: (() => void) | null = null
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
 
-  constructor(options: AppServerDocBridgeAdapterOptions) {
-    this.client = options.client
-    this.isModeActive = options.isModeActive ?? (() => this.client.isConnected)
-  }
+function asRecord(value: unknown): Record<string, unknown> {
+  return (value ?? {}) as Record<string, unknown>
+}
 
-  get isBridgeActive(): boolean {
-    return this.isModeActive() && this.client.isConnected
-  }
+function plainObjectArg([input]: readonly unknown[]): Record<string, unknown> {
+  return isPlainObject(input) ? input : {}
+}
 
-  async executeCommand<TResult = unknown>(
-    command: AppServerClientCommand,
-    options?: { readonly timeoutMs?: number }
-  ): Promise<TResult> {
-    if (!this.isBridgeActive) {
-      throw new Error('app_server_doc_bridge_inactive')
-    }
-    return await this.client.request<TResult>(
-      METHOD_CLIENT_EXECUTE,
-      { command },
-      options?.timeoutMs
-    )
-  }
+function emptyPayload(): Record<string, unknown> {
+  return {}
+}
 
-  subscribeEvents(listener: (event: BridgeNotificationEvent) => void): () => void {
-    const wasEmpty = this.eventListeners.size === 0
-    this.eventListeners.add(listener)
-    if (wasEmpty) {
-      this.stopNotifications = this.client.onNotification((event) => {
-        for (const sub of [...this.eventListeners]) {
-          sub(event)
-        }
-      })
-    }
-    return () => {
-      this.eventListeners.delete(listener)
-      if (this.eventListeners.size === 0) {
-        this.stopNotifications?.()
-        this.stopNotifications = null
-      }
-    }
+function hintsPayload(hints: unknown): Record<string, unknown> {
+  return Array.isArray(hints) ? { hints } : {}
+}
+
+function methodOptions(args: readonly unknown[], startIndex: number): Record<string, unknown> {
+  const method = args[startIndex]
+  const options = args[startIndex + 1]
+  return {
+    ...(typeof method === 'string' ? { method } : {}),
+    ...(options && typeof options === 'object' ? { options } : {})
   }
 }
 
-const E2EE_BRIDGE_ALLOWED_METHODS = new Set([
-  'prepareCreation',
-  'recordCreated',
-  'open',
-  'close',
-  'status',
-  'refresh',
-  'readIdentity',
-  'upgradeHalt',
-  'ingestLedgerRecords',
-  'ledgerView',
-  'resetIdentity',
-  'contentStreamsToken',
-  'privateSession',
-  'seal',
-  'openContent',
-  'prepareDispatch',
-  'acceptDispatchResponse',
-  'prepareFeatureRpc',
-  'acceptFeatureRpcResponse',
-  'signPermissionResponse',
-  'signScheduleDeclaration',
-  'signForkClaimResolution',
-  'prepareLocalAgent',
-  'admitLocalAgent',
-  'resetLocalAgent',
-  'requestAccountPairing',
-  'accountPairingRequest',
-  'cancelAccountPairing',
-  'accountPairingCode',
-  'inspectAccountPairing',
-  'approveAccountPairing',
-  'declineAccountPairing',
-  'irohReady',
-  'irohPath',
-  'irohCall',
-  'managementState',
-  'updateKeys',
-  'revokeDevice',
-  'revokeDeviceAndRotate',
-  'recentAccountSecurityEvents',
-  'createMemberInvitation',
-  'revokeMemberInvitation',
-  'prepareMemberJoin',
-  'claimMemberJoin',
-  'pendingMemberJoin',
-  'cancelPendingMemberJoin',
-  'memberJoinRequests',
-  'approveMemberJoin',
-  'rejectMemberJoin',
-  'memberKeyDeliveries',
-  'retryMemberKeyDelivery',
-  'removeMember',
-  'setMemberRole',
-  'transferOwnership',
-  'recoveryReplacementPlan',
-  'recoveryPasskeyAvailable',
-  'recoveryPasskeyDefaultLabel',
-  'createRecoveryVault',
-  'saveRecoveryVaultFile',
-  'setRecoveryPassword',
-  'removeRecoveryPassword',
-  'setupWorkspaceRecovery',
-  'setupRecoveryForWorkspaces',
-  'listRecoveryPasskeys',
-  'addRecoveryPasskey',
-  'removeRecoveryPasskey',
-  'beginRecoveryReplacement',
-  'replaceRecoveryVault',
-  'continueRecoveryReplacement',
-  'abandonRecoveryReplacement',
-  'inspectRecoveryFile',
-  'restoreFromRecoveryFile',
-  'readMachineSharing',
-  'updateMachineSharing',
-  'beginRemoteMachinePairing',
-  'inspectRemoteMachinePairing',
-  'approveRemoteMachinePairing',
-  'cancelRemoteMachinePairing'
-])
-
-type E2eeActionRoute = readonly [
-  action: string,
-  payload: (args: readonly unknown[]) => Record<string, unknown>
-]
-
-/** Positional `e2ee.*` member and machine arguments become one `desktop_*` action payload. */
-const E2EE_ACTION_ROUTES: Readonly<Record<string, E2eeActionRoute>> = {
-  'e2ee.createMemberInvitation': [
-    'desktop_create_member_invitation',
-    ([input]) => {
-      const { mode, email } = (input ?? {}) as { mode?: unknown; email?: unknown }
-      return { mode, email }
-    }
-  ],
-  'e2ee.revokeMemberInvitation': ['desktop_revoke_member_invitation', ([, token]) => ({ token })],
-  'e2ee.prepareMemberJoin': [
-    'desktop_prepare_member_join',
-    ([offer, options]) => ({
-      offer,
-      linkSecret: (options as { linkSecret?: unknown } | undefined)?.linkSecret
-    })
-  ],
-  'e2ee.claimMemberJoin': [
-    'desktop_claim_member_join',
-    ([, requestId, recoveryAnchor]) => ({ requestId, recoveryAnchor })
-  ],
-  'e2ee.pendingMemberJoin': ['desktop_pending_member_join', () => ({})],
-  'e2ee.cancelPendingMemberJoin': [
-    'desktop_cancel_pending_member_join',
-    ([, expectedRequestId]) => ({ expectedRequestId })
-  ],
-  'e2ee.memberJoinRequests': ['desktop_member_join_requests', () => ({})],
-  'e2ee.approveMemberJoin': [
-    'desktop_approve_member_join',
-    ([, requestId, mode]) => ({ requestId, mode })
-  ],
-  'e2ee.rejectMemberJoin': ['desktop_reject_member_join', ([, requestId]) => ({ requestId })],
-  'e2ee.memberKeyDeliveries': ['desktop_member_key_deliveries', () => ({})],
-  'e2ee.retryMemberKeyDelivery': [
-    'desktop_retry_member_key_delivery',
-    ([, requestId]) => ({ requestId })
-  ],
-  'e2ee.removeMember': ['desktop_remove_member', ([, membershipId]) => ({ membershipId })],
-  'e2ee.setMemberRole': [
-    'desktop_set_member_role',
-    ([, membershipId, role]) => ({ membershipId, role })
-  ],
-  'e2ee.transferOwnership': [
-    'desktop_transfer_ownership',
-    ([, membershipId]) => ({ membershipId })
-  ],
-  'e2ee.readMachineSharing': ['desktop_read_machine_sharing', ([, machineId]) => ({ machineId })],
-  'e2ee.updateMachineSharing': [
-    'desktop_update_machine_sharing',
-    ([, machineId, generation, requestId, change]) => ({
-      machineId,
-      generation,
-      requestId,
-      change
-    })
-  ],
-  'e2ee.beginRemoteMachinePairing': [
-    'desktop_begin_remote_machine_pairing',
-    () => {
-      // The pairing command names the backend the remote machine talks to.
-      const endpoints = (
-        globalThis as { __LODY_CLOUD_ENDPOINTS__?: Readonly<Record<string, string>> }
-      ).__LODY_CLOUD_ENDPOINTS__
-      return {
-        deploymentUrl: endpoints?.VITE_CONVEX_DEPLOY_URL,
-        ingressUrl: endpoints?.VITE_SERVER_URL
-      }
-    }
-  ],
-  'e2ee.inspectRemoteMachinePairing': [
-    'desktop_inspect_remote_machine_pairing',
-    ([, pairingSessionId]) => ({ pairingSessionId })
-  ],
-  'e2ee.approveRemoteMachinePairing': [
-    'desktop_approve_remote_machine_pairing',
-    ([, pairingSessionId, summary]) => ({ pairingSessionId, summary })
-  ],
-  'e2ee.cancelRemoteMachinePairing': [
-    'desktop_cancel_remote_machine_pairing',
-    ([, pairingSessionId]) => ({ pairingSessionId })
-  ]
-}
-/** Member channels whose contract resolves to `void`. */
-const E2EE_VOID_MEMBER_CHANNELS = new Set([
-  'e2ee.removeMember',
-  'e2ee.setMemberRole',
-  'e2ee.transferOwnership'
-])
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = ''
-  const chunkSize = 0x8000
-  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
-    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength))
-    binary += String.fromCharCode(...slice)
-  }
-  return btoa(binary)
+function methodOptionsPayload(
+  startIndex: number
+): (args: readonly unknown[]) => Record<string, unknown> {
+  return (args) => methodOptions(args, startIndex)
 }
 
-function base64ToBytes(b64: string): Uint8Array {
-  const binary = atob(b64)
-  const out = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i += 1) {
-    out[i] = binary.charCodeAt(i)
+function normalizeAlreadyMember(error: unknown): never {
+  // The join page tells this apart from other failures by the bare code.
+  if (error instanceof Error && /\balready_member\b/.test(error.message)) {
+    throw new Error('already_member')
   }
-  return out
+  throw error
+}
+
+function extractWorkspaceIdArg(arg: unknown): string | undefined {
+  if (typeof arg === 'string') {
+    const trimmed = arg.trim()
+    return trimmed.length > 0 ? trimmed : undefined
+  }
+  if (isPlainObject(arg)) {
+    const raw = arg.workspaceId ?? arg.workspace_id
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim()
+      return trimmed.length > 0 ? trimmed : undefined
+    }
+  }
+  return undefined
+}
+
+function requireNonEmptyString(value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new Error('e2ee_invalid-input')
+  }
+  return value
 }
 
 const E2EE_ACCESS_LOST_CHANNEL = 'e2ee.accessLost'
@@ -289,6 +106,533 @@ const E2EE_SEALING_HELD_CHANNEL = 'e2ee.sealingHeld'
 const E2EE_RECOVERY_PROGRESS_CHANNEL = 'e2ee.recoveryProgress'
 const E2EE_ACCOUNT_WORKSPACE_SENTINEL = '__account__'
 const E2EE_RECOVERY_LONG_TIMEOUT_MS = 30 * 60 * 1000
+
+const DESKTOP_PLATFORM_OS_LABELS: Readonly<Record<string, string>> = {
+  darwin: 'macOS',
+  win32: 'Windows',
+  linux: 'Linux'
+}
+
+function defaultDesktopDeviceLabel(): string | undefined {
+  const platform =
+    typeof window !== 'undefined'
+      ? (
+          window as {
+            __LODY_PLATFORM__?: {
+              machineName?: string
+              os?: string
+              osVersion?: string
+            }
+          }
+        ).__LODY_PLATFORM__
+      : undefined
+  if (!platform) return undefined
+  return formatE2eeDeviceLabel({
+    name: platform.machineName,
+    os: platform.os ? (DESKTOP_PLATFORM_OS_LABELS[platform.os] ?? platform.os) : undefined,
+    osVersion: platform.osVersion
+  })
+}
+
+async function attachExpectedAccountId(
+  input: Record<string, unknown>,
+  fallbackIpc: RendererIpcFallback
+): Promise<Record<string, unknown>> {
+  const next = { ...input }
+  if (typeof next.expectedAccountId !== 'string' && typeof next.accountId !== 'string') {
+    const loginState = (await fallbackIpc.invoke('auth.getLoginState').catch(() => null)) as {
+      phase?: string
+      session?: { user?: { id?: string } } | null
+    } | null
+    const userId = loginState?.phase === 'authenticated' ? loginState.session?.user?.id : undefined
+    if (typeof userId === 'string' && userId.trim().length > 0) {
+      next.expectedAccountId = userId.trim()
+    }
+  }
+  return next
+}
+
+interface E2eeRouteContext {
+  readonly execute: <TResult = unknown>(
+    action: string,
+    workspaceId: string,
+    payload: unknown,
+    timeoutMs?: number
+  ) => Promise<TResult>
+  readonly fallbackIpc: RendererIpcFallback
+  readonly openedE2ee: Map<string, unknown>
+  readonly forgetWorkspace: (workspaceId: string) => void
+  readonly emitRecoveryProgress: (payload: unknown) => void
+}
+
+type E2eeMethodHandler = (
+  args: readonly unknown[],
+  ctx: E2eeRouteContext
+) => Promise<unknown> | unknown
+
+interface E2eeRouteOptions {
+  readonly timeoutMs?: number
+  readonly invalidError?: string
+  readonly void?: boolean
+  readonly map?: (result: unknown) => unknown
+  readonly mapError?: (error: unknown) => never
+}
+
+function runRoute(
+  action: string,
+  workspaceId: string,
+  payload: unknown,
+  ctx: E2eeRouteContext,
+  options?: E2eeRouteOptions
+): Promise<unknown> {
+  const pending = ctx.execute(action, workspaceId, payload, options?.timeoutMs)
+  const handled = options?.mapError ? pending.catch(options.mapError) : pending
+  if (options?.void) return handled.then(() => undefined)
+  if (options?.map) return handled.then(options.map)
+  return handled
+}
+
+function workspaceRoute(
+  action: string,
+  buildPayload: (args: readonly unknown[]) => unknown,
+  options?: E2eeRouteOptions
+): E2eeMethodHandler {
+  return (args, ctx) => {
+    const workspaceId = extractWorkspaceIdArg(args[0])
+    if (!workspaceId) throw new Error(options?.invalidError ?? 'e2ee_invalid-input')
+    return runRoute(action, workspaceId, buildPayload(args), ctx, options)
+  }
+}
+
+function accountRoute(
+  action: string,
+  buildPayload: (args: readonly unknown[]) => unknown,
+  options?: E2eeRouteOptions
+): E2eeMethodHandler {
+  return (args, ctx) =>
+    runRoute(action, E2EE_ACCOUNT_WORKSPACE_SENTINEL, buildPayload(args), ctx, options)
+}
+
+function memberRoute(
+  action: string,
+  buildPayload: (args: readonly unknown[]) => Record<string, unknown>,
+  options?: { readonly void?: boolean }
+): E2eeMethodHandler {
+  return workspaceRoute(action, buildPayload, {
+    void: options?.void,
+    mapError: normalizeAlreadyMember
+  })
+}
+
+function recoveryAccountRoute(
+  action: string,
+  buildPayload: (args: readonly unknown[]) => unknown
+): E2eeMethodHandler {
+  return accountRoute(action, buildPayload, { timeoutMs: E2EE_RECOVERY_LONG_TIMEOUT_MS })
+}
+
+const E2EE_METHOD_ROUTES: Readonly<Record<string, E2eeMethodHandler>> = {
+  // Lifecycle & ledger
+  prepareCreation: accountRoute('desktop_prepare_creation', ([input]) => asRecord(input)),
+  recordCreated: workspaceRoute('desktop_record_created', ([input]) => asRecord(input), {
+    void: true
+  }),
+  open: async (args, ctx) => {
+    const workspaceId = extractWorkspaceIdArg(args[0])
+    if (!workspaceId) throw new Error('e2ee_invalid-input')
+    const input = {
+      ...(args[1] !== undefined ? { observed: args[1] } : {}),
+      ...(typeof args[2] === 'string' ? { expectedAccountId: args[2] } : {}),
+      ...(typeof args[3] === 'string' ? { readerOwner: args[3] } : {})
+    }
+    const opened = await ctx.execute('desktop_open', workspaceId, input)
+    ctx.openedE2ee.set(workspaceId, input)
+    return opened
+  },
+  close: async (args, ctx) => {
+    const workspaceId = extractWorkspaceIdArg(args[0])
+    if (!workspaceId) throw new Error('e2ee_invalid-input')
+    ctx.openedE2ee.delete(workspaceId)
+    ctx.forgetWorkspace(workspaceId)
+    await ctx.execute('desktop_close', workspaceId, {
+      ...(typeof args[1] === 'string' ? { expectedAccountId: args[1] } : {}),
+      ...(typeof args[2] === 'string' ? { readerOwner: args[2] } : {})
+    })
+    return undefined
+  },
+  status: workspaceRoute('desktop_status', emptyPayload),
+  refresh: workspaceRoute('desktop_refresh', ([, opts]) => (isPlainObject(opts) ? opts : {})),
+  readIdentity: workspaceRoute('desktop_read_identity', ([input]) => asRecord(input)),
+  upgradeHalt: workspaceRoute('desktop_upgrade_halt', emptyPayload, {
+    map: (res) => {
+      const value = (res as { upgradeRequiredAt?: number | null } | undefined)?.upgradeRequiredAt
+      return typeof value === 'number' ? value : null
+    }
+  }),
+  ingestLedgerRecords: workspaceRoute('desktop_ingest_ledger_records', ([, page]) => ({ page })),
+  ledgerView: workspaceRoute('desktop_ledger_view', emptyPayload),
+  resetIdentity: async (args, ctx) => {
+    const raw = asRecord(args[0])
+    const workspaceId = extractWorkspaceIdArg(raw) ?? E2EE_ACCOUNT_WORKSPACE_SENTINEL
+    const input = await attachExpectedAccountId(raw, ctx.fallbackIpc)
+    return await ctx.execute('desktop_reset_identity', workspaceId, input)
+  },
+
+  // Content streams & payload crypto
+  contentStreamsToken: workspaceRoute(
+    'desktop_content_streams_token',
+    ([, rejectedToken, rpcOnly]) => ({
+      ...(typeof rejectedToken === 'string' && rejectedToken.length > 0 ? { rejectedToken } : {}),
+      ...(rpcOnly === true ? { rpcOnly: true } : {})
+    })
+  ),
+  privateSession: workspaceRoute('desktop_private', ([, input]) => input),
+  seal: async (args, ctx) => {
+    const workspaceId = extractWorkspaceIdArg(args[0])
+    const input = asRecord(args[1]) as {
+      epoch?: number
+      room?: unknown
+      context?: unknown
+      plaintext?: ArrayBufferView
+      additionalData?: ArrayBufferView
+    }
+    if (!workspaceId || !input.plaintext || !input.additionalData) {
+      throw new Error('e2ee_invalid-input')
+    }
+    const res = await ctx.execute<{ headerB64: string; sealedB64: string }>(
+      'desktop_seal',
+      workspaceId,
+      {
+        epoch: input.epoch,
+        room: input.room,
+        context: input.context,
+        plaintextB64: bytesToBase64(toUint8ArrayView(input.plaintext)),
+        additionalDataB64: bytesToBase64(toUint8ArrayView(input.additionalData))
+      }
+    )
+    return {
+      header: base64ToBytes(res.headerB64),
+      sealed: base64ToBytes(res.sealedB64)
+    }
+  },
+  openContent: async (args, ctx) => {
+    const workspaceId = extractWorkspaceIdArg(args[0])
+    const input = asRecord(args[1]) as {
+      room?: unknown
+      context?: unknown
+      sealed?: ArrayBufferView
+      header?: ArrayBufferView
+      additionalData?: ArrayBufferView
+    }
+    if (!workspaceId || !input.sealed || !input.header || !input.additionalData) {
+      throw new Error('e2ee_invalid-input')
+    }
+    const res = await ctx.execute<{ plaintextB64: string }>('desktop_open_content', workspaceId, {
+      room: input.room,
+      context: input.context,
+      sealedB64: bytesToBase64(toUint8ArrayView(input.sealed)),
+      headerB64: bytesToBase64(toUint8ArrayView(input.header)),
+      additionalDataB64: bytesToBase64(toUint8ArrayView(input.additionalData))
+    })
+    return base64ToBytes(res.plaintextB64)
+  },
+
+  // Signed RPC & dispatch
+  prepareDispatch: workspaceRoute('desktop_prepare_dispatch', ([, targetMachineId, input]) => ({
+    targetMachineId: requireNonEmptyString(targetMachineId),
+    input
+  })),
+  acceptDispatchResponse: workspaceRoute(
+    'desktop_accept_dispatch_response',
+    ([, targetMachineId, input, frameHex]) => ({
+      targetMachineId: requireNonEmptyString(targetMachineId),
+      input,
+      frameHex: requireNonEmptyString(frameHex)
+    })
+  ),
+  prepareFeatureRpc: workspaceRoute('desktop_prepare_feature_rpc', ([, input]) => ({ input })),
+  acceptFeatureRpcResponse: workspaceRoute(
+    'desktop_accept_feature_rpc_response',
+    ([, input, frameHex]) => ({ input, frameHex: requireNonEmptyString(frameHex) }),
+    { map: (res) => (res as { response: unknown } | undefined)?.response }
+  ),
+  signPermissionResponse: workspaceRoute(
+    'desktop_sign_permission_response',
+    ([, input]) => ({ input }),
+    { map: (res) => (res as { e2eeIntent: string }).e2eeIntent }
+  ),
+  signScheduleDeclaration: workspaceRoute(
+    'desktop_sign_schedule_declaration',
+    ([, doc, manualRunKey]) => ({
+      document: doc,
+      ...(typeof manualRunKey === 'string' ? { manualRunKey } : {})
+    }),
+    { map: (res) => (res as { e2eeIntent: string }).e2eeIntent }
+  ),
+  signForkClaimResolution: workspaceRoute('desktop_sign_fork_claim_resolution', ([, input]) => ({
+    input
+  })),
+
+  // Local agent pairing
+  prepareLocalAgent: workspaceRoute('desktop_prepare_local_agent', emptyPayload),
+  admitLocalAgent: async (args, ctx) => {
+    const workspaceId = extractWorkspaceIdArg(args[0])
+    if (!workspaceId) throw new Error('e2ee_invalid-input')
+    const pairingSessionId = requireNonEmptyString(args[1])
+    const res = await ctx.execute('desktop_admit_local_agent', workspaceId, { pairingSessionId })
+    void ctx.fallbackIpc.invoke('cli.getState').catch(() => {})
+    return res
+  },
+  resetLocalAgent: async (args, ctx) => {
+    const raw = asRecord(args[0])
+    const workspaceId = extractWorkspaceIdArg(raw)
+    if (!workspaceId) throw new Error('e2ee_invalid-input')
+    const input = await attachExpectedAccountId(raw, ctx.fallbackIpc)
+    await ctx.execute('desktop_reset_local_agent', workspaceId, input)
+    void ctx.fallbackIpc.invoke('cli.getState').catch(() => {})
+    return undefined
+  },
+
+  // Account pairing
+  requestAccountPairing: accountRoute('desktop_request_account_pairing', ([raw, hints]) => {
+    const input = asRecord(raw)
+    const explicitName =
+      typeof input.deviceName === 'string' && input.deviceName.trim().length > 0
+        ? input.deviceName
+        : undefined
+    const deviceName = explicitName ?? defaultDesktopDeviceLabel()
+    return {
+      ...input,
+      ...(deviceName ? { deviceName } : {}),
+      ...hintsPayload(hints)
+    }
+  }),
+  accountPairingRequest: accountRoute('desktop_account_pairing_request', ([hints]) =>
+    hintsPayload(hints)
+  ),
+  cancelAccountPairing: accountRoute('desktop_cancel_account_pairing', plainObjectArg, {
+    void: true
+  }),
+  accountPairingCode: accountRoute('desktop_account_pairing_code', emptyPayload),
+  inspectAccountPairing: accountRoute(
+    'desktop_inspect_account_pairing',
+    ([pairingString, hints]) => ({
+      pairingString: requireNonEmptyString(pairingString),
+      ...hintsPayload(hints)
+    })
+  ),
+  approveAccountPairing: accountRoute('desktop_approve_account_pairing', ([input, hints]) => ({
+    ...asRecord(input),
+    ...hintsPayload(hints)
+  })),
+  declineAccountPairing: accountRoute(
+    'desktop_decline_account_pairing',
+    ([input, hints]) => ({ ...asRecord(input), ...hintsPayload(hints) }),
+    { void: true }
+  ),
+
+  // iroh is unavailable in Rust mode without falling back to Electron Main.
+  irohReady: () => false,
+  irohPath: () => 'none',
+  irohCall: () => {
+    throw new Error('e2ee_iroh_unavailable')
+  },
+
+  // Device management
+  managementState: workspaceRoute('desktop_management_state', emptyPayload),
+  updateKeys: workspaceRoute('desktop_update_keys', emptyPayload, { void: true }),
+  revokeDevice: workspaceRoute(
+    'desktop_revoke_device',
+    ([, signingPublicKey, conf]) => ({
+      signingPublicKey: requireNonEmptyString(signingPublicKey),
+      confirmedRecoveryOnly:
+        (conf as { confirmedRecoveryOnly?: unknown } | null | undefined)?.confirmedRecoveryOnly ===
+        true
+    }),
+    { void: true }
+  ),
+  revokeDeviceAndRotate: workspaceRoute(
+    'desktop_revoke_device_and_rotate',
+    ([, signingPublicKey]) => ({
+      signingPublicKey: requireNonEmptyString(signingPublicKey)
+    }),
+    { void: true }
+  ),
+
+  // Account security & member management
+  recentAccountSecurityEvents: accountRoute('desktop_recent_account_security_events', emptyPayload),
+  createMemberInvitation: memberRoute('desktop_create_member_invitation', ([input]) => {
+    const { mode, email } = asRecord(input)
+    return { mode, email }
+  }),
+  revokeMemberInvitation: memberRoute('desktop_revoke_member_invitation', ([, token]) => ({
+    token
+  })),
+  prepareMemberJoin: memberRoute('desktop_prepare_member_join', ([offer, options]) => ({
+    offer,
+    linkSecret: (options as { linkSecret?: unknown } | undefined)?.linkSecret
+  })),
+  claimMemberJoin: memberRoute('desktop_claim_member_join', ([, requestId, recoveryAnchor]) => ({
+    requestId,
+    recoveryAnchor
+  })),
+  pendingMemberJoin: memberRoute('desktop_pending_member_join', emptyPayload),
+  cancelPendingMemberJoin: memberRoute(
+    'desktop_cancel_pending_member_join',
+    ([, expectedRequestId]) => ({ expectedRequestId })
+  ),
+  memberJoinRequests: memberRoute('desktop_member_join_requests', emptyPayload),
+  approveMemberJoin: memberRoute('desktop_approve_member_join', ([, requestId, mode]) => ({
+    requestId,
+    mode
+  })),
+  rejectMemberJoin: memberRoute('desktop_reject_member_join', ([, requestId]) => ({ requestId })),
+  memberKeyDeliveries: memberRoute('desktop_member_key_deliveries', emptyPayload),
+  retryMemberKeyDelivery: memberRoute('desktop_retry_member_key_delivery', ([, requestId]) => ({
+    requestId
+  })),
+  removeMember: memberRoute('desktop_remove_member', ([, membershipId]) => ({ membershipId }), {
+    void: true
+  }),
+  setMemberRole: memberRoute(
+    'desktop_set_member_role',
+    ([, membershipId, role]) => ({ membershipId, role }),
+    { void: true }
+  ),
+  transferOwnership: memberRoute(
+    'desktop_transfer_ownership',
+    ([, membershipId]) => ({ membershipId }),
+    { void: true }
+  ),
+
+  // Recovery vault & passkeys
+  recoveryReplacementPlan: accountRoute('desktop_recovery_replacement_plan', emptyPayload),
+  recoveryPasskeyAvailable: accountRoute('desktop_recovery_passkey_available', emptyPayload, {
+    map: (res) => Boolean((res as { available?: boolean } | undefined)?.available)
+  }),
+  recoveryPasskeyDefaultLabel: accountRoute(
+    'desktop_recovery_passkey_default_label',
+    emptyPayload,
+    {
+      map: (res) => {
+        const label = (res as { label?: string } | undefined)?.label
+        return typeof label === 'string' && label.length > 0 ? label : 'This device'
+      }
+    }
+  ),
+  createRecoveryVault: recoveryAccountRoute('desktop_create_recovery_vault', plainObjectArg),
+  saveRecoveryVaultFile: recoveryAccountRoute(
+    'desktop_save_recovery_vault_file',
+    methodOptionsPayload(0)
+  ),
+  setRecoveryPassword: recoveryAccountRoute('desktop_set_recovery_password', plainObjectArg),
+  removeRecoveryPassword: recoveryAccountRoute(
+    'desktop_remove_recovery_password',
+    methodOptionsPayload(0)
+  ),
+  setupWorkspaceRecovery: workspaceRoute(
+    'desktop_setup_workspace_recovery',
+    methodOptionsPayload(1),
+    {
+      timeoutMs: E2EE_RECOVERY_LONG_TIMEOUT_MS,
+      invalidError: 'e2ee_recovery_invalid-input'
+    }
+  ),
+  setupRecoveryForWorkspaces: recoveryAccountRoute(
+    'desktop_setup_recovery_for_workspaces',
+    (args) => ({
+      workspaceIds: args[0],
+      ...methodOptions(args, 1)
+    })
+  ),
+  listRecoveryPasskeys: recoveryAccountRoute(
+    'desktop_list_recovery_passkeys',
+    methodOptionsPayload(0)
+  ),
+  addRecoveryPasskey: recoveryAccountRoute('desktop_add_recovery_passkey', (args) => ({
+    label: args[0],
+    ...methodOptions(args, 1)
+  })),
+  removeRecoveryPasskey: recoveryAccountRoute('desktop_remove_recovery_passkey', (args) => ({
+    entryId: args[0],
+    ...methodOptions(args, 1)
+  })),
+  beginRecoveryReplacement: recoveryAccountRoute(
+    'desktop_begin_recovery_replacement',
+    emptyPayload
+  ),
+  replaceRecoveryVault: recoveryAccountRoute('desktop_replace_recovery_vault', plainObjectArg),
+  continueRecoveryReplacement: recoveryAccountRoute(
+    'desktop_continue_recovery_replacement',
+    plainObjectArg
+  ),
+  abandonRecoveryReplacement: recoveryAccountRoute(
+    'desktop_abandon_recovery_replacement',
+    emptyPayload
+  ),
+  inspectRecoveryFile: recoveryAccountRoute('desktop_inspect_recovery_file', emptyPayload),
+  restoreFromRecoveryFile: async (args, ctx) => {
+    const operationId = typeof args[2] === 'string' ? args[2] : undefined
+    const restored = await ctx.execute<{
+      outcome?: string
+      results?: readonly unknown[]
+    }>(
+      'desktop_restore_from_recovery_file',
+      E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+      {
+        ...methodOptions(args, 0),
+        ...(operationId ? { operationId } : {})
+      },
+      E2EE_RECOVERY_LONG_TIMEOUT_MS
+    )
+    if (operationId && restored?.outcome === 'restored' && Array.isArray(restored.results)) {
+      for (const result of restored.results) {
+        ctx.emitRecoveryProgress({ operationId, result })
+      }
+    }
+    return restored
+  },
+
+  // Machine sharing & remote machine pairing
+  readMachineSharing: memberRoute('desktop_read_machine_sharing', ([, machineId]) => ({
+    machineId
+  })),
+  updateMachineSharing: memberRoute(
+    'desktop_update_machine_sharing',
+    ([, machineId, generation, requestId, change]) => ({
+      machineId,
+      generation,
+      requestId,
+      change
+    })
+  ),
+  beginRemoteMachinePairing: memberRoute('desktop_begin_remote_machine_pairing', () => {
+    // The pairing command names the backend the remote machine talks to.
+    const endpoints = (
+      globalThis as { __LODY_CLOUD_ENDPOINTS__?: Readonly<Record<string, string>> }
+    ).__LODY_CLOUD_ENDPOINTS__
+    return {
+      deploymentUrl: endpoints?.VITE_CONVEX_DEPLOY_URL,
+      ingressUrl: endpoints?.VITE_SERVER_URL
+    }
+  }),
+  inspectRemoteMachinePairing: memberRoute(
+    'desktop_inspect_remote_machine_pairing',
+    ([, pairingSessionId]) => ({ pairingSessionId })
+  ),
+  approveRemoteMachinePairing: memberRoute(
+    'desktop_approve_remote_machine_pairing',
+    ([, pairingSessionId, summary]) => ({ pairingSessionId, summary })
+  ),
+  cancelRemoteMachinePairing: memberRoute(
+    'desktop_cancel_remote_machine_pairing',
+    ([, pairingSessionId]) => ({ pairingSessionId })
+  )
+}
+
+export const E2EE_BRIDGE_ALLOWED_METHODS: ReadonlySet<string> = new Set(
+  Object.keys(E2EE_METHOD_ROUTES)
+)
 
 function normalizeAppServerE2eeError(error: unknown): Error {
   const message = error instanceof Error ? error.message : String(error ?? '')
@@ -323,59 +667,12 @@ function translateE2eePushNotification(event: BridgeNotificationEvent): {
   return null
 }
 
-const isBridgedE2eeChannel = (channel: string): boolean =>
-  channel.startsWith('e2ee.') && E2EE_BRIDGE_ALLOWED_METHODS.has(channel.slice('e2ee.'.length))
-
-function extractWorkspaceIdArg(arg: unknown): string | undefined {
-  if (typeof arg === 'string') {
-    const trimmed = arg.trim()
-    return trimmed.length > 0 ? trimmed : undefined
-  }
-  if (arg && typeof arg === 'object' && !Array.isArray(arg)) {
-    const record = arg as Record<string, unknown>
-    const raw = record.workspaceId ?? record.workspace_id
-    if (typeof raw === 'string') {
-      const trimmed = raw.trim()
-      return trimmed.length > 0 ? trimmed : undefined
-    }
-  }
-  return undefined
-}
-
-const DESKTOP_PLATFORM_OS_LABELS: Readonly<Record<string, string>> = {
-  darwin: 'macOS',
-  win32: 'Windows',
-  linux: 'Linux'
-}
-
-function defaultDesktopDeviceLabel(): string | undefined {
-  const platform =
-    typeof window !== 'undefined'
-      ? (
-          window as {
-            __LODY_PLATFORM__?: {
-              machineName?: string
-              os?: string
-              osVersion?: string
-            }
-          }
-        ).__LODY_PLATFORM__
-      : undefined
-  if (!platform) return undefined
-  return formatE2eeDeviceLabel({
-    name: platform.machineName,
-    os: platform.os ? (DESKTOP_PLATFORM_OS_LABELS[platform.os] ?? platform.os) : undefined,
-    osVersion: platform.osVersion
-  })
-}
-
 /**
  * What the page reaches through `window.ipc` in Rust mode: workspace data and encryption go
  * straight to `lody-app-server`; what only the desktop shell can do stays on Electron Main.
  */
 export function createAppServerIpcRouter(options: {
   readonly client: AppServerBridgeClient
-  readonly docBridge: AppServerDocBridgeAdapter
   readonly fallbackIpc: RendererIpcFallback
 }): RendererIpcFallback {
   /** How each encrypted workspace was last opened, to open it again on a new connection. */
@@ -384,9 +681,10 @@ export function createAppServerIpcRouter(options: {
   const e2eeSealingHeldListeners = new Set<(payload: unknown) => void>()
   const e2eeRecoveryProgressListeners = new Set<(payload: unknown) => void>()
   let stopE2eeEventSubscription: (() => void) | null = null
+
   const ensureE2eeEventBridge = (): void => {
     if (stopE2eeEventSubscription) return
-    stopE2eeEventSubscription = options.docBridge.subscribeEvents((event) => {
+    stopE2eeEventSubscription = options.client.onNotification((event) => {
       const translated = translateE2eePushNotification(event)
       if (!translated) return
       const listeners =
@@ -406,6 +704,16 @@ export function createAppServerIpcRouter(options: {
     }
   }
 
+  const executeCommand = async <TResult = unknown>(
+    command: AppServerClientCommand,
+    timeoutMs?: number
+  ): Promise<TResult> => {
+    if (!options.client.isConnected) {
+      throw new Error('app_server_doc_bridge_inactive')
+    }
+    return await options.client.request<TResult>(METHOD_CLIENT_EXECUTE, { command }, timeoutMs)
+  }
+
   const executeE2ee = async <TResult = unknown>(
     action: string,
     workspaceId: string,
@@ -413,14 +721,14 @@ export function createAppServerIpcRouter(options: {
     timeoutMs?: number
   ): Promise<TResult> => {
     try {
-      const res = await options.docBridge.executeCommand<{ reply?: { data?: TResult } }>(
+      const res = await executeCommand<{ reply?: { data?: TResult } }>(
         {
           domain: 'e2ee',
           action,
           workspace_id: workspaceId,
           payload
         },
-        timeoutMs !== undefined ? { timeoutMs } : undefined
+        timeoutMs
       )
       return res?.reply?.data as TResult
     } catch (error) {
@@ -441,6 +749,18 @@ export function createAppServerIpcRouter(options: {
     whenConnected: workspace.whenConnected
   })
 
+  const routeContext: E2eeRouteContext = {
+    execute: executeE2ee,
+    fallbackIpc: options.fallbackIpc,
+    openedE2ee,
+    forgetWorkspace: (workspaceId) => workspace.forgetWorkspace(workspaceId),
+    emitRecoveryProgress: (payload) => {
+      for (const listener of [...e2eeRecoveryProgressListeners]) {
+        listener(payload)
+      }
+    }
+  }
+
   return {
     // Private chats need the Rust host, which this router always talks to.
     privateSessions: true,
@@ -455,634 +775,15 @@ export function createAppServerIpcRouter(options: {
       const terminalOrFiles = terminalAndFiles.handleInvoke(channel, args)
       if (terminalOrFiles) return await terminalOrFiles
 
-      if (!isBridgedE2eeChannel(channel)) {
+      const route = channel.startsWith('e2ee.')
+        ? E2EE_METHOD_ROUTES[channel.slice('e2ee.'.length)]
+        : undefined
+      if (!route) {
+        // `e2ee.account` and everything only the desktop shell can do.
         return await options.fallbackIpc.invoke(channel, ...args)
       }
       await workspace.whenConnected()
-
-      if (channel === 'e2ee.prepareCreation') {
-        const input = (args[0] ?? {}) as Record<string, unknown>
-        return await executeE2ee('desktop_prepare_creation', E2EE_ACCOUNT_WORKSPACE_SENTINEL, input)
-      }
-
-      if (channel === 'e2ee.recordCreated') {
-        const input = (args[0] ?? {}) as Record<string, unknown>
-        const workspaceId = extractWorkspaceIdArg(input)
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        await executeE2ee('desktop_record_created', workspaceId, input)
-        return undefined
-      }
-
-      if (channel === 'e2ee.open') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        const input = {
-          ...(args[1] !== undefined ? { observed: args[1] } : {}),
-          ...(typeof args[2] === 'string' ? { expectedAccountId: args[2] } : {}),
-          ...(typeof args[3] === 'string' ? { readerOwner: args[3] } : {})
-        }
-        const opened = await executeE2ee('desktop_open', workspaceId, input)
-        openedE2ee.set(workspaceId, input)
-        return opened
-      }
-
-      if (channel === 'e2ee.close') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        openedE2ee.delete(workspaceId)
-        workspace.forgetWorkspace(workspaceId)
-        await executeE2ee('desktop_close', workspaceId, {
-          ...(typeof args[1] === 'string' ? { expectedAccountId: args[1] } : {}),
-          ...(typeof args[2] === 'string' ? { readerOwner: args[2] } : {})
-        })
-        return undefined
-      }
-
-      if (channel === 'e2ee.status') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        return await executeE2ee('desktop_status', workspaceId, {})
-      }
-
-      if (channel === 'e2ee.refresh') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        const refreshOptions =
-          args[1] && typeof args[1] === 'object' && !Array.isArray(args[1]) ? args[1] : {}
-        return await executeE2ee('desktop_refresh', workspaceId, refreshOptions)
-      }
-
-      if (channel === 'e2ee.readIdentity') {
-        const input = (args[0] ?? {}) as Record<string, unknown>
-        const workspaceId = extractWorkspaceIdArg(input)
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        return await executeE2ee('desktop_read_identity', workspaceId, input)
-      }
-
-      if (channel === 'e2ee.upgradeHalt') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        const res = await executeE2ee<{ upgradeRequiredAt?: number | null }>(
-          'desktop_upgrade_halt',
-          workspaceId,
-          {}
-        )
-        return typeof res?.upgradeRequiredAt === 'number' ? res.upgradeRequiredAt : null
-      }
-
-      if (channel === 'e2ee.ingestLedgerRecords') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        return await executeE2ee('desktop_ingest_ledger_records', workspaceId, { page: args[1] })
-      }
-
-      if (channel === 'e2ee.ledgerView') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        return await executeE2ee('desktop_ledger_view', workspaceId, {})
-      }
-
-      if (channel === 'e2ee.resetIdentity') {
-        const input = { ...((args[0] ?? {}) as Record<string, unknown>) }
-        const workspaceId = extractWorkspaceIdArg(input) ?? E2EE_ACCOUNT_WORKSPACE_SENTINEL
-        if (typeof input.expectedAccountId !== 'string' && typeof input.accountId !== 'string') {
-          const loginState = (await options.fallbackIpc
-            .invoke('auth.getLoginState')
-            .catch(() => null)) as {
-            phase?: string
-            session?: { user?: { id?: string } } | null
-          } | null
-          const userId =
-            loginState?.phase === 'authenticated' ? loginState.session?.user?.id : undefined
-          if (typeof userId === 'string' && userId.trim().length > 0) {
-            input.expectedAccountId = userId.trim()
-          }
-        }
-        return await executeE2ee('desktop_reset_identity', workspaceId, input)
-      }
-
-      if (channel === 'e2ee.contentStreamsToken') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        return await executeE2ee('desktop_content_streams_token', workspaceId, {
-          ...(typeof args[1] === 'string' && args[1].length > 0 ? { rejectedToken: args[1] } : {}),
-          ...(args[2] === true ? { rpcOnly: true } : {})
-        })
-      }
-
-      if (channel === 'e2ee.privateSession') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        return executeE2ee('desktop_private', workspaceId, args[1])
-      }
-
-      if (channel === 'e2ee.seal') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        const input = (args[1] ?? {}) as {
-          epoch?: number
-          room?: unknown
-          context?: unknown
-          plaintext?: Uint8Array | ArrayBufferView
-          additionalData?: Uint8Array | ArrayBufferView
-        }
-        if (!workspaceId || !input.plaintext || !input.additionalData) {
-          throw new Error('e2ee_invalid-input')
-        }
-        const res = await executeE2ee<{ headerB64: string; sealedB64: string }>(
-          'desktop_seal',
-          workspaceId,
-          {
-            epoch: input.epoch,
-            room: input.room,
-            context: input.context,
-            plaintextB64: bytesToBase64(toUint8ArrayView(input.plaintext)),
-            additionalDataB64: bytesToBase64(toUint8ArrayView(input.additionalData))
-          }
-        )
-        return {
-          header: base64ToBytes(res.headerB64),
-          sealed: base64ToBytes(res.sealedB64)
-        }
-      }
-
-      if (channel === 'e2ee.openContent') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        const input = (args[1] ?? {}) as {
-          room?: unknown
-          context?: unknown
-          sealed?: Uint8Array | ArrayBufferView
-          header?: Uint8Array | ArrayBufferView
-          additionalData?: Uint8Array | ArrayBufferView
-        }
-        if (!workspaceId || !input.sealed || !input.header || !input.additionalData) {
-          throw new Error('e2ee_invalid-input')
-        }
-        const res = await executeE2ee<{ plaintextB64: string }>(
-          'desktop_open_content',
-          workspaceId,
-          {
-            room: input.room,
-            context: input.context,
-            sealedB64: bytesToBase64(toUint8ArrayView(input.sealed)),
-            headerB64: bytesToBase64(toUint8ArrayView(input.header)),
-            additionalDataB64: bytesToBase64(toUint8ArrayView(input.additionalData))
-          }
-        )
-        return base64ToBytes(res.plaintextB64)
-      }
-
-      if (channel === 'e2ee.prepareDispatch') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        const targetMachineId = typeof args[1] === 'string' ? args[1] : ''
-        if (!workspaceId || !targetMachineId) throw new Error('e2ee_invalid-input')
-        return await executeE2ee('desktop_prepare_dispatch', workspaceId, {
-          targetMachineId,
-          input: args[2]
-        })
-      }
-
-      if (channel === 'e2ee.acceptDispatchResponse') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        const targetMachineId = typeof args[1] === 'string' ? args[1] : ''
-        const frameHex = typeof args[3] === 'string' ? args[3] : ''
-        if (!workspaceId || !targetMachineId || !frameHex) throw new Error('e2ee_invalid-input')
-        return await executeE2ee('desktop_accept_dispatch_response', workspaceId, {
-          targetMachineId,
-          input: args[2],
-          frameHex
-        })
-      }
-
-      if (channel === 'e2ee.prepareFeatureRpc') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        return await executeE2ee('desktop_prepare_feature_rpc', workspaceId, {
-          input: args[1]
-        })
-      }
-
-      if (channel === 'e2ee.acceptFeatureRpcResponse') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        const frameHex = typeof args[2] === 'string' ? args[2] : ''
-        if (!workspaceId || !frameHex) throw new Error('e2ee_invalid-input')
-        const res = await executeE2ee<{ response: unknown }>(
-          'desktop_accept_feature_rpc_response',
-          workspaceId,
-          { input: args[1], frameHex }
-        )
-        return res?.response
-      }
-
-      if (channel === 'e2ee.signPermissionResponse') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        const res = await executeE2ee<{ e2eeIntent: string }>(
-          'desktop_sign_permission_response',
-          workspaceId,
-          { input: args[1] }
-        )
-        return res.e2eeIntent
-      }
-
-      if (channel === 'e2ee.signScheduleDeclaration') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        const res = await executeE2ee<{ e2eeIntent: string }>(
-          'desktop_sign_schedule_declaration',
-          workspaceId,
-          {
-            document: args[1],
-            ...(typeof args[2] === 'string' ? { manualRunKey: args[2] } : {})
-          }
-        )
-        return res.e2eeIntent
-      }
-
-      if (channel === 'e2ee.signForkClaimResolution') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        return await executeE2ee('desktop_sign_fork_claim_resolution', workspaceId, {
-          input: args[1]
-        })
-      }
-
-      if (channel === 'e2ee.prepareLocalAgent') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        return await executeE2ee('desktop_prepare_local_agent', workspaceId, {})
-      }
-
-      if (channel === 'e2ee.admitLocalAgent') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        const pairingSessionId = typeof args[1] === 'string' ? args[1] : ''
-        if (!workspaceId || !pairingSessionId) throw new Error('e2ee_invalid-input')
-        const res = await executeE2ee('desktop_admit_local_agent', workspaceId, {
-          pairingSessionId
-        })
-        void options.fallbackIpc.invoke('cli.getState').catch(() => {})
-        return res
-      }
-
-      if (channel === 'e2ee.resetLocalAgent') {
-        const input = { ...((args[0] ?? {}) as Record<string, unknown>) }
-        const workspaceId = extractWorkspaceIdArg(input)
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        if (typeof input.expectedAccountId !== 'string' && typeof input.accountId !== 'string') {
-          const loginState = (await options.fallbackIpc
-            .invoke('auth.getLoginState')
-            .catch(() => null)) as {
-            phase?: string
-            session?: { user?: { id?: string } } | null
-          } | null
-          const userId =
-            loginState?.phase === 'authenticated' ? loginState.session?.user?.id : undefined
-          if (typeof userId === 'string' && userId.trim().length > 0) {
-            input.expectedAccountId = userId.trim()
-          }
-        }
-        await executeE2ee('desktop_reset_local_agent', workspaceId, input)
-        void options.fallbackIpc.invoke('cli.getState').catch(() => {})
-        return undefined
-      }
-
-      if (channel === 'e2ee.requestAccountPairing') {
-        const input = (args[0] ?? {}) as Record<string, unknown>
-        const hints = Array.isArray(args[1]) ? { hints: args[1] } : {}
-        const explicitName =
-          typeof input.deviceName === 'string' && input.deviceName.trim().length > 0
-            ? input.deviceName
-            : undefined
-        const deviceName = explicitName ?? defaultDesktopDeviceLabel()
-        return await executeE2ee(
-          'desktop_request_account_pairing',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {
-            ...input,
-            ...(deviceName ? { deviceName } : {}),
-            ...hints
-          }
-        )
-      }
-      if (channel === 'e2ee.accountPairingRequest') {
-        const hints = Array.isArray(args[0]) ? { hints: args[0] } : {}
-        return await executeE2ee(
-          'desktop_account_pairing_request',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          hints
-        )
-      }
-      if (channel === 'e2ee.cancelAccountPairing') {
-        const input =
-          args[0] && typeof args[0] === 'object' && !Array.isArray(args[0]) ? args[0] : {}
-        await executeE2ee('desktop_cancel_account_pairing', E2EE_ACCOUNT_WORKSPACE_SENTINEL, input)
-        return undefined
-      }
-      if (channel === 'e2ee.accountPairingCode') {
-        return await executeE2ee(
-          'desktop_account_pairing_code',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {}
-        )
-      }
-      if (channel === 'e2ee.inspectAccountPairing') {
-        const pairingString = typeof args[0] === 'string' ? args[0] : ''
-        if (!pairingString) throw new Error('e2ee_invalid-input')
-        const hints = Array.isArray(args[1]) ? { hints: args[1] } : {}
-        return await executeE2ee(
-          'desktop_inspect_account_pairing',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {
-            pairingString,
-            ...hints
-          }
-        )
-      }
-      if (channel === 'e2ee.approveAccountPairing') {
-        const input = (args[0] ?? {}) as Record<string, unknown>
-        const hints = Array.isArray(args[1]) ? { hints: args[1] } : {}
-        return await executeE2ee(
-          'desktop_approve_account_pairing',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {
-            ...input,
-            ...hints
-          }
-        )
-      }
-      if (channel === 'e2ee.declineAccountPairing') {
-        const input = (args[0] ?? {}) as Record<string, unknown>
-        const hints = Array.isArray(args[1]) ? { hints: args[1] } : {}
-        await executeE2ee('desktop_decline_account_pairing', E2EE_ACCOUNT_WORKSPACE_SENTINEL, {
-          ...input,
-          ...hints
-        })
-        return undefined
-      }
-      if (channel === 'e2ee.managementState') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        return await executeE2ee('desktop_management_state', workspaceId, {})
-      }
-      if (channel === 'e2ee.updateKeys') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        await executeE2ee('desktop_update_keys', workspaceId, {})
-        return undefined
-      }
-      if (channel === 'e2ee.revokeDevice') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        const signingPublicKey = typeof args[1] === 'string' ? args[1] : ''
-        const conf =
-          args[2] && typeof args[2] === 'object'
-            ? (args[2] as { confirmedRecoveryOnly?: unknown })
-            : null
-        if (!workspaceId || !signingPublicKey) throw new Error('e2ee_invalid-input')
-        await executeE2ee('desktop_revoke_device', workspaceId, {
-          signingPublicKey,
-          confirmedRecoveryOnly: conf?.confirmedRecoveryOnly === true
-        })
-        return undefined
-      }
-      if (channel === 'e2ee.revokeDeviceAndRotate') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        const signingPublicKey = typeof args[1] === 'string' ? args[1] : ''
-        if (!workspaceId || !signingPublicKey) throw new Error('e2ee_invalid-input')
-        await executeE2ee('desktop_revoke_device_and_rotate', workspaceId, { signingPublicKey })
-        return undefined
-      }
-
-      const actionRoute = E2EE_ACTION_ROUTES[channel]
-      if (actionRoute) {
-        // The first argument is a workspace id, or an input or offer that carries one.
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_invalid-input')
-        const [action, payload] = actionRoute
-        const result = await executeE2ee(action, workspaceId, payload(args)).catch(
-          (error: unknown) => {
-            // The join page tells this apart from other failures by the bare code.
-            if (error instanceof Error && /\balready_member\b/.test(error.message)) {
-              throw new Error('already_member')
-            }
-            throw error
-          }
-        )
-        return E2EE_VOID_MEMBER_CHANNELS.has(channel) ? undefined : result
-      }
-      if (channel === 'e2ee.recoveryReplacementPlan') {
-        return await executeE2ee(
-          'desktop_recovery_replacement_plan',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {}
-        )
-      }
-      if (channel === 'e2ee.recentAccountSecurityEvents') {
-        return await executeE2ee(
-          'desktop_recent_account_security_events',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {}
-        )
-      }
-      if (channel === 'e2ee.recoveryPasskeyAvailable') {
-        const res = await executeE2ee<{ available?: boolean }>(
-          'desktop_recovery_passkey_available',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {}
-        )
-        return Boolean(res?.available)
-      }
-      if (channel === 'e2ee.recoveryPasskeyDefaultLabel') {
-        const res = await executeE2ee<{ label?: string }>(
-          'desktop_recovery_passkey_default_label',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {}
-        )
-        return typeof res?.label === 'string' && res.label.length > 0 ? res.label : 'This device'
-      }
-      if (channel === 'e2ee.createRecoveryVault') {
-        const input =
-          args[0] && typeof args[0] === 'object' && !Array.isArray(args[0]) ? args[0] : {}
-        return await executeE2ee(
-          'desktop_create_recovery_vault',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          input,
-          E2EE_RECOVERY_LONG_TIMEOUT_MS
-        )
-      }
-      if (channel === 'e2ee.saveRecoveryVaultFile') {
-        return await executeE2ee(
-          'desktop_save_recovery_vault_file',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {
-            ...(typeof args[0] === 'string' ? { method: args[0] } : {}),
-            ...(args[1] && typeof args[1] === 'object' ? { options: args[1] } : {})
-          },
-          E2EE_RECOVERY_LONG_TIMEOUT_MS
-        )
-      }
-      if (channel === 'e2ee.setRecoveryPassword') {
-        const input =
-          args[0] && typeof args[0] === 'object' && !Array.isArray(args[0]) ? args[0] : {}
-        return await executeE2ee(
-          'desktop_set_recovery_password',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          input,
-          E2EE_RECOVERY_LONG_TIMEOUT_MS
-        )
-      }
-      if (channel === 'e2ee.removeRecoveryPassword') {
-        return await executeE2ee(
-          'desktop_remove_recovery_password',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {
-            ...(typeof args[0] === 'string' ? { method: args[0] } : {}),
-            ...(args[1] && typeof args[1] === 'object' ? { options: args[1] } : {})
-          },
-          E2EE_RECOVERY_LONG_TIMEOUT_MS
-        )
-      }
-      if (channel === 'e2ee.setupWorkspaceRecovery') {
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) throw new Error('e2ee_recovery_invalid-input')
-        return await executeE2ee(
-          'desktop_setup_workspace_recovery',
-          workspaceId,
-          {
-            ...(typeof args[1] === 'string' ? { method: args[1] } : {}),
-            ...(args[2] && typeof args[2] === 'object' ? { options: args[2] } : {})
-          },
-          E2EE_RECOVERY_LONG_TIMEOUT_MS
-        )
-      }
-      if (channel === 'e2ee.setupRecoveryForWorkspaces') {
-        return await executeE2ee(
-          'desktop_setup_recovery_for_workspaces',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {
-            workspaceIds: args[0],
-            ...(typeof args[1] === 'string' ? { method: args[1] } : {}),
-            ...(args[2] && typeof args[2] === 'object' ? { options: args[2] } : {})
-          },
-          E2EE_RECOVERY_LONG_TIMEOUT_MS
-        )
-      }
-      if (channel === 'e2ee.listRecoveryPasskeys') {
-        return await executeE2ee(
-          'desktop_list_recovery_passkeys',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {
-            ...(typeof args[0] === 'string' ? { method: args[0] } : {}),
-            ...(args[1] && typeof args[1] === 'object' ? { options: args[1] } : {})
-          },
-          E2EE_RECOVERY_LONG_TIMEOUT_MS
-        )
-      }
-      if (channel === 'e2ee.addRecoveryPasskey') {
-        return await executeE2ee(
-          'desktop_add_recovery_passkey',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {
-            label: args[0],
-            ...(typeof args[1] === 'string' ? { method: args[1] } : {}),
-            ...(args[2] && typeof args[2] === 'object' ? { options: args[2] } : {})
-          },
-          E2EE_RECOVERY_LONG_TIMEOUT_MS
-        )
-      }
-      if (channel === 'e2ee.removeRecoveryPasskey') {
-        return await executeE2ee(
-          'desktop_remove_recovery_passkey',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {
-            entryId: args[0],
-            ...(typeof args[1] === 'string' ? { method: args[1] } : {}),
-            ...(args[2] && typeof args[2] === 'object' ? { options: args[2] } : {})
-          },
-          E2EE_RECOVERY_LONG_TIMEOUT_MS
-        )
-      }
-      if (channel === 'e2ee.beginRecoveryReplacement') {
-        return await executeE2ee(
-          'desktop_begin_recovery_replacement',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {},
-          E2EE_RECOVERY_LONG_TIMEOUT_MS
-        )
-      }
-      if (channel === 'e2ee.replaceRecoveryVault') {
-        const input =
-          args[0] && typeof args[0] === 'object' && !Array.isArray(args[0]) ? args[0] : {}
-        return await executeE2ee(
-          'desktop_replace_recovery_vault',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          input,
-          E2EE_RECOVERY_LONG_TIMEOUT_MS
-        )
-      }
-      if (channel === 'e2ee.continueRecoveryReplacement') {
-        const input =
-          args[0] && typeof args[0] === 'object' && !Array.isArray(args[0]) ? args[0] : {}
-        return await executeE2ee(
-          'desktop_continue_recovery_replacement',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          input,
-          E2EE_RECOVERY_LONG_TIMEOUT_MS
-        )
-      }
-      if (channel === 'e2ee.abandonRecoveryReplacement') {
-        return await executeE2ee(
-          'desktop_abandon_recovery_replacement',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {},
-          E2EE_RECOVERY_LONG_TIMEOUT_MS
-        )
-      }
-      if (channel === 'e2ee.inspectRecoveryFile') {
-        return await executeE2ee(
-          'desktop_inspect_recovery_file',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {},
-          E2EE_RECOVERY_LONG_TIMEOUT_MS
-        )
-      }
-      if (channel === 'e2ee.restoreFromRecoveryFile') {
-        const operationId = typeof args[2] === 'string' ? args[2] : undefined
-        const restored = await executeE2ee<{
-          outcome?: string
-          results?: readonly unknown[]
-        }>(
-          'desktop_restore_from_recovery_file',
-          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {
-            ...(typeof args[0] === 'string' ? { method: args[0] } : {}),
-            ...(args[1] && typeof args[1] === 'object' ? { options: args[1] } : {}),
-            ...(operationId ? { operationId } : {})
-          },
-          E2EE_RECOVERY_LONG_TIMEOUT_MS
-        )
-        if (operationId && restored?.outcome === 'restored' && Array.isArray(restored.results)) {
-          for (const result of restored.results) {
-            for (const listener of [...e2eeRecoveryProgressListeners]) {
-              listener({ operationId, result })
-            }
-          }
-        }
-        return restored
-      }
-
-      if (channel === 'e2ee.irohReady') {
-        return false
-      }
-
-      if (channel === 'e2ee.irohPath') {
-        return 'none'
-      }
-
-      if (channel === 'e2ee.irohCall') {
-        throw new Error('e2ee_iroh_unavailable')
-      }
-
-      // `e2ee.account` and everything only the desktop shell can do.
-      return await options.fallbackIpc.invoke(channel, ...args)
+      return await route(args, routeContext)
     },
     on: (channel, listener) => {
       if (channel.startsWith(WORKSPACE_CHANNEL_PREFIX)) return workspace.on(channel, listener)
@@ -1123,7 +824,6 @@ export function createAppServerIpcRouter(options: {
 
 export interface RendererAppServerSession {
   readonly client: AppServerBridgeClient
-  readonly docBridge: AppServerDocBridgeAdapter
   readonly router: RendererIpcFallback
   dispose(): void
 }
@@ -1168,19 +868,13 @@ export async function initRendererAppServerBridge(
   void connect()
   const stopReissue = client.enablePortReissue(ipc.subscribeBridgePortReissue)
 
-  const docBridge = new AppServerDocBridgeAdapter({
-    client,
-    isModeActive: () => client.isConnected
-  })
   const router = createAppServerIpcRouter({
     client,
-    docBridge,
     fallbackIpc: ipc
   })
 
   const session: RendererAppServerSession = {
     client,
-    docBridge,
     router,
     dispose: () => {
       stopReissue()
