@@ -6438,7 +6438,7 @@
   "sessions.fileViewer.nextPage": "Next page",
   "sessions.fileViewer.page": "Page",
   "sessions.fileViewer.position": "Page {{page}} of {{total}}",
-  "sessions.fileViewer.pageUnavailable": "File changed or is unavailable. Reopen the preview.",
+  "sessions.fileViewer.pageUnavailable": "This page couldn’t be loaded. The file may have changed.",
   "sessions.fileViewer.spreadsheet.copySelection": "Copy selection",
   "sessions.fileViewer.spreadsheet.copied": "Selection copied",
   "sessions.fileViewer.spreadsheet.copyFailed": "Could not copy the selection",

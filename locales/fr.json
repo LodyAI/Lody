@@ -6149,7 +6149,7 @@
   "sessions.fileViewer.nextPage": "Page suivante",
   "sessions.fileViewer.page": "Page",
   "sessions.fileViewer.position": "Page {{page}} sur {{total}}",
-  "sessions.fileViewer.pageUnavailable": "Le fichier a été modifié ou est indisponible. Rouvrez l'aperçu.",
+  "sessions.fileViewer.pageUnavailable": "Impossible de charger cette page. Le fichier a peut-être été modifié.",
   "sessions.fileViewer.spreadsheet.copySelection": "Copier la sélection",
   "sessions.fileViewer.spreadsheet.copied": "Sélection copiée",
   "sessions.fileViewer.spreadsheet.copyFailed": "Impossible de copier la sélection",

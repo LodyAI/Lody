@@ -6148,7 +6148,7 @@
   "sessions.fileViewer.nextPage": "次のページ",
   "sessions.fileViewer.page": "ページ",
   "sessions.fileViewer.position": "{{page}} / {{total}} ページ",
-  "sessions.fileViewer.pageUnavailable": "ファイルが変更されたか利用できません。プレビューを開き直してください。",
+  "sessions.fileViewer.pageUnavailable": "このページを読み込めませんでした。ファイルが変更された可能性があります。",
   "sessions.fileViewer.spreadsheet.copySelection": "選択範囲をコピー",
   "sessions.fileViewer.spreadsheet.copied": "選択範囲をコピーしました",
   "sessions.fileViewer.spreadsheet.copyFailed": "選択範囲をコピーできませんでした",

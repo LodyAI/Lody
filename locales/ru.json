@@ -6155,7 +6155,7 @@
   "sessions.fileViewer.nextPage": "Следующая страница",
   "sessions.fileViewer.page": "Страница",
   "sessions.fileViewer.position": "Страница {{page}} из {{total}}",
-  "sessions.fileViewer.pageUnavailable": "Файл изменился или недоступен. Откройте предпросмотр заново.",
+  "sessions.fileViewer.pageUnavailable": "Не удалось загрузить страницу. Возможно, файл изменился.",
   "sessions.fileViewer.spreadsheet.copySelection": "Копировать выделенное",
   "sessions.fileViewer.spreadsheet.copied": "Выделенное скопировано",
   "sessions.fileViewer.spreadsheet.copyFailed": "Не удалось скопировать выделенное",

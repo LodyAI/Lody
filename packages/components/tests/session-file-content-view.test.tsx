@@ -23,6 +23,7 @@ import {
   type SessionFileSaveViewState,
 } from '../src/components/sessions/session-file-content-view';
 import { SessionFileQuickOpen } from '../src/components/sessions/session-file-quick-open';
+import { PagedFileViewer } from '../src/components/sessions/paged-file-viewer';
 import { PlatformContext } from '@lody/platform/react';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 import { createFrameHarness } from './support/scroll-frame-harness';
@@ -512,6 +513,46 @@ it('highlights file and directory matches, restores search focus and opens the s
   }
   expect(opened).toBe('src/ui.test/UI.test.ts');
   expect(open).toBe(false);
+});
+
+it('retries the current large-file page and keeps its row numbers out of selectable text', async ({
+  onTestFinished,
+}) => {
+  const layout = installFileListLayout(onTestFinished);
+  const pending = Promise.withResolvers<string>();
+  let retry = false;
+  const source = {
+    sizeBytes: 3 * 1024 ** 3,
+    pageBytes: 1024 ** 2,
+    async readPage(page: number) {
+      if (page === 0) return 'first page';
+      if (!retry) throw new Error('read failed');
+      return `page ${page + 1}\r\n${await pending.promise}`;
+    },
+  };
+  const view = await render(<PagedFileViewer source={source} />);
+  expect(view.textContent).toContain('3.00 GB');
+  await act(async () =>
+    view.querySelector<HTMLButtonElement>('button[aria-label="Next page"]')!.click()
+  );
+  const alert = view.querySelector('[role="alert"]')!;
+  expect(alert.textContent).toContain('This page couldn’t be loaded. The file may have changed.');
+  expect(alert.textContent).toContain('Retry');
+  retry = true;
+  await act(async () => alert.querySelector('button')!.click());
+  expect(view.querySelector('[role="alert"]')).toBeNull();
+  expect(view.querySelector('[role="status"]')?.textContent).toContain('Loading file…');
+  await act(async () => pending.resolve('second line'));
+  act(() => {
+    layout.frame();
+  });
+  const lines = [...view.querySelectorAll('[data-text-selectable]')];
+  expect(lines.map((line) => line.textContent)).toEqual(['page 2', 'second line']);
+  expect(lines.map((line) => line.previousElementSibling?.textContent)).toEqual(['1', '2']);
+  expect(lines.map((line) => line.previousElementSibling?.getAttribute('aria-hidden'))).toEqual([
+    'true',
+    'true',
+  ]);
 });
 
 describe('SessionFileContentView', () => {
