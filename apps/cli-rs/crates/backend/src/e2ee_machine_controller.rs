@@ -17,7 +17,11 @@ mod recovery;
 #[path = "e2ee_machine_controller_store.rs"]
 pub(crate) mod store;
 
-pub use pairing::{PairingConfirmation, PairingEvent};
+pub use pairing::{
+    PairingConfirmation, PairingEvent, is_loopback_http_url_str,
+    validate_discovered_pairing_profile_transport, validate_offer_endpoints_against_profile,
+    validate_pairing_origin_transport,
+};
 pub use store::LocalFsE2eeWipeFence;
 use store::{
     FileE2eeStore, PENDING_WIPE_FILE, RUNTIME_STATE_FILE, atomic_write_private_file,
@@ -1142,7 +1146,17 @@ impl E2eeMachineLifecycleController {
             &prepared_resp.device_id,
             &prepared_req.membership_id,
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            if err.kind == PortErrorKind::Unauthorized && JoinLedgerNotAuthenticated::is_error(&err) {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %req.workspace_id,
+                    "local e2ee activate rejected with e2ee_not_authenticated; CLI bearer token missing or rejected"
+                );
+                return PortError::new(PortErrorKind::Unauthorized, "e2ee_account_unavailable");
+            }
+            err
+        })?;
 
         let ledger_snapshot = view.inspect_state();
         let owner_user_id = ledger_snapshot
@@ -2684,16 +2698,11 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
             )
             .with_cli_token(self.cli_token.read().clone())
         };
+        // The backend checks each grant, even after a successful pairing preflight.
         let token = self
             .machine_backend
             .content_streams_token(&access, None, false)
             .await?;
-        if token.bucket_id != crate::loro_streams::LORO_STREAMS_E2EE_BUCKET_ID {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                "e2ee_pairing_storage_incompatible",
-            ));
-        }
         Ok(LoroStreamsAuthToken {
             token: token.token.expose_secret().to_string(),
             gateway_base_url: token.gateway_base_url,
@@ -2816,6 +2825,25 @@ fn derive_mount_state_from_snapshot(
         };
     }
     E2eeWorkspaceMountState::AwaitingKeyInstall { genesis_hash }
+}
+
+#[derive(Debug)]
+struct JoinLedgerNotAuthenticated;
+
+impl fmt::Display for JoinLedgerNotAuthenticated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("e2ee_not_authenticated")
+    }
+}
+
+impl std::error::Error for JoinLedgerNotAuthenticated {}
+
+impl JoinLedgerNotAuthenticated {
+    fn is_error(err: &PortError) -> bool {
+        err.source
+            .as_deref()
+            .is_some_and(|source| source.is::<Self>())
+    }
 }
 
 fn hash_account_id(account_id: &str) -> [u8; 32] {

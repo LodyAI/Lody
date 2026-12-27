@@ -1,6 +1,7 @@
 import * as stylex from '@stylexjs/stylex';
 import {
   canManageWorkspaceBot,
+  extractPromptPreviewFromInputBlocks,
   normalizeSessionInputBlocks,
   resolveActiveAssistantTurnId,
   resolveSessionConversationConfig,
@@ -8,11 +9,13 @@ import {
   type BotCollabRequestKind,
   type BotId,
   type BotReplyRef,
+  type GenuiConnectorSetupRequest,
   type MessageQueueItem,
   type SessionInputBlock,
   type SessionMeta,
   type SessionStatus,
   type WorkspaceBot,
+  type WorkspaceId,
 } from '@lody/shared';
 import {
   useBotProfileForSession,
@@ -47,9 +50,17 @@ import { localMachineIdAtom } from '@/atoms/local-probe';
 import { sessionLivePresenceAtomFamily } from '@/atoms/presence';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { developerModeEnabledAtom } from '@/atoms/settings';
-import { ConversationSkeleton } from '@/components/ai-gui/conversation-sync-placeholders';
+import {
+  ConversationLoadFailed,
+  ConversationSkeleton,
+} from '@/components/ai-gui/conversation-sync-placeholders';
 import { MessageSendStatusContext } from '@/components/ai-gui/message-send-status-context';
 import { SessionLinkProvider } from '@/components/ai-gui/session-link-context';
+import {
+  SessionGenuiProvider,
+  useSessionGenuiHost,
+  useSessionGenuiTurnNotes,
+} from '@/components/ai-gui/genui/use-session-genui-host';
 import type { AgentActivityTone } from '@/components/ai-gui/view';
 import { reportMcpDefaultsBlocked } from '@/components/chat/mcp-defaults-recovery';
 import { useSessionPendingMessages } from '@/components/chat/session-pending-messages';
@@ -82,7 +93,7 @@ import { useComposerCycleCommands } from '@/hooks/use-composer-cycle-commands';
 import { useConversationStreamItems } from '@/hooks/use-conversation-stream-items';
 import { useConversationTail, useConversationVersion } from '@/hooks/use-conversation-view';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
-import { useDisplayedContentSyncState } from '@/hooks/use-displayed-content-sync-state';
+import { useSessionContentSyncState } from '@/hooks/use-displayed-content-sync-state';
 import { useDropZone } from '@/hooks/use-drop-zone';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import { useHistoryLiveWindow } from '@/hooks/use-history-live-window';
@@ -108,11 +119,11 @@ import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { hasFileTransfer, readDroppedTransfer } from '@/lib/file-drop';
 import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
 import { ownDisplayName } from '@/lib/session-attachment-draft';
-import { resolveSessionContentSyncState } from '@/lib/session-content-sync-state';
 import {
   resolveUnstartedTrailingDispatchAtMs,
   UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS,
 } from '@/lib/session-dispatch-state';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import { toast } from '@/lib/toast';
 import { useResolvedTheme } from '@/theme-provider';
@@ -132,6 +143,10 @@ import {
 } from './bot-collab-request-send';
 import { buildBotThreadDirectoryIndex, type BotThreadDirectoryIndex } from './bot-thread-model';
 import { useBotRunConfig } from './bot-run-config';
+import {
+  ConnectorSetupDialog,
+  type ConnectorSetupCompletedEvent,
+} from './connector-setup-dialog';
 
 const NOOP_CAPTURE_RUN_CONFIG = () => undefined;
 
@@ -282,6 +297,7 @@ export const BotChatSurface = memo(
 
     const { members: workspaceMembers, isMultiMember } = useWorkspaceMembers();
     const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+    const { copyTextToClipboard } = useWindowClipboard();
 
     const streamRef = useRef<BotMessageStreamHandle>(null);
     const inputAreaRef = useRef<SessionChatInputAreaHandle>(null);
@@ -292,6 +308,8 @@ export const BotChatSurface = memo(
     const [directCollabKind, setDirectCollabKind] = useState<BotCollabRequestKind>('notify');
     const directCollabKindRef = useRef<BotCollabRequestKind>('notify');
     directCollabKindRef.current = directCollabKind;
+    const [connectorSetupRequest, setConnectorSetupRequest] =
+      useState<GenuiConnectorSetupRequest | null>(null);
 
     useEffect(() => {
       directDispatchInFlightRef.current = false;
@@ -299,6 +317,7 @@ export const BotChatSurface = memo(
       leadingColleagueBotIdRef.current = null;
       setLeadingColleagueBotId(null);
       setDirectCollabKind('notify');
+      setConnectorSetupRequest(null);
     }, [session.id]);
 
     const {
@@ -612,19 +631,15 @@ export const BotChatSurface = memo(
       shouldShowTitleSyncing,
       TITLE_SYNCING_INDICATOR_DELAY_MS
     );
-    const contentCaughtUpRef = useRef({ sessionId: session.id, caughtUp: false });
-    if (contentCaughtUpRef.current.sessionId !== session.id) {
-      contentCaughtUpRef.current = { sessionId: session.id, caughtUp: false };
-    }
-    if (sessionDocSyncState === 'synced') contentCaughtUpRef.current.caughtUp = true;
-    const contentSyncState = useDisplayedContentSyncState(
-      resolveSessionContentSyncState({
-        docReady: sessionDocReady,
-        historyLength: sessionHistoryLength,
-        syncState: sessionDocSyncState,
-        hasCaughtUp: contentCaughtUpRef.current.caughtUp,
-        knownToHaveMessages: session.lastMessageAt != null,
-      })
+    const contentSyncState = useSessionContentSyncState(session.id, {
+      docReady: sessionDocReady,
+      historyLength: sessionHistoryLength,
+      syncState: sessionDocSyncState,
+      knownToHaveMessages: session.lastMessageAt != null,
+    });
+    const retryContentSync = useCallback(
+      async () => runtime?.retrySessionSync?.(session.id, session.machineId),
+      [runtime, session.id, session.machineId]
     );
 
     const historyLive = useHistoryLiveWindow(
@@ -639,6 +654,8 @@ export const BotChatSurface = memo(
       markSessionRead,
       acknowledgeSessionFailure,
     });
+
+    const genuiTurnNotes = useSessionGenuiTurnNotes(session.id);
 
     const { sendingMessageIds, enqueueInputBlocks, queueInputBlocks } = useSessionSendPipeline({
       sessionId: session.id,
@@ -667,6 +684,10 @@ export const BotChatSurface = memo(
         if (releaseInFlightLock) directDispatchInFlightRef.current = false;
         setInputActionState('ready');
       },
+      resolveTurnExtras: (inputBlocks) => ({
+        prompt: genuiTurnNotes.formatTurnPrompt(extractPromptPreviewFromInputBlocks(inputBlocks)),
+      }),
+      onTurnAccepted: genuiTurnNotes.markTurnSent,
     });
 
     const dispatchInputBlocks = useCallback(
@@ -972,6 +993,54 @@ export const BotChatSurface = memo(
     const showInitialSkeleton =
       contentSyncState === 'cold' && sessionHistoryLength === 0 && !sessionDocSynced;
 
+    const handleConnectorSetupCompleted = useCallback(
+      (event: ConnectorSetupCompletedEvent) => {
+        const label = event.remoteBotName
+          ? `${event.pluginId} (${event.remoteBotName})`
+          : event.pluginId;
+        const prompt =
+          event.kind === 'connected'
+            ? `Connected ${label} (connectionId: ${event.connectionId}).`
+            : `Owner paired for ${label} (connectionId: ${event.connectionId}).`;
+        void dispatchInputBlocks([{ type: 'text', text: prompt }]);
+      },
+      [dispatchInputBlocks]
+    );
+
+    const handleGenuiSendPrompt = useCallback(
+      (prompt: string) => {
+        void dispatchInputBlocks([{ type: 'text', text: prompt }]);
+      },
+      [dispatchInputBlocks]
+    );
+
+    const handleGenuiFillPrompt = useCallback((text: string) => {
+      inputAreaRef.current?.setInputText(text);
+      inputAreaRef.current?.focusInput();
+    }, []);
+
+    const handleGenuiOpenConnectorSetup = useCallback(
+      (request: GenuiConnectorSetupRequest) => {
+        if (!canManageBot) {
+          toast.error(t('bot.triggers.ownerOnly', 'Only the Bot owner can configure connectors'));
+          return;
+        }
+        setConnectorSetupRequest(request);
+      },
+      [canManageBot, t]
+    );
+
+    const genuiHost = useSessionGenuiHost(genuiTurnNotes, {
+      workspaceId,
+      currentUserId: currentUserId ?? session.userId,
+      isArchivedSession,
+      sendPrompt: handleGenuiSendPrompt,
+      fillPrompt: handleGenuiFillPrompt,
+      copyText: copyTextToClipboard,
+      onNavigateSession,
+      openConnectorSetup: handleGenuiOpenConnectorSetup,
+    });
+
     return (
       <SessionLinkProvider enabled={Boolean(onNavigateSession)} onNavigate={onNavigateSession}>
         {toolbarContainer
@@ -1002,30 +1071,36 @@ export const BotChatSurface = memo(
               >
                 {showInitialSkeleton ? (
                   <ConversationSkeleton />
+                ) : contentSyncState === 'failed' && sessionHistoryLength === 0 ? (
+                  <ConversationLoadFailed onRetry={retryContentSync} />
                 ) : (
-                  <MessageSendStatusContext.Provider value={sendingMessageIds}>
-                    <BotMessageStream
-                      key={session.id}
-                      ref={streamRef}
-                      sessionId={session.id}
-                      items={streamItems}
-                      initialWindowReady={initialWindowReady}
-                      showSenderIdentity={isMultiMember}
-                      isVisible={isVisible}
-                      unreadEntry={unreadEntry}
-                      xstyle={styles.stream}
-                      emptyState={
-                        botProfile ? <BotConversationEmptyState profile={botProfile} /> : undefined
-                      }
-                      trailingContent={pendingMessages.trailingContent}
-                      localUserMessages={pendingMessages.localUserMessages}
-                      onNavigateSession={onNavigateSession}
-                      onVisibleTurnRangeChange={onVisibleTurnRangeChange}
-                      conversationFontSize={conversationFontSize}
-                      agentActivityLabel={agentActivityLabel}
-                      agentActivityTone={agentActivityTone}
-                    />
-                  </MessageSendStatusContext.Provider>
+                  <SessionGenuiProvider host={genuiHost} includeSurfaceScope>
+                    <MessageSendStatusContext.Provider value={sendingMessageIds}>
+                      <BotMessageStream
+                        key={session.id}
+                        ref={streamRef}
+                        sessionId={session.id}
+                        items={streamItems}
+                        initialWindowReady={initialWindowReady}
+                        showSenderIdentity={isMultiMember}
+                        isVisible={isVisible}
+                        unreadEntry={unreadEntry}
+                        xstyle={styles.stream}
+                        emptyState={
+                          botProfile ? (
+                            <BotConversationEmptyState profile={botProfile} />
+                          ) : undefined
+                        }
+                        trailingContent={pendingMessages.trailingContent}
+                        localUserMessages={pendingMessages.localUserMessages}
+                        onNavigateSession={onNavigateSession}
+                        onVisibleTurnRangeChange={onVisibleTurnRangeChange}
+                        conversationFontSize={conversationFontSize}
+                        agentActivityLabel={agentActivityLabel}
+                        agentActivityTone={agentActivityTone}
+                      />
+                    </MessageSendStatusContext.Provider>
+                  </SessionGenuiProvider>
                 )}
               </ErrorBoundary>
             </div>
@@ -1137,6 +1212,26 @@ export const BotChatSurface = memo(
             </div>
           </div>
         </SessionConversationPage>
+        {canManageBot && !isArchivedSession && workspaceId && connectorSetupRequest ? (
+          <ConnectorSetupDialog
+            key={`${connectorSetupRequest.pluginId}:${connectorSetupRequest.mode}:${connectorSetupRequest.connectionId ?? ''}`}
+            request={connectorSetupRequest}
+            coordinatorSessionId={session.id}
+            machineId={session.machineId}
+            workspaceId={workspaceId as WorkspaceId}
+            botName={botProfile?.name || bot?.name || session.title || 'Bot'}
+            machineName={sessionMachine?.name || session.machineId}
+            onClose={() =>
+              setConnectorSetupRequest((current) =>
+                current === connectorSetupRequest ? null : current
+              )
+            }
+            onSetupCompleted={handleConnectorSetupCompleted}
+            onOpenSession={
+              onNavigateSession ? (sessionId) => onNavigateSession({ sessionId }) : undefined
+            }
+          />
+        ) : null}
       </SessionLinkProvider>
     );
   })

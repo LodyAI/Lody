@@ -36,3 +36,7 @@ authentication flows, and launch resolution for Rust Lody.
 - Reconcile outgoing ACP `image` block `mimeType` from Base64 bytes via
   `lody_ports::SessionImageMime::heal_from_base64` before writing JSON-RPC
   frames so legacy history self-heals.
+- Authentication child processes (both builtin CLI login and protocol auth) must
+  apply `SuppressedBrowserEnv` before spawning so host OS browser launches are
+  suppressed (`BROWSER=none`, never `NO_BROWSER`) while preserving Linux keyring
+  D-Bus variables and removing temporary opener shims on drop.

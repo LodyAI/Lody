@@ -14,6 +14,12 @@ import {
   resolveEffectivePrimaryChatDelivery,
   schedulePolicyTriggerId,
   verifyWorkspaceBot,
+  type BotChannelSettings,
+  type BotChannelSettingsPatch,
+  type BotConnectionDoc,
+  type BotConnectionGroupSummary,
+  type BotConnectionPendingPairing,
+  type BotConnectionRuntimeStatus,
   type BotConnectorStatusSummary,
   type BotExternalRef,
   type BotId,
@@ -66,9 +72,11 @@ import {
 } from './dispatch';
 import {
   createDefaultConnectorRegistry,
-  type AnyConnectorPluginRuntime,
+  getTriggerPlugin,
+  listPluginManifests,
   type ConnectorPluginRegistry,
 } from './registry';
+import { pluginDisplayName } from './pairing';
 import {
   initBotConnectorSchema,
   type StoredTriggerContextRow,
@@ -80,14 +88,26 @@ import {
   SystemConnectorSecretStore,
   type ConnectorSecretStore,
 } from './secret-store';
-import type {
-  BotChannelMediaStore,
-  ConnectorAuthKind,
-  ConnectorCredentialProvider,
-  ConnectorHostContext,
-  ConnectorOutboundCardTone,
-  ConnectorOutboundLink,
-  ConnectorOutboundRichCard,
+import {
+  CONNECTOR_SETUP_SKILL_URI,
+  buildConnectorSetupRenderContext,
+  getConnectorSetupStep,
+  listConnectorSetupCatalogEntries,
+  renderConnectorSetupStepGenui,
+  type ConnectorSetupCatalogEntry,
+  type ConnectorSetupRenderContext,
+} from './setup-kit';
+import {
+  isChannelConnectorPlugin,
+  isTriggerConnectorPlugin,
+  type AnyTriggerConnectorPlugin,
+  type BotChannelMediaStore,
+  type ConnectorAuthKind,
+  type ConnectorCredentialProvider,
+  type ConnectorHostContext,
+  type ConnectorOutboundCardTone,
+  type ConnectorOutboundLink,
+  type ConnectorOutboundRichCard,
 } from './types';
 
 const COALESCE_WINDOW_MS = 10_000;
@@ -193,6 +213,7 @@ function formatTriggerChannelDeliveryText(args: {
 
 function buildTriggerChannelDeliveryCard(args: {
   pluginId: ConnectorPluginId;
+  pluginLabel?: string;
   triggerTitle: string;
   outcome: BotTriggerReceiptMeta['outcome'];
   eventCount: number;
@@ -245,12 +266,7 @@ function buildTriggerChannelDeliveryCard(args: {
       : args.card?.title?.trim() && args.card.title.trim() !== args.triggerTitle.trim()
         ? args.card.title.trim()
         : undefined;
-  const pluginLabel =
-    args.pluginId === 'github'
-      ? 'GitHub'
-      : args.pluginId === 'schedule'
-        ? '定时任务'
-        : args.pluginId;
+  const pluginLabel = args.pluginId === 'schedule' ? '定时任务' : args.pluginLabel || args.pluginId;
   const footerParts = ['Lody Bot', pluginLabel];
   if (args.eventCount > 1) {
     footerParts.push(`${args.eventCount} 条动态`);
@@ -331,6 +347,15 @@ export interface BotTriggerServiceDeps {
   maxIdleContextsPerTrigger?: number;
 }
 
+type TickSchedulerState =
+  | { readonly _tag: 'idle' }
+  | {
+      readonly _tag: 'scheduled';
+      readonly timer: ReturnType<typeof setTimeout>;
+      readonly targetAt: number;
+    }
+  | { readonly _tag: 'running'; dirty: boolean };
+
 export class BotTriggerService {
   private readonly connection: OrchestrationConnection;
   private readonly now: () => number;
@@ -344,10 +369,7 @@ export class BotTriggerService {
   private readonly triggerWorkItemRetentionLimit: number;
   private readonly maxConcurrentContextsPerTrigger: number;
   private readonly maxIdleContextsPerTrigger: number;
-  private timer: ReturnType<typeof setTimeout> | null = null;
-  private nextTickAt: number | null = null;
-  private runningPass = false;
-  private dirty = false;
+  private tickState: TickSchedulerState = { _tag: 'idle' };
 
   constructor(private readonly deps: BotTriggerServiceDeps) {
     this.now = deps.nowMs ?? getServerNow;
@@ -440,12 +462,10 @@ export class BotTriggerService {
 
   dispose(): Promise<void> {
     return this.lifecycle.dispose(async () => {
-      if (this.timer) {
-        clearTimeout(this.timer);
-        this.timer = null;
+      if (this.tickState._tag === 'scheduled') {
+        clearTimeout(this.tickState.timer);
       }
-      this.nextTickAt = null;
-      this.dirty = false;
+      this.tickState = { _tag: 'idle' };
 
       const connDispose = this.connectionRuntime.dispose();
       await Promise.allSettled([connDispose]);
@@ -494,6 +514,239 @@ export class BotTriggerService {
     return this.connectionRuntime.listConnectedChannels(botId);
   }
 
+  private async resolveOwnedBotId(botSessionId: SessionId): Promise<BotId | null> {
+    const botId = await resolveBotIdForSession(
+      this.deps.manager,
+      this.deps.workspaceId,
+      botSessionId
+    );
+    if (this.lifecycle.isDisposingOrDisposed) {
+      throw new Error('Bot trigger service is disposed');
+    }
+    if (botId) {
+      const [sessionRecord, bot] = await Promise.all([
+        this.deps.manager.repo.getDocMeta(getSessionRoomId(botSessionId)).catch(() => undefined),
+        readWorkspaceBotByIdFromRepo(this.deps.manager.repo, this.deps.workspaceId, botId),
+      ]);
+      const sessionMeta = sessionRecord?.meta as SessionMeta | undefined;
+      if (bot && sessionMeta?.userId && bot.ownerUserId !== sessionMeta.userId) {
+        throw new Error('Only the Bot owner can manage connectors');
+      }
+    }
+    return botId;
+  }
+
+  /**
+   * Scoped non-secret connector inspection for `lody_bot_connector`.
+   * Avoids unrelated external auth probes or channel group HTTP refreshes when filtered to one plugin.
+   */
+  async inspectConnectorSetup(
+    botSessionId: SessionId,
+    args?: { readonly pluginId?: ConnectorPluginId }
+  ): Promise<{
+    readonly skillUri: string;
+    readonly plugins: readonly ConnectorSetupCatalogEntry[];
+    readonly connectorStatus: Partial<Record<ConnectorPluginId, ConnectorPluginStatus>>;
+    readonly triggers: readonly BotTriggerDoc[];
+    readonly connections: readonly BotConnectionDoc[];
+    readonly connectionRuntimeById: Record<string, BotConnectionRuntimeStatus>;
+    readonly pendingPairings: readonly BotConnectionPendingPairing[];
+    readonly knownGroups: readonly BotConnectionGroupSummary[];
+  }> {
+    if (this.lifecycle.isDisposingOrDisposed) {
+      throw new Error('Bot trigger service is disposed');
+    }
+    return await this.lifecycle.track(
+      (async () => {
+        const botId = await this.resolveOwnedBotId(botSessionId);
+        const filterPluginId = args?.pluginId;
+        const filterPlugin = filterPluginId ? this.registry.get(filterPluginId) : undefined;
+        if (filterPluginId && !filterPlugin) {
+          throw new Error(`Unknown connector plugin: ${filterPluginId}`);
+        }
+
+        const shouldRefreshGroups = !filterPlugin || isChannelConnectorPlugin(filterPlugin);
+        const shouldReadTriggerAuth = !filterPlugin || isTriggerConnectorPlugin(filterPlugin);
+
+        const connectorStatusSummary = shouldReadTriggerAuth
+          ? await this.readConnectorStatuses(botSessionId, filterPluginId)
+          : { plugins: {} as Partial<Record<ConnectorPluginId, ConnectorPluginStatus>> };
+
+        if (shouldRefreshGroups) {
+          await this.connectionRuntime.refreshDiscoveredGroups(botSessionId, botId).catch(() => {});
+        }
+        const connSnapshot = this.connectionRuntime.readStatusSnapshot(botSessionId, botId);
+        for (const connectedPluginId of connSnapshot.connectedPlugins) {
+          if (!filterPluginId || connectedPluginId === filterPluginId) {
+            connectorStatusSummary.plugins[connectedPluginId] = {
+              status: 'connected',
+              source: connectedPluginId,
+            };
+          }
+        }
+        if (
+          filterPlugin &&
+          isChannelConnectorPlugin(filterPlugin) &&
+          !connectorStatusSummary.plugins[filterPlugin.pluginId]
+        ) {
+          connectorStatusSummary.plugins[filterPlugin.pluginId] = { status: 'needs_auth' };
+        }
+
+        const allTriggers = this.listForSession(botSessionId, botId);
+        const triggers = filterPluginId
+          ? allTriggers.filter((trg) => trg.pluginId === filterPluginId)
+          : allTriggers;
+        const connections = filterPluginId
+          ? connSnapshot.connections.filter((conn) => conn.pluginId === filterPluginId)
+          : connSnapshot.connections;
+        const connIds = new Set(connections.map((conn) => conn.id));
+        const connectionRuntimeById = Object.fromEntries(
+          Object.entries(connSnapshot.connectionRuntimeById).filter(
+            ([id]) => !filterPluginId || connIds.has(id)
+          )
+        );
+        const pendingPairings = filterPluginId
+          ? connSnapshot.pendingPairings.filter((item) => connIds.has(item.connectionId))
+          : connSnapshot.pendingPairings;
+        const knownGroups = filterPluginId
+          ? connSnapshot.knownGroups.filter((item) => connIds.has(item.connectionId))
+          : connSnapshot.knownGroups;
+
+        const plugins = listConnectorSetupCatalogEntries(this.registry).filter(
+          (entry) => !filterPluginId || entry.pluginId === filterPluginId
+        );
+
+        return {
+          skillUri: CONNECTOR_SETUP_SKILL_URI,
+          plugins,
+          connectorStatus: connectorStatusSummary.plugins,
+          triggers,
+          connections,
+          connectionRuntimeById,
+          pendingPairings,
+          knownGroups,
+        };
+      })()
+    );
+  }
+
+  /**
+   * Builds live non-secret context and renders a plugin's preset GenUI setup card.
+   * Fails closed on unknown plugin/step, unknown/mismatched connectionId, or ambiguous multi-connection pluginId.
+   */
+  async renderConnectorSetupStep(
+    botSessionId: SessionId,
+    args: {
+      readonly pluginId: ConnectorPluginId;
+      readonly stepId: string;
+      readonly connectionId?: string;
+    }
+  ): Promise<{
+    readonly genuiFence: string;
+    readonly ctx: ConnectorSetupRenderContext;
+  }> {
+    if (this.lifecycle.isDisposingOrDisposed) {
+      throw new Error('Bot trigger service is disposed');
+    }
+    return await this.lifecycle.track(
+      (async () => {
+        const botId = await this.resolveOwnedBotId(botSessionId);
+        const plugin = this.registry.get(args.pluginId);
+        if (!plugin) {
+          throw new Error(`Unknown connector plugin: ${args.pluginId}`);
+        }
+        const step = getConnectorSetupStep(plugin, args.stepId);
+        if (!step) {
+          const available = (plugin.setupKit?.steps ?? []).map((s) => s.id);
+          throw new Error(
+            available.length > 0
+              ? `Unknown setup step "${args.stepId}" for plugin "${args.pluginId}". Available steps: ${available.join(', ')}`
+              : `Connector plugin "${args.pluginId}" does not define preset setup steps`
+          );
+        }
+
+        if (isChannelConnectorPlugin(plugin)) {
+          if (step.id === 'policy') {
+            await this.connectionRuntime
+              .refreshDiscoveredGroups(botSessionId, botId)
+              .catch(() => {});
+          }
+          const connSnapshot = this.connectionRuntime.readStatusSnapshot(botSessionId, botId);
+          let targetConnection: BotConnectionDoc | undefined;
+          if (args.connectionId) {
+            const found = connSnapshot.connections.find((conn) => conn.id === args.connectionId);
+            if (!found) {
+              throw new Error(`Connection "${args.connectionId}" not found for this Bot`);
+            }
+            if (found.pluginId !== args.pluginId) {
+              throw new Error(
+                `Connection "${args.connectionId}" belongs to plugin "${found.pluginId}", not "${args.pluginId}"`
+              );
+            }
+            targetConnection = found;
+          } else {
+            const matching = connSnapshot.connections.filter(
+              (conn) => conn.pluginId === args.pluginId
+            );
+            if (matching.length > 1) {
+              throw new Error(
+                `Multiple ${args.pluginId} connections found (${matching.map((c) => c.id).join(', ')}); pass connectionId explicitly`
+              );
+            }
+            targetConnection = matching[0];
+          }
+          const pendingPairingsCount = targetConnection
+            ? connSnapshot.pendingPairings.filter(
+                (item) => item.connectionId === targetConnection.id
+              ).length
+            : 0;
+          const ctx = buildConnectorSetupRenderContext({
+            plugin,
+            connection: targetConnection,
+            runtimeStatus: targetConnection
+              ? connSnapshot.connectionRuntimeById[targetConnection.id]
+              : undefined,
+            pendingPairingsCount,
+            knownGroups: connSnapshot.knownGroups,
+          });
+          return { genuiFence: renderConnectorSetupStepGenui(step, ctx), ctx };
+        }
+
+        const statusSummary = await this.readConnectorStatuses(botSessionId, args.pluginId);
+        const triggers = this.listForSession(botSessionId, botId);
+        const ctx = buildConnectorSetupRenderContext({
+          plugin,
+          pluginStatus: statusSummary.plugins[args.pluginId],
+          triggers,
+        });
+        return { genuiFence: renderConnectorSetupStepGenui(step, ctx), ctx };
+      })()
+    );
+  }
+
+  async updateChannelPolicy(
+    botSessionId: SessionId,
+    args: {
+      readonly connectionId?: string;
+      readonly pluginId?: ConnectorPluginId;
+      readonly patch: BotChannelSettingsPatch;
+    }
+  ): Promise<{
+    readonly connectionId: string;
+    readonly pluginId: ConnectorPluginId;
+    readonly channel: BotChannelSettings;
+  }> {
+    if (this.lifecycle.isDisposingOrDisposed) {
+      throw new Error('Bot trigger service is disposed');
+    }
+    return await this.lifecycle.track(
+      (async () => {
+        const botId = await this.resolveOwnedBotId(botSessionId);
+        return await this.connectionRuntime.handleUpdateChannelPolicy(botSessionId, botId, args);
+      })()
+    );
+  }
+
   private getRow(triggerId: string): StoredTriggerRow | undefined {
     return this.connection.raw.prepare(`SELECT * FROM bot_triggers WHERE id = ?`).get(triggerId) as
       | StoredTriggerRow
@@ -537,7 +790,7 @@ export class BotTriggerService {
   }
 
   private computeNextPollAt(
-    runtime: AnyConnectorPluginRuntime,
+    runtime: AnyTriggerConnectorPlugin,
     config: ConnectorTriggerConfig,
     cursor: unknown,
     now: number
@@ -546,11 +799,8 @@ export class BotTriggerService {
       const dueAt = runtime.getNextPollAt(config, cursor, now);
       return typeof dueAt === 'number' && Number.isFinite(dueAt) && dueAt > 0 ? dueAt : 0;
     }
-    if (typeof runtime.pollDelta === 'function') {
-      const pollMs = runtime.getPollIntervalMs?.(config) ?? DEFAULT_POLL_INTERVAL_MS;
-      return now + pollMs;
-    }
-    return 0;
+    const pollMs = runtime.getPollIntervalMs?.(config) ?? DEFAULT_POLL_INTERVAL_MS;
+    return now + pollMs;
   }
 
   async handleAction(
@@ -568,26 +818,7 @@ export class BotTriggerService {
     return await this.lifecycle.track(
       (async (): Promise<SessionBotTriggersResponse> => {
         try {
-          const botId = await resolveBotIdForSession(
-            this.deps.manager,
-            this.deps.workspaceId,
-            botSessionId
-          );
-          if (this.lifecycle.isDisposingOrDisposed) {
-            throw new Error('Bot trigger service is disposed');
-          }
-          if (botId) {
-            const [sessionRecord, bot] = await Promise.all([
-              this.deps.manager.repo
-                .getDocMeta(getSessionRoomId(botSessionId))
-                .catch(() => undefined),
-              readWorkspaceBotByIdFromRepo(this.deps.manager.repo, this.deps.workspaceId, botId),
-            ]);
-            const sessionMeta = sessionRecord?.meta as SessionMeta | undefined;
-            if (bot && sessionMeta?.userId && bot.ownerUserId !== sessionMeta.userId) {
-              throw new Error('Only the Bot owner can manage connectors');
-            }
-          }
+          const botId = await this.resolveOwnedBotId(botSessionId);
           switch (action.kind) {
             case 'status': {
               const connectors = await this.readConnectorStatuses(botSessionId);
@@ -610,6 +841,7 @@ export class BotTriggerService {
                 sessionId: botSessionId,
                 ok: true,
                 connectors,
+                pluginManifests: listPluginManifests(this.registry),
                 lastCheckAtByTriggerId,
                 triggers,
                 connections: connSnapshot.connections,
@@ -622,7 +854,7 @@ export class BotTriggerService {
 
             case 'upsert': {
               const { payload } = action;
-              const runtime = this.registry.get(payload.config.pluginId);
+              const runtime = getTriggerPlugin(this.registry, payload.config.pluginId);
               if (!runtime) {
                 throw new Error(`Unsupported connector plugin: ${payload.config.pluginId}`);
               }
@@ -644,7 +876,7 @@ export class BotTriggerService {
                 existing && !configChanged
                   ? parseCursorJson(existing.cursor_json, this.deps.logger, triggerId)
                   : null;
-              const cursor = parsedCursor ?? runtime.seedCursor?.(payload.config, now) ?? {};
+              const cursor = parsedCursor ?? runtime.seedCursor(payload.config, now);
               const nextPollAt = payload.enabled
                 ? this.computeNextPollAt(runtime, payload.config, cursor, now)
                 : 0;
@@ -700,21 +932,18 @@ export class BotTriggerService {
                 existing.id
               );
               if (parsedConfig) {
-                const runtime = this.registry.get(parsedConfig.pluginId);
+                const runtime = getTriggerPlugin(this.registry, parsedConfig.pluginId);
                 if (action.enabled && runtime) {
                   const cursor =
                     typeof runtime.getNextPollAt === 'function'
-                      ? (runtime.seedCursor?.(parsedConfig, now) ?? {})
+                      ? runtime.seedCursor(parsedConfig, now)
                       : (parseCursorJson(cursorJson, this.deps.logger, existing.id) ??
-                        runtime.seedCursor?.(parsedConfig, now) ??
-                        {});
+                        runtime.seedCursor(parsedConfig, now));
                   cursorJson = JSON.stringify(cursor);
                   nextPollAt =
                     typeof runtime.getNextPollAt === 'function'
                       ? this.computeNextPollAt(runtime, parsedConfig, cursor, now)
-                      : typeof runtime.pollDelta === 'function'
-                        ? now + 5_000
-                        : 0;
+                      : now + 5_000;
                 }
               }
               this.connection.withImmediate(() => {
@@ -961,13 +1190,21 @@ export class BotTriggerService {
     );
   }
 
-  private async readConnectorStatuses(botSessionId: SessionId): Promise<BotConnectorStatusSummary> {
+  private async readConnectorStatuses(
+    botSessionId: SessionId,
+    pluginIdFilter?: ConnectorPluginId
+  ): Promise<BotConnectorStatusSummary> {
     const hints = await collectWorkspaceHints(this.deps.manager, botSessionId);
     const ctx = this.hostContext(botSessionId);
-    const plugins: Partial<Record<ConnectorPluginId, ConnectorPluginStatus>> = {
-      schedule: { status: 'builtin' },
-    };
+    const plugins: Partial<Record<ConnectorPluginId, ConnectorPluginStatus>> = pluginIdFilter
+      ? {}
+      : { schedule: { status: 'builtin' } };
     for (const plugin of this.registry.values()) {
+      if (pluginIdFilter && plugin.pluginId !== pluginIdFilter) continue;
+      if (!isTriggerConnectorPlugin(plugin)) {
+        plugins[plugin.pluginId] = { status: 'needs_auth' };
+        continue;
+      }
       try {
         plugins[plugin.pluginId] = await plugin.checkAuth(ctx, hints);
       } catch {
@@ -979,9 +1216,9 @@ export class BotTriggerService {
 
   private scheduleNextTick(delayMs?: number): void {
     if (!this.lifecycle.isRunning) return;
-    if (this.runningPass) {
+    if (this.tickState._tag === 'running') {
       if (delayMs !== undefined && delayMs < TICK_MIN_SLEEP_MS) {
-        this.dirty = true;
+        this.tickState.dirty = true;
       }
       return;
     }
@@ -1008,17 +1245,16 @@ export class BotTriggerService {
     }
     const clampedDelay = Math.min(TICK_IDLE_SLEEP_MS, Math.max(250, computedDelay));
     const targetAt = now + clampedDelay;
-    if (this.timer && this.nextTickAt !== null && this.nextTickAt <= targetAt) {
+    if (this.tickState._tag === 'scheduled' && this.tickState.targetAt <= targetAt) {
       return;
     }
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
+    if (this.tickState._tag === 'scheduled') {
+      clearTimeout(this.tickState.timer);
     }
-    this.nextTickAt = targetAt;
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      this.nextTickAt = null;
+    const timer = setTimeout(() => {
+      if (this.tickState._tag === 'scheduled' && this.tickState.timer === timer) {
+        this.tickState = { _tag: 'idle' };
+      }
       this.lifecycle.track(
         this.runPass().catch((error) => {
           this.deps.logger.debug(
@@ -1027,21 +1263,29 @@ export class BotTriggerService {
         })
       );
     }, clampedDelay);
-    this.timer.unref?.();
+    timer.unref?.();
+    this.tickState = { _tag: 'scheduled', timer, targetAt };
   }
 
   async runPass(): Promise<void> {
     if (this.lifecycle.isDisposingOrDisposed) return;
-    if (this.runningPass) {
-      this.dirty = true;
+    if (this.tickState._tag === 'running') {
+      this.tickState.dirty = true;
       return;
     }
-    this.runningPass = true;
+    if (this.tickState._tag === 'scheduled') {
+      clearTimeout(this.tickState.timer);
+    }
+    const runState: Extract<TickSchedulerState, { _tag: 'running' }> = {
+      _tag: 'running',
+      dirty: false,
+    };
+    this.tickState = runState;
     await this.lifecycle.track(
       (async () => {
         try {
           for (let pass = 0; pass < 2; pass += 1) {
-            this.dirty = false;
+            runState.dirty = false;
             const now = this.now();
             const duePolls = this.connection.raw
               .prepare(
@@ -1079,12 +1323,13 @@ export class BotTriggerService {
               }
             }
 
-            if (!this.dirty || this.lifecycle.isDisposingOrDisposed) break;
+            if (!runState.dirty || this.lifecycle.isDisposingOrDisposed) break;
           }
         } finally {
-          const remainingDirty = this.dirty;
-          this.runningPass = false;
-          this.dirty = false;
+          const remainingDirty = runState.dirty;
+          if (this.tickState === runState) {
+            this.tickState = { _tag: 'idle' };
+          }
           if (this.lifecycle.isRunning) {
             this.scheduleNextTick(remainingDirty ? 250 : undefined);
           }
@@ -1099,8 +1344,8 @@ export class BotTriggerService {
   ): Promise<number> {
     const config = parseTriggerConfig(row.config_json, this.deps.logger, row.id);
     if (!config) return 0;
-    const runtime = this.registry.get(config.pluginId);
-    if (!runtime?.pollDelta) return 0;
+    const runtime = getTriggerPlugin(this.registry, config.pluginId);
+    if (!runtime) return 0;
 
     const now = this.now();
     const backoffPollMs = runtime.getPollIntervalMs?.(config) ?? DEFAULT_POLL_INTERVAL_MS;
@@ -1447,7 +1692,7 @@ export class BotTriggerService {
     const config = parseTriggerConfig(row.config_json, this.deps.logger, row.id);
     const summary = config ? formatConnectorTriggerSummary(config) : undefined;
     const pluginId = row.plugin_id as ConnectorPluginId;
-    const runtime = this.registry.get(pluginId);
+    const runtime = getTriggerPlugin(this.registry, pluginId);
     const ephemeral = Boolean(runtime?.ephemeralContext);
 
     const groupedBySubject = new Map<string, NormalizedTriggerEvent[]>();
@@ -1810,6 +2055,7 @@ export class BotTriggerService {
             });
             const deliveryCard = buildTriggerChannelDeliveryCard({
               pluginId,
+              pluginLabel: pluginDisplayName(this.registry, pluginId),
               triggerTitle,
               outcome,
               eventCount: turnRow.event_count,

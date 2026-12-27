@@ -78,11 +78,8 @@ import { startTraceSpan } from '@/utils/trace-span';
 import {
   type AcpLauncher,
   type AcpSessionPath,
-  captureAcpProtocolInitCompleted,
   captureAcpProtocolInitFailed,
-  captureAcpSessionEstablished,
   captureAcpSessionEstablishFailed,
-  captureAcpStartupCompleted,
   captureAcpStartupTimeout,
   classifyAcpProtocolReason,
 } from './acp-analytics';
@@ -2726,12 +2723,6 @@ export class AgentClient {
         `[AgentClient] Sorbet ACP service initialized: ${transport.agentInfo.name}@${transport.agentInfo.version ?? 'unknown'}`
       );
     }
-    captureAcpProtocolInitCompleted({
-      ...startupAnalyticsProps,
-      initDurationMs,
-      supportsResume:
-        transport.supportsResume || (transport.kind === 'v1' && transport.supportsLoadSession),
-    });
 
     if (
       transport.lodyCapabilities.worktreeProject?.version === 1 &&
@@ -3035,25 +3026,6 @@ export class AgentClient {
     if (startupEvents.length > 0) {
       await this.sessionRuntime.ingestEvents(startupEvents);
     }
-
-    const modeConfigOption = established.configOptions?.find(
-      (option) => option.category === 'mode' && option.type === 'select'
-    );
-    const modeConfigOptionCount =
-      modeConfigOption?.type === 'select' ? modeConfigOption.options.length : 0;
-    captureAcpSessionEstablished({
-      ...startupAnalyticsProps,
-      sessionPath,
-      availableModesCount: established.legacyModes?.availableModes.length ?? modeConfigOptionCount,
-      establishDurationMs: newSessionDurationMs,
-    });
-    captureAcpStartupCompleted({
-      ...startupAnalyticsProps,
-      sessionPath,
-      totalStartupMs: performance.now() - startupStart,
-      initDurationMs,
-      sessionEstablishDurationMs: newSessionDurationMs,
-    });
 
     this.acpSessionId = established.sessionId;
     this.notifiedNativeWork = this.getNativeWork();

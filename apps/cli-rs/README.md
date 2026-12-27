@@ -149,6 +149,18 @@ local proxy and Quick Tunnels. Remote process termination and encrypted workspac
 preview control are outside this integration. Without the worker bundle, the
 standalone binary retains the legacy local candidate interface.
 
+## Queued turns and Stop
+
+The first `session/dispatch-turn` request can arrive before or after its Loro
+queue row. Once the daemon sees that row, the request only wakes the queue.
+The stored message supplies the content. Withdrawing it also retires its pending
+request, so a retry cannot submit the original text.
+
+After Stop, a request may promote only its own unpaused, unedited row at the
+front of the ready queue. The daemon checks the turn ID while holding the session
+document lock. If the row disappeared, the next draft stays in place. Natural
+completion can still advance to the next ready message.
+
 ## Returning to the TypeScript daemon
 
 In ordinary workspaces, the Rust daemon records each successfully answered human

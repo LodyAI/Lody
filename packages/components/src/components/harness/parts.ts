@@ -142,6 +142,12 @@ export const parts = stylex.create({
     overflowWrap: 'anywhere',
     wordBreak: 'break-word',
   },
+  provSpinner: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    flexShrink: 0,
+    color: hx.muted,
+  },
   provSub: {
     fontSize: '12px',
     lineHeight: 1.4,

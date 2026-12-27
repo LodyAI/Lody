@@ -171,10 +171,10 @@ impl SessionSlot {
     pub(crate) fn new(
         session_id: &str,
         workspace_encrypted: bool,
-        permission_timeout_ms: u64,
+        permission_timeout_ms: impl Into<Option<u64>>,
     ) -> Self {
         let mut state = SessionState::new(session_id, workspace_encrypted, 0);
-        state.permission_timeout_ms = permission_timeout_ms;
+        state.permission_timeout_ms = permission_timeout_ms.into();
         let (native_watch_tx, _) = watch::channel((NativeSessionActivity::Unsupported, false));
         let (drain_active_tx, _) = watch::channel(false);
         let (history_sync_tx, _) = watch::channel(0u64);
@@ -1693,6 +1693,7 @@ pub(crate) async fn dp_lookup_owned_session_meta(
         .filter(|info| info.machine_id == mid)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn dp_promote_first_queued(
     dp: Arc<dyn DataPlaneSyncPort>,
     ws: WorkspaceId,
@@ -1701,6 +1702,7 @@ pub(crate) async fn dp_promote_first_queued(
     new_turn_id: String,
     ts: String,
     now_ms: Option<u64>,
+    expected_user_turn_id: Option<String>,
 ) -> Option<String> {
     match tokio::task::spawn_blocking(move || {
         dp.mutate_loro_session_doc(
@@ -1711,6 +1713,7 @@ pub(crate) async fn dp_promote_first_queued(
                 new_turn_id,
                 timestamp: ts,
                 now_ms,
+                expected_user_turn_id,
             },
         )
     })

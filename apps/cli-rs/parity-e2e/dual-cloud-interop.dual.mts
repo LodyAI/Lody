@@ -1725,7 +1725,14 @@ test('dual.6 regression: startDaemon returns full handle with hostPort and clean
 test('dual.7 regression: registerMockAcpV2 supports explicit machine/agent-config RPC mode for Rust while preserving default Flock mode', async () => {
   const wsId = 'ws-reg-7';
   const mid = 'mid-reg-7';
-  const makeStubHarness = (target: ParityTarget) => {
+  const makeStubHarness = (
+    target: ParityTarget,
+    rpcResponder?: (
+      payload: any,
+      attempt: number,
+      savedConfigs: Map<string, any>
+    ) => { status: number; json: any }
+  ) => {
     const rpcCalls: any[] = [];
     const dpUpdates: any[] = [];
     const savedConfigs = new Map<string, any>();
@@ -1756,6 +1763,7 @@ test('dual.7 regression: registerMockAcpV2 supports explicit machine/agent-confi
       workspaceId: wsId,
       machineRpc: async (payload: any) => {
         rpcCalls.push(payload);
+        if (rpcResponder) return rpcResponder(payload, rpcCalls.length, savedConfigs);
         const cfg = payload?.params?.config;
         if (cfg?.id) savedConfigs.set(cfg.id, cfg);
         return { status: 200, json: { ok: true, result: { outcome: { ok: true } } } };
@@ -1786,6 +1794,112 @@ test('dual.7 regression: registerMockAcpV2 supports explicit machine/agent-confi
   ]);
   assert.equal(defaultRust.rpcCalls.length, 0);
   assert.equal(defaultRust.dpUpdates.length, 1);
+
+  const preparingResponse = {
+    status: 200,
+    json: {
+      ok: true,
+      result: {
+        type: 'machine/agent-config',
+        action: 'operation',
+        outcome: {
+          ok: false,
+          code: 'unavailable',
+          error: 'Lody is still preparing the Agents on this machine.',
+        },
+      },
+    },
+  };
+
+  // Retries transient startup "still preparing" responses until the store becomes ready.
+  const recoveringNode = makeStubHarness('node', (payload, attempt, savedConfigs) => {
+    if (attempt <= 2) return preparingResponse;
+    const cfg = payload?.params?.config;
+    if (cfg?.id) savedConfigs.set(cfg.id, cfg);
+    return { status: 200, json: { ok: true, result: { outcome: { ok: true } } } };
+  });
+  await registerMockAcpV2(
+    recoveringNode.daemon,
+    recoveringNode.dp,
+    [{ id: 'cfg-reg-7', name: 'Dual Mock V2', args: ['/tmp/mock.mjs'] }],
+    { mode: 'rpc', rpcReadyTimeoutMs: 5_000, rpcRetryIntervalMs: 1 }
+  );
+  assert.equal(recoveringNode.rpcCalls.length, 3);
+  assert.equal(
+    new Set(recoveringNode.rpcCalls.map((c) => c.params.operationId)).size,
+    1,
+    'retries should keep the same operationId'
+  );
+
+  // Fails with a clear timeout message if the Agent store stays in "still preparing".
+  const stuckPreparingNode = makeStubHarness('node', () => preparingResponse);
+  await assert.rejects(
+    () =>
+      registerMockAcpV2(
+        stuckPreparingNode.daemon,
+        stuckPreparingNode.dp,
+        [{ id: 'cfg-reg-7', name: 'Dual Mock V2', args: ['/tmp/mock.mjs'] }],
+        { mode: 'rpc', rpcReadyTimeoutMs: 15, rpcRetryIntervalMs: 5 }
+      ),
+    (err: Error) => {
+      assert.match(err.message, /Timed out after 15ms/);
+      assert.match(err.message, /still preparing the Agents on this machine/);
+      return true;
+    }
+  );
+  assert.ok(stuckPreparingNode.rpcCalls.length >= 1);
+
+  // Never retries non-transient auth, validation, or non-startup unavailable failures.
+  const nonRetryableCases: Array<{ label: string; response: { status: number; json: any } }> = [
+    {
+      label: 'HTTP 403 auth failure',
+      response: { status: 403, json: { ok: false, error: 'forbidden' } },
+    },
+    {
+      label: 'validation error outcome',
+      response: {
+        status: 200,
+        json: {
+          ok: true,
+          result: { outcome: { ok: false, code: 'invalid', error: 'Invalid Agent config.' } },
+        },
+      },
+    },
+    {
+      label: 'non-startup unavailable (damaged Agent file)',
+      response: {
+        status: 200,
+        json: {
+          ok: true,
+          result: {
+            outcome: {
+              ok: false,
+              code: 'unavailable',
+              error: 'The Agent file on this machine is damaged: /tmp/agents.json',
+            },
+          },
+        },
+      },
+    },
+  ];
+  for (const { label, response } of nonRetryableCases) {
+    const stub = makeStubHarness('node', () => response);
+    await assert.rejects(
+      () =>
+        registerMockAcpV2(
+          stub.daemon,
+          stub.dp,
+          [{ id: 'cfg-reg-7', name: 'Dual Mock V2', args: ['/tmp/mock.mjs'] }],
+          { mode: 'rpc', rpcReadyTimeoutMs: 5_000, rpcRetryIntervalMs: 1 }
+        ),
+      (err: Error) => {
+        assert.match(err.message, /Failed to save mock Agent cfg-reg-7/);
+        return true;
+      },
+      `expected immediate rejection for ${label}`
+    );
+    assert.equal(stub.rpcCalls.length, 1, `must not retry ${label}`);
+  }
 });
 
 test('dual.8 regression: resolveOperationTarget fails immediately on terminal operation without target', async () => {

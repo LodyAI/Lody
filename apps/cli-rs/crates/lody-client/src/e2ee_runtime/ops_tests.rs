@@ -2683,3 +2683,227 @@ async fn reset_returns_error_and_deletes_nothing_when_archive_custody_load_fails
     wire_srv.abort();
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[tokio::test]
+async fn s5_ledger_history_supports_sparse_local_and_verified_audit_without_mutation() {
+    use crate::ClientReply;
+    use crate::runtime_rpc_method::RuntimeRpcMethod;
+    use std::sync::atomic::AtomicBool;
+
+    assert!(lody_mobile_projection::is_s5_supported_method(
+        "e2eeLedgerHistory"
+    ));
+    assert!(
+        lody_mobile_projection::s5_supported_methods()
+            .iter()
+            .any(|m| m == "e2eeLedgerHistory"),
+        "capabilities must advertise e2eeLedgerHistory"
+    );
+    assert_eq!(
+        RuntimeRpcMethod::parse("e2eeLedgerHistory"),
+        Some(RuntimeRpcMethod::E2eeLedgerHistory)
+    );
+
+    struct AuditHistoryCloudRpc {
+        records_hex: parking_lot::Mutex<Vec<String>>,
+        genesis_hash: parking_lot::Mutex<String>,
+        head_hash: parking_lot::Mutex<String>,
+        conflict_mode: AtomicBool,
+    }
+
+    #[async_trait]
+    impl E2eeCloudRpcPort for AuditHistoryCloudRpc {
+        async fn call_e2ee_endpoint(&self, endpoint: E2eeConvexEndpoint) -> PortResult<Value> {
+            match endpoint {
+                E2eeConvexEndpoint::E2eeWorkspacesHistoryAudit {
+                    workspace_id,
+                    checkpoint_length,
+                    checkpoint_head_hash,
+                    ..
+                } => {
+                    let records = self.records_hex.lock().clone();
+                    let genesis = self.genesis_hash.lock().clone();
+                    let head = self.head_hash.lock().clone();
+                    let conflict = self.conflict_mode.load(Ordering::SeqCst);
+                    assert_eq!(checkpoint_length, records.len() as u64);
+                    assert_eq!(checkpoint_head_hash, head);
+                    Ok(json!({
+                        "workspaceId": workspace_id,
+                        "genesisHash": genesis,
+                        "checkpoint": {
+                            "length": if conflict { records.len() as u64 + 1 } else { records.len() as u64 },
+                            "headHash": head,
+                        },
+                        "recordsHex": records,
+                        "nextCursor": Value::Null,
+                    }))
+                }
+                _ => Err(PortError::new(PortErrorKind::NotFound, "not_mocked")),
+            }
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "lody-s5-ledger-history-{}",
+        hex::encode(crate::util::random_bytes::<8>().unwrap())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (wire, wire_srv) = spawn_dummy_wire();
+    let backend = Arc::new(OfferTestBackend(test_profile()));
+    let kek = Arc::new(TestKekPort::default());
+    let bridge = Arc::new(OfferTestBridge {
+        kek: Arc::clone(&kek),
+    });
+    let store = Arc::new(MemE2eeStore::new());
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let sim_cloud = Arc::new(SimControlCloud::default());
+    let server_id = test_profile().server_id.as_str().to_string();
+    let cloud = Arc::new(AuditHistoryCloudRpc {
+        records_hex: parking_lot::Mutex::new(Vec::new()),
+        genesis_hash: parking_lot::Mutex::new(String::new()),
+        head_hash: parking_lot::Mutex::new(String::new()),
+        conflict_mode: AtomicBool::new(false),
+    });
+    let engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            wire,
+            backend,
+            bridge,
+            Arc::clone(&store) as Arc<dyn loro_e2ee::E2eeStore>,
+            clock,
+        )
+        .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn E2eeBackend>)
+        .with_cloud_rpc(Arc::clone(&cloud) as Arc<dyn E2eeCloudRpcPort>),
+    );
+    engine.pins.load_and_bind(&dir, &server_id).unwrap();
+
+    // Create workspace via mobile create_group + sync_ledger path.
+    // `sync_ledger` does not issue unverified secondary fetches; when local raw records
+    // are absent/sparse, `local` reports `records.len() < totalLength` and `audit`
+    // performs the full verified replay from genesis on demand.
+    let ws = WorkspaceId("ws-s5-ledger-history".to_string());
+    let ClientReply::Json { data: created, .. } = engine
+        .execute_e2ee_command(&ws, "create_group", json!({}))
+        .await
+        .expect("create_group")
+    else {
+        panic!("json");
+    };
+    let genesis_hash = created["genesisHash"].as_str().unwrap().to_string();
+    let gid = crate::util::decode_hex_32(&genesis_hash, "genesisHash").unwrap();
+    engine
+        .execute_e2ee_command(&ws, "sync_ledger", json!({ "genesisHash": genesis_hash }))
+        .await
+        .expect("sync_ledger");
+
+    // Fetch canonical events from SimControlCloud so our audit mock serves the exact ledger.
+    let sim_page = sim_cloud
+        .fetch_ledger_events(&gid, 0, 129)
+        .await
+        .expect("sim events");
+    let full_records: Vec<String> = sim_page
+        .events
+        .iter()
+        .map(|ev| hex::encode(&ev.signed_event_cbor))
+        .collect();
+    assert!(!full_records.is_empty());
+
+    let local_before_audit = engine
+        .execute_s5_rpc(
+            "e2eeLedgerHistory",
+            json!({ "workspaceId": ws.0, "mode": "local" }),
+        )
+        .await
+        .expect("local e2eeLedgerHistory");
+    let head_hash = local_before_audit["headHash"].as_str().unwrap().to_string();
+    assert_eq!(local_before_audit["totalLength"], full_records.len() as u64);
+    assert_eq!(local_before_audit["auditedFullHistory"], false);
+    let genesis_record_hex = full_records[0].clone();
+
+    *cloud.records_hex.lock() = full_records.clone();
+    *cloud.genesis_hash.lock() = genesis_hash.clone();
+    *cloud.head_hash.lock() = head_hash.clone();
+
+    // Simulate sparse snapshot-joined local records: retain only genesis (index 0).
+    let mut sparse_map = std::collections::BTreeMap::new();
+    sparse_map.insert(0u64, genesis_record_hex);
+    engine
+        .desktop_ledger_records
+        .write()
+        .insert(ws.clone(), sparse_map);
+
+    let local = engine
+        .execute_s5_rpc(
+            "e2eeLedgerHistory",
+            json!({ "workspaceId": ws.0, "mode": "local" }),
+        )
+        .await
+        .expect("local e2eeLedgerHistory");
+    assert_eq!(local["workspaceId"], ws.0);
+    assert_eq!(local["genesisHash"], genesis_hash);
+    assert_eq!(local["headHash"], head_hash);
+    assert_eq!(local["totalLength"], full_records.len() as u64);
+    let local_records = local["records"].as_array().unwrap();
+    assert_eq!(local_records.len(), 1);
+    assert_eq!(local_records[0]["index"], 0);
+    assert_eq!(local_records[0]["operationType"], "genesis");
+
+    // Audit mode replays from genesis, verifies stateDigest, returns full records,
+    // and leaves local sparse records untouched.
+    let audited = engine
+        .execute_s5_rpc(
+            "e2eeLedgerHistory",
+            json!({ "workspaceId": ws.0, "mode": "audit" }),
+        )
+        .await
+        .expect("audit e2eeLedgerHistory");
+    assert_eq!(audited["auditedFullHistory"], true);
+    assert_eq!(
+        audited["records"].as_array().unwrap().len(),
+        full_records.len()
+    );
+    assert_eq!(
+        engine.load_workspace_records_and_position(&ws).0.len(),
+        1,
+        "audit mode must never mutate local sparse records"
+    );
+
+    // Endpoint conflict is rejected fail-closed.
+    cloud.conflict_mode.store(true, Ordering::SeqCst);
+    let err = engine
+        .execute_s5_rpc(
+            "e2eeLedgerHistory",
+            json!({ "workspaceId": ws.0, "mode": "audit" }),
+        )
+        .await
+        .expect_err("endpoint conflict must fail audit");
+    assert!(
+        err.to_string().contains("e2ee_audit_endpoint_conflict"),
+        "expected e2ee_audit_endpoint_conflict, got {err}"
+    );
+
+    // Losing access to the device key must not turn a device audit into an
+    // account-only request. The local verified history stays readable.
+    cloud.conflict_mode.store(false, Ordering::SeqCst);
+    kek.wrapped.lock().clear();
+    let audit_error = engine
+        .execute_s5_rpc(
+            "e2eeLedgerHistory",
+            json!({ "workspaceId": ws.0, "mode": "audit" }),
+        )
+        .await
+        .expect_err("audit needs the bound device credential");
+    assert_eq!(audit_error.kind, PortErrorKind::Forbidden);
+    let retained = engine
+        .execute_s5_rpc(
+            "e2eeLedgerHistory",
+            json!({ "workspaceId": ws.0, "mode": "local" }),
+        )
+        .await
+        .expect("read local history without unwrapping the device credential");
+    assert_eq!(retained["records"], local["records"]);
+
+    wire_srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}

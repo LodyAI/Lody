@@ -1103,7 +1103,7 @@ describe('SessionBrowserPanel controller', () => {
     expect(el.textContent).toContain('Failed to copy error');
   });
 
-  it('freezes a snapshot backdrop and hides PublicBrowserSurface without re-calling setBounds when Base UI popovers or listboxes open', async () => {
+  it('keeps the native page visible across parent renders and freezes it for popovers and listboxes', async () => {
     const [{ PublicBrowserSurface: RealPublicBrowserSurface }, { PublicBrowserSessionMenu }, ipc] =
       await Promise.all([
         vi.importActual<typeof import('../src/components/sessions/public-browser-surface')>(
@@ -1121,6 +1121,8 @@ describe('SessionBrowserPanel controller', () => {
     const prevGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect;
     const prevRaf = window.requestAnimationFrame;
     let viewVisible = false;
+    let viewWasHidden = false;
+    let emitState: ((payload: unknown) => void) | undefined;
     let setBoundsCalls = 0;
     let snapshotMountedBeforeHide = false;
     const snapshotDataUrl = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
@@ -1178,16 +1180,16 @@ describe('SessionBrowserPanel controller', () => {
       for (let i = 0; i < 6; i += 1) await Promise.resolve();
     };
 
+    const state: S.ElectronPublicBrowserState = {
+      browserId,
+      phase: 'ready',
+      url: 'https://example.com/',
+      canGoBack: false,
+      canGoForward: false,
+    };
     window.__LODY_ELECTRON__ = true;
     ipc.setElectronIpcBridgeOverride({
       invoke: async (channel, payload) => {
-        const state: S.ElectronPublicBrowserState = {
-          browserId,
-          phase: 'ready',
-          url: 'https://example.com/',
-          canGoBack: false,
-          canGoForward: false,
-        };
         if (channel === 'publicBrowser.create') {
           viewVisible = true;
           return { ok: true, state };
@@ -1201,6 +1203,7 @@ describe('SessionBrowserPanel controller', () => {
         }
         if (channel === 'publicBrowser.setVisible') {
           const nextVisible = Boolean((payload as { visible?: boolean }).visible);
+          if (!nextVisible) viewWasHidden = true;
           if (!nextVisible && q(host, '[data-public-browser-snapshot]')) {
             snapshotMountedBeforeHide = true;
           }
@@ -1212,11 +1215,16 @@ describe('SessionBrowserPanel controller', () => {
         }
         return { ok: true, state };
       },
-      on: () => () => {},
+      on: (channel, listener) => {
+        if (channel === 'publicBrowser.state') emitState = listener;
+        return () => {
+          if (emitState === listener) emitState = undefined;
+        };
+      },
     });
 
-    try {
-      await act(async () => {
+    const renderSurface = (onStateChange: (state: S.ElectronPublicBrowserState) => void) =>
+      act(async () => {
         surfaceRoot.render(
           <Provider store={store}>
             <div>
@@ -1225,7 +1233,7 @@ describe('SessionBrowserPanel controller', () => {
                 browserId={browserId}
                 navigationRequest={null}
                 active
-                onStateChange={() => {}}
+                onStateChange={onStateChange}
                 onNavigationRequestConsumed={() => {}}
               />
             </div>
@@ -1233,8 +1241,22 @@ describe('SessionBrowserPanel controller', () => {
         );
         await flushAsync();
       });
+
+    try {
+      await renderSurface(() => {});
       expect(viewVisible).toBe(true);
+      // The project sidebar supplies a new title callback on each parent render.
+      // Even a transient hide before the next bounds reply exposes the white host.
+      let title: string | undefined;
+      await renderSurface((next) => {
+        title = next.title;
+      });
+      expect(viewWasHidden).toBe(false);
       expect(setBoundsCalls).toBe(0);
+      await act(async () => {
+        emitState?.({ ...state, title: 'Updated title' });
+      });
+      expect(title).toBe('Updated title');
 
       // Opening the real Base UI popover paints the freeze-frame snapshot before hiding the
       // native WebContentsView and does not re-trigger setBounds.

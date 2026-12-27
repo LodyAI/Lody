@@ -19,7 +19,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 impl LoroE2eeRuntimeEngine {
-    /// A read failure (including an older server) leaves the ordinary mailbox usable.
+    /// An unlocked personal device can receive its missing current key from
+    /// either the committed publication or its ordinary mailbox.
     pub(super) async fn receive_missing_epoch(
         &self,
         ws: &WorkspaceId,
@@ -59,23 +60,23 @@ impl LoroE2eeRuntimeEngine {
                 "e2ee workspace changed during key receipt",
             ));
         }
-        let Some(envelope) = envelope else {
-            lody_telemetry::tracing::debug!(
-                epoch = snap.epoch,
-                "no verified staged envelope available"
-            );
-            return Ok(None);
-        };
         if current.map_err(|err| self.finish_runtime_err(ws, err))? != *snap {
             return Ok(None);
         }
-        let report = receive_staged_envelope(rt, snap.genesis, device, envelope)
+        if let Some(envelope) = envelope {
+            let report = receive_staged_envelope(rt, snap.genesis, device, envelope)
+                .await
+                .map_err(|err| self.finish_runtime_err(ws, err))?;
+            if report.installed_epochs.contains(&snap.epoch) {
+                return Ok(Some(report));
+            }
+        }
+        // Activation has no follow-up refresh. Older servers and publications
+        // without this device's copy can still have a valid mailbox delivery.
+        rt.sync_envelopes()
             .await
-            .map_err(|err| self.finish_runtime_err(ws, err))?;
-        Ok(report
-            .installed_epochs
-            .contains(&snap.epoch)
-            .then_some(report))
+            .map(Some)
+            .map_err(|err| self.finish_runtime_err(ws, err))
     }
 
     async fn read_staged_envelope(

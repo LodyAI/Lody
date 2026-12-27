@@ -26,12 +26,14 @@ import { useNavigate } from '@tanstack/react-router';
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useReducer,
   useRef,
   useState,
   type ComponentProps,
   type ReactNode,
 } from 'react';
+import { Result } from 'effect';
 import { Alert } from '@lody/ui/alert';
 import { useSetAtom } from 'jotai';
 import { RouteMessage } from '@/components/route-message';
@@ -72,9 +74,11 @@ import {
 import { E2eeConsoleSection, type E2eeConsoleTab } from '@/components/pages/e2ee-console-section';
 import {
   appendLedgerHistory,
+  bytesToHex,
   hostLedgerHistory,
   type VerifiedLedgerHistory,
 } from '@/lib/e2ee-ledger-history';
+import { auditLedgerHistory, mergeAuditedLedgerHistory } from '@/lib/e2ee-ledger-audit';
 import {
   readE2eeGenesisPin,
   readWorkspaceModeEvidence,
@@ -91,7 +95,7 @@ import {
   e2eeControlDiagnostics,
   type E2eeControlFailure,
 } from '@/lib/e2ee-control-failure';
-import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { isWebAssemblyCryptoAvailable, ledgerStateDigest } from '@lody/e2ee-core/protocol';
 import { E2eeWebAssemblyUnavailableError } from '../../providers/cloud-e2ee-workspaces';
 
 // Retain actual incomplete reader owners across control-page unmounts.
@@ -208,6 +212,22 @@ export function E2eeWorkspaceConsole({
   const scopeRef = useRef(scope);
   const readOwner = useRef<{ publish?: () => Promise<void> } | null>(null);
   scopeRef.current = scope;
+  const [audited, setAudited] = useState<{
+    identity: string;
+    history: VerifiedLedgerHistory;
+  } | null>(null);
+  const [fullHistoryLoad, setFullHistoryLoad] = useState<{
+    identity: string;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
+  const fullHistoryAbort = useRef<AbortController | null>(null);
+  useEffect(() => {
+    return () => {
+      fullHistoryAbort.current?.abort();
+      fullHistoryAbort.current = null;
+    };
+  }, [identity]);
   const [state, setState] = useState<{
     scope: string;
     identity: string;
@@ -707,6 +727,17 @@ export function E2eeWorkspaceConsole({
     };
   }, [scope, authenticated, port, workspaceId, directoryRevision]);
   const current = state.identity === identity ? state : null;
+  const currentHistory = current?.history ?? null;
+  const displayedHistory = useMemo(
+    () =>
+      currentHistory
+        ? mergeAuditedLedgerHistory(
+            currentHistory,
+            audited?.identity === identity ? audited.history : null
+          )
+        : null,
+    [currentHistory, audited, identity]
+  );
   const workspaceSlug =
     workspaces.status === 'ready'
       ? workspaces.workspaces.find((workspace) => workspace.id === workspaceId)?.slug
@@ -1170,6 +1201,52 @@ export function E2eeWorkspaceConsole({
         )}
     </>
   );
+  const loadFullHistory =
+    port &&
+    currentHistory?.locallyPinned &&
+    displayedHistory &&
+    displayedHistory.records.length < displayedHistory.view.length
+      ? () => {
+          if (fullHistoryAbort.current) return;
+          const controller = new AbortController();
+          fullHistoryAbort.current = controller;
+          const targetIdentity = identity;
+          const targetHistory = currentHistory;
+          setFullHistoryLoad({ identity: targetIdentity, loading: true, error: null });
+          void (async () => {
+            try {
+              const result = await auditLedgerHistory({
+                workspaceId,
+                genesisHash: bytesToHex(targetHistory.view.genesis.toBytes()),
+                expected: {
+                  length: targetHistory.view.length,
+                  headHash: bytesToHex(targetHistory.view.head.toBytes()),
+                  stateDigest: bytesToHex(
+                    Result.getOrThrow(ledgerStateDigest(targetHistory.view)).toBytes()
+                  ),
+                },
+                read: port.history,
+                signal: controller.signal,
+                progress: () => {},
+              });
+              if (!controller.signal.aborted) {
+                setAudited({ identity: targetIdentity, history: result.history });
+                setFullHistoryLoad({ identity: targetIdentity, loading: false, error: null });
+              }
+            } catch {
+              if (!controller.signal.aborted) {
+                setFullHistoryLoad({
+                  identity: targetIdentity,
+                  loading: false,
+                  error: t('e2ee.control.loadFullHistoryFailed'),
+                });
+              }
+            } finally {
+              if (fullHistoryAbort.current === controller) fullHistoryAbort.current = null;
+            }
+          })();
+        }
+      : undefined;
   return (
     <E2eeWorkspaceControlPage
       // Open disclosures belong to one workspace.
@@ -1226,7 +1303,7 @@ export function E2eeWorkspaceConsole({
         current?.scope === scope && !current.failure ? current.nativeStatus?.memberRole : undefined
       }
       genesisHash={current?.descriptor?.genesisHash}
-      history={current?.history ?? null}
+      history={displayedHistory}
       loading={!current || current.loading || current.scope !== scope}
       failure={current?.failure ?? null}
       unavailable={!port || !accountId}
@@ -1246,6 +1323,9 @@ export function E2eeWorkspaceConsole({
       onLoadMore={() => {
         void loadMore();
       }}
+      onLoadFullHistory={loadFullHistory}
+      loadingFullHistory={fullHistoryLoad?.identity === identity && fullHistoryLoad.loading}
+      fullHistoryError={fullHistoryLoad?.identity === identity ? fullHistoryLoad.error : null}
       onRefresh={refresh}
       onOpen={authorizedPersonal && presentation === 'page' ? openCurrentWorkspace : undefined}
       openDisabled={!workspaceSlug}
@@ -1321,6 +1401,10 @@ export function E2eeWorkspaceConsole({
             workspaceId={workspaceId}
             history={current.history}
             read={port.history}
+            onVerified={(verified) => {
+              setAudited({ identity, history: verified });
+              setFullHistoryLoad(null);
+            }}
           />
         </E2eeConsoleSection>
       )}

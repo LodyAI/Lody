@@ -12,7 +12,7 @@ import {
   type MemoryRepoStatus,
   type MemoryRepoWriteMode,
   type MemoryRepoWriteResult,
-} from '@lody/shared';
+} from '@lody/shared/memory-repo';
 
 /** Canonical storage DTO aliases re-exported from `@lody/shared`. */
 export type MemoryStorageEntry = MemoryRepoEntry;

@@ -511,9 +511,6 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                 assert_eq!(args["credential"].as_str().unwrap().len(), 64);
                 Ok(json!(group))
             }
-            E2eeConvexEndpoint::E2eeWorkspacesDescribe { workspace_id } => {
-                Ok(json!({ "genesisHash": hex::encode(self.gid_for(&workspace_id)?) }))
-            }
             E2eeConvexEndpoint::E2eeWorkspacesHistory {
                 workspace_id,
                 from_index,
@@ -637,6 +634,29 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                     .map(|(id, frame_hex)| json!({ "id": id, "frameHex": frame_hex }))
                     .collect();
                 Ok(json!({ "items": items, "next": Value::Null }))
+            }
+            E2eeConvexEndpoint::E2eeMembersWorkspaces => {
+                let items: Vec<Value> = self
+                    .workspace_geneses
+                    .lock()
+                    .iter()
+                    .map(|(ws_id, gid)| {
+                        json!({
+                            "id": ws_id,
+                            "contentMode": "e2ee",
+                            "genesisHash": hex::encode(gid),
+                        })
+                    })
+                    .collect();
+                Ok(Value::Array(items))
+            }
+            E2eeConvexEndpoint::E2eeWorkspacesDescribe { workspace_id } => {
+                let gid = self.gid_for(&workspace_id)?;
+                Ok(json!({
+                    "workspaceId": workspace_id,
+                    "contentMode": "e2ee",
+                    "genesisHash": hex::encode(gid),
+                }))
             }
             other => self.members.lock().call(other),
         }

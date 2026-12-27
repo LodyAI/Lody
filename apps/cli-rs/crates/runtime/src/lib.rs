@@ -224,11 +224,10 @@ pub use workspace::{
 
 const DEFAULT_SETTLING_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn permission_timeout_from_env() -> Duration {
+fn permission_timeout_from_env() -> Option<Duration> {
     lody_env::RuntimeTestEnv::from_process()
         .permission_timeout_ms
         .map(Duration::from_millis)
-        .unwrap_or_else(|| Duration::from_millis(lody_kernel::DEFAULT_PERMISSION_TIMEOUT_MS))
 }
 
 pub type AgentEnvBuilder = dyn Fn(&Path) -> BTreeMap<String, String> + Send + Sync;
@@ -314,7 +313,7 @@ pub struct DaemonRuntime {
     pub(crate) refreshed_project_git_workspaces:
         Arc<parking_lot::Mutex<std::collections::HashSet<WorkspaceId>>>,
     settling_timeout: Duration,
-    permission_timeout: Duration,
+    permission_timeout: Option<Duration>,
     cancel_drain_timeout: Duration,
     launch_mode: String,
     schedules_disabled_override: Arc<std::sync::atomic::AtomicBool>,

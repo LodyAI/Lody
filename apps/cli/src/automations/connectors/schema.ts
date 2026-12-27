@@ -111,6 +111,7 @@ export type StoredChannelContextRow = {
   plugin_id: string;
   tenant_key: string;
   chat_id: string;
+  group_scope_id: string | null;
   chat_type: 'p2p' | 'group';
   thread_id: string | null;
   external_user_id: string;
@@ -129,7 +130,8 @@ export type StoredCardActionRow = {
   connection_id: string;
   context_session_id: string;
   chat_id: string;
-  chat_type: string;
+  group_scope_id: string | null;
+  chat_type: 'p2p' | 'group';
   anchor_message_id: string | null;
   action_id: string;
   label: string;
@@ -277,6 +279,7 @@ const BOT_CONNECTOR_DDL = `
     plugin_id TEXT NOT NULL,
     tenant_key TEXT NOT NULL DEFAULT '',
     chat_id TEXT NOT NULL,
+    group_scope_id TEXT,
     chat_type TEXT NOT NULL DEFAULT 'p2p',
     thread_id TEXT,
     external_user_id TEXT NOT NULL,
@@ -342,6 +345,7 @@ const BOT_CONNECTOR_DDL = `
     connection_id TEXT NOT NULL,
     context_session_id TEXT NOT NULL,
     chat_id TEXT NOT NULL,
+    group_scope_id TEXT,
     chat_type TEXT NOT NULL DEFAULT 'p2p',
     anchor_message_id TEXT,
     action_id TEXT NOT NULL,
@@ -408,7 +412,18 @@ export function initBotConnectorSchema(connection: OrchestrationConnection): voi
   if (version > BOT_CONNECTOR_SCHEMA_VERSION) {
     throw new Error('BOT_CONNECTOR_DATABASE_VERSION_UNSUPPORTED');
   }
-  if (version >= BOT_CONNECTOR_SCHEMA_VERSION) return;
-  db.exec(BOT_CONNECTOR_DDL);
-  db.pragma(`user_version = ${BOT_CONNECTOR_SCHEMA_VERSION}`);
+  if (version < BOT_CONNECTOR_SCHEMA_VERSION) {
+    db.exec(BOT_CONNECTOR_DDL);
+    db.pragma(`user_version = ${BOT_CONNECTOR_SCHEMA_VERSION}`);
+    return;
+  }
+  // Ensure optional scope columns exist on existing local v1 SQLite files without requiring manual wipe.
+  const ensureColumn = (table: string, column: string, ddlType: string) => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddlType}`);
+    }
+  };
+  ensureColumn('bot_channel_contexts', 'group_scope_id', 'TEXT');
+  ensureColumn('bot_channel_card_actions', 'group_scope_id', 'TEXT');
 }

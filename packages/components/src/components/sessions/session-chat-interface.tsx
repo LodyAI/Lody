@@ -336,26 +336,18 @@ import SessionChatStream, {
   type UserMessageEditMentionContext,
   type UserMessageEditSubmission,
 } from '../ai-gui';
-import { createGenuiCapabilities } from '../ai-gui/genui/genui-capabilities';
-import { GenuiCapabilitiesContext } from '../ai-gui/genui/genui-capabilities-context';
 import {
-  appendGenuiDiagnosticsNote,
-  createGenuiDiagnosticsQueue,
-  createStoredGenuiFingerprintStore,
-} from '../ai-gui/genui/genui-diagnostics';
-import { GenuiDiagnosticsContext } from '../ai-gui/genui/genui-diagnostics-context';
-import { GenuiStateContext } from '../ai-gui/genui/genui-state-context';
-import {
-  appendGenuiStateNote,
-  createGenuiStateTracker,
-} from '../ai-gui/genui/genui-state-feedback';
+  SessionGenuiProvider,
+  useSessionGenuiHost,
+  useSessionGenuiTurnNotes,
+} from '../ai-gui/genui/use-session-genui-host';
 import { MessageSendStatusContext } from '../ai-gui/message-send-status-context';
 import { format, formatDistanceToNow } from 'date-fns';
 import type { Locale } from 'date-fns';
 import { getDateFnsLocale } from '@/lib/date-fns-locale';
 import { buildSessionLink } from '@lody/shared/session-link';
 import { buildAppSessionUrl } from '@/lib/session-app-url';
-import { openSessionDeepLink, openTodayDeepLink } from '@/lib/session-deep-link';
+import { openSessionDeepLink } from '@/lib/session-deep-link';
 import { resolveSessionOpenInIdePathTarget } from '@/lib/session-open-in-ide-path';
 import {
   normalizeSessionFileActionPlatform,
@@ -551,15 +543,17 @@ import {
 import { SessionPin } from './session-pin';
 import { SessionPinContext, type SessionPinContextValue } from './session-pin-context';
 import { SessionSyncingIndicator } from './session-syncing-indicator';
-import { ConversationSkeleton } from '@/components/ai-gui/conversation-sync-placeholders';
+import {
+  ConversationLoadFailed,
+  ConversationSkeleton,
+} from '@/components/ai-gui/conversation-sync-placeholders';
 import {
   resolveHistoryLiveSync,
   type LiveTurnActivity,
 } from '@/components/ai-gui/assistant-turn-timing';
 import { useHistoryLiveWindow } from '@/hooks/use-history-live-window';
 import { sessionUnsentNewConversationAtomFamily } from '@/atoms/session-send-status';
-import { useDisplayedContentSyncState } from '@/hooks/use-displayed-content-sync-state';
-import { resolveSessionContentSyncState } from '@/lib/session-content-sync-state';
+import { useSessionContentSyncState } from '@/hooks/use-displayed-content-sync-state';
 import { ChildTabEmptyState } from './child-tab-empty-state';
 import {
   SessionConversationPage,
@@ -608,7 +602,6 @@ import {
 import {
   latestGoalFromFacts,
   latestProposedPlanFromFacts,
-  permissionRequestsFromFacts,
   schedulingEntriesFromFacts,
   useSessionTurnFacts,
 } from './session-turn-facts';
@@ -1080,11 +1073,9 @@ import type { QuoteSourceNavigator } from '@/components/ai-gui/quote-source-cont
 import { usePostHog } from '@/lib/posthog-context';
 import {
   capturePostHogEvent,
-  capturePostHogOutcome,
   getDurationSinceMs,
   getPerformanceNowMs,
 } from '@/lib/posthog-analytics';
-import type { AnalyticsOutcome } from '@lody/shared';
 import { collectPendingScheduledTasksFromHistory, type PendingScheduledTask } from '@lody/shared';
 import {
   getPullRequestNumber,
@@ -1407,7 +1398,6 @@ export function SessionHistoryButton({
       variant={compact ? 'ghost' : 'secondary'}
       size="small"
       icon={compact}
-
       disabled={historySessions.length === 0}
     >
       <History
@@ -3138,20 +3128,9 @@ export const SessionChatInterface = memo(
       pendingRemoteHtmlFile?.sessionId === session.id ? pendingRemoteHtmlFile.fileName : null;
     // Set by the confirm action so the dialog's close does not also count as a deny.
     const remotePortAllowedRef = useRef(false);
-    // Settled `genui` render failures for this session, deduplicated and bounded.
-    // They ride the next turn's execution prompt; authored input blocks stay as typed.
-    const genuiDiagnostics = useMemo(
-      () =>
-        createGenuiDiagnosticsQueue({
-          fingerprintStore: createStoredGenuiFingerprintStore(
-            `lody:genui-diagnostics:v1:${session.id}`
-          ),
-        }),
-      [session.id]
-    );
-    // User-modified `genui` surface state for this session; only changed slots ride
-    // the next turn's execution prompt so follow-up questions see adjusted controls.
-    const genuiStateTracker = useMemo(() => createGenuiStateTracker(), [session.id]);
+    // Settled `genui` render failures and user-modified surface state for this session;
+    // they ride the next turn's execution prompt without mutating authored input blocks.
+    const genuiTurnNotes = useSessionGenuiTurnNotes(session.id);
     const optimisticFork = useOptimisticForkRecord(session.id);
     const isOptimisticForkRequesting = optimisticFork?.status.kind === 'requesting';
     const {
@@ -3686,20 +3665,6 @@ export const SessionChatInterface = memo(
     const previousStatusTypeRef = useRef<SessionStatus['type'] | undefined>(session.status?.type);
     const pendingUserInterruptRef = useRef(false);
     const steeringQueueItemIdsRef = useRef(new Set<string>());
-    // requestId -> { shownAtMs, requestKind, toolKind }. Tracks permission
-    // requests already observed so the diff effect emits shown/responded exactly
-    // once per request. shownAtMs uses performance.now() (local-only wait timing).
-    const permissionRequestStateRef = useRef<
-      Map<
-        string,
-        {
-          shownAtMs: number;
-          requestKind: 'ask_user_question' | 'tool_permission';
-          toolKind: ToolKind | null;
-          responded: boolean;
-        }
-      >
-    >(new Map());
     const isArchivedSession = session.isArchived === true;
     const editSkillAgent = useMemo(
       () =>
@@ -3984,19 +3949,16 @@ export const SessionChatInterface = memo(
     // How current the shown conversation is: a skeleton while nothing is cached,
     // "Syncing" in the info bar while a cached copy catches up. "Caught up"
     // is sticky per open, so later sync blips (live output) stay quiet.
-    const contentCaughtUpRef = useRef({ sessionId: session.id, caughtUp: false });
-    if (contentCaughtUpRef.current.sessionId !== session.id) {
-      contentCaughtUpRef.current = { sessionId: session.id, caughtUp: false };
-    }
-    if (sessionDocSyncState === 'synced') contentCaughtUpRef.current.caughtUp = true;
-    const contentSyncState = useDisplayedContentSyncState(
-      resolveSessionContentSyncState({
-        docReady: effectiveDocReady,
-        historyLength: sessionHistoryLength,
-        syncState: forkSurface.isShowingPreview ? 'synced' : sessionDocSyncState,
-        hasCaughtUp: contentCaughtUpRef.current.caughtUp || forkSurface.isShowingPreview,
-        knownToHaveMessages: session.lastMessageAt != null,
-      })
+    const contentSyncState = useSessionContentSyncState(session.id, {
+      docReady: effectiveDocReady,
+      historyLength: sessionHistoryLength,
+      syncState: sessionDocSyncState,
+      knownToHaveMessages: session.lastMessageAt != null,
+      isPreview: forkSurface.isShowingPreview,
+    });
+    const retryContentSync = useCallback(
+      async () => runtime?.retrySessionSync?.(session.id, session.machineId),
+      [runtime, session.id, session.machineId]
     );
 
     const mcpSelection = useSessionMcpSelection(sessionConversationConfig.mcpServerIds, {
@@ -5552,19 +5514,13 @@ export const SessionChatInterface = memo(
       resolveTurnExtras: (inputBlocks) => {
         const prompt = extractPromptPreviewFromInputBlocks(inputBlocks);
         return {
-          prompt: appendGenuiStateNote(
-            appendGenuiDiagnosticsNote(prompt, genuiDiagnostics.formatNote()),
-            genuiStateTracker.formatNote()
-          ),
+          prompt: genuiTurnNotes.formatTurnPrompt(prompt),
           issuePRMentions: prompt
             ? extractIssuePRMentionsFromText(prompt, knownIssuePrItems, repoFullName)
             : undefined,
         };
       },
-      onTurnAccepted: () => {
-        genuiDiagnostics.clear();
-        genuiStateTracker.markSent();
-      },
+      onTurnAccepted: genuiTurnNotes.markTurnSent,
       observer: {
         onInterruptStart: () => {
           pendingUserInterruptRef.current = true;
@@ -5948,67 +5904,33 @@ export const SessionChatInterface = memo(
       ]
     );
 
-    /**
-     * The `lody.*` manifest surfaces expose to genui programs. Every member is
-     * fire-and-forget (the confined evaluator is synchronous) and gated by
-     * `GenuiSurface` to run only inside user-triggered event handlers.
-     */
-    const genuiCapabilities = useMemo<Record<string, unknown>>(
-      () =>
-        ({
-          ...createGenuiCapabilities({
-            workspaceId,
-            currentUserId: currentUser?.id ?? session.userId,
-            sendPrompt: (prompt) => {
-              void dispatchPrompt(prompt).catch((error: unknown) => {
-                console.warn('genui lody.sendPrompt failed', { sessionId: session.id, error });
-              });
-            },
-            fillPrompt: isArchivedSession
-              ? undefined
-              : (text) => {
-                  inputAreaRef.current?.setInputText(text);
-                  inputAreaRef.current?.focusInput();
-                },
-            copyText: copyTextToClipboard,
-            openFile: onFilePathClick ? (filePath) => onFilePathClick(filePath) : undefined,
-            openSession: onNavigateSession
-              ? (target) => {
-                  if (target.workspaceId && target.workspaceId !== workspaceId) {
-                    openSessionDeepLink(target);
-                    return;
-                  }
-                  onNavigateSession(target);
-                }
-              : undefined,
-            openToday: onNavigateSession ? openTodayDeepLink : undefined,
-            showToast: (message, tone) => {
-              if (tone === 'success') toast.success(message);
-              else if (tone === 'warning') toast.warning(message);
-              else if (tone === 'danger') toast.error(message);
-              else toast.info(message);
-            },
-            copiedLabel: t('common.copied', 'Copied'),
-            copyFailedLabel: t('sessions.copyFailed', 'Unable to copy'),
-            downloadTooLargeLabel: t(
-              'sessions.genui.downloadTooLarge',
-              'Download content exceeds size limit'
-            ),
-          }),
-        }) satisfies Record<string, unknown>,
-      [
-        copyTextToClipboard,
-        currentUser?.id,
-        dispatchPrompt,
-        isArchivedSession,
-        onFilePathClick,
-        onNavigateSession,
-        session.id,
-        session.userId,
-        t,
-        workspaceId,
-      ]
+    const handleGenuiSendPrompt = useCallback(
+      (prompt: string) => {
+        void dispatchPrompt(prompt).catch((error: unknown) => {
+          console.warn('genui lody.sendPrompt failed', { sessionId: session.id, error });
+        });
+      },
+      [dispatchPrompt, session.id]
     );
+
+    const handleGenuiFillPrompt = useCallback((text: string) => {
+      inputAreaRef.current?.setInputText(text);
+      inputAreaRef.current?.focusInput();
+    }, []);
+
+    const genuiHost = useSessionGenuiHost(genuiTurnNotes, {
+      workspaceId,
+      currentUserId:
+        (runtime?.contentMode === 'e2ee' ? runtime.accountId : null) ??
+        currentUser?.id ??
+        session.userId,
+      isArchivedSession,
+      sendPrompt: handleGenuiSendPrompt,
+      fillPrompt: handleGenuiFillPrompt,
+      copyText: copyTextToClipboard,
+      openFile: onFilePathClick,
+      onNavigateSession,
+    });
 
     const capacityRetry = useCapacityAutoRetry({
       sessionId: session.id,
@@ -6260,6 +6182,8 @@ export const SessionChatInterface = memo(
           pendingMessages.trailingContent
         ) : contentSyncState === 'cold' ? (
           <ConversationSkeleton />
+        ) : contentSyncState === 'failed' ? (
+          <ConversationLoadFailed onRetry={retryContentSync} />
         ) : isChildSession ? (
           <ChildTabEmptyState onSuggest={handleChildEmptyStateSuggest} />
         ) : (
@@ -6270,6 +6194,7 @@ export const SessionChatInterface = memo(
         handleChildEmptyStateSuggest,
         isChildSession,
         pendingMessages.trailingContent,
+        retryContentSync,
         unsentFirstMessage,
       ]
     );
@@ -7562,7 +7487,6 @@ export const SessionChatInterface = memo(
       directDispatchInFlightRef.current = false;
       previousStatusTypeRef.current = undefined;
       pendingUserInterruptRef.current = false;
-      permissionRequestStateRef.current = new Map();
       setPendingGoalCommand(null);
     }
 
@@ -7607,59 +7531,6 @@ export const SessionChatInterface = memo(
       previousStatusTypeRef.current = currentStatusType;
       return undefined;
     }, [hideMessageArea, session.status?.type, trackUserInterruptEnd]);
-
-    // Permission funnel (spec §5.5): emit shown/responded by diffing the set of
-    // tool-call permission requests in history. A request seen without an outcome
-    // emits `_shown`; the same request later carrying an outcome emits
-    // `_responded` with the local wait_ms. An outcome that appears for a request
-    // we never saw pending is treated as resolved elsewhere and never surfaced
-    // a card to this client.
-    useEffect(() => {
-      if (hideMessageArea) return undefined;
-      const scanned = permissionRequestsFromFacts(turnFacts.ordered);
-      if (scanned.length === 0) return undefined;
-      const state = permissionRequestStateRef.current;
-
-      for (const entry of scanned) {
-        const tracked = state.get(entry.requestId);
-        if (!tracked) {
-          if (entry.hasOutcome) {
-            state.set(entry.requestId, {
-              shownAtMs: getPerformanceNowMs(),
-              requestKind: entry.requestKind,
-              toolKind: entry.toolKind,
-              responded: true,
-            });
-            continue;
-          }
-          capturePostHogEvent(postHog, 'session/permission_request_shown', {
-            ...sessionAnalyticsProperties,
-            request_kind: entry.requestKind,
-            tool_kind: entry.toolKind,
-          });
-          state.set(entry.requestId, {
-            shownAtMs: getPerformanceNowMs(),
-            requestKind: entry.requestKind,
-            toolKind: entry.toolKind,
-            responded: false,
-          });
-          continue;
-        }
-
-        if (entry.hasOutcome && !tracked.responded) {
-          tracked.responded = true;
-          const outcome: AnalyticsOutcome = entry.decision === 'allow' ? 'success' : 'blocked';
-          capturePostHogOutcome(postHog, 'session/permission_request_responded', outcome, {
-            ...sessionAnalyticsProperties,
-            request_kind: tracked.requestKind,
-            tool_kind: tracked.toolKind,
-            decision: entry.decision,
-            wait_ms: getDurationSinceMs(tracked.shownAtMs),
-          });
-        }
-      }
-      return undefined;
-    }, [hideMessageArea, postHog, sessionAnalyticsProperties, turnFacts.ordered]);
 
     const handleStop = useCallback(async () => {
       if (!workspaceId) {
@@ -9274,10 +9145,8 @@ export const SessionChatInterface = memo(
                                 onOpenUrl={onOpenBrowserUrl}
                                 canOpenManagedPreview={canOpenBrowserLoopbackUrl}
                               >
-                                <GenuiDiagnosticsContext.Provider value={genuiDiagnostics.record}>
-                                  <GenuiStateContext.Provider value={genuiStateTracker.record}>
-                                    <GenuiCapabilitiesContext.Provider value={genuiCapabilities}>
-                                      <SessionChatStream
+                                <SessionGenuiProvider host={genuiHost}>
+                                  <SessionChatStream
                                         key={session.id}
                                         ref={chatStreamRef}
                                         sessionId={session?.id}
@@ -9419,9 +9288,7 @@ export const SessionChatInterface = memo(
                                         suppressStickyAutoScrollRef={suppressStickyAutoScrollRef}
                                         outlineOverlayRoot={outlineOverlayRoot}
                                       />
-                                    </GenuiCapabilitiesContext.Provider>
-                                  </GenuiStateContext.Provider>
-                                </GenuiDiagnosticsContext.Provider>
+                                </SessionGenuiProvider>
                               </ExternalLinkBrowserProvider>
                             </SessionAgentFileLinkMenuProvider>
                           </MessageSelectionContext.Provider>

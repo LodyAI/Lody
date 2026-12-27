@@ -882,6 +882,7 @@ fn g3_daemon_rpc_journey() {
             )
         });
         let j_rate = s.spawn(|| {
+            // Only the quota fixture advertises rateLimits.query. The regular ACP must refuse it.
             [(agent.as_str(), false), (quota_agent, true)].map(|(config_id, queryable)| {
                 let reply = h.send_plaintext_rpc(
                     &ws,

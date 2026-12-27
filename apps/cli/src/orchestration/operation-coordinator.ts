@@ -41,12 +41,22 @@ import {
 
 const WORKER_BOOT_ID = randomUUID();
 
-type StoreWatch = Pick<FSWatcher, 'close'> & {
-  on?(event: 'error', listener: (error: Error) => void): void;
+const STORE_POLL_MS = 5_000;
+const STORE_WATCH_RETRY_INITIAL_MS = 30_000;
+const STORE_WATCH_RETRY_MAX_MS = 600_000;
+
+type OperationStoreWatchHandle = Pick<FSWatcher, 'close'> & {
+  on?: (event: 'error', listener: (error: Error) => void) => unknown;
 };
 
-const STORE_POLL_MS = 5_000;
-const STORE_WATCH_RETRY_MS = 30_000;
+function formatStoreWatchError(error: unknown): string {
+  const detail = error instanceof Error ? error.message : String(error);
+  const code =
+    error instanceof Error && 'code' in error && typeof error.code === 'string'
+      ? error.code
+      : undefined;
+  return code && !detail.includes(code) ? `${code}: ${detail}` : detail;
+}
 
 export type LodyOperationCoordinatorOptions = {
   workspaceId: WorkspaceId;
@@ -68,7 +78,7 @@ export type LodyOperationCoordinatorOptions = {
   operationStoreWatchFactory?: (
     directory: string,
     onChange: (filename: string | Buffer | null) => void
-  ) => StoreWatch;
+  ) => OperationStoreWatchHandle;
   workerBootId?: string;
   /** Confirm authoritative input absence before replay; cloud requires remote catch-up. */
   confirmTargetReadable?: (
@@ -249,9 +259,13 @@ export class LodyOperationCoordinator {
     const runtime = this.nativeRuntime;
     const ready = this.nativeReady;
     this.storeWatch = Effect.runFork(
-      this.watchStore(() => {
+      this.watchStore((source) => {
         if (!this.started || this.nativeEpoch !== epoch) return;
         this.abortTerminalCoordinators();
+        if (source === 'retry') {
+          void this.wake('operation-store-watch-retry');
+          return;
+        }
         void ready
           .then(({ activity }) => {
             if (!this.started || this.nativeEpoch !== epoch) return Promise.resolve();
@@ -267,7 +281,7 @@ export class LodyOperationCoordinator {
     void this.wake('startup');
   }
 
-  private watchStore(notify: () => void) {
+  private watchStore(notify: (source: 'change' | 'retry' | 'poll') => void) {
     const { machineId, operationStoreWatchFactory, logger } = this.options;
     const storePath = this.options.storePath ?? getLodyOperationStorePath(machineId);
     const basename = path.basename(storePath);
@@ -277,9 +291,10 @@ export class LodyOperationCoordinator {
 
     return Effect.gen(function* () {
       let retry = false;
+      let retryDelay = STORE_WATCH_RETRY_INITIAL_MS;
       while (true) {
         let current = true;
-        let handle: StoreWatch | undefined;
+        let handle: OperationStoreWatchHandle | undefined;
         const failure = yield* Effect.callback<unknown>((resume) => {
           // Keep consuming late error events even after close. Only this attempt
           // may end its wait or forward changes to the coordinator.
@@ -290,10 +305,13 @@ export class LodyOperationCoordinator {
           };
           try {
             handle = open(directory, (filename) => {
-              if (current && (!filename || filename.toString().startsWith(basename))) notify();
+              if (!current) return;
+              // EMFILE can follow a successful open. Only a real watch event proves recovery.
+              retryDelay = STORE_WATCH_RETRY_INITIAL_MS;
+              if (!filename || filename.toString().startsWith(basename)) notify('change');
             });
             handle.on?.('error', fail);
-            if (retry) notify();
+            if (retry && current) notify('retry');
           } catch (cause) {
             fail(cause);
           }
@@ -309,12 +327,15 @@ export class LodyOperationCoordinator {
             })
           )
         );
-        logger.warn(`[orchestration] Store watch failed, polling SQLite: ${String(failure)}`);
+        logger.warn(
+          `[orchestration] Operation store watcher failed (${formatStoreWatchError(failure)}), polling SQLite until retry`
+        );
         retry = true;
-        for (let elapsed = 0; elapsed < STORE_WATCH_RETRY_MS; elapsed += STORE_POLL_MS) {
-          notify();
+        for (let elapsed = 0; elapsed < retryDelay; elapsed += STORE_POLL_MS) {
+          notify('poll');
           yield* Effect.sleep(STORE_POLL_MS);
         }
+        retryDelay = Math.min(retryDelay * 2, STORE_WATCH_RETRY_MAX_MS);
       }
     });
   }

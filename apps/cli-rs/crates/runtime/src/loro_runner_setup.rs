@@ -344,9 +344,9 @@ impl DaemonRuntime {
     }
 
     pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
-        self.permission_timeout = timeout;
+        self.permission_timeout = Some(timeout);
         if let Some(runner) = &self.loro_runner {
-            runner.set_permission_timeout(timeout);
+            runner.set_permission_timeout(Some(timeout));
         }
         self
     }

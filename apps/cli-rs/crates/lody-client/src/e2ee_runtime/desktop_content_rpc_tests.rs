@@ -171,6 +171,7 @@ struct Pr2CloudRpcStub {
     token_requests: SyncMutex<Vec<String>>,
     appended_records: SyncMutex<Vec<Value>>,
     mailbox_puts: SyncMutex<Vec<Value>>,
+    content_token_override: SyncMutex<Option<Value>>,
 }
 
 #[async_trait]
@@ -203,6 +204,9 @@ impl E2eeCloudRpcPort for Pr2CloudRpcStub {
                     "must send 32-byte hex device credential"
                 );
                 self.token_requests.lock().push(workspace_id);
+                if let Some(val) = self.content_token_override.lock().clone() {
+                    return Ok(val);
+                }
                 Ok(json!({
                     "token": "streams-grant-v2",
                     "bucketId": "lody-ec",
@@ -2383,4 +2387,64 @@ async fn private_desktop_and_machine_share_history_but_not_controls_and_rotate_w
     );
     srv.abort();
     drop(std::fs::remove_dir_all(dir));
+}
+
+#[tokio::test]
+async fn e2ee_pr2_content_streams_token_enforces_lody_ec_bucket() {
+    let dir = make_temp_dir("content-bucket");
+    let ws = WorkspaceId("ws-pr2-content-bucket".to_string());
+    let account_id = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let (engine, cloud, _genesis, srv) =
+        setup_pr2_engine_with_workspace(&dir, account_id, &ws).await;
+
+    let base_ok = json!({
+        "token": "streams-grant-v2",
+        "bucketId": "lody-ec",
+        "gatewayBaseUrl": "https://streams.lody.test",
+        "expiresIn": 300,
+        "expiresAt": 1_800_000_000_000u64,
+        "attachmentToken": "att-grant-v2",
+    });
+
+    *cloud.content_token_override.lock() = Some(base_ok.clone());
+    let ClientReply::Json { data: tok, .. } = engine
+        .execute_e2ee_command(&ws, "desktop_content_streams_token", json!({}))
+        .await
+        .expect("lody-ec must succeed")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(tok["bucketId"], "lody-ec");
+
+    let invalid_cases = vec![
+        ("legacy", json!("lody-e2ee-content")),
+        ("plaintext", json!("lody")),
+        ("empty", json!("")),
+        ("null", Value::Null),
+        ("number", json!(123)),
+    ];
+    for (case, bad_bucket) in invalid_cases {
+        let mut bad = base_ok.clone();
+        bad["bucketId"] = bad_bucket;
+        *cloud.content_token_override.lock() = Some(bad);
+        let err = engine
+            .execute_e2ee_command(&ws, "desktop_content_streams_token", json!({}))
+            .await
+            .expect_err("invalid bucketId must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Forbidden, "{case}");
+        assert_eq!(err.message, "invalid encrypted content bucket", "{case}");
+    }
+
+    let mut missing = base_ok;
+    missing.as_object_mut().unwrap().remove("bucketId");
+    *cloud.content_token_override.lock() = Some(missing);
+    let err = engine
+        .execute_e2ee_command(&ws, "desktop_content_streams_token", json!({}))
+        .await
+        .expect_err("missing bucketId must fail closed");
+    assert_eq!(err.kind, PortErrorKind::Forbidden, "missing");
+    assert_eq!(err.message, "invalid encrypted content bucket", "missing");
+
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
 }

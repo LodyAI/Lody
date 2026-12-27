@@ -1832,13 +1832,28 @@ it('classifies Cloud Memory admission across local, E2EE, pending/unclassified, 
     })
   ).toBe('pending');
 
-  // Unclassified workspaces must NOT be admitted for CloudFS (backend rejects non-plaintext).
+  // Server-verified legacy-unclassified ordinary workspaces (zero E2EE evidence) are admitted,
+  // matching Streams and attachments; unsupported or corrupted descriptors remain pending.
   expect(
     resolveCloudMemoryAdmissionStatus({
       ...baseArgs,
       mode: {
         ...baseMode,
         descriptor: { workspaceId: 'ws-1', admission: 'legacy-unclassified' } as never,
+      },
+    })
+  ).toBe('allowed');
+
+  expect(
+    resolveCloudMemoryAdmissionStatus({
+      ...baseArgs,
+      mode: {
+        ...baseMode,
+        descriptor: {
+          workspaceId: 'ws-1',
+          contentMode: 'plaintext',
+          contentModeVersion: 2,
+        } as never,
       },
     })
   ).toBe('pending');

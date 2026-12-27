@@ -36,10 +36,11 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   Missing authors retain frozen Session/Turn provenance, never human identity.
 - `operation-coordinator.ts` is owned only by the local Host-lease Worker. MCP
   subprocesses may accept Operations but never schedule completion Turns.
-- Reconciliation is level-checked. Loro subscriptions and SQLite directory
-  watch events are hints; startup/lease acquisition scans active Operations and
-  durable Inbox intents and unsettled progress once. The watcher never carries result data.
-  Watch failures keep Inbox available. Poll until resubscribed and rescan after replacement.
+- Loro and SQLite watches only signal changes. Scan active Operations, durable Inbox
+  intents and unsettled progress once on startup/lease acquisition.
+  [Watch failures](README.md) keep Inbox available. Poll every five seconds,
+  retry watches with capped backoff and rescan on replacement. Only events reset
+  backoff. Stop cancels both.
 - Synchronous Inbox startup failure disables only Inbox orchestration. Keep ordinary
   dispatch available, reject Inbox-dependent tools before storage access, report no
   Inbox turn work (schedules must not wait on it), and report a runtime warning. Coordinator owns capped startup retry and cancels it on stop;

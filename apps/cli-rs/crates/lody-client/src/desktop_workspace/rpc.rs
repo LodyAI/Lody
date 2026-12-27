@@ -4,6 +4,7 @@
 use super::access::WorkspaceAccessMode;
 use super::{DesktopChannel, DesktopWindow, params, unsupported, validate_id, validate_uuid};
 use crate::port::{CatalogEvent, ClientEventKind, ClientReply, E2eeState};
+use crate::rooms::{LODY_E2EE_STREAMS_BUCKET_ID, LODY_STREAMS_BUCKET_ID};
 use crate::runtime::LodyClientRuntime;
 use crate::streams_remote_rpc::{ResponseBatchItem, RpcStreamsHttp, response_batch};
 use base64::Engine as _;
@@ -20,8 +21,6 @@ use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
-const E2EE_BUCKET_ID: &str = "lody-ec";
-const PLAINTEXT_BUCKET_ID: &str = "lody";
 const TOKEN_REFRESH_SKEW_MS: u64 = 30_000;
 const DEFAULT_DISPATCH_TIMEOUT_MS: u64 = 2_500;
 const DEFAULT_FEATURE_TIMEOUT_MS: u64 = 30_000;
@@ -132,6 +131,41 @@ pub(super) async fn execute(
         "observePlaintextRpcResponse" => observe_plaintext_rpc_response(window, payload).await,
         _ => Err(unsupported(action)),
     }
+}
+
+fn parse_encrypted_rpc_token(raw: &Value, now_ms: u64) -> PortResult<CachedToken> {
+    let bucket_id = raw
+        .get("bucketId")
+        .and_then(Value::as_str)
+        .filter(|s| *s == LODY_E2EE_STREAMS_BUCKET_ID)
+        .ok_or_else(|| {
+            PortError::new(PortErrorKind::Forbidden, "invalid encrypted content bucket")
+        })?
+        .to_owned();
+    let token = raw
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_content_configuration"))?
+        .to_owned();
+    let gateway_raw = raw
+        .get("gatewayBaseUrl")
+        .and_then(Value::as_str)
+        .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_content_configuration"))?;
+    let gateway_base_url = validate_stream_base_url(gateway_raw)?;
+    let expires_in_secs = raw.get("expiresIn").and_then(Value::as_u64).unwrap_or(0);
+    if expires_in_secs == 0 || expires_in_secs > 900 {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_content_configuration",
+        ));
+    }
+    Ok(CachedToken {
+        token,
+        gateway_base_url,
+        bucket_id,
+        expires_at_ms: now_ms.saturating_add(expires_in_secs.saturating_mul(1_000)),
+    })
 }
 
 fn validate_stream_base_url(raw: &str) -> PortResult<String> {
@@ -344,44 +378,7 @@ impl EncryptedRpcChannel {
                 return Err(err);
             }
         };
-        let token = raw
-            .get("token")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_content_configuration"))?
-            .to_owned();
-        let bucket_id = raw
-            .get("bucketId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && *s != PLAINTEXT_BUCKET_ID)
-            .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_content_configuration"))?
-            .to_owned();
-        let gateway_raw = raw
-            .get("gatewayBaseUrl")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                PortError::new(PortErrorKind::Forbidden, "e2ee_content_configuration")
-            })?;
-        let gateway_base_url = validate_stream_base_url(gateway_raw)?;
-        let expires_in_secs = raw.get("expiresIn").and_then(Value::as_u64).unwrap_or(0);
-        if expires_in_secs == 0 || expires_in_secs > 900 {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee_content_configuration",
-            ));
-        }
-        if bucket_id != E2EE_BUCKET_ID && !bucket_id.starts_with("lody-") {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee_content_configuration",
-            ));
-        }
-        let cached = CachedToken {
-            token,
-            gateway_base_url,
-            bucket_id,
-            expires_at_ms: now_ms.saturating_add(expires_in_secs.saturating_mul(1_000)),
-        };
+        let cached = parse_encrypted_rpc_token(&raw, now_ms)?;
         *guard = Some(cached.clone());
         Ok(cached)
     }
@@ -1133,7 +1130,7 @@ async fn get_plaintext_token(
     let cached = CachedToken {
         token: trimmed_token,
         gateway_base_url,
-        bucket_id: PLAINTEXT_BUCKET_ID.to_owned(),
+        bucket_id: LODY_STREAMS_BUCKET_ID.to_owned(),
         expires_at_ms: grant.expires_at_epoch_ms,
     };
     plaintext_tokens()
@@ -1630,6 +1627,7 @@ mod tests {
         feature_pages: Mutex<Vec<String>>,
         accepted_pages: Mutex<Vec<String>>,
         access_lost: AtomicBool,
+        content_token_override: Mutex<Option<Value>>,
     }
 
     impl FakeE2ee {
@@ -1644,6 +1642,7 @@ mod tests {
                 feature_pages: Mutex::new(vec!["aa".to_owned()]),
                 accepted_pages: Mutex::new(Vec::new()),
                 access_lost: AtomicBool::new(false),
+                content_token_override: Mutex::new(None),
             }
         }
     }
@@ -1693,13 +1692,17 @@ mod tests {
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned);
                     self.rejected_tokens.lock().push(rejected);
-                    let n = self.token_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                    json!({
-                        "token": format!("rpc-tok-{n}"),
-                        "bucketId": E2EE_BUCKET_ID,
-                        "gatewayBaseUrl": "https://streams.example",
-                        "expiresIn": 300
-                    })
+                    if let Some(val) = self.content_token_override.lock().clone() {
+                        val
+                    } else {
+                        let n = self.token_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        json!({
+                            "token": format!("rpc-tok-{n}"),
+                            "bucketId": LODY_E2EE_STREAMS_BUCKET_ID,
+                            "gatewayBaseUrl": "https://streams.example",
+                            "expiresIn": 300
+                        })
+                    }
                 }
                 "desktop_prepare_dispatch" => json!({
                     "requestId": "req-disp-1",
@@ -2338,5 +2341,54 @@ mod tests {
                 .count();
             assert_eq!(reads_after_lock, reads_at_lock, "ws={ws_id}");
         }
+    }
+
+    #[tokio::test]
+    async fn encrypted_rpc_content_token_enforces_lody_ec_bucket() {
+        let base_ok = json!({
+            "token": "rpc-tok-1",
+            "bucketId": LODY_E2EE_STREAMS_BUCKET_ID,
+            "gatewayBaseUrl": "https://streams.example",
+            "expiresIn": 300
+        });
+        let ok =
+            parse_encrypted_rpc_token(&base_ok, 1_760_000_000_000).expect("lody-ec must succeed");
+        assert_eq!(ok.bucket_id, LODY_E2EE_STREAMS_BUCKET_ID);
+
+        let invalid_cases = vec![
+            ("legacy", json!("lody-e2ee-content")),
+            ("plaintext", json!("lody")),
+            ("empty", json!("")),
+            ("null", Value::Null),
+            ("number", json!(123)),
+        ];
+        for (case, bad_bucket) in invalid_cases {
+            let mut bad = base_ok.clone();
+            bad["bucketId"] = bad_bucket;
+            let err = parse_encrypted_rpc_token(&bad, 1_760_000_000_000)
+                .expect_err("invalid bucketId must fail closed");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "{case}");
+            assert_eq!(err.message, "invalid encrypted content bucket", "{case}");
+        }
+
+        let mut missing = base_ok.clone();
+        missing.as_object_mut().unwrap().remove("bucketId");
+        let err = parse_encrypted_rpc_token(&missing, 1_760_000_000_000)
+            .expect_err("missing bucketId must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Forbidden, "missing");
+        assert_eq!(err.message, "invalid encrypted content bucket", "missing");
+
+        let h = RpcHarness::start("ws-rpc-bad-bucket", encrypted_mode()).await;
+        let mut legacy = base_ok;
+        legacy["bucketId"] = json!("lody-e2ee-content");
+        *h.e2ee.content_token_override.lock() = Some(legacy);
+        let (win, _rx) = h.window();
+        let err = win
+            .execute("warmEncryptedRpc", json!({ "workspaceId": h.ws.0 }))
+            .await
+            .expect_err("legacy bucketId must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+        assert_eq!(err.message, "invalid encrypted content bucket");
+        assert!(h.http.state.lock().calls.is_empty());
     }
 }

@@ -1,4 +1,6 @@
 import { machineTurnInterruptionReason, reserveMachineTurn } from './machine-turn-admission';
+import { projectCompactIdleInputConfig } from '@/automations/compact-idle-boundary';
+import { getAcpRuntimeConfigPatchFromOptions } from '@/lib/acp/runtime-config';
 import {
   isBotSession,
   isMissingHistoryUserTurn,
@@ -35,7 +37,6 @@ import {
 } from './turn-completion-legacy';
 import type { NativeWorkWatch } from './turn-completion';
 import { resolveProjectFileRoots } from './worktree/project-member-access';
-import { type AcpLauncher, resolveAcpLauncher } from '@/agent/acp-analytics';
 import type { LodyRateLimitsCapability } from 'acp-extension-core';
 import { queryLocalAcpRateLimits, AcpQuotaCleanupError } from '@/agent/acp-runner';
 import type { SubmissionOutcome } from '@lody/shared/agent-domain';
@@ -495,6 +496,7 @@ type TurnInvocation = {
   sourceTurnId: string;
   requesterUserId?: string;
   inputConfig: SessionTurnInputConfig;
+  compactInputConfig?: SessionTurnInputConfig | null;
   /** Strictly author-derived causal sender (never overridden by `_lodyStandaloneCreate`). */
   notificationAudience?: TurnResultAudience;
   /** True when the persisted turn carries `_lodyStandaloneCreate: true`. */
@@ -888,6 +890,7 @@ export type SessionExecutionServiceDeps = {
       sessionDoc: SessionDocument;
       basedOnUserTurnId?: string;
       agentConfigId?: AgentConfigId | null;
+      skipProviderSessionDefaults?: boolean;
       signal?: AbortSignal;
     }
   ) => Promise<void>;
@@ -920,6 +923,8 @@ export type SessionExecutionServiceDeps = {
   ) => Promise<void>;
   /** Persists the notice that agent work outliving this Turn ended unfinished. */
   recordNativeWorkInterrupted?: (sessionId: SessionId, turnId: string) => Promise<void>;
+  /** Persists the notice that the agent ended this Turn as cancelled without a user Stop. */
+  recordTurnCancelledByAgent?: (sessionId: SessionId, turnId: string) => Promise<void>;
   maybeGenerateAndStoreSessionTitle: (
     sessionId: SessionId,
     cliType: AgentConfigCliType,
@@ -1885,27 +1890,6 @@ export class SessionExecutionService {
   // All side-effect-only: captureCli is a no-op when analytics is disabled and
   // never throws, so call sites do not need to guard.
 
-  /**
-   * Resolve the launcher family (npx/uvx/local) for analytics without spawning.
-   * Best-effort: returns 'local' if the launch cannot be resolved (e.g. unknown
-   * registry agent) so analytics never throws.
-   */
-  private resolveLauncherForAgent(
-    cliType: AgentConfigCliType,
-    agentType: string,
-    customAcp?: CustomAcpLaunchSpec
-  ): AcpLauncher | undefined {
-    if (cliType === 'builtin') {
-      return 'local';
-    }
-    try {
-      const launch = resolveACPProcessLaunch({ cliType, agentType, customAcp });
-      return resolveAcpLauncher(launch.command);
-    } catch {
-      return undefined;
-    }
-  }
-
   private baseSessionAnalyticsProps(
     sessionId: SessionId,
     extra?: { cliType?: AgentConfigCliType; agentType?: string }
@@ -1918,16 +1902,13 @@ export class SessionExecutionService {
     };
   }
 
-  /** session/turn_started (spec §5b, P0). */
-  private captureTurnStarted(
+  /** Record turn start timing for session/turn_failed duration reporting. */
+  private recordTurnStarted(
     sessionId: SessionId,
     turnId: string,
     args: {
       dispatchMode: 'start' | 'continue';
       hasReplayPrompt: boolean;
-      inputBlockCount: number;
-      dispatchSource?: SessionDispatchSource;
-      extra?: { cliType?: AgentConfigCliType; agentType?: string };
     }
   ): void {
     this.turnAnalyticsBySession.set(sessionId, {
@@ -1936,74 +1917,11 @@ export class SessionExecutionService {
       dispatchMode: args.dispatchMode,
       hasReplayPrompt: args.hasReplayPrompt,
     });
-    captureCli(
-      'session/turn_started',
-      {
-        ...this.baseSessionAnalyticsProps(sessionId, args.extra),
-        turn_id: turnId,
-        dispatch_mode: args.dispatchMode,
-        dispatch_source: args.dispatchSource ?? 'crdt',
-        has_replay_prompt: args.hasReplayPrompt,
-        input_block_count: args.inputBlockCount,
-        started_at_ms: getServerNow(),
-      },
-      { tier: 'A' }
-    );
   }
 
-  /**
-   * session/turn_completed (spec §5b, P0). Reads PR/diff aggregates from the
-   * session doc after finalize so we emit one aggregated event per turn instead
-   * of per-tool-call (spec §2.5).
-   */
-  private async captureTurnCompleted(
-    sessionId: SessionId,
-    sessionDoc: SessionDocument,
-    turnId: string,
-    analytics?: TurnAnalyticsState
-  ): Promise<void> {
-    try {
-      const totalTurnMs =
-        analytics && analytics.turnId === turnId
-          ? getServerNow() - analytics.startedAtMs
-          : undefined;
-
-      let prDetected = false;
-      let diffFileCount = 0;
-      try {
-        const meta = await sessionDoc.getMetaState();
-        prDetected = (meta?.pullRequests ?? []).length > 0;
-      } catch {
-        // Best-effort: missing meta should not break turn completion.
-      }
-      try {
-        const backend = await createSessionBackend(sessionDoc, await sessionDoc.getMetaState());
-        const read = await backend.readTurn(turnId);
-        const latestAssistant = read.state === 'ready' ? read.turn : undefined;
-        diffFileCount = Array.isArray(latestAssistant?.fileDiff)
-          ? latestAssistant.fileDiff.length
-          : 0;
-      } catch {
-        // Best-effort.
-      }
-
-      captureCli(
-        'session/turn_completed',
-        {
-          ...this.baseSessionAnalyticsProps(sessionId),
-          turn_id: turnId,
-          ...(typeof totalTurnMs === 'number' ? { total_turn_ms: totalTurnMs } : {}),
-          pr_detected: prDetected,
-          diff_file_count: diffFileCount,
-          ...(analytics?.dispatchMode ? { dispatch_mode: analytics.dispatchMode } : {}),
-        },
-        { tier: 'A' }
-      );
-    } catch {
-      // Analytics must never break turn finalization.
-    } finally {
-      if (this.turnAnalyticsBySession.get(sessionId)?.turnId === turnId)
-        this.turnAnalyticsBySession.delete(sessionId);
+  private clearTurnStarted(sessionId: SessionId, turnId: string): void {
+    if (this.turnAnalyticsBySession.get(sessionId)?.turnId === turnId) {
+      this.turnAnalyticsBySession.delete(sessionId);
     }
   }
 
@@ -4385,7 +4303,9 @@ export class SessionExecutionService {
           options.sessionId,
           'Failed to finalize ACP state for cancelled turn',
           self.tryPromise(() =>
-            self.handleTurnError(options.sessionId, options.sessionDoc, new Error('cancelled'))
+            self.handleTurnError(options.sessionId, options.sessionDoc, new Error('cancelled'), {
+              promptStarted: false,
+            })
           )
         );
       }
@@ -4998,6 +4918,7 @@ export class SessionExecutionService {
         recordFallbackFailure:
           !options.runtime.prePromptFailureRecorded && !options.runtime.cancelRequested,
         afterNoticeRecorded: markFailedOnce,
+        promptStarted: options.runtime.promptStarted,
       });
     } finally {
       await markFailedOnce();
@@ -5132,6 +5053,7 @@ export class SessionExecutionService {
     options?: {
       readonly recordFallbackFailure?: boolean;
       readonly afterNoticeRecorded?: () => Promise<void>;
+      readonly promptStarted?: boolean;
     }
   ): Promise<void> {
     const acpError = error ? parseACPError(error) : null;
@@ -5254,13 +5176,21 @@ export class SessionExecutionService {
       }
     }
 
-    await this.runWorkspaceFinalization(
-      sessionId,
-      this.turnControl.get(sessionId)?.turnId ?? '',
-      (signal) =>
-        this.deps.turnFinalization.refreshCodeCollabSharedState?.(sessionId, signal) ??
-        Promise.resolve()
-    );
+    const activeTurn = this.turnControl.get(sessionId);
+    const shouldRefreshCodeCollab =
+      options?.promptStarted ?? (activeTurn?.data ? activeTurn.data.promptStarted : true);
+    // Pre-prompt failures (e.g. ACP startup failed before the agent ever ran)
+    // cannot have changed workspace files; match finalizeCancelledTurn and skip
+    // an expensive full directory scan on startup failure.
+    if (shouldRefreshCodeCollab) {
+      await this.runWorkspaceFinalization(
+        sessionId,
+        activeTurn?.turnId ?? '',
+        (signal) =>
+          this.deps.turnFinalization.refreshCodeCollabSharedState?.(sessionId, signal) ??
+          Promise.resolve()
+      );
+    }
     await sessionDoc.waitUntilSynced();
     await sessionDoc.setStatus(SessionStatusFactory.idle());
   }
@@ -5412,16 +5342,15 @@ export class SessionExecutionService {
     const notificationRuntime = this.getTurnRuntime(sessionId, turnId);
     if (notificationRuntime)
       notificationRuntime.notificationOutcome =
-        ctx.producedOutput === false
-          ? { kind: 'failed', code: 'no_agent_output' }
-          : { kind: 'succeeded' };
+        ctx.stopReason === 'cancelled'
+          ? { kind: 'cancelled' }
+          : ctx.producedOutput === false
+            ? { kind: 'failed', code: 'no_agent_output' }
+            : { kind: 'succeeded' };
 
-    const analytics = this.turnAnalyticsBySession.get(sessionId);
-    notificationRuntime?.afterRelease.push(() =>
-      this.runBookkeepingStage(sessionId, 'captureTurnCompleted', () =>
-        this.captureTurnCompleted(sessionId, sessionDoc, turnId, analytics)
-      )
-    );
+    notificationRuntime?.afterRelease.push(async () => {
+      this.clearTurnStarted(sessionId, turnId);
+    });
     await this.runWorkspaceFinalization(
       sessionId,
       turnId,
@@ -6054,15 +5983,9 @@ export class SessionExecutionService {
 
               const analytics = openOptions?.analytics;
               if (analytics) {
-                self.captureTurnStarted(sessionId, runtime.turnId, {
+                self.recordTurnStarted(sessionId, runtime.turnId, {
                   dispatchMode: analytics.dispatchMode,
                   hasReplayPrompt: false,
-                  inputBlockCount: analytics.inputBlockCount,
-                  dispatchSource: analytics.dispatchSource,
-                  extra: {
-                    ...(analytics.cliType ? { cliType: analytics.cliType } : {}),
-                    ...(analytics.agentType ? { agentType: analytics.agentType } : {}),
-                  },
                 });
               }
 
@@ -6692,6 +6615,35 @@ export class SessionExecutionService {
     const { sessionId, sessionDoc, runtime, inbox, inboxInput, inboxBatch, outcome } = options;
     const invocation = runtime.invocation;
     const client = runtime.session?.agentClient;
+    let compactInputConfig = invocation?.compactInputConfig;
+    if (compactInputConfig && client && runtime.session?.acpSessionId) {
+      const live = getAcpRuntimeConfigPatchFromOptions(
+        runtime.session.acpSessionId,
+        client.getConfigOptions?.() ?? []
+      );
+      compactInputConfig = {
+        ...compactInputConfig,
+        ...(client.currentModel?.modelId ? { modelId: client.currentModel.modelId } : {}),
+        ...(live.modeId ? { modeId: live.modeId } : {}),
+        configOptionValues: {
+          ...compactInputConfig.configOptionValues,
+          ...live.configOptionValues,
+        },
+      };
+    }
+    let compactBoundaryMeta:
+      | Pick<
+          SessionMeta,
+          'cliType' | 'agentType' | 'agentConfigId' | 'latestUserMsgId' | 'lastHandledUserMsgId'
+        >
+      | undefined;
+    if (invocation?.requesterUserId && this.automationObservations) {
+      try {
+        compactBoundaryMeta = await sessionDoc.getMetaState();
+      } catch (cause) {
+        this.deps.logger.warn('Automation compact boundary could not be captured', cause);
+      }
+    }
     const observation: SessionAutomationObservation | undefined =
       invocation?.requesterUserId && this.automationObservations
         ? {
@@ -6711,6 +6663,22 @@ export class SessionExecutionService {
                   : 'failed',
             capacityFailure: runtime.capacityFailure,
             inputConfig: invocation.inputConfig,
+            ...(compactInputConfig ? { compactInputConfig } : {}),
+            ...(compactBoundaryMeta && compactInputConfig !== null
+              ? {
+                  compactRuntime: {
+                    cliType: compactBoundaryMeta.cliType,
+                    agentType: compactBoundaryMeta.agentType,
+                    ...(compactBoundaryMeta.agentConfigId
+                      ? { agentConfigId: compactBoundaryMeta.agentConfigId }
+                      : {}),
+                  },
+                  inputPointers: {
+                    latestUserMsgId: compactBoundaryMeta.latestUserMsgId ?? null,
+                    lastHandledUserMsgId: compactBoundaryMeta.lastHandledUserMsgId ?? null,
+                  },
+                }
+              : {}),
             released: false,
             finalized: runtime.finalizeCompleted || runtime.failureFinalized === true,
             observedAt: Date.now(),
@@ -7060,6 +7028,15 @@ export class SessionExecutionService {
       (cause: unknown) =>
         this.deps.logger.warn(
           `[${sessionId}] Failed to record interrupted background work: ${formatErrorMessage(cause)}`
+        )
+    );
+  }
+
+  private recordTurnCancelledByAgent(sessionId: SessionId, turnId: string): Promise<void> {
+    return (this.deps.recordTurnCancelledByAgent?.(sessionId, turnId) ?? Promise.resolve()).catch(
+      (cause: unknown) =>
+        this.deps.logger.warn(
+          `[${sessionId}] Failed to record agent-cancelled turn warning: ${formatErrorMessage(cause)}`
         )
     );
   }
@@ -8064,7 +8041,8 @@ export class SessionExecutionService {
     dispatchOptions?: SessionDispatchOptions,
     prepareOptions?: { sessionDoc?: SessionDocument }
   ): Promise<VisibleSessionTurnPlan> {
-    const { sessionId, acpSessionConfig, userId, userName, userEmail, userTurnId } = message;
+    const { sessionId, userId, userName, userEmail, userTurnId } = message;
+    let acpSessionConfig = message.acpSessionConfig;
     const requiredNativeSessionId =
       normalizeSessionTurnInputConfig(acpSessionConfig)?._lodyAutomation?.nativeSessionId;
     // System-caused turns own an assistant entry, not a user dispatch pointer.
@@ -8083,6 +8061,42 @@ export class SessionExecutionService {
     const incomingProjectBranch =
       message.project?.kind === 'local' ? undefined : message.project?.branch?.trim();
     let session = this.deps.sessionManager.getSession(sessionId);
+    let compactInputConfig: SessionTurnInputConfig | null | undefined;
+    if (dispatchOptions?.dispatchSource === 'goal' || dispatchOptions?.dispatchSource === 'inbox') {
+      // System turns inherit selections, while explicit empty selections still clear them.
+      const inherited = this.getActiveInvocationContext(sessionId)?.inputConfig;
+      const priorBoundary = this.readInvokingRuntime(sessionId)?.invocation?.compactInputConfig;
+      const prior = inherited && (priorBoundary === undefined ? inherited : priorBoundary);
+      const selections = prior && projectCompactIdleInputConfig(prior);
+      if (!selections)
+        this.deps.logger.debug(
+          'Automation compact boundary omitted: inherited_config_unavailable',
+          { sessionId }
+        );
+      acpSessionConfig = {
+        ...acpSessionConfig,
+        ...(session?.getMcpServerIds ? { mcpServerIds: [...session.getMcpServerIds()] } : {}),
+        ...(session?.getMemoryBinding ? { memory: session.getMemoryBinding() } : {}),
+        ...Object.fromEntries(
+          Object.entries(acpSessionConfig).filter(([, value]) => value !== undefined)
+        ),
+        prompt: acpSessionConfig.prompt,
+        cliType: acpSessionConfig.cliType,
+        agentType: acpSessionConfig.agentType,
+      };
+      const provided = projectCompactIdleInputConfig(acpSessionConfig);
+      compactInputConfig =
+        selections && provided
+          ? {
+              ...normalizeSessionTurnInputConfig(selections),
+              ...normalizeSessionTurnInputConfig(provided),
+            }
+          : null;
+      if (!provided)
+        this.deps.logger.warn('Automation compact boundary omitted: input_config_invalid', {
+          sessionId,
+        });
+    }
     let project: ProjectRef | undefined = message.project;
     // Encrypted turns start from the metadata they were authorized with, never a later read.
     let authorized: { ids: readonly LocalProjectId[]; meta: SessionMeta | undefined } | undefined;
@@ -8726,6 +8740,9 @@ export class SessionExecutionService {
                   ...(targetAgentConfigId !== undefined
                     ? { agentConfigId: targetAgentConfigId }
                     : {}),
+                  ...(dispatchOptions?.goalControl || dispatchOptions?.dispatchSource === 'goal'
+                    ? { skipProviderSessionDefaults: true }
+                    : {}),
                   signal,
                 }
               )
@@ -8939,7 +8956,16 @@ export class SessionExecutionService {
 
       yield* abortIfCancelled();
 
-      if (!producedOutput) {
+      const agentCancelledWithoutStop =
+        runtime.pluginStopReason === 'cancelled' && !runtime.cancelRequested;
+      if (agentCancelledWithoutStop) {
+        yield* self.tryPromise(() => self.recordTurnCancelledByAgent(sessionId, completedTurnId));
+        if (completedUserTurnId) {
+          yield* self.tryPromise(() =>
+            self.markDispatchCancelled(sessionId, sessionDoc, completedUserTurnId)
+          );
+        }
+      } else if (!producedOutput) {
         runtime.promptFailed = true;
         yield* self.tryPromise(() =>
           traceAsync(
@@ -9007,6 +9033,7 @@ export class SessionExecutionService {
           sourceTurnId: userTurnId,
           requesterUserId: userId,
           inputConfig: acpSessionConfig,
+          compactInputConfig,
           notificationAudience: dispatchOptions?.notificationAudience,
         },
         ...(dispatchOptions?.dispatchSource === 'inbox'
@@ -9345,18 +9372,6 @@ export class SessionExecutionService {
       typeof message.userTurnId === 'string' && message.userTurnId.trim()
         ? message.userTurnId.trim()
         : undefined;
-    captureCli(
-      'session/create_received',
-      {
-        ...this.baseSessionAnalyticsProps(sessionId, {
-          cliType: acpSessionConfig.cliType,
-          agentType: acpSessionConfig.agentType,
-        }),
-        dispatch_source: dispatchOptions?.dispatchSource ?? 'rpc',
-        project_kind: message.project?.kind ?? 'none',
-      },
-      { tier: 'A' }
-    );
     let project = message.project;
     const workdir =
       project?.kind === 'local'
@@ -9522,27 +9537,6 @@ export class SessionExecutionService {
     if (fromFeedbackPostId && existingMeta?.fromFeedbackPostId !== fromFeedbackPostId) {
       dispatchStartPatch.fromFeedbackPostId = fromFeedbackPostId;
     }
-    // acp/agent_config_used (spec §8c, P0): enrich session start with the agent
-    // identity + launcher family. Non-PII: only cli_type/agent_type/launcher.
-    captureCli(
-      'acp/agent_config_used',
-      {
-        ...this.baseSessionAnalyticsProps(sessionId, {
-          cliType: acpSessionConfig.cliType,
-          agentType: acpSessionConfig.agentType,
-        }),
-        launcher: this.resolveLauncherForAgent(
-          acpSessionConfig.cliType,
-          acpSessionConfig.agentType,
-          acpSessionConfig.customAcp
-        ),
-        ...(acpSessionConfig.modeId ? { mode_id: acpSessionConfig.modeId } : {}),
-        ...(acpSessionConfig.modelId ? { model_id: acpSessionConfig.modelId } : {}),
-        is_resume: !!acpSessionConfig.resume,
-      },
-      { tier: 'A' }
-    );
-    const startSessionStartedAtMs = getServerNow();
 
     const self = this;
     const turnErrorContext: VisibleSessionTurnUnhandledErrorContext = {
@@ -9866,21 +9860,6 @@ export class SessionExecutionService {
             triggerReason: 'session_create',
             status: 'running',
           });
-          // session/init_completed (spec §5b, P0): the create reached a running
-          // ACP session. total_init_ms covers create dispatch → process ready.
-          captureCli(
-            'session/init_completed',
-            {
-              ...self.baseSessionAnalyticsProps(sessionId, {
-                cliType: sessionConfig.agentCliType,
-                agentType: sessionConfig.agentType,
-              }),
-              total_init_ms: getServerNow() - startSessionStartedAtMs,
-              git_clone_required: shouldPrepareWorktree,
-              acp_resume_honored: !!session.acpSessionId,
-            },
-            { tier: 'A' }
-          );
           // Register with the ACP idle timer so the process is recycled after inactivity.
           // continueSession() does this at its top, but startSession creates the process
           // independently and would otherwise be invisible to the idle timer.
@@ -10022,7 +10001,18 @@ export class SessionExecutionService {
 
           yield* abortIfCancelled();
 
-          if (!producedOutput) {
+          const agentCancelledWithoutStop =
+            runtime.pluginStopReason === 'cancelled' && !runtime.cancelRequested;
+          if (agentCancelledWithoutStop) {
+            yield* self.tryPromise(() =>
+              self.recordTurnCancelledByAgent(sessionId, completedTurnId)
+            );
+            if (completedUserTurnId) {
+              yield* self.tryPromise(() =>
+                self.markDispatchCancelled(sessionId, sessionDoc, completedUserTurnId)
+              );
+            }
+          } else if (!producedOutput) {
             runtime.promptFailed = true;
             yield* self.tryPromise(() =>
               traceAsync(
@@ -11190,6 +11180,7 @@ export class SessionExecutionService {
           modelCapabilities,
           authMethods: advertisedAuthMethods,
           modelConfigOptions,
+          refreshConfigOptionDefaults: true,
         }
       );
       if (

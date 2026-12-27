@@ -1,4 +1,5 @@
-import { nativeScrollbar } from '../scroll-area/surface';
+import { ScrollArea as BaseScrollArea } from '@base-ui/react/scroll-area';
+import { surface as scrollAreaSurface } from '../scroll-area/surface';
 import { Combobox as BaseCombobox } from '@base-ui/react/combobox';
 import * as stylex from '@stylexjs/stylex';
 import { createContext, forwardRef, useContext, type ComponentProps, type ReactNode } from 'react';
@@ -141,6 +142,17 @@ const styles = stylex.create({
     borderRadius: popup.itemRadius,
     fontSize: popup.text,
     marginBottom: popup.inset,
+  },
+  listViewport: {
+    overscrollBehavior: 'contain',
+    scrollPaddingBlock: popup.inset,
+  },
+  /** The overlay `BaseScrollArea.Viewport` owns scrolling so no track gutter shrinks the rows. */
+  listContent: {
+    overflowY: 'visible',
+    overflowX: 'visible',
+    overscrollBehavior: 'auto',
+    scrollPaddingBlock: 0,
   },
 });
 
@@ -444,9 +456,37 @@ export const ComboboxContent = forwardRef<HTMLDivElement, ComboboxContentProps>(
           >
             {search}
             {empty}
-            <BaseCombobox.List className={stylex.props(surface.list, nativeScrollbar).className}>
-              {children}
-            </BaseCombobox.List>
+            <BaseScrollArea.Root className={stylex.props(scrollAreaSurface.root).className}>
+              <BaseScrollArea.Viewport
+                data-scroll-area-viewport=""
+                tabIndex={-1}
+                className={stylex.props(scrollAreaSurface.viewport, styles.listViewport).className}
+                style={{ overflowX: 'hidden' }}
+              >
+                <BaseScrollArea.Content
+                  {...stylex.props(scrollAreaSurface.verticalContent)}
+                  style={{ minWidth: 0 }}
+                >
+                  <BaseCombobox.List
+                    className={stylex.props(surface.list, styles.listContent).className}
+                  >
+                    {children}
+                  </BaseCombobox.List>
+                </BaseScrollArea.Content>
+              </BaseScrollArea.Viewport>
+              <BaseScrollArea.Scrollbar
+                orientation="vertical"
+                className={(state) =>
+                  stylex.props(
+                    scrollAreaSurface.track,
+                    scrollAreaSurface.verticalTrack,
+                    !state.scrolling && scrollAreaSurface.hidden
+                  ).className
+                }
+              >
+                <BaseScrollArea.Thumb {...stylex.props(scrollAreaSurface.thumb)} />
+              </BaseScrollArea.Scrollbar>
+            </BaseScrollArea.Root>
           </BaseCombobox.Popup>
         </BaseCombobox.Positioner>
       </BaseCombobox.Portal>

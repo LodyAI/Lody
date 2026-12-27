@@ -884,18 +884,211 @@ pub fn clear_server_profile(base_data_dir: &Path) -> PortResult<bool> {
     Ok(true)
 }
 
-/// Loads the bearer token for `profile` from its [`ServerProfile::scoped_data_dir`] `credentials.json`.
-pub fn load_server_bearer_token(base_data_dir: &Path, profile: &ServerProfile) -> Option<String> {
-    let cred_path = profile
-        .scoped_data_dir(base_data_dir)
-        .join("credentials.json");
-    let raw = std::fs::read_to_string(cred_path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+fn normalize_credential_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) || trimmed.contains("..")
+    {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str().is_none_or(str::is_empty)
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    Some(parsed.origin().ascii_serialization())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialServerBinding {
+    ExplicitMatch,
+    Unbound,
+    Mismatch,
+}
+
+fn classify_credential_server_binding(
+    val: &serde_json::Value,
+    profile: &ServerProfile,
+) -> CredentialServerBinding {
+    let Some(obj) = val.as_object() else {
+        return CredentialServerBinding::Mismatch;
+    };
+    let (server_obj, has_server_obj) = match obj.get("server") {
+        None | Some(serde_json::Value::Null) => (None, false),
+        Some(serde_json::Value::Object(map)) => (Some(map), true),
+        Some(_) => return CredentialServerBinding::Mismatch,
+    };
+
+    let mut saw_claim = false;
+    let check_id = |value: &serde_json::Value| -> bool {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|id| id == profile.server_id.as_str())
+    };
+    for key in ["serverId", "server_id"] {
+        if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
+            if !check_id(v) {
+                return CredentialServerBinding::Mismatch;
+            }
+            saw_claim = true;
+        }
+    }
+    if let Some(server) = server_obj {
+        for key in ["serverId", "server_id", "id"] {
+            if let Some(v) = server.get(key).filter(|v| !v.is_null()) {
+                if !check_id(v) {
+                    return CredentialServerBinding::Mismatch;
+                }
+                saw_claim = true;
+            }
+        }
+    }
+
+    // Match origin claims exclusively against the profile's own `server_origin`
+    // (never discovery-supplied `control_api_url`, `auth_issuer_url`, or `site_origin`).
+    let canonical_server_origin = normalize_credential_origin(&profile.server_origin);
+    let check_origin = |value: &serde_json::Value| -> bool {
+        let Some(raw) = value.as_str() else {
+            return false;
+        };
+        let Some(origin) = normalize_credential_origin(raw) else {
+            return false;
+        };
+        if canonical_server_origin.as_deref() == Some(origin.as_str()) {
+            return true;
+        }
+        profile.server_id.is_official_cloud()
+            && Url::parse(&origin)
+                .ok()
+                .is_some_and(|u| is_official_cloud_url(&u))
+    };
+    for key in [
+        "serverOrigin",
+        "server_origin",
+        "serverUrl",
+        "server_url",
+        "authUrl",
+        "auth_url",
+        "authSiteUrl",
+        "auth_site_url",
+        "authIssuerUrl",
+        "auth_issuer_url",
+        "issuer",
+    ] {
+        if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
+            if !check_origin(v) {
+                return CredentialServerBinding::Mismatch;
+            }
+            saw_claim = true;
+        }
+    }
+    if let Some(server) = server_obj {
+        for key in [
+            "origin",
+            "url",
+            "serverOrigin",
+            "server_origin",
+            "serverUrl",
+            "server_url",
+            "authUrl",
+            "auth_url",
+            "authSiteUrl",
+            "auth_site_url",
+            "authIssuerUrl",
+            "auth_issuer_url",
+        ] {
+            if let Some(v) = server.get(key).filter(|v| !v.is_null()) {
+                if !check_origin(v) {
+                    return CredentialServerBinding::Mismatch;
+                }
+                saw_claim = true;
+            }
+        }
+    }
+
+    if has_server_obj && !saw_claim {
+        return CredentialServerBinding::Mismatch;
+    }
+    if saw_claim {
+        CredentialServerBinding::ExplicitMatch
+    } else {
+        CredentialServerBinding::Unbound
+    }
+}
+
+fn extract_bearer_token(val: &serde_json::Value) -> Option<String> {
     val.get("token")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn load_server_bearer_token_inner(
+    base_data_dir: &Path,
+    profile: &ServerProfile,
+    allow_flat_fallback: bool,
+) -> Option<String> {
+    let scoped_path = profile
+        .scoped_data_dir(base_data_dir)
+        .join("credentials.json");
+    match std::fs::read_to_string(&scoped_path) {
+        Ok(raw) => {
+            let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            if classify_credential_server_binding(&val, profile)
+                == CredentialServerBinding::Mismatch
+            {
+                return None;
+            }
+            extract_bearer_token(&val)
+        }
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => None,
+        Err(_) => {
+            if !allow_flat_fallback || profile.server_id.is_official_cloud() {
+                return None;
+            }
+            let flat_raw = std::fs::read_to_string(base_data_dir.join("credentials.json")).ok()?;
+            let val: serde_json::Value = serde_json::from_str(&flat_raw).ok()?;
+            if classify_credential_server_binding(&val, profile)
+                == CredentialServerBinding::Mismatch
+            {
+                return None;
+            }
+            extract_bearer_token(&val)
+        }
+    }
+}
+
+/// Loads the bearer token for `profile` from its [`ServerProfile::scoped_data_dir`]
+/// `credentials.json`. On self-hosted profiles this never falls back to the flat
+/// `<base_data_dir>/credentials.json`. A corrupt, empty, or mismatched-server file
+/// returns `None`. Origin claims are matched only against `profile.server_origin`
+/// (and `*.lody.ai` for official cloud), never discovery-supplied URLs.
+pub fn load_server_bearer_token(base_data_dir: &Path, profile: &ServerProfile) -> Option<String> {
+    load_server_bearer_token_inner(base_data_dir, profile, false)
+}
+
+/// Like [`load_server_bearer_token`], except that when no scoped file exists on a
+/// non-official-cloud profile it also reads flat `<base_data_dir>/credentials.json`
+/// (accepting untagged legacy TS V3 files or files whose `server_id` / `server_origin`
+/// claims match `profile`). Scoped files still take strict precedence, and any
+/// mismatching claim (including discovery-only origins distinct from `server_origin`)
+/// is rejected. Call this only for unisolated flat-layout cloud sessions where no
+/// `server-profile.json` is persisted and `effective_data_dir == base_data_dir`.
+/// Because an untagged legacy file carries no origin metadata, its issuing server
+/// cannot be proven from the file alone; this path relies on the configured cloud
+/// environment being the one that issued it.
+pub fn load_server_bearer_token_for_flat_layout(
+    base_data_dir: &Path,
+    profile: &ServerProfile,
+) -> Option<String> {
+    load_server_bearer_token_inner(base_data_dir, profile, true)
 }
 
 #[cfg(test)]
@@ -1265,5 +1458,362 @@ mod tests {
             Some("https://127.0.0.1:9830")
         );
         assert_eq!(canonical_http_origin("ftp://example.com"), None);
+    }
+
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            let mut rnd = [0u8; 8];
+            getrandom::fill(&mut rnd).expect("random bytes");
+            let path = std::env::temp_dir()
+                .join(format!("lody-profile-test-{prefix}-{}", hex::encode(rnd)));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.path));
+        }
+    }
+
+    fn selfhost_profile(
+        origin: &str,
+        control: &str,
+        auth: &str,
+        site: Option<&str>,
+    ) -> ServerProfile {
+        let doc = serde_json::json!({
+            "schemaVersion": 1,
+            "instanceId": "inst-selfhost",
+            "controlApiUrl": control,
+            "authIssuerUrl": auth,
+            "siteOrigin": site,
+        });
+        ServerProfile::from_discovery_json(
+            origin,
+            &doc.to_string(),
+            BackendNetworkPolicy::default(),
+        )
+        .expect("valid selfhost profile")
+    }
+
+    #[test]
+    fn bearer_token_stays_scoped_only_for_selfhost_and_flat_layout_accepts_legacy_or_matching_server_origin()
+     {
+        let profile = selfhost_profile(
+            "https://selfhost.example:8443",
+            "https://convex.selfhost.example:443/api",
+            "https://auth.selfhost.example/auth",
+            Some("https://app.selfhost.example"),
+        );
+
+        let matching_payloads = [
+            serde_json::json!({
+                "version": 3,
+                "token": "tok-server-obj",
+                "server": {
+                    "serverId": profile.server_id.as_str(),
+                    "origin": "HTTPS://SELFHOST.EXAMPLE:8443/"
+                }
+            }),
+            serde_json::json!({
+                "version": 3,
+                "token": "tok-server-origin",
+                "serverOrigin": "https://selfhost.example:8443"
+            }),
+            serde_json::json!({
+                "version": 3,
+                "token": "tok-server-id",
+                "serverId": profile.server_id.as_str()
+            }),
+            serde_json::json!({
+                "version": 3,
+                "token": "tok-legacy-ts",
+                "user": { "id": "u_1" },
+                "machine": { "machineId": "m_1" }
+            }),
+        ];
+        for payload in matching_payloads {
+            let dir = TestTempDir::new("flat-match");
+            let expected = payload["token"].as_str().unwrap();
+            std::fs::write(dir.path.join("credentials.json"), payload.to_string()).unwrap();
+            assert_eq!(
+                load_server_bearer_token(&dir.path, &profile),
+                None,
+                "load_server_bearer_token must never read flat credentials on selfhost: {payload}"
+            );
+            assert_eq!(
+                load_server_bearer_token_for_flat_layout(&dir.path, &profile).as_deref(),
+                Some(expected),
+                "flat-layout loader must accept untagged or server_id/server_origin-matching flat credentials: {payload}"
+            );
+        }
+
+        // Default :80 HTTP normalization works for selfhost origin matching in flat layout only.
+        let http_profile = selfhost_profile(
+            "http://intranet.local:80",
+            "http://intranet.local/api",
+            "http://intranet.local/auth",
+            None,
+        );
+        let http_dir = TestTempDir::new("flat-http-80");
+        std::fs::write(
+            http_dir.path.join("credentials.json"),
+            serde_json::json!({
+                "token": "tok-http",
+                "serverOrigin": "http://intranet.local"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_server_bearer_token(&http_dir.path, &http_profile),
+            None
+        );
+        assert_eq!(
+            load_server_bearer_token_for_flat_layout(&http_dir.path, &http_profile).as_deref(),
+            Some("tok-http")
+        );
+    }
+
+    #[test]
+    fn bearer_token_never_trusts_discovery_supplied_origins_for_credential_matching() {
+        let cases = [
+            // B publishes authIssuerUrl = A's origin.
+            (
+                selfhost_profile(
+                    "https://server-b.example",
+                    "https://server-b.example",
+                    "https://server-a.example",
+                    None,
+                ),
+                serde_json::json!({
+                    "token": "tok-a",
+                    "serverOrigin": "https://server-a.example"
+                }),
+            ),
+            // B publishes siteOrigin = A's origin.
+            (
+                selfhost_profile(
+                    "https://server-b.example",
+                    "https://server-b.example",
+                    "https://server-b.example",
+                    Some("https://server-a.example"),
+                ),
+                serde_json::json!({
+                    "token": "tok-a",
+                    "server": { "origin": "https://server-a.example" }
+                }),
+            ),
+            // B publishes authIssuerUrl = official cloud origin.
+            (
+                selfhost_profile(
+                    "https://server-b.example",
+                    "https://server-b.example",
+                    "https://api.lody.ai",
+                    None,
+                ),
+                serde_json::json!({
+                    "token": "tok-cloud",
+                    "serverOrigin": "https://api.lody.ai"
+                }),
+            ),
+            // B publishes controlApiUrl = A's origin.
+            (
+                selfhost_profile(
+                    "https://server-b.example",
+                    "https://server-a.example/api",
+                    "https://server-b.example",
+                    None,
+                ),
+                serde_json::json!({
+                    "token": "tok-a",
+                    "serverUrl": "https://server-a.example/api"
+                }),
+            ),
+        ];
+
+        for (profile, payload) in cases {
+            let dir = TestTempDir::new("discovery-origin-reject");
+            std::fs::write(dir.path.join("credentials.json"), payload.to_string()).unwrap();
+            assert_eq!(
+                load_server_bearer_token(&dir.path, &profile),
+                None,
+                "load_server_bearer_token must reject discovery-only origin match: {payload}"
+            );
+            assert_eq!(
+                load_server_bearer_token_for_flat_layout(&dir.path, &profile),
+                None,
+                "flat-layout loader must reject discovery-only origin match: {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn bearer_token_scoped_file_takes_strict_precedence_without_falling_back() {
+        let dir = TestTempDir::new("scoped-precedence");
+        let profile = selfhost_profile(
+            "https://selfhost.example:8443",
+            "https://selfhost.example:8443/api",
+            "https://selfhost.example:8443/auth",
+            None,
+        );
+        let scoped_dir = profile.scoped_data_dir(&dir.path);
+        std::fs::create_dir_all(&scoped_dir).unwrap();
+        std::fs::write(
+            dir.path.join("credentials.json"),
+            serde_json::json!({
+                "token": "tok-flat",
+                "server": {
+                    "serverId": profile.server_id.as_str(),
+                    "origin": profile.server_origin.as_str(),
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            scoped_dir.join("credentials.json"),
+            serde_json::json!({ "token": "tok-scoped" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_server_bearer_token(&dir.path, &profile).as_deref(),
+            Some("tok-scoped")
+        );
+        assert_eq!(
+            load_server_bearer_token_for_flat_layout(&dir.path, &profile).as_deref(),
+            Some("tok-scoped")
+        );
+
+        // Corrupt, empty-token, and mismatched-server scoped files must NOT fall through to flat.
+        for bad_scoped in [
+            "{not-json".to_string(),
+            serde_json::json!({ "token": "   " }).to_string(),
+            serde_json::json!({
+                "token": "tok-wrong-scoped",
+                "serverOrigin": "https://other.example"
+            })
+            .to_string(),
+        ] {
+            std::fs::write(scoped_dir.join("credentials.json"), &bad_scoped).unwrap();
+            assert_eq!(
+                load_server_bearer_token(&dir.path, &profile),
+                None,
+                "bad scoped credentials must fail closed: {bad_scoped}"
+            );
+            assert_eq!(
+                load_server_bearer_token_for_flat_layout(&dir.path, &profile),
+                None,
+                "bad scoped credentials must fail closed in flat layout too: {bad_scoped}"
+            );
+        }
+    }
+
+    #[test]
+    fn bearer_token_strictly_rejects_mismatched_and_malformed_cross_server_credentials() {
+        let profile = selfhost_profile(
+            "https://server-b.example:8443",
+            "https://server-b.example:8443/api",
+            "https://server-b.example:8443/auth",
+            None,
+        );
+
+        let rejected_payloads = [
+            // Different host.
+            serde_json::json!({ "token": "tok-a", "serverOrigin": "https://server-a.example:8443" }),
+            // Different port.
+            serde_json::json!({ "token": "tok-a", "serverOrigin": "https://server-b.example:9443" }),
+            // Scheme mismatch.
+            serde_json::json!({ "token": "tok-a", "serverOrigin": "http://server-b.example:8443" }),
+            // Mismatched serverId.
+            serde_json::json!({ "token": "tok-a", "serverId": "server-a-010203040506" }),
+            // Official cloud ID against selfhost profile.
+            serde_json::json!({ "token": "tok-cloud", "serverId": OFFICIAL_CLOUD_SERVER_ID }),
+            // Conflicting serverId + matching origin.
+            serde_json::json!({
+                "token": "tok-conflict",
+                "server": {
+                    "serverId": "server-a-010203040506",
+                    "origin": "https://server-b.example:8443"
+                }
+            }),
+            // Matching serverId + conflicting authUrl.
+            serde_json::json!({
+                "token": "tok-conflict-auth",
+                "serverId": profile.server_id.as_str(),
+                "authUrl": "https://server-a.example:8443"
+            }),
+            // Malformed URL claim.
+            serde_json::json!({ "token": "tok-bad-url", "serverUrl": "not-a-url" }),
+            // Non-string serverId claim.
+            serde_json::json!({ "token": "tok-bad-id", "serverId": 42 }),
+            // Empty server object (fails closed).
+            serde_json::json!({ "token": "tok-empty-srv", "server": {} }),
+            // Non-object server claim.
+            serde_json::json!({ "token": "tok-str-srv", "server": "server-b.example" }),
+            // Official cloud URL against selfhost profile.
+            serde_json::json!({ "token": "tok-cloud-url", "serverOrigin": "https://api.lody.ai" }),
+        ];
+
+        for payload in rejected_payloads {
+            let dir = TestTempDir::new("flat-reject");
+            std::fs::write(dir.path.join("credentials.json"), payload.to_string()).unwrap();
+            assert_eq!(
+                load_server_bearer_token(&dir.path, &profile),
+                None,
+                "expected strict rejection for {payload}"
+            );
+            assert_eq!(
+                load_server_bearer_token_for_flat_layout(&dir.path, &profile),
+                None,
+                "expected strict rejection in flat layout for {payload}"
+            );
+        }
+
+        // Official cloud profile accepts untagged and cloud-tagged credentials, rejects selfhost-tagged.
+        let cloud = sample_profile(
+            ServerId::official_cloud(),
+            "https://api.lody.ai",
+            Some("https://lody.ai"),
+        );
+        let cloud_dir = TestTempDir::new("cloud-binding");
+        std::fs::write(
+            cloud_dir.path.join("credentials.json"),
+            serde_json::json!({ "token": "tok-cloud-untagged" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_server_bearer_token(&cloud_dir.path, &cloud).as_deref(),
+            Some("tok-cloud-untagged")
+        );
+        std::fs::write(
+            cloud_dir.path.join("credentials.json"),
+            serde_json::json!({
+                "token": "tok-cloud-tagged",
+                "serverOrigin": "https://app.lody.ai:443"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_server_bearer_token(&cloud_dir.path, &cloud).as_deref(),
+            Some("tok-cloud-tagged")
+        );
+        std::fs::write(
+            cloud_dir.path.join("credentials.json"),
+            serde_json::json!({
+                "token": "tok-selfhost-leaked",
+                "serverOrigin": "https://server-a.example:8443"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(load_server_bearer_token(&cloud_dir.path, &cloud), None);
     }
 }

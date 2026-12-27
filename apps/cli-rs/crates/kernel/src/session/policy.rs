@@ -3,22 +3,24 @@
 use crate::session::phase::SessionPhase;
 use crate::types::{FrozenTurnInvocation, MAX_STALE_ACP_RETRIES_PER_TURN, TurnSourceKind};
 
-/// Default permission wait timeout (20 minutes, matching TS `PERMISSION_REQUEST_TIMEOUT_MS`).
-pub const DEFAULT_PERMISSION_TIMEOUT_MS: u64 = 20 * 60 * 1000;
+/// Default permission wait timeout (`None` = wait until user responds or provider `autoResolveAt` expires).
+pub const DEFAULT_PERMISSION_TIMEOUT_MS: Option<u64> = None;
 
 /// Default ACP cancel-drain grace period before forcing agent termination (5 seconds).
 pub const DEFAULT_CANCEL_DRAIN_TIMEOUT_MS: u64 = 5_000;
 
-/// Computes effective permission wait duration in milliseconds, shortening the
-/// default budget when the provider specifies an earlier `autoResolveAt` deadline.
+/// Computes effective permission wait duration in milliseconds, bounding the wait
+/// only when a local override and/or provider `autoResolveAt` deadline is set.
 pub fn effective_permission_timeout_ms(
-    default_timeout_ms: u64,
+    default_timeout_ms: Option<u64>,
     auto_resolve_at_ms: Option<u64>,
     now_ms: u64,
-) -> u64 {
-    match auto_resolve_at_ms {
-        Some(auto_at) => default_timeout_ms.min(auto_at.saturating_sub(now_ms)),
-        None => default_timeout_ms,
+) -> Option<u64> {
+    match (default_timeout_ms, auto_resolve_at_ms) {
+        (Some(default_ms), Some(auto_at)) => Some(default_ms.min(auto_at.saturating_sub(now_ms))),
+        (Some(default_ms), None) => Some(default_ms),
+        (None, Some(auto_at)) => Some(auto_at.saturating_sub(now_ms)),
+        (None, None) => None,
     }
 }
 

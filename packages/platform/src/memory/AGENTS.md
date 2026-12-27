@@ -12,8 +12,9 @@ Memory across CLI, Desktop, Web, and Mobile.
   compositions keep `memoryStorage` / `cloudMemory` strictly `null`. Never mint
   workspace-root write tokens or probe cloud reachability on local startup.
 - Cloud compositions wire `createCloudFsMemoryStoragePort` by default and rely
-  on runtime `/cloudfs/status` and strict confirmed `plaintext` v1 workspace
-  admission to fail closed.
+  on runtime `/cloudfs/status` and confirmed ordinary (`plaintext` v1 or
+  server-verified `legacy-unclassified` with zero E2EE evidence) workspace
+  admission to keep E2EE and unknown/corrupted modes fail-closed.
 
 ## Drive9 proxy transport (`drive9-proxy-client.ts`)
 

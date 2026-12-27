@@ -164,6 +164,7 @@ pub(crate) fn withdraw_user_draft(
     }
     let outcome = result.as_deref().unwrap_or("not_found");
     if outcome == "withdrawn" {
+        runner.retire_withdrawn_draft(ws, sid, &draft.user_turn_id);
         runner.notify_room(&ws.0, room);
     }
     Ok(json!({

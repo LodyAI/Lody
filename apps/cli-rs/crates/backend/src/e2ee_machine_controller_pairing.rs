@@ -119,11 +119,24 @@ pub(super) async fn fetch_and_verify_ledger_for_join(
         let batch = backend
             .fetch_ledger_events(&genesis_hash, after_seq, LEDGER_PAGE_SIZE)
             .await
-            .map_err(|err| {
-                PortError::new(
+            .map_err(|err| match &err {
+                loro_e2ee::BackendError::Unauthorized(detail)
+                    if detail.contains("e2ee_not_authenticated") =>
+                {
+                    PortError::from_source(
+                        PortErrorKind::Unauthorized,
+                        format!("fetch ledger for join failed: {err}"),
+                        super::JoinLedgerNotAuthenticated,
+                    )
+                }
+                loro_e2ee::BackendError::Unauthorized(_) => PortError::new(
+                    PortErrorKind::Unauthorized,
+                    format!("fetch ledger for join failed: {err}"),
+                ),
+                _ => PortError::new(
                     PortErrorKind::Unavailable,
                     format!("fetch ledger for join failed: {err}"),
-                )
+                ),
             })?;
         if batch.events.is_empty() {
             break;
@@ -352,33 +365,14 @@ impl E2eeMachineLifecycleController {
                 .as_deref()
                 .unwrap_or(self.machine_backend.convex_base_url())
         } else {
-            if !matches_deployment(
+            validate_offer_endpoints_against_profile(
                 &offer.deployment_url,
-                control_url,
-                &self.cfg.profile.server_origin,
-            ) {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "e2ee_pairing_conflict_create_new_command",
-                ));
-            }
+                &offer.ingress_url,
+                &self.cfg.profile,
+            )?;
             if offer.ingress_url.trim().is_empty() {
                 &offer.deployment_url
             } else {
-                if !matches_ingress_origin(
-                    &offer.ingress_url,
-                    &offer.deployment_url,
-                    control_url,
-                    &self.cfg.profile.server_origin,
-                    self.cfg.profile.discovery.blob_service_url.as_deref(),
-                    self.cfg.profile.discovery.streams_sync_url.as_deref(),
-                    Some(self.cfg.profile.discovery.auth_issuer_url.as_str()),
-                ) {
-                    return Err(PortError::new(
-                        PortErrorKind::Conflict,
-                        "e2ee_pairing_conflict_create_new_command",
-                    ));
-                }
                 &offer.ingress_url
             }
         };
@@ -904,6 +898,135 @@ fn verify_claim_status_mac(
     Ok(())
 }
 
+fn is_loopback_host_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let normalized = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    if normalized.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    normalized
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_loopback_http_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "http" && is_loopback_host_url(url)
+}
+
+/// Returns `true` when `raw` parses as an `http://` URL targeting `localhost` or a loopback IP.
+pub fn is_loopback_http_url_str(raw: &str) -> bool {
+    reqwest::Url::parse(raw.trim()).is_ok_and(|url| is_loopback_http_url(&url))
+}
+
+/// Validates and normalizes a pairing origin, allowing only `https://` or loopback `http://`.
+pub fn validate_pairing_origin_transport(raw: &str) -> PortResult<String> {
+    let invalid = || PortError::new(PortErrorKind::InvalidInput, "e2ee_pairing_invalid_command");
+    let normalized = lody_core::normalize_server_origin(raw).map_err(|_| invalid())?;
+    let parsed = reqwest::Url::parse(&normalized).map_err(|_| invalid())?;
+    if parsed.scheme() == "https" || is_loopback_http_url(&parsed) {
+        Ok(normalized)
+    } else {
+        Err(invalid())
+    }
+}
+
+fn validate_discovered_url_transport(
+    raw: &str,
+    allow_ws: bool,
+    allow_loopback_plaintext: bool,
+) -> PortResult<()> {
+    let invalid = || PortError::new(PortErrorKind::InvalidInput, "e2ee_pairing_invalid_command");
+    let parsed = reqwest::Url::parse(raw.trim()).map_err(|_| invalid())?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str().is_none_or(str::is_empty)
+    {
+        return Err(invalid());
+    }
+    let allowed = match parsed.scheme() {
+        "https" => true,
+        "wss" => allow_ws,
+        "http" => allow_loopback_plaintext && is_loopback_host_url(&parsed),
+        "ws" => allow_ws && allow_loopback_plaintext && is_loopback_host_url(&parsed),
+        _ => false,
+    };
+    if allowed { Ok(()) } else { Err(invalid()) }
+}
+
+/// Validates transport security for all endpoints in a discovered pairing profile.
+///
+/// Loopback plaintext (`http://`, or `ws://` for WebSocket-capable endpoints) is allowed
+/// only when `offer_origin` is itself loopback `http://`. Otherwise every endpoint must
+/// use TLS (`https://`, or `wss://` where WebSocket schemes are permitted).
+pub fn validate_discovered_pairing_profile_transport(
+    offer_origin: &str,
+    profile: &crate::ServerProfile,
+) -> PortResult<()> {
+    let allow_loopback_plaintext = is_loopback_http_url_str(offer_origin);
+    let doc = &profile.discovery;
+    validate_discovered_url_transport(&doc.control_api_url, false, allow_loopback_plaintext)?;
+    validate_discovered_url_transport(&doc.auth_issuer_url, false, allow_loopback_plaintext)?;
+    if let Some(site_origin) = doc.site_origin.as_deref() {
+        validate_discovered_url_transport(site_origin, false, allow_loopback_plaintext)?;
+    }
+    if let Some(streams_url) = doc.streams_sync_url.as_deref() {
+        validate_discovered_url_transport(streams_url, true, allow_loopback_plaintext)?;
+    }
+    if let Some(blob_url) = doc.blob_service_url.as_deref() {
+        validate_discovered_url_transport(blob_url, false, allow_loopback_plaintext)?;
+    }
+    if let Some(artifact_url) = doc.artifact_mirror_url.as_deref() {
+        validate_discovered_url_transport(artifact_url, false, allow_loopback_plaintext)?;
+    }
+    if let Some(preview_url) = doc.preview_tunnel_url.as_deref() {
+        validate_discovered_url_transport(preview_url, true, allow_loopback_plaintext)?;
+    }
+    if let Some(relays) = doc.iroh_relays.as_ref() {
+        for relay_url in &relays.urls {
+            validate_discovered_url_transport(relay_url, false, allow_loopback_plaintext)?;
+        }
+    }
+    Ok(())
+}
+
+/// Verifies that an offer's deployment and optional ingress origins match `profile` without any
+/// loopback bypass, rejecting mismatches with `Conflict: e2ee_pairing_conflict_create_new_command`.
+pub fn validate_offer_endpoints_against_profile(
+    deployment_url: &str,
+    ingress_url: &str,
+    profile: &crate::ServerProfile,
+) -> PortResult<()> {
+    let control_url = profile.discovery.control_api_url.trim();
+    if !matches_deployment(deployment_url, control_url, &profile.server_origin) {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "e2ee_pairing_conflict_create_new_command",
+        ));
+    }
+    if !ingress_url.trim().is_empty()
+        && !matches_ingress_origin(
+            ingress_url,
+            deployment_url,
+            control_url,
+            &profile.server_origin,
+            profile.discovery.blob_service_url.as_deref(),
+            profile.discovery.streams_sync_url.as_deref(),
+            Some(profile.discovery.auth_issuer_url.as_str()),
+        )
+    {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "e2ee_pairing_conflict_create_new_command",
+        ));
+    }
+    Ok(())
+}
+
 fn matches_ingress_origin(
     ingress: &str,
     deployment: &str,
@@ -1036,6 +1159,112 @@ fn pairing_ingress_rejects_unverified_origins_and_requires_claim_mac_after_claim
         no_admission_reserved: None,
     };
     verify_claim_status_mac(&pending, Some(&secret), &genesis).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn discovered_pairing_profile_transport_enforces_tls_for_remote_offers() {
+    use lody_ports::BackendNetworkPolicy;
+    use serde_json::json;
+
+    let build = |origin: &str, doc: serde_json::Value| {
+        crate::ServerProfile::from_discovery_json(
+            origin,
+            &doc.to_string(),
+            BackendNetworkPolicy::default(),
+        )
+        .expect("parse discovery doc")
+    };
+    let remote = "https://server-b.example";
+    let loopback = "http://127.0.0.1:8080";
+    let valid_remote_doc = || {
+        json!({
+            "schemaVersion": 1,
+            "instanceId": "inst-remote",
+            "controlApiUrl": "https://api.server-b.example/api",
+            "authIssuerUrl": "https://auth.server-b.example",
+            "siteOrigin": "https://app.server-b.example",
+            "streamsSyncUrl": "wss://streams.server-b.example",
+            "blobServiceUrl": "https://blob.server-b.example",
+            "artifactMirrorUrl": "https://artifacts.server-b.example",
+            "previewTunnelUrl": "wss://preview.server-b.example",
+            "irohRelays": { "urls": ["https://relay.server-b.example"] }
+        })
+    };
+
+    validate_discovered_pairing_profile_transport(remote, &build(remote, valid_remote_doc()))
+        .expect("https/wss remote profile must pass");
+
+    // Control loopback HTTP paired with plaintext LAN blob URL must fail closed.
+    let mut ssrf = valid_remote_doc();
+    ssrf["controlApiUrl"] = json!("http://127.0.0.1:9");
+    ssrf["blobServiceUrl"] = json!("http://10.0.0.5");
+    let err = validate_discovered_pairing_profile_transport(remote, &build(remote, ssrf))
+        .expect_err("remote offer must reject loopback control + plaintext blob");
+    assert_eq!(err.kind, PortErrorKind::InvalidInput);
+    assert_eq!(err.message, "e2ee_pairing_invalid_command");
+
+    for (field, bad_value) in [
+        ("controlApiUrl", json!("http://127.0.0.1:9")),
+        ("controlApiUrl", json!("http://10.0.0.5")),
+        ("authIssuerUrl", json!("http://127.0.0.1:9")),
+        ("authIssuerUrl", json!("http://10.0.0.5")),
+        ("siteOrigin", json!("http://127.0.0.1:9")),
+        ("siteOrigin", json!("http://10.0.0.5")),
+        ("streamsSyncUrl", json!("http://127.0.0.1:9")),
+        ("streamsSyncUrl", json!("ws://127.0.0.1:9")),
+        ("streamsSyncUrl", json!("ws://10.0.0.5")),
+        ("blobServiceUrl", json!("http://127.0.0.1:9")),
+        ("blobServiceUrl", json!("http://10.0.0.5")),
+        ("artifactMirrorUrl", json!("http://127.0.0.1:9")),
+        ("artifactMirrorUrl", json!("http://10.0.0.5")),
+        ("previewTunnelUrl", json!("http://127.0.0.1:9")),
+        ("previewTunnelUrl", json!("ws://127.0.0.1:9")),
+        ("previewTunnelUrl", json!("ws://10.0.0.5")),
+        ("irohRelays", json!({ "urls": ["http://127.0.0.1:9"] })),
+        ("irohRelays", json!({ "urls": ["http://10.0.0.5"] })),
+    ] {
+        let mut doc = valid_remote_doc();
+        doc[field] = bad_value.clone();
+        let err = validate_discovered_pairing_profile_transport(remote, &build(remote, doc))
+            .expect_err("remote offer must reject non-TLS endpoint");
+        assert_eq!(err.kind, PortErrorKind::InvalidInput, "{field}={bad_value}");
+        assert_eq!(
+            err.message, "e2ee_pairing_invalid_command",
+            "{field}={bad_value}"
+        );
+    }
+
+    let valid_loopback_doc = json!({
+        "schemaVersion": 1,
+        "instanceId": "inst-loopback",
+        "controlApiUrl": "http://127.0.0.1:8080/api",
+        "authIssuerUrl": "http://localhost:8080",
+        "siteOrigin": "http://127.0.0.1:8080",
+        "streamsSyncUrl": "ws://127.0.0.1:8081",
+        "blobServiceUrl": "http://[::1]:8082",
+        "artifactMirrorUrl": "https://artifacts.server-b.example",
+        "previewTunnelUrl": "ws://localhost:8083",
+        "irohRelays": { "urls": ["http://127.0.0.1:8084"] }
+    });
+    validate_discovered_pairing_profile_transport(loopback, &build(loopback, valid_loopback_doc))
+        .expect("loopback http offer may use loopback http/ws endpoints");
+
+    for (field, bad_value) in [
+        ("blobServiceUrl", json!("http://10.0.0.5")),
+        ("streamsSyncUrl", json!("ws://10.0.0.5")),
+        ("irohRelays", json!({ "urls": ["http://10.0.0.5"] })),
+    ] {
+        let mut doc = valid_remote_doc();
+        doc[field] = bad_value.clone();
+        let err = validate_discovered_pairing_profile_transport(loopback, &build(loopback, doc))
+            .expect_err("loopback offer must still reject non-loopback plaintext");
+        assert_eq!(err.kind, PortErrorKind::InvalidInput, "{field}={bad_value}");
+        assert_eq!(
+            err.message, "e2ee_pairing_invalid_command",
+            "{field}={bad_value}"
+        );
+    }
 }
 
 #[cfg(test)]

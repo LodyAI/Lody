@@ -51,6 +51,18 @@ export function resolveBackendConfig(text = '', environment = process.env) {
     const value = raw || fallback;
     result[key] = validateHttpsOrigin(key, value);
   }
+  // Local self-host can serve Streams separately from the pairing and attachment Worker.
+  const streams = (
+    environment.LODY_MOBILE_STREAMS_URL ??
+    file.LODY_MOBILE_STREAMS_URL ??
+    ''
+  ).trim();
+  if (streams) {
+    const origin = validateHttpsOrigin('LODY_MOBILE_STREAMS_URL', streams);
+    if (Object.entries(defaults).some(([key, value]) => result[key] === value))
+      throw new Error('LODY_MOBILE_STREAMS_URL requires all three self-host origins');
+    if (origin !== result.CF_WORKER_URL) result.LODY_MOBILE_STREAMS_URL = origin;
+  }
   // Preserve existing production stores; every other endpoint tuple has its own namespace.
   result.STORAGE_SUFFIX = Object.entries(defaults).every(([key, value]) => result[key] === value)
     ? ''

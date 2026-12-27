@@ -43,6 +43,7 @@ mod cases {
                     new_turn_id: "next".into(),
                     timestamp: "2026-01-01T00:00:00Z".into(),
                     now_ms: None,
+                    expected_user_turn_id: None,
                 },
                 None,
             )
@@ -1671,6 +1672,7 @@ mod cases {
                             new_turn_id: "fallback-conc".to_string(),
                             timestamp: "2026-12-14T00:00:05Z".to_string(),
                             now_ms: Some(5_000),
+                            expected_user_turn_id: None,
                         },
                         None,
                     )
@@ -1939,6 +1941,7 @@ mod cases {
                     new_turn_id: "fallback".to_string(),
                     timestamp: "2026-12-15T00:00:01Z".to_string(),
                     now_ms: Some(2_000),
+                    expected_user_turn_id: None,
                 },
                 None,
             )
@@ -2075,6 +2078,7 @@ mod cases {
                     new_turn_id: "fallback".to_string(),
                     timestamp: "2026-12-15T00:00:01Z".to_string(),
                     now_ms: Some(1_000),
+                    expected_user_turn_id: None,
                 },
                 None,
             )

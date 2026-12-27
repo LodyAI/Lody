@@ -212,24 +212,24 @@ export function createBotChannelMediaStore(deps: BotChannelMediaStoreDeps): BotC
   };
 
   return {
-    async storeInbound(input): Promise<ChannelAttachment> {
-      if (input.kind === 'image') {
+    async storeInbound({ sessionId, media }): Promise<ChannelAttachment> {
+      if (media.kind === 'image') {
         assertBoundedMediaSize({
-          sizeBytes: input.bytes.length,
+          sizeBytes: media.bytes.length,
           maxBytes: SESSION_IMAGE_MAX_SIZE_BYTES,
-          fileName: input.fileName,
+          fileName: media.fileName,
           emptyCode: 'download_failed',
         });
         if (deps.encryptedAttachments) {
           const uploaded = await deps.uploadSessionImageFile({
             workspaceId: deps.workspaceId,
-            sessionId: input.sessionId,
+            sessionId,
             file: {
-              absolutePath: path.join('/channel-inbound', input.fileName),
-              fileName: input.fileName,
-              mimeType: input.mimeType,
-              sizeBytes: input.bytes.length,
-              bytes: input.bytes,
+              absolutePath: path.join('/channel-inbound', media.fileName),
+              fileName: media.fileName,
+              mimeType: media.mimeType,
+              sizeBytes: media.bytes.length,
+              bytes: media.bytes,
             },
           });
           return {
@@ -237,89 +237,89 @@ export function createBotChannelMediaStore(deps: BotChannelMediaStoreDeps): BotC
             payload: {
               imageId: uploaded.imageId,
               mimeType: uploaded.mimeType,
-              fileName: uploaded.fileName ?? input.fileName,
+              fileName: uploaded.fileName ?? media.fileName,
               sizeBytes: uploaded.sizeBytes,
               ...(uploaded.encryption ? { encryption: uploaded.encryption } : {}),
-              ...(input.width !== undefined ? { width: input.width } : {}),
-              ...(input.height !== undefined ? { height: input.height } : {}),
-              storageSessionId: input.sessionId,
+              ...(media.width !== undefined ? { width: media.width } : {}),
+              ...(media.height !== undefined ? { height: media.height } : {}),
+              storageSessionId: sessionId,
             },
           };
         }
         const localImageId = uuidV4();
         const stored = await storeLocalSessionImage(
-          deps.localImageScope(input.sessionId),
+          deps.localImageScope(sessionId),
           {
             imageId: localImageId,
             localImageId,
             transport: 'local',
             machineId: deps.machineId,
-            storageSessionId: input.sessionId,
-            mimeType: input.mimeType,
-            fileName: input.fileName,
-            ...(input.width !== undefined ? { width: input.width } : {}),
-            ...(input.height !== undefined ? { height: input.height } : {}),
+            storageSessionId: sessionId,
+            mimeType: media.mimeType,
+            fileName: media.fileName,
+            ...(media.width !== undefined ? { width: media.width } : {}),
+            ...(media.height !== undefined ? { height: media.height } : {}),
           },
-          input.bytes
+          media.bytes
         );
-        deps.enqueueLocalImageBackfill(input.sessionId, stored);
+        deps.enqueueLocalImageBackfill(sessionId, stored);
         return { kind: 'image', payload: stored };
       }
 
       assertBoundedMediaSize({
-        sizeBytes: input.bytes.length,
+        sizeBytes: media.bytes.length,
         maxBytes: SESSION_FILE_MAX_SIZE_BYTES,
-        fileName: input.fileName,
+        fileName: media.fileName,
         emptyCode: 'download_failed',
       });
-      const sha256 = crypto.createHash('sha256').update(input.bytes).digest('hex');
+      const sha256 = crypto.createHash('sha256').update(media.bytes).digest('hex');
       const textPreview = isTextPreviewable(
-        input.fileName,
-        input.mimeType,
-        input.bytes.subarray(0, SESSION_FILE_PREVIEW_SNIFF_BYTES)
+        media.fileName,
+        media.mimeType,
+        media.bytes.subarray(0, SESSION_FILE_PREVIEW_SNIFF_BYTES)
       );
       return await withPrivateTempDir('lody-ch-in-file-', async (tempDir) => {
         const tempPath = path.join(tempDir, `blob-${uuidV4()}`);
-        await fs.promises.writeFile(tempPath, input.bytes, { mode: 0o600 });
+        await fs.promises.writeFile(tempPath, media.bytes, { mode: 0o600 });
         if (deps.encryptedAttachments) {
           const { downloadUrl: _downloadUrl, ...uploaded } = await deps.uploadValidatedSessionFile({
             workspaceId: deps.workspaceId,
-            sessionId: input.sessionId,
+            sessionId,
             file: {
               absolutePath: tempPath,
-              fileName: input.fileName,
-              mimeType: input.mimeType,
-              sizeBytes: input.bytes.length,
+              fileName: media.fileName,
+              mimeType: media.mimeType,
+              sizeBytes: media.bytes.length,
               sha256,
               textPreview,
             },
           });
           return {
             kind: 'file',
-            payload: { ...uploaded, storageSessionId: input.sessionId },
+            payload: { ...uploaded, storageSessionId: sessionId },
           };
         }
         const fileId = `file-${uuidV4()}`;
         await copyIntoSessionFileBlobStore({
           workspaceId: deps.workspaceId,
-          sessionId: input.sessionId,
+          sessionId,
           fileId,
           sourcePath: tempPath,
         });
-        deps.enqueueSessionFileBackfill(input.sessionId, fileId);
+        deps.enqueueSessionFileBackfill(sessionId, fileId);
         return {
           kind: 'file',
           payload: {
             type: 'file',
             fileId,
-            fileName: input.fileName,
-            mimeType: input.mimeType,
-            sizeBytes: input.bytes.length,
+            fileName: media.fileName,
+            mimeType: media.mimeType,
+            sizeBytes: media.bytes.length,
             sha256,
             textPreview,
             transport: 'local',
             machineId: deps.machineId,
-            storageSessionId: input.sessionId,
+            storageSessionId: sessionId,
             uploadedAt: getServerNow(),
           },
         };

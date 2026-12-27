@@ -1,24 +1,13 @@
 # Public marketing pages, documentation, blog, and guides are open to search,
-# AI retrieval, and AI training crawlers. Private app and auth routes are excluded.
+# AI retrieval, and AI training crawlers. Only the internal /_app/ shell is
+# disallowed here; user-facing private app, auth, and workspace routes remain
+# crawlable so Google and other crawlers can read X-Robots-Tag: noindex, nofollow
+# and <meta name="robots" content="noindex, nofollow">.
 User-agent: *
 Content-signal: search=yes, ai-input=yes, ai-train=yes
 Content-Usage: search=y, ai-use=y, train-ai=y
 Allow: /
 Disallow: /_app/
-Disallow: /app/
-Disallow: /login
-Disallow: /onboarding
-Disallow: /recovery
-Disallow: /reset-password
-Disallow: /forgot-password
-Disallow: /complete-email
-Disallow: /email-verified
-Disallow: /device
-Disallow: /invite/
-Disallow: /join/
-Disallow: /workspace/
-Disallow: /settings/
-Disallow: /desktop/
 
 # AI search, user-triggered fetchers, and AI training crawlers are explicitly welcome
 # on public Lody content.
@@ -41,19 +30,5 @@ Content-signal: search=yes, ai-input=yes, ai-train=yes
 Content-Usage: search=y, ai-use=y, train-ai=y
 Allow: /
 Disallow: /_app/
-Disallow: /app/
-Disallow: /login
-Disallow: /onboarding
-Disallow: /recovery
-Disallow: /reset-password
-Disallow: /forgot-password
-Disallow: /complete-email
-Disallow: /email-verified
-Disallow: /device
-Disallow: /invite/
-Disallow: /join/
-Disallow: /workspace/
-Disallow: /settings/
-Disallow: /desktop/
 
 Sitemap: https://lody.ai/sitemap.xml

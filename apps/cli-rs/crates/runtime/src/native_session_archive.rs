@@ -1,6 +1,7 @@
 use crate::loro_session_runner::LoroSessionRunner;
 use lody_ports::{AcpSessionArchiveOutcome, PortError, WorkspaceId};
 use parking_lot::Mutex;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -224,6 +225,17 @@ fn run_native_session_archive_blocking(
         return Ok(None);
     };
     let mut cfg = crate::parse_agent_config_record(config_id, &raw_cfg);
+    // Archive synchronization negotiates Core `initialize` only and never
+    // starts a session, so strip user Pi extensions before resolving launch args.
+    if cfg.cli_type == "builtin"
+        && cfg.agent_type == "pi"
+        && let Some(overrides) = cfg
+            .runtime_overrides
+            .as_mut()
+            .and_then(Value::as_object_mut)
+    {
+        overrides.remove("piExtensions");
+    }
     if let Some(profile) = crate::DaemonRuntime::resolve_loro_profile_from_raw(
         data_dir,
         &workspace_id.0,

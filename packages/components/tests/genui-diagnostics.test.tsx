@@ -629,6 +629,7 @@ describe('createGenuiCapabilities and event-only guard', () => {
     const files: string[] = [];
     const sessions: Array<{ sessionId: string; workspaceId?: string }> = [];
     const todays: Array<{ workspaceId: string; userId: string; date: string; focus?: string }> = [];
+    const connectorSetups: Array<{ pluginId: string; mode: string; connectionId?: string }> = [];
     const downloads: Array<{ filename: string; content: string; mimeType: string }> = [];
     const toasts: Array<{ message: string; tone: string }> = [];
     let failCopy = false;
@@ -646,6 +647,7 @@ describe('createGenuiCapabilities and event-only guard', () => {
       openFile: (f) => void files.push(f),
       openSession: (s) => void sessions.push(s),
       openToday: (t) => void todays.push(t),
+      openConnectorSetup: (req) => void connectorSetups.push(req),
       downloadFile: (filename, content, mimeType) =>
         void downloads.push({ filename, content, mimeType }),
       showToast: (message, tone) => void toasts.push({ message, tone }),
@@ -697,6 +699,18 @@ describe('createGenuiCapabilities and event-only guard', () => {
       { workspaceId: 'ws-1', userId: 'user-1', date: '2026-12-20' },
       { workspaceId: 'ws-2', userId: 'user-2', date: '2026-12-21' },
       { workspaceId: 'ws-1', userId: 'user-3', date: '2026-12-22' },
+    ]);
+
+    caps.openConnectorSetup('discord');
+    caps.openConnectorSetup({ pluginId: 'feishu' });
+    caps.openConnectorSetup({ pluginId: 'discord', mode: 'pairing', connectionId: 'conn_1' });
+    caps.openConnectorSetup({ pluginId: '../etc/passwd', mode: 'credentials' });
+    caps.openConnectorSetup({ pluginId: 'discord', mode: 'invalid_mode' });
+    caps.openConnectorSetup(null);
+    expect(connectorSetups).toEqual([
+      { pluginId: 'discord', mode: 'credentials' },
+      { pluginId: 'feishu', mode: 'credentials' },
+      { pluginId: 'discord', mode: 'pairing', connectionId: 'conn_1' },
     ]);
 
     caps.downloadText('../report:2026.csv', 'a,b\n1,2');

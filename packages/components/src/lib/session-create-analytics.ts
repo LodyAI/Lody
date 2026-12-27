@@ -11,8 +11,6 @@ import {
   type AcpSelectConfigOptionSelector,
 } from '@/components/shared/acp-selector-options';
 
-export const SESSION_ACP_CONFIG_USED_EVENT = 'session/acp_config_used';
-
 export type SessionCreateAcpAnalyticsProperties = {
   acp_provider: string | null;
   mode_id: string | null;

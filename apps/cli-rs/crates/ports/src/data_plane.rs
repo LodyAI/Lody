@@ -1174,6 +1174,9 @@ pub enum LoroSessionDocMutation {
         timestamp: String,
         #[serde(default)]
         now_ms: Option<u64>,
+        /// After Stop, promote only this exact unpaused, non-editing queue head.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_user_turn_id: Option<String>,
     },
     AppendInterruptedContinuation {
         interrupted_turn_id: String,

@@ -129,7 +129,15 @@ async fn handle(state: Arc<ServerState>, request: Request, operation: Operation)
             failure(StatusCode::NOT_IMPLEMENTED, operation.unavailable())
         }
         Ok(Err(error)) if matches!(operation, Operation::Pair) => {
-            failure(StatusCode::SERVICE_UNAVAILABLE, pairing_error_code(&error))
+            let code = pairing_error_code(&error);
+            if code == PAIRING_UNAVAILABLE {
+                lody_telemetry::tracing::warn!(
+                    error_kind = ?error.kind,
+                    error_code = ?error.code(),
+                    "local e2ee pairing failed and mapped to {PAIRING_UNAVAILABLE}"
+                );
+            }
+            failure(StatusCode::SERVICE_UNAVAILABLE, code)
         }
         _ => failure(StatusCode::SERVICE_UNAVAILABLE, operation.unavailable()),
     }
@@ -151,7 +159,7 @@ fn pairing_error_code(error: &PortError) -> &'static str {
         "e2ee_identity-busy" => "e2ee_identity-busy",
         "e2ee_binding_conflict" => "e2ee_binding_conflict",
         "e2ee_identity_busy" => "e2ee_identity_busy",
-        "e2ee_account_unavailable" => "e2ee_account_unavailable",
+        "e2ee_account_unavailable" | "e2ee_not_authenticated" => "e2ee_account_unavailable",
         "e2ee_device_revoked" => "e2ee_device_revoked",
         "e2ee_machine_mismatch" => "e2ee_machine_mismatch",
         INVALID_INPUT => INVALID_INPUT,

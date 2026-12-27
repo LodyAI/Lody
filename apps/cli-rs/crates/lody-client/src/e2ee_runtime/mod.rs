@@ -16,6 +16,7 @@ mod desktop_private;
 mod desktop_recovery;
 mod desktop_reset;
 mod intent;
+mod ledger_history;
 mod lifecycle;
 mod member_admission;
 mod open_key_round;

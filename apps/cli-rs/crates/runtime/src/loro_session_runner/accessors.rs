@@ -164,8 +164,10 @@ impl LoroSessionRunner {
         crate::cloud_mounts::resolve_workspace_mode(self.deps.engine.as_ref(), workspace_id)
     }
 
-    pub(super) fn current_permission_timeout_ms(&self) -> u64 {
-        u64::try_from(self.permission_timeout.read().as_millis()).unwrap_or(u64::MAX)
+    pub(super) fn current_permission_timeout_ms(&self) -> Option<u64> {
+        self.permission_timeout
+            .read()
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
     }
 
     /// Restores the idle ACP pump after any exit path of `execute_turn` when a live warm agent
@@ -956,9 +958,9 @@ impl LoroSessionRunner {
             .is_some_and(|slot| slot.lock().state.is_archived())
     }
 
-    pub(crate) fn set_permission_timeout(&self, timeout: Duration) {
+    pub(crate) fn set_permission_timeout(&self, timeout: Option<Duration>) {
         *self.permission_timeout.write() = timeout;
-        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        let timeout_ms = timeout.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let map = self.slots.lock();
         for slot in map.values() {
             slot.lock().state.permission_timeout_ms = timeout_ms;

@@ -31,6 +31,7 @@ import {
   MACHINE_PAIRING_TTL_MS,
   type MachinePairingView,
 } from '../../../packages/shared/src/machine-pairing.ts';
+import { streamsSnapshotCodec } from '../../../packages/shared/src/streams-snapshot-codec.ts';
 import type {
   E2eeAccountPairingApproval,
   E2eeAccountPairingReplies,
@@ -524,6 +525,7 @@ export interface MobileSelfhostServerOptions {
   host?: string;
   httpOnly?: boolean;
   splitOrigins?: boolean;
+  splitStreams?: boolean;
   certDir?: string;
   readyFile?: string;
   rustBin?: string;
@@ -546,6 +548,7 @@ export interface MobileSelfhostReadyInfo {
   convexUrl: string;
   siteUrl: string;
   workerUrl: string;
+  streamsUrl?: string;
   httpsOrigin: string;
   wsOrigin: string;
   caCertPath: string | null;
@@ -725,6 +728,9 @@ export async function startMobileSelfhostServer(
     throw new Error('Expected an HTTP(S) origin for --public-url or PORTLESS_URL');
   }
   const httpOnly = options.httpOnly ?? false;
+  if (options.splitStreams && !options.splitOrigins) {
+    throw new Error('--split-streams requires --split-origins');
+  }
   if (options.splitOrigins && (httpOnly || advertised || host !== DEFAULT_HOST)) {
     throw new Error('--split-origins requires direct HTTPS on 127.0.0.1');
   }
@@ -1063,12 +1069,15 @@ export async function startMobileSelfhostServer(
     let publicOrigin = '';
     let siteOrigin = '';
     let workerOrigin = '';
+    let streamsOrigin = '';
     let internalHttpOrigin = '';
 
     const resolvePublicOriginForReq = (req?: IncomingMessage): string => {
       const header = req?.headers['x-lody-public-origin'];
       if (typeof header === 'string' && header.trim()) {
-        return options.splitOrigins && header !== internalHttpOrigin ? workerOrigin : header.trim();
+        return options.splitOrigins && header !== internalHttpOrigin
+          ? streamsOrigin
+          : header.trim();
       }
       return internalHttpOrigin || publicOrigin;
     };
@@ -2371,21 +2380,86 @@ export async function startMobileSelfhostServer(
     };
     if (options.seedE2ee !== false) await seedE2eeWorkspace();
 
+    const isMissingStreamSyncError = (error: unknown): boolean => {
+      const seen = new Set<unknown>();
+      let current: unknown = error;
+      while (current && typeof current === 'object' && !seen.has(current)) {
+        seen.add(current);
+        const record = current as {
+          code?: unknown;
+          status?: unknown;
+          context?: { status?: unknown; originalCode?: unknown } | null;
+          cause?: unknown;
+        };
+        if (
+          record.code === 'stream_not_found' ||
+          record.code === 'not_found' ||
+          record.status === 404 ||
+          record.context?.status === 404 ||
+          record.context?.originalCode === 'stream_not_found' ||
+          record.context?.originalCode === 'not_found'
+        ) {
+          return true;
+        }
+        current = record.cause;
+      }
+      return false;
+    };
+
+    const formatStreamsSyncError = (error: unknown): string => {
+      if (error instanceof Error) return error.message || error.name;
+      if (error && typeof error === 'object') {
+        const record = error as {
+          code?: unknown;
+          status?: unknown;
+          message?: unknown;
+        };
+        if (typeof record.message === 'string' && record.message.length > 0) {
+          const prefix = [
+            typeof record.code === 'string' ? record.code : null,
+            typeof record.status === 'number' ? String(record.status) : null,
+          ]
+            .filter(Boolean)
+            .join(' ');
+          return prefix ? `${prefix}: ${record.message}` : record.message;
+        }
+        try {
+          return JSON.stringify(error);
+        } catch {
+          return String(error);
+        }
+      }
+      return String(error);
+    };
+
     const readMetaFlock = async (): Promise<InstanceType<typeof Flock> | null> => {
       const flock = new Flock(`meta-reader-${randomUUID().slice(0, 8)}`);
+      const streamId = `${workspaceId}:meta`;
       const crdt = new streamsFlock.StreamsCrdt({
-        streamUrl: `${riverrun.baseUrl}/ds/lody/${encodeURIComponent(`${workspaceId}:meta`)}`,
+        streamUrl: `${riverrun.baseUrl}/ds/lody/${encodeURIComponent(streamId)}`,
         adapter: streamsFlock.createFlockAdapter(flock),
+        snapshotCodec: streamsSnapshotCodec,
         auth: async () => 'parity-cloud-streams-token',
       });
       try {
         const res = await crdt.sync();
         if (!res.ok) {
+          const error = res.error ?? res;
+          if (!isMissingStreamSyncError(error)) {
+            const msg = formatStreamsSyncError(error);
+            console.warn(`[mobile-selfhost] readMetaFlock sync failed (${streamId}): ${msg}`);
+            recordError('riverrun:readMetaFlock', msg);
+          }
           flock.free?.();
           return null;
         }
         return flock;
-      } catch {
+      } catch (err) {
+        if (!isMissingStreamSyncError(err)) {
+          const msg = formatStreamsSyncError(err);
+          console.warn(`[mobile-selfhost] readMetaFlock threw (${streamId}): ${msg}`);
+          recordError('riverrun:readMetaFlock', msg);
+        }
         flock.free?.();
         return null;
       } finally {
@@ -2395,19 +2469,32 @@ export async function startMobileSelfhostServer(
 
     const readSessionDoc = async (sid: string): Promise<InstanceType<typeof LoroDoc> | null> => {
       const doc = new LoroDoc();
+      const streamId = `${workspaceId}:s:${sid}`;
       const crdt = new streamsLoro.StreamsCrdt({
-        streamUrl: `${riverrun.baseUrl}/ds/lody/${encodeURIComponent(`${workspaceId}:s:${sid}`)}`,
+        streamUrl: `${riverrun.baseUrl}/ds/lody/${encodeURIComponent(streamId)}`,
         adapter: streamsLoro.createLoroDocAdapter(doc),
+        snapshotCodec: streamsSnapshotCodec,
         auth: async () => 'parity-cloud-streams-token',
       });
       try {
         const res = await crdt.sync();
         if (!res.ok) {
+          const error = res.error ?? res;
+          if (!isMissingStreamSyncError(error)) {
+            const msg = formatStreamsSyncError(error);
+            console.warn(`[mobile-selfhost] readSessionDoc sync failed (${streamId}): ${msg}`);
+            recordError(`riverrun:readSessionDoc:${sid}`, msg);
+          }
           doc.free();
           return null;
         }
         return doc;
-      } catch {
+      } catch (err) {
+        if (!isMissingStreamSyncError(err)) {
+          const msg = formatStreamsSyncError(err);
+          console.warn(`[mobile-selfhost] readSessionDoc threw (${streamId}): ${msg}`);
+          recordError(`riverrun:readSessionDoc:${sid}`, msg);
+        }
         doc.free();
         return null;
       } finally {
@@ -2859,7 +2946,7 @@ export async function startMobileSelfhostServer(
             authIssuerUrl: split ? siteOrigin : callerOrigin,
             siteOrigin: split ? siteOrigin : callerOrigin,
             authMethods: [{ kind: 'personal_access_token' }, { kind: 'browser_token_exchange' }],
-            streamsSyncUrl: split ? workerOrigin : callerOrigin,
+            streamsSyncUrl: split ? streamsOrigin : callerOrigin,
             blobServiceUrl: split ? workerOrigin : callerOrigin,
             capabilities: {
               features: {
@@ -4226,7 +4313,18 @@ export async function startMobileSelfhostServer(
 
     const listenPublic = async (port: number): Promise<string> => {
       let origin = '';
+      // A split deployment has no proxy between the Worker and the Streams gateway.
+      const wrongListener = (req: IncomingMessage) => {
+        if (!options.splitStreams) return false;
+        const path = req.url?.split('?')[0];
+        const streams = path === '/readyz' || !!path?.startsWith('/ds/');
+        return streams !== (origin === streamsOrigin);
+      };
       const serve = (req: IncomingMessage, res: ServerResponse) => {
+        if (wrongListener(req)) {
+          res.writeHead(404).end();
+          return;
+        }
         void handleGatewayRequest(req, res, origin);
       };
       const server = tlsBundle
@@ -4239,6 +4337,10 @@ export async function startMobileSelfhostServer(
           )
         : http.createServer(serve);
       server.on('upgrade', (req, socket, head) => {
+        if (wrongListener(req)) {
+          socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+          return;
+        }
         proxyUpgradeToBackend(req, socket as net.Socket, head, origin);
       });
       await new Promise<void>((done, fail) => {
@@ -4259,6 +4361,7 @@ export async function startMobileSelfhostServer(
     publicOrigin = await listenPublic(requestedPort);
     siteOrigin = options.splitOrigins ? await listenPublic(0) : publicOrigin;
     workerOrigin = options.splitOrigins ? await listenPublic(0) : publicOrigin;
+    streamsOrigin = options.splitStreams ? await listenPublic(0) : workerOrigin;
 
     if (shouldStartDaemon) {
       const rustBin = await resolveRustBinaryOrBuild(
@@ -4297,6 +4400,7 @@ export async function startMobileSelfhostServer(
       const seedMetaCrdt = new streamsFlock.StreamsCrdt({
         streamUrl: metaStreamUrl,
         adapter: streamsFlock.createFlockAdapter(seedMetaFlock),
+        snapshotCodec: streamsSnapshotCodec,
         auth: remoteAuth,
       });
       await seedMetaCrdt.join();
@@ -4320,6 +4424,7 @@ export async function startMobileSelfhostServer(
       const seedMfCrdt = new streamsFlock.StreamsCrdt({
         streamUrl: mfStreamUrl,
         adapter: streamsFlock.createFlockAdapter(seedMfFlock),
+        snapshotCodec: streamsSnapshotCodec,
         auth: remoteAuth,
       });
       await seedMfCrdt.join();
@@ -4420,6 +4525,7 @@ export async function startMobileSelfhostServer(
       convexUrl: publicOrigin,
       siteUrl: siteOrigin,
       workerUrl: workerOrigin,
+      ...(options.splitStreams ? { streamsUrl: streamsOrigin } : {}),
       httpsOrigin: publicOrigin,
       wsOrigin: publicOrigin.replace(/^http/i, 'ws'),
       caCertPath:
@@ -4503,6 +4609,7 @@ async function runCli() {
       'public-url': { type: 'string' },
       host: { type: 'string', default: DEFAULT_HOST },
       'split-origins': { type: 'boolean', default: false },
+      'split-streams': { type: 'boolean', default: false },
       'http-only': { type: 'boolean', default: false },
       'cert-dir': { type: 'string' },
       'ready-file': { type: 'string' },
@@ -4533,6 +4640,7 @@ async function runCli() {
     host: values.host,
     httpOnly: values['http-only'],
     splitOrigins: values['split-origins'],
+    splitStreams: values['split-streams'],
     certDir: values['cert-dir'],
     readyFile: values['ready-file'],
     rustBin: values['rust-bin'],

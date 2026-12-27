@@ -1679,6 +1679,7 @@ pub(crate) fn mutate_loro_session_doc(
         new_turn_id,
         timestamp,
         now_ms,
+        expected_user_turn_id,
     } = mutation
     {
         return queue::promote_first_queued_message(
@@ -1689,6 +1690,7 @@ pub(crate) fn mutate_loro_session_doc(
             new_turn_id,
             timestamp,
             *now_ms,
+            expected_user_turn_id.as_deref(),
         );
     }
     if let LoroSessionDocMutation::EnqueueMqMessage { item } = mutation {

@@ -170,11 +170,11 @@ impl LoroE2eeRuntimeEngine {
             "e2eeRefresh" => self.s5_e2ee_refresh(params).await,
             "e2eeCreateWorkspace" => self.s5_e2ee_create_workspace(params).await,
             "e2eeAutoPair" => self.s5_e2ee_auto_pair(params).await,
-            "e2eePairStart" => self.s5_e2ee_pair_start(params).await,
-            "e2eePairPoll" => self.s5_e2ee_pair_poll(params).await,
+            "e2eePairStart" => Box::pin(self.s5_e2ee_pair_start(params)).await,
+            "e2eePairPoll" => Box::pin(self.s5_e2ee_pair_poll(params)).await,
             "e2eePairListPending" => self.s5_e2ee_pair_list_pending(params).await,
-            "e2eePairApprove" => self.s5_e2ee_pair_approve(params).await,
-            "e2eeMachineOffer" => self.s5_e2ee_machine_offer(params).await,
+            "e2eePairApprove" => Box::pin(self.s5_e2ee_pair_approve(params)).await,
+            "e2eeMachineOffer" => Box::pin(self.s5_e2ee_machine_offer(params)).await,
             "e2eeInviteCreate" => s5_invite_create(self, params).await,
             "e2eeInviteJoin" => {
                 let account_id = self.current_account_id().await?;
@@ -186,6 +186,9 @@ impl LoroE2eeRuntimeEngine {
             "e2eeMachineSharingList" => s5_machine_sharing_list(self, params).await,
             "e2eeMachineSharingUpdate" => s5_machine_sharing_update(self, params).await,
             "e2eeManageList" => s5_manage_list(self, params).await,
+            "e2eeLedgerHistory" => {
+                Box::pin(super::ledger_history::s5_ledger_history(self, params)).await
+            }
             "e2eeManageAction" => Box::pin(s5_manage_action(self, params)).await,
             "e2eeMemberRetire" => s5_member_retire(self, params).await,
             "e2eeRecovery" => Box::pin(s5_recovery(self, params)).await,
@@ -418,13 +421,23 @@ impl LoroE2eeRuntimeEngine {
             real_ws.clone(),
             GenesisHash::from_bytes(gid),
         ))?;
+        let mut created_records = BTreeMap::new();
+        for ev in &ledger_page.events {
+            if ev.seq > 0 {
+                created_records.insert(ev.seq - 1, hex::encode(&ev.signed_event_cbor));
+            }
+        }
+        if !created_records.is_empty() {
+            drop(self.persist_workspace_records(&real_ws, created_records, None));
+        }
         let real_rt = self
             .resolve_runtime_for_command(&real_ws, Some(gid))
             .await?;
-        Box::pin(real_rt.unlock())
+        let guard = Box::pin(self.unlock_runtime_with_at_rest_key(&real_ws, &real_rt))
             .await
             .map_err(|e| self.handle_runtime_err(&real_ws, e))?;
-        self.finish_workspace_unlock(&real_ws).await?;
+        self.finish_workspace_unlock_with_guard(&real_ws, guard)
+            .await?;
         drop(self.refresh_and_emit_status(&real_ws).await?);
 
         let (recovery_bundle_json, recovery_file_name) =
@@ -2438,7 +2451,7 @@ async fn s5_machine_sharing_update(
     )
 }
 
-async fn fetch_member_profiles(
+pub(super) async fn fetch_member_profiles(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &str,
 ) -> BTreeMap<String, (Option<String>, Option<String>)> {
