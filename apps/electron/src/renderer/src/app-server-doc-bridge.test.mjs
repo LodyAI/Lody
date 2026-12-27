@@ -880,14 +880,18 @@ void test('desktop_close calls forgetWorkspace so closed workspaces are not reop
   let keepOpens = 0
   const harness = createRouterHarness({
     handleCommand(cmd) {
-      if (
-        cmd.domain === 'e2ee' &&
-        cmd.action === 'desktop_open' &&
-        cmd.workspace_id === 'ws-keep'
-      ) {
-        keepOpens += 1
-        if (keepOpens === 2) {
-          reopened.resolve()
+      if (cmd.domain === 'e2ee' && cmd.action === 'desktop_open') {
+        if (cmd.workspace_id === 'ws-keep') {
+          keepOpens += 1
+          if (keepOpens === 2) {
+            reopened.resolve()
+          }
+        }
+        return {
+          data: {
+            ok: true,
+            readerOwner: cmd.workspace_id === 'ws-closed' ? 'lease-1' : 'lease-keep'
+          }
         }
       }
       return { data: { ok: true } }
