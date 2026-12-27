@@ -215,10 +215,12 @@ export function OnboardingOverlay({
     },
     [captureStepExit, setPersistedPhase]
   );
+  // A signed-in account would only flash the login step, which advances itself.
+  const visitsLogin = hasLoginStep && !(cloudAccount && session.status === 'authenticated');
   const goAfterCeremony = useCallback(
     () =>
-      advanceTo(hasLoginStep ? 'login' : multiWorkspace ? 'workspace' : 'providers', 'continue'),
-    [advanceTo, hasLoginStep, multiWorkspace]
+      advanceTo(visitsLogin ? 'login' : multiWorkspace ? 'workspace' : 'providers', 'continue'),
+    [advanceTo, multiWorkspace, visitsLogin]
   );
   const goAfterLogin = useCallback(
     () => advanceTo(multiWorkspace ? 'workspace' : 'providers', 'authenticated'),
@@ -233,12 +235,12 @@ export function OnboardingOverlay({
       advanceTo(
         multiWorkspace && soleWorkspace === null
           ? 'workspace'
-          : hasLoginStep
+          : visitsLogin
             ? 'login'
             : 'ceremony',
         'back'
       ),
-    [advanceTo, hasLoginStep, multiWorkspace, soleWorkspace]
+    [advanceTo, multiWorkspace, soleWorkspace, visitsLogin]
   );
   // The Workspace step would only confirm the one active workspace, so enter it directly.
   useEffect(() => {
@@ -422,7 +424,7 @@ export function OnboardingOverlay({
     workspace: (
       <WorkspaceScreen
         key="workspace"
-        onBack={() => advanceTo(cloudAccount ? 'login' : 'ceremony', 'back')}
+        onBack={() => advanceTo(cloudAccount && visitsLogin ? 'login' : 'ceremony', 'back')}
         onNext={() => advanceTo('providers')}
       />
     ),

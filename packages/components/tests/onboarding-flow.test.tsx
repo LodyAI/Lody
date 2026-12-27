@@ -148,6 +148,35 @@ function setInputValue(input: HTMLInputElement, value: string) {
   input.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
+const personalWorkspace = {
+  id: 'personal',
+  slug: 'octocat',
+  name: "octocat's workspace",
+  role: 'owner',
+};
+const teamWorkspace = { id: 'team', slug: 'acme', name: 'Acme', role: 'member' };
+
+function signedInPlatform(workspaces: readonly object[]) {
+  return {
+    ...TEST_CLOUD_PLATFORM,
+    identity: {
+      ...TEST_CLOUD_PLATFORM.identity,
+      session: createStaticStore<PlatformSessionState>({
+        status: 'authenticated',
+        user: { id: 'account' },
+      }),
+    },
+    workspaces: {
+      ...TEST_CLOUD_PLATFORM.workspaces,
+      state: createStaticStore({
+        status: 'ready',
+        workspaces,
+        activeWorkspaceId: 'personal',
+      } as never),
+    },
+  };
+}
+
 function findButton(container: HTMLElement, label: string): HTMLButtonElement {
   const button = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((item) =>
     item.textContent?.includes(label)
@@ -301,54 +330,24 @@ describe('desktop onboarding flow', () => {
   it.each([
     {
       name: 'enters the only active workspace without asking',
-      workspaces: [{ id: 'personal', slug: 'octocat', name: "octocat's workspace", role: 'owner' }],
+      workspaces: [personalWorkspace],
       skips: true,
     },
     {
       name: 'asks which workspace when there are several',
-      workspaces: [
-        { id: 'personal', slug: 'octocat', name: "octocat's workspace", role: 'owner' },
-        { id: 'team', slug: 'acme', name: 'Acme', role: 'member' },
-      ],
+      workspaces: [personalWorkspace, teamWorkspace],
       skips: false,
     },
     {
       name: 'asks for a sole workspace that may be encrypted',
-      workspaces: [
-        {
-          id: 'personal',
-          slug: 'octocat',
-          name: "octocat's workspace",
-          role: 'owner',
-          contentMode: 'e2ee',
-        },
-      ],
+      workspaces: [{ ...personalWorkspace, contentMode: 'e2ee' }],
       skips: false,
     },
   ])('$name', async ({ workspaces, skips }) => {
     store.set(desktopOnboardingPhaseAtom, 'workspace');
-    const platform = {
-      ...TEST_CLOUD_PLATFORM,
-      identity: {
-        ...TEST_CLOUD_PLATFORM.identity,
-        session: createStaticStore<PlatformSessionState>({
-          status: 'authenticated',
-          user: { id: 'account' },
-        }),
-      },
-      workspaces: {
-        ...TEST_CLOUD_PLATFORM.workspaces,
-        state: createStaticStore({
-          status: 'ready',
-          workspaces,
-          activeWorkspaceId: 'personal',
-        } as never),
-      },
-    };
-
     await act(async () => {
       root?.render(
-        <PlatformContext.Provider value={platform}>
+        <PlatformContext.Provider value={signedInPlatform(workspaces)}>
           <Provider store={store}>
             <OnboardingOverlay onCompleted={vi.fn()} />
           </Provider>
@@ -365,6 +364,34 @@ describe('desktop onboarding flow', () => {
       expect(container.textContent).toContain('Choose your workspace');
       expect(store.get(desktopOnboardingPhaseAtom)).toBe('workspace');
     }
+  });
+
+  it.each([
+    { from: 'providers', workspaces: [personalWorkspace] },
+    { from: 'workspace', workspaces: [personalWorkspace, teamWorkspace] },
+  ] as const)('goes Back from $from to the intro without passing sign-in', async (input) => {
+    store.set(desktopOnboardingPhaseAtom, input.from);
+    const visited: unknown[] = [];
+    const unsubscribe = store.sub(desktopOnboardingPhaseAtom, () => {
+      visited.push(store.get(desktopOnboardingPhaseAtom));
+    });
+    await act(async () => {
+      root?.render(
+        <PlatformContext.Provider value={signedInPlatform(input.workspaces)}>
+          <Provider store={store}>
+            <OnboardingOverlay onCompleted={vi.fn()} />
+          </Provider>
+        </PlatformContext.Provider>
+      );
+    });
+
+    await act(async () => {
+      findButton(container, 'Back').click();
+    });
+    unsubscribe();
+
+    expect(visited).not.toContain('login');
+    expect(store.get(desktopOnboardingPhaseAtom)).toBe('ceremony');
   });
 
   it.each(['unknown', 'provisional'] as const)(
