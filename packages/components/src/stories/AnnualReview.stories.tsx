@@ -19,12 +19,19 @@ import { atNight } from '@/components/annual-review/dusk';
 import { paper } from '@/components/annual-review/paper.stylex';
 import { buildStoryCopy } from '@/components/annual-review/story-copy';
 import type { RunExport } from '@/components/annual-review/export-button';
-import type { JellyfishId, SinceYouCameStory, StoryQuotes } from '@/lib/annual-review';
+import type {
+  JellyfishId,
+  SinceYouCameStory,
+  StoryIdentity,
+  StoryQuotes,
+} from '@/lib/annual-review';
 import { useResolvedTheme } from '@/theme-provider';
 import {
   firstDayStory,
+  IDENTITY,
   NEWCOMER_QUOTES,
   newcomerStory,
+  UNNAMED_IDENTITY,
   YEAR_QUOTES,
   yearStory,
 } from './since-you-came-fixture';
@@ -51,11 +58,13 @@ const runExport: RunExport = (operation) =>
 function Page({
   build,
   quotes = {},
+  identity = IDENTITY,
   jellyfish,
   fill = false,
 }: {
   readonly build: () => SinceYouCameStory;
   readonly quotes?: StoryQuotes;
+  readonly identity?: StoryIdentity;
   readonly jellyfish?: JellyfishId;
   /** Take the size of the sheet around it instead of the window. */
   readonly fill?: boolean;
@@ -66,6 +75,7 @@ function Page({
       <SinceYouCame
         story={story}
         quotes={quotes}
+        identity={identity}
         dark={useResolvedTheme() === 'dark'}
         noteOwner="storybook"
         runExport={runExport}
@@ -156,12 +166,19 @@ export const InvitationAtNight: StoryObj = {
 };
 
 /** The last picture by itself, without scrolling through the film. */
-function EndingPage({ build }: { readonly build: () => SinceYouCameStory }) {
+function EndingPage({
+  build,
+  identity = IDENTITY,
+}: {
+  readonly build: () => SinceYouCameStory;
+  readonly identity?: StoryIdentity;
+}) {
   const { t, i18n } = useTranslation();
   const [story] = useState(build);
   const [hidden, setHidden] = useState(false);
   const copy = buildStoryCopy({
     story,
+    identity,
     frames: buildDayFrames(story),
     quotes: {},
     hidden,
@@ -172,6 +189,7 @@ function EndingPage({ build }: { readonly build: () => SinceYouCameStory }) {
     <div {...atNight(styles.window, styles.paper)}>
       <EndingSection
         story={story}
+        workspace={copy.workspace}
         copy={copy.ending}
         card={copy.keepsake}
         hidden={hidden}
@@ -186,6 +204,10 @@ function EndingPage({ build }: { readonly build: () => SinceYouCameStory }) {
 export const Ending: StoryObj = { render: () => <EndingPage build={yearStory} /> };
 export const EndingAfterThreeWeeks: StoryObj = {
   render: () => <EndingPage build={newcomerStory} />,
+};
+/** No logo and nobody's name, and a workspace called something long. */
+export const EndingInALongName: StoryObj = {
+  render: () => <EndingPage build={yearStory} identity={UNNAMED_IDENTITY} />,
 };
 export const EndingOnTheFirstDay: StoryObj = {
   render: () => <EndingPage build={firstDayStory} />,

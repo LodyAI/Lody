@@ -10,8 +10,10 @@ import {
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
-import type { SinceYouCameStory } from '@/lib/annual-review';
-import { exportPngBlob, exportVideoBlob } from '@/lib/share-image-export';
+import type { SinceYouCameStory, StoryWorkspace } from '@/lib/annual-review';
+import { getImagePreviewExportBridge } from '@/lib/image-preview-export';
+import { isNativeAppShell } from '@/lib/native-platform';
+import { copyPngBlob, exportPngBlob, exportVideoBlob } from '@/lib/share-image-export';
 import { after } from '../after-film-styles';
 import { ExportButton, type RunExport } from '../export-button';
 import { VIEW_HEIGHT, VIEW_WIDTH } from '../keepsake/keepsake';
@@ -26,6 +28,7 @@ import { paper } from '../paper.stylex';
 import { plainPhrase } from '../phrase';
 import { Reveal } from '../reveal';
 import type { StoryCopy } from '../story-copy';
+import { drawWorkspaceTile } from '../workspace-tile';
 import { paintEnding, thingsFor, type EndingPaint } from './ending-art';
 import { layoutEnding, TYPE, type EndingLayout } from './ending-layout';
 import {
@@ -46,6 +49,13 @@ const SETTLE = 'cubic-bezier(.2,0,0,1)';
 const UNIT = 'calc(min(100cqw/1180,(max(100cqh,620px) - 92px)/700))';
 const UNIT_NARROW = 'calc(min(100cqw,520px)/390)';
 
+/** The share sheet of a phone offers to copy by itself. */
+const canCopyPictures = () =>
+  Boolean(getImagePreviewExportBridge()) ||
+  (!isNativeAppShell() &&
+    typeof ClipboardItem !== 'undefined' &&
+    typeof navigator.clipboard?.write === 'function');
+
 const bob = stylex.keyframes({
   from: { translate: '0 -3%', rotate: '-1.6deg' },
   to: { translate: '2% 4%', rotate: '2deg' },
@@ -61,9 +71,10 @@ const styles = stylex.create({
     position: 'relative',
     boxSizing: 'border-box',
     display: 'grid',
-    gridTemplateRows: 'minmax(0,1fr) auto',
-    /* One screen, so the whole of it can be taken in, or caught in a screenshot. */
-    height: { default: 'max(100cqh,620px)', [NARROW]: 'auto' },
+    gridTemplateRows: 'minmax(max-content,1fr) auto',
+    /* One screen, so the whole of it can be taken in, or caught in a screenshot. Only a second
+       row of buttons, in a language with long words, makes it taller. */
+    minHeight: { default: 'max(100cqh,620px)', [NARROW]: 'auto' },
     overflow: 'hidden',
     paddingBottom: { default: '26px', [NARROW]: '50px' },
   },
@@ -162,6 +173,7 @@ const cardBox = ({ x, y, height }: EndingLayout['card']) => {
 /** The last picture: the card, and around it the things met along the way. */
 export function EndingSection({
   story,
+  workspace,
   copy,
   card: cardCopy,
   still,
@@ -170,6 +182,8 @@ export function EndingSection({
   runExport,
 }: {
   readonly story: SinceYouCameStory;
+  /** `null` when it may not be named. */
+  readonly workspace: StoryWorkspace | null;
   readonly copy: StoryCopy['ending'];
   readonly card: StoryCopy['keepsake'];
   readonly still: boolean;
@@ -226,6 +240,19 @@ export function EndingSection({
     return () => observer.disconnect();
   }, [laidOut, seen]);
 
+  const [tile, setTile] = useState<string | null>(null);
+  useEffect(() => {
+    if (!workspace) return undefined;
+    let gone = false;
+    void drawWorkspaceTile(workspace, 128).then(
+      (canvas) => gone || setTile(canvas.toDataURL()),
+      () => {}
+    );
+    return () => {
+      gone = true;
+    };
+  }, [workspace]);
+
   /* Once the card stands, so the two never ask the graphics card for work at the same time. */
   const ready = card !== null;
   const latestCopy = useRef(copy);
@@ -279,6 +306,19 @@ export function EndingSection({
     },
     [card, glare, runExport]
   );
+  const [canCopy] = useState(canCopyPictures);
+  const copyCard = async () => {
+    if (!card) return false;
+    const done = await runExport(async (assertCurrent, admitOutput) => {
+      await copyPngBlob(
+        () => drawCardPicture(story, { ...card, glare }),
+        assertCurrent,
+        admitOutput
+      );
+      return true;
+    });
+    return done ?? false;
+  };
   /* Only a card that can be lit can be filmed, and only where the device can write a film. */
   const lit = card?.fog ? card : null;
   const [encoding, setEncoding] = useState<Awaited<ReturnType<typeof clipEncoding>>>(null);
@@ -316,7 +356,8 @@ export function EndingSection({
       letGo();
     }
   };
-  const saveWhole = () => save((inHand) => drawEnding(story, copy, inHand, narrow === true), title);
+  const saveWhole = () =>
+    save((inHand) => drawEnding(story, copy, workspace, inHand, narrow === true), title);
 
   return (
     <section
@@ -340,7 +381,7 @@ export function EndingSection({
           )}
         >
           {layout.sprites.map(({ kind, source, x, y, width, height, turn, depth, group }, i) => {
-            const image = kind === 'dab' ? dabs?.get(source) : source;
+            const image = kind === 'dab' ? dabs?.get(source) : kind === 'tile' ? tile : source;
             return (
               <div
                 key={i}
@@ -415,13 +456,23 @@ export function EndingSection({
           <ExportButton
             label={t('annualReview.ending.save', 'Save the whole picture')}
             doneLabel={t('annualReview.export.saved', 'Saved')}
+            ready={card !== null}
             onExport={saveWhole}
           />
           <ExportButton
             label={t('annualReview.keepsake.save', 'Save the card')}
             doneLabel={t('annualReview.export.saved', 'Saved')}
+            ready={card !== null}
             onExport={() => save((inHand) => drawCardPicture(story, inHand), cardCopy.print.name)}
           />
+          {canCopy ? (
+            <ExportButton
+              label={t('annualReview.keepsake.copy', 'Copy the card')}
+              doneLabel={t('annualReview.export.copied', 'Copied')}
+              ready={card !== null}
+              onExport={copyCard}
+            />
+          ) : null}
           {lit && encoding ? (
             <ExportButton
               label={t('annualReview.keepsake.film', 'Save as a short film')}

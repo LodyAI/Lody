@@ -1,18 +1,22 @@
 import type { PostcardArt } from './art';
 import { paperLight } from './art';
 import { splitWords } from './phrase';
+import { prepareSign, type Sign } from './sign-picture';
 import { loadImage, toPng } from './wallpaper';
 
 export type PostcardText = {
   readonly name: string;
   readonly line: string;
   readonly summary: string;
+  readonly from: string | null;
   readonly note: string;
   readonly address: readonly string[];
 };
 
 const WIDTH = 1872;
 const HEIGHT = 1248;
+/** The white under the painting, with where it comes from. */
+const CAPTION = 80;
 const INK = '#26221d';
 const CREAM = '#f7f2e6';
 
@@ -70,6 +74,14 @@ export function wrapWords(text: string, fits: (line: string) => boolean): string
   return lines;
 }
 
+/** Cuts a name to the room it has. */
+export function shorten(text: string, room: number, widthOf: (text: string) => number): string {
+  if (widthOf(text) <= room) return text;
+  const chars = [...text];
+  while (chars.length > 1 && widthOf(`${chars.join('')}…`) > room) chars.pop();
+  return `${chars.join('').trimEnd()}…`;
+}
+
 function paragraph(
   g: Draw,
   text: string,
@@ -88,14 +100,25 @@ function drawFront(
   image: HTMLImageElement,
   art: PostcardArt,
   text: PostcardText,
-  font: string
+  font: string,
+  sign: Sign
 ) {
   g.fillStyle = CREAM;
   g.fillRect(0, 0, WIDTH, HEIGHT);
-  drawCover(g, image, { x: 36, y: 36, w: WIDTH - 72, h: HEIGHT - 72 });
+  drawCover(g, image, { x: 36, y: 36, w: WIDTH - 72, h: HEIGHT - 36 - CAPTION });
+  sign(g, { x: WIDTH - 40, y: HEIGHT - 26, size: 28, align: 'right', ink: INK });
+  if (text.from) {
+    g.fillStyle = INK;
+    g.globalAlpha = 0.85;
+    g.textBaseline = 'alphabetic';
+    g.font = `400 28px ${font}`;
+    const from = shorten(text.from, WIDTH * 0.7, (part) => g.measureText(part).width);
+    g.fillText(from, 40, HEIGHT - 26);
+    g.globalAlpha = 1;
+  }
   g.fillStyle = art.pale ? '#1d2c46' : '#fbf5e8';
   g.textBaseline = 'alphabetic';
-  const top = art.pale ? 150 : HEIGHT - 156;
+  const top = art.pale ? 150 : HEIGHT - 190;
   g.font = `600 96px ${font}`;
   g.fillText(text.name, 84, top, WIDTH - 168);
   g.font = `400 34px ${font}`;
@@ -188,7 +211,7 @@ export async function drawPostcard(
   const g = canvas.getContext('2d');
   if (!g) throw new Error('Image rendering failed');
   g.imageSmoothingQuality = 'high';
-  if (side === 'front') drawFront(g, image, art, text, font);
+  if (side === 'front') drawFront(g, image, art, text, font, await prepareSign());
   else drawBack(g, image, grain, art, text, font);
   return toPng(canvas);
 }

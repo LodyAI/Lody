@@ -10726,6 +10726,12 @@
   "annualReview.ending.hour": "when you came most often",
   "annualReview.ending.save": "Save the whole picture",
   "annualReview.keepsake.hint": "The fog wipes off",
+  "annualReview.hero.todayIn": "Today is day {{day}} in {{workspace}}.",
+  "annualReview.hero.firstDayIn": "Today is the first day in {{workspace}}.",
+  "annualReview.keepsake.owner": "{{name}}, day {{day}}",
+  "annualReview.keepsake.copy": "Copy the card",
+  "annualReview.postcard.from": "From {{workspace}}",
+  "annualReview.local": "All of this was worked out on this device, with local data.|None of it was uploaded, your workspace’s name and icon included.",
   "annualReview.bye": "There is still room on the paper.|See you tomorrow.",
   "annualReview.painting.label": "A watercolor painted from every day you came. Use the left and right arrow keys to look at it stroke by stroke.",
   "commands.annualReview.open": "Since You Came"

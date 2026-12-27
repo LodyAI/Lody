@@ -1,13 +1,16 @@
-import type { SinceYouCameStory } from '@/lib/annual-review';
+import type { SinceYouCameStory, StoryWorkspace } from '@/lib/annual-review';
 import { BOATS, deepWater, jellyfishBlue, lodyMark } from '../art';
 import { toPaintingInput } from '../film/film';
 import { composePainting } from '../paint/composition';
 import { WatercolorPainter } from '../paint/watercolor';
-import { wrapWords } from '../postcard-image';
+import { shorten, wrapWords } from '../postcard-image';
 import { loadImage } from '../wallpaper';
+import { drawWorkspaceTile } from '../workspace-tile';
 import { CARD_HEIGHT } from './fog';
 
 export type KeepsakeText = {
+  /** Whose card it is. `null` when that may not be said. */
+  readonly workspace: StoryWorkspace | null;
   /** The day count, large, in foil. */
   readonly days: string;
   readonly range: string;
@@ -100,13 +103,37 @@ async function floatBoats(merged: number, floor: number): Promise<HTMLCanvasElem
 }
 
 const FACT_GAP = 44;
+const TILE = 88;
+
+/** Side by side with room between them. A long language narrows the words and keeps the room. */
+function setApart(
+  g: CanvasRenderingContext2D,
+  words: readonly string[],
+  from: number,
+  y: number,
+  room: number,
+  gap: number
+): void {
+  const widths = words.map((text) => g.measureText(text).width);
+  const free = room - gap * (widths.length - 1);
+  const squeeze = Math.min(1, free / widths.reduce((sum, width) => sum + width, 0));
+  let x = from;
+  words.forEach((text, i) => {
+    const width = widths[i]! * squeeze;
+    g.fillText(text, x, y, width);
+    x += width + gap;
+  });
+}
 
 async function printWords(
   text: KeepsakeText,
   font: string
 ): Promise<{ readonly sheet: HTMLCanvasElement; readonly nameTop: number }> {
   const [canvas, g] = blankSheet();
-  const mark = await loadImage(lodyMark);
+  const [mark, tile] = await Promise.all([
+    loadImage(lodyMark),
+    text.workspace && drawWorkspaceTile(text.workspace, TILE * 2),
+  ]);
   g.fillStyle = CREAM;
   g.textBaseline = 'alphabetic';
   g.shadowColor = 'rgb(8 14 28/.55)';
@@ -117,25 +144,33 @@ async function printWords(
   const signature = g.measureText('Lody').width;
   g.fillText('Lody', WIDTH - MARGIN - signature, top);
   g.drawImage(mark, WIDTH - MARGIN - signature - 48, top - 32, 40, 40);
-  g.font = `500 31px ${font}`;
-  g.fillText(text.range, MARGIN, top, room - signature - 70);
+  if (text.workspace && tile) {
+    const from = MARGIN + TILE + 24;
+    g.drawImage(tile, MARGIN, top - 37, TILE, TILE);
+    g.font = `600 44px ${font}`;
+    const free = room - TILE - 24 - signature - 84;
+    g.fillText(
+      shorten(text.workspace.name, free, (part) => g.measureText(part).width),
+      from,
+      top + 2
+    );
+    g.globalAlpha = 0.85;
+    g.font = `400 28px ${font}`;
+    setApart(g, [text.range, text.today], from, top + 46, room - TILE - 24, 30);
+  } else {
+    g.font = `500 31px ${font}`;
+    g.fillText(text.range, MARGIN, top, room - signature - 70);
+    g.globalAlpha = 0.8;
+    g.font = `400 28px ${font}`;
+    g.fillText(text.today, MARGIN, top + 44, room);
+  }
   g.globalAlpha = 0.8;
   g.font = `400 28px ${font}`;
-  g.fillText(text.today, MARGIN, top + 44, room);
 
   /* Set from the bottom up, so a longer line pushes the name and not the edge. */
   const fits = (line: string) => g.measureText(line).width <= room;
   let y = HEIGHT - MARGIN - 6;
-  const widths = text.facts.map((fact) => g.measureText(fact).width);
-  const gaps = FACT_GAP * (widths.length - 1);
-  /* A long language narrows the words a little and keeps the room between them. */
-  const squeeze = Math.min(1, (room - gaps) / widths.reduce((sum, width) => sum + width, 0));
-  let x = MARGIN;
-  text.facts.forEach((fact, i) => {
-    const width = widths[i]! * squeeze;
-    g.fillText(fact, x, y, width);
-    x += width + FACT_GAP;
-  });
+  setApart(g, text.facts, MARGIN, y, room, FACT_GAP);
   g.globalAlpha = 1;
   g.font = `400 33px ${font}`;
   y -= 62;
@@ -148,14 +183,16 @@ async function printWords(
   return { sheet: canvas, nameTop: y - 18 - g.measureText(text.name).actualBoundingBoxAscent };
 }
 
+/** `before` is a card of the same days that said something else: its painting is kept. */
 export async function printLayers(
   story: SinceYouCameStory,
-  text: KeepsakeText
+  text: KeepsakeText,
+  before?: KeepsakeLayers
 ): Promise<KeepsakeLayers> {
   await document.fonts?.ready;
   const font = getComputedStyle(document.body).fontFamily || 'sans-serif';
   const [painting, jellyfish, { boats, words }] = await Promise.all([
-    paintBack(story),
+    before?.painting ?? paintBack(story),
     loadImage(jellyfishBlue),
     printWords(text, font).then(async ({ sheet, nameTop }) => ({
       words: sheet,

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import type { SinceYouCameStory } from '@/lib/annual-review';
 import type { StoryCopy } from '../story-copy';
@@ -43,8 +43,9 @@ export type KeepsakeInPicture = KeepsakeInHand & {
 
 type State =
   | { readonly kind: 'waiting' }
-  | { readonly kind: 'living'; readonly card: LivingKeepsake }
-  | { readonly kind: 'flat'; readonly image: string };
+  | { readonly kind: 'living'; readonly card: LivingKeepsake; readonly printed: Printed }
+  | { readonly kind: 'flat'; readonly image: string; readonly printed: Printed };
+type Printed = { readonly text: KeepsakeText; readonly layers: KeepsakeLayers };
 
 /** Their days as a card cast from clear sheets: it leans after the hand and fogs over. Fills its parent. */
 export function KeepsakeCard({
@@ -64,9 +65,13 @@ export function KeepsakeCard({
 }) {
   const stageRef = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<State>({ kind: 'waiting' });
-  /* The copy is rebuilt when names are hidden, but what the card says stays the same. */
+  /* The copy is rebuilt more often than what the card says changes. */
   const words = JSON.stringify(copy.print);
   const print = useMemo(() => JSON.parse(words) as KeepsakeText, [words]);
+  const latestPrint = useRef(print);
+  useLayoutEffect(() => {
+    latestPrint.current = print;
+  });
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -80,16 +85,18 @@ export function KeepsakeCard({
     let onScreen = false;
     let asked = false;
     const prepare = async () => {
-      const layers = await printLayers(story, print);
+      const text = latestPrint.current;
+      const layers = await printLayers(story, text);
       if (gone) return;
+      const printed = { text, layers };
       try {
         card = new LivingKeepsake(canvas, layers, story.seed, still);
-        setState({ kind: 'living', card });
+        setState({ kind: 'living', card, printed });
         const lit = card;
         onReady({ layers, fog: lit.fog, hold: () => lit.hold() });
         if (onScreen) card.play();
       } catch {
-        setState({ kind: 'flat', image: pressFlat(layers).toDataURL() });
+        setState({ kind: 'flat', image: pressFlat(layers).toDataURL(), printed });
         onReady({ layers, fog: null, hold: () => () => {} });
       }
     };
@@ -121,7 +128,31 @@ export function KeepsakeCard({
       setState({ kind: 'waiting' });
       onReady(null);
     };
-  }, [onReady, print, still, story]);
+  }, [onReady, still, story]);
+
+  /* Other words go onto the same card: it does not leave, and nobody has to wipe it again. */
+  useEffect(() => {
+    if (state.kind === 'waiting' || state.printed.text === print) return undefined;
+    let gone = false;
+    const reprint = async () => {
+      const layers = await printLayers(story, print, state.printed.layers);
+      if (gone) return;
+      const printed = { text: print, layers };
+      if (state.kind === 'flat') {
+        setState({ kind: 'flat', image: pressFlat(layers).toDataURL(), printed });
+        onReady({ layers, fog: null, hold: () => () => {} });
+        return;
+      }
+      const { card } = state;
+      card.print(layers);
+      setState({ kind: 'living', card, printed });
+      onReady({ layers, fog: card.fog, hold: () => card.hold() });
+    };
+    void reprint().catch(() => {});
+    return () => {
+      gone = true;
+    };
+  }, [onReady, print, state, story]);
 
   const living = state.kind === 'living' ? state.card : null;
   useEffect(() => living?.setGlare(glare), [glare, living]);

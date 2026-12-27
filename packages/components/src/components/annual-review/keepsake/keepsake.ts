@@ -151,19 +151,27 @@ export class KeepsakeRenderer {
     this.program = createProgram(gl, SCENE_VERTEX, KEEPSAKE_FRAGMENT);
     this.water.width = WATER_WIDTH;
     this.water.height = Math.round(WATER_WIDTH * CARD_HEIGHT);
-    const { painting, days, jellyfish, boats, words } = layers;
-    for (const source of [painting, days, jellyfish, boats, words]) {
-      this.texture(true);
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-      gl.generateMipmap(gl.TEXTURE_2D);
-    }
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    for (let i = 0; i < 5; i += 1) this.texture(true);
+    this.print(layers);
     this.texture(false);
     this.texture(false);
     canvas.addEventListener('webglcontextlost', () => {
       this.gl = null;
     });
+  }
+
+  /** Puts what is printed onto the sheets, over whatever was there. */
+  print({ painting, days, jellyfish, boats, words }: KeepsakeLayers): void {
+    const { gl } = this;
+    if (!gl) return;
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    [painting, days, jellyfish, boats, words].forEach((source, i) => {
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.bindTexture(gl.TEXTURE_2D, this.textures[i]!);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      gl.generateMipmap(gl.TEXTURE_2D);
+    });
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
   }
 
   dispose(): void {
@@ -353,6 +361,11 @@ export class LivingKeepsake {
     this.fog.wipe(this.last ?? at, at);
     this.last = at;
     if (!this.still) this.hand = [(0.5 - y) * 2 * LEAN[0], (x - 0.5) * 2 * LEAN[1]];
+  }
+
+  /** Says something else on the same card; its breath and its lean stay. */
+  print(layers: KeepsakeLayers): void {
+    this.renderer.print(layers);
   }
 
   /** The reflections fade rather than jump. */

@@ -1,5 +1,5 @@
 import type { PigmentIndex } from '@/lib/annual-review';
-import { wrapWords } from '../postcard-image';
+import { shorten, wrapWords } from '../postcard-image';
 import { plainPhrase, splitWords } from '../phrase';
 import type { EndingCopy, EndingFact } from '../story-copy';
 
@@ -14,8 +14,8 @@ export type EndingThings = {
 
 type Box = { readonly x: number; readonly y: number; readonly width: number };
 export type EndingSprite = Box & {
-  readonly kind: 'cup' | 'boat' | 'print' | 'dab';
-  /** An image, or which dab: a pigment, or the coral of the deepest day. */
+  readonly kind: 'cup' | 'boat' | 'print' | 'dab' | 'tile';
+  /** An image, or which dab: a pigment, or the coral of the deepest day. A tile needs none. */
   readonly source: string;
   readonly height: number;
   /** Degrees. */
@@ -59,11 +59,17 @@ export const pigmentDab = (pigment: PigmentIndex): string => `pigment-${pigment}
 
 /** From one column to the next on a narrow sheet. */
 const COLUMN = 184;
+/** The workspace's icon in front of its name. */
+const TILE = 28;
+const TILE_GAP = 11;
 const BOAT_PLACES = [
   [0, 14, 132, 0],
   [142, 0, 92, -4],
   [240, 26, 64, 5],
 ] as const;
+/** Between two things in a column that is full, and how large the cups are then. */
+const LEAST_GAP = 14;
+const CROWDED = 0.76;
 const CUP_PLACES = [
   [0, 10, 146],
   [140, 0, 106],
@@ -182,16 +188,16 @@ export function layoutEnding(
           )
         ),
     });
-  const cups = (fact: EndingFact, beside = false): Block => {
+  const cups = (fact: EndingFact, beside = false, size = s): Block => {
     const places = CUP_PLACES.slice(0, things.cups.length);
     return captioned(fact, beside, 12, {
-      height: Math.max(...places.map(([, y, size]) => y + size)) * s,
+      height: Math.max(...places.map(([, y, width]) => y + width)) * size,
       lay: (x, y) =>
-        places.forEach(([dx, dy, size], i) =>
+        places.forEach(([dx, dy, width], i) =>
           sprite(
             'cup',
             things.cups[i]!,
-            [x + dx * s, y + dy * s, size * s, size * s],
+            [x + dx * size, y + dy * size, width * size, width * size],
             i * 40,
             1 + (i % 3) * 0.3
           )
@@ -238,14 +244,33 @@ export function layoutEnding(
       },
     };
   };
+  /** Whose days these are, over the title. */
+  const place = (width: number) => {
+    const { size, weight, leading } = TYPE.name;
+    const widthOf = (text: string) => measure(text, size, weight);
+    const from = TILE + TILE_GAP;
+    const name = copy.workspace && shorten(copy.workspace, width - from, widthOf);
+    return {
+      height: name ? leading + 11 : 0,
+      width: name ? from + widthOf(name) : 0,
+      lay: (x: number, y: number) => {
+        if (!name) return;
+        sprite('tile', '', [x, y + (leading - TILE) / 2, TILE, TILE], 0, 0);
+        words('name', [name]).lay(x + from, y);
+      },
+    };
+  };
   const plain = (fact: EndingFact, width: number): Block => caption(fact, width);
   const some = <T>(value: T | null, block: (value: T) => Block): Block[] =>
     value ? [block(value)] : [];
 
   if (narrow) {
     const title = words('narrowTitle', wrap(plainPhrase(copy.title), 'narrowTitle', 350));
-    title.lay(NARROW_WIDTH / 2, 34, true);
-    const card = { x: NARROW_WIDTH / 2, y: 34 + title.height + 222, height: 480 };
+    const whose = place(340);
+    whose.lay((NARROW_WIDTH - whose.width) / 2, 34);
+    const top = 34 + whose.height;
+    title.lay(NARROW_WIDTH / 2, top, true);
+    const card = { x: NARROW_WIDTH / 2, y: top + title.height + 222, height: 480 };
     let y = card.y + 226;
     const row = (blocks: readonly Block[]) => {
       blocks.forEach((block, i) => {
@@ -276,12 +301,15 @@ export function layoutEnding(
   );
   const came = plain(copy.came, copy.lines ? 158 : room);
   const lines = copy.lines ? plain(copy.lines, 130) : null;
+  const whose = place(330);
+  const under = whose.height + title.height + 20;
   const opening: Block = {
-    height: title.height + 20 + Math.max(came.height, lines?.height ?? 0),
+    height: under + Math.max(came.height, lines?.height ?? 0),
     lay: (x, y) => {
-      title.lay(x, y);
-      came.lay(x, y + title.height + 20);
-      lines?.lay(x + 178, y + title.height + 20);
+      whose.lay(x, y);
+      title.lay(x, y + whose.height);
+      came.lay(x, y + under);
+      lines?.lay(x + 178, y + under);
     },
   };
   const right = [
@@ -292,12 +320,16 @@ export function layoutEnding(
   ];
   const left = [opening, ...some(copy.peak, peak)];
   /* Early on there may be nothing else to put on that side. */
-  (right.length > 0 ? left : right).push(cups(copy.beside));
+  const side = right.length > 0 ? left : right;
+  const heightOf = (blocks: readonly Block[]) =>
+    blocks.reduce((sum, { height }) => sum + height, 0) + LEAST_GAP * (blocks.length - 1);
+  const full = heightOf([...side, cups(copy.beside)]) > WIDE.height - LEAST_GAP * 2;
+  side.push(cups(copy.beside, false, full ? CROWDED : s));
 
   const column = (blocks: readonly Block[], x: number, steps: readonly number[]) => {
     const tall = blocks.reduce((sum, { height }) => sum + height, 0);
     const gaps = Math.max(1, blocks.length - 1);
-    const gap = Math.max(14, Math.min(54, (WIDE.height - 44 - tall) / gaps));
+    const gap = Math.max(LEAST_GAP, Math.min(54, (WIDE.height - 44 - tall) / gaps));
     let y = (WIDE.height - tall - gap * (blocks.length - 1)) / 2;
     blocks.forEach((block, i) => {
       group += 1;
@@ -308,11 +340,4 @@ export function layoutEnding(
   column(left, 34, [0, 26, 4]);
   column(right, 822, [34, 0, 24]);
   return { ...WIDE, card, sprites, texts };
-}
-
-function shorten(text: string, room: number, widthOf: (text: string) => number): string {
-  if (widthOf(text) <= room) return text;
-  const chars = [...text];
-  while (chars.length > 1 && widthOf(`${chars.join('')}…`) > room) chars.pop();
-  return `${chars.join('').trimEnd()}…`;
 }

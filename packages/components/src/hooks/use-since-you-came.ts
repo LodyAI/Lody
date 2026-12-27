@@ -1,22 +1,27 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import type { SessionId } from '@lody/shared';
+import { userAtom } from '@/atoms';
 import { createStorySessionsAtom } from '@/atoms/annual-review';
 import { getAllAgentConfigAtom } from '@/atoms/agents';
 import { docMetaCacheReadyAtom } from '@/atoms/doc-meta';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import { getAgentDisplayName } from '@/components/icons/agent-icon';
+import { useOrganization } from '@/hooks/useOrganization';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
 import {
   buildSinceYouCameStory,
   readStoryQuotes,
   type ReadStoryTurns,
   type SinceYouCameStory,
+  type StoryIdentity,
   type StoryQuotes,
   type StorySessionInput,
 } from '@/lib/annual-review';
+import { useAppCapability } from '@/lib/app-platform';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
+import { resolveWorkspaceIdentityLogo } from '@/lib/workspace-identity';
 
 export type SinceYouCameState =
   | { readonly status: 'loading' | 'empty' }
@@ -24,9 +29,27 @@ export type SinceYouCameState =
       readonly status: 'ready';
       readonly story: SinceYouCameStory;
       readonly quotes: StoryQuotes;
+      /** `null` until the workspace is known by name. */
+      readonly identity: StoryIdentity | null;
       /** Whose notes these are; the same on every visit from this device. */
       readonly owner: string;
     };
+
+/** What an account is called before anyone named it. */
+const UNNAMED = new Set(['User', 'Local']);
+
+function useStoryIdentity(workspaceId: string | undefined): StoryIdentity | null {
+  const { activeOrganization } = useOrganization();
+  const multiWorkspaceAvailable = useAppCapability('multiWorkspace');
+  const user = useAtomValue(userAtom);
+  /* While workspaces are switched it can still be the one before. */
+  const organization = activeOrganization?.id === workspaceId ? activeOrganization : null;
+  const name = organization?.name?.trim();
+  const logo = resolveWorkspaceIdentityLogo(organization?.logo, multiWorkspaceAvailable);
+  const called = user?.name.trim();
+  const person = called && !UNNAMED.has(called) && !called.includes('@') ? called : null;
+  return useMemo(() => (name ? { workspace: { name, logo }, person } : null), [logo, name, person]);
+}
 
 /** The opening line is a quote, so give local history a moment before starting without it. */
 const QUOTES_GRACE_MS = 1500;
@@ -58,6 +81,8 @@ export function useSinceYouCame(): SinceYouCameState {
   const machines = useAtomValue(getMachineMetaMapAtom);
   const { projects: localProjects, isLoading: localProjectsLoading } = useVisibleLocalProjects();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+
+  const identity = useStoryIdentity(runtime?.workspaceId);
 
   const visit = runtime && userId && metaReady ? `${runtime.workspaceId}:${userId}` : null;
   const [frozen, setFrozen] = useState<{
@@ -128,5 +153,5 @@ export function useSinceYouCame(): SinceYouCameState {
   if (!visit) return { status: 'loading' };
   if (!story) return { status: needsNames ? 'loading' : 'empty' };
   if (quotes?.story !== story) return { status: 'loading' };
-  return { status: 'ready', story, quotes: quotes.quotes, owner: visit };
+  return { status: 'ready', story, quotes: quotes.quotes, identity, owner: visit };
 }

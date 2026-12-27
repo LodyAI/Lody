@@ -672,7 +672,12 @@ export const film = stylex.create({
     width: { default: 'min(640px,47cqw)', [NARROW]: 'calc(100cqw - 40px)' },
     textShadow: paper.wordShade,
   },
-  heroNote: { margin: 0, color: paper.softInk, fontSize: 'clamp(17px,1.45cqw,20px)' },
+  heroNote: {
+    margin: 0,
+    color: paper.softInk,
+    fontSize: 'clamp(17px,1.45cqw,20px)',
+    textWrap: 'balance',
+  },
   heroWords: {
     marginBlock: '16px 26px',
     fontSize: 'clamp(36px,4.7cqw,68px)',

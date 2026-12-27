@@ -10729,6 +10729,12 @@
   "annualReview.ending.hour": "la hora a la que más viniste",
   "annualReview.ending.save": "Guardar la imagen entera",
   "annualReview.keepsake.hint": "El vaho se quita con la mano",
+  "annualReview.hero.todayIn": "Hoy es el día {{day}} en {{workspace}}.",
+  "annualReview.hero.firstDayIn": "Hoy es el primer día en {{workspace}}.",
+  "annualReview.keepsake.owner": "{{name}}, día {{day}}",
+  "annualReview.keepsake.copy": "Copiar la tarjeta",
+  "annualReview.postcard.from": "Desde {{workspace}}",
+  "annualReview.local": "Todo esto se ha calculado en este dispositivo, con datos locales.|Nada de ello se ha subido, tampoco el nombre y el icono de tu espacio de trabajo.",
   "annualReview.bye": "Aún queda sitio en el papel.|Hasta mañana.",
   "annualReview.painting.label": "Una acuarela pintada con cada día que viniste. Usa las flechas izquierda y derecha para verla pincelada a pincelada.",
   "commands.annualReview.open": "Desde que llegaste"

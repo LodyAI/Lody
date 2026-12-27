@@ -4,6 +4,7 @@ import { layBehind, type BehindCard } from './behind-card';
 import { rimBreath, type Fog } from './fog';
 import { KeepsakeRenderer, pointInRoom, PORTRAIT, type Shot } from './keepsake';
 import type { KeepsakeLayers } from './keepsake-layers';
+import { prepareSign, signCard } from '../sign-picture';
 
 export const CLIP_SECONDS = 7;
 const FPS = 30;
@@ -122,6 +123,7 @@ export async function filmCard(
   assertCurrent: () => void
 ): Promise<Blob> {
   const { Muxer, ArrayBufferTarget } = await import('mp4-muxer');
+  const sign = await prepareSign();
   let lit = lightCard(card, LARGE);
   let encoder: VideoEncoder | null = null;
   try {
@@ -166,6 +168,8 @@ export async function filmCard(
       renderer.expose(shot, looksFor(shot.lens, care));
       layBehind(g, backdrop, shot);
       g.drawImage(canvas, 0, 0);
+      /* Once the card has come to rest, as it is in the picture. */
+      signCard(g, sign, smooth((i / FPS - 5) / 1.4));
       const picture = new VideoFrame(frame, {
         timestamp: Math.round((i * 1e6) / FPS),
         duration: Math.round(1e6 / FPS),

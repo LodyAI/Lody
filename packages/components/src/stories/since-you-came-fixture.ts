@@ -1,11 +1,25 @@
 import {
   buildSinceYouCameStory,
   type SinceYouCameStory,
+  type StoryIdentity,
   type StoryQuotes,
   type StorySessionInput,
 } from '@/lib/annual-review';
 
+const tidepoolLogo = `data:image/svg+xml,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96"><rect width="96" height="96" fill="#1f4e5f"/><circle cx="48" cy="58" r="22" fill="#f2b880"/><path d="M0 62c16-10 32-10 48 0s32 10 48 0v34H0z" fill="#79c2b5"/></svg>'
+)}`;
+
 /* Invented people. Everything the page shows about them is computed the way it is for real ones. */
+
+export const IDENTITY: StoryIdentity = {
+  workspace: { name: 'Tidepool Studio', logo: tidepoolLogo },
+  person: 'Mika',
+};
+export const UNNAMED_IDENTITY: StoryIdentity = {
+  workspace: { name: 'International Harbour Observatory and Friends', logo: null },
+  person: null,
+};
 
 export const FIXTURE_NOW = new Date(2026, 11, 24, 23, 40).getTime();
 

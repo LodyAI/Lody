@@ -5,8 +5,10 @@ import {
   type JellyfishId,
   type PigmentIndex,
   type SinceYouCameStory,
+  type StoryIdentity,
   type StoryProjects,
   type StoryQuotes,
+  type StoryWorkspace,
 } from '@/lib/annual-review';
 import type { DayFrame } from './film/day-frames';
 import type { KeepsakeText } from './keepsake/keepsake-layers';
@@ -16,19 +18,26 @@ import { DAILY_STROKES } from './paint/composition';
 /** Stands where the logo and name go, so each language can place them in its own sentence. */
 export const LODY_MARK = '\uE000';
 
+/** Stands before the workspace's name in a sentence, where its icon goes. */
+export const WORKSPACE_MARK = '\uE001';
+
 /** Until someone has come a few times there is no "usually" to speak of. */
 const SETTLED_DAYS = 3;
 const MOST_NAMES = 4;
 const ENDING_PROJECTS = 4;
 const ENDING_COMPANIONS = 3;
+/** A longer name would leave no room for the dates beside it on the card. */
+const CARD_NAME_LENGTH = 18;
 
 export type FrameCopy = { readonly label: string; readonly title: string; readonly body: string };
 
 /**
  * Every sentence on the page. `|` marks where a line may break. With `hidden`
- * on, nothing here names a project, a machine or anything that was typed.
+ * on, nothing here names a workspace, a person, a project, a machine or anything that was typed.
  */
 export type StoryCopy = {
+  /** `null` when it may not be named. */
+  readonly workspace: StoryWorkspace | null;
   readonly hero: { readonly lead: string; readonly words: string; readonly today: string };
   readonly calendar: {
     readonly title: string;
@@ -68,6 +77,8 @@ export type StoryCopy = {
     readonly title: string;
     readonly why: string;
     readonly summary: string;
+    /** Which workspace it was sent from. */
+    readonly from: string | null;
   };
   readonly keepsake: {
     /** What the card says, for someone who cannot see it. */
@@ -84,6 +95,7 @@ export type StoryCopy = {
 export type EndingFact = { readonly figure: string; readonly label: string };
 /** Everything together, lying around the card. What there is nothing to say about is `null`. */
 export type EndingCopy = {
+  readonly workspace: string | null;
   readonly title: string;
   readonly came: EndingFact;
   readonly lines: EndingFact | null;
@@ -106,6 +118,7 @@ export type EndingCopy = {
 
 export type StoryCopyInput = {
   readonly story: SinceYouCameStory;
+  readonly identity: StoryIdentity | null;
   readonly frames: readonly DayFrame[];
   readonly quotes: StoryQuotes;
   readonly hidden: boolean;
@@ -145,6 +158,23 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
   /** A title is shown like a quote, and only when names are not hidden. */
   const say = (text: string | null | undefined) => (hidden || !text ? null : toQuote(text));
   const lodyMark = { lody: LODY_MARK };
+  const identity = hidden ? null : input.identity;
+  const workspace = identity?.workspace ?? null;
+  const day = format.number(story.dayDates.length);
+
+  const firstDay = story.dayDates.length === 1;
+  const today = firstDay
+    ? t('annualReview.hero.firstDay', 'Today is the first day.')
+    : t('annualReview.hero.today', 'Today is day {{day}}.', { day });
+  const todayIn = (name: string) => {
+    const place = { workspace: WORKSPACE_MARK + format.beside(name) };
+    return firstDay
+      ? t('annualReview.hero.firstDayIn', 'Today is the first day in {{workspace}}.', place)
+      : t('annualReview.hero.todayIn', 'Today is day {{day}} in {{workspace}}.', {
+          day,
+          ...place,
+        });
+  };
 
   const firstDate = format.day(story.firstAt);
   const hero: StoryCopy['hero'] = {
@@ -161,12 +191,7 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
       say(quotes.firstWords) ??
       say(story.first.title) ??
       t('annualReview.hero.hidden', 'A sentence only you remember'),
-    today:
-      story.dayDates.length === 1
-        ? t('annualReview.hero.firstDay', 'Today is the first day.')
-        : t('annualReview.hero.today', 'Today is day {{day}}.', {
-            day: format.number(story.dayDates.length),
-          }),
+    today: workspace ? todayIn(workspace.name) : today,
   };
 
   const secretProjects = [
@@ -513,11 +538,15 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
     hour: format.spokenHour(routine.busiestHour),
   });
   const print: KeepsakeText = {
-    days: format.number(story.dayDates.length),
-    range: [...new Set([story.dayDates[0]!, story.dayDates.at(-1)!])]
-      .map(format.dayKey)
-      .join(' – '),
-    today: hero.today,
+    workspace,
+    days: day,
+    range: format.rangeWithYear(story.dayDates[0]!, story.dayDates.at(-1)!),
+    today: identity?.person
+      ? t('annualReview.keepsake.owner', '{{name}}, day {{day}}', {
+          name: format.beside(clip(identity.person, CARD_NAME_LENGTH)),
+          day,
+        })
+      : today,
     name: jellyfish.name,
     line: jellyfish.line,
     facts: [
@@ -527,6 +556,7 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
     ],
   };
   return {
+    workspace,
     hero,
     calendar,
     peak: peakCopy,
@@ -556,9 +586,13 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
           hour: format.spokenHour(routine.busiestHour),
         }
       ),
+      from: workspace
+        ? t('annualReview.postcard.from', 'From {{workspace}}', { workspace: workspace.name })
+        : null,
     },
     keepsake: {
       label: [
+        ...(workspace ? [`${workspace.name}.`] : []),
         print.today,
         print.name,
         print.line,
@@ -592,7 +626,7 @@ export function buildStoryCopy(input: StoryCopyInput): StoryCopy {
 }
 
 function endingCopy(
-  { story, hidden, t }: StoryCopyInput,
+  { story, identity, hidden, t }: StoryCopyInput,
   format: StoryFormat,
   units: ReturnType<typeof createUnits>,
   usualHour: string
@@ -603,6 +637,7 @@ function endingCopy(
   const shortLines = format.compact(lines);
   const nearest = companions.slice(0, ENDING_COMPANIONS);
   return {
+    workspace: hidden ? null : (identity?.workspace.name ?? null),
     title:
       story.activeDays === 1
         ? t('annualReview.ending.titleFirst', 'The first day,|on its own page')
@@ -681,6 +716,16 @@ function endingCopy(
           },
   };
 }
+
+const clip = (name: string, length: number): string => {
+  const chars = [...name];
+  return chars.length <= length
+    ? name
+    : `${chars
+        .slice(0, length - 1)
+        .join('')
+        .trimEnd()}…`;
+};
 
 type JellyfishCopy = { readonly name: string; readonly line: string; readonly why: string };
 

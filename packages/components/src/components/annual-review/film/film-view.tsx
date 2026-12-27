@@ -14,7 +14,7 @@ import {
   FILM_ART,
   letter as letterArt,
 } from '../art';
-import { Phrase, splitWords, WithLody } from '../phrase';
+import { Phrase, splitWords, WithLody, WithWorkspace } from '../phrase';
 import type { StoryCopy } from '../story-copy';
 import type { CalendarGrid } from './calendar-grid';
 import type { DayFrame } from './day-frames';
@@ -464,7 +464,9 @@ const Words = memo(function Words({ copy }: { readonly copy: StoryCopy }) {
         <h1 {...stylex.props(styles.heading, styles.heroWords)}>
           <Phrase text={copy.hero.words} />
         </h1>
-        <p {...stylex.props(styles.heroNote)}>{copy.hero.today}</p>
+        <p {...stylex.props(styles.heroNote)}>
+          <WithWorkspace text={copy.hero.today} workspace={copy.workspace} />
+        </p>
       </div>
       <div data-part="text-day" {...stylex.props(styles.text, styles.day, styles.overPicture)}>
         {copy.frames.map((frame, index) => (

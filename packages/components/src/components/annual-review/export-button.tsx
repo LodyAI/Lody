@@ -22,10 +22,13 @@ const SHOW_OUTCOME_MS = 1800;
 export function ExportButton({
   label,
   doneLabel,
+  ready = true,
   onExport,
 }: {
   readonly label: string;
   readonly doneLabel: string;
+  /** False while what it exports is still being drawn: a press then would do nothing. */
+  readonly ready?: boolean;
   /** Resolves `false` when the reader backed out. Slow work can say how much of it is done. */
   readonly onExport: (onProgress: (share: number) => void) => Promise<boolean>;
 }) {
@@ -70,7 +73,7 @@ export function ExportButton({
     <Button
       variant="secondary"
       size="large"
-      disabled={outcome === 'working'}
+      disabled={!ready || outcome === 'working'}
       onClick={() => void run()}
     >
       <span aria-live="polite">{text}</span>

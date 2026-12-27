@@ -32,6 +32,23 @@ first on the calendar. The extra washes and drops around it are the same paint a
 as the camera does; only the first stroke itself lands on the calendar. The words keep
 the left of the page, and the water begins where they end.
 
+## Whose days they are
+
+Someone who is shown a picture has to see whose it is without being told.
+
+- The workspace is named the whole way: in the first scene's last line, then on a plate in the
+  corner across from the close button, then over the title of the ending. The plate rests
+  while either of the other two is on screen.
+- The card has the workspace's icon and name where a pass has them, and under them the dates,
+  with their years, and the person's name. An account that was never named gets none.
+- `workspace-tile.ts` draws the icon for pictures as the sidebar has it. It only takes a logo
+  from the avatar cache, because a canvas that holds another site's image cannot be saved, and
+  falls back to the letter rather than keep the card waiting.
+- What leaves the device is signed `lody.ai` (`sign-picture.ts`): under the card, under the
+  whole picture, at the end of the film and in the white of the postcard. Wallpapers are not.
+- The page ends by saying that all of it was made on the device and none of it uploaded. That
+  sentence has to stay true: nothing here may send what it shows anywhere.
+
 ## What the numbers mean
 
 - A day turns over at 5am. Days, the peak day and the daily routine count only the
@@ -106,9 +123,10 @@ The card (`keepsake/`) is cast from clear sheets, to wipe, tilt and save.
 
 ## Privacy
 
-One switch hides quotes, session titles, project names, machine names and line counts
-in the page, the copied text, the postcard and the ending. The painting and wallpapers
-hold no words, and the card itself never names a project or a person. The note to next year stays in this device's local storage.
+One switch hides the workspace, the person's name, quotes, session titles, project names,
+machine names and line counts in the page, the copied text, the postcard, the ending and the
+card. What is printed on the card changes in place, so it keeps its breath and its lean. The
+painting and wallpapers hold no words, and the card never names a project. The note to next year stays in this device's local storage.
 
 ## The look
 

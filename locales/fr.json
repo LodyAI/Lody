@@ -10729,6 +10729,12 @@
   "annualReview.ending.hour": "l’heure où l’on vous voit le plus",
   "annualReview.ending.save": "Enregistrer l’image entière",
   "annualReview.keepsake.hint": "La buée s’essuie à la main",
+  "annualReview.hero.todayIn": "Aujourd’hui, c’est le jour {{day}} dans {{workspace}}.",
+  "annualReview.hero.firstDayIn": "Aujourd’hui, c’est le premier jour dans {{workspace}}.",
+  "annualReview.keepsake.owner": "{{name}}, jour {{day}}",
+  "annualReview.keepsake.copy": "Copier la carte",
+  "annualReview.postcard.from": "Depuis {{workspace}}",
+  "annualReview.local": "Tout cela a été calculé sur cet appareil, avec des données locales.|Rien n’en a été envoyé, pas même le nom et l’icône de votre espace de travail.",
   "annualReview.bye": "Il reste de la place sur le papier.|À demain.",
   "annualReview.painting.label": "Une aquarelle peinte avec chaque jour passé ici. Utilisez les flèches gauche et droite pour la regarder touche par touche.",
   "commands.annualReview.open": "Depuis votre arrivée"

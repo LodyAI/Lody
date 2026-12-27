@@ -52,6 +52,7 @@ export function PostcardSection({
   const address = [
     t('annualReview.postcard.to', 'To you, a year from now'),
     format.dayWithYear(nextYear),
+    ...(copy.from ? [copy.from] : []),
     kept
       ? t('annualReview.postcard.kept', 'Kept on this device only')
       : t('annualReview.postcard.notKept', 'This device could not keep it'),

@@ -181,6 +181,14 @@ export type SinceYouCameStory = {
   readonly facts: StoryJellyfishFacts;
 };
 
+/** Whose days these are, as the sidebar shows them. */
+export type StoryWorkspace = { readonly name: string; readonly logo: string | null };
+export type StoryIdentity = {
+  readonly workspace: StoryWorkspace;
+  /** `null` when nobody has given a name of their own, as on a local desktop. */
+  readonly person: string | null;
+};
+
 /** The person's own words, read from local history after the page is already up. */
 export type StoryQuotes = {
   readonly firstWords?: string;

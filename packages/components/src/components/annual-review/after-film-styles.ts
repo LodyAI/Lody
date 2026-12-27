@@ -207,6 +207,15 @@ export const after = stylex.create({
     textAlign: 'center',
   },
   signature: { margin: '22px 0 0', color: paper.softInk, fontSize: '17px' },
+  local: {
+    maxWidth: '44em',
+    margin: '30px auto 0',
+    paddingInline: '24px',
+    color: paper.softInk,
+    fontSize: '14px',
+    lineHeight: 1.7,
+    textWrap: 'balance',
+  },
   sailing: {
     position: 'absolute',
     insetInline: 0,

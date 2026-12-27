@@ -164,6 +164,7 @@ function Story({ onClose }: { readonly onClose: () => void }) {
       <SinceYouCame
         story={state.story}
         quotes={state.quotes}
+        identity={state.identity}
         dark={dark}
         noteOwner={state.owner}
         runExport={runExport}

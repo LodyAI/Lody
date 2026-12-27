@@ -2,7 +2,10 @@ import { Fragment, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import lodyMark from '@/assets/annual-review/lody-mark.webp';
 import { paper } from './paper.stylex';
-import { LODY_MARK } from './story-copy';
+import { LODY_MARK, WORKSPACE_MARK } from './story-copy';
+import type { StoryWorkspace } from '@/lib/annual-review';
+import { WorkspaceAvatar } from '../workspace-avatar';
+import { avatar } from '@lody/ui/avatar/avatar.tokens.stylex';
 
 const styles = stylex.create({
   together: { display: 'inline-block' },
@@ -14,6 +17,12 @@ const styles = stylex.create({
     marginInlineEnd: '.28em',
     verticalAlign: '-.2em',
     filter: paper.brandLight,
+  },
+  tile: {
+    marginInlineEnd: '.32em',
+    verticalAlign: '-.22em',
+    [avatar.sizeMedium]: '1.18em',
+    [avatar.initialsMedium]: '.64em',
   },
 });
 
@@ -62,7 +71,11 @@ export function Phrase({ text }: { readonly text: string }) {
 }
 
 export const plainPhrase = (text: string): string =>
-  text.replaceAll('|', phraseSpace(text)).replace(/ {2,}/g, ' ').replace(LODY_MARK, 'Lody');
+  text
+    .replaceAll('|', phraseSpace(text))
+    .replace(/ {2,}/g, ' ')
+    .replace(LODY_MARK, 'Lody')
+    .replace(WORKSPACE_MARK, '');
 
 export function LodyName() {
   return (
@@ -83,6 +96,30 @@ export function WithLody({ text }: { readonly text: string }): ReactNode {
       {before}
       <LodyName />
       {after}
+    </>
+  );
+}
+
+/** A sentence with the workspace's icon set before its name. */
+export function WithWorkspace({
+  text,
+  workspace,
+}: {
+  readonly text: string;
+  readonly workspace: StoryWorkspace | null;
+}): ReactNode {
+  const [before, after] = text.split(WORKSPACE_MARK);
+  if (after === undefined || !workspace) return text;
+  /* The icon stays on one line with the first word of the name. */
+  const first = splitWords(after)[0] ?? '';
+  return (
+    <>
+      {before}
+      <span {...stylex.props(styles.lody)}>
+        <WorkspaceAvatar workspace={workspace} className={stylex.props(styles.tile).className} />
+        {first.trimEnd()}
+      </span>
+      {after.slice(first.trimEnd().length)}
     </>
   );
 }

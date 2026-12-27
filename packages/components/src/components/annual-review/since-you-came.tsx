@@ -2,7 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
-import type { SinceYouCameStory, StoryQuotes } from '@/lib/annual-review';
+import type {
+  SinceYouCameStory,
+  StoryIdentity,
+  StoryQuotes,
+  StoryWorkspace,
+} from '@/lib/annual-review';
+import { radius } from '@lody/ui/tokens/scales.stylex';
+import { WorkspaceAvatar } from '@/components/workspace-avatar';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { exportPngBlob } from '@/lib/share-image-export';
@@ -69,6 +76,34 @@ const styles = stylex.create({
   },
   fallen: { opacity: 1 },
   grain: (image: string) => ({ backgroundImage: image }),
+  /* From where the first scene has been scrolled away, its sentence with it, to the ending. */
+  days: { position: 'relative' },
+  underWay: { position: 'absolute', insetBlock: '105cqh 0', insetInlineStart: 0, width: '1px' },
+  nameplate: { position: 'sticky', top: 0, height: 0, zIndex: 5, pointerEvents: 'none' },
+  plate: {
+    position: 'absolute',
+    insetBlockStart: 'calc(14px + env(safe-area-inset-top, 0px))',
+    insetInlineStart: 'calc(14px + env(safe-area-inset-left, 0px))',
+    boxSizing: 'border-box',
+    display: 'flex',
+    alignItems: 'center',
+    gap: '7px',
+    /* Leaves the close button its corner. */
+    maxWidth: 'min(280px,calc(100cqw - 92px))',
+    paddingBlock: '4px',
+    paddingInline: '5px 12px',
+    borderRadius: radius.full,
+    backgroundColor: paper.sheet,
+    boxShadow: paper.card,
+    color: paper.ink,
+    fontSize: '13px',
+    lineHeight: '20px',
+    fontWeight: 500,
+    transitionProperty: 'opacity',
+    transitionDuration: { default: '.3s', [REDUCED]: '0s' },
+  },
+  away: { opacity: 0 },
+  plateName: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   empty: {
     display: 'grid',
     placeContent: 'center',
@@ -123,6 +158,24 @@ function PaperPage({
   );
 }
 
+/** Whose days these are, in the corner across from the close button. */
+function Nameplate({
+  workspace,
+  shown,
+}: {
+  readonly workspace: StoryWorkspace;
+  readonly shown: boolean;
+}) {
+  return (
+    <div aria-hidden="true" data-part="nameplate" {...stylex.props(styles.nameplate)}>
+      <div {...stylex.props(styles.plate, !shown && styles.away)}>
+        <WorkspaceAvatar workspace={workspace} size="small" />
+        <span {...stylex.props(styles.plateName)}>{workspace.name}</span>
+      </div>
+    </div>
+  );
+}
+
 /** Clean paper: shown while the story is being read, so nothing flashes before it. */
 export function BlankPaper({ dark }: { readonly dark: boolean }) {
   return <PaperPage dark={dark} />;
@@ -158,6 +211,7 @@ export function EmptyPaper({
 export function SinceYouCame({
   story,
   quotes,
+  identity,
   dark,
   noteOwner,
   runExport,
@@ -165,6 +219,7 @@ export function SinceYouCame({
   /** Must keep its identity: a new story starts the film over. */
   readonly story: SinceYouCameStory;
   readonly quotes: StoryQuotes;
+  readonly identity: StoryIdentity | null;
   readonly dark: boolean;
   readonly noteOwner: string;
   readonly runExport: RunExport;
@@ -174,6 +229,8 @@ export function SinceYouCame({
   const scrollerRef = useRef<HTMLDivElement>(null);
   const endingRef = useRef<HTMLDivElement>(null);
   const dusk = useReached(endingRef, scrollerRef);
+  const underWayRef = useRef<HTMLElement>(null);
+  const underWay = useReached(underWayRef, scrollerRef);
   const filmRef = useRef<FilmHandle>(null);
   const [hidden, setHidden] = useState(false);
   const [canPaint, setCanPaint] = useState(true);
@@ -184,8 +241,8 @@ export function SinceYouCame({
   const grid = useMemo(() => buildCalendarGrid(story.dayDates), [story]);
   const frames = useMemo(() => buildDayFrames(story), [story]);
   const copy = useMemo(
-    () => buildStoryCopy({ story, frames, quotes, hidden, locale, t }),
-    [frames, hidden, locale, quotes, story, t]
+    () => buildStoryCopy({ story, identity, frames, quotes, hidden, locale, t }),
+    [frames, hidden, identity, locale, quotes, story, t]
   );
   const title = t('annualReview.entry', 'Since you came');
 
@@ -214,78 +271,89 @@ export function SinceYouCame({
 
   return (
     <PaperPage dark={dark} dusk={dusk} scrollerRef={scrollerRef}>
-      <div {...stylex.props(filmStyles.srOnly)}>
-        {storyLines(copy)
-          .slice(0, -2)
-          .map((lines, index) => (
-            <p key={index}>{lines.join(' ')}</p>
-          ))}
+      {copy.workspace ? (
+        /* The last picture has it over its title. */
+        <Nameplate workspace={copy.workspace} shown={underWay && !dusk} />
+      ) : null}
+      <div {...stylex.props(styles.days)}>
+        <i ref={underWayRef} aria-hidden="true" {...stylex.props(styles.underWay)} />
+        <div {...stylex.props(filmStyles.srOnly)}>
+          {storyLines(copy)
+            .slice(0, -2)
+            .map((lines, index) => (
+              <p key={index}>{lines.join(' ')}</p>
+            ))}
+        </div>
+        <FilmView
+          scrollerRef={scrollerRef}
+          handleRef={filmRef}
+          story={story}
+          copy={copy}
+          grid={grid}
+          frames={frames}
+          formatMonth={format.month}
+          dark={dark}
+          still={still}
+          onReplay={onReplay}
+          onPlain={onPlain}
+        />
+        <section
+          data-text-selectable
+          {...stylex.props(after.section, after.painting, after.columns)}
+        >
+          <Reveal>
+            <h2 {...stylex.props(after.title)}>
+              <Phrase text={copy.painting.title} />
+            </h2>
+            <p aria-hidden="true" {...stylex.props(after.now)}>
+              {reached}
+            </p>
+          </Reveal>
+          <Reveal delayed>
+            <p {...stylex.props(after.body)}>{copy.painting.body}</p>
+            {canPaint ? (
+              <>
+                <p {...stylex.props(after.body, after.soft, after.spaced)}>
+                  {t(
+                    'annualReview.painting.hint',
+                    'Point at any patch to see which day it was. Come back tomorrow, and it goes on from here.'
+                  )}
+                </p>
+                <div {...stylex.props(after.actions, after.paintingActions)}>
+                  <Button variant="primary" size="large" onClick={() => filmRef.current?.replay()}>
+                    {t('annualReview.painting.replay', 'Paint it from the first day')}
+                  </Button>
+                  <ExportButton
+                    label={t('annualReview.painting.saveDesktop', 'Save as desktop wallpaper')}
+                    doneLabel={t('annualReview.export.saved', 'Saved')}
+                    onExport={() => saveWallpaper('desktop')}
+                  />
+                  <ExportButton
+                    label={t('annualReview.painting.savePhone', 'Save as phone wallpaper')}
+                    doneLabel={t('annualReview.export.saved', 'Saved')}
+                    onExport={() => saveWallpaper('phone')}
+                  />
+                </div>
+              </>
+            ) : null}
+          </Reveal>
+        </section>
+        <PostcardSection
+          copy={copy.postcard}
+          jellyfish={story.jellyfish}
+          hidden={hidden}
+          onHiddenChange={setHidden}
+          now={story.now}
+          noteOwner={noteOwner}
+          format={format}
+          runExport={runExport}
+          onCopyText={copyText}
+        />
       </div>
-      <FilmView
-        scrollerRef={scrollerRef}
-        handleRef={filmRef}
-        story={story}
-        copy={copy}
-        grid={grid}
-        frames={frames}
-        formatMonth={format.month}
-        dark={dark}
-        still={still}
-        onReplay={onReplay}
-        onPlain={onPlain}
-      />
-      <section data-text-selectable {...stylex.props(after.section, after.painting, after.columns)}>
-        <Reveal>
-          <h2 {...stylex.props(after.title)}>
-            <Phrase text={copy.painting.title} />
-          </h2>
-          <p aria-hidden="true" {...stylex.props(after.now)}>
-            {reached}
-          </p>
-        </Reveal>
-        <Reveal delayed>
-          <p {...stylex.props(after.body)}>{copy.painting.body}</p>
-          {canPaint ? (
-            <>
-              <p {...stylex.props(after.body, after.soft, after.spaced)}>
-                {t(
-                  'annualReview.painting.hint',
-                  'Point at any patch to see which day it was. Come back tomorrow, and it goes on from here.'
-                )}
-              </p>
-              <div {...stylex.props(after.actions, after.paintingActions)}>
-                <Button variant="primary" size="large" onClick={() => filmRef.current?.replay()}>
-                  {t('annualReview.painting.replay', 'Paint it from the first day')}
-                </Button>
-                <ExportButton
-                  label={t('annualReview.painting.saveDesktop', 'Save as desktop wallpaper')}
-                  doneLabel={t('annualReview.export.saved', 'Saved')}
-                  onExport={() => saveWallpaper('desktop')}
-                />
-                <ExportButton
-                  label={t('annualReview.painting.savePhone', 'Save as phone wallpaper')}
-                  doneLabel={t('annualReview.export.saved', 'Saved')}
-                  onExport={() => saveWallpaper('phone')}
-                />
-              </div>
-            </>
-          ) : null}
-        </Reveal>
-      </section>
-      <PostcardSection
-        copy={copy.postcard}
-        jellyfish={story.jellyfish}
-        hidden={hidden}
-        onHiddenChange={setHidden}
-        now={story.now}
-        noteOwner={noteOwner}
-        format={format}
-        runExport={runExport}
-        onCopyText={copyText}
-      />
       <div ref={endingRef}>
         <EndingSection
           story={story}
+          workspace={copy.workspace}
           copy={copy.ending}
           card={copy.keepsake}
           still={still}
@@ -303,6 +371,14 @@ export function SinceYouCame({
           </h2>
           <p {...stylex.props(after.signature)}>
             <LodyName />
+          </p>
+          <p {...stylex.props(after.local)}>
+            <Phrase
+              text={t(
+                'annualReview.local',
+                'All of this was worked out on this device, with local data.|None of it was uploaded, your workspace’s name and icon included.'
+              )}
+            />
           </p>
         </Reveal>
         <div aria-hidden="true" {...stylex.props(after.sailing)}>

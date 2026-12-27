@@ -377,9 +377,13 @@ describe('the words', () => {
     deepestFirst: 'rewrite the harbour ledger',
     deepestLast: 'the harbour ledger works',
   };
+  const identity = {
+    workspace: { name: 'Kelp Observatory', logo: null },
+    person: 'Marisol',
+  };
   const wordsOf = (story: ReturnType<typeof newcomerStory>, hidden: boolean) => {
     const frames = buildDayFrames(story);
-    const copy = buildStoryCopy({ story, frames, quotes, hidden, locale: 'en', t });
+    const copy = buildStoryCopy({ story, identity, frames, quotes, hidden, locale: 'en', t });
     const tips = story.dayDates.map((_date, index) => copy.describe(index, index));
     return JSON.stringify([copy, storyMarkdown('Since you came', copy), tips]);
   };
@@ -422,8 +426,8 @@ describe('the words', () => {
     ];
     const frames = kinds.map((kind) => ({ kind, hour: 12, spot: buildDayFrames(base)[0]!.spot }));
     const say = (hidden: boolean) =>
-      buildStoryCopy({ story, frames, quotes, hidden, locale: 'en', t }).frames.map((frame) =>
-        JSON.stringify(frame)
+      buildStoryCopy({ story, identity, frames, quotes, hidden, locale: 'en', t }).frames.map(
+        (frame) => JSON.stringify(frame)
       );
     for (const frame of say(false)) expect(frame).toContain('secret-');
     for (const frame of say(true)) expect(frame).not.toContain('secret-');
@@ -439,6 +443,8 @@ describe('the words', () => {
     const secrets = [
       'harbour ledger',
       'MacBook Pro',
+      identity.workspace.name,
+      identity.person,
       ...story.pigments.names,
       ...story.peak.moments.flatMap((moment) => moment.title ?? []),
       `${new Intl.NumberFormat('en').format(story.deepest.lines)} lines`,
@@ -448,6 +454,35 @@ describe('the words', () => {
       expect(shown).toContain(secret);
       expect(hidden).not.toContain(secret);
     }
+  });
+
+  it('says whose the card is and from when, in years that will still be read later', () => {
+    const cardOf = (locale: string, person: string | null, firstDay: string, hidden = false) => {
+      const base = yearStory();
+      const story = { ...base, dayDates: [firstDay, ...base.dayDates.slice(1)] };
+      return buildStoryCopy({
+        story,
+        identity: { ...identity, person },
+        frames: [],
+        quotes: {},
+        hidden,
+        locale,
+        t,
+      }).keepsake.print;
+    };
+    const card = cardOf('en', 'Marisol', '2026-01-04');
+    expect(card.workspace).toEqual(identity.workspace);
+    expect(card.range.replace(/\s/gu, ' ')).toBe('Jan 4 – Dec 24, 2026');
+    expect(card.today).toBe('Marisol, day 355');
+    expect(cardOf('zh-CN', 'Marisol', '2026-01-04').range).toBe('2026 年 1 月 4 日 – 12 月 24 日');
+    expect(cardOf('zh-CN', 'Marisol', '2025-03-02').range).toBe(
+      '2025 年 3 月 2 日 – 2026 年 12 月 24 日'
+    );
+    /* Without a name of their own, or when names are hidden, the day stands alone. */
+    expect(cardOf('en', null, '2026-01-04').today).toBe('Today is day 355.');
+    const nobody = cardOf('en', 'Marisol', '2026-01-04', true);
+    expect(nobody.workspace).toBeNull();
+    expect(nobody.today).toBe('Today is day 355.');
   });
 
   it('lays everything beside the card or under it, and nothing on top of anything else', () => {
@@ -461,6 +496,7 @@ describe('the words', () => {
           const story = build();
           const { ending } = buildStoryCopy({
             story,
+            identity,
             frames: [],
             quotes: {},
             hidden,
@@ -520,6 +556,7 @@ describe('the words', () => {
     const linesOf = (lines: number) =>
       buildStoryCopy({
         story: { ...base, days: [{ ...base.days.find((day) => day)!, lines }] },
+        identity,
         frames: [],
         quotes: {},
         hidden: false,
@@ -532,7 +569,7 @@ describe('the words', () => {
 
   it('names what they came for most in the colors of the painting', () => {
     const endingOf = (story: ReturnType<typeof newcomerStory>, hidden = false) =>
-      buildStoryCopy({ story, frames: [], quotes, hidden, locale: 'en', t }).ending;
+      buildStoryCopy({ story, identity, frames: [], quotes, hidden, locale: 'en', t }).ending;
     const story = yearStory();
     const { projects } = endingOf(story);
     expect(projects!.rows.map(({ name }) => name)).toEqual(

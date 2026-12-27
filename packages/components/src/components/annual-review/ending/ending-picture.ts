@@ -1,11 +1,13 @@
-import type { SinceYouCameStory } from '@/lib/annual-review';
+import type { SinceYouCameStory, StoryWorkspace } from '@/lib/annual-review';
 import { paperDark } from '../art';
 import type { KeepsakeInPicture } from '../keepsake/keepsake-card';
 import { layBehind, paintBehind } from '../keepsake/behind-card';
 import { photograph } from '../keepsake/keepsake';
 import { pressFlat } from '../keepsake/keepsake-layers';
 import type { EndingCopy } from '../story-copy';
+import { prepareSign, signCard } from '../sign-picture';
 import { loadImage, toPng } from '../wallpaper';
+import { drawWorkspaceTile } from '../workspace-tile';
 import { paintEnding, thingsFor } from './ending-art';
 import { layoutEnding, TYPE, type EndingSprite, type Measure } from './ending-layout';
 
@@ -56,6 +58,7 @@ export async function drawCardPicture(
   const [canvas, g] = sheet(1600, 2000);
   layBehind(g, await paintBehind(story, canvas.width, canvas.height));
   drawCard(g, card, 0, 0, canvas.height);
+  signCard(g, await prepareSign());
   return toPng(canvas);
 }
 
@@ -84,24 +87,31 @@ function drawCard(
 /** Pixels, and pixels to a unit of the layout. A narrow picture is as long as what lies on it. */
 const LANDSCAPE = { width: 2400, height: 1500, unit: 1.96 } as const;
 const PORTRAIT = { width: 1440, unit: 1440 / 390 } as const;
+/** Where it is signed: under the last row of a narrow picture, which gets longer by this much. */
+const SIGN_ROOM = 34;
 
 /** The whole ending as one picture: the card, and their days lying around it. */
 export async function drawEnding(
   story: SinceYouCameStory,
   copy: EndingCopy,
+  workspace: StoryWorkspace | null,
   card: KeepsakeInPicture,
   portrait: boolean
 ): Promise<Blob> {
   await lettersReady();
   const layout = layoutEnding(copy, thingsFor(story), portrait, createMeasure());
   const { width, unit } = portrait ? PORTRAIT : LANDSCAPE;
-  const height = portrait ? Math.round(layout.height * unit) : LANDSCAPE.height;
+  const height = portrait ? Math.round((layout.height + SIGN_ROOM) * unit) : LANDSCAPE.height;
   const [canvas, g] = sheet(width, height);
   await layPaper(g);
-  const [paint, images] = await Promise.all([
+  const [sign, tile, paint, images] = await Promise.all([
+    prepareSign(),
+    workspace && drawWorkspaceTile(workspace, 128),
     paintEnding(story, copy, { width, height }),
     Promise.all(
-      layout.sprites.map(({ kind, source }) => (kind === 'dab' ? null : loadImage(source)))
+      layout.sprites.map(({ kind, source }) =>
+        kind === 'dab' || kind === 'tile' ? null : loadImage(source)
+      )
     ),
   ]);
 
@@ -128,7 +138,7 @@ export async function drawEnding(
   g.translate(left, top);
   g.scale(unit, unit);
   layout.sprites.forEach((sprite, i) => {
-    const image = images[i] ?? paint?.dabs.get(sprite.source);
+    const image = sprite.kind === 'tile' ? tile : (images[i] ?? paint?.dabs.get(sprite.source));
     if (image) drawSprite(g, sprite, image, unit);
   });
   const { x, y, height: stage } = layout.card;
@@ -145,6 +155,12 @@ export async function drawEnding(
       g.fillText(line, at.x, at.y + i * leading + leading / 2 + size * 0.35)
     );
   }
+  sign(g, {
+    x,
+    y: portrait ? layout.height + 6 : y + stage / 2 + 4,
+    size: portrait ? 14 : 15,
+    align: 'center',
+  });
   g.restore();
   return toPng(canvas);
 }
