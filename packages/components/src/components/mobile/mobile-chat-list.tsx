@@ -239,7 +239,6 @@ const groupHeadingBox = {
 const groupHeadingText = {
   fontSize: '14px',
   fontWeight: themeFontWeight.semibold,
-  letterSpacing: '-0.025em',
   color: themeColors.mutedForeground,
 };
 
@@ -445,6 +444,7 @@ const styles = stylex.create({
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
     fontWeight: themeFontWeight.medium,
+    fontVariantNumeric: 'tabular-nums',
     color: themeColors.foreground,
   },
   selectionActions: {
@@ -2201,6 +2201,7 @@ const statusStyles = stylex.create({
     paddingInline: space[4],
     paddingBottom: space[2],
     fontSize: 13,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   trailingCluster: { display: 'flex', alignItems: 'center', gap: space[1] },

@@ -121,6 +121,7 @@ const styles = stylex.create({
     marginTop: '0.125rem',
     fontSize: '0.72rem',
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: 'hsl(var(--muted-foreground) / 0.8)',
   },
   failureList: {
@@ -186,6 +187,7 @@ const styles = stylex.create({
   errorText: {
     minWidth: 0,
     wordBreak: 'break-word',
+    textWrap: 'pretty',
   },
 
   /** The list of conversations. */
@@ -267,6 +269,7 @@ const styles = stylex.create({
     textAlign: 'center',
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   /** The list of conversations. */
@@ -324,7 +327,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.9rem',
     fontWeight: themeFontWeight.medium,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     color: themeColors.foreground,
   },
   /** The conversation's last activity. */
@@ -334,6 +337,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: '0.72rem',
+    fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
   /** The row that resolves a conflict. */

@@ -87,7 +87,6 @@ const styles = stylex.create({
   heading: {
     fontSize: '0.72rem',
     fontWeight: themeFontWeight.semibold,
-    letterSpacing: '0.025em',
     color: themeColors.mutedForeground,
   },
   /** A heading that stands on its own above the block it names. */
@@ -205,6 +204,7 @@ const styles = stylex.create({
     borderRadius: themeRadius.full,
     fontSize: '0.75rem',
     fontWeight: themeFontWeight.medium,
+    fontVariantNumeric: 'tabular-nums',
     backgroundColor: themeColors.muted,
     color: themeColors.mutedForeground,
   },
@@ -249,6 +249,7 @@ const styles = stylex.create({
     flexShrink: 0,
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
+    fontVariantNumeric: 'tabular-nums',
   },
   dimensionCountActive: {
     fontWeight: themeFontWeight.medium,
@@ -266,7 +267,6 @@ const styles = stylex.create({
     paddingBottom: themeSpace[1],
     fontSize: '0.72rem',
     fontWeight: themeFontWeight.medium,
-    letterSpacing: '0.025em',
     color: themeColors.mutedForeground,
   },
   /** The two actions at the end of the detail header. */
@@ -338,6 +338,7 @@ const styles = stylex.create({
     textAlign: 'center',
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   /** The heading that opens a group of options. */
@@ -347,7 +348,6 @@ const styles = stylex.create({
     paddingBottom: themeSpace[1],
     fontSize: '0.72rem',
     fontWeight: themeFontWeight.semibold,
-    letterSpacing: '-0.025em',
     color: themeColors.mutedForeground,
   },
   /** The heading of the very first group, which hugs the list. */
@@ -410,7 +410,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: themeFontSize.sm,
     fontWeight: themeFontWeight.medium,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
   /** The option's second line. */
   optionDescription: {
@@ -420,7 +420,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: '0.72rem',
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     color: themeColors.mutedForeground,
   },
 });

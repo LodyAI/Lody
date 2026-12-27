@@ -65,7 +65,6 @@ const styles = stylex.create({
     textAlign: 'center',
     fontSize: '0.98rem',
     fontWeight: themeFontWeight.normal,
-    letterSpacing: '-0.025em',
   },
   /** The scroll region's own box. */
   main: { minHeight: 0, minWidth: 0, flexGrow: 1, flexShrink: 1, flexBasis: '0%' },

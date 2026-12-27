@@ -122,7 +122,6 @@ const styles = stylex.create({
   rowLabel: {
     fontSize: '0.68rem',
     fontWeight: themeFontWeight.medium,
-    letterSpacing: '0.025em',
     color: 'hsl(var(--muted-foreground) / 0.7)',
   },
   /** The row's value, beside its trailing node. */
@@ -136,7 +135,7 @@ const styles = stylex.create({
   rowValue: {
     minWidth: 0,
     fontSize: themeFontSize.sm,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     color: themeColors.foreground,
   },
   /** A value that wraps instead of being truncated. */

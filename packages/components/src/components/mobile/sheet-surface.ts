@@ -67,7 +67,7 @@ export const sheetSurface = stylex.create({
   title: {
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.semibold,
-    letterSpacing: '-0.025em',
+    textWrap: 'balance',
   },
   /** A title centred in the header. */
   titleCentered: { marginInline: 'auto' },
