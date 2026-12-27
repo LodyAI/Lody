@@ -122,6 +122,7 @@ const INTERACTIVE_STEPS = getDesktopOnboardingSteps({
   cloudAccount: true,
   multiWorkspace: true,
   localWorkspaces: true,
+  soleWorkspace: false,
 });
 const SETUP_STEPS: readonly OnboardingStepKey[] = INTERACTIVE_STEPS.filter(
   (step) => step !== 'ceremony'

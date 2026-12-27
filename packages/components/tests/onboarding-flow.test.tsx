@@ -1278,6 +1278,7 @@ describe('desktop onboarding flow', () => {
       cloudAccount: false,
       multiWorkspace: false,
       localWorkspaces: false,
+      soleWorkspace: false,
     });
     await act(async () => {
       root?.render(
@@ -1308,6 +1309,7 @@ describe('desktop onboarding flow', () => {
       cloudAccount: false,
       multiWorkspace: false,
       localWorkspaces: true,
+      soleWorkspace: false,
     });
     await act(async () => {
       root?.render(
