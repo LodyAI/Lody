@@ -19,6 +19,7 @@ import {
 import type { LocalProjectId, LodyMachinePresenceResources, MachineId } from '@lody/shared';
 
 import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
+import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { useKeyboardAwareSheet } from '@/hooks/use-keyboard-aware-scroll-into-view';
 import * as stylex from '@stylexjs/stylex';
@@ -265,7 +266,7 @@ export function MobileNewChatProjectSheet({
               <ChevronsUpDown {...stylex.props(styles.hintGlyph)} aria-hidden="true" />
             </button>
             {machineOpen ? (
-              <div {...stylex.props(styles.machineList)}>
+              <div data-vaul-no-drag="" {...stylex.props(styles.machineList)}>
                 {machines.map((machine) => {
                   const locked = lockedMachineId !== null && machine.id !== lockedMachineId;
                   const disabledReason =
@@ -356,7 +357,25 @@ export function MobileNewChatProjectSheet({
                 'Search local folders and GitHub repos'
               )}
               aria-label={t('chat.projectPicker.searchPlaceholder', 'Search projects')}
-              controlHeight="36px"
+              controlHeight="44px"
+              trailing={
+                query ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    icon
+                    width={36}
+                    height={36}
+                    aria-label={t('common.clear', 'Clear')}
+                    onClick={() => {
+                      setQuery('');
+                      searchRef.current?.focus();
+                    }}
+                  >
+                    <X {...stylex.props(styles.glyph)} aria-hidden="true" />
+                  </Button>
+                ) : null
+              }
             />
           </div>
         </div>
@@ -454,7 +473,7 @@ export function MobileNewChatProjectSheet({
           ) : null}
         </div>
 
-        <div {...stylex.props(styles.footer)}>
+        <div {...stylex.props(styles.footer, sheetSurface.footerPadKeyboard)}>
           <button
             type="button"
             onClick={() => {
@@ -485,6 +504,7 @@ export function MobileNewChatProjectSheet({
 
 const styles = stylex.create({
   row: {
+    minHeight: '44px',
     display: 'flex',
     width: '100%',
     minWidth: 0,
@@ -554,15 +574,16 @@ const styles = stylex.create({
     paddingInline: '8px',
     paddingBottom: '4px',
     paddingTop: '12px',
-    fontSize: '10px',
+    fontSize: '12px',
+    lineHeight: '16px',
     fontWeight: 600,
-    textTransform: 'uppercase',
-    letterSpacing: '0.08em',
+    overflowWrap: 'anywhere',
     color: themeColors.mutedForeground,
   },
   sheet: {
-    height: 'calc(90dvh - var(--native-keyboard-height,0px))',
-    maxHeight: 'calc(90dvh - var(--native-keyboard-height,0px))',
+    height: 'min(90dvh, calc(100dvh - var(--native-keyboard-height,0px)))',
+    maxHeight: 'calc(100dvh - var(--native-keyboard-height,0px))',
+    overflowY: 'auto',
     borderTopLeftRadius: 'var(--radius-2xl)',
     borderTopRightRadius: 'var(--radius-2xl)',
     borderColor: `color-mix(in oklab,${themeColors.border} 60%,transparent)`,
@@ -579,11 +600,11 @@ const styles = stylex.create({
   title: { userSelect: 'none', fontSize: '17px', fontWeight: 600, lineHeight: '24px' },
   closeButton: {
     position: 'absolute',
-    right: '12px',
-    top: '6px',
+    insetInlineEnd: '8px',
+    top: '4px',
     display: 'flex',
-    height: '32px',
-    width: '32px',
+    height: '40px',
+    width: '40px',
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: sharedRadius.full,
@@ -643,16 +664,24 @@ const styles = stylex.create({
   },
   lockedGlyph: { width: '14px', height: '14px', flexShrink: 0, color: themeColors.mutedForeground },
   machineList: {
+    maxHeight: 'min(25dvh, 14rem)',
+    overflowY: 'auto',
     borderTopWidth: 1,
     borderTopStyle: 'solid',
     borderTopColor: `color-mix(in oklab,${themeColors.border} 60%,transparent)`,
     padding: '4px',
   },
-  disabledReason: { flexShrink: 0, fontSize: '10px', color: themeColors.mutedForeground },
+  disabledReason: {
+    maxWidth: '50%',
+    overflowWrap: 'anywhere',
+    fontSize: '12px',
+    lineHeight: '16px',
+    color: themeColors.mutedForeground,
+  },
   searchWrap: { paddingTop: '10px' },
   searchGlyph: { width: '16px', height: '16px', color: themeColors.mutedForeground },
   body: {
-    minHeight: 0,
+    minHeight: '88px',
     flex: '1 1 0%',
     overflowY: 'auto',
     paddingInline: '16px',
@@ -672,9 +701,10 @@ const styles = stylex.create({
     borderTopStyle: 'solid',
     borderTopColor: `color-mix(in oklab,${themeColors.border} 60%,transparent)`,
     paddingInline: '12px',
-    paddingBlock: '6px',
+    paddingTop: '6px',
   },
   clearRow: {
+    minHeight: '44px',
     display: 'flex',
     width: '100%',
     alignItems: 'center',
@@ -696,6 +726,7 @@ const styles = stylex.create({
     },
   },
   machineRow: {
+    minHeight: '44px',
     display: 'flex',
     width: '100%',
     alignItems: 'center',
@@ -736,6 +767,7 @@ const styles = stylex.create({
     paddingInlineStart: '26px',
   },
   footerAction: {
+    minHeight: '44px',
     display: 'flex',
     width: '100%',
     alignItems: 'center',
