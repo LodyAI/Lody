@@ -1,16 +1,8 @@
-import { cn } from '@lody/views/lib/cn';
 import { memo, useCallback, useEffect, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { ArrowLeftRight } from 'lucide-react';
 import { space } from '@lody/ui/tokens/scales.stylex';
-import { themeColors } from '../../style/theme-colors.stylex';
-import {
-  themeFontSize,
-  themeFontWeight,
-  themeLineHeight,
-  themeSpace,
-  themeShadow,
-} from '../../style/theme-scale.stylex';
+import { themeFontSize, themeLineHeight, themeSpace } from '../../style/theme-scale.stylex';
 import { useTranslation } from 'react-i18next';
 import type { AgentConfigId, SessionContextWindowUsage } from '@lody/shared';
 import { Spinner } from '@lody/ui/spinner';
@@ -297,12 +289,12 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
         side="top"
         align="start"
         sideOffset={8}
+        width="min(17rem, calc(100vw - 24px))"
         aria-label={t('sessions.usage.title', 'Usage')}
-        xstyle={styles.content}
       >
         {isContextCompacting ? (
-          <div>
-            <div {...stylex.props(styles.sectionLabel, styles.stack2)}>
+          <div {...stylex.props(styles.section)}>
+            <div {...stylex.props(styles.sectionLabel)}>
               {t('sessions.usage.context', 'Context')}
             </div>
             <div {...stylex.props(styles.compacting)}>
@@ -325,41 +317,40 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
         ) : null}
 
         {(context || isContextCompacting) && (hasRateLimitDetails || showRefreshFeedback) ? (
-          <Separator {...stylex.props(styles.separator)} />
+          <Separator />
         ) : null}
 
         {hasRateLimitDetails ? (
-          <div>
-            <div {...stylex.props(styles.sectionLabel, styles.truncate, styles.stack25)}>
-              {resolvedModelLabel}
-            </div>
+          <div {...stylex.props(styles.section)}>
+            <div {...stylex.props(styles.sectionLabel, styles.truncate)}>{resolvedModelLabel}</div>
             {hasRateLimit ? (
-              rateLimitWindows.map((window, index) => (
-                <UsageMeter
-                  key={`${window.windowDurationSeconds ?? 'unknown'}-${index}`}
-                  className={stylex.props(styles.stack25).className}
-                  label={formatAgentRateLimitWindowLabel(
-                    window,
-                    formatWindowLabel(window.windowDurationSeconds, Boolean(window.label)),
-                    t
-                  )}
-                  value={window.usedPercent}
-                  tone={window.tone}
-                  detail={
-                    window.resetsAtEpochSeconds ? (
-                      <ResetTime epochSeconds={window.resetsAtEpochSeconds} />
-                    ) : null
-                  }
-                />
-              ))
+              <div {...stylex.props(styles.meterList)}>
+                {rateLimitWindows.map((window, index) => (
+                  <UsageMeter
+                    key={`${window.windowDurationSeconds ?? 'unknown'}-${index}`}
+                    label={formatAgentRateLimitWindowLabel(
+                      window,
+                      formatWindowLabel(window.windowDurationSeconds, Boolean(window.label)),
+                      t
+                    )}
+                    value={window.usedPercent}
+                    tone={window.tone}
+                    detail={
+                      window.resetsAtEpochSeconds ? (
+                        <ResetTime epochSeconds={window.resetsAtEpochSeconds} />
+                      ) : null
+                    }
+                  />
+                ))}
+              </div>
             ) : (
-              <div {...stylex.props(styles.unavailable, styles.stack25)}>
+              <div {...stylex.props(styles.unavailable)}>
                 {t('sessions.usage.unavailable', 'The provider did not report usage for this plan')}
               </div>
             )}
             {wallet ? (
-              <div {...stylex.props(styles.wallet, styles.stack25)}>
-                <div {...stylex.props(styles.walletRow, styles.stack1)}>
+              <div {...stylex.props(styles.wallet)}>
+                <div {...stylex.props(styles.walletRow)}>
                   <span {...stylex.props(styles.muted)}>
                     {t('sessions.usage.extraBalance', 'Extra usage balance')}
                   </span>
@@ -367,7 +358,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
                     {formatMoney(wallet.balanceCents, wallet.currency, intlLocale)}
                   </span>
                 </div>
-                <div {...stylex.props(styles.walletRow, styles.stack1)}>
+                <div {...stylex.props(styles.walletRow)}>
                   <span {...stylex.props(styles.muted)}>
                     {t('sessions.usage.monthlySpend', 'Monthly spend')}
                   </span>
@@ -387,15 +378,8 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
           </div>
         ) : null}
         {showRefreshFeedback ? (
-          <div
-            role="status"
-            {...stylex.props(styles.refreshInline, hasRateLimitDetails && styles.refreshStatus)}
-          >
-            <Spinner
-              diameter="calc(var(--spacing) * 3)"
-              {...stylex.props(styles.spinnerMuted)}
-              aria-hidden="true"
-            />
+          <div role="status" {...stylex.props(styles.refreshInline)}>
+            <Spinner diameter="calc(var(--spacing) * 3)" aria-hidden="true" />
             <span>{t('sessions.usage.refreshing', 'Refreshing usage…')}</span>
           </div>
         ) : null}
@@ -420,9 +404,7 @@ function UsageMeter({
   value,
   tone = 'normal',
   detail,
-  className,
 }: {
-  className?: string;
   label: string;
   value: number;
   tone?: QuotaTone;
@@ -436,14 +418,12 @@ function UsageMeter({
   const progressTone = tone === 'critical' ? 'danger' : tone === 'warning' ? 'warning' : 'neutral';
 
   return (
-    <div className={cn(stylex.props(styles.meter).className, className)} data-usage-tone={tone}>
+    <div {...stylex.props(styles.meter)} data-usage-tone={tone}>
       <div {...stylex.props(styles.meterRow)}>
         <span {...stylex.props(styles.meterLabel)}>{label}</span>
         <span
           {...stylex.props(
-            styles.shrink,
-            styles.mono,
-            styles.muted,
+            styles.meterValue,
             tone === 'warning' && styles.toneWarning,
             tone === 'critical' && styles.toneCritical
           )}
@@ -451,19 +431,14 @@ function UsageMeter({
           {valueLabel}
         </span>
       </div>
-      <Progress
-        value={value}
-        tone={progressTone}
-        aria-label={`${label}: ${valueLabel}`}
-        {...stylex.props(styles.progress)}
-      />
+      <Progress value={value} tone={progressTone} aria-label={`${label}: ${valueLabel}`} />
       {detail ? <div {...stylex.props(styles.detail)}>{detail}</div> : null}
     </div>
   );
 }
 
 const styles = stylex.create({
-  spinnerMuted: { color: 'hsl(var(--muted-foreground) / 1)' },
+  spinnerMuted: { color: colors.secondaryLabel },
   trigger: { userSelect: 'none', flexShrink: 0 },
   stripTrigger: {
     height: '24px',
@@ -510,90 +485,103 @@ const styles = stylex.create({
   },
   toneWarning: { color: colors.warning },
   toneCritical: { color: colors.destructive },
-  content: {
-    width: 'min(17rem, calc(100vw - 1rem))',
-    borderRadius: 'var(--radius-xl)',
-    padding: 'calc(var(--spacing) * 3)',
-    boxShadow: themeShadow.lg,
-  },
   tiny: { fontSize: '11px' },
   mono: {
     fontFamily: 'var(--font-mono)',
     fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
     fontVariantNumeric: 'tabular-nums',
   },
-  muted: { color: themeColors.mutedForeground },
+  muted: { color: colors.secondaryLabel },
   truncate: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-  stack1: {
-    marginBlockStart: { default: null, ':not(:last-child)': 0 },
-    marginBlockEnd: { default: null, ':not(:last-child)': themeSpace[1] },
+  section: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    minWidth: 0,
   },
-  stack2: {
-    marginBlockStart: { default: null, ':not(:last-child)': 0 },
-    marginBlockEnd: { default: null, ':not(:last-child)': themeSpace[2] },
-  },
-  stack25: {
-    marginBlockStart: { default: null, ':not(:last-child)': 0 },
-    marginBlockEnd: { default: null, ':not(:last-child)': themeSpace[2.5] },
+  meterList: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[2.5],
+    minWidth: 0,
   },
   sectionLabel: {
-    fontSize: '11px',
-    fontWeight: themeFontWeight.medium,
-    color: themeColors.mutedForeground,
+    fontSize: '11.5px',
+    lineHeight: '16px',
+    fontWeight: 560,
+    color: colors.secondaryLabel,
   },
   refreshInline: {
     display: 'flex',
     alignItems: 'center',
-    gap: themeSpace[1.5],
+    gap: space[1.5],
     fontSize: '11px',
-    color: themeColors.mutedForeground,
+    lineHeight: '16px',
+    color: colors.secondaryLabel,
     minWidth: 0,
-  },
-  refreshStatus: {
-    marginTop: themeSpace[2],
   },
   compacting: {
     display: 'flex',
     alignItems: 'center',
-    gap: themeSpace[2],
+    gap: space[2],
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
-    color: themeColors.foreground,
+    color: colors.label,
   },
-  separator: { marginBlock: themeSpace[2.5] },
   unavailable: {
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
-    color: themeColors.mutedForeground,
+    color: colors.secondaryLabel,
   },
   wallet: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1],
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
-    borderTopColor: 'hsl(var(--border) / 0.6)',
-    paddingTop: themeSpace[2],
+    borderTopColor: colors.separator,
+    paddingTop: space[2],
     fontSize: '11px',
+    lineHeight: '16px',
+    fontVariantNumeric: 'tabular-nums',
   },
-  walletRow: { display: 'flex', justifyContent: 'space-between', gap: themeSpace[3] },
-  shrink: { flexShrink: 0 },
-  meter: { minWidth: 0 },
+  walletRow: { display: 'flex', justifyContent: 'space-between', gap: space[3] },
+  meter: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1],
+    minWidth: 0,
+  },
   meterRow: {
     display: 'flex',
-    alignItems: 'baseline',
+    alignItems: 'center',
     justifyContent: 'space-between',
-    gap: themeSpace[3],
-    fontSize: '11px',
-    lineHeight: themeSpace[4],
+    gap: space[3],
+    fontSize: '11.5px',
+    lineHeight: '16px',
+    fontVariantNumeric: 'tabular-nums',
   },
-  meterLabel: { fontWeight: themeFontWeight.medium, color: 'hsl(var(--foreground) / 0.85)' },
-  progress: { marginTop: themeSpace[1] },
-  detail: {
-    marginTop: themeSpace[1],
+  meterLabel: {
+    fontWeight: 500,
+    color: colors.label,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '10px',
-    lineHeight: themeSpace[3.5],
-    color: 'hsl(var(--muted-foreground) / 0.75)',
+  },
+  meterValue: {
+    flexShrink: 0,
+    fontWeight: 500,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.secondaryLabel,
+  },
+  detail: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: '11px',
+    lineHeight: '16px',
+    color: colors.secondaryLabel,
+    fontVariantNumeric: 'tabular-nums',
   },
 });
 const resetTimeStyles = stylex.create({
@@ -601,11 +589,19 @@ const resetTimeStyles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: space[1],
+    gap: space[1.5],
+    minHeight: '18px',
   },
   text: {
     minWidth: 0,
     whiteSpace: 'normal',
+  },
+  toggle: {
+    color: {
+      default: colors.tertiaryLabel,
+      ':hover': colors.label,
+      ':focus-visible': colors.label,
+    },
   },
 });
 
@@ -633,11 +629,14 @@ function ResetTime({ epochSeconds }: { epochSeconds: number }) {
         variant="ghost"
         size="mini"
         icon
+        width={18}
+        height={18}
+        xstyle={resetTimeStyles.toggle}
         aria-label={toggleLabel}
         title={toggleLabel}
         onClick={() => setAbsolute((value) => !value)}
       >
-        <ArrowLeftRight size={12} aria-hidden="true" />
+        <ArrowLeftRight size={11} aria-hidden="true" />
       </Button>
     </div>
   );

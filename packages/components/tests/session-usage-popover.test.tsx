@@ -69,64 +69,61 @@ describe('SessionUsagePopover', () => {
   });
 
   it('shows both model groups and both quota windows alongside context for antigravity', async () => {
-      const agentType = 'antigravity';
-      const agentConfigId = 'antigravity-provider' as AgentConfigId;
-      const limits: MachineRateLimits = {
-        [getRateLimitEntryKey(agentType, agentType, agentConfigId)]: {
-          limitId: agentType,
-          scope: { providerId: 'antigravity' },
-          windows: [
-            {
-              label: 'Gemini Models',
-              usedPercent: 25,
-              windowDurationSeconds: 604_800,
-              resetsAtEpochSeconds: null,
-            },
-            {
-              label: 'Gemini Models',
-              usedPercent: 10,
-              windowDurationSeconds: 18_000,
-              resetsAtEpochSeconds: null,
-            },
-            {
-              label: 'Claude and GPT models',
-              usedPercent: 0,
-              windowDurationSeconds: 604_800,
-              resetsAtEpochSeconds: null,
-            },
-            {
-              label: 'Claude and GPT models',
-              usedPercent: 0,
-              windowDurationSeconds: 18_000,
-              resetsAtEpochSeconds: null,
-            },
-          ],
-        },
-      };
-      await renderUsage({
-        agentType,
-        agentConfigId,
-        modelId: 'gemini-pro-orchestrator',
-        contextWindowUsage: { used: 100, size: 1000 },
-        rateLimits: limits,
-      });
-      await act(async () => {
-        container
-          .querySelector('button')
-          ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-      });
-      const meters = document.body
-        .querySelector('[aria-label="Usage"]')
-        ?.querySelectorAll('[role="progressbar"]');
-      expect(Array.from(meters ?? []).map((meter) => meter.getAttribute('aria-label'))).toEqual([
-        'Context: 10% used',
-        'Weekly · Gemini Models: 25% used',
-        'Weekly · Claude and GPT models: 0% used',
-        '5 hours · Gemini Models: 10% used',
-        '5 hours · Claude and GPT models: 0% used',
-      ]);
-    }
-  );
+    const agentType = 'antigravity';
+    const agentConfigId = 'antigravity-provider' as AgentConfigId;
+    const limits: MachineRateLimits = {
+      [getRateLimitEntryKey(agentType, agentType, agentConfigId)]: {
+        limitId: agentType,
+        scope: { providerId: 'antigravity' },
+        windows: [
+          {
+            label: 'Gemini Models',
+            usedPercent: 25,
+            windowDurationSeconds: 604_800,
+            resetsAtEpochSeconds: null,
+          },
+          {
+            label: 'Gemini Models',
+            usedPercent: 10,
+            windowDurationSeconds: 18_000,
+            resetsAtEpochSeconds: null,
+          },
+          {
+            label: 'Claude and GPT models',
+            usedPercent: 0,
+            windowDurationSeconds: 604_800,
+            resetsAtEpochSeconds: null,
+          },
+          {
+            label: 'Claude and GPT models',
+            usedPercent: 0,
+            windowDurationSeconds: 18_000,
+            resetsAtEpochSeconds: null,
+          },
+        ],
+      },
+    };
+    await renderUsage({
+      agentType,
+      agentConfigId,
+      modelId: 'gemini-pro-orchestrator',
+      contextWindowUsage: { used: 100, size: 1000 },
+      rateLimits: limits,
+    });
+    await act(async () => {
+      container.querySelector('button')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const meters = document.body
+      .querySelector('[aria-label="Usage"]')
+      ?.querySelectorAll('[role="progressbar"]');
+    expect(Array.from(meters ?? []).map((meter) => meter.getAttribute('aria-label'))).toEqual([
+      'Context: 10% used',
+      'Weekly · Gemini Models: 25% used',
+      'Weekly · Claude and GPT models: 0% used',
+      '5 hours · Gemini Models: 10% used',
+      '5 hours · Claude and GPT models: 0% used',
+    ]);
+  });
 
   it.each([
     { fiveHourFirst: false, usedPercent: 11 },
@@ -376,6 +373,19 @@ describe('SessionUsagePopover', () => {
       expect(popover?.textContent).not.toContain('Reset forecast');
       expect(popover?.textContent).not.toContain('codex-resets');
       expect(fetchSpy).not.toHaveBeenCalled();
+
+      const toggleToAbsolute = popover?.querySelector<HTMLButtonElement>(
+        'button[aria-label="Show absolute time"]'
+      );
+      expect(toggleToAbsolute).not.toBeNull();
+      const relativeText = popover?.textContent ?? '';
+      await act(async () => {
+        toggleToAbsolute!.click();
+      });
+      expect(
+        popover?.querySelector<HTMLButtonElement>('button[aria-label="Show relative time"]')
+      ).not.toBeNull();
+      expect(popover?.textContent).not.toBe(relativeText);
     } finally {
       fetchSpy.mockRestore();
     }
