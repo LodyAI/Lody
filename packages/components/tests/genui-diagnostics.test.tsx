@@ -397,6 +397,26 @@ describe('GenuiSurface diagnostics reporting', () => {
     expect(reports).toHaveLength(0);
   });
 
+  it('renders an accessible GenuiErrorView with heading icon and diagnostic lines when no fallback is provided', async () => {
+    await act(async () => {
+      root?.render(
+        withTestI18n(
+          createElement(GenuiSurface, {
+            code: '<Card><Progres /></Card>',
+            surfaceId: 'genui@error-view',
+          }),
+          testI18n
+        )
+      );
+    });
+
+    const alert = container?.querySelector('[data-genui-error][role="alert"]');
+    expect(alert).not.toBeNull();
+    expect(alert?.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+    expect(alert?.textContent).toContain('This block could not be rendered.');
+    expect(alert?.textContent).toContain("catalog: unknown component 'Progres'");
+  });
+
   it('deduplicates a remounted broken surface through the queue', async () => {
     const queue = createGenuiDiagnosticsQueue();
     const code = '<Card><Progres /></Card>';
@@ -798,10 +818,7 @@ describe('createGenuiCapabilities and event-only guard', () => {
         createElement(
           GenuiStateContext.Provider,
           { value: tracker.record },
-          withTestI18n(
-            createElement(GenuiSurface, { code, surfaceId: 'msg-1/genui@42' }),
-            testI18n
-          )
+          withTestI18n(createElement(GenuiSurface, { code, surfaceId: 'msg-1/genui@42' }), testI18n)
         )
       );
     });
@@ -860,7 +877,9 @@ describe('createGenuiCapabilities and event-only guard', () => {
   <Text data-out>{v ? 'ON' : 'OFF'}:{text}</Text>
 </Column>`;
     await act(async () => {
-      root?.render(withTestI18n(createElement(GenuiSurface, { code, surfaceId: 'legacy-compat' }), testI18n));
+      root?.render(
+        withTestI18n(createElement(GenuiSurface, { code, surfaceId: 'legacy-compat' }), testI18n)
+      );
     });
     expect(container!.textContent).toContain('OFF:');
     const sw = container!.querySelector('button[role="switch"]') as HTMLButtonElement | null;
