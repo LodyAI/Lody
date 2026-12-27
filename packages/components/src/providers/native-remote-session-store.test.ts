@@ -423,6 +423,153 @@ describe('createRendererNativeRoostPort', () => {
     expect(bridge.listenerCount('nativeWorkspaceMeta.doc')).toBe(0);
   });
 
+  it.each([
+    {
+      name: 'openFlockDoc',
+      channel: 'nativeWorkspaceMeta.flock' as const,
+      openChannel: 'nativeWorkspaceMeta.openFlockDoc' as const,
+      setup: async () => {
+        const { Flock } = await import('@loro-dev/flock-wasm');
+        const flock = new Flock();
+        flock.set(['k'], 'v1');
+        const snap1 = flock.exportFile();
+        flock.set(['k'], 'v2');
+        const snap2 = flock.exportFile();
+        return {
+          adapter: createRendererNativeFlockDocs('ws-1'),
+          docId: 'flock-retry-1',
+          snap1Event: { kind: 'snapshot' as const, file: snap1 },
+          snap2Event: { kind: 'snapshot' as const, file: snap2 },
+        };
+      },
+    },
+    {
+      name: 'openDoc',
+      channel: 'nativeWorkspaceMeta.doc' as const,
+      openChannel: 'nativeWorkspaceMeta.openDoc' as const,
+      setup: async () => ({
+        adapter: createRendererNativeReplicaDocs('ws-1', () => true),
+        docId: 'schedule-retry-1',
+        snap1Event: { kind: 'snapshot' as const, file: new Uint8Array([1, 2, 3]), delta: false },
+        snap2Event: { kind: 'snapshot' as const, file: new Uint8Array([4, 5, 6]), delta: false },
+      }),
+    },
+  ])(
+    'resyncs on nested invalidated, retries transient reopen failures with backoff, stops on permanent errors, and cancels timer on close ($name)',
+    async ({ channel, openChannel, setup }) => {
+      vi.useFakeTimers();
+      const flushMicrotasks = async (turns = 16) => {
+        for (let i = 0; i < turns; i += 1) {
+          await Promise.resolve();
+        }
+      };
+      try {
+        const bridge = createFakeIpcBridge();
+        const openIds: string[] = [];
+        const releasedIds: string[] = [];
+        let openImpl: (id: string, callIndex: number) => Promise<void> = () =>
+          Promise.resolve(undefined);
+        bridge.setInvoke((ipcChannel, arg) => {
+          if (ipcChannel === openChannel) {
+            const id = (arg as { observationId: string }).observationId;
+            openIds.push(id);
+            return openImpl(id, openIds.length);
+          }
+          if (ipcChannel === 'nativeWorkspaceMeta.release') {
+            releasedIds.push((arg as { observationId: string }).observationId);
+            return Promise.resolve(undefined);
+          }
+          return Promise.resolve(undefined);
+        });
+        Object.defineProperty(globalThis, 'window', {
+          value: { ipc: bridge.ipc },
+          configurable: true,
+          writable: true,
+        });
+
+        const { adapter, docId, snap1Event, snap2Event } = await setup();
+        const received: unknown[] = [];
+        const openPromise = adapter.open(docId, (value: unknown) => received.push(value));
+        await flushMicrotasks();
+        expect(openIds).toHaveLength(1);
+        bridge.emit(channel, { observationId: openIds[0], event: snap1Event });
+        const handle = await openPromise;
+
+        // (a) Receiving a second `invalidated` while a reopen is in flight keeps resyncing.
+        let resolveReopen1!: () => void;
+        openImpl = (_id, idx) => {
+          if (idx === 2) {
+            return new Promise<void>((resolve) => {
+              resolveReopen1 = resolve;
+            });
+          }
+          return Promise.resolve(undefined);
+        };
+        bridge.emit(channel, { observationId: openIds[0], event: { kind: 'invalidated' } });
+        await flushMicrotasks();
+        expect(openIds).toHaveLength(2);
+        bridge.emit(channel, { observationId: openIds[1], event: { kind: 'invalidated' } });
+        resolveReopen1();
+        await flushMicrotasks();
+        expect(openIds).toHaveLength(3);
+        expect(releasedIds).toContain(openIds[0]);
+        expect(releasedIds).toContain(openIds[1]);
+        expect(bridge.listenerCount(channel)).toBe(1);
+        bridge.emit(channel, { observationId: openIds[2], event: snap2Event });
+        expect(received).toHaveLength(1);
+
+        // (b) Transient reopen failures back off (250ms, 500ms) and recover on the next attempt.
+        let failCount = 0;
+        openImpl = () => {
+          failCount += 1;
+          if (failCount <= 2) return Promise.reject(new Error('ipc_temporarily_unavailable'));
+          return Promise.resolve(undefined);
+        };
+        bridge.emit(channel, { observationId: openIds[2], event: { kind: 'invalidated' } });
+        await flushMicrotasks();
+        expect(openIds).toHaveLength(4);
+        await vi.advanceTimersByTimeAsync(249);
+        expect(openIds).toHaveLength(4);
+        await vi.advanceTimersByTimeAsync(1);
+        await flushMicrotasks();
+        expect(openIds).toHaveLength(5);
+        await vi.advanceTimersByTimeAsync(499);
+        expect(openIds).toHaveLength(5);
+        await vi.advanceTimersByTimeAsync(1);
+        await flushMicrotasks();
+        expect(openIds).toHaveLength(6);
+        expect(bridge.listenerCount(channel)).toBe(1);
+
+        // (c) close() immediately cancels a pending reopen retry timer.
+        openImpl = () => Promise.reject(new Error('transient_disconnect'));
+        bridge.emit(channel, { observationId: openIds[5], event: { kind: 'invalidated' } });
+        await flushMicrotasks();
+        expect(openIds).toHaveLength(7);
+        await handle.close();
+        expect(bridge.listenerCount(channel)).toBe(0);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(openIds).toHaveLength(7);
+
+        // Permanent auth/permission errors stop cleanly without retrying.
+        openImpl = () => Promise.resolve(undefined);
+        const permanentOpen = adapter.open(`${docId}-perm`, () => {});
+        await flushMicrotasks();
+        expect(openIds).toHaveLength(8);
+        openImpl = () => Promise.reject(new Error('e2ee_forbidden'));
+        bridge.emit(channel, { observationId: openIds[7], event: snap1Event });
+        await permanentOpen;
+        bridge.emit(channel, { observationId: openIds[7], event: { kind: 'invalidated' } });
+        await flushMicrotasks();
+        expect(openIds).toHaveLength(9);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(openIds).toHaveLength(9);
+        expect(bridge.listenerCount(channel)).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
   it('chunks readTurns by 256, checks roostSupported, and translates conflict/transport errors', async () => {
     const bridge = createFakeIpcBridge();
     const chunkSizes: number[] = [];
