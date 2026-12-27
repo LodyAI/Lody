@@ -1528,6 +1528,70 @@ describe('AgentClient session startup', () => {
     await client.closeDetachedSession('acp-session-1' as never);
     expect(connectionMocks.closeSession).toHaveBeenCalledWith({ sessionId: 'acp-session-1' });
   });
+
+  it('retries session/new once without initial model/config on -32602 and skips retry on auth error', async () => {
+    const client = new AgentClient({
+      logger: createLogger(),
+      sessionId: 'session-fallback' as SessionId,
+      terminalManager: {} as never,
+      modelId: 'retired-model',
+      configOptionValues: { reasoning_effort: 'high' },
+      onUpdateMessage: vi.fn(),
+      onRequestPermission: vi.fn(),
+    });
+    connectionMocks.newSession
+      .mockRejectedValueOnce(
+        Object.assign(new Error('Invalid params: unknown model'), { code: -32602 })
+      )
+      .mockResolvedValueOnce({
+        sessionId: 'default-model-session',
+        configOptions: [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'agent-default-model',
+            options: [{ value: 'agent-default-model', name: 'Default Model' }],
+          },
+        ],
+      });
+
+    await client.startSession({} as never, '/workdir');
+    expect(connectionMocks.newSession).toHaveBeenCalledTimes(2);
+    expect(connectionMocks.newSession.mock.calls[0]?.[0]).toMatchObject({
+      _meta: {
+        lody: {
+          sessionConfig: {
+            version: 1,
+            modelId: 'retired-model',
+            configOptionValues: { reasoning_effort: 'high' },
+          },
+        },
+      },
+    });
+    expect(connectionMocks.newSession.mock.calls[1]?.[0]).toEqual({
+      cwd: '/workdir',
+      mcpServers: [],
+    });
+    expect(client.currentModel?.modelId).toBe('agent-default-model');
+
+    connectionMocks.newSession.mockReset();
+    connectionMocks.newSession.mockRejectedValueOnce({
+      code: -32000,
+      message: 'Authentication required',
+    });
+    const authClient = new AgentClient({
+      logger: createLogger(),
+      sessionId: 'session-no-fallback' as SessionId,
+      terminalManager: {} as never,
+      modelId: 'retired-model',
+      onUpdateMessage: vi.fn(),
+      onRequestPermission: vi.fn(),
+    });
+    await expect(authClient.startSession({} as never, '/workdir')).rejects.toThrow();
+    expect(connectionMocks.newSession).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('AgentClient advisory prompt suggestions', () => {

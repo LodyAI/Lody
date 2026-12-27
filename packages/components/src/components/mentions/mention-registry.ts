@@ -690,8 +690,7 @@ export function toAgentRoleCandidate(
   const emoji = getAgentRoleEmoji(role);
   const { availability } = item;
   const needsEdit =
-    availability.kind === 'unavailable' &&
-    (availability.reason === 'model_unavailable' || availability.reason === 'mode_unavailable');
+    availability.kind === 'unavailable' && availability.reason === 'mode_unavailable';
   return {
     // The range payload is the stable Role id; the text only carries the token
     // derived from the name, which its owner may rename at any time.

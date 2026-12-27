@@ -23,6 +23,7 @@ export {
   type SessionRowOpenedByTreeSlot,
 } from './session-row-leading-slot';
 import {
+  AlarmClock,
   Check,
   ChevronDown,
   CircleAlert,
@@ -407,6 +408,12 @@ const rowParts = stylex.create({
     gap: themeSpace[1],
   },
   idleGlyph: { width: themeSpace[3], height: themeSpace[3], color: sidebar.faintText },
+  wokenGlyph: {
+    width: '13px',
+    height: '13px',
+    flexShrink: 0,
+    color: themeColors.statusWarning,
+  },
   warningGlyph: { width: themeSpace[3], height: themeSpace[3], color: themeColors.statusWarning },
   smallGlyph: { width: themeSpace[3], height: themeSpace[3], flexShrink: 0 },
   /** A row's trailing meta: a quiet line that never wraps. */
@@ -1445,6 +1452,57 @@ export function SessionRowIdleMark({
 }
 
 /**
+ * Conversations that draw the quiet woken alarm mark (expired snooze within 24h,
+ * not yet opened or manually placed). Mirrors `sidebarIdleSessionIdsAtom`.
+ */
+export const sidebarWokenSessionIdsAtom = atom<ReadonlySet<string>>(EMPTY_IDLE_SET);
+
+/** Leaf sync node so woken-set updates only wake rows whose woken state flipped. */
+export function SidebarWokenSessionsSync({
+  wokenSessionIds,
+}: {
+  wokenSessionIds: ReadonlySet<string>;
+}) {
+  const setWokenSessionIds = useSetAtom(sidebarWokenSessionIdsAtom);
+  useLayoutEffect(() => {
+    setWokenSessionIds(wokenSessionIds);
+  }, [wokenSessionIds, setWokenSessionIds]);
+  useLayoutEffect(
+    () => () => {
+      setWokenSessionIds(EMPTY_IDLE_SET);
+    },
+    [setWokenSessionIds]
+  );
+  return null;
+}
+
+function useSidebarRowWoken(sessionId?: string): boolean {
+  return useAtomValue(
+    useMemo(
+      () => atom((get) => Boolean(sessionId && get(sidebarWokenSessionIdsAtom).has(sessionId))),
+      [sessionId]
+    )
+  );
+}
+
+/** The quiet amber alarm-clock mark shown after a snooze expires. */
+export function SessionRowWokenMark({ atEnd = false }: { atEnd?: boolean } = {}) {
+  const { t } = useTranslation();
+  const label = t('sidebar.status.woken', 'Returned from snooze');
+  return (
+    <span
+      data-session-woken=""
+      role="img"
+      aria-label={label}
+      title={label}
+      {...stylex.props(atEnd ? rowParts.prAnchor : rowParts.statusMark)}
+    >
+      <AlarmClock {...stylex.props(rowParts.wokenGlyph)} aria-hidden="true" />
+    </span>
+  );
+}
+
+/**
  * ③ The final slot at the row's right edge, and the row's ONE status channel.
  *
  * A working / waiting / unread session shows only its status mark here: the
@@ -1546,11 +1604,19 @@ export function SidebarRowEndSlot({
       sendState: effectiveSendState,
       prMergePhase: activePrMergePhase,
     });
-  // Idle is the quietest fact a row carries: any status mark replaces it, and it
-  // sits beside (never instead of) the resting metrics.
+  // Woken and idle are quiet resting marks: any status mark replaces them, and
+  // they sit beside (never instead of) resting metrics. Woken outranks idle.
+  const woken = useSidebarRowWoken(sessionId);
   const idle = useSidebarRowIdle(sessionId);
   const restWithIdle =
-    idle && restIcon ? (
+    woken && restIcon ? (
+      <span {...stylex.props(rowParts.idleMark)}>
+        <SessionRowWokenMark />
+        {restIcon}
+      </span>
+    ) : woken ? (
+      <SessionRowWokenMark atEnd />
+    ) : idle && restIcon ? (
       <span {...stylex.props(rowParts.idleMark)}>
         <SessionRowIdleMark />
         {restIcon}

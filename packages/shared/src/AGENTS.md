@@ -105,8 +105,7 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
   lookup needs no mention grant.
 - Each Role target binds `machineId + agentConfigId`; never guess or fall back. One
   target is a v1 row, more are v2 ([Spec](../../../specs/agent-role-machine-targets.md)).
-  Unavailable targets stay listed, unmentionable; a retired model or mode pin counts
-  only when an exact runtime probe lists alternatives. Freeze prompt/target/revision/config
+  Unavailable targets stay listed, unmentionable; only a retired mode pin counts, when a runtime probe lists alternatives. Model pins never block and fall back on rejection. Freeze prompt/target/revision/config
   at acceptance; retries ignore edits. Session Role metadata: provenance only.
   `resolveSessionExecutionInputBlocks` owns text; raw blocks supply attachments.
 - Memory stores provider/id references, frozen per turn; daemon/env rules:

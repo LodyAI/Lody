@@ -138,8 +138,9 @@ impl LoroE2eeRuntimeEngine {
         };
         ring.install(&workspace_id.0, key);
         PendingAtRestKeyGuard {
+            engine: Some(self),
             ring: Some(ring),
-            namespace: workspace_id.0.clone(),
+            workspace_id: workspace_id.clone(),
             installed_by_guard: true,
             committed: false,
         }
@@ -167,8 +168,9 @@ impl LoroE2eeRuntimeEngine {
         };
         ring.install(&workspace_id.0, key);
         PendingAtRestKeyGuard {
+            engine: Some(self),
             ring: Some(ring),
-            namespace: workspace_id.0.clone(),
+            workspace_id: workspace_id.clone(),
             installed_by_guard: true,
             committed: false,
         }
@@ -231,8 +233,9 @@ impl LoroE2eeRuntimeEngine {
 /// Holds only a shared reference to [`AtRestKeyRing`] (never a lock guard) so it is safe across
 /// `.await`.
 pub(super) struct PendingAtRestKeyGuard<'a> {
+    engine: Option<&'a LoroE2eeRuntimeEngine>,
     ring: Option<&'a AtRestKeyRing>,
-    namespace: String,
+    workspace_id: WorkspaceId,
     installed_by_guard: bool,
     committed: bool,
 }
@@ -240,8 +243,9 @@ pub(super) struct PendingAtRestKeyGuard<'a> {
 impl PendingAtRestKeyGuard<'_> {
     pub(super) fn noop() -> Self {
         Self {
+            engine: None,
             ring: None,
-            namespace: String::new(),
+            workspace_id: WorkspaceId(String::new()),
             installed_by_guard: false,
             committed: false,
         }
@@ -257,8 +261,11 @@ impl Drop for PendingAtRestKeyGuard<'_> {
         if self.installed_by_guard
             && !self.committed
             && let Some(ring) = self.ring
+            && !self
+                .engine
+                .is_some_and(|engine| engine.is_workspace_unlocked(&self.workspace_id))
         {
-            ring.forget(&self.namespace);
+            ring.forget(&self.workspace_id.0);
         }
     }
 }
@@ -323,5 +330,143 @@ mod tests {
             assert_ne!(*base, *other);
         }
         assert_ne!(*base, seed);
+    }
+
+    #[tokio::test]
+    async fn pending_at_rest_key_guard_drop_preserves_already_unlocked_workspace() {
+        use crate::host_bridge::ClientHostBridge;
+        use async_trait::async_trait;
+        use lody_core::{
+            AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend,
+            ServerId, ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+        };
+        use lody_ports::{
+            MachineAccessCheck, MachineAccessDecision, MachineId, StreamsSyncToken, UserId,
+            VirtualClock,
+        };
+        use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
+
+        struct DummyBackend(ServerProfile);
+        #[async_trait]
+        impl AuthAndAccessPort for DummyBackend {
+            async fn verify_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+                Ok(())
+            }
+            async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+                Ok(None)
+            }
+        }
+        #[async_trait]
+        impl StreamsTokenPort for DummyBackend {
+            async fn mint_streams_sync_token(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<StreamsSyncToken> {
+                Err(PortError::capability_unavailable("offline"))
+            }
+        }
+        impl LodyControlBackend for DummyBackend {
+            fn profile(&self) -> &ServerProfile {
+                &self.0
+            }
+            fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+                self
+            }
+            fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+                self
+            }
+        }
+        struct DummyBridge;
+        #[async_trait]
+        impl ClientHostBridge for DummyBridge {
+            async fn current_auth_token(&self, _: &ServerId) -> PortResult<Option<String>> {
+                Ok(None)
+            }
+        }
+
+        let profile = ServerProfile {
+            server_id: ServerId::official_cloud(),
+            server_origin: "https://api.lody.ai".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-at-rest".to_string(),
+                control_api_url: "https://api.lody.ai/api".to_string(),
+                auth_issuer_url: "https://api.lody.ai".to_string(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let (client_io, _server_io) = tokio::io::duplex(4096);
+        let repo = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let ring = AtRestKeyRing::new();
+        let engine = LoroE2eeRuntimeEngine::new(
+            repo,
+            Arc::new(DummyBackend(profile)),
+            Arc::new(DummyBridge),
+            Arc::new(loro_e2ee::MemE2eeStore::default()),
+            Arc::new(VirtualClock::new(1_000)),
+        )
+        .with_at_rest_key_ring(Arc::clone(&ring));
+        let ws = WorkspaceId("ws-at-rest-guard".to_string());
+        engine
+            .verify_and_pin_mode(
+                &ws,
+                &WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: "ab".repeat(32),
+                },
+            )
+            .expect("pin");
+        let _ = engine
+            .resolve_runtime_for_command(&ws, None)
+            .await
+            .expect("mount");
+
+        // Concurrent unlock succeeded elsewhere: uncommitted guard drop must keep the key.
+        engine.mark_workspace_unlocked(&ws, true);
+        ring.install(&ws.0, Zeroizing::new([0x42u8; 32]));
+        let guard_online = PendingAtRestKeyGuard {
+            engine: Some(&engine),
+            ring: Some(ring.as_ref()),
+            workspace_id: ws.clone(),
+            installed_by_guard: true,
+            committed: false,
+        };
+        drop(guard_online);
+        assert!(
+            ring.key_for(&ws.0).is_some(),
+            "dropping failed guard while workspace is unlocked must preserve at-rest key"
+        );
+
+        // Workspace still locked: uncommitted guard drop must roll back the provisional key.
+        engine.mark_workspace_unlocked(&ws, false);
+        ring.install(&ws.0, Zeroizing::new([0x42u8; 32]));
+        let guard_locked = PendingAtRestKeyGuard {
+            engine: Some(&engine),
+            ring: Some(ring.as_ref()),
+            workspace_id: ws.clone(),
+            installed_by_guard: true,
+            committed: false,
+        };
+        drop(guard_locked);
+        assert!(
+            ring.key_for(&ws.0).is_none(),
+            "dropping failed guard while workspace is locked must forget provisional key"
+        );
     }
 }

@@ -44,3 +44,6 @@ authentication flows, and launch resolution for Rust Lody.
   apply `SuppressedBrowserEnv` before spawning so host OS browser launches are
   suppressed (`BROWSER=none`, never `NO_BROWSER`) while preserving Linux keyring
   D-Bus variables and removing temporary opener shims on drop.
+- On `session/new`, `session/resume`, `session/load`, or `session/fork`, if the agent rejects
+  initial model/config (`AcpFailure::is_initial_session_config_rejection`, never auth/verification),
+  retry once omitting initial config while preserving non-config `_meta` (provider quirks and `forkAtTurn`).

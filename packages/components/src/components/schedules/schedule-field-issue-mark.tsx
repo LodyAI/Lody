@@ -5,6 +5,8 @@ import { withClassName } from '@/lib/stylex';
 
 const styles = stylex.create({
   mark: {
+    cursor: 'pointer',
+    boxShadow: { ':focus-visible': '0 0 0 2px hsl(var(--ring))' },
     display: 'inline-flex',
     width: 'calc(var(--spacing) * 4)',
     height: 'calc(var(--spacing) * 4)',

@@ -8,6 +8,7 @@ import {
 } from '../app-server-wire';
 import type { PlatformKind } from '../platform-kind';
 import { getInstallationProfile, getLodyDataDir } from './installation-profile';
+import { nodeProcessLive } from './process';
 
 export const APP_SERVER_METADATA_FILENAME = 'app-server.json' as const;
 export const APP_SERVER_HOST_SECRET_FILENAME = 'app-server.host-secret' as const;
@@ -183,7 +184,9 @@ export function resolveAppServerDataDir(
   }
   const platform =
     options.platformKind ??
-    (env.LODY_PLATFORM === 'cloud' || env.LODY_PLATFORM === 'local' ? env.LODY_PLATFORM : undefined);
+    (env.LODY_PLATFORM === 'cloud' || env.LODY_PLATFORM === 'local'
+      ? env.LODY_PLATFORM
+      : undefined);
   return getLodyDataDir(platform);
 }
 
@@ -607,8 +610,7 @@ export function discoverAppServerForDesktop(
   const runDir = path.join(dataDir, 'run');
   const metadataPath = path.join(runDir, APP_SERVER_METADATA_FILENAME);
   const hostSecret =
-    env[APP_SERVER_HOST_SECRET_ENV]?.trim() ||
-    readOptionalHostSecretFile(runDir, options.platform);
+    env[APP_SERVER_HOST_SECRET_ENV]?.trim() || readOptionalHostSecretFile(runDir, options.platform);
   const uiToken = env[APP_SERVER_UI_TOKEN_ENV]?.trim() || undefined;
 
   const explicitEndpoint =
@@ -822,12 +824,21 @@ export function hasLegacyDaemonSockets(
   });
 }
 
+function isMetadataPidAlive(pid: number): boolean {
+  try {
+    nodeProcessLive.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code !== 'ESRCH';
+  }
+}
+
 /**
  * Inspect whether a legacy socket failure happened because `lody-app-server` is running
  * without legacy `p.sock`/`c.sock`/`dp.sock` shims (D2-A), returning an actionable upgrade error.
  */
 export function detectAppServerUpgradeWhenLegacyMissing(
-  options: DiscoverAppServerOptions = {}
+  options: DiscoverAppServerOptions & { isPidAlive?: (pid: number) => boolean } = {}
 ): AppServerUpgradeRequiredError | null {
   const dataDir = resolveAppServerDataDir(options);
   if (hasLegacyDaemonSockets(dataDir, options.env)) {
@@ -851,6 +862,10 @@ export function detectAppServerUpgradeWhenLegacyMissing(
     return discovery.error;
   }
   if (discovery.source === 'metadata' && discovery.metadata && discovery.metadataPath) {
+    const isAlive = options.isPidAlive ?? isMetadataPidAlive;
+    if (!isAlive(discovery.metadata.pid)) {
+      return null;
+    }
     return new AppServerUpgradeRequiredError({
       reason: 'legacy_sockets_removed',
       cliVersion: options.clientVersion ?? 'unknown',

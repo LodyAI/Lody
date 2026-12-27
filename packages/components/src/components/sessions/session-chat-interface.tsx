@@ -3236,6 +3236,7 @@ export const SessionChatInterface = memo(
       return {
         modeId: frozen?.modeId ?? null,
         modelId: frozen?.modelId ?? null,
+        ...(frozen?.agentRoleId ? { preserveUnlistedModel: true } : {}),
         configOptionValues: frozen?.configOptionValues ?? EMPTY_CONFIG_OPTION_VALUES,
       };
     }, [queuedEdit]);
@@ -9687,7 +9688,7 @@ export const SessionChatInterface = memo(
                                   durableAgentRoleReady: true,
                                   runConfigHasUserEdits: queuedEditHasUserEdits,
                                   modeOptions: queuedEditSelector.modeOptions,
-                                  modelOptions: queuedEditSelector.modelOptions,
+                                  modelOptions: queuedEditResolved.modelOptions,
                                 }
                               : {
                                   selectedModeId,
@@ -9709,7 +9710,7 @@ export const SessionChatInterface = memo(
                             isContextCompacting={isContextCompacting}
                             configOptionSelectors={
                               queuedEdit
-                                ? queuedEditSelector.configOptionSelectors
+                                ? queuedEditResolved.configOptionSelectors
                                 : configOptionSelectors
                             }
                             configOptionValues={

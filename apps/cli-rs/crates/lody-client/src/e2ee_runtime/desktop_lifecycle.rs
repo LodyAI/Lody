@@ -1366,7 +1366,7 @@ impl LoroE2eeRuntimeEngine {
 
         let has_matching_reader =
             self.has_matching_desktop_reader(workspace_id, expected_account, &acct_res);
-        if !has_matching_reader && !self.is_workspace_unlocked(workspace_id) {
+        if !has_matching_reader {
             return match self.pinned_mode(workspace_id) {
                 Some(WorkspaceSecurityMode::Encrypted { .. }) => {
                     Err(PortError::new(PortErrorKind::Unavailable, "e2ee_not_open"))
@@ -1416,7 +1416,7 @@ impl LoroE2eeRuntimeEngine {
         let gid = decode_hex_32(&genesis_hash, "genesisHash")?;
         let has_matching_reader =
             self.has_matching_desktop_reader(workspace_id, expected_account, &acct_res);
-        if !has_matching_reader && !self.is_workspace_unlocked(workspace_id) {
+        if !has_matching_reader {
             if let Some(stored) = self
                 .store
                 .load(&self.custody_scope(gid))

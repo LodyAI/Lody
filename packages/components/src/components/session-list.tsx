@@ -33,6 +33,11 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import {
+  CustomSnoozeDialog,
+  SessionRowSnoozeSubmenu,
+  type CustomSnoozeDialogTarget,
+} from './sidebar-status-snooze-dialog';
+import {
   Archive,
   CheckCircle2,
   Trash2,
@@ -622,6 +627,8 @@ export type SessionListRow = {
   isPinned?: boolean;
   snoozedUntil?: number;
   settledAt?: number;
+  lastReadAt?: number | null;
+  focusRestoredAt?: number | null;
   /** Its parent places it: no Pin of its own. */
   followsParent?: boolean;
   isWorktree?: boolean;
@@ -705,6 +712,7 @@ export type SessionListProps = {
   onArchiveRepoChats?: (sessionIds: string[]) => void;
   onMarkSectionRead?: MarkSectionRead;
   onArchiveSession?: (sessionId: string) => void;
+  onSnoozeSession?: (sessionId: string, snoozedUntil: number) => void;
   onSettleSession?: (sessionId: string) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, nextTitle: string) => void | Promise<void>;
@@ -1111,6 +1119,7 @@ type SessionGroupSectionProps = {
   onArchiveRepoChats?: (sessionIds: string[]) => void;
   onMarkSectionRead?: MarkSectionRead;
   onArchiveSession?: (sessionId: string) => void;
+  onSnoozeSession?: (sessionId: string, snoozedUntil: number) => void;
   onSettleSession?: (sessionId: string) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, nextTitle: string) => void | Promise<void>;
@@ -1155,6 +1164,7 @@ export type ContextMenuLabels = {
   pin: string;
   unpin: string;
   archive: string;
+  settle: string;
   markUnread: string;
   copyUrl: string;
   shareWithTeam: string;
@@ -1170,6 +1180,7 @@ type SessionGroupRowProps = Pick<
   | 'onSelectSession'
   | 'onNavigateSessionTab'
   | 'onArchiveSession'
+  | 'onSnoozeSession'
   | 'onSettleSession'
   | 'onMarkSessionUnread'
   | 'onRenameSession'
@@ -1197,6 +1208,7 @@ type SessionGroupRowProps = Pick<
   followsOpener: boolean;
   moreActionsLabel: string;
   beginRename: (sessionId: string, currentTitle: string) => void;
+  beginCustomSnooze: (sessionId: string, title: string) => void;
   foldedChildrenActivity?: SidebarGroupActivity | null;
 };
 
@@ -1260,10 +1272,12 @@ const SessionGroupRow = memo(function SessionGroupRow({
   isMobile,
   moreActionsLabel,
   beginRename,
+  beginCustomSnooze,
   foldedChildrenActivity,
   onSelectSession,
   onNavigateSessionTab,
   onArchiveSession,
+  onSnoozeSession,
   onSettleSession,
   onMarkSessionUnread,
   onRenameSession,
@@ -1320,6 +1334,8 @@ const SessionGroupRow = memo(function SessionGroupRow({
   const showMergeablePill = isMergeable && !isSelected;
   const readOnly = session.sharing?.access === 'read';
   const canArchive = !readOnly && typeof onArchiveSession === 'function';
+  const canSnooze = !readOnly && !session.followsParent && typeof onSnoozeSession === 'function';
+  const canSettle = !readOnly && typeof onSettleSession === 'function';
   const canRename = !readOnly && typeof onRenameSession === 'function';
   const canSetParent = !readOnly && typeof onSetSessionParentConversation === 'function';
   const canMarkUnread = typeof onMarkSessionUnread === 'function' && !session.hasUnreadMessages;
@@ -1430,6 +1446,8 @@ const SessionGroupRow = memo(function SessionGroupRow({
     canSetParent ||
     canTogglePin ||
     canMoveToSection ||
+    canSnooze ||
+    canSettle ||
     canArchive ||
     canMarkUnread ||
     onCopySessionUrl ||
@@ -1838,6 +1856,19 @@ const SessionGroupRow = memo(function SessionGroupRow({
             currentSectionId={session.isPinned ? pinSectionMenu.currentSectionId : undefined}
           />
         ) : null}
+        {canSnooze && onSnoozeSession ? (
+          <SessionRowSnoozeSubmenu
+            sessionId={session.sessionId}
+            title={session.title}
+            onSnooze={onSnoozeSession}
+            onBeginCustomSnooze={beginCustomSnooze}
+          />
+        ) : null}
+        {canSettle && onSettleSession ? (
+          <ContextMenu.Item icon={CheckCircle2} onClick={() => onSettleSession(session.sessionId)}>
+            {contextMenuLabels.settle}
+          </ContextMenu.Item>
+        ) : null}
         {canMarkUnread ? (
           <ContextMenu.Item
             icon={MailOpen}
@@ -2032,6 +2063,11 @@ const SessionGroupRow = memo(function SessionGroupRow({
       title={session.title}
       isWorktree={session.isWorktree}
       latestMessageAt={session.latestMessageAt}
+      snoozedUntil={session.snoozedUntil ?? null}
+      settledAt={session.settledAt ?? null}
+      lastReadAt={session.lastReadAt ?? null}
+      focusRestoredAt={session.focusRestoredAt ?? null}
+      isWaitingPermission={session.isWaitingPermission}
       repo={rowRepo}
       machineName={session.machineName}
       historyBackend={session.historyBackend}
@@ -2337,6 +2373,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   onArchiveRepoChats,
   onMarkSectionRead,
   onArchiveSession,
+  onSnoozeSession,
   onSettleSession,
   onMarkSessionUnread,
   onRenameSession,
@@ -2385,8 +2422,14 @@ const SessionGroupSection = memo(function SessionGroupSection({
   const [repoMenuOpen, setRepoMenuOpen] = useState(false);
   const showGroupHeaderIcon = group.kind === 'repo' || isProjectGroup;
   const [renameTarget, setRenameTarget] = useState<RenameSessionDialogTarget | null>(null);
+  const [customSnoozeTarget, setCustomSnoozeTarget] = useState<CustomSnoozeDialogTarget | null>(
+    null
+  );
   const beginRename = useCallback((sessionId: string, currentTitle: string) => {
     setRenameTarget({ sessionId: sessionId as SessionId, initialTitle: currentTitle });
+  }, []);
+  const beginCustomSnooze = useCallback((sessionId: string, title: string) => {
+    setCustomSnoozeTarget({ sessionId, title });
   }, []);
   const isActiveGroup = activeGroupKey === group.key;
   const showActiveGroupState = isActiveGroup && !isMobile;
@@ -2774,10 +2817,12 @@ const SessionGroupSection = memo(function SessionGroupSection({
                 isMobile={isMobile}
                 moreActionsLabel={moreActionsLabel}
                 beginRename={beginRename}
+                beginCustomSnooze={beginCustomSnooze}
                 foldedChildrenActivity={foldedChildrenActivityById.get(node.id) ?? null}
                 onSelectSession={onSelectSession}
                 onNavigateSessionTab={onNavigateSessionTab}
                 onArchiveSession={onArchiveSession}
+                onSnoozeSession={onSnoozeSession}
                 onSettleSession={onSettleSession}
                 onMarkSessionUnread={onMarkSessionUnread}
                 onRenameSession={onRenameSession}
@@ -2838,6 +2883,12 @@ const SessionGroupSection = memo(function SessionGroupSection({
         target={renameTarget}
         onClose={() => setRenameTarget(null)}
         onRename={(sessionId, nextTitle) => onRenameSession?.(sessionId, nextTitle)}
+      />
+      <CustomSnoozeDialog
+        target={customSnoozeTarget}
+        now={new Date()}
+        onClose={() => setCustomSnoozeTarget(null)}
+        onConfirm={(sessionId, snoozedUntil) => onSnoozeSession?.(sessionId, snoozedUntil)}
       />
     </div>
   );
@@ -2999,6 +3050,7 @@ export const SessionList = memo(function SessionList({
   onToggleRepoCollapsed,
   onToggleChatsCollapsed,
   onArchiveSession,
+  onSnoozeSession,
   onSettleSession,
   onMarkSessionUnread,
   onRenameSession,
@@ -3027,6 +3079,7 @@ export const SessionList = memo(function SessionList({
       pin: t('sessions.contextMenu.pin', 'Pin Session'),
       unpin: t('sessions.contextMenu.unpin', 'Unpin Session'),
       archive: t('sessions.contextMenu.archive', 'Archive Session'),
+      settle: t('sessions.contextMenu.settle', 'Settle'),
       markUnread: t('sessions.contextMenu.markUnread', 'Mark as unread'),
       copyUrl: t('sessions.contextMenu.copyUrl', 'Copy Session URL'),
       shareWithTeam: t('sessions.sharing.shareWithTeam', 'Share with team…'),
@@ -3204,6 +3257,7 @@ export const SessionList = memo(function SessionList({
                     onArchiveRepoChats={onArchiveRepoChats}
                     onMarkSectionRead={onMarkSectionRead}
                     onArchiveSession={onArchiveSession}
+                    onSnoozeSession={onSnoozeSession}
                     onSettleSession={onSettleSession}
                     onMarkSessionUnread={onMarkSessionUnread}
                     onRenameSession={onRenameSession}
@@ -3253,6 +3307,7 @@ export const SessionList = memo(function SessionList({
                   onToggleRepoCollapsed={onToggleRepoCollapsed}
                   onToggleChatsCollapsed={onToggleChatsCollapsed}
                   onArchiveSession={onArchiveSession}
+                  onSnoozeSession={onSnoozeSession}
                   onSettleSession={onSettleSession}
                   onMarkSessionUnread={onMarkSessionUnread}
                   onRenameSession={onRenameSession}

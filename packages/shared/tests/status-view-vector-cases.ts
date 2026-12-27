@@ -66,7 +66,7 @@ export const LAYOUT_CASES: LayoutCase[] = [
   {
     name: 'focus-order-expired-snooze-floats-to-top',
     description:
-      'Expired snoozes lead Focus, latest wake-up first, and read as unread; keyed rows follow by key, then rows without orderKey by id.',
+      'Expired snoozes return quietly in manual order without floating or marking unread; keyed rows sort by key, then rows without orderKey by id, and nextChangeAt schedules the 24h woken fade.',
     input: layoutInput([
       session('keyed-late', { orderKey: K3 }),
       session('keyed-early', { orderKey: K1 }),
@@ -269,7 +269,7 @@ export const LAYOUT_CASES: LayoutCase[] = [
   {
     name: 'placed-woken-row-keeps-unread-at-its-place',
     description:
-      'A woken row placed by a Focus reorder (focusRestoredAt at its wake-up, expired snoozedUntil kept) orders by its key and stays unread; an unplaced woken row still floats.',
+      'An expired snooze with focusRestoredAt at its wake-up clears its woken mark and orders by key; an unplaced woken row also orders by key (never floats) and carries woken: true without unread.',
     input: layoutInput([
       session('f1', { orderKey: K1 }),
       session('placed-woken', {
@@ -290,7 +290,7 @@ export const LAYOUT_CASES: LayoutCase[] = [
   {
     name: 'placed-woken-row-read-clears-unread',
     description:
-      'Opening the placed row moves the read receipt past its wake-up and clears unread.',
+      'Opening a woken row moves the read receipt past its wake-up, clearing the woken mark without marking unread.',
     input: layoutInput([
       session('placed-woken', {
         orderKey: K2,
@@ -304,7 +304,7 @@ export const LAYOUT_CASES: LayoutCase[] = [
   {
     name: 'placed-row-re-snoozed-floats-again',
     description:
-      'A placed row snoozed again wakes past its earlier placement, so it floats to the top again.',
+      'A placed row snoozed again wakes past its earlier placement and shows woken: true at its own orderKey without floating or marking unread.',
     input: layoutInput([
       session('f1', { orderKey: K1 }),
       session('re-woken', {
@@ -313,6 +313,31 @@ export const LAYOUT_CASES: LayoutCase[] = [
         lastReadAt: NOW - 2 * DAY,
         snoozedUntil: NOW - 10 * MINUTE,
         focusRestoredAt: NOW - 2 * DAY,
+      }),
+    ]),
+  },
+  {
+    name: 'woken-mark-fades-after-24h-and-clears-on-read',
+    description:
+      'The quiet woken mark fades automatically after 24 hours and clears immediately when lastReadAt reaches snoozedUntil; 7-day idle grace still counts from the expired snooze.',
+    input: layoutInput([
+      session('woken-fresh', {
+        orderKey: K1,
+        lastMessageAt: NOW - 10 * DAY,
+        lastReadAt: NOW - 10 * DAY,
+        snoozedUntil: NOW - 23 * HOUR,
+      }),
+      session('woken-expired', {
+        orderKey: K2,
+        lastMessageAt: NOW - 10 * DAY,
+        lastReadAt: NOW - 10 * DAY,
+        snoozedUntil: NOW - 24 * HOUR,
+      }),
+      session('woken-read', {
+        orderKey: K3,
+        lastMessageAt: NOW - 10 * DAY,
+        lastReadAt: NOW - 30 * MINUTE,
+        snoozedUntil: NOW - HOUR,
       }),
     ]),
   },
@@ -455,7 +480,7 @@ export const COMMAND_CASES: CommandCase[] = [
   {
     name: 'move-in-focus-materializes-expired-snoozes',
     description:
-      'Reordering Focus first keys the woken rows at the top, clearing their snooze and keeping focusRestoredAt, then keys unkeyed rows above the drop and the moved row.',
+      'Reordering Focus leaves untouched woken rows in place without rewriting their keys or snooze fields; only unkeyed rows above the drop and the moved row are keyed.',
     state: state(focusList),
     command: { type: 'move', sessionId: 'f1', to: { area: 'focus' }, beforeId: 'f4' },
   },
@@ -486,7 +511,7 @@ export const COMMAND_CASES: CommandCase[] = [
   {
     name: 'move-woken-row-keeps-its-wake-up',
     description:
-      'Dragging a woken row places it by key and records focusRestoredAt at its wake-up; its expired snoozedUntil stays, so it remains unread.',
+      'Dragging a woken row places it by key, clears its expired snoozedUntil, and records focusRestoredAt at nowMs to dismiss its woken mark.',
     state: state(focusList),
     command: { type: 'move', sessionId: 'woke-b', to: { area: 'focus' }, beforeId: 'f3' },
   },
@@ -508,7 +533,7 @@ export const COMMAND_CASES: CommandCase[] = [
   {
     name: 'pinned-woken-row-dropped-into-focus-keeps-its-wake-up',
     description:
-      'A pinned row with an expired snooze dropped into Focus is unpinned and placed without clearing the snooze, so it stays unread.',
+      'A pinned row with an expired snooze dropped into Focus is unpinned, placed, and cleared of snoozedUntil with focusRestoredAt at nowMs.',
     state: state([
       session('f1', { orderKey: K1 }),
       session('f2', { orderKey: K2 }),
@@ -539,7 +564,7 @@ export const COMMAND_CASES: CommandCase[] = [
   {
     name: 'move-to-focus-tree-keeps-woken-child-wake-up',
     description:
-      'Move to Focus with its opened sub-conversations clears a future snooze and settle state but keeps an expired snooze on a woken child.',
+      'Move to Focus with its opened sub-conversations clears snoozedUntil (future or expired) and settledAt, and records focusRestoredAt at nowMs.',
     state: state([
       session('settled-parent', { settledAt: NOW - HOUR, lastMessageAt: NOW - 2 * HOUR }),
       session('woken-child', {

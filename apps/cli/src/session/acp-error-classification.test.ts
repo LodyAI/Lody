@@ -7,6 +7,7 @@ import {
   extractCapacityResetAt,
   getACPErrorFailureCode,
   getACPErrorUserMessage,
+  isAcpInitialSessionConfigRejection,
   isAcpSessionStorageIncompatibleError,
   isAuthenticationRequiredACPError,
   isAgentDisconnectedError,
@@ -527,5 +528,48 @@ describe('ACP error classification', () => {
       message: 'quota exhausted, try again later',
     });
     expect(noReset).toBeUndefined();
+  });
+
+  it('classifies only initial model/config rejections for default-model fallback', () => {
+    expect(
+      isAcpInitialSessionConfigRejection({
+        code: ACP_ERROR_CODES.INVALID_PARAMS,
+        message: 'Invalid params',
+      })
+    ).toBe(true);
+    expect(
+      isAcpInitialSessionConfigRejection({
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Internal error',
+        data: { details: 'Unsupported model: retired-model' },
+      })
+    ).toBe(true);
+    expect(
+      isAcpInitialSessionConfigRejection({
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Internal error',
+      })
+    ).toBe(false);
+    expect(
+      isAcpInitialSessionConfigRejection({
+        code: ACP_ERROR_CODES.AUTH_REQUIRED,
+        message: 'Authentication required',
+      })
+    ).toBe(false);
+    expect(
+      isAcpInitialSessionConfigRejection({
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Unsupported model',
+        data: { code: 'antigravity_verification_required' },
+      })
+    ).toBe(false);
+    expect(
+      isAcpInitialSessionConfigRejection({
+        code: ACP_ERROR_CODES.INTERNAL_ERROR,
+        message: 'Model quota exhausted',
+        data: { code: 'quota_exhausted' },
+      })
+    ).toBe(false);
+    expect(isAcpInitialSessionConfigRejection(new Error('socket closed'))).toBe(false);
   });
 });

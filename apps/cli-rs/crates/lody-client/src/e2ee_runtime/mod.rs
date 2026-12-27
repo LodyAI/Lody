@@ -145,7 +145,7 @@ pub(super) fn account_id_from_ledger_user_id(
 
 /// A content grant is a scoped Streams bearer: never empty, never the raw device
 /// credential (`token != credential`, invariant 3), and not already expired.
-fn is_usable_content_grant(
+pub(super) fn is_usable_content_grant(
     grant: &lody_ports::StreamsSyncToken,
     credential: &str,
     now_epoch_ms: u64,
@@ -515,6 +515,11 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
     async fn clear_runtime_secrets(&self) {
         // 1. Perform all synchronous, non-blocking secret erasure up front so a stalled cloud HTTP
         //    request or a `Reconnecting` `RepoClient` can never delay key scrubbing or teardown.
+        //    Bump `logout_gen` before clearing `private_rings` so an in-flight `load_ring`
+        //    cannot insert a stale ring back after the clear.
+        self.logout_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.private_rings.lock().clear();
         let (vault_cleared_sync, vault_state_cleared_sync) = self.clear_cached_vault_sync();
         let mounted: Vec<(WorkspaceId, Arc<loro_e2ee::E2eeRuntime>)> = self
             .workspaces

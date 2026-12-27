@@ -2996,4 +2996,53 @@ mod rotate_epoch_staging_tests {
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn discard_rejected_unstaged_candidates_preinstalls_at_rest_key_before_reload() {
+        let cloud = Arc::new(SimControlCloud::default());
+        let strict = Arc::new(StrictStagingBackend::new(Arc::clone(&cloud)));
+        let store = Arc::new(MemE2eeStore::new());
+        let (wire, srv) = spawn_test_repo_client(None);
+        let kek = Arc::new(TestKek::default());
+        let at_rest = AtRestKeyRing::new();
+        let owner = LoroE2eeRuntimeEngine::new(
+            wire,
+            Arc::new(TestControlBackend(test_profile())),
+            Arc::new(TestBridge(kek)),
+            Arc::clone(&store) as Arc<dyn E2eeStore>,
+            Arc::new(VirtualClock::new(1_760_000_000_000)),
+        )
+        .with_blind_backend(Arc::clone(&strict) as Arc<dyn E2eeBackend>)
+        .with_at_rest_key_ring(Arc::clone(&at_rest));
+
+        let ws = WorkspaceId("ws-discard-at-rest".to_string());
+        owner
+            .handle_create_group(
+                &ws,
+                &json!({
+                    "userId": "user-owner",
+                    "membershipId": hex::encode([0x40u8; 16]),
+                }),
+            )
+            .await
+            .expect("create group");
+        assert!(at_rest.key_for(&ws.0).is_some());
+
+        // Simulate missing at-rest key before discard_rejected_unstaged_candidates reloads rt.
+        owner.mark_workspace_unlocked(&ws, false);
+        assert!(at_rest.key_for(&ws.0).is_none());
+
+        let err = owner
+            .execute_e2ee_command(&ws, "rotate_epoch", json!({ "kind": "publish_epoch" }))
+            .await
+            .expect_err("strict staging rejects unrequired publish_epoch");
+        assert!(err.message.contains("e2ee_staging_unauthorized"));
+        assert!(
+            at_rest.key_for(&ws.0).is_some(),
+            "discard_rejected_unstaged_candidates must install at-rest key when reloading runtime"
+        );
+        assert!(owner.is_workspace_unlocked(&ws));
+
+        srv.abort();
+    }
 }

@@ -642,6 +642,39 @@ impl LoroE2eeRuntimeEngine {
         }
     }
 
+    fn workspace_id_for_runtime(
+        &self,
+        rt: &E2eeRuntime,
+        scope: &loro_e2ee::CustodyScope,
+    ) -> Option<WorkspaceId> {
+        let rt_ptr: *const E2eeRuntime = rt;
+        if let Some(ws) = self
+            .workspaces
+            .read()
+            .iter()
+            .find_map(|(ws, slot)| match slot {
+                WorkspaceE2eeSlot::Encrypted(s)
+                    if std::ptr::eq(Arc::as_ptr(&s.runtime), rt_ptr) =>
+                {
+                    Some(ws.clone())
+                }
+                _ => None,
+            })
+        {
+            return Some(ws);
+        }
+        let target_hex = hex::encode(scope.group_id);
+        self.pins
+            .snapshot()
+            .into_iter()
+            .find_map(|(ws, mode)| match mode {
+                WorkspaceSecurityMode::Encrypted { genesis_hash } if genesis_hash == target_hex => {
+                    Some(ws)
+                }
+                _ => None,
+            })
+    }
+
     async fn discard_rejected_unstaged_candidates(&self, rt: &E2eeRuntime) {
         let Some(scope) = rt.scope().await else {
             return;
@@ -700,11 +733,31 @@ impl LoroE2eeRuntimeEngine {
                 }
             }
         }
-        if removed && let Err(err) = Box::pin(rt.unlock()).await {
-            lody_telemetry::tracing::warn!(
-                error = %err,
-                "failed to reload e2ee runtime after discarding rejected unstaged rotation candidate"
-            );
+        if removed {
+            let unlock_res = if let Some(ws) = self.workspace_id_for_runtime(rt, &scope) {
+                match Box::pin(self.unlock_runtime_with_at_rest_key(&ws, rt)).await {
+                    Ok(guard) => {
+                        if let Err(err) = self.finish_workspace_unlock_with_guard(&ws, guard).await
+                        {
+                            lody_telemetry::tracing::warn!(
+                                workspace_id = %ws.0,
+                                error = %err,
+                                "failed to finish workspace unlock after discarding rejected unstaged rotation candidate"
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                Box::pin(rt.unlock()).await
+            };
+            if let Err(err) = unlock_res {
+                lody_telemetry::tracing::warn!(
+                    error = %err,
+                    "failed to reload e2ee runtime after discarding rejected unstaged rotation candidate"
+                );
+            }
         }
     }
 

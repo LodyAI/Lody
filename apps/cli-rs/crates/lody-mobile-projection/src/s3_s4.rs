@@ -1828,12 +1828,11 @@ pub fn validate_set_parent_conversation(
         None
     };
     fn logical_parent_of(s: &Session) -> Option<&str> {
-        s.parent_conversation_id
-            .as_ref()
-            .and_then(Option::as_deref)
-            .or(s.opened_by_session_id.as_deref())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
+        let raw = match &s.parent_conversation_id {
+            Some(explicit) => explicit.as_deref(),
+            None => s.opened_by_session_id.as_deref(),
+        };
+        raw.map(str::trim).filter(|v| !v.is_empty())
     }
 
     let Some(parent) = root_of(target) else {
@@ -2240,5 +2239,36 @@ mod tests {
         );
         mixed_9_files.pop();
         assert_eq!(check_attachment_limits(&mixed_9_files), Ok(()));
+    }
+
+    #[test]
+    fn detached_parent_conversation_does_not_trigger_cycle() {
+        let make =
+            |id: &str, opened_by: Option<&str>, parent_conv: Option<Option<&str>>| -> Session {
+                let mut s: Session = serde_json::from_value(json!({
+                    "id": id,
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "resume": "r",
+                    "machineId": "m1",
+                    "title": id,
+                    "status": "idle",
+                    "archived": false,
+                    "pinned": false,
+                    "projectId": "m1:repo:a",
+                    "createdAt": "2026-11-01T00:00:00Z"
+                }))
+                .expect("session fixture");
+                s.opened_by_session_id = opened_by.map(str::to_string);
+                s.parent_conversation_id = parent_conv.map(|inner| inner.map(str::to_string));
+                s
+            };
+        // `b` was opened by `a`, then explicitly detached (`Some(None)`).
+        // Reparenting `a` under `b` must succeed without a false cycle error.
+        let sessions = vec![make("a", None, None), make("b", Some("a"), Some(None))];
+        assert_eq!(
+            validate_set_parent_conversation("a", Some("b"), &sessions),
+            Ok(Some("b".to_string()))
+        );
     }
 }
