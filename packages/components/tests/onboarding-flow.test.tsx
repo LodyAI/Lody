@@ -16,6 +16,7 @@ import { Provider, createStore, type Store } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   getMachineRoomId,
+  type AgentConfigId,
   type MachineId,
   type ProviderSetupTask,
   type WorkspaceId,
@@ -74,7 +75,10 @@ import {
   resolveDesktopOnboardingPhase,
 } from '../src/components/onboarding/onboarding-overlay';
 
-import { getDesktopOnboardingSteps } from '../src/components/onboarding/onboarding-steps';
+import {
+  getDesktopOnboardingSteps,
+  OnboardingStepsProvider,
+} from '../src/components/onboarding/onboarding-steps';
 import { LoginScreen } from '../src/components/onboarding/screens/login-screen';
 import { ProjectsScreen } from '../src/components/onboarding/screens/projects-screen';
 import { ProvidersScreenView } from '../src/components/onboarding/screens/providers-screen';
@@ -998,6 +1002,152 @@ describe('desktop onboarding flow', () => {
 
     expect(onCompleted).toHaveBeenCalledOnce();
     expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
+  });
+
+  it('renders segmented setup step progress excluding ceremony and aligns Summary to the final step', async () => {
+    const localOnlySteps = getDesktopOnboardingSteps({
+      cloudAccount: false,
+      multiWorkspace: false,
+      localWorkspaces: false,
+    });
+    await act(async () => {
+      root?.render(
+        <OnboardingStepsProvider steps={localOnlySteps}>
+          <ProvidersScreenView
+            configs={[]}
+            testStatuses={{}}
+            noLocalMachine={false}
+            onEdit={vi.fn()}
+            onTest={vi.fn()}
+            onDelete={vi.fn()}
+            onAdd={vi.fn()}
+            onBack={vi.fn()}
+            onSkip={vi.fn()}
+            onNext={vi.fn()}
+          />
+        </OnboardingStepsProvider>
+      );
+    });
+
+    const progress = container.querySelector('[role="progressbar"]');
+    expect(progress?.getAttribute('aria-valuenow')).toBe('1');
+    expect(progress?.getAttribute('aria-valuemin')).toBe('1');
+    expect(progress?.getAttribute('aria-valuemax')).toBe('3');
+    expect(container.textContent).toContain('Step 1 of 3');
+
+    const localWorkspaceSteps = getDesktopOnboardingSteps({
+      cloudAccount: false,
+      multiWorkspace: false,
+      localWorkspaces: true,
+    });
+    await act(async () => {
+      root?.render(
+        <OnboardingStepsProvider steps={localWorkspaceSteps}>
+          <ProvidersScreenView
+            configs={[]}
+            testStatuses={{}}
+            noLocalMachine={false}
+            onEdit={vi.fn()}
+            onTest={vi.fn()}
+            onDelete={vi.fn()}
+            onAdd={vi.fn()}
+            onBack={vi.fn()}
+            onSkip={vi.fn()}
+            onNext={vi.fn()}
+          />
+        </OnboardingStepsProvider>
+      );
+    });
+
+    const workspaceProgress = container.querySelector('[role="progressbar"]');
+    expect(workspaceProgress?.getAttribute('aria-valuenow')).toBe('2');
+    expect(workspaceProgress?.getAttribute('aria-valuemax')).toBe('4');
+    expect(container.textContent).toContain('Step 2 of 4');
+
+    await act(async () => {
+      root?.render(
+        <OnboardingStepsProvider steps={localWorkspaceSteps}>
+          <SummaryScreen agentState="missing" onBack={vi.fn()} onComplete={vi.fn()} />
+        </OnboardingStepsProvider>
+      );
+    });
+
+    const summaryProgress = container.querySelector('[role="progressbar"]');
+    expect(summaryProgress?.getAttribute('aria-valuenow')).toBe('4');
+    expect(summaryProgress?.getAttribute('aria-valuemax')).toBe('4');
+    expect(container.textContent).toContain('Step 4 of 4');
+  });
+
+  it('demotes Add another Agent to secondary once providers exist and disables +N more without local machine', async () => {
+    const config = {
+      id: 'cfg-1' as AgentConfigId,
+      machineId,
+      name: 'Codex',
+      description: undefined,
+      cliType: 'builtin' as const,
+      agentType: 'codex' as const,
+      env: {},
+    };
+
+    await act(async () => {
+      root?.render(
+        <ProvidersScreenView
+          configs={[]}
+          testStatuses={{}}
+          noLocalMachine={false}
+          onEdit={vi.fn()}
+          onTest={vi.fn()}
+          onDelete={vi.fn()}
+          onAdd={vi.fn()}
+          onBack={vi.fn()}
+          onSkip={vi.fn()}
+          onNext={vi.fn()}
+        />
+      );
+    });
+    expect(findButton(container, 'Add your first Agent').dataset.variant).toBe('primary');
+
+    await act(async () => {
+      root?.render(
+        <ProvidersScreenView
+          configs={[config]}
+          testStatuses={{}}
+          noLocalMachine={false}
+          onEdit={vi.fn()}
+          onTest={vi.fn()}
+          onDelete={vi.fn()}
+          onAdd={vi.fn()}
+          onBack={vi.fn()}
+          onSkip={vi.fn()}
+          onNext={vi.fn()}
+        />
+      );
+    });
+
+    expect(findButton(container, 'Add another Agent').dataset.variant).toBe('secondary');
+    expect(findButton(container, 'Next').dataset.variant).toBe('primary');
+
+    await act(async () => {
+      root?.render(
+        <ProvidersScreenView
+          configs={[]}
+          testStatuses={{}}
+          noLocalMachine
+          onEdit={vi.fn()}
+          onTest={vi.fn()}
+          onDelete={vi.fn()}
+          onAdd={vi.fn()}
+          onBack={vi.fn()}
+          onSkip={vi.fn()}
+          onNext={vi.fn()}
+        />
+      );
+    });
+
+    const moreButton = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => /\+\d+\s+more/.test(btn.textContent ?? '')
+    );
+    expect(moreButton?.disabled).toBe(true);
   });
 });
 

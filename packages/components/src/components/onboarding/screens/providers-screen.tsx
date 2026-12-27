@@ -640,9 +640,7 @@ export function ProvidersScreenView({
 
         <Button
           type="button"
-          variant={
-            lodyAgentEnabled && configs.length + setups.length === 0 ? 'secondary' : 'primary'
-          }
+          variant={configs.length + setups.length > 0 || lodyAgentEnabled ? 'secondary' : 'primary'}
           size="large"
           disabled={noLocalMachine}
           onClick={() => onAdd()}
@@ -774,6 +772,7 @@ function AgentShowcase({
             type="button"
             variant="ghost"
             shape="pill"
+            disabled={disabled}
             aria-expanded={expanded}
             onClick={() => setExpanded((v) => !v)}
           >

@@ -32,7 +32,13 @@ export function getDesktopOnboardingSteps(input: {
   ];
 }
 
-const OnboardingStepsContext = createContext<readonly OnboardingStepKey[]>(ALL_ONBOARDING_STEPS);
+const DEFAULT_DESKTOP_STEPS = getDesktopOnboardingSteps({
+  cloudAccount: true,
+  multiWorkspace: true,
+  localWorkspaces: true,
+});
+
+const OnboardingStepsContext = createContext<readonly OnboardingStepKey[] | null>(null);
 
 export function OnboardingStepsProvider({
   steps,
@@ -44,14 +50,31 @@ export function OnboardingStepsProvider({
   return createElement(OnboardingStepsContext.Provider, { value: steps }, children);
 }
 
+export function getOnboardingStepOrderIndex(step: OnboardingStepKey): number {
+  return ALL_ONBOARDING_STEPS.indexOf(step);
+}
+
 export function useOnboardingStepPosition(step: OnboardingStepKey): {
   current: number;
   total: number;
 } {
-  const steps = useContext(OnboardingStepsContext);
-  const index = steps.indexOf(step);
+  const providedSteps = useContext(OnboardingStepsContext);
+  if (step === 'ceremony') {
+    return { current: 1, total: 1 };
+  }
+  const setupSteps = (providedSteps ?? DEFAULT_DESKTOP_STEPS).filter(
+    (candidate) => candidate !== 'ceremony'
+  );
+  const resolvedStep =
+    step === 'summary' && !setupSteps.includes('summary') && setupSteps.includes('firstTask')
+      ? 'firstTask'
+      : step;
+  const index = setupSteps.indexOf(resolvedStep);
+  if (index === -1) {
+    return { current: 1, total: 1 };
+  }
   return {
-    current: index === -1 ? 1 : index + 1,
-    total: steps.length,
+    current: index + 1,
+    total: setupSteps.length,
   };
 }

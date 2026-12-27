@@ -1,4 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { corner, duration, ease, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { themeFontWeight, themeSpace } from '../../style/theme-scale.stylex';
 
 /**
@@ -76,6 +78,7 @@ export const onboardingShellSurface = stylex.create({
     overflowY: 'auto',
     marginInline: `-${themeSpace[1]}`,
     paddingInline: themeSpace[1],
+    paddingBottom: themeSpace[4],
   },
   /** The content column inside the scroller. */
   column: {
@@ -85,12 +88,47 @@ export const onboardingShellSurface = stylex.create({
     marginBlock: 'auto',
     paddingBlock: themeSpace[2],
   },
+  /** Step progress header pairing the segmented bar with the step counter. */
+  progressHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[3],
+  },
+  progressTrack: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+  },
+  progressSegment: {
+    width: '22px',
+    height: '3px',
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    transitionProperty: 'background-color, width',
+    transitionDuration: {
+      default: duration.regular,
+      '@media (prefers-reduced-motion: reduce)': '0ms',
+    },
+    transitionTimingFunction: ease.standard,
+  },
+  progressSegmentCompleted: {
+    backgroundColor: `color-mix(in oklab, ${colors.label} 40%, transparent)`,
+  },
+  progressSegmentCurrent: {
+    width: '30px',
+    backgroundColor: colors.label,
+  },
+  progressSegmentUpcoming: {
+    backgroundColor: `color-mix(in oklab, ${colors.label} 13%, transparent)`,
+  },
   /** The step counter above the title. */
   eyebrow: {
-    fontSize: '11.5px',
+    fontSize: '12px',
+    lineHeight: '16px',
     fontWeight: themeFontWeight.medium,
-    letterSpacing: '0.025em',
-    color: 'var(--color-slate-500)',
+    letterSpacing: '0.02em',
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.secondaryLabel,
   },
   /** The page's title. */
   title: {
@@ -113,9 +151,14 @@ export const onboardingShellSurface = stylex.create({
   actions: {
     display: 'flex',
     flexShrink: 0,
+    alignItems: 'center',
     justifyContent: 'flex-end',
     gap: themeSpace[2.5],
     paddingTop: themeSpace[6],
+  },
+  /** Split actions when Back is present: Back anchored left, Skip/Next anchored right. */
+  actionsSplit: {
+    justifyContent: 'space-between',
   },
   /** A glyph at 16px. */
   glyph: { width: themeSpace[4], height: themeSpace[4] },
