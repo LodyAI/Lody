@@ -482,7 +482,7 @@ export function ReferralDetailsDialog({
   onClose,
 }: ReferralDetailsDialogProps) {
   const { t, i18n } = useTranslation();
-  const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
+  const locale = toIntlLocaleOrEn(i18n?.resolvedLanguage ?? i18n?.language);
   const dateFormat = new Intl.DateTimeFormat(locale, { dateStyle: 'medium' });
   const perks = [
     t('referral.perkDiscount', policyValues(overview.policy)),

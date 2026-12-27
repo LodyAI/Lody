@@ -345,7 +345,7 @@ export function SeatCostNotice({
   mode?: 'invite' | 'approve';
 }) {
   const { t, i18n } = useTranslation();
-  const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
+  const locale = toIntlLocaleOrEn(i18n?.resolvedLanguage ?? i18n?.language);
   const [, refreshPromoBoundary] = useState(0);
   useReferralPolicyRefresh(
     preview?.status === 'billed' ? preview.promoEndsAt : undefined,
@@ -403,7 +403,7 @@ export function SeatCostNotice({
       : preview.proratedAmount;
   const promoPercent = promoExpired ? 0 : (preview.promoDiscountPercent ?? 0);
   const customPromoName =
-    promoPercent > 0 ? resolvePromoCampaignName(preview.promoName, i18n.language) : null;
+    promoPercent > 0 ? resolvePromoCampaignName(preview.promoName, i18n?.language) : null;
   const showRegularProrated =
     promoPercent > 0 &&
     preview.regularProratedAmount != null &&
