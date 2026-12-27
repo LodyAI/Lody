@@ -9,7 +9,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 fn project(doc: &Value, tracker: &mut SessionProjectionTracker) -> SessionProjectionOutput {
     render_window(
         tracker,
-        true,
+        &DisplayCache {
+            indexed: true,
+            ..Default::default()
+        },
         SessionProjectionInput {
             doc: Some(doc),
             roost_turns: &[],
@@ -48,7 +51,7 @@ fn oversized_window_keeps_the_latest_complete_turn_and_global_billing_count() {
     let output = project(&doc, &mut Default::default());
     assert_eq!(output.history_start, Some(2));
     assert_eq!(output.history_anchor_id.as_deref(), Some("new"));
-    assert_eq!(output.envelope.history_has_more, Some(true));
+    assert_eq!(output.envelope.history_has_more, Some(false));
     assert_eq!(output.envelope.billable_turn_count, Some(2));
     assert_eq!(output.envelope.entries.len(), 2);
     assert_eq!(output.envelope.entries[1]["items"][0]["text"], "latest");
@@ -219,5 +222,108 @@ async fn streaming_an_item_reads_it_once_and_rejects_a_future_room_version() {
     assert_eq!(
         task.await.unwrap(),
         vec![json!(["history", 0, "items", 1]); 2]
+    );
+}
+
+#[tokio::test]
+async fn opening_tool_details_and_older_turns_survives_streaming_at_the_tail() {
+    let (client_io, mut server) = duplex(8192);
+    let client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let clock: Arc<dyn ClockPort> = Arc::new(lody_ports::VirtualClock::new(1));
+    let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 64));
+    let coord = WorkspaceSessionCoordinator::new(
+        WorkspaceId("w".into()),
+        client.namespace("w", NamespaceConfig::default()),
+        clock,
+        bus,
+        Arc::new(crate::e2ee::PlaintextStubE2eeEngine::new()),
+        Default::default(),
+        Arc::new(RwLock::new(WorkspaceRolePolicy::ReadWrite)),
+        Default::default(),
+        None,
+        false,
+    );
+    let sid = SessionId("stream".into());
+    let mut history = Vec::new();
+    for i in 0..7 {
+        history.push(
+            json!({"id":format!("u{i}"),"role":"user","items":[{"type":"text","text":"question"}]}),
+        );
+        history.push(json!({"id":format!("a{i}"),"role":"assistant","userTurnId":format!("u{i}"),
+            "items":[{"type":"tool_call","toolCallId":format!("tool-{i}"),"rawOutput":"result","status":"completed"}]}));
+    }
+    let mut st = TrackedSession::new(1, None, None, false);
+    st.install_display(json!({"history": history}), Some(TxId(7)));
+    st.synced = true;
+    assert_eq!(st.display.first_loaded, 2);
+    coord.store.lock().sessions.insert(sid.clone(), st);
+    let task = tokio::spawn(async move {
+        let mut reads = 0;
+        while reads < 3 {
+            let len = server.read_u32().await.unwrap();
+            let mut bytes = vec![0; len as usize];
+            server.read_exact(&mut bytes).await.unwrap();
+            let req = decode_json_body::<ClientEnvelope>(&bytes).unwrap();
+            let data = match req.request {
+                ClientRequest::DocRead { path, .. } => {
+                    let index = [3, 0, 1][reads];
+                    assert_eq!(
+                        serde_json::to_value(path).unwrap(),
+                        json!(["history", index])
+                    );
+                    reads += 1;
+                    // A new transaction appends text to the last turn before every read.
+                    RpcResult::DocSnapshot {
+                        tx_id: TxId(100),
+                        room_tx_id: TxId(7 + reads as u64),
+                        value: serde_json::from_value(history[index].clone()).unwrap(),
+                    }
+                }
+                _ => RpcResult::Ack {
+                    tx_id: TxId(7),
+                    room_tx_id: TxId(7),
+                    receiving_held: false,
+                },
+            };
+            server
+                .write_all(
+                    &encode_length_prefixed(&ServerMessage::Ok {
+                        req_id: req.req_id,
+                        data,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let detail = coord
+        .item_detail(&ItemDetailParams {
+            session_id: sid.0.clone(),
+            entry_id: "a1".into(),
+            item_id: "tool-1".into(),
+            cursor: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(detail.raw_output.unwrap().value, "result");
+    coord
+        .load_display_window(&sid, Some(0), Some("u0".into()))
+        .await
+        .unwrap();
+    task.await.unwrap();
+    let store = coord.store.lock();
+    let st = &store.sessions[&sid];
+    assert_eq!(
+        st.doc_value.as_ref().unwrap()["history"][0]["items"][0]["text"],
+        "question"
+    );
+    assert_eq!(
+        st.display.room,
+        Some(TxId(7)),
+        "paging must not acknowledge unobserved edits"
     );
 }

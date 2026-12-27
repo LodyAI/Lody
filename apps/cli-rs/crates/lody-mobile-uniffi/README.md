@@ -60,17 +60,20 @@ cargo test --locked -p lody-mobile-uniffi --test selfhost_e2e_chat_turns \
 ## Long Loro sessions
 
 The mobile session coordinator coalesces path notifications before reading local
-data. Each published batch uses one room version. Appends read the new rows or
+data. Each observer batch uses one room version. Appends read the new rows or
 items. A gap, an ambiguous list edit or a missing baseline requires a fresh
 local snapshot. Older normalized Loro rows retain the metadata needed for
 execution, billing and composer state. `loadOlderSession` restores their bodies
 from the local room. The visible window stores tool summaries. `itemDetail`
-reads the original row on demand. Send and control operations read authoritative
-data independently of this display cache.
+reads the original row on demand. Both reads tolerate streaming in other turns.
+They verify row identity, reject stale reads and leave the live observer's
+version unchanged so intervening edits are still delivered. Send and control
+operations read authoritative data independently of this display cache.
 
 When a normalized Loro window exceeds the 12 MiB iOS session limit, the
 coordinator drops older complete turns from the displayed window and advances
-its anchor. The document stays intact. A single oversized turn still uses the
+its anchor. It stops advertising earlier pages that would exceed the same limit.
+The document stays intact. A single oversized turn still uses the
 shell's overflow handling. Cold reads and recovery can still load a full snapshot.
 
 The [self-hosted projection journey](tests/selfhost_e2e_projection_today.rs)

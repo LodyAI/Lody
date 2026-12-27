@@ -18,6 +18,7 @@ pub(super) struct DisplayCache {
     // Rows before this index contain only data needed by cross-window projections.
     first_loaded: usize,
     pub(super) indexed: bool,
+    pub(super) clipped: bool,
 }
 
 fn rows(doc: &Value) -> &[Value] {
@@ -31,13 +32,14 @@ fn rows(doc: &Value) -> &[Value] {
 // 12 MiB. Preserve complete turns and let the shell retain its existing
 // overflow handling if even the newest turn alone does not fit.
 const SESSION_BYTES: usize = 12 * 1024 * 1024;
+const HISTORY_READ_ATTEMPTS: usize = 3;
 
 pub(super) fn render_window(
     tracker: &mut SessionProjectionTracker,
-    indexed: bool,
+    display: &DisplayCache,
     mut input: SessionProjectionInput<'_>,
 ) -> Result<(SessionProjectionOutput, String, bool), serde_json::Error> {
-    if !indexed {
+    if !display.indexed {
         let output = project_session_snapshot(tracker, input);
         let serialized = serde_json::to_string(&output.envelope)?;
         return Ok((output, serialized, false));
@@ -45,7 +47,10 @@ pub(super) fn render_window(
     let history = input.doc.map_or(&[][..], rows);
     let mut narrowed = false;
     loop {
-        let output = project_session_snapshot(tracker, input.clone());
+        let mut output = project_session_snapshot(tracker, input.clone());
+        if narrowed || display.clipped {
+            output.envelope.history_has_more = Some(false);
+        }
         let serialized = serde_json::to_string(&output.envelope)?;
         if serialized.len() <= SESSION_BYTES {
             return Ok((output, serialized, narrowed));
@@ -184,6 +189,7 @@ impl TrackedSession {
             room,
             first_loaded,
             indexed,
+            clipped: self.display.clipped && indexed,
             generation: self.display.generation.wrapping_add(1),
         };
         self.doc_value = Some(doc);
@@ -557,6 +563,16 @@ struct Guard {
     order: u64,
 }
 
+impl Guard {
+    // Stream updates may advance the display generation while a user reads
+    // history. Reopening, changing namespace or losing access invalidates it.
+    fn same_session(self, current: Self) -> bool {
+        self.workspace == current.workspace
+            && self.halt == current.halt
+            && self.order == current.order
+    }
+}
+
 impl WorkspaceSessionCoordinator {
     fn display_guard(&self, st: &TrackedSession) -> Guard {
         Guard {
@@ -768,7 +784,7 @@ impl WorkspaceSessionCoordinator {
         let conflict = || PortError::new(PortErrorKind::Conflict, "session_not_ready");
         let missing = || PortError::new(PortErrorKind::NotFound, "item_not_found");
         let cancel = self.current_namespace_cancel();
-        let (guard, room, index) = {
+        let (guard, index, entry_id) = {
             let store = self.store.lock();
             let st = store.sessions.get(&sid).ok_or_else(conflict)?;
             if !st.synced || store.workspace_e2ee_halt.is_some() || st.e2ee_halted {
@@ -790,27 +806,40 @@ impl WorkspaceSessionCoordinator {
                 return build_item_detail_from_row(&history[index], index, &st.tracker, params)
                     .ok_or_else(missing);
             }
-            (self.display_guard(st), st.display.room, index)
+            (
+                self.display_guard(st),
+                index,
+                history[index].get("id").cloned(),
+            )
         };
         let handle = session_doc(&self.namespace(), &sid);
-        let (tx, row) = self.load_local_row(&handle, &sid, index).await?;
-        let store = self.store.lock();
-        let st = store.sessions.get(&sid).ok_or_else(conflict)?;
-        if cancel.is_cancelled()
-            || store.workspace_e2ee_halt.is_some()
-            || st.e2ee_halted
-            || self.display_guard(st) != guard
-            || room.is_some_and(|v| v != tx)
-            || st
-                .doc_value
-                .as_ref()
-                .and_then(|d| rows(d).get(index))
-                .and_then(|r| r.get("id"))
-                != row.get("id")
-        {
-            return Err(conflict());
+        for _ in 0..HISTORY_READ_ATTEMPTS {
+            let (tx, row) = self.load_local_row(&handle, &sid, index).await?;
+            let store = self.store.lock();
+            let st = store.sessions.get(&sid).ok_or_else(conflict)?;
+            if cancel.is_cancelled()
+                || store.workspace_e2ee_halt.is_some()
+                || st.e2ee_halted
+                || !guard.same_session(self.display_guard(st))
+                || !st.synced
+                || !st.display.indexed
+                || row.get("id") != entry_id.as_ref()
+                || st
+                    .doc_value
+                    .as_ref()
+                    .and_then(|d| rows(d).get(index))
+                    .and_then(|r| r.get("id"))
+                    != row.get("id")
+            {
+                return Err(conflict());
+            }
+            if st.display.room > Some(tx) {
+                continue;
+            }
+            return build_item_detail_from_row(&row, index, &st.tracker, params)
+                .ok_or_else(missing);
         }
-        build_item_detail_from_row(&row, index, &st.tracker, params).ok_or_else(missing)
+        Err(conflict())
     }
 
     async fn load_local_row(
@@ -841,7 +870,7 @@ impl WorkspaceSessionCoordinator {
         let conflict = || PortError::new(PortErrorKind::Conflict, "session_not_ready");
         let cancel = self.current_namespace_cancel();
         let handle = session_doc(&self.namespace(), sid);
-        let (guard, room, range) = {
+        let (guard, range) = {
             let mut store = self.store.lock();
             if store.workspace_e2ee_halt.is_some() {
                 return Err(conflict());
@@ -857,55 +886,65 @@ impl WorkspaceSessionCoordinator {
                 st.history_anchor_id = anchor;
                 return Ok(());
             }
-            (
-                self.display_guard(st),
-                st.display.room,
-                next..st.display.first_loaded,
-            )
+            (self.display_guard(st), next..st.display.first_loaded)
         };
-        let mut loaded = Vec::with_capacity(range.len());
-        let mut version = room;
-        for i in range.clone() {
-            if cancel.is_cancelled() {
+        // Older entries are addressed by identity. Writes to the streaming
+        // tail may advance the room between any two reads. Keep the observer's
+        // watermark unchanged so it still delivers every intervening edit.
+        for _ in 0..HISTORY_READ_ATTEMPTS {
+            let mut loaded = Vec::with_capacity(range.len());
+            let mut oldest = None;
+            for i in range.clone() {
+                if cancel.is_cancelled() {
+                    return Err(conflict());
+                }
+                let (tx, row) = self.load_local_row(&handle, sid, i).await?;
+                oldest = Some(oldest.map_or(tx, |v: TxId| v.min(tx)));
+                loaded.push(row);
+            }
+            let mut store = self.store.lock();
+            if store.workspace_e2ee_halt.is_some() || cancel.is_cancelled() {
                 return Err(conflict());
             }
-            let (tx, row) = self.load_local_row(&handle, sid, i).await?;
-            if *version.get_or_insert(tx) != tx {
+            let st = store.sessions.get_mut(sid).ok_or_else(conflict)?;
+            if !guard.same_session(self.display_guard(st))
+                || st.e2ee_halted
+                || !st.synced
+                || !st.display.indexed
+                || st.display.first_loaded != range.end
+            {
                 return Err(conflict());
             }
-            loaded.push(row);
+            if st.display.room > oldest {
+                // A newer observation could already have applied a change to a
+                // compact row. Retry the page without publishing stale content.
+                continue;
+            }
+            let history = st
+                .doc_value
+                .as_mut()
+                .and_then(|doc| doc.get_mut("history"))
+                .and_then(Value::as_array_mut)
+                .and_then(|h| h.get_mut(range.clone()))
+                .ok_or_else(conflict)?;
+            if history
+                .iter()
+                .zip(&loaded)
+                .any(|(a, b)| a.get("id") != b.get("id") || a.get("role") != b.get("role"))
+            {
+                return Err(conflict());
+            }
+            for (i, (row, mut full)) in range.clone().zip(history.iter_mut().zip(loaded)) {
+                st.tracker.prepare_loro_row(i, &mut full);
+                *row = full;
+            }
+            st.display.first_loaded = range.start;
+            st.display.generation = st.display.generation.wrapping_add(1);
+            st.history_start = start;
+            st.history_anchor_id = anchor;
+            return Ok(());
         }
-        let mut store = self.store.lock();
-        if store.workspace_e2ee_halt.is_some() || cancel.is_cancelled() {
-            return Err(conflict());
-        }
-        let st = store.sessions.get_mut(sid).ok_or_else(conflict)?;
-        if self.display_guard(st) != guard || st.e2ee_halted {
-            return Err(conflict());
-        }
-        let history = st
-            .doc_value
-            .as_mut()
-            .and_then(|doc| doc.get_mut("history"))
-            .and_then(Value::as_array_mut)
-            .and_then(|h| h.get_mut(range.clone()))
-            .ok_or_else(conflict)?;
-        if history
-            .iter()
-            .zip(&loaded)
-            .any(|(a, b)| a.get("id") != b.get("id") || a.get("role") != b.get("role"))
-        {
-            return Err(conflict());
-        }
-        for (i, (row, mut full)) in range.clone().zip(history.iter_mut().zip(loaded)) {
-            st.tracker.prepare_loro_row(i, &mut full);
-            *row = full;
-        }
-        st.display.first_loaded = range.start;
-        st.display.generation = st.display.generation.wrapping_add(1);
-        st.history_start = start;
-        st.history_anchor_id = anchor;
-        Ok(())
+        Err(conflict())
     }
 }
 

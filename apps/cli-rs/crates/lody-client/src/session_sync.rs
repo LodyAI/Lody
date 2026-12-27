@@ -665,7 +665,7 @@ impl WorkspaceSessionCoordinator {
 
         let (output, serialized, narrowed) = history::render_window(
             &mut st.tracker,
-            st.display.indexed,
+            &st.display,
             SessionProjectionInput {
                 doc: st.doc_value.as_ref(),
                 roost_turns: &st.roost_turns,
@@ -691,6 +691,7 @@ impl WorkspaceSessionCoordinator {
         )
         .ok()?;
         if narrowed {
+            st.display.clipped = true;
             st.history_start = output.history_start;
             st.history_anchor_id = output.history_anchor_id.clone();
             st.release_older_rows();
@@ -1607,6 +1608,18 @@ impl WorkspaceSessionCoordinator {
                     .unwrap_or_else(|| "e2ee_workspace_locked".to_string());
                 return Err(PortError::new(PortErrorKind::Forbidden, reason));
             }
+            // The first Roost page needs unabridged Loro rows. If a local
+            // observation won the race, leave the indexed display intact and
+            // request a local follow-up through the existing refresh gate.
+            if roost_page.non_empty
+                && st.display.indexed
+                && st.has_loro_history()
+                && st.display.room > doc_opt.as_ref().map(|(tx, _)| *tx)
+            {
+                drop(store);
+                self.session_refresh_gate(session_id).mark_dirty(false);
+                return Ok(());
+            }
             if st.merge_roost_head(roost_page, roost_cursor_watermark)
                 && let Some(mcp_override) = fallback_user_mcp_ids
             {
@@ -2215,6 +2228,8 @@ impl WorkspaceSessionCoordinator {
             let roost_options = self.roost_projection_options_for_state(st);
             if !st.synced {
                 Mode::NotReady
+            } else if !is_roost && st.display.clipped {
+                Mode::NoOp
             } else if params.history_start.is_some()
                 || (!is_roost && params.history_anchor_id.is_some())
             {
