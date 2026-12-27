@@ -77,7 +77,7 @@ struct ReferenceModel {
     now_ms: u64,
     active_generation: Option<Generation>,
     active_turn_id: Option<String>,
-    pending_permissions: BTreeMap<String, u64>,
+    pending_permissions: BTreeMap<String, Option<u64>>,
     retired_turns: BTreeSet<String>,
     known_turns: BTreeSet<String>,
     cancelling: bool,
@@ -391,7 +391,7 @@ fn assert_step_invariants(
             *auto_resolve_at_ms,
             *requested_at_ms,
         );
-        let expected_deadline = requested_at_ms.saturating_add(expected_timeout);
+        let expected_deadline = expected_timeout.map(|ms| requested_at_ms.saturating_add(ms));
         let SessionPhase::Running(next_r) = &next_state.phase else {
             panic!("Running state must stay Running after permission request");
         };
@@ -417,7 +417,7 @@ fn assert_step_invariants(
         let expired: Vec<String> = prev_model
             .pending_permissions
             .iter()
-            .filter(|&(_, deadline)| *now_ms >= *deadline)
+            .filter(|&(_, deadline)| deadline.is_some_and(|dl| *now_ms >= dl))
             .map(|(id, _)| id.clone())
             .collect();
         for req_id in &expired {
@@ -458,7 +458,7 @@ fn reference_model_50_seeds_x_200_steps_satisfies_all_invariants() {
         let mut rng = SplitMix64::new(seed);
         let workspace_encrypted = seed_idx % 3 == 0;
         let mut state = SessionState::new(format!("sess_{seed_idx}"), workspace_encrypted, 0);
-        state.permission_timeout_ms = 1_000 + (rng.gen_range(5) as u64) * 500;
+        state.permission_timeout_ms = Some(1_000 + (rng.gen_range(5) as u64) * 500);
         let mut model = ReferenceModel::default();
 
         for step_idx in 0..200usize {

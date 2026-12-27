@@ -72,6 +72,7 @@ const machine = vi.hoisted(() => ({
     action: 'set' | 'reset';
   }>,
   localScans: 0,
+  disconnectGate: null as null | (() => Promise<void>),
 }));
 const mockSorbet = vi.hoisted(() => {
   const listeners = new Set<() => void>();
@@ -86,6 +87,8 @@ const mockSorbet = vi.hoisted(() => {
     configurableEndpoints: [],
     localProbeResults: [],
     localProbeScanning: false,
+    credentialsFetching: false,
+    modelsFetching: false,
   });
   const initialHost = (): Omit<SorbetHostSettingsState, 'update' | 'retry'> => ({
     settings: null,
@@ -149,7 +152,9 @@ const mockSorbet = vi.hoisted(() => {
 
 vi.mock('../src/components/harness/sorbet', () => {
   const actions = {
-    disconnect: async () => {},
+    disconnect: async () => {
+      if (machine.disconnectGate) await machine.disconnectGate();
+    },
     createEndpoint: async (endpoint: Record<string, unknown>) => {
       machine.createdEndpoints.push(endpoint);
       return 'created-endpoint-1';
@@ -1112,6 +1117,104 @@ describe('harness providers page: custom endpoints', () => {
     expect(container.textContent).toContain('Anthropic (Claude Pro/Max)');
   });
 
+  it('shows a small row spinner while credentials or signed-in models are syncing, without duplicating the disconnect button spinner', async () => {
+    await initI18n('en');
+    const disconnectDeferred = Promise.withResolvers<void>();
+    machine.disconnectGate = () => disconnectDeferred.promise;
+    try {
+      act(() =>
+        mockSorbet.applyRemote({
+          status: 'ready',
+          authenticationStatus: 'ready',
+          credentialsFetching: false,
+          modelsFetching: false,
+          authenticationMethods: [
+            {
+              id: 'sorbet:openai-codex:oauth',
+              providerId: 'openai-codex',
+              providerName: 'OpenAI Codex',
+              type: 'oauth',
+              name: 'OpenAI (ChatGPT Plus/Pro)',
+              isCustom: false,
+            },
+            {
+              id: 'sorbet:anthropic:oauth',
+              providerId: 'anthropic',
+              providerName: 'Anthropic',
+              type: 'oauth',
+              name: 'Anthropic (Claude Pro/Max)',
+              isCustom: false,
+            },
+          ],
+          credentials: {
+            'openai-codex': {
+              provider: 'openai-codex',
+              method: 'oauth',
+              account: 'Signed in',
+              addedAt: 1,
+            },
+          },
+          models: [],
+        })
+      );
+      await render();
+
+      const rowFor = (name: string) =>
+        [...container.querySelectorAll<HTMLElement>('[aria-busy], div')].find(
+          (el) =>
+            el.querySelector(':scope > div > div > div')?.textContent?.includes(name) &&
+            el.querySelectorAll('button').length > 0 &&
+            !el.parentElement
+              ?.querySelector(':scope > div > div > div')
+              ?.textContent?.includes(name)
+        );
+      const codexRow = () =>
+        [...container.querySelectorAll<HTMLElement>('div')].find(
+          (el) => el.hasAttribute('aria-busy') && el.textContent?.includes('OpenAI Codex')
+        ) ?? rowFor('OpenAI Codex');
+      const anthropicRow = () =>
+        [...container.querySelectorAll<HTMLElement>('div')].find(
+          (el) => el.hasAttribute('aria-busy') && el.textContent?.includes('Anthropic')
+        ) ?? rowFor('Anthropic');
+
+      expect(container.querySelectorAll('[data-slot="spinner"]')).toHaveLength(0);
+
+      // Credentials syncing: every provider row shows a spinner and marks itself busy.
+      act(() => mockSorbet.applyRemote({ credentialsFetching: true }));
+      expect(container.querySelectorAll('[aria-busy="true"]').length).toBeGreaterThanOrEqual(2);
+      expect(container.querySelectorAll('[data-slot="spinner"]').length).toBeGreaterThanOrEqual(2);
+
+      // Only models syncing: signed-in OpenAI Codex shows a spinner; unconnected Anthropic does not.
+      act(() => mockSorbet.applyRemote({ credentialsFetching: false, modelsFetching: true }));
+      expect(codexRow()?.getAttribute('aria-busy')).toBe('true');
+      expect(codexRow()?.querySelectorAll('[data-slot="spinner"]')).toHaveLength(1);
+      expect(anthropicRow()?.getAttribute('aria-busy')).toBeNull();
+      expect(container.querySelectorAll('[data-slot="spinner"]')).toHaveLength(1);
+
+      // During disconnect confirmation, keep only the Disconnect button spinner rather than doubling up.
+      await act(async () => {
+        button('Disconnect OpenAI Codex')?.click();
+      });
+      await act(async () => {
+        button('Disconnect')?.click();
+      });
+      expect(codexRow()?.getAttribute('aria-busy')).toBe('true');
+      expect(codexRow()?.querySelectorAll('[data-slot="spinner"]')).toHaveLength(1);
+      expect(button('Disconnect')?.querySelector('[data-slot="spinner"]')).not.toBeNull();
+
+      await act(async () => {
+        disconnectDeferred.resolve();
+        await disconnectDeferred.promise;
+      });
+      act(() => mockSorbet.applyRemote({ credentialsFetching: false, modelsFetching: false }));
+      expect(container.querySelectorAll('[aria-busy="true"]')).toHaveLength(0);
+      expect(container.querySelectorAll('[data-slot="spinner"]')).toHaveLength(0);
+    } finally {
+      machine.disconnectGate = null;
+      disconnectDeferred.resolve();
+    }
+  });
+
   it('offers no edit on a daemon without endpoint updates', async () => {
     machine.supportsEdit = false;
     await render();
@@ -1519,7 +1622,7 @@ describe('harness permissions and plugins pages', () => {
     expect(opened).toBe(false);
   });
 
-  it('defaults PermissionsPanel sandbox to workspace-write + open and edits allowedDomains and approvalReviewer', async () => {
+  it('hides File access, keeps Network on ask/smart, hides Network on Full access, and edits allowedDomains and approvalReviewer', async () => {
     await initI18n('en');
     machine.hostPatches.length = 0;
     capabilities.current = {
@@ -1546,7 +1649,8 @@ describe('harness permissions and plugins pages', () => {
     });
 
     const text = container.textContent ?? '';
-    expect(text).toContain('Read & write');
+    expect(text).not.toContain('File access');
+    expect(text).not.toContain('Read & write');
     expect(text).toContain('Open');
     expect(text).toContain('Reviewer model');
     expect(text).toContain('Claude Haiku 4.5');
@@ -1575,6 +1679,22 @@ describe('harness permissions and plugins pages', () => {
         true
       );
     });
+    expect(container.textContent).toContain('Allowed domains');
+    expect(container.textContent).toContain('api.github.com');
+
+    // Full access disables sandboxing, so Network and Allowed domains are hidden
+    // without clearing the machine's saved network settings.
+    await act(async () => {
+      card('Full access').click();
+    });
+    expect(container.querySelector('[role="radiogroup"][aria-label="Network"]')).toBeNull();
+    expect(container.textContent).not.toContain('Allowed domains');
+    expect(container.textContent).not.toContain('api.github.com');
+
+    await act(async () => {
+      card('Automatic review').click();
+    });
+    expect(container.querySelector('[role="radiogroup"][aria-label="Network"]')).not.toBeNull();
     expect(container.textContent).toContain('Allowed domains');
     expect(container.textContent).toContain('api.github.com');
 
@@ -1610,6 +1730,28 @@ describe('harness permissions and plugins pages', () => {
         allowedDomains: ['api.github.com', 'registry.npmjs.org'],
       },
     });
+  });
+
+  it('does not render an empty settings card in Full access when no reviewer model is saved', async () => {
+    await initI18n('en');
+    capabilities.current = { status: 'ready', models: [] };
+    harness.select('machine-a');
+    mockSorbet.applyHostSettings({ network: { mode: 'open' } }, true);
+
+    await act(async () => {
+      root.render(<PermissionsPanel />);
+    });
+    expect(container.querySelector('[role="radiogroup"][aria-label="Network"]')).not.toBeNull();
+
+    await act(async () => {
+      card('Full access').click();
+    });
+    expect(container.querySelector('[role="radiogroup"][aria-label="Network"]')).toBeNull();
+    expect(container.querySelector('[role="radiogroup"][aria-label="File access"]')).toBeNull();
+    // Only the autonomy radiogroup remains — no empty rows card underneath.
+    expect(container.querySelectorAll('[role="radiogroup"]')).toHaveLength(1);
+    const panelChildren = container.firstElementChild?.children ?? [];
+    expect(panelChildren).toHaveLength(2);
   });
 
   it('renders local runtimes & gateways separately from custom endpoints and connects detected loopback gateways', async () => {
@@ -1834,17 +1976,19 @@ describe('harness permissions and plugins pages', () => {
     expect(autonomyRadios[1]!.getAttribute('aria-checked')).toBe('true');
     expect(document.activeElement).toBe(autonomyRadios[1]);
 
-    const fileGroup = container.querySelector('[role="radiogroup"][aria-label="File access"]')!;
-    const fileRadios = [...fileGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
-    // 'workspace-write' (index 1) is active, so it owns tabIndex=0
-    expect(fileRadios.map((r) => r.tabIndex)).toEqual([-1, 0, -1]);
+    const networkGroup = container.querySelector('[role="radiogroup"][aria-label="Network"]')!;
+    const networkRadios = [...networkGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    // 'open' (index 1) is active, so it owns tabIndex=0
+    expect(networkRadios.map((r) => r.tabIndex)).toEqual([-1, 0]);
     await act(async () => {
-      fileRadios[1]!.dispatchEvent(
+      networkRadios[1]!.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true })
       );
     });
-    expect(machine.hostPatches.at(-1)).toEqual({ sandboxMode: 'workspace-read' });
-    expect(document.activeElement).toBe(fileRadios[0]);
+    expect(machine.hostPatches.at(-1)).toEqual({
+      network: { mode: 'allowlist', allowLocalBinding: true },
+    });
+    expect(document.activeElement).toBe(networkRadios[0]);
   });
 
   it('exposes WCAG 2.2 Pause/Play control, tablist semantics, device aria-pressed, and keyboard OpenAI toggle in Spotlight', async () => {

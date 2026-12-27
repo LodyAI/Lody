@@ -138,7 +138,7 @@ pub(crate) struct LoroSessionRunner {
     tonbo_hold: Arc<RwLock<Arc<crate::tonbo_hold::TonboHoldManager>>>,
     pub(crate) data_dir: Option<PathBuf>,
     settling_timeout: Duration,
-    permission_timeout: Arc<RwLock<Duration>>,
+    permission_timeout: Arc<RwLock<Option<Duration>>>,
     history_sync_timeout: Arc<RwLock<Duration>>,
     offered_message_wait: Arc<RwLock<Duration>>,
     cancel_drain_timeout: Duration,
@@ -182,7 +182,7 @@ impl LoroSessionRunner {
         mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
         mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
         settling_timeout: Duration,
-        permission_timeout: Duration,
+        permission_timeout: impl Into<Option<Duration>>,
         cancel_drain_timeout: Duration,
     ) -> Self {
         let default_hold = Arc::new(crate::tonbo_hold::TonboHoldManager::noop(Arc::clone(
@@ -237,7 +237,7 @@ impl LoroSessionRunner {
             mcp_http_relay: None,
             data_dir: None,
             settling_timeout,
-            permission_timeout: Arc::new(RwLock::new(permission_timeout)),
+            permission_timeout: Arc::new(RwLock::new(permission_timeout.into())),
             history_sync_timeout: Arc::new(RwLock::new(DEFAULT_HISTORY_SYNC_TIMEOUT)),
             offered_message_wait: Arc::new(RwLock::new(DEFAULT_OFFERED_MESSAGE_WAIT)),
             cancel_drain_timeout,
@@ -1318,8 +1318,11 @@ impl LoroSessionRunner {
             self.record_workflow_provider_lease(workspace_id, session_id, lease_id);
         }
         let (mut cfg, cwd, fingerprint) = (prepared.cfg, prepared.cwd, prepared.fingerprint);
-        let (managed_profile, gitlab_config_entries) =
-            (prepared.managed_profile, prepared.gitlab_config_entries);
+        let (managed_profile, session_defaults, gitlab_config_entries) = (
+            prepared.managed_profile,
+            prepared.session_defaults,
+            prepared.gitlab_config_entries,
+        );
         if slot.lock().ownership_lost
             || slot.lock().state.is_archived()
             || self.shutdown_token.is_cancelled()
@@ -1608,11 +1611,22 @@ impl LoroSessionRunner {
             turn.user_id.as_deref().unwrap_or(""),
         );
 
+        // Goal-control turns deliberately carry no run configuration so resuming
+        // preserves the session's active model/mode/permission instead of
+        // resetting them to Provider defaults.
+        let runtime_turn = if self.goal_prompt_controls.lock().contains_key(&turn_id) {
+            turn.clone()
+        } else {
+            crate::session_history_sink::apply_provider_session_defaults_to_turn(
+                &turn,
+                session_defaults.as_ref(),
+            )
+        };
         self.execute_turn_inner(
             workspace_id,
             session_id,
             meta,
-            &turn,
+            &runtime_turn,
             &turn_id,
             &assistant_id,
             &cfg,

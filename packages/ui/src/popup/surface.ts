@@ -377,8 +377,6 @@ export const surface = stylex.create({
     fontSize: popup.groupLabelSize,
     lineHeight: popup.groupLabelLeading,
     fontWeight: 500,
-    letterSpacing: '0.06em',
-    textTransform: 'uppercase',
     userSelect: 'none',
   },
   /** The one place a line is allowed: between rows. */

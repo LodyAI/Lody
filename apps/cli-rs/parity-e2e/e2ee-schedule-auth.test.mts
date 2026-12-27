@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
@@ -269,11 +269,12 @@ test(
 
       const rustBin = await resolveRustDevBinary(
         'lody',
-        process.env.LODY_RUST_BIN ?? '/tmp/cli-rs-target/debug/lody'
+        process.env.LODY_RUST_CLI_BIN ||
+          process.env.LODY_PARITY_RUST_BIN ||
+          process.env.LODY_RUST_BIN ||
+          undefined
       );
-      const acpBin = await resolveScriptedAcpBinary(
-        process.env.LODY_SCRIPTED_ACP_BIN ?? '/tmp/cli-rs-target/debug/lody-scripted-acp'
-      );
+      const acpBin = await resolveScriptedAcpBinary(process.env.LODY_SCRIPTED_ACP_BIN || undefined);
 
       const openCustody = async (dir: string) => {
         const scope = Scope.makeUnsafe();
@@ -542,6 +543,35 @@ test(
       assert.ok(localProjectId);
 
       const cfgId = `cfg-sched-${rng.hex(4)}`;
+      // The shared catalog is a projection. The daemon launches encrypted Agents
+      // from its private machine store, which the save RPC updates alongside it.
+      const saved = await udsRequest(run, '/machine-rpc', {
+        body: {
+          workspaceId,
+          machineId: ownerMachineId,
+          method: 'machine/agent-config',
+          params: {
+            action: 'save',
+            operationId: randomUUID(),
+            expectedRevision: null,
+            config: {
+              id: cfgId,
+              machineId: ownerMachineId,
+              cliType: 'custom',
+              agentType: 'scripted-acp',
+              name: 'Scripted ACP Sched',
+              description: 'Scripted ACP for schedule tests',
+              env: {},
+              customAcp: { command: acpBin, args: [] },
+            },
+          },
+        },
+      });
+      assert.equal(saved.status, 200, `machine/agent-config save failed: ${saved.raw}`);
+      assert.ok(
+        saved.data?.ok && saved.data.result?.outcome?.ok,
+        `scripted Agent save failed for ${cfgId}: ${saved.raw}`
+      );
       const dpSetup = new DataPlaneTestClient(run.dataPlaneSocketPath, run.token);
       await dpSetup.connect();
       try {
@@ -549,23 +579,6 @@ test(
           scope: 'flock-doc' as const,
           flockDocId: `${workspaceId}:mf:${ownerMachineId}`,
         };
-        const mfPeer = `mf-${rng.hex(4)}`;
-        await dpSetup.join(workspaceId, mfPeer, mfRoom);
-        const mfFlock = new Flock(mfPeer);
-        mfFlock.set(['agentConfig', cfgId], {
-          id: cfgId,
-          machineId: ownerMachineId,
-          cliType: 'custom',
-          agentType: 'scripted-acp',
-          name: 'Scripted ACP Sched',
-          description: 'Scripted ACP for schedule tests',
-          env: {},
-          customAcp: { command: acpBin, args: [] },
-        });
-        dpSetup.sendUpdate(workspaceId, mfPeer, mfRoom, {
-          kind: 'flock-json',
-          bundle: mfFlock.exportJson(),
-        });
 
         const metaPeer = `meta-${rng.hex(4)}`;
         const metaSnap = await dpSetup.join(workspaceId, metaPeer, { scope: 'meta' });

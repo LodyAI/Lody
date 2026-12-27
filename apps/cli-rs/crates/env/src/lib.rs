@@ -364,6 +364,10 @@ pub struct HostEnv {
     pub auth_url: Option<String>,
     pub auth_site_url: Option<String>,
     pub server_url: Option<String>,
+    /// True when the caller's environment explicitly set any server URL override
+    /// (`LODY_SERVER_URL`, `LODY_AUTH_URL`, `LODY_AUTH_SITE_URL`, or
+    /// `LODY_LORO_STREAMS_BASE_URL`), even if `InstallationPlatform::Local` dropped it.
+    pub has_explicit_server_env_override: bool,
     pub loro_streams_base_url: Option<String>,
     pub desktop_selfhost_origin: Option<String>,
     pub custom_ca_bundle_path: Option<PathBuf>,
@@ -410,6 +414,10 @@ impl std::fmt::Debug for HostEnv {
             .field("auth_url", &self.auth_url)
             .field("auth_site_url", &self.auth_site_url)
             .field("server_url", &self.server_url)
+            .field(
+                "has_explicit_server_env_override",
+                &self.has_explicit_server_env_override,
+            )
             .field("loro_streams_base_url", &self.loro_streams_base_url)
             .field("desktop_selfhost_origin", &self.desktop_selfhost_origin)
             .field("custom_ca_bundle_path", &self.custom_ca_bundle_path)
@@ -464,14 +472,27 @@ impl HostEnv {
     /// Resolves the host environment where `defaults` supply only the variables `lookup` leaves
     /// unset, so a deployer's environment always overrides what the binary was built with.
     pub fn from_lookup_with_build_defaults<F>(
-        lookup: F,
+        raw_lookup: F,
         defaults: &[(&str, &str)],
     ) -> Result<Self, String>
     where
         F: Fn(&str) -> Option<String>,
     {
+        let raw_trimmed = |key: &str| {
+            raw_lookup(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let has_explicit_server_env_override = [
+            keys::LODY_SERVER_URL,
+            keys::LODY_AUTH_URL,
+            keys::LODY_AUTH_SITE_URL,
+            keys::LODY_LORO_STREAMS_BASE_URL,
+        ]
+        .into_iter()
+        .any(|key| raw_trimmed(key).is_some());
         let lookup = |key: &str| {
-            lookup(key).or_else(|| {
+            raw_lookup(key).or_else(|| {
                 defaults
                     .iter()
                     .find(|(name, _)| *name == key)
@@ -620,6 +641,7 @@ impl HostEnv {
             auth_url,
             auth_site_url,
             server_url,
+            has_explicit_server_env_override,
             loro_streams_base_url,
             desktop_selfhost_origin,
             custom_ca_bundle_path,
@@ -1638,5 +1660,54 @@ mod tests {
         );
         assert_eq!(resolve_tonbo_hold_renew_interval_ms(60), 20_000);
         assert_eq!(resolve_tonbo_hold_renew_interval_ms(600), 60_000);
+    }
+
+    #[test]
+    fn explicit_server_env_override_tracks_raw_env_even_in_local_mode() {
+        let defaults = [
+            (keys::LODY_PLATFORM, "cloud"),
+            (keys::LODY_AUTH_URL, "https://auth.example.test"),
+            (keys::LODY_AUTH_SITE_URL, "https://site.example.test"),
+            (keys::LODY_SERVER_URL, "https://server.example.test"),
+        ];
+        let bare = HostEnv::from_lookup_with_build_defaults(|_| None, &defaults).unwrap();
+        assert!(!bare.has_explicit_server_env_override);
+        let bare_local = HostEnv::from_lookup(|_| None).unwrap();
+        assert!(!bare_local.has_explicit_server_env_override);
+
+        for key in [
+            keys::LODY_SERVER_URL,
+            keys::LODY_AUTH_URL,
+            keys::LODY_AUTH_SITE_URL,
+            keys::LODY_LORO_STREAMS_BASE_URL,
+        ] {
+            let blank = HostEnv::from_lookup(|k| (k == key).then(|| "   ".to_string())).unwrap();
+            assert!(
+                !blank.has_explicit_server_env_override,
+                "blank {key} must not count as explicit override"
+            );
+
+            for platform in [None, Some("local")] {
+                let env = HostEnv::from_lookup(|k| {
+                    if k == key {
+                        Some("https://override.example".to_string())
+                    } else if k == keys::LODY_PLATFORM {
+                        platform.map(ToOwned::to_owned)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+                assert_eq!(env.platform, InstallationPlatform::Local);
+                assert!(
+                    env.has_explicit_server_env_override,
+                    "raw {key} must set has_explicit_server_env_override even for platform={platform:?}"
+                );
+                assert_eq!(env.server_url, None);
+                assert_eq!(env.auth_url, None);
+                assert_eq!(env.auth_site_url, None);
+                assert_eq!(env.loro_streams_base_url, None);
+            }
+        }
     }
 }

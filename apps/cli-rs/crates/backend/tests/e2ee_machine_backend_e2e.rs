@@ -60,6 +60,7 @@ struct MockE2eeCloudState {
     fault_queue: VecDeque<(String, FaultEntry)>,
     recorded_calls: Vec<(String, String, Value)>,
     catalog_workspaces: Vec<Value>,
+    content_streams_token_override: Option<Value>,
 }
 
 fn convex_ok(value: Value) -> (StatusCode, Json<Value>) {
@@ -535,6 +536,8 @@ async fn handle_convex_rpc(
                     "e2ee_unauthorized",
                     "unauthorized",
                 )
+            } else if let Some(val) = guard.content_streams_token_override.clone() {
+                convex_ok(val)
             } else {
                 convex_ok(json!({
                     "token": "stream-token-secret",
@@ -1577,4 +1580,74 @@ fn e2ee_mount_fsm_enforces_all_red_line_invariants() {
         E2eeMountEvent::DropWorkspaceSucceeded,
     );
     assert_eq!(not_removed, E2eeWorkspaceMountState::Unpaired);
+}
+
+#[tokio::test]
+async fn content_streams_token_enforces_lody_ec_bucket() {
+    let cred_secret = "bb".repeat(32);
+    let state = Arc::new(Mutex::new(MockE2eeCloudState {
+        expected_auth_token: "auth-bearer-bucket".to_string(),
+        expected_cli_token: "cli-token-bucket".to_string(),
+        expected_credential: cred_secret.clone(),
+        workspace_id: "ws-e2ee-bucket".to_string(),
+        user_id: "user-1".to_string(),
+        genesis_hash: "11".repeat(32),
+        ..Default::default()
+    }));
+    let (origin, server) = spawn_mock_server(Arc::clone(&state)).await;
+    let client = E2eeMachineBackend::new(E2eeMachineBackendConfig {
+        profile: build_test_profile(&origin),
+        auth_token: Some("auth-bearer-bucket".to_string()),
+        cli_token: Some("cli-token-bucket".to_string()),
+        request_timeout: None,
+    })
+    .unwrap();
+    let access = E2eeDeviceAccessArgs::new("ws-e2ee-bucket", SecretString::new(cred_secret));
+
+    let base_ok = json!({
+        "token": "stream-token-secret",
+        "attachmentToken": "attachment-token-secret",
+        "bucketId": "lody-ec",
+        "gatewayBaseUrl": "https://gateway.example.test",
+        "expiresIn": 300,
+        "expiresAt": 1_900_000_300_000u64,
+    });
+
+    state.lock().content_streams_token_override = Some(base_ok.clone());
+    let ok = client
+        .content_streams_token(&access, None, false)
+        .await
+        .expect("lody-ec must succeed");
+    assert_eq!(ok.bucket_id, "lody-ec");
+
+    let invalid_cases = vec![
+        ("legacy", json!("lody-e2ee-content")),
+        ("plaintext", json!("lody")),
+        ("empty", json!("")),
+        ("null", Value::Null),
+        ("number", json!(123)),
+    ];
+    for (case, bad_bucket) in invalid_cases {
+        let mut bad = base_ok.clone();
+        bad["bucketId"] = bad_bucket;
+        state.lock().content_streams_token_override = Some(bad);
+        let err = client
+            .content_streams_token(&access, None, false)
+            .await
+            .expect_err("invalid bucketId must fail closed");
+        assert_eq!(err.kind, lody_ports::PortErrorKind::Forbidden, "{case}");
+        assert_eq!(err.message, "invalid encrypted content bucket", "{case}");
+    }
+
+    let mut missing = base_ok;
+    missing.as_object_mut().unwrap().remove("bucketId");
+    state.lock().content_streams_token_override = Some(missing);
+    let err = client
+        .content_streams_token(&access, None, false)
+        .await
+        .expect_err("missing bucketId must fail closed");
+    assert_eq!(err.kind, lody_ports::PortErrorKind::Forbidden, "missing");
+    assert_eq!(err.message, "invalid encrypted content bucket", "missing");
+
+    server.abort();
 }

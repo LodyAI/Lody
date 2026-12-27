@@ -14,9 +14,9 @@ pub use ops::*;
 
 use crate::s3_s4::{is_s3_s4_supported_method, s3_s4_supported_methods};
 
-/// New JSON-RPC methods introduced in Wave `S5-A` (45 methods).
-pub const S5_NEW_METHODS: [&str; 45] = [
-    // 21 E2EE methods
+/// New JSON-RPC methods introduced in Wave `S5-A` (46 methods).
+pub const S5_NEW_METHODS: [&str; 46] = [
+    // 22 E2EE methods
     "e2eeStatus",
     "e2eeRefresh",
     "e2eeCreateWorkspace",
@@ -34,6 +34,7 @@ pub const S5_NEW_METHODS: [&str; 45] = [
     "e2eeMachineSharingList",
     "e2eeMachineSharingUpdate",
     "e2eeManageList",
+    "e2eeLedgerHistory",
     "e2eeManageAction",
     "e2eeMemberRetire",
     "e2eeRecovery",
@@ -126,7 +127,7 @@ mod tests {
         let methods = s5_supported_methods();
         let unique: std::collections::BTreeSet<&str> = methods.iter().map(String::as_str).collect();
         assert_eq!(unique.len(), methods.len());
-        assert_eq!(methods.len(), 40 + 45 + 6);
+        assert_eq!(methods.len(), 40 + 46 + 6);
         for m in S5_NEW_METHODS
             .iter()
             .chain(PROVIDER_PROPOSAL_METHODS.iter())

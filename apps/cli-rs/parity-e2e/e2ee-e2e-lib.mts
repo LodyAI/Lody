@@ -476,8 +476,9 @@ async function spawnDaemon(command: string, prefix: string[], options: DaemonOpt
     exited: () => current.exited,
     sigkill: () => current.sigkill(),
     stop: () => current.stop(),
-    async restart() {
+    async restart(beforeStart?: () => void | Promise<void>) {
       await current.stop();
+      await beforeStart?.();
       await start();
     },
     async doctorSnapshot(): Promise<unknown> {

@@ -45,6 +45,7 @@ test('schedule existing-chat picker keeps two-line rows non-overlapping, aligned
 
     const triggerRect = triggerEl.getBoundingClientRect();
     const popupRect = popupEl.getBoundingClientRect();
+    const scrollEl = listboxEl.closest<HTMLElement>('[data-scroll-area-viewport]')!;
     return {
       triggerRect: {
         left: triggerRect.left,
@@ -56,14 +57,14 @@ test('schedule existing-chat picker keeps two-line rows non-overlapping, aligned
         right: popupRect.right,
         width: popupRect.width,
       },
-      listboxScrollHeight: listboxEl.scrollHeight,
-      listboxClientHeight: listboxEl.clientHeight,
+      scrollHeight: scrollEl.scrollHeight,
+      clientHeight: scrollEl.clientHeight,
       rows,
     };
   });
 
   // The list must overflow and scroll rather than compressing rows to fit.
-  expect(metrics.listboxScrollHeight).toBeGreaterThan(metrics.listboxClientHeight);
+  expect(metrics.scrollHeight).toBeGreaterThan(metrics.clientHeight);
   expect(metrics.rows.length).toBeGreaterThan(10);
 
   // Every two-line row must contain both of its lines inside its box and never overlap the next row.

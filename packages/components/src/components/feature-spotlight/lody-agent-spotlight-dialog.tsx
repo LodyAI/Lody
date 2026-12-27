@@ -7,7 +7,6 @@ import {
   Boxes,
   ChevronsUpDown,
   Globe,
-  HardDrive,
   KeyRound,
   MonitorSmartphone,
   Pause,
@@ -99,7 +98,6 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
   const [modelKey, setModelKey] = useState<'opus' | 'gpt'>('opus');
   const [effort, setEffort] = useState<'low' | 'medium' | 'high' | 'xhigh'>('high');
   const [autonomy, setAutonomy] = useState<Autonomy>('ask');
-  const [sandbox, setSandbox] = useState<'read' | 'write' | 'off'>('write');
   const [plugins, setPlugins] = useState({
     codemode: true,
     github: true,
@@ -147,10 +145,9 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
     at(6800, () => {
       setTab('permissions');
       setAutonomy('ask');
-      setSandbox('write');
     });
     at(7700, () => setAutonomy('smart'));
-    at(8500, () => setSandbox('read'));
+    at(8500, () => setAutonomy('auto'));
 
     at(10200, () => setCycle((value) => value + 1));
 
@@ -567,44 +564,19 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
                 })()}
               </div>
 
-              <div {...stylex.props(styles.card)}>
-                <div {...stylex.props(styles.settingRow)}>
-                  <div {...stylex.props(styles.settingTitle)}>
-                    <HardDrive size={13} {...stylex.props(styles.settingGlyph)} />
-                    <span>{t('harness.permissions.fileAccess', 'File access')}</span>
+              {autonomy !== 'auto' ? (
+                <div {...stylex.props(styles.card)}>
+                  <div {...stylex.props(styles.settingRow)}>
+                    <div {...stylex.props(styles.settingTitle)}>
+                      <Globe size={13} {...stylex.props(styles.settingGlyph)} />
+                      <span>{t('harness.permissions.network', 'Network')}</span>
+                    </div>
+                    <span {...stylex.props(styles.provCount)}>
+                      {t('harness.permissions.networkOpen', 'Open')}
+                    </span>
                   </div>
-                  <Segmented
-                    size="sm"
-                    label={t('harness.permissions.fileAccess', 'File access')}
-                    value={sandbox}
-                    onChange={(next) => {
-                      setInteracted(true);
-                      setSandbox(next);
-                    }}
-                    options={[
-                      {
-                        id: 'read',
-                        label: t('harness.permissions.fileReadOnly', 'Read only'),
-                      },
-                      {
-                        id: 'write',
-                        label: t('harness.permissions.fileReadWrite', 'Read & write'),
-                      },
-                      { id: 'off', label: t('harness.permissions.fileOff', 'Off') },
-                    ]}
-                  />
                 </div>
-
-                <div {...stylex.props(styles.settingRow, styles.ruled)}>
-                  <div {...stylex.props(styles.settingTitle)}>
-                    <Globe size={13} {...stylex.props(styles.settingGlyph)} />
-                    <span>{t('harness.permissions.network', 'Network')}</span>
-                  </div>
-                  <span {...stylex.props(styles.provCount)}>
-                    {t('harness.permissions.networkOpen', 'Open')}
-                  </span>
-                </div>
-              </div>
+              ) : null}
             </motion.div>
           ) : null}
 

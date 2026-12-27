@@ -11,7 +11,8 @@ pub struct PendingPermissionRequest {
     pub request_id: String,
     pub tool_call_id: String,
     pub requested_at_ms: u64,
-    pub deadline_ms: u64,
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

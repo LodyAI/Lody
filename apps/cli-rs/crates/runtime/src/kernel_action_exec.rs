@@ -169,10 +169,10 @@ impl SessionSlot {
     pub(crate) fn new(
         session_id: &str,
         workspace_encrypted: bool,
-        permission_timeout_ms: u64,
+        permission_timeout_ms: impl Into<Option<u64>>,
     ) -> Self {
         let mut state = SessionState::new(session_id, workspace_encrypted, 0);
-        state.permission_timeout_ms = permission_timeout_ms;
+        state.permission_timeout_ms = permission_timeout_ms.into();
         let (native_watch_tx, _) = watch::channel((NativeSessionActivity::Unsupported, false));
         let (drain_active_tx, _) = watch::channel(false);
         let (history_sync_tx, _) = watch::channel(0u64);

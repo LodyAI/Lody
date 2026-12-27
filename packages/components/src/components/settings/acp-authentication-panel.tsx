@@ -87,6 +87,12 @@ const styles = stylex.create({
     color: themeColors.mutedForeground,
   },
   error: { margin: 0, fontSize: '12px', lineHeight: 1.375, color: colors.destructive },
+  fallbackLink: {
+    color: colors.accent,
+    textDecorationLine: 'underline',
+    textUnderlineOffset: '2px',
+    opacity: { default: 1, ':hover': 0.8 },
+  },
   url: {
     display: 'block',
     margin: 0,
@@ -379,6 +385,7 @@ export function AcpAuthenticationPanel({
     return rawError;
   }, [rawError, t]);
   const [authorization, setAuthorization] = useState<AcpAuthorizationDetails | null>(null);
+  const [browserOpenFallback, setBrowserOpenFallback] = useState(false);
   const [interaction, setInteraction] = useState<AuthenticationInteraction | null>(null);
   const [formValues, setFormValues] = useState<Record<string, string>>({});
   const [submittingInteraction, setSubmittingInteraction] = useState(false);
@@ -494,6 +501,7 @@ export function AcpAuthenticationPanel({
     if (pendingWindow && !pendingWindow.closed) pendingWindow.close();
     interactionIdRef.current = null;
     setAuthorization(null);
+    setBrowserOpenFallback(false);
     setInteraction(null);
     setFormValues({});
     setSubmittingInteraction(false);
@@ -551,9 +559,9 @@ export function AcpAuthenticationPanel({
     workspaceId,
   ]);
 
-  const browserOpenError = t(
-    'agents.authentication.browserOpenFailed',
-    'Could not open the authorization page. Check your browser settings and try again.'
+  const unsafeAuthorizationError = t(
+    'agents.authentication.unsafeAuthorizationUrl',
+    'The Provider returned an unsafe authorization URL. Only HTTP and HTTPS pages can be opened.'
   );
   const openProviderAuthorization = async (
     authorizationUrl: string,
@@ -608,6 +616,7 @@ export function AcpAuthenticationPanel({
     setRunningMethodId(methodId ?? null);
     setError(null);
     setAuthorization(null);
+    setBrowserOpenFallback(false);
     setInteraction(null);
     interactionIdRef.current = null;
     setFormValues({});
@@ -664,6 +673,7 @@ export function AcpAuthenticationPanel({
           };
           setSubmittingInteraction(false);
           setAuthorization(nextAuthorization);
+          setBrowserOpenFallback(false);
           setInteraction(null);
           interactionIdRef.current = progress.requiresAuthorizationConsent
             ? (progress.interactionId ?? null)
@@ -671,11 +681,15 @@ export function AcpAuthenticationPanel({
           setFormValues({});
           setAuthorizationUrlCopied(false);
           if (!progress.requiresAuthorizationConsent && !autoStart && !disableAutoOpenBrowser) {
-            void openProviderAuthorization(progress.authorizationUrl).then((opened) => {
-              if (!opened && activeAuthenticationRef.current?.requestId === startedRequestId) {
-                setError(browserOpenError);
-              }
-            });
+            if (!isAllowedAcpAuthorizationUrl(progress.authorizationUrl)) {
+              setError(unsafeAuthorizationError);
+            } else {
+              void openProviderAuthorization(progress.authorizationUrl).then((opened) => {
+                if (!opened && activeAuthenticationRef.current?.requestId === startedRequestId) {
+                  setBrowserOpenFallback(true);
+                }
+              });
+            }
           }
         } else if (
           progress.status === 'auth-methods' &&
@@ -690,6 +704,7 @@ export function AcpAuthenticationPanel({
             methods: progress.authMethods,
           });
           setAuthorization(null);
+          setBrowserOpenFallback(false);
         } else if (
           progress.status === 'input-required' &&
           progress.interactionId &&
@@ -713,10 +728,12 @@ export function AcpAuthenticationPanel({
             )
           );
           setAuthorization(null);
+          setBrowserOpenFallback(false);
         } else if (progress.status === 'authenticated') {
           closePendingAuthorizationWindow();
           interactionIdRef.current = null;
           setAuthorization(null);
+          setBrowserOpenFallback(false);
           setInteraction(null);
           setFormValues({});
           setAuthorizationCode('');
@@ -726,6 +743,7 @@ export function AcpAuthenticationPanel({
         } else if (progress.status === 'cancelled') {
           closePendingAuthorizationWindow();
           interactionIdRef.current = null;
+          setBrowserOpenFallback(false);
           setFormValues({});
           setAuthorizationCode('');
           setRuntimeDownload(null);
@@ -734,6 +752,7 @@ export function AcpAuthenticationPanel({
         } else if (progress.status === 'error') {
           closePendingAuthorizationWindow();
           interactionIdRef.current = null;
+          setBrowserOpenFallback(false);
           setFormValues({});
           setAuthorizationCode('');
           setRuntimeDownload(null);
@@ -799,6 +818,7 @@ export function AcpAuthenticationPanel({
           }
           closePendingAuthorizationWindow();
           interactionIdRef.current = null;
+          setBrowserOpenFallback(false);
           setFormValues({});
           setAuthorizationCode('');
           setError(null);
@@ -812,6 +832,7 @@ export function AcpAuthenticationPanel({
         } else if (response.disposition === 'cancelled') {
           closePendingAuthorizationWindow();
           interactionIdRef.current = null;
+          setBrowserOpenFallback(false);
           setFormValues({});
           setAuthorizationCode('');
           setError(null);
@@ -819,6 +840,7 @@ export function AcpAuthenticationPanel({
         } else {
           closePendingAuthorizationWindow();
           interactionIdRef.current = null;
+          setBrowserOpenFallback(false);
           setFormValues({});
           setAuthorizationCode('');
           setError(t('agents.authentication.failed', 'Authentication failed'));
@@ -829,6 +851,7 @@ export function AcpAuthenticationPanel({
         if (activeAuthenticationRef.current?.requestId !== operation.requestId) return;
         closePendingAuthorizationWindow();
         interactionIdRef.current = null;
+        setBrowserOpenFallback(false);
         setFormValues({});
         setAuthorizationCode('');
         setError(nextError instanceof Error ? nextError.message : String(nextError));
@@ -852,12 +875,7 @@ export function AcpAuthenticationPanel({
     if (!authorization) return;
     if (!options.copyOnly && !active) return;
     if (!isAllowedAcpAuthorizationUrl(authorization.authorizationUrl)) {
-      setError(
-        t(
-          'agents.authentication.unsafeAuthorizationUrl',
-          'The Provider returned an unsafe authorization URL. Only HTTP and HTTPS pages can be opened.'
-        )
-      );
+      setError(unsafeAuthorizationError);
       return;
     }
 
@@ -931,10 +949,7 @@ export function AcpAuthenticationPanel({
     if (options.copyOnly || !active) return;
     const opened = await openProviderAuthorization(authorization.authorizationUrl, true);
     if (activeAuthenticationRef.current?.requestId === active.requestId) {
-      setError((previous) => {
-        if (!opened) return browserOpenError;
-        return previous === browserOpenError ? null : previous;
-      });
+      setBrowserOpenFallback(!opened);
     }
   };
 
@@ -1193,6 +1208,8 @@ export function AcpAuthenticationPanel({
           authorizationUrlCopied={authorizationUrlCopied}
           disableAutoOpenBrowser={disableAutoOpenBrowser}
           onOpenAuthorization={() => void handleOpenAuthorization()}
+          browserOpenFallback={browserOpenFallback}
+          onFallbackOpen={() => setBrowserOpenFallback(false)}
           onCopyAuthorizationUrl={() => void handleCopyAuthorizationUrl()}
           onCopyUserCode={() => void handleCopyUserCode()}
           onAuthorizationCodeChange={setAuthorizationCode}
@@ -1270,11 +1287,13 @@ export function AcpAuthenticationPanel({
           size="small"
           variant={actionVariant}
           disabled={waiting || !authArgs || !interactiveProtocolSupported || !canSelectAuthMethod}
+          aria-busy={waiting || undefined}
           onClick={() => {
             setActionOpen(true);
             void startAuthenticationFromPersistedConfig(actionMethodId);
           }}
         >
+          {waiting ? <Spinner size="small" label={null} /> : null}
           {actionLabel}
         </Button>
       ) : methodRows ? (
@@ -1368,6 +1387,8 @@ export function AcpAuthenticationAuthorizationView({
   authorizationUrlCopied = false,
   disableAutoOpenBrowser = false,
   onOpenAuthorization,
+  browserOpenFallback = false,
+  onFallbackOpen,
   onCopyAuthorizationUrl,
   onCopyUserCode,
   onAuthorizationCodeChange,
@@ -1385,6 +1406,8 @@ export function AcpAuthenticationAuthorizationView({
   authorizationUrlCopied?: boolean;
   disableAutoOpenBrowser?: boolean;
   onOpenAuthorization: () => void;
+  browserOpenFallback?: boolean;
+  onFallbackOpen?: () => void;
   onCopyAuthorizationUrl?: () => void;
   onCopyUserCode: () => void;
   onAuthorizationCodeChange: (value: string) => void;
@@ -1477,6 +1500,31 @@ export function AcpAuthenticationAuthorizationView({
           </div>
         ) : null}
       </div>
+
+      {browserOpenFallback &&
+      !authorizationCodeSubmitted &&
+      !authorization.requiresAuthorizationConsent &&
+      isAllowedAcpAuthorizationUrl(authorization.authorizationUrl) ? (
+        <p {...stylex.props(styles.hint)}>
+          {t('agents.authentication.browserDidNotOpen', "Didn't open automatically?")}{' '}
+          <a
+            href={authorization.authorizationUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            {...stylex.props(styles.fallbackLink)}
+            onClick={(event) => {
+              if (isElectronRenderer() || isNativeAppShell()) {
+                event.preventDefault();
+                onOpenAuthorization();
+                return;
+              }
+              onFallbackOpen?.();
+            }}
+          >
+            {t('agents.authentication.openLinkFallback', 'Click here')}
+          </a>
+        </p>
+      ) : null}
 
       {isolatedBrowserHint &&
       !authorizationCodeSubmitted &&

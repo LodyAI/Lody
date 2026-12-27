@@ -111,6 +111,8 @@ export interface SorbetState {
   configurableEndpoints: ConfigurableEndpoint[];
   localProbeResults: LocalGatewayProbeResult[];
   localProbeScanning: boolean;
+  credentialsFetching: boolean;
+  modelsFetching: boolean;
 }
 
 export interface SorbetHostSettingsState {
@@ -188,6 +190,8 @@ const defaultSorbetState: SorbetState = {
   configurableEndpoints: [],
   localProbeResults: [],
   localProbeScanning: false,
+  credentialsFetching: false,
+  modelsFetching: false,
 };
 
 const defaultHostSettingsState: SorbetHostSettingsState = {
@@ -802,6 +806,8 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         configurableEndpoints: EMPTY_ENDPOINTS,
         localProbeResults: EMPTY_LOCAL_PROBES,
         localProbeScanning: false,
+        credentialsFetching: false,
+        modelsFetching: false,
       };
     }
     if (!hasMachine) {
@@ -816,6 +822,8 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         configurableEndpoints: EMPTY_ENDPOINTS,
         localProbeResults: EMPTY_LOCAL_PROBES,
         localProbeScanning: false,
+        credentialsFetching: false,
+        modelsFetching: false,
       };
     }
     if (access !== 'store') {
@@ -832,6 +840,8 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
           configurableEndpoints: EMPTY_ENDPOINTS,
           localProbeResults: EMPTY_LOCAL_PROBES,
           localProbeScanning: false,
+          credentialsFetching: false,
+          modelsFetching: false,
         };
       }
       return {
@@ -845,6 +855,8 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         configurableEndpoints: EMPTY_ENDPOINTS,
         localProbeResults: EMPTY_LOCAL_PROBES,
         localProbeScanning: false,
+        credentialsFetching: false,
+        modelsFetching: false,
       };
     }
     if (!target) {
@@ -859,6 +871,8 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         configurableEndpoints,
         localProbeResults,
         localProbeScanning,
+        credentialsFetching: false,
+        modelsFetching: false,
       };
     }
     if (!runtime) {
@@ -873,6 +887,8 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         configurableEndpoints: EMPTY_ENDPOINTS,
         localProbeResults: EMPTY_LOCAL_PROBES,
         localProbeScanning: false,
+        credentialsFetching: false,
+        modelsFetching: false,
       };
     }
 
@@ -898,6 +914,8 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
       configurableEndpoints,
       localProbeResults,
       localProbeScanning,
+      credentialsFetching: Boolean(storeRpcEnabled && credentialsQuery.isFetching),
+      modelsFetching: Boolean(storeRpcEnabled && modelsQuery.isFetching),
     };
   }, [
     access,
@@ -906,6 +924,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     catalogEnabled,
     credentialsQuery.data,
     credentialsQuery.isError,
+    credentialsQuery.isFetching,
     credentialsQuery.isPending,
     effectiveLoading,
     hasMachine,
@@ -914,11 +933,13 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     localProvidersCapable,
     mirrored,
     modelsQuery.data,
+    modelsQuery.isFetching,
     providerEndpointsQuery.data,
     providersQuery.data,
     providersQuery.isError,
     providersQuery.isPending,
     runtime,
+    storeRpcEnabled,
     target,
   ]);
 
@@ -1093,6 +1114,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     return {
       disconnect: async (providerId) => {
         let disconnected = false;
+        let refreshPromise: Promise<void>;
         try {
           await runtime.requestLocalSorbetCredentials(activeMachineId, {
             method: 'sorbet/credentials-logout',
@@ -1103,12 +1125,17 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
           // An interrupted logout may still have happened on the machine; a
           // targeted store/catalog re-read settles the row either way without
           // re-fetching unrelated host settings.
-          void invalidateStoreAndCatalog();
+          refreshPromise = invalidateStoreAndCatalog()
+            .then(() => undefined)
+            .catch(() => undefined);
+          if (!disconnected) {
+            await refreshPromise;
+          }
         }
-        if (disconnected) {
-          await clearOrphanedProviderModels(providerId);
-          await reprobe().catch(() => {});
-        }
+        await Promise.all([
+          refreshPromise,
+          clearOrphanedProviderModels(providerId).then(() => reprobe().catch(() => {})),
+        ]);
       },
       createEndpoint: async (endpoint) => {
         const { models = [], authMode, kind, presetId, ...rest } = endpoint;
