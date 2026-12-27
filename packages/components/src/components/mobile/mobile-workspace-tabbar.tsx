@@ -97,6 +97,8 @@ const styles = stylex.create({
     position: 'fixed',
     left: 0,
     right: 0,
+    maxWidth: 520,
+    marginInline: 'auto',
     bottom: 0,
     zIndex: 30,
     display: 'flex',
