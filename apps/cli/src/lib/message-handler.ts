@@ -2310,6 +2310,7 @@ export class MessageHandler {
       sessionDoc: SessionDocument;
       basedOnUserTurnId?: string;
       agentConfigId?: AgentConfigId | null;
+      skipProviderSessionDefaults?: boolean;
       signal?: AbortSignal;
     }
   ): Promise<void> {
@@ -2319,11 +2320,12 @@ export class MessageHandler {
         : typeof session.getAgentIdentity === 'function'
           ? (session.getAgentIdentity().agentConfigId ?? null)
           : undefined;
-    const resolvedConfig = await this.withProviderSessionDefaults(
-      config,
-      context.sessionDoc,
-      targetAgentConfigId
-    );
+    // Goal-control turns deliberately carry no run configuration so resuming
+    // preserves the session's active model/mode/permission instead of resetting
+    // them to Provider defaults.
+    const resolvedConfig = context.skipProviderSessionDefaults
+      ? config
+      : await this.withProviderSessionDefaults(config, context.sessionDoc, targetAgentConfigId);
     const state = this.store.get(session.sessionId);
     state.applyingConfigDepth += 1;
     let result: AcpSessionRunConfigApplyResult;

@@ -1591,10 +1591,17 @@ impl LoroSessionRunner {
             turn.user_id.as_deref().unwrap_or(""),
         );
 
-        let runtime_turn = crate::session_history_sink::apply_provider_session_defaults_to_turn(
-            &turn,
-            session_defaults.as_ref(),
-        );
+        // Goal-control turns deliberately carry no run configuration so resuming
+        // preserves the session's active model/mode/permission instead of
+        // resetting them to Provider defaults.
+        let runtime_turn = if self.goal_prompt_controls.lock().contains_key(&turn_id) {
+            turn.clone()
+        } else {
+            crate::session_history_sink::apply_provider_session_defaults_to_turn(
+                &turn,
+                session_defaults.as_ref(),
+            )
+        };
         self.execute_turn_inner(
             workspace_id,
             session_id,
