@@ -363,7 +363,7 @@ ${R} {${LIGHT_VARS}
   display: flex; align-items: center; justify-content: center;
   padding: 52px 24px 12vh;
   background: var(--bf-background); color: var(--bf-label);
-  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif);
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'Inter Variable', 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif);
   -webkit-font-smoothing: auto;
   -moz-osx-font-smoothing: auto;
   text-autospace: normal;

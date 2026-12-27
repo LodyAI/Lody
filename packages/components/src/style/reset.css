@@ -39,19 +39,9 @@ SOFTWARE.
     -webkit-text-size-adjust: 100%;
     tab-size: 4;
     font-family:
-      -apple-system,
-      BlinkMacSystemFont,
-      'Inter',
-      'PingFang SC',
-      'Hiragino Sans GB',
-      'Segoe UI',
-      'Microsoft YaHei',
-      'Noto Sans SC',
-      'Helvetica Neue',
-      Arial,
-      'Apple Color Emoji',
-      'Segoe UI Emoji',
-      sans-serif;
+      -apple-system, BlinkMacSystemFont, 'Inter Variable', 'Inter', 'PingFang SC',
+      'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial,
+      'Apple Color Emoji', 'Segoe UI Emoji', sans-serif;
     font-feature-settings: normal;
     font-variation-settings: normal;
     -webkit-tap-highlight-color: transparent;

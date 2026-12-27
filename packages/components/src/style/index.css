@@ -48,7 +48,7 @@
 }
 
 /*
- * Inter and JetBrains Mono are loaded via @fontsource (see fonts.css).
+ * Inter Variable and JetBrains Mono are loaded via @fontsource (see fonts.css).
  */
 
 html,
@@ -795,9 +795,9 @@ pre {
        Microsoft YaHei per glyph for CJK (keeping PingFang after Latin faces so
        file and repo names do not inherit wide Latin hyphens). */
     --font-sans-default:
-      -apple-system, BlinkMacSystemFont, 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI',
-      'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, 'Apple Color Emoji',
-      'Segoe UI Emoji', sans-serif;
+      -apple-system, BlinkMacSystemFont, 'Inter Variable', 'Inter', 'PingFang SC',
+      'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial,
+      'Apple Color Emoji', 'Segoe UI Emoji', sans-serif;
     --font-sans: var(
       --lody-interface-font-family,
       var(--lody-theme-font-sans, var(--font-sans-default))
