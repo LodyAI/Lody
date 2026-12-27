@@ -9,9 +9,11 @@ import {
   coerceFastModeConfigOptionValue,
   isConfigOptionValueValid,
   isFastModeSelector,
+  isModelConfigOptionSelector,
   isSpeedTierSelector,
   isThoughtLevelSelector,
   normalizePerModelSelectors,
+  withPreservedUnlistedModelOptions,
   type AcpConfigOptionSelector,
   type AcpSelectorTarget,
 } from '@/components/shared/acp-selector-options';
@@ -44,6 +46,7 @@ import type { AcpSessionSelectOption } from '@/components/shared/acp-session-sel
 export type AcpSessionConfigPreferences = {
   modeId?: string | null;
   modelId?: string | null;
+  preserveUnlistedModel?: boolean;
   configOptionValues?: Record<string, AcpConfigOptionValue>;
   /** Per-model saved controls (`thought_level`, `fast-mode`, etc.), keyed by `modelId`. */
   modelConfigOptionValues?: Record<string, Record<string, AcpConfigOptionValue>>;
@@ -56,10 +59,26 @@ export type AcpSessionConfigPreferences = {
  * under `modelConfigOptions[modelId]` whenever a candidate model is known, so
  * switching models in the composer preserves each model's independent choice.
  */
+export type AcpUnlistedModelPin =
+  | { readonly kind: 'model'; readonly value: string }
+  | { readonly kind: 'config'; readonly configId: string; readonly value: string };
+
+export const retainUnlistedModelPin = <V>(
+  pin: AcpUnlistedModelPin | undefined,
+  table: Pick<AcpSessionConfigEditTable<V>, 'model' | 'configOptions'>,
+  unwrap: (entry: V) => AcpConfigOptionValue
+): AcpUnlistedModelPin | undefined => {
+  if (!pin) return undefined;
+  if (pin.kind === 'model') return table.model?.value === pin.value ? pin : undefined;
+  const entry = table.configOptions[pin.configId];
+  return entry !== undefined && unwrap(entry) === pin.value ? pin : undefined;
+};
+
 export type AcpSessionUserConfigEdits = {
   mode?: { value: string | null };
   model?: { value: string | null };
   configOptions: Record<string, AcpConfigOptionValue>;
+  unlistedModelPin?: AcpUnlistedModelPin;
   modelConfigOptions?: Record<string, Record<string, AcpConfigOptionValue>>;
 };
 
@@ -71,8 +90,8 @@ export const EMPTY_ACP_SESSION_USER_CONFIG_EDITS: AcpSessionUserConfigEdits = {
 
 export type AcpSessionConfigEdit =
   | { type: 'mode'; value: string | null }
-  | { type: 'model'; value: string | null }
-  | { type: 'config'; configId: string; value: AcpConfigOptionValue };
+  | { type: 'model'; value: string | null; preserveUnlisted?: boolean }
+  | { type: 'config'; configId: string; value: AcpConfigOptionValue; preserveUnlisted?: boolean };
 
 export type AcpSessionConfigEditModelContext = {
   fallbackModelId: string | null;
@@ -85,6 +104,7 @@ export type AcpSessionConfigEditTable<V> = {
   readonly mode?: { readonly value: string | null };
   readonly model?: { readonly value: string | null };
   readonly configOptions: Readonly<Record<string, V>>;
+  readonly unlistedModelPin?: AcpUnlistedModelPin;
   readonly modelConfigOptions?: Readonly<Record<string, Readonly<Record<string, V>>>>;
 };
 
@@ -203,14 +223,27 @@ export const applyAcpSessionConfigEditTable = <V>(
       edit.value,
       ctx.perModelConfigIds
     );
+    const unlistedModelPin: AcpUnlistedModelPin | undefined =
+      edit.preserveUnlisted && edit.value ? { kind: 'model', value: edit.value } : undefined;
     return {
       ...(table.mode ? { mode: table.mode } : {}),
       model: { value: edit.value },
       configOptions: migrated.configOptions,
+      ...(unlistedModelPin ? { unlistedModelPin } : {}),
       ...(migrated.modelConfigOptions ? { modelConfigOptions: migrated.modelConfigOptions } : {}),
     };
   }
   const modelOptionId = ctx.modelConfigId ?? 'model';
+  const isModelOptionEdit = edit.configId === modelOptionId && typeof edit.value === 'string';
+  const nextPin: AcpUnlistedModelPin | undefined =
+    edit.preserveUnlisted && typeof edit.value === 'string' && edit.value.length > 0
+      ? { kind: 'config', configId: edit.configId, value: edit.value }
+      : table.unlistedModelPin?.kind === 'config' &&
+          table.unlistedModelPin.configId === edit.configId
+        ? undefined
+        : isModelOptionEdit
+          ? undefined
+          : table.unlistedModelPin;
   if (edit.configId === modelOptionId && typeof edit.value === 'string') {
     const outgoingModelId = resolveEditTableModelId(
       table,
@@ -228,6 +261,7 @@ export const applyAcpSessionConfigEditTable = <V>(
       ...(table.mode ? { mode: table.mode } : {}),
       ...(table.model ? { model: table.model } : {}),
       configOptions: { ...migrated.configOptions, [edit.configId]: codec.wrap(edit.value) },
+      ...(nextPin ? { unlistedModelPin: nextPin } : {}),
       ...(migrated.modelConfigOptions ? { modelConfigOptions: migrated.modelConfigOptions } : {}),
     };
   }
@@ -242,8 +276,10 @@ export const applyAcpSessionConfigEditTable = <V>(
       const nextCommon = { ...table.configOptions };
       delete nextCommon[edit.configId];
       return {
-        ...table,
+        ...(table.mode ? { mode: table.mode } : {}),
+        ...(table.model ? { model: table.model } : {}),
         configOptions: nextCommon,
+        ...(nextPin ? { unlistedModelPin: nextPin } : {}),
         modelConfigOptions: {
           ...table.modelConfigOptions,
           [activeModelId]: {
@@ -255,8 +291,11 @@ export const applyAcpSessionConfigEditTable = <V>(
     }
   }
   return {
-    ...table,
+    ...(table.mode ? { mode: table.mode } : {}),
+    ...(table.model ? { model: table.model } : {}),
     configOptions: { ...table.configOptions, [edit.configId]: codec.wrap(edit.value) },
+    ...(nextPin ? { unlistedModelPin: nextPin } : {}),
+    ...(table.modelConfigOptions ? { modelConfigOptions: table.modelConfigOptions } : {}),
   };
 };
 
@@ -341,11 +380,7 @@ export const findGenericModelSelector = (
   modelOptions: readonly AcpSessionSelectOption[],
   configOptionSelectors: readonly AcpConfigOptionSelector[]
 ): AcpConfigOptionSelector | undefined =>
-  modelOptions.length === 0
-    ? configOptionSelectors.find(
-        (selector) => selector.category === 'model' && selector.type === 'select'
-      )
-    : undefined;
+  modelOptions.length === 0 ? configOptionSelectors.find(isModelConfigOptionSelector) : undefined;
 
 /**
  * Carry unsent edits across a preference-revision boundary (a turn was
@@ -400,10 +435,16 @@ export const fenceAcpSessionUserEdits = (
   if (!mode && !model && Object.keys(configOptions).length === 0 && !hasModelConfigOptions) {
     return EMPTY_ACP_SESSION_USER_CONFIG_EDITS;
   }
+  const unlistedModelPin = retainUnlistedModelPin(
+    edits.unlistedModelPin,
+    { model, configOptions },
+    (value) => value
+  );
   return {
     ...(mode ? { mode } : {}),
     ...(model ? { model } : {}),
     configOptions,
+    ...(unlistedModelPin ? { unlistedModelPin } : {}),
     ...(hasModelConfigOptions ? { modelConfigOptions } : {}),
   };
 };
@@ -454,6 +495,7 @@ export const areAcpSessionConfigPreferencesEqual = (
   if (!left || !right) return false;
   if ((left.modeId ?? null) !== (right.modeId ?? null)) return false;
   if ((left.modelId ?? null) !== (right.modelId ?? null)) return false;
+  if (Boolean(left.preserveUnlistedModel) !== Boolean(right.preserveUnlistedModel)) return false;
   if (!areFlatConfigRecordsEqual(left.configOptionValues, right.configOptionValues)) return false;
   return areModelConfigMapsEqual(left.modelConfigOptionValues, right.modelConfigOptionValues);
 };
@@ -472,12 +514,11 @@ export type AcpSessionConfigCandidates = {
 
 /**
  * Stage 1 — the UNVALIDATED head of each priority chain, computed without any
- * capability knowledge. This is what feeds capability lookups
- * (`useSessionAcpSelectorContext`): the selector catalog may depend on the
- * candidate model (Codex reasoning tiers) and enrich menus with an
- * out-of-catalog candidate, and taking candidates instead of the validated
- * result is what keeps that dependency ACYCLIC — options never feed back into
- * the values they were derived from.
+ * capability knowledge. This feeds pure catalog lookups
+ * (`useSessionAcpSelectorContext`), keeping the dependency ACYCLIC and leaving
+ * authoritative catalog checks (Role editor compatibility and stale non-Role
+ * fallbacks) untouched. Unlisted Role-model preservation and enriched selector
+ * options live exclusively in Stage 2 (`resolveAcpSessionConfigSelection`).
  */
 export const buildAcpSessionConfigCandidates = (
   inputs: AcpSessionConfigSelectionInputs
@@ -527,6 +568,7 @@ export type AcpSessionSelectorOptionsInput = {
 export type ResolvedAcpSessionConfigSelection = {
   selectedModeId: string | null;
   selectedModelId: string | null;
+  modelOptions: AcpSessionSelectOption[];
   configOptionValues: Record<string, AcpConfigOptionValue>;
   /** Selectors re-normalized for the RESOLVED model; dispatch filtering must use these, not the candidate-model input ones. */
   configOptionSelectors: AcpConfigOptionSelector[];
@@ -543,7 +585,8 @@ const resolveSelectField = (
   preferredValue: string | null | undefined,
   options: AcpSessionSelectOption[],
   defaultValue: string | null,
-  authority: AcpCapabilityAuthority
+  authority: AcpCapabilityAuthority,
+  unlistedPolicy?: { readonly allowEdit?: boolean; readonly allowPreference?: boolean }
 ): string | null => {
   if (authority !== 'authoritative') {
     // Non-authoritative capabilities take stored values at their word — an
@@ -551,13 +594,19 @@ const resolveSelectField = (
     if (edit) return edit.value;
     return runtimeValue ?? preferredValue ?? defaultValue;
   }
-  if (options.length === 0) {
-    return null;
+  if (unlistedPolicy?.allowEdit && edit?.value) {
+    return edit.value;
   }
   for (const candidate of [edit?.value, runtimeValue, preferredValue]) {
     if (isSelectValueValid(options, candidate)) {
       return candidate;
     }
+  }
+  if (unlistedPolicy?.allowPreference && !edit && !runtimeValue && preferredValue) {
+    return preferredValue;
+  }
+  if (options.length === 0) {
+    return null;
   }
   return isSelectValueValid(options, defaultValue) ? defaultValue : (options[0]?.value ?? null);
 };
@@ -661,6 +710,16 @@ const resolveConfigOptionValues = (
         hasPerModelEdit || configId in edits.configOptions
           ? coerceFastModeConfigOptionValue(selector, rawEditValue)
           : undefined;
+      const isModelSelect = isModelConfigOptionSelector(selector);
+      if (
+        isModelSelect &&
+        edits.unlistedModelPin?.kind === 'config' &&
+        edits.unlistedModelPin.configId === configId &&
+        edits.unlistedModelPin.value === rawEditValue
+      ) {
+        configOptionValues[configId] = rawEditValue;
+        continue;
+      }
       if (isConfigOptionValueValid(selector, editValue)) {
         configOptionValues[configId] = editValue;
         continue;
@@ -679,6 +738,18 @@ const resolveConfigOptionValues = (
             ? preferences.configOptionValues?.[configId]
             : undefined;
       const preferredValue = coerceFastModeConfigOptionValue(selector, rawPreferredValue);
+      if (
+        isModelSelect &&
+        !runtimeTable &&
+        preferences.preserveUnlistedModel &&
+        !(configId in edits.configOptions) &&
+        typeof rawPreferredValue === 'string' &&
+        rawPreferredValue &&
+        !isConfigOptionValueValid(selector, preferredValue)
+      ) {
+        configOptionValues[configId] = rawPreferredValue;
+        continue;
+      }
       configOptionValues[configId] = isConfigOptionValueValid(selector, preferredValue)
         ? preferredValue
         : selector.currentValue;
@@ -733,18 +804,28 @@ export const resolveAcpSessionConfigSelection = (
     defaultModeId,
     capabilityAuthority
   );
+  const genericModel = findGenericModelSelector(modelOptions, configOptionSelectors);
+  const synthesizeDedicatedModel =
+    !genericModel && selectorOptions.unnormalizedConfigOptionSelectors === undefined;
   const selectedModelId = resolveSelectField(
     edits.model,
     runtimePreferences?.modelId,
     preferences.modelId,
     modelOptions,
     defaultModelId,
-    capabilityAuthority
+    capabilityAuthority,
+    synthesizeDedicatedModel
+      ? {
+          allowEdit:
+            edits.unlistedModelPin?.kind === 'model' &&
+            edits.unlistedModelPin.value === edits.model?.value,
+          allowPreference: preferences.preserveUnlistedModel,
+        }
+      : undefined
   );
   // Generic agents send the model through its category-bound config id, never
   // the dedicated modelId field. Validate it with the same table rules first;
   // a full runtime snapshot must not resurrect preference keys it omitted.
-  const genericModel = findGenericModelSelector(modelOptions, configOptionSelectors);
   const modelValues = genericModel
     ? resolveConfigOptionValues(inputs, [genericModel], capabilityAuthority)
     : undefined;
@@ -775,11 +856,25 @@ export const resolveAcpSessionConfigSelection = (
     genericModelConfigId: genericModel?.configId,
   });
 
+  const enriched =
+    edits.unlistedModelPin || preferences.preserveUnlistedModel
+      ? withPreservedUnlistedModelOptions(
+          { modelOptions, configOptionSelectors: selectors },
+          {
+            agentType: target?.agentType,
+            selectedModelId,
+            configOptionValues,
+            synthesizeDedicatedModel,
+          }
+        )
+      : { modelOptions, configOptionSelectors: selectors };
+
   return {
     selectedModeId,
     selectedModelId,
+    modelOptions: enriched.modelOptions,
     configOptionValues,
-    configOptionSelectors: selectors,
+    configOptionSelectors: enriched.configOptionSelectors,
   };
 };
 
@@ -797,12 +892,21 @@ export const resolveAcpSessionConfigSelection = (
 export const filterAcpSessionConfigOptionValues = (
   values: Record<string, AcpConfigOptionValue> | undefined,
   selectors: readonly AcpConfigOptionSelector[],
-  options: { switchesModel?: boolean } = {}
+  options: { switchesModel?: boolean; preserveUnlistedModel?: boolean } = {}
 ): Record<string, AcpConfigOptionValue> => {
   const filtered: Record<string, AcpConfigOptionValue> = {};
   for (const selector of selectors) {
     const value = values?.[selector.configId];
     if (value === undefined) {
+      continue;
+    }
+    if (
+      options.preserveUnlistedModel === true &&
+      isModelConfigOptionSelector(selector) &&
+      typeof value === 'string' &&
+      value.length > 0
+    ) {
+      filtered[selector.configId] = value;
       continue;
     }
     if (options.switchesModel === true && isThoughtLevelSelector(selector)) {

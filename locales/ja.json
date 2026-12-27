@@ -5912,7 +5912,6 @@
   "settings.agentRoles.unavailable.machineUnknown": "マシンを利用する権限がありません",
   "settings.agentRoles.unavailable.agentConfigMissing": "エージェント設定が存在しません",
   "settings.agentRoles.unavailable.agentConfigMismatch": "エージェント設定が別のマシンに属しています",
-  "settings.agentRoles.unavailable.modelUnavailable": "保存されているモデルがエージェントで提供されなくなりました。このロールを編集して別のモデルを選択してください",
   "settings.agentRoles.unavailable.modeUnavailable": "保存されている権限モードがエージェントで提供されなくなりました。このロールを編集して別のモードを選択してください",
   "settings.agentRoles.form.name": "名前",
   "settings.agentRoles.form.sectionTarget": "実行先",

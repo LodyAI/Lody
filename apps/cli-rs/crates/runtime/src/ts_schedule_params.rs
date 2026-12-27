@@ -651,54 +651,47 @@ pub(crate) fn normalize_and_validate_schedule_agent_overrides(
 
     // Step 2: Validate against advertised capabilities if cached.
     if let Some(cap) = capability.as_ref() {
-        if let Some(ref mode) = mode_id {
-            let mode_opt = cap_base_opts
+        let find_option_by_category = |category: &str| {
+            cap_base_opts
                 .iter()
-                .find(|o| o.get("category").and_then(Value::as_str) == Some("mode"));
-            let mode_ok = if let Some(opt) = mode_opt {
-                select_option_contains_value(opt, &Value::String(mode.clone()))
-            } else if let Some(modes) = cap.get("modes").and_then(Value::as_array)
-                && !modes.is_empty()
-            {
-                modes
-                    .iter()
-                    .any(|m| m.get("id").and_then(Value::as_str) == Some(mode.as_str()))
-            } else {
-                true
-            };
-            if !mode_ok {
-                return Err("PERMISSION_UNAVAILABLE");
+                .find(|o| o.get("category").and_then(Value::as_str) == Some(category))
+        };
+        let selector_value_supported = |category: &str, legacy_key: &str, value: &str| {
+            if let Some(opt) = find_option_by_category(category) {
+                return select_option_contains_value(opt, &Value::String(value.to_string()));
             }
-        }
+            if let Some(items) = cap.get(legacy_key).and_then(Value::as_array)
+                && !items.is_empty()
+            {
+                return items.iter().any(|item| {
+                    if legacy_key == "models" {
+                        item.get("modelId")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            == Some(value)
+                    } else {
+                        item.get("id").and_then(Value::as_str) == Some(value)
+                    }
+                });
+            }
+            true
+        };
 
-        if let Some(ref model) = model_id {
-            let model_opt = cap_base_opts
-                .iter()
-                .find(|o| o.get("category").and_then(Value::as_str) == Some("model"));
-            let model_ok = if let Some(opt) = model_opt {
-                select_option_contains_value(opt, &Value::String(model.clone()))
-            } else if let Some(models) = cap.get("models").and_then(Value::as_array)
-                && !models.is_empty()
-            {
-                models.iter().any(|m| {
-                    m.get("modelId")
-                        .or_else(|| m.get("id"))
-                        .and_then(Value::as_str)
-                        == Some(model.as_str())
-                })
-            } else {
-                true
-            };
-            if !model_ok {
-                return Err("OWNER_OR_AGENT_UNAVAILABLE");
-            }
+        if let Some(ref mode) = mode_id
+            && !selector_value_supported("mode", "modes", mode)
+        {
+            return Err("PERMISSION_UNAVAILABLE");
+        }
+        if agent_role.is_none()
+            && let Some(ref model) = model_id
+            && !selector_value_supported("model", "models", model)
+        {
+            return Err("OWNER_OR_AGENT_UNAVAILABLE");
         }
 
         if let Some(ref opts) = normalized_opts {
             let effective_model_id = model_id.as_deref().or_else(|| {
-                cap_base_opts
-                    .iter()
-                    .find(|o| o.get("category").and_then(Value::as_str) == Some("model"))
+                find_option_by_category("model")
                     .and_then(|o| o.get("id").and_then(Value::as_str))
                     .and_then(|id| opts.get(id).and_then(Value::as_str))
             });
@@ -717,6 +710,9 @@ pub(crate) fn normalize_and_validate_schedule_agent_overrides(
                         return Err("OWNER_OR_AGENT_UNAVAILABLE");
                     }
                 } else if opt_type == "select" && !select_option_contains_value(opt, value) {
+                    if agent_role.is_some() && category == "model" {
+                        continue;
+                    }
                     if matches!(category, "mode" | "_permission") {
                         return Err("PERMISSION_UNAVAILABLE");
                     }

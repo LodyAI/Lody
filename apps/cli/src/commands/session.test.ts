@@ -3423,6 +3423,47 @@ describe('Machine Flock freshness fallback validation', () => {
     }
   });
 
+  it('allows Agent Role creation with an unlisted modelId or generic model option', async () => {
+    const confirmed = readFixture(createAcpCapability()).manager;
+    const roleResult = await resolve(
+      confirmed,
+      { modelId: 'unlisted-role-model' },
+      { agentRoleId: 'role-1' }
+    );
+    expect(roleResult.modelId).toBe('unlisted-role-model');
+
+    const genericCapability: AcpCapabilityCacheEntry = {
+      ...createAcpCapability(),
+      configOptions: [
+        ...(createAcpCapability().configOptions ?? []),
+        {
+          id: 'agent_model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'model-a',
+          options: [{ value: 'model-a', name: 'Model A' }],
+        },
+      ],
+    };
+    const genericConfirmed = readFixture(genericCapability).manager;
+    const genericRoleResult = await resolve(
+      genericConfirmed,
+      { configOptionValues: { agent_model: 'unlisted-generic-model' } },
+      { agentRoleId: 'role-1' }
+    );
+    expect(genericRoleResult.configOptionValues).toEqual({
+      agent_model: 'unlisted-generic-model',
+    });
+    await expect(
+      resolve(
+        confirmed,
+        { modeId: 'unknown-mode', modelId: 'unlisted-role-model' },
+        { agentRoleId: 'role-1' }
+      )
+    ).rejects.toThrow('Unsupported ACP mode');
+  });
+
   it('does not classify explicit Plan/permission conflicts as stale capability data', async () => {
     const capability = {
       ...createAcpCapability(),

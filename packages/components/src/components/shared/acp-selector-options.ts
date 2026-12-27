@@ -72,6 +72,11 @@ export const CODEX_COLLABORATION_MODE_PLAN_VALUE = ACP_COLLABORATION_MODE_PLAN_V
 export const CONFIG_OPTION_ON_VALUE = ACP_CONFIG_OPTION_ON_VALUE;
 export const CONFIG_OPTION_OFF_VALUE = ACP_CONFIG_OPTION_OFF_VALUE;
 
+export const isModelConfigOptionSelector = (
+  selector: AcpConfigOptionSelector
+): selector is AcpSelectConfigOptionSelector =>
+  selector.category === 'model' && selector.type === 'select';
+
 export const isOnOffSelectSelector = (selector: AcpSelectConfigOptionSelector): boolean => {
   const values = new Set(selector.options.map((option) => option.value));
   return values.has(CONFIG_OPTION_ON_VALUE) && values.has(CONFIG_OPTION_OFF_VALUE);
@@ -959,3 +964,59 @@ const buildNormalizedSelectors = (
       selectedModelId: target ? resolveSelectedModelId(resolved.configOptions, target) : undefined,
     }
   );
+
+/**
+ * Appends already-selected Role model values that are absent from the
+ * authoritative catalog so pickers and dispatch keep the Role attached without
+ * mutating Stage-1 catalog checks (editor warnings and non-Role fallbacks).
+ */
+export const withPreservedUnlistedModelOptions = (
+  options: Pick<AcpSelectorOptions, 'modelOptions' | 'configOptionSelectors'>,
+  target: Pick<AcpSelectorTarget, 'agentType' | 'selectedModelId' | 'configOptionValues'> & {
+    synthesizeDedicatedModel?: boolean;
+  }
+): Pick<AcpSelectorOptions, 'modelOptions' | 'configOptionSelectors'> => {
+  let modelOptions = options.modelOptions;
+  if (
+    target.selectedModelId &&
+    (modelOptions.length > 0 || target.synthesizeDedicatedModel) &&
+    !modelOptions.some((option) => option.value === target.selectedModelId)
+  ) {
+    modelOptions = [
+      ...modelOptions,
+      {
+        value: target.selectedModelId,
+        label: formatModelLabel(target.selectedModelId, target),
+        description: undefined,
+      },
+    ];
+  }
+  let selectorsChanged = false;
+  const nextSelectors = options.configOptionSelectors.map((selector) => {
+    if (!isModelConfigOptionSelector(selector)) return selector;
+    const value = target.configOptionValues?.[selector.configId];
+    if (
+      typeof value !== 'string' ||
+      !value ||
+      selector.options.some((option) => option.value === value)
+    ) {
+      return selector;
+    }
+    selectorsChanged = true;
+    return {
+      ...selector,
+      options: [
+        ...selector.options,
+        { value, label: formatModelLabel(value, target), description: undefined },
+      ],
+    };
+  });
+  const configOptionSelectors = selectorsChanged ? nextSelectors : options.configOptionSelectors;
+  if (
+    modelOptions === options.modelOptions &&
+    configOptionSelectors === options.configOptionSelectors
+  ) {
+    return options;
+  }
+  return { modelOptions, configOptionSelectors };
+};

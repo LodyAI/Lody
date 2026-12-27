@@ -94,7 +94,6 @@ describe('useSessionAgentRole', () => {
       runConfigHasUserEdits: hookProps.runConfigHasUserEdits,
       machineId: 'machine-1' as MachineId,
       agentConfigId: 'agent-1' as AgentConfigId,
-      modelOptions: [{ value: 'model-1', label: 'Model 1' }],
       selectedModelId: hookProps.selectedModelId,
       modeOptions: [],
       selectedModeId: null,

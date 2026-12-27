@@ -18,6 +18,7 @@ import {
   EMPTY_ACP_SESSION_USER_CONFIG_EDITS,
   applyAcpSessionUserConfigEdit,
   buildAcpSessionConfigCandidates,
+  fenceAcpSessionUserEdits,
   filterAcpSessionConfigOptionValues,
   overlayFlatAcpSessionConfigPreferences,
   resolveAcpSessionConfigSelection,
@@ -25,6 +26,14 @@ import {
   type AcpSessionSelectorOptionsInput,
   type AcpSessionUserConfigEdits,
 } from '../src/lib/acp-session-config-selection';
+import {
+  captureSessionRunConfigDraftAcceptance,
+  editSessionRunConfigDraftAtom,
+  getSessionRunConfigDraftKey,
+  registerSessionRunConfigDraftLeaseAtom,
+  sessionRunConfigDraftsAtom,
+  setSessionRunConfigDraftAccountAtom,
+} from '../src/atoms/session-run-config-drafts';
 
 const emptyEdits = EMPTY_ACP_SESSION_USER_CONFIG_EDITS;
 
@@ -409,6 +418,183 @@ describe('ACP session config derivation', () => {
       reasoning_effort: 'xhigh',
     });
     expect(filterAcpSessionConfigOptionValues(pinned, selectors)).toEqual({});
+  });
+
+  it('retains unlisted Role models in Stage 2 with enriched options until runtime or manual edits override them', () => {
+    const authoritative: AcpSessionSelectorOptionsInput = {
+      ...baseOptions,
+      capabilityAuthority: 'authoritative',
+      modelOptions: [{ value: 'listed', label: 'Listed' }],
+      defaultModelId: 'listed',
+      configOptionSelectors: [],
+    };
+    const rolePrefs = { modelId: 'unlisted-role-model', preserveUnlistedModel: true };
+    const fromRole = resolveAcpSessionConfigSelection(
+      { edits: emptyEdits, preferences: rolePrefs },
+      authoritative
+    );
+    expect(fromRole.selectedModelId).toBe('unlisted-role-model');
+    expect(fromRole.modelOptions.map((option) => option.value)).toEqual([
+      'listed',
+      'unlisted-role-model',
+    ]);
+    const synthesized = resolveAcpSessionConfigSelection(
+      { edits: emptyEdits, preferences: rolePrefs },
+      { ...authoritative, modelOptions: [], defaultModelId: null }
+    );
+    expect(synthesized.selectedModelId).toBe('unlisted-role-model');
+    expect(synthesized.modelOptions.map((option) => option.value)).toEqual(['unlisted-role-model']);
+    // Runtime baseline wins over preserveUnlistedModel.
+    expect(
+      resolveAcpSessionConfigSelection(
+        {
+          edits: emptyEdits,
+          preferences: rolePrefs,
+          runtimePreferences: { modelId: 'listed' },
+        },
+        authoritative
+      ).selectedModelId
+    ).toBe('listed');
+    expect(
+      resolveAcpSessionConfigSelection(
+        { edits: { model: { value: 'listed' }, configOptions: {} }, preferences: rolePrefs },
+        authoritative
+      ).selectedModelId
+    ).toBe('listed');
+    const pinnedModelEdit = applyAcpSessionUserConfigEdit(
+      emptyEdits,
+      { type: 'model', value: 'unlisted-role-model', preserveUnlisted: true },
+      { fallbackModelId: null, resolvedModelId: null, modelConfigId: null, perModelConfigIds: new Set() }
+    );
+    expect(pinnedModelEdit.unlistedModelPin).toEqual({
+      kind: 'model',
+      value: 'unlisted-role-model',
+    });
+    expect(
+      resolveAcpSessionConfigSelection({ edits: pinnedModelEdit, preferences: {} }, authoritative)
+        .selectedModelId
+    ).toBe('unlisted-role-model');
+
+    const genericSelectors: AcpSessionSelectorOptionsInput['configOptionSelectors'] = [
+      {
+        configId: 'agent_model',
+        category: 'model',
+        label: 'Model',
+        type: 'select',
+        currentValue: 'listed',
+        options: [{ value: 'listed', label: 'Listed' }],
+      },
+      {
+        configId: 'mode',
+        category: 'mode',
+        label: 'Mode',
+        type: 'select',
+        currentValue: 'ask',
+        options: [{ value: 'ask', label: 'Ask' }],
+      },
+    ];
+    const genericAuth: AcpSessionSelectorOptionsInput = {
+      capabilityAuthority: 'authoritative',
+      modeOptions: [],
+      modelOptions: [],
+      defaultModeId: null,
+      defaultModelId: null,
+      configOptionSelectors: genericSelectors,
+      unnormalizedConfigOptionSelectors: genericSelectors,
+    };
+    const genericRoleEdit = applyAcpSessionUserConfigEdit(
+      emptyEdits,
+      { type: 'config', configId: 'agent_model', value: 'unlisted-generic', preserveUnlisted: true },
+      {
+        fallbackModelId: null,
+        resolvedModelId: null,
+        modelConfigId: null,
+        perModelConfigIds: new Set(),
+      }
+    );
+    expect(genericRoleEdit.unlistedModelPin).toEqual({
+      kind: 'config',
+      configId: 'agent_model',
+      value: 'unlisted-generic',
+    });
+    const genericResolved = resolveAcpSessionConfigSelection(
+      { edits: genericRoleEdit, preferences: {} },
+      genericAuth
+    );
+    expect(genericResolved.configOptionValues).toMatchObject({ agent_model: 'unlisted-generic' });
+    expect(genericResolved.configOptionSelectors[0]?.options.map((o) => o.value)).toEqual([
+      'listed',
+      'unlisted-generic',
+    ]);
+    // Fencing keeps pin while the config edit diverges, and retires it once captured or replaced.
+    expect(
+      fenceAcpSessionUserEdits(genericRoleEdit, {
+        targetChanged: false,
+        preserveUnsentUserEdits: true,
+        preferences: { configOptionValues: { other: 'x' } },
+      }).unlistedModelPin
+    ).toEqual({ kind: 'config', configId: 'agent_model', value: 'unlisted-generic' });
+    expect(
+      fenceAcpSessionUserEdits(genericRoleEdit, {
+        targetChanged: false,
+        preserveUnsentUserEdits: true,
+        preferences: { configOptionValues: { agent_model: 'unlisted-generic' } },
+      }).unlistedModelPin
+    ).toBeUndefined();
+    expect(
+      resolveAcpSessionConfigSelection(
+        {
+          edits: emptyEdits,
+          preferences: {
+            configOptionValues: { agent_model: 'unlisted-generic' },
+            preserveUnlistedModel: true,
+          },
+          runtimePreferences: { configOptionValues: { agent_model: 'listed' } },
+        },
+        genericAuth
+      ).configOptionValues
+    ).toMatchObject({ agent_model: 'listed' });
+    expect(
+      filterAcpSessionConfigOptionValues(
+        { agent_model: 'unlisted-generic', mode: 'gone-mode' },
+        genericSelectors,
+        { preserveUnlistedModel: true }
+      )
+    ).toEqual({ agent_model: 'unlisted-generic' });
+
+    // Draft acceptance retires unlistedModelPin only when the pinned generic model is sent.
+    const store = createStore();
+    store.set(setSessionRunConfigDraftAccountAtom, 'acct-1');
+    const scope = { accountId: 'acct-1', workspaceId: 'ws-1', sessionId: 's-1', targetKey: 't-1' };
+    const lease = store.set(registerSessionRunConfigDraftLeaseAtom, scope);
+    store.set(editSessionRunConfigDraftAtom, {
+      lease,
+      edit: {
+        type: 'config',
+        configId: 'agent_model',
+        value: 'unlisted-generic',
+        preserveUnlisted: true,
+      },
+    });
+    store.set(editSessionRunConfigDraftAtom, {
+      lease,
+      edit: { type: 'config', configId: 'mode', value: 'ask' },
+    });
+    const draftKey = getSessionRunConfigDraftKey(scope);
+    const acceptModeOnly = captureSessionRunConfigDraftAcceptance(store, lease, {
+      configOptionValues: { mode: 'ask' },
+    });
+    acceptModeOnly?.();
+    expect(store.get(sessionRunConfigDraftsAtom).get(draftKey)?.unlistedModelPin).toEqual({
+      kind: 'config',
+      configId: 'agent_model',
+      value: 'unlisted-generic',
+    });
+    const acceptModel = captureSessionRunConfigDraftAcceptance(store, lease, {
+      configOptionValues: { agent_model: 'unlisted-generic' },
+    });
+    acceptModel?.();
+    expect(store.get(sessionRunConfigDraftsAtom).get(draftKey)).toBeUndefined();
   });
 });
 

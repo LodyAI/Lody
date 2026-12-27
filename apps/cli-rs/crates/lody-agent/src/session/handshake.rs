@@ -12,7 +12,8 @@ use crate::protocol::ProtocolVersionCache;
 use crate::quirks::OpenPreference;
 use lody_ports::{
     AcpAuthMethodSummary, AcpFailure, AcpForkRequest, AcpGoalCapability, AcpOp, AcpProtocolVersion,
-    AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSpawnSpec, McpServerTransport,
+    AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSessionStartupConfig, AcpSpawnSpec,
+    McpServerTransport,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -586,6 +587,60 @@ fn build_mcp_servers_and_bridges(
     (servers, bridges)
 }
 
+struct SessionEstablishRequest<'a> {
+    method: &'a str,
+    base_params: serde_json::Map<String, Value>,
+    /// Non-config metadata (provider quirks and `forkAtTurn`) preserved across fallback retries.
+    base_meta: Option<Value>,
+    initial_config: Option<&'a AcpSessionStartupConfig>,
+    protocol_version: AcpProtocolVersion,
+    allow_v2_config_options: bool,
+}
+
+impl SessionEstablishRequest<'_> {
+    fn build_params(&self, include_initial_config: bool) -> (Value, bool) {
+        let mut params = self.base_params.clone();
+        let mut meta = self.base_meta.clone();
+        let mut has_initial_config = false;
+        if include_initial_config && let Some(sc) = self.initial_config {
+            if self.allow_v2_config_options
+                && let Some(cfg_opts) = encode_v2_initial_config_options(sc)
+            {
+                params.insert("configOptions".to_string(), Value::Array(cfg_opts));
+                has_initial_config = true;
+            }
+            if let Some(encoded) =
+                encode_session_setup_config_meta(self.protocol_version, sc, meta.clone())
+            {
+                meta = Some(encoded);
+                has_initial_config = true;
+            }
+        }
+        if let Some(meta) = meta {
+            params.insert("_meta".to_string(), meta);
+        }
+        (Value::Object(params), has_initial_config)
+    }
+
+    fn call(&self, rpc: &RpcChannel, timeout: Duration) -> Result<Value, AcpFailure> {
+        let (params, has_initial_config) = self.build_params(true);
+        match rpc.call_blocking(self.method, params, timeout) {
+            Err(err) if has_initial_config && err.is_initial_session_config_rejection() => {
+                lody_telemetry::tracing::warn!(
+                    adapter_id = %rpc.supervisor.adapter_id(),
+                    pid = rpc.supervisor.pid(),
+                    method = self.method,
+                    error = %err,
+                    "acp session open rejected initial config; retrying without initial model/config"
+                );
+                let (fallback_params, _) = self.build_params(false);
+                rpc.call_blocking(self.method, fallback_params, timeout)
+            }
+            other => other,
+        }
+    }
+}
+
 pub(crate) fn open_session_with_policy(
     rpc: &RpcChannel,
     spec: &AcpSpawnSpec,
@@ -627,51 +682,40 @@ pub(crate) fn open_session_with_policy(
         return Err(AcpFailure::Unsupported(AcpOp::SessionResume));
     }
 
-    let setup_meta = |sid_hint: Option<&str>| {
-        let base = rpc
-            .state
+    let base_setup_meta = |sid_hint: Option<&str>| {
+        rpc.state
             .lock()
             .quirks
-            .session_setup_meta(negotiated.protocol_version, sid_hint);
-        match spec.session_config.as_ref() {
-            Some(sc) => encode_session_setup_config_meta(negotiated.protocol_version, sc, base),
-            None => base,
-        }
+            .session_setup_meta(negotiated.protocol_version, sid_hint)
     };
-    let setup_v2_config_options = || {
-        (negotiated.protocol_version == AcpProtocolVersion::V2 && negotiated.options_probe)
-            .then_some(spec.session_config.as_ref())
-            .flatten()
-            .and_then(encode_v2_initial_config_options)
-    };
-
     let additional_directories = resolve_additional_directories(spec, negotiated)?;
 
     let try_existing = |method: &str,
                         existing_sid: &str,
                         is_v2_resume: bool|
      -> Result<Option<(String, Value)>, AcpFailure> {
-        let mut params = serde_json::Map::new();
-        params.insert("sessionId".to_string(), json!(existing_sid));
-        params.insert("cwd".to_string(), json!(spec.cwd));
-        params.insert("mcpServers".to_string(), json!(mcp_servers));
+        let mut base_params = serde_json::Map::new();
+        base_params.insert("sessionId".to_string(), json!(existing_sid));
+        base_params.insert("cwd".to_string(), json!(spec.cwd));
+        base_params.insert("mcpServers".to_string(), json!(mcp_servers));
         if !additional_directories.is_empty() {
-            params.insert(
+            base_params.insert(
                 "additionalDirectories".to_string(),
                 json!(additional_directories),
             );
         }
         if is_v2_resume {
-            params.insert("replayFrom".to_string(), json!({ "type": "start" }));
-            if let Some(cfg_opts) = setup_v2_config_options() {
-                params.insert("configOptions".to_string(), Value::Array(cfg_opts));
-            }
+            base_params.insert("replayFrom".to_string(), json!({ "type": "start" }));
         }
-        if let Some(meta) = setup_meta(Some(existing_sid)) {
-            params.insert("_meta".to_string(), meta);
-        }
-
-        match rpc.call_blocking(method, Value::Object(params), timeout) {
+        let req = SessionEstablishRequest {
+            method,
+            base_params,
+            base_meta: base_setup_meta(Some(existing_sid)),
+            initial_config: spec.session_config.as_ref(),
+            protocol_version: negotiated.protocol_version,
+            allow_v2_config_options: is_v2_resume && negotiated.options_probe,
+        };
+        match req.call(rpc, timeout) {
             Ok(res) => {
                 let sid = res
                     .get("sessionId")
@@ -730,22 +774,25 @@ pub(crate) fn open_session_with_policy(
     let (sid, session_resp) = match restored {
         Some(pair) => pair,
         None => {
-            let mut params = serde_json::Map::new();
-            params.insert("cwd".to_string(), json!(spec.cwd));
-            params.insert("mcpServers".to_string(), json!(mcp_servers));
+            let mut base_params = serde_json::Map::new();
+            base_params.insert("cwd".to_string(), json!(spec.cwd));
+            base_params.insert("mcpServers".to_string(), json!(mcp_servers));
             if !additional_directories.is_empty() {
-                params.insert(
+                base_params.insert(
                     "additionalDirectories".to_string(),
                     json!(additional_directories),
                 );
             }
-            if let Some(cfg_opts) = setup_v2_config_options() {
-                params.insert("configOptions".to_string(), Value::Array(cfg_opts));
+            let new_res = SessionEstablishRequest {
+                method: "session/new",
+                base_params,
+                base_meta: base_setup_meta(Some(&rpc.supervisor.pid().to_string())),
+                initial_config: spec.session_config.as_ref(),
+                protocol_version: negotiated.protocol_version,
+                allow_v2_config_options: negotiated.protocol_version == AcpProtocolVersion::V2
+                    && negotiated.options_probe,
             }
-            if let Some(meta) = setup_meta(Some(&rpc.supervisor.pid().to_string())) {
-                params.insert("_meta".to_string(), meta);
-            }
-            let new_res = rpc.call_blocking("session/new", Value::Object(params), timeout)?;
+            .call(rpc, timeout)?;
             let sid = new_res
                 .get("sessionId")
                 .and_then(Value::as_str)
@@ -825,19 +872,11 @@ pub(crate) fn read_adapter_turn_id(update: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// Builds `session/fork` params like the TS V1/V2 drivers: V1 carries
-/// `_meta.lody.forkAtTurn`, V2 additionally carries `ai.lody/fork_at_turn`.
-pub(crate) fn build_session_fork_params(
+fn with_fork_at_turn_meta(
     protocol_version: AcpProtocolVersion,
-    cwd: &std::path::Path,
-    mcp_servers: &[Value],
     fork: &AcpForkRequest,
     client_meta: Option<Value>,
-) -> Value {
-    let mut params = serde_json::Map::new();
-    params.insert("sessionId".to_string(), json!(fork.source_session_id));
-    params.insert("cwd".to_string(), json!(cwd));
-    params.insert("mcpServers".to_string(), json!(mcp_servers));
+) -> Option<Value> {
     let mut meta = client_meta
         .and_then(|m| m.as_object().cloned())
         .unwrap_or_default();
@@ -859,8 +898,24 @@ pub(crate) fn build_session_fork_params(
             meta.insert("ai.lody/fork_at_turn".to_string(), marker);
         }
     }
-    if !meta.is_empty() {
-        params.insert("_meta".to_string(), Value::Object(meta));
+    (!meta.is_empty()).then_some(Value::Object(meta))
+}
+
+/// Builds `session/fork` params like the TS V1/V2 drivers: V1 carries
+/// `_meta.lody.forkAtTurn`, V2 additionally carries `ai.lody/fork_at_turn`.
+pub(crate) fn build_session_fork_params(
+    protocol_version: AcpProtocolVersion,
+    cwd: &std::path::Path,
+    mcp_servers: &[Value],
+    fork: &AcpForkRequest,
+    client_meta: Option<Value>,
+) -> Value {
+    let mut params = serde_json::Map::new();
+    params.insert("sessionId".to_string(), json!(fork.source_session_id));
+    params.insert("cwd".to_string(), json!(cwd));
+    params.insert("mcpServers".to_string(), json!(mcp_servers));
+    if let Some(meta) = with_fork_at_turn_meta(protocol_version, fork, client_meta) {
+        params.insert("_meta".to_string(), meta);
     }
     Value::Object(params)
 }
@@ -887,42 +942,35 @@ pub(crate) fn fork_session_over_channel(
         rpc.supervisor.protect_external_mcp_credentials();
     }
     let (mcp_servers, bridges) = build_mcp_servers_and_bridges(spec, negotiated);
-    let client_meta = {
+    let base_meta = {
         let mut st = rpc.state.lock();
         st.mcp_http_bridges = bridges;
-        let base = st
+        let quirks_meta = st
             .quirks
             .session_setup_meta(negotiated.protocol_version, Some(&fork.source_session_id));
-        match spec.session_config.as_ref() {
-            Some(sc) => encode_session_setup_config_meta(negotiated.protocol_version, sc, base),
-            None => base,
-        }
+        with_fork_at_turn_meta(negotiated.protocol_version, fork, quirks_meta)
     };
-    let mut params = build_session_fork_params(
-        negotiated.protocol_version,
-        &spec.cwd,
-        &mcp_servers,
-        fork,
-        client_meta,
-    );
-    if negotiated.protocol_version == AcpProtocolVersion::V2
-        && negotiated.options_probe
-        && let Some(sc) = spec.session_config.as_ref()
-        && let Some(cfg_opts) = encode_v2_initial_config_options(sc)
-        && let Some(obj) = params.as_object_mut()
-    {
-        obj.insert("configOptions".to_string(), Value::Array(cfg_opts));
-    }
     let additional_directories = resolve_additional_directories(spec, negotiated)?;
-    if !additional_directories.is_empty()
-        && let Some(obj) = params.as_object_mut()
-    {
-        obj.insert(
+    let mut base_params = serde_json::Map::new();
+    base_params.insert("sessionId".to_string(), json!(fork.source_session_id));
+    base_params.insert("cwd".to_string(), json!(spec.cwd));
+    base_params.insert("mcpServers".to_string(), json!(mcp_servers));
+    if !additional_directories.is_empty() {
+        base_params.insert(
             "additionalDirectories".to_string(),
             json!(additional_directories),
         );
     }
-    let res = rpc.call_blocking("session/fork", params, timeout)?;
+    let res = SessionEstablishRequest {
+        method: "session/fork",
+        base_params,
+        base_meta,
+        initial_config: spec.session_config.as_ref(),
+        protocol_version: negotiated.protocol_version,
+        allow_v2_config_options: negotiated.protocol_version == AcpProtocolVersion::V2
+            && negotiated.options_probe,
+    }
+    .call(rpc, timeout)?;
     let sid = res
         .get("sessionId")
         .and_then(Value::as_str)
@@ -1100,6 +1148,52 @@ mod tests {
             Some("t1")
         );
         assert_eq!(read_adapter_turn_id(&json!({ "_meta": {} })), None);
+    }
+
+    #[test]
+    fn establish_request_preserves_fork_and_quirks_meta_across_config_fallback() {
+        let fork = AcpForkRequest {
+            source_session_id: "parent".to_string(),
+            fork_at_turn_id: Some("turn-9".to_string()),
+        };
+        let base_meta =
+            with_fork_at_turn_meta(AcpProtocolVersion::V2, &fork, Some(json!({ "quirk": "q" })));
+        let cfg = AcpSessionStartupConfig {
+            model_id: Some("retired-model".to_string()),
+            ..Default::default()
+        };
+        let req = SessionEstablishRequest {
+            method: "session/fork",
+            base_params: serde_json::Map::new(),
+            base_meta: base_meta.clone(),
+            initial_config: Some(&cfg),
+            protocol_version: AcpProtocolVersion::V2,
+            allow_v2_config_options: true,
+        };
+        let (initial, has_initial) = req.build_params(true);
+        assert!(has_initial);
+        assert_eq!(
+            initial["_meta"]["lody"]["sessionConfig"]["modelId"],
+            "retired-model"
+        );
+        let (fallback, fallback_has_initial) = req.build_params(false);
+        assert!(!fallback_has_initial);
+        assert!(fallback["_meta"]["lody"].get("sessionConfig").is_none());
+        assert_eq!(fallback["_meta"]["quirk"], "q");
+        assert_eq!(fallback["_meta"]["lody"]["forkAtTurn"]["turnId"], "turn-9");
+        assert_eq!(
+            fallback["_meta"]["ai.lody/fork_at_turn"]["turnId"],
+            "turn-9"
+        );
+
+        let empty_cfg = AcpSessionStartupConfig::default();
+        let empty_req = SessionEstablishRequest {
+            initial_config: Some(&empty_cfg),
+            ..req
+        };
+        let (empty_params, empty_has_initial) = empty_req.build_params(true);
+        assert!(!empty_has_initial);
+        assert_eq!(empty_params["_meta"], base_meta.unwrap());
     }
 
     #[test]

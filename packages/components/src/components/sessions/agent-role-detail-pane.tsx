@@ -392,7 +392,6 @@ export function AgentRoleDetailPane({
                  (`claude-opus-5` vs `claude-sonnet-5`), so the START is what
                  gives way when the line runs out. */
               elide="start"
-              tone={unavailableReason === 'model_unavailable' ? 'warning' : undefined}
             />
           ) : null}
           {thinkingValue ? (

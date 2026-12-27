@@ -70,6 +70,11 @@ import {
   type BotToolsExposure,
   type LodyMcpHttpEndpoint,
 } from '@/mcp/lody-mcp-http-protocol';
+import {
+  ACP_ERROR_CODES,
+  isAcpInitialSessionConfigRejection,
+  parseACPError,
+} from '@/session/acp-error-classification';
 import { TerminalManager, TerminalSpawnError } from '@/session/terminal-manager';
 import { reportError } from 'src/utils/telemetry';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -213,10 +218,11 @@ export class AgentSteerNotDeliveredError extends Error {
 }
 
 function isAcpAuthenticationRequired(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false;
-  const code = 'code' in error ? (error as { code?: unknown }).code : undefined;
-  const message = error instanceof Error ? error.message : String(error);
-  return code === -32000 && /authentication required/iu.test(message);
+  const parsed = parseACPError(error);
+  return (
+    parsed?.code === ACP_ERROR_CODES.AUTH_REQUIRED &&
+    /authentication required/iu.test(parsed.message)
+  );
 }
 
 /**
@@ -225,21 +231,11 @@ function isAcpAuthenticationRequired(error: unknown): boolean {
  * mean we never got a verdict.
  */
 function isAcpInvalidRequestError(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { readonly code?: unknown }).code === -32600
-  );
+  return parseACPError(error)?.code === ACP_ERROR_CODES.INVALID_REQUEST;
 }
 
 function isAcpMethodNotFoundError(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { readonly code?: unknown }).code === -32601
-  );
+  return parseACPError(error)?.code === ACP_ERROR_CODES.METHOD_NOT_FOUND;
 }
 
 export class AcpAuthenticationRequiredError extends Error {
@@ -2313,22 +2309,106 @@ export class AgentClient {
     for (const listener of this.configOptionsListeners) listener();
   }
 
-  private async runBoundedEstablish<T>(args: {
-    readonly thunk: (signal: AbortSignal) => Promise<T>;
+  private buildSessionEstablishSetup(
+    cwd: string,
+    mcpServers: readonly DomainMcpServerConfig[],
+    protocolVersion: AgentProtocolVersion
+  ): Omit<Parameters<AgentSessionPorts['createSession']>[0], 'signal'> {
+    const { modelId, initialConfigValues } = this.buildInitialConfigValues(protocolVersion);
+    return {
+      cwd,
+      mcpServers,
+      initialConfigValues,
+      modelId,
+      worktreeProject: this.worktreeProject,
+      ...(this.additionalDirectories.length > 0
+        ? { additionalDirectories: this.additionalDirectories }
+        : {}),
+      ...(this.options.systemPrompt !== undefined
+        ? {
+            systemPrompt: {
+              mode: 'append' as const,
+              content: this.options.systemPrompt,
+            },
+          }
+        : {}),
+    };
+  }
+
+  private async runBoundedWithInitialConfigFallback<TResult>(args: {
+    readonly setup: Omit<Parameters<AgentSessionPorts['createSession']>[0], 'signal'>;
     readonly operationName: string;
     readonly timeoutMs: number;
     readonly startupAbort?: Promise<never>;
-    readonly startupAnalyticsProps: StartupAnalyticsProps;
-    readonly sessionPath: AcpSessionPath;
-    readonly timedOutOperation: 'new_session' | 'load_session' | 'resume_session' | 'fork_session';
-    readonly errorPrefix?: string;
-  }): Promise<T> {
+    readonly call: (setup: Parameters<AgentSessionPorts['createSession']>[0]) => Promise<TResult>;
+  }): Promise<TResult> {
+    const run = async (signal: AbortSignal): Promise<TResult> => {
+      try {
+        return await args.call({ ...args.setup, signal });
+      } catch (error) {
+        const hasInitialConfig =
+          Boolean(args.setup.modelId) ||
+          Object.keys(args.setup.initialConfigValues ?? {}).length > 0;
+        if (!hasInitialConfig || signal.aborted || !isAcpInitialSessionConfigRejection(error)) {
+          throw error;
+        }
+        this.logger.debug(
+          `[${this.options.sessionId}] ${args.operationName} rejected initial session config (modelId=${
+            args.setup.modelId ?? 'none'
+          }); retrying without initial model/config: ${formatErrorMessage(error)}`
+        );
+        return await args.call({
+          ...args.setup,
+          modelId: undefined,
+          initialConfigValues: {},
+          signal,
+        });
+      }
+    };
+    return await this.sessionRuntime.runBounded(
+      (signal) => withAbort(run(signal), args.startupAbort),
+      args.operationName,
+      Math.max(0, args.timeoutMs)
+    );
+  }
+
+  private async runBoundedEstablish<T>(
+    args: (
+      | {
+          readonly setup: Omit<Parameters<AgentSessionPorts['createSession']>[0], 'signal'>;
+          readonly call: (setup: Parameters<AgentSessionPorts['createSession']>[0]) => Promise<T>;
+        }
+      | {
+          readonly thunk: (signal: AbortSignal) => Promise<T>;
+        }
+    ) & {
+      readonly operationName: string;
+      readonly timeoutMs: number;
+      readonly startupAbort?: Promise<never>;
+      readonly startupAnalyticsProps: StartupAnalyticsProps;
+      readonly sessionPath: AcpSessionPath;
+      readonly timedOutOperation:
+        | 'new_session'
+        | 'load_session'
+        | 'resume_session'
+        | 'fork_session';
+      readonly errorPrefix?: string;
+    }
+  ): Promise<T> {
     try {
-      return await this.sessionRuntime.runBounded(
-        (signal) => withAbort(args.thunk(signal), args.startupAbort),
-        args.operationName,
-        Math.max(0, args.timeoutMs)
-      );
+      return 'thunk' in args
+        ? await this.sessionRuntime.runBounded(
+            (signal) => withAbort(args.thunk(signal), args.startupAbort),
+            args.operationName,
+            Math.max(0, args.timeoutMs)
+          )
+        : await this.runBoundedWithInitialConfigFallback({
+            setup: args.setup,
+            operationName: args.operationName,
+            timeoutMs: args.timeoutMs,
+            startupAbort: args.startupAbort,
+            call: args.call,
+          });
     } catch (error) {
       if (isAcpAuthenticationRequired(error)) {
         this.authenticationRequired = true;
@@ -2896,27 +2976,11 @@ export class AgentClient {
       throw new Error(`[ACP_RESUME_UNSUPPORTED] ${reason}`);
     }
 
-    const { modelId, initialConfigValues } = this.buildInitialConfigValues(
+    const sharedSetup = this.buildSessionEstablishSetup(
+      acpSessionCwd,
+      domainMcpServers,
       transport.capabilities.protocolVersion
     );
-    const sharedSetup = {
-      cwd: acpSessionCwd,
-      mcpServers: domainMcpServers,
-      initialConfigValues,
-      modelId,
-      worktreeProject: this.worktreeProject,
-      ...(this.additionalDirectories.length > 0
-        ? { additionalDirectories: this.additionalDirectories }
-        : {}),
-      ...(this.options.systemPrompt !== undefined
-        ? {
-            systemPrompt: {
-              mode: 'append' as const,
-              content: this.options.systemPrompt,
-            },
-          }
-        : {}),
-    };
 
     let established: EstablishedAgentSession;
     if (forkSessionId) {
@@ -2929,13 +2993,13 @@ export class AgentClient {
             )
           : undefined;
       established = await this.runBoundedEstablish({
-        thunk: (signal) =>
+        setup: sharedSetup,
+        call: (setup) =>
           forkSession({
-            ...sharedSetup,
+            ...setup,
             sourceSessionId: asAgentWireSessionId(forkSessionId),
             ...(cursorId ? { cursorId } : {}),
             ...(forkSessionTurnId ? { forkAtTurnId: forkSessionTurnId } : {}),
-            signal,
           }),
         operationName: 'connection.forkSession',
         timeoutMs: timeoutOptions.newSessionTimeoutMs ?? 120_000,
@@ -2948,12 +3012,12 @@ export class AgentClient {
     } else if (resumeSessionId) {
       const resumeSession = transport.ports.resumeSession!;
       established = await this.runBoundedEstablish({
-        thunk: (signal) =>
+        setup: sharedSetup,
+        call: (setup) =>
           resumeSession({
-            ...sharedSetup,
+            ...setup,
             sessionId: asAgentWireSessionId(resumeSessionId),
             mode: shouldLoad ? 'replay_from_start' : 'reattach',
-            signal,
           }),
         operationName: shouldLoad ? 'connection.loadSession' : 'connection.resumeSession',
         timeoutMs: shouldLoad
@@ -2969,7 +3033,8 @@ export class AgentClient {
       });
     } else {
       established = await this.runBoundedEstablish({
-        thunk: (signal) => transport.ports.createSession({ ...sharedSetup, signal }),
+        setup: sharedSetup,
+        call: (setup) => transport.ports.createSession(setup),
         operationName: 'connection.newSession',
         timeoutMs: timeoutOptions.newSessionTimeoutMs ?? DEFAULT_ACP_NEW_SESSION_TIMEOUT_MS,
         startupAbort,
@@ -3056,27 +3121,11 @@ export class AgentClient {
       this.options.loadExternalMcpServers?.()
     );
     const domainMcpServers = this.convertAcpMcpServersToDomain(rawMcpServers);
-    const { modelId, initialConfigValues } = this.buildInitialConfigValues(
+    const sharedSetup = this.buildSessionEstablishSetup(
+      acpSessionCwd,
+      domainMcpServers,
       transport.capabilities.protocolVersion
     );
-    const sharedSetup = {
-      cwd: acpSessionCwd,
-      mcpServers: domainMcpServers,
-      initialConfigValues,
-      modelId,
-      worktreeProject: this.worktreeProject,
-      ...(this.additionalDirectories.length > 0
-        ? { additionalDirectories: this.additionalDirectories }
-        : {}),
-      ...(this.options.systemPrompt !== undefined
-        ? {
-            systemPrompt: {
-              mode: 'append' as const,
-              content: this.options.systemPrompt,
-            },
-          }
-        : {}),
-    };
 
     const prepared = (established: EstablishedAgentSession): acp.NewSessionResponse => {
       const response = establishedSessionToLegacyResponse(established);
@@ -3087,11 +3136,12 @@ export class AgentClient {
     if (!forkSessionTurnId) {
       try {
         return prepared(
-          await this.sessionRuntime.runBounded(
-            (signal) => transport.ports.createSession({ ...sharedSetup, signal }),
-            'connection.newSession.editAndResend',
-            timeoutMs
-          )
+          await this.runBoundedWithInitialConfigFallback({
+            setup: sharedSetup,
+            operationName: 'connection.newSession.editAndResend',
+            timeoutMs,
+            call: (setup) => transport.ports.createSession(setup),
+          })
         );
       } catch (error) {
         throw new Error(`[ACP_SESSION_PREPARE_FAILED] ${formatErrorMessage(error)}`, {
@@ -3120,18 +3170,18 @@ export class AgentClient {
 
     try {
       return prepared(
-        await this.sessionRuntime.runBounded(
-          (signal) =>
+        await this.runBoundedWithInitialConfigFallback({
+          setup: sharedSetup,
+          operationName: 'connection.forkSession.editAndResend',
+          timeoutMs,
+          call: (setup) =>
             forkSession({
-              ...sharedSetup,
+              ...setup,
               sourceSessionId: asAgentWireSessionId(sourceSessionId),
               ...(cursorId ? { cursorId } : {}),
               forkAtTurnId: forkSessionTurnId,
-              signal,
             }),
-          'connection.forkSession.editAndResend',
-          timeoutMs
-        )
+        })
       );
     } catch (error) {
       throw new Error(`[ACP_FORK_FAILED] ${formatErrorMessage(error)}`, { cause: error });

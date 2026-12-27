@@ -5917,7 +5917,6 @@
   "settings.agentRoles.unavailable.machineUnknown": "машина вам недоступна",
   "settings.agentRoles.unavailable.agentConfigMissing": "конфигурация агента больше не существует",
   "settings.agentRoles.unavailable.agentConfigMismatch": "конфигурация агента принадлежит другой машине",
-  "settings.agentRoles.unavailable.modelUnavailable": "агент больше не предоставляет сохранённую модель. Измените роль, чтобы выбрать другую",
   "settings.agentRoles.unavailable.modeUnavailable": "агент больше не поддерживает сохранённый режим разрешений. Измените роль, чтобы выбрать другой",
   "settings.agentRoles.form.name": "Название",
   "settings.agentRoles.form.sectionTarget": "Запускается на",

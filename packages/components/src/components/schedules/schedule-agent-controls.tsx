@@ -6,6 +6,7 @@ import type {
   MachineLegacyMetaFields,
   MachineMeta,
 } from '@lody/shared';
+import { withPreservedUnlistedModelOptions } from '@/components/shared/acp-selector-options';
 import { useAcpSelectorOptions } from '@/hooks/use-acp-selector-options';
 import type { AgentRunRef } from '@/components/shared/agent-run-ref';
 import {
@@ -58,7 +59,7 @@ export function ScheduleAgentControls({
         machine?.acpCapabilities?.[getAcpCapabilityCacheKey(value.agentConfigId)]?.configOptions
       ).configOptionValues
     : undefined;
-  const options = useAcpSelectorOptions(
+  const rawOptions = useAcpSelectorOptions(
     selected
       ? {
           configId: selected.id,
@@ -72,6 +73,17 @@ export function ScheduleAgentControls({
         }
       : undefined
   );
+  const options = selectedRole
+    ? {
+        ...rawOptions,
+        ...withPreservedUnlistedModelOptions(rawOptions, {
+          agentType: selected?.agentType,
+          selectedModelId: value?.modelId,
+          configOptionValues: optionValues,
+          synthesizeDedicatedModel: rawOptions.unnormalizedConfigOptionSelectors === undefined,
+        }),
+      }
+    : rawOptions;
   const rolePinsPermissionMode = isPermissionModePinnedByRole(selectedRole, {
     modeOptions: options.modeOptions,
     selectedModeId: value?.modeId ?? null,

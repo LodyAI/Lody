@@ -2425,6 +2425,7 @@ function WorkspaceChatLanding({
         modeId: roleRunConfig.modeId ?? null,
         modelId: roleRunConfig.modelId ?? null,
         configOptionValues: roleRunConfig.configOptionValues,
+        preserveUnlistedModel: true,
       };
     }
     return selectedAgent ? (readAgentStartDefaults(selectedConfig) ?? {}) : {};
@@ -2457,20 +2458,16 @@ function WorkspaceChatLanding({
     runtimeOverrides: selectedConfig?.runtimeOverrides,
     machine: selectedMachine,
   });
-  const { modeOptions, modelOptions, configOptionSelectors } = selectorOptions;
-  const {
-    selectedModeId,
-    selectedModelId,
-    configOptionValues,
-    configOptionSelectors: resolvedConfigOptionSelectors,
-  } = useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {
-    cliType: selectedConfig?.cliType,
-    agentType: selectedConfig?.agentType,
-  });
+  const { modeOptions } = selectorOptions;
+  const { selectedModeId, selectedModelId, modelOptions, configOptionValues, configOptionSelectors } =
+    useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {
+      cliType: selectedConfig?.cliType,
+      agentType: selectedConfig?.agentType,
+    });
   const permissionDefault = useAgentPermissionDefault(selectedConfig?.id);
   const dispatchConfigOptionValues = useMemo(
-    () => filterAcpSessionConfigOptionValues(configOptionValues, resolvedConfigOptionSelectors),
-    [configOptionValues, resolvedConfigOptionSelectors]
+    () => filterAcpSessionConfigOptionValues(configOptionValues, configOptionSelectors),
+    [configOptionValues, configOptionSelectors]
   );
   const refreshQuota = useProviderQuotaRefresh(
     selectedMachine?.id,

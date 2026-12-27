@@ -437,6 +437,16 @@ fn seed_ts_schedule(
         ),
         ("definitionFingerprint".to_string(), json!(fp)),
     ]);
+    if let Some(role) = definition
+        .pointer("/agent/agentRole")
+        .and_then(Value::as_object)
+        && let Some(role_id) = role.get("id").and_then(Value::as_str)
+    {
+        row.insert("agentRoleId".to_string(), json!(role_id));
+        if let Some(snap) = role.get("snapshot") {
+            row.insert("agentRoleSnapshot".to_string(), snap.clone());
+        }
+    }
     if let Some(proj) = definition.get("project").and_then(Value::as_object)
         && let Some(kind) = proj.get("kind").and_then(Value::as_str)
     {
@@ -901,6 +911,34 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         false,
     );
 
+    // 4. Role-backed schedule with unlisted modelId still launches (model pins never block Roles).
+    let mut def_role_unlisted_model = make_base_definition(
+        "sched-role-unlisted-model",
+        &env.owner,
+        &env.mid.0,
+        "act-role-model-1",
+        "cfg-agent-1",
+    );
+    def_role_unlisted_model.as_object_mut().unwrap().insert(
+        "agent".into(),
+        json!({
+            "agentConfigId": "cfg-agent-1",
+            "modelId": "missing-model",
+            "agentRole": {
+                "id": "role-unlisted-1",
+                "revision": 1
+            }
+        }),
+    );
+    seed_ts_schedule(
+        &hub,
+        &env.ws,
+        "sched-role-unlisted-model",
+        &def_role_unlisted_model,
+        "run role unlisted model",
+        false,
+    );
+
     let now_ms: i64 = 1_776_000_070_000;
     let clock = Arc::new(VirtualClock::new(now_ms as u64));
     let wt = Arc::new(ManagedGithubWorktreeStub::new(
@@ -909,12 +947,12 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
     let (runtime, ledger, acp) = env.open_runtime(&hub, clock, None, wt);
 
     tick_schedules(&runtime, &env.ws, &env.owner, now_ms).await;
-    wait_for_launch(&acp, 1).await;
+    wait_for_launch(&acp, 2).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         acp.launches().len(),
-        1,
-        "only valid elevated schedule launches"
+        2,
+        "valid elevated and role-backed unlisted-model schedules launch"
     );
 
     let rk_ok = lody_kernel::schedule_run_key("sched-elevated-ok", "act-elev-1", 1_776_000_060_000);
@@ -925,6 +963,19 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         .unwrap();
     assert_eq!(icfg["modeId"], json!("agent-full-access"));
     assert_eq!(icfg["modelId"], json!("gpt-5"));
+
+    let rk_role = lody_kernel::schedule_run_key(
+        "sched-role-unlisted-model",
+        "act-role-model-1",
+        1_776_000_060_000,
+    );
+    let run_role = ledger.get_run(&rk_role).unwrap().expect("role run");
+    let payload_role: Value = serde_json::from_str(&run_role.payload_json).unwrap();
+    let icfg_role = payload_role
+        .pointer("/prepared/userTurn/inputConfig")
+        .unwrap();
+    assert_eq!(icfg_role["modelId"], json!("missing-model"));
+    assert_eq!(icfg_role["agentRoleId"], json!("role-unlisted-1"));
     assert_eq!(
         icfg["configOptionValues"],
         json!({
