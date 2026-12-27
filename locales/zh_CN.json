@@ -6469,6 +6469,7 @@
   "sessions.fileViewer.office.sheetCount": "{{count}} 个工作表",
   "sessions.fileViewer.office.sheets": "工作表",
   "sessions.fileViewer.office.slideCount": "第 {{current}} 张，共 {{count}} 张",
+  "sessions.fileViewer.office.slidesSidebar": "幻灯片侧边栏",
   "sessions.fileViewer.office.tooLarge": "此文档超过 25 MB 预览上限，请使用默认应用打开。",
   "sessions.fileViewer.office.xlsxViewer": "XLSX 查看器",
   "sessions.fileViewer.pdf.automaticZoom": "自动缩放",

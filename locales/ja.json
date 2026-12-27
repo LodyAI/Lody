@@ -6180,6 +6180,7 @@
   "sessions.fileViewer.office.sheetCount": "{{count}} シート",
   "sessions.fileViewer.office.sheets": "ワークシート",
   "sessions.fileViewer.office.slideCount": "{{current}} / {{count}}",
+  "sessions.fileViewer.office.slidesSidebar": "スライドサイドバー",
   "sessions.fileViewer.office.tooLarge": "このドキュメントは 25 MB のプレビュー上限を超えています。デフォルトのアプリで開いてください。",
   "sessions.fileViewer.office.xlsxViewer": "XLSX ビューア",
   "sessions.fileViewer.pdf.automaticZoom": "自動",

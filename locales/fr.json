@@ -6181,6 +6181,7 @@
   "sessions.fileViewer.office.sheetCount": "{{count}} feuilles",
   "sessions.fileViewer.office.sheets": "Feuilles de calcul",
   "sessions.fileViewer.office.slideCount": "{{current}} sur {{count}}",
+  "sessions.fileViewer.office.slidesSidebar": "Barre latérale des diapositives",
   "sessions.fileViewer.office.tooLarge": "Ce document dépasse la limite d'aperçu de 25 Mo. Ouvrez-le dans l'application par défaut.",
   "sessions.fileViewer.office.xlsxViewer": "Visionneuse XLSX",
   "sessions.fileViewer.pdf.automaticZoom": "Automatique",

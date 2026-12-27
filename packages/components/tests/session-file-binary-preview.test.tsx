@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SessionFileBinaryPreview } from '../src/components/sessions/session-file-binary-preview';
 import { SessionFilePdfPreview } from '../src/components/sessions/session-file-pdf-preview';
 import { ThemeProvider } from '../src/theme-provider';
+import { SessionFilePptxRenderer } from '../src/components/sessions/session-file-pptx-renderer';
 import { PopupWindowShell } from '../src/lib/popup-window-portal';
 import {
   SessionFileXlsxRenderer,
@@ -125,6 +126,38 @@ vi.mock('@extend-ai/react-xlsx', () => ({
       </div>
     </div>
   ),
+}));
+
+const pptxViewerMock = vi.hoisted(() => ({
+  lastProps: null as null | {
+    source: ArrayBuffer;
+    slideIndex: number;
+    zoom: string | number;
+    showThumbnails: boolean;
+    onLoad?: (presentation: { document: { slides: unknown[] } }) => void;
+    onError?: () => void;
+  },
+}));
+vi.mock('@extend-ai/react-pptx', () => ({
+  setWasmSource: () => {},
+  ReactPptxViewer: (props: {
+    source: ArrayBuffer;
+    slideIndex: number;
+    zoom: string | number;
+    showThumbnails: boolean;
+    onLoad?: (presentation: { document: { slides: unknown[] } }) => void;
+    onError?: () => void;
+  }) => {
+    pptxViewerMock.lastProps = props;
+    return (
+      <div
+        data-testid="mock-pptx-viewer"
+        data-slide-index={props.slideIndex}
+        data-zoom={String(props.zoom)}
+        data-show-thumbnails={String(props.showThumbnails)}
+      />
+    );
+  },
 }));
 
 describe('spreadsheet clipboard', () => {
@@ -854,5 +887,163 @@ describe('PDF preview search and toolbar controls', () => {
     expect(page3Button).not.toBeNull();
     await act(async () => page3Button.click());
     expect(pdfMock.state.viewer!.currentPageNumber).toBe(3);
+  });
+});
+
+describe('PPTX preview', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    pptxViewerMock.lastProps = null;
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('injects theme/full-height overrides, avoids 1 of 0 before load, and supports thumbnails, zoom bounds, and keyboard navigation', async () => {
+    const firstBuffer = new ArrayBuffer(8);
+    await act(async () =>
+      root.render(
+        withTestI18n(<SessionFilePptxRenderer buffer={firstBuffer} path="deck.pptx" />, testI18n)
+      )
+    );
+
+    const styleEl = document.head.querySelector('style[data-lody-style-id="pptx-viewer"]');
+    expect(styleEl?.textContent).toContain('[data-lody-pptx-viewer] .rpv-root');
+    expect(styleEl?.textContent).toContain('height: 100%');
+    expect(styleEl?.textContent).toContain('hsl(var(--secondary))');
+
+    const toolbar = container.querySelector('[data-document-toolbar]')!;
+    expect(toolbar.textContent).toContain('—');
+    expect(toolbar.textContent).not.toContain('1 of 0');
+
+    const thumbButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Slides sidebar"]'
+    )!;
+    const zoomOut = container.querySelector<HTMLButtonElement>('button[aria-label="Zoom out"]')!;
+    const zoomIn = container.querySelector<HTMLButtonElement>('button[aria-label="Zoom in"]')!;
+    expect(thumbButton.disabled).toBe(true);
+    expect(zoomOut.disabled).toBe(true);
+    expect(zoomIn.disabled).toBe(true);
+
+    await act(async () => {
+      pptxViewerMock.lastProps?.onLoad?.({ document: { slides: [{}, {}, {}] } });
+    });
+
+    expect(toolbar.textContent).toContain('1 of 3');
+    expect(thumbButton.disabled).toBe(false);
+    expect(thumbButton.getAttribute('aria-pressed')).toBe('true');
+
+    await act(async () => thumbButton.click());
+    expect(thumbButton.getAttribute('aria-pressed')).toBe('false');
+    expect(pptxViewerMock.lastProps?.showThumbnails).toBe(false);
+
+    const section = container.querySelector('section[aria-label="PowerPoint viewer"]')!;
+    await act(async () => {
+      section.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(toolbar.textContent).toContain('2 of 3');
+
+    // Ignore modified arrow keys and arrow keys originating inside form/combobox controls.
+    await act(async () => {
+      section.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowRight', ctrlKey: true, bubbles: true })
+      );
+      section.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true, bubbles: true })
+      );
+      const combobox = container.querySelector('[role="combobox"]')!;
+      combobox.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(toolbar.textContent).toContain('2 of 3');
+
+    await act(async () => {
+      section.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    });
+    expect(toolbar.textContent).toContain('1 of 3');
+
+    // Zoom down to 25% and up to 200%, verifying disabled bounds and custom 25% label.
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => zoomOut.click());
+    }
+    expect(pptxViewerMock.lastProps?.zoom).toBe(25);
+    expect(zoomOut.disabled).toBe(true);
+    expect(zoomIn.disabled).toBe(false);
+    expect(toolbar.textContent).toContain('25%');
+
+    for (let i = 0; i < 8; i += 1) {
+      await act(async () => zoomIn.click());
+    }
+    expect(pptxViewerMock.lastProps?.zoom).toBe(200);
+    expect(zoomIn.disabled).toBe(true);
+
+    // Replacing buffer resets failure and slide state without stale counts.
+    await act(async () => {
+      pptxViewerMock.lastProps?.onError?.();
+    });
+    expect(container.textContent).toContain('Document preview unavailable');
+
+    const secondBuffer = new ArrayBuffer(16);
+    await act(async () =>
+      root.render(
+        withTestI18n(<SessionFilePptxRenderer buffer={secondBuffer} path="deck2.pptx" />, testI18n)
+      )
+    );
+    expect(container.textContent).not.toContain('Document preview unavailable');
+    expect(container.querySelector('[data-document-toolbar]')?.textContent).toContain('—');
+  });
+
+  it('auto-collapses thumbnails below 560px until the user explicitly toggles them', async () => {
+    let observedCallback: (() => void) | null = null;
+    class FakeResizeObserver {
+      constructor(cb: () => void) {
+        observedCallback = cb;
+      }
+      observe() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+
+    let width = 420;
+    const widthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockImplementation(() => width);
+
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <SessionFilePptxRenderer buffer={new ArrayBuffer(8)} path="narrow.pptx" />,
+          testI18n
+        )
+      )
+    );
+    expect(pptxViewerMock.lastProps?.showThumbnails).toBe(false);
+
+    await act(async () => {
+      pptxViewerMock.lastProps?.onLoad?.({ document: { slides: [{}, {}] } });
+    });
+
+    const thumbButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Slides sidebar"]'
+    )!;
+    await act(async () => thumbButton.click());
+    expect(pptxViewerMock.lastProps?.showThumbnails).toBe(true);
+
+    // Subsequent resize below breakpoint respects explicit user toggle.
+    width = 380;
+    await act(async () => {
+      observedCallback?.();
+    });
+    expect(pptxViewerMock.lastProps?.showThumbnails).toBe(true);
+    widthSpy.mockRestore();
   });
 });

@@ -6470,6 +6470,7 @@
   "sessions.fileViewer.office.sheetCount": "{{count}} sheets",
   "sessions.fileViewer.office.sheets": "Worksheets",
   "sessions.fileViewer.office.slideCount": "{{current}} of {{count}}",
+  "sessions.fileViewer.office.slidesSidebar": "Slides sidebar",
   "sessions.fileViewer.office.tooLarge": "This document exceeds the 25 MB preview limit. Open it in the default app.",
   "sessions.fileViewer.office.xlsxViewer": "XLSX viewer",
   "sessions.fileViewer.pdf.automaticZoom": "Automatic",

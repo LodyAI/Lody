@@ -6187,6 +6187,7 @@
   "sessions.fileViewer.office.sheetCount": "Листов: {{count}}",
   "sessions.fileViewer.office.sheets": "Листы",
   "sessions.fileViewer.office.slideCount": "{{current}} из {{count}}",
+  "sessions.fileViewer.office.slidesSidebar": "Боковая панель слайдов",
   "sessions.fileViewer.office.tooLarge": "Размер документа превышает ограничение предпросмотра в 25 МБ. Откройте его в приложении по умолчанию.",
   "sessions.fileViewer.office.xlsxViewer": "Просмотр XLSX",
   "sessions.fileViewer.pdf.automaticZoom": "Автоматически",
