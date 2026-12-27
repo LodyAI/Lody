@@ -58,6 +58,7 @@ export class ScrollSim implements ScrollHost {
   elasticOffset = 0;
   extent = 0;
   replyRoom = 0;
+  disclosureSpace = false;
   mounted = new Map<string, number>();
   delivered = new Map<string, number>();
   commits = 0;
@@ -120,8 +121,9 @@ export class ScrollSim implements ScrollHost {
     this.extent = px;
     this.clampNow();
   }
-  setReplyRoom(px: number) {
+  setReplyRoom(px: number, disclosureSpace = false) {
     this.replyRoom = px;
+    this.disclosureSpace = disclosureSpace && px > 0;
     this.clampNow();
   }
   writeScrollTop(value: number) {

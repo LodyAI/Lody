@@ -186,6 +186,7 @@ import { getComposerInlineAttachmentsPolicy } from '../../plugins/composer-contr
 import { useSessionMcpSelection } from '@/hooks/use-session-mcp-selection';
 import {
   MessageQueueDisplay,
+  resolvePendingSendQueueCid,
   type ScheduledQueueItem,
   useHasPendingQueueRecords,
 } from './message-queue';
@@ -3665,6 +3666,10 @@ export const SessionChatInterface = memo(
     const previousStatusTypeRef = useRef<SessionStatus['type'] | undefined>(session.status?.type);
     const pendingUserInterruptRef = useRef(false);
     const steeringQueueItemIdsRef = useRef(new Set<string>());
+    const [interruptingQueueItem, setInterruptingQueueItem] = useState<{
+      cid: string;
+      turnId: string;
+    } | null>(null);
     const isArchivedSession = session.isArchived === true;
     const editSkillAgent = useMemo(
       () =>
@@ -7488,6 +7493,7 @@ export const SessionChatInterface = memo(
       previousStatusTypeRef.current = undefined;
       pendingUserInterruptRef.current = false;
       setPendingGoalCommand(null);
+      setInterruptingQueueItem(null);
     }
 
     useEffect(() => {
@@ -7611,10 +7617,29 @@ export const SessionChatInterface = memo(
       workspaceId,
     ]);
 
+    const queueSendWhileIdle = !activeAssistantTurnId && !isSessionWorking;
+    const pendingSendQueueCid = resolvePendingSendQueueCid({
+      headItem: messageQueue[0],
+      activeAssistantTurnId,
+      isSessionWorking,
+      isFinalizing,
+      interrupting: interruptingQueueItem,
+    });
+    if (interruptingQueueItem && pendingSendQueueCid !== interruptingQueueItem.cid) {
+      setInterruptingQueueItem(null);
+    }
+
     const handleSteerQueuedMessage = useCallback(
       async (item: MessageQueueItem, forceInterrupt = false) => {
-        if (isExternalHistoryRefreshing || steeringQueueItemIdsRef.current.has(item.$cid)) return;
+        if (
+          isExternalHistoryRefreshing ||
+          steeringQueueItemIdsRef.current.has(item.$cid) ||
+          pendingSendQueueCid === item.$cid
+        ) {
+          return;
+        }
         const targetTurnId = activeAssistantTurnId;
+        if (!targetTurnId && isSessionWorking) return;
         const guide = Boolean(
           !forceInterrupt && isSessionActive && targetTurnId && nativeSteerAvailable
         );
@@ -7635,6 +7660,7 @@ export const SessionChatInterface = memo(
             // The head is already durable. Leave it available for retry if the
             // machine is offline or never confirms release. Only the owner
             // promotes this row, using the same ID, after the old turn exits.
+            setInterruptingQueueItem({ cid: item.$cid, turnId: targetTurnId });
             void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
             await requestSessionCancel(session.id, targetTurnId, {
               interrupt: true,
@@ -7705,10 +7731,13 @@ export const SessionChatInterface = memo(
               inputConfig,
               machineId: session.machineId,
             });
-            anchorChatToMessage(entry.id);
+            if (!delivery.interruptTurnId) {
+              anchorChatToMessage(entry.id);
+            }
           }
         } catch (error) {
           pendingUserInterruptRef.current = false;
+          setInterruptingQueueItem((current) => (current?.cid === item.$cid ? null : current));
           console.error('Failed to send queued message', error);
           toast.error(t('sessions.sendError'), { description: getErrorMessage(error) });
         } finally {
@@ -7724,8 +7753,10 @@ export const SessionChatInterface = memo(
         guideHistoryEntry,
         isExternalHistoryRefreshing,
         isSessionActive,
+        isSessionWorking,
         messageQueue,
         nativeSteerAvailable,
+        pendingSendQueueCid,
         removeMessageQueueItem,
         requestSessionCancel,
         requestSessionDispatch,
@@ -9143,147 +9174,145 @@ export const SessionChatInterface = memo(
                               >
                                 <SessionGenuiProvider host={genuiHost}>
                                   <SessionChatStream
-                                        key={session.id}
-                                        ref={chatStreamRef}
-                                        sessionId={session?.id}
-                                        workspaceId={workspaceId}
-                                        showSenderIdentity={isMultiMember}
-                                        view={conversationView}
-                                        isVisible={isVisible}
-                                        unreadEntry={unreadEntry}
-                                        sessionCreatedAt={session?.createdAt}
-                                        dividerLabel={sessionDividerLabel}
-                                        {...stylex.props(styles.stream)}
-                                        leadingContent={openedByConversationStart}
-                                        emptyState={chatStreamEmptyState}
-                                        trailingContent={
-                                          unsentFirstMessage ? undefined : (
-                                            <>
-                                              {pendingMessages.trailingContent}
-                                              {autoDeliveryDisplay.status ||
-                                              continuation.views.length > 0 ? (
-                                                // The stream's trailing row is full-bleed, so the
-                                                // automation notes mount one shared conversation column.
-                                                <ConversationColumn
-                                                  {...stylex.props(styles.continuationNotesColumn)}
-                                                >
-                                                  {autoDeliveryDisplay.status ? (
-                                                    <SessionAutoDeliveryNote
-                                                      status={autoDeliveryDisplay.status}
-                                                      starting={autoDeliveryDisplay.starting}
-                                                      now={continuationNow}
-                                                      compact={isMobile}
-                                                      options={continuation.autoDeliverOptions}
-                                                      onOptionsChange={
-                                                        continuation.supported
-                                                          ? setAutoDeliver
-                                                          : undefined
-                                                      }
-                                                      onTurnOff={
-                                                        continuation.supported
-                                                          ? () => setAutoDeliver(false)
-                                                          : undefined
-                                                      }
-                                                      onDismiss={
-                                                        continuation.supported
-                                                          ? () => setAutoDeliver(false)
-                                                          : undefined
-                                                      }
-                                                      onResume={() => {
-                                                        void setTreeCollaborationStopped(
-                                                          session.id,
-                                                          false
+                                    key={session.id}
+                                    ref={chatStreamRef}
+                                    sessionId={session?.id}
+                                    workspaceId={workspaceId}
+                                    showSenderIdentity={isMultiMember}
+                                    view={conversationView}
+                                    isVisible={isVisible}
+                                    unreadEntry={unreadEntry}
+                                    sessionCreatedAt={session?.createdAt}
+                                    dividerLabel={sessionDividerLabel}
+                                    {...stylex.props(styles.stream)}
+                                    leadingContent={openedByConversationStart}
+                                    emptyState={chatStreamEmptyState}
+                                    trailingContent={
+                                      unsentFirstMessage ? undefined : (
+                                        <>
+                                          {pendingMessages.trailingContent}
+                                          {autoDeliveryDisplay.status ||
+                                          continuation.views.length > 0 ? (
+                                            // The stream's trailing row is full-bleed, so the
+                                            // automation notes mount one shared conversation column.
+                                            <ConversationColumn
+                                              {...stylex.props(styles.continuationNotesColumn)}
+                                            >
+                                              {autoDeliveryDisplay.status ? (
+                                                <SessionAutoDeliveryNote
+                                                  status={autoDeliveryDisplay.status}
+                                                  starting={autoDeliveryDisplay.starting}
+                                                  now={continuationNow}
+                                                  compact={isMobile}
+                                                  options={continuation.autoDeliverOptions}
+                                                  onOptionsChange={
+                                                    continuation.supported
+                                                      ? setAutoDeliver
+                                                      : undefined
+                                                  }
+                                                  onTurnOff={
+                                                    continuation.supported
+                                                      ? () => setAutoDeliver(false)
+                                                      : undefined
+                                                  }
+                                                  onDismiss={
+                                                    continuation.supported
+                                                      ? () => setAutoDeliver(false)
+                                                      : undefined
+                                                  }
+                                                  onResume={() => {
+                                                    void setTreeCollaborationStopped(
+                                                      session.id,
+                                                      false
+                                                    )
+                                                      .then(continuation.refresh)
+                                                      .catch(() =>
+                                                        toast.error(
+                                                          t('sessions.relations.controlFailed')
                                                         )
-                                                          .then(continuation.refresh)
-                                                          .catch(() =>
-                                                            toast.error(
-                                                              t('sessions.relations.controlFailed')
-                                                            )
-                                                          );
-                                                      }}
-                                                    />
-                                                  ) : null}
-                                                  {continuation.views.map((view) => (
-                                                    <SessionContinuationNote
-                                                      key={view.id}
-                                                      view={
-                                                        continuation.error
-                                                          ? { ...view, block: 'unavailable' }
-                                                          : view
-                                                      }
-                                                      now={continuationNow}
-                                                      compact={isMobile}
-                                                      statusUnavailable={continuation.error}
-                                                      onCancel={continuation.cancel}
-                                                      onResume={() => {
-                                                        void setTreeCollaborationStopped(
-                                                          session.id,
-                                                          false
-                                                        )
-                                                          .then(continuation.refresh)
-                                                          .catch(() =>
-                                                            toast.error(
-                                                              t('sessions.relations.controlFailed')
-                                                            )
-                                                          );
-                                                      }}
-                                                    />
-                                                  ))}
-                                                </ConversationColumn>
+                                                      );
+                                                  }}
+                                                />
                                               ) : null}
-                                            </>
-                                          )
-                                        }
-                                        localUserMessages={pendingMessages.localUserMessages}
-                                        agentActivityLabel={agentActivityLabel}
-                                        agentActivityTone={agentActivityTone}
-                                        agentActivityShimmer={agentActivityShimmer}
-                                        liveTurnActivity={liveTurnActivity}
-                                        historyLive={historyLive}
-                                        presenceLastOutputAt={presenceLastOutputAt}
-                                        onFileDiffClick={onFileDiffClick}
-                                        onFilePathClick={
-                                          onFilePathClick ? handleFilePathClick : undefined
-                                        }
-                                        onOpenHtmlFile={handleOpenHtmlAttachment}
-                                        onOpenFileAttachment={onOpenFileAttachment}
-                                        onAnnotateImage={
-                                          isArchivedSession ? undefined : handleAnnotateImage
-                                        }
-                                        messageFileDiffEntriesByTurn={messageFileDiffEntriesByTurn}
-                                        assistantActions={assistantQuickActions}
-                                        assistantActionsMessageId={
-                                          latestCompletedProposedPlan?.entryId
-                                        }
-                                        onCopyContext={(messageId) => {
-                                          void handleCopyConversationHistory(messageId);
-                                        }}
-                                        onForkAsText={
-                                          privateChat
-                                            ? undefined
-                                            : (messageId) => {
-                                                void handleForkAsText(messageId);
-                                              }
-                                        }
-                                        onForkLastAssistant={
-                                          privateChat ? undefined : onForkLastAssistant
-                                        }
-                                        forkDraftUserId={currentUser?.id}
-                                        forkWorktreeAvailability={forkWorktreeAvailability}
-                                        forkNewSessionAvailable={forkNewSessionAvailable}
-                                        onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
-                                        onEditLastUser={
-                                          editableLastUserMessageId ? handleEditLastUser : undefined
-                                        }
-                                        editMentionContext={editMentionContext}
-                                        onResendUndelivered={handleResendUndelivered}
-                                        capacityRetry={capacityRetry ?? undefined}
-                                        forkingAssistantMessageId={forkingAssistantMessageId}
-                                        onNavigateSession={onNavigateSession}
-                                        conversationFontSize={conversationFontSize}
-                                        suppressStickyAutoScrollRef={suppressStickyAutoScrollRef}
-                                        outlineOverlayRoot={outlineOverlayRoot}
-                                      />
+                                              {continuation.views.map((view) => (
+                                                <SessionContinuationNote
+                                                  key={view.id}
+                                                  view={
+                                                    continuation.error
+                                                      ? { ...view, block: 'unavailable' }
+                                                      : view
+                                                  }
+                                                  now={continuationNow}
+                                                  compact={isMobile}
+                                                  statusUnavailable={continuation.error}
+                                                  onCancel={continuation.cancel}
+                                                  onResume={() => {
+                                                    void setTreeCollaborationStopped(
+                                                      session.id,
+                                                      false
+                                                    )
+                                                      .then(continuation.refresh)
+                                                      .catch(() =>
+                                                        toast.error(
+                                                          t('sessions.relations.controlFailed')
+                                                        )
+                                                      );
+                                                  }}
+                                                />
+                                              ))}
+                                            </ConversationColumn>
+                                          ) : null}
+                                        </>
+                                      )
+                                    }
+                                    localUserMessages={pendingMessages.localUserMessages}
+                                    agentActivityLabel={agentActivityLabel}
+                                    agentActivityTone={agentActivityTone}
+                                    agentActivityShimmer={agentActivityShimmer}
+                                    liveTurnActivity={liveTurnActivity}
+                                    historyLive={historyLive}
+                                    presenceLastOutputAt={presenceLastOutputAt}
+                                    onFileDiffClick={onFileDiffClick}
+                                    onFilePathClick={
+                                      onFilePathClick ? handleFilePathClick : undefined
+                                    }
+                                    onOpenHtmlFile={handleOpenHtmlAttachment}
+                                    onOpenFileAttachment={onOpenFileAttachment}
+                                    onAnnotateImage={
+                                      isArchivedSession ? undefined : handleAnnotateImage
+                                    }
+                                    messageFileDiffEntriesByTurn={messageFileDiffEntriesByTurn}
+                                    assistantActions={assistantQuickActions}
+                                    assistantActionsMessageId={latestCompletedProposedPlan?.entryId}
+                                    onCopyContext={(messageId) => {
+                                      void handleCopyConversationHistory(messageId);
+                                    }}
+                                    onForkAsText={
+                                      privateChat
+                                        ? undefined
+                                        : (messageId) => {
+                                            void handleForkAsText(messageId);
+                                          }
+                                    }
+                                    onForkLastAssistant={
+                                      privateChat ? undefined : onForkLastAssistant
+                                    }
+                                    forkDraftUserId={currentUser?.id}
+                                    forkWorktreeAvailability={forkWorktreeAvailability}
+                                    forkNewSessionAvailable={forkNewSessionAvailable}
+                                    onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
+                                    onEditLastUser={
+                                      editableLastUserMessageId ? handleEditLastUser : undefined
+                                    }
+                                    editMentionContext={editMentionContext}
+                                    onResendUndelivered={handleResendUndelivered}
+                                    capacityRetry={capacityRetry ?? undefined}
+                                    forkingAssistantMessageId={forkingAssistantMessageId}
+                                    onNavigateSession={onNavigateSession}
+                                    conversationFontSize={conversationFontSize}
+                                    suppressStickyAutoScrollRef={suppressStickyAutoScrollRef}
+                                    outlineOverlayRoot={outlineOverlayRoot}
+                                  />
                                 </SessionGenuiProvider>
                               </ExternalLinkBrowserProvider>
                             </SessionAgentFileLinkMenuProvider>
@@ -9535,9 +9564,13 @@ export const SessionChatInterface = memo(
                               renderSenderAvatar={renderQueueSenderAvatar}
                               describeRunConfig={describeQueuedRunConfig}
                               onSteer={handleSteerQueuedMessage}
-                              showSteerAction={!isExternalHistoryRefreshing}
+                              showSteerAction={
+                                !isExternalHistoryRefreshing &&
+                                (Boolean(activeAssistantTurnId) || !isSessionWorking)
+                              }
                               nativeSteerAvailable={isSessionActive && nativeSteerAvailable}
-                              sendWhileIdle={!activeAssistantTurnId}
+                              sendWhileIdle={queueSendWhileIdle}
+                              pendingSendCid={pendingSendQueueCid}
                               roomy={isMobile}
                               footerPosition={isMobile ? 'inline' : 'below'}
                             />

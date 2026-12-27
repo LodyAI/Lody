@@ -682,13 +682,16 @@ describe('manual disclosures', () => {
     expect(screenY(sim)).toBe(20);
     expect(sim.replyRoom).toBeGreaterThan(0);
     expect(sim.replyRoom).toBeLessThanOrEqual(V);
+    expect(sim.disclosureSpace).toBe(true);
     sim.controller.onReaderInput(true);
     sim.nativeScroll(sim.readScrollTop() - 100);
     sim.settle();
     expect(sim.replyRoom).toBeLessThan(224);
+    expect(sim.disclosureSpace).toBe(false);
     sim.task(() => sim.controller.scrollToBottom());
     sim.settle();
     expect(sim.replyRoom).toBe(0);
+    expect(sim.disclosureSpace).toBe(false);
     expect(sim.controller.mode).toBe('follow');
     expectHealthy(sim);
   });
@@ -1048,6 +1051,7 @@ describe('commands', () => {
     expect(sim.controller.mode).toBe('sent');
     expect(sim.screenTop('sent0')).toBe(sim.contentTop + 100);
     expect(sim.replyRoom).toBe(V - sim.contentTop - sim.paddingBottom - 100 - 80);
+    expect(sim.disclosureSpace).toBe(false);
     expect(sim.screenTop('t29') + 100).toBe(sim.contentTop + 100);
 
     const reply: SimRow = {

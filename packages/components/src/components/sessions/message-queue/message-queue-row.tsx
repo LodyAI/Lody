@@ -323,6 +323,8 @@ export type MessageQueueRowProps = {
   showSteerAction: boolean;
   nativeSteerAvailable: boolean;
   sendWhileIdle?: boolean;
+  /** Interrupt-and-send or finalizing handoff is already in progress for this row. */
+  sending?: boolean;
   canReorder: boolean;
   /** This device is editing the row in the composer. */
   isEditing: boolean;
@@ -740,6 +742,7 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
     isFirst,
     showSteerAction,
     nativeSteerAvailable,
+    sending = false,
     held,
     editBlocked,
     onStartEdit,
@@ -811,6 +814,8 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
         ? t('sessions.messageQueue.guide', 'Steer the active response with this message')
         : interruptLabel;
 
+  const sendingLabel = t('sessions.messageSending', 'Sending…');
+
   // Phones, native Capacitor shells, coarse-pointer devices, and any sheet too
   // narrow for inline actions fold every action into More.
   if (useMenu) {
@@ -825,12 +830,16 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
         <Menu.Root>
           <Menu.Trigger render={<MoreTrigger fine={fine} />} />
           <Menu.Content align="end" width="compact">
-            {steer ? (
+            {sending ? (
+              <Menu.Item icon={Send} disabled>
+                {sendingLabel}
+              </Menu.Item>
+            ) : steer ? (
               <Menu.Item icon={Send} onClick={() => void onSteer(item)}>
                 {primaryActionText}
               </Menu.Item>
             ) : null}
-            {offerInterrupt ? (
+            {!sending && offerInterrupt ? (
               <Menu.Item icon={Send} onClick={() => void onSteer(item, true)}>
                 {interruptText}
               </Menu.Item>
@@ -875,7 +884,21 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
         props.roomy && queueSurface.roomyActions
       )}
     >
-      {steer ? (
+      {sending ? (
+        <div {...stylex.props(queueSurface.primaryActions)}>
+          <Button
+            type="button"
+            variant="secondary"
+            size="mini"
+            disabled
+            aria-label={sendingLabel}
+            data-message-queue-sending=""
+          >
+            <SessionSendProgressRing />
+            {sendingLabel}
+          </Button>
+        </div>
+      ) : steer ? (
         <div {...stylex.props(queueSurface.primaryActions, !isFirst && queueSurface.revealAction)}>
           <QueueActionButton
             variant="secondary"
@@ -898,7 +921,7 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
       <span
         {...stylex.props(
           queueRowStyles.secondaryActions,
-          steer && isFirst ? queueSurface.quietAction : queueSurface.revealAction
+          (sending || steer) && isFirst ? queueSurface.quietAction : queueSurface.revealAction
         )}
       >
         <IconAction roomy={props.roomy} icon={Info} label={detailsLabel} onClick={onOpenDetails} />

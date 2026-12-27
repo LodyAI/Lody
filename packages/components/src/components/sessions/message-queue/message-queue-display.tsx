@@ -76,6 +76,8 @@ export type MessageQueueDisplayProps = {
   /** Native acknowledged steer: lets every queued row steer, not just the first. */
   nativeSteerAvailable?: boolean;
   sendWhileIdle?: boolean;
+  /** Row currently handing off to the execution owner (interrupting / finalizing). */
+  pendingSendCid?: string | null;
   renderItemFooter?: (item: MessageQueueItem) => ReactNode;
   /** A sender face per row; omitted when the queue has a single sender. */
   renderSenderAvatar?: (item: MessageQueueItem) => ReactNode;
@@ -249,6 +251,7 @@ export function MessageQueueDisplay({
   showSteerAction = false,
   nativeSteerAvailable = false,
   sendWhileIdle = false,
+  pendingSendCid = null,
   renderItemFooter,
   renderSenderAvatar,
   describeRunConfig,
@@ -355,6 +358,7 @@ export function MessageQueueDisplay({
         showSteerAction={showSteerAction}
         nativeSteerAvailable={nativeSteerAvailable}
         sendWhileIdle={sendWhileIdle}
+        sending={pendingSendCid === item.$cid}
         canReorder={canReorder}
         isEditing={editingCid === item.$cid}
         editBlocked={editBlocked}
