@@ -628,6 +628,7 @@ const styles = stylex.create({
   historyDrawer: {
     maxWidth: { default: null, '@media (min-width: 40rem)': '28rem' },
   },
+  continuationMenu: { width: '290px', padding: '12px' },
   headerMenuItem: {
     minHeight: 'calc(var(--spacing) * 8)',
     paddingBlock: 'calc(var(--spacing) * 1.5)',

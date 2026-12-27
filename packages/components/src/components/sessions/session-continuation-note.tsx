@@ -301,8 +301,7 @@ const styles = stylex.create({
   tweakMenuItem: {
     marginInline: `calc(-1 * ${space[2]})`,
     paddingBlock: space[1.5],
-    // The Switch already dims. Keep the reason for an unavailable setting legible.
-    opacity: 1,
+    opacity: 1, // Only the Switch dims. The unavailable reason stays readable.
   },
   tweakIcon: {
     display: 'flex',
@@ -598,7 +597,7 @@ export function SessionAutomationTweakRow({
   onCheckedChange,
   dataAttributes,
 }: SessionAutomationTweakRowProps) {
-  const label = (
+  const content = (
     <>
       <span {...stylex.props(styles.tweakIcon)} aria-hidden="true">
         <Icon size={14} strokeWidth={1.8} />
@@ -611,38 +610,32 @@ export function SessionAutomationTweakRow({
           </span>
         ) : null}
       </span>
+      <Switch
+        checked={checked}
+        disabled={disabled}
+        onCheckedChange={onCheckedChange}
+        aria-label={title}
+        tabIndex={menuItem ? -1 : undefined}
+        onClick={menuItem ? (event) => event.stopPropagation() : undefined}
+      />
     </>
   );
-  const control = (
-    <Switch
-      checked={checked}
-      disabled={disabled}
-      onCheckedChange={onCheckedChange}
+
+  return menuItem ? (
+    <Menu.Item
+      {...dataAttributes}
+      xstyle={styles.tweakMenuItem}
       aria-label={title}
-      tabIndex={menuItem ? -1 : undefined}
-      onClick={menuItem ? (event) => event.stopPropagation() : undefined}
-    />
-  );
-  if (menuItem) {
-    return (
-      <Menu.Item
-        {...dataAttributes}
-        xstyle={styles.tweakMenuItem}
-        aria-label={title}
-        aria-description={description}
-        disabled={disabled}
-        closeOnClick={false}
-        onClick={() => onCheckedChange(!checked)}
-        endContent={control}
-      >
-        {label}
-      </Menu.Item>
-    );
-  }
-  return (
+      aria-description={description}
+      disabled={disabled}
+      closeOnClick={false}
+      onClick={() => onCheckedChange(!checked)}
+    >
+      {content}
+    </Menu.Item>
+  ) : (
     <div {...dataAttributes} {...stylex.props(styles.tweakRow)}>
-      {label}
-      {control}
+      {content}
     </div>
   );
 }

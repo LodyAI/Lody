@@ -9,15 +9,20 @@ import { useState } from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
 import { fn } from 'storybook/test';
 import type { SessionAutoDelivery, SessionId } from '@lody/shared';
+import type { AutoDeliverOptions } from '@lody/shared/automations';
 import {
   AutoDeliveryDialog,
   DEFAULT_AUTO_DELIVER_OPTIONS,
   SessionAutoDeliveryNote,
 } from '@/components/sessions/session-auto-delivery';
 import { useAutoDeliveryDisplay } from '@/components/sessions/use-auto-delivery-display';
-import { SessionAutomationMenu } from './fixtures/session-automation-menu';
+import {
+  SessionContinuationTweaks,
+  type SessionContinuationTweaksValue,
+} from '@/components/sessions/session-continuation-tweaks';
 import { SessionRowStatusIndicator } from '@/components/sidebar-row-shared';
 import { ConversationColumn } from '@/components/shared/conversation-column';
+import { SessionAutomationMenu } from './fixtures/session-automation-menu';
 
 /**
  * Auto delivery across its surfaces: the Info Bar switch and its dialog, the fourth switch
@@ -102,25 +107,34 @@ function SlowHostConversation() {
 /** Start closes the dialog and shows the choice even while the Host never answers. */
 export const StartWithUnresponsiveHost: Story = { render: () => <SlowHostConversation /> };
 
-function automationMenu(autoDeliver: boolean): Story {
-  return {
-    parameters: { layout: 'padded' },
-    render: () => (
-      <SessionAutomationMenu
-        value={{
-          recoverCapacity: false,
-          archiveAfterMerge: true,
-          compactWhenIdle: false,
-          autoDeliver,
-        }}
-        onChange={fn()}
+function Tweaks({ on }: { on: boolean }) {
+  const [value, setValue] = useState<SessionContinuationTweaksValue>({
+    recoverCapacity: false,
+    archiveAfterMerge: true,
+    compactWhenIdle: false,
+    autoDeliver: on,
+  });
+  const [options, setOptions] = useState<AutoDeliverOptions>({
+    ...DEFAULT_AUTO_DELIVER_OPTIONS,
+    merge: true,
+  });
+  return (
+    <SessionAutomationMenu>
+      <SessionContinuationTweaks
+        value={value}
+        onChange={(key, checked) => setValue((current) => ({ ...current, [key]: checked }))}
+        autoDeliverOptions={options}
+        onAutoDeliverOptionsChange={setOptions}
       />
-    ),
-  };
+    </SessionAutomationMenu>
+  );
 }
 
-export const AutomationMenuOff: Story = automationMenu(false);
-export const AutomationMenuOn: Story = automationMenu(true);
+/** More → Automation, with Auto delivery off. */
+export const AutomationMenuOff: Story = { render: () => <Tweaks on={false} /> };
+
+/** More → Automation, with Auto delivery on and its steps shown under the switch. */
+export const AutomationMenuOn: Story = { render: () => <Tweaks on /> };
 
 const STATES: SessionAutoDelivery[] = (
   [

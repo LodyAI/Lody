@@ -1,12 +1,33 @@
+import { useState } from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
 import { fn } from 'storybook/test';
-import { SessionContinuationTweaks } from '@/components/sessions/session-continuation-tweaks';
+import {
+  SessionContinuationTweaks,
+  type SessionContinuationTweaksProps,
+  type SessionContinuationTweaksValue,
+} from '@/components/sessions/session-continuation-tweaks';
 import { SessionAutomationMenu } from './fixtures/session-automation-menu';
+
+function StatefulTweaks(props: SessionContinuationTweaksProps) {
+  const [value, setValue] = useState<SessionContinuationTweaksValue>(props.value);
+  return (
+    <SessionAutomationMenu>
+      <SessionContinuationTweaks
+        {...props}
+        value={value}
+        onChange={(key, checked) => {
+          props.onChange(key, checked);
+          setValue((current) => ({ ...current, [key]: checked }));
+        }}
+      />
+    </SessionAutomationMenu>
+  );
+}
 
 const meta = {
   title: 'Sessions/SessionContinuationTweaks',
   component: SessionContinuationTweaks,
-  parameters: { layout: 'padded' },
+  parameters: { layout: 'centered' },
   args: {
     value: {
       recoverCapacity: false,
@@ -16,7 +37,7 @@ const meta = {
     },
     onChange: fn(),
   },
-  render: (args) => <SessionAutomationMenu {...args} />,
+  render: (args) => <StatefulTweaks {...args} />,
 } satisfies Meta<typeof SessionContinuationTweaks>;
 
 export default meta;

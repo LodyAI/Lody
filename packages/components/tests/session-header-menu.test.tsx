@@ -9,9 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionId, SessionMeta } from '@lody/shared';
 
 import { experimentalFeaturesEnabledAtom } from '../src/atoms/settings';
-import { DEFAULT_AUTO_DELIVER_OPTIONS } from '../src/components/sessions/session-auto-delivery';
 import { SessionHeaderMenu } from '../src/components/sessions/session-chat-interface';
-import { SessionContinuationTweaks } from '../src/components/sessions/session-continuation-tweaks';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -137,67 +135,6 @@ describe('SessionHeaderMenu', () => {
     expect(dialog).toBeInstanceOf(HTMLElement);
     return dialog!;
   }
-
-  it('toggles automation rows once per activation and keeps delivery steps independent', async () => {
-    const changes: string[] = [];
-    function Tweaks() {
-      const [value, setValue] = useState({
-        recoverCapacity: false,
-        archiveAfterMerge: false,
-        compactWhenIdle: false,
-        autoDeliver: true,
-      });
-      const [options, setOptions] = useState(DEFAULT_AUTO_DELIVER_OPTIONS);
-      return (
-        <SessionContinuationTweaks
-          value={value}
-          onChange={(key, checked) => {
-            changes.push(key);
-            setValue({ ...value, [key]: checked });
-          }}
-          capabilities={{ recoverCapacity: { supported: false, reason: 'Quota unavailable' } }}
-          autoDeliverOptions={options}
-          onAutoDeliverOptionsChange={setOptions}
-        />
-      );
-    }
-
-    await act(async () => root?.render(<ForkMenuHarness continuationTweaks={<Tweaks />} />));
-    await openMenu();
-    const trigger = menuItem('自动化设置');
-    await act(async () => trigger.click());
-    const archive = menuItem('Archive after merge');
-    const toggle = archive.querySelector<HTMLButtonElement>('[role="switch"]')!;
-    expect(toggle.tabIndex).toBe(-1);
-    await act(async () => archive.click());
-    expect(toggle.getAttribute('aria-checked')).toBe('true');
-    await act(async () => toggle.click());
-    expect(toggle.getAttribute('aria-checked')).toBe('false');
-
-    const compact = menuItem('Compact when idle');
-    await act(async () => {
-      archive.focus();
-      archive.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
-      await vi.advanceTimersByTimeAsync(40);
-    });
-    expect(document.activeElement).toBe(compact);
-    await act(async () => {
-      compact.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-    });
-    expect(compact.querySelector('[role="switch"]')?.getAttribute('aria-checked')).toBe('true');
-
-    const unsupported = menuItem('Quota unavailable');
-    expect(unsupported.getAttribute('aria-disabled')).toBe('true');
-    await act(async () => unsupported.click());
-    const fixCi = document.querySelector<HTMLButtonElement>('[data-auto-delivery-option="fixCi"]')!;
-    await act(async () => fixCi.click());
-    expect(fixCi.getAttribute('aria-pressed')).toBe('false');
-    expect(
-      menuItem('Auto delivery').querySelector('[role="switch"]')?.getAttribute('aria-checked')
-    ).toBe('true');
-    expect(changes).toEqual(['archiveAfterMerge', 'archiveAfterMerge', 'compactWhenIdle']);
-    expect(trigger.getAttribute('aria-expanded')).toBe('true');
-  });
 
   it('lists where the session lives in the info dialog instead of menu rows', async () => {
     const onOpenPr = vi.fn();

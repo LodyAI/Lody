@@ -46,7 +46,7 @@ const config: StorybookConfig = {
         ...viteConfig.server?.fs,
         allow: [
           ...(viteConfig.server?.fs?.allow ?? [searchForWorkspaceRoot(process.cwd())]),
-          dirname(require.resolve('@fontsource-variable/inter/package.json')),
+          dirname(require.resolve('@fontsource/inter/package.json')),
           dirname(require.resolve('@fontsource/jetbrains-mono/package.json')),
         ],
       },
