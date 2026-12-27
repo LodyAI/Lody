@@ -3,7 +3,11 @@ import { homedir } from 'node:os';
 import { magpieProfileDirectory, syncCodexMagpieSkills, writeMagpieFile } from './magpie-profile';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { MAGPIE_TOKEN, normalizeMagpieGateway } from '@lody/shared';
+import {
+  MAGPIE_TOKEN,
+  normalizeMagpieGateway,
+  SESSION_IMAGE_ALLOWED_MIME_TYPES,
+} from '@lody/shared';
 import { mergeLoopbackNoProxy } from '@lody/shared/proxy-env';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 
@@ -30,9 +34,13 @@ const modelSchema = z.object({
 const catalogSchema = z.object({ data: z.array(z.unknown()).min(1).max(2048) });
 export type MagpieModel = z.infer<typeof modelSchema>;
 
+// Magpie relays vendor modality labels, which may be the `image` shorthand or
+// image MIME types (image/jpeg, image/png, image/gif, image/webp).
+const IMAGE_INPUT_MODALITIES = new Set<string>(['image', ...SESSION_IMAGE_ALLOWED_MIME_TYPES]);
+
 /** Missing capability metadata falls back to text-only, never to an image claim. */
 const acceptsImageInput = (model: MagpieModel) =>
-  model.modalities?.input?.includes('image') ?? false;
+  model.modalities?.input?.some((modality) => IMAGE_INPUT_MODALITIES.has(modality)) ?? false;
 
 /** Validate each entry separately so one bad model names itself instead of the catalog. */
 function parseMagpieCatalog(payload: unknown): MagpieModel[] {
