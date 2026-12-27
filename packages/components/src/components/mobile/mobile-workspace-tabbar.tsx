@@ -164,7 +164,7 @@ const styles = stylex.create({
     right: 0,
     textAlign: 'center',
     fontSize: '0.72rem',
-    lineHeight: 1,
+    lineHeight: 1.25,
     whiteSpace: 'nowrap',
   },
   fabSlot: {

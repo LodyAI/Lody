@@ -177,7 +177,7 @@ const styles = stylex.create({
     textAlign: 'right',
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     // The focus ring was a Tailwind `focus-visible:ring-*`, which painted
     // nothing and erased the app's global focus ring. The button keeps no
     // focus indicator, exactly as before.
@@ -247,7 +247,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
   /** A record's secondary line. */
   listMeta: {
@@ -255,7 +255,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: '0.78rem',
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     color: themeColors.mutedForeground,
   },
   /** The "(you)" beside the current user's own name. */
@@ -286,7 +286,7 @@ const styles = stylex.create({
     wordBreak: 'break-all',
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
   /** The line under an address: the role, and the invitation's state. */
   inviteMeta: {
@@ -295,6 +295,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: themeSpace[2],
     fontSize: '0.72rem',
+    fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
   inviteMetaItem: { display: 'inline-flex', alignItems: 'center', gap: themeSpace[0.5] },
@@ -331,7 +332,6 @@ const styles = stylex.create({
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
   },
-  keyTime: { flexShrink: 0, fontSize: '0.72rem', color: themeColors.mutedForeground },
   keyDetails: {
     marginTop: themeSpace[1],
     display: 'flex',
@@ -340,6 +340,7 @@ const styles = stylex.create({
     columnGap: themeSpace[3],
     rowGap: themeSpace[1],
     fontSize: '0.72rem',
+    fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
   keyPreview: { fontFamily: MONO },

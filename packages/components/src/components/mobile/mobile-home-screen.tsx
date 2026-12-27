@@ -127,6 +127,7 @@ const styles = stylex.create({
     fontSize: 'var(--text-base)',
     lineHeight: 'var(--text-base--line-height)',
     fontWeight: 'var(--font-weight-semibold)',
+    textWrap: 'balance',
     color: 'hsl(var(--foreground))',
   },
   helpDescription: {
@@ -134,6 +135,7 @@ const styles = stylex.create({
     maxWidth: '24rem',
     fontSize: 'var(--text-sm)',
     lineHeight: 'var(--leading-relaxed)',
+    textWrap: 'pretty',
     color: 'hsl(var(--muted-foreground))',
   },
   /* The Material-icon wrapper: a sized box the icon fills. */
@@ -244,7 +246,7 @@ const styles = stylex.create({
     display: 'block',
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.semibold,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
   sheetOptionHint: {
     marginTop: themeSpace[0.5],
@@ -454,8 +456,6 @@ const styles = stylex.create({
     paddingTop: themeSpace[3],
     fontSize: '0.72rem',
     fontWeight: themeFontWeight.semibold,
-    textTransform: 'uppercase',
-    letterSpacing: '0.025em',
     color: themeColors.mutedForeground,
   },
   machineGroupHeading: {
@@ -473,7 +473,6 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.78rem',
     fontWeight: themeFontWeight.semibold,
-    letterSpacing: '-0.025em',
     color: themeColors.foreground,
   },
   machinePrivateButton: {
@@ -569,7 +568,7 @@ const styles = stylex.create({
   listRowTitle: {
     fontSize: '1.02rem',
     fontWeight: themeFontWeight.semibold,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
   listRowTitleWrap: {
     minWidth: 0,
@@ -584,7 +583,7 @@ const styles = stylex.create({
   listRowSuffix: {
     fontSize: '0.78rem',
     fontWeight: themeFontWeight.normal,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     color: themeColors.mutedForeground,
   },
   listRowSuffixWrap: {
@@ -610,8 +609,6 @@ const styles = stylex.create({
     paddingBottom: themeSpace[1],
     fontSize: '0.72rem',
     fontWeight: themeFontWeight.semibold,
-    textTransform: 'uppercase',
-    letterSpacing: '0.025em',
     color: themeColors.mutedForeground,
   },
   recentsScroller: {
@@ -648,7 +645,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: '0.7rem',
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     color: themeColors.mutedForeground,
   },
   recentCardName: {
@@ -657,7 +654,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.85rem',
     fontWeight: themeFontWeight.semibold,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
   recentAvatar: {
     height: themeSpace[8],
@@ -938,6 +935,7 @@ const styles = stylex.create({
     fontSize: '0.9rem',
     fontWeight: themeFontWeight.semibold,
     lineHeight: 1.375,
+    textWrap: 'balance',
     color: themeColors.foreground,
   },
   inboxCardDescription: {
@@ -945,6 +943,7 @@ const styles = stylex.create({
     display: 'block',
     fontSize: '0.78rem',
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   inboxCardAction: {
@@ -1047,6 +1046,7 @@ const styles = stylex.create({
     marginBlockEnd: { default: themeSpace[1], ':last-child': 0 },
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
+    textWrap: 'balance',
     color: themeColors.foreground,
   },
   onboardingBody: {
@@ -1054,6 +1054,7 @@ const styles = stylex.create({
     marginBlockEnd: { default: themeSpace[1], ':last-child': 0 },
     fontSize: '0.8rem',
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   onboardingCard: {
@@ -1084,6 +1085,7 @@ const styles = stylex.create({
     marginTop: themeSpace[2.5],
     fontSize: '0.75rem',
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   onboardingShareButton: {
@@ -1132,8 +1134,6 @@ const styles = stylex.create({
   onboardingStepsHeading: {
     fontSize: '0.72rem',
     fontWeight: themeFontWeight.medium,
-    textTransform: 'uppercase',
-    letterSpacing: '0.025em',
     color: themeColors.mutedForeground,
   },
   onboardingStepList: {
@@ -1159,11 +1159,13 @@ const styles = stylex.create({
     backgroundColor: themeColors.muted,
     fontSize: '0.68rem',
     fontWeight: themeFontWeight.medium,
+    fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
   onboardingStepText: {
     fontSize: '0.78rem',
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   onboardingInlineIcon: {
@@ -1238,6 +1240,7 @@ const styles = stylex.create({
     textAlign: 'center',
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   tabEmptyAction: {

@@ -83,7 +83,6 @@ const styles = stylex.create({
     paddingBottom: themeSpace[1],
     fontSize: '0.72rem',
     fontWeight: themeFontWeight.semibold,
-    letterSpacing: '0.025em',
     color: themeColors.mutedForeground,
   },
   /** The list of workspaces. */

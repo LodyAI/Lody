@@ -68,7 +68,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.95rem',
     fontWeight: 'var(--font-weight-medium)',
-    lineHeight: 'var(--leading-tight)',
+    lineHeight: 'var(--leading-snug)',
     color: 'hsl(var(--foreground) / 1)',
   },
   multiRepoLabelBlock: { display: 'block' },
@@ -79,7 +79,8 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: '0.78rem',
-    lineHeight: 'var(--leading-tight)',
+    lineHeight: 'var(--leading-snug)',
+    fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground) / 1)',
   },
   multiRepoChevron: {
@@ -177,7 +178,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontFamily: 'var(--font-mono, ui-monospace, monospace)',
     fontSize: '0.72rem',
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     color: themeColors.mutedForeground,
   },
   /** The share control beside a row. */

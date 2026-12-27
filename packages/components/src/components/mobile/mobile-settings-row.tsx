@@ -33,12 +33,14 @@ const styles = stylex.create({
     minWidth: 0,
     fontSize: '0.82rem',
     fontWeight: themeFontWeight.normal,
+    textWrap: 'balance',
     color: themeColors.mutedForeground,
   },
   sectionActions: { display: 'flex', flexShrink: 0, alignItems: 'center', gap: themeSpace[1] },
   sectionDescription: {
     marginTop: themeSpace[0.5],
     fontSize: '0.78rem',
+    textWrap: 'pretty',
     color: 'hsl(var(--muted-foreground) / 0.8)',
   },
   /** The card a group's rows sit in. */
@@ -69,14 +71,15 @@ const styles = stylex.create({
   rowLabel: {
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.normal,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
     color: themeColors.foreground,
   },
   /** The row's helper copy. */
   rowHelper: {
     marginTop: themeSpace[0.5],
     fontSize: '0.78rem',
-    lineHeight: 1.25,
+    lineHeight: 1.45,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   /** The control column: it hugs its content against a narrow viewport. */
