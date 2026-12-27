@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SessionFileBinaryPreview } from '../src/components/sessions/session-file-binary-preview';
+import { SessionFilePdfPreview } from '../src/components/sessions/session-file-pdf-preview';
 import { PopupWindowShell } from '../src/lib/popup-window-portal';
 import {
   SessionFileXlsxRenderer,
@@ -16,6 +17,100 @@ import { createSpreadsheetClipboard } from '../src/components/sessions/session-f
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
+
+const pdfMock = vi.hoisted(() => {
+  type Listener = (event: unknown) => void;
+  class MockEventBus {
+    private readonly listeners = new Map<string, Set<Listener>>();
+    readonly dispatched: Array<{ name: string; payload: Record<string, unknown> }> = [];
+    on(name: string, listener: Listener) {
+      let set = this.listeners.get(name);
+      if (!set) {
+        set = new Set();
+        this.listeners.set(name, set);
+      }
+      set.add(listener);
+    }
+    off(name: string, listener: Listener) {
+      this.listeners.get(name)?.delete(listener);
+    }
+    dispatch(name: string, payload: Record<string, unknown>) {
+      this.dispatched.push({ name, payload });
+      for (const listener of this.listeners.get(name) ?? []) {
+        listener(payload);
+      }
+    }
+  }
+  const state: {
+    eventBus: MockEventBus | null;
+    viewer: {
+      pdfDocument: unknown;
+      pagesCount: number;
+      currentPageNumber: number;
+      currentScale: number;
+      currentScaleValue: string | null;
+      pagesRotation: number;
+      setDocument: (doc: unknown) => void;
+      update: () => void;
+    } | null;
+  } = { eventBus: null, viewer: null };
+  return { MockEventBus, state };
+});
+
+vi.mock('../src/components/sessions/session-file-pdf.worker.js?worker&url', () => ({
+  default: 'blob:mock-pdf-worker',
+}));
+
+vi.mock('pdfjs-dist/legacy/web/pdf_viewer.css', () => ({}));
+
+vi.mock('pdfjs-dist/legacy/web/pdf_viewer.mjs', () => ({
+  EventBus: class extends pdfMock.MockEventBus {
+    constructor() {
+      super();
+      pdfMock.state.eventBus = this;
+    }
+  },
+  LinkTarget: { BLANK: 2 },
+  PDFFindController: class {},
+  PDFLinkService: class {
+    setViewer() {}
+    setDocument() {}
+  },
+  PDFViewer: class {
+    pdfDocument: unknown = null;
+    pagesCount = 4;
+    currentPageNumber = 1;
+    currentScale = 1;
+    currentScaleValue: string | null = 'page-width';
+    pagesRotation = 0;
+    constructor() {
+      pdfMock.state.viewer = this;
+    }
+    setDocument(doc: unknown) {
+      this.pdfDocument = doc;
+      if (doc) {
+        pdfMock.state.eventBus?.dispatch('pagesinit', {});
+      }
+    }
+    update() {}
+  },
+}));
+
+vi.mock('pdfjs-dist/legacy/build/pdf.mjs', () => ({
+  GlobalWorkerOptions: { workerSrc: '' },
+  getDocument: () => ({
+    promise: Promise.resolve({
+      getPage: async () => ({
+        getViewport: ({ scale }: { scale: number }) => ({
+          width: 612 * scale,
+          height: 792 * scale,
+        }),
+        render: () => ({ promise: Promise.resolve(), cancel: () => {} }),
+      }),
+    }),
+    destroy: async () => {},
+  }),
+}));
 
 const worksheet = vi.hoisted(() => vi.fn());
 vi.mock('@extend-ai/react-xlsx', () => ({
@@ -420,5 +515,162 @@ describe('media preview lifecycle', () => {
     hidden.mockReturnValue(false);
     document.dispatchEvent(new Event('visibilitychange'));
     expect(video.paused).toBe(true);
+  });
+});
+
+describe('PDF preview search and toolbar controls', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      }
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    pdfMock.state.eventBus = null;
+    pdfMock.state.viewer = null;
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('uses a non-search text input with searchbox role, avoids premature 0/0 while pending, and clears cleanly on Escape', async () => {
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(SessionFilePdfPreview, { bytes: new Uint8Array([1, 2, 3, 4]) }),
+          testI18n
+        )
+      );
+    });
+
+    const pageInput = container.querySelector<HTMLInputElement>('input[aria-label="Page number"]')!;
+    expect(pageInput).not.toBeNull();
+    expect(pageInput.type).toBe('number');
+    expect(pageInput.value).toBe('1');
+
+    const section = container.querySelector('section[aria-label="PDF viewer"]')!;
+    await act(async () => {
+      section.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true, cancelable: true })
+      );
+    });
+
+    const toolbar = container.querySelector('[data-document-toolbar]')!;
+    const findInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Find in document"]'
+    )!;
+    expect(findInput).not.toBeNull();
+    expect(findInput.type).toBe('text');
+    expect(findInput.getAttribute('role')).toBe('searchbox');
+    expect(toolbar.contains(findInput)).toBe(false);
+    expect(document.activeElement).toBe(findInput);
+
+    const setInputValue = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      'value'
+    )!.set!;
+    await act(async () => {
+      setInputValue.call(findInput, 'MissingTerm');
+      findInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(pdfMock.state.eventBus!.dispatched.at(-1)).toMatchObject({
+      name: 'find',
+      payload: { type: 'find', query: 'MissingTerm' },
+    });
+
+    // While PDF.js reports PENDING (3), do not flash 0/0.
+    await act(async () => {
+      pdfMock.state.eventBus!.dispatch('updatefindcontrolstate', {
+        state: 3,
+        matchesCount: { current: 0, total: 0 },
+      });
+    });
+    expect(container.textContent).not.toContain('0/0');
+
+    // Once PDF.js confirms NOT_FOUND (1), show 0/0.
+    await act(async () => {
+      pdfMock.state.eventBus!.dispatch('updatefindcontrolstate', {
+        state: 1,
+        matchesCount: { current: 0, total: 0 },
+      });
+    });
+    expect(container.textContent).toContain('0/0');
+
+    // When matches arrive, show current/total and support Enter / Shift+Enter navigation.
+    await act(async () => {
+      pdfMock.state.eventBus!.dispatch('updatefindmatchescount', {
+        matchesCount: { current: 1, total: 3 },
+      });
+    });
+    expect(container.textContent).toContain('1/3');
+    expect(container.textContent).not.toContain('0/0');
+
+    await act(async () => {
+      findInput.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Enter',
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+    expect(pdfMock.state.eventBus!.dispatched.at(-1)).toMatchObject({
+      name: 'find',
+      payload: { type: 'again', query: 'MissingTerm', findPrevious: true },
+    });
+
+    // Escape from a control inside the find form closes and clears highlights.
+    const closeButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Close search"]'
+    )!;
+    await act(async () => {
+      closeButton.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(container.querySelector('input[aria-label="Find in document"]')).toBeNull();
+    expect(pdfMock.state.eventBus!.dispatched.at(-1)).toMatchObject({
+      name: 'find',
+      payload: { type: 'find', query: '' },
+    });
+  });
+
+  it('toggles the pages thumbnail sidebar and navigates when a thumbnail is clicked', async () => {
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(SessionFilePdfPreview, { bytes: new Uint8Array([1, 2, 3, 4]) }),
+          testI18n
+        )
+      );
+    });
+
+    const toggle = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Pages sidebar"]'
+    )!;
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+
+    const page3Button = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Go to page 3"]'
+    )!;
+    expect(page3Button).not.toBeNull();
+    await act(async () => page3Button.click());
+    expect(pdfMock.state.viewer!.currentPageNumber).toBe(3);
   });
 });
