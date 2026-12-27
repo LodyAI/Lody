@@ -383,6 +383,7 @@ export class AppServerRuntime {
   private recoveryPromise: Promise<boolean> | null = null
   private pendingRecoveryReason: string | null = null
   private bridgeNeedsReconfigure = false
+  private workspaceClientNeedsRestore = false
   private bridgeRestartedCount = 0
   private readonly serverCrashTracker: BridgeCrashTracker
   private recoveryRequired: BridgeRecoveryEvent | null = null
@@ -744,25 +745,57 @@ export class AppServerRuntime {
     return true
   }
 
-  private async restoreWorkspaceAndAgentAfterRecovery(gen: number): Promise<void> {
+  private async restoreWorkspaceAndAgentAfterRecovery(
+    gen: number
+  ): Promise<{ ok: boolean; retryReason?: string }> {
     if (
       this.startGeneration !== gen ||
       this.shuttingDown ||
       this.hostPreempted ||
       !this.isHostControlActive
     ) {
-      return
+      return { ok: false }
     }
     const readAutoStart = this.lastReadAutoStart ?? this.getLocalAgentAutoStartEnabled
-    try {
-      if (readAutoStart()) {
-        await this.setAgentSubsystemEnabled(true)
-      } else {
-        await this.ensureWorkspaceClientStarted()
-      }
-    } catch (error) {
-      this.logWarn('[app-server-runtime] failed to restore agent/workspace after recovery', error)
+    const owner = this.hostControl
+    if (!owner) {
+      return { ok: false, retryReason: 'host_control_disconnected' }
     }
+    if (owner.startDaemon) {
+      const started = await this.enqueueAgentControl(async () => {
+        if (
+          this.startGeneration !== gen ||
+          this.shuttingDown ||
+          this.hostPreempted ||
+          !this.isHostControlActive ||
+          owner !== this.hostControl ||
+          !owner.startDaemon
+        ) {
+          return false
+        }
+        const accountId = this.resolveVerifiedAccountId()
+        const params: DaemonStartParams = accountId ? { accountId } : {}
+        await owner.startDaemon(params)
+        return true
+      }).catch((error) => {
+        this.logWarn('[app-server-runtime] failed to restore workspace client runtime', error)
+        return false
+      })
+      if (!started) {
+        this.workspaceClientNeedsRestore = true
+        return { ok: false, retryReason: 'workspace_client_restore_failed' }
+      }
+    }
+    this.workspaceClientNeedsRestore = false
+
+    if (readAutoStart()) {
+      try {
+        await this.setAgentSubsystemEnabled(true)
+      } catch (error) {
+        this.logWarn('[app-server-runtime] failed to restore agent after recovery', error)
+      }
+    }
+    return { ok: true }
   }
 
   private async triggerServerRecovery(
@@ -859,6 +892,12 @@ export class AppServerRuntime {
         retryReason: this.pendingRecoveryReason ?? 'bridge_reconfigure_incomplete'
       }
     }
+    if (this.workspaceClientNeedsRestore) {
+      return {
+        ok: false,
+        retryReason: this.pendingRecoveryReason ?? 'workspace_client_restore_failed'
+      }
+    }
     if (this.pendingRecoveryReason) {
       return { ok: false, retryReason: this.pendingRecoveryReason }
     }
@@ -909,9 +948,14 @@ export class AppServerRuntime {
               return bridgeRes
             }
           }
-          await this.restoreWorkspaceAndAgentAfterRecovery(gen)
+          const restoreRes = await this.restoreWorkspaceAndAgentAfterRecovery(gen)
           if (isCancelled()) return { ok: false }
           const postState = this.checkPostRecoveryState()
+          if (!restoreRes.ok) {
+            return !postState.ok && postState.retryReason?.startsWith('app_server_exited:')
+              ? postState
+              : restoreRes
+          }
           if (!postState.ok) {
             return postState
           }
@@ -923,6 +967,7 @@ export class AppServerRuntime {
 
     // Full coordinated respawn/reattach of lody-app-server + DesktopHost + bridge.
     this.bridgeNeedsReconfigure = true
+    this.workspaceClientNeedsRestore = true
     this.pendingRecoveryReason = null
     const previousHost = this.hostControl
     this.hostControl = null
@@ -1056,9 +1101,14 @@ export class AppServerRuntime {
       return bridgeRes
     }
 
-    await this.restoreWorkspaceAndAgentAfterRecovery(gen)
+    const restoreRes = await this.restoreWorkspaceAndAgentAfterRecovery(gen)
     if (isCancelled()) return { ok: false }
     const postState = this.checkPostRecoveryState()
+    if (!restoreRes.ok) {
+      return !postState.ok && postState.retryReason?.startsWith('app_server_exited:')
+        ? postState
+        : restoreRes
+    }
     if (!postState.ok) {
       return postState
     }
@@ -1085,7 +1135,13 @@ export class AppServerRuntime {
         this.spawnedServerExited ||
         (this.spawnedServer?.pid !== undefined && !this.isPidAlive(this.spawnedServer.pid))
       const hostDisconnected = !this.hostControl || this.hostControl.isConnected === false
-      if (this.active && (serverDead || hostDisconnected || this.bridgeNeedsReconfigure)) {
+      if (
+        this.active &&
+        (serverDead ||
+          hostDisconnected ||
+          this.bridgeNeedsReconfigure ||
+          this.workspaceClientNeedsRestore)
+      ) {
         const recovered = await this.triggerServerRecovery(
           this.startGeneration,
           'manual_retry',
@@ -1694,6 +1750,7 @@ export class AppServerRuntime {
     this.spawnedServerExited = false
     this.pendingRecoveryReason = null
     this.bridgeNeedsReconfigure = false
+    this.workspaceClientNeedsRestore = false
     this.clearRecoveryTimer()
     this.serverCrashTracker.reset()
     this.setRecoveryRequired(null)
@@ -2193,6 +2250,7 @@ export class AppServerRuntime {
     this.spawnedServerExited = false
     this.pendingRecoveryReason = null
     this.bridgeNeedsReconfigure = false
+    this.workspaceClientNeedsRestore = false
     this.activeDiscovery = null
     this.lastReadAutoStart = null
     const wasActive =

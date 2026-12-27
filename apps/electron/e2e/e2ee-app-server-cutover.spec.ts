@@ -153,18 +153,31 @@ async function openDocSnapshot(page: Page, workspaceId: string, docId: string): 
   return Buffer.from(base64, 'base64')
 }
 
-async function selfhostJson(url: string, ca: Buffer, body?: unknown) {
+async function selfhostJson(
+  url: string,
+  ca: Buffer,
+  body?: unknown,
+  extraHeaders?: Record<string, string>
+) {
   return new Promise<unknown>((resolve, reject) => {
     const req = request(
       url,
-      { ca, method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json' } },
+      {
+        ca,
+        method: body ? 'POST' : 'GET',
+        headers: { 'content-type': 'application/json', ...extraHeaders }
+      },
       (res) => {
         const chunks: Buffer[] = []
         res.on('data', (chunk) => chunks.push(chunk))
         res.on('error', reject)
         res.on('end', () => {
           try {
-            expect(res.statusCode).toBe(body ? 201 : 200)
+            if (body) {
+              expect([200, 201]).toContain(res.statusCode)
+            } else {
+              expect(res.statusCode).toBe(200)
+            }
             resolve(JSON.parse(Buffer.concat(chunks).toString()))
           } catch (error) {
             reject(error)
@@ -173,7 +186,7 @@ async function selfhostJson(url: string, ca: Buffer, body?: unknown) {
       }
     )
     req.on('error', reject)
-    req.end(JSON.stringify(body))
+    req.end(body !== undefined ? JSON.stringify(body) : undefined)
   })
 }
 
@@ -425,16 +438,16 @@ test('Rust engine creates, syncs and reopens an encrypted Today page through the
           const {
             data: { token }
           } = (await invoke('auth.convexToken')) as { data: { token: string } }
-          const createRes = await fetch(serverOrigin + '/api/action', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
-            body: JSON.stringify({
+          const receipt = (await selfhostJson(
+            serverOrigin + '/api/action',
+            ca,
+            {
               path: 'e2eeWorkspaces:create',
               args: [{ ...intent, developerMode: true }],
               format: 'json'
-            })
-          })
-          const receipt = (await createRes.json()) as {
+            },
+            { authorization: 'Bearer ' + token }
+          )) as {
             status: string
             value: { workspaceId: string }
           }

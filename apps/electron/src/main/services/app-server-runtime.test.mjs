@@ -5189,3 +5189,128 @@ void test('PR1 P1-2: failed bridge reconfigure after respawn still completes on 
     await rt.shutdown('test_done')
   }
 })
+
+void test('PR1 round-2 P1-1: transient daemon/start BUSY failure with auto-start off retries until success and gates retryBridgeRecovery', async () => {
+  const exitHandlers = []
+  let spawnCount = 0
+  let hostCount = 0
+  let alivePid = -1
+  let startDaemonCalls = 0
+  let failStartDaemonRemaining = 1
+  const recoveryEvents = []
+
+  const { runtime } = await loadRuntimeModules({
+    startProcessLegacy: () => {
+      spawnCount += 1
+      const pid = 9700 + spawnCount
+      return {
+        child: {
+          pid,
+          stdin: { on() {}, end() {} },
+          once(ev, fn) {
+            if (ev === 'exit') exitHandlers.push(fn)
+          }
+        },
+        terminate: async () => {}
+      }
+    }
+  })
+
+  const makeDiscovery = (pid) => ({
+    status: 'ready',
+    source: 'metadata',
+    endpoint: `unix:///tmp/lody-ws-restore-${pid}.sock`,
+    ipcPath: `/tmp/lody-ws-restore-${pid}.sock`,
+    hostSecret: 'ignored',
+    uiToken: `ui-${pid}`,
+    dataDir: '/tmp/lody-ws-restore',
+    metadata: { version: '0.121.0', pid }
+  })
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    recoveryBackoffMs: [10, 10, 10],
+    getLocalAgentAutoStartEnabled: () => false,
+    resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    isPidAlive: (pid) => pid === alivePid,
+    probeEndpoint: async () =>
+      alivePid > 0 ? { status: 'listening' } : { status: 'not_listening', code: 'ECONNREFUSED' },
+    discoverEndpoint: () => ({ status: 'absent', dataDir: '/tmp/lody-ws-restore' }),
+    waitForServerReady: async (_timeout, expectedPid) => {
+      alivePid = expectedPid
+      return makeDiscovery(expectedPid)
+    },
+    createHostControl: () => {
+      hostCount += 1
+      const id = hostCount
+      return {
+        isConnected: true,
+        connect: async () => ({
+          serverInstanceId: `srv-${id}`,
+          connectionEpoch: id,
+          assignedConnectionId: `c-${id}`,
+          serverVersion: '0.121.0'
+        }),
+        startDaemon: async () => {
+          startDaemonCalls += 1
+          if (failStartDaemonRemaining > 0) {
+            failStartDaemonRemaining -= 1
+            throw new Error('BUSY')
+          }
+          return { running: true, state: 'idle', connectionEpoch: id }
+        },
+        agentSubsystem: {
+          status: async () => ({ running: false, state: 'stopped', connectionEpoch: id }),
+          setEnabled: async () => {
+            throw new Error('local agent auto-start is off')
+          }
+        },
+        mintUiToken: async () => ({ uiToken: `tok-${id}` }),
+        close: () => {}
+      }
+    },
+    createBridgeManager: (opts) => ({
+      isReady: true,
+      start: async () => {},
+      reconfigure: async () => {
+        opts.onBridgeRestarted?.()
+      },
+      updateAccessFence: () => {},
+      reissueActiveWindowPorts: async () => 1,
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {},
+    onRecoveryRequired: (ev) => recoveryEvents.push(ev)
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    await rt.initializeWorkspaceAndAgent(() => false)
+    assert.equal(spawnCount, 1)
+    assert.equal(startDaemonCalls, 1)
+
+    // Crash server #1 -> respawn #2 -> first daemon/start returns BUSY -> automatic retry succeeds.
+    failStartDaemonRemaining = 1
+    alivePid = -1
+    exitHandlers[0](137, 'SIGKILL')
+    await new Promise((r) => setTimeout(r, 80))
+    assert.equal(spawnCount, 2, 'must reuse reachable server #2 when retrying daemon/start')
+    assert.equal(startDaemonCalls, 3, 'initial (1) + BUSY retry (2) + succeeded retry (3)')
+    assert.equal(recoveryEvents.length, 0)
+
+    // If daemon/start keeps failing, retryBridgeRecovery must NOT return { ok: true } prematurely.
+    failStartDaemonRemaining = 5
+    alivePid = -1
+    exitHandlers[1](137, 'SIGKILL')
+    await new Promise((r) => setTimeout(r, 90))
+    assert.equal(recoveryEvents.length, 1, 'persistent daemon/start failure must trip breaker')
+    assert.equal((await rt.retryBridgeRecovery()).ok, false)
+
+    failStartDaemonRemaining = 0
+    assert.equal((await rt.retryBridgeRecovery()).ok, true)
+    assert.equal(rt.getStatus().recovery, null)
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})
