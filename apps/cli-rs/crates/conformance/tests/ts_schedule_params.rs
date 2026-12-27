@@ -911,7 +911,7 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         false,
     );
 
-    // 4. Role-backed schedule with unlisted modelId still launches (model pins never block Roles).
+    // 4. Role-backed schedule with unlisted modelId and reasoning_effort still launches.
     let mut def_role_unlisted_model = make_base_definition(
         "sched-role-unlisted-model",
         &env.owner,
@@ -924,6 +924,9 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         json!({
             "agentConfigId": "cfg-agent-1",
             "modelId": "missing-model",
+            "configOptionValues": {
+                "reasoning_effort": "xhigh"
+            },
             "agentRole": {
                 "id": "role-unlisted-1",
                 "revision": 1
@@ -939,6 +942,71 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         false,
     );
 
+    // 5. Custom-agent Role pinning configOptionValues.model + reasoning_effort still launches.
+    let mut def_role_custom_unlisted_model = make_base_definition(
+        "sched-role-custom-unlisted-model",
+        &env.owner,
+        &env.mid.0,
+        "act-role-custom-model-1",
+        "cfg-agent-1",
+    );
+    def_role_custom_unlisted_model
+        .as_object_mut()
+        .unwrap()
+        .insert(
+            "agent".into(),
+            json!({
+                "agentConfigId": "cfg-agent-1",
+                "configOptionValues": {
+                    "model": "missing-custom-model",
+                    "reasoning_effort": "xhigh"
+                },
+                "agentRole": {
+                    "id": "role-unlisted-custom-1",
+                    "revision": 1
+                }
+            }),
+        );
+    seed_ts_schedule(
+        &hub,
+        &env.ws,
+        "sched-role-custom-unlisted-model",
+        &def_role_custom_unlisted_model,
+        "run role custom unlisted model",
+        false,
+    );
+
+    // 6. Role-backed schedule with wrong value type for select effort still fails closed.
+    let mut def_role_bad_effort_type = make_base_definition(
+        "sched-role-bad-effort-type",
+        &env.owner,
+        &env.mid.0,
+        "act-role-bad-type-1",
+        "cfg-agent-1",
+    );
+    def_role_bad_effort_type.as_object_mut().unwrap().insert(
+        "agent".into(),
+        json!({
+            "agentConfigId": "cfg-agent-1",
+            "modelId": "missing-model",
+            "configOptionValues": {
+                "reasoning_effort": true
+            },
+            "agentRole": {
+                "id": "role-bad-type-1",
+                "revision": 1
+            }
+        }),
+    );
+    seed_ts_schedule(
+        &hub,
+        &env.ws,
+        "sched-role-bad-effort-type",
+        &def_role_bad_effort_type,
+        "run role bad effort type",
+        false,
+    );
+
     let now_ms: i64 = 1_776_000_070_000;
     let clock = Arc::new(VirtualClock::new(now_ms as u64));
     let wt = Arc::new(ManagedGithubWorktreeStub::new(
@@ -947,11 +1015,11 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
     let (runtime, ledger, acp) = env.open_runtime(&hub, clock, None, wt);
 
     tick_schedules(&runtime, &env.ws, &env.owner, now_ms).await;
-    wait_for_launch(&acp, 2).await;
+    wait_for_launch(&acp, 3).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         acp.launches().len(),
-        2,
+        3,
         "valid elevated and role-backed unlisted-model schedules launch"
     );
 
@@ -976,6 +1044,35 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         .unwrap();
     assert_eq!(icfg_role["modelId"], json!("missing-model"));
     assert_eq!(icfg_role["agentRoleId"], json!("role-unlisted-1"));
+    assert_eq!(
+        icfg_role["configOptionValues"],
+        json!({ "reasoning_effort": "xhigh" })
+    );
+
+    let rk_role_custom = lody_kernel::schedule_run_key(
+        "sched-role-custom-unlisted-model",
+        "act-role-custom-model-1",
+        1_776_000_060_000,
+    );
+    let run_role_custom = ledger
+        .get_run(&rk_role_custom)
+        .unwrap()
+        .expect("custom role run");
+    let payload_role_custom: Value = serde_json::from_str(&run_role_custom.payload_json).unwrap();
+    let icfg_role_custom = payload_role_custom
+        .pointer("/prepared/userTurn/inputConfig")
+        .unwrap();
+    assert_eq!(
+        icfg_role_custom["configOptionValues"],
+        json!({
+            "model": "missing-custom-model",
+            "reasoning_effort": "xhigh"
+        })
+    );
+    assert_eq!(
+        icfg_role_custom["agentRoleId"],
+        json!("role-unlisted-custom-1")
+    );
     assert_eq!(
         icfg["configOptionValues"],
         json!({
@@ -1007,6 +1104,23 @@ async fn agent_overrides_elevated_and_legacy_bool_normalization_and_capability_c
         json!("OWNER_OR_AGENT_UNAVAILABLE")
     );
     assert_eq!(payload_model["attempts"], json!(0));
+
+    let rk_bad_type = lody_kernel::schedule_run_key(
+        "sched-role-bad-effort-type",
+        "act-role-bad-type-1",
+        1_776_000_060_000,
+    );
+    let run_bad_type = ledger
+        .get_run(&rk_bad_type)
+        .unwrap()
+        .expect("bad effort type run");
+    assert_eq!(run_bad_type.state, ScheduleRunState::RetryWait);
+    let payload_bad_type: Value = serde_json::from_str(&run_bad_type.payload_json).unwrap();
+    assert_eq!(
+        payload_bad_type["errorCode"],
+        json!("OWNER_OR_AGENT_UNAVAILABLE")
+    );
+    assert_eq!(payload_bad_type["attempts"], json!(0));
 
     runtime.shutdown().await;
 }

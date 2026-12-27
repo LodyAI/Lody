@@ -303,16 +303,25 @@ export const reconcileAgentRoleRunConfig = (
 ): AgentRoleRunConfig => {
   if (probed.provenance !== 'runtime' || !probed.configOptions) return runConfig;
   const capability = withCurrentObservedModelConfigOptions(probed);
+  const modelOptionId =
+    capability.configOptions?.find((option) => option.category === 'model')?.id ?? 'model';
+  const rawConfigModelValue =
+    runConfig.configOptionValues?.[modelOptionId] ?? runConfig.configOptionValues?.model;
+  const targetModelId =
+    runConfig.modelId ??
+    (typeof rawConfigModelValue === 'string' && rawConfigModelValue.length > 0
+      ? rawConfigModelValue
+      : undefined);
   const resolved = resolveAcpConfigOptionsForModel(
     capability.configOptions,
     capability.observedModelConfigOptions,
-    runConfig.modelId
+    targetModelId
   );
   const effectiveOptions = resolved.configOptions ?? probed.configOptions;
   const advertised = new Set(effectiveOptions.map((option) => option.id));
   const modelSchemaKnown = resolved.source !== 'borrowed';
-  const targetEfforts = getAcpModelEffortChoices(capability, runConfig.modelId);
-  const targetSpeedTiers = getAcpModelSpeedTiers(capability, runConfig.modelId);
+  const targetEfforts = getAcpModelEffortChoices(capability, targetModelId);
+  const targetSpeedTiers = getAcpModelSpeedTiers(capability, targetModelId);
   const snapshotOptionIds = new Set(capability.configOptions?.map((option) => option.id));
   const snapshotEffortOptionIds = new Set(
     capability.configOptions?.filter(isAcpThoughtLevelConfigOption).map((option) => option.id)
@@ -331,7 +340,14 @@ export const reconcileAgentRoleRunConfig = (
     }
   }
   for (const key of Object.keys(values)) {
-    if (/(permission|approval|sandbox)/i.test(key) || key === 'mode') continue;
+    if (
+      /(permission|approval|sandbox)/i.test(key) ||
+      key === 'mode' ||
+      key === modelOptionId ||
+      key === 'model'
+    ) {
+      continue;
+    }
     const isEffortKey =
       snapshotEffortOptionIds.has(key) ||
       key === ACP_REASONING_EFFORT_CONFIG_ID ||

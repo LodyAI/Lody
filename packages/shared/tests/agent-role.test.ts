@@ -284,6 +284,74 @@ describe('agent role run config', () => {
     });
   });
 
+  it('preserves custom-agent configOptionValues model and unknown effort while dropping provably unsupported effort', () => {
+    const effortOnlyCapability: AcpCapabilityCacheEntry = {
+      cliType: 'custom',
+      agentType: 'antigravity',
+      provenance: 'runtime',
+      modes: [],
+      models: [],
+      configOptions: [
+        {
+          id: 'thought_level',
+          name: 'Thinking Level',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'medium',
+          options: [{ value: 'medium', name: 'Medium' }],
+        },
+      ],
+      fetchedAt: 1,
+    };
+    const customRunConfig = {
+      configOptionValues: {
+        model: 'B',
+        thought_level: 'xhigh',
+      },
+    };
+    expect(reconcileAgentRoleRunConfig(customRunConfig, effortOnlyCapability)).toBe(
+      customRunConfig
+    );
+
+    const listedOnlyCapability: AcpCapabilityCacheEntry = {
+      ...effortOnlyCapability,
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'A',
+          options: [{ value: 'A', name: 'A' }],
+        },
+        ...effortOnlyCapability.configOptions!,
+      ],
+    };
+    expect(reconcileAgentRoleRunConfig(customRunConfig, listedOnlyCapability)).toBe(
+      customRunConfig
+    );
+
+    expect(
+      reconcileAgentRoleRunConfig(customRunConfig, {
+        ...listedOnlyCapability,
+        declaredModelControls: { B: { effortValues: [] } },
+      })
+    ).toEqual({
+      configOptionValues: { model: 'B' },
+    });
+
+    expect(
+      reconcileAgentRoleRunConfig(customRunConfig, {
+        ...listedOnlyCapability,
+        sourceVersion: 'v1',
+        observedModelConfigOptions: { B: [] },
+        observedModelConfigOptionSourceVersions: { B: 'v1' },
+      })
+    ).toEqual({
+      configOptionValues: { model: 'B' },
+    });
+  });
+
   describe('a model the runtime once reported without effort', () => {
     const answerWithoutEffort = [
       {
