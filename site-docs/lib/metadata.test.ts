@@ -73,7 +73,7 @@ await test('pageHead falls back to the product description', () => {
   const description = head.meta.find((entry) => entry.name === 'description');
   assert.equal(
     description?.content,
-    'Lody is a team workspace for running AI coding agents in parallel with isolated Git worktrees, live diff review, GitHub integration, and mobile access.'
+    'Lody is a workspace for running AI coding agents in parallel with isolated Git worktrees, live diff review, GitHub integration, and mobile access.'
   );
 });
 
