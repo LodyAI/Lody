@@ -222,11 +222,9 @@ const styles = stylex.create({
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
   },
-  /** The rule between two rows of a card. */
+  /** Retained slot for peer list rows; vertical padding separates rows without 1px borders. */
   listRowDivider: {
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: themeColors.border,
+    minWidth: 0,
   },
   /** A list row stacked in a column, for a record with its own actions. */
   listStack: {
@@ -1163,6 +1161,7 @@ export function MobileAccountSettings({
               description={t('settings.account.cliAuth.description')}
               actions={
                 <Button
+                  variant="secondary"
                   size="small"
                   height={TOUCH_BUTTON_HEIGHT}
                   className={stylex.props(styles.actionSpacing).className}

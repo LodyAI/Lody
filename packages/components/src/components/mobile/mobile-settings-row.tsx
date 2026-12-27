@@ -1,28 +1,29 @@
 import type { ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { corner, radius } from '@lody/ui/tokens/scales.stylex';
 import { withClassName } from '@/lib/stylex';
 // The theme tokens are imported by path, not by the `@/` alias: the StyleX
 // compiler links a theme file on its own and does not follow bundler aliases.
 import { themeColors } from '../../style/theme-colors.stylex';
-import { themeFontWeight, themeRadius, themeSpace } from '../../style/theme-scale.stylex';
+import { themeFontWeight, themeSpace } from '../../style/theme-scale.stylex';
 
 /* Shared mobile form-row primitives for the settings sub-pages. They
-   render the home-style "section heading + rounded card + divided
-   rows" pattern (see `MobileChatListCard` for the list-side analogue)
-   so each settings sub-page can ditch the desktop-oriented
-   `CompactSection` / `CompactRow` grid on mobile and keep the same
-   visual family as the rest of the mobile app.
+   render the elevated-card + spacing-separated-rows pattern matching
+   `@lody/ui`'s card rung and `SettingsCategoryList`, so each settings
+   sub-page can ditch the desktop-oriented `CompactSection` / `CompactRow`
+   grid on mobile without stacking outer borders and row dividers.
    Pure-render — no isMobile gating here. Sub-pages decide whether to
    render the mobile or the desktop layout. */
 
 const styles = stylex.create({
   /** A group of settings: its heading, then its rows. */
   section: {
-    marginTop: themeSpace[5],
+    marginTop: themeSpace[6],
     ':first-child': { marginTop: themeSpace[3] },
   },
   /** The heading block: the title and its actions, then the description. */
-  sectionHeader: { paddingInline: themeSpace[5], paddingBottom: themeSpace[1.5] },
+  sectionHeader: { paddingInline: themeSpace[5], paddingBottom: themeSpace[2] },
   sectionHeaderRow: {
     display: 'flex',
     alignItems: 'center',
@@ -38,20 +39,19 @@ const styles = stylex.create({
   },
   sectionActions: { display: 'flex', flexShrink: 0, alignItems: 'center', gap: themeSpace[1] },
   sectionDescription: {
-    marginTop: themeSpace[0.5],
+    marginTop: themeSpace[1],
     fontSize: '0.78rem',
     textWrap: 'pretty',
     color: 'hsl(var(--muted-foreground) / 0.8)',
   },
-  /** The card a group's rows sit in. */
+  /** The card a group's rows sit in: `@lody/ui` card elevation, no raw border. */
   card: {
     marginInline: themeSpace[3],
     overflow: 'hidden',
-    borderRadius: themeRadius['2xl'],
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: 'hsl(var(--border) / 0.6)',
-    backgroundColor: themeColors.card,
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    backgroundColor: colors.raisedBackground,
+    boxShadow: shadow.card,
   },
   /** One row: the label column and the control beside it. */
   row: {
@@ -90,12 +90,6 @@ const styles = stylex.create({
   rowStackedControl: { paddingInline: themeSpace[4], paddingBottom: themeSpace[3] },
   /** A stacked control with no label above it: it rides up under the row. */
   rowStackedControlTight: { marginTop: 'calc(-1 * var(--spacing))' },
-  /** The rule between two rows of a card. */
-  rowDivider: {
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: themeColors.border,
-  },
   /** A row that opens something: the whole line answers the pointer. */
   rowButton: {
     display: 'block',
@@ -165,9 +159,7 @@ export type MobileSettingsRowProps = {
      Use for wider controls (a long Select trigger, a textarea, a
      row of chips) where a side-by-side layout would clip. */
   stack?: boolean;
-  /** Renders a top-border divider — set by `MobileSettingsRowGroup`
-     on every row after the first. Manual callers should pass it
-     themselves. */
+  /** Retained for caller compatibility; rows separate by vertical rhythm rather than 1px lines. */
   hasDivider?: boolean;
   /** Optional click handler — when present the row is rendered as a
      button with an `active:bg-muted/40` press state. */
@@ -183,7 +175,7 @@ export function MobileSettingsRow({
   helper,
   children,
   stack = false,
-  hasDivider = false,
+  hasDivider: _hasDivider = false,
   onClick,
   trailing,
   className,
@@ -227,11 +219,7 @@ export function MobileSettingsRow({
 
   if (onClick) {
     return (
-      <button
-        type="button"
-        onClick={onClick}
-        {...stylex.props(styles.rowButton, hasDivider && styles.rowDivider)}
-      >
+      <button type="button" onClick={onClick} {...stylex.props(styles.rowButton)}>
         {body}
         {stackedControl}
       </button>
@@ -239,7 +227,7 @@ export function MobileSettingsRow({
   }
 
   return (
-    <div {...stylex.props(hasDivider && styles.rowDivider)}>
+    <div>
       {body}
       {stackedControl}
     </div>

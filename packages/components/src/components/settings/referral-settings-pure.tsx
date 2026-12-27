@@ -166,20 +166,13 @@ const styles = stylex.create({
   },
   pager: { display: 'flex', justifyContent: 'flex-end', gap: space[2] },
   /**
-   * Flat, hairline-ruled checkout summary strip — sits directly on the parent
-   * card without creating a nested gray box.
+   * Quiet, borderless checkout summary region — shares `surface.formBlock` with
+   * `PromoOfferNotice` and `ReferralCreditNotice` instead of top/bottom rules.
    */
   offerNotice: {
     display: 'flex',
     alignItems: 'flex-start',
     gap: space[2],
-    paddingBlock: '10px',
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: colors.separator,
-    borderBottomWidth: '1px',
-    borderBottomStyle: 'solid',
-    borderBottomColor: colors.separator,
     minWidth: 0,
   },
   offerAvatar: { marginTop: '1px' },
@@ -735,7 +728,7 @@ export function ReferralOfferNotice({
   }
 
   return (
-    <div {...stylex.props(styles.offerNotice)} role="status">
+    <div {...stylex.props(surface.formBlock, styles.offerNotice)} role="status">
       {showReferrer ? (
         <Avatar.Root
           size="medium"
@@ -931,15 +924,12 @@ export function PromoOfferNotice({
         discountPercent > 0 &&
         activeRetained.discountPercent !== discountPercent ? (
           <p {...stylex.props(surface.rowHelper)}>
-            {t(
-              interval === 'year' ? 'billing.promoRetainedYearly' : 'referral.retainedCheckout',
-              {
-                ...discountBadgeValues(activeRetained.discountPercent),
-                first: formatUsd(
-                  Math.round((regularCents * (100 - activeRetained.discountPercent)) / 100)
-                ),
-              }
-            )}
+            {t(interval === 'year' ? 'billing.promoRetainedYearly' : 'referral.retainedCheckout', {
+              ...discountBadgeValues(activeRetained.discountPercent),
+              first: formatUsd(
+                Math.round((regularCents * (100 - activeRetained.discountPercent)) / 100)
+              ),
+            })}
           </p>
         ) : null}
         <ReferralCampaignDates policy={dateRange} />

@@ -83,10 +83,10 @@ const TRANSITION_COLORS = {
 const styles = stylex.create({
   sheet: { height: 'auto', maxHeight: '85dvh' },
   /** The card of information rows. */
-  infoCard: { marginBottom: themeSpace[2] },
+  infoCard: { marginBottom: themeSpace[3] },
   /** The card that holds the owner disclosure. */
   ownerCard: {
-    marginBottom: themeSpace[2],
+    marginBottom: themeSpace[3],
     overflow: 'hidden',
   },
 
@@ -97,18 +97,47 @@ const styles = stylex.create({
   },
   /** A row that only reads. */
   infoRowPlain: { cursor: 'default' },
+  /** Inline single-line key-value row (short attributes like Machine, Base). */
+  infoRowInline: {
+    minHeight: '44px',
+    alignItems: 'center',
+  },
+  /** Multi-line stacked row (long values like Branch or wrapped paths): top-align leading icon. */
+  infoRowStacked: {
+    alignItems: 'flex-start',
+  },
 
-  /** The glyph column of a row. */
+  /** Fixed 20px icon slot shared across info rows, Owner row, and bottom actions (0px horizontal drift). */
   rowGlyph: {
     display: 'flex',
     flexShrink: 0,
     alignItems: 'center',
     justifyContent: 'center',
-    width: themeSpace[4],
-    height: themeSpace[4],
+    width: themeSpace[5],
+    height: themeSpace[5],
     color: themeColors.mutedForeground,
   },
-  /** The row's text column. */
+  /** Top-align optical offset when paired with a multi-line stacked metadata row. */
+  rowGlyphTop: {
+    marginTop: '2px',
+  },
+  /** Key label on a single-line inline key-value row. */
+  inlineLabel: {
+    flexShrink: 0,
+    fontSize: themeFontSize.sm,
+    lineHeight: themeLineHeight.sm,
+    color: themeColors.mutedForeground,
+  },
+  /** Right-aligned value + trailing cluster on a single-line key-value row. */
+  inlineValueCluster: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: themeSpace[1.5],
+    marginInlineStart: 'auto',
+    minWidth: 0,
+  },
+  /** The row's text column (used for stacked multi-line rows). */
   rowText: {
     display: 'flex',
     minWidth: 0,
@@ -118,11 +147,12 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: themeSpace[0.5],
   },
-  /** The row's name, above its value. */
+  /** The row's name, above its value on stacked rows. */
   rowLabel: {
-    fontSize: '0.68rem',
-    fontWeight: themeFontWeight.medium,
-    color: 'hsl(var(--muted-foreground) / 0.7)',
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    fontWeight: themeFontWeight.normal,
+    color: themeColors.mutedForeground,
   },
   /** The row's value, beside its trailing node. */
   rowValueLine: {
@@ -135,7 +165,7 @@ const styles = stylex.create({
   rowValue: {
     minWidth: 0,
     fontSize: themeFontSize.sm,
-    lineHeight: 1.375,
+    lineHeight: themeLineHeight.sm,
     color: themeColors.foreground,
   },
   /** A value that wraps instead of being truncated. */
@@ -153,11 +183,15 @@ const styles = stylex.create({
     flexShrink: 0,
     color: 'hsl(var(--muted-foreground) / 0.6)',
   },
+  rowCopyGlyphTop: {
+    marginTop: '3px',
+  },
 
-  /** The owner disclosure row. */
+  /** The owner disclosure row: single-line key-value sharing the 14px inset and 20px icon axis. */
   ownerRow: {
     display: 'flex',
     width: '100%',
+    minHeight: '44px',
     alignItems: 'center',
     userSelect: 'none',
     gap: themeSpace[3],
@@ -174,9 +208,7 @@ const styles = stylex.create({
     maxHeight: '16rem',
     flexDirection: 'column',
     overflowY: 'auto',
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: 'hsl(var(--border) / 0.4)',
+    paddingTop: themeSpace[1],
   },
   /** One member of the list. */
   memberRow: {
@@ -184,7 +216,7 @@ const styles = stylex.create({
     width: '100%',
     alignItems: 'center',
     userSelect: 'none',
-    gap: themeSpace[2.5],
+    gap: themeSpace[3],
     paddingInline: themeSpace[3.5],
     paddingTop: themeSpace[2.5],
     paddingBottom: themeSpace[2.5],
@@ -212,10 +244,10 @@ const styles = stylex.create({
     flexShrink: 0,
     color: themeColors.mutedForeground,
   },
-  /** The owner's glyph. */
+  /** The owner's glyph (unified 16px icon size). */
   ownerGlyph: {
-    width: themeSpace[3.5],
-    height: themeSpace[3.5],
+    width: themeSpace[4],
+    height: themeSpace[4],
   },
   /** The chevron that opens the member list. */
   ownerChevron: {
@@ -236,21 +268,19 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: themeSpace[0.5],
   },
-  /** The rule that groups actions. */
+  /** Vertical breathing room that groups actions without a horizontal rule. */
   actionSeparator: {
-    height: '1px',
-    marginTop: themeSpace[1],
-    marginBottom: themeSpace[1],
-    backgroundColor: 'hsl(var(--border) / 0.6)',
+    height: themeSpace[3],
   },
-  /** One action. */
+  /** One action: shares the exact 14px horizontal inset, 20px icon slot, and 12px gap with top cards. */
   action: {
     display: 'flex',
     width: '100%',
+    minHeight: '44px',
     alignItems: 'center',
     userSelect: 'none',
-    gap: themeSpace[2.5],
-    paddingInline: themeSpace[3],
+    gap: themeSpace[3],
+    paddingInline: themeSpace[3.5],
     paddingTop: themeSpace[2.5],
     paddingBottom: themeSpace[2.5],
     textAlign: 'left',
@@ -261,11 +291,11 @@ const styles = stylex.create({
     opacity: { default: 1, ':disabled': control.disabledOpacity },
     ...TRANSITION_COLORS,
   },
-  /** The glyph column of an action. */
+  /** The glyph column of an action (matches `rowGlyph` 20px slot). */
   actionGlyph: {
     display: 'flex',
-    width: themeSpace[4],
-    height: themeSpace[4],
+    width: themeSpace[5],
+    height: themeSpace[5],
     flexShrink: 0,
     alignItems: 'center',
     justifyContent: 'center',
@@ -323,40 +353,66 @@ export function MobileSessionMenuSheet({
         <DrawerDescription {...stylex.props(sheetSurface.srOnly)}>{heading}</DrawerDescription>
         <div {...stylex.props(sheetSurface.body)}>
           {infoRows.length > 0 ? (
-            /* Stacked label-over-value rows so every line starts at the same x
-               regardless of label length; hairline dividers between rows. */
+            /* Short attributes collapse to single-line key-value rows (icon centred on the line);
+               long or wrapped values stack with the leading icon top-aligned to the first line. */
             <div {...stylex.props(sheetSurface.card, styles.infoCard)}>
-              {infoRows.map((row) => (
-                <button
-                  key={row.id}
-                  type="button"
-                  onClick={row.onCopy ? () => run(row.onCopy!) : undefined}
-                  disabled={!row.onCopy}
-                  {...stylex.props(
-                    sheetSurface.cardRow,
-                    row.onCopy ? styles.infoRowCopyable : styles.infoRowPlain
-                  )}
-                >
-                  <span {...stylex.props(styles.rowGlyph)}>{row.icon}</span>
-                  <span {...stylex.props(styles.rowText)}>
-                    <span {...stylex.props(styles.rowLabel)}>{row.label}</span>
-                    <span {...stylex.props(styles.rowValueLine)}>
-                      <span
-                        {...stylex.props(
-                          styles.rowValue,
-                          row.wrapValue ? styles.rowValueWrap : styles.rowValueTruncate
-                        )}
-                      >
-                        {row.value}
-                      </span>
-                      {row.trailing}
+              {infoRows.map((row) => {
+                const stacked = Boolean(row.wrapValue) || row.value.length > 22;
+                return (
+                  <button
+                    key={row.id}
+                    type="button"
+                    onClick={row.onCopy ? () => run(row.onCopy!) : undefined}
+                    disabled={!row.onCopy}
+                    {...stylex.props(
+                      sheetSurface.cardRow,
+                      stacked ? styles.infoRowStacked : styles.infoRowInline,
+                      row.onCopy ? styles.infoRowCopyable : styles.infoRowPlain
+                    )}
+                  >
+                    <span {...stylex.props(styles.rowGlyph, stacked && styles.rowGlyphTop)}>
+                      {row.icon}
                     </span>
-                  </span>
-                  {row.onCopy ? (
-                    <Copy {...stylex.props(styles.rowCopyGlyph)} aria-hidden="true" />
-                  ) : null}
-                </button>
-              ))}
+                    {stacked ? (
+                      <>
+                        <span {...stylex.props(styles.rowText)}>
+                          <span {...stylex.props(styles.rowLabel)}>{row.label}</span>
+                          <span {...stylex.props(styles.rowValueLine)}>
+                            <span
+                              {...stylex.props(
+                                styles.rowValue,
+                                row.wrapValue ? styles.rowValueWrap : styles.rowValueTruncate
+                              )}
+                            >
+                              {row.value}
+                            </span>
+                            {row.trailing}
+                          </span>
+                        </span>
+                        {row.onCopy ? (
+                          <Copy
+                            {...stylex.props(styles.rowCopyGlyph, styles.rowCopyGlyphTop)}
+                            aria-hidden="true"
+                          />
+                        ) : null}
+                      </>
+                    ) : (
+                      <>
+                        <span {...stylex.props(styles.inlineLabel)}>{row.label}</span>
+                        <span {...stylex.props(styles.inlineValueCluster)}>
+                          <span {...stylex.props(styles.rowValue, styles.rowValueTruncate)}>
+                            {row.value}
+                          </span>
+                          {row.trailing}
+                          {row.onCopy ? (
+                            <Copy {...stylex.props(styles.rowCopyGlyph)} aria-hidden="true" />
+                          ) : null}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           ) : null}
 
@@ -371,18 +427,18 @@ export function MobileSessionMenuSheet({
                 <span {...stylex.props(styles.rowGlyph)}>
                   <UserRoundCog {...stylex.props(styles.ownerGlyph)} />
                 </span>
-                <span {...stylex.props(styles.rowText)}>
-                  <span {...stylex.props(styles.rowLabel)}>
-                    {t('sessions.owner.label', 'Owner')}
-                  </span>
+                <span {...stylex.props(styles.inlineLabel)}>
+                  {t('sessions.owner.label', 'Owner')}
+                </span>
+                <span {...stylex.props(styles.inlineValueCluster)}>
                   <span {...stylex.props(styles.rowValue, styles.rowValueTruncate)}>
                     {ownerName ?? t('sessions.owner.unknown', 'Unknown')}
                   </span>
+                  <ChevronDown
+                    {...stylex.props(styles.ownerChevron, ownerListOpen && styles.ownerChevronOpen)}
+                    aria-hidden="true"
+                  />
                 </span>
-                <ChevronDown
-                  {...stylex.props(styles.ownerChevron, ownerListOpen && styles.ownerChevronOpen)}
-                  aria-hidden="true"
-                />
               </button>
               {ownerListOpen ? (
                 <div {...stylex.props(styles.ownerList)}>

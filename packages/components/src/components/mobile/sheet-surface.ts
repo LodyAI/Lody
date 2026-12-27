@@ -1,4 +1,5 @@
-import { control } from '@lody/ui/tokens/scales.stylex';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { control, corner, radius } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
@@ -15,8 +16,8 @@ import {
  * The sheets in this folder are one family — the filter drawer, the session
  * menu, the tabs sheet, the ACP history sheet, the workspace sheets — and they
  * spell their chrome the same way: a header row with a centred title and a
- * close chip on the right, a body that scrolls, a footer that sits on a rule,
- * and rows inside one recessed card.
+ * close chip on the right, a body that scrolls, a borderless footer set apart
+ * by space, and rows inside an elevated card separated by vertical rhythm.
  *
  * That shared look lives here, beside the sheets that use it, the way
  * `components/settings/surface.ts` holds the desktop settings family's shared
@@ -114,15 +115,12 @@ export const sheetSurface = stylex.create({
     paddingBottom: 'calc(16px + var(--safe-area-bottom, 0px))',
   },
 
-  /** The footer's answers, on a rule that separates them from the body. */
+  /** The footer's answers, set apart from the body by padding rather than a rule. */
   footer: {
     display: 'flex',
     flexShrink: 0,
     alignItems: 'center',
     gap: themeSpace[2],
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: 'hsl(var(--border) / 0.4)',
     paddingInline: themeSpace[4],
     paddingTop: themeSpace[3],
   },
@@ -135,25 +133,20 @@ export const sheetSurface = stylex.create({
   },
 
   /**
-   * The recessed card the sheet's records live in: the card fill, a hairline
-   * ring, and rounded corners.
+   * The elevated card the sheet's records live in: `@lody/ui` card elevation
+   * (`raisedBackground` + `shadow.card`), no raw 1px border.
    */
   card: {
     display: 'flex',
     flexDirection: 'column',
-    borderRadius: themeRadius.xl,
-    backgroundColor: themeColors.card,
-    boxShadow: '0 0 0 1px hsl(var(--border) / 0.6)',
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    backgroundColor: colors.raisedBackground,
+    boxShadow: shadow.card,
   },
-  /**
-   * One record of a card. Every record but the last carries a hairline
-   * beneath it — the card's `divide-y` — and the first and the last round
-   * with the card's own corners.
-   */
+  /** One record wrapper inside a card; rows separate by vertical rhythm rather than rules. */
   cardChild: {
-    borderBottomWidth: { default: '0px', ':not(:last-child)': '1px' },
-    borderBottomStyle: { default: 'none', ':not(:last-child)': 'solid' },
-    borderBottomColor: 'hsl(var(--border) / 0.4)',
+    minWidth: 0,
   },
   cardRow: {
     display: 'flex',
@@ -165,13 +158,10 @@ export const sheetSurface = stylex.create({
     paddingTop: themeSpace[2.5],
     paddingBottom: themeSpace[2.5],
     textAlign: 'left',
-    borderBottomWidth: { default: '0px', ':not(:last-child)': '1px' },
-    borderBottomStyle: { default: 'none', ':not(:last-child)': 'solid' },
-    borderBottomColor: 'hsl(var(--border) / 0.4)',
-    borderTopLeftRadius: { default: '0px', ':first-child': themeRadius.xl },
-    borderTopRightRadius: { default: '0px', ':first-child': themeRadius.xl },
-    borderBottomLeftRadius: { default: '0px', ':last-child': themeRadius.xl },
-    borderBottomRightRadius: { default: '0px', ':last-child': themeRadius.xl },
+    borderTopLeftRadius: { default: '0px', ':first-child': radius.large },
+    borderTopRightRadius: { default: '0px', ':first-child': radius.large },
+    borderBottomLeftRadius: { default: '0px', ':last-child': radius.large },
+    borderBottomRightRadius: { default: '0px', ':last-child': radius.large },
   },
   /** A card record set in the sheet's own body size. */
   cardRowText: {
