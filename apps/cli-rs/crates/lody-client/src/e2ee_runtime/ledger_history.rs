@@ -1,7 +1,9 @@
-//! Project retained ledger records and verify a full audit against the local checkpoint.
+//! Read-only `e2eeLedgerHistory` (local sparse retention and full-chain audit replay)
+//! RPC projection on [`LoroE2eeRuntimeEngine`].
 
-use super::super::account_id_from_ledger_user_id;
-use super::{LoroE2eeRuntimeEngine, decode_s5, encode_s5, fetch_member_profiles, map_runtime_err};
+use super::LoroE2eeRuntimeEngine;
+use super::lifecycle::map_runtime_err;
+use super::ops::{decode_s5, encode_s5, fetch_member_profiles};
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use lody_mobile_projection::{
     E2eeLedgerHistoryMode, E2eeLedgerHistoryParams, E2eeLedgerHistoryRecord,
@@ -232,7 +234,7 @@ fn project_rust_ledger_history_records(
     let snap = view.inspect_state();
     let mut membership_to_profile: BTreeMap<[u8; 16], String> = BTreeMap::new();
     for (mid, member) in &snap.members {
-        if let Some(uid) = account_id_from_ledger_user_id(&member.user_id)
+        if let Some(uid) = super::account_id_from_ledger_user_id(&member.user_id)
             && let Some((Some(name), _)) = member_profiles.get(&uid)
             && !name.trim().is_empty()
         {

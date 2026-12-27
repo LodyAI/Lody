@@ -1348,7 +1348,7 @@ describe('SessionExecutionService', () => {
       true,
       // Goal actions: this runtime advertises no goal extension.
       undefined,
-      { signal: expect.any(AbortSignal) }
+      { signal: expect.any(AbortSignal), refreshConfigOptionDefaults: true }
     );
     expect(result).toEqual(
       expect.objectContaining({

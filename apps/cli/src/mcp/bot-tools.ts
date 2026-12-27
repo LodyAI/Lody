@@ -18,10 +18,12 @@ import {
   BotActionIntentSchema,
   BotActionToneSchema,
   BotCardKindSchema,
+  BotChannelSettingsPatchSchema,
   BotCollaborationModeSchema,
   BotExternalRefSchema,
   BotTriggerPolicyModeSchema,
   BotWorkItemStageSchema,
+  ConnectorPluginIdSchema,
   ConnectorTriggerConfigSchema,
   GitHubTriggerEventKindSchema,
   SESSION_FILE_MAX_COUNT,
@@ -84,6 +86,7 @@ import {
 } from '@/bot/bot-catalog';
 import { resolveBotOutboundReplyRef } from '@/bot/bot-reply-context';
 import {
+  BOT_CONNECTOR_TOOL_NAME,
   BOT_REACT_TOOL_NAME,
   BOT_REQUEST_TOOL_NAME,
   BOT_SEND_MESSAGE_TOOL_NAME,
@@ -115,6 +118,121 @@ const GitHubRepoFullNameInputSchema = z
   .string()
   .trim()
   .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/);
+
+const BotConnectorToolInputSchema = z
+  .object({
+    action: z
+      .enum(['inspect', 'present_setup_step', 'update_channel_policy'])
+      .describe(
+        'inspect: read live non-secret connector status, setup steps, pending pairings, and discovered groups; present_setup_step: emit a plugin-owned preset GenUI setup card into the Bot chat; update_channel_policy: apply confirmed non-secret channel routing settings (DM, group @mention, thread scope, allowedGroupIds).'
+      ),
+    pluginId: ConnectorPluginIdSchema.optional().describe(
+      'Connector plugin ID (for example "discord" or "feishu"). Required for present_setup_step; optional filter for inspect.'
+    ),
+    stepId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(64)
+      .optional()
+      .describe(
+        'Preset setup step ID declared by the plugin (required for present_setup_step, discovered via action="inspect").'
+      ),
+    connectionId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe(
+        'Existing connection ID to target when presenting a follow-up step card or updating channel policy.'
+      ),
+    markdown: z
+      .string()
+      .max(16 * 1024)
+      .optional()
+      .describe('Optional concise intro text displayed above the preset GenUI setup card.'),
+    channel: BotChannelSettingsPatchSchema.optional().describe(
+      'Non-secret channel routing updates for action="update_channel_policy". Never pass secrets here.'
+    ),
+    threadId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(BOT_ANCHOR_ID_MAX_CHARS)
+      .optional()
+      .describe('Optional Bot thread root turn id when emitting a setup card in a thread.'),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.action === 'inspect') {
+      if (val.stepId !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['stepId'],
+          message: 'stepId is only allowed for action="present_setup_step"',
+        });
+      }
+      if (val.channel !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['channel'],
+          message: 'channel is only allowed for action="update_channel_policy"',
+        });
+      }
+      if (val.markdown !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['markdown'],
+          message: 'markdown is only allowed for action="present_setup_step"',
+        });
+      }
+    } else if (val.action === 'present_setup_step') {
+      if (!val.pluginId) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['pluginId'],
+          message: 'pluginId is required for action="present_setup_step"',
+        });
+      }
+      if (!val.stepId) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['stepId'],
+          message: 'stepId is required for action="present_setup_step"',
+        });
+      }
+      if (val.channel !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['channel'],
+          message: 'channel is only allowed for action="update_channel_policy"',
+        });
+      }
+    } else if (val.action === 'update_channel_policy') {
+      if (!val.channel) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['channel'],
+          message: 'channel is required for action="update_channel_policy"',
+        });
+      }
+      if (!val.connectionId && !val.pluginId) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['connectionId'],
+          message: 'Provide connectionId or pluginId for action="update_channel_policy"',
+        });
+      }
+      if (val.stepId !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['stepId'],
+          message: 'stepId is only allowed for action="present_setup_step"',
+        });
+      }
+    }
+  });
 
 const BotRequestToolInputSchema = z
   .object({
@@ -1269,6 +1387,23 @@ export function registerBotTools(deps: BotToolsDeps): void {
       }
     );
 
+    const resolveOwnerBotTriggerContext = async (toolName: string) => {
+      const ctx = await resolveBotToolContext({
+        toolName,
+        requireBotSession: true,
+        requireInteractive: true,
+        resolveCallerBot: true,
+      });
+      if (ctx.callerBot && (!ctx.callerUserId || ctx.callerBot.ownerUserId !== ctx.callerUserId)) {
+        throw new Error(`${toolName} is only available to the owner of this Bot`);
+      }
+      const triggerService = ctx.daemon.botTriggers;
+      if (!triggerService) {
+        throw new Error('Coordinator trigger service unavailable on this daemon');
+      }
+      return { ...ctx, triggerService };
+    };
+
     if (isToolAllowed(BOT_TRIGGER_TOOL_NAME)) {
       registerSessionTool(
         BOT_TRIGGER_TOOL_NAME,
@@ -1283,24 +1418,14 @@ export function registerBotTools(deps: BotToolsDeps): void {
         },
         async (args) => {
           try {
-            const { daemon, sessionId, callerUserId, callerBot } = await resolveBotToolContext({
-              toolName: BOT_TRIGGER_TOOL_NAME,
-              requireBotSession: true,
-              requireInteractive: true,
-              resolveCallerBot: true,
-            });
-            if (callerBot && (!callerUserId || callerBot.ownerUserId !== callerUserId)) {
-              throw new Error(
-                `${BOT_TRIGGER_TOOL_NAME} is only available to the owner of this Bot`
-              );
-            }
-            const triggerService = daemon.botTriggers;
-            if (!triggerService) {
-              throw new Error('Coordinator trigger service unavailable on this daemon');
-            }
+            const { sessionId, callerBot, triggerService } =
+              await resolveOwnerBotTriggerContext(BOT_TRIGGER_TOOL_NAME);
 
             if (args.action === 'list') {
               const statusRes = await triggerService.handleAction(sessionId, { kind: 'status' });
+              if (!statusRes.ok) {
+                throw new Error(statusRes.error ?? 'Failed to inspect triggers');
+              }
               return jsonTextResult({
                 ok: true,
                 triggers: triggerService.listForSession(sessionId, callerBot?.id ?? null),
@@ -1421,6 +1546,81 @@ export function registerBotTools(deps: BotToolsDeps): void {
               proposedTriggerId: triggerId,
               recommendedMode,
             });
+          } catch (error) {
+            return mcpErrorResult(error);
+          }
+        }
+      );
+    }
+
+    if (isToolAllowed(BOT_CONNECTOR_TOOL_NAME)) {
+      registerSessionTool(
+        BOT_CONNECTOR_TOOL_NAME,
+        {
+          summary:
+            'Inspect connector status and setup steps, emit a plugin-owned preset GenUI setup card, or apply confirmed non-secret channel routing settings.',
+          title: 'Guide Bot connector setup',
+          description:
+            'Owner-only helper for guiding connector setup (such as Discord, Feishu, and GitHub) using each plugin’s bundled skill (skill://lody-connectors/SKILL.md) and preset GenUI setup cards. Actions: "inspect" (check live auth/connection state, lastError, suggestedRepos, existing triggers, pending pairings, discovered groups, and preset step IDs), "present_setup_step" (emit a plugin’s verified GenUI setup card with live non-secret context; credentials and 6-digit pairing always open Lody’s trusted native dialog via lody.openConnectorSetup), and "update_channel_policy" (apply confirmed non-secret DM/@mention/thread/allowlist settings). Never request secrets in chat. Ready to call directly without lody_help.',
+          inputSchema: BotConnectorToolInputSchema,
+          exemptFromHelp: true,
+        },
+        async (args) => {
+          try {
+            const { sessionId, triggerService } =
+              await resolveOwnerBotTriggerContext(BOT_CONNECTOR_TOOL_NAME);
+
+            if (args.action === 'inspect') {
+              const snapshot = await triggerService.inspectConnectorSetup(sessionId, {
+                ...(args.pluginId ? { pluginId: args.pluginId } : {}),
+              });
+              return jsonTextResult({ ok: true, ...snapshot });
+            }
+
+            if (args.action === 'present_setup_step') {
+              const { genuiFence, ctx } = await triggerService.renderConnectorSetupStep(sessionId, {
+                pluginId: args.pluginId!,
+                stepId: args.stepId!,
+                ...(args.connectionId ? { connectionId: args.connectionId } : {}),
+              });
+              const intro = args.markdown?.trim();
+              const combinedMarkdown = intro ? `${intro}\n\n${genuiFence}` : genuiFence;
+
+              await applyBotTurnOutput({
+                kind: 'message',
+                markdown: combinedMarkdown,
+                threadId: args.threadId,
+              });
+
+              if (ctx.pluginKind === 'channel') {
+                return jsonTextResult({
+                  ok: true,
+                  pluginKind: 'channel',
+                  pluginId: ctx.pluginId,
+                  stepId: args.stepId!,
+                  connectionId: ctx.connectionId,
+                  state: ctx.state,
+                  boundIdentityCount: ctx.boundIdentityCount,
+                  pendingPairingsCount: ctx.pendingPairingsCount,
+                });
+              }
+              return jsonTextResult({
+                ok: true,
+                pluginKind: 'trigger',
+                pluginId: ctx.pluginId,
+                stepId: args.stepId!,
+                authStatus: ctx.authStatus,
+                authSource: ctx.authSource,
+                suggestedReposCount: ctx.suggestedRepos.length,
+              });
+            }
+
+            const updated = await triggerService.updateChannelPolicy(sessionId, {
+              ...(args.connectionId ? { connectionId: args.connectionId } : {}),
+              ...(args.pluginId ? { pluginId: args.pluginId } : {}),
+              patch: args.channel!,
+            });
+            return jsonTextResult({ ok: true, ...updated });
           } catch (error) {
             return mcpErrorResult(error);
           }

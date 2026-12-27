@@ -6192,6 +6192,7 @@
   "settings.agentRoles.form.noAgentConfigs": "这台机器还没有 Agent 配置。请在「设置 → AI 提供方」中添加。",
   "settings.agentRoles.form.model": "模型",
   "settings.agentRoles.form.mode": "模式",
+  "settings.agentRoles.form.notSet": "未设置",
   "settings.agentRoles.form.capabilitiesUnavailable": "该 Agent 尚未上报能力信息，因此没有可固定的选项。请连接机器并启动一次该 Agent，然后再编辑此角色。",
   "settings.agentRoles.form.incompatibleTitle": "该角色保存了所选 Agent 已不再支持的设置：",
   "settings.agentRoles.form.sectionPrompt": "默认指令（可选）",
@@ -10568,5 +10569,10 @@
   "e2ee.control.omittedRecords": "本地未保存更早的 {{count}} 条记录（此设备从已验证快照加入）",
   "e2ee.control.loadFullHistory": "加载完整历史",
   "e2ee.control.loadingFullHistory": "正在加载…",
-  "e2ee.control.loadFullHistoryFailed": "无法加载更早的记录，请检查网络后重试。"
+  "e2ee.control.loadFullHistoryFailed": "无法加载更早的记录，请检查网络后重试。",
+  "bot.triggers.ownerOnly": "仅 Bot 拥有者可配置连接器",
+  "bot.triggers.channel.pairTitle": "配对 {{provider}} 拥有者",
+  "bot.triggers.channel.manageTitle": "管理 {{provider}}",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "连接器「{{pluginId}}」不支持在此机器上进行交互式渠道配置。"
 }

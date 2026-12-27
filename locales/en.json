@@ -6193,6 +6193,7 @@
   "settings.agentRoles.form.noAgentConfigs": "This machine has no agent configs yet. Add one in Settings → AI Providers.",
   "settings.agentRoles.form.model": "Model",
   "settings.agentRoles.form.mode": "Mode",
+  "settings.agentRoles.form.notSet": "Not set",
   "settings.agentRoles.form.capabilitiesUnavailable": "This agent has not reported its capabilities yet, so there is nothing to pin. Connect the machine and open the agent once, then edit this role.",
   "settings.agentRoles.form.incompatibleTitle": "This role stores settings the selected agent no longer supports:",
   "settings.agentRoles.form.sectionPrompt": "Default instruction (optional)",
@@ -10572,5 +10573,10 @@
   "e2ee.control.omittedRecords_other": "{{count}} earlier records not stored on this device (joined from verified snapshot)",
   "e2ee.control.loadFullHistory": "Load full history",
   "e2ee.control.loadingFullHistory": "Loading…",
-  "e2ee.control.loadFullHistoryFailed": "Could not load the earlier records. Check your connection and retry."
+  "e2ee.control.loadFullHistoryFailed": "Could not load the earlier records. Check your connection and retry.",
+  "bot.triggers.ownerOnly": "Only the Bot owner can configure connectors",
+  "bot.triggers.channel.pairTitle": "Pair {{provider}} Owner",
+  "bot.triggers.channel.manageTitle": "Manage {{provider}}",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "Connector \"{{pluginId}}\" does not support interactive channel setup on this machine."
 }

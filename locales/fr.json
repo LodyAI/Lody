@@ -5904,6 +5904,7 @@
   "settings.agentRoles.form.noAgentConfigs": "Cette machine n’a pas encore de configuration d’agent. Ajoutez-en une dans Paramètres → Fournisseurs d'IA.",
   "settings.agentRoles.form.model": "Modèle",
   "settings.agentRoles.form.mode": "Mode",
+  "settings.agentRoles.form.notSet": "Non défini",
   "settings.agentRoles.form.capabilitiesUnavailable": "Cet agent n’a pas encore signalé ses capacités, il n’y a donc rien à épingler. Connectez la machine, ouvrez l’agent une fois, puis modifiez ce rôle.",
   "settings.agentRoles.form.incompatibleTitle": "Ce rôle contient des paramètres que l’agent sélectionné ne prend plus en charge :",
   "settings.agentRoles.form.sectionPrompt": "Instruction par défaut (facultatif)",
@@ -10575,5 +10576,10 @@
   "e2ee.control.omittedRecords_other": "{{count}} enregistrements antérieurs non stockés sur cet appareil (rejoint depuis un instantané vérifié)",
   "e2ee.control.loadFullHistory": "Charger tout l’historique",
   "e2ee.control.loadingFullHistory": "Chargement…",
-  "e2ee.control.loadFullHistoryFailed": "Impossible de charger les enregistrements antérieurs. Vérifiez votre connexion et réessayez."
+  "e2ee.control.loadFullHistoryFailed": "Impossible de charger les enregistrements antérieurs. Vérifiez votre connexion et réessayez.",
+  "bot.triggers.ownerOnly": "Seul le propriétaire du Bot peut configurer les connecteurs",
+  "bot.triggers.channel.pairTitle": "Associer le propriétaire {{provider}}",
+  "bot.triggers.channel.manageTitle": "Gérer {{provider}}",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "Le connecteur « {{pluginId}} » ne prend pas en charge la configuration interactive de canal sur cette machine."
 }

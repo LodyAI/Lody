@@ -1,8 +1,6 @@
 //! High-level S5 E2EE RPC dispatch, workspace status/refresh/create, member invites,
 //! machine sharing policies, and member/device management on [`LoroE2eeRuntimeEngine`].
 
-mod ledger_history;
-
 use super::custody::{
     PersistedLinkSecret, PersistedPendingJoin, UnsealedWorkspaceCustody, load_link_secrets,
     load_pending_joins, save_link_secrets, save_pending_joins, unseal_custody_blob,
@@ -23,7 +21,6 @@ use crate::util::{decode_hex_32, decode_params, encode_result, random_bytes};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use hmac::{KeyInit as HmacKeyInit, Mac};
-use ledger_history::s5_ledger_history;
 use lody_core::GenesisHash;
 use lody_core::e2ee::machine_sharing::{
     MACHINE_SHARING_V4_DOMAIN, MachineSharingOuterEnvelope, MachineSharingPolicyBody,
@@ -186,7 +183,9 @@ impl LoroE2eeRuntimeEngine {
             "e2eeMachineSharingList" => s5_machine_sharing_list(self, params).await,
             "e2eeMachineSharingUpdate" => s5_machine_sharing_update(self, params).await,
             "e2eeManageList" => s5_manage_list(self, params).await,
-            "e2eeLedgerHistory" => Box::pin(s5_ledger_history(self, params)).await,
+            "e2eeLedgerHistory" => {
+                Box::pin(super::ledger_history::s5_ledger_history(self, params)).await
+            }
             "e2eeManageAction" => Box::pin(s5_manage_action(self, params)).await,
             "e2eeMemberRetire" => s5_member_retire(self, params).await,
             "e2eeRecovery" => Box::pin(s5_recovery(self, params)).await,
@@ -2436,7 +2435,7 @@ async fn s5_machine_sharing_update(
     )
 }
 
-async fn fetch_member_profiles(
+pub(super) async fn fetch_member_profiles(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &str,
 ) -> BTreeMap<String, (Option<String>, Option<String>)> {

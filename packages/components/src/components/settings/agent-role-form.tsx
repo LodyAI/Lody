@@ -286,6 +286,7 @@ export function AgentRoleForm({
     searchPlaceholder: t('settings.agent.dialog.optionSearchPlaceholder', 'Search options'),
     emptyText: t('settings.agent.dialog.optionSearchEmpty', 'No options match'),
   };
+  const notSetPlaceholder = t('settings.agentRoles.form.notSet', 'Not set');
   const update = (patch: Partial<AgentRoleFormValue>) => onChange({ ...value, ...patch });
   const target = getAgentRoleFormTarget(value);
   const updateTarget = (patch: Partial<AgentRoleTargetFormValue>) => {
@@ -523,6 +524,7 @@ export function AgentRoleForm({
                     <SearchableSelect
                       ariaLabel={t('settings.agentRoles.form.model')}
                       value={open.modelId}
+                      placeholder={notSetPlaceholder}
                       options={selectorOptions.modelOptions}
                       searchText={(option) => [option.description]}
                       onChange={(modelId) => updateTarget({ modelId })}
@@ -536,6 +538,7 @@ export function AgentRoleForm({
                     <SearchableSelect
                       ariaLabel={t('settings.agentRoles.form.mode')}
                       value={open.modeId}
+                      placeholder={notSetPlaceholder}
                       options={selectorOptions.modeOptions}
                       onChange={(modeId) => updateTarget({ modeId })}
                       {...optionSearch}
@@ -565,6 +568,7 @@ export function AgentRoleForm({
                         <SearchableSelect
                           ariaLabel={selector.label}
                           value={typeof value === 'string' ? value : null}
+                          placeholder={notSetPlaceholder}
                           options={selector.options}
                           onChange={(next) => {
                             if (next !== null) onOptionChange(next);

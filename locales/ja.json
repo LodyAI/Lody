@@ -5903,6 +5903,7 @@
   "settings.agentRoles.form.noAgentConfigs": "このマシンにはまだエージェント設定がありません。「設定 → AI プロバイダー」から追加してください。",
   "settings.agentRoles.form.model": "モデル",
   "settings.agentRoles.form.mode": "モード",
+  "settings.agentRoles.form.notSet": "未設定",
   "settings.agentRoles.form.capabilitiesUnavailable": "このエージェントはまだケイパビリティを報告していないため、設定を固定できません。マシンを接続してエージェントを一度開いてから、このロールを編集してください。",
   "settings.agentRoles.form.incompatibleTitle": "このロールには、選択したエージェントでサポートされなくなった設定が含まれています:",
   "settings.agentRoles.form.sectionPrompt": "デフォルトの指示（任意）",
@@ -10573,5 +10574,10 @@
   "e2ee.control.omittedRecords": "これより前の {{count}} 件のレコードはこのデバイスに保存されていません（検証済みスナップショットから参加）",
   "e2ee.control.loadFullHistory": "すべての履歴を読み込む",
   "e2ee.control.loadingFullHistory": "読み込み中…",
-  "e2ee.control.loadFullHistoryFailed": "以前のレコードを読み込めませんでした。接続を確認して再試行してください。"
+  "e2ee.control.loadFullHistoryFailed": "以前のレコードを読み込めませんでした。接続を確認して再試行してください。",
+  "bot.triggers.ownerOnly": "コネクターを設定できるのは Bot の所有者のみです",
+  "bot.triggers.channel.pairTitle": "{{provider}} の所有者をペアリング",
+  "bot.triggers.channel.manageTitle": "{{provider}} を管理",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "コネクター「{{pluginId}}」はこのマシンでの対話型チャネル設定に対応していません。"
 }

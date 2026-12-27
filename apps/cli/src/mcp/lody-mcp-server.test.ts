@@ -259,6 +259,11 @@ describe('Lody MCP tool catalog', () => {
               resources: expect.any(Array),
             },
             {
+              uri: 'skill://lody-connectors/SKILL.md',
+              frontmatter: { name: 'lody-connectors' },
+              resources: expect.any(Array),
+            },
+            {
               uri: 'skill://genui/SKILL.md',
               frontmatter: { name: 'genui' },
               resources: expect.any(Array),

@@ -5908,6 +5908,7 @@
   "settings.agentRoles.form.noAgentConfigs": "На этой машине ещё нет конфигураций агентов. Добавьте одну в разделе «Настройки → AI-провайдеры».",
   "settings.agentRoles.form.model": "Модель",
   "settings.agentRoles.form.mode": "Режим",
+  "settings.agentRoles.form.notSet": "Не задано",
   "settings.agentRoles.form.capabilitiesUnavailable": "Этот агент ещё не сообщил о своих возможностях, поэтому пока нечего закрепить. Подключите машину, один раз откройте агента, а затем отредактируйте эту роль.",
   "settings.agentRoles.form.incompatibleTitle": "В этой роли сохранены настройки, которые выбранный агент больше не поддерживает:",
   "settings.agentRoles.form.sectionPrompt": "Инструкция по умолчанию (необязательно)",
@@ -10721,5 +10722,10 @@
   "e2ee.control.omittedRecords": "Более ранние записи ({{count}}) не хранятся на этом устройстве (подключено из проверенного снимка)",
   "e2ee.control.loadFullHistory": "Загрузить всю историю",
   "e2ee.control.loadingFullHistory": "Загрузка…",
-  "e2ee.control.loadFullHistoryFailed": "Не удалось загрузить более ранние записи. Проверьте подключение и повторите попытку."
+  "e2ee.control.loadFullHistoryFailed": "Не удалось загрузить более ранние записи. Проверьте подключение и повторите попытку.",
+  "bot.triggers.ownerOnly": "Настраивать коннекторы может только владелец Bot",
+  "bot.triggers.channel.pairTitle": "Привязать владельца {{provider}}",
+  "bot.triggers.channel.manageTitle": "Управление {{provider}}",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "Коннектор «{{pluginId}}» не поддерживает интерактивную настройку канала на этой машине."
 }
