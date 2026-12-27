@@ -65,12 +65,53 @@ void test('does not open the deeplink when a command launches', async () => {
   assert.deepEqual(result, { launched: true, method: 'command', command: 'code' })
 })
 
+// Windows lacks POSIX execute bits and may disallow file symlinks. Keep real
+// directories (junctions), files and reads; supply only missing metadata.
+async function openPolicyFixture() {
+  const fs = await import('node:fs/promises')
+  if (process.platform !== 'win32') return fs
+  const links = new Map()
+  const modes = new Map()
+  return {
+    ...fs,
+    async symlink(target, path) {
+      if ((await fs.stat(target)).isDirectory()) return fs.symlink(target, path, 'junction')
+      try {
+        await fs.symlink(target, path)
+      } catch (error) {
+        if (error.code !== 'EPERM') throw error
+        links.set(path, target)
+      }
+    },
+    unlink: async (path) => links.delete(path) || fs.unlink(path),
+    lstat: async (path) => (links.has(path) ? { isSymbolicLink: () => true } : fs.lstat(path)),
+    readlink: async (path) => links.get(path) ?? fs.readlink(path),
+    realpath: (path) => fs.realpath(links.get(path) ?? path),
+    async writeFile(path, data, options) {
+      modes.set(path, options?.mode)
+      await fs.writeFile(path, data, options)
+    },
+    async chmod(path, mode) {
+      await fs.chmod(path, mode)
+      modes.set(path, mode)
+    },
+    async stat(path) {
+      const info = await fs.stat(path)
+      info.mode |= (modes.get(path) ?? 0) & 0o111
+      return info
+    }
+  }
+}
+
 void test('default application opening refuses runnable types and executable symlink targets', async (t) => {
-  const { mkdtemp, writeFile, mkdir, symlink, rm, chmod } = await import('node:fs/promises')
+  const files = await openPolicyFixture()
+  const { mkdtemp, writeFile, mkdir, symlink, rm, chmod } = files
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
   const { resolveOpenableLocalPath } = await import('./local-file-open-policy.ts')
-  const canOpenLocalPath = async (...args) => (await resolveOpenableLocalPath(...args)) !== null
+  const host = process.platform === 'win32' ? 'linux' : process.platform
+  const canOpenLocalPath = async (path, platform = host) =>
+    (await resolveOpenableLocalPath(path, platform, files)) !== null
   const root = await mkdtemp(join(tmpdir(), 'lody-open-policy-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   for (const suffix of [
@@ -242,7 +283,7 @@ void test('default opening allows documents under bundle-like repository directo
     await writeFile(join(bundle, 'Contents', 'Info.plist'), '<plist/>')
     await writeFile(join(bundle, 'notes.txt'), 'bundle content')
     assert.equal(await canOpenLocalPath(join(bundle, 'notes.txt'), 'darwin'), false, suffix)
-    await symlink(bundle, join(root, `alias-${suffix}`))
+    await symlink(bundle, join(root, `alias-${suffix}`), 'junction')
     assert.equal(
       await canOpenLocalPath(join(root, `alias-${suffix}`, 'notes.txt'), 'darwin'),
       false
@@ -255,60 +296,66 @@ void test('default opening allows documents under bundle-like repository directo
   assert.equal(await canOpenLocalPath(join(flatBundle, 'notes.txt'), 'darwin'), false)
 })
 
-void test('local file open policy rejects UNC, device paths, and symlinks to UNC before realpath', async () => {
+void test('only local WSL shares can reach disk; symlink hops obey the same policy', async () => {
   const { resolveOpenableLocalPath } = await import('./local-file-open-policy.ts')
-  const fail = (name) => async () => assert.fail(`${name} must not run`)
-  const noTouch = {
-    lstat: fail('lstat'),
-    readlink: fail('readlink'),
-    realpath: fail('realpath'),
-    stat: fail('stat')
-  }
+  const fail = async () => assert.fail('unexpected filesystem access')
+  const noTouch = { lstat: fail, readlink: fail, realpath: fail, stat: fail }
+  const share = '\\\\attacker.example\\share'
+  const wsl = '\\\\wsl.localhost\\Ubuntu'
   for (const bad of [
-    '\\\\attacker.example\\share\\report.pdf',
+    share + '\\report.pdf',
     '//attacker.example/share/report.pdf',
     '///attacker.example/share/report.pdf',
     '\\\\?\\C:\\Users\\dev\\report.pdf',
     '\\\\.\\COM1',
     '//?/C:/Users/dev/report.pdf',
-    '//./pipe/lody'
+    '//./pipe/lody',
+    '%5C%5Cattacker.example%5Cshare',
+    '/%2F?/C:/report.pdf',
+    '\\\\wsl.localhost',
+    '\\\\wsl.localhost\\..',
+    '//wsl$/./report.pdf'
   ]) {
-    assert.equal(await resolveOpenableLocalPath(bad, 'win32', noTouch), null, bad)
-    assert.equal(await resolveOpenableLocalPath(bad, 'darwin', noTouch), null, bad)
+    for (const os of ['win32', 'darwin'])
+      assert.equal(await resolveOpenableLocalPath(bad, os, noTouch), null, bad)
   }
-  const linkOps = (targets) => ({
+  const links = (targets) => ({
+    ...noTouch,
     lstat: async (p) => ({ isSymbolicLink: () => Object.hasOwn(targets, p) }),
-    readlink: async (p) => targets[p],
-    realpath: fail('realpath'),
-    stat: fail('stat')
+    readlink: async (p) => targets[p]
   })
+  for (const path of ['C:\\Users\\dev\\share', wsl + '\\home']) {
+    assert.equal(
+      await resolveOpenableLocalPath(path + '\\r.pdf', 'win32', links({ [path]: share })),
+      null
+    )
+  }
+  const device = links({ [wsl + '\\a']: 'b', [wsl + '\\b']: '\\\\?\\C:\\report.pdf' })
+  assert.equal(await resolveOpenableLocalPath(wsl + '\\a', 'win32', device), null)
+  const loop = links({ '/tmp/a': '/tmp/b', '/tmp/b': '/tmp/a' })
+  assert.equal(await resolveOpenableLocalPath('/tmp/a', 'darwin', loop), null)
+  const files = {
+    ...links({ [wsl + '\\shortcut']: '..\\..\\home\\dev' }),
+    realpath: async (p) => p,
+    stat: async () => ({ isDirectory: () => false, isFile: () => true })
+  }
+  const pdf = wsl + '\\home\\dev\\report.pdf'
+  assert.equal(await resolveOpenableLocalPath(pdf, 'win32', files), pdf)
+  assert.equal(await resolveOpenableLocalPath(wsl + '\\shortcut\\report.pdf', 'win32', files), pdf)
   assert.equal(
-    await resolveOpenableLocalPath(
-      'C:\\Users\\dev\\share\\r.pdf',
-      'win32',
-      linkOps({ 'C:\\Users\\dev\\share': '\\\\attacker.example\\share' })
-    ),
-    null
-  )
-  assert.equal(
-    await resolveOpenableLocalPath(
-      '/tmp/a',
-      'darwin',
-      linkOps({ '/tmp/a': '/tmp/b', '/tmp/b': '/tmp/a' })
-    ),
-    null
+    await resolveOpenableLocalPath('//WSL$/Ubuntu/../../r.pdf', 'win32', files),
+    '\\\\WSL$\\Ubuntu\\r.pdf'
   )
 })
 
 void test('default-open IPC opens the checked real document when the original symlink is replaced', async (t) => {
-  const { mkdtemp, writeFile, readFile, realpath, symlink, unlink, rm } =
-    await import('node:fs/promises')
+  const files = await openPolicyFixture()
+  const { mkdtemp, writeFile, readFile, realpath, symlink, unlink, rm } = files
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
   const { runInNewContext } = await import('node:vm')
   const { createRequire } = await import('node:module')
-  const { isNetworkOrDevicePath, resolveOpenableLocalPath } =
-    await import('./local-file-open-policy.ts')
+  const { resolveOpenableLocalPath } = await import('./local-file-open-policy.ts')
   const { localFileActionError } = await import('./local-file-action-error.ts')
   const require = createRequire(import.meta.url)
   const ts = require('typescript')
@@ -334,9 +381,8 @@ void test('default-open IPC opens the checked real document when the original sy
     },
     '../../services/local-file-action-error': { localFileActionError },
     '../../services/local-file-open-policy': {
-      isNetworkOrDevicePath,
       resolveOpenableLocalPath: async (path) => {
-        const checked = await resolveOpenableLocalPath(path)
+        const checked = await resolveOpenableLocalPath(path, process.platform, files)
         if (path === alias) {
           await unlink(alias)
           await symlink(unsafe, alias)
@@ -384,7 +430,6 @@ void test('launcher commands come from main configuration and custom changes req
   const ts = require('typescript')
   const ipc = await import('@lody/shared/electron-ipc')
   const core = await import('./local-path-launcher-core.ts')
-  const openPolicy = await import('./local-file-open-policy.ts')
   const pathModule = await import('node:path')
   const { EventEmitter } = await import('node:events')
   const runtimeProcess = { platform: 'darwin', env: {} }
@@ -437,7 +482,6 @@ void test('launcher commands come from main configuration and custom changes req
     },
     '../utils': {},
     './local-path-launcher-core': core,
-    './local-file-open-policy': openPolicy,
     './shell-env': {
       getUserShellEnvCachedLegacy: async () => ({}),
       shouldUseWindowsShell: (command) =>
@@ -515,6 +559,8 @@ void test('launcher commands come from main configuration and custom changes req
   for (const badPath of ['\\\\attacker.example\\share\\a.md', '\\\\?\\C:\\Users\\dev\\a.md']) {
     assert.equal(exports.resolvePathLauncher({ ...request, targetPath: badPath }), null, badPath)
   }
+  const targetPath = '\\\\wsl.localhost\\Ubuntu\\home\\dev\\report.pdf'
+  assert.equal(exports.resolvePathLauncher({ ...request, targetPath })?.targetPath, targetPath)
   const windowsRequest = { ...request, targetPath: 'C:\\R&D\\repo' }
   const windowsInput = exports.resolvePathLauncher(windowsRequest)
   assert.notEqual(windowsInput, null)

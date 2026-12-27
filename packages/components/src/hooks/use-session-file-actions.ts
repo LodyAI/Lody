@@ -8,16 +8,14 @@ import {
   type SVGProps,
 } from 'react';
 import { atom, useAtomValue } from 'jotai';
-import { selectAtom } from 'jotai/utils';
+import { useStableCallback } from '@/hooks/use-stable-callback';
 import { Copy, Download, ExternalLink, FolderOpen, Share2 } from 'lucide-react';
 import { toast } from '@/lib/toast';
 import { useTranslation } from 'react-i18next';
 import {
   getSessionRoomId,
   type CodeCollabContentUnavailableReason,
-  type SessionId,
   type SessionMeta,
-  type SessionProjectRun,
 } from '@lody/shared';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import { localHomeDirAtom, localMachineIdAtom } from '@/atoms/local-probe';
@@ -152,11 +150,7 @@ export type SessionFileActions = {
     href: string,
     copyPath?: string
   ) => readonly MarkdownAgentFileLinkMenuItem[];
-  /**
-   * Handles Cmd/Ctrl-click on a Markdown file link when the user is on the
-   * owning local Electron machine and has an external modifier action enabled.
-   * Returns true when handled externally so the caller skips built-in preview.
-   */
+  /** True when the modifier action replaces built-in preview. */
   readonly handleMarkdownLinkModifierClick: (
     href: string,
     event: LocalFileLinkModifierClickEvent
@@ -167,8 +161,6 @@ export type SessionFileActions = {
    */
   readonly menuItems: readonly SessionFileMenuItem[];
 };
-
-const NULL_PROJECT_RUN_ATOM = atom<SessionProjectRun | undefined>(undefined);
 
 /**
  * One resolver for "what can this client do with this session's files", shared
@@ -230,19 +222,17 @@ export function useSessionFileActions({
   );
 
   const workspacePath = useSessionWorkspacePath(session, isLocalMachine ? localHomeDir : null);
-  const parentSessionId = session?.parentSessionId as SessionId | undefined;
-  const ownerProjectRunAtom = useMemo(
-    () =>
-      parentSessionId
-        ? selectAtom(
-            sessionMetaAtomFamily(getSessionRoomId(parentSessionId)),
-            (meta) => meta?.projectRun
-          )
-        : NULL_PROJECT_RUN_ATOM,
-    [parentSessionId]
+  const parentId = session?.parentSessionId;
+  const parentRun = useAtomValue(
+    useMemo(
+      () =>
+        atom(
+          (get) => parentId && get(sessionMetaAtomFamily(getSessionRoomId(parentId)))?.projectRun
+        ),
+      [parentId]
+    )
   );
-  const ownerProjectRun = useAtomValue(ownerProjectRunAtom);
-  const effectiveProjectRun = ownerProjectRun ?? session?.projectRun;
+  const multiRepo = Boolean(parentRun || session?.projectRun);
 
   const resolveHostPath = useCallback(
     (filePath: string) =>
@@ -262,6 +252,17 @@ export function useSessionFileActions({
       return hostPath && !isNetworkOrDeviceLocalPath(hostPath) ? hostPath : null;
     },
     [resolveHostPath]
+  );
+
+  const resolveMarkdownLinkPath = useCallback(
+    (href: string) => {
+      const path = resolveDirectMarkdownFileOpenTarget(href)?.filePath;
+      // Multi-repo display paths need the preview provider's mount mapping.
+      if (!path || (multiRepo && !isAbsoluteFilePath(path) && !/^~(?:[\\/]|$)/u.test(path)))
+        return null;
+      return resolveSafeHostPath(path) ? path : null;
+    },
+    [multiRepo, resolveSafeHostPath]
   );
 
   // Keep the Markdown menu's "Open in" target aligned with the session-header
@@ -429,7 +430,7 @@ export function useSessionFileActions({
         }
       })();
     },
-    [platform, reportLocalActionFailure, resolveSafeHostPath]
+    [reportLocalActionFailure, resolveSafeHostPath]
   );
 
   const launcherCandidates = useMemo(() => {
@@ -460,10 +461,10 @@ export function useSessionFileActions({
     [isElectronRenderer, isLocalMachine, launcherCandidates, platform, workspacePath]
   );
 
-  // Built-ins need an availability probe (`null` while idle/pending/failed; a Set once ready).
-  // Custom launchers stay reachable so their first explicit use can request native approval.
+  // Built-ins need an availability probe. Custom launchers stay reachable so
+  // their first explicit use can request native approval before main stores them.
   const [availableLauncherIds, setAvailableLauncherIds] = useState<ReadonlySet<string> | null>(
-    () => (launcherProbes ? (peekAvailablePathLaunchers(launcherProbes) ?? null) : null)
+    () => (launcherProbes ? peekAvailablePathLaunchers(launcherProbes) : undefined) ?? null
   );
   useEffect(() => {
     if (!launcherProbes) {
@@ -476,18 +477,15 @@ export function useSessionFileActions({
       return undefined;
     }
     const services = getIpcServices();
-    if (!services) {
-      setAvailableLauncherIds(null);
-      return undefined;
-    }
-    let cancelled = false;
     setAvailableLauncherIds(null);
+    if (!services) return undefined;
+    let cancelled = false;
     void probePathLaunchersCached(
       (payload) => services.app.probePathLaunchers(payload),
       launcherProbes
     ).then(
-      (ids) => {
-        if (!cancelled) setAvailableLauncherIds(ids);
+      (availableIds) => {
+        if (!cancelled) setAvailableLauncherIds(availableIds);
       },
       () => {
         if (!cancelled) setAvailableLauncherIds(null);
@@ -502,8 +500,7 @@ export function useSessionFileActions({
     if (!launcherCandidates) return null;
     const options = launcherCandidates.filter(
       (launcher) =>
-        launcher.kind === 'custom' ||
-        (availableLauncherIds?.has(getPathLauncherId(launcher)) ?? false)
+        launcher.kind === 'custom' || availableLauncherIds?.has(getPathLauncherId(launcher))
     );
     if (options.length === 0) return null;
     const selected = resolveSelectedPathLauncher(
@@ -545,7 +542,7 @@ export function useSessionFileActions({
         path: string
       ) => Promise<unknown | null>
     ) => {
-      const path = resolveHostPath(filePath);
+      const path = resolveSafeHostPath(filePath);
       if (!path) {
         reportLocalActionFailure(action, filePath, null, 'path_unresolved');
         return;
@@ -575,9 +572,6 @@ export function useSessionFileActions({
         }),
       openInDefaultApp: (filePath) =>
         runLocalAction('open', filePath, async (services, path) => {
-          if (isNetworkOrDeviceLocalPath(filePath) || isNetworkOrDeviceLocalPath(path)) {
-            return 'unsupported_file_type';
-          }
           const result = await services.app.openLocalPath(path);
           return result.opened ? null : result;
         }),
@@ -595,7 +589,7 @@ export function useSessionFileActions({
     runEditorAction,
     platform,
     reportLocalActionFailure,
-    resolveHostPath,
+    resolveSafeHostPath,
     selectedEditorLauncher,
     session,
     t,
@@ -736,7 +730,7 @@ export function useSessionFileActions({
 
   const buildMarkdownLinkMenuItems = useCallback(
     (href: string, originalPath?: string): readonly MarkdownAgentFileLinkMenuItem[] => {
-      const filePath = resolveDirectMarkdownFileOpenTarget(href)?.filePath;
+      const filePath = resolveMarkdownLinkPath(href);
       const copyTarget = originalPath ?? getMarkdownAgentFileCopyPath(href);
       const withPath = (act: (filePath: string) => void) => () => {
         if (filePath) act(filePath);
@@ -758,7 +752,7 @@ export function useSessionFileActions({
       // The exact same local-host gate protects every path handed to Electron.
       // A remote agent's href can still be copied, but must never reach this
       // viewer's shell or advertise actions that will fail.
-      if (!filePath || !localHost || !resolveSafeHostPath(filePath)) return items;
+      if (!filePath || !localHost) return items;
 
       items.push({
         kind: 'action',
@@ -821,63 +815,43 @@ export function useSessionFileActions({
       writePathToClipboard,
       availableEditorLaunchers,
       localHost,
-      resolveSafeHostPath,
+      resolveMarkdownLinkPath,
       runEditorAction,
       t,
       trackFileAction,
     ]
   );
 
-  const handleMarkdownLinkModifierClick = useCallback(
+  const handleMarkdownLinkModifierClick = useStableCallback(
     (href: string, event: LocalFileLinkModifierClickEvent): boolean => {
       if (
+        !localHost ||
         localFileLinkModifierAction === 'built-in' ||
         !isLocalFileLinkModifierClick(event, { isElectron: isElectronRenderer, platform })
-      ) {
+      )
         return false;
-      }
-      const filePath = resolveDirectMarkdownFileOpenTarget(href)?.filePath;
-      if (!filePath || !localHost) return false;
-      // Multi-repo runs (including child sessions) mount members outside the derived single-repo root.
-      if (
-        effectiveProjectRun &&
-        !isAbsoluteFilePath(filePath) &&
-        !/^~(?:[\\/]|$)/u.test(filePath.trim())
-      ) {
-        return false;
-      }
-      if (!resolveSafeHostPath(filePath)) return false;
-
+      const filePath = resolveMarkdownLinkPath(href);
+      if (!filePath) return false;
       if (localFileLinkModifierAction === 'editor') {
+        let editor = selectedEditorLauncher;
+        if (!editor) return false;
+        // Follow the visible fallback only after probing, never auto-select a custom command.
         if (
-          !selectedEditorLauncher ||
-          (selectedEditorLauncher.kind === 'builtin' &&
-            availableLauncherIds !== null &&
-            !availableLauncherIds.has(getPathLauncherId(selectedEditorLauncher)))
+          editor.kind === 'builtin' &&
+          availableLauncherIds &&
+          !availableLauncherIds.has(editor.id)
         ) {
-          return false;
+          if (availableEditorLaunchers?.selected.kind !== 'builtin') return false;
+          editor = availableEditorLaunchers.selected;
         }
         trackFileAction('open_in_editor', 'md_link_modifier_click', filePath);
-        runEditorAction(selectedEditorLauncher, filePath);
-        return true;
+        runEditorAction(editor, filePath);
+      } else {
+        trackFileAction('open_external', 'md_link_modifier_click', filePath);
+        localHost.openInDefaultApp(filePath);
       }
-
-      trackFileAction('open_external', 'md_link_modifier_click', filePath);
-      localHost.openInDefaultApp(filePath);
       return true;
-    },
-    [
-      availableLauncherIds,
-      effectiveProjectRun,
-      isElectronRenderer,
-      localFileLinkModifierAction,
-      localHost,
-      platform,
-      resolveSafeHostPath,
-      runEditorAction,
-      selectedEditorLauncher,
-      trackFileAction,
-    ]
+    }
   );
 
   const menuItems = useMemo<readonly SessionFileMenuItem[]>(() => {

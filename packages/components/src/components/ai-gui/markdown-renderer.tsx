@@ -1726,35 +1726,24 @@ const AgentFileLink = ({
   const contextMenuItems = getContextMenuItems?.(href, copyPath) ?? [];
   const { t } = useTranslation();
 
-  const handleClick = useCallback(
-    async (event: React.MouseEvent<HTMLButtonElement>) => {
-      if (readonly === null && hasOpenAction && onModifierClick?.(href, event)) {
-        event.preventDefault();
-        return;
-      }
+  const handleClick = useCallback(async () => {
+    if (onFilePathClick) {
+      onFilePathClick(href);
+      return;
+    }
 
-      if (onFilePathClick) {
-        onFilePathClick(href);
-        return;
-      }
+    const ok = await writeTextToClipboard(copyPath);
+    if (!ok) return;
 
-      const ok = await writeTextToClipboard(copyPath);
-      if (!ok) return;
+    setDidCopy(true);
+    toast.success(t('sessions.fileViewer.pathCopied', 'File path copied'));
+  }, [writeTextToClipboard, copyPath, href, onFilePathClick, t]);
 
-      setDidCopy(true);
-      toast.success(t('sessions.fileViewer.pathCopied', 'File path copied'));
-    },
-    [
-      writeTextToClipboard,
-      copyPath,
-      hasOpenAction,
-      href,
-      onFilePathClick,
-      onModifierClick,
-      readonly,
-      t,
-    ]
-  );
+  const onClick = (event: React.MouseEvent<HTMLButtonElement>) => {
+    if (readonly === null && hasOpenAction && onModifierClick?.(href, event))
+      event.preventDefault();
+    else void handleClick();
+  };
 
   const link = fileCard ? (
     <SessionFileCardLayout
@@ -1763,17 +1752,13 @@ const AgentFileLink = ({
       subtitle={hasOpenAction ? openAgentFileLabel : copyAgentFileLabel}
       actionIcon={hasOpenAction ? null : didCopy ? <Check /> : <Copy />}
       isInteractive
-      onClick={(event) => {
-        void handleClick(event);
-      }}
+      onClick={onClick}
     />
   ) : (
     <button
       type="button"
       {...{ [MARKDOWN_DOM.agentFileLinkAttr]: '' }}
-      onClick={(event) => {
-        void handleClick(event);
-      }}
+      onClick={onClick}
       title={href}
       aria-label={`${hasOpenAction ? openAgentFileLabel : copyAgentFileLabel}: ${href}`}
       {...stylex.props(

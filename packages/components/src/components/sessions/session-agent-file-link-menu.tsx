@@ -3,8 +3,6 @@ import { useAtomValue } from 'jotai';
 import type { MachineId, SessionId, SessionMeta } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useSessionFileActions } from '@/hooks/use-session-file-actions';
-import { useStableCallback } from '@/hooks/use-stable-callback';
-import type { LocalFileLinkModifierClickEvent } from '@/lib/session-file-actions';
 import { useCodeCollabRequestedRole } from '@/hooks/use-code-collab-requested-role';
 import {
   useCodeCollabSessionFileProvider,
@@ -91,10 +89,6 @@ export function SessionAgentFileLinkMenuProvider({
   const { buildMarkdownLinkMenuItems, handleMarkdownLinkModifierClick } = useSessionFileActions({
     session,
   });
-  const stableHandleMarkdownLinkModifierClick = useStableCallback(
-    (href: string, event: LocalFileLinkModifierClickEvent) =>
-      handleMarkdownLinkModifierClick?.(href, event) ?? false
-  );
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const machineId = session.machineId as MachineId | undefined;
   const sessionId = session.id as SessionId;
@@ -307,7 +301,7 @@ export function SessionAgentFileLinkMenuProvider({
 
   return (
     <AgentFileLinkContextMenuItemsContext.Provider value={buildMarkdownLinkMenuItems}>
-      <AgentFileLinkModifierClickContext.Provider value={stableHandleMarkdownLinkModifierClick}>
+      <AgentFileLinkModifierClickContext.Provider value={handleMarkdownLinkModifierClick}>
         <AgentFileLinkIndexContext.Provider value={index}>
           {children}
           {shouldMountLegacyFlockSource ? (

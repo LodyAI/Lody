@@ -6,6 +6,7 @@ import { createMainSettingsStore } from '../settings-store'
 import { translateMenu } from '../menu'
 import {
   buildPathLauncherLaunchInput,
+  isNetworkOrDevicePath,
   validateCustomPathLauncherCommandTemplate,
   type BuiltinPathLauncherId
 } from '@lody/shared/path-launchers'
@@ -26,7 +27,6 @@ import {
   probePathLauncher,
   selectSafePathLauncherInput
 } from './local-path-launcher-core'
-import { isNetworkOrDevicePath } from './local-file-open-policy'
 import { getUserShellEnvCachedLegacy, shouldUseWindowsShell } from './shell-env'
 
 const PROBE_CACHE_MS = 5 * 60 * 1000

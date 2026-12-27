@@ -101,17 +101,16 @@ Each rendered conversation surface resolves that capability from its own Session
 An opened, child, or side Session never inherits its opener's workspace, machine,
 or native file actions.
 
-On an Electron desktop renderer whose session belongs to this machine, Cmd+Click
-(macOS) or Ctrl+Click (Windows/Linux) on an openable assistant file link follows
-the persisted Desktop General preference: open with the OS default app, open in
-the selected editor, or keep the built-in preview (whether default-app or
-built-in preview is the default remains open for maintainer review in #5320).
-Extra modifiers (Shift, Alt, or the other platform modifier), non-Electron
-clients, readonly shares, remote sessions, multi-root additional/link member
-display paths outside the main workspace, and UNC network or Windows device
-paths (`\\...`, `//...`) never invoke an external opener and stay on the built-in
-preview. Default-app opens retain Electron's runnable-file and realpath policy
-and strip Markdown line/column suffixes.
+For a local Electron session, Cmd+Click (macOS) or Ctrl+Click (Windows/Linux)
+uses the saved General preference: system default app, selected editor or built-in
+preview. The default remains open for review in #5320. Extra modifiers, other
+clients, readonly shares and remote sessions keep the built-in preview.
+In multi-repo sessions (`projectRun`), including children with a known parent run,
+relative links stay in preview and the menu offers only Copy Path. Neither action
+joins them to the main workspace root. Both block remote UNC shares and Windows
+device paths but allow local WSL2 paths under `\\wsl.localhost\<distro>\` or
+`\\wsl$\<distro>\`. Default-app opens strip line/column suffixes and retain
+Electron's runnable-file and realpath checks.
 
 Native mobile offers Share file in the binary notice and file menu. It exports
 the complete authorized preview bytes into an isolated app-cache file and opens

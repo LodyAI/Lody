@@ -163,55 +163,42 @@ describe('markdown-agent-file-link-menu', () => {
     });
 
     it('delegates modifier-clicks on file:/// links and Codex file cards before built-in preview', async () => {
+      const href = 'file:///Users/dev/project/report.pdf';
+      const sheet = '/Users/dev/project/sheet.xlsx';
+      const text = `[report.pdf](${href})\n\n:codex-file-citation{path="${sheet}"}`;
+      const preview = vi.fn();
       const handled: string[] = [];
-      const onPreview = vi.fn();
-      const onModifier = vi.fn((href: string, ev: { metaKey: boolean; shiftKey: boolean }) => {
-        if (!ev.metaKey || ev.shiftKey) return false;
-        handled.push(href);
-        return true;
-      });
-      await act(async () => {
+      await act(async () =>
         root?.render(
-          createElement(
-            AgentFileLinkModifierClickContext.Provider,
-            { value: onModifier },
-            createElement(MarkdownRenderer, {
-              text: '[report.pdf](file:///Users/dev/project/report.pdf)\n\n:codex-file-citation{path="/Users/dev/project/sheet.xlsx"}',
-              onAgentFileLinkClick: onPreview,
-            })
-          )
-        );
-      });
-      const fileLink = container!.querySelector<HTMLButtonElement>(
-        'button[title="file:///Users/dev/project/report.pdf"]'
-      )!;
-      const cardButton = container!.querySelector<HTMLButtonElement>(
-        'button[aria-label="sheet.xlsx"]'
-      )!;
-      const click = (el: HTMLElement, init?: MouseEventInit) =>
-        el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init }));
-
-      await act(async () => {
-        click(fileLink);
-      });
-      expect(onPreview).toHaveBeenCalledWith('file:///Users/dev/project/report.pdf');
+          <AgentFileLinkModifierClickContext.Provider
+            value={(path, event) => {
+              if (!event.metaKey || event.shiftKey) return false;
+              handled.push(path);
+              return true;
+            }}
+          >
+            <MarkdownRenderer text={text} onAgentFileLinkClick={preview} />
+          </AgentFileLinkModifierClickContext.Provider>
+        )
+      );
+      const file = `button[title="${href}"]`;
+      const card = 'button[aria-label="sheet.xlsx"]';
+      const click = (selector: string, metaKey = false) => {
+        const event = new MouseEvent('click', { bubbles: true, cancelable: true, metaKey });
+        container!.querySelector(selector)!.dispatchEvent(event);
+      };
+      await act(async () => click(file));
+      expect(preview).toHaveBeenCalledWith(href);
       expect(handled).toEqual([]);
-
       await act(async () => {
-        click(fileLink, { metaKey: true });
-        click(cardButton, { metaKey: true });
+        click(file, true);
+        click(card, true);
       });
-      expect(handled).toEqual([
-        'file:///Users/dev/project/report.pdf',
-        '/Users/dev/project/sheet.xlsx',
-      ]);
-      expect(onPreview).toHaveBeenCalledTimes(1);
-
-      await act(async () => {
-        click(cardButton);
-      });
-      expect(onPreview).toHaveBeenCalledTimes(2);
-      expect(onPreview).toHaveBeenLastCalledWith('/Users/dev/project/sheet.xlsx');
+      expect(handled).toEqual([href, sheet]);
+      expect(preview).toHaveBeenCalledTimes(1);
+      await act(async () => click(card));
+      expect(preview).toHaveBeenCalledTimes(2);
+      expect(preview).toHaveBeenLastCalledWith(sheet);
     });
   });
 

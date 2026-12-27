@@ -1,3 +1,5 @@
+import { isNetworkOrDevicePath } from '@lody/shared/path-launchers';
+
 const WINDOWS_ABSOLUTE_PATH = /^[A-Za-z]:[\\/]/u;
 // `~` or `~/...` (either separator). The `~user` form is not home-rooted here:
 // other users' homes cannot be resolved, so it stays workspace-relative.
@@ -14,20 +16,12 @@ export function isAbsoluteFilePath(path: string | null | undefined): boolean {
   return trimmed.startsWith('/') || trimmed.startsWith('\\') || WINDOWS_ABSOLUTE_PATH.test(trimmed);
 }
 
-/**
- * True for UNC network shares (`\\server\share`, `//server/share`) and Windows
- * device namespaces (`\\?\...`, `\\.\...`, `//?/...`, `//./...`). Never hand
- * these to Electron shell or `realpath`.
- */
 export function isNetworkOrDeviceLocalPath(path: string | null | undefined): boolean {
-  const trimmed = path?.trim();
-  if (!trimmed) return false;
-  return /^(?:[\\/]){2}/u.test(trimmed);
+  return !!path?.trim() && isNetworkOrDevicePath(path);
 }
 
 function joinHostPath(root: string, segments: readonly string[]): string {
-  // Windows roots arrive as `C:\...`; everything else is posix.
-  const separator = WINDOWS_ABSOLUTE_PATH.test(root) && !root.includes('/') ? '\\' : '/';
+  const separator = root.includes('\\') && !root.includes('/') ? '\\' : '/';
   const normalizedRoot = root.replace(/[\\/]+$/u, '');
   return segments.length === 0
     ? normalizedRoot

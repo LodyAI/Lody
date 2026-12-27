@@ -22,13 +22,10 @@ export function normalizeSessionFileActionPlatform(
   return 'unknown';
 }
 
-export type LocalFileLinkModifierClickEvent = {
-  readonly metaKey: boolean;
-  readonly ctrlKey: boolean;
-  readonly shiftKey: boolean;
-  readonly altKey: boolean;
-  readonly button: number;
-};
+export type LocalFileLinkModifierClickEvent = Pick<
+  MouseEvent,
+  'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'button'
+>;
 
 /** Cmd+Click on macOS, Ctrl+Click on Windows/Linux in Electron; ignores Shift/Alt or cross-platform combos. */
 export function isLocalFileLinkModifierClick(
@@ -36,12 +33,9 @@ export function isLocalFileLinkModifierClick(
   options: { readonly isElectron: boolean; readonly platform: SessionFileActionPlatform }
 ): boolean {
   if (!options.isElectron || event.button !== 0 || event.shiftKey || event.altKey) return false;
-  if (options.platform === 'darwin') return event.metaKey && !event.ctrlKey;
-  return (
-    (options.platform === 'win32' || options.platform === 'linux') &&
-    event.ctrlKey &&
-    !event.metaKey
-  );
+  const { platform } = options;
+  if (platform === 'darwin') return event.metaKey && !event.ctrlKey;
+  return (platform === 'win32' || platform === 'linux') && event.ctrlKey && !event.metaKey;
 }
 
 /** The file manager has a name on macOS and Windows; elsewhere it does not. */
