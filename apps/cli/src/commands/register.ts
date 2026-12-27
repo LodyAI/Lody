@@ -40,6 +40,12 @@ const commands = [
     load: async () => (await import('./app')).appCommand,
   },
   {
+    name: 'web',
+    description: 'Start a local HTTP/WebSocket bridge server and open the Lody browser UI',
+    usage: '[options]',
+    load: async () => (await import('./web')).webCommand,
+  },
+  {
     name: 'project',
     description: 'Manage local projects',
     usage: '[options] [command]',

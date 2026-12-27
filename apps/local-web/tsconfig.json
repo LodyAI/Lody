@@ -1,0 +1,36 @@
+{
+  "extends": "@lody/configs/tsconfig.extend.json",
+  "include": ["src/**/*", "src/**/*.tsx", "vite.config.ts"],
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "resolveJsonModule": true,
+    "noEmit": true,
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": ["node"],
+    "paths": {
+      "react": ["./node_modules/@types/react"],
+      "react/jsx-runtime": ["./node_modules/@types/react/jsx-runtime"],
+      "react/jsx-dev-runtime": ["./node_modules/@types/react/jsx-dev-runtime"],
+      "@lody/components": ["../../packages/components/src"],
+      "@lody/components/*": ["../../packages/components/src/*"],
+      "@lody/ui": ["../../packages/ui/src"],
+      "@lody/ui/tokens/*": ["../../packages/ui/src/tokens/*"],
+      "@lody/ui/theme": ["../../packages/ui/src/theme/theme"],
+      "@/ui": ["../../packages/components/src/ui"],
+      "@/ui/*": ["../../packages/components/src/ui/*"],
+      "@/components": ["../../packages/components/src/components"],
+      "@/components/*": ["../../packages/components/src/components/*"],
+      "@/lib": ["../../packages/components/src/lib"],
+      "@/lib/*": ["../../packages/components/src/lib/*"],
+      "@/hooks": ["../../packages/components/src/hooks"],
+      "@/hooks/*": ["../../packages/components/src/hooks/*"],
+      "@/queries": ["../../packages/components/src/queries"],
+      "@/queries/*": ["../../packages/components/src/queries/*"],
+      "@/atoms": ["../../packages/components/src/atoms"],
+      "@/atoms/*": ["../../packages/components/src/atoms/*"],
+      "@/assets/*": ["../../packages/components/src/assets/*"],
+      "@/i18n": ["../../packages/components/src/i18n"],
+      "@/theme-provider": ["../../packages/components/src/theme-provider"]
+    }
+  }
+}

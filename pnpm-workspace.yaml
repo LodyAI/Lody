@@ -4,6 +4,7 @@ packages:
   - '!packages/acp-extension-pi'
   - apps/cli
   - apps/electron
+  - apps/local-web
   - apps/mobile-capacitor
   - e2e
   - site-docs
