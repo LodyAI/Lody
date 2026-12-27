@@ -1734,6 +1734,8 @@
   "inbox.sharingReview.selectedProject": "選択したプロジェクトは非公開です。チームメンバーが使用できるよう共有してください。",
   "inbox.sharingReview.title": "チームに公開されている範囲を確認",
   "invite.accountMismatch.description": "この招待は <strong>{{invited}}</strong> 宛てですが、現在は <current>{{current}}</current> としてログインしています。",
+  "invite.accountMismatch.invitedEmail": "招待先メール",
+  "invite.accountMismatch.signedInAs": "サインイン中",
   "invite.accountMismatch.switch": "アカウントを切り替え",
   "invite.accountMismatch.title": "続行するにはアカウントを切り替えてください",
   "invite.accountMismatch.workspace": "{{workspace}} への招待",

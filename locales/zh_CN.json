@@ -1904,6 +1904,8 @@
   "inbox.sharingReview.selectedProject": "当前选择的项目尚未共享。共享后，队友才能使用该项目。",
   "inbox.sharingReview.title": "检查团队可见范围",
   "invite.accountMismatch.description": "此邀请发送给 <strong>{{invited}}</strong>，但你当前登录的是 <current>{{current}}</current>。",
+  "invite.accountMismatch.invitedEmail": "受邀邮箱",
+  "invite.accountMismatch.signedInAs": "当前登录",
   "invite.accountMismatch.switch": "切换账号",
   "invite.accountMismatch.title": "切换账号以继续",
   "invite.accountMismatch.workspace": "受邀加入 {{workspace}}",

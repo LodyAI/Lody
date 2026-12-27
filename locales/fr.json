@@ -1734,6 +1734,8 @@
   "inbox.sharingReview.selectedProject": "Un projet sélectionné est privé. Partagez-le pour que vos coéquipiers puissent l'utiliser.",
   "inbox.sharingReview.title": "Vérifiez ce que votre équipe peut voir",
   "invite.accountMismatch.description": "Cette invitation est destinée à <strong>{{invited}}</strong>, mais vous êtes connecté en tant que <current>{{current}}</current>.",
+  "invite.accountMismatch.invitedEmail": "E-mail invité",
+  "invite.accountMismatch.signedInAs": "Connecté en tant que",
   "invite.accountMismatch.switch": "Changer de compte",
   "invite.accountMismatch.title": "Changez de compte pour continuer",
   "invite.accountMismatch.workspace": "Invitation à rejoindre {{workspace}}",

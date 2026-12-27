@@ -2021,6 +2021,8 @@
   "inbox.sharingReview.selectedProject": "選取的專案為私人資源，請先分享以便您的隊友使用。",
   "inbox.sharingReview.title": "檢視團隊的可見範圍",
   "invite.accountMismatch.description": "此邀請對象為 <strong>{{invited}}</strong>，但您目前登入的帳號為 <current>{{current}}</current>。",
+  "invite.accountMismatch.invitedEmail": "受邀電子郵件",
+  "invite.accountMismatch.signedInAs": "目前已登入",
   "invite.accountMismatch.switch": "切換帳號",
   "invite.accountMismatch.title": "切換帳號以繼續",
   "invite.accountMismatch.workspace": "受邀加入 {{workspace}}",

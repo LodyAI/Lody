@@ -1904,6 +1904,8 @@
   "inbox.sharingReview.selectedProject": "A selected project is private. Share it so your teammates can use it.",
   "inbox.sharingReview.title": "Review what your team can see",
   "invite.accountMismatch.description": "This invitation is for <strong>{{invited}}</strong>, but you’re signed in as <current>{{current}}</current>.",
+  "invite.accountMismatch.invitedEmail": "Invited email",
+  "invite.accountMismatch.signedInAs": "Signed in as",
   "invite.accountMismatch.switch": "Switch account",
   "invite.accountMismatch.title": "Switch accounts to continue",
   "invite.accountMismatch.workspace": "Invitation to {{workspace}}",

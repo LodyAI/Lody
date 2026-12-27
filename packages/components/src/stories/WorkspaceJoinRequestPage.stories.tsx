@@ -24,6 +24,13 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const Form: Story = { args: { state: 'form' } };
+export const FormWithSubmitError: Story = {
+  args: {
+    state: 'form',
+    reason: 'I am contributing to the research project.',
+    submitError: 'Unable to submit this request. Please check the link and try again.',
+  },
+};
 export const Loading: Story = { args: { state: 'loading' } };
 export const SignInRequired: Story = { args: { state: 'auth_required' } };
 export const VerificationRequired: Story = { args: { state: 'verification_required' } };
