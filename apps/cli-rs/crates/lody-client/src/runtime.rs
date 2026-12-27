@@ -33,8 +33,8 @@ use lody_ports::{
 use loro_repo_client::loro_repo_types::EncryptionPolicy;
 use loro_repo_client::{Namespace, RepoClient};
 use parking_lot::{Mutex, RwLock};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Weak};
 use tokio::sync::broadcast;
 
 /// Canonical remote ID used by `loro-repo-engine` and `lody-client`.
@@ -263,8 +263,9 @@ pub struct LodyClientRuntime {
     state: Arc<Mutex<RuntimePhase>>,
     provider_auth_flows: ProviderAuthFlows,
     local_edits: broadcast::Sender<(WorkspaceId, DataPlaneRoom)>,
-    /// Callers start together; the first one connects the workspace for all of them.
-    connecting: tokio::sync::Mutex<()>,
+    /// Per-workspace locks so concurrent callers for the same workspace share one connect while
+    /// different workspaces connect concurrently.
+    connecting: Mutex<HashMap<WorkspaceId, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 const LOCAL_EDITS_CAPACITY: usize = 256;
@@ -408,7 +409,7 @@ impl LodyClientRuntime {
             state,
             provider_auth_flows: Arc::default(),
             local_edits: broadcast::channel(LOCAL_EDITS_CAPACITY).0,
-            connecting: tokio::sync::Mutex::new(()),
+            connecting: Mutex::new(HashMap::new()),
         };
         let bus_for_e2ee = Arc::clone(&runtime.event_bus);
         let clock_for_e2ee = Arc::clone(&runtime.clock);
@@ -1701,6 +1702,17 @@ impl LodyClientRuntime {
         )
     }
 
+    fn workspace_connect_lock(&self, workspace_id: &WorkspaceId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.connecting.lock();
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(workspace_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(workspace_id.clone(), Arc::downgrade(&lock));
+        lock
+    }
+
     /// Connects the workspace unless its remote already is. Windows and the daemon share the
     /// result, and one that failed to reach the remote is retried by the next caller.
     pub(crate) async fn ensure_workspace_connected(
@@ -1711,7 +1723,8 @@ impl LodyClientRuntime {
         if self.workspace_settled(workspace_id) {
             return Ok(());
         }
-        let _connecting = self.connecting.lock().await;
+        let lock = self.workspace_connect_lock(workspace_id);
+        let _connecting = lock.lock().await;
         if self.workspace_settled(workspace_id) {
             return Ok(());
         }

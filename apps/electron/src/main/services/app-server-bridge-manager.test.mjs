@@ -1013,3 +1013,87 @@ void test('shutdown detaches window listeners and clears instancesByServiceName 
   assert.equal(manager.activeWindows.size, 0)
   assert.equal(manager.instancesByServiceName.size, 0)
 })
+
+void test('workspace-scoped updateAccessFence reissues only fenced windows from bridge:access-fence-applied', async () => {
+  const loaded = await loadBridgeManagerModule()
+  loaded.electronMock.MessageChannelMain = class {
+    constructor() {
+      const p = makeFakePortPair()
+      this.port1 = p.port1
+      this.port2 = p.port2
+    }
+  }
+  const child = new FakeUtilityChild(9600)
+  const manager = new loaded.AppServerBridgeManager({
+    shutdownGraceMs: 20,
+    senderValidation: { allowedOrigins: new Set(['http://127.0.0.1:5173']) },
+    resolveConfig: () => ({
+      endpoint: '/tmp/lody-scoped-fence.sock',
+      uiToken: 'tok-scoped-fence',
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    }),
+    forkUtilityProcess: () => child,
+    subscribeChildProcessGone: () => () => {}
+  })
+
+  try {
+    const startPromise = manager.start()
+    child.emit('message', { type: 'bridge:ipc-ready' })
+    await Promise.resolve()
+    child.emit('message', {
+      type: 'bridge:ready',
+      connectionEpoch: 1,
+      assignedConnectionId: 'c-scoped'
+    })
+    await startPromise
+
+    const senderA = makeSender(101, { url: 'http://127.0.0.1:5173/' })
+    const senderB = makeSender(102, { url: 'http://127.0.0.1:5173/' })
+    await manager.acquireWindowPort({ sender: senderA, senderFrame: senderA.mainFrame }, 'n-101', {
+      accountId: 'acc-1',
+      workspaceIds: ['*'],
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    })
+    await manager.acquireWindowPort({ sender: senderB, senderFrame: senderB.mainFrame }, 'n-102', {
+      accountId: 'acc-1',
+      workspaceIds: ['*'],
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    })
+    assert.equal(senderA.sentMessages.length, 1)
+    assert.equal(senderB.sentMessages.length, 1)
+
+    manager.updateAccessFence(1, 2, 'member_removed', 'ws-a')
+    const fenceMsg = child.posted.find((p) => p.message.type === 'bridge:access-fence')
+    assert.deepEqual(
+      { ...fenceMsg?.message },
+      {
+        type: 'bridge:access-fence',
+        accountEpoch: 1,
+        workspaceEpoch: 2,
+        reason: 'member_removed',
+        workspaceId: 'ws-a'
+      }
+    )
+    assert.equal(manager.activeWindows.get(101).scope.workspaceEpoch, 2)
+    assert.equal(manager.activeWindows.get(102).scope.workspaceEpoch, 2)
+
+    child.emit('message', {
+      type: 'bridge:access-fence-applied',
+      accountEpoch: 1,
+      workspaceEpoch: 2,
+      fencedWindowIds: [101],
+      workspaceId: 'ws-a',
+      reason: 'member_removed'
+    })
+    await new Promise((r) => setImmediate(r))
+
+    assert.equal(senderA.sentMessages.length, 2)
+    assert.equal(senderA.sentMessages[1].channel, APP_SERVER_BRIDGE_REISSUE_CHANNEL)
+    assert.equal(senderB.sentMessages.length, 1, 'unaffected window must not get replacement port')
+  } finally {
+    await manager.shutdown()
+  }
+})

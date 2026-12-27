@@ -5509,3 +5509,68 @@ void test('PR1 round-2 P1-1: transient daemon/start BUSY failure with auto-start
     await rt.shutdown('test_done')
   }
 })
+
+void test('workspace-scoped native epoch event passes workspaceId without global reissueActiveWindowPorts', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let emitNativeEpoch = null
+  const fenceUpdates = []
+  let globalReissues = 0
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    resolveAppServerBinary: () => null,
+    discoverEndpoint: () => ({
+      status: 'ready',
+      source: 'env',
+      dataDir: '/tmp/lody-scoped-rt',
+      endpoint: 'unix:///tmp/lody-scoped-rt/app-server.sock',
+      ipcPath: '/tmp/lody-scoped-rt/app-server.sock',
+      uiToken: 'tok-scoped-rt'
+    }),
+    subscribeNativeEpoch: (listener) => {
+      emitNativeEpoch = listener
+      return () => {
+        emitNativeEpoch = null
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: (accountEpoch, workspaceEpoch, reason, workspaceId) => {
+        fenceUpdates.push({ accountEpoch, workspaceEpoch, reason, workspaceId })
+      },
+      reissueActiveWindowPorts: async () => {
+        globalReissues += 1
+        return 1
+      },
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    assert.ok(emitNativeEpoch)
+
+    emitNativeEpoch({ kind: 'workspace', workspaceId: 'ws-a', reason: 'member_removed' })
+    assert.deepEqual(fenceUpdates, [
+      { accountEpoch: 1, workspaceEpoch: 2, reason: 'member_removed', workspaceId: 'ws-a' }
+    ])
+    assert.equal(
+      globalReissues,
+      0,
+      'workspace-scoped fence must rely on targeted bridge reissue, not global reissueActiveWindowPorts'
+    )
+
+    emitNativeEpoch({ kind: 'workspace', reason: 'global_workspace_reset' })
+    assert.deepEqual(fenceUpdates[1], {
+      accountEpoch: 1,
+      workspaceEpoch: 3,
+      reason: 'global_workspace_reset',
+      workspaceId: undefined
+    })
+    assert.equal(globalReissues, 1, 'unscoped workspace fence must still reissue all windows')
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})

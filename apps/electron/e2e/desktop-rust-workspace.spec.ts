@@ -468,3 +468,137 @@ test('switching a legacy E2EE cloud workspace to the Rust engine opens its E2EE 
     await d.dispose()
   }
 })
+
+test('two windows run concurrent chat and Today operations on a cloud workspace and a local workspace through one app server', async () => {
+  const { createDesktop } = await fixture()
+  const d = await createDesktop({ binary })
+  const { testAccount, workspaceId, workspaceSlug } = d.server.readyInfo
+  const { email, password, userId } = testAccount
+  try {
+    await d.launch()
+    const log = join(d.box.root, 'console.log')
+    d.app.context().on('console', (m) => void appendFile(log, `[${m.type()}] ${m.text()}\n`))
+    await expect
+      .poll(() => d.invoke('app.getAppServerBridgeStatus'), { timeout: 25000 })
+      .toMatchObject({ active: true, bridgeReady: true, ownership: 'spawned' })
+    const initialStatus = await d.invoke<{ serverInstanceId: string | null }>(
+      'app.getAppServerBridgeStatus'
+    )
+    expect(initialStatus.serverInstanceId).toBeTruthy()
+
+    await d.presetPage()
+    await d.page.waitForFunction(() => Reflect.get(window, '__LODY_E2E_BRIDGE__'))
+    let localId = ''
+    await expect
+      .poll(
+        async () => {
+          const state = await bridge<{ workspaceId?: string; runtimeReady?: boolean } | undefined>(
+            d.page,
+            'getState'
+          ).catch(() => undefined)
+          localId = state?.workspaceId ?? ''
+          return state?.runtimeReady === true && localId.startsWith('lw_')
+        },
+        { timeout: 40000 }
+      )
+      .toBe(true)
+    await d.configure()
+
+    const login = await d.invoke<{ data: { user: { id: string } } }>(
+      'auth.signInWithDevEmailPassword',
+      { email, password, rememberMe: true }
+    )
+    expect(login.data.user.id).toBe(userId)
+    await d.invoke('auth.setActive', { organizationId: workspaceId })
+    await bridge(d.page, 'navigate', `/${workspaceSlug}/chat`)
+    await expect
+      .poll(() => bridge(d.page, 'getState'), { timeout: 40000 })
+      .toMatchObject({ workspaceId, runtimeReady: true })
+    await d.configure()
+
+    const opened = d.app.waitForEvent('window')
+    await d.invoke('app.openWindow', { workspace: localId })
+    const second = await opened
+    await second.waitForFunction(() => Reflect.get(window, '__LODY_E2E_BRIDGE__'))
+    await bridge(second, 'navigate', `/${localId}/chat`)
+    await expect
+      .poll(() => bridge(second, 'getState'), { timeout: 40000 })
+      .toMatchObject({ workspaceId: localId, runtimeReady: true })
+
+    // Both windows share the single spawned lody-app-server instance.
+    const dualStatus = await d.invoke<{
+      active: boolean
+      bridgeReady: boolean
+      ownership: string
+      serverInstanceId: string | null
+    }>('app.getAppServerBridgeStatus')
+    expect(dualStatus).toMatchObject({
+      active: true,
+      bridgeReady: true,
+      ownership: 'spawned',
+      serverInstanceId: initialStatus.serverInstanceId
+    })
+
+    const cloudPrompt = 'cloud-prompt-' + randomUUID()
+    const localPrompt = 'local-prompt-' + randomUUID()
+    const cloudBarrier = join(d.box.root, 'hold-cloud')
+    const localBarrier = join(d.box.root, 'hold-local')
+    const composer = (page: Page) => page.locator('[data-keyboard-nav="composer"]')
+    const send = async (page: Page, text: string) => {
+      await composer(page).fill(text, { timeout: 20000 })
+      await page.getByRole('button', { name: 'Send', exact: true }).click({ timeout: 15000 })
+    }
+
+    await Promise.all([
+      send(d.page, `[MARK:${cloudPrompt}] [SCRIPTED:HOLD:${cloudBarrier}]`),
+      send(second, `[MARK:${localPrompt}] [SCRIPTED:HOLD:${localBarrier}]`)
+    ])
+    await Promise.all([
+      expect(d.page.getByText('Hold started.', { exact: true })).toBeVisible({ timeout: 30000 }),
+      expect(second.getByText('Hold started.', { exact: true })).toBeVisible({ timeout: 30000 })
+    ])
+    await Promise.all([
+      writeFile(join(cloudBarrier, 'release'), 'cloud-reply'),
+      writeFile(join(localBarrier, 'release'), 'local-reply')
+    ])
+    await Promise.all([
+      expect(d.page.getByText('Hold released: cloud-reply', { exact: false })).toBeVisible({
+        timeout: 20000
+      }),
+      expect(second.getByText('Hold released: local-reply', { exact: false })).toBeVisible({
+        timeout: 20000
+      })
+    ])
+    await expect(d.page.getByText(localPrompt, { exact: false })).toHaveCount(0)
+    await expect(second.getByText(cloudPrompt, { exact: false })).toHaveCount(0)
+
+    const cloudNote = 'cloud-today-' + randomUUID()
+    const localNote = 'local-today-' + randomUUID()
+    await Promise.all([
+      bridge(d.page, 'navigate', `/${workspaceSlug}/today`),
+      bridge(second, 'navigate', `/${localId}/today`)
+    ])
+    const addNote = async (page: Page, text: string) => {
+      const section = page.locator('[data-today-date]').first()
+      await section.locator('[data-today-bullet]').first().locator('..').click({ timeout: 15000 })
+      await section.getByRole('textbox').pressSequentially(text, { timeout: 15000 })
+      await section.getByRole('textbox').press('Enter')
+    }
+    await addNote(d.page, cloudNote)
+    await addNote(second, localNote)
+    await expect(d.page.getByText(cloudNote, { exact: true })).toBeVisible({ timeout: 20000 })
+    await expect(second.getByText(localNote, { exact: true })).toBeVisible({ timeout: 20000 })
+    await expect(d.page.getByText(localNote, { exact: true })).toHaveCount(0)
+    await expect(second.getByText(cloudNote, { exact: true })).toHaveCount(0)
+  } catch (error) {
+    for (const [index, page] of (d.app?.windows() ?? []).entries())
+      await page
+        .screenshot({ path: test.info().outputPath(`multi-ws-window-${index}.png`) })
+        .catch(() => {})
+    await cp(join(d.box.dataDir, 'logs'), test.info().outputPath('logs'), { recursive: true })
+    await cp(join(d.box.root, 'console.log'), test.info().outputPath('console.log'))
+    throw error
+  } finally {
+    await d.dispose()
+  }
+})
