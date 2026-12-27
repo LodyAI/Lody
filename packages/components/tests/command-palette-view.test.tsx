@@ -6,7 +6,11 @@ import {
   CommandPaletteView,
   type PaletteResult,
 } from '../src/components/commands/command-palette-view';
-import { buildCommandPaletteResults } from '../src/components/commands/command-palette';
+import { createTestI18n } from './test-i18n';
+import {
+  buildCommandPaletteResults,
+  formatSearchCoverage,
+} from '../src/components/commands/command-palette';
 import { fuzzyMatchRanges } from '../src/components/commands/fuzzy-match';
 import {
   clearCommandPaletteReturnFocus,
@@ -338,6 +342,27 @@ describe('CommandPaletteView', () => {
     } finally {
       composer.remove();
     }
+  });
+});
+
+describe('conversation search coverage in the command palette', () => {
+  it.each([
+    ['zh_CN', 'zh-CN'],
+    ['zh_Hant', 'zh-Hant'],
+    ['en', 'en'],
+  ])('renders the index date for %s', (language, locale) => {
+    const i18n = createTestI18n({ language });
+    const counts = { indexedSessions: 2, totalReadableSessions: 3 };
+    const coveredSince = new Date(2026, 10, 3, 12).getTime();
+    const date = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(
+      coveredSince
+    );
+    expect(formatSearchCoverage(i18n.t, language, { ...counts, coveredSince })).toBe(
+      `2 of 3 sessions indexed · since ${date}`
+    );
+    expect(formatSearchCoverage(i18n.t, language, { ...counts, coveredSince: null })).toBe(
+      '2 of 3 sessions indexed'
+    );
   });
 });
 
