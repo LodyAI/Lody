@@ -37,8 +37,8 @@ Internal extension UI and discovery require Developer mode and the Internal exte
   styles live in the component's `stylex.create`, and what an area shares lives in its
   `surface.ts` (e.g. `components/settings/surface.ts`). Copy that follows
   `--ui-font-size` keeps `em`. Materials are `@lody/ui`'s: cards lift, controls stand up,
-  every value holder is the one recessed well, and a list of records is one card with
-  ruled rows.
+  every value holder is the one recessed well, and a list of records is one card with quiet
+  inset row hairlines and hover fills.
 - `PlatformContext` intentionally has no default. Cloud-shaped component tests use
   `tests/test-platform.tsx`'s `TestCloudPlatformProvider`; plain-module tests install
   and remove the exact platform port they need.

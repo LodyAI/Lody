@@ -192,11 +192,9 @@ const styles = stylex.create({
     width: themeSpace[4],
     height: themeSpace[4],
   },
-  /** The rule between two rows of a card. */
+  /** Retained slot for peer rows; vertical padding separates rows without 1px borders. */
   rowDivider: {
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: themeColors.border,
+    minWidth: 0,
   },
   /** The editors under a project row. */
   rowEditors: {

@@ -231,11 +231,9 @@ const styles = stylex.create({
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
-  /** A dimension row that follows another one. */
+  /** A dimension row that follows another one; separated by row rhythm without a rule. */
   dimensionRowRuled: {
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: 'hsl(var(--border) / 0.4)',
+    minWidth: 0,
   },
   /** The dimension's name. */
   dimensionLabel: {

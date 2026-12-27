@@ -72,17 +72,11 @@ const styles = stylex.create({
   identityName: { color: themeColors.foreground },
   /** The panel the personal-identity card sits in, under its row. */
   identityPanel: {
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: themeColors.border,
     paddingInline: themeSpace[3],
     paddingBlock: themeSpace[3],
   },
   /** The search field's row, at the top of the repositories card. */
   searchBar: {
-    borderBottomWidth: '1px',
-    borderBottomStyle: 'solid',
-    borderBottomColor: themeColors.border,
     paddingInline: themeSpace[3],
     paddingBlock: themeSpace[2],
   },
