@@ -68,6 +68,14 @@ pnpm start:local
 
 This builds the local CLI and open-source desktop renderer, then launches Electron. The first run may take a while. Fully quit any existing Lody desktop process first because the app allows only one running instance.
 
+To run the same local-first open-source workspace in your browser without Electron, build and start the local web bridge (`lody web` + `apps/local-web`):
+
+```bash
+pnpm start:web
+```
+
+For hot-reload UI development, run `pnpm dev:web` in one terminal and `pnpm --filter lody dev -- web --dev-proxy http://127.0.0.1:5173` in another. See [`apps/local-web/README.md`](./apps/local-web/README.md) for all `lody web` options.
+
 The open-source build is local-first: it needs no `.env` file, Lody account, or cloud environment variables. Cloud endpoints and telemetry variables are not used.
 
 ## Isolate Local Data While Developing
@@ -129,6 +137,7 @@ Pull requests are automatically labeled with one or more `scope:*` labels based 
 - `apps/cli` — Connect machines and run coding agents
 - `apps/cli-rs` — Rust CLI and app-server workspace
 - `apps/electron` — Lody desktop app
+- [`apps/local-web`](apps/local-web/README.md) — Local-first browser entrypoint backed by `lody web`
 - [`apps/mobile`](apps/mobile/README.md) — Native iOS and Android clients (includes AGPL-3.0 code; see [mobile licenses](apps/mobile/README.md#licenses-and-acknowledgements) and [credits](apps/mobile/README.md#credits-and-origins))
 - [`apps/mobile-capacitor`](apps/mobile-capacitor/README.md) — Capacitor cloud client for iOS and Android
 - `packages/acp-extension-*` — ACP extension submodule workspaces (`core` plus provider adapters; Kimi and Pi stay outside the root pnpm graph)

@@ -1,6 +1,6 @@
 ---
 title: CLI Reference
-description: Complete Lody CLI hub covering installation, authentication, Daemon Mode, upgrades, uninstalling, workspace bundles, desktop recovery, and diagnostics across all 28 commands.
+description: Complete Lody CLI hub covering installation, authentication, Daemon Mode, upgrades, uninstalling, local browser UI, workspace bundles, desktop recovery, and diagnostics across all 29 commands.
 ---
 
 # CLI Reference
@@ -63,7 +63,7 @@ npx lody --help
 
 Standalone installs on macOS and Linux support seamless daemon self-upgrades via `lody upgrade`; npm installs upgrade through your package manager, and `npx` runs are not self-upgraded.
 
-## Complete 28-Command Overview
+## Complete 29-Command Overview
 
 Run `lody <command> --help` or `lody <command> <subcommand> --help` anytime for exact flags.
 
@@ -76,6 +76,7 @@ Run `lody <command> --help` or `lody <command> <subcommand> --help` anytime for 
 | `upgrade` | Upgrade the CLI in place and roll a running daemon onto it | [Upgrading & Uninstalling](#upgrading--uninstalling) |
 | `uninstall` | Remove Lody from this machine (keeps data unless `--purge`) | [Upgrading & Uninstalling](#upgrading--uninstalling) |
 | `app` | Open Lody Desktop in a directory, or reset a stuck desktop cache | [Desktop App Commands](#desktop-app-commands) |
+| `web` | Start a local HTTP/WebSocket bridge server and open the browser UI | [Local Web UI](#local-web-ui-lody-web) |
 | `workspace` | List workspaces, set default, inspect members, export/import bundles | [Workspace Commands](#workspace-commands) |
 | `doctor` | Analyze or export local sync logs and runtime health | [Diagnostics & Data Utilities](#diagnostics--data-utilities) |
 | `sync` | Sync workspace data to the local cache | [Diagnostics & Data Utilities](#diagnostics--data-utilities) |
@@ -173,6 +174,28 @@ lody app reset-cache          # recover a frozen window while staying signed in
 lody app reset-cache --hard   # also erase local preferences and sign out
 lody app reset-cache --cancel # cancel a pending reset before relaunching
 ```
+
+## Local Web UI (`lody web`)
+
+`lody web` starts a local loopback HTTP/WebSocket bridge server (`127.0.0.1:3456` by default), auto-starts the local daemon unless `--no-daemon` is passed, and opens the local-first browser UI without Electron.
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `--host <host>` | `127.0.0.1` | Bind address (loopback strongly recommended) |
+| `-p, --port <port>` | `3456` | HTTP/WebSocket port (`0` for ephemeral) |
+| `--ui-dir <dir>` | auto-detected `apps/local-web/dist` | Path to built browser UI bundle (or `LODY_WEB_UI_DIR`) |
+| `--dev-proxy <url>` | none | Proxy UI and Vite HMR requests to a running dev server |
+| `--token <token>` | random 32-byte hex | Override the session token (or `LODY_WEB_TOKEN`) |
+| `--no-daemon` | auto-start enabled | Attach to an already running daemon without starting one |
+| `--no-open` | auto-open enabled | Print the launch URL without opening the browser |
+
+```bash
+lody web                                      # start bridge + daemon and open browser
+lody web --port 3456 --no-open                # headless / SSH port-forwarding mode
+lody web --dev-proxy http://127.0.0.1:5173    # reverse-proxy to a local Vite dev server
+```
+
+Opening the launch URL (`/?token=...`) exchanges the per-session token for an `HttpOnly; SameSite=Strict` cookie and redirects to `/`; all `/api/*` endpoints and `/ws/ipc` enforce both session authentication and same-origin checks.
 
 ## Workspace Commands
 
