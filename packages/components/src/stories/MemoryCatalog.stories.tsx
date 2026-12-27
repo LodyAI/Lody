@@ -11,6 +11,7 @@ import {
   MemoryAssociationList,
   MemoryConfiguredList,
   MemoryEmptyState,
+  MemoryLoadingCard,
 } from '@/components/settings/memory-setting';
 import type { MemoryListItem } from '@/components/settings/memory-provider-model';
 
@@ -201,6 +202,14 @@ export const PageEmptyState: Story = {
   render: () => (
     <div style={{ padding: 24, maxWidth: 820 }}>
       <MemoryEmptyState onSelectProvider={() => {}} onAdd={() => {}} />
+    </div>
+  ),
+};
+
+export const ProbingLoading: Story = {
+  render: () => (
+    <div style={{ padding: 24, maxWidth: 820 }}>
+      <MemoryLoadingCard />
     </div>
   ),
 };
