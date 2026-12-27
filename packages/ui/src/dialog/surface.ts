@@ -316,6 +316,7 @@ export const modal = stylex.create({
     lineHeight: dialog.titleLeading,
     fontWeight: 600,
     letterSpacing: text.headingTracking,
+    textWrap: 'balance',
     color: dialog.title,
   },
   description: {
@@ -323,6 +324,7 @@ export const modal = stylex.create({
     fontSize: dialog.descriptionSize,
     lineHeight: dialog.descriptionLeading,
     fontWeight: 400,
+    textWrap: 'pretty',
     color: dialog.description,
   },
   /**

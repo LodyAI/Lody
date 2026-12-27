@@ -39,15 +39,18 @@ SOFTWARE.
     -webkit-text-size-adjust: 100%;
     tab-size: 4;
     font-family:
-      PingFang SC,
       -apple-system,
       BlinkMacSystemFont,
-      Hiragino Sans GB,
-      Microsoft YaHei,
-      Helvetica Neue,
+      'Inter',
+      'PingFang SC',
+      'Hiragino Sans GB',
+      'Segoe UI',
+      'Microsoft YaHei',
+      'Noto Sans SC',
+      'Helvetica Neue',
       Arial,
-      Apple Color Emoji,
-      Segoe UI Emoji,
+      'Apple Color Emoji',
+      'Segoe UI Emoji',
       sans-serif;
     font-feature-settings: normal;
     font-variation-settings: normal;

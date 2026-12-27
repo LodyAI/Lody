@@ -363,11 +363,13 @@ ${R} {${LIGHT_VARS}
   display: flex; align-items: center; justify-content: center;
   padding: 52px 24px 12vh;
   background: var(--bf-background); color: var(--bf-label);
-  font-family: var(--font-sans, 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica Neue', Arial, 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif);
-  -webkit-font-smoothing: antialiased;
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif);
+  -webkit-font-smoothing: auto;
+  -moz-osx-font-smoothing: auto;
+  text-autospace: normal;
 }
-@media (prefers-color-scheme: dark) { ${R}:not([data-theme="light"]) {${DARK_VARS} } }
-${R}[data-theme="dark"] {${DARK_VARS} }
+@media (prefers-color-scheme: dark) { ${R}:not([data-theme="light"]) {${DARK_VARS} -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; } }
+${R}[data-theme="dark"] {${DARK_VARS} -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
 ${R} *, ${R} *::before, ${R} *::after { box-sizing: border-box; }
 ${R} .bf-drag { position: fixed; inset: 0 0 auto 0; z-index: 10; height: 44px; -webkit-app-region: drag; }
 ${R} .bf-column {
@@ -434,7 +436,7 @@ ${R} .bf-disclosure:hover { color: var(--bf-label); background-color: var(--bf-h
 ${R} .bf-disclosure:focus-visible { color: var(--bf-label); box-shadow: 0 0 0 2px var(--bf-accent); }
 ${R} .bf-disclosure svg { width: 14px; height: 14px; transition: transform 120ms ${EASE}; }
 ${R} .bf-disclosure[aria-expanded="true"] svg { transform: rotate(90deg); }
-${R} .bf-footnote { margin: 0; font-size: 12px; line-height: 16px; color: var(--bf-tertiary-label); text-wrap: pretty; }
+${R} .bf-footnote { margin: 0; font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; color: var(--bf-tertiary-label); text-wrap: pretty; }
 @media (prefers-reduced-motion: reduce) { ${R} * { transition: none !important; } }
 ${STATUS_ILLUSTRATION_CSS}
 `;

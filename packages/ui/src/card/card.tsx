@@ -86,6 +86,7 @@ const styles = stylex.create({
     lineHeight: card.titleLeading,
     fontWeight: 600,
     letterSpacing: text.headingTracking,
+    textWrap: 'balance',
     color: card.title,
   },
   description: {
@@ -93,6 +94,7 @@ const styles = stylex.create({
     fontSize: card.descriptionSize,
     lineHeight: card.descriptionLeading,
     fontWeight: 400,
+    textWrap: 'pretty',
     color: card.description,
   },
   /**

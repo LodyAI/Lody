@@ -116,6 +116,7 @@ export const surface = stylex.create({
     lineHeight: text.subheadlineLeading,
     fontWeight: 600,
     letterSpacing: text.controlTracking,
+    textWrap: 'balance',
     color: popup.label,
   },
   /** What the heading is about, so the secondary label at the footnote step. */
@@ -124,6 +125,7 @@ export const surface = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     fontWeight: 400,
+    textWrap: 'pretty',
     color: popup.description,
   },
   /**
