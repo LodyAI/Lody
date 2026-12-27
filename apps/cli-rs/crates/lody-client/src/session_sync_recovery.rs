@@ -1931,10 +1931,10 @@ pub(crate) fn doc_or_roost_is_working_quick(
     let loro_history = doc
         .get("history")
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     if roost_turns.is_empty() {
-        return lody_mobile_projection::session_is_working(&loro_history, mq);
+        return lody_mobile_projection::session_is_working(loro_history, mq);
     }
     let roost_entries =
         lody_mobile_projection::roost_history::reconstruct_roost_entries_with_options(
@@ -1942,7 +1942,7 @@ pub(crate) fn doc_or_roost_is_working_quick(
             roost_options,
         );
     let merged = lody_mobile_projection::roost_history::merge_loro_and_roost_entries(
-        &loro_history,
+        loro_history,
         &roost_entries,
     );
     lody_mobile_projection::session_is_working(&merged, mq)

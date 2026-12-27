@@ -1246,7 +1246,7 @@ pub(super) async fn handle_item_detail(
     let parsed: ItemDetailParams = decode_params("itemDetail", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
     let coord = resolve_session_coord(runtime, effective_workspace).await?;
-    let detail = coord.item_detail(&parsed)?;
+    let detail = coord.item_detail(&parsed).await?;
     encode_result("itemDetail", detail)
 }
 
