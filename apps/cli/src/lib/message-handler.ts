@@ -10242,13 +10242,21 @@ export class MessageHandler {
     const inputConfig = normalizeSessionTurnInputConfig(input.inputConfig);
     if (!this.executionService || !inputConfig) throw new Error('e2ee_rpc_input');
     const sessionId = input.sessionId as SessionId;
-    const disposition = await this.sessionDispatchWatcher.offerRpcTurn({
-      sessionId,
-      userTurnId: input.userTurnId,
-      userId: input.userId,
-      timestamp: input.timestamp,
-      inputConfig,
-    });
+    // A retried encrypted delivery can outlive the watcher's in-memory retirement.
+    const completed =
+      this.encryptedExecution &&
+      (await Effect.runPromise(
+        this.encryptedExecution.readState({ sessionId, userTurnId: input.userTurnId })
+      )) === 'completed';
+    const disposition = completed
+      ? 'already-terminal'
+      : await this.sessionDispatchWatcher.offerRpcTurn({
+          sessionId,
+          userTurnId: input.userTurnId,
+          userId: input.userId,
+          timestamp: input.timestamp,
+          inputConfig,
+        });
     return {
       type: 'session/dispatch-turn_response',
       sessionId,
@@ -11279,7 +11287,10 @@ export class MessageHandler {
         )
           return 'already_started';
         if (history.state !== 'missing') return 'error';
-        return doc.withdrawUserDraft(args);
+        const outcome = doc.withdrawUserDraft(args);
+        if (outcome === 'withdrawn')
+          await this.sessionDispatchWatcher.retireWithdrawnInput(sessionId, userTurnId);
+        return outcome;
       } finally {
         release();
         // A turn may have finished while promotion was excluded.

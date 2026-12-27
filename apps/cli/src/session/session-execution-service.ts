@@ -741,6 +741,7 @@ export type PreparedSessionDispatchOptions = {
   dispatchSource: SessionDispatchSource;
   accessPromise: Promise<MachineAccessVerification>;
   requestPromise: Promise<PreparedSessionDispatchRequest>;
+  isRetired?: () => boolean;
   onExecutionDeferred?: (wait?: 'automation-admission') => void | Promise<void>;
   onAccessAllowed: () => void | Promise<void>;
   onAccessDenied: (
@@ -3245,6 +3246,9 @@ export class SessionExecutionService {
     const verifiedUserId = this.deps.encryptedExecution
       ? await this.verifiedRequesterUserId(sessionId, userTurnId, prepared.invocation?.inputConfig)
       : undefined;
+    // Withdrawal can win while requester verification waits. No await before
+    // runVisibleSessionTurn takes the shared rewrite conflict lease.
+    if (prepared.isRetired?.()) return;
     const options =
       verifiedUserId && prepared.invocation
         ? {

@@ -21,6 +21,12 @@ The queue item records when the sender enqueued it. When the watcher promotes th
 item, it timestamps the new user history entry with the current server-adjusted
 time. Recovery reuses an existing history entry with its original timestamp.
 
+An encrypted human draft can also arrive by dispatch RPC. Withdrawal removes the
+matching row, drops its RPC offer and retry, and retires its ID in the execution
+journal under the promotion lease. A selected offer rechecks retirement after
+requester verification, before claiming the turn. A fresh watcher can reject a
+retried delivery from the journal even though withdrawal created no history row.
+
 ## MCP selection between turns
 
 Session records the MCP ids mounted at startup. Execution compares them with the

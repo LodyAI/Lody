@@ -3902,6 +3902,15 @@ describe('SessionDispatchWatcher', () => {
     try {
       await owner.markMessageQueueSignalChecked(doc, meta);
       expect(meta.messageQueueCheckedAt).toBe(10); // legacy signal has no proof
+      for (const frontiers of [undefined, null, {}]) {
+        meta.messageQueueUpdateVersion = {
+          updatedAt: 20,
+          frontiers,
+        } as SessionMeta['messageQueueUpdateVersion'];
+        await owner.markMessageQueueSignalChecked(doc, meta);
+        expect(meta.messageQueueCheckedAt).toBe(10);
+        expect(owner.sessionNeedsActiveWatch(meta)).toBe(true);
+      }
       meta.messageQueueUpdateVersion = { updatedAt: 20, frontiers: sender.frontiers() };
       await owner.markMessageQueueSignalChecked(doc, meta);
       expect(meta.messageQueueCheckedAt).toBe(10); // missing control update

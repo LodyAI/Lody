@@ -2085,7 +2085,7 @@ describe('Operation Inbox execution boundary', () => {
   });
 
   describe('encrypted human queue withdrawal', () => {
-    const setup = async () => {
+    const setup = async (waitForEvidence = false) => {
       const entered = createDeferred();
       const finish = createDeferred();
       const received: string[] = [];
@@ -2099,20 +2099,35 @@ describe('Operation Inbox execution boundary', () => {
       });
       const { sessionId, workspaceId, machineId, userId } = f.message;
       const workspaceDocument = f.deps.workspaceDocument;
-      const watcher = new SessionDispatchWatcher({
-        workspaceDocument,
-        logger: f.deps.logger,
-        machineId,
+      const gate = makeEncryptedAgentExecution({
+        machineUserId: userId,
+        genesis: '11'.repeat(32),
         workspaceId,
-        executionService: f.service,
-        encryptedWorkspace: true,
-        resolveEncryptedRequester: async () => ({ userId }),
-        canUseMachine: async () => ({ outcome: 'allowed' }),
-        userResolver: {
-          resolve: async (id) => ({ id, name: 'User', email: 'user@example.com' }),
-          clear: () => {},
-        },
+        targetMachineId: machineId,
+        journal: lazyExecutionJournal(
+          path.join(path.dirname(f.storePath), 'execution.sqlite'),
+          f.now
+        ),
+        resolveVerifiedOriginal: () => Effect.succeed(undefined),
       });
+      const makeWatcher = () =>
+        new SessionDispatchWatcher({
+          workspaceDocument,
+          logger: f.deps.logger,
+          machineId,
+          workspaceId,
+          executionService: f.service,
+          encryptedWorkspace: true,
+          resolveEncryptedRequester: async ({ userTurnId }) =>
+            waitForEvidence && userTurnId === 'drop' ? { state: 'pending' } : { userId },
+          retireEncryptedInput: (intent) => Effect.runPromise(gate.retire(intent)),
+          canUseMachine: async () => ({ outcome: 'allowed' }),
+          userResolver: {
+            resolve: async (id) => ({ id, name: 'User', email: 'user@example.com' }),
+            clear: () => {},
+          },
+        });
+      const watcher = makeWatcher();
       let saved: Uint8Array | undefined;
       workspaceDocument.repo.persistDocNow = async (_room, doc) => {
         saved = doc.export({ mode: 'snapshot' });
@@ -2124,6 +2139,7 @@ describe('Operation Inbox execution boundary', () => {
         workspaceId,
         userId,
         encryptedAttachments: true,
+        encryptedExecution: gate,
         workspaceDocument,
         executionService: f.service,
         sessionDispatchWatcher: watcher,
@@ -2150,6 +2166,13 @@ describe('Operation Inbox execution boundary', () => {
       await push(f.doc, 'keep');
       const [drop, keep] = await f.doc.getMessageQueue();
       if (!drop || !keep) throw Error('Missing queued drafts');
+      const offer = {
+        sessionId,
+        userId,
+        userTurnId: 'drop',
+        timestamp: drop.timestamp,
+        inputConfig: { ...f.message.acpSessionConfig, prompt: 'drop' },
+      };
       const params = { sessionId, userId, userTurnId: 'drop', queueItemId: drop.$cid };
       const withdraw = (patch: Partial<typeof params> = {}) =>
         handler.handleEncryptedSessionWork(
@@ -2171,6 +2194,18 @@ describe('Operation Inbox execution boundary', () => {
         ...f,
         close,
         withdraw,
+        gate,
+        offer: () => watcher.offerRpcTurn(offer),
+        retryWithFreshWatcher: async () => {
+          const fresh = makeWatcher();
+          Object.assign(handler, { sessionDispatchWatcher: fresh });
+          try {
+            return await handler.offerEncryptedRpcTurn(offer);
+          } finally {
+            fresh.stop();
+            Object.assign(handler, { sessionDispatchWatcher: watcher });
+          }
+        },
         finish,
         running,
         received,
@@ -2184,6 +2219,68 @@ describe('Operation Inbox execution boundary', () => {
         },
       };
     };
+
+    it.each(['RPC first', 'withdraw first'])(
+      'suppresses the RPC copy and retries (%s)',
+      async (order) => {
+        const f = await setup();
+        const { sessionId } = f.message;
+        try {
+          if (order === 'RPC first') expect(await f.offer()).toBe('accepted');
+          expect(await f.withdraw()).toMatchObject({ result: { outcome: 'withdrawn' } });
+          expect(f.watcher.hasPendingDispatch(sessionId)).toBe(false);
+          expect(await f.offer()).toBe('already-terminal');
+          f.finish.resolve();
+          await f.running;
+          await f.watcher.enqueueSessionCheck(sessionId);
+          expect(await f.offer()).toBe('already-terminal');
+          await f.watcher.enqueueSessionCheck(sessionId);
+          expect(f.received).toEqual(['CURRENT_REQUEST', 'keep']);
+          expect(await f.retryWithFreshWatcher()).toMatchObject({
+            disposition: 'already-terminal',
+          });
+        } finally {
+          await f.close();
+        }
+      }
+    );
+
+    it.each(['retry', 'selected'])('withdraws a pending RPC during %s', async (phase) => {
+      const f = await setup(phase === 'retry');
+      const { sessionId, userId } = f.message;
+      const selected = createDeferred<void>();
+      const resume = createDeferred<void>();
+      try {
+        // Pause promotion so only the RPC copy is eligible during selection.
+        await f.doc.pauseMessageQueueItems([f.drop.$cid, f.keep.$cid]);
+        f.finish.resolve();
+        await f.running;
+        if (phase === 'selected') {
+          f.deps.encryptedExecution = {
+            ...f.gate,
+            resolveRequester: () =>
+              Effect.promise(async () => {
+                selected.resolve();
+                await resume.promise;
+                return { userId };
+              }),
+          };
+        }
+        expect(await f.offer()).toBe('accepted');
+        if (phase === 'selected') await selected.promise;
+        else await f.watcher.enqueueSessionCheck(sessionId);
+        await f.doc.updateMessageQueueItem(f.keep.$cid, { paused: false });
+        expect(await f.withdraw()).toMatchObject({ result: { outcome: 'withdrawn' } });
+        expect(f.watcher.hasPendingDispatch(sessionId)).toBe(false);
+        f.deps.encryptedExecution = undefined;
+        resume.resolve();
+        await f.watcher.enqueueSessionCheck(sessionId);
+        expect(f.received).toEqual(['CURRENT_REQUEST', 'keep']);
+      } finally {
+        resume.resolve();
+        await f.close();
+      }
+    });
 
     it.each(['completion', 'Stop'])(
       'removes only drop before %s and never replays it',
