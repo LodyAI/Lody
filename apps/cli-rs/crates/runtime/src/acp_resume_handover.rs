@@ -76,7 +76,10 @@ pub(crate) fn is_resumable_session_fallback_error(err: &PortError) -> bool {
             message,
             data,
             ..
-        }) => AcpFailure::is_definitive_session_not_found_rpc(*code, message, data.as_ref()),
+        }) => matches!(
+            AcpFailure::session_rpc_failure(*code, message, data.as_ref()),
+            Some(AcpFailure::SessionNotFound { .. })
+        ),
         _ => false,
     }
 }
@@ -963,36 +966,23 @@ mod tests {
             &auth_plus_missing_32603
         ));
 
-        for (method, msg, det, expected) in [
-            ("session/resume", "Session not found: acp-old", None, true),
-            (
-                "session/load",
-                "Resource not found",
-                Some("Session not found: acp-old"),
-                true,
-            ),
-            (
-                "session/load",
-                "Resource not found: /missing/file",
-                None,
-                false,
-            ),
-            (
-                "session/resume",
-                "Session not found",
-                Some("OAuth session expired"),
-                false,
-            ),
+        let load = "session/load";
+        let resume = "session/resume";
+        let missing = "Session not found: acp-old";
+        let expired = "OAuth session expired";
+        for (method, message, details, expected) in [
+            (resume, missing, None, true),
+            (load, "Resource not found", Some(missing), true),
+            (load, "Resource not found: /missing/file", None, false),
+            (resume, "Session not found", Some(expired), false),
         ] {
             let rpc = AcpFailure::AgentRpc {
                 method: method.into(),
                 code: -32002,
-                message: msg.into(),
-                data: det.map(|s| json!({"details": s})),
+                message: message.into(),
+                data: details.map(|s| json!({"details":s})),
             };
-            let err =
-                PortError::new(lody_ports::PortErrorKind::Internal, "-32002").with_acp_failure(rpc);
-            assert_eq!(is_resumable_session_fallback_error(&err), expected);
+            assert_eq!(is_resumable_session_fallback_error(&rpc.into()), expected);
         }
     }
 

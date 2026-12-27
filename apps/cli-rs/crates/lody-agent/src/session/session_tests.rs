@@ -1164,52 +1164,46 @@ rl.on('line', (line) => {{
 }
 
 #[test]
-fn classify_prompt_rpc_error_maps_missing_session_32002_and_32603_without_catching_non_session_resources()
- {
-    let run = |c, m: &str, d: Option<&str>| {
-        classify_prompt_rpc_error(Some("s"), c, m.into(), d.map(|s| json!({"details": s})))
+fn classify_prompt_rpc_error_prioritizes_auth_over_missing_session() {
+    let missing = "Session not found";
+    let resource = "Resource not found";
+    let run = |code, message: &str, details: Option<&str>| {
+        let data = details.map(|s| json!({"details":s,"methodId":"oauth"}));
+        classify_prompt_rpc_error(Some("s"), code, message.into(), data)
     };
-    let snf = AcpFailure::SessionNotFound {
+    let expected = AcpFailure::SessionNotFound {
         session_id: "s".into(),
-        detail: "Session not found".into(),
+        detail: missing.into(),
     };
-    assert_eq!(run(-32002, "Session not found: s", None), snf);
-    assert_eq!(
-        run(
-            -32002,
-            "Resource not found",
-            Some("Session not found: secret=x")
-        ),
-        snf
-    );
-    assert_eq!(
-        run(-32603, "Internal error", Some("Session not found")),
-        snf
-    );
-    for (c, m, d) in [
-        (-32002, "Resource not found: /missing/file", None),
-        (
-            -32002,
-            "Resource not found: /missing/Session not found.txt",
-            None,
-        ),
-        (-32002, "Session not found", Some("OAuth session expired")),
-        (-32602, "Session not found", None),
+    let secret = "Session not found: secret=x";
+    assert_eq!(run(-32002, "Session not found: s", None), expected);
+    assert_eq!(run(-32002, resource, Some(secret)), expected);
+    assert_eq!(run(-32603, "Internal error", Some(missing)), expected);
+    for (code, message) in [
+        (-32002, "Resource not found: /missing/file"),
+        (-32002, "Resource not found: /missing/Session not found.txt"),
+        (-32602, missing),
     ] {
-        assert!(matches!(run(c, m, d), AcpFailure::AgentRpc { code, .. } if code == c));
+        assert!(
+            matches!(run(code, message, None), AcpFailure::AgentRpc { code: c, .. } if c == code)
+        );
     }
-    let mut st = ConnState::new("fake");
-    st.phase = ConnPhase::InTurn {
-        version: AcpProtocolVersion::V2,
-        session_id: "s".into(),
-        prompt_rpc_id: 42,
-        v2_prompt_accepted: false,
-    };
-    let effs = st
-        .apply(ConnEvent::V2PromptAccepted { rpc_id: 42 })
-        .expect("v2 accept");
-    assert!(
-        effs.iter()
-            .any(|e| matches!(e, ConnEffect::EmitEvent(AcpInboundEvent::PromptAccepted)))
-    );
+    for details in [
+        "OAuth session expired",
+        "OAuth expired",
+        "Access token has expired",
+        "API key revoked",
+        "Session expired. Log in",
+        "Access token could not be refreshed",
+        "Please sign in",
+        "Authentication required",
+    ] {
+        for code in [-32002, -32603] {
+            assert!(
+                matches!(run(code, missing, Some(details)),
+                AcpFailure::AuthRequired { method_hint: Some(hint), .. } if hint == "oauth"),
+                "{details}"
+            );
+        }
+    }
 }

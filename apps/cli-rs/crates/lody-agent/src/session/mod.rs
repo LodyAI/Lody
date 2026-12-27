@@ -129,17 +129,10 @@ pub(crate) fn classify_prompt_rpc_error(
     data: Option<Value>,
 ) -> AcpFailure {
     match AcpFailure::from_rpc_error("session/prompt", code, message, data) {
-        AcpFailure::AgentRpc {
-            code,
-            message,
-            data,
-            ..
-        } if AcpFailure::is_definitive_session_not_found_rpc(code, &message, data.as_ref()) => {
-            AcpFailure::SessionNotFound {
-                session_id: session_id.unwrap_or("").to_string(),
-                detail: "Session not found".to_string(),
-            }
-        }
+        AcpFailure::SessionNotFound { detail, .. } => AcpFailure::SessionNotFound {
+            session_id: session_id.unwrap_or("").to_string(),
+            detail,
+        },
         AcpFailure::AgentRpc { code: -32800, .. } => AcpFailure::TurnCancelled,
         other => other,
     }

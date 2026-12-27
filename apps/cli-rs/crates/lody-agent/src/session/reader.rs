@@ -454,26 +454,10 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
                 .unwrap_or("ACP request error")
                 .to_string();
             let data = err.get("data").cloned();
-            let is_session_open =
-                matches!(waiter.method.as_str(), "session/load" | "session/resume");
             let mut failure = crate::quirks::normalize_open_error(
                 rpc.supervisor.adapter_id(),
                 AcpFailure::from_rpc_error(waiter.method, code, message, data),
             );
-            if is_session_open
-                && let AcpFailure::AgentRpc {
-                    code,
-                    message,
-                    data,
-                    ..
-                } = &failure
-                && AcpFailure::is_definitive_session_not_found_rpc(*code, message, data.as_ref())
-            {
-                failure = AcpFailure::SessionNotFound {
-                    session_id: String::new(),
-                    detail: "Session not found".to_string(),
-                };
-            }
             if rpc.supervisor.has_external_mcp_credentials() {
                 redact_external_mcp_failure(&mut failure);
             }

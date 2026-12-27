@@ -2246,10 +2246,15 @@ describe('MessageHandler ACP batching', () => {
     loadEnv();
   });
 
-  it.each([false, true])(
-    'keeps a stale ACP retry in its unfinished turn (resume=%s)',
-    async (resume) => {
-      const h = await createRecoveryHarness({ resume });
+  const stalePrompts = [
+    { resume: false },
+    { resume: true },
+    { resume: true, promptError: new RequestError(-32002, 'Session not found: acp-old') },
+  ];
+  it.each(stalePrompts)(
+    'keeps a stale ACP retry in its unfinished turn (resume=$resume, error=$promptError)',
+    async (options) => {
+      const h = await createRecoveryHarness(options);
       const running = h.service.continueSession(h.message);
       try {
         await Promise.race([
@@ -2259,6 +2264,7 @@ describe('MessageHandler ACP batching', () => {
           }),
         ]);
         expect(h.submissions).toEqual(['old', 'replacement']);
+        expect(h.originalSession.agentClient).toBeNull();
         expect(h.host.store.getCurrentACPUpdateTarget(h.sessionId)).toMatchObject({
           assistantEntryId: h.turnId,
           source: 'active_turn',
@@ -2287,7 +2293,9 @@ describe('MessageHandler ACP batching', () => {
         h.finishRetry.resolve();
         await running;
         const finished = await h.doc.sessionData.history.readAll();
-        expect(finished.find((entry) => entry.id === h.turnId)?.finished).toBe(true);
+        const finalEntry = finished.find((entry) => entry.id === h.turnId);
+        expect(finalEntry?.finished).toBe(true);
+        expect(readItems(finalEntry)).toEqual(readItems(assistant));
         expect(finished.find((entry) => entry.id === h.message.userTurnId)?.status).toBe('handled');
         expect(h.host.sessionActivePresence.has(h.sessionId)).toBe(false);
         // Confirm that a successful replacement remains reusable after this turn.
@@ -2366,38 +2374,6 @@ describe('MessageHandler ACP batching', () => {
           )
         ).toContainEqual({ type: 'text', text: options.priorOutput });
     } finally {
-      await h.close();
-    }
-  });
-
-  it('recovers stale ACP router on -32002 Session not found and finishes in same turn', async () => {
-    const h = await createRecoveryHarness({
-      resume: true,
-      promptError: new RequestError(-32002, 'Session not found: acp-old'),
-    });
-    const running = h.service.continueSession(h.message);
-    try {
-      await Promise.race([
-        h.retryStarted.promise,
-        running.then(() => Promise.reject(new Error('Turn ended before -32002 retry'))),
-      ]);
-      expect([h.submissions, h.originalSession.agentClient]).toEqual([
-        ['old', 'replacement'],
-        null,
-      ]);
-      h.emitText('recovered after -32002');
-      await h.host.flushACPUpdatesNow(h.sessionId);
-      h.finishRetry.resolve();
-      await running;
-      const history = await h.doc.sessionData.history.readAll();
-      expect(readItems(history.find((e) => e.id === h.turnId))).toEqual([
-        { type: 'text', text: 'recovered after -32002' },
-      ]);
-      expect(history.find((e) => e.id === h.message.userTurnId)?.status).toBe('handled');
-      expect(h.manager.getSession(h.sessionId)?.acpSessionId).toBe('acp-replacement');
-    } finally {
-      h.finishRetry.resolve();
-      await running;
       await h.close();
     }
   });

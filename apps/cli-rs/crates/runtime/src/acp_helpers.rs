@@ -194,8 +194,7 @@ pub(crate) fn classify_prompt_failure(
             message: rpc_msg,
             data,
             ..
-        } if !AcpFailure::is_definitive_session_not_found_rpc(-32002, rpc_msg, data.as_ref())
-            && !AcpFailure::has_auth_required_diagnostic_rpc(rpc_msg, data.as_ref())
+        } if AcpFailure::session_rpc_failure(-32002, rpc_msg, data.as_ref()).is_none()
     );
 
     PromptFailureDisposition::Failed {
@@ -769,51 +768,62 @@ mod tests {
             }
         );
 
-        let g = Generation(7);
-        let run = |f: &AcpFailure, msg: &str, retry: bool| {
-            prompt_failure_kernel_events(Some(f), msg, retry, false, g, "ws", "s", "t")
+        let generation = Generation(7);
+        let run = |f, msg, retry| {
+            prompt_failure_kernel_events(Some(f), msg, retry, false, generation, "ws", "s", "test")
         };
-        let snf = AcpFailure::SessionNotFound {
-            session_id: "s-1".into(),
-            detail: "expired".into(),
+        let redacted = AcpFailure::AuthRequired {
+            method_hint: None,
+            detail: "[REDACTED]".into(),
         };
-        let (d1, e1) = run(&snf, "not found", true);
-        assert_eq!(d1, PromptFailureDisposition::RetryPreEvent);
-        assert!(
-            matches!(e1.as_slice(), [KernelEvent::AgentDisconnectedBeforeEvents { generation }] if *generation == g)
-        );
-        let (d2, e2) = run(&snf, "not found", false);
+        let (result, events) = run(&redacted, "[REDACTED]", true);
         assert!(matches!(
-            d2,
+            result,
             PromptFailureDisposition::Failed {
-                reason_code: "session_not_found",
-                user_action: Some(AcpUserAction::StartNewSession),
+                user_action: Some(AcpUserAction::SignIn),
                 keep_warm_agent: false,
                 ..
             }
         ));
-        assert!(
-            matches!(e2.as_slice(), [KernelEvent::AgentCrashed { generation, code }] if *generation == g && code == "session_not_found (s-1): expired")
-        );
+        let code = "auth_required: [REDACTED]".into();
+        assert_eq!(events, [KernelEvent::AgentCrashed { generation, code }]);
 
-        let res = AcpFailure::AgentRpc {
-            method: "session/prompt".into(),
-            code: -32002,
-            message: "Resource not found: /missing/file".into(),
-            data: None,
+        let missing_sess = AcpFailure::SessionNotFound {
+            session_id: "s-1".to_string(),
+            detail: "expired".to_string(),
         };
-        let (d3, e3) = run(&res, "Resource not found: /missing/file", true);
+        let (retry, events) = run(&missing_sess, "not found", true);
+        assert_eq!(retry, PromptFailureDisposition::RetryPreEvent);
+        assert_eq!(
+            events,
+            [KernelEvent::AgentDisconnectedBeforeEvents { generation }]
+        );
+        let (failed, events) = run(&missing_sess, "not found", false);
+        assert_eq!(
+            failed,
+            PromptFailureDisposition::Failed {
+                reason_code: "session_not_found",
+                user_action: Some(AcpUserAction::StartNewSession),
+                formatted_message: "session_not_found (s-1): expired".to_string(),
+                keep_warm_agent: false,
+            }
+        );
+        let code = "session_not_found (s-1): expired".into();
+        assert_eq!(events, [KernelEvent::AgentCrashed { generation, code }]);
+
+        let msg = "Resource not found: /missing/file";
+        let resource = AcpFailure::from_rpc_error("session/prompt", -32002, msg, None);
+        let (failed, events) = run(&resource, msg, true);
         assert!(matches!(
-            d3,
+            failed,
             PromptFailureDisposition::Failed {
                 reason_code: "acp_rpc_error",
                 keep_warm_agent: true,
                 ..
             }
         ));
-        assert!(
-            matches!(e3.as_slice(), [KernelEvent::AgentTurnFailed { generation, code }] if *generation == g && code == "Resource not found: /missing/file")
-        );
+        let code = msg.into();
+        assert_eq!(events, [KernelEvent::AgentTurnFailed { generation, code }]);
 
         let crash = AcpFailure::ProcessCrashed {
             exit: Some(1),

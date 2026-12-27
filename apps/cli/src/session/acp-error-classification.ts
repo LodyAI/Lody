@@ -49,9 +49,9 @@ const AUTHENTICATION_REQUIRED_PATTERNS = [
   /\bauthentication required\b/i,
   /\bplease run\s+\/login\b/i,
   /\bplease\s+(?:sign|log)\s+in\b/i,
-  /\bsession expired\b[\s\S]{0,160}\b(?:log|sign) in again\b/i,
-  /\brefresh token\b[\s\S]{0,160}\b(?:already used|expired|revoked|cannot be refreshed|could not be refreshed)\b/i,
-  /\baccess token\b[\s\S]{0,160}\bcould not be refreshed\b[\s\S]{0,160}\brefresh token\b/i,
+  /\bsession expired\b[\s\S]{0,160}\b(?:log|sign) in\b/i,
+  /\brefresh token\b[\s\S]{0,160}\bexpired\b/i,
+  /\b(?:oauth|access|refresh|bearer|api)[ _-]?(?:token|key)\b[\s\S]{0,160}\b(?:already used|revoked|cannot be refreshed|could not be refreshed)\b/i,
   // Providers that report an expired credential without naming the remedy.
   // Requiring an auth noun (oauth/token/credential/api key) next to "expired"
   // keeps unrelated expiries — TLS certificates, caches, trial periods — out.
