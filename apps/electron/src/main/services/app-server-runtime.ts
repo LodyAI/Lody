@@ -21,7 +21,7 @@ import {
   LOCAL_WORKSPACES_SCOPE,
   type AppServerWindowScope,
   type InitializeResult
-} from '../../shared/app-server-wire'
+} from '@lody/shared/app-server-wire'
 import {
   initAppServerCutoverSwitch,
   localWorkspacesAvailable,

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { WINDOW_CONNECTION_LOST } from '../../shared/app-server-wire.ts'
+import { WINDOW_CONNECTION_LOST } from '@lody/shared/app-server-wire'
 import { BridgePortClosedError, BridgeRpcClientError } from './app-server-bridge-client.ts'
 import { createAppServerWorkspace } from './app-server-workspace.ts'
 

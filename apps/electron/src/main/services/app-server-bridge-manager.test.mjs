@@ -10,7 +10,7 @@ import {
   APP_SERVER_BRIDGE_ACQUIRE_CHANNEL,
   APP_SERVER_BRIDGE_PORT_CHANNEL,
   APP_SERVER_BRIDGE_REISSUE_CHANNEL
-} from '../../shared/app-server-wire.ts'
+} from '@lody/shared/app-server-wire'
 
 const require = createRequire(import.meta.url)
 
@@ -34,7 +34,7 @@ async function loadBridgeManagerModule() {
     },
     '../ipc/product-renderer-url': await import('../ipc/product-renderer-url.ts'),
     '../window-state': { productWindows: new Set() },
-    '../../shared/app-server-wire': await import('../../shared/app-server-wire.ts')
+    '@lody/shared/app-server-wire': await import('@lody/shared/app-server-wire')
   }
   runInNewContext(
     ts.transpileModule(

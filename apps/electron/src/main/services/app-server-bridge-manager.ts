@@ -15,7 +15,7 @@ import {
   APP_SERVER_BRIDGE_PORT_CHANNEL,
   APP_SERVER_BRIDGE_REISSUE_CHANNEL,
   type AppServerWindowScope
-} from '../../shared/app-server-wire'
+} from '@lody/shared/app-server-wire'
 import type { BridgeToMainMessage, MainToBridgeMessage } from '../app-server-bridge'
 import { getDesktopLog } from '../desktop-log'
 import { redactDesktopLogText, type DesktopLog } from '../desktop-log-core'

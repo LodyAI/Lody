@@ -6,8 +6,6 @@ import {
   MAX_REASSEMBLED_MESSAGE_BYTES,
   MAX_WIRE_FRAME_HEADER_BYTES,
   MAX_WIRE_FRAME_PAYLOAD_BYTES,
-  OUTBOUND_BYTE_BUDGET_BYTES,
-  OUTBOUND_MESSAGE_BUDGET,
   WIRE_FLAG_CAS_REF,
   WIRE_FLAG_COMPRESSED,
   WIRE_FLAG_CONTINUATION,
@@ -17,7 +15,6 @@ import {
   WireFrameReassembler,
   WireFrameStreamDecoder,
   WireMessageStreamDecoder,
-  WireOutboundScheduler,
   WireProtocolError,
   WireSeqAckWindow,
   createControlWireFrame,
@@ -187,66 +184,66 @@ describe('app-server-wire', () => {
     expect(WIRE_FLAG_CONTINUATION).toBe(0x02);
   });
 
-  it('schedules P0 > P1 > P2 priorities and enforces 16 MiB / 4096 outbound budgets', () => {
-    const scheduler = new WireOutboundScheduler();
-    expect(scheduler.byteBudgetRemaining).toBe(OUTBOUND_BYTE_BUDGET_BYTES);
-    expect(scheduler.messageBudgetRemaining).toBe(OUTBOUND_MESSAGE_BUDGET);
-
-    scheduler.enqueue({
-      kind: 'doc_open_snapshot',
-      flags: WIRE_FLAG_FIN,
-      seqId: 1,
-      ackId: 0,
-      streamId: 1,
-      header: { priority: 'p2' },
-      payload: encodeWireText('p2-snapshot'),
-    });
-    scheduler.enqueue({
-      kind: 'rpc_json',
-      flags: WIRE_FLAG_FIN,
-      seqId: 2,
-      ackId: 0,
-      streamId: 2,
-      header: { priority: 'p1' },
-      payload: encodeWireText('p1-rpc'),
-    });
-    scheduler.enqueue(createControlWireFrame('ping', 2));
-
-    const drained = scheduler.drain();
-    expect(drained.map((f) => f.kind)).toEqual(['ping', 'rpc_json', 'doc_open_snapshot']);
-    expect(scheduler.queuedCount).toBe(0);
-    expect(scheduler.bufferedBytes).toBe(0);
-
-    const tinyBudget = new WireOutboundScheduler({ maxBytes: 100, maxMessages: 2 });
-    tinyBudget.enqueue({
-      kind: 'rpc_json',
-      flags: WIRE_FLAG_FIN,
-      seqId: 1,
-      ackId: 0,
-      streamId: 1,
-      payload: new Uint8Array(40),
-    });
+  it('rejects > 16 MiB multi-chunk reassembly and enforces MAX_ACTIVE_REASSEMBLY_STREAMS (256)', () => {
+    const reassembler = new WireFrameReassembler();
+    const maxChunk = new Uint8Array(MAX_WIRE_FRAME_PAYLOAD_BYTES);
+    const chunkCount = MAX_REASSEMBLED_MESSAGE_BYTES / MAX_WIRE_FRAME_PAYLOAD_BYTES;
+    expect(
+      reassembler.push({
+        kind: 'doc_open_snapshot',
+        flags: 0,
+        seqId: 1,
+        ackId: 0,
+        streamId: 1,
+        payload: maxChunk,
+      })
+    ).toBeNull();
+    for (let i = 1; i < chunkCount; i += 1) {
+      expect(
+        reassembler.push({
+          kind: 'doc_open_snapshot',
+          flags: WIRE_FLAG_CONTINUATION,
+          seqId: i + 1,
+          ackId: 0,
+          streamId: 1,
+          payload: maxChunk,
+        })
+      ).toBeNull();
+    }
     expect(() =>
-      tinyBudget.enqueueMany([
-        {
-          kind: 'rpc_json',
-          flags: WIRE_FLAG_FIN,
-          seqId: 2,
+      reassembler.push({
+        kind: 'doc_open_snapshot',
+        flags: WIRE_FLAG_CONTINUATION | WIRE_FLAG_FIN,
+        seqId: chunkCount + 1,
+        ackId: 0,
+        streamId: 1,
+        payload: new Uint8Array(1),
+      })
+    ).toThrowError(/16 MiB cap/);
+
+    const streamCapReassembler = new WireFrameReassembler();
+    for (let streamId = 1; streamId <= MAX_ACTIVE_REASSEMBLY_STREAMS; streamId += 1) {
+      expect(
+        streamCapReassembler.push({
+          kind: 'doc_remote_update',
+          flags: 0,
+          seqId: streamId,
           ackId: 0,
-          streamId: 1,
-          payload: new Uint8Array(30),
-        },
-        {
-          kind: 'rpc_json',
-          flags: WIRE_FLAG_FIN,
-          seqId: 3,
-          ackId: 0,
-          streamId: 1,
-          payload: new Uint8Array(30),
-        },
-      ])
-    ).toThrowError(WireProtocolError);
-    expect(tinyBudget.queuedCount).toBe(1);
+          streamId,
+          payload: new Uint8Array([1]),
+        })
+      ).toBeNull();
+    }
+    expect(() =>
+      streamCapReassembler.push({
+        kind: 'doc_remote_update',
+        flags: 0,
+        seqId: 999,
+        ackId: 0,
+        streamId: MAX_ACTIVE_REASSEMBLY_STREAMS + 1,
+        payload: new Uint8Array([1]),
+      })
+    ).toThrowError(/maximum concurrent reassembly streams/);
   });
 
   it('tracks seq/ack watermarks, wraparound, and bounded replay after resume', () => {
@@ -334,11 +331,15 @@ describe('app-server-wire', () => {
     expect(channel.queuedCount).toBe(1);
     expect(channel.queuedBytes).toBe(500);
 
-    expect(channel.applyAck({ connectionEpoch: 99, totalConsumedBytes: 600, bytes: 600 })).toEqual([]);
+    expect(channel.applyAck({ connectionEpoch: 99, totalConsumedBytes: 600, bytes: 600 })).toEqual(
+      []
+    );
     const drained = channel.applyAck({ connectionEpoch: 1, totalConsumedBytes: 600, bytes: 600 });
     expect(drained.map((d) => d.item.tag)).toEqual(['rpc-2']);
     expect(channel.available + channel.inFlight).toBe(1024);
-    expect(channel.applyAck({ connectionEpoch: 1, totalConsumedBytes: 600, bytes: 600 })).toEqual([]);
+    expect(channel.applyAck({ connectionEpoch: 1, totalConsumedBytes: 600, bytes: 600 })).toEqual(
+      []
+    );
 
     const r3 = channel.trySendOrEnqueue({ tag: 'rpc-3' }, 600, 'req-3');
     expect(r3.status).toBe('queued');

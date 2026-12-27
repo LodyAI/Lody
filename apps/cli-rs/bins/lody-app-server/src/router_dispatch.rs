@@ -17,11 +17,11 @@ use lody_app_protocol::{
     DaemonDebugSnapshot, DaemonDebugSnapshotParams, DaemonStartParams, DaemonStopParams,
     JsonRpcNotification, JsonRpcResponse, METHOD_CLIENT_EXECUTE, METHOD_DAEMON_DEBUG_SNAPSHOT,
     METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP, METHOD_DESKTOP_WORKSPACE_EVENT,
-    METHOD_MACHINE_RPC, METHOD_PROFILE_SWITCH, METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN,
-    METHOD_UI_MINT_TOKEN, ProfileSwitchParams, ReassembledWireMessage, RequestId,
-    RunnerInvocationScope, RunnerMintTokenParams, RunnerMintTokenResult, ServerShutdownDisposition,
-    ServerShutdownParams, ServerShutdownResult, UiMintTokenParams, UiMintTokenResult,
-    WIRE_FLAG_CAS_REF, WireFrameKind, WirePriority, authorize_wire_frame, error_codes,
+    METHOD_MACHINE_RPC, METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN, METHOD_UI_MINT_TOKEN,
+    ReassembledWireMessage, RequestId, RunnerInvocationScope, RunnerMintTokenParams,
+    RunnerMintTokenResult, ServerShutdownDisposition, ServerShutdownParams, ServerShutdownResult,
+    UiMintTokenParams, UiMintTokenResult, WIRE_FLAG_CAS_REF, WireFrameKind, WirePriority,
+    authorize_wire_frame, error_codes,
 };
 use lody_client::desktop_workspace::{
     DESKTOP_WORKSPACE_NAMESPACE, DesktopEventSink, DesktopWindow,
@@ -515,41 +515,6 @@ impl ReadySessionContext {
             return;
         }
         match method {
-            METHOD_PROFILE_SWITCH => {
-                let Ok(parsed) = self.parse_rpc_params::<ProfileSwitchParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
-                    return;
-                };
-                match self.server.ports.host_control.switch_profile(parsed).await {
-                    Ok(res) => {
-                        self.record_rpc_info(
-                            ClientRole::DesktopHost,
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            "profile switched",
-                        );
-                        self.send_ok(id, &res);
-                    }
-                    Err(err) => self.record_and_send_port_err(
-                        Some(ClientRole::DesktopHost),
-                        req_id_str,
-                        method,
-                        workspace_id,
-                        req_start_ms,
-                        id,
-                        &err,
-                    ),
-                }
-            }
             METHOD_DAEMON_START => {
                 let Ok(parsed) = self.parse_rpc_params::<DaemonStartParams>(
                     ClientRole::DesktopHost,

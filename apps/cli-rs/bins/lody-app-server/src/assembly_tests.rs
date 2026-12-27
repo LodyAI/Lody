@@ -910,7 +910,7 @@ async fn embedded_agent_subsystem_publishes_daemon_json_control_terminal_and_dat
 
     // Hold `app-server.lock` just like `lody-app-server serve` does so the embedded daemon IPC
     // server proves it never self-deadlocks against the outer `DataDirLock`.
-    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+    let data_dir_lock = lody_runtime::lock::DataDirLock::try_acquire_with_locks_dir(
         &data_dir,
         &locks_dir,
         crate::APP_SERVER_VERSION,
@@ -1165,7 +1165,7 @@ async fn embedded_agent_subsystem_connected_cloud_sync_drops_old_runtime_after_d
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let locks_dir = data_dir.join("locks");
-    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+    let data_dir_lock = lody_runtime::lock::DataDirLock::try_acquire_with_locks_dir(
         &data_dir,
         &locks_dir,
         crate::APP_SERVER_VERSION,
@@ -1360,7 +1360,7 @@ async fn desktop_host_managed_mode_ignores_disk_credentials_and_uses_target_boun
     .unwrap();
 
     let locks_dir = data_dir.join("locks");
-    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+    let data_dir_lock = lody_runtime::lock::DataDirLock::try_acquire_with_locks_dir(
         &data_dir,
         &locks_dir,
         crate::APP_SERVER_VERSION,
@@ -1603,7 +1603,7 @@ async fn desktop_host_managed_mode_ignores_persisted_profile_foreign_control_and
     .unwrap();
 
     let locks_dir = data_dir.join("locks");
-    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+    let data_dir_lock = lody_runtime::lock::DataDirLock::try_acquire_with_locks_dir(
         &data_dir,
         &locks_dir,
         crate::APP_SERVER_VERSION,
@@ -1899,7 +1899,7 @@ async fn hanging_cloud_keeps_local_daemon_running_and_attaches_cloud_sync_in_bac
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let locks_dir = data_dir.join("locks");
-    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+    let data_dir_lock = lody_runtime::lock::DataDirLock::try_acquire_with_locks_dir(
         &data_dir,
         &locks_dir,
         crate::APP_SERVER_VERSION,
@@ -2087,7 +2087,7 @@ async fn re_enabling_agent_subsystem_preserves_open_doc_subscriptions() {
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let locks_dir = data_dir.join("locks");
-    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+    let data_dir_lock = lody_runtime::lock::DataDirLock::try_acquire_with_locks_dir(
         &data_dir,
         &locks_dir,
         crate::APP_SERVER_VERSION,
@@ -2310,7 +2310,7 @@ async fn account_switch_clears_active_workspace_and_rejects_workspaceless_write_
         let data_dir = tmp.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
         let locks_dir = data_dir.join("locks");
-        let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+        let data_dir_lock = lody_runtime::lock::DataDirLock::try_acquire_with_locks_dir(
             &data_dir,
             &locks_dir,
             crate::APP_SERVER_VERSION,
@@ -2534,7 +2534,7 @@ async fn read_only_offline_restart_clears_cached_active_workspace_so_later_resel
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let locks_dir = data_dir.join("locks");
-    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+    let data_dir_lock = lody_runtime::lock::DataDirLock::try_acquire_with_locks_dir(
         &data_dir,
         &locks_dir,
         crate::APP_SERVER_VERSION,
@@ -2694,7 +2694,7 @@ async fn cold_start_daemon_with_known_account_id_never_blocks_on_hanging_host_au
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let locks_dir = data_dir.join("locks");
-    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+    let data_dir_lock = lody_runtime::lock::DataDirLock::try_acquire_with_locks_dir(
         &data_dir,
         &locks_dir,
         crate::APP_SERVER_VERSION,
@@ -2841,7 +2841,7 @@ async fn remote_desktop_host_bridge_keys_reuse_on_verified_user_id_across_token_
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let locks_dir = data_dir.join("locks");
-    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+    let data_dir_lock = lody_runtime::lock::DataDirLock::try_acquire_with_locks_dir(
         &data_dir,
         &locks_dir,
         crate::APP_SERVER_VERSION,
@@ -3033,30 +3033,24 @@ async fn remote_desktop_host_bridge_keys_reuse_on_verified_user_id_across_token_
 fn cli_defer_agent_subsystem_flag_defaults_false_for_standalone_and_parses_for_electron() {
     use clap::Parser;
     let standalone = crate::cli::AppServerCli::parse_from(["lody-app-server", "serve"]);
-    match standalone.command {
-        crate::cli::AppServerCommand::Serve {
-            defer_agent_subsystem,
-            ..
-        } => assert!(!defer_agent_subsystem),
-        _ => panic!("expected Serve"),
-    }
+    let crate::cli::AppServerCommand::Serve {
+        defer_agent_subsystem,
+        ..
+    } = standalone.command;
+    assert!(!defer_agent_subsystem);
     let electron = crate::cli::AppServerCli::parse_from([
         "lody-app-server",
         "serve",
         "--host-secret-stdin",
         "--defer-agent-subsystem",
     ]);
-    match electron.command {
-        crate::cli::AppServerCommand::Serve {
-            host_secret_stdin,
-            defer_agent_subsystem,
-            ..
-        } => {
-            assert!(host_secret_stdin);
-            assert!(defer_agent_subsystem);
-        }
-        _ => panic!("expected Serve"),
-    }
+    let crate::cli::AppServerCommand::Serve {
+        host_secret_stdin,
+        defer_agent_subsystem,
+        ..
+    } = electron.command;
+    assert!(host_secret_stdin);
+    assert!(defer_agent_subsystem);
 }
 
 #[tokio::test]
@@ -3115,4 +3109,88 @@ async fn agent_subsystem_status_reports_connected_workspaces_and_local_e2ee_cont
 
     state.agent_subsystem.shutdown().await;
     state.shutdown_storage().await;
+}
+
+#[tokio::test]
+async fn failed_initial_agent_subsystem_enable_closes_storage_handles_and_releases_locks() {
+    use lody_agent::{
+        SorbetControlCommand, SorbetControlResult, SorbetStoreMirror, StoreMirrorSink,
+        StoreMirrorSubscription,
+    };
+
+    struct FailingSorbetControl;
+
+    #[async_trait]
+    impl SorbetControlPort for FailingSorbetControl {
+        async fn execute(&self, _command: SorbetControlCommand) -> PortResult<SorbetControlResult> {
+            Err(PortError::new(
+                PortErrorKind::Internal,
+                "simulated sorbet failure",
+            ))
+        }
+
+        async fn read_store_mirror(&self) -> PortResult<Option<SorbetStoreMirror>> {
+            Ok(None)
+        }
+
+        async fn subscribe_store_mirror(
+            &self,
+            _sink: Arc<dyn StoreMirrorSink>,
+        ) -> PortResult<StoreMirrorSubscription> {
+            Err(PortError::new(
+                PortErrorKind::Internal,
+                "simulated sorbet subscribe failure",
+            ))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let locks_dir = dir.path().join("locks");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+    std::fs::create_dir_all(&locks_dir).expect("mkdir locks");
+
+    let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+    let host_env = HostEnv::from_lookup(|key| match key {
+        lody_env::keys::LODY_DATA_DIR => Some(data_dir.to_string_lossy().into_owned()),
+        lody_env::keys::LODY_LOCKS_DIR => Some(locks_dir.to_string_lossy().into_owned()),
+        lody_env::keys::HOME => Some(dir.path().to_string_lossy().into_owned()),
+        lody_env::keys::USER => Some("tester".to_string()),
+        _ => None,
+    })
+    .expect("host env");
+
+    let mut cfg = AppServerAssemblyConfig::new(
+        data_dir.clone(),
+        "test-secret-0123456789abcdef0123456789abcdef".to_string(),
+        None,
+        Arc::clone(&clock),
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = true;
+    cfg.daemon_config.use_storage_lease = true;
+    cfg.daemon_config.storage_lease_mode = StorageLeaseMode::OnlineHost;
+    cfg.daemon_config.enable_local_ipc = false;
+    cfg.daemon_config.host_env = Some(host_env);
+    cfg.daemon_config.sorbet_control = Some(Arc::new(FailingSorbetControl));
+
+    let err = match build_assembled_server_state(cfg).await {
+        Ok(_) => panic!("initial agent_subsystem.enable failure must fail assembly"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind, PortErrorKind::Internal);
+
+    let reacquired = lody_sqlite::FileStorageLease::acquire(
+        &locks_dir,
+        StorageLeaseMode::OnlineHost,
+        Duration::ZERO,
+        clock.as_ref(),
+    )
+    .expect("storage.lock must be released after failed assembly");
+    let reopened =
+        LoroEngineHub::open_dir(&data_dir, MachineId("m-after-failed-assembly".to_string()))
+            .expect("LoroEngineHub must reopen cleanly after failed assembly");
+    drop(reopened);
+    drop(reacquired);
 }

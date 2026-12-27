@@ -43,6 +43,8 @@ mod session_fork_ipc;
 mod session_inbox_ipc;
 mod session_title_goal_ipc;
 mod socket_paths;
+#[cfg(unix)]
+pub use socket_paths::resolve_private_short_socket_dir;
 mod startup_workspaces;
 pub mod terminal;
 mod today_assets_ipc;

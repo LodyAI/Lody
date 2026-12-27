@@ -1,6 +1,6 @@
 import { base64ToBytes, bytesToBase64 } from '@lody/shared/local-loro-data-plane'
 import { LEGACY_BACKLOG_DONE } from '@lody/shared/native-legacy-backlog'
-import { METHOD_CLIENT_EXECUTE, WINDOW_CONNECTION_LOST } from '../../shared/app-server-wire'
+import { METHOD_CLIENT_EXECUTE, WINDOW_CONNECTION_LOST } from '@lody/shared/app-server-wire'
 import {
   BridgePortClosedError,
   BridgeRpcClientError,

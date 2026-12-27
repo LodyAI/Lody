@@ -2,19 +2,14 @@
 
 //! Single source of truth for the bidirectional Lody app-server JSON-RPC 2.0
 //! wire protocol, 3-step handshake state machine, binary frame header codec,
-//! three-role isolation policy, and deterministic TypeScript / JSON Schema export.
+//! and three-role isolation policy.
 //!
 //! This crate intentionally performs zero I/O and imports no async runtime.
 
-pub mod codegen;
 pub mod frame;
 pub mod handshake;
 pub mod jsonrpc;
 pub mod methods;
-pub use codegen::{
-    generate_json_schema_bundle, generate_json_schema_document, generate_typescript_bundle,
-    generate_typescript_single_file,
-};
 pub use frame::{
     CAS_BYPASS_THRESHOLD_BYTES, CasBlobRef, HybridFrameHeader, MAX_ACTIVE_REASSEMBLY_STREAMS,
     MAX_REASSEMBLED_MESSAGE_BYTES, MAX_WIRE_FRAME_HEADER_BYTES, MAX_WIRE_FRAME_PAYLOAD_BYTES,
@@ -51,19 +46,18 @@ pub use methods::{
     METHOD_HOST_KEK_WRAP, METHOD_HOST_PASSKEY_ASSERT, METHOD_HOST_PREEMPTED,
     METHOD_HOST_RECOVERY_FILE_DIALOG, METHOD_MACHINE_RPC, METHOD_MCP_CALL_TOOL,
     METHOD_MCP_INITIALIZE, METHOD_MCP_LIST_TOOLS, METHOD_PREVIEW_ENDPOINT_REPORT,
-    METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_PROFILE_SWITCH,
-    METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN, METHOD_SESSION_CALL_TOOL,
-    METHOD_UI_MINT_TOKEN, MachineRpcParams, MachineRpcResult, McpCallToolParams, McpCallToolResult,
-    McpListToolsParams, McpListToolsResult, McpToolDescriptor, MethodDescriptor, MethodDirection,
-    PreviewEndpointInfo, PreviewEndpointReportParams, PreviewEndpointReportResult,
-    PreviewEndpointRevokeParams, PreviewEndpointRevokeResult, PreviewEndpointStatusParams,
-    PreviewEndpointStatusResult, ProfileSwitchParams, ProfileSwitchResult, RecentDiagnosticEvent,
-    RunnerMintTokenParams, RunnerMintTokenResult, ServerShutdownDisposition, ServerShutdownParams,
-    ServerShutdownReason, ServerShutdownResult, SessionCallToolParams, SessionCallToolResult,
-    SyncLogFileEntry, UI_CLIENT_ALLOWED_E2EE_ACTIONS, UiMintTokenParams, UiMintTokenResult,
-    authorize_agent_runner_machine_rpc, authorize_e2ee_action, authorize_role_method,
-    authorize_ui_client_command, authorize_wire_frame, is_app_server_ui_forbidden_method,
-    is_handshake_method,
+    METHOD_PREVIEW_ENDPOINT_REVOKE, METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_RUNNER_MINT_TOKEN,
+    METHOD_SERVER_SHUTDOWN, METHOD_SESSION_CALL_TOOL, METHOD_UI_MINT_TOKEN, MachineRpcParams,
+    MachineRpcResult, McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
+    McpToolDescriptor, MethodDescriptor, MethodDirection, PreviewEndpointInfo,
+    PreviewEndpointReportParams, PreviewEndpointReportResult, PreviewEndpointRevokeParams,
+    PreviewEndpointRevokeResult, PreviewEndpointStatusParams, PreviewEndpointStatusResult,
+    RecentDiagnosticEvent, RunnerMintTokenParams, RunnerMintTokenResult, ServerShutdownDisposition,
+    ServerShutdownParams, ServerShutdownReason, ServerShutdownResult, SessionCallToolParams,
+    SessionCallToolResult, SyncLogFileEntry, UI_CLIENT_ALLOWED_E2EE_ACTIONS, UiMintTokenParams,
+    UiMintTokenResult, authorize_agent_runner_machine_rpc, authorize_e2ee_action,
+    authorize_role_method, authorize_ui_client_command, authorize_wire_frame,
+    is_app_server_ui_forbidden_method, is_handshake_method,
 };
 
 #[cfg(test)]
@@ -176,7 +170,6 @@ mod tests {
     #[test]
     fn role_isolation_matrix_rejects_cross_role_and_ui_forbidden_calls_and_removed_aliases() {
         // DesktopHost allowed vs forbidden (and removed aliases rejected)
-        assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_PROFILE_SWITCH).is_ok());
         assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_UI_MINT_TOKEN).is_ok());
         assert!(authorize_role_method(ClientRole::DesktopHost, METHOD_DAEMON_STATUS).is_ok());
         assert!(authorize_role_method(ClientRole::DesktopHost, "daemon.status").is_err());
@@ -189,7 +182,7 @@ mod tests {
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_CLIENT_EXECUTE).is_ok());
         assert!(authorize_role_method(ClientRole::UiClient, "doc-bridge/open").is_err());
         assert!(authorize_role_method(ClientRole::UiClient, "client/subscribe-events").is_err());
-        assert!(authorize_role_method(ClientRole::UiClient, METHOD_PROFILE_SWITCH).is_err());
+        assert!(authorize_role_method(ClientRole::UiClient, "profile/switch").is_err());
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_DAEMON_STOP).is_err());
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_SERVER_SHUTDOWN).is_err());
         assert!(authorize_role_method(ClientRole::UiClient, METHOD_MCP_LIST_TOOLS).is_err());
@@ -318,121 +311,6 @@ mod tests {
     }
 
     #[test]
-    fn codegen_typescript_and_json_schema_are_deterministic_and_complete() {
-        let ts_a = generate_typescript_bundle();
-        let ts_b = generate_typescript_bundle();
-        assert_eq!(ts_a, ts_b, "TypeScript generation must be deterministic");
-        assert!(ts_a.contains_key("index.ts"));
-        assert!(ts_a.contains_key("methods.ts"));
-        let methods_ts = ts_a.get("methods.ts").expect("methods.ts");
-        for desc in METHOD_CATALOG {
-            assert!(
-                methods_ts.contains(desc.method),
-                "methods.ts missing method {}",
-                desc.method
-            );
-        }
-
-        let single = generate_typescript_single_file();
-        assert!(single.contains("ClientRole"));
-        assert!(single.contains("  jsonrpc: typeof JSONRPC_VERSION;"));
-        assert!(single.contains("HostKekWrapParams"));
-        assert!(single.contains("DocBridgeOpenParams"));
-        assert!(single.contains("PreviewEndpointReportParams"));
-
-        let js_a = generate_json_schema_bundle();
-        let js_b = generate_json_schema_bundle();
-        assert_eq!(js_a, js_b, "JSON Schema generation must be deterministic");
-        let root_doc = generate_json_schema_document();
-        assert_eq!(
-            root_doc.get("$schema").and_then(serde_json::Value::as_str),
-            Some("https://json-schema.org/draft/2020-12/schema")
-        );
-        let defs = root_doc
-            .get("$defs")
-            .and_then(serde_json::Value::as_object)
-            .expect("$defs object");
-        for required_def in [
-            "InitializeParams",
-            "InitializeResult",
-            "HostKekWrapParams",
-            "DaemonStatusResult",
-            "DaemonDebugSnapshotParams",
-            "ActiveConnectionSnapshot",
-            "SyncLogFileEntry",
-            "RecentDiagnosticEvent",
-            "DaemonDebugSnapshot",
-            "ServerShutdownReason",
-            "ServerShutdownParams",
-            "ServerShutdownDisposition",
-            "ServerShutdownResult",
-            "ClientExecuteParams",
-            "DocBridgeOpenParams",
-            "DocBridgeNeedsResyncNotification",
-            "MachineRpcParams",
-            "PreviewEndpointReportParams",
-            "WireFrameKind",
-            "WirePriority",
-            "CasBlobRef",
-            "HybridFrameHeader",
-            "WireFrameHeader",
-        ] {
-            assert!(
-                defs.contains_key(required_def),
-                "missing def {required_def}"
-            );
-        }
-
-        // Verify live Rust DTOs match generated JSON Schema required properties and keys.
-        let init_params_val = serde_json::to_value(InitializeParams {
-            protocol_version: APP_PROTOCOL_VERSION,
-            role: ClientRole::UiClient,
-            token: "ui_tok".to_string(),
-            client_instance_id: "renderer-1".to_string(),
-            invocation_token: None,
-            capabilities: vec!["binary-frames".to_string()],
-            client_name: None,
-            client_version: None,
-            resume_connection_id: None,
-            last_ack_id: None,
-        })
-        .expect("serialize InitializeParams");
-        let init_schema = defs
-            .get("InitializeParams")
-            .expect("InitializeParams schema");
-        let req_fields = init_schema["required"].as_array().expect("required array");
-        let obj = init_params_val.as_object().expect("json object");
-        for req_field in req_fields {
-            let key = req_field.as_str().expect("field name");
-            assert!(
-                obj.contains_key(key),
-                "serialized InitializeParams missing schema required key '{key}'"
-            );
-        }
-        let schema_props = init_schema["properties"].as_object().expect("properties");
-        for key in obj.keys() {
-            assert!(
-                schema_props.contains_key(key),
-                "serialized InitializeParams key '{key}' missing from schema properties"
-            );
-        }
-        assert!(ts_a.contains_key("wire.ts"));
-        assert!(!ts_a.contains_key("binary.ts"));
-        assert!(js_a.contains_key("wire.schema.json"));
-        assert!(!js_a.contains_key("binary.schema.json"));
-        let wire_ts = ts_a.get("wire.ts").expect("wire.ts");
-        assert!(wire_ts.contains("WIRE_FRAME_HEADER_BYTES = 18"));
-        assert!(wire_ts.contains("encodeWireFrame"));
-        assert!(wire_ts.contains("decodeWireFrame"));
-        assert!(wire_ts.contains("WireFrameReassembler"));
-        assert!(ts_a["jsonrpc.ts"].contains("BUSY: -32001"));
-        assert!(ts_a["jsonrpc.ts"].contains("PAYLOAD_TOO_LARGE: -32007"));
-        assert!(ts_a["jsonrpc.ts"].contains("NOT_FOUND: -32008"));
-        assert!(defs.contains_key("McpInitializeParams"));
-        assert!(defs.contains_key("McpInitializeResult"));
-    }
-
-    #[test]
     fn method_catalog_is_single_source_of_truth_for_role_authorization_and_error_codes_align() {
         use lody_ports::ErrorCode;
         use std::collections::BTreeSet;
@@ -513,6 +391,27 @@ mod tests {
             ErrorCode::Internal.app_rpc_code(),
             error_codes::INTERNAL_ERROR
         );
+
+        // Wire protocol & error-code constants stay aligned with TS / runtime expectations.
+        assert_eq!(APP_PROTOCOL_NAME, "lody-app-protocol");
+        assert_eq!(APP_PROTOCOL_VERSION, 1);
+        assert_eq!(WIRE_FRAME_HEADER_BYTES, 18);
+        assert_eq!(MAX_WIRE_FRAME_HEADER_BYTES, 16 * 1024);
+        assert_eq!(MAX_WIRE_FRAME_PAYLOAD_BYTES, 64 * 1024);
+        assert_eq!(MAX_REASSEMBLED_MESSAGE_BYTES, 16 * 1024 * 1024);
+        assert_eq!(MAX_ACTIVE_REASSEMBLY_STREAMS, 256);
+        assert_eq!(OUTBOUND_BYTE_BUDGET_BYTES, 16 * 1024 * 1024);
+        assert_eq!(OUTBOUND_MESSAGE_BUDGET, 4096);
+        assert_eq!(CAS_BYPASS_THRESHOLD_BYTES, 1024 * 1024);
+        assert_eq!(error_codes::NOT_INITIALIZED, -32000);
+        assert_eq!(error_codes::BUSY, -32001);
+        assert_eq!(error_codes::FORBIDDEN, -32002);
+        assert_eq!(error_codes::TIMEOUT, -32003);
+        assert_eq!(error_codes::CONFLICT, -32004);
+        assert_eq!(error_codes::UNAVAILABLE, -32005);
+        assert_eq!(error_codes::UNAUTHORIZED, -32006);
+        assert_eq!(error_codes::PAYLOAD_TOO_LARGE, -32007);
+        assert_eq!(error_codes::NOT_FOUND, -32008);
     }
 
     #[test]
