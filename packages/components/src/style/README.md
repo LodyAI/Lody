@@ -110,9 +110,12 @@ replace a runtime variable merely because the default screenshot matches.
 Spacing tokens read `--spacing`, the theme's one spacing unit, at their definition
 scope. Root theme changes keep them coupled to the spacing scale; descendant overrides
 need the [local variable contract](#variable-scope)
-because an inherited StyleX alias has already resolved its dependencies. Type sizes retain the original rem scale: the
-interface-font-size tiers (`--ui-font-size`) resized the body copy only, and a
-migrated surface must not start following them.
+because an inherited StyleX alias has already resolved its dependencies. Legacy
+`themeFontSize` / `themeLineHeight` retain the fixed Tailwind rem scale solely for
+preserved unmigrated surfaces; new or converged UI surfaces use `@lody/ui/tokens/scales.stylex`
+`text.*` (`caption` 11/16, `footnote` 12/16, `subheadline` 13/18, `body` 14/20,
+`callout` 15/21, `headline` 16/22, `title` 18/24) so all ordinary interface text
+scales together from `--ui-font-size`.
 
 ## Cascade
 

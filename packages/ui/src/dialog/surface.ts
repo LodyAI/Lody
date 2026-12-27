@@ -1,5 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import { control, corner, duration, ease, space, z } from '../tokens/scales.stylex';
+import { control, corner, duration, ease, space, text, z } from '../tokens/scales.stylex';
 import { dialog } from './dialog.tokens.stylex';
 
 /**
@@ -315,7 +315,7 @@ export const modal = stylex.create({
     fontSize: dialog.titleSize,
     lineHeight: dialog.titleLeading,
     fontWeight: 600,
-    letterSpacing: 'normal',
+    letterSpacing: text.headingTracking,
     color: dialog.title,
   },
   description: {

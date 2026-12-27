@@ -85,7 +85,7 @@ const styles = stylex.create({
     fontSize: card.titleSize,
     lineHeight: card.titleLeading,
     fontWeight: 600,
-    letterSpacing: text.controlTracking,
+    letterSpacing: text.headingTracking,
     color: card.title,
   },
   description: {
