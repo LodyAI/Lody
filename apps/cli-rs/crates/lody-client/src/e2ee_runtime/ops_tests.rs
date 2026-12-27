@@ -2874,6 +2874,27 @@ async fn s5_ledger_history_supports_sparse_local_and_verified_audit_without_muta
         "expected e2ee_audit_endpoint_conflict, got {err}"
     );
 
+    // Losing access to the device key must not turn a device audit into an
+    // account-only request. The local verified history stays readable.
+    cloud.conflict_mode.store(false, Ordering::SeqCst);
+    kek.wrapped.lock().clear();
+    let audit_error = engine
+        .execute_s5_rpc(
+            "e2eeLedgerHistory",
+            json!({ "workspaceId": ws.0, "mode": "audit" }),
+        )
+        .await
+        .expect_err("audit needs the bound device credential");
+    assert_eq!(audit_error.kind, PortErrorKind::Forbidden);
+    let retained = engine
+        .execute_s5_rpc(
+            "e2eeLedgerHistory",
+            json!({ "workspaceId": ws.0, "mode": "local" }),
+        )
+        .await
+        .expect("read local history without unwrapping the device credential");
+    assert_eq!(retained["records"], local["records"]);
+
     wire_srv.abort();
     drop(std::fs::remove_dir_all(&dir));
 }
