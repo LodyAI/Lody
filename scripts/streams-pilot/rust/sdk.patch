@@ -107,7 +107,17 @@
  }
  
  fn safe_request_id(raw: &str) -> Option<String> {
-@@ -1339,6 +1364,7 @@
+@@ -672,7 +697,8 @@
+                     match probe_result(&self.opts.url, self.opts.probe_timeout).await {
+                         Ok(supported) => return Ok(supported),
+                         Err(()) if attempt + 1 < self.opts.max_failed_connects.max(1) => {
+-                            tokio::time::sleep(
++                            crate::pilot::wait_backoff(
++                                &self.opts.url,
+                                 self.opts
+                                     .reconnect_initial_delay
+                                     .saturating_mul(1 << attempt.min(10)),
+@@ -1339,6 +1365,7 @@
  }
  
  struct Conn {
@@ -115,7 +125,7 @@
      id: u64,
      v1_1: bool,
      out: mpsc::UnboundedSender<Message>,
-@@ -1558,7 +1584,10 @@
+@@ -1558,7 +1585,10 @@
                  continue;
              }
              self.set_state(WsState::Connecting);
@@ -126,7 +136,7 @@
                  Arc::clone(&self.shared),
                  self.reauth,
                  self.last_token.clone(),
-@@ -1569,7 +1598,14 @@
+@@ -1569,7 +1599,14 @@
              let delay = match result {
                  Ok((socket, token, v1_1)) => {
                      self.last_token = token;
@@ -142,20 +152,17 @@
                      if self.shutdown {
                          continue;
                      }
-@@ -1608,7 +1644,11 @@
-                 }
-                 Err(ConnectError::Retry) => {
-                     self.failed_connects += 1;
--                    self.next_backoff()
-+                    let mut delay = self.next_backoff();
-+                    if let Some(wait) = route.retry_after_delay() {
-+                        delay = delay.max(wait);
-+                    }
-+                    delay
-                 }
-             };
-             if self.failed_connects >= self.shared.opts.max_failed_connects.max(1) {
-@@ -1749,7 +1789,12 @@
+@@ -1616,7 +1653,8 @@
+                 continue;
+             }
+             self.set_state(WsState::Waiting);
+-            let _ = self.until(tokio::time::sleep(delay)).await;
++            let wait = crate::pilot::wait_backoff(&self.shared.ws_url, delay);
++            let _ = self.until(wait).await;
+         }
+     }
+ 
+@@ -1749,7 +1787,12 @@
  
      /// Drive one connection. Returns the end, whether it became ready, and
      /// how long it stayed ready.
@@ -169,7 +176,7 @@
          bump(&self.shared.counters.connections_opened);
          let (mut sink, mut stream) = socket.split();
          let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
-@@ -1771,6 +1816,7 @@
+@@ -1771,6 +1814,7 @@
          let id = self.next_conn;
          self.next_conn += 1;
          let mut conn = Conn {
@@ -177,7 +184,7 @@
              id,
              v1_1,
              out,
-@@ -1792,9 +1838,18 @@
+@@ -1792,9 +1836,18 @@
              renew_reauth: false,
              renew_inflight: false,
          };
@@ -196,7 +203,7 @@
                  message = stream.next() => {
                      if let Some(end) = self.on_message(&mut conn, message) {
                          break end;
-@@ -1931,6 +1986,9 @@
+@@ -1931,6 +1984,9 @@
              let Some(pending) = conn.pending.remove(&req_id) else {
                  continue;
              };
@@ -206,7 +213,7 @@
              match pending {
                  Pending::Append {
                      reply,
-@@ -2116,8 +2174,10 @@
+@@ -2116,8 +2172,10 @@
                      bind,
                      bind_gen,
                      on_ack,
@@ -218,7 +225,7 @@
                      if let Some((producer_id, slot)) = bind {
                          if let Some(state) = conn.slots.get_mut(&producer_id) {
                              if state.slot == slot && state.generation == bind_gen {
-@@ -2778,6 +2838,8 @@
+@@ -2778,6 +2836,8 @@
  }
  
  async fn connect_ws(
@@ -227,7 +234,7 @@
      shared: Arc<Shared>,
      reauth: bool,
      previous: Option<String>,
-@@ -2794,8 +2856,7 @@
+@@ -2794,8 +2854,7 @@
          ),
          None => None,
      };
@@ -237,7 +244,7 @@
          .as_str()
          .into_client_request()
          .map_err(|_| ConnectError::Terminal)?;
-@@ -2811,13 +2872,13 @@
+@@ -2811,13 +2870,13 @@
      let config = WebSocketConfig::default()
          .max_message_size(Some(shared.max_frame))
          .max_frame_size(Some(shared.max_frame));
@@ -253,7 +260,7 @@
              .await
              .map_err(WsConnectFailure::Proxy)?;
          tokio_tungstenite::client_async_tls_with_config(request, transport, Some(config), connector)
-@@ -2825,7 +2886,10 @@
+@@ -2825,7 +2884,10 @@
              .map_err(WsConnectFailure::Tungstenite)
      };
      match tokio::time::timeout(shared.opts.connect_timeout, connect).await {
@@ -265,7 +272,7 @@
          Ok(Ok((socket, response))) => {
              let selected = response
                  .headers()
-@@ -2835,7 +2899,13 @@
+@@ -2835,7 +2897,13 @@
              let v1_1 = match selected {
                  Some(SUBPROTOCOL_V1_1) => true,
                  Some(SUBPROTOCOL) => false,
@@ -280,7 +287,7 @@
              };
              Ok((socket, token, v1_1))
          }
-@@ -2846,21 +2916,36 @@
+@@ -2846,21 +2914,36 @@
                  terminal,
                  "Streams WebSocket proxy connect failed"
              );
@@ -321,7 +328,7 @@
          | Ok(Err(WsConnectFailure::Tungstenite(tungstenite::Error::HttpFormat(_)))) => {
              Err(ConnectError::Terminal)
          }
-@@ -2870,6 +2955,7 @@
+@@ -2870,6 +2953,7 @@
                  error = %crate::error::error_chain(&error),
                  "Streams WebSocket connect failed; retrying"
              );
@@ -329,7 +336,7 @@
              Err(ConnectError::Retry)
          }
      }
-@@ -2900,6 +2986,7 @@
+@@ -2900,6 +2984,7 @@
          let (out, out_rx) = mpsc::unbounded_channel();
          let now = Instant::now();
          let conn = Conn {

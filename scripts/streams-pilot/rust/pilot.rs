@@ -264,6 +264,7 @@ impl Policy {
             self.epoch = epoch;
             self.path_gen = path_gen;
             self.path = path;
+            ROUTE_WAKE.notify_waiters();
         } else if now.saturating_duration_since(self.path_check) > STALE_WINDOW {
             // Wake from sleep or long idle on the same egress IP: drop stale
             // samples and allow one background refresh, but keep `selected` so
@@ -341,6 +342,9 @@ impl Policy {
             }
         }
         self.choose(now, raw);
+        if self.retry_after_delay(now).is_none() {
+            ROUTE_WAKE.notify_waiters();
+        }
         if !self.any_route_degraded(now) {
             self.in_fallback = false;
         } else if self.in_fallback {
@@ -491,8 +495,55 @@ impl Policy {
     }
 }
 static STATE: LazyLock<Mutex<Policy>> = LazyLock::new(|| Mutex::new(Policy::new(Instant::now())));
+static ROUTE_WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 fn policy() -> std::sync::MutexGuard<'static, Policy> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg_attr(not(feature = "ws"), allow(dead_code))]
+pub(crate) fn wait_backoff(url: &str, base: Duration) -> impl std::future::Future<Output = ()> {
+    let piloted = Url::parse(url).ok().is_some_and(|u| eligible(&u));
+    async move {
+        if !piloted {
+            if !base.is_zero() {
+                tokio::time::sleep(base).await;
+            }
+            return;
+        }
+        wait_backoff_with(&STATE, &ROUTE_WAKE, base, true).await;
+    }
+}
+
+#[cfg_attr(not(feature = "ws"), allow(dead_code))]
+async fn wait_backoff_with(
+    state: &Mutex<Policy>,
+    wake: &tokio::sync::Notify,
+    base: Duration,
+    run_tick: bool,
+) {
+    if !base.is_zero() {
+        tokio::time::sleep(base).await;
+    }
+    loop {
+        // Register before reading policy so no wake notification can be lost.
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if run_tick {
+            tick();
+        }
+        let remaining = {
+            let p = state.lock().unwrap_or_else(|e| e.into_inner());
+            p.retry_after_delay(Instant::now())
+        };
+        let Some(rem) = remaining else {
+            break;
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(rem.min(Duration::from_secs(5))) => {}
+            _ = notified => {}
+        }
+    }
 }
 
 // Stateless HTTPS /readyz probe only; never opens anonymous WebSockets.
@@ -714,16 +765,6 @@ impl Route {
             p.observe(epoch, route, None, now);
         }
         false
-    }
-    #[cfg_attr(not(feature = "ws"), allow(dead_code))]
-    pub(crate) fn retry_after_delay(self) -> Option<Duration> {
-        let (sample_path_gen, _, _) = self.sample?;
-        let now = Instant::now();
-        let p = policy();
-        if p.path_gen != sample_path_gen {
-            return None;
-        }
-        p.retry_after_delay(now)
     }
     #[cfg_attr(not(feature = "ws"), allow(dead_code))]
     pub(crate) fn socket(url: &str) -> (String, Self) {
@@ -1256,6 +1297,67 @@ mod tests {
         let mut plain = Policy::new(now);
         plain.observe_ws_fail(plain.epoch, DIRECT, now);
         assert_eq!(plain.retry_after_delay(now), None);
+    }
+
+    #[tokio::test]
+    async fn wait_backoff_wakes_immediately_when_probe_selects_healthy_alternate() {
+        let now = Instant::now();
+        let state = std::sync::Arc::new(Mutex::new(Policy::new(now)));
+        let probe_id = {
+            let mut p = state.lock().unwrap();
+            let epoch = p.epoch;
+            p.observe_retry_after(epoch, DIRECT, Duration::from_secs(180), now);
+            assert!(p.retry_after_delay(now).is_some());
+            p.probe_id
+        };
+
+        let bg = std::sync::Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let mut p = bg.lock().unwrap();
+            p.finish_probe_outcomes(
+                probe_id,
+                Instant::now(),
+                [
+                    ProbeOutcome::Failed,
+                    ProbeOutcome::Ok(50),
+                    ProbeOutcome::Ok(300),
+                ],
+            );
+        });
+
+        let started = Instant::now();
+        wait_backoff_with(&state, &ROUTE_WAKE, Duration::ZERO, false).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "expected early wakeup on healthy alternate, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(state.lock().unwrap().selected, TOKYO);
+
+        // Network path switch also clears Retry-After and wakes wait_backoff immediately.
+        let now2 = Instant::now();
+        {
+            let mut p = state.lock().unwrap();
+            p.update_path(Some("192.0.2.1".parse().unwrap()), now2);
+            let epoch = p.epoch;
+            p.observe_retry_after(epoch, DIRECT, Duration::from_secs(180), now2);
+            assert!(p.retry_after_delay(now2).is_some());
+        }
+        let bg2 = std::sync::Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let mut p = bg2.lock().unwrap();
+            p.update_path(Some("192.0.2.2".parse().unwrap()), Instant::now());
+        });
+
+        let started2 = Instant::now();
+        wait_backoff_with(&state, &ROUTE_WAKE, Duration::ZERO, false).await;
+        assert!(
+            started2.elapsed() < Duration::from_millis(200),
+            "expected early wakeup on path change, took {:?}",
+            started2.elapsed()
+        );
     }
 }
 
