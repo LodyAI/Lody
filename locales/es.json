@@ -6149,7 +6149,7 @@
   "sessions.fileViewer.nextPage": "Página siguiente",
   "sessions.fileViewer.page": "Página",
   "sessions.fileViewer.position": "Página {{page}} de {{total}}",
-  "sessions.fileViewer.pageUnavailable": "El archivo cambió o no está disponible. Vuelve a abrir la vista previa.",
+  "sessions.fileViewer.pageUnavailable": "No se pudo cargar esta página. Es posible que el archivo haya cambiado.",
   "sessions.fileViewer.spreadsheet.copySelection": "Copiar selección",
   "sessions.fileViewer.spreadsheet.copied": "Selección copiada",
   "sessions.fileViewer.spreadsheet.copyFailed": "No se pudo copiar la selección",

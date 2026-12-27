@@ -6435,7 +6435,7 @@
   "sessions.fileViewer.nextPage": "下一頁",
   "sessions.fileViewer.page": "頁次",
   "sessions.fileViewer.position": "第 {{page}} 頁，共 {{total}} 頁",
-  "sessions.fileViewer.pageUnavailable": "檔案已變更或無法讀取。請重新開啟預覽。",
+  "sessions.fileViewer.pageUnavailable": "無法載入此頁，檔案可能已變更。",
   "sessions.fileViewer.spreadsheet.copySelection": "複製選取範圍",
   "sessions.fileViewer.spreadsheet.copied": "已複製選取範圍",
   "sessions.fileViewer.spreadsheet.copyFailed": "無法複製選取範圍",
