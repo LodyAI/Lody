@@ -167,6 +167,9 @@ type AccessRetryHandle = {
   /** The session document's version when the wait began; any later change ends it. */
   version?: string;
 };
+const retiredInputKey = (sessionId: SessionId, userTurnId: string) =>
+  JSON.stringify([sessionId, userTurnId]);
+
 /** Comparable document version; undefined when the handle exposes none. */
 const sessionDocVersion = (sessionDoc: SessionDocumentHandle): string | undefined => {
   const doc = (
@@ -486,7 +489,7 @@ export class SessionDispatchWatcher {
     { turnId: string; attempts: number }
   >();
   private detachExecutionEvidence: (() => void) | null = null;
-  /** Canceled inputs already recorded as retired in the execution journal. */
+  /** Canceled inputs being retired or already retired in the execution journal. */
   private readonly retiredInputs = new Set<string>();
 
   private metadataWatchHandle: RepoWatchHandle | null = null;
@@ -791,6 +794,8 @@ export class SessionDispatchWatcher {
         return finish('not-owned');
       }
       if (
+        (this.deps.encryptedWorkspace &&
+          this.retiredInputs.has(retiredInputKey(sessionId, userTurnId))) ||
         meta?.lastHandledUserMsgId === userTurnId ||
         this.deps.executionService.getTerminalUserTurnStatusWithoutEntry?.(sessionId, userTurnId)
       ) {
@@ -932,6 +937,18 @@ export class SessionDispatchWatcher {
       this.rpcTurnStash.delete(sessionId);
     }
     return null;
+  }
+
+  /** Called under the same lease as promotion and visible turn admission. */
+  async retireWithdrawnInput(sessionId: SessionId, userTurnId: string): Promise<void> {
+    this.retiredInputs.add(retiredInputKey(sessionId, userTurnId));
+    this.consumeStashedRpcTurn(sessionId, userTurnId);
+    this.takeTurnSourceHint(sessionId, userTurnId);
+    if (this.accessFibers.get(sessionId)?.turnId === userTurnId)
+      this.interruptAccessRetry(sessionId);
+    if (this.evidenceRetryAttempts.get(sessionId)?.turnId === userTurnId)
+      this.evidenceRetryAttempts.delete(sessionId);
+    await this.deps.retireEncryptedInput?.({ sessionId, userTurnId });
   }
 
   /** Forget a stashed RPC offer whose input was withdrawn before it started. */
@@ -1573,6 +1590,13 @@ export class SessionDispatchWatcher {
         inputConfig: nextUserTurn.inputConfig,
       });
       ensureActive();
+      const isRetired = () =>
+        !!this.deps.encryptedWorkspace &&
+        this.retiredInputs.has(retiredInputKey(sessionId, nextUserTurn.id));
+      if (isRetired()) {
+        outcome = 'input-retired';
+        return;
+      }
       if (encryptedRequester && 'state' in encryptedRequester) {
         if (encryptedRequester.state === 'pending') {
           outcome = 'execution-deferred';
@@ -1802,10 +1826,11 @@ export class SessionDispatchWatcher {
                   : turnNotificationAudience(nextUserTurn.author),
             },
             dispatchSource,
+            isRetired,
             accessPromise: executionAccessPromise,
             requestPromise,
             onExecutionDeferred: (wait) => {
-              if (isActive())
+              if (isActive() && !isRetired())
                 this.forkExecutionEvidenceRetry(
                   sessionId,
                   nextUserTurn.id,
@@ -2113,7 +2138,13 @@ export class SessionDispatchWatcher {
     // have no causal receipt: retain their activation until a versioned update,
     // archive or watcher shutdown, rather than silently stranding a late row.
     const receipt = meta.messageQueueUpdateVersion;
-    if (!receipt || receipt.updatedAt !== updatedAt || !sessionDoc.handle?.doc) return;
+    if (
+      !receipt ||
+      receipt.updatedAt !== updatedAt ||
+      !Array.isArray(receipt.frontiers) ||
+      !sessionDoc.handle?.doc
+    )
+      return;
     const version = sessionDoc.handle.doc.version();
     if (!receipt.frontiers.every(({ peer, counter }) => (version.get(peer) ?? 0) > counter)) {
       return;
@@ -3462,20 +3493,20 @@ export class SessionDispatchWatcher {
       if (!isActive()) {
         return { turn: null, history };
       }
-      let canceledInput = false;
+      let settledInput = false;
       for (const entry of history) {
         if (
           this.deps.retireEncryptedInput &&
           entry.role === 'user' &&
           entry.status === 'canceled' &&
-          !this.retiredInputs.has(entry.id)
+          !this.retiredInputs.has(retiredInputKey(meta.id, entry.id))
         ) {
-          this.retiredInputs.add(entry.id);
+          this.retiredInputs.add(retiredInputKey(meta.id, entry.id));
           await this.deps
             .retireEncryptedInput({ sessionId: meta.id, userTurnId: entry.id })
             .catch((error: unknown) => {
               // A later observation retries; nothing has started either way.
-              this.retiredInputs.delete(entry.id);
+              this.retiredInputs.delete(retiredInputKey(meta.id, entry.id));
               this.deps.logger.debug(
                 `[${meta.id}] Could not retire canceled input ${entry.id}: ${formatErrorMessage(error)}`
               );
@@ -3499,11 +3530,25 @@ export class SessionDispatchWatcher {
             ),
           });
           entry.status = 'canceled';
-          canceledInput = true;
+          settledInput = true;
         } else if (
-          awaitingStart &&
+          (awaitingStart || (entry.role === 'user' && entry.status === 'processing')) &&
           this.deps.executionService.isInboxInputEnded?.(meta.id, entry.id)
         ) {
+          if (
+            await this.deps.executionService.repairCompletedRustInput?.(
+              meta.id,
+              sessionDoc,
+              entry.id
+            )
+          ) {
+            this.consumeStashedRpcTurn(meta.id, entry.id);
+            if (meta.processingUserMsgId === entry.id) meta.processingUserMsgId = undefined;
+            settledInput = true;
+            continue;
+          }
+          // Unconfirmed processing still belongs to normal crash recovery.
+          if (!awaitingStart) continue;
           const continued =
             (await this.deps.executionService.continueInterruptedTurn?.(
               meta.id,
@@ -3512,7 +3557,7 @@ export class SessionDispatchWatcher {
             )) ?? false;
           if (continued) {
             entry.status = 'canceled';
-            canceledInput = true;
+            settledInput = true;
             if (meta.processingUserMsgId === entry.id) {
               meta.processingUserMsgId = undefined;
             }
@@ -3524,7 +3569,7 @@ export class SessionDispatchWatcher {
               status: 'failed',
             });
             entry.status = 'failed';
-            canceledInput = true;
+            settledInput = true;
             if (meta.processingUserMsgId === entry.id) {
               await this.deps.workspaceDocument.repo.upsertDocMeta?.(getSessionRoomId(meta.id), {
                 lastHandledUserMsgId: entry.id,
@@ -3551,7 +3596,7 @@ export class SessionDispatchWatcher {
         await this.deps.executionService.abandonInboxInput?.(meta.id, preferred);
         preferred = this.deps.executionService.getPreferredInboxHumanInput?.(meta.id);
       }
-      if (canceledInput || preferred !== observedPreferred) {
+      if (settledInput || preferred !== observedPreferred) {
         selection = await backend.readDispatchSelection(requestedIds(), select);
         history = selection.history;
       }

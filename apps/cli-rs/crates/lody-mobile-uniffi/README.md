@@ -5,6 +5,19 @@ Android shells. Invariants live in [`apps/cli-rs/AGENTS.md`](../../AGENTS.md#mob
 and the module docs of `src/lib.rs`; this page lists API surfaces native
 sessions build on.
 
+## Machine presence after resume
+
+Run the opt-in regression from `apps/cli-rs` with `riverrun-sqlite` on `PATH`.
+It starts a temporary loopback server and keeps one Meta presence subscription
+through three background cycles. Each cycle requires a new heartbeat from a
+second engine. Synthetic timestamps exercise expiry without a 90-second wait.
+The final update removes the machine. This covers the SDK and projection,
+leaving native lifecycle callbacks and UI rendering to device tests.
+
+```sh
+cargo test --locked -j1 -p lody-mobile-uniffi --lib machine_presence_survives_repeated_mobile_resume -- --ignored
+```
+
 ## Account pairing
 
 When `e2eePairStart` in requester mode recognizes a verified pending request

@@ -856,13 +856,14 @@ mod tests {
     }
 
     #[test]
-    fn all_registry_39_plus_7_compat_agents_resolve_and_respect_distribution_priority() {
+    fn all_registry_and_compat_agents_resolve_and_respect_distribution_priority() {
         let catalog = registry::registry_catalog();
         assert_eq!(catalog.hardcoded_agents.len(), 1);
         assert_eq!(catalog.remote_agents.len(), 38);
-        assert_eq!(catalog.compat_agents.len(), 7);
+        assert_eq!(catalog.compat_agents.len(), 6);
         let all = registry::all_registry_agents();
-        assert_eq!(all.len(), 46);
+        assert_eq!(all.len(), 45);
+        assert!(!all.iter().any(|agent| agent.id == "antigravity-acp"));
 
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");

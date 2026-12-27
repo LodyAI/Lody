@@ -125,7 +125,7 @@ export function useSessionAgentSwitch(args: {
     session.isArchived !== true &&
     session.machineId &&
     machineSupportsSessionAgentSwitch(sessionMachine) &&
-    machineAgentConfigs.length > 1
+    machineAgentConfigs.some((config) => !config.needsReview && config.id !== baseAgentConfigId)
   );
 
   const pendingTargetConfig = useMemo(() => {

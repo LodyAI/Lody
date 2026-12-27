@@ -2,7 +2,7 @@
 //! limits of `specs/e2ee/execution-freshness-outage.md` know how old the ledger is.
 
 use super::recovery::restore_ledger_view_from_cbor;
-use super::{E2eeMachineLifecycleController, ManagedWorkspace};
+use super::{E2eeMachineLifecycleController, LedgerView, ManagedWorkspace};
 use crate::e2ee_ledger_read::{LedgerReadFailure, LedgerReadReport};
 use lody_core::e2ee::ledger_authority::{LatestReadOutcome, LedgerAuthority};
 use lody_ports::WorkspaceId;
@@ -44,7 +44,7 @@ impl E2eeMachineLifecycleController {
     pub(super) async fn read_ledger_recorded(
         &self,
         slot: &Mutex<ManagedWorkspace>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<Option<(LedgerView, u32)>, RuntimeError> {
         let (workspace_id, genesis, runtime, backend) = {
             let guard = slot.lock();
             (
@@ -59,7 +59,7 @@ impl E2eeMachineLifecycleController {
         let mut restarts = 0;
         let (result, report) = loop {
             backend.begin_ledger_read();
-            let result = runtime.sync_ledger().await.map(drop);
+            let result = runtime.sync_ledger().await.map(|state| state.epoch);
             let report = backend.ledger_read_report();
             if report.failure != Some(LedgerReadFailure::HeadAdvanced)
                 || restarts == MAX_READ_RESTARTS
@@ -68,34 +68,34 @@ impl E2eeMachineLifecycleController {
             }
             restarts += 1;
         };
+        let verified = match (&result, report.failure) {
+            (Ok(_) | Err(RuntimeError::Keyring(_)), None) => {
+                self.matching_stored_ledger(slot, &report)
+            }
+            _ => None,
+        };
         let outcome = match report.failure {
             Some(LedgerReadFailure::Unanswered) => LatestReadOutcome::Unanswered,
             Some(LedgerReadFailure::HeadAdvanced) => LatestReadOutcome::Inconclusive,
             // The verified ledger is stored before its keys are applied, so a key failure
             // does not undo the read.
-            None if matches!(result, Ok(()) | Err(RuntimeError::Keyring(_)))
-                && self.stored_ledger_matches(slot, &report) =>
-            {
-                LatestReadOutcome::Confirmed
-            }
+            None if verified.is_some() => LatestReadOutcome::Confirmed,
             Some(LedgerReadFailure::Refused) | None => LatestReadOutcome::Refused,
         };
         self.ledger_authority.finish_read(read, outcome);
         if result.is_ok() {
             self.record_authority_confirmed(&workspace_id.0, started_mono);
         }
-        result
+        result.map(|epoch| verified.map(|view| (view, epoch)))
     }
 
-    /// Whether the stored, verified ledger ends exactly where the server said its ledger ends.
-    fn stored_ledger_matches(
+    /// Return only the verified ledger matching this read's exact checkpoint.
+    fn matching_stored_ledger(
         &self,
         slot: &Mutex<ManagedWorkspace>,
         report: &LedgerReadReport,
-    ) -> bool {
-        let Some(checkpoint) = &report.checkpoint else {
-            return false;
-        };
+    ) -> Option<LedgerView> {
+        let checkpoint = report.checkpoint.as_ref()?;
         let (genesis, store) = {
             let guard = slot.lock();
             (guard.genesis_hash, Arc::clone(&guard.store))
@@ -112,8 +112,9 @@ impl E2eeMachineLifecycleController {
                 restore_ledger_view_from_cbor(&stored.ledger_checkpoint_cbor)
                     .warn_on_err("e2ee_machine_controller.latest_read_ledger")
             })
-            .is_some_and(|view| {
-                view.length() == checkpoint.length
+            .filter(|view| {
+                view.genesis() == genesis
+                    && view.length() == checkpoint.length
                     && to_lower_hex(&view.head()) == checkpoint.head_hash
             })
     }
@@ -178,6 +179,7 @@ impl E2eeMachineLifecycleController {
         // The sync cycle acts on upgrades, wipes and new keys; this only refreshes authority.
         self.read_ledger_recorded(&slot)
             .await
+            .map(drop)
             .log_debug_if_err("e2ee_machine_controller.latest_read");
     }
 }

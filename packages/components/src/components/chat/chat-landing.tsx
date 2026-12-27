@@ -6250,6 +6250,7 @@ function WorkspaceChatLanding({
 
   const hasSendableContent = prompt.trim().length > 0 || hasUploadedImages || hasUploadedFiles;
   const submitDisabled =
+    reservingPrivate ||
     (selectedProjectGroupId !== null &&
       (projectGroupLaunchTarget?.kind !== 'ready' || projectGroupLacksLocalCopies)) ||
     getChatLandingSubmitDisabled({

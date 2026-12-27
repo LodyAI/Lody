@@ -21,6 +21,7 @@ import {
   type DesktopE2eeManagementCommand,
   type DesktopE2eeManagementRemote
 } from './e2ee-management.mjs'
+import type { E2eeManagementFeed } from './e2ee-cloud-client.mjs'
 import { makeDesktopKeyMaintenance } from './e2ee-key-maintenance.mjs'
 import { rememberDesktopE2eeFailure } from './e2ee-diagnostics.mjs'
 import { randomUUID } from 'node:crypto'
@@ -385,13 +386,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         >
         manage: (
           command: DesktopE2eeManagementCommand,
-          ports: (
-            signal: AbortSignal,
-            feed: {
-              position: () => Effect.Effect<string | undefined, unknown>
-              ingest: (page: E2eeWorkspaceHistoryPage) => Effect.Effect<unknown, unknown>
-            }
-          ) => DesktopE2eeManagementRemote
+          ports: (signal: AbortSignal, feed: E2eeManagementFeed) => DesktopE2eeManagementRemote
         ) => Effect.Effect<unknown, unknown>
         managementState: () => Effect.Effect<import('@lody/platform').E2eeManagementState, unknown>
         ownedMachineSessionView: (
@@ -485,7 +480,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
       }
       const removed = yield* options.bootstrap.removedReason(workspaceId)
       if (removed) return yield* fail(removed)
-      const creation = yield* options.bootstrap.creationFor(workspaceId)
+      const { creation, prior } = yield* options.bootstrap.runtimeOrigin(workspaceId)
       const genesis = yield* Effect.fromResult(Bytes.genesisHash(unhex(creation.genesisHash)))
       const readObservation = Effect.fnUntraced(function* (expected: ObservedCheckpoint) {
         if (
@@ -517,7 +512,9 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           ? { head: retainedOrigin.view.head, length: retainedOrigin.view.length }
           : { head: hashRecordBytes(creation.record), length: 1 }
       const initialCount = initialPoint.length
-      const directory = join(options.directory, 'workspaces', workspaceId)
+      const custody = prior ? yield* options.custody.successor(prior) : options.custody
+      const root = join(options.directory, 'workspaces', workspaceId)
+      const directory = prior ? join(root, 'after-' + prior) : root
       yield* Effect.tryPromise({
         try: () => mkdir(directory, { recursive: true, mode: 0o700 }),
         catch: () => fail('storage')
@@ -644,14 +641,14 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           }),
           (connection) => Effect.sync(() => connection.close())
         )
-        const device = yield* options.custody.openDevice(genesis)
+        const device = yield* custody.openDevice(genesis)
         const base = Layer.mergeAll(
-          desktopE2eePorts(options.custody, device),
+          desktopE2eePorts(custody, device),
           Layer.succeed(WorkspaceScope, { genesis })
         )
         const stores = Layer.mergeAll(
           sqliteLedgerPinStore({
-            path: join(directory, 'ledger-pin.sqlite'),
+            path: join(root, 'ledger-pin.sqlite'),
             mode: 'create-or-open'
           }),
           sqliteInstalledKeyStore({
@@ -776,7 +773,12 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           return undefined
         })
         if (pin && pin.length < initialCount) {
-          yield* proveCheckpointPrefix(pin, proof, openingObservation)
+          if (
+            !prior ||
+            !checkpointOrigin ||
+            !Result.getOrThrow(hasVerifiedTip(checkpointOrigin.view, pin))
+          )
+            yield* proveCheckpointPrefix(pin, proof, openingObservation)
           yield* pins.write(initialPoint)
           pin = minimumPin = initialPoint
         }
@@ -1584,8 +1586,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               native: options.iroh.native,
               relays: options.iroh.relays,
               ...(options.iroh.proxyUrl ? { proxyUrl: options.iroh.proxyUrl } : {}),
-              withSeed: (open) =>
-                options.custody.withTransportSeed(genesis, device.publicKey, open),
+              withSeed: (open) => custody.withTransportSeed(genesis, device.publicKey, open),
               ledger: () => verified.current()
             })
           : undefined
@@ -2044,13 +2045,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           })
         const manage = Effect.fnUntraced(function* (
           command: DesktopE2eeManagementCommand,
-          remote: (
-            signal: AbortSignal,
-            feed: {
-              position: () => Effect.Effect<string | undefined, unknown>
-              ingest: (page: E2eeWorkspaceHistoryPage) => Effect.Effect<unknown, unknown>
-            }
-          ) => DesktopE2eeManagementRemote
+          remote: (signal: AbortSignal, feed: E2eeManagementFeed) => DesktopE2eeManagementRemote
         ) {
           return yield* Effect.uninterruptibleMask((restore) =>
             Effect.gen(function* () {
@@ -2059,7 +2054,15 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               const done = Deferred.makeUnsafe<void, unknown>()
               managing = done
               currentManagementRemote = remote(networkAbort.signal, {
-                position: () => status().pipe(Effect.map((value) => value.position ?? undefined)),
+                // A pending rotation can still refer to the head before a later revocation.
+                positionFor: (base) =>
+                  status().pipe(
+                    Effect.map((value) =>
+                      value.length === base.length && value.headHash === hex(base.head.toBytes())
+                        ? (value.position ?? undefined)
+                        : undefined
+                    )
+                  ),
                 ingest: (page) =>
                   serial.withPermit(
                     Effect.suspend(() => (closing ? Effect.fail(fail('closed')) : ingest(page)))
@@ -2073,7 +2076,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                     db,
                     genesis,
                     device,
-                    custody: options.custody,
+                    custody,
                     verified,
                     installed: keys,
                     current: () => feed.current(),
@@ -2380,7 +2383,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                         Layer.succeed(EngineKeyringSink, {
                           ...sink,
                           installSigner: () =>
-                            options.custody
+                            custody
                               .withEngineDeviceKey(
                                 genesis,
                                 device.publicKey,
@@ -2613,13 +2616,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
       manage: (
         workspaceId: string,
         command: DesktopE2eeManagementCommand,
-        ports: (
-          signal: AbortSignal,
-          feed: {
-            position: () => Effect.Effect<string | undefined, unknown>
-            ingest: (page: E2eeWorkspaceHistoryPage) => Effect.Effect<unknown, unknown>
-          }
-        ) => DesktopE2eeManagementRemote
+        ports: (signal: AbortSignal, feed: E2eeManagementFeed) => DesktopE2eeManagementRemote
       ) =>
         Effect.flatMap(run(openWorkspace(workspaceId)), (entry) =>
           entry.manage(command, ports)
@@ -3196,6 +3193,16 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             )
               ? Effect.void
               : closeWorkspace(workspaceId).pipe(Effect.orDie)
+          )
+        ),
+      installAccountReplacement: (
+        ...args: Parameters<typeof options.bootstrap.installAccountReplacement>
+      ) =>
+        run(
+          Effect.suspend(() =>
+            entries.has(args[0].workspaceId)
+              ? Effect.fail(fail('conflict'))
+              : options.bootstrap.installAccountReplacement(...args)
           )
         ),
       beginCloseWorkspace,

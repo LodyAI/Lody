@@ -2292,6 +2292,40 @@ void test('authorizeUiClientRpc extracts desktopWorkspace payload workspaceId an
   }
 })
 
+void test('authorizeUiClientRpc keeps targeted account pairing scoped to the account', () => {
+  const hint = { workspaceId: 'ws-pair-1', name: 'Encrypted Vault', genesisHash: 'a'.repeat(64) }
+  const command = {
+    domain: 'e2ee',
+    action: 'desktop_request_account_pairing',
+    workspace_id: '__account__',
+    payload: { workspaceId: hint.workspaceId, deviceName: 'Studio-Mac', hints: [hint] }
+  }
+  const authorize = (cmd, workspaceIds = ['*']) =>
+    authorizeUiClientRpc(
+      METHOD_CLIENT_EXECUTE,
+      { command: cmd },
+      {
+        accountId: 'acct-1',
+        workspaceIds,
+        accountEpoch: 1,
+        workspaceEpoch: 1
+      }
+    )
+
+  assert.deepEqual(authorize(command), { ok: true, workspaceId: '__account__' })
+  assert.equal(authorize(command, [hint.workspaceId]).ok, false)
+  for (const invalid of [
+    { ...command, action: 'desktop_approve_account_pairing' },
+    { ...command, workspace_id: 'ws-other' },
+    { ...command, workspaceId: hint.workspaceId },
+    { ...command, payload: { workspace_id: hint.workspaceId } },
+    { ...command, payload: { workspaceId: 42 } },
+    { ...command, payload: { workspaceId: ' ' } }
+  ]) {
+    assert.equal(authorize(invalid).ok, false, JSON.stringify(invalid))
+  }
+})
+
 void test('workspace-scoped bridge:access-fence isolates Window A (ws-a) from Window B (ws-b)', async (t) => {
   const server = makeFakeUdsServer()
   await server.start()

@@ -2699,7 +2699,19 @@ pub(super) async fn fetch_and_verify_ledger_from_cloud(
     workspace_id: &str,
     gid: GroupId,
 ) -> PortResult<(Vec<Vec<u8>>, LedgerView)> {
+    let (records, view, _) =
+        fetch_and_verify_ledger_with_position(engine, cloud, workspace_id, gid).await?;
+    Ok((records, view))
+}
+
+pub(super) async fn fetch_and_verify_ledger_with_position(
+    engine: &LoroE2eeRuntimeEngine,
+    cloud: &Arc<dyn E2eeCloudRpcPort>,
+    workspace_id: &str,
+    gid: GroupId,
+) -> PortResult<(Vec<Vec<u8>>, LedgerView, Option<String>)> {
     let mut all_records = Vec::new();
+    let mut position = None;
     let mut from_index = 0usize;
     for _page in 0..64 {
         let ep = Ep::E2eeWorkspacesHistory {
@@ -2713,6 +2725,11 @@ pub(super) async fn fetch_and_verify_ledger_from_cloud(
             break;
         }
         from_index = from_index.saturating_add(batch.len());
+        // Only the history service can supply the offset for a later "after" read.
+        position = reply["position"]
+            .as_str()
+            .filter(|p| p.starts_with(&format!("p1:{workspace_id}:{from_index}:")))
+            .map(str::to_owned);
         for hex_val in batch {
             let h = hex_val
                 .as_str()
@@ -2738,7 +2755,7 @@ pub(super) async fn fetch_and_verify_ledger_from_cloud(
         .verifier
         .verify_ledger(gid, &slices, tip, &prof)
         .err_forb("verify ledger")?;
-    Ok((all_records, view))
+    Ok((all_records, view, position))
 }
 
 async fn fetch_highest_mailbox_epoch(

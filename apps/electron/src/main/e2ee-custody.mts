@@ -1,13 +1,19 @@
-import { Effect } from 'effect'
+import { Effect, Scope } from 'effect'
+import { join } from 'node:path'
+import type { NodeE2eeCustody } from '@lody/e2ee-core/adapters/node-custody'
 import { makeNodeE2eeCustody, NodeE2eeCustodyError } from '@lody/e2ee-core/adapters/node-custody'
 import { classifySafeStorageFailure } from './safe-storage-classification'
 export {
   NodeE2eeCustodyError as DesktopE2eeCustodyError,
   nodeE2eePorts as desktopE2eePorts,
-  type NodeE2eeCustody as DesktopE2eeCustody,
   type NodeE2eeDevice as DesktopE2eeDevice,
   type PreparedNodeE2eeDevice as PreparedDesktopE2eeDevice
 } from '@lody/e2ee-core/adapters/node-custody'
+
+export type DesktopE2eeCustody = NodeE2eeCustody & {
+  /** Opened under the bootstrap mutex, owned by the same account scope. */
+  successor(priorDeviceId: string): Effect.Effect<DesktopE2eeCustody, NodeE2eeCustodyError>
+}
 
 /** Typed subclass for temporarily locked/unavailable OS safeStorage (distinct from missing backend). */
 export class DesktopSafeStorageLockedError extends NodeE2eeCustodyError {
@@ -69,24 +75,44 @@ export const makeDesktopE2eeCustody = Effect.fnUntraced(function* (input: {
     if (!backend || !['gnome_libsecret', 'kwallet', 'kwallet5', 'kwallet6'].includes(backend))
       return yield* new NodeE2eeCustodyError({ code: 'unavailable' })
   }
-  return yield* makeNodeE2eeCustody({
-    directory: input.directory,
-    wrapper: {
-      protection: 'os-keystore',
-      wrap: async (value) => {
-        try {
-          return await storage.encryptStringAsync(value)
-        } catch (error) {
-          throw classifySafeStorageError(error, storage)
-        }
-      },
-      unwrap: async (value) => {
-        try {
-          return await storage.decryptStringAsync(Buffer.from(value))
-        } catch (error) {
-          throw classifySafeStorageError(error, storage)
+  // Register before runtime owners so their finalizers drain before any successor KEK.
+  const scope = yield* Scope.fork(yield* Effect.scope)
+  const successors = new Map<string, DesktopE2eeCustody>()
+  const open = (directory: string) =>
+    makeNodeE2eeCustody({
+      directory,
+      wrapper: {
+        protection: 'os-keystore',
+        wrap: async (value) => {
+          try {
+            return await storage.encryptStringAsync(value)
+          } catch (error) {
+            throw classifySafeStorageError(error, storage)
+          }
+        },
+        unwrap: async (value) => {
+          try {
+            return await storage.decryptStringAsync(Buffer.from(value))
+          } catch (error) {
+            throw classifySafeStorageError(error, storage)
+          }
         }
       }
-    }
+    })
+
+  const successor: DesktopE2eeCustody['successor'] = Effect.fnUntraced(function* (
+    priorDeviceId: string
+  ) {
+    if (!/^[a-f0-9]{64}$/.test(priorDeviceId))
+      return yield* new NodeE2eeCustodyError({ code: 'invalid-input' })
+    const retained = successors.get(priorDeviceId)
+    if (retained) return retained
+    const child = yield* open(join(input.directory, 'after-' + priorDeviceId)).pipe(
+      Scope.provide(scope)
+    )
+    const next = Object.freeze({ ...child, successor })
+    successors.set(priorDeviceId, next)
+    return next
   })
+  return Object.freeze({ ...(yield* open(input.directory)), successor })
 })

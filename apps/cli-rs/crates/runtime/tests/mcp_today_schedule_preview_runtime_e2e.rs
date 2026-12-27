@@ -1233,3 +1233,201 @@ async fn schedule_proposal_replay_returns_the_confirmation_from_roost() {
     assert_eq!(replay.schedule_id.as_deref(), Some("created-schedule"));
     assert_eq!(hub.roost_read_raw_entries(&ws, &sid.0).unwrap(), entries);
 }
+
+/// The next session turn can arrive before the registry watch or the definition watch.
+#[tokio::test]
+async fn immediate_edit_after_mobile_accept_before_registry_arrives() {
+    Box::pin(check_immediate_edit(false)).await;
+}
+
+#[tokio::test]
+async fn immediate_edit_after_mobile_accept_before_definition_arrives() {
+    Box::pin(check_immediate_edit(true)).await;
+}
+
+async fn check_immediate_edit(registry_arrived: bool) {
+    use base64::Engine as _;
+    use lody_app::{AppCommand, AppResponse};
+    use lody_ports::{
+        DataPlaneDelta, DataPlanePushSink, RemoteSyncHandle, ScheduleEditPatch, ScheduleRepoPort,
+    };
+    use sha2::{Digest, Sha256};
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct AcceptedSchedule {
+        online: AtomicBool,
+        hub: Arc<LoroEngineHub>,
+        ws: WorkspaceId,
+        registry: DataPlaneRoom,
+        row: Value,
+        doc: String,
+    }
+
+    impl RemoteSyncHandle for AcceptedSchedule {
+        fn shutdown(&self) {}
+    }
+
+    impl DataPlanePushSink for AcceptedSchedule {
+        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+
+        fn sync_bundle_room_for_read_blocking(
+            &self,
+            ws: &str,
+            room: DataPlaneRoom,
+            _: u64,
+        ) -> PortResult<()> {
+            assert_eq!(ws, self.ws.0);
+            if !self.online.load(Ordering::SeqCst) {
+                return Err(PortError::retryable("disconnected", None));
+            }
+            if room == self.registry {
+                self.hub
+                    .flock_put_batch(&self.ws, &room, &[(&["schedule", "g3prop1"], &self.row)])
+            } else {
+                assert_eq!(
+                    room,
+                    DataPlaneRoom::Doc {
+                        doc_id: "schedule-g3prop1".into()
+                    }
+                );
+                self.hub.import_room_delta(
+                    &self.ws,
+                    &room,
+                    DataPlaneDelta::DocUpdate {
+                        data_base64: self.doc.clone(),
+                    },
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    let mut definition = json!({
+        "scheduleId":"g3prop1", "ownerId":"alice", "machineId":"machine-p2d2", "enabled":true,
+        "activationId":"activation", "activeFrom":1234, "destination":{"kind":"new_session"},
+        "agent":{"agentConfigId":"agent"}, "misfirePolicy":{"kind":"run_once"}, "overlapPolicy":"queue_one",
+        "trigger":{"kind":"cron","expression":"0 8 * * *","timeZone":"UTC"},
+        "retryPolicy":{"dispatchMaxAttempts":5,"dispatchMaxAgeMs":86400000}
+    });
+    let mut content = json!({"definition":definition,"prompt":"Collect open PRs"});
+    content.sort_all_objects();
+    let fingerprint = hex::encode(Sha256::digest(content.to_string()));
+    definition["title"] = json!("Proposed digest");
+    let doc = loro::LoroDoc::new();
+    for (key, value) in definition.as_object().unwrap() {
+        let value: loro::LoroValue = serde_json::from_value(value.clone()).unwrap();
+        doc.get_map("definition").insert(key, value).unwrap();
+    }
+    doc.get_text("prompt")
+        .insert(0, "Collect open PRs")
+        .unwrap();
+    let event: loro::LoroValue = serde_json::from_value(json!({
+        "id":"proposal-g3prop1","kind":"created","actorId":"alice","createdAt":1234
+    }))
+    .unwrap();
+    doc.get_list("timeline").push(event).unwrap();
+    let mut row = definition;
+    row["definitionFingerprint"] = json!(fingerprint);
+    row["agentConfigId"] = json!("agent");
+
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, hub, ws, _) = build_fixture(dir.path(), None, None);
+    let sid = SessionId("proposals".into());
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[(&["e", "session-proposals"], &json!(true))],
+    )
+    .unwrap();
+    hub.update_loro_session_meta_fields(
+        &ws,
+        &sid.0,
+        &BTreeMap::from([
+            ("userId".into(), json!("alice")),
+            ("machineId".into(), json!("machine-p2d2")),
+        ]),
+    )
+    .unwrap();
+    let registry = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:sr", ws.0),
+    };
+    let remote = Arc::new(AcceptedSchedule {
+        online: AtomicBool::new(true),
+        hub: hub.clone(),
+        ws: ws.clone(),
+        registry: registry.clone(),
+        row: row.clone(),
+        doc: base64::engine::general_purpose::STANDARD
+            .encode(doc.export(loro::ExportMode::Snapshot).unwrap()),
+    });
+    if registry_arrived {
+        hub.flock_put_batch(&ws, &registry, &[(&["schedule", "g3prop1"], &row)])
+            .unwrap();
+    }
+    let repo = EngineScheduleRepo::new(hub.clone());
+    assert!(repo.get_schedule(&ws, "g3prop1").unwrap().is_none());
+    runtime.set_remote_sync_handle(remote.clone());
+    let principal = |workspace: &str, session: &str, user: &str| VerifiedPrincipal::AgentSession {
+        workspace_id: WorkspaceId(workspace.into()),
+        session_id: SessionId(session.into()),
+        machine_id: MachineId("machine-p2d2".into()),
+        account_id: Some(UserId(user.into())),
+    };
+    let edit = AppCommand::ProposeScheduleEdit {
+        workspace_id: ws.clone(),
+        invoking_session_id: sid.clone(),
+        schedule_id: "g3prop1".into(),
+        request_id: "g3edit1".into(),
+        patch: ScheduleEditPatch {
+            title: Some("Edited digest".into()),
+            prompt_text: Some("Collect merged PRs".into()),
+            rule: None,
+        },
+    };
+    for foreign in [
+        principal("another", &sid.0, "alice"),
+        principal(&ws.0, "another", "alice"),
+        principal(&ws.0, &sid.0, "bob"),
+    ] {
+        assert_eq!(
+            runtime
+                .execute_async(&foreign, edit.clone())
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+        assert!(repo.get_schedule(&ws, "g3prop1").unwrap().is_none());
+    }
+    let caller = principal(&ws.0, &sid.0, "alice");
+    for _ in 0..2 {
+        let AppResponse::ScheduleProposed(out) =
+            runtime.execute_async(&caller, edit.clone()).await.unwrap()
+        else {
+            panic!("expected edit proposal")
+        };
+        assert_eq!(out.schedule_id.as_deref(), Some("g3prop1"));
+        assert_eq!(out.status, "pending_confirmation");
+        // Replaying a complete record must still work after the connection drops.
+        remote.online.store(false, Ordering::SeqCst);
+    }
+    let entries = hub.read_loro_session_history_entries(&ws, &sid.0).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], "schedule-edit-proposal-g3edit1");
+    let meta = &entries[0]["items"][0]["meta"];
+    assert_eq!(meta["baseActivityId"], "proposal-g3prop1");
+    assert_eq!(meta["patch"]["prompt"], "Collect merged PRs");
+    assert_eq!(
+        repo.get_schedule(&ws, "g3prop1").unwrap().unwrap().title,
+        "Proposed digest"
+    );
+
+    hub.flock_put_batch(&ws, &registry, &[(&["tombstone", "g3prop1"], &json!(true))])
+        .unwrap();
+    assert_eq!(
+        runtime.execute_async(&caller, edit).await.unwrap_err().kind,
+        PortErrorKind::NotFound
+    );
+}

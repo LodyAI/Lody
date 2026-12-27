@@ -57,6 +57,7 @@ pub(crate) struct FinalizationHooks<'a> {
     pub cancel_pending_permissions: Option<Box<dyn FnMut() -> StageFuture<'a> + Send + 'a>>,
     pub drain_acp_turn: Option<Box<dyn FnMut() -> StageFuture<'a> + Send + 'a>>,
     pub capture_turn_diff: Option<Box<dyn FnMut() -> StageFuture<'a> + Send + 'a>>,
+    pub record_completed_input: Option<Box<dyn FnOnce() -> StageFuture<'a> + Send + 'a>>,
     pub release_turn_slot: Option<Box<dyn FnOnce() + Send + 'a>>,
     pub await_native_work: Option<Box<dyn FnMut() -> StageFuture<'a> + Send + 'a>>,
     pub notify_completion: Option<Box<dyn FnMut(bool) -> StageFuture<'a> + Send + 'a>>,
@@ -340,7 +341,18 @@ pub(crate) async fn run_finalization_pipeline<'a>(
                 )
                 .await
                 {
-                    Ok(true) if persist_ok => Ok(()),
+                    Ok(true) if persist_ok => {
+                        if input.outcome == TurnOutcome::Completed
+                            && input.finalization_ctx.has_visible_output
+                            && let Some(record) = hooks.record_completed_input.take()
+                        {
+                            tokio::time::timeout(budget, record())
+                                .await
+                                .map_err(|_| "inbox_completion_timeout")
+                        } else {
+                            Ok(())
+                        }
+                    }
                     Ok(_) => {
                         history_persist_failed = true;
                         Err("history_persist_failed")

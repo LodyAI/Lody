@@ -2,6 +2,107 @@ import { installIrohDailyRecorder, type IrohObservation } from '../src/lib/iroh-
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import type { LoroStreamsJsonStreamClient } from '@lody/loro-streams-rpc';
 import { createEncryptedDispatchLegacy } from '../src/providers/encrypted-dispatch-legacy';
+import { LoroDoc } from 'loro-crdt';
+import { createSessionMirror } from '@lody/shared/session-mirror';
+import { LocalMachineRpcResponseSchema } from '@lody/shared/local-machine-rpc';
+import { E2eeFeatureInputSchema, e2eeFeatureTarget } from '@lody/shared/e2ee-rpc';
+import type { MachineId, SessionId, WorkspaceId } from '@lody/shared';
+import { withdrawRemoteQueueItem } from '../src/providers/remote-queue-withdraw';
+import { createDirectWorkspaceWriter } from '../src/providers/workspace-writer-impl';
+
+it('keeps the Web draft until the owner confirms removal, including when the subscription lags', async () => {
+  const doc = new LoroDoc();
+  const sessionId = 'session-1' as SessionId;
+  const userId = 'teamacct1';
+  const mirror = createSessionMirror({
+    doc,
+    initialState: { session: { id: sessionId }, history: [] },
+  });
+  const writer = createDirectWorkspaceWriter({
+    repo: { upsertDocMeta: async () => {} } as never,
+    acquireSessionStore: async () => ({ doc, setState: mirror.setState }) as never,
+    releaseSessionStoreRef: () => {},
+    acquirePreviewVisualCommentStore: async () => {
+      throw Error('unused');
+    },
+    releasePreviewVisualCommentStoreRef: () => {},
+  });
+  try {
+    for (const task of ['drop', 'keep']) {
+      await writer.enqueueSessionMessage(sessionId, {
+        task,
+        userTurnId: task,
+        userId,
+        timestamp: '2026-12-26T00:00:00.000Z',
+      });
+    }
+    const queueItemId = mirror.getState().mq![0]!.$cid;
+    const visible = () => mirror.getState().mq?.map((row) => row.task);
+    const args = {
+      workspaceId: 'workspace-1' as WorkspaceId,
+      machineId: 'machine-1' as MachineId,
+      userId,
+      sessionId,
+      queueItemId,
+      writer,
+      getMachineProtocolCapabilities: async () => ({
+        sessionInputWithdraw: 2,
+        e2eeRemoteControl: 1,
+      }),
+      store: { getState: mirror.getState, waitUntilSynced: async () => {} },
+    };
+    const reply = (outcome: string, userTurnId = 'drop') =>
+      LocalMachineRpcResponseSchema.parse({
+        ok: true,
+        result: { type: 'session/withdraw-input_response', sessionId, userTurnId, outcome },
+      });
+    for (const result of [
+      reply('already_started'),
+      reply('not_found'),
+      reply('withdrawn', 'keep'),
+      { ok: false as const, error: 'offline' },
+    ]) {
+      await expect(
+        withdrawRemoteQueueItem({ ...args, requestEncryptedFeature: async () => result })
+      ).rejects.toThrow();
+      expect(visible()).toEqual(['drop', 'keep']);
+    }
+    await expect(
+      withdrawRemoteQueueItem({
+        ...args,
+        getMachineProtocolCapabilities: async () => ({
+          sessionInputWithdraw: 1,
+          e2eeRemoteControl: 1,
+        }),
+        requestEncryptedFeature: async () => reply('withdrawn'),
+      })
+    ).rejects.toThrow('cannot confirm');
+    expect(visible()).toEqual(['drop', 'keep']);
+    const entered = Promise.withResolvers<void>();
+    const receipt = Promise.withResolvers<ReturnType<typeof reply>>();
+    const removal = withdrawRemoteQueueItem({
+      ...args,
+      requestEncryptedFeature: async (request) => {
+        const { request: parsed } = E2eeFeatureInputSchema.parse({
+          requestId: 'ab'.repeat(16),
+          request,
+        });
+        expect(e2eeFeatureTarget(parsed)).toEqual({ kind: 'session', sessionId });
+        expect(parsed.method).toBe('session/withdraw-input');
+        expect(parsed.params).toEqual({ userId, sessionId, userTurnId: 'drop', queueItemId });
+        entered.resolve();
+        return receipt.promise;
+      },
+    });
+    await Promise.race([entered.promise, removal]);
+    expect(visible()).toEqual(['drop', 'keep']);
+    receipt.resolve(reply('withdrawn'));
+    await removal;
+    expect(visible()).toEqual(['keep']);
+  } finally {
+    mirror.dispose();
+  }
+});
 
 afterEach(() => vi.unstubAllGlobals());
 

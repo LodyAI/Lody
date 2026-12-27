@@ -7705,7 +7705,7 @@ export const SessionChatInterface = memo(
             },
             { delivery }
           );
-          await removeMessageQueueItem(item.$cid);
+          await removeMessageQueueItem(item.$cid, 'after-send');
           trackMessageSend(entry.id);
           void touchSessionActivity(session.id).catch((error: unknown) => {
             console.warn('Failed to update session activity for queued send', error);
@@ -7798,7 +7798,11 @@ export const SessionChatInterface = memo(
     const tryRemoveQueueItem = useCallback(
       async (itemId: string) => {
         try {
-          await removeMessageQueueItem(itemId);
+          if (runtime?.writer?.withdrawSessionMessage) {
+            await runtime.writer.withdrawSessionMessage(session.machineId, session.id, itemId);
+          } else {
+            await removeMessageQueueItem(itemId);
+          }
           captureSessionEvent('session/queue_item_removed', {
             queue_item_id: itemId,
           });
@@ -7816,7 +7820,7 @@ export const SessionChatInterface = memo(
           return false;
         }
       },
-      [captureSessionEvent, removeMessageQueueItem, t]
+      [captureSessionEvent, removeMessageQueueItem, runtime, session.machineId, session.id, t]
     );
 
     const handleRemoveQueueItem = useCallback(

@@ -849,7 +849,7 @@ impl LoroSessionRunner {
                 && !skip_auto_promote
                 && !self.shutdown_token.is_cancelled()
                 && self
-                    .promote_first_queued(&workspace_id, &session_id, is_roost, &slot)
+                    .promote_first_queued(&workspace_id, &session_id, is_roost, &slot, None)
                     .await
             {
                 continue;
@@ -932,7 +932,7 @@ impl LoroSessionRunner {
                 if !skip_auto_promote
                     && !self.shutdown_token.is_cancelled()
                     && self
-                        .promote_first_queued(&workspace_id, &session_id, is_roost, &slot)
+                        .promote_first_queued(&workspace_id, &session_id, is_roost, &slot, None)
                         .await
                 {
                     continue;
@@ -943,7 +943,7 @@ impl LoroSessionRunner {
             if !skip_auto_promote
                 && !self.shutdown_token.is_cancelled()
                 && self
-                    .promote_first_queued(&workspace_id, &session_id, is_roost, &slot)
+                    .promote_first_queued(&workspace_id, &session_id, is_roost, &slot, None)
                     .await
             {
                 continue;
@@ -990,7 +990,7 @@ impl LoroSessionRunner {
                 }
             };
             if should_continue {
-                skip_auto_promote = false;
+                // A rescan (including a withdrawal) does not lift Stop's queue restriction.
                 continue;
             }
             if exited_archived {
@@ -1041,6 +1041,7 @@ impl LoroSessionRunner {
         session_id: &str,
         is_roost: bool,
         slot: &Arc<Mutex<SessionSlot>>,
+        expected_user_turn_id: Option<&str>,
     ) -> bool {
         {
             let guard = slot.lock();
@@ -1066,6 +1067,7 @@ impl LoroSessionRunner {
             session_id,
             is_roost,
             slot,
+            expected_user_turn_id,
         )
         .await
     }
@@ -1569,6 +1571,18 @@ impl LoroSessionRunner {
                 "name": m,
             })
         });
+        if !workspace_encrypted
+            && raw_turn_entry
+                .as_ref()
+                .is_none_or(crate::loro_cancel::is_human_history_entry)
+        {
+            slot.lock().in_flight_human_requester = turn
+                .user_id
+                .as_ref()
+                .or(meta.owner_user_id.as_ref())
+                .cloned()
+                .map(lody_ports::UserId);
+        }
         let sink = sink.for_streaming_turn(workspace_encrypted);
         if sink
             .mark_turn_processing_checked(
@@ -1615,6 +1629,15 @@ impl LoroSessionRunner {
             turn.user_id.as_deref().unwrap_or(""),
         );
 
+        let identity = lody_env::AgentSessionIdentity {
+            session_id: session_id.to_owned(),
+            parent_session_id: meta.parent_session_id.clone(),
+            opened_by_session_id: meta_fields
+                .as_ref()
+                .and_then(|fields| fields.get("openedBySessionId")?.as_str())
+                .map(str::to_owned),
+            agent_role_id: agent_role_id_for_provider,
+        };
         // Goal-control turns deliberately carry no run configuration so resuming
         // preserves the session's active model/mode/permission instead of
         // resetting them to Provider defaults.
@@ -1628,7 +1651,7 @@ impl LoroSessionRunner {
         };
         self.execute_turn_inner(
             workspace_id,
-            session_id,
+            identity,
             meta,
             &runtime_turn,
             &turn_id,
@@ -1667,7 +1690,7 @@ impl LoroSessionRunner {
     async fn execute_turn_inner(
         &self,
         workspace_id: &WorkspaceId,
-        session_id: &str,
+        identity: lody_env::AgentSessionIdentity,
         meta: &LoroMetaSessionInfo,
         turn: &LoroPendingUserTurn,
         turn_id: &str,
@@ -1687,6 +1710,7 @@ impl LoroSessionRunner {
         sink: &LoroHistorySink,
         mut actions: VecDeque<KernelAction>,
     ) {
+        let session_id = identity.session_id.as_str();
         let git_identity_patch = crate::git_identity::resolve_session_git_identity_patch(
             &self.git_identity_cache,
             &self.deps.clock,
@@ -1762,7 +1786,7 @@ impl LoroSessionRunner {
                                 history_sync_timeout,
                                 degraded_retry_delay,
                                 workspace_id: workspace_id.clone(),
-                                session_id: session_id.to_string(),
+                                identity: identity.clone(),
                                 cfg: cfg.clone(),
                                 managed_profile: managed_profile.cloned(),
                                 meta: meta.clone(),

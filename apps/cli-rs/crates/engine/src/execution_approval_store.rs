@@ -47,11 +47,10 @@ impl LoroEngineHub {
         let hash = valid_approval_item(&item)
             .ok_or_else(unavailable)?
             .to_owned();
-        let file = self.owner_path(ws)?;
         let mid = &self.machine_id().0;
         let room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
-        let mut stores = self.agents.lock();
-        self.load_and_migrate_store(&mut stores, ws, mid, &file, &room, false)?;
+        let (file, mut stores) = self.lock_agent_store(ws)?;
+        self.load_and_migrate_store(&mut stores, ws, mid, &file, &room)?;
         let store = stores.get_mut(ws).ok_or_else(unavailable)?;
         if store.approved.contains_key(&hash) {
             return Ok(true);

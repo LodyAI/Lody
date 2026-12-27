@@ -14,7 +14,10 @@ use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-fn open_runtime_with_hub(dir: &std::path::Path, mid: &str) -> (DaemonRuntime, Arc<LoroEngineHub>) {
+pub(super) fn open_runtime_with_hub(
+    dir: &std::path::Path,
+    mid: &str,
+) -> (DaemonRuntime, Arc<LoroEngineHub>) {
     let machine_id = MachineId(mid.to_string());
     let hub = LoroEngineHub::open_dir(dir, machine_id.clone()).expect("open hub");
     let deps = DaemonDependencies {
@@ -758,6 +761,44 @@ async fn local_provider_setup_save_fail_retry_ready_post_auth_and_restart_resume
     rt2.shutdown().await;
 }
 
+// Use the engine's current machine identity and store format. A legacy file
+// keyed only by workspace and machine must not authorize encrypted setups.
+fn queue_encrypted_provider_setup(
+    dir: &std::path::Path,
+    ws: &WorkspaceId,
+    mid: &str,
+    genesis: [u8; 32],
+    signing_seed: [u8; 32],
+) {
+    let hub = LoroEngineHub::open_dir(dir, MachineId(mid.into())).unwrap();
+    hub.configure_workspace_e2ee(ws, genesis, signing_seed, &[])
+        .unwrap();
+    let saved = hub
+        .control_machine_agents(
+            ws,
+            json!({
+                "action": "save",
+                "operationId": "00000000-0000-4000-8000-000000000303",
+                "expectedRevision": null,
+                "setup": true,
+                "config": {
+                    "id": "queued-before-lock",
+                    "machineId": mid,
+                    "name": "Queued Setup",
+                    "cliType": "builtin",
+                    "agentType": "codex",
+                    "env": {}
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(saved["ok"], true, "{saved}");
+    let jobs = hub
+        .control_machine_agents(ws, json!({"action": "_jobs"}))
+        .unwrap();
+    assert_eq!(jobs[0]["id"], "queued-before-lock");
+}
+
 #[tokio::test]
 async fn encrypted_workspace_private_agent_store_blocks_shared_rows_migrates_plain_builtins_and_supports_local_host()
  {
@@ -996,21 +1037,17 @@ async fn encrypted_workspace_private_agent_store_blocks_shared_rows_migrates_pla
     );
 
     // 5. Damaged private store file in encrypted workspace fails closed and launches nothing.
-    use sha2::Digest as _;
     let damaged_dir = tempfile::tempdir().expect("damaged tempdir");
-    let (damaged_rt, damaged_hub) = open_runtime_with_hub(damaged_dir.path(), mid);
     let damaged_ws = WorkspaceId("ws-e2ee-damaged".to_string());
+    queue_encrypted_provider_setup(damaged_dir.path(), &damaged_ws, mid, [0x41; 32], [0x42; 32]);
+    let mut files = fs::read_dir(damaged_dir.path().join("agent-configs/encrypted")).unwrap();
+    let damaged_store_path = files.next().expect("device-bound store").unwrap().path();
+    assert!(files.next().is_none());
+    fs::write(&damaged_store_path, b"{\"version\":1,").unwrap();
+    let (damaged_rt, damaged_hub) = open_runtime_with_hub(damaged_dir.path(), mid);
     damaged_hub
         .configure_workspace_e2ee(&damaged_ws, [0x41; 32], [0x42; 32], &[])
         .expect("configure damaged e2ee");
-    let damaged_store_path = damaged_dir.path().join("agent-configs").join(format!(
-        "{}.json",
-        hex::encode(sha2::Sha256::digest(
-            json!([damaged_ws.0, mid]).to_string().as_bytes()
-        ))
-    ));
-    fs::create_dir_all(damaged_store_path.parent().unwrap()).unwrap();
-    fs::write(&damaged_store_path, b"{\"version\":1,").unwrap();
     assert_eq!(
         damaged_hub
             .read_agent_config(&damaged_ws, mid, "shared-plain-builtin")
@@ -1115,57 +1152,13 @@ async fn encrypted_migration_waits_for_machine_flock_first_sync() {
 #[tokio::test]
 async fn encrypted_workspace_locked_at_attach_migrates_and_resumes_setup_after_unlock() {
     use lody_app::ApplicationService as _;
-    use sha2::Digest as _;
     use std::sync::atomic::Ordering;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let mid = "machine-e2ee-locked-attach";
     let ws = WorkspaceId("ws-e2ee-locked-attach".to_string());
 
-    // Pre-seed a private store containing a queued owner providerSetup (unmigrated) so
-    // we can verify both migration AND pending setup resume once unlocked + synced.
-    let store_path = tmp.path().join("agent-configs").join(format!(
-        "{}.json",
-        hex::encode(sha2::Sha256::digest(
-            json!([ws.0, mid]).to_string().as_bytes()
-        ))
-    ));
-    fs::create_dir_all(store_path.parent().unwrap()).unwrap();
-    fs::write(
-        &store_path,
-        serde_json::to_vec(&json!({
-            "version": 1,
-            "migrated": false,
-            "sequence": 1,
-            "rows": [{
-                "key": ["providerSetup", "queued-before-lock"],
-                "value": {
-                    "v": 1,
-                    "id": "queued-before-lock",
-                    "machineId": mid,
-                    "status": "queued",
-                    "attempt": 1,
-                    "createdAt": 1000,
-                    "updatedAt": 1000,
-                    "config": {
-                        "id": "queued-before-lock",
-                        "machineId": mid,
-                        "name": "Queued Setup",
-                        "cliType": "builtin",
-                        "agentType": "codex",
-                        "env": {}
-                    }
-                }
-            }],
-            "revisions": { "queued-before-lock": 1 },
-            "setupRevisions": { "queued-before-lock": 1 },
-            "deleted": [],
-            "pendingReview": [],
-            "operations": []
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    queue_encrypted_provider_setup(tmp.path(), &ws, mid, [0x61; 32], [0x62; 32]);
 
     let (rt, hub) = open_runtime_with_hub(tmp.path(), mid);
     let probe_calls = Arc::new(AtomicUsize::new(0));

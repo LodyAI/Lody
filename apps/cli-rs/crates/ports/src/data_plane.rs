@@ -963,6 +963,8 @@ pub struct LoroPendingUserTurn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RpcTurnState {
     AwaitingHistory,
+    /// The queue owns this input. The drain must promote it before writing a reply.
+    Queued,
     InHistory,
     Retired,
 }
@@ -1172,6 +1174,9 @@ pub enum LoroSessionDocMutation {
         timestamp: String,
         #[serde(default)]
         now_ms: Option<u64>,
+        /// After Stop, promote only this exact unpaused, non-editing queue head.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_user_turn_id: Option<String>,
     },
     AppendInterruptedContinuation {
         interrupted_turn_id: String,
@@ -1243,6 +1248,12 @@ pub enum LoroSessionDocMutation {
     WithdrawMqMessage {
         operation_id: String,
         turn_id: String,
+    },
+    /// Withdraw exactly one human-authored draft under the queue promotion lock.
+    WithdrawUserDraft {
+        queue_item_id: String,
+        turn_id: String,
+        user_id: String,
     },
     EnsurePreparedHistoryEntries {
         entries: Vec<Value>,

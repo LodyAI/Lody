@@ -289,6 +289,20 @@ pub struct LoroEngineHub {
     pub(crate) registered_machines: RwLock<BTreeSet<(WorkspaceId, String)>>,
 }
 
+fn archive_machine_restore(root: &Path, ws: &WorkspaceId, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!("pre-pairing-{}-", hex::encode(ws.0.as_bytes())))
+        .suffix(".flock")
+        .tempfile_in(root)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    let _archive = file.keep()?;
+    #[cfg(unix)]
+    std::fs::File::open(root)?.sync_all()?;
+    Ok(())
+}
+
 fn derive_session_peer_id(machine_id: &MachineId) -> u64 {
     let mut hasher = Sha256::new();
     hasher.update(b"lody/loro-session-peer/v1\0");
@@ -1363,6 +1377,117 @@ impl LoroEngineHub {
             }
             Err(err) => Err(map_v2_err(err)),
         }
+    }
+
+    /// Only the verified personal unlock may retire the pre-pairing restore. The hub's
+    /// directory lock and keyring operation lock cover this before the workspace opens.
+    pub(crate) fn recover_pre_pairing_restore(&self, ws: &WorkspaceId) -> PortResult<()> {
+        let Some(root) = self.data_dir() else {
+            return Ok(());
+        };
+        if lody_ports::names_local_workspace(&ws.0)
+            || !self.has_namespace_loaded_or_on_disk(ws)
+            || self.engine.namespace_files_dir(&ws.0) != Some(root.join("namespaces"))
+        {
+            return Ok(());
+        }
+
+        let meta = RoomKey::meta();
+        let doc = RoomKey::doc(format!("machine-{}", self.machine_id().0));
+        let create = |room: &RoomKey| {
+            self.engine.execute(ClientRequest::CreateRoom {
+                namespace: ws.0.clone(),
+                room: room.clone(),
+                encryption: EncryptionPolicy::Encrypted,
+                root_containers: BTreeMap::new(),
+                doc_schema: None,
+            })
+        };
+        let conflict = || {
+            PortError::new(
+                PortErrorKind::Forbidden,
+                "cannot recover unverified plaintext workspace data",
+            )
+        };
+
+        // A policy mismatch can also come from an existing remote. Leave any
+        // configured namespace alone, even if its remote is paused.
+        let RpcResult::RemoteStatusSnapshot { statuses } =
+            self.execute(ClientRequest::GetRemoteStatus {
+                namespace: ws.0.clone(),
+                remote_id: None,
+            })?
+        else {
+            return Err(conflict());
+        };
+        if !statuses.is_empty()
+            || self
+                .flock_get_optional(ws, &meta, &["e", &doc.id])?
+                .is_none()
+        {
+            return Ok(());
+        }
+        match create(&meta) {
+            Ok(_) => return Ok(()),
+            Err(RepoError::EncryptionPolicyMismatch(_)) => {}
+            Err(err) => return Err(map_v2_err(err)),
+        }
+
+        // restore_machine_document wrote exactly one register and created an
+        // empty Loro document. Include tombstones and metadata in the check.
+        let bytes = self.export_flock_bytes_or_empty(ws, &meta)?;
+        let mut original =
+            crate::workspace_bundle::open_flock_from_bytes(Some(&bytes), &self.machine_id().0)?;
+        let rows = original
+            .try_scan(Default::default())
+            .map_err(|_| conflict())?;
+        if !matches!(rows.as_slice(), [row] if row.key == [Value::from("e"), Value::from(doc.id.as_str())]
+            && row.value == Some(Value::Bool(true)) && row.raw.m.is_none())
+        {
+            return Err(conflict());
+        }
+
+        let empty_doc = match create(&doc) {
+            Ok(_) => false, // Already encrypted, or retry after retiring the empty document.
+            Err(RepoError::EncryptionPolicyMismatch(_)) => {
+                let RpcResult::RawBytes {
+                    room_tx_id: TxId::ZERO,
+                    ..
+                } = self.execute(ClientRequest::LoroExportRaw {
+                    namespace: ws.0.clone(),
+                    room: doc.clone(),
+                })?
+                else {
+                    return Err(conflict());
+                };
+                true
+            }
+            Err(err) => return Err(map_v2_err(err)),
+        };
+
+        // Retain the original Flock including clocks outside every synced namespace.
+        // No plaintext state is imported. The empty doc goes first so Meta remains
+        // the retry signal across interruption until both rooms are safe.
+        archive_machine_restore(root, ws, &bytes).map_err(|error| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                format!("cannot archive pre-pairing Meta: {error}"),
+            )
+        })?;
+        if empty_doc {
+            self.delete_room(ws, &doc)?;
+            create(&doc).map_err(map_v2_err)?;
+        }
+        drop(self.execute(ClientRequest::DeleteRoom {
+            namespace: ws.0.clone(),
+            room: meta.clone(),
+        })?);
+        self.created_rooms
+            .write()
+            .remove(&(ws.0.clone(), meta.kind, meta.id.clone()));
+        self.flock_sync_cache.forget_namespace(&ws.0);
+        create(&meta).map_err(map_v2_err)?;
+        Ok(())
     }
 
     pub fn delete_room(&self, workspace_id: &WorkspaceId, room: &RoomKey) -> PortResult<()> {

@@ -1173,6 +1173,7 @@ async fn encrypted_agent_and_cli_written_turns_sign_and_mount_selected_mcp() {
                 new_turn_id: "fallback-0".to_string(),
                 timestamp: "2026-01-01T00:00:01.000Z".to_string(),
                 now_ms: Some(2_000),
+                expected_user_turn_id: None,
             },
         )
         .expect("promote first queued");
@@ -1185,6 +1186,7 @@ async fn encrypted_agent_and_cli_written_turns_sign_and_mount_selected_mcp() {
                 new_turn_id: "fallback-1".to_string(),
                 timestamp: "2026-01-01T00:00:02.000Z".to_string(),
                 now_ms: Some(3_000),
+                expected_user_turn_id: None,
             },
         )
         .expect("promote second queued");

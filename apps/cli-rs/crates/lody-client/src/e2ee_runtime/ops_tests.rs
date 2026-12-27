@@ -576,6 +576,7 @@ struct InviteTestCloudRpc {
     history_calls: AtomicUsize,
     preview_reply: SyncMutex<Value>,
     pending_reply: SyncMutex<Value>,
+    submitted: SyncMutex<Value>,
     created_genesis_hex: SyncMutex<Option<String>>,
 }
 
@@ -612,22 +613,25 @@ impl E2eeCloudRpcPort for InviteTestCloudRpc {
                         .fields
                         .request_id,
                 );
-                Ok(json!({
+                let request = json!({
                     "workspaceId": workspace_id,
+                    "accountId": "0123456789abcdefghjk",
+                    "keyPackageHex": key_package_hex,
                     "requestId": req_id,
                     "state": "pending",
-                }))
+                });
+                *self.submitted.lock() = request.clone();
+                Ok(request)
             }
             E2eeConvexEndpoint::E2eeMembersClaim {
                 workspace_id,
                 request_id,
             } => {
                 self.claim_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(json!({
-                    "workspaceId": workspace_id,
-                    "requestId": request_id,
-                    "state": "pending",
-                }))
+                let request = self.submitted.lock();
+                assert_eq!(request["workspaceId"], workspace_id);
+                assert_eq!(request["requestId"], request_id);
+                Ok(request.clone())
             }
             E2eeConvexEndpoint::E2eeMembersPending { .. } => Ok(self.pending_reply.lock().clone()),
             E2eeConvexEndpoint::E2eeWorkspacesHistory { .. } => {
@@ -728,6 +732,7 @@ async fn invite_join_without_genesis_record_uses_preview_and_skips_member_only_l
         history_calls: AtomicUsize::new(0),
         preview_reply: SyncMutex::new(json!({})),
         pending_reply: SyncMutex::new(json!({})),
+        submitted: SyncMutex::new(Value::Null),
         created_genesis_hex: SyncMutex::new(None),
     });
     let (creator_engine, creator_wire) = build_test_engine(creator_rpc.clone(), now_ms);
@@ -778,6 +783,7 @@ async fn invite_join_without_genesis_record_uses_preview_and_skips_member_only_l
             "genesisRecordHex": genesis_record_hex,
         })),
         pending_reply: SyncMutex::new(json!({})),
+        submitted: SyncMutex::new(Value::Null),
         created_genesis_hex: SyncMutex::new(None),
     });
     let (joiner_engine, joiner_wire) = build_test_engine(joiner_rpc.clone(), now_ms);
@@ -910,6 +916,7 @@ async fn invite_join_without_genesis_record_uses_preview_and_skips_member_only_l
             "offer": standard_offer,
         })),
         pending_reply: SyncMutex::new(json!({})),
+        submitted: SyncMutex::new(Value::Null),
         created_genesis_hex: SyncMutex::new(None),
     });
     let (missing_genesis_engine, missing_genesis_wire) =
@@ -940,6 +947,7 @@ async fn invite_join_without_genesis_record_uses_preview_and_skips_member_only_l
             "genesisRecordHex": genesis_record_hex,
         })),
         pending_reply: SyncMutex::new(json!({})),
+        submitted: SyncMutex::new(Value::Null),
         created_genesis_hex: SyncMutex::new(None),
     });
     let (bad_engine, bad_wire) = build_test_engine(bad_rpc.clone(), now_ms);
@@ -970,6 +978,7 @@ async fn invite_list_pending_preserves_seat_preview_and_handles_absence() {
         history_calls: AtomicUsize::new(0),
         preview_reply: SyncMutex::new(json!({})),
         pending_reply: SyncMutex::new(json!({})),
+        submitted: SyncMutex::new(Value::Null),
         created_genesis_hex: SyncMutex::new(None),
     });
     let (engine, wire_srv) = build_test_engine(rpc.clone(), now_ms);

@@ -21,6 +21,12 @@ The queue item records when the sender enqueued it. When the watcher promotes th
 item, it timestamps the new user history entry with the current server-adjusted
 time. Recovery reuses an existing history entry with its original timestamp.
 
+An encrypted human draft can also arrive by dispatch RPC. Withdrawal removes the
+matching row, drops its RPC offer and retry, and retires its ID in the execution
+journal under the promotion lease. A selected offer rechecks retirement after
+requester verification, before claiming the turn. A fresh watcher can reject a
+retried delivery from the journal even though withdrawal created no history row.
+
 ## MCP selection between turns
 
 Session records the MCP ids mounted at startup. Execution compares them with the
@@ -234,6 +240,15 @@ its non-terminal status, without a CLI history-repair write or history-schema mi
 label opens a confirmation dialog that re-sends the SAME content as a brand-new message
 through the ordinary producer path. The renderer retains the marker as a tombstone and
 supersedes the abandoned entry to `canceled`; it must never revive the old turn.
+
+### Rust completion receipts
+
+In ordinary workspaces, the dispatch watcher and execution service can see a
+partial history after switching daemons. A finished, uncanceled human input with
+a matching normal Rust release (`assistant-<userTurnId>`) proves the reply
+succeeded even before the assistant row arrives. Repair the user row to
+`handled` without moving a newer pointer. The input flag alone still follows
+[interruption and failure recovery](../../../../.agents/notes/implemented/bug-fix/2026-10-15-access-pending-inbox-withdraw.md).
 
 ### Bootstrap scan cost
 

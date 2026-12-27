@@ -22,6 +22,7 @@ export type AppServerClientCommand =
 
 export interface RendererIpcFallback {
   readonly privateSessions?: boolean
+  readonly ownerRemovalRotatesKey?: boolean
   readonly nativeWorkspaceMeta?: boolean
   readonly appServerStreams?: boolean
   invoke(channel: string, ...args: unknown[]): Promise<unknown>
@@ -803,6 +804,8 @@ export function createAppServerIpcRouter(options: {
   return {
     // Private chats need the Rust host, which this router always talks to.
     privateSessions: true,
+    // desktop_remove_member publishes the next epoch only for the owner.
+    ownerRemovalRotatesKey: true,
     nativeWorkspaceMeta: true,
     appServerStreams: true,
     async invoke(channel: string, ...args: unknown[]): Promise<unknown> {

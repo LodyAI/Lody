@@ -1626,6 +1626,7 @@ fn pending_loro_turns_and_promoted_queue_preserve_agent_config_id() {
                 new_turn_id: "fallback".to_string(),
                 timestamp: "2026-01-01T00:00:00.000Z".to_string(),
                 now_ms: Some(1_767_225_600_000),
+                expected_user_turn_id: None,
             },
         )
         .expect("promote loro mq");

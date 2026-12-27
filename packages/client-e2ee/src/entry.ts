@@ -245,6 +245,7 @@ const statusLoss = (value: unknown): AccessLoss | null => {
 /** Reports the installation behind each ledger control: the one whose credential is sent. */
 const observeIdentity = (
   ports: Layer.Layer<PersonalHostPorts, unknown>,
+  pins: PersonalEntryPins,
   observe: (binding: ClientCustodyBinding) => void
 ): Layer.Layer<PersonalHostPorts, unknown> =>
   Layer.effectContext(
@@ -252,6 +253,8 @@ const observeIdentity = (
       const platform = Context.get(services, PersonalHostPlatform);
       return Context.add(services, PersonalHostPlatform, {
         ...platform,
+        confirmsMemberRemoval: (binding, next) =>
+          pins.confirmsMemberRemoval(binding.accountId, next, binding.installationId),
         control: (binding, credential, approval) => {
           observe(binding);
           return platform.control(binding, credential, approval);
@@ -683,6 +686,7 @@ export function personalEntry(options: PersonalEntryOptions) {
                 localAccount: () => recordAccount(true),
                 mode: saved?.phase === 'ready' ? 'open-existing' : 'create-or-open',
               }),
+              options.pins,
               (binding) => {
                 record.identity = binding;
               }

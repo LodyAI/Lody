@@ -809,6 +809,7 @@ void test('routes table-driven e2ee actions to lody-app-server with exact payloa
 
     // Router flags and nativeWorkspaceMeta forwarding.
     assert.equal(harness.router.privateSessions, true)
+    assert.equal(harness.router.ownerRemovalRotatesKey, true)
     assert.equal(harness.router.nativeWorkspaceMeta, true)
     assert.equal(harness.router.appServerStreams, true)
     await harness.router.invoke('nativeWorkspaceMeta.observeEphemeral', {

@@ -3541,9 +3541,8 @@ mod wave_b_controls {
                 "Provider A system v1\n\nInitial frozen role instruction\n\nAudit diff carefully"
             )
         );
-        finish_prompt(&acp_state, &acp_sid_role, "role turn done");
-        wait_for_settled(&hub, &push_sig, &ws, sid_role, "t-role-1").await;
 
+        // Keep the caller active through all creates. An idle parent can be reclaimed.
         // 2. MCP lody_session_create: multi-machine Role requires agentRoleMachineId.
         let multi_err = runtime
             .execute_async(
@@ -3736,6 +3735,8 @@ mod wave_b_controls {
         )
         .await;
 
+        finish_prompt(&acp_state, &acp_sid_role, "role turn done");
+        wait_for_settled(&hub, &push_sig, &ws, sid_role, "t-role-1").await;
         runtime.shutdown().await;
     }
 

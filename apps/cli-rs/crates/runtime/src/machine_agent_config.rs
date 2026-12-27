@@ -755,7 +755,9 @@ fn read_paired_workspace_owner(
         {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(ws_dir.join("remote-bootstrap.json")) else {
+        let Ok(raw) = fs::read_to_string(lody_core::e2ee::retained_binding::remote_bootstrap_path(
+            &ws_dir,
+        )) else {
             continue;
         };
         let Ok(record) = serde_json::from_str::<Value>(&raw) else {

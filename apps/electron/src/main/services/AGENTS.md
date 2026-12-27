@@ -163,3 +163,5 @@ Content frames at most four epochs ahead or from an unknown current-epoch author
 `e2ee-iroh.mts` lives with its workspace entry and follows [these rules](../../../../../packages/iroh-native/AGENTS.md).
 
 Machine sharing (`packages/e2ee-machine-sharing`) passive inspection uses existing entries only (never `openWorkspace`/`readMachineSharing`); counts are diagnostic. Policy errors stay scoped; invalidate sharing before exposing changed heads/counts while unchanged ingest keeps freshness; narrow methods keep secrets in main ([policy](../../../../../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md)).
+
+[Device replacement](../../../../../.agents/notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.md#desktop-host) requires verified revocation, matching account/genesis/membership and verified admission. Drain before switching custody and approval atomically.

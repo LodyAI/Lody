@@ -870,7 +870,11 @@ export async function startFakeE2eeCloud(options: {
           const t = now();
           return json(200, { now: t, timestamp: t, serverTimeMs: t });
         }
-        if (url.pathname === '/api/e2ee/machine-pairing/claim' && req.method === 'POST') {
+        if (
+          (url.pathname === '/api/e2ee/machine-pairing/claim' ||
+            url.pathname === '/api/e2ee/machine-pairing/describe') &&
+          req.method === 'POST'
+        ) {
           const input = JSON.parse(body.toString('utf8')) as E2eeMachinePairingRequests['claim'];
           const ws = workspaces.get(input.workspaceId);
           const session = ws?.pairings.get(input.pairingSessionId);
@@ -881,6 +885,14 @@ export async function startFakeE2eeCloud(options: {
             return json(410, { code: 'e2ee_pairing_expired_create_new_command' });
           if (state.status === 'cancelled')
             return json(409, { code: 'e2ee_pairing_conflict_create_new_command' });
+          if (url.pathname === '/api/e2ee/machine-pairing/describe') {
+            res.setHeader('X-Lody-E2EE-Content-Bucket', bucketId);
+            return json(200, {
+              pairingSessionId: input.pairingSessionId,
+              accountEmail: null,
+              workspaceName: null,
+            });
+          }
           if (state.status === 'pending')
             session.state = {
               ...state,

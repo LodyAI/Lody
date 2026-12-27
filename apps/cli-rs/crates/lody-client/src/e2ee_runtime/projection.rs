@@ -493,12 +493,14 @@ async fn sample_runtime_and_project(
         rt.inspect_verified_ledger().await.ok()
     };
 
+    let mut has_custody = false;
     let mut persisted_ckpt: Option<LedgerCheckpointPayload> = None;
     let mut pending_rotations: Vec<u32> = Vec::new();
     if snap.persisted_revision.is_some()
         && let Some(ref sc) = snap.scope
         && let Ok(Some(stored)) = engine.store.load(sc).await
     {
+        has_custody = !stored.custody_blob.is_empty();
         pending_rotations = stored
             .safety_flags
             .staged_candidates
@@ -517,7 +519,7 @@ async fn sample_runtime_and_project(
     }
 
     let initialized = !local_data_incompatible
-        && (snap.persisted_revision.is_some()
+        && (has_custody
             || (!snap.locked && (ledger_snap.is_some() || !snap.installed_epochs.is_empty()))
             || persisted_ckpt.is_some());
     let effective_revoked = snap.wiped_reason.or(entry_revoked_reason);
@@ -532,7 +534,7 @@ async fn sample_runtime_and_project(
     let ledger_epoch = ledger_snap.as_ref().map(|s| s.epoch).or(snap.active_epoch);
     let awaiting_keys = ledger_epoch.is_some_and(|e| !snap.installed_epochs.contains(&e));
     let sealing_held = !snap.can_seal_writes;
-    let receiving_held = local_data_incompatible
+    let receiving_held = !initialized
         || snap.locked
         || snap.pending_wipe.is_some()
         || effective_revoked.is_some()
@@ -542,7 +544,7 @@ async fn sample_runtime_and_project(
         "pending_wipe"
     } else if effective_revoked.is_some() {
         "revoked"
-    } else if has_pending_pairing && (snap.locked || local_data_incompatible) {
+    } else if has_pending_pairing && (snap.locked || !initialized) {
         "awaiting_approval"
     } else if snap.upgrade_required.is_some() {
         "upgrade_required"
@@ -829,6 +831,7 @@ async fn sample_runtime_and_project(
         "inWriteGrace": snap.write_grace_deadline_ms.is_some() && snap.can_seal_writes,
         "graceRemainingMs": grace_remaining_ms,
         "writeGraceDeadlineMs": snap.write_grace_deadline_ms,
+        "supportsRevokedReset": true,
         "persistedRevision": snap.persisted_revision,
         "genesisHash": genesis_hash,
         "deviceId": device_id,

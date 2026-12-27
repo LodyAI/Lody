@@ -535,6 +535,7 @@ export interface MobileSelfhostServerOptions {
   enableDaemonStreamsWs?: boolean;
   enableCodeCollabWrites?: boolean;
   seedE2ee?: boolean;
+  seedRateLimitProvider?: boolean;
   /** Strip Set-Cookie on auth responses and emit only Set-Better-Auth-Cookie (crossDomain mirror). */
   mirrorCrossDomainCookiesOnly?: boolean;
   email?: string;
@@ -562,6 +563,7 @@ export interface MobileSelfhostReadyInfo {
   machineId: string;
   localProjectId: string | null;
   agentConfigId: string;
+  rateLimitAgentConfigId?: string;
   agentType: string;
   daemonPid: number | null;
   /** Local control endpoint of the plaintext-workspace Rust daemon (MCP via `/mcp-control`). */
@@ -775,6 +777,7 @@ export async function startMobileSelfhostServer(
         }
       | undefined;
     const agentConfigId = 'cfg-scripted-acp';
+    const rateLimitAgentConfigId = options.seedRateLimitProvider ? 'cfg-scripted-quota' : undefined;
     const agentType = 'scripted-acp';
     const projectDir = createGitFixtureRepo(sandbox.root);
     if (enableNativeReads)
@@ -4425,7 +4428,7 @@ export async function startMobileSelfhostServer(
         auth: remoteAuth,
       });
       await seedMfCrdt.join();
-      seedMfFlock.set(['agentConfig', agentConfigId], {
+      const scriptedConfig = {
         id: agentConfigId,
         machineId,
         cliType: 'custom',
@@ -4437,7 +4440,16 @@ export async function startMobileSelfhostServer(
           command: scriptedAcpBin,
           args: ['--event-log', acpEventLogPath],
         },
-      });
+      };
+      seedMfFlock.set(['agentConfig', agentConfigId], scriptedConfig);
+      if (rateLimitAgentConfigId) {
+        seedMfFlock.set(['agentConfig', rateLimitAgentConfigId], {
+          ...scriptedConfig,
+          id: rateLimitAgentConfigId,
+          name: 'Scripted ACP with quota',
+          customAcp: { command: scriptedAcpBin, args: ['--behave', 'rate-limits'] },
+        });
+      }
       const mfSyncRes = await seedMfCrdt.sync();
       assert.equal(mfSyncRes.ok, true, `seedMfCrdt.sync failed: ${JSON.stringify(mfSyncRes)}`);
       await seedMfCrdt.close?.();
@@ -4492,6 +4504,20 @@ export async function startMobileSelfhostServer(
           flock.free?.();
         }
       }, 'daemon machine registration synced to Riverrun meta');
+      if (rateLimitAgentConfigId) {
+        // Populate the daemon's capability cache through real ACP negotiation.
+        for (const configId of [agentConfigId, rateLimitAgentConfigId]) {
+          const { final } = await daemon.sessionControl({
+            type: 'machine/acp-capabilities-refresh',
+            machineId,
+            workspaceId,
+            configId,
+            force: true,
+          });
+          assert.equal(final?.configId, configId);
+          assert.equal(final.success, true, `ACP probe failed for ${configId}: ${final.error}`);
+        }
+      }
     }
 
     const readyInfo: MobileSelfhostReadyInfo = {
@@ -4511,6 +4537,7 @@ export async function startMobileSelfhostServer(
       machineId,
       localProjectId,
       agentConfigId,
+      ...(rateLimitAgentConfigId && { rateLimitAgentConfigId }),
       agentType,
       daemonPid: daemon?.runInfo.pid ?? null,
       daemonControl: daemon
@@ -4590,6 +4617,7 @@ async function runCli() {
       'scripted-acp-bin': { type: 'string' },
       build: { type: 'boolean', default: false },
       'no-seed-e2ee': { type: 'boolean', default: false },
+      'seed-rate-limit-provider': { type: 'boolean', default: false },
       'no-daemon': { type: 'boolean', default: false },
       'ws-daemon': { type: 'boolean', default: false },
       email: { type: 'string' },
@@ -4621,6 +4649,7 @@ async function runCli() {
     startDaemon: !values['no-daemon'],
     enableDaemonStreamsWs: values['ws-daemon'],
     seedE2ee: !values['no-seed-e2ee'],
+    seedRateLimitProvider: values['seed-rate-limit-provider'],
     email: values.email,
     password: values.password,
     signal: shutdown.signal,

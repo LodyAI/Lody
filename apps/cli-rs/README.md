@@ -21,6 +21,13 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 - `crates/scripted-acp` (`lody-scripted-acp`) — Pure-Rust deterministic `ACP over stdio` agent double with explicit file barriers.
 - `crates/conformance` (`lody-conformance`) — Black-box business behavior harness for single-target runs, A/B baseline-vs-candidate comparison, and shared-directory handoff (`Node -> Rust -> Node`).
 
+## Agent session identity
+
+User ACP launches follow the [CLI session identity contract](../cli/README.md#agent-session-identity).
+The runtime sets the Lody Session and workspace owner after merging launch environments.
+A Tab keeps its own Session id and uses its parent as workspace owner. The adapter's
+ACP id is for protocol calls such as resume and fork. Title generation runs separately.
+
 ## Code Collab v3
 
 Electron probes `code-collab/v3-context` over authenticated local IPC. The Rust
@@ -142,6 +149,30 @@ local proxy and Quick Tunnels. Remote process termination and encrypted workspac
 preview control are outside this integration. Without the worker bundle, the
 standalone binary retains the legacy local candidate interface.
 
+## Queued turns and Stop
+
+The first `session/dispatch-turn` request can arrive before or after its Loro
+queue row. Once the daemon sees that row, the request only wakes the queue.
+The stored message supplies the content. Withdrawing it also retires its pending
+request, so a retry cannot submit the original text.
+
+After Stop, a request may promote only its own unpaused, unedited row at the
+front of the ready queue. The daemon checks the turn ID while holding the session
+document lock. If the row disappeared, the next draft stays in place. Natural
+completion can still advance to the next ready message.
+
+## Returning to the TypeScript daemon
+
+In ordinary workspaces, the Rust daemon records each successfully answered human
+input in the same machine's `operations.sqlite3` before publishing idle. The
+TypeScript daemon checks `inbox_inputs.finished` even when a pending history row
+syncs before its reply and a newer turn has replaced `lastHandledUserMsgId`.
+The same transaction records a normal release for the Rust assistant ID in
+`inbox_releases`. This lets [Node reconcile partial history](../cli/src/session/README.md#rust-completion-receipts)
+without treating an answer as an interruption. Older Node versions enforce the
+input fence but may still report a failed send. Neither record contains a prompt
+or starts work.
+
 ## Pairing and starting an encrypted-workspace machine
 
 `lody pair --offer <token> --start` pairs this machine to an encrypted workspace and then
@@ -152,6 +183,34 @@ receives the key once a desktop delivers it. If pairing succeeds but the daemon 
 start, the receipt is still printed (`daemonStarted: false` with `--json`), the error goes to
 stderr, and the exit code is non-zero. Only the `lody` binary honors `--start`. After a reboot
 run `lody daemon start`; nothing starts the daemon at boot.
+
+Approving Rust on the same machine replaces the TS device authorization. Before claiming
+an offer with TS custody present, Rust requires the session-matched response to
+`POST /api/e2ee/machine-pairing/describe` to carry
+`X-Lody-E2EE-Content-Bucket: lody-ec`. The relay must derive this header from the
+workspace's actual encrypted content grant configuration. Keep the v2 JSON unchanged.
+A different bucket stops pairing even on a new machine. An absent header still allows
+a fresh installation without TS custody.
+
+For `e2ee_pairing_storage_incompatible` or `e2ee_pairing_storage_unconfirmed`, keep
+the existing profile and run `lody start --paired-workspace <account/workspace>`
+with the original TS CLI. No new approval is needed for an active TS device. Changing
+the server bucket does not move history. After a compatible upgrade Rust keeps the TS
+activation, device, signed routing record and matching binding intact. Alongside TS
+custody, local pairing writes `rust-activation.json` and remote pairing writes
+`rust-remote-bootstrap.json`. Rust records the pairing source in its device index
+so a TS routing record cannot redirect a local restart. Remote restart requires
+the Rust device's signed record. Older indexes select remote verification when a
+routing record exists and otherwise require a matching local `activation.json`. Returning to TS
+after replacement requires new approval. See the [pairing decision](../../.agents/notes/implemented/feature/2026-10-27-e2ee-remote-machine-pairing.md#rust-cli-upgrades).
+
+After a rotation, the paired daemon can receive its encrypted key directly from the
+verified publication's staged group, even if the publisher closes before mailbox
+delivery. The normal mailbox remains available when staging fails or the machine
+joined later. In `lody doctor --daemon --json`, `currentKeyPending` indicates
+that the active key is missing. During write grace, `allowsWrites` can be true
+while messages encrypted with the new key still await delivery. The daemon retries
+automatically.
 
 Internal testers install the nightly single-file binary on macOS or Linux with
 `curl -fsSL <installer url> | sh -s -- --channel nightly --runtime rust [--e2ee-offer <token>]`
@@ -191,9 +250,17 @@ ordinary workspace requests for machine status, Agent configuration, built-in
 runtime installation, capability refresh and sign-in. The local build does not
 start this listener. Sign-in may still require the provider CLI on the host.
 
-Use an isolated test account and data directory. The experimental Agent store
-reads migrated TypeScript v1 files under `agent-configs/` and imports older
-Rust files from `loro/` on first use. Run one owner per data directory.
+Use an isolated test account and data directory. Run one owner per data directory.
+Ordinary workspaces share TypeScript v1 files under `agent-configs/` and import
+older Rust files from `loro/` on first use.
+
+Encrypted workspaces keep a separate file under `agent-configs/encrypted/` for
+each workspace, genesis, machine and machine device identity. Restarting with
+the same identity retains its settings. Pairing a new identity starts without
+the previous device's custom Agents or execution approvals. Older Rust files
+have no device binding. Even on the same machine, upgrading leaves those files
+untouched and requires setting up custom Agents and approvals again.
+
 Background setup keeps launch settings private and publishes the display
 projection after verification. Per-account isolation is not implemented. A successful probe
 alone does not establish that an Agent can complete a turn.
@@ -220,6 +287,16 @@ new device. Mailbox fetch uses `credential`. The self-host server keeps a
 digest for append retries so it can compare requests without retaining the
 signer secret. Never log recovery inputs or file results.
 
+## Mobile device reset after revocation
+
+After a completed wipe, `get_state` reports `phase: "revoked"`. Only on explicit
+confirmation, send the E2EE action `reset_revoked_identity` with `confirm: true`,
+the pinned `genesisHash` and that state's `persistedRevision` as `expectedRevision`.
+Require `supportsRevokedReset` on the state and `identityReset` with a new locked
+revision in the reply. Ordinary lock and pending-wipe completion retain revocation.
+The old device remains revoked. Request a new pairing code and obtain separate
+approval from a current device before opening content.
+
 ## Local namespace storage
 
 Following [whitepaper §1.2](../../specs/e2ee/whitepaper.md#12-scope-and-assumptions),
@@ -229,6 +306,15 @@ the engine atomically decrypts legacy `schema_version = 2` files in place using 
 original device custody. A missing or incorrect key leaves the file sealed for retry.
 Subsequent opens need no storage key. Workspace unlock, device key protection and
 encrypted sync still apply.
+
+Older desktop builds could restore the local machine before personal unlock.
+On the first writable personal unlock, a cloud workspace with no machine keyring
+owner or configured remote can recover when its plaintext Meta contains only the
+local machine's existence marker and its plaintext machine document has never
+been written. The hub saves the original
+Meta snapshot under `loro/pre-pairing-<hex workspace id>-*.flock` before replacing
+the placeholders. No archived registers are imported. Additional Meta entries
+or edits to the plaintext document leave both rooms intact and block recovery.
 
 ## Build and verification
 

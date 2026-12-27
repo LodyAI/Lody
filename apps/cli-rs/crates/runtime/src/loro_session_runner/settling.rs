@@ -125,6 +125,34 @@ impl LoroSessionRunner {
         let retire_agent_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink_ref: &dyn SessionHistorySink = sink;
         let hooks = FinalizationHooks {
+            // On rollback Node may see the pending row before its completion
+            // syncs. Commit the same per-input receipt Node checks before idle.
+            record_completed_input: Some(Box::new(move || {
+                Box::pin(async move {
+                    let requester = {
+                        let guard = slot.lock();
+                        if guard.ownership_lost
+                            || guard.in_flight_turn_id.as_deref() != Some(turn_id)
+                        {
+                            return;
+                        }
+                        guard.in_flight_human_requester.clone()
+                    };
+                    let Some(requester) = requester else { return };
+                    let inbox = Arc::clone(&self.deps.inbox);
+                    let ws = workspace_id.clone();
+                    let sid = SessionId(session_id.to_owned());
+                    let tid = lody_ports::TurnId(turn_id.to_owned());
+                    if let Some(result) = tokio::task::spawn_blocking(move || {
+                        inbox.record_completed_human_input(&ws, &sid, &tid, &requester)
+                    })
+                    .await
+                    .warn_on_err("loro_runner.record_completed_input_join")
+                    {
+                        result.log_warn_if_err("loro_runner.record_completed_input");
+                    }
+                })
+            })),
             cancel_pending_permissions: if pending_perms.is_empty() {
                 None
             } else {

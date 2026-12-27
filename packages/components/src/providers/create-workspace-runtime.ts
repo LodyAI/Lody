@@ -179,6 +179,7 @@ import { scheduleDocumentFromMirrorState } from '@lody/shared/schedule-repositor
 import { LocalLoroTransportAdapter } from '@lody/shared/local-loro-transport';
 import { clientLossEffects } from '@/lib/e2ee-client-loss-effects';
 import type { WorkspaceId } from '@lody/shared';
+import { withdrawRemoteQueueItem } from './remote-queue-withdraw';
 import { createDirectWorkspaceWriter } from './workspace-writer-impl';
 import { logTokenProviderEvent } from './loro-streams-token-diagnostics';
 import {
@@ -7229,6 +7230,27 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     acquirePreviewVisualCommentStore: previewVisualCommentStoreCache.acquire,
     releasePreviewVisualCommentStoreRef: previewVisualCommentStoreCache.releaseRef,
   });
+
+  if (protectedContent && !isElectronRenderer()) {
+    workspaceWriter.withdrawSessionMessage = async (machineId, sessionId, queueItemId) => {
+      const store = await sessionStoreCache.acquire(sessionId);
+      try {
+        await withdrawRemoteQueueItem({
+          workspaceId,
+          machineId,
+          sessionId,
+          queueItemId,
+          store,
+          userId: deps.accountId,
+          getMachineProtocolCapabilities,
+          requestEncryptedFeature: requestEncryptedFeatureViaRuntime,
+          writer: workspaceWriter,
+        });
+      } finally {
+        sessionStoreCache.releaseRef(sessionId);
+      }
+    };
+  }
 
   releaseIdleDocumentStoresBeforeReconnect = async () => {
     // Keep the warm-cache delay during normal navigation, but trim idle joined

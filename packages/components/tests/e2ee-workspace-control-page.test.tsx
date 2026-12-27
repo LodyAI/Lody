@@ -543,6 +543,10 @@ describe('encrypted workspace control page reading', () => {
       (document.querySelector('[data-testid="e2ee-member-remove"]') as HTMLElement).click()
     );
     expect(document.querySelector('[data-testid="e2ee-member-remove-rotate"]')).toBeNull();
+    expect(
+      document.querySelector('[data-testid="e2ee-member-remove-dialog"]')?.textContent
+    ).toContain('e2ee.members.removeEffectRotate');
+    expect(remove).not.toHaveBeenCalled();
     await act(async () =>
       (
         document.querySelector('[data-testid="e2ee-member-remove-confirm"]') as HTMLButtonElement

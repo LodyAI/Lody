@@ -830,9 +830,7 @@ void test('5D-1: management ledger transport pages past 256 pages sending cursor
   )
 })
 
-void test('the relay copy of a member invitation reaches the approving host intact for verification', async () => {
-  // Automatic email admission verifies this copy itself; dropping it here would silently
-  // turn every genuine email invitation into an explicit approval.
+void test('member submit and review require the full relay request even when the applicant only needs progress', async () => {
   const offer = {
     version: 2,
     workspaceId: access.workspaceId,
@@ -858,15 +856,26 @@ void test('the relay copy of a member invitation reaches the approving host inta
     expiresAt: 9_000_000_000_000,
     offer
   }
-  const read = await Effect.runPromise(
-    Effect.scoped(
-      Effect.flatMap(
-        build(async () => response(reply)),
-        (client) => client.memberRead({ ...access, requestId: reply.requestId })
+  const submit = (client) =>
+    client.memberSubmit({ token: offer.token, keyPackageHex: reply.keyPackageHex })
+  const read = (client) => client.memberRead({ ...access, requestId: reply.requestId })
+  const { accountId, workspaceId, requestId, state } = reply
+  for (const operation of [submit, read]) {
+    const run = (value) =>
+      Effect.runPromise(
+        Effect.scoped(
+          Effect.flatMap(
+            build(async () => response(value)),
+            operation
+          )
+        )
       )
+    assert.deepEqual(await run(reply), reply)
+    await assert.rejects(
+      run({ accountId, workspaceId, requestId, state }),
+      (error) => error.reason === 'invalid-response'
     )
-  )
-  assert.deepEqual(read.offer, offer)
+  }
 })
 
 void test('the member list stays usable when it holds an unsigned or unreadable invitation', async () => {
@@ -1368,7 +1377,7 @@ for (const mode of ['conflict', 'empty', 'misbound', 'paged']) {
             return response(suffix)
           })
           const log = client.ledgerLog(access.workspaceId, undefined, {
-            position: () => Effect.succeed('retained-prefix'),
+            positionFor: () => Effect.succeed('retained-prefix'),
             ingest: (page) =>
               Effect.sync(() => {
                 ingested.push(page)

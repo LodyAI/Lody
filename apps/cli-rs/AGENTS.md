@@ -13,9 +13,10 @@ Root `AGENTS.md` and [`specs/rust-cli-daemon-architecture.md`](../../specs/rust-
 - Keep `[lints] workspace = true` (and `#![forbid(unsafe_code)]`) on every workspace crate except `lody-mobile-uniffi` (UniFFI FFI glue) and `lody-win-pipe-acl` (narrow `#[cfg(windows)]` pipe ACL, Job Object, and process-liveness FFI isolation), both of which still retain the workspace Clippy lints (including `await_holding_lock = "deny"`) and `unused_must_use = "deny"`; keep `cargo test -p lody-arch-check` green, as it mechanically enforces the four-layer and hexagonal dependency DAG, `forbid(unsafe_code)` isolation, file-size ceiling, no direct stdio in library crates, and the side-effect/error-swallow ratchets.
 - Only RepoEngine leases [Meta peers](../../.agents/docs/meta-peer-lease.md), including for UniFFI.
 - Only RepoEngine syncs rooms with the cloud: one remote per workspace (`default`), configured by `rooms.rs`'s `workspace_remote_config`. A write to the engine is enough; never export or import room data to upload, download or forward it. The daemon reaches rooms through `lody_core::workspace_rooms`, whose module doc lists the invariants.
-- Preserve existing SQLite filenames and schemas during the rollout so a shared `LODY_DATA_DIR` can switch between the Node CLI and the Rust daemon without data loss.
-- Do not create substitute SQLite, JSON, or in-memory implementations for Loro documents, Flock catalogs, or Roost session history; `crates/engine` (`RepoEngineClient` and its companion adapters in `LoroEngineHub`) now implements the official Rust `loro-repo-engine` / `flock-rs` / Roost integrations.
-- Interrupt & Send binds the observed assistant before admitting a follow-up. Cancel only after admission with `pauseInbox: false`. Keep ordinary queue IDs stable and reissue paused drafts under fresh IDs.
+- Preserve SQLite filenames, schemas, TS custody and bootstrap in shared `LODY_DATA_DIR`. [Persist successful human releases](README.md#returning-to-the-typescript-daemon) before idle. [Check storage](README.md#pairing-and-starting-an-encrypted-workspace-machine) before TS replacement. Restore only independently admitted Rust devices, including those awaiting keys.
+- Use only official `loro-repo-engine`, `flock-rs` and Roost adapters in `crates/engine`. Never emulate them in SQLite, JSON or memory.
+- Interrupt & Send binds the observed assistant before admission, then cancels with `pauseInbox: false`. Preserve ordinary queue IDs. Reissue paused drafts with fresh IDs.
+- [Queued RPCs](README.md#queued-turns-and-stop) wake stored drafts. Never replay RPC copies. After Stop, match IDs during promotion.
 - Cross-machine MCP writes the follow-up to the shared queue first. Only the initial submission may publish a matching cancelRequest and lastCanceledTurn after successful sync, and only on machines supporting sessionCancelPolicy. Recovery never targets a later turn. An interrupt_requested receipt confirms publication, not completion.
 - `SessionId` values are globally unique across workspaces; do not add extra path nesting, disambiguation queries, or tests assuming two workspaces share the same `SessionId`.
 - Keep `lody_ports::SessionImageMime` in parity with `@lody/shared` `image-sniff.ts` (allowed raster magic bytes, non-image/disallowed-raster rejection, non-ASCII-safe Base64 prefix decode, and unrecognized-byte hint fallback); `SESSION_IMAGE_PROMPT_MAX_RAW_BYTES` (`3.75 MiB` raw / `5 MiB` Base64) matches the client composer budget while Rust ingestion retains the `5 MiB` raw cap.
@@ -41,6 +42,8 @@ Ordinary remote Code Collab saves require encrypted parameters and explicit mach
 - Keep local tests fast: seed large fixtures in batches rather than per-item commit loops, reuse cached workspace binaries (`--locked` + freshness stamp + cross-process lock) instead of repeatedly spawning `cargo build`, and use bounded waits or explicit signals rather than real sleeps or unbounded `yield_now` spins.
 
 ## Mobile and E2EE client hard invariants
+
+Desktop member join receipts must match the signed request, relay response and current account, including on retry.
 
 Code outside these modules that touches mobile lifecycle, mode pins, Convex endpoints, E2EE key custody, or Streams remotes must preserve all six invariants below. See module-top `//!` doc comments in `pins.rs`, `runtime.rs`, `e2ee_runtime/mod.rs`, `prod_backend.rs`, and `lody-mobile-uniffi/src/lib.rs`.
 

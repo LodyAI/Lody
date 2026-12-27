@@ -17,6 +17,7 @@ import {
   SettingsModalNav,
   SettingsPaneTitle,
 } from '../src/components/settings/desktop-settings-modal';
+import { preloadSettingsPanel } from '../src/components/settings/settings-code';
 import { SettingsPaneHeaderProvider } from '../src/components/settings/settings-page-header';
 import { SettingsSubpageRow } from '../src/components/settings/settings-subpage-row';
 import {
@@ -418,11 +419,16 @@ describe('desktop settings navigation', () => {
   it('closes DesktopSettingsModal on browser popstate while staying open across initial mount', async () => {
     store.set(settingsDialogOpenAtom, true);
     store.set(settingsPluginTargetAtom, { pluginId: 'demo-plugin' });
-    const testPlatform = {
+    const unexpectedCloudCommand = async () => {
+      throw new Error('Navigating settings must not run a cloud command');
+    };
+    const testPlatform: PlatformProvider = {
       ...TEST_CLOUD_PLATFORM,
       cloudApi: {
-        ...TEST_CLOUD_PLATFORM.cloudApi!,
-        useQuery: () => undefined as never,
+        useQuery: () => undefined,
+        useOptionalAuthenticatedQuery: () => ({ data: undefined, error: null, retry: () => {} }),
+        useMutation: () => unexpectedCloudCommand,
+        useAction: () => unexpectedCloudCommand,
       },
     };
     container = document.createElement('div');
@@ -475,7 +481,9 @@ describe('desktop settings navigation', () => {
 
     await act(async () => {
       store.set(settingsActiveTabAtom, 'about');
+      await preloadSettingsPanel('about');
     });
+    expect(viewport!.querySelector('[aria-label="Share app usage data"]')).not.toBeNull();
     expect(viewport!.scrollTop).toBe(0);
 
     await act(async () => {

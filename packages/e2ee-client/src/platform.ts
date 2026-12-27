@@ -197,6 +197,12 @@ export class PersonalHostPlatform extends Context.Service<
       binding: ClientCustodyBinding,
       credential: Uint8Array
     ): import('./remote-machine').PersonalRemoteMachinePorts;
+    /** Confirmed removal of the current installation's membership for this pending
+     * invitation. Permits preparing a replacement only, never admission. */
+    confirmsMemberRemoval?(
+      binding: ClientCustodyBinding,
+      next: PersonalPairingOffer
+    ): Effect.Effect<boolean, unknown>;
     /** Replacement requires actual quiescence of every owner of the old incarnation before its atomic switch. */
     drainOld?(binding: ClientCustodyBinding): Effect.Effect<void, unknown>;
     /** Upper bound of each remote round held under a serial permit; see `boundedBy`. */

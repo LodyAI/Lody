@@ -438,6 +438,7 @@ const ADMITTED_E2EE_ACTIONS: &[&str] = &[
     "lock",
     "unlock",
     "complete_pending_wipe",
+    "reset_revoked_identity",
     "security_code",
     "desktop_prepare_creation",
     "desktop_record_created",

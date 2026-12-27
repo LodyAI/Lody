@@ -28,6 +28,11 @@ Returning `undefined` leaves the optional runtime absent; no host is enabled by 
 [Personal-host composition](../e2ee-client/README.md#shared-platform-runtime)
 explains the owned implementation.
 
+For team invitations, `prepareMemberJoin` returns `requestId` and `state` bound to
+the signed-in applicant's `accountId` and the invitation's `workspaceId`.
+The host verifies admission through `claimMemberJoin`.
+Approvers use `memberJoinRequests` for the applicant account and key package.
+
 The separate `./host-keys` entry adds
 an unconnected host identity lifecycle seam using the workspace's Effect version.
 It does not enable encrypted workspaces or register IPC handlers.

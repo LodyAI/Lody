@@ -1,11 +1,21 @@
 // @vitest-environment jsdom
 
-import { act } from 'react';
+import { act, useReducer } from 'react';
+import { AppCompositionContext } from '../src/lib/app-composition';
+import { Provider, createStore } from 'jotai';
+import { currentWorkspaceIdAtom, userAtom } from '../src/atoms';
+import { runtimeAtom } from '../src/atoms/runtime';
+import { runtimeInitializingAtom } from '../src/atoms/control-connection';
+import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
+import { developerModeEnabledAtom, e2eeWorkspaceCreationEnabledAtom } from '../src/atoms/settings';
+import { clearAllWorkspaceAccessDeniedForTest } from '../src/lib/workspace-route-guard';
 import {
   createRootRoute,
   createRoute,
   createRouter,
   createHashHistory,
+  createMemoryHistory,
+  useParams,
   Outlet,
   RouterProvider,
   type AnyRouter,
@@ -17,9 +27,11 @@ import type { PlatformE2eeWorkspaces, PlatformSessionState } from '@lody/platfor
 import {
   listPendingE2eeWorkspaces,
   readE2eeGenesisPin,
+  readWorkspaceModeProof,
   savePendingE2eeWorkspace,
 } from '../src/lib/e2ee-workspace-storage';
-import { writePreferredWorkspaceSlug } from '../src/lib/workspace';
+import { readPreferredWorkspaceSlug, writePreferredWorkspaceSlug } from '../src/lib/workspace';
+import { cacheWorkspaceInfo, getCachedWorkspaceId } from '../src/lib/local-storage-cache';
 import { captureReferral, REFERRAL_ERROR_KEYS } from '../src/lib/referral-attribution';
 
 const fixture = vi.hoisted(() => ({
@@ -46,6 +58,7 @@ const fixture = vi.hoisted(() => ({
   cancelPreparation: false,
   convexAuthenticated: true,
   organizationsLoading: false,
+  access: undefined as { status: string; organizationId?: string } | undefined,
   liveSession: { isPending: false, isRetrying: false, error: null as Error | null },
   referralLead: false,
   referralFailure: null as Error | null,
@@ -60,6 +73,7 @@ vi.mock('@tanstack/react-router', async (original) => ({
   ...(await original<object>()),
   createFileRoute: () => (options: unknown) => ({
     options,
+    useParams: () => useParams({ strict: false }),
     useSearch: () => ({
       redirect: fixture.redirect,
       allowExisting: fixture.allowExisting,
@@ -83,18 +97,31 @@ vi.mock('react-i18next', async (importOriginal) => ({
   ...(await importOriginal<typeof import('react-i18next')>()),
   useTranslation: () => stable.translation,
 }));
-vi.mock('jotai', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('jotai')>()),
-  useAtomValue: () => fixture.creationEnabled,
+vi.mock('@/components/boot-navigate', async () => ({
+  BootNavigate: (
+    await vi.importActual<typeof import('@tanstack/react-router')>('@tanstack/react-router')
+  ).Navigate,
+}));
+vi.mock('@/components/blocking-wait-placeholder', () => ({
+  BlockingWaitPlaceholder: () => <div>Waiting for admission</div>,
 }));
 vi.mock('@/lib/posthog-context', () => ({ usePostHog: () => null }));
-const platform = vi.hoisted(() => ({
+type CreationPort = Pick<
+  PlatformE2eeWorkspaces,
+  'prepareCreation' | 'create' | 'describe' | 'history'
+>;
+const platform = vi.hoisted((): { e2eeWorkspaces: CreationPort } => ({
   e2eeWorkspaces: {
-    prepareCreation: async (input: { requestId: string; name: string; slug: string }) => {
+    prepareCreation: async (input) => {
       if (fixture.cancelPreparation) throw new Error('e2ee_creation_cancelled');
-      return { ...input, genesisRecordHex: 'aa', genesisHashHex: 'bb'.repeat(32) };
+      return {
+        ...input,
+        genesisRecordHex: 'aa',
+        genesisHashHex: 'bb'.repeat(32),
+        deviceCredentialHash: 'cc',
+      };
     },
-    create: (request: Parameters<PlatformE2eeWorkspaces['create']>[0]) => fixture.create(request),
+    create: (request) => fixture.create(request),
     describe: async () => {
       throw new Error('unused');
     },
@@ -121,6 +148,7 @@ vi.mock('@lody/platform/react', async () => {
         },
         () => fixture.referralLead
       );
+      if (operation.name === 'auth:getWorkspaceAccessBySlug') return fixture.access;
       if (operation.name === 'referrals:getCheckoutOffer') {
         return args === 'skip' ? undefined : { discount: hasLead, sendCode: false, bound: false };
       }
@@ -151,6 +179,7 @@ vi.mock('@/hooks/use-authenticated-convex', () => ({
 vi.mock('@/hooks/useStableSession', () => ({
   useStableSession: () => ({
     data: { user: { id: 'account' } },
+    hasLocalToken: true,
     ...fixture.liveSession,
   }),
 }));
@@ -214,6 +243,8 @@ vi.mock('@/components/local-workspaces/start-move', () => ({
 }));
 
 import { Route } from '../src/routes/workspace/create';
+import { HomeRoute } from '../src/routes/index';
+import { Route as WorkspaceRoute } from '../src/routes/$workspaceName';
 import {
   createCloudE2eeWorkspaces,
   E2eeActionTimeoutError,
@@ -224,13 +255,17 @@ import {
 
 const pending = { accountId: 'account', requestId: 'request-1', name: 'Saved', slug: 'saved' };
 const defaultPort = platform.e2eeWorkspaces;
+let store: ReturnType<typeof createStore>;
 let root: Root | undefined;
 let container: HTMLDivElement | undefined;
 
 beforeEach(() => {
   localStorage.clear();
+  store = createStore();
+  vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
   platform.e2eeWorkspaces = defaultPort;
   stable.session = { status: 'authenticated', user: { id: 'account' } };
+  fixture.access = undefined;
   fixture.redirect = undefined;
   fixture.allowExisting = undefined;
   fixture.moveFrom = undefined;
@@ -266,18 +301,30 @@ beforeEach(() => {
 });
 afterEach(() => {
   act(() => root?.unmount());
+  vi.restoreAllMocks();
+  clearAllWorkspaceAccessDeniedForTest();
   container?.remove();
   root = undefined;
 });
 
-const Component = (Route as unknown as { options: { component: () => JSX.Element } }).options
-  .component;
-const rerender = () => act(async () => root!.render(<Component />));
+const Component = Route.options.component!;
+const rerender = () =>
+  act(async () =>
+    root!.render(
+      <Provider store={store}>
+        <Component />
+      </Provider>
+    )
+  );
 async function render() {
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
-  await act(async () => root!.render(<Component />));
+  if (fixture.creationEnabled) {
+    store.set(developerModeEnabledAtom, true);
+    store.set(e2eeWorkspaceCreationEnabledAtom, true);
+  }
+  await rerender();
 }
 const input = (id: string) => container!.querySelector<HTMLInputElement>(`#${id}`)!;
 const button = (label: string) =>
@@ -368,6 +415,7 @@ describe('moving a local workspace', () => {
       );
       expect(fixture.opened).toEqual(['https://checkout.test/pay']);
       expect(fixture.moves).toEqual([['lw_one', 'ws-paid']]);
+      expect(store.get(currentWorkspaceIdAtom)).toBe('ws-paid');
       expect(navigate).toHaveBeenCalledWith(billing);
     });
 
@@ -533,7 +581,7 @@ describe('what the user entered survives background account work', () => {
           history: unusedAction,
         },
         refreshWorkspaces: async () => {},
-      }) as typeof platform.e2eeWorkspaces;
+      });
     });
 
     const submitEncrypted = async () => {
@@ -553,6 +601,16 @@ describe('what the user entered survives background account work', () => {
       expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([]);
       expect(container!.textContent).not.toContain('e2ee.create.failed');
     };
+
+    it('leaves the new account selection alone when the previous creation replies', async () => {
+      await submitEncrypted();
+      stable.session = { status: 'authenticated', user: { id: 'another' } };
+      await rerender();
+      writePreferredWorkspaceSlug('another-team');
+      await act(async () => deliverReply());
+      expect(readPreferredWorkspaceSlug()).toBe('another-team');
+      expect(getCachedWorkspaceId('private')).toBeNull();
+    });
 
     it('opens after a submitted creation once the check recovers', async () => {
       await submitEncrypted();
@@ -623,6 +681,164 @@ describe('what the user entered survives background account work', () => {
 
 describe('create workspace route encrypted creation (zero draft UI + silent reconciliation)', () => {
   const hash = 'bb'.repeat(32);
+
+  it.each([
+    { order: ['runtime', 'restart', 'runtime'], denial: 'not_member' },
+    { order: ['runtime', 'list', 'server'], denial: 'not_member' },
+    { order: ['runtime', 'server', 'list'], denial: 'not_found' },
+    { order: ['list', 'runtime', 'server'], denial: 'not_member' },
+    { order: ['server', 'runtime', 'list'], denial: 'not_found' },
+    { order: [], denial: 'not_member' },
+    { order: [], denial: 'not_found' },
+  ] as const)(
+    'keeps the new workspace through $order and leaves on $denial',
+    async ({ order, denial }) => {
+      fixture.allowExisting = true;
+      store.set(developerModeEnabledAtom, true);
+      store.set(e2eeWorkspaceCreationEnabledAtom, true);
+      const personal = { id: 'old', slug: 'personal', name: 'Personal' };
+      const vault = { id: 'new', slug: 'vault', name: 'Vault', contentMode: 'e2ee' as const };
+      fixture.organizations = [personal];
+      fixture.activeOrganization = personal;
+      writePreferredWorkspaceSlug(personal.slug);
+      cacheWorkspaceInfo(vault.slug, 'obsolete', 'Previous holder');
+      fixture.create = async ({ name, slug }) => ({
+        workspaceId: vault.id,
+        name,
+        slug,
+        contentMode: 'e2ee',
+        contentModeVersion: 1,
+        genesisHash: hash,
+        cryptoOrgId: hash,
+        activation: 'control-only',
+      });
+      store.set(userAtom, { id: 'account' } as never);
+      const Guard = WorkspaceRoute.options.component!;
+      let refresh!: () => void;
+      const rootRoute = createRootRoute({ component: Outlet });
+      const workspace = createRoute({
+        getParentRoute: () => rootRoute,
+        path: '/$workspaceName',
+        component: function WorkspaceWithUpdates() {
+          const [, update] = useReducer((n) => n + 1, 0);
+          refresh = update;
+          return <Guard />;
+        },
+      });
+      let router = createRouter({
+        history: createMemoryHistory({ initialEntries: ['/workspace/create'] }),
+        routeTree: rootRoute.addChildren([
+          createRoute({ getParentRoute: () => rootRoute, path: '/', component: HomeRoute }),
+          createRoute({
+            getParentRoute: () => rootRoute,
+            path: '/workspace/create',
+            component: Component,
+          }),
+          workspace.addChildren([
+            createRoute({
+              getParentRoute: () => workspace,
+              path: 'chat',
+              component: () => <div>Vault chat</div>,
+            }),
+          ]),
+          createRoute({
+            getParentRoute: () => rootRoute,
+            path: '/personal/chat',
+            component: () => <div>Personal chat</div>,
+          }),
+        ]),
+      });
+      container = document.createElement('div');
+      document.body.append(container);
+      const mount = () =>
+        act(async () => {
+          fixture.router = router;
+          root = createRoot(container!);
+          await router.load();
+          root!.render(
+            <AppCompositionContext.Provider value="cloud">
+              <Provider store={store}>
+                <RouterProvider router={router} />
+              </Provider>
+            </AppCompositionContext.Provider>
+          );
+        });
+      await mount();
+      await typeInto('workspace-name', vault.name);
+      await typeInto('workspace-slug', vault.slug);
+      await act(async () =>
+        container!
+          .querySelector<HTMLButtonElement>('[data-testid="e2ee-workspace-create"]')!
+          .click()
+      );
+      await click('organization.createWorkspace');
+
+      // Supply the runtime's mode verdict from the evidence reachable at mount,
+      // before either the list or the access query knows about the creation.
+      const target = { accountId: 'account', workspaceSlug: vault.slug };
+      const beginAdmission = async (workspaceId: string | null) => {
+        expect(router.state.location.pathname).toBe('/vault/chat');
+        expect(workspaceId).toBe(vault.id);
+        const descriptor =
+          workspaceId &&
+          readWorkspaceModeProof(localStorage, target.accountId, workspaceId, vault.slug);
+        await act(async () => {
+          store.set(runtimeInitializingAtom, true);
+          store.set(
+            workspaceContentModeAtom,
+            workspaceId && descriptor
+              ? { ...target, workspaceId, descriptor }
+              : { ...target, workspaceId: null, descriptor: null }
+          );
+        });
+        expect(container!.textContent).toBe('Waiting for admission');
+      };
+      await beginAdmission(store.get(currentWorkspaceIdAtom));
+      let admitted = false;
+      for (const source of order) {
+        if (source === 'restart') {
+          // Drop the renderer before the directory or membership query catches up.
+          act(() => root!.unmount());
+          router.history.destroy();
+          store = createStore();
+          store.set(userAtom, { id: target.accountId } as never);
+          router = createRouter({
+            history: createMemoryHistory({ initialEntries: ['/'] }),
+            routeTree: router.routeTree,
+          });
+          await mount();
+          await beginAdmission(getCachedWorkspaceId(vault.slug));
+          admitted = false;
+          continue;
+        }
+        await act(async () => {
+          if (source === 'runtime') {
+            store.set(runtimeAtom, {
+              ...target,
+              workspaceId: vault.id,
+              contentMode: 'e2ee',
+            } as never);
+            store.set(runtimeInitializingAtom, false);
+            admitted = true;
+          } else if (source === 'list') {
+            fixture.organizations = [personal, vault];
+            fixture.activeOrganization = vault;
+          } else {
+            fixture.access = { status: 'member', organizationId: vault.id };
+          }
+          refresh();
+        });
+        expect(container.textContent).toBe(admitted ? 'Vault chat' : 'Waiting for admission');
+      }
+      fixture.access =
+        denial === 'not_member' ? { status: denial, organizationId: vault.id } : { status: denial };
+      await act(async () => refresh());
+      expect(router.state.location.pathname).toBe('/personal/chat');
+      expect(container.textContent).toBe('Personal chat');
+      expect(readPreferredWorkspaceSlug()).not.toBe(vault.slug);
+      router.history.destroy();
+    }
+  );
 
   it('does not auto-reconcile or hijack navigation after a timed-out request once the user edits the form', async () => {
     fixture.creationEnabled = true;
@@ -723,6 +939,7 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
   it('returns to the editable form and discards pending intent when device confirmation is cancelled', async () => {
     fixture.creationEnabled = true;
     fixture.cancelPreparation = true;
+    writePreferredWorkspaceSlug('personal');
     await render();
     await typeInto('workspace-name', 'Private');
     await typeInto('workspace-slug', 'private');
@@ -734,6 +951,7 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
     expect(input('workspace-name').disabled).toBe(false);
     expect(input('workspace-name').value).toBe('Private');
     expect(container!.textContent).not.toContain('e2ee.create.failed');
+    expect(readPreferredWorkspaceSlug()).toBe('personal');
     expect(container!.querySelector('[data-testid="e2ee-creation-requests"]')).toBeNull();
     expect(fixture.create).not.toHaveBeenCalled();
     expect(fixture.createOrganization).not.toHaveBeenCalled();
@@ -813,6 +1031,7 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
         slug: pending.slug,
       })
     );
+    expect(store.get(currentWorkspaceIdAtom)).toBe('ws-reconciled');
     expect(readE2eeGenesisPin(localStorage, 'account', 'ws-reconciled')).toBe(hash);
     expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([]);
     expect(navigate).toHaveBeenCalledWith({
@@ -877,6 +1096,7 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
         slug: pending.slug,
       })
     );
+    expect(store.get(currentWorkspaceIdAtom)).toBe('ws-reconciled');
     expect(readE2eeGenesisPin(localStorage, 'account', 'ws-reconciled')).toBe(hash);
     expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([]);
     expect(navigate).toHaveBeenCalledWith({
@@ -902,15 +1122,13 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
       cryptoOrgId: hash,
       activation: 'control-only' as const,
     }));
-    const Component = (Route as unknown as { options: { component: () => JSX.Element } }).options
-      .component;
     await render();
     expect(fixture.create).not.toHaveBeenCalled();
     expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([pending]);
     expect(navigate).not.toHaveBeenCalled();
 
     fixture.convexAuthenticated = true;
-    await act(async () => root!.render(<Component />));
+    await rerender();
     expect(fixture.create).toHaveBeenCalledTimes(1);
     expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([]);
     expect(navigate).toHaveBeenCalledWith({
@@ -1049,8 +1267,6 @@ it('follows an in-app post-creation redirect through the desktop hash router', a
   const pathname = window.location.pathname;
   window.location.hash = '#/workspace/create';
   const rootRoute = createRootRoute({ component: Outlet });
-  const Component = (Route as unknown as { options: { component: () => JSX.Element } }).options
-    .component;
   const router = createRouter({
     history: createHashHistory(),
     routeTree: rootRoute.addChildren([

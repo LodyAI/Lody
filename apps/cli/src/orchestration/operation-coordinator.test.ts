@@ -48,7 +48,18 @@ const queuedResults = (store: LodyOperationStore, workspaceId: WorkspaceId) =>
 const roots = new Set<string>();
 const TEST_NOW_MS = Date.parse('2026-07-20T00:00:00Z');
 
+class StoreWatch extends EventEmitter {
+  closed = false;
+  constructor(readonly change: (filename: string | Buffer | null) => void) {
+    super();
+  }
+  close() {
+    this.closed = true;
+  }
+}
+
 const makeHarness = async (options?: {
+  beforeWatch?: () => void;
   beforeStoreOpen?: () => void;
   beforeActivate?: () => void;
   onAvailabilityChange?: (message: string | undefined) => void;
@@ -325,7 +336,7 @@ const makeHarness = async (options?: {
     }
     return { id: userId, name: 'Ada Lovelace', email: 'ada@example.com' };
   });
-  let operationStoreWake: ((filename: string | Buffer | null) => void) | undefined;
+  const watchers: StoreWatch[] = [];
   let materializationAttempt = 0;
   const materializeTarget = vi.fn(async () => {
     if (options?.materializeTargetOverride) {
@@ -362,7 +373,7 @@ const makeHarness = async (options?: {
     }
     if (shouldFail) throw new Error('transient Streams failure');
   });
-  const coordinatorOptions = {
+  const coordinatorOptions: ConstructorParameters<typeof LodyOperationCoordinator>[0] = {
     workspaceId,
     machineId,
     userId: 'user-1',
@@ -394,12 +405,14 @@ const makeHarness = async (options?: {
     now: options?.now ?? (() => TEST_NOW_MS),
     ...(options?.workerBootId ? { workerBootId: options.workerBootId } : {}),
     operationStoreWatchFactory: (_directory, onChange) => {
-      operationStoreWake = onChange;
-      return { close: vi.fn() };
+      options?.beforeWatch?.();
+      const watcher = new StoreWatch(onChange);
+      watchers.push(watcher);
+      return watcher;
     },
     materializeTarget,
     confirmTargetReadable: options?.confirmTargetReadable,
-  } satisfies ConstructorParameters<typeof LodyOperationCoordinator>[0];
+  };
   const coordinator = new LodyOperationCoordinator(coordinatorOptions);
   const store = new LodyOperationStore(storePath, () => TEST_NOW_MS);
   store.accept({
@@ -460,7 +473,13 @@ const makeHarness = async (options?: {
     setProgressWriteFailures: (count: number) => {
       remainingProgressHistoryFailures = count;
     },
-    triggerOperationStoreWake: () => operationStoreWake?.(path.basename(storePath)),
+    watchers,
+    watcherAt: (index: number) => {
+      const watcher = watchers[index];
+      if (!watcher) throw new Error(`Missing watch at index ${index}`);
+      return watcher;
+    },
+    triggerOperationStoreWake: () => watchers.at(-1)?.change(path.basename(storePath)),
     setPendingUser: (value: boolean) => {
       pendingUser = value;
     },
@@ -478,7 +497,7 @@ afterEach(async () => {
 });
 
 describe('LodyOperationCoordinator', () => {
-  it.each(['open', 'activate', 'watch'])(
+  it.each(['open', 'activate'])(
     'degrades after %s failure and recovers without restarting',
     async (boundary) => {
       vi.useFakeTimers({
@@ -491,21 +510,9 @@ describe('LodyOperationCoordinator', () => {
       };
       const h = await makeHarness({
         targetInputDurable: false,
-        ...(boundary === 'open'
-          ? { beforeStoreOpen: fault }
-          : boundary === 'activate'
-            ? { beforeActivate: fault }
-            : {}),
+        ...(boundary === 'open' ? { beforeStoreOpen: fault } : { beforeActivate: fault }),
         onAvailabilityChange: (message) => warnings.push(message),
       });
-      if (boundary === 'watch') {
-        h.setBusy(true);
-        const watch = h.coordinatorOptions.operationStoreWatchFactory;
-        h.coordinatorOptions.operationStoreWatchFactory = (directory, onChange) => {
-          fault();
-          return watch(directory, onChange);
-        };
-      }
       try {
         expect(() => h.coordinator.start()).not.toThrow();
         expect(warnings.at(-1)).toContain('SQLITE_FULL');
@@ -518,7 +525,6 @@ describe('LodyOperationCoordinator', () => {
         expect(h.histories.get(h.targetSessionId)).toEqual([]);
         expect(h.storeLifecycle.closed).toBe(h.storeLifecycle.opened);
         expect(h.getAttachedInbox()).toBeUndefined();
-        if (boundary === 'watch') expect(h.isBusy()).toBe(true);
         for (const store of h.openedStores)
           expect(() => store.get(h.requesterSessionId, 'review-round-1')).toThrow();
         await vi.advanceTimersByTimeAsync(30_000);
@@ -537,6 +543,94 @@ describe('LodyOperationCoordinator', () => {
       expect(h.storeLifecycle.closed).toBe(h.storeLifecycle.opened);
     }
   );
+
+  it.each(['throw', 'error'])(
+    'keeps Inbox live across a watch %s and failed retry',
+    async (mode) => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      const fault = Object.assign(new Error('watch failed'), { code: 'EMFILE' });
+      let failing = mode === 'throw';
+      const h = await makeHarness({
+        busy: true,
+        beforeWatch: () => {
+          if (failing) throw fault;
+        },
+      });
+      const writer = new LodyOperationStore(h.storePath, () => TEST_NOW_MS);
+      try {
+        h.coordinator.start();
+        if (mode === 'error') {
+          failing = true;
+          h.watcherAt(0).emit('error', fault);
+        }
+        expect(h.isBusy()).toBe(true);
+        h.coordinator.assertInboxAvailable();
+        const inbox = h.getAttachedInbox();
+        expect(inbox).toBeDefined();
+        await h.coordinator.idle();
+        await vi.advanceTimersByTimeAsync(30_100);
+        await h.coordinator.idle();
+        expect(h.watchers.every((w) => w.closed)).toBe(true);
+        h.setBusy(false);
+        writer.finish(h.requesterSessionId, 'review-round-1', {
+          type: 'result',
+          value: { items: [] },
+        });
+        expect(queuedResults(writer, h.coordinatorOptions.workspaceId)).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(5_000);
+        await h.coordinator.idle();
+        expect(queuedResults(writer, h.coordinatorOptions.workspaceId)).toEqual([]);
+        expect(
+          h.histories.get(h.requesterSessionId)?.filter((t) => t.role === 'assistant')
+        ).toHaveLength(1);
+        expect(h.getAttachedInbox()).toBe(inbox);
+        expect(h.storeLifecycle).toEqual({ opened: 1, closed: 0 });
+        await h.coordinator.stop();
+        failing = false;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(h.watchers.every((w) => w.closed)).toBe(true);
+        expect(h.storeLifecycle).toEqual({ opened: 1, closed: 1 });
+      } finally {
+        writer.close();
+        await h.coordinator.stop();
+      }
+    }
+  );
+
+  it('catches writes across watch replacement and ignores retired watches after restart', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const h = await makeHarness();
+    const writer = new LodyOperationStore(h.storePath, () => TEST_NOW_MS);
+    try {
+      h.coordinator.start();
+      await h.coordinator.idle();
+      const first = h.watcherAt(0);
+      first.emit('error', new Error('EMFILE'));
+      await vi.advanceTimersByTimeAsync(29_999);
+      await h.coordinator.idle();
+      writer.finish(h.requesterSessionId, 'review-round-1', {
+        type: 'result',
+        value: { items: [] },
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      await h.coordinator.idle();
+      expect(queuedResults(writer, h.coordinatorOptions.workspaceId)).toEqual([]);
+      const second = h.watcherAt(1);
+      first.emit('error', new Error('late'));
+      expect(first.closed).toBe(true);
+      expect(second.closed).toBe(false);
+      await h.coordinator.stop();
+      expect(second.closed).toBe(true);
+      h.coordinator.start();
+      await h.coordinator.idle();
+      second.emit('error', new Error('late'));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(h.watchers.map((w) => w.closed)).toEqual([true, true, false]);
+    } finally {
+      writer.close();
+      await h.coordinator.stop();
+    }
+  });
 
   it('handles operation store watcher EMFILE errors without crashing and stays functional', async () => {
     const completed = Promise.withResolvers<void>();
@@ -642,7 +736,11 @@ describe('LodyOperationCoordinator', () => {
       watchers[0]?.emit('error', emfile);
       expect(watchers[0]?.close).toHaveBeenCalledTimes(1);
 
-      // Accept through a separate SQLite connection without emitting metadata or history notifications.
+      // Write between the last fallback poll and resubscription. Only the replacement scan
+      // can pick up this operation, without a metadata or history notification.
+      await vi.advanceTimersByTimeAsync(29_999);
+      await h.coordinator.idle();
+      expect(watchers).toHaveLength(1);
       const writerStore = new LodyOperationStore(h.storePath, () => TEST_NOW_MS);
       writerStore.accept({
         workspaceId: h.coordinatorOptions.workspaceId,
@@ -668,8 +766,6 @@ describe('LodyOperationCoordinator', () => {
       });
       writerStore.close();
 
-      await vi.advanceTimersByTimeAsync(29_999);
-      expect(watchers).toHaveLength(1);
       expect(materialized).toEqual([]);
 
       await vi.advanceTimersByTimeAsync(1);

@@ -4,9 +4,13 @@
 //! installed workspaces seal custody into `e2ee.sqlite3` via host KEK.
 
 use super::LoroE2eeRuntimeEngine;
+use super::custody::UnsealedWorkspaceCustody;
 use super::desktop_lifecycle::AccountResolution;
 use super::pins::VerifiedPinProof;
-use super::recovery::{fetch_and_verify_ledger_from_cloud, try_install_custody_from_mailbox};
+use super::recovery::{
+    fetch_and_verify_ledger_from_cloud, fetch_and_verify_ledger_with_position,
+    try_install_custody_from_mailbox,
+};
 use crate::e2ee::{ClientE2eeEngine, E2eeCloudRpcPort};
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use crate::util::{decode_hex_32, optional_str, random_bytes, require_str};
@@ -20,14 +24,14 @@ use loro_e2ee::dto::{
 };
 use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
 use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::{
-    EpochEnvelopeContext, seal_epoch_envelope_with_rng,
+    EpochEnvelopeContext, seal_epoch_envelope_with_rng, verify_epoch_envelope_signature,
 };
 use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
     DeviceEvidenceFields, decode_device_evidence_key_bundle, sign_device_evidence_with_rnd,
 };
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{
-    DeviceKind, KeyBundle, LedgerView, Operation, RecordBody, decode_record, hash_record_bytes,
-    sign_ordinary_record_with_rng,
+    DeviceKind, KeyBundle, LedgerStateSnapshot, LedgerView, Operation, RecordBody, decode_record,
+    hash_record_bytes, sign_ordinary_record_with_rng,
 };
 use loro_e2ee::loro_e2ee_core::protocol::pairing::{
     AdmissionDeviceKind, PAIRING_REQUEST_MAX_LIFETIME_MS, PairingApprovalRowV2, PairingApprovalV2,
@@ -84,8 +88,17 @@ struct Committed {
     record: Vec<u8>,
     hash: [u8; 32],
     approver: [u8; 32],
-    delivery: Option<(String, String)>,
+    delivery: Option<AccountPairingDeliveryDto>,
     cred_hex: Zeroizing<String>,
+}
+
+/// Bind retries to the user's selection before the first write. An unknown
+/// publication may be retried, but only full delivery settles the request.
+struct ApprovalAttempt {
+    request_id: String,
+    scope: Vec<String>,
+    expires_at: u64,
+    result: Option<Value>,
 }
 
 enum AdmitWsError {
@@ -100,7 +113,7 @@ pub(super) struct DesktopAccountPairingState {
     active: Option<ActiveRequest>,
     settled: BTreeMap<String, &'static str>,
     verified: BTreeMap<String, (AccountPairingRequestRecord, u64)>,
-    completed: BTreeMap<String, (String, Vec<String>, u64, Value)>,
+    approvals: BTreeMap<String, ApprovalAttempt>,
 }
 
 impl DesktopAccountPairingState {
@@ -332,6 +345,63 @@ fn find_personal_admission(
         let h = hash_record_bytes(raw, &p).ok()?;
         view.has_verified_record_hash(&h)
             .then(|| (raw.clone(), h, signer))
+    })
+}
+
+/// A new request needs its own approval, but an epoch slot accepts only its
+/// original ciphertext. A missing reply is not evidence that the slot is empty.
+async fn pairing_delivery(
+    cloud: &Arc<dyn E2eeCloudRpcPort>,
+    ws: &WorkspaceId,
+    custody: &UnsealedWorkspaceCustody,
+    snap: &LedgerStateSnapshot,
+    target_id: [u8; 32],
+    may_have_original: bool,
+) -> Option<AccountPairingDeliveryDto> {
+    let ctx = EpochEnvelopeContext {
+        genesis: custody.scope.group_id,
+        epoch: snap.epoch,
+        sender_device_id: custody.device_id,
+        recipient_device_id: target_id,
+    };
+    let id = lody_core::e2ee::epoch_delivery_id(&ctx).ok()?;
+    if may_have_original {
+        let original = cloud
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxRead {
+                workspace_id: ws.0.clone(),
+                credential: custody.credential_hex.clone(),
+                id: id.clone(),
+            })
+            .await
+            .ok()?;
+        if !original.is_null() {
+            let frame = hex::decode(original.as_str()?).ok()?;
+            let sender = snap.devices.get(&custody.device_id)?;
+            verify_epoch_envelope_signature(&ctx, sender.key_bundle.signing_public_key(), &frame)
+                .ok()?;
+            return Some(AccountPairingDeliveryDto {
+                id,
+                frame_hex: hex::encode(frame),
+            });
+        }
+    }
+    let key = custody
+        .open_installed_epoch(snap.epoch, &snap.epoch_commitment)
+        .ok()??;
+    let recipient = snap.devices.get(&target_id)?;
+    let frame = seal_epoch_envelope_with_rng(
+        &ctx,
+        &ProtocolProfile::LODY_V1,
+        &custody.signature_seed(),
+        recipient.key_bundle.encryption_public_key(),
+        &key,
+        Some(&snap.epoch_commitment),
+        &mut OsCryptoRng,
+    )
+    .ok()?;
+    Some(AccountPairingDeliveryDto {
+        id,
+        frame_hex: hex::encode(frame),
     })
 }
 
@@ -671,8 +741,8 @@ impl LoroE2eeRuntimeEngine {
         target: &PendingWs,
         admit_hash: &[u8; 32],
     ) -> bool {
-        let Ok((recs, view)) =
-            fetch_and_verify_ledger_from_cloud(self, cloud, &target.hint.id, target.gid).await
+        let Ok((recs, view, position)) =
+            fetch_and_verify_ledger_with_position(self, cloud, &target.hint.id, target.gid).await
         else {
             return false;
         };
@@ -714,11 +784,7 @@ impl LoroE2eeRuntimeEngine {
             .enumerate()
             .map(|(i, b)| (i as u64, hex::encode(b)))
             .collect();
-        drop(self.persist_workspace_records(
-            &ws,
-            map,
-            Some(format!("p1:{}:{}:pair", ws.0, recs.len())),
-        ));
+        drop(self.persist_workspace_records(&ws, map, position));
         self.refresh_bound_account_id();
         true
     }
@@ -1140,65 +1206,84 @@ impl LoroE2eeRuntimeEngine {
         }
         let target_id = bundle.device_id(&ProtocolProfile::LODY_V1);
 
-        let (record, hash, approver) =
-            if snap.devices.get(&target_id).is_some_and(|d| {
+        let already_admitted = snap.devices.contains_key(&target_id);
+        let (record, hash, approver) = if already_admitted {
+            let (recs, view) = fetch_and_verify_ledger_from_cloud(self, cloud, &ws.0, gid)
+                .await
+                .map_err(|e| ws_err("e2ee_ledger-sync-failed", e.message))?;
+            if !view.active_device(&target_id).is_some_and(|d| {
                 d.kind == DeviceKind::Personal && d.membership_id == custody.member_id
             }) {
-                let (recs, view) = fetch_and_verify_ledger_from_cloud(self, cloud, &ws.0, gid)
-                    .await
-                    .map_err(|e| ws_err("e2ee_ledger-sync-failed", e.message))?;
-                find_personal_admission(&recs, &view, &target_id).ok_or_else(|| {
-                    ws_err(
-                        "e2ee_ledger-sync-failed",
-                        "verified personal admission record not found".into(),
-                    )
-                })?
-            } else {
-                let (head, _) = custody.checkpoint.ok_or_else(|| {
-                    ws_err(
-                        "e2ee_invalid-ledger",
-                        "missing local ledger checkpoint".into(),
-                    )
-                })?;
-                let op = Operation::AdmitDevice {
-                    kind: DeviceKind::Personal,
-                    key_bundle: bundle.clone(),
-                    possession_digest: digest,
-                    machine_id: None,
-                    replaces: None,
-                };
-                let (rec, h) = sign_ordinary_record_with_rng(
-                    &custody.signature_seed(),
-                    &custody.device_id,
-                    &head,
-                    &op,
-                    &mut OsCryptoRng,
-                    &ProtocolProfile::LODY_V1,
+                return Err(ws_err(
+                    "e2ee_membership-mismatch",
+                    "requester is not an active personal device of this member".into(),
+                ));
+            }
+            find_personal_admission(&recs, &view, &target_id).ok_or_else(|| {
+                ws_err(
+                    "e2ee_ledger-sync-failed",
+                    "verified personal admission record not found".into(),
                 )
-                .map_err(|e| ws_err("e2ee_crypto-failed", e.to_string()))?;
-                cloud
-                    .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
-                        workspace_id: ws.0.clone(),
-                        request_id: hex::encode(h),
-                        record_hex: hex::encode(&rec),
-                        credential_hash: Some(hex::encode(row.credential_hash)),
-                        machine_pairing_session_id: None,
-                        evidence_hex: Some(hex::encode(&row.possession_evidence)),
-                    })
-                    .await
-                    .map_err(|e| ws_err("e2ee_append-failed", e.message))?;
-                snap = rt
-                    .sync_ledger()
-                    .await
-                    .map_err(|e| ws_err("e2ee_admission-unconfirmed", e.to_string()))?;
-                if !snap.devices.contains_key(&target_id) {
-                    return Err(ws_err(
-                        "e2ee_admission-unconfirmed",
-                        "admitted device missing from synced ledger".into(),
-                    ));
-                }
-                (rec, h, custody.device_id)
+            })?
+        } else {
+            // An absent active device can also be a retired identity. Only a
+            // genuinely new device may receive another admission.
+            let view = self
+                .load_verified_ledger_view_for_desktop(ws, gid)
+                .await
+                .map_err(|e| ws_err("e2ee_ledger-sync-failed", e.message))?;
+            if view.historical_device(&target_id).is_some() {
+                return Err(ws_err(
+                    "e2ee_admission-unconfirmed",
+                    "retired device cannot be admitted again".into(),
+                ));
+            }
+            let (head, _) = custody.checkpoint.ok_or_else(|| {
+                ws_err(
+                    "e2ee_invalid-ledger",
+                    "missing local ledger checkpoint".into(),
+                )
+            })?;
+            let op = Operation::AdmitDevice {
+                kind: DeviceKind::Personal,
+                key_bundle: bundle,
+                possession_digest: digest,
+                machine_id: None,
+                replaces: None,
             };
+            let (rec, h) = sign_ordinary_record_with_rng(
+                &custody.signature_seed(),
+                &custody.device_id,
+                &head,
+                &op,
+                &mut OsCryptoRng,
+                &ProtocolProfile::LODY_V1,
+            )
+            .map_err(|e| ws_err("e2ee_crypto-failed", e.to_string()))?;
+            cloud
+                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
+                    workspace_id: ws.0.clone(),
+                    request_id: hex::encode(h),
+                    record_hex: hex::encode(&rec),
+                    credential_hash: Some(hex::encode(row.credential_hash)),
+                    machine_pairing_session_id: None,
+                    evidence_hex: Some(hex::encode(&row.possession_evidence)),
+                })
+                .await
+                .map_err(|e| ws_err("e2ee_append-failed", e.message))?;
+            snap = rt
+                .sync_ledger()
+                .await
+                .map_err(|e| ws_err("e2ee_admission-unconfirmed", e.to_string()))?;
+            if !snap.devices.contains_key(&target_id) {
+                return Err(ws_err(
+                    "e2ee_admission-unconfirmed",
+                    "admitted device missing from synced ledger".into(),
+                ));
+            }
+            (rec, h, custody.device_id)
+        };
+        let epoch_before_rotation = snap.epoch;
         if snap.rotation_required
             && Box::pin(self.run_rotate_epoch(&rt, RotationKind::PublishEpoch))
                 .await
@@ -1209,35 +1294,26 @@ impl LoroE2eeRuntimeEngine {
         }
         drop(custody.refresh_from_store(self.store.as_ref()).await);
 
-        let delivery = custody
-            .open_installed_epoch(snap.epoch, &snap.epoch_commitment)
-            .ok()
-            .flatten()
-            .and_then(|key| {
-                let ctx = EpochEnvelopeContext {
-                    genesis: gid,
-                    epoch: snap.epoch,
-                    sender_device_id: custody.device_id,
-                    recipient_device_id: target_id,
-                };
-                let frame = seal_epoch_envelope_with_rng(
-                    &ctx,
-                    &ProtocolProfile::LODY_V1,
-                    &custody.signature_seed(),
-                    bundle.encryption_public_key(),
-                    &key,
-                    Some(&snap.epoch_commitment),
-                    &mut OsCryptoRng,
-                )
-                .ok()?;
-                let mut h = Sha256::new();
-                h.update(b"lody-e2ee/epoch-delivery-id/v1\0");
-                h.update(gid);
-                h.update(snap.epoch.to_be_bytes());
-                h.update(custody.device_id);
-                h.update(target_id);
-                Some((hex::encode(&h.finalize()[..16]), hex::encode(frame)))
-            });
+        if ![custody.device_id, target_id].iter().all(|id| {
+            snap.devices.get(id).is_some_and(|d| {
+                d.kind == DeviceKind::Personal && d.membership_id == custody.member_id
+            })
+        }) {
+            return Err(ws_err(
+                "e2ee_admission-unconfirmed",
+                "approver and requester must remain active devices of the same member".into(),
+            ));
+        }
+        // Rotation may have populated even a newly admitted device's slot.
+        let delivery = pairing_delivery(
+            cloud,
+            ws,
+            &custody,
+            &snap,
+            target_id,
+            already_admitted || snap.epoch != epoch_before_rotation,
+        )
+        .await;
         Ok(Committed {
             ws_id: ws.0.clone(),
             gid,
@@ -1266,24 +1342,26 @@ impl LoroE2eeRuntimeEngine {
             .iter()
             .filter_map(|v| v.as_str().map(ToOwned::to_owned))
             .collect();
-        if ws_ids.is_empty() {
-            return Err(err_inv());
-        }
         let hints = parse_hints(payload);
         let mut scope = ws_ids.clone();
         scope.sort();
+        if scope.is_empty() || scope.windows(2).any(|w| w[0] == w[1]) {
+            return Err(err_inv());
+        }
         {
             let mut st = self.desktop_account_pairing.write();
             st.ensure_account(&acct);
             st.merge_hints(&hints)?;
-            if let Some((done_req, done_scope, done_exp, res)) = st.completed.get(&lid) {
-                if *done_exp <= now {
-                    return Err(err(PortErrorKind::Conflict, "pairing-expired"));
+            if let Some(attempt) = st.approvals.get(&lid) {
+                if attempt.expires_at <= now {
+                    return Err(err_settled("expired"));
                 }
-                if done_req != &req_id || done_scope != &scope {
-                    return Err(err(PortErrorKind::Conflict, "pairing-used"));
+                if attempt.request_id != req_id || attempt.scope != scope {
+                    return Err(err_settled("approved"));
                 }
-                return Ok(res.clone());
+                if let Some(result) = &attempt.result {
+                    return Ok(result.clone());
+                }
             }
         }
         let Some((_, req, rel)) = self.authenticate_relayed(&acct, &keys, false).await? else {
@@ -1291,6 +1369,13 @@ impl LoroE2eeRuntimeEngine {
         };
         if rel.summary.request_id != req_id {
             return Err(err_inv());
+        }
+        match rel.summary.status {
+            AccountPairingStatus::Expired => return Err(err_settled("expired")),
+            AccountPairingStatus::Declined | AccountPairingStatus::Withdrawn => {
+                return Err(err_settled("declined"));
+            }
+            AccountPairingStatus::Pending | AccountPairingStatus::Approved => {}
         }
         let mut selected = Vec::new();
         for id in &ws_ids {
@@ -1324,6 +1409,25 @@ impl LoroE2eeRuntimeEngine {
         }
 
         let cloud = self.require_cloud_rpc()?;
+        {
+            let mut st = self.desktop_account_pairing.write();
+            if st.account_id.as_deref() != Some(&acct) || st.settled.contains_key(&lid) {
+                return Err(err_settled("cancelled"));
+            }
+            st.approvals.retain(|_, a| a.expires_at > now);
+            let attempt = st
+                .approvals
+                .entry(lid.clone())
+                .or_insert_with(|| ApprovalAttempt {
+                    request_id: req_id.clone(),
+                    scope: scope.clone(),
+                    expires_at: req.expires_at,
+                    result: None,
+                });
+            if attempt.request_id != req_id || attempt.scope != scope {
+                return Err(err_settled("approved"));
+            }
+        }
         let (mut committed, mut outcomes, mut error_codes) = (
             Vec::new(),
             BTreeMap::<String, &'static str>::new(),
@@ -1388,12 +1492,7 @@ impl LoroE2eeRuntimeEngine {
                     epoch: None,
                     genesis_hash: hex::encode(c.gid),
                     admission_record_hex: Some(hex::encode(&c.record)),
-                    delivery: c.delivery.as_ref().map(|(id, frame_hex)| {
-                        AccountPairingDeliveryDto {
-                            id: id.clone(),
-                            frame_hex: frame_hex.clone(),
-                        }
-                    }),
+                    delivery: c.delivery.clone(),
                 })
                 .collect();
             let first = WorkspaceId(committed[0].ws_id.clone());
@@ -1403,27 +1502,44 @@ impl LoroE2eeRuntimeEngine {
                 approval_tag_hex: hex::encode(app_tag),
                 invitations,
             };
+            if self.clock.now_epoch_ms().as_u64() >= req.expires_at {
+                return Err(err_settled("expired"));
+            }
+            {
+                let st = self.desktop_account_pairing.read();
+                if !st.approvals.contains_key(&lid) || st.settled.contains_key(&lid) {
+                    return Err(err_settled("cancelled"));
+                }
+            }
             match self.control_adapter(&first).pairing_publish(pub_req).await {
                 Ok(reply) => {
                     let delivered: BTreeSet<String> =
                         reply.delivered_workspaces.into_iter().collect();
                     for c in &committed {
-                        if !delivered.contains(&c.ws_id)
-                            && let Some((ref id, ref frame_hex)) = c.delivery
-                        {
-                            drop(
-                                cloud
-                                    .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxPut {
-                                        workspace_id: c.ws_id.clone(),
-                                        credential: c.cred_hex.clone(),
-                                        id: id.clone(),
-                                        frame_hex: frame_hex.clone(),
-                                        include_receipt: false,
-                                    })
-                                    .await,
-                            );
-                        }
-                        outcomes.insert(c.ws_id.clone(), "admitted");
+                        let sent = if delivered.contains(&c.ws_id) {
+                            true
+                        } else if let Some(delivery) = &c.delivery {
+                            cloud
+                                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxPut {
+                                    workspace_id: c.ws_id.clone(),
+                                    credential: c.cred_hex.clone(),
+                                    id: delivery.id.clone(),
+                                    frame_hex: delivery.frame_hex.clone(),
+                                    include_receipt: true,
+                                })
+                                .await
+                                .is_ok_and(|receipt| receipt["frameHex"] == delivery.frame_hex)
+                        } else {
+                            false
+                        };
+                        outcomes.insert(
+                            c.ws_id.clone(),
+                            if sent {
+                                "admitted"
+                            } else {
+                                "awaiting-delivery"
+                            },
+                        );
                     }
                 }
                 Err(_) => {
@@ -1450,9 +1566,10 @@ impl LoroE2eeRuntimeEngine {
             .all(|id| outcomes.get(id).copied() == Some("admitted"))
         {
             let mut st = self.desktop_account_pairing.write();
-            st.settled.insert(lid.clone(), "approved");
-            st.completed
-                .insert(lid, (req_id, scope, req.expires_at, result.clone()));
+            if let Some(attempt) = st.approvals.get_mut(&lid) {
+                attempt.result = Some(result.clone());
+                st.settled.insert(lid, "approved");
+            }
         }
         Ok(result)
     }

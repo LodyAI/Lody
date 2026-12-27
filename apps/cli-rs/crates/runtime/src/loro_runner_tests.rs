@@ -1003,6 +1003,189 @@ async fn wait_meta_handled(
     .expect("timed out waiting for handled turn");
 }
 
+#[tokio::test]
+async fn a_disappearing_mq_draft_never_falls_back_to_the_rpc_copy() -> PortResult<()> {
+    use lody_ports::LoroSessionDocMutation;
+
+    let temp = tempfile::tempdir().unwrap();
+    let sid = "s_mq_removed";
+    let (hub, runner, acp, _prompts, _term, _sync, _meta, ws) =
+        setup_handoff_runner(temp.path(), &MachineId("owner".into()), sid);
+    // This single-thread drain starts at the first await, with a zero history wait.
+    // The initial RPC or a retry can be the only observation of the remote draft.
+    let offer = |id| runner.offer_rpc_turn(&ws, sid, make_rpc_turn(id, "stale"));
+    let mutate = |mutation| hub.mutate_loro_session_doc(&ws, sid, false, &mutation);
+    assert_eq!(offer("rpc-first")?, "accepted");
+    for (id, expected) in [("mq-first", "accepted"), ("rpc-first", "duplicate")] {
+        mutate(LoroSessionDocMutation::EnqueueMqMessage {
+            item: json!({"userTurnId": id, "task": "original", "userId": "u_host"}),
+        })?;
+        assert_eq!(offer(id)?, expected);
+        assert_eq!(
+            mutate(LoroSessionDocMutation::WithdrawMqMessage {
+                operation_id: String::new(),
+                turn_id: id.into(),
+            })?
+            .as_deref(),
+            Some("withdrawn")
+        );
+    }
+    let mut active = runner.slot_for(&ws, sid).lock().drain_active_tx.subscribe();
+    tokio::time::timeout(Duration::from_secs(3), active.wait_for(|running| !*running))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(acp.prompts.lock().is_empty());
+    assert!(hub.read_loro_session_history_entries(&ws, sid)?.is_empty());
+    for id in ["mq-first", "rpc-first"] {
+        assert_eq!(offer(id)?, "already-terminal");
+    }
+    runner.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn natural_completion_observes_remote_queue_removal_before_promoting_the_next_turn() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use lody_ports::AcpInboundEvent;
+
+    for roost in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let sid = "s_remote_queue";
+        let (hub, runner, acp, mut prompts, _term, _sync, mut meta, ws) =
+            setup_handoff_runner(temp.path(), &MachineId("owner".into()), sid);
+        if roost {
+            hub.update_loro_session_meta_fields(
+                &ws,
+                sid,
+                &BTreeMap::from([("historyBackend".into(), json!("roost"))]),
+            )
+            .unwrap();
+        }
+        let room = DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        };
+        runner
+            .offer_rpc_turn(&ws, sid, make_rpc_turn("first", "slow"))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), prompts.wait_for(|&n| n >= 1))
+            .await
+            .unwrap()
+            .unwrap();
+        let agent = acp.next_sink();
+        agent.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "streaming".into(),
+        });
+
+        // Only the inserts have crossed the wire. The browser keeps both
+        // drafts until the owner commits a withdrawal.
+        let web = loro::LoroDoc::new();
+        let mq = web.get_movable_list("mq");
+        for id in ["drop", "keep"] {
+            let row = mq.push_container(loro::LoroMap::new()).unwrap();
+            row.insert("userTurnId", id).unwrap();
+            row.insert("userId", "u_host").unwrap();
+            row.insert("task", id).unwrap();
+        }
+        web.commit();
+        hub.import_room_delta(
+            &ws,
+            &room,
+            DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD.encode(web.export(loro::ExportMode::Snapshot).unwrap()),
+            },
+        )
+        .unwrap();
+        runner.handle_room_changed(ws.clone(), room.clone()).await;
+        assert_eq!(
+            hub.read_loro_session_control(&ws, sid)
+                .unwrap()
+                .queued_count,
+            2
+        );
+        let rows = hub.read_loro_session_mq_entries(&ws, sid).unwrap();
+        // Both RPCs arrive behind the held prompt. Neither copy may outlive its draft.
+        let offer = |id: &str| {
+            runner
+                .offer_rpc_turn(&ws, sid, make_rpc_turn(id, "stale"))
+                .unwrap()
+        };
+        for id in ["drop", "keep"] {
+            assert_eq!(offer(id), "accepted");
+            assert_eq!(offer(id), "duplicate");
+        }
+        let withdraw = |index: usize, user: &str| {
+            let principal = lody_app::VerifiedPrincipal::EncryptedMember {
+                profile_id: lody_ports::ProfileId("test".into()),
+                account_id: lody_app::UserId(user.into()),
+                execution_user_id: lody_app::UserId("u_host".into()),
+                device_pubkey_hex: "00".repeat(32),
+            };
+            crate::app_service::session_edit::withdraw_user_draft(
+                &runner,
+                &principal,
+                &ws,
+                json!({
+                    "sessionId": sid, "userId": user,
+                    "queueItemId": rows[index]["_queueCid"],
+                    "userTurnId": rows[index]["userTurnId"]
+                }),
+            )
+            .unwrap()
+        };
+        assert_eq!(withdraw(0, "other")["outcome"], "not_owner");
+        assert_eq!(withdraw(0, "u_host")["outcome"], "withdrawn");
+        assert_eq!(offer("drop"), "already-terminal");
+        assert_eq!(
+            hub.read_loro_session_mq_entries(&ws, sid).unwrap(),
+            [rows[1].clone()]
+        );
+        let finish = || {
+            agent.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".into(),
+            })
+        };
+        finish();
+        tokio::time::timeout(Duration::from_secs(3), prompts.wait_for(|&n| n >= 2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(withdraw(1, "u_host")["outcome"], "already_started");
+        assert_eq!(*acp.prompts.lock(), ["slow", "keep"]);
+        agent.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "kept reply".into(),
+        });
+        finish();
+        wait_meta_handled(&hub, &ws, sid, "keep", &mut meta).await;
+        let mut active = runner.slot_for(&ws, sid).lock().drain_active_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), active.wait_for(|running| !*running))
+            .await
+            .unwrap()
+            .unwrap();
+        let check_history = |engine: &lody_engine::LoroEngineHub| {
+            let history = engine.read_history_entries(&ws, sid, roost).unwrap();
+            assert!(!history.iter().any(|row| row["id"] == "drop"));
+            let mut kept = history.iter().filter(|row| row["id"] == "keep");
+            assert_eq!(kept.next().unwrap()["status"], "handled", "{history:?}");
+            assert!(kept.next().is_none(), "{history:?}");
+            assert!(
+                !engine
+                    .read_loro_session_control(&ws, sid)
+                    .unwrap()
+                    .has_queued_drafts
+            );
+        };
+        check_history(&hub);
+        assert_eq!(*acp.prompts.lock(), ["slow", "keep"]);
+        runner.shutdown().await;
+        drop(runner);
+        drop(hub);
+        let reopened =
+            lody_engine::LoroEngineHub::open_dir(temp.path(), MachineId("owner".into())).unwrap();
+        check_history(&reopened);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handoff_rapid_return_during_drain_retire_retains_rescan_and_avoids_dual_exec() {
     use std::sync::atomic::Ordering;
@@ -1339,6 +1522,7 @@ async fn handoff_foreign_retire_does_not_reschedule_while_b_owns_and_reschedules
 
 struct GatedForeignMetaDp {
     inner: Arc<lody_engine::LoroEngineHub>,
+    withdraw_before_promotion: Mutex<Option<String>>,
     foreign_machine_id: String,
     foreign_entered_count: std::sync::atomic::AtomicUsize,
     foreign_entered_tx: tokio::sync::watch::Sender<usize>,
@@ -1362,6 +1546,7 @@ impl GatedForeignMetaDp {
         let (override_tx, override_rx) = tokio::sync::watch::channel(0usize);
         let dp = Arc::new(Self {
             inner,
+            withdraw_before_promotion: Mutex::new(None),
             foreign_machine_id,
             foreign_entered_count: std::sync::atomic::AtomicUsize::new(0),
             foreign_entered_tx: tx,
@@ -1479,6 +1664,10 @@ impl DataPlaneSyncPort for GatedForeignMetaDp {
         self.inner.rpc_turn_state(ws, sid, turn_id)
     }
 
+    fn read_loro_session_mq_entries(&self, ws: &WorkspaceId, sid: &str) -> PortResult<Vec<Value>> {
+        self.inner.read_loro_session_mq_entries(ws, sid)
+    }
+
     fn read_loro_session_control(
         &self,
         ws: &WorkspaceId,
@@ -1503,6 +1692,22 @@ impl DataPlaneSyncPort for GatedForeignMetaDp {
         is_roost: bool,
         mutation: &lody_ports::LoroSessionDocMutation,
     ) -> PortResult<Option<String>> {
+        use lody_ports::LoroSessionDocMutation;
+        if matches!(
+            mutation,
+            LoroSessionDocMutation::PromoteFirstQueuedMessage { .. }
+        ) && let Some(turn_id) = self.withdraw_before_promotion.lock().take()
+        {
+            self.inner.mutate_loro_session_doc(
+                ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::WithdrawMqMessage {
+                    operation_id: String::new(),
+                    turn_id,
+                },
+            )?;
+        }
         self.inner
             .mutate_loro_session_doc(ws, sid, is_roost, mutation)
     }
@@ -1600,6 +1805,69 @@ impl DataPlaneSyncPort for GatedForeignMetaDp {
         self.inner
             .repair_user_turn_status_if_matches(ws, sid, request)
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_does_not_promote_the_next_draft_when_the_offered_head_is_withdrawn() -> PortResult<()>
+{
+    let temp = tempfile::tempdir().unwrap();
+    let sid = "stop-withdraw";
+    let mut gate = None;
+    let (hub, runner, acp, mut prompts, _term, _sync, _meta, ws) =
+        setup_handoff_runner_with_dp(temp.path(), &MachineId("owner".into()), sid, |hub| {
+            let (dp, _, _) = GatedForeignMetaDp::new(Arc::clone(hub), "other".into());
+            gate = Some(Arc::clone(&dp));
+            dp
+        });
+    runner.offer_rpc_turn(&ws, sid, make_rpc_turn("running", "first"))?;
+    let bound = Duration::from_secs(3);
+    tokio::time::timeout(bound, prompts.wait_for(|&n| n == 1))
+        .await
+        .unwrap()
+        .unwrap();
+    for id in ["A", "B"] {
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::EnqueueMqMessage {
+                item: json!({"userTurnId": id, "task": id, "userId": "u_host"}),
+            },
+        )?;
+    }
+    assert_eq!(
+        runner.offer_rpc_turn(&ws, sid, make_rpc_turn("A", "stale"))?,
+        "accepted"
+    );
+    // Withdraw A after the runner requests promotion but before the engine acquires the lock.
+    *gate.unwrap().withdraw_before_promotion.lock() = Some("A".into());
+    let mut active = runner.slot_for(&ws, sid).lock().drain_active_tx.subscribe();
+    let stop = runner
+        .apply_cancel_event_targeted(&ws, sid, None, true, None, false)
+        .await;
+    assert!(stop.applied && stop.paused_inbox);
+    acp.next_sink()
+        .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+            stop_reason: "cancelled".into(),
+        });
+    tokio::time::timeout(bound, async {
+        tokio::select! {
+            result = active.wait_for(|running| !*running) => { result.unwrap(); }
+            _ = prompts.changed() => panic!("unexpected prompt after Stop: {:?}", acp.prompts.lock()),
+        }
+    }).await.unwrap();
+    let mq = hub.read_loro_session_mq_entries(&ws, sid)?;
+    assert_eq!(mq.len(), 1);
+    assert_eq!(mq[0]["userTurnId"], "B");
+    let history = hub.read_loro_session_history_entries(&ws, sid)?;
+    assert!(
+        !history
+            .iter()
+            .any(|row| row["id"] == "A" || row["id"] == "B")
+    );
+    assert_eq!(*acp.prompts.lock(), ["first"]);
+    runner.shutdown().await;
+    Ok(())
 }
 
 async fn run_stale_foreign_meta_read_case(sid: &str, inject_unavailable_rechecks: bool) {

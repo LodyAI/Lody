@@ -80,11 +80,12 @@ impl SuppressedBrowserEnv {
         env.retain(|k, _| !k.eq_ignore_ascii_case("BROWSER"));
         env.insert("BROWSER".to_string(), "none".to_string());
 
-        let mut removed_keys = Vec::new();
         #[cfg(target_os = "linux")]
-        for key in LINUX_DESKTOP_BROWSER_ENV_KEYS {
-            env.remove(*key);
-            removed_keys.push(*key);
+        let removed_keys = LINUX_DESKTOP_BROWSER_ENV_KEYS.to_vec();
+        #[cfg(not(target_os = "linux"))]
+        let removed_keys = Vec::new();
+        for &key in &removed_keys {
+            env.remove(key);
         }
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]

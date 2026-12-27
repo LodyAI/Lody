@@ -23,6 +23,7 @@ export type IpcServices = ElectronIpcServices;
 
 export type LodyIpcInvokeBridge = {
   privateSessions?: boolean;
+  readonly ownerRemovalRotatesKey?: boolean;
   nativeWorkspaceMeta?: boolean;
   appServerStreams?: boolean;
   invoke: (channel: string, ...args: unknown[]) => Promise<unknown>;

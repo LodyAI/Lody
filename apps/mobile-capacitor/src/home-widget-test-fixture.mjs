@@ -247,7 +247,11 @@ export async function createWidgetFixture({
     ],
     [
       path.join(componentsPath, 'lib/app-location.ts'),
-      synthetic({ replaceAppWindowLocation() {} }),
+      synthetic({ getAppCurrentPathWithSearch: () => '/', replaceAppWindowLocation() {} }),
+    ],
+    [
+      path.join(componentsPath, 'lib/app-composition.ts'),
+      synthetic({ localWorkspacesSupported: () => false, writeLastLocalWorkspace() {} }),
     ],
     [path.join(componentsPath, 'lib/login-hint-cookie.ts'), synthetic({ setLoginHintCookie() {} })],
     [
@@ -313,6 +317,8 @@ export async function createWidgetFixture({
       file = path.join(sharedPath, 'bug-report-client-log.ts');
     } else if (specifier === '@lody/shared/language') {
       file = path.join(sharedPath, 'language.ts');
+    } else if (specifier === '@lody/shared/platform-kind') {
+      file = path.join(sharedPath, 'platform-kind.ts');
     } else if (specifier.startsWith('@/')) {
       file = path.join(componentsPath, specifier.slice(2) + '.ts');
       if (specifier === '@/components/error-boundary') file += 'x';

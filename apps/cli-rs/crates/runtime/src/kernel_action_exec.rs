@@ -118,6 +118,7 @@ impl Drop for InFlightTurnGuard {
     fn drop(&mut self) {
         let mut guard = self.slot.lock();
         guard.in_flight_turn_id = None;
+        guard.in_flight_human_requester = None;
         guard.sync_work_hold(&self.session_id);
     }
 }
@@ -155,6 +156,7 @@ pub(crate) struct SessionSlot {
     pub last_acp_failure: Option<lody_ports::AcpFailure>,
     pub active_assistant_id: Option<String>,
     pub in_flight_turn_id: Option<String>,
+    pub in_flight_human_requester: Option<lody_ports::UserId>,
     pub pre_submit_canceled_turn_id: Option<String>,
     pub ownership_lost: bool,
     /// `stop_session_runtime` is cancelling this slot's turn and will evict it.
@@ -210,6 +212,7 @@ impl SessionSlot {
             last_acp_failure: None,
             active_assistant_id: None,
             in_flight_turn_id: None,
+            in_flight_human_requester: None,
             pre_submit_canceled_turn_id: None,
             ownership_lost: false,
             stopping: false,
@@ -1587,6 +1590,7 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
     gitlab_config_entries: Vec<(String, String)>,
     git_identity_patch: crate::git_identity::GitIdentityEnvPatch,
     github_cred_launch: Option<crate::gh_shim::GithubSessionEnvLaunch>,
+    identity: lody_env::AgentSessionIdentity,
 ) -> Result<Arc<dyn AcpSessionPort>, PortError> {
     let launched = tokio::task::spawn_blocking(move || {
         crate::managed_profile::launch_acp_session_with_profile(
@@ -1615,6 +1619,7 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
                 }
                 spec.resume_session_id = resume_owned;
                 spec.session_config = session_config;
+                identity.apply(&mut spec.env);
                 Ok(())
             },
             |spec| {
@@ -1739,6 +1744,7 @@ pub(crate) async fn dp_lookup_owned_session_meta(
         .filter(|info| info.machine_id == mid)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn dp_promote_first_queued(
     dp: Arc<dyn DataPlaneSyncPort>,
     ws: WorkspaceId,
@@ -1747,6 +1753,7 @@ pub(crate) async fn dp_promote_first_queued(
     new_turn_id: String,
     ts: String,
     now_ms: Option<u64>,
+    expected_user_turn_id: Option<String>,
 ) -> Option<String> {
     match tokio::task::spawn_blocking(move || {
         dp.mutate_loro_session_doc(
@@ -1757,6 +1764,7 @@ pub(crate) async fn dp_promote_first_queued(
                 new_turn_id,
                 timestamp: ts,
                 now_ms,
+                expected_user_turn_id,
             },
         )
     })
@@ -1787,7 +1795,7 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub warm_agent_seq: &'a AtomicU64,
     pub shutdown_token: &'a CancellationToken,
     pub workspace_id: &'a WorkspaceId,
-    pub session_id: &'a str,
+    pub identity: &'a lody_env::AgentSessionIdentity,
     pub cfg: &'a AgentConfigRecord,
     pub managed_profile: Option<&'a crate::managed_profile::ResolvedManagedProfile>,
     pub cwd: &'a Path,

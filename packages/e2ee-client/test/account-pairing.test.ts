@@ -495,6 +495,8 @@ describe('portable account pairing workflow', () => {
   it.each([
     ['an approver, installed from verified history', 'history:w1', false, 'approve'],
     ['an automatic approval', 'history:w1', true, 'approve'],
+    ['an automatic request approved from offline code entry', 'history:w1', true, 'manual'],
+    ['a manual approval with discovery offline', 'history:w1', true, 'offline-notice'],
     ['an automatic decline', 'history:w1', true, 'decline'],
     ['an automatic cancellation', 'history:w1', true, 'cancel'],
     [
@@ -617,13 +619,19 @@ describe('portable account pairing workflow', () => {
                   row = { context: structuredClone(command.context), state: 'pending' };
                   contexts.set(command.id, row);
                 }
-                if (command.terminal) row.state = command.terminal;
+                if (command.terminal && row.state === 'pending') row.state = command.terminal;
                 return structuredClone(row);
               });
             return held ? Effect.promise(() => held).pipe(Effect.flatMap(write)) : write();
           },
         };
         let lostReply = true;
+        let keyReady = action !== 'manual';
+        const keyStatus = async () => ({
+          deviceKind: 'personal',
+          hasDeviceCredential: installed.length > 0,
+          hasCurrentKey: installed.length > 0 && keyReady,
+        });
         const requestingRuntime = {
           requestAccountPairing: async (
             input: Parameters<typeof requester.requestAccountPairing>[0]
@@ -637,11 +645,8 @@ describe('portable account pairing workflow', () => {
           },
           accountPairingRequest: () => Effect.runPromise(requester.accountPairingRequest()),
           cancelAccountPairing: () => Effect.runPromise(requester.cancelAccountPairing()),
-          status: async () => ({
-            deviceKind: 'personal',
-            hasDeviceCredential: installed.length > 0,
-            hasCurrentKey: installed.length > 0,
-          }),
+          status: keyStatus,
+          refresh: keyStatus,
         } as unknown as E2eeWorkspaceRuntime;
         let lostApprovalReply = true;
         let nativeDeclines = 0;
@@ -707,6 +712,46 @@ describe('portable account pairing workflow', () => {
             'e2ee_pairing-tampered'
           );
           expect(approvals.size).toBe(0);
+          if (action === 'manual' || action === 'offline-notice') {
+            // Settings uses the account workflow directly, without an inbox review id.
+            const preview = await Effect.runPromise(approver.inspectAccountPairing(shown));
+            expect(preview?.deviceName).toBe('Synthetic browser');
+            await Effect.runPromise(
+              approver.approveAccountPairing({
+                pairingString: shown,
+                requestId: preview!.requestId,
+                workspaceIds: ['w1'],
+              })
+            );
+            const original = contexts.get(waiting!.id)!;
+            expect(original.state).toBe('pending');
+            if (action === 'offline-notice') {
+              vi.useFakeTimers();
+              terminalHold = new Promise((resolve) => (releaseTerminal = resolve));
+              try {
+                expect((await phone.automaticPairingState('w1'))?.phase).toBe('joined');
+                expect(installed).toEqual([install]);
+                expect(original.state).toBe('pending');
+              } finally {
+                releaseTerminal!();
+                vi.useRealTimers();
+              }
+              return;
+            }
+            // Another device can announce with identical display metadata and expiry.
+            const other = { ...original.context, id: 'ab'.repeat(16) };
+            contexts.set(other.id, { context: other, state: 'pending' });
+            expect((await phone.automaticPairingState('w1'))?.phase).toBe('syncing');
+            expect(original.state).toBe('approved');
+            expect((await desktop.pendingAutomaticPairing()).map((row) => row.id)).toEqual([
+              other.id,
+            ]);
+            keyReady = true;
+            expect((await phone.automaticPairingState('w1'))?.phase).toBe('joined');
+            expect(installed).toEqual([install]);
+            expect(appendedEvidence).toEqual([pairingEvidence(0x30)]);
+            return;
+          }
           if (action === 'decline') {
             await desktop.verifyAutomaticPairingCode(reviews[0]!.id, shown);
             await desktop.declineAutomaticPairing(reviews[0]!.id);
@@ -1693,6 +1738,28 @@ describe('approval coverage across workspaces', () => {
         status: 'expired',
       });
       expect(pair.signed).toEqual([]);
+    } finally {
+      pair.phone.disposeAutomaticPairing();
+      pair.desktop.disposeAutomaticPairing();
+    }
+  });
+
+  it('does not mark an earlier announcement approved when another request joins the same workspace', async () => {
+    const harness = setup({ approverHas: ['w1', 'w2'] });
+    const pair = automatic(harness);
+    try {
+      const first = await pair.phone.startAutomaticPairing('w1');
+      await Effect.runPromise(harness.requester.cancelAccountPairing());
+      const next = await Effect.runPromise(
+        harness.requester.requestAccountPairing({ expiresAt: first.expiresAt })
+      );
+      expect(next.pairingString).not.toBe(first.pairingString);
+      await harness.allow(next.pairingString!);
+      await pair.phone.automaticPairingState('w1');
+      expect(harness.installed).toEqual(['w1']);
+      expect((await pair.desktop.pendingAutomaticPairing()).map((row) => row.id)).toEqual([
+        first.id,
+      ]);
     } finally {
       pair.phone.disposeAutomaticPairing();
       pair.desktop.disposeAutomaticPairing();
