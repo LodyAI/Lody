@@ -38,6 +38,7 @@ const styles = stylex.create({
     flexShrink: 1,
     flexBasis: '0%',
     fontFamily: 'var(--font-mono)',
+    fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
   },

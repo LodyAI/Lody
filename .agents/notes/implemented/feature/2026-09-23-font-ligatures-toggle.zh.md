@@ -10,8 +10,7 @@ Translation: current
 外观设置现在在 Terminal 分组后单独一张卡片提供「字体连字」开关，默认开启，
 各平台都显示。它写入 `--lody-font-ligatures`，让对话、代码、工具输出共用
 同一偏好。没有采用 Ghostty 式 `font-feature` 字符串，也没有放进 Terminal
-分组：这不是 OpenType DSL，也不是 Terminal 字体/字号设置。本地 xterm 和
-Monaco 保持不变。
+分组：这不是 OpenType DSL，也不是 Terminal 字体/字号设置。本地 xterm 保持不变。
 
 ## 决策
 
@@ -26,9 +25,9 @@ OpenType 通道。
 该行不按 Electron 门控：Web 外观和移动端外观同样显示。
 
 控制器把 `contextual` 或 `none` 写到 `--lody-font-ligatures`。原先写死
-`font-variant-ligatures: contextual` 的 CSS 改为读这个 token。Monaco 的
-`fontLigatures: true` 和 xterm canvas 不在范围内：前者是文件查看器，后者需要
-ligatures addon。
+`font-variant-ligatures: contextual` 的 CSS 改为读这个 token，Monaco 文件
+查看器也直接读取 `fontLigaturesEnabledAtom` 并同步其 `fontLigatures` 选项。
+目前仅 xterm canvas 仍不在范围内（需要 ligatures addon）。
 
 ## 验证
 
