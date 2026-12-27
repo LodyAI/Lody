@@ -1,0 +1,102 @@
+---
+title: Claude Code・Codex をスマホからリモート操作する 3 つの方法（iOS / Android）
+date: 2026-12-28
+description: Claude Code リモート操作や Codex のスマホ連携を徹底比較。公式 Remote Control、SSH + tmux、Lody の特徴と差分確認・権限承認の使い勝手を整理します。
+image: /_docs-assets/mobile-remote/cover.jpg
+imageAlt: ノート PC とスマートフォンがつながり、スマホ画面にコードの差分と権限承認のチェックマークが表示されているイラスト。
+tag: ガイド
+---
+
+スマホの画面でガッツリコードを書きたい人はほとんどいません。実務でよくあるのは、Mac やサーバーで Claude Code や Codex に重いテストやリファクタリングを走らせたまま席を離れ、「もう終わったか」「シェル実行の承認待ちで止まっていないか」をスマホから確認したい場面です。差分をざっと見てコマンドを承認し、次の指示だけ返してマシンを止めずに動かすのが目的になります。
+
+Codex Cloud のようなクラウドサンドボックスではなく、自分のマシン上で動いているローカルのエージェントを iPhone や Android から操作する場合、現実的な選択肢は大きく 3 つです。ベンダー公式のリモート操作、Tailscale 経由の SSH + `tmux`、そして専用のモバイルクライアント。3 つ目で取り上げる Lody は私たちが開発している製品なので、その前提を踏まえて読み比べてください。
+
+## 3 つの方法の比較
+
+|                            | ベンダー公式リモート操作                                                                       | SSH + tmux + Tailscale                           | Lody（iOS / Android）                                                                |
+| -------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| **対応エージェント**       | Claude アプリ → Claude Code / ChatGPT アプリ → Codex                                           | シェルで動くもの全般                             | Claude Code、Codex、ACP エージェント                                                 |
+| **ホスト側の要件**         | 実行中の `claude --rc` / `claude remote-control`、または ChatGPT デスクトップ（Mac / Windows） | ホストに `sshd`、`tmux`、Tailscale（または VPN） | Lody Desktop または `lody daemon`（macOS / Linux / Windows）                         |
+| **既存ターミナルへの接続** | Claude Code は可（`/rc`）、Codex CLI 単体は不可                                                | `tmux` 内で起動済みなら可                        | 不可（Lody から開始するか、過去の CLI 履歴を取り込む）                               |
+| **認証・アカウント**       | 有料 Claude.ai ログイン（API キー不可）/ ChatGPT アカウント                                    | ホスト側の設定そのまま                           | Lody アカウント + ホスト側の既存サブスクまたは API キー                              |
+| **プッシュ通知**           | 各ベンダーのアプリ通知                                                                         | なし（フックを自作する必要あり）                 | iOS / Android ネイティブ通知、ライブアクティビティ、Android Live Updates             |
+| **スマホでの差分確認**     | チャット内のツール表示（Claude）/ 展開式ファイル差分（ChatGPT / Codex）                        | スマホ幅で折り返された生のターミナル出力         | 行コメント付きの専用差分ビューアー                                                   |
+| **料金**                   | 各サービスの契約に含まれる                                                                     | 無料（SSH クライアント代を除く）                 | Free プラン（ワークスペースあたり 200 セッション、モバイル込み）+ [Plus](/ja/price/) |
+
+どの方法にも共通する前提があります。エージェントを動かしているマシンが起きていて、ネットワークにつながっている必要があります。macOS のデフォルト設定では、外部電源と外部ディスプレイをつながずに MacBook の蓋を閉じるとスリープに入り、エージェントのプロセスごと止まってリモート接続も切れます。ノート PC をバッグにしまったまま走らせたい場合は、電源につないで起こしたままのデスクトップ機か Linux サーバー側で動かすのが確実です。
+
+## 1. ベンダー公式のリモート操作
+
+Anthropic は Claude Code 本体に Remote Control を組み込んでいます。リポジトリ内で `claude --rc` を実行して対話セッションをリモート対応で始めるか、ヘッドレス実行の `claude remote-control` を使うか、実行中のセッション内で `/rc` と打てば、Claude の iOS / Android アプリまたは `claude.ai/code` からそのまま操作できます。CLI 側からアウトバウンドの HTTPS で接続するためポート開放や VPN は不要で、ファイルや MCP サーバーもローカルに残ります。
+
+OpenAI は Codex 専用のモバイルアプリは提供しておらず、スマホ版 Codex は ChatGPT の iOS / Android アプリに統合されています。Codex Cloud に加え、macOS / Windows の ChatGPT デスクトップアプリで **Settings → Connections → Control this Mac or PC** をペアリングすれば、ローカルの実行をスマホから操作・承認できます。
+
+有料プランの Claude Code だけを 1 台のマシンで使っているなら、正直 `/rc` だけで十分です。別のツールを増やす必要はありません。公式リモート操作が窮屈になってくるのは、Claude Code と Codex を行き来する運用（セッションと通知が Claude アプリと ChatGPT アプリに割れる）や、ヘッドレスの Linux サーバーを使い始めたあたりからです。
+
+Codex のローカルマシン操作は macOS / Windows の ChatGPT デスクトップアプリ経由なので、Linux サーバーでは使えません。Claude Code の Remote Control は Linux でも動きますが、常駐デーモンはないため `tmux` や `systemd` ユニットで `claude remote-control` を生かしておく必要があります（`/config` の「Enable Remote Control for all sessions」は新規起動時に `--rc` を省けるだけで、常駐化はしません）。認証も `/login` による有料 `claude.ai` サブスクリプション必須で、API キーは使えません。シェル環境に `ANTHROPIC_API_KEY` が export されたままだと起動自体を拒否されるので、事前に `unset` する必要があります。
+
+## 2. SSH + tmux + Tailscale
+
+すでに日常的に `tmux` を使っていて、`sshd` や Tailscale 以外に常駐デーモンを増やしたくないなら、素の SSH 構成は依然として堅実です。デスクトップや Linux サーバー上の `tmux` 内で `claude` や `codex` を動かし、Tailscale 経由で Termius や Blink から接続します（Wi-Fi とモバイル回線をまたぐなら Mosh 併用が快適です）。通信は Tailscale の WireGuard トンネル内の SSH / Mosh で暗号化され、モバイル回線で DERP リレー経由になっても第三者のアプリサーバーにセッション内容が渡ることはありません。Docker コンテナが詰まったり開発サーバーがポートを握ったままになったときも、その場でシェルから直せます。
+
+つらいのはスマホ側の操作性です。`tmux` はコマンド承認待ちやビルド完了をスマホに通知してくれないので、必要なら CLI フックから ntfy や Pushover へ飛ばす仕組みを自分で組むことになります。約 48 文字幅に折り返された diff は読みづらく、特定行を指示しようとするとスマホの予測変換がファイルパスを崩します。さらに TUI エージェントがマウスキャプチャを有効にしたり代替スクリーンに切り替えると、スマホ標準のタッチスクロールが効かなくなり、`Ctrl-b [`（代替スクリーンの履歴までは遡れません）と矢印キーの連打に逆戻りします。
+
+## 3. Lody
+
+Lody は PTY の画面をそのままスマホに流しません。macOS / Linux / Windows で動くホストデーモンが Claude Code、Codex、[ACP エージェント](/ja/docs/ai-providers/)の構造化イベントストリームを直接読み取り、ネイティブの [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528)（Swift）および [Android](https://play.google.com/store/apps/details?id=ai.lody.android)（Kotlin / Compose）アプリへ同期します。1 つのアプリで Claude Code と Codex の両方、さらに手元のノート PC と Linux サーバーをまとめて扱えます。
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/20260611-island.png"
+    alt="iPhone の Dynamic Island 内に表示された Lody のファイル編集の権限承認プロンプト（Deny と Allow ボタン）"
+  />
+  <figcaption>iPhone の Dynamic Island 上でのツール実行承認。</figcaption>
+</figure>
+
+ターンの完了、エラー、ツール実行の承認待ちが発生するとプッシュ通知が届きます。iOS ではライブアクティビティと Dynamic Island、Android 16 では Live Updates に進行状況が常駐し（それ以前の Android では通常の通知アクションになります）、アプリを開き直さずに承認・拒否できます。デスクに戻って Lody Desktop を開いている間は、画面をロックするか Desktop を終了するまでスマホ通知を自動停止する設定もあります。
+
+エージェントが変更したファイルは各ターンにインラインで並びます。ファイルをタップすると[差分ビューアー](/ja/docs/diff-viewer/)が開き、対象行に直接コメントを付けて次のプロンプトとして送れるので、チャット欄にファイルパスや行番号を手打ちする必要がありません。途中で方向がずれたら、その場で割り込んで止めたり、次の指示をキューに入れて軌道修正できます。同じチェックアウトに対して両方のランタイムを 1 つのクライアントから使えるため、修正の途中で Claude の 5 時間上限に引っかかっても、作業ツリーと直近の文脈を保ったまま [Codex にそのまま引き継げます](/ja/blog/guides/switch-claude-code-codex-antigravity/)。
+
+なお、Lody は汎用 SSH クライアントではないため、サービスログの確認やサーバー設定の編集には引き続き Termius などの SSH 環境を残しておくのが前提です。また、すでに別ターミナルで起動した `claude` や `codex` のプロセスへ途中からライブ接続することはできません。Lody 側からセッションを始めるか、過去の CLI 履歴を取り込んでから続ける形になります。
+
+## スマホからのリモート操作をセットアップする
+
+### ノート PC・デスクトップの場合
+
+1. [Lody Desktop](/ja/download/) をインストールしてサインインします。ローカルデーモンは Desktop に同梱されて自動起動するため、別途 CLI を入れる必要はありません。
+2. **設定 → AI プロバイダー** を開き、既存のサブスクリプションまたは API キーで **Claude Code** や **Codex** を追加して **テスト** をクリックします。
+3. **設定 → プロジェクト** からフォルダーを追加します（`PATH` に CLI が入っていればリポジトリ内で `lody app .` でも登録できます）。そのフォルダーにある既存の Claude Code / Codex CLI 会話を取り込みたい場合は、**設定 → プロジェクト** から対象プロジェクトの **会話** タブを開き、**同期** → 対象を選択 → **インポート** を実行します（[詳細](/ja/docs/local-project/#既存のエージェント履歴を同期する)）。
+4. リモート操作したい間はマシンを起こしておきます。macOS では `caffeinate -i` で画面だけ消灯しつつアイドルスリープを防げますが、蓋を閉じると通常通りスリープします。デスクにいる間のスマホ通知を止めたい場合は、**設定 → 環境設定 → 会話** で **このコンピューターで Lody を開いている間はスマホ通知を一時停止** をオンにしておくと快適です。
+
+### ヘッドレスの Linux サーバーの場合
+
+ノート PC の蓋を閉じたあともスマホから操作し続けたいサーバー向けの構成です。
+
+1. Lody の **設定 → マシン → マシンを追加 → コマンドライン** で、1 回限りの `--auth` ペアリングコマンドを生成します（トークンの有効期限は 30 分です）。
+2. サーバーに SSH で入り、生成されたコマンドを実行します。`install.sh` の中身を先に確認したい場合や `npm` で入れたい場合は [CLI のインストール手順](/ja/docs/cli/#インストール) を参照してください。
+
+   ```bash
+   curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable' --auth '<pairing-token>'
+   ```
+
+   Node.js ランタイム同梱のリリースバンドルをダウンロードし、`~/.local/bin` に `lody` を配置したうえで、マシンのペアリングとバックグラウンドサービスの登録まで自動で行います。
+
+3. `systemd` 環境の Linux サーバーでは、SSH を抜ける前にユーザーリンガリングを有効にしておき、ログアウト後も `lody daemon` が落ちないようにします（ディストリビューションの polkit 設定によっては `sudo` が必要です）。
+
+   ```bash
+   loginctl enable-linger "$USER"
+   ```
+
+   稼働状況は `lody daemon status` で確認できます。リポジトリの登録は SSH 上で `lody project add /path/to/repo` を実行するか、Desktop・スマホの **設定 → AI プロバイダー** と **設定 → プロジェクト** からリモートで行えます。リモート再起動やデーモン更新については[マシンと接続](/ja/docs/machines/)にまとめています。
+
+### iPhone / Android の場合
+
+1. [App Store](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) または [Google Play](https://play.google.com/store/apps/details?id=ai.lody.android)（Android 向け署名済み APK は[ダウンロードページ](/ja/download/)にもあります）から Lody をインストールし、同じワークスペースにサインインします。OS ごとの細かい機能は[モバイルアクセス](/ja/docs/mobile/)を参照してください。
+2. **設定 → 環境設定** でプッシュ通知をオンにします（通知ルールは[通知設定](/ja/docs/notification/)を参照）。
+3. Linux サーバー用の `Codex Fast` や MacBook 用の `Claude Review` のように、よく使う組み合わせを [エージェントロール](/ja/docs/agent-roles/) として保存しておくと、スマホから新規スレッドを立てるたびにマシン・エージェント・モデル・権限モードを選び直さずに済みます。
+
+## セキュリティモデルと料金
+
+プロバイダーの API キー、OAuth トークン、そしてリポジトリのローカルチェックアウトはエージェントを実行しているマシン側に保存され、Lody のクラウドデータベースには入りません。一方で、スマホからスレッドを読めるようにするため、会話の状態は TLS 経由で Lody のサーバーへ同期・保存され（サーバー側で読める形式）、差分もスマホで開く際に同じサーバー経由で取得されます。つまり Anthropic や OpenAI に加えて、Lody のサーバーも信頼境界に含まれます。プロンプト・ツール出力・差分を第三者サービスに通せないセキュリティ要件がある場合は、Tailscale + SSH を使ってください。
+
+接続したマシンやローカルフォルダーは、共有ワークスペース内であっても明示的に共有しない限り自分のアカウント専用です。個人でのモバイル運用は Free プラン（ワークスペースあたり 200 セッション）の範囲に収まります。詳しい制限は[料金ページ](/ja/price/)で確認できます。

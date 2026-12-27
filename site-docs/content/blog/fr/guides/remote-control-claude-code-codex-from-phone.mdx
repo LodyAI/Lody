@@ -1,0 +1,104 @@
+---
+title: Contrôler Claude Code et Codex à distance depuis son téléphone (iOS et Android)
+date: 2026-12-28
+description: Comparatif entre Claude Code Remote Control, SSH + tmux et Lody pour suivre une exécution, lire un diff et valider des commandes sur iPhone ou Android.
+image: /_docs-assets/mobile-remote/cover.jpg
+imageAlt: Ordinateur portable relié à un smartphone affichant un diff de code et une icône de validation de permission.
+tag: Guide
+---
+
+Personne n'a envie de coder sérieusement sur un clavier de téléphone. En pratique, vous avez lancé Claude Code ou Codex sur votre machine avant de quitter votre bureau, et vous voulez simplement savoir s'il a terminé, débloquer une commande shell en attente de validation, parcourir le diff et envoyer une courte consigne pour éviter que la machine ne tourne à vide pendant une heure.
+
+Quand l'agent tourne localement sur votre propre matériel (et non dans un bac à sable cloud comme Codex Cloud), trois approches existent sur iOS et Android : le contrôle à distance intégré de chaque éditeur, SSH + `tmux` via Tailscale, ou un client mobile dédié. Comme nous développons Lody, c'est le client que nous présentons en option 3 ; gardez ce biais en tête en lisant la comparaison.
+
+## Comparaison des trois options
+
+|                                     | Contrôle à distance natif                                                             | SSH + tmux + Tailscale                               | Lody (iOS et Android)                                                |
+| ----------------------------------- | ------------------------------------------------------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------- |
+| **Agents pris en charge**           | App Claude → Claude Code ; app ChatGPT → Codex                                        | Tout ce qui tourne dans votre shell                  | Claude Code, Codex et agents ACP                                     |
+| **Prérequis côté hôte**             | `claude --rc` / `claude remote-control` actif, ou app de bureau ChatGPT (Mac/Windows) | `sshd`, `tmux` et Tailscale (ou autre VPN)           | Lody Desktop ou `lody daemon` (macOS, Linux, Windows)                |
+| **Se rattacher à un TTY existant**  | Oui pour Claude Code (`/rc`) ; non pour le CLI Codex seul                             | Uniquement si lancé dans `tmux`                      | Non (démarrer dans Lody ou importer l'historique CLI)                |
+| **Authentification / identifiants** | Compte payant Claude.ai (pas de clés API) / compte ChatGPT                            | Ce qui est configuré sur l'hôte                      | Compte Lody + vos propres abonnements ou clés API sur l'hôte         |
+| **Notifications push**              | Alertes par éditeur                                                                   | Aucune sans scripts de hooks maison                  | Push natif iOS/Android, Live Activities et Android Live Updates      |
+| **Lecture de diff sur mobile**      | Blocs d'outils en ligne (Claude) ; diffs de fichiers dépliables (ChatGPT/Codex)       | Texte terminal brut replié à la largeur du téléphone | Visionneuse de diffs avec commentaires ligne par ligne               |
+| **Tarif**                           | Inclus dans l'abonnement de l'éditeur                                                 | Gratuit (hors client SSH)                            | Offre Free (200 sessions/espace, mobile inclus) + [Plus](/fr/price/) |
+
+Toutes ces options partagent une contrainte matérielle : la machine qui exécute l'agent doit rester éveillée et en ligne. Par défaut sur macOS, fermer le capot d'un MacBook sans alimentation secteur ni écran externe met le système en veille, fige le processus de l'agent et coupe l'accès distant. Pour que les tâches continuent alors que votre portable est fermé dans votre sac, faites-les tourner sur un poste fixe laissé éveillé ou sur un serveur Linux.
+
+## 1. Le contrôle à distance intégré des éditeurs
+
+Anthropic intègre Remote Control directement dans Claude Code. Lancez `claude --rc` pour démarrer une session interactive contrôlable à distance, `claude remote-control` en mode serveur sans interface, ou tapez `/rc` dans une session déjà ouverte, puis reprenez-la dans l'app mobile Claude ou sur `claude.ai/code`. Le CLI établit une connexion HTTPS sortante : aucun transfert de port ni VPN à régler, et vos fichiers comme vos serveurs MCP restent locaux.
+
+OpenAI ne propose pas d'application mobile Codex dédiée : Codex mobile vit dans les apps ChatGPT sur iOS et Android. En plus de Codex Cloud, vous pouvez jumeler l'app de bureau ChatGPT sur macOS ou Windows via **Settings → Connections → Control this Mac or PC** pour piloter vos exécutions locales et approuver des commandes depuis votre téléphone.
+
+Si vous n'utilisez que Claude Code sur une seule machine avec un abonnement payant, `/rc` suffit largement ; inutile d'ajouter un autre outil. Les solutions natives montrent surtout leurs limites dès que vous alternez entre les deux agents (sessions et alertes éclatées entre les apps Claude et ChatGPT) ou que vous passez sur des serveurs Linux sans interface graphique.
+
+Le contrôle local de Codex repose sur l'app de bureau ChatGPT sous macOS ou Windows, ce qui exclut les serveurs Linux. Claude Code Remote Control fonctionne sur Linux si vous gardez `claude remote-control` actif dans `tmux` ou une unité `systemd`, car il n'embarque pas de démon (l'option « Enable Remote Control for all sessions » dans `/config` évite seulement de taper `--rc` à chaque nouvelle session). Il exige aussi une connexion payante `claude.ai` via `/login` : les clés API directes ne sont pas prises en charge, et si `ANTHROPIC_API_KEY` est exportée dans votre shell, Remote Control refuse de démarrer tant que vous ne faites pas `unset`.
+
+## 2. SSH + tmux + Tailscale
+
+Si vous vivez déjà dans `tmux` et ne voulez pas d'un démon supplémentaire à côté de `sshd` et Tailscale, SSH reste très solide. Lancez `claude` ou `codex` dans `tmux` sur votre poste ou serveur Linux, connectez-vous via Tailscale et attachez la session depuis Termius ou Blink (avec Mosh si vous passez sans arrêt du Wi-Fi à la 4G/5G). Le trafic reste chiffré dans SSH/Mosh à l'intérieur du tunnel WireGuard de Tailscale, même quand Tailscale bascule sur un relais DERP sur réseau cellulaire, et aucun serveur applicatif tiers ne voit votre session. Si un conteneur Docker se bloque ou qu'un serveur de dev garde un port ouvert, vous avez déjà un vrai shell sous la main.
+
+Le point faible, c'est l'usage sur écran de téléphone. `tmux` ne vous prévient pas quand un agent bloque sur une demande d'autorisation, à moins de brancher vous-même des hooks CLI vers ntfy ou Pushover. Lire un diff replié sur ~48 colonnes fatigue vite, et la correction automatique massacre les chemins de fichiers dès que vous essayez de citer une ligne. De plus, dès qu'un agent TUI active la capture de souris ou bascule sur l'écran alternatif, le défilement tactile natif casse : vous en revenez à `Ctrl-b [` (qui ne remonte même pas l'historique de l'écran alternatif) et aux flèches directionnelles pour répondre aux prompts.
+
+## 3. Lody
+
+Lody ne diffuse pas un flux PTY. Son démon hôte tourne sur macOS, Linux ou Windows, lit directement les flux d'événements structurés de Claude Code, Codex et des [agents ACP](/fr/docs/ai-providers/), puis synchronise chaque tour vers nos apps natives [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) (Swift) et [Android](https://play.google.com/store/apps/details?id=ai.lody.android) (Kotlin/Compose). Un seul client mobile couvre ainsi les deux éditeurs ainsi que vos portables et serveurs Linux associés.
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/20260611-island.png"
+    alt="Demande de validation Lody dans la Dynamic Island de l'iPhone affichant les boutons Deny et Allow pour modifier un fichier"
+  />
+  <figcaption>
+    Validation d'un appel d'outil directement dans la Dynamic Island de l'iPhone.
+  </figcaption>
+</figure>
+
+Les alertes push se déclenchent quand un tour se termine, échoue ou attend une autorisation. Sur iOS, les tâches actives restent épinglées dans les Live Activities et la Dynamic Island ; sur Android 16 elles passent par les Live Updates (les versions Android antérieures utilisent les actions de notification standard). Vous pouvez autoriser ou refuser une commande depuis l'alerte sans rouvrir l'application. De retour au bureau, Lody Desktop peut couper les notifications mobiles jusqu'au verrouillage de l'écran ou à la fermeture de Desktop.
+
+Chaque tour liste les fichiers modifiés en ligne. Touchez un fichier pour ouvrir la [visionneuse de diffs](/fr/docs/diff-viewer/) et accrocher un commentaire directement sur une ligne au lieu de saisir des chemins et numéros de ligne dans le champ de message. Si l'agent part dans la mauvaise direction en plein tour, vous pouvez l'interrompre ou mettre une consigne en file d'attente pour rediriger la suite. Comme les deux moteurs travaillent sur le même répertoire dans un même client, si vous atteignez la limite de 5 heures de Claude au milieu d'un correctif, vous pouvez [passer le fil à Codex](/fr/blog/guides/switch-claude-code-codex-antigravity/) sans tout réexpliquer.
+
+Lody n'est pas un client SSH : gardez Termius sous la main pour consulter des logs système ou modifier une configuration serveur. Il ne peut pas non plus s'attacher en direct à un processus `claude` ou `codex` déjà lancé dans un terminal local ; il faut démarrer le fil depuis Lody ou importer l'historique CLI existant.
+
+## Configurer l'accès mobile avec Lody
+
+### Sur un ordinateur portable ou fixe
+
+1. Installez [Lody Desktop](/fr/download/) et connectez-vous. Desktop embarque et démarre automatiquement le démon local, sans installation CLI séparée.
+2. Ouvrez **Paramètres → Fournisseurs IA**, ajoutez **Claude Code** ou **Codex** avec votre abonnement ou clé API existante, puis cliquez sur **Tester**.
+3. Ajoutez un dossier dans **Paramètres → Projets**, ou lancez `lody app .` dans le dépôt si le CLI est dans votre `PATH`. Pour récupérer d'anciens fils Claude Code ou Codex CLI dans ce dossier, allez dans **Paramètres → Projets**, ouvrez l'onglet **Conversations**, cliquez sur **Synchroniser**, sélectionnez les fils voulus puis cliquez sur **Importer** ([documentation](/fr/docs/local-project/#synchroniser-lhistorique-dagent-existant)).
+4. Gardez la machine éveillée tant que vous voulez y accéder à distance. Sur macOS, `caffeinate -i` empêche la veille d'inactivité tout en laissant l'écran s'éteindre, mais fermer le capot met toujours le Mac en veille. En option, activez **Mettre en pause les notifications mobiles lorsque Lody est ouvert sur cet ordinateur** dans **Paramètres → Préférences → Conversations** pour éviter que le téléphone ne vibre devant votre écran.
+
+### Sur un serveur Linux sans interface graphique
+
+Pour disposer d'une machine joignable même quand votre portable est fermé :
+
+1. Dans Lody, ouvrez **Paramètres → Machines → Ajouter une machine → Ligne de commande** pour générer une commande de jumelage `--auth` à usage unique (valide 30 minutes).
+2. Connectez-vous en SSH une fois et lancez-la. Pour inspecter `install.sh` au préalable ou installer via `npm`, consultez [Installation du CLI](/fr/docs/cli/#installation) :
+
+   ```bash
+   curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable' --auth '<pairing-token>'
+   ```
+
+   Le script télécharge un paquet autonome avec son propre runtime Node.js, installe `lody` dans `~/.local/bin`, associe la machine et enregistre le service en arrière-plan.
+
+3. Sur les serveurs Linux sous `systemd`, activez le user lingering avant de fermer SSH afin que `lody daemon` reste actif après la déconnexion (ajoutez `sudo` si les règles polkit de votre distribution l'exigent) :
+
+   ```bash
+   loginctl enable-linger "$USER"
+   ```
+
+   Vérifiez l'état avec `lody daemon status`. Enregistrez un dépôt en SSH avec `lody project add /chemin/du/depot`, ou ajoutez vos dossiers et configurez Claude Code ou Codex à distance depuis **Paramètres → Fournisseurs IA** et **Paramètres → Projets** sur Desktop ou mobile. Les redémarrages distants et mises à jour du démon sont décrits dans [Machines et connexions](/fr/docs/machines/).
+
+### Sur iPhone ou Android
+
+1. Installez Lody depuis l'[App Store](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) ou [Google Play](https://play.google.com/store/apps/details?id=ai.lody.android) (un APK Android signé est aussi disponible sur la [page de téléchargement](/fr/download/)), puis connectez-vous au même espace de travail. Voir [Accès mobile](/fr/docs/mobile/) pour les spécificités par plateforme.
+2. Activez les notifications push dans **Paramètres → Préférences** (détails des alertes dans [Notifications](/fr/docs/notification/)).
+3. Enregistrez un ou deux [Rôles d'agent](/fr/docs/agent-roles/), par exemple `Codex Fast` sur votre serveur Linux ou `Claude Review` sur votre MacBook, afin de ne pas resélectionner machine, agent, modèle et niveau de permission à chaque nouveau fil lancé sur mobile.
+
+## Modèle de sécurité et tarifs
+
+Les clés API des fournisseurs, les jetons OAuth et votre copie locale du dépôt restent sur la machine qui exécute l'agent. L'état des conversations est synchronisé en TLS et stocké de manière lisible par les serveurs de Lody, et les diffs transitent par ces mêmes serveurs lorsque vous les ouvrez sur votre téléphone. Lody fait donc partie de votre périmètre de confiance aux côtés d'Anthropic ou d'OpenAI. Si votre modèle de menace interdit à tout service tiers de voir vos prompts, sorties d'outils ou diffs, restez sur Tailscale et SSH.
+
+Les machines et dossiers locaux connectés restent privés pour votre compte même dans un espace de travail partagé, sauf partage explicite de votre part. L'usage solo sur mobile est couvert par l'offre Free (200 sessions par espace de travail) ; toutes les limites figurent sur la page [Tarifs](/fr/price/).

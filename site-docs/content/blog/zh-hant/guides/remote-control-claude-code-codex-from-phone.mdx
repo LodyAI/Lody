@@ -1,0 +1,102 @@
+---
+title: 用手機遠端控制 Claude Code 與 Codex（iOS 與 Android）
+date: 2026-12-28
+description: 比較 Claude Code Remote Control、SSH + tmux 與 Lody，看如何用 iPhone 或 Android 查看任務進度、檢視 diff 並核准指令。
+image: /_docs-assets/mobile-remote/cover.jpg
+imageAlt: 筆記型電腦與智慧型手機相連，手機螢幕上顯示程式碼 diff 與權限核准勾選圖示的極簡插畫。
+tag: 指南
+---
+
+沒人真的想在手機螢幕上寫程式。大多數時候，你只是在電腦上啟動了一個 Claude Code 或 Codex 任務，離開座位後想確認它跑完了沒有、是不是卡在某條 shell 指令的權限確認上，順手瞄一眼 diff、點個允許或補一句提示，別讓機器空等一小時。
+
+如果 Agent 跑在你自己的本機或伺服器上（而不是 Codex Cloud 這類雲端沙盒），在 iOS 與 Android 上遠端控制主要有三條路：廠商內建的遠端控制、透過 Tailscale 的 SSH + `tmux`，或是專用的行動端用戶端。第 3 種介紹的 Lody 是我們自己開發的產品，請帶著這個前提來比較。
+
+## 三種方案比較
+
+|                            | 廠商內建遠端控制                                                                   | SSH + tmux + Tailscale                             | Lody（iOS 與 Android）                                                 |
+| -------------------------- | ---------------------------------------------------------------------------------- | -------------------------------------------------- | ---------------------------------------------------------------------- |
+| **支援的工具**             | Claude App → Claude Code；ChatGPT App → Codex                                      | 終端機裡能跑的一切                                 | Claude Code、Codex 與 ACP Agent                                        |
+| **主機需求**               | 執行中的 `claude --rc` / `claude remote-control`，或 ChatGPT 桌面版（Mac/Windows） | 主機安裝 `sshd`、`tmux` 與 Tailscale（或其他 VPN） | Lody 桌面版或 `lody daemon`（macOS、Linux、Windows）                   |
+| **接手既有終端機工作階段** | Claude Code 支援（`/rc`）；獨立 Codex CLI 不支援                                   | 僅限原本就開在 `tmux` 裡的工作階段                 | 不支援（須從 Lody 啟動，或匯入既有 CLI 歷史）                          |
+| **帳號與憑證**             | 付費 Claude.ai 登入（不支援 API Key）/ ChatGPT 帳號                                | 主機原有憑證                                       | Lody 帳號 + 主機自己的訂閱或 API Key                                   |
+| **推播通知**               | 各廠商 App 各自通知                                                                | 預設沒有（需自行寫 Hook）                          | iOS/Android 原生推播、動態島／即時動態、Android Live Updates           |
+| **手機端看 diff**          | 對話內嵌工具區塊（Claude）；可展開檔案 diff（ChatGPT/Codex）                       | 依手機寬度折行的原始終端機文字                     | 支援行級留言的專用 diff 檢視器                                         |
+| **費用**                   | 包含於廠商方案中                                                                   | 免費（SSH 用戶端費用另計）                         | 免費方案（每工作區 200 個工作階段，含行動端）+ [Plus](/zh-hant/price/) |
+
+這三種方式都有同一個硬性前提：執行 Agent 的那台機器必須保持喚醒且在線。在 macOS 預設設定下，未外接電源與外接螢幕就闔上 MacBook 上蓋會讓系統進入睡眠，Agent 程序會跟著暫停，遠端連線也會中斷。如果你想闔上筆電收進背包還能繼續跑，就得把任務放到保持開機的桌機或 Linux 伺服器上。
+
+## 1. 廠商內建遠端控制
+
+Anthropic 在 Claude Code 本身就內建了 Remote Control。在專案目錄執行 `claude --rc` 啟動帶遠端控制的互動工作階段、用 `claude remote-control` 啟動無介面服務模式，或在進行中的對話裡輸入 `/rc`，就能在 Claude 手機版或 `claude.ai/code` 開啟該工作階段。CLI 會主動建立出站 HTTPS 連線，不需要設定連接埠轉發或 VPN，檔案與 MCP 伺服器都留在本機。
+
+OpenAI 沒有單獨推出 Codex 手機 App，行動版 Codex 整合在 ChatGPT 的 iOS 與 Android 應用程式裡。除了 Codex Cloud，你也可以在 macOS 或 Windows 的 ChatGPT 桌面版透過 **Settings → Connections → Control this Mac or PC** 配對本機，用手機操作本機任務並核准指令。
+
+如果你只在一台電腦上用付費訂閱跑 Claude Code，`/rc` 其實就夠了，不用多裝工具。原廠方案真正開始礙手礙腳，是在你同時用兩邊的工具（工作階段與通知會分散在 Claude 和 ChatGPT 兩個 App 裡），或是需要操作無介面 Linux 伺服器的時候。
+
+Codex 的本機控制仰賴 macOS 或 Windows 的 ChatGPT 桌面版，因此 Linux 伺服器無法使用。Claude Code Remote Control 可以在 Linux 上執行，但沒有內建常駐背景服務，需要自己放在 `tmux` 或 `systemd` 單元裡保活（`/config` 中的「Enable Remote Control for all sessions」只是省去每次輸入 `--rc`，不會自動常駐）。此外它強制要求透過 `/login` 登入付費 `claude.ai` 訂閱，不支援直接用 API Key；若目前 shell 環境還 export 了 `ANTHROPIC_API_KEY`，Remote Control 會直接拒絕啟動，必須先 `unset`。
+
+## 2. SSH + tmux + Tailscale
+
+如果你原本就習慣待在 `tmux` 裡，也不想在 `sshd` 與 Tailscale 之外再跑一個背景服務，純 SSH 依然很可靠。在桌機或 Linux 伺服器的 `tmux` 裡執行 `claude` 或 `codex`，透過 Tailscale 連線，再用 Termius 或 Blink 接入（經常在 Wi-Fi 與行動網路間切換可以搭配 Mosh）。就算行動網路下 Tailscale 回退到 DERP 中繼，流量仍受 Tailscale WireGuard 通道內的 SSH/Mosh 加密保護，沒有任何第三方應用伺服器看得到你的工作階段。遇到 Docker 容器卡住或開發伺服器佔著埠口不放時，手上直接就是完整的 shell。
+
+麻煩全都出在手機端操作上。Agent 卡在權限確認或跑完建置時，`tmux` 不會推播通知，得自己寫 CLI Hook 接到 ntfy 或 Pushover。直立螢幕約 48 欄寬的終端機裡看 diff 很吃力，想指出特定一行時手機輸入法還常把檔案路徑自動校正改壞。更麻煩的是，一旦 TUI Agent 開啟滑鼠擷取或切換至備用螢幕（alternate screen），手機原生的觸控捲動就會失效，只能退回 `Ctrl-b [`（而且捲不到備用螢幕先前的歷史）與猛點方向鍵選選單。
+
+## 3. Lody
+
+Lody 不做 PTY 畫面串流。跑在 macOS、Linux 或 Windows 上的主機背景服務會直接讀取 Claude Code、Codex 與 [ACP Agent](/zh-hant/docs/ai-providers/) 的結構化事件串流，再同步到原生的 [iOS](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528)（Swift）與 [Android](https://play.google.com/store/apps/details?id=ai.lody.android)（Kotlin/Compose）用戶端。一個行動端 App 就能同時涵蓋兩家工具，以及你配對的筆電和 Linux 伺服器。
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/20260611-island.png"
+    alt="iPhone 動態島中顯示的 Lody 檔案編輯權限核准提示，帶有 Deny 與 Allow 按鈕"
+  />
+  <figcaption>在 iPhone 動態島中直接核准工具呼叫。</figcaption>
+</figure>
+
+每當一輪任務完成、出錯或等待工具權限核准時，手機都會收到推播。在 iOS 上執行狀態會顯示於即時動態與動態島，Android 16 則使用 Live Updates（較舊的 Android 版本會退回標準通知按鈕），不用重新打開 App 就能直接允許或拒絕指令。等你回到座位打開 Lody 桌面版後，也能設定自動靜音手機推播，直到鎖定螢幕或結束桌面版再恢復。
+
+每一輪修改的檔案都會直接列在回覆下方。點開檔案即可進入 [diff 檢視器](/zh-hant/docs/diff-viewer/)，直接對某一行加上留言並送回對話作為下一輪指示，不必在輸入框裡手打檔案路徑和行號。如果 Agent 跑到一半方向偏了，可以直接中斷，或把補充指令排進佇列引導下一步。因為 Claude Code 與 Codex 在同一個用戶端裡共用同一份工作目錄，修到一半撞上 Claude 的 5 小時限額時，不用重新解釋上下文就能直接[把同一個對話交給 Codex 接手](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/)。
+
+Lody 不是 SSH 用戶端，查服務日誌或改伺服器設定時還是留著 Termius 順手。它也無法即時接上你已經在本機終端機裡啟動的 `claude` 或 `codex` 程序——必須從 Lody 發起工作階段，或是先匯入既有的 CLI 歷史再繼續。
+
+## 設定手機端遠端存取
+
+### 在筆電或桌機上
+
+1. 安裝 [Lody 桌面版](/zh-hant/download/)並登入。桌面版內建並會自動啟動本機背景服務，不需要另外裝 CLI。
+2. 開啟 **設定 → AI 供應商**，用你現有的訂閱或 API Key 新增 **Claude Code** 或 **Codex**，再點 **測試**。
+3. 在 **設定 → 專案** 中新增資料夾（若 `PATH` 已有 CLI，也能在儲存庫目錄執行 `lody app .`）。要匯入該資料夾既有的 Claude Code 或 Codex CLI 對話，請到 **設定 → 專案**，開啟專案的 **對話** 分頁，點 **同步**，勾選要匯入的對話後點 **匯入**（詳見[本機專案文件](/zh-hant/docs/local-project/#同步既有-agent-歷史)）。
+4. 需要遠端存取期間保持機器喚醒。在 macOS 上可用 `caffeinate -i` 允許螢幕關閉同時防止閒置睡眠，但闔上上蓋仍會讓 Mac 進入睡眠。若不想坐在桌前時手機跟著響，可在 **設定 → 偏好設定 → 對話** 開啟 **在這台電腦開啟 Lody 時暫停手機通知**。
+
+### 在無介面 Linux 伺服器上
+
+如果你需要一台闔上筆電後依然在線的機器：
+
+1. 在 Lody 開啟 **設定 → 機器 → 新增機器 → 命令列**，產生一次性的 `--auth` 配對指令（權杖 30 分鐘後失效）。
+2. SSH 連進伺服器執行一次。想先檢視 `install.sh` 內容或改用 `npm` 安裝，請參考 [CLI 安裝文件](/zh-hant/docs/cli/#安裝-cli)：
+
+   ```bash
+   curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable' --auth '<pairing-token>'
+   ```
+
+   腳本會下載內含 Node.js 執行環境的獨立發行套件，將 `lody` 安裝至 `~/.local/bin`，完成機器配對並註冊背景服務。
+
+3. 在使用 `systemd` 的 Linux 伺服器上，登出 SSH 前先啟用使用者駐留（user lingering），避免登出後 `lody daemon` 中止（依發行版的 polkit 規則，可能需要加上 `sudo`）：
+
+   ```bash
+   loginctl enable-linger "$USER"
+   ```
+
+   隨時可用 `lody daemon status` 檢查狀態。註冊儲存庫可在 SSH 執行 `lody project add /path/to/repo`，或直接從桌面版／手機版的 **設定 → AI 供應商** 與 **設定 → 專案** 遠端新增資料夾並設定 Claude Code 或 Codex。遠端重啟與背景服務升級詳見[機器與連線](/zh-hant/docs/machines/)。
+
+### 在 iPhone 或 Android 上
+
+1. 從 [App Store](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) 或 [Google Play](https://play.google.com/store/apps/details?id=ai.lody.android) 安裝 Lody（Android 簽章 APK 亦於[下載頁面](/zh-hant/download/)提供），登入同一個工作區。各平台細節見[行動端存取文件](/zh-hant/docs/mobile/)。
+2. 在 **設定 → 偏好設定** 開啟推播通知（通知規則見[通知文件](/zh-hant/docs/notification/)）。
+3. 把常用組合存成一兩個 [Agent 角色](/zh-hant/docs/agent-roles/)，例如 Linux 伺服器上的 `Codex Fast` 或 MacBook 上的 `Claude Review`，以後從手機開新對話時就不用每次重選機器、Agent、模型與權限模式。
+
+## 安全模型與費用
+
+供應商 API Key、OAuth 權杖與本機程式碼儲存庫都儲存在執行 Agent 的機器上，不會寫入 Lody 雲端資料庫。為了讓手機端能讀取對話，工作階段狀態會透過 TLS 同步並儲存在 Lody 伺服器上（伺服器可讀取），在手機上檢視 diff 時也是經由同一組伺服器取得。這代表除了 Anthropic 或 OpenAI 之外，Lody 也在你的信任邊界之內。若你的安全模型不允許任何第三方服務接觸提示詞、工具輸出或 diff，請繼續使用 Tailscale + SSH。
+
+你連接的機器與本機資料夾即使放在共享工作區裡，預設也僅供個人使用，唯有明確分享後隊友才看得到。個人行動端使用可直接用免費方案（每工作區 200 個工作階段），完整額度請見[方案與價格](/zh-hant/price/)。
