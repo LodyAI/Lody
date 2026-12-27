@@ -746,6 +746,7 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
     fontSize: '0.75rem',
     lineHeight: '1rem',
+    fontVariantNumeric: 'tabular-nums',
   },
   historyMetaText: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   historySeparator: {
@@ -761,7 +762,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: 'calc(var(--spacing) * 1.5)',
     fontSize: '0.875rem',
-    lineHeight: 1.25,
+    lineHeight: 1.4,
   },
   projectIcon: {
     display: 'inline-flex',

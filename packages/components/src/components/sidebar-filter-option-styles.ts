@@ -99,7 +99,7 @@ export const filterChipStyles = stylex.create({
     backgroundImage: sheen.raised,
     boxShadow: shadow.raised,
     fontSize: text.footnoteSize,
-    lineHeight: 1,
+    lineHeight: text.footnoteLeading,
     transitionProperty: 'background-color, box-shadow, transform',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,

@@ -610,7 +610,7 @@ const styles = stylex.create({
     gap: themeSpace[1.5],
   },
   ciOverall: { fontWeight: themeFontWeight.medium },
-  ciCount: { color: themeColors.mutedForeground },
+  ciCount: { color: themeColors.mutedForeground, fontVariantNumeric: 'tabular-nums' },
   ciList: {
     display: 'flex',
     maxHeight: '14rem',

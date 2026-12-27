@@ -558,6 +558,7 @@ const styles = stylex.create({
     fontWeight: 500,
     lineHeight: text.bodyLeading,
     color: colors.secondaryLabel,
+    textWrap: 'balance',
   },
   emptyDescription: {
     margin: 0,
@@ -565,6 +566,7 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     color: colors.tertiaryLabel,
+    textWrap: 'pretty',
   },
 });
 

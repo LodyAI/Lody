@@ -53,6 +53,7 @@ const styles = stylex.create({
     lineHeight: text.titleLeading,
     fontWeight: 600,
     color: colors.label,
+    textWrap: 'balance',
   },
   descriptionPill: {
     margin: 0,
@@ -63,12 +64,14 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
+    textWrap: 'pretty',
   },
   subtitle: {
     margin: 0,
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
     color: colors.secondaryLabel,
+    textWrap: 'pretty',
   },
 });
 

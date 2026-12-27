@@ -327,6 +327,7 @@ const styles = stylex.create({
     textAlign: 'center',
     fontSize: text.bodySize,
     color: colors.secondaryLabel,
+    textWrap: 'pretty',
   },
   loadMore: { paddingInline: space[3], paddingBlock: space[2] },
   fullWidth: { width: '100%' },
@@ -343,7 +344,6 @@ const styles = stylex.create({
   currentFolderLabel: {
     margin: 0,
     fontSize: text.captionSize,
-    letterSpacing: '0.025em',
     color: colors.tertiaryLabel,
   },
   currentPath: {
@@ -390,11 +390,13 @@ const styles = stylex.create({
     lineHeight: text.bodyLeading,
     fontWeight: 500,
     color: colors.label,
+    textWrap: 'balance',
   },
   statusDescription: {
     maxWidth: '320px',
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
+    textWrap: 'pretty',
   },
   statusAction: { marginTop: space[2] },
 });

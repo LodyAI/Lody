@@ -28,6 +28,7 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
+    textWrap: 'pretty',
   },
   /** The consent is a block of the conversation: the card rung, no border. */
   card: {
@@ -59,8 +60,9 @@ const styles = stylex.create({
     fontWeight: 500,
     whiteSpace: 'pre-wrap',
     overflowWrap: 'anywhere',
+    textWrap: 'balance',
   },
-  prose: { margin: 0, fontSize: text.bodySize, lineHeight: text.bodyLeading },
+  prose: { margin: 0, fontSize: text.bodySize, lineHeight: text.bodyLeading, textWrap: 'pretty' },
   /** The exact targets: a block inside the card, so the region rung. */
   targets: {
     display: 'flex',
@@ -82,7 +84,9 @@ const styles = stylex.create({
     margin: 0,
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
+    textWrap: 'pretty',
   },
   actions: { display: 'flex', justifyContent: 'flex-end', gap: space[2] },
 });

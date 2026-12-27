@@ -97,6 +97,7 @@ const styles = stylex.create({
     fontSize: text.bodySize,
     lineHeight: text.bodyLeading,
     color: colors.secondaryLabel,
+    textWrap: 'pretty',
   },
   paneNoteCentered: { textAlign: 'center' },
   stream: { flexGrow: 1, minHeight: 0 },
@@ -119,6 +120,7 @@ const styles = stylex.create({
     fontSize: text.titleSize,
     lineHeight: text.titleLeading,
     fontWeight: 600,
+    textWrap: 'balance',
   },
   stateDetail: {
     margin: 0,
@@ -126,6 +128,7 @@ const styles = stylex.create({
     fontSize: text.bodySize,
     lineHeight: text.bodyLeading,
     color: colors.secondaryLabel,
+    textWrap: 'pretty',
   },
   stateLoading: { fontSize: text.bodySize, color: colors.secondaryLabel },
 

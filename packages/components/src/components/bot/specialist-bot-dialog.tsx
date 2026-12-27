@@ -107,9 +107,6 @@ const styles = stylex.create({
     paddingBottom: space[3],
     paddingLeft: space[4],
     paddingRight: 48,
-    borderBottomWidth: 1,
-    borderBottomStyle: 'solid',
-    borderBottomColor: colors.separator,
     backgroundColor: colors.elevatedBackground,
     flexShrink: 0,
   },
@@ -263,8 +260,6 @@ const styles = stylex.create({
     fontSize: 11,
     fontWeight: 600,
     color: colors.tertiaryLabel,
-    textTransform: 'uppercase',
-    letterSpacing: '0.03em',
   },
   presetChipRow: {
     display: 'flex',

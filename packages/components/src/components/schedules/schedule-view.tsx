@@ -195,6 +195,7 @@ const styles = stylex.create({
     fontSize: '0.8em',
     lineHeight: 1.375,
     color: 'hsl(var(--muted-foreground) / 1)',
+    textWrap: 'pretty',
   },
   manualHelp: {
     display: 'flex',
@@ -204,6 +205,7 @@ const styles = stylex.create({
     paddingBlock: 'calc(var(--spacing) * 2)',
     fontSize: '0.9em',
     color: 'hsl(var(--muted-foreground) / 1)',
+    textWrap: 'pretty',
   },
   nextRuns: {
     display: 'flex',
@@ -215,6 +217,7 @@ const styles = stylex.create({
     paddingInline: 'calc(var(--spacing) * 3)',
     paddingBlock: 'calc(var(--spacing) * 2)',
     fontSize: '0.85em',
+    fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground) / 1)',
   },
   nextRunsWarning: {

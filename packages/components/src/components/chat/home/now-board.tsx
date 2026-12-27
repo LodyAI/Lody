@@ -102,6 +102,7 @@ const styles = stylex.create({
     fontFamily: 'inherit',
     fontSize: text.footnoteSize,
     lineHeight: 1,
+    fontVariantNumeric: 'tabular-nums',
     textAlign: 'start',
     color: { default: colors.secondaryLabel, ':hover': colors.label },
     cursor: 'pointer',
