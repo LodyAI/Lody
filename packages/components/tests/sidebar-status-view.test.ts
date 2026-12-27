@@ -741,10 +741,13 @@ describe('Status view write gate', () => {
 describe('CustomSnoozeDialog', () => {
   let dialogRoot: Root | undefined;
   let dialogContainer: HTMLDivElement | undefined;
+  let wasDark: boolean;
 
   beforeEach(async () => {
+    wasDark = document.documentElement.classList.contains('dark');
+    document.documentElement.classList.remove('dark');
     await initI18n('en');
-    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     dialogContainer = document.createElement('div');
     document.body.appendChild(dialogContainer);
     dialogRoot = createRoot(dialogContainer);
@@ -759,7 +762,8 @@ describe('CustomSnoozeDialog', () => {
     dialogRoot = undefined;
     dialogContainer?.remove();
     dialogContainer = undefined;
-    document.documentElement.classList.remove('dark', 'light');
+    document.documentElement.classList.toggle('dark', wasDark);
+    vi.unstubAllGlobals();
   });
 
   it('wires label and live feedback, tracks active icon-free presets, and validates future times', async () => {
@@ -775,9 +779,6 @@ describe('CustomSnoozeDialog', () => {
           onClose,
           onConfirm,
         })
-      );
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
       );
     });
 
@@ -853,9 +854,6 @@ describe('CustomSnoozeDialog', () => {
           onConfirm: vi.fn(),
         })
       );
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
-      );
     });
     const lightClassName = document.body.querySelector<HTMLInputElement>(
       'input[type="datetime-local"]'
@@ -870,9 +868,6 @@ describe('CustomSnoozeDialog', () => {
           onClose: vi.fn(),
           onConfirm: vi.fn(),
         })
-      );
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
       );
     });
     const darkClassName = document.body.querySelector<HTMLInputElement>(

@@ -5,9 +5,9 @@ import { themeFontWeight, themeSpace } from '../../../style/theme-scale.stylex';
  * The illustrated ceremony's own look.
  *
  * The ceremony is deliberately not themed: it is a printed polaroid pile on a
- * desk, so its colours are the printed ones — ink, paper, tape — and they do not
- * follow the app's palette. The Tailwind palette values they came from are
- * written out here as the same expressions, so the print stays the print.
+ * cool-paper desk (`#f4f7f8`), so its colours are the printed ones — deep slate
+ * ink, cool white paper, translucent tape — and they do not follow the app's
+ * dark/light palette.
  */
 export const ceremonySurface = stylex.create({
   /** The stage the whole composition stands on. */
@@ -83,12 +83,129 @@ export const ceremonySurface = stylex.create({
     fontSize: '16px',
     lineHeight: 1.625,
   },
-  /** The control anchor under the sentence. */
+  /**
+   * The control anchor under the sentence, aligned to the headline's left rule.
+   * Fixed min-height reserves space for beat 4's CTA so the headline and pile
+   * never shift when the primary button appears.
+   */
   controlAnchor: {
-    marginTop: 'clamp(18px,2.6vh,32px)',
+    marginTop: 'clamp(18px,2.6vh,30px)',
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    justifyContent: 'flex-start',
+    gap: themeSpace[3.5],
+    minHeight: '84px',
+  },
+  /** Beat progress pills, Previous/Next steppers, and quiet inline Skip. */
+  controlRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: themeSpace[3],
+  },
+  /** Reserved CTA row on the headline's left rule (populated on beat 4 only). */
+  ctaSlot: {
     display: 'flex',
     alignItems: 'center',
-    height: themeSpace[11],
+    minHeight: themeSpace[10],
+  },
+  /** The 4-beat interactive progress pill bar. */
+  pillBar: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[1],
+  },
+  pillButton: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    margin: 0,
+    paddingBlock: themeSpace[2],
+    paddingInline: '2px',
+    borderWidth: 0,
+    borderStyle: 'none',
+    backgroundColor: 'transparent',
+    borderRadius: '9999px',
+    cursor: 'pointer',
+    outlineStyle: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': '0 0 0 2px var(--color-slate-900)',
+    },
+  },
+  pillTrack: {
+    position: 'relative',
+    display: 'block',
+    height: '5px',
+    width: '10px',
+    overflow: 'hidden',
+    borderRadius: '9999px',
+    backgroundColor: 'color-mix(in oklab, var(--color-slate-900) 16%, transparent)',
+    transitionProperty: 'width, background-color',
+    transitionDuration: '240ms',
+    transitionTimingFunction: 'cubic-bezier(.22,1,.36,1)',
+  },
+  pillTrackActive: {
+    width: '32px',
+  },
+  pillTrackDone: {
+    backgroundColor: 'color-mix(in oklab, var(--color-slate-900) 42%, transparent)',
+  },
+  pillFill: {
+    position: 'absolute',
+    inset: 0,
+    borderRadius: '9999px',
+    backgroundColor: 'var(--color-slate-900)',
+    transformOrigin: 'left center',
+  },
+  /** Quiet Previous / Next step buttons beside the pill bar. */
+  stepper: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[1],
+  },
+  stepButton: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: themeSpace[7],
+    height: themeSpace[7],
+    margin: 0,
+    padding: 0,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'color-mix(in oklab, var(--color-slate-900) 12%, transparent)',
+    borderRadius: '9999px',
+    backgroundColor: 'color-mix(in oklab, var(--color-white) 72%, transparent)',
+    color: 'var(--color-slate-700)',
+    cursor: 'pointer',
+    outlineStyle: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': '0 0 0 2px var(--color-slate-900)',
+    },
+    transitionProperty: 'background-color, border-color, color, opacity',
+    transitionDuration: '150ms',
+    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
+  },
+  stepButtonHover: {
+    '@media (hover: hover)': {
+      ':hover': {
+        backgroundColor: 'var(--color-white)',
+        borderColor: 'color-mix(in oklab, var(--color-slate-900) 24%, transparent)',
+        color: 'var(--color-slate-950)',
+      },
+    },
+  },
+  stepButtonDisabled: {
+    opacity: 0.32,
+    cursor: 'default',
+    pointerEvents: 'none',
+  },
+  stepGlyph: {
+    width: '14px',
+    height: '14px',
   },
   /** One polaroid in the pile. */
   card: {
@@ -133,24 +250,27 @@ export const ceremonySurface = stylex.create({
   },
   /** The pile the polaroids stand in. */
   stack: { position: 'relative', flexShrink: 0 },
-  /** The "skip" control, tucked into the headline's corner. */
+  /** Quiet inline "Skip intro" control beside the beat stepper. */
   skip: {
-    position: 'absolute',
-    right: themeSpace[8],
-    top: themeSpace[14],
-    zIndex: 10,
-    borderBottomWidth: '1px',
-    borderBottomStyle: 'solid',
-    borderBottomColor: 'transparent',
-    paddingInline: themeSpace[1],
+    margin: 0,
+    paddingInline: themeSpace[1.5],
     paddingBlock: themeSpace[1],
-    fontFamily: 'var(--font-mono)',
-    fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
-    fontSize: '10.5px',
-    letterSpacing: '0.08em',
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: '6px',
+    backgroundColor: 'transparent',
+    fontFamily: 'inherit',
+    fontSize: '12px',
+    fontWeight: themeFontWeight.medium,
+    letterSpacing: '0.01em',
     color: 'var(--color-slate-600)',
-    transitionProperty:
-      'color, background-color, border-color, text-decoration-color, fill, stroke',
+    cursor: 'pointer',
+    outlineStyle: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': '0 0 0 2px var(--color-slate-900)',
+    },
+    transitionProperty: 'color, background-color',
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
@@ -158,7 +278,7 @@ export const ceremonySurface = stylex.create({
   skipHover: {
     '@media (hover: hover)': {
       ':hover': {
-        borderBottomColor: 'var(--color-slate-500)',
+        backgroundColor: 'color-mix(in oklab, var(--color-slate-900) 6%, transparent)',
         color: 'var(--color-slate-950)',
       },
     },
