@@ -74,6 +74,12 @@ type LocalWebPreferences = {
 
 type LocalAttachmentSource = { path: string } | { bytes: ArrayBuffer };
 
+type LocalProjectControlRequestWithoutMachine = LocalProjectControlRequest extends infer T
+  ? T extends { machineId: unknown }
+    ? Omit<T, 'machineId'>
+    : never
+  : never;
+
 const identitySchema = z.string().min(1).max(512);
 const automationInputSchema = z
   .object({
@@ -307,13 +313,14 @@ export class LocalWebIpcDispatcher {
     this.terminalRelay.destroy();
   }
 
-  async getLocalMachineId(): Promise<string | null> {
-    if (this.cachedMachineId) return this.cachedMachineId;
+  async getLocalMachineId(options?: { forceRefresh?: boolean }): Promise<string | null> {
+    if (!options?.forceRefresh && this.cachedMachineId) return this.cachedMachineId;
     try {
       const health = await Effect.runPromise(this.probeClient.health({ timeoutMs: 2_000 }));
       this.cachedMachineId = health.machineId;
       return health.machineId;
     } catch {
+      if (options?.forceRefresh) this.cachedMachineId = null;
       return null;
     }
   }
@@ -856,20 +863,55 @@ export class LocalWebIpcDispatcher {
     }
   }
 
-  private async sendProjectControl(request: LocalProjectControlRequest) {
-    try {
-      return await Effect.runPromise(this.controlClient.projectControl(request));
-    } catch (error) {
+  private async sendProjectControl(
+    request: LocalProjectControlRequest | LocalProjectControlRequestWithoutMachine
+  ) {
+    const knownMachineId =
+      'machineId' in request && typeof request.machineId === 'string' && request.machineId
+        ? request.machineId
+        : undefined;
+    const machineId = knownMachineId ?? (await this.getLocalMachineId());
+    if (!machineId) {
       return {
         ok: false as const,
+        type: request.type,
         error: 'daemon_unavailable' as const,
-        message: formatUnknownError(error),
+        message: 'The local agent is not running yet. Try again in a moment.',
       };
     }
+
+    const sendWithMachineId = async (targetMachineId: string) => {
+      try {
+        return await Effect.runPromise(
+          this.controlClient.projectControl({
+            ...request,
+            machineId: targetMachineId as MachineId,
+          } as LocalProjectControlRequest)
+        );
+      } catch (error) {
+        return {
+          ok: false as const,
+          type: request.type,
+          error: 'daemon_unavailable' as const,
+          message: formatUnknownError(error),
+        };
+      }
+    };
+
+    const response = await sendWithMachineId(machineId);
+    if (response.ok || response.error !== 'machine_mismatch') {
+      return response;
+    }
+
+    const refreshedMachineId = await this.getLocalMachineId({ forceRefresh: true });
+    if (!refreshedMachineId || refreshedMachineId === machineId) {
+      return response;
+    }
+    return await sendWithMachineId(refreshedMachineId);
   }
 
   private async handleProjectRpc(
-    request: LocalProjectControlRequest,
+    request: LocalProjectControlRequest | LocalProjectControlRequestWithoutMachine,
     expectedType: LocalProjectControlRequest['type']
   ) {
     const response = await this.sendProjectControl(request);
@@ -896,7 +938,7 @@ export class LocalWebIpcDispatcher {
       workspaceId: args[1] as WorkspaceId,
       localProjectId: args[2] as LocalProjectId,
     };
-    const request: LocalProjectControlRequest =
+    const request: LocalProjectControlRequestWithoutMachine =
       type === 'local-project/sync-history'
         ? { type, ...base }
         : type === 'local-project/import-history'
