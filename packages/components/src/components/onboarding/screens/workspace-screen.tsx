@@ -620,7 +620,7 @@ class WorkspaceModeCheckError extends Error {
 }
 
 /** Unreadable local records cannot prove plaintext, so they count as evidence. */
-function hasLocalEncryptedEvidence(accountId: string, workspaceId: string): boolean {
+export function hasLocalEncryptedEvidence(accountId: string, workspaceId: string): boolean {
   try {
     const evidence = readWorkspaceModeEvidence(localStorage, accountId, workspaceId);
     return evidence.encrypted || evidence.rejected;

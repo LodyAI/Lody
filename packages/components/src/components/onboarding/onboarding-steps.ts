@@ -1,4 +1,5 @@
 import { createContext, createElement, useContext, type ReactNode } from 'react';
+import type { WorkspaceSummary, WorkspacesState } from '@lody/platform';
 
 const ALL_ONBOARDING_STEPS = [
   'ceremony',
@@ -21,21 +22,36 @@ export function getDesktopOnboardingSteps(input: {
   multiWorkspace: boolean;
   /** Offers signing in, or starting without an account. */
   localWorkspaces: boolean;
+  /** The account has exactly one enterable workspace, so there is nothing to choose. */
+  soleWorkspace: boolean;
 }): readonly OnboardingStepKey[] {
   return [
     'ceremony',
     ...(input.cloudAccount || input.localWorkspaces ? (['login'] as const) : []),
-    ...(input.multiWorkspace ? (['workspace'] as const) : []),
+    ...(input.multiWorkspace && !input.soleWorkspace ? (['workspace'] as const) : []),
     'providers',
     'projects',
     'firstTask',
   ];
 }
 
+/** A possibly encrypted workspace still needs the Workspace step, which verifies its mode. */
+export function resolveSoleOnboardingWorkspace(
+  state: WorkspacesState,
+  mayBeEncrypted: (workspace: WorkspaceSummary) => boolean
+): { id: string; slug: string } | null {
+  if (state.status !== 'ready' || state.workspaces.length !== 1) return null;
+  const [workspace] = state.workspaces;
+  if (!workspace?.slug || workspace.id !== state.activeWorkspaceId) return null;
+  if (mayBeEncrypted(workspace)) return null;
+  return { id: workspace.id, slug: workspace.slug };
+}
+
 const DEFAULT_DESKTOP_STEPS = getDesktopOnboardingSteps({
   cloudAccount: true,
   multiWorkspace: true,
   localWorkspaces: true,
+  soleWorkspace: false,
 });
 
 const OnboardingStepsContext = createContext<readonly OnboardingStepKey[] | null>(null);

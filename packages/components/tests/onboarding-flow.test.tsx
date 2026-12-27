@@ -228,6 +228,7 @@ describe('desktop onboarding flow', () => {
         cloudAccount: false,
         multiWorkspace: false,
         localWorkspaces: false,
+        soleWorkspace: false,
       })
     ).toEqual(['ceremony', 'providers', 'projects', 'firstTask']);
     expect(
@@ -235,6 +236,7 @@ describe('desktop onboarding flow', () => {
         cloudAccount: true,
         multiWorkspace: true,
         localWorkspaces: false,
+        soleWorkspace: false,
       })
     ).toEqual(['ceremony', 'login', 'workspace', 'providers', 'projects', 'firstTask']);
     expect(
@@ -242,12 +244,18 @@ describe('desktop onboarding flow', () => {
         cloudAccount: false,
         multiWorkspace: false,
         localWorkspaces: false,
+        soleWorkspace: false,
         hasAgent: false,
         hasProject: false,
       })
     ).toBe('providers');
     // Without an account, a desktop with local workspaces still offers signing in.
-    const local = { cloudAccount: false, multiWorkspace: false, localWorkspaces: true };
+    const local = {
+      cloudAccount: false,
+      multiWorkspace: false,
+      localWorkspaces: true,
+      soleWorkspace: false,
+    };
     expect(getDesktopOnboardingSteps(local)).toEqual([
       'ceremony',
       'login',
@@ -263,10 +271,100 @@ describe('desktop onboarding flow', () => {
         cloudAccount: false,
         multiWorkspace: false,
         localWorkspaces: false,
+        soleWorkspace: false,
         hasAgent: true,
         hasProject: false,
       })
     ).toBe('projects');
+    const soleCloud = {
+      cloudAccount: true,
+      multiWorkspace: true,
+      localWorkspaces: false,
+      soleWorkspace: true,
+    };
+    expect(getDesktopOnboardingSteps(soleCloud)).toEqual([
+      'ceremony',
+      'login',
+      'providers',
+      'projects',
+      'firstTask',
+    ]);
+    expect(
+      resolveDesktopOnboardingPhase('workspace', {
+        ...soleCloud,
+        hasAgent: false,
+        hasProject: false,
+      })
+    ).toBe('providers');
+  });
+
+  it.each([
+    {
+      name: 'enters the only active workspace without asking',
+      workspaces: [{ id: 'personal', slug: 'octocat', name: "octocat's workspace", role: 'owner' }],
+      skips: true,
+    },
+    {
+      name: 'asks which workspace when there are several',
+      workspaces: [
+        { id: 'personal', slug: 'octocat', name: "octocat's workspace", role: 'owner' },
+        { id: 'team', slug: 'acme', name: 'Acme', role: 'member' },
+      ],
+      skips: false,
+    },
+    {
+      name: 'asks for a sole workspace that may be encrypted',
+      workspaces: [
+        {
+          id: 'personal',
+          slug: 'octocat',
+          name: "octocat's workspace",
+          role: 'owner',
+          contentMode: 'e2ee',
+        },
+      ],
+      skips: false,
+    },
+  ])('$name', async ({ workspaces, skips }) => {
+    store.set(desktopOnboardingPhaseAtom, 'workspace');
+    const platform = {
+      ...TEST_CLOUD_PLATFORM,
+      identity: {
+        ...TEST_CLOUD_PLATFORM.identity,
+        session: createStaticStore<PlatformSessionState>({
+          status: 'authenticated',
+          user: { id: 'account' },
+        }),
+      },
+      workspaces: {
+        ...TEST_CLOUD_PLATFORM.workspaces,
+        state: createStaticStore({
+          status: 'ready',
+          workspaces,
+          activeWorkspaceId: 'personal',
+        } as never),
+      },
+    };
+
+    await act(async () => {
+      root?.render(
+        <PlatformContext.Provider value={platform}>
+          <Provider store={store}>
+            <OnboardingOverlay onCompleted={vi.fn()} />
+          </Provider>
+        </PlatformContext.Provider>
+      );
+    });
+
+    if (skips) {
+      expect(container.textContent).toContain('Connect a coding agent');
+      expect(container.textContent).not.toContain('Choose your workspace');
+      expect(store.get(desktopOnboardingPhaseAtom)).toBe('providers');
+      expect(store.get(currentWorkspaceSlugAtom)).toBe('octocat');
+    } else {
+      expect(container.textContent).toContain('Choose your workspace');
+      expect(store.get(desktopOnboardingPhaseAtom)).toBe('workspace');
+    }
   });
 
   it.each(['unknown', 'provisional'] as const)(
