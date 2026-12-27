@@ -136,6 +136,7 @@ export const onboardingShellSurface = stylex.create({
     fontWeight: themeFontWeight.semibold,
     lineHeight: 1.25,
     letterSpacing: '-0.025em',
+    textWrap: 'balance',
     color: 'var(--color-slate-950)',
   },
   /** The sentence under the title. */
@@ -143,6 +144,7 @@ export const onboardingShellSurface = stylex.create({
     maxWidth: '40ch',
     fontSize: '14.5px',
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: 'var(--color-slate-600)',
   },
   /** The slot the form's own fields live in. */

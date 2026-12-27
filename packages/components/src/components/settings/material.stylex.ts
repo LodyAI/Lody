@@ -29,6 +29,8 @@ export const settingsMaterial = stylex.defineVars({
   headingInset: space[4],
   /** The space between a page's blocks. */
   pageGap: space[6],
+  /** The space between a section's header and its rows. */
+  sectionGap: space[2],
   /**
    * The rule above a section, as a box-shadow, and the space under it: to the
    * first row of a section without a heading, and to the heading of one with.
@@ -59,6 +61,7 @@ export const settingsBoxed = stylex.createTheme(settingsMaterial, {
   rowRadius: '0px',
   headingInset: space[4],
   pageGap: space[6],
+  sectionGap: space[2],
   sectionRule: 'none',
   sectionRuleGap: '0px',
   sectionTitledGap: '0px',
@@ -75,6 +78,7 @@ export const settingsFlat = stylex.createTheme(settingsMaterial, {
   rowRadius: radius.medium,
   headingInset: '0px',
   pageGap: space[4],
+  sectionGap: space[1],
   sectionRule: `inset 0 1px 0 ${RULE}`,
   sectionRuleGap: space[4],
   sectionTitledGap: space[6],

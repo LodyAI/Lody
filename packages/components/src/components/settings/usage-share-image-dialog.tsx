@@ -51,13 +51,6 @@ const styles = stylex.create({
     [fieldTokens.labelWeight]: 'var(--font-weight-normal)',
   },
   header: {
-    borderBottomWidth: '1px',
-    borderBottomStyle: 'solid',
-    borderColor: {
-      default: 'hsl(var(--border) / 1)',
-      '@supports (color: color-mix(in lab, red, red))':
-        'color-mix(in oklab, hsl(var(--border) / 1) 70%, transparent)',
-    },
     paddingInline: {
       default: 'calc(var(--spacing) * 4)',
       '@media (min-width: 40rem)': 'calc(var(--spacing) * 5)',
@@ -202,9 +195,6 @@ const styles = stylex.create({
       default: '16px',
       '@media (min-width: 640px)': '20px',
     },
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: 'color-mix(in oklab, hsl(var(--border)) 70%, transparent)',
   },
   status: { marginInlineEnd: 'auto', fontSize: '0.875rem', color: 'hsl(var(--muted-foreground))' },
   error: { color: 'hsl(var(--destructive))' },

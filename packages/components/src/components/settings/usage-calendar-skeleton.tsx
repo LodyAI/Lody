@@ -108,8 +108,6 @@ const styles = stylex.create({
   compositionTitle: {
     fontSize: '10px',
     fontWeight: 400,
-    textTransform: 'uppercase',
-    letterSpacing: '0.08em',
     color: 'hsl(var(--muted-foreground) / 0.8)',
   },
   compositionLegend: {

@@ -136,7 +136,12 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
-  value: { color: colors.secondaryLabel, flexShrink: 0, textAlign: 'end' },
+  value: {
+    color: colors.secondaryLabel,
+    flexShrink: 0,
+    textAlign: 'end',
+    fontVariantNumeric: 'tabular-nums',
+  },
   note: { color: colors.secondaryLabel },
 });
 

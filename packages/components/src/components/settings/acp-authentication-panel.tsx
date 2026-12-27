@@ -113,8 +113,6 @@ const styles = stylex.create({
     margin: 0,
     fontSize: '11px',
     lineHeight: 1.375,
-    letterSpacing: '0.04em',
-    textTransform: 'uppercase',
     color: colors.tertiaryLabel,
   },
   code: {

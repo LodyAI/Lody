@@ -95,6 +95,7 @@ export const spotlightDialogStyles = stylex.create({
     lineHeight: '24px',
     fontWeight: 600,
     letterSpacing: '-0.015em',
+    textWrap: 'balance',
     color: colors.label,
   },
 

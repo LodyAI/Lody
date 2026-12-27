@@ -227,7 +227,12 @@ const styles = stylex.create({
   titleMobile: { fontSize: '1.125em', textAlign: 'center' },
   ping: { display: 'flex', flexShrink: 0, alignItems: 'center', gap: space[1.5] },
   pushEnd: { marginInlineStart: 'auto' },
-  latency: { fontFamily: MONO, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
+  latency: {
+    fontFamily: MONO,
+    fontSize: uiText.footnoteSize,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.secondaryLabel,
+  },
   share: {
     display: 'flex',
     flexShrink: 0,

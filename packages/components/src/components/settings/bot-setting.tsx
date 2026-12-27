@@ -126,6 +126,7 @@ const styles = stylex.create({
     fontSize: text.titleSize,
     lineHeight: text.titleLeading,
     fontWeight: 600,
+    textWrap: 'balance',
     color: colors.label,
   },
   emptyBody: {
@@ -133,6 +134,7 @@ const styles = stylex.create({
     maxWidth: 380,
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
 });
