@@ -153,7 +153,7 @@ test('local workspaces: start without an account, use folders, then move to an e
       'true'
     )
     await shot('move')
-    await create.getByRole('button', { name: 'Create Workspace', exact: true }).click()
+    await create.getByRole('button', { name: 'Create workspace', exact: true }).click()
     // The question comes by itself; the daemon can only encrypt after the answer.
     const allow = d.page.getByRole('alertdialog')
     await expect(allow).toContainText('Allow Lody on this computer', { timeout: 40000 })

@@ -880,14 +880,18 @@ void test('desktop_close calls forgetWorkspace so closed workspaces are not reop
   let keepOpens = 0
   const harness = createRouterHarness({
     handleCommand(cmd) {
-      if (
-        cmd.domain === 'e2ee' &&
-        cmd.action === 'desktop_open' &&
-        cmd.workspace_id === 'ws-keep'
-      ) {
-        keepOpens += 1
-        if (keepOpens === 2) {
-          reopened.resolve()
+      if (cmd.domain === 'e2ee' && cmd.action === 'desktop_open') {
+        if (cmd.workspace_id === 'ws-keep') {
+          keepOpens += 1
+          if (keepOpens === 2) {
+            reopened.resolve()
+          }
+        }
+        return {
+          data: {
+            ok: true,
+            readerOwner: cmd.workspace_id === 'ws-closed' ? 'lease-1' : 'lease-keep'
+          }
         }
       }
       return { data: { ok: true } }
@@ -1057,4 +1061,237 @@ void test('desktop-workspace/event e2ee pushes translate to accessLost and seali
     stopHeld()
     client.close('test_done')
   }
+})
+
+void test('e2ee.open without caller readerOwner persists server-assigned readerOwner across bridge reconnect', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+  announceReady(port2)
+
+  const openPayloads = []
+  let nextMint = 1
+  port2.on('message', ({ data }) => {
+    if (data.type !== 'rpc-request') return
+    const cmd = data.params?.command
+    if (cmd?.domain === 'e2ee' && cmd.action === 'desktop_open') {
+      openPayloads.push(cmd.payload)
+      const assigned = cmd.payload?.readerOwner ?? `server-owner-${nextMint++}`
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: { reply: { kind: 'json', schema_version: 1, data: { readerOwner: assigned } } }
+      })
+      return
+    }
+    port2.postMessage({
+      type: 'rpc-response',
+      id: data.id,
+      result: { reply: { kind: 'json', schema_version: 1, data: { ok: true } } }
+    })
+  })
+
+  const router = createAppServerIpcRouter({
+    client,
+    fallbackIpc: {
+      invoke: async () => assert.fail('must not fall back to Main'),
+      on: () => () => {},
+      send() {}
+    }
+  })
+
+  const opened = await router.invoke('e2ee.open', 'ws-reader-1', { length: 1 }, 'acct-1')
+  assert.deepEqual(opened, { readerOwner: 'server-owner-1' })
+  await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-reader-1' })
+
+  port2.postMessage({ type: 'ready', connectionEpoch: 2, accountEpoch: 0, workspaceEpoch: 0 })
+  await new Promise((r) => setTimeout(r, 20))
+
+  assert.equal(openPayloads.length, 2)
+  assert.equal(openPayloads[0].readerOwner, undefined)
+  assert.equal(openPayloads[1].readerOwner, 'server-owner-1')
+  assert.equal(openPayloads[1].expectedAccountId, 'acct-1')
+  client.close('test_done')
+})
+
+void test('PR1 P1-3: closing one E2EE reader in a window preserves sibling reader leases across bridge reconnect', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+  announceReady(port2)
+
+  const openPayloads = []
+  const closePayloads = []
+  let nextMint = 1
+  port2.on('message', ({ data }) => {
+    if (data.type !== 'rpc-request') return
+    const cmd = data.params?.command
+    if (cmd?.domain === 'e2ee' && cmd.action === 'desktop_open') {
+      openPayloads.push(cmd.payload)
+      const assigned = cmd.payload?.readerOwner ?? `reader-${nextMint++}`
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: { reply: { kind: 'json', schema_version: 1, data: { readerOwner: assigned } } }
+      })
+      return
+    }
+    if (cmd?.domain === 'e2ee' && cmd.action === 'desktop_close') {
+      closePayloads.push(cmd.payload)
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: { reply: { kind: 'json', schema_version: 1, data: { closed: true } } }
+      })
+      return
+    }
+    port2.postMessage({
+      type: 'rpc-response',
+      id: data.id,
+      result: { reply: { kind: 'json', schema_version: 1, data: { ok: true } } }
+    })
+  })
+
+  const router = createAppServerIpcRouter({
+    client,
+    fallbackIpc: {
+      invoke: async () => assert.fail('must not fall back to Main'),
+      on: () => () => {},
+      send() {}
+    }
+  })
+
+  const openedA = await router.invoke('e2ee.open', 'ws-multi-reader', { length: 1 }, 'acct-1')
+  assert.deepEqual(openedA, { readerOwner: 'reader-1' })
+  await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-multi-reader' })
+  const openedB = await router.invoke(
+    'e2ee.open',
+    'ws-multi-reader',
+    { length: 1 },
+    'acct-1',
+    'settings-reader-b'
+  )
+  assert.deepEqual(openedB, { readerOwner: 'settings-reader-b' })
+
+  await router.invoke('e2ee.close', 'ws-multi-reader', 'acct-1', 'settings-reader-b')
+  assert.equal(closePayloads.length, 1)
+  assert.equal(closePayloads[0].readerOwner, 'settings-reader-b')
+
+  port2.postMessage({ type: 'ready', connectionEpoch: 2, accountEpoch: 0, workspaceEpoch: 0 })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(openPayloads.length, 3)
+  assert.equal(openPayloads[2].readerOwner, 'reader-1')
+
+  await router.invoke('e2ee.close', 'ws-multi-reader', 'acct-1', 'reader-1')
+  port2.postMessage({ type: 'ready', connectionEpoch: 3, accountEpoch: 0, workspaceEpoch: 0 })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(openPayloads.length, 3)
+  client.close('test_done')
+})
+
+void test('PR1 round-2 P1-2: close while disconnected skips reopen and close during in-flight reopen sends compensating desktop_close', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+  announceReady(port2)
+
+  const events = []
+  let holdNextReopen = null
+  port2.on('message', ({ data }) => {
+    if (data.type !== 'rpc-request') return
+    const cmd = data.params?.command
+    if (cmd?.domain === 'e2ee' && cmd.action === 'desktop_open') {
+      events.push({ action: 'open', owner: cmd.payload?.readerOwner })
+      const respond = () =>
+        port2.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          result: {
+            reply: {
+              kind: 'json',
+              schema_version: 1,
+              data: { readerOwner: cmd.payload?.readerOwner }
+            }
+          }
+        })
+      if (holdNextReopen && cmd.payload?.readerOwner === holdNextReopen.owner) {
+        const release = holdNextReopen
+        holdNextReopen = null
+        release.started()
+        release.done.then(respond)
+        return
+      }
+      respond()
+      return
+    }
+    if (cmd?.domain === 'e2ee' && cmd.action === 'desktop_close') {
+      events.push({ action: 'close', owner: cmd.payload?.readerOwner })
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: { reply: { kind: 'json', schema_version: 1, data: { closed: true } } }
+      })
+      return
+    }
+    port2.postMessage({
+      type: 'rpc-response',
+      id: data.id,
+      result: { reply: { kind: 'json', schema_version: 1, data: { ok: true } } }
+    })
+  })
+
+  const router = createAppServerIpcRouter({
+    client,
+    fallbackIpc: {
+      invoke: async () => assert.fail('must not fall back to Main'),
+      on: () => () => {},
+      send() {}
+    }
+  })
+
+  await router.invoke('e2ee.open', 'ws-race', { length: 1 }, 'acct-1', 'reader-a')
+  await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-race' })
+  await router.invoke('e2ee.open', 'ws-race', { length: 1 }, 'acct-1', 'reader-b')
+  events.length = 0
+
+  port2.postMessage({ type: 'fence-updated', accountEpoch: 1, workspaceEpoch: 1 })
+  await new Promise((r) => setTimeout(r, 10))
+  const closeBPromise = router.invoke('e2ee.close', 'ws-race', 'acct-1', 'reader-b')
+  await new Promise((r) => setTimeout(r, 10))
+  port2.postMessage({ type: 'ready', connectionEpoch: 2, accountEpoch: 1, workspaceEpoch: 1 })
+  await closeBPromise
+  await new Promise((r) => setTimeout(r, 20))
+  assert.deepEqual(
+    events.filter((e) => e.action === 'open'),
+    [{ action: 'open', owner: 'reader-a' }]
+  )
+  assert.deepEqual(
+    events.filter((e) => e.action === 'close'),
+    [{ action: 'close', owner: 'reader-b' }]
+  )
+
+  events.length = 0
+  let markStarted
+  let releaseOpen
+  const openStarted = new Promise((r) => {
+    markStarted = r
+  })
+  const openDone = new Promise((r) => {
+    releaseOpen = r
+  })
+  holdNextReopen = { owner: 'reader-a', started: markStarted, done: openDone }
+  port2.postMessage({ type: 'ready', connectionEpoch: 3, accountEpoch: 1, workspaceEpoch: 1 })
+  await openStarted
+  await router.invoke('e2ee.close', 'ws-race', 'acct-1', 'reader-a')
+  releaseOpen()
+  await new Promise((r) => setTimeout(r, 20))
+
+  const closesForA = events.filter((e) => e.action === 'close' && e.owner === 'reader-a')
+  assert.equal(closesForA.length, 2, `expected compensating close, got ${JSON.stringify(events)}`)
+
+  events.length = 0
+  port2.postMessage({ type: 'ready', connectionEpoch: 4, accountEpoch: 1, workspaceEpoch: 1 })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.deepEqual(events, [])
+  client.close('test_done')
 })

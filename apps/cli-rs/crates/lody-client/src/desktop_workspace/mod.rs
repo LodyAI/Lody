@@ -37,7 +37,7 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -139,6 +139,7 @@ enum WindowLifecycle {
         closed: CancellationToken,
         next_instance_id: u64,
         observations: HashMap<ObservationId, ActiveObservation>,
+        e2ee_readers: HashSet<(WorkspaceId, String)>,
     },
     Closed,
 }
@@ -210,6 +211,7 @@ impl DesktopWindow {
                 closed,
                 next_instance_id: 0,
                 observations: HashMap::new(),
+                e2ee_readers: HashSet::new(),
             })),
             access,
             #[cfg(test)]
@@ -275,18 +277,50 @@ impl DesktopWindow {
         self.runtime.note_local_edit(workspace_id, room);
     }
 
-    /// Ends every observation of this window. Later observations are refused.
+    /// Records an E2EE `readerOwner` lease opened by this window. If the window
+    /// closed concurrently while `desktop_open` was in flight, releases it immediately.
+    pub fn record_e2ee_reader(&self, workspace_id: WorkspaceId, reader_owner: String) {
+        let mut lifecycle = self.lifecycle.lock();
+        if let WindowLifecycle::Open { e2ee_readers, .. } = &mut *lifecycle {
+            e2ee_readers.insert((workspace_id, reader_owner));
+            return;
+        }
+        drop(lifecycle);
+        self.runtime
+            .e2ee_engine()
+            .release_desktop_reader(&workspace_id, &reader_owner);
+    }
+
+    /// Removes E2EE `readerOwner` lease(s) closed explicitly by this window.
+    pub fn remove_e2ee_reader(&self, workspace_id: &WorkspaceId, reader_owner: Option<&str>) {
+        let mut lifecycle = self.lifecycle.lock();
+        if let WindowLifecycle::Open { e2ee_readers, .. } = &mut *lifecycle {
+            if let Some(owner) = reader_owner {
+                e2ee_readers.remove(&(workspace_id.clone(), owner.to_owned()));
+            } else {
+                e2ee_readers.retain(|(ws, _)| ws != workspace_id);
+            }
+        }
+    }
+
+    /// Ends every observation of this window and releases its E2EE reader leases.
+    /// Later observations are refused.
     pub fn close(&self) {
         let prev = std::mem::replace(&mut *self.lifecycle.lock(), WindowLifecycle::Closed);
         if let WindowLifecycle::Open {
             closed,
             observations,
+            e2ee_readers,
             ..
         } = prev
         {
             closed.cancel();
             for (_, obs) in observations {
                 obs.cancel.cancel();
+            }
+            let engine = self.runtime.e2ee_engine();
+            for (workspace_id, reader_owner) in e2ee_readers {
+                engine.release_desktop_reader(&workspace_id, &reader_owner);
             }
         }
     }
@@ -299,6 +333,7 @@ impl DesktopWindow {
             closed,
             next_instance_id,
             observations,
+            ..
         } = &mut *lifecycle
         else {
             return Err(PortError::new(
