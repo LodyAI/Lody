@@ -258,7 +258,7 @@ const styles = stylex.create({
   },
   subjectCwd: {
     color: colors.tertiaryLabel,
-    fontSize: '11px',
+    fontSize: text.captionSize,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',

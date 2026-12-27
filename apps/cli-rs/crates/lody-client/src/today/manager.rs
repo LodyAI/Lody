@@ -1,4 +1,4 @@
-use crate::e2ee::ClientE2eeEngine;
+use crate::e2ee::{ClientE2eeEngine, E2eeStateV2};
 use crate::error::map_client_err;
 use crate::today::outline::TodayOutline;
 use crate::today::rich_text::{
@@ -21,13 +21,21 @@ use crate::today::undo::{
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lody_ports::{
-    ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId, encode_uri_component,
+    ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
+    encode_uri_component,
 };
 use lody_telemetry::tracing;
 use loro::{ExportMode, LoroDoc, Subscription};
-use loro_repo_client::loro_repo_types::{RemoteHealthState, RoomKey};
-use loro_repo_client::{DocHandle, Namespace, Observed, RepoClient};
+use loro_repo_client::loro_repo_types::{
+    BlockedDirection, ProtectFailureKind, RemoteHealthState, RemoteStatus, RepoError, RoomKey,
+};
+use loro_repo_client::{
+    ClientError, DocHandle, DocRawBaseline, DocUpdatesDelta, Namespace, Observation, Observed,
+    RepoClient,
+};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -230,6 +238,98 @@ struct TodayRepoBinding {
     meta_watcher_task: Option<JoinHandle<()>>,
 }
 
+const TODAY_E2EE_REFRESH_TIMEOUT_MS: u64 = 5_000;
+const TODAY_E2EE_REFRESH_COOLDOWN_MS: u64 = 5_000;
+
+struct TodayWorkspaceE2eeRefreshSlot {
+    in_flight: tokio::sync::Mutex<()>,
+    refresh_seq: AtomicU64,
+    /// `Some(epoch_ms)` after an unhealed refresh attempt; cleared to `None` when a
+    /// post-refresh `sync_rooms` clears `blocked_rooms` to `0`.
+    last_unhealed_attempt_ms: Mutex<Option<u64>>,
+}
+
+impl TodayWorkspaceE2eeRefreshSlot {
+    fn new() -> Self {
+        Self {
+            in_flight: tokio::sync::Mutex::new(()),
+            refresh_seq: AtomicU64::new(0),
+            last_unhealed_attempt_ms: Mutex::new(None),
+        }
+    }
+}
+
+enum TodayE2eeRefreshOutcome {
+    Refreshed(Option<PortError>),
+    PeerRefreshed,
+    CooldownSkipped,
+}
+
+fn is_terminal_e2ee_state(state: Option<&E2eeStateV2>) -> bool {
+    matches!(
+        state,
+        Some(
+            E2eeStateV2::UpgradeRequired { .. }
+                | E2eeStateV2::PendingWipe { .. }
+                | E2eeStateV2::Wiped { .. }
+                | E2eeStateV2::Locked { .. }
+                | E2eeStateV2::AwaitingApproval { .. }
+                | E2eeStateV2::LocalDataIncompatible { .. }
+        )
+    )
+}
+
+fn is_refreshable_today_protection_block(
+    ws: &WorkspaceId,
+    doc_room: &RoomKey,
+    remote_id: Option<&str>,
+    statuses: &[RemoteStatus],
+) -> bool {
+    let target_remote = remote_id.unwrap_or("default");
+    let Some(status) = statuses
+        .iter()
+        .find(|s| s.namespace == ws.0 && s.remote_id == target_remote)
+        .or_else(|| statuses.iter().find(|s| s.namespace == ws.0))
+    else {
+        return false;
+    };
+    if status.paused
+        || matches!(
+            status.health,
+            RemoteHealthState::Paused
+                | RemoteHealthState::AuthRequired
+                | RemoteHealthState::WriteDenied
+                | RemoteHealthState::Retrying
+        )
+    {
+        return false;
+    }
+    let matching: Vec<_> = status
+        .blocked_rooms
+        .iter()
+        .filter(|b| b.room == *doc_room)
+        .collect();
+    if !matching.is_empty() {
+        if matching
+            .iter()
+            .any(|b| b.kind == ProtectFailureKind::InvalidFrame)
+        {
+            return false;
+        }
+        matching.iter().any(|b| {
+            matches!(
+                b.kind,
+                ProtectFailureKind::UnknownKey | ProtectFailureKind::MissingProvider
+            ) || (b.kind == ProtectFailureKind::Unauthorized
+                && b.direction == BlockedDirection::Open)
+        })
+    } else if !status.blocked_rooms.is_empty() {
+        false
+    } else {
+        status.health == RemoteHealthState::ProtectionBlocked
+    }
+}
+
 /// High-level Today manager mirroring the 8 commands + 2 events of `runtime/today.ts`.
 pub struct TodayManager {
     clock: Arc<dyn ClockPort>,
@@ -239,6 +339,7 @@ pub struct TodayManager {
     linked: Mutex<TodayLinkedHistory<PageKey>>,
     listeners: Arc<Mutex<(u64, HashMap<u64, TodayEventCallback>)>>,
     repo_binding: Mutex<Option<TodayRepoBinding>>,
+    e2ee_refresh_slots: Mutex<HashMap<String, Arc<TodayWorkspaceE2eeRefreshSlot>>>,
     runtime: parking_lot::RwLock<Option<Weak<crate::runtime::LodyClientRuntime>>>,
 }
 
@@ -266,6 +367,7 @@ impl TodayManager {
             linked: Mutex::new(TodayLinkedHistory::new()),
             listeners: Arc::new(Mutex::new((1u64, HashMap::new()))),
             repo_binding: Mutex::new(None),
+            e2ee_refresh_slots: Mutex::new(HashMap::new()),
             runtime: parking_lot::RwLock::new(None),
         }
     }
@@ -306,6 +408,9 @@ impl TodayManager {
                 remote_offline_by_ws: HashMap::new(),
                 meta_watcher_task: None,
             });
+        }
+        if let Ok(mut slots) = self.e2ee_refresh_slots.lock() {
+            slots.clear();
         }
     }
 
@@ -1500,6 +1605,233 @@ impl TodayManager {
         }
     }
 
+    fn e2ee_refresh_slot(&self, workspace_id: &str) -> Arc<TodayWorkspaceE2eeRefreshSlot> {
+        let Ok(mut guard) = self.e2ee_refresh_slots.lock() else {
+            return Arc::new(TodayWorkspaceE2eeRefreshSlot::new());
+        };
+        Arc::clone(
+            guard
+                .entry(workspace_id.to_string())
+                .or_insert_with(|| Arc::new(TodayWorkspaceE2eeRefreshSlot::new())),
+        )
+    }
+
+    fn clear_e2ee_refresh_cooldown(&self, workspace_id: &str) {
+        if let Ok(guard) = self.e2ee_refresh_slots.lock()
+            && let Some(slot) = guard.get(workspace_id)
+            && let Ok(mut last) = slot.last_unhealed_attempt_ms.lock()
+        {
+            *last = None;
+        }
+    }
+
+    async fn try_bounded_e2ee_refresh(
+        &self,
+        ws: &WorkspaceId,
+        e2ee: &dyn ClientE2eeEngine,
+        non_blocking: bool,
+    ) -> TodayE2eeRefreshOutcome {
+        let slot = self.e2ee_refresh_slot(&ws.0);
+        let seq_before = slot.refresh_seq.load(Ordering::Acquire);
+        let _guard = if non_blocking {
+            match slot.in_flight.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => return TodayE2eeRefreshOutcome::CooldownSkipped,
+            }
+        } else {
+            slot.in_flight.lock().await
+        };
+        if slot.refresh_seq.load(Ordering::Acquire) != seq_before {
+            return TodayE2eeRefreshOutcome::PeerRefreshed;
+        }
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        if let Ok(last) = slot.last_unhealed_attempt_ms.lock()
+            && let Some(last_ms) = *last
+            && now_ms.saturating_sub(last_ms) < TODAY_E2EE_REFRESH_COOLDOWN_MS
+        {
+            return TodayE2eeRefreshOutcome::CooldownSkipped;
+        }
+        let refresh_res = tokio::time::timeout(
+            Duration::from_millis(TODAY_E2EE_REFRESH_TIMEOUT_MS),
+            e2ee.execute_s5_rpc("e2eeRefresh", json!({ "workspaceId": ws.0 })),
+        )
+        .await;
+        if let Ok(mut last) = slot.last_unhealed_attempt_ms.lock() {
+            *last = Some(self.clock.now_epoch_ms().as_u64());
+        }
+        slot.refresh_seq.fetch_add(1, Ordering::Release);
+        let refresh_err = match refresh_res {
+            Ok(Err(err)) => Some(err),
+            _ => None,
+        };
+        TodayE2eeRefreshOutcome::Refreshed(refresh_err)
+    }
+
+    async fn drain_today_obs_updates(
+        &self,
+        obs: &mut Observation<Observed<DocRawBaseline, DocUpdatesDelta>>,
+        ws: &WorkspaceId,
+        user_id: &str,
+        date: &str,
+        e2ee_engine: Option<&Arc<dyn ClientE2eeEngine>>,
+    ) -> PortResult<()> {
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(50), obs.next()).await {
+            match ev {
+                Observed::Snapshot(snap) if !snap.bytes.is_empty() => {
+                    let bytes = if let Some(e2ee) = e2ee_engine {
+                        e2ee.open_inbound_bytes(ws, &snap.bytes).await?
+                    } else {
+                        snap.bytes
+                    };
+                    if !bytes.is_empty() {
+                        drop(self.apply_remote_update(&ws.0, user_id, date, &bytes)?);
+                    }
+                }
+                Observed::Delta(delta) => {
+                    for frame in delta.updates {
+                        let bytes = if let Some(e2ee) = e2ee_engine {
+                            e2ee.open_inbound_bytes(ws, &frame).await?
+                        } else {
+                            frame
+                        };
+                        if !bytes.is_empty() {
+                            drop(self.apply_remote_update(&ws.0, user_id, date, &bytes)?);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    async fn sync_initial_today_room(
+        &self,
+        obs: &mut Observation<Observed<DocRawBaseline, DocUpdatesDelta>>,
+        remote: (&Namespace, Option<&str>),
+        ws: &WorkspaceId,
+        doc_room: &RoomKey,
+        page: (&str, &str),
+        e2ee_engine: Option<&Arc<dyn ClientE2eeEngine>>,
+    ) -> PortResult<bool> {
+        let (ns, remote_id) = remote;
+        let (user_id, date) = page;
+        let res = tokio::time::timeout(
+            Duration::from_millis(1_500),
+            ns.sync_rooms(vec![doc_room.clone()], remote_id, true),
+        )
+        .await;
+        if matches!(
+            res,
+            Ok(Err(ClientError::Rpc(RepoError::ReceiveHalted { .. })))
+        ) || ns.is_receive_halted()
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_upgrade_required",
+            ));
+        }
+        if let Ok(Ok(ref report)) = res
+            && report.pulled_frames > 0
+        {
+            self.drain_today_obs_updates(obs, ws, user_id, date, e2ee_engine)
+                .await?;
+        }
+        let encrypted_e2ee = e2ee_engine.filter(|e2ee| {
+            matches!(
+                e2ee.workspace_security_mode(ws),
+                WorkspaceSecurityMode::Encrypted { .. }
+            )
+        });
+        let needs_e2ee_refresh = if let Some(e2ee) = encrypted_e2ee {
+            if matches!(
+                e2ee.state_v2(ws).await,
+                Ok(Some(ref st)) if is_terminal_e2ee_state(Some(st))
+            ) {
+                drop(e2ee.open_inbound_bytes(ws, &[]).await?);
+            }
+            match &res {
+                Ok(Err(ClientError::Rpc(RepoError::ProtectionBlocked { kind, .. }))) => {
+                    matches!(
+                        kind,
+                        ProtectFailureKind::UnknownKey
+                            | ProtectFailureKind::MissingProvider
+                            | ProtectFailureKind::Unauthorized
+                    )
+                }
+                Ok(Ok(report)) if report.blocked_rooms > 0 => {
+                    match ns.remote_status(remote_id).await {
+                        Ok(statuses) => is_refreshable_today_protection_block(
+                            ws, doc_room, remote_id, &statuses,
+                        ),
+                        Err(_) => true,
+                    }
+                }
+                Ok(Ok(report)) if report.pulled_frames == 0 => {
+                    match ns.remote_status(remote_id).await {
+                        Ok(statuses) => is_refreshable_today_protection_block(
+                            ws, doc_room, remote_id, &statuses,
+                        ),
+                        Err(_) => false,
+                    }
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+
+        if needs_e2ee_refresh && let Some(e2ee) = encrypted_e2ee {
+            let retry_allowed = match self
+                .try_bounded_e2ee_refresh(ws, e2ee.as_ref(), false)
+                .await
+            {
+                TodayE2eeRefreshOutcome::CooldownSkipped => None,
+                TodayE2eeRefreshOutcome::Refreshed(err) => Some(err),
+                TodayE2eeRefreshOutcome::PeerRefreshed => Some(None),
+            };
+            if let Some(refresh_err) = retry_allowed {
+                drop(e2ee.open_inbound_bytes(ws, &[]).await?);
+                if let Some(err) = refresh_err
+                    && err.kind == PortErrorKind::Forbidden
+                {
+                    return Err(err);
+                }
+                if ns.is_receive_halted() {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2ee_upgrade_required",
+                    ));
+                }
+                match tokio::time::timeout(
+                    Duration::from_millis(1_500),
+                    ns.sync_rooms(vec![doc_room.clone()], remote_id, true),
+                )
+                .await
+                {
+                    Ok(Err(ClientError::Rpc(RepoError::ReceiveHalted { .. }))) => Err(
+                        PortError::new(PortErrorKind::Forbidden, "e2ee_upgrade_required"),
+                    ),
+                    Ok(Ok(retry_report)) => {
+                        self.drain_today_obs_updates(obs, ws, user_id, date, e2ee_engine)
+                            .await?;
+                        if retry_report.blocked_rooms == 0 && !ns.is_receive_halted() {
+                            self.clear_e2ee_refresh_cooldown(&ws.0);
+                            Ok(true)
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                    _ => Ok(false),
+                }
+            } else {
+                Ok(false)
+            }
+        } else {
+            Ok(matches!(res, Ok(Ok(report)) if report.blocked_rooms == 0))
+        }
+    }
+
     /// Opens a Today page backed directly by `RepoClient`, reading its initial baseline and
     /// subsequent incremental updates from the same `Observation`, hydrating CRDT state, and
     /// persisting future local commits automatically to `RepoClient`.
@@ -1603,59 +1935,17 @@ impl TodayManager {
             }
         }
 
+        let doc_room = RoomKey::doc(&doc_id);
         let initial_sync_ok = if remote_configured {
-            let res = tokio::time::timeout(
-                Duration::from_millis(1_500),
-                ns.sync_rooms(vec![RoomKey::doc(&doc_id)], remote_id.as_deref(), true),
-            )
-            .await;
-            match res {
-                Ok(Ok(report)) => {
-                    if report.pulled_frames > 0 {
-                        while let Ok(Some(ev)) =
-                            tokio::time::timeout(Duration::from_millis(50), obs.next()).await
-                        {
-                            match ev {
-                                Observed::Snapshot(snap) if !snap.bytes.is_empty() => {
-                                    let bytes = if let Some(ref e2ee) = e2ee_engine {
-                                        e2ee.open_inbound_bytes(&ws, &snap.bytes).await?
-                                    } else {
-                                        snap.bytes
-                                    };
-                                    if !bytes.is_empty() {
-                                        drop(self.apply_remote_update(
-                                            workspace_id,
-                                            user_id,
-                                            date,
-                                            &bytes,
-                                        )?);
-                                    }
-                                }
-                                Observed::Delta(delta) => {
-                                    for frame in delta.updates {
-                                        let bytes = if let Some(ref e2ee) = e2ee_engine {
-                                            e2ee.open_inbound_bytes(&ws, &frame).await?
-                                        } else {
-                                            frame
-                                        };
-                                        if !bytes.is_empty() {
-                                            drop(self.apply_remote_update(
-                                                workspace_id,
-                                                user_id,
-                                                date,
-                                                &bytes,
-                                            )?);
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    report.blocked_rooms == 0
-                }
-                _ => false,
-            }
+            Box::pin(self.sync_initial_today_room(
+                &mut obs,
+                (&ns, remote_id.as_deref()),
+                &ws,
+                &doc_room,
+                (user_id, date),
+                e2ee_engine.as_ref(),
+            ))
+            .await?
         } else {
             false
         };
@@ -1724,6 +2014,9 @@ impl TodayManager {
         let ws_in = ws.clone();
         let uid_in = user_id.to_string();
         let date_in = parsed_date.as_str().to_string();
+        let e2ee_st = e2ee_engine.clone();
+        let remote_id_st = remote_id.clone();
+        let doc_room_st = doc_room.clone();
         let e2ee_in = e2ee_engine;
         let inbound_task = tokio::spawn(async move {
             while let Some(ev) = obs.next().await {
@@ -1837,6 +2130,47 @@ impl TodayManager {
                             &date_st,
                             TodaySyncState::Live,
                         ));
+                    }
+                    if let Some(ref e2ee) = e2ee_st
+                        && matches!(
+                            e2ee.workspace_security_mode(&ws_st),
+                            WorkspaceSecurityMode::Encrypted { .. }
+                        )
+                        && !ns_st.is_receive_halted()
+                        && is_refreshable_today_protection_block(
+                            &ws_st,
+                            &doc_room_st,
+                            remote_id_st.as_deref(),
+                            &statuses,
+                        )
+                        && !matches!(
+                            e2ee.state_v2(&ws_st).await,
+                            Ok(Some(ref st)) if is_terminal_e2ee_state(Some(st))
+                        )
+                    {
+                        let outcome = mgr_st
+                            .try_bounded_e2ee_refresh(&ws_st, e2ee.as_ref(), true)
+                            .await;
+                        if let TodayE2eeRefreshOutcome::Refreshed(refresh_err) = outcome
+                            && refresh_err
+                                .as_ref()
+                                .is_none_or(|e| e.kind != PortErrorKind::Forbidden)
+                            && e2ee.open_inbound_bytes(&ws_st, &[]).await.is_ok()
+                            && !ns_st.is_receive_halted()
+                            && let Ok(Ok(report)) = tokio::time::timeout(
+                                Duration::from_millis(1_500),
+                                ns_st.sync_rooms(
+                                    vec![doc_room_st.clone()],
+                                    remote_id_st.as_deref(),
+                                    true,
+                                ),
+                            )
+                            .await
+                            && report.blocked_rooms == 0
+                            && !ns_st.is_receive_halted()
+                        {
+                            mgr_st.clear_e2ee_refresh_cooldown(&ws_st.0);
+                        }
                     }
                 }
             }))
@@ -2248,87 +2582,5 @@ fn register_page_and_emit(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use lody_ports::VirtualClock;
-
-    fn pseudo_random_ascii(len: usize) -> String {
-        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut out = String::with_capacity(len);
-        for _ in 0..len {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            let ch = b'A' + (state % 26) as u8;
-            out.push(ch as char);
-        }
-        out
-    }
-
-    #[test]
-    fn a2_5_today_snapshot_over_8mib_saves_and_reopens_without_data_loss() {
-        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
-        let mgr = TodayManager::new(clock.clone());
-        let date = "2026-12-12";
-
-        mgr.open_page("ws-a2", "u-a2", date, None)
-            .expect("open empty page");
-
-        // Use high-entropy text so Loro's exported snapshot exceeds the former 8 MiB cap.
-        let large_text = pseudo_random_ascii(9 * 1024 * 1024);
-        let cmd_res = mgr
-            .run_command(
-                "ws-a2",
-                "u-a2",
-                date,
-                TodayCommand::InsertFirst {
-                    text: Some(large_text.clone()),
-                    parent_id: None,
-                },
-            )
-            .expect("insert large text");
-
-        let saved_b64 = cmd_res
-            .page
-            .snapshot_base64
-            .expect("snapshot > 8 MiB must not be silently dropped on save");
-        let saved_bytes = BASE64_STANDARD.decode(&saved_b64).expect("decode b64");
-        assert!(
-            saved_bytes.len() > 8 * 1024 * 1024,
-            "expected exported Loro snapshot > 8 MiB, got {} bytes",
-            saved_bytes.len()
-        );
-
-        mgr.close_page("ws-a2", "u-a2", date).expect("close page");
-
-        // Reopen into a fresh manager from the >8 MiB cached snapshot.
-        let reopened_mgr = TodayManager::new(clock);
-        let reopened = reopened_mgr
-            .open_page("ws-a2", "u-a2", date, Some(&saved_b64))
-            .expect("reopen > 8 MiB page");
-        assert!(!reopened.is_empty);
-        assert_eq!(reopened.visible.len(), 1);
-        assert_eq!(reopened.visible[0].text, large_text);
-
-        // append_session on a >8 MiB closed page must also preserve snapshot_base64.
-        reopened_mgr
-            .close_page("ws-a2", "u-a2", date)
-            .expect("close reopened page");
-        let appended = reopened_mgr
-            .append_session("ws-a2", "u-a2", date, "sess-large", Some(&saved_b64))
-            .expect("append session to > 8 MiB page");
-        let appended_b64 = appended
-            .snapshot_base64
-            .expect("append_session must return > 8 MiB snapshot_base64");
-        let appended_bytes = BASE64_STANDARD
-            .decode(&appended_b64)
-            .expect("decode appended b64");
-        assert!(appended_bytes.len() > 8 * 1024 * 1024);
-
-        let after_append = reopened_mgr
-            .open_page("ws-a2", "u-a2", date, Some(&appended_b64))
-            .expect("reopen after append_session");
-        assert_eq!(after_append.visible.len(), 2);
-        assert_eq!(after_append.visible[0].text, large_text);
-    }
-}
+#[path = "manager_tests.rs"]
+mod tests;

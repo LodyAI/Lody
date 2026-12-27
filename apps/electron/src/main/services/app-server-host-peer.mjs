@@ -13,13 +13,26 @@ import {
 
 export async function listenForDesktopHost(dir) {
   const endpoint = join(dir, 'host.sock')
-  const ready = Promise.withResolvers()
+  let ready = Promise.withResolvers()
+  let activeHostSocket = null
+  let activeSend = null
   const replies = new Map()
   const sockets = new Set()
   let id = 0
   const server = createServer((socket) => {
     sockets.add(socket)
-    socket.on('close', () => sockets.delete(socket))
+    socket.on('close', () => {
+      sockets.delete(socket)
+      if (activeHostSocket === socket) {
+        activeHostSocket = null
+        activeSend = null
+        ready = Promise.withResolvers()
+        for (const [reqId, pending] of replies) {
+          pending.reject(new Error('desktop_host peer disconnected'))
+          replies.delete(reqId)
+        }
+      }
+    })
     const decoder = new WireFrameStreamDecoder()
     const assembler = new WireFrameReassembler()
     let role
@@ -53,8 +66,11 @@ export async function listenForDesktopHost(dir) {
             assignedConnectionId: role,
             capabilities: ['wire_v1']
           })
-        } else if (msg.method === 'initialized' && role === 'desktop_host') ready.resolve(send)
-        else if (msg.method === 'ui/mint-token') reply({ uiToken: 'test-ui', role: 'ui_client' })
+        } else if (msg.method === 'initialized' && role === 'desktop_host') {
+          activeHostSocket = socket
+          activeSend = send
+          ready.resolve(send)
+        } else if (msg.method === 'ui/mint-token') reply({ uiToken: 'test-ui', role: 'ui_client' })
         else if (msg.method === 'daemon/status' || msg.method === 'daemon/start')
           reply({ running: true, state: 'running', connectionEpoch: 1, version: '0.1.0' })
         else if (msg.method === 'agentSubsystem/enable') reply({ enabled: true })
@@ -70,7 +86,7 @@ export async function listenForDesktopHost(dir) {
   return {
     endpoint,
     async request(method, params) {
-      const send = await ready.promise
+      const send = activeSend ?? (await ready.promise)
       const pending = Promise.withResolvers()
       const requestId = 'host-' + ++id
       replies.set(requestId, pending)
@@ -78,6 +94,10 @@ export async function listenForDesktopHost(dir) {
       return pending.promise
     },
     async close() {
+      for (const pending of replies.values()) {
+        pending.reject(new Error('desktop_host peer closed'))
+      }
+      replies.clear()
       for (const socket of sockets) socket.destroy()
       await new Promise((resolve) => server.close(resolve))
     }

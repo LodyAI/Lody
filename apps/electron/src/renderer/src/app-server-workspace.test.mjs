@@ -213,3 +213,81 @@ void test('a missing chat field reads as undefined and a present one as its valu
     ]
   })
 })
+
+void test('ephemeral observations re-snapshot on reconnect and plaintext RPC observations invalidate', async () => {
+  let step = 0
+  const connection = fakeConnection(({ action }) => {
+    if (action === 'observeEphemeral') {
+      step += 1
+      return {
+        entries: { 'desktop:user-1:inst-1': { kind: 'desktop-foreground', seq: step } },
+        syncState: step === 1 ? 'connecting' : 'synced'
+      }
+    }
+    return null
+  })
+  const workspace = createAppServerWorkspace({ client: connection.client })
+  const ephEvents = []
+  const rpcEvents = []
+  workspace.on('nativeWorkspaceMeta.ephemeral', (event) => ephEvents.push(event))
+  workspace.on('nativeWorkspaceMeta.rpc', (event) => rpcEvents.push(event))
+  connection.ready()
+  await call(workspace, 'available', { workspaceId: 'ws' })
+  await call(workspace, 'observeEphemeral', {
+    workspaceId: 'ws',
+    observationId: 'eph-1',
+    channel: 'presence'
+  })
+  await call(workspace, 'observePlaintextRpcResponse', {
+    workspaceId: 'ws',
+    observationId: 'rpc-1',
+    streamId: 'ws:rpc:res:m1',
+    offset: '0'
+  })
+  connection.calls.length = 0
+
+  connection.ready()
+  await settle()
+
+  assert.deepEqual(connection.methods(), ['available', 'observeEphemeral'])
+  assert.deepEqual(ephEvents, [
+    {
+      observationId: 'eph-1',
+      event: {
+        kind: 'entries',
+        entries: { 'desktop:user-1:inst-1': { kind: 'desktop-foreground', seq: 2 } },
+        syncState: 'synced'
+      }
+    }
+  ])
+  assert.deepEqual(rpcEvents, [
+    {
+      observationId: 'rpc-1',
+      event: { kind: 'invalidated' }
+    }
+  ])
+})
+
+void test('app-server RPC send actions are never replayed after a disconnect', async () => {
+  const connection = fakeConnection(() => {
+    throw new BridgePortClosedError()
+  })
+  const workspace = createAppServerWorkspace({ client: connection.client })
+  connection.ready()
+
+  for (const method of [
+    'sendEncryptedDispatch',
+    'sendEncryptedFeatureRpc',
+    'appendPlaintextRpcRequest'
+  ]) {
+    connection.ready()
+    await assert.rejects(call(workspace, method, { workspaceId: 'ws' }), /app_server_disconnected/)
+    connection.ready()
+    await settle()
+  }
+  assert.deepEqual(connection.methods(), [
+    'sendEncryptedDispatch',
+    'sendEncryptedFeatureRpc',
+    'appendPlaintextRpcRequest'
+  ])
+})

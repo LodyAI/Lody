@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  轻松连接你的所有 Coding Agent 与机器，并与团队实时协作。
+  在你的机器上运行 Claude Code、Codex 等 Agent——跨设备、多 Agent 并行，需要时随时协作。
 </p>
 
 <p align="center">
@@ -36,14 +36,14 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./site-docs/public/_docs-assets/readme-hero-zh.webp" />
     <source media="(prefers-color-scheme: light)" srcset="./site-docs/public/_docs-assets/readme-hero-zh-light.webp" />
-    <img src="./site-docs/public/_docs-assets/readme-hero-zh.webp" alt="Lody 桌面端与原生 iPhone 同步显示同一个实时会话：林沐和陈夏正在协作调整水波光效" width="100%" />
+    <img src="./site-docs/public/_docs-assets/readme-hero-zh.webp" alt="Lody 桌面端与 iPhone 展示多 Agent 并行编码会话" width="100%" />
   </picture>
 </p>
 
-- **对话可分享：** 默认私密，可分享给指定成员、整个团队，或发布为公开只读链接。
 - **连接你的所有机器：** 一条命令接入任意机器；原生 iOS 和 Android 客户端随时可用。
 - **跨 Agent、跨机器：** 对话中途随时切换 Agent，或用 `@Role` 让一个 Agent 向其他 Agent 派发子任务。
 - **在对话旁调试：** 直接操作远程 iOS / Android 模拟器，或在实时网页上点选元素、给 Agent 留批注。
+- **需要时随时协作：** 默认私密，可分享给指定成员、整个团队，或发布为公开只读链接。
 
 <p align="center">
   <a href="https://lody.ai/zh/docs/ai-providers/">

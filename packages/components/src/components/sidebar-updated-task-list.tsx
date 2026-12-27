@@ -1,3 +1,4 @@
+import { text } from '@lody/ui/tokens/scales.stylex';
 import {
   memo,
   useCallback,
@@ -268,7 +269,7 @@ const updatedStyles = stylex.create({
     userSelect: 'none',
     alignItems: 'center',
     gap: 'calc(var(--spacing) * 1.5)',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontVariantNumeric: 'tabular-nums',
     color: 'color-mix(in oklab, hsl(var(--sidebar-foreground-muted) / 1) 80%, transparent)',
   },

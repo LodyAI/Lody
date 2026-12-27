@@ -19,10 +19,6 @@ pub(crate) struct ProfileE2eeCloudRpc {
     bearer_token: Option<String>,
 }
 
-fn canonical_origin(raw: &str) -> Option<String> {
-    lody_backend::canonical_http_origin(raw)
-}
-
 impl ProfileE2eeCloudRpc {
     pub(crate) fn new(
         profile: &ServerProfile,
@@ -30,13 +26,7 @@ impl ProfileE2eeCloudRpc {
         host: Arc<dyn ClientHostBridge>,
         clock: Arc<dyn ClockPort>,
     ) -> PortResult<Self> {
-        let target_origin = profile
-            .discovery
-            .site_origin
-            .as_deref()
-            .and_then(canonical_origin)
-            .or_else(|| canonical_origin(&profile.discovery.auth_issuer_url))
-            .or_else(|| canonical_origin(&profile.discovery.control_api_url));
+        let target_origin = profile.auth_target_origin();
         Ok(Self {
             control_api_url: profile.control_api_url()?,
             server_id: profile.server_id.clone(),
@@ -271,5 +261,98 @@ mod tests {
             );
             assert_eq!(result.unwrap_err().kind, kind);
         }
+    }
+
+    #[tokio::test]
+    async fn split_origin_profile_requests_auth_issuer_origin_not_web_site_origin() {
+        struct SplitOriginHost {
+            server: ServerId,
+            auth_origin: String,
+            control_origin: String,
+            seen_origins: Mutex<Vec<Option<String>>>,
+        }
+
+        #[async_trait]
+        impl ClientHostBridge for SplitOriginHost {
+            async fn current_auth_token(&self, server: &ServerId) -> PortResult<Option<String>> {
+                self.current_auth_token_for_origin(server, None).await
+            }
+
+            async fn current_auth_token_for_origin(
+                &self,
+                server: &ServerId,
+                target_origin: Option<&str>,
+            ) -> PortResult<Option<String>> {
+                self.seen_origins
+                    .lock()
+                    .push(target_origin.map(str::to_string));
+                let accepted = server == &self.server
+                    && target_origin.is_some_and(|raw| {
+                        let norm = lody_core::canonical_http_origin(raw);
+                        norm.as_deref() == Some(self.auth_origin.as_str())
+                            || norm.as_deref() == Some(self.control_origin.as_str())
+                    });
+                Ok(accepted.then(|| "host-session".to_string()))
+            }
+        }
+
+        let control_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control_origin = format!("http://{}", control_listener.local_addr().unwrap());
+        let auth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth_origin = format!("http://{}", auth_listener.local_addr().unwrap());
+        let site_origin = "http://127.0.0.1:1".to_string();
+
+        let profile = ServerProfile::from_discovery_json(
+            &control_origin,
+            &json!({
+                "schemaVersion": 1,
+                "instanceId": "split-desktop",
+                "controlApiUrl": control_origin,
+                "authIssuerUrl": auth_origin,
+                "siteOrigin": site_origin
+            })
+            .to_string(),
+            Default::default(),
+        )
+        .unwrap();
+        let host = Arc::new(SplitOriginHost {
+            server: profile.server_id.clone(),
+            auth_origin: auth_origin.clone(),
+            control_origin: control_origin.clone(),
+            seen_origins: Mutex::new(Vec::new()),
+        });
+        let rpc =
+            ProfileE2eeCloudRpc::new(&profile, None, host.clone(), Arc::new(VirtualClock::new(0)))
+                .unwrap();
+
+        assert_eq!(
+            rpc.host_session_token().await.unwrap().as_deref(),
+            Some("host-session")
+        );
+        let auth_req = respond(
+            &auth_listener,
+            "host-session",
+            200,
+            json!({"token":"jwt-split"}),
+        );
+        let control_req = respond(
+            &control_listener,
+            "jwt-split",
+            200,
+            json!({"status":"success","value":"split-ok"}),
+        );
+        let ((), (), result) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(auth_req, control_req, rpc.call_e2ee_endpoint(describe()))
+        })
+        .await
+        .expect("split-origin exchange sequence");
+
+        assert_eq!(result.unwrap(), "split-ok");
+        let seen = host.seen_origins.lock().clone();
+        assert_eq!(
+            seen,
+            vec![Some(auth_origin.clone()), Some(auth_origin)],
+            "host/auth-token must target authIssuerUrl, never the distinct web siteOrigin"
+        );
     }
 }

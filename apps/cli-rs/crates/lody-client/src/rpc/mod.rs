@@ -16,7 +16,7 @@ mod session_preview;
 mod settings;
 mod steer;
 mod turns;
-mod turns_helpers;
+pub(crate) mod turns_helpers;
 
 pub(crate) use crate::util::{decode_params, encode_result};
 

@@ -268,6 +268,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
+    fontVariantNumeric: 'tabular-nums',
   },
 
   /** The dot that says a conversation has unread messages. */
@@ -303,7 +304,6 @@ const styles = stylex.create({
     paddingBottom: themeSpace[1.5],
     fontSize: '0.68rem',
     fontWeight: themeFontWeight.medium,
-    letterSpacing: '0.025em',
     color: 'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 70%, transparent)',
   },
 

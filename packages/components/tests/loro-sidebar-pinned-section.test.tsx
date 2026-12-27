@@ -640,7 +640,33 @@ describe('LoroSidebar pinned section', () => {
     ).toBeTruthy();
   });
 
-  it('ends Workspace mode with the Settled section after every group', () => {
+  it('ends Workspace mode with Later before Settled after every group', () => {
+    const nowMs = Date.parse('2026-07-14T10:00:00.000Z');
+    vi.setSystemTime(nowMs);
+    const laterItem = {
+      id: 'later-session',
+      kind: 'github' as const,
+      title: 'Snoozed conversation',
+      sectionLabel: 'loro-dev/lody',
+      subtitle: 'loro-dev/lody',
+      repoFullName: 'loro-dev/lody',
+      latestMessageAt: new Date('2026-07-14T08:00:00.000Z'),
+      snoozedUntil: nowMs + 2 * 3_600_000,
+    };
+    const laterRow = {
+      id: 'later-session',
+      tier: 'later' as const,
+      children: [],
+      activityAt: Date.parse('2026-07-14T08:00:00.000Z'),
+      unread: false,
+      snoozedUntil: laterItem.snoozedUntil,
+      woken: false,
+      idle: false,
+      canManage: true,
+      canPrefer: true,
+      followsParent: false,
+      placeholderParentId: null,
+    };
     const settledItem = {
       id: 'settled-session',
       kind: 'chat' as const,
@@ -661,12 +687,15 @@ describe('LoroSidebar pinned section', () => {
       idle: false,
       canManage: true,
       canPrefer: true,
+      followsParent: false,
+      placeholderParentId: null,
     };
     renderSidebar({
       organizeMode: 'workspace',
-      updatedItems: [settledItem],
-      statusTiers: { focus: [], later: [], settled: [settledRow] },
-      updatedBucketsCollapsed: { settled: false },
+      updatedItems: [laterItem, settledItem],
+      statusTiers: { focus: [], later: [laterRow], settled: [settledRow] },
+      statusNow: new Date(nowMs),
+      updatedBucketsCollapsed: { later: false, settled: false },
       onToggleUpdatedBucket: vi.fn(),
       sessionListProps: {
         sessions: [
@@ -688,13 +717,64 @@ describe('LoroSidebar pinned section', () => {
       },
     });
     const regularRow = container?.querySelector('[data-sidebar-session-id="regular-session"]');
+    const renderedLaterRow = container?.querySelector('[data-sidebar-updated-id="later-session"]');
     const row = container?.querySelector('[data-sidebar-updated-id="settled-session"]');
+    expect(renderedLaterRow?.textContent).toContain('loro-dev/lody');
+    expect(renderedLaterRow?.querySelector('[data-snooze-countdown]')?.textContent).toBe('2h');
     expect(row?.textContent).toContain('lody-app');
     expect(
-      regularRow?.compareDocumentPosition(row as Node) & Node.DOCUMENT_POSITION_FOLLOWING
+      regularRow?.compareDocumentPosition(renderedLaterRow as Node) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(
+      renderedLaterRow?.compareDocumentPosition(row as Node) & Node.DOCUMENT_POSITION_FOLLOWING
     ).toBeTruthy();
     const headers = Array.from(container!.querySelectorAll('[data-sidebar-section-header]'));
-    expect(headers.at(-1)?.textContent).toBe('Settled1');
+    expect(headers.slice(-2).map((header) => header.textContent)).toEqual(['Later1', 'Settled1']);
+  });
+
+  it('does not show the Workspace empty state when only snoozed conversations exist', () => {
+    const nowMs = Date.parse('2026-07-14T10:00:00.000Z');
+    vi.setSystemTime(nowMs);
+    const laterItem = {
+      id: 'later-only',
+      kind: 'chat' as const,
+      title: 'Only snoozed',
+      sectionLabel: 'Chats',
+      latestMessageAt: new Date('2026-07-14T08:00:00.000Z'),
+      snoozedUntil: nowMs + 3_600_000,
+    };
+    renderSidebar({
+      organizeMode: 'workspace',
+      pinnedItems: [],
+      topContent: undefined,
+      updatedItems: [laterItem],
+      statusTiers: {
+        focus: [],
+        later: [
+          {
+            id: 'later-only',
+            tier: 'later',
+            children: [],
+            activityAt: Date.parse('2026-07-14T08:00:00.000Z'),
+            unread: false,
+            snoozedUntil: laterItem.snoozedUntil,
+            woken: false,
+            idle: false,
+            canManage: true,
+            canPrefer: true,
+            followsParent: false,
+            placeholderParentId: null,
+          },
+        ],
+        settled: [],
+      },
+      statusNow: new Date(nowMs),
+      sessionListProps: { sessions: [], repos: [] },
+    });
+    expect(container?.querySelector('[data-sidebar-empty-state]')).toBeNull();
+    const headers = Array.from(container!.querySelectorAll('[data-sidebar-section-header]'));
+    expect(headers.map((header) => header.textContent)).toEqual(['Later1', 'Settled0']);
   });
 
   it('keeps the filter reachable when the workspace scope hides every section', () => {
@@ -965,6 +1045,44 @@ describe('LoroSidebar pinned section', () => {
       collapsedPinSectionIds: { maintenance: true },
     });
     expect(container?.querySelector('[data-pin-section-hidden-count]')).toBeNull();
+  });
+
+  it('caps pin sections at five roots behind Show more and Show less', () => {
+    const onShowMorePinSection = vi.fn();
+    const onShowLessPinSection = vi.fn();
+    const items = Array.from({ length: 7 }, (_, i) => ({
+      ...pinnedItem,
+      id: `pin-cap-${i}`,
+      title: `Pin ${i}`,
+    }));
+    renderSidebar({
+      pinnedSections: [{ id: null, name: 'Pinned', items }],
+      onShowMorePinSection,
+      onShowLessPinSection,
+    });
+    const showMore = container?.querySelector<HTMLButtonElement>(
+      '[data-sidebar-updated-show-more="all"]'
+    );
+    expect(showMore).not.toBeNull();
+    expect(container?.querySelector('[data-sidebar-updated-show-less="all"]')).toBeNull();
+    expect(container?.textContent).toContain('Pin 4');
+    expect(container?.textContent).not.toContain('Pin 5');
+    flushSync(() => showMore!.click());
+    expect(onShowMorePinSection).toHaveBeenCalledWith('default');
+
+    renderSidebar({
+      pinnedSections: [{ id: null, name: 'Pinned', items }],
+      pinnedRevealedRows: { default: 5 },
+      onShowMorePinSection,
+      onShowLessPinSection,
+    });
+    expect(container?.textContent).toContain('Pin 6');
+    const showLess = container?.querySelector<HTMLButtonElement>(
+      '[data-sidebar-updated-show-less="all"]'
+    );
+    expect(showLess).not.toBeNull();
+    flushSync(() => showLess!.click());
+    expect(onShowLessPinSection).toHaveBeenCalledWith('default');
   });
 
   it('moves a pinned conversation to another section from its context menu', async () => {

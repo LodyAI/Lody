@@ -3,8 +3,49 @@ import { createPortal } from 'react-dom';
 import { ChevronRight } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { focus, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
+
+export const settingsBreadcrumbStyles = stylex.create({
+  row: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    minWidth: 0,
+    maxWidth: '100%',
+  },
+  parent: {
+    margin: 0,
+    padding: 0,
+    borderWidth: 0,
+    borderRadius: radius.mini,
+    backgroundColor: 'transparent',
+    fontFamily: 'inherit',
+    color: {
+      default: colors.secondaryLabel,
+      ':hover': colors.label,
+    },
+    outlineStyle: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
+    cursor: 'pointer',
+    flexShrink: 0,
+  },
+  sep: {
+    flexShrink: 0,
+    width: '15px',
+    height: '15px',
+    color: colors.tertiaryLabel,
+  },
+  current: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+});
 
 const styles = stylex.create({
   /** Outside the pane, a page's actions keep to the end of their own line. */
@@ -13,38 +54,6 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'flex-end',
     gap: space[2],
-  },
-  breadcrumbRow: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: space[1.5],
-    minWidth: 0,
-    maxWidth: '100%',
-  },
-  breadcrumbParent: {
-    margin: 0,
-    padding: 0,
-    borderWidth: 0,
-    backgroundColor: 'transparent',
-    fontFamily: 'inherit',
-    color: {
-      default: colors.secondaryLabel,
-      ':hover': colors.label,
-    },
-    cursor: 'pointer',
-    flexShrink: 0,
-  },
-  breadcrumbSep: {
-    flexShrink: 0,
-    width: '15px',
-    height: '15px',
-    color: colors.tertiaryLabel,
-  },
-  breadcrumbCurrent: {
-    minWidth: 0,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
   },
 });
 
@@ -115,17 +124,17 @@ export function SettingsPageBreadcrumb({
 
   if (!slots?.breadcrumb) return null;
   return createPortal(
-    <span {...stylex.props(styles.breadcrumbRow)}>
+    <span {...stylex.props(settingsBreadcrumbStyles.row)}>
       <button
         type="button"
         onClick={onBack}
-        {...stylex.props(surface.pageTitle, styles.breadcrumbParent)}
+        {...stylex.props(surface.pageTitle, settingsBreadcrumbStyles.parent)}
       >
         {slots.parentLabel}
       </button>
-      <ChevronRight aria-hidden="true" {...stylex.props(styles.breadcrumbSep)} />
+      <ChevronRight aria-hidden="true" {...stylex.props(settingsBreadcrumbStyles.sep)} />
       {leading}
-      <span {...stylex.props(surface.pageTitle, styles.breadcrumbCurrent)}>{label}</span>
+      <span {...stylex.props(surface.pageTitle, settingsBreadcrumbStyles.current)}>{label}</span>
       {trailing}
     </span>,
     slots.breadcrumb

@@ -13,6 +13,21 @@ use tokio_util::sync::CancellationToken;
 pub const BINARY_CONTENT_TYPE: &str = "application/octet-stream";
 pub const LORO_STREAMS_BUCKET_ID: &str = "lody";
 pub const LORO_STREAMS_E2EE_BUCKET_ID: &str = "lody-ec";
+
+/// Validates that an `e2eeContent:contentStreamsToken` JSON reply targets
+/// [`LORO_STREAMS_E2EE_BUCKET_ID`] (`"lody-ec"`), failing closed with
+/// [`PortErrorKind::Forbidden`] when `bucketId` is missing, non-string, or any other bucket.
+pub fn validate_e2ee_content_bucket_value(reply: &serde_json::Value) -> PortResult<()> {
+    if reply.get("bucketId").and_then(serde_json::Value::as_str)
+        != Some(LORO_STREAMS_E2EE_BUCKET_ID)
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "invalid encrypted content bucket",
+        ));
+    }
+    Ok(())
+}
 pub const LORO_SESSION_HISTORY_STREAM_SEGMENT: &str = "sh";
 const MAX_LORO_STREAMS_RESOURCE_ID_BYTES: usize = 512;
 /// Server heartbeat cadence on Loro Streams SSE connections (`15s`).

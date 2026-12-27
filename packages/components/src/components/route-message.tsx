@@ -40,11 +40,13 @@ const styles = stylex.create({
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
     fontWeight: themeFontWeight.medium,
+    textWrap: 'balance',
     color: themeColors.foreground,
   },
   description: {
     fontSize: themeFontSize.xs,
     lineHeight: themeSpace[5],
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   actions: {

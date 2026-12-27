@@ -13,6 +13,8 @@ import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { Dialog } from '@/ui/dialog';
 import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { settingsRecordsCard } from './compact-layout';
+import { settingsSurface as surface } from './surface';
 import {
   deriveBatchRowStatus,
   planMachineBatchUpdate,
@@ -43,29 +45,53 @@ type RequestState = {
 };
 
 const styles = stylex.create({
-  list: { display: 'flex', flexDirection: 'column', gap: space[2], marginBlock: space[3] },
+  loading: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    paddingBlock: space[4],
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
+  listFrame: { marginBlock: space[3] },
+  listScroll: { maxHeight: 'min(48vh, 380px)', overflowY: 'auto' },
   row: {
     display: 'flex',
     flexDirection: 'column',
     gap: space[1],
-    paddingBlock: space[2],
-    borderBottomWidth: 1,
-    borderBottomStyle: 'solid',
-    borderBottomColor: colors.separator,
+    paddingInline: space[4],
+    paddingBlock: space[3],
   },
   rowLine: { display: 'flex', justifyContent: 'space-between', gap: space[3] },
-  name: { fontSize: uiText.subheadlineSize, fontWeight: 500 },
-  detail: { fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
-  danger: { fontSize: uiText.footnoteSize, color: colors.destructive },
-  command: {
-    fontFamily: 'var(--font-mono)',
+  name: {
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+    fontWeight: 500,
+  },
+  detail: {
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.secondaryLabel,
+  },
+  danger: {
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.destructive,
+  },
+  command: {
+    fontFamily: 'var(--font-mono, ui-monospace, monospace)',
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
     overflowWrap: 'anywhere',
     userSelect: 'all',
   },
   policy: { display: 'flex', gap: space[2], flexWrap: 'wrap' },
   warning: {
     fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
     color: colors.destructive,
     marginBlockStart: space[2],
   },
@@ -408,82 +434,87 @@ export function MachineBatchUpdateDialog({
           </Dialog.Description>
         </Dialog.Header>
         {probing || !latestByChannel ? (
-          <Spinner size="small" />
+          <div role="status" {...stylex.props(styles.loading)}>
+            <Spinner size="small" label={null} />
+            <span>{t('common.loading', 'Loading…')}</span>
+          </div>
         ) : (
-          <div {...stylex.props(styles.list)}>
-            {plan.map((row) => {
-              const status = statusOf(row);
-              const needsMachineAttention = status
-                ? TERMINAL.has(status.kind) && status.kind !== 'updated'
-                : row.kind === 'offline' || row.kind === 'unsupported';
-              return (
-                <div
-                  key={row.machineId}
-                  data-machine-id={row.machineId}
-                  {...stylex.props(styles.row)}
-                >
-                  <div {...stylex.props(styles.rowLine)}>
-                    <span {...stylex.props(styles.name)}>{row.name}</span>
-                    <span
-                      {...stylex.props(
-                        status && TERMINAL.has(status.kind) && status.kind !== 'updated'
-                          ? styles.danger
-                          : styles.detail
-                      )}
-                    >
-                      {status ? statusLabel(status) : reasonLabel(row)}
-                    </span>
-                  </div>
-                  {status?.kind === 'request-failed' && status.error ? (
-                    <span {...stylex.props(styles.danger)}>{status.error}</span>
-                  ) : null}
-                  {!status && row.kind === 'update' && row.runningSessionCount > 0 ? (
-                    <span {...stylex.props(styles.detail)}>
-                      {t(
-                        'settings.machines.batchUpdate.running',
-                        '{{count}} conversations running',
-                        { count: row.runningSessionCount }
-                      )}
-                    </span>
-                  ) : null}
-                  {!status && row.kind === 'unsupported' && row.reason === 'install' ? (
-                    <code {...stylex.props(styles.command)}>{installCommand}</code>
-                  ) : null}
-                  {!status &&
-                  row.reason === 'unreachable' &&
-                  !probeById.get(row.machineId)?.retrying ? (
+          <div {...stylex.props(settingsRecordsCard, styles.listFrame)}>
+            <div {...stylex.props(styles.listScroll)}>
+              {plan.map((row, index) => {
+                const status = statusOf(row);
+                const needsMachineAttention = status
+                  ? TERMINAL.has(status.kind) && status.kind !== 'updated'
+                  : row.kind === 'offline' || row.kind === 'unsupported';
+                return (
+                  <div
+                    key={row.machineId}
+                    data-machine-id={row.machineId}
+                    {...stylex.props(surface.line, index > 0 && surface.lineRuled, styles.row)}
+                  >
                     <div {...stylex.props(styles.rowLine)}>
-                      <span {...stylex.props(styles.detail)}>
-                        {probeById.get(row.machineId)?.failure}
+                      <span {...stylex.props(styles.name)}>{row.name}</span>
+                      <span
+                        {...stylex.props(
+                          status && TERMINAL.has(status.kind) && status.kind !== 'updated'
+                            ? styles.danger
+                            : styles.detail
+                        )}
+                      >
+                        {status ? statusLabel(status) : reasonLabel(row)}
                       </span>
-                      {step === 'review' ? (
+                    </div>
+                    {status?.kind === 'request-failed' && status.error ? (
+                      <span {...stylex.props(styles.danger)}>{status.error}</span>
+                    ) : null}
+                    {!status && row.kind === 'update' && row.runningSessionCount > 0 ? (
+                      <span {...stylex.props(styles.detail)}>
+                        {t(
+                          'settings.machines.batchUpdate.running',
+                          '{{count}} conversations running',
+                          { count: row.runningSessionCount }
+                        )}
+                      </span>
+                    ) : null}
+                    {!status && row.kind === 'unsupported' && row.reason === 'install' ? (
+                      <code {...stylex.props(styles.command)}>{installCommand}</code>
+                    ) : null}
+                    {!status &&
+                    row.reason === 'unreachable' &&
+                    !probeById.get(row.machineId)?.retrying ? (
+                      <div {...stylex.props(styles.rowLine)}>
+                        <span {...stylex.props(styles.detail)}>
+                          {probeById.get(row.machineId)?.failure}
+                        </span>
+                        {step === 'review' ? (
+                          <Button
+                            size="small"
+                            variant="secondary"
+                            onClick={() => retryProbe(row.machineId)}
+                          >
+                            {t('common.retry', 'Retry')}
+                          </Button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    {needsMachineAttention ? (
+                      <div>
                         <Button
                           size="small"
                           variant="secondary"
-                          onClick={() => retryProbe(row.machineId)}
+                          onClick={() => {
+                            onOpenChange(false);
+                            openSettings('machines', { machineId: row.machineId as MachineId });
+                          }}
                         >
-                          {t('common.retry', 'Retry')}
+                          {t('settings.machines.batchUpdate.openMachine', 'Open machine')}
                         </Button>
-                      ) : null}
-                    </div>
-                  ) : null}
-                  {needsMachineAttention ? (
-                    <div>
-                      <Button
-                        size="small"
-                        variant="secondary"
-                        onClick={() => {
-                          onOpenChange(false);
-                          openSettings('machines', { machineId: row.machineId as MachineId });
-                        }}
-                      >
-                        {t('settings.machines.batchUpdate.openMachine', 'Open machine')}
-                      </Button>
-                    </div>
-                  ) : null}
-                </div>
-              );
-            })}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
         {step === 'review' && updatable.length > 0 ? (

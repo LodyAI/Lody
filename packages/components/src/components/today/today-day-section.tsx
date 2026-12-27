@@ -379,7 +379,7 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
   mobileText: {
-    fontSize: '16px',
+    fontSize: text.headlineSize,
     minHeight: todayOutline.mobileRow,
     boxSizing: 'border-box',
     lineHeight: todayOutline.mobileLineHeight,

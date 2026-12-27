@@ -464,6 +464,10 @@ impl LoroE2eeRuntimeEngine {
                 "e2ee_upgrade-required",
             ));
         }
+        self.load_retained_ledger_view(gid).await
+    }
+
+    pub(super) async fn load_retained_ledger_view(&self, gid: [u8; 32]) -> PortResult<LedgerView> {
         let scope = self.custody_scope(gid);
         let stored = self
             .store
@@ -517,14 +521,23 @@ impl LoroE2eeRuntimeEngine {
         let cloud = self.require_cloud_rpc()?;
         let rejected_token = optional_str(payload, "rejectedToken").map(ToOwned::to_owned);
         let rpc_only = payload.get("rpcOnly").and_then(Value::as_bool);
-        cloud
+        let reply = cloud
             .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeContentStreamsToken {
                 workspace_id: workspace_id.0.clone(),
                 credential: custody.credential_hex,
                 rejected_token,
                 rpc_only,
             })
-            .await
+            .await?;
+        if reply.get("bucketId").and_then(Value::as_str)
+            != Some(crate::rooms::LODY_E2EE_STREAMS_BUCKET_ID)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "invalid encrypted content bucket",
+            ));
+        }
+        Ok(reply)
     }
 
     pub(super) async fn handle_desktop_seal(

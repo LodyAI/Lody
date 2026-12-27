@@ -1074,9 +1074,11 @@ fn g3_daemon_rpc_journey() {
     checks.check(
         "machine/provider-rate-limits-refresh answers on plaintext Streams RPC",
         rate_refresh.as_ref().is_ok_and(|r| {
+            // `cfg-scripted-acp` does not advertise `rateLimits.query`, so the daemon returns `success: false`.
             r["result"]["type"] == "machine/provider-rate-limits-refresh_response"
+                && r["result"]["machineId"] == machine
                 && r["result"]["configId"] == agent
-                && r["result"]["success"] == true
+                && r["result"]["success"] == false
         }),
         format!("{rate_refresh:?}"),
     );

@@ -4,7 +4,7 @@ import { Check, CloudOff, Copy, Link2Off, Monitor, RadioTower } from 'lucide-rea
 import { RefreshCw, TimerOff, TriangleAlert } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { radius, space } from '@lody/ui/tokens/scales.stylex';
+import { radius, space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { Popover } from '@lody/ui/popover';
@@ -27,8 +27,14 @@ const s = stylex.create({
   dFg: { color: colors.destructive },
   iFill: { width: '100%', height: '100%', flexShrink: 0 },
   min0: { minWidth: 0 },
-  title: { margin: 0, fontSize: 12, lineHeight: '16px', fontWeight: 500, color: colors.label },
-  t11: { fontSize: 11, lineHeight: 1.375 },
+  title: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontWeight: 500,
+    color: colors.label,
+  },
+  t11: { fontSize: uiText.captionSize, lineHeight: 1.375 },
   detail: { margin: 0, marginTop: 2, color: colors.secondaryLabel },
   diag: {
     boxSizing: 'border-box',

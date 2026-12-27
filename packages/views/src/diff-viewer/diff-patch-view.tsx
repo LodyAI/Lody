@@ -167,6 +167,7 @@ const styles = stylex.create({
     gap: space[2],
     marginBottom: space[1],
     fontSize: text.captionSize,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   commentAuthor: {

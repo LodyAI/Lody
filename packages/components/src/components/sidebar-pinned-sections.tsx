@@ -143,6 +143,12 @@ export type SidebarPinnedSectionsProps = {
   hiddenSectionKeys?: Readonly<Record<string, boolean>>;
   /** Absent when hiding is unavailable; the header menu then offers no "Hide". */
   onSetSectionHidden?: (sectionKey: string, hidden: boolean) => void;
+  /** Top-level rows shown per pin section before "Show more"; defaults to 5. */
+  previewMax?: number;
+  /** Extra top-level rows revealed per section, keyed by `pinSectionKey(section.id)`. */
+  revealedRowsBySection?: Readonly<Record<string, number>>;
+  onShowMoreSection?: (sectionKey: string) => void;
+  onShowLessSection?: (sectionKey: string) => void;
   /** The sidebar filter, rendered on the first header. */
   headerAction?: ReactNode;
   /** Absent when this viewer cannot manage pin sections. */
@@ -175,6 +181,10 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   onToggleSection,
   hiddenSectionKeys,
   onSetSectionHidden,
+  previewMax = 5,
+  revealedRowsBySection,
+  onShowMoreSection,
+  onShowLessSection,
   headerAction,
   actions,
   onDropIntoFocus,
@@ -608,12 +618,21 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
               listProps.selectedItemId && items.some((item) => item.id === listProps.selectedItemId)
                 ? listProps.selectedItemId
                 : null;
+            const revealedRows = revealedRowsBySection?.[sectionKey] ?? 0;
             const list = (renderHeader?: (header: ReactElement) => ReactNode) => (
               <SidebarUpdatedSessionList
                 {...listProps}
                 selectedItemId={sectionSelectedItemId}
                 renderHeader={renderHeader}
                 onDropPinnedSession={headerOnly ? undefined : dropBySection.get(sectionId)}
+                previewMax={previewMax}
+                revealedRowsByBucket={revealedRows > 0 ? { all: revealedRows } : undefined}
+                onShowMore={
+                  !headerOnly && onShowMoreSection ? () => onShowMoreSection(sectionKey) : undefined
+                }
+                onShowLess={
+                  !headerOnly && onShowLessSection ? () => onShowLessSection(sectionKey) : undefined
+                }
                 // Same gap between sections as between the sidebar's other groups.
                 className={
                   // Padding, not margin: the space between sections stays part of a

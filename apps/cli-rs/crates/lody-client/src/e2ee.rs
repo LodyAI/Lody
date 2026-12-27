@@ -1,8 +1,9 @@
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
+use crate::e2ee_runtime::BlindE2eeBackendFactory;
 use crate::port::{ClientReply, E2eeState};
 use crate::rooms::{LODY_E2EE_STREAMS_BUCKET_ID, LODY_STREAMS_BUCKET_ID};
 use async_trait::async_trait;
-use lody_core::GenesisHash;
+use lody_core::{GenesisHash, LodyControlBackend};
 use lody_mobile_projection::{E2eeStateEvent, E2eeWorkspaceStateKind};
 use lody_ports::{
     PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode, is_local_workspace_id,
@@ -29,6 +30,9 @@ pub const E2EE_REASON_PAIRING: &str = "pairing:";
 pub const E2EE_REASON_AWAITING_APPROVAL: &str = "awaiting_approval:";
 /// Canonical `E2eeState::PinRejected.reason` prefix for missing epoch keys (`awaiting_keys`).
 pub const E2EE_REASON_AWAITING_KEYS: &str = "awaiting_keys:";
+
+/// A scanned code identifies a verified incoming request. Review still requires explicit approval.
+pub const E2EE_PAIRING_SHOWN_BY_NEW_DEVICE: &str = "e2ee_pairing_shown_by_new_device";
 
 /// Typed V2 E2EE state projection carrying `epoch`, `wiped_reason`, and `upgrade_required`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +304,15 @@ pub trait ClientE2eeEngine: Send + Sync {
     /// Best-effort teardown scrubbing in-memory E2EE keys, host keyring entries, and
     /// at-rest keys when a client runtime stops. Continues across all workspaces.
     async fn clear_runtime_secrets(&self) {}
+
+    /// Replaces profile-scoped control/E2EE transports when switching server profiles.
+    fn replace_profile_backends(
+        &self,
+        _control_backend: Arc<dyn LodyControlBackend>,
+        _cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
+        _blind_backend_factory: Option<BlindE2eeBackendFactory>,
+    ) {
+    }
 
     /// Mint a scoped grant without exposing the device credential to RepoClient.
     async fn content_grant(

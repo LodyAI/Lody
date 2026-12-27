@@ -1,23 +1,30 @@
-import type {
-  MemoryStorageDeleteOptions,
-  MemoryStorageEntry,
-  MemoryStorageErrorCode,
-  MemoryStorageMoveOptions,
-  MemoryStorageReadResult,
-  MemoryStorageSearchHit,
-  MemoryStorageSearchOptions,
-  MemoryStorageStatus,
-  MemoryStorageWriteOptions,
-  MemoryStorageWriteResult,
+import { createHash } from 'node:crypto';
+import {
+  resolveMemoryRepoScope,
+  type MemoryStorageDeleteOptions,
+  type MemoryStorageEntry,
+  type MemoryStorageMoveOptions,
+  type MemoryStorageReadResult,
+  type MemoryStorageSearchHit,
+  type MemoryStorageSearchOptions,
+  type MemoryStorageStatus,
+  type MemoryStorageWriteOptions,
+  type MemoryStorageWriteResult,
 } from '@lody/cloud-api';
-import type { CloudMemoryStoragePort } from '@lody/platform';
+import {
+  executeMemoryContentAction,
+  memoryErrorResponse,
+  normalizeMemoryError as normalizePlatformMemoryError,
+  toCloudMemoryRepoRef,
+  type CloudMemoryStoragePort,
+} from '@lody/platform';
 import {
   DEFAULT_MEMORY_INDEX_CONTENT,
   MEMORY_FILE_MAX_BYTES,
   MEMORY_INDEX_FILE,
+  MEMORY_REPO_COMMIT_ID_PATTERN,
   MEMORY_SOUL_FILE,
   MachineMemoryRepoRequestSchema,
-  MemoryRepoErrorCodeSchema,
   buildDefaultSoulMarkdown,
   createMemoryRepoDoc,
   createMemoryRepoId,
@@ -72,69 +79,68 @@ export type UpdateMemoryRepoInput = Omit<
 
 const DEFAULT_SEARCH_ALL_LIMIT = 30;
 const MAX_SEARCH_ALL_LIMIT = 100;
-const VALID_ERROR_CODES = new Set<string>(MemoryRepoErrorCodeSchema.options);
+const SCOPE_ROLLBACK_TIMEOUT_MS = 15_000;
+const MIGRATION_IO_CONCURRENCY = 4;
 
-function isMemoryStorageErrorCode(value: unknown): value is MemoryStorageErrorCode {
-  return typeof value === 'string' && VALID_ERROR_CODES.has(value);
+async function runBounded<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+  signal?: AbortSignal
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const out = new Array<R>(items.length);
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let nextIndex = 0;
+  let firstError: unknown = null;
+  let hasError = false;
+
+  const runWorker = async () => {
+    while (!hasError) {
+      if (signal?.aborted) {
+        hasError = true;
+        firstError = new MemoryRepoError('unavailable', 'Memory operation aborted');
+        return;
+      }
+      const index = nextIndex;
+      if (index >= items.length) return;
+      nextIndex += 1;
+      try {
+        out[index] = await worker(items[index]!);
+      } catch (error) {
+        if (!hasError) {
+          hasError = true;
+          firstError = error;
+        }
+        return;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  if (hasError) throw firstError;
+  return out;
 }
 
 function compareCodeUnits(left: string, right: string): number {
-  if (left < right) return -1;
-  if (left > right) return 1;
-  return 0;
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function readOptionalNonNegativeInt(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined;
-}
-
-function normalizeMemoryError(error: unknown): MemoryRepoError {
+function toMemoryRepoError(error: unknown): MemoryRepoError {
   if (error instanceof MemoryRepoError) return error;
-  if (error && typeof error === 'object') {
-    const record = error as {
-      code?: unknown;
-      status?: unknown;
-      statusCode?: unknown;
-      name?: unknown;
-      currentRevision?: unknown;
-      revision?: unknown;
-    };
-    const revision =
-      readOptionalNonNegativeInt(record.currentRevision) ??
-      readOptionalNonNegativeInt(record.revision);
-    if (isMemoryStorageErrorCode(record.code)) {
-      return new MemoryRepoError(record.code, formatErrorMessage(error), revision);
-    }
-    const status = typeof record.status === 'number' ? record.status : record.statusCode;
-    if (record.name === 'ConflictError' || status === 409) {
-      return new MemoryRepoError('conflict', formatErrorMessage(error), revision);
-    }
-    if (status === 404) {
-      return new MemoryRepoError('not_found', formatErrorMessage(error), revision);
-    }
-    if (status === 403) {
-      return new MemoryRepoError('access_denied', formatErrorMessage(error), revision);
-    }
-    if (status === 413) {
-      return new MemoryRepoError('payload_too_large', formatErrorMessage(error), revision);
-    }
-  }
-  return new MemoryRepoError('unavailable', formatErrorMessage(error));
+  const normalized = normalizePlatformMemoryError(error);
+  return new MemoryRepoError(normalized.code, normalized.message, normalized.currentRevision);
 }
 
 function assertValidRelativePath(rawPath: string): string {
   const validated = validateMemoryRelativePath(rawPath);
-  if (!validated.ok) {
-    throw new MemoryRepoError('invalid_path', validated.error);
-  }
+  if (!validated.ok) throw new MemoryRepoError('invalid_path', validated.error);
   return validated.path;
 }
 
 function assertValidPrefix(rawPrefix?: string): string {
   const validated = validateMemoryPrefix(rawPrefix);
-  if (!validated.ok) {
-    throw new MemoryRepoError('invalid_path', validated.error);
-  }
+  if (!validated.ok) throw new MemoryRepoError('invalid_path', validated.error);
   return validated.prefix;
 }
 
@@ -145,6 +151,31 @@ function assertWithinMaxBytes(content: string, relPath: string): void {
       `Memory file ${relPath} exceeds ${MEMORY_FILE_MAX_BYTES} bytes`
     );
   }
+}
+
+function assertNotAborted(signal: AbortSignal | undefined, message: string): void {
+  if (signal?.aborted) {
+    throw new MemoryRepoError('unavailable', message);
+  }
+}
+
+function readOwnedDocOrThrow(
+  flock: WorkspaceFlockReadableFlock,
+  memoryId: MemoryRepoId,
+  requesterUserId: string,
+  actionVerb: string
+): MemoryRepoDoc {
+  const doc = readMemoryRepoFromFlock(flock, memoryId);
+  if (!doc) {
+    throw new MemoryRepoError('not_found', `Memory repository not found: ${memoryId}`);
+  }
+  if (doc.ownerUserId !== requesterUserId) {
+    throw new MemoryRepoError(
+      'access_denied',
+      `Only the repository owner can ${actionVerb} this memory repository`
+    );
+  }
+  return doc;
 }
 
 /** Coordinates Workspace Flock catalog metadata, access control, and storage backends for Lody Memory. */
@@ -158,6 +189,8 @@ export class MemoryRepoService {
   private readonly logger: Logger;
   private readonly now: () => number;
   private readonly runGit?: LocalGitRunner;
+  /** Per-repository guard serializing control ops (`updateRepo`, `deleteRepo`, `migrateStorage`) against mutations. */
+  private readonly activeControlOps = new Set<string>();
 
   constructor(options: MemoryRepoServiceOptions) {
     this.repo = options.repo;
@@ -242,7 +275,7 @@ export class MemoryRepoService {
     extraFiles.delete(MEMORY_SOUL_FILE);
     extraFiles.delete(MEMORY_INDEX_FILE);
 
-    const existing = await this.withFlockReadStrict((flock) => readMemoryReposFromFlock(flock));
+    const existing = await this.withFlockStrict((flock) => readMemoryReposFromFlock(flock));
     const existingIds = new Set(existing.map((entry) => entry.id));
     if (input.id !== undefined && existingIds.has(input.id)) {
       throw new MemoryRepoError('already_exists', `Memory repository already exists: ${input.id}`);
@@ -273,14 +306,26 @@ export class MemoryRepoService {
 
     if (storageKind === 'cloud') {
       const cloudMemory = await this.requireProvisionedCloud(signal);
-      const backend = cloudMemory.openRepo({ workspaceId: this.workspaceId, memoryId: doc.id });
+      const backend = cloudMemory.openRepo(toCloudMemoryRepoRef(this.workspaceId, doc));
       const starterFiles: Array<readonly [string, string]> = [
         [MEMORY_SOUL_FILE, soulContent],
         [MEMORY_INDEX_FILE, indexContent],
         ...extraFiles.entries(),
       ];
-      for (const [relPath, content] of starterFiles) {
-        await this.runBackendOp(() => backend.write(relPath, content, { mode: 'replace' }, signal));
+      if (backend.writeBatch) {
+        await this.runBackendOp(() =>
+          backend.writeBatch!(
+            starterFiles.map(([relPath, content]) => ({ path: relPath, content })),
+            { snapshotMessage: 'Initialize memory repository' },
+            signal
+          )
+        );
+      } else {
+        for (const [relPath, content] of starterFiles) {
+          await this.runBackendOp(() =>
+            backend.write(relPath, content, { mode: 'replace' }, signal)
+          );
+        }
       }
     } else {
       const backend = this.openLocalBackend(doc.id);
@@ -294,7 +339,7 @@ export class MemoryRepoService {
       );
     }
 
-    await this.withFlockWrite((flock) => {
+    await this.withFlockStrict((flock) => {
       if (readMemoryRepoFromFlock(flock, doc.id)) {
         throw new MemoryRepoError('already_exists', `Memory repository already exists: ${doc.id}`);
       }
@@ -303,8 +348,17 @@ export class MemoryRepoService {
     return doc;
   }
 
-  /** Updates metadata on an existing Lody Memory repository. Restricted to its owner. */
-  async updateRepo(input: UpdateMemoryRepoInput, requesterUserId: string): Promise<MemoryRepoDoc> {
+  /**
+   * Updates metadata on an existing Lody Memory repository. Restricted to its owner.
+   *
+   * When a cloud repository changes CloudFS namespace (`private` <-> `shared`), the remote
+   * prefix move is compensated if committing the updated Flock record fails or detects drift.
+   */
+  async updateRepo(
+    input: UpdateMemoryRepoInput,
+    requesterUserId: string,
+    signal?: AbortSignal
+  ): Promise<MemoryRepoDoc> {
     if (!isValidMemoryRepoId(input.memoryId)) {
       throw new MemoryRepoError('invalid_path', `Invalid memory repository ID: ${input.memoryId}`);
     }
@@ -324,35 +378,106 @@ export class MemoryRepoService {
       );
     }
 
-    return await this.withFlockWrite((flock) => {
-      const doc = readMemoryRepoFromFlock(flock, input.memoryId);
-      if (!doc) {
-        throw new MemoryRepoError('not_found', `Memory repository not found: ${input.memoryId}`);
-      }
-      if (doc.ownerUserId !== requesterUserId) {
-        throw new MemoryRepoError(
-          'access_denied',
-          'Only the repository owner can update this memory repository'
-        );
-      }
-      const nextDescription =
-        input.description !== undefined ? input.description.trim() || undefined : doc.description;
+    return await this.withControlOpLock(input.memoryId, async () => {
+      const existing = await this.withFlockStrict((flock) =>
+        readOwnedDocOrThrow(flock, input.memoryId, requesterUserId, 'update')
+      );
+      const nextVisibility = input.visibility ?? existing.visibility;
       const nextArchived =
-        input.isArchived !== undefined ? (input.isArchived ? true : undefined) : doc.isArchived;
-      const updated = createMemoryRepoDoc({
-        id: doc.id,
-        name: input.name !== undefined ? input.name.trim() : doc.name,
-        description: nextDescription,
-        ownerUserId: doc.ownerUserId,
-        visibility: input.visibility ?? doc.visibility,
-        storage: doc.storage,
-        isArchived: nextArchived,
-        createdAt: doc.createdAt,
-        updatedAt: this.now(),
-        revision: doc.revision + 1,
-      });
-      writeMemoryRepoToFlock(flock, updated);
-      return updated;
+        input.isArchived !== undefined
+          ? input.isArchived
+            ? true
+            : undefined
+          : existing.isArchived;
+
+      let movedScope: {
+        readonly fromScope: 'private' | 'shared';
+        readonly toScope: 'private' | 'shared';
+      } | null = null;
+
+      if (existing.storage.kind === 'cloud') {
+        const fromScope = resolveMemoryRepoScope(existing);
+        const toScope = resolveMemoryRepoScope({
+          visibility: nextVisibility,
+          isArchived: nextArchived,
+        });
+        if (fromScope !== toScope) {
+          if (!this.cloudMemory) {
+            throw new MemoryRepoError(
+              'unavailable',
+              'Cloud memory storage is unavailable; cannot change repository scope'
+            );
+          }
+          const cloudMemory = this.cloudMemory;
+          await this.runBackendOp(() =>
+            cloudMemory.moveRepoScope(
+              {
+                workspaceId: this.workspaceId,
+                memoryId: existing.id,
+                ownerUserId: existing.ownerUserId,
+                fromScope,
+                toScope,
+              },
+              signal
+            )
+          );
+          movedScope = { fromScope, toScope };
+        }
+      }
+
+      try {
+        return await this.withFlockStrict((flock) => {
+          const doc = readOwnedDocOrThrow(flock, input.memoryId, requesterUserId, 'update');
+          if (
+            movedScope &&
+            (doc.storage.kind !== 'cloud' || resolveMemoryRepoScope(doc) !== movedScope.fromScope)
+          ) {
+            throw new MemoryRepoError(
+              'conflict',
+              'Memory repository metadata changed concurrently; retry'
+            );
+          }
+          const nextDescription =
+            input.description !== undefined
+              ? input.description.trim() || undefined
+              : doc.description;
+          const updated = createMemoryRepoDoc({
+            id: doc.id,
+            name: input.name !== undefined ? input.name.trim() : doc.name,
+            description: nextDescription,
+            ownerUserId: doc.ownerUserId,
+            visibility: nextVisibility,
+            storage: doc.storage,
+            isArchived: nextArchived,
+            createdAt: doc.createdAt,
+            updatedAt: this.now(),
+            revision: doc.revision + 1,
+          });
+          writeMemoryRepoToFlock(flock, updated);
+          return updated;
+        });
+      } catch (flockError) {
+        if (movedScope && this.cloudMemory) {
+          try {
+            await this.cloudMemory.moveRepoScope(
+              {
+                workspaceId: this.workspaceId,
+                memoryId: existing.id,
+                ownerUserId: existing.ownerUserId,
+                fromScope: movedScope.toScope,
+                toScope: movedScope.fromScope,
+              },
+              AbortSignal.timeout(SCOPE_ROLLBACK_TIMEOUT_MS)
+            );
+          } catch (rollbackError) {
+            throw new MemoryRepoError(
+              'unavailable',
+              `Failed to persist repository update (${formatErrorMessage(flockError)}); rolling back cloud scope move also failed (${formatErrorMessage(rollbackError)})`
+            );
+          }
+        }
+        throw flockError;
+      }
     });
   }
 
@@ -367,7 +492,7 @@ export class MemoryRepoService {
     };
   }
 
-  /** Lists Git commit history for a local repository on this machine, or `[]` for cloud repositories. */
+  /** Lists commit/snapshot history for a local or cloud repository. */
   async listHistory(
     memoryId: MemoryRepoId,
     requesterUserId: string,
@@ -375,24 +500,15 @@ export class MemoryRepoService {
     signal?: AbortSignal
   ): Promise<readonly MemoryRepoCommit[]> {
     const relPath = options?.path !== undefined ? assertValidRelativePath(options.path) : undefined;
-    const doc = await this.requireAccessibleDoc(memoryId, requesterUserId);
-    if (doc.storage.kind === 'cloud') return [];
-    if (doc.storage.machineId !== this.machineId) {
-      throw new MemoryRepoError('unavailable', 'Memory repository is stored on another machine');
-    }
-    const local = this.openLocalBackend(doc.id);
-    return await this.runBackendOp(() =>
-      local.listHistory(
-        {
-          ...(relPath !== undefined ? { path: relPath } : {}),
-          ...(options?.limit !== undefined ? { limit: options.limit } : {}),
-        },
-        signal
-      )
-    );
+    const backend = await this.requireAccessibleBackend(memoryId, requesterUserId);
+    const historyOptions = {
+      ...(relPath !== undefined ? { path: relPath } : {}),
+      ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+    };
+    return await this.runBackendOp(() => backend.listHistory(historyOptions, signal));
   }
 
-  /** Restores a file or whole local repository from `sha` via a new forward commit. */
+  /** Restores a file or whole memory repository from `sha` via a new forward commit/snapshot. */
   async revertCommit(
     memoryId: MemoryRepoId,
     requesterUserId: string,
@@ -400,24 +516,18 @@ export class MemoryRepoService {
     options?: { readonly path?: string },
     signal?: AbortSignal
   ): Promise<MemoryRepoRevertResult> {
+    if (!MEMORY_REPO_COMMIT_ID_PATTERN.test(sha)) {
+      throw new MemoryRepoError('invalid_path', `Invalid commit identifier: ${sha}`);
+    }
+    this.assertNotBusy(memoryId);
     const relPath = options?.path !== undefined ? assertValidRelativePath(options.path) : undefined;
-    const doc = await this.requireAccessibleDoc(memoryId, requesterUserId);
-    if (doc.storage.kind === 'cloud') {
-      throw new MemoryRepoError(
-        'unavailable',
-        'Commit restore is only available for local memory repositories'
-      );
-    }
-    if (doc.storage.machineId !== this.machineId) {
-      throw new MemoryRepoError('unavailable', 'Memory repository is stored on another machine');
-    }
-    const local = this.openLocalBackend(doc.id);
+    const backend = await this.requireAccessibleBackend(memoryId, requesterUserId);
     return await this.runBackendOp(() =>
-      local.revertCommit(sha, relPath !== undefined ? { path: relPath } : undefined, signal)
+      backend.revertCommit(sha, relPath !== undefined ? { path: relPath } : undefined, signal)
     );
   }
 
-  /** Permanently deletes a repository row (including archived repos), optionally removing local files first. */
+  /** Permanently deletes a repository row (including archived repos), removing backing storage first. */
   async deleteRepo(
     memoryId: MemoryRepoId,
     requesterUserId: string,
@@ -427,37 +537,43 @@ export class MemoryRepoService {
     if (!isValidMemoryRepoId(memoryId)) {
       throw new MemoryRepoError('invalid_path', `Invalid memory repository ID: ${memoryId}`);
     }
-    const doc = await this.withFlockReadStrict((flock) => readMemoryRepoFromFlock(flock, memoryId));
-    if (!doc) {
-      throw new MemoryRepoError('not_found', `Memory repository not found: ${memoryId}`);
-    }
-    if (doc.ownerUserId !== requesterUserId) {
-      throw new MemoryRepoError(
-        'access_denied',
-        'Only the repository owner can delete this memory repository'
+    return await this.withControlOpLock(memoryId, async () => {
+      const doc = await this.withFlockStrict((flock) =>
+        readOwnedDocOrThrow(flock, memoryId, requesterUserId, 'delete')
       );
-    }
-    if (options?.deleteLocalFiles === true && doc.storage.kind === 'local') {
-      if (doc.storage.machineId !== this.machineId) {
-        throw new MemoryRepoError(
-          'unavailable',
-          'Connect to the host machine to delete local files'
+      if (doc.storage.kind === 'cloud') {
+        if (!this.cloudMemory) {
+          throw new MemoryRepoError(
+            'unavailable',
+            'Cloud memory storage is unavailable; cannot delete cloud repository'
+          );
+        }
+        const cloudMemory = this.cloudMemory;
+        await this.runBackendOp(() =>
+          cloudMemory.deleteRepo(toCloudMemoryRepoRef(this.workspaceId, doc), signal)
         );
+      } else if (options?.deleteLocalFiles === true) {
+        if (doc.storage.machineId !== this.machineId) {
+          throw new MemoryRepoError(
+            'unavailable',
+            'Connect to the host machine to delete local files'
+          );
+        }
+        await this.runBackendOp(() => this.openLocalBackend(doc.id).removeLocalDirectory(signal));
       }
-      await this.runBackendOp(() => this.openLocalBackend(doc.id).removeLocalDirectory(signal));
-    }
-    await this.withFlockWrite((flock) => {
-      const latest = readMemoryRepoFromFlock(flock, doc.id);
-      if (!latest) return;
-      if (latest.ownerUserId !== requesterUserId) {
-        throw new MemoryRepoError(
-          'access_denied',
-          'Only the repository owner can delete this memory repository'
-        );
-      }
-      deleteMemoryRepoFromFlock(flock, doc.id);
+      await this.withFlockStrict((flock) => {
+        const latest = readMemoryRepoFromFlock(flock, doc.id);
+        if (!latest) return;
+        if (latest.ownerUserId !== requesterUserId) {
+          throw new MemoryRepoError(
+            'access_denied',
+            'Only the repository owner can delete this memory repository'
+          );
+        }
+        deleteMemoryRepoFromFlock(flock, doc.id);
+      });
+      return { deleted: true as const };
     });
-    return { deleted: true };
   }
 
   async listFiles(
@@ -490,6 +606,7 @@ export class MemoryRepoService {
     options?: MemoryStorageWriteOptions,
     signal?: AbortSignal
   ): Promise<MemoryStorageWriteResult> {
+    this.assertNotBusy(memoryId);
     const relPath = assertValidRelativePath(filePath);
     assertWithinMaxBytes(content, relPath);
     const backend = await this.requireAccessibleBackend(memoryId, requesterUserId);
@@ -504,6 +621,7 @@ export class MemoryRepoService {
     options?: MemoryStorageMoveOptions,
     signal?: AbortSignal
   ): Promise<MemoryStorageWriteResult> {
+    this.assertNotBusy(memoryId);
     const fromRel = assertValidRelativePath(fromPath);
     const toRel = assertValidRelativePath(toPath);
     if (fromRel === MEMORY_INDEX_FILE) {
@@ -523,6 +641,7 @@ export class MemoryRepoService {
     options?: MemoryStorageDeleteOptions,
     signal?: AbortSignal
   ): Promise<{ readonly deleted: boolean }> {
+    this.assertNotBusy(memoryId);
     const relPath = assertValidRelativePath(filePath);
     if (relPath === MEMORY_INDEX_FILE) {
       throw new MemoryRepoError('invalid_path', 'MEMORY.md cannot be deleted');
@@ -568,9 +687,7 @@ export class MemoryRepoService {
     );
     const hits: MemoryStorageSearchHit[] = [];
     for (const doc of docs) {
-      if (signal?.aborted) {
-        throw new MemoryRepoError('unavailable', 'Memory search aborted');
-      }
+      assertNotAborted(signal, 'Memory search aborted');
       const backend = this.tryResolveBackend(doc);
       if (!backend) continue;
       try {
@@ -581,9 +698,7 @@ export class MemoryRepoService {
           hits.push({ ...hit, memoryId: doc.id });
         }
       } catch (error) {
-        if (signal?.aborted) {
-          throw new MemoryRepoError('unavailable', 'Memory search aborted');
-        }
+        assertNotAborted(signal, 'Memory search aborted');
         this.logger.debug(
           `[memory] skipping unreachable repository ${doc.id} during searchAll: ${formatErrorMessage(error)}`
         );
@@ -599,7 +714,7 @@ export class MemoryRepoService {
     return hits.slice(0, cappedLimit);
   }
 
-  /** Copies content files between local and cloud backends while preserving `memoryId`. */
+  /** Copies validated content files between local and cloud backends while preserving `memoryId`. */
   async migrateStorage(
     memoryId: MemoryRepoId,
     targetKind: 'local' | 'cloud',
@@ -609,87 +724,265 @@ export class MemoryRepoService {
     if (!isValidMemoryRepoId(memoryId)) {
       throw new MemoryRepoError('invalid_path', `Invalid memory repository ID: ${memoryId}`);
     }
-    const doc = await this.withFlockReadStrict((flock) => readMemoryRepoFromFlock(flock, memoryId));
-    if (!doc) {
-      throw new MemoryRepoError('not_found', `Memory repository not found: ${memoryId}`);
-    }
-    if (doc.ownerUserId !== requesterUserId) {
-      throw new MemoryRepoError(
-        'access_denied',
-        'Only the repository owner can migrate this memory repository'
+    return await this.withControlOpLock(memoryId, async () => {
+      const doc = await this.withFlockStrict((flock) =>
+        readOwnedDocOrThrow(flock, memoryId, requesterUserId, 'migrate')
       );
-    }
-    if (
-      (targetKind === 'cloud' && doc.storage.kind === 'cloud') ||
-      (targetKind === 'local' &&
-        doc.storage.kind === 'local' &&
-        doc.storage.machineId === this.machineId)
-    ) {
-      return { repo: doc, migratedFiles: 0 };
-    }
-
-    const source = this.resolveBackendOrThrow(doc);
-    let destination: MemoryRepoBackend;
-    if (targetKind === 'cloud') {
-      const cloudMemory = await this.requireProvisionedCloud(signal);
-      destination = cloudMemory.openRepo({ workspaceId: this.workspaceId, memoryId: doc.id });
-    } else {
-      const localDestination = this.openLocalBackend(doc.id);
-      await localDestination.ensureInitialized(undefined, signal);
-      destination = localDestination;
-    }
-
-    const entries = await this.runBackendOp(() => source.list(undefined, signal));
-    let migratedFiles = 0;
-    for (const entry of entries) {
-      if (entry.kind !== 'file') continue;
-      const validated = validateMemoryRelativePath(entry.path);
-      if (!validated.ok) continue;
-      const file = await this.runBackendOp(() => source.read(validated.path, signal));
-      await this.runBackendOp(() =>
-        destination.write(
-          validated.path,
-          file.content,
-          {
-            mode: 'replace',
-            ...(file.tags ? { tags: file.tags } : {}),
-            ...(file.description !== undefined ? { description: file.description } : {}),
-          },
-          signal
-        )
-      );
-      migratedFiles += 1;
-    }
-
-    const updatedDoc = await this.withFlockWrite((flock) => {
-      const latest = readMemoryRepoFromFlock(flock, doc.id);
-      if (!latest) {
-        throw new MemoryRepoError('not_found', `Memory repository not found: ${doc.id}`);
+      if (
+        (targetKind === 'cloud' && doc.storage.kind === 'cloud') ||
+        (targetKind === 'local' &&
+          doc.storage.kind === 'local' &&
+          doc.storage.machineId === this.machineId)
+      ) {
+        return { repo: doc, migratedFiles: 0 };
       }
-      if (latest.ownerUserId !== requesterUserId) {
+
+      const source = this.resolveBackendOrThrow(doc);
+      const sourcePathSet = await this.listValidatedContentPaths(source, signal);
+      if (!sourcePathSet.has(MEMORY_INDEX_FILE)) {
         throw new MemoryRepoError(
-          'access_denied',
-          'Only the repository owner can migrate this memory repository'
+          'not_found',
+          'Source memory repository is missing MEMORY.md and cannot be migrated'
         );
       }
-      const next = createMemoryRepoDoc({
-        id: latest.id,
-        name: latest.name,
-        description: latest.description,
-        ownerUserId: latest.ownerUserId,
-        visibility: latest.visibility,
-        storage:
-          targetKind === 'cloud' ? { kind: 'cloud' } : { kind: 'local', machineId: this.machineId },
-        isArchived: latest.isArchived,
-        createdAt: latest.createdAt,
-        updatedAt: this.now(),
-        revision: latest.revision + 1,
-      });
-      writeMemoryRepoToFlock(flock, next);
-      return next;
-    });
 
-    return { repo: updatedDoc, migratedFiles };
+      const sourcePathsList = [...sourcePathSet];
+      const filesToCopy = await runBounded(
+        sourcePathsList,
+        MIGRATION_IO_CONCURRENCY,
+        async (relPath) => {
+          assertNotAborted(signal, 'Memory storage migration aborted');
+          const file = await this.runBackendOp(() => source.read(relPath, signal));
+          return {
+            path: relPath,
+            content: file.content,
+            sizeBytes: Buffer.byteLength(file.content, 'utf8'),
+            sha256: file.sha256 ?? createHash('sha256').update(file.content, 'utf8').digest('hex'),
+            revision: file.revision,
+            ...(file.tags ? { tags: file.tags } : {}),
+            ...(file.description !== undefined ? { description: file.description } : {}),
+          };
+        },
+        signal
+      );
+
+      let destination: MemoryRepoBackend;
+      if (targetKind === 'cloud') {
+        const cloudMemory = await this.requireProvisionedCloud(signal);
+        destination = cloudMemory.openRepo(toCloudMemoryRepoRef(this.workspaceId, doc));
+        await this.assertNoUnexpectedDestinationFiles(destination, sourcePathSet, signal);
+      } else {
+        const localDestination = this.openLocalBackend(doc.id);
+        // Inspect existing destination content before initializing so leftover files from a
+        // previous round-trip migration are caught before overwriting anything.
+        await this.assertNoUnexpectedDestinationFiles(localDestination, sourcePathSet, signal);
+        await localDestination.ensureInitialized(undefined, signal);
+        destination = localDestination;
+      }
+
+      if (destination.writeBatch) {
+        await this.runBackendOp(() =>
+          destination.writeBatch!(
+            filesToCopy.map((file) => ({
+              path: file.path,
+              content: file.content,
+              ...(file.tags ? { tags: file.tags } : {}),
+              ...(file.description !== undefined ? { description: file.description } : {}),
+            })),
+            {
+              snapshotMessage:
+                targetKind === 'cloud'
+                  ? 'Migrate memory repository to cloud'
+                  : 'Migrate memory repository to local',
+            },
+            signal
+          )
+        );
+      } else {
+        for (const file of filesToCopy) {
+          assertNotAborted(signal, 'Memory storage migration aborted');
+          await this.runBackendOp(() =>
+            destination.write(
+              file.path,
+              file.content,
+              {
+                mode: 'replace',
+                ...(file.tags ? { tags: file.tags } : {}),
+                ...(file.description !== undefined ? { description: file.description } : {}),
+              },
+              signal
+            )
+          );
+        }
+      }
+
+      // Confirm source did not change while migrating and destination matches source exactly.
+      const [sourcePathsAfter, dstPathsAfter] = await Promise.all([
+        this.listValidatedContentPaths(source, signal),
+        this.listValidatedContentPaths(destination, signal),
+      ]);
+      if (
+        sourcePathsAfter.size !== sourcePathSet.size ||
+        sourcePathsList.some((p) => !sourcePathsAfter.has(p))
+      ) {
+        throw new MemoryRepoError(
+          'conflict',
+          'Source memory repository changed during migration; retry'
+        );
+      }
+      if (
+        dstPathsAfter.size !== sourcePathSet.size ||
+        sourcePathsList.some((p) => !dstPathsAfter.has(p))
+      ) {
+        throw new MemoryRepoError(
+          'conflict',
+          'Destination file set does not match source after migration'
+        );
+      }
+
+      await Promise.all([
+        runBounded(
+          filesToCopy,
+          MIGRATION_IO_CONCURRENCY,
+          async (file) => {
+            assertNotAborted(signal, 'Memory storage migration aborted');
+            const srcStat = await this.runBackendOp(() => source.stat(file.path, signal));
+            if (
+              !srcStat ||
+              srcStat.kind !== 'file' ||
+              srcStat.sizeBytes !== file.sizeBytes ||
+              srcStat.revision !== file.revision ||
+              (srcStat.sha256 !== undefined && srcStat.sha256 !== file.sha256)
+            ) {
+              throw new MemoryRepoError(
+                'conflict',
+                `Source file ${file.path} changed during migration; retry`
+              );
+            }
+          },
+          signal
+        ),
+        runBounded(
+          filesToCopy,
+          MIGRATION_IO_CONCURRENCY,
+          async (file) => {
+            assertNotAborted(signal, 'Memory storage migration aborted');
+            const dstRead = await this.runBackendOp(() => destination.read(file.path, signal));
+            if (dstRead.sizeBytes !== file.sizeBytes) {
+              throw new MemoryRepoError(
+                'unavailable',
+                `Migration verification failed for ${file.path}: expected ${file.sizeBytes} bytes`
+              );
+            }
+            const dstSha =
+              dstRead.sha256 ?? createHash('sha256').update(dstRead.content, 'utf8').digest('hex');
+            if (dstSha !== file.sha256) {
+              throw new MemoryRepoError(
+                'unavailable',
+                `Migration checksum verification failed for ${file.path}`
+              );
+            }
+          },
+          signal
+        ),
+      ]);
+
+      // Before cutting over Cloud -> Local, revoke shared-prefix visibility if the repo was workspace-shared.
+      let quarantinedSharedCloud = false;
+      if (targetKind === 'local' && this.cloudMemory && resolveMemoryRepoScope(doc) === 'shared') {
+        const cloudMemory = this.cloudMemory;
+        await this.runBackendOp(() =>
+          cloudMemory.moveRepoScope(
+            {
+              workspaceId: this.workspaceId,
+              memoryId: doc.id,
+              ownerUserId: doc.ownerUserId,
+              fromScope: 'shared',
+              toScope: 'private',
+            },
+            signal
+          )
+        );
+        quarantinedSharedCloud = true;
+      }
+
+      let updatedDoc: MemoryRepoDoc;
+      try {
+        updatedDoc = await this.withFlockStrict((flock) => {
+          const latest = readOwnedDocOrThrow(flock, doc.id, requesterUserId, 'migrate');
+          if (
+            latest.revision !== doc.revision ||
+            latest.storage.kind !== doc.storage.kind ||
+            latest.visibility !== doc.visibility ||
+            latest.isArchived !== doc.isArchived
+          ) {
+            throw new MemoryRepoError(
+              'conflict',
+              'Memory repository metadata changed during migration; retry'
+            );
+          }
+          const next = createMemoryRepoDoc({
+            id: latest.id,
+            name: latest.name,
+            description: latest.description,
+            ownerUserId: latest.ownerUserId,
+            visibility: latest.visibility,
+            storage:
+              targetKind === 'cloud'
+                ? { kind: 'cloud' }
+                : { kind: 'local', machineId: this.machineId },
+            isArchived: latest.isArchived,
+            createdAt: latest.createdAt,
+            updatedAt: this.now(),
+            revision: latest.revision + 1,
+          });
+          writeMemoryRepoToFlock(flock, next);
+          return next;
+        });
+      } catch (commitError) {
+        if (quarantinedSharedCloud && this.cloudMemory) {
+          try {
+            await this.cloudMemory.moveRepoScope(
+              {
+                workspaceId: this.workspaceId,
+                memoryId: doc.id,
+                ownerUserId: doc.ownerUserId,
+                fromScope: 'private',
+                toScope: 'shared',
+              },
+              AbortSignal.timeout(SCOPE_ROLLBACK_TIMEOUT_MS)
+            );
+          } catch (rollbackError) {
+            this.logger.warn(
+              { err: rollbackError, memoryId: doc.id },
+              'Failed to roll back cloud memory scope after Cloud -> Local cutover failure'
+            );
+          }
+        }
+        throw commitError;
+      }
+
+      // After cutting over Cloud -> Local, remove the old cloud copy so stale data and permissions do not persist.
+      if (targetKind === 'local' && this.cloudMemory) {
+        const cloudMemory = this.cloudMemory;
+        const oldCloudRef = {
+          workspaceId: this.workspaceId,
+          memoryId: doc.id,
+          ownerUserId: doc.ownerUserId,
+          scope: quarantinedSharedCloud ? ('private' as const) : resolveMemoryRepoScope(doc),
+        };
+        try {
+          await cloudMemory.deleteRepo(oldCloudRef, AbortSignal.timeout(SCOPE_ROLLBACK_TIMEOUT_MS));
+        } catch (cleanupError) {
+          this.logger.warn(
+            { err: cleanupError, memoryId: doc.id },
+            'Cloud -> Local cutover succeeded but failed to delete old cloud copy'
+          );
+        }
+      }
+
+      return { repo: updatedDoc, migratedFiles: filesToCopy.length };
+    });
   }
 
   /** Reads `SOUL.md` and `MEMORY.md` for session bootstrap, returning `null` when unbound or unreachable. */
@@ -715,9 +1008,7 @@ export class MemoryRepoService {
         const trimmed = file.content.trim();
         return trimmed.length > 0 ? trimmed : undefined;
       } catch (error) {
-        if (error instanceof MemoryRepoError && error.code === 'not_found') {
-          return undefined;
-        }
+        if (error instanceof MemoryRepoError && error.code === 'not_found') return undefined;
         throw error;
       }
     };
@@ -747,31 +1038,18 @@ export class MemoryRepoService {
     signal?: AbortSignal
   ): Promise<MachineMemoryRepoResponse> {
     if (request.workspaceId !== this.workspaceId) {
-      return {
-        type: 'machine/memory-repo',
-        ok: false,
-        errorCode: 'access_denied',
-        error: 'Memory repository workspace mismatch',
-      };
+      return memoryErrorResponse('access_denied', 'Memory repository workspace mismatch');
     }
     const parsed = MachineMemoryRepoRequestSchema.safeParse(request);
     if (!parsed.success) {
-      return {
-        type: 'machine/memory-repo',
-        ok: false,
-        errorCode: 'invalid_path',
-        error: parsed.error.issues[0]?.message ?? 'Invalid memory repository request',
-      };
+      return memoryErrorResponse(
+        'invalid_path',
+        parsed.error.issues[0]?.message ?? 'Invalid memory repository request'
+      );
     }
     const verified = parsed.data;
     try {
       switch (verified.action) {
-        case 'cloudStatus':
-          return {
-            type: 'machine/memory-repo',
-            ok: true,
-            cloudStatus: await this.getCloudStatus(signal),
-          };
         case 'createRepo':
           return {
             type: 'machine/memory-repo',
@@ -815,7 +1093,8 @@ export class MemoryRepoService {
                 ...(verified.visibility !== undefined ? { visibility: verified.visibility } : {}),
                 ...(verified.isArchived !== undefined ? { isArchived: verified.isArchived } : {}),
               },
-              requesterUserId
+              requesterUserId,
+              signal
             ),
           };
         case 'migrateStorage': {
@@ -825,113 +1104,8 @@ export class MemoryRepoService {
             requesterUserId,
             signal
           );
-          return {
-            type: 'machine/memory-repo',
-            ok: true,
-            repo,
-            migratedFiles,
-          };
+          return { type: 'machine/memory-repo', ok: true, repo, migratedFiles };
         }
-        case 'listFiles': {
-          const entries = await this.listFiles(
-            verified.memoryId,
-            requesterUserId,
-            verified.prefix,
-            signal
-          );
-          return {
-            type: 'machine/memory-repo',
-            ok: true,
-            entries: [...entries],
-          };
-        }
-        case 'readFile':
-          return {
-            type: 'machine/memory-repo',
-            ok: true,
-            file: await this.readFile(verified.memoryId, requesterUserId, verified.path, signal),
-          };
-        case 'writeFile':
-          return {
-            type: 'machine/memory-repo',
-            ok: true,
-            writeResult: await this.writeFile(
-              verified.memoryId,
-              requesterUserId,
-              verified.path,
-              verified.content,
-              {
-                ...(verified.mode !== undefined ? { mode: verified.mode } : {}),
-                ...(verified.expectedRevision !== undefined
-                  ? { expectedRevision: verified.expectedRevision }
-                  : {}),
-                ...(verified.tags !== undefined ? { tags: verified.tags } : {}),
-                ...(verified.description !== undefined
-                  ? { description: verified.description }
-                  : {}),
-              },
-              signal
-            ),
-          };
-        case 'moveFile':
-          return {
-            type: 'machine/memory-repo',
-            ok: true,
-            writeResult: await this.moveFile(
-              verified.memoryId,
-              requesterUserId,
-              verified.fromPath,
-              verified.toPath,
-              {
-                ...(verified.overwrite !== undefined ? { overwrite: verified.overwrite } : {}),
-                ...(verified.expectedRevision !== undefined
-                  ? { expectedRevision: verified.expectedRevision }
-                  : {}),
-              },
-              signal
-            ),
-          };
-        case 'deleteFile': {
-          const { deleted } = await this.deleteFile(
-            verified.memoryId,
-            requesterUserId,
-            verified.path,
-            {
-              ...(verified.expectedRevision !== undefined
-                ? { expectedRevision: verified.expectedRevision }
-                : {}),
-            },
-            signal
-          );
-          return {
-            type: 'machine/memory-repo',
-            ok: true,
-            deleted,
-          };
-        }
-        case 'search': {
-          const hits = await this.search(
-            verified.memoryId,
-            requesterUserId,
-            {
-              query: verified.query,
-              ...(verified.prefix !== undefined ? { prefix: verified.prefix } : {}),
-              ...(verified.limit !== undefined ? { limit: verified.limit } : {}),
-            },
-            signal
-          );
-          return {
-            type: 'machine/memory-repo',
-            ok: true,
-            hits: [...hits],
-          };
-        }
-        case 'searchAll':
-          return {
-            type: 'machine/memory-repo',
-            ok: true,
-            hits: await this.searchAll(requesterUserId, verified.query, verified.limit, signal),
-          };
         case 'getRepoInfo': {
           const { repo, localPath } = await this.getRepoInfo(verified.memoryId, requesterUserId);
           return {
@@ -939,36 +1113,6 @@ export class MemoryRepoService {
             ok: true,
             repo,
             ...(localPath !== undefined ? { localPath } : {}),
-          };
-        }
-        case 'listHistory': {
-          const commits = await this.listHistory(
-            verified.memoryId,
-            requesterUserId,
-            {
-              ...(verified.path !== undefined ? { path: verified.path } : {}),
-              ...(verified.limit !== undefined ? { limit: verified.limit } : {}),
-            },
-            signal
-          );
-          return {
-            type: 'machine/memory-repo',
-            ok: true,
-            commits: [...commits],
-          };
-        }
-        case 'revertCommit': {
-          const { restoredFiles } = await this.revertCommit(
-            verified.memoryId,
-            requesterUserId,
-            verified.sha,
-            verified.path !== undefined ? { path: verified.path } : undefined,
-            signal
-          );
-          return {
-            type: 'machine/memory-repo',
-            ok: true,
-            restoredFiles,
           };
         }
         case 'deleteRepo': {
@@ -980,34 +1124,93 @@ export class MemoryRepoService {
               : undefined,
             signal
           );
-          return {
-            type: 'machine/memory-repo',
-            ok: true,
-            deleted,
-          };
+          return { type: 'machine/memory-repo', ok: true, deleted };
         }
+        default:
+          return await executeMemoryContentAction(
+            verified,
+            {
+              requesterUserId,
+              getCloudStatus: (sig) => this.getCloudStatus(sig),
+              getRepoDoc: (id) =>
+                this.withFlockStrict((flock) => readMemoryRepoFromFlock(flock, id) ?? null),
+              listAccessibleRepos: () => this.listRepoDocs(),
+              resolveBackend: (doc, action) =>
+                action === 'searchAll'
+                  ? this.tryResolveBackend(doc)
+                  : this.resolveBackendOrThrow(doc),
+              assertWritable: (id) => this.assertNotBusy(id),
+              onSearchRepoError: (doc, error) => {
+                this.logger.debug(
+                  `[memory] skipping unreachable repository ${doc.id} during searchAll: ${formatErrorMessage(error)}`
+                );
+              },
+            },
+            signal
+          );
       }
     } catch (error) {
-      const normalized = normalizeMemoryError(error);
-      return {
-        type: 'machine/memory-repo',
-        ok: false,
-        errorCode: normalized.code,
-        error: normalized.message,
-        ...(normalized.currentRevision !== undefined
-          ? { revision: normalized.currentRevision }
-          : {}),
-      };
+      const normalized = toMemoryRepoError(error);
+      return memoryErrorResponse(normalized.code, normalized.message, normalized.currentRevision);
     }
   }
 
   private openLocalBackend(memoryId: MemoryRepoId): LocalFsMemoryBackend {
     return new LocalFsMemoryBackend({
-      repoDir: getMemoryRepoDir(memoryId, this.dataDir),
+      repoDir: getMemoryRepoDir(this.workspaceId, memoryId, this.dataDir),
       now: this.now,
       runGit: this.runGit,
       logger: this.logger,
     });
+  }
+
+  private assertNotBusy(memoryId: MemoryRepoId): void {
+    if (this.activeControlOps.has(memoryId)) {
+      throw new MemoryRepoError(
+        'conflict',
+        `A control operation is already in progress for memory repository: ${memoryId}`
+      );
+    }
+  }
+
+  private async withControlOpLock<T>(memoryId: MemoryRepoId, fn: () => Promise<T>): Promise<T> {
+    this.assertNotBusy(memoryId);
+    this.activeControlOps.add(memoryId);
+    try {
+      return await fn();
+    } finally {
+      this.activeControlOps.delete(memoryId);
+    }
+  }
+
+  private async listValidatedContentPaths(
+    backend: MemoryRepoBackend,
+    signal?: AbortSignal
+  ): Promise<Set<string>> {
+    const entries = await this.runBackendOp(() => backend.list(undefined, signal));
+    const paths = new Set<string>();
+    for (const entry of entries) {
+      if (entry.kind !== 'file') continue;
+      // Excludes `.git/`, `.history/`, traversal, and non-content scratch entries.
+      const validated = validateMemoryRelativePath(entry.path);
+      if (validated.ok) paths.add(validated.path);
+    }
+    return paths;
+  }
+
+  private async assertNoUnexpectedDestinationFiles(
+    destination: MemoryRepoBackend,
+    sourcePathSet: ReadonlySet<string>,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const existing = await this.listValidatedContentPaths(destination, signal);
+    const unexpected = [...existing].filter((p) => !sourcePathSet.has(p));
+    if (unexpected.length > 0) {
+      throw new MemoryRepoError(
+        'conflict',
+        `Destination already contains files absent from source (${unexpected.slice(0, 3).join(', ')})`
+      );
+    }
   }
 
   private tryResolveBackend(doc: MemoryRepoDoc): MemoryRepoBackend | null {
@@ -1016,7 +1219,7 @@ export class MemoryRepoService {
       return this.openLocalBackend(doc.id);
     }
     if (!this.cloudMemory) return null;
-    return this.cloudMemory.openRepo({ workspaceId: this.workspaceId, memoryId: doc.id });
+    return this.cloudMemory.openRepo(toCloudMemoryRepoRef(this.workspaceId, doc));
   }
 
   private resolveBackendOrThrow(doc: MemoryRepoDoc): MemoryRepoBackend {
@@ -1029,7 +1232,7 @@ export class MemoryRepoService {
     if (!this.cloudMemory) {
       throw new MemoryRepoError('unavailable', 'Cloud memory storage is unavailable');
     }
-    return this.cloudMemory.openRepo({ workspaceId: this.workspaceId, memoryId: doc.id });
+    return this.cloudMemory.openRepo(toCloudMemoryRepoRef(this.workspaceId, doc));
   }
 
   private async requireProvisionedCloud(signal?: AbortSignal): Promise<CloudMemoryStoragePort> {
@@ -1056,7 +1259,7 @@ export class MemoryRepoService {
     if (!isValidMemoryRepoId(memoryId)) {
       throw new MemoryRepoError('invalid_path', `Invalid memory repository ID: ${memoryId}`);
     }
-    const doc = await this.withFlockReadStrict((flock) => readMemoryRepoFromFlock(flock, memoryId));
+    const doc = await this.withFlockStrict((flock) => readMemoryRepoFromFlock(flock, memoryId));
     if (!doc) {
       throw new MemoryRepoError('not_found', `Memory repository not found: ${memoryId}`);
     }
@@ -1078,7 +1281,7 @@ export class MemoryRepoService {
     try {
       return await fn();
     } catch (error) {
-      throw normalizeMemoryError(error);
+      throw toMemoryRepoError(error);
     }
   }
 
@@ -1096,7 +1299,7 @@ export class MemoryRepoService {
     }
   }
 
-  private async withFlockReadStrict<T>(fn: (flock: WorkspaceFlockReadableFlock) => T): Promise<T> {
+  private async withFlockStrict<T>(fn: (flock: WorkspaceFlockWritableFlock) => T): Promise<T> {
     if (typeof this.repo.openFlockDoc !== 'function') {
       throw new MemoryRepoError('unavailable', 'Workspace Flock repository unavailable');
     }
@@ -1105,20 +1308,7 @@ export class MemoryRepoService {
       return fn(handle.flock);
     } catch (error) {
       reportIfWasmFault(error);
-      throw normalizeMemoryError(error);
-    }
-  }
-
-  private async withFlockWrite<T>(fn: (flock: WorkspaceFlockWritableFlock) => T): Promise<T> {
-    if (typeof this.repo.openFlockDoc !== 'function') {
-      throw new MemoryRepoError('unavailable', 'Workspace Flock repository unavailable');
-    }
-    try {
-      const handle = await this.repo.openFlockDoc(getWorkspaceFlockDocId(this.workspaceId));
-      return fn(handle.flock);
-    } catch (error) {
-      reportIfWasmFault(error);
-      throw normalizeMemoryError(error);
+      throw toMemoryRepoError(error);
     }
   }
 }

@@ -1,6 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { corner, radius } from '@lody/ui/tokens/scales.stylex';
+import { corner, radius, text } from '@lody/ui/tokens/scales.stylex';
 
 const EASE_OUT = 'cubic-bezier(0.22, 1, 0.36, 1)';
 
@@ -91,16 +91,17 @@ export const spotlightDialogStyles = stylex.create({
   title: {
     margin: 0,
     paddingInlineEnd: 0,
-    fontSize: '18px',
-    lineHeight: '24px',
+    fontSize: text.titleSize,
+    lineHeight: text.titleLeading,
     fontWeight: 600,
     letterSpacing: '-0.015em',
+    textWrap: 'balance',
     color: colors.label,
   },
 
   description: {
     margin: 0,
-    fontSize: '13.5px',
+    fontSize: text.bodySize,
     lineHeight: 1.6,
     fontWeight: 400,
     color: colors.secondaryLabel,

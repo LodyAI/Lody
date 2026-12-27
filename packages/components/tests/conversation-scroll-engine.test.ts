@@ -682,13 +682,16 @@ describe('manual disclosures', () => {
     expect(screenY(sim)).toBe(20);
     expect(sim.replyRoom).toBeGreaterThan(0);
     expect(sim.replyRoom).toBeLessThanOrEqual(V);
+    expect(sim.disclosureSpace).toBe(true);
     sim.controller.onReaderInput(true);
     sim.nativeScroll(sim.readScrollTop() - 100);
     sim.settle();
     expect(sim.replyRoom).toBeLessThan(224);
+    expect(sim.disclosureSpace).toBe(false);
     sim.task(() => sim.controller.scrollToBottom());
     sim.settle();
     expect(sim.replyRoom).toBe(0);
+    expect(sim.disclosureSpace).toBe(false);
     expect(sim.controller.mode).toBe('follow');
     expectHealthy(sim);
   });
@@ -1048,6 +1051,7 @@ describe('commands', () => {
     expect(sim.controller.mode).toBe('sent');
     expect(sim.screenTop('sent0')).toBe(sim.contentTop + 100);
     expect(sim.replyRoom).toBe(V - sim.contentTop - sim.paddingBottom - 100 - 80);
+    expect(sim.disclosureSpace).toBe(false);
     expect(sim.screenTop('t29') + 100).toBe(sim.contentTop + 100);
 
     const reply: SimRow = {
@@ -1473,6 +1477,30 @@ describe('session switch & restore', () => {
     remount.render();
     expect(remount.screenTop('a3-worked')).toBe(0);
     expectHealthy(remount);
+  });
+
+  it.each([false, true])('brings a point inside a tall row to the top (smooth: %s)', (smooth) => {
+    const sim = new ScrollSim(
+      turnRows(
+        30,
+        (i) => (i === 10 ? 3 * V : 100),
+        () => 100
+      ),
+      V
+    );
+    sim.render();
+    sim.settle();
+    // The row is measured once it is on screen.
+    sim.task(() => sim.controller.jumpToIndex(10));
+    sim.settle();
+    sim.task(() => sim.controller.jumpToRow('t10', 2 * V, smooth));
+    sim.settle();
+    expect(sim.screenTop('t10')).toBe(-2 * V);
+    // A point above the row leaves room over its first line.
+    sim.task(() => sim.controller.jumpToRow('t10', -150, smooth));
+    sim.settle();
+    expect(sim.screenTop('t10')).toBe(150);
+    expectHealthy(sim);
   });
 
   it('re-measures same-key rows synchronously on remount when restored sizes went stale', () => {

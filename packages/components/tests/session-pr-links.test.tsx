@@ -94,6 +94,8 @@ describe('linked pull requests panel', () => {
       { 'prLink:https://github.com/o/r/pull/12': { k: 'u', o: 'u', t: 2_000 } },
     ]);
     expect(view.container.textContent).not.toContain('o/r#12');
+    expect(view.container.querySelector('li')?.textContent).toBe('No linked pull requests.');
+    expect(view.container.querySelector('button')).toBeNull();
   });
 
   it('shows agent- or shim-written links the machine has not confirmed, with their reason', async () => {
@@ -108,6 +110,9 @@ describe('linked pull requests panel', () => {
     expect(text).toContain('o/r#77');
     expect(text).toContain('a/b!1');
     expect(text).toContain('Checking');
+    expect(
+      view.container.querySelector('[data-slot="spinner"]')?.closest('li')?.textContent
+    ).toContain('o/r#77');
     expect(text).toContain('GitHub did not return this pull request');
     expect(text).toContain('This provider is not supported yet.');
 

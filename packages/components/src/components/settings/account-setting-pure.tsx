@@ -11,8 +11,9 @@ import { Input } from '@lody/ui/input';
 import { Field as UiField } from '@lody/ui/field';
 import { Alert } from '@lody/ui/alert';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { duration, space } from '@lody/ui/tokens/scales.stylex';
+import { duration, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Menu } from '@/ui/menu';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import type { OrganizationMemberRef, OrganizationMemberRole } from '@/lib/organization-member-role';
 import { Dialog } from '@/ui/dialog';
 import { AlertDialog } from '@/ui/dialog';
@@ -78,7 +79,12 @@ const styles = stylex.create({
   dialogBody: { display: 'flex', flexDirection: 'column', gap: space[3] },
   dialogForm: { display: 'flex', flexDirection: 'column', gap: space[4] },
   field: { display: 'flex', flexDirection: 'column', gap: space[1.5] },
-  prose: { margin: 0, fontSize: '13px', lineHeight: 1.5, color: colors.secondaryLabel },
+  prose: {
+    margin: 0,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    color: colors.secondaryLabel,
+  },
   alignSelfStart: { alignSelf: 'flex-start' },
 });
 
@@ -126,7 +132,8 @@ export type WorkspaceDeleteBillingOverview = {
  */
 export function deriveWorkspaceDeleteBillingGuard(
   overview: WorkspaceDeleteBillingOverview | null | undefined,
-  now: number
+  now: number,
+  locale?: string
 ): WorkspaceDeleteBillingGuard | null {
   if (
     !overview ||
@@ -142,7 +149,9 @@ export function deriveWorkspaceDeleteBillingGuard(
   return {
     kind: 'cancel-scheduled',
     formattedPeriodEnd: entitlementEnd
-      ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(new Date(entitlementEnd))
+      ? new Intl.DateTimeFormat(locale ? toIntlLocaleOrEn(locale) : undefined, {
+          dateStyle: 'medium',
+        }).format(new Date(entitlementEnd))
       : null,
   };
 }
@@ -318,8 +327,10 @@ export function AccountSettingsPure({
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleteBlockedDialogOpen, setDeleteBlockedDialogOpen] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deleteConfirmTouched, setDeleteConfirmTouched] = useState(false);
   const [deleteAccountDialogOpen, setDeleteAccountDialogOpen] = useState(false);
   const [deleteAccountConfirmText, setDeleteAccountConfirmText] = useState('');
+  const [deleteAccountConfirmTouched, setDeleteAccountConfirmTouched] = useState(false);
   const [workspaceNameDraft, setWorkspaceNameDraft] = useState(organization.name);
   const [workspaceNameBaseline, setWorkspaceNameBaseline] = useState(organization.name);
   const [isEditingWorkspaceName, setIsEditingWorkspaceName] = useState(false);
@@ -620,6 +631,34 @@ export function AccountSettingsPure({
       });
     }
   };
+
+  const handleDeleteOrganizationConfirm = () => {
+    if (deleteConfirmText !== organization.name) {
+      return;
+    }
+    setDeleteDialogOpen(false);
+    setDeleteConfirmText('');
+    setDeleteConfirmTouched(false);
+    void onDeleteOrganization();
+  };
+
+  const handleDeleteAccountConfirm = () => {
+    if (!currentUser?.email || deleteAccountConfirmText !== currentUser.email) {
+      return;
+    }
+    setDeleteAccountDialogOpen(false);
+    setDeleteAccountConfirmText('');
+    setDeleteAccountConfirmTouched(false);
+    void onDeleteAccount();
+  };
+
+  const showDeleteWorkspaceMismatch =
+    deleteConfirmTouched && deleteConfirmText.length > 0 && deleteConfirmText !== organization.name;
+  const showDeleteAccountMismatch =
+    deleteAccountConfirmTouched &&
+    deleteAccountConfirmText.length > 0 &&
+    Boolean(currentUser?.email) &&
+    deleteAccountConfirmText !== currentUser?.email;
 
   const securitySlot = surface === 'workspace' ? workspaceSecuritySlot : undefined;
   const membersView = encryptedMembersSlot ?? ((accountList: ReactNode) => accountList);
@@ -1407,7 +1446,16 @@ export function AccountSettingsPure({
       </AlertDialog.Root>
 
       {/* Delete Workspace Dialog.Root */}
-      <Dialog.Root open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
+      <Dialog.Root
+        open={deleteDialogOpen}
+        onOpenChange={(open) => {
+          setDeleteDialogOpen(open);
+          if (!open) {
+            setDeleteConfirmText('');
+            setDeleteConfirmTouched(false);
+          }
+        }}
+      >
         <Dialog.Content>
           <Dialog.Header>
             <Dialog.Title>{t('workspace.danger.deleteWorkspace.confirmTitle')}</Dialog.Title>
@@ -1450,9 +1498,30 @@ export function AccountSettingsPure({
                 autoCapitalize="none"
                 autoCorrect="off"
                 spellCheck={false}
+                autoComplete="off"
+                aria-describedby={showDeleteWorkspaceMismatch ? 'confirmText-hint' : undefined}
                 onChange={(e) => setDeleteConfirmText(e.target.value)}
-                placeholder={t('workspace.danger.deleteWorkspace.inputPlaceholder')}
+                onBlur={() => {
+                  if (deleteConfirmText.length > 0) setDeleteConfirmTouched(true);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                  event.preventDefault();
+                  if (deleteConfirmText === organization.name) {
+                    handleDeleteOrganizationConfirm();
+                  } else if (deleteConfirmText.length > 0) {
+                    setDeleteConfirmTouched(true);
+                  }
+                }}
+                placeholder={organization.name}
               />
+              {showDeleteWorkspaceMismatch ? (
+                <UiField.Description id="confirmText-hint" role="status">
+                  {t('workspace.danger.deleteWorkspace.confirmMismatch', {
+                    workspace: organization.name,
+                  })}
+                </UiField.Description>
+              ) : null}
             </div>
           </div>
           <Dialog.Footer>
@@ -1461,18 +1530,14 @@ export function AccountSettingsPure({
               onClick={() => {
                 setDeleteDialogOpen(false);
                 setDeleteConfirmText('');
+                setDeleteConfirmTouched(false);
               }}
             >
               {t('common.cancel')}
             </Button>
             <Button
               variant="destructive"
-              onClick={() => {
-                if (deleteConfirmText !== organization.name) return;
-                setDeleteDialogOpen(false);
-                setDeleteConfirmText('');
-                void onDeleteOrganization();
-              }}
+              onClick={handleDeleteOrganizationConfirm}
               disabled={deleteConfirmText !== organization.name}
             >
               {t('workspace.danger.deleteWorkspace.confirmButton')}
@@ -1488,6 +1553,7 @@ export function AccountSettingsPure({
           setDeleteAccountDialogOpen(open);
           if (!open) {
             setDeleteAccountConfirmText('');
+            setDeleteAccountConfirmTouched(false);
           }
         }}
       >
@@ -1509,13 +1575,37 @@ export function AccountSettingsPure({
                 id="deleteAccountConfirmText"
                 value={deleteAccountConfirmText}
                 onChange={(e) => setDeleteAccountConfirmText(e.target.value)}
-                placeholder={t('settings.account.accountDeletion.inputPlaceholder')}
+                onBlur={() => {
+                  if (deleteAccountConfirmText.length > 0) setDeleteAccountConfirmTouched(true);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                  event.preventDefault();
+                  if (currentUser?.email && deleteAccountConfirmText === currentUser.email) {
+                    handleDeleteAccountConfirm();
+                  } else if (deleteAccountConfirmText.length > 0) {
+                    setDeleteAccountConfirmTouched(true);
+                  }
+                }}
+                placeholder={
+                  currentUser?.email ?? t('settings.account.accountDeletion.inputPlaceholder')
+                }
                 type="email"
                 autoComplete="email"
                 autoCapitalize="none"
                 autoCorrect="off"
                 spellCheck={false}
+                aria-describedby={
+                  showDeleteAccountMismatch ? 'deleteAccountConfirmText-hint' : undefined
+                }
               />
+              {showDeleteAccountMismatch && currentUser?.email ? (
+                <UiField.Description id="deleteAccountConfirmText-hint" role="status">
+                  {t('settings.account.accountDeletion.confirmMismatch', {
+                    email: currentUser.email,
+                  })}
+                </UiField.Description>
+              ) : null}
             </div>
           </div>
           <Dialog.Footer>
@@ -1524,18 +1614,14 @@ export function AccountSettingsPure({
               onClick={() => {
                 setDeleteAccountDialogOpen(false);
                 setDeleteAccountConfirmText('');
+                setDeleteAccountConfirmTouched(false);
               }}
             >
               {t('common.cancel')}
             </Button>
             <Button
               variant="destructive"
-              onClick={() => {
-                if (deleteAccountConfirmText !== currentUser?.email) return;
-                setDeleteAccountDialogOpen(false);
-                setDeleteAccountConfirmText('');
-                void onDeleteAccount();
-              }}
+              onClick={handleDeleteAccountConfirm}
               disabled={!currentUser?.email || deleteAccountConfirmText !== currentUser?.email}
             >
               {t('settings.account.accountDeletion.confirmButton')}

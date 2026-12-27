@@ -1,14 +1,18 @@
-import { control } from '@lody/ui/tokens/scales.stylex';
+import { control, text } from '@lody/ui/tokens/scales.stylex';
 import { Fragment, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  Archive,
+  CheckCheck,
   ChevronRight,
   CircleHelp,
+  Ellipsis,
   Folder,
   FolderOpen,
   LockKeyhole,
   MessageCircle,
+  SquarePen,
 } from 'lucide-react';
 import { atom, useAtom, useAtomValue, useSetAtom, type PrimitiveAtom } from 'jotai';
 import { atomFamily } from 'jotai/utils';
@@ -19,7 +23,6 @@ import {
   getServerNow,
   isStatusTierCollapsedByDefault,
   STATUS_VIEW_SETTLED_FOLD_THRESHOLD,
-  statusViewIdle,
   type PinSection,
   type StatusViewLayout,
   type StatusViewRow,
@@ -63,6 +66,7 @@ import {
   conversationRowHasActivity,
   type MobileConversationItem,
 } from './mobile-project-screen';
+import { MobileSessionMenuSheet, type MobileSessionMenuAction } from './mobile-session-menu-sheet';
 import { MobileInitialLetterAvatar } from './mobile-initial-letter-avatar';
 import { CachedAvatarImg } from '@/components/cached-avatar-img';
 import {
@@ -145,7 +149,8 @@ export const MOBILE_CHAT_PREVIEW_MAX_ROOTS = 5;
    that decides what renders. */
 const CHAT_OPENED_BY_TREE_ACCESSORS = {
   getId: (chat: MobileConversationItem) => chat.id,
-  getOpenedBySessionId: resolveSidebarRowParentId,
+  getOpenedBySessionId: (chat: MobileConversationItem) =>
+    chat.placeholderParentRowId ?? resolveSidebarRowParentId(chat),
 } as const;
 
 /* Per-bucket preview state. Owned by `MobileChatList` (one flag per bucket id)
@@ -181,6 +186,7 @@ export type MobileChatCardStatus = {
   canSnooze: (chatId: string) => boolean;
   onLater: (chatId: string) => void;
   onSettle: (chatId: string) => void;
+  onMoveToFocus?: (chatId: string) => void;
   /** True while a long press holds a row; swipes stand down. */
   isLocked: () => boolean;
 };
@@ -237,9 +243,8 @@ const groupHeadingBox = {
 /* Group label type size — slightly under session-row 15px so sections
    stay secondary, but large enough to scan. */
 const groupHeadingText = {
-  fontSize: '14px',
+  fontSize: text.bodySize,
   fontWeight: themeFontWeight.semibold,
-  letterSpacing: '-0.025em',
   color: themeColors.mutedForeground,
 };
 
@@ -385,7 +390,7 @@ const styles = stylex.create({
     paddingInline: themeSpace[4],
     paddingBlock: themeSpace[2],
     textAlign: 'left',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     fontWeight: themeFontWeight.medium,
     color: themeColors.mutedForeground,
     backgroundColor: {
@@ -445,6 +450,7 @@ const styles = stylex.create({
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
     fontWeight: themeFontWeight.medium,
+    fontVariantNumeric: 'tabular-nums',
     color: themeColors.foreground,
   },
   selectionActions: {
@@ -860,6 +866,7 @@ export function MobileChatListCard({
       >
         {treeNodes.map((node, nodeIndex) => {
           const conversation = node.item;
+          const isPlaceholder = conversation.placeholderFor !== undefined;
           let rootId = conversation.id;
           if (node.depth > 0) {
             for (let i = nodeIndex - 1; i >= 0; i -= 1) {
@@ -870,6 +877,7 @@ export function MobileChatListCard({
             }
           }
           const showDropBefore =
+            !isPlaceholder &&
             status?.dropBeforeId !== undefined &&
             node.depth === 0 &&
             status.dropBeforeId === conversation.id;
@@ -882,24 +890,31 @@ export function MobileChatListCard({
           /* The chevron only renders while the leading node is free, so only
              then does the row put a tap target in the back-swipe strip. */
           const showsTreeToggle =
-            treeSlot?.kind === 'opener' && !conversationRowHasActivity(conversation);
+            treeSlot?.kind === 'opener' &&
+            (isPlaceholder || !conversationRowHasActivity(conversation));
           const row = (
             <ConversationRow
               conversation={conversation}
-              selected={selectedConversationId === conversation.id}
-              onClick={() => onSelect?.(conversation.id)}
+              selected={!isPlaceholder && selectedConversationId === conversation.id}
+              onClick={() =>
+                onSelect?.(isPlaceholder ? conversation.placeholderFor!.id : conversation.id)
+              }
               archived={archived}
               treeSlot={treeSlot}
-              foldedActivity={foldedActivityById.get(conversation.id) ?? null}
-              selectionMode={!conversation.readOnly && (selection?.active ?? false)}
-              isSelected={selection?.isSelected(conversation.id) ?? false}
+              foldedActivity={
+                isPlaceholder ? null : (foldedActivityById.get(conversation.id) ?? null)
+              }
+              selectionMode={
+                !isPlaceholder && !conversation.readOnly && (selection?.active ?? false)
+              }
+              isSelected={!isPlaceholder && (selection?.isSelected(conversation.id) ?? false)}
               onToggleSelect={
-                selection && !conversation.readOnly
+                !isPlaceholder && selection && !conversation.readOnly
                   ? () => selection.onToggleSelect(conversation.id)
                   : undefined
               }
               onLongPress={
-                selection && !conversation.readOnly
+                !isPlaceholder && selection && !conversation.readOnly
                   ? () => selection.onLongPress(conversation.id)
                   : undefined
               }
@@ -929,8 +944,10 @@ export function MobileChatListCard({
                  row content while it collapses. Canvas bg matches the
                  page so exit-collapse never flashes a seam. */
               {...stylex.props(styles.rowShell)}
-              data-chat-row-id={conversation.id}
-              {...(status && (preserveOrder || status.area === 'settled')
+              data-chat-row-id={isPlaceholder ? undefined : conversation.id}
+              {...(!isPlaceholder &&
+              status &&
+              (preserveOrder || status.area === 'later' || status.area === 'settled')
                 ? {
                     'data-status-row-id': conversation.id,
                     'data-status-root-id': rootId,
@@ -941,7 +958,7 @@ export function MobileChatListCard({
                 : {})}
             >
               {showDropBefore ? <MobileStatusDropIndicator /> : null}
-              {wrapSwipe && status ? (
+              {!isPlaceholder && wrapSwipe && status ? (
                 <MobileStatusSwipeRow
                   liftAboveEdgeSwipeZone={showsTreeToggle}
                   isLocked={status.isLocked}
@@ -959,7 +976,7 @@ export function MobileChatListCard({
                 >
                   {row}
                 </MobileStatusSwipeRow>
-              ) : wrapSwipe ? (
+              ) : !isPlaceholder && wrapSwipe ? (
                 archived ? (
                   <MobileSwipeableRow
                     variant="archived"
@@ -1034,7 +1051,7 @@ const STATUS_ROW_TOUCH_STYLE = {
   WebkitTouchCallout: 'none',
 } as const;
 
-/** Archive is a swipe shortcut only inside Settled. */
+/** Settled offers Archive (far right, no full-swipe) and Move to Focus. */
 function statusSwipeActions(
   status: MobileChatCardStatus,
   conversation: MobileConversationItem,
@@ -1045,7 +1062,13 @@ function statusSwipeActions(
       ? [{ id: 'archive' as const, onSelect: () => rowActions.onArchive!(conversation.id) }]
       : [];
   if (!status.canManage(conversation.id)) return [];
-  if (status.area === 'settled') return archive;
+  if (status.area === 'settled')
+    return [
+      ...archive,
+      ...(status.onMoveToFocus
+        ? [{ id: 'focus' as const, onSelect: () => status.onMoveToFocus!(conversation.id) }]
+        : []),
+    ];
   if (status.area === 'pinned')
     return [{ id: 'settle', onSelect: () => status.onSettle(conversation.id) }];
   return [
@@ -1144,6 +1167,11 @@ export const STATUS_BUCKET_FOCUS = 'status:focus';
 export const STATUS_BUCKET_LATER = 'status:later';
 export const STATUS_BUCKET_SETTLED = 'status:settled';
 
+export type MobileChatSectionProjectTarget =
+  | { kind: 'local'; projectKey: string }
+  | { kind: 'github'; repoFullName: string }
+  | { kind: 'none' };
+
 export type MobileChatBucket = {
   id: string;
   items: MobileConversationItem[];
@@ -1204,7 +1232,7 @@ export function groupChats(
       const isPinned = defaultPin && !row.followsParent;
       // The wake-up time belongs to the row that was snoozed, not to those under it.
       const staleSnooze = row.followsParent && item.snoozedUntil != null;
-      if (!unread && !row.idle && !staleSnooze && Boolean(item.isPinned) === isPinned)
+      if (!unread && !row.woken && !row.idle && !staleSnooze && Boolean(item.isPinned) === isPinned)
         return [item];
       return [
         {
@@ -1212,6 +1240,7 @@ export function groupChats(
           isPinned,
           ...(staleSnooze ? { snoozedUntil: null } : {}),
           ...(unread ? { hasUnreadMessages: true } : {}),
+          ...(row.woken ? { isWoken: true } : {}),
           ...(row.idle ? { isIdle: true } : {}),
         },
       ];
@@ -1219,84 +1248,162 @@ export function groupChats(
 
   const ordered: MobileChatBucket[] = [];
   const pinnedIds = new Set<string>();
-  for (const section of layout.pinned) {
-    const items = itemsOf(section.rows, section.sectionId === null);
-    for (const item of items) pinnedIds.add(item.id);
-    if (items.length === 0 && section.sectionId === null && section.hiddenCount === 0) continue;
-    ordered.push({
-      id: bucketIdOfSection(section.sectionId),
-      items,
-      ...(section.name != null ? { label: section.name } : {}),
-      pinSectionId: section.sectionId,
-      ...(section.hiddenCount > 0 ? { hiddenCount: section.hiddenCount } : {}),
-    });
+  if (splitSettled) {
+    for (const section of layout.pinned) {
+      const items = itemsOf(section.rows, section.sectionId === null);
+      for (const item of items) pinnedIds.add(item.id);
+      if (
+        items.length === 0 &&
+        section.hiddenCount === 0 &&
+        (section.sectionId === null || groupBy === 'none')
+      )
+        continue;
+      ordered.push({
+        id: bucketIdOfSection(section.sectionId),
+        items,
+        ...(section.name != null ? { label: section.name } : {}),
+        pinSectionId: section.sectionId,
+        ...(section.hiddenCount > 0 ? { hiddenCount: section.hiddenCount } : {}),
+      });
+    }
   }
 
-  if (groupBy === 'status') {
-    const later = itemsOf(layout.later).map((item) => {
+  const buildLaterItems = (withContext: boolean) =>
+    itemsOf(layout.later).map((item) => {
       const countdown =
         typeof item.snoozedUntil === 'number'
           ? formatSnoozeCountdown(item.snoozedUntil, nowMs)
           : null;
-      return countdown ? { ...item, snoozeCountdown: countdown } : item;
+      const contextLabel = withContext && item.projectLabel ? item.projectLabel : undefined;
+      if (!countdown && !contextLabel) return item;
+      return {
+        ...item,
+        ...(countdown ? { snoozeCountdown: countdown } : {}),
+        ...(contextLabel ? { contextLabel } : {}),
+      };
     });
+
+  const settledIdsSet = new Set(flattenStatusViewRows(layout.settled).map((row) => row.id));
+  const settledItemsOf = (rows: readonly StatusViewRow[], withContext: boolean) => {
+    type Entry =
+      | { kind: 'row'; row: StatusViewRow }
+      | { kind: 'group'; parentId: string; rows: StatusViewRow[] };
+    const entries: Entry[] = [];
+    const groups = new Map<string, { kind: 'group'; parentId: string; rows: StatusViewRow[] }>();
+    for (const row of rows) {
+      const parentId = row.placeholderParentId;
+      const parent = parentId ? byId.get(parentId) : undefined;
+      if (parentId && parent && !settledIdsSet.has(parentId)) {
+        const existing = groups.get(parentId);
+        if (existing) {
+          existing.rows.push(row);
+        } else {
+          const group: { kind: 'group'; parentId: string; rows: StatusViewRow[] } = {
+            kind: 'group',
+            parentId,
+            rows: [row],
+          };
+          groups.set(parentId, group);
+          entries.push(group);
+        }
+      } else {
+        entries.push({ kind: 'row', row });
+      }
+    }
+    const out: MobileConversationItem[] = [];
+    const attachContext = (item: MobileConversationItem): MobileConversationItem =>
+      withContext && item.projectLabel ? { ...item, contextLabel: item.projectLabel } : item;
+    for (const entry of entries) {
+      if (entry.kind === 'row') {
+        for (const item of itemsOf([entry.row])) out.push(attachContext(item));
+        continue;
+      }
+      const parent = byId.get(entry.parentId)!;
+      const placeholderId = `placeholder:${parent.id}`;
+      out.push({
+        id: placeholderId,
+        title: parent.title,
+        placeholderFor: parent,
+      });
+      for (const item of itemsOf(entry.rows)) {
+        out.push({
+          ...attachContext(item),
+          placeholderParentRowId: placeholderId,
+        });
+      }
+    }
+    return out;
+  };
+
+  if (splitSettled && groupBy === 'status') {
+    const later = buildLaterItems(false);
     ordered.push({ id: STATUS_BUCKET_FOCUS, items: itemsOf(layout.focus), tier: 'focus' });
     if (later.length > 0) ordered.push({ id: STATUS_BUCKET_LATER, items: later, tier: 'later' });
-    const settled = itemsOf(layout.settled);
+    const settled = settledItemsOf(layout.settled, false);
     ordered.push({ id: STATUS_BUCKET_SETTLED, items: settled, tier: 'settled' });
     return ordered;
   }
 
+  const effectiveGroupBy: Exclude<MobileChatGroupBy, 'status'> =
+    groupBy === 'status' ? 'date' : groupBy;
+  const laterRows = splitSettled ? flattenStatusViewRows(layout.later) : [];
+  const laterIds = new Set(laterRows.map((row) => row.id));
   const settledRows = splitSettled ? flattenStatusViewRows(layout.settled) : [];
   const settledIds = new Set(settledRows.map((row) => row.id));
-  const withIdle = (chat: MobileConversationItem): MobileConversationItem =>
-    statusViewIdle(
-      {
-        activityAt: chat.latestMessageAt ?? chat.lastMessageAt ?? null,
-        isWorking: chat.isWorking === true,
-        isWaitingPermission: chat.isWaitingPermission === true,
-        snoozedUntil: chat.snoozedUntil ?? null,
-        settledAt: chat.settledAt ?? null,
-        focusRestoredAt: chat.focusRestoredAt ?? null,
-      },
-      nowMs
-    )
-      ? { ...chat, isIdle: true }
-      : chat;
+  const activeLayoutRows = splitSettled
+    ? [
+        ...layout.pinned.flatMap((section) => flattenStatusViewRows(section.rows)),
+        ...flattenStatusViewRows(layout.focus),
+      ]
+    : [];
+  const wokenIds = new Set(activeLayoutRows.filter((row) => row.woken).map((row) => row.id));
+  const idleIds = new Set(activeLayoutRows.filter((row) => row.idle).map((row) => row.id));
+  const withQuietMarks = (chat: MobileConversationItem): MobileConversationItem => {
+    const isWoken = wokenIds.has(chat.id);
+    const isIdle = idleIds.has(chat.id);
+    if (!isWoken && !isIdle) return chat;
+    return {
+      ...chat,
+      ...(isWoken ? { isWoken: true } : {}),
+      ...(isIdle ? { isIdle: true } : {}),
+    };
+  };
   const unpinned = chats
     .filter(
       (chat) =>
         !pinnedIds.has(chat.id) &&
+        !laterIds.has(chat.id) &&
         !settledIds.has(chat.id) &&
-        (sectionsLoaded || !chat.isPinned || !chat.pinSectionId)
+        (sectionsLoaded || !splitSettled || !chat.isPinned || !chat.pinSectionId)
     )
-    .map((chat) => withIdle(chat.isPinned ? { ...chat, isPinned: false } : chat));
-  /* One Settled section ends every non-status grouping. It mixes projects, so
-     its rows name their own (except in the flat list, which is one project's). */
-  const pushSettled = () => {
+    .map((chat) => withQuietMarks(chat.isPinned ? { ...chat, isPinned: false } : chat));
+  /* Later (when non-empty) and Settled end every non-archived grouping. They
+     mix projects, so rows name their own (except in the single-project list). */
+  const pushLaterAndSettled = () => {
     if (!splitSettled) return;
-    const items = itemsOf(layout.settled).map((item) =>
-      groupBy !== 'none' && item.projectLabel ? { ...item, contextLabel: item.projectLabel } : item
-    );
+    const withContext = effectiveGroupBy !== 'none';
+    const later = buildLaterItems(withContext);
+    if (later.length > 0) ordered.push({ id: STATUS_BUCKET_LATER, items: later, tier: 'later' });
+    const items = settledItemsOf(layout.settled, withContext);
     ordered.push({ id: STATUS_BUCKET_SETTLED, items, tier: 'settled' });
   };
 
-  if (groupBy === 'none') {
+  if (effectiveGroupBy === 'none') {
     if (unpinned.length > 0) {
       ordered.push({ id: FLAT_UNPINNED_BUCKET_ID, items: unpinned });
     }
-    pushSettled();
+    pushLaterAndSettled();
     return ordered;
   }
 
   const naturalBucketById = new Map(
-    unpinned.map((chat) => [chat.id, bucketIdFor(chat, groupBy, nowMs)])
+    unpinned.map((chat) => [chat.id, bucketIdFor(chat, effectiveGroupBy, nowMs)])
   );
   const openerById = new Map(
     unpinned.map((chat) => [chat.id, CHAT_OPENED_BY_TREE_ACCESSORS.getOpenedBySessionId(chat)])
   );
   const moved =
-    groupBy === 'project'
+    effectiveGroupBy === 'project'
       ? placeOpenedSessionsWithOpeners(naturalBucketById, (id) => openerById.get(id))
       : placeTreesByFreshestUpdate(unpinned, openerById, nowMs);
   const buckets = new Map<string, MobileConversationItem[]>();
@@ -1307,13 +1414,13 @@ export function groupChats(
     buckets.set(id, list);
   }
 
-  if (groupBy === 'date') {
+  if (effectiveGroupBy === 'date') {
     const ids = [...buckets.keys()].sort(compareDateBucketIds);
     for (const id of ids) {
       const items = buckets.get(id);
       if (items && items.length > 0) ordered.push({ id, items });
     }
-    pushSettled();
+    pushLaterAndSettled();
     return ordered;
   }
 
@@ -1336,7 +1443,7 @@ export function groupChats(
     const items = buckets.get(id);
     if (items && items.length > 0) ordered.push({ id, items });
   }
-  pushSettled();
+  pushLaterAndSettled();
   return ordered;
 }
 
@@ -1550,6 +1657,12 @@ export function MobileChatList({
   statusWritable = true,
   statusPreferable = true,
   scopeHiddenCounts,
+  onMarkSectionRead,
+  onArchiveSettled,
+  onArchiveProjectChats,
+  onNewChatInProject,
+  canCreateChat = false,
+  disablePreviewCaps = false,
 }: {
   chats: MobileConversationItem[];
   /** Status view writes (drag, row menu, section header menu). Omit for a read-only list. */
@@ -1563,6 +1676,14 @@ export function MobileChatList({
   statusPreferable?: boolean;
   /** Pinned rows the list's scope hid, by pin section id (`""` = default). */
   scopeHiddenCounts?: Record<string, number>;
+  /** Section header menu callbacks (available on active non-search sections). */
+  onMarkSectionRead?: (sessionIds: readonly string[]) => void;
+  onArchiveSettled?: (targets: { id: string; settledAt: number }[]) => void;
+  onArchiveProjectChats?: (sessionIds: readonly string[]) => void;
+  onNewChatInProject?: (target: MobileChatSectionProjectTarget) => void;
+  canCreateChat?: boolean;
+  /** Disables preview caps and section header menus while showing search results. */
+  disablePreviewCaps?: boolean;
   /** Pin sections to split pinned rows by; defaults to the workspace catalog's. */
   pinSections?: readonly PinSection[];
   groupBy?: MobileChatGroupBy;
@@ -1687,6 +1808,16 @@ export function MobileChatList({
     ids: string[];
     fromSelection: boolean;
   } | null>(null);
+  const [sectionMenuFor, setSectionMenuFor] = useState<{
+    id: string;
+    title: string;
+    actions: MobileSessionMenuAction[];
+  } | null>(null);
+  const [pendingBatchArchive, setPendingBatchArchive] = useState<
+    | { kind: 'settled'; targets: { id: string; settledAt: number }[] }
+    | { kind: 'project'; ids: string[] }
+    | null
+  >(null);
 
   /* The full id set for "select-all" computations. Memoized so the
      toolbar can read it cheaply on every render. Only deletable archived
@@ -1823,7 +1954,7 @@ export function MobileChatList({
   const groups = groupChats(
     chats,
     groupBy,
-    undefined,
+    statusList.nowMs,
     pinSections,
     pinSectionsLoaded,
     statusList.layout,
@@ -1833,7 +1964,9 @@ export function MobileChatList({
     collapsedBucketIds.has(id) === (tier ? isStatusTierCollapsedByDefault(tier) : false);
   const shownIds = new Set(
     groups.flatMap((group) =>
-      isBucketExpanded(group.id, group.tier) ? group.items.map((item) => item.id) : []
+      isBucketExpanded(group.id, group.tier)
+        ? group.items.filter((item) => !item.placeholderFor).map((item) => item.id)
+        : []
     )
   );
   const cards = groups.map(({ id, items, label, tier, pinSectionId, hiddenCount }, index) => {
@@ -1859,6 +1992,7 @@ export function MobileChatList({
             canSnooze: statusList.canSnooze,
             onLater: statusList.openLater,
             onSettle: statusCommands.settle,
+            onMoveToFocus: statusCommands.moveToFocus,
             isLocked: statusList.drag.isLifted,
           }
         : undefined;
@@ -1870,7 +2004,7 @@ export function MobileChatList({
             'data-status-section': pinSectionId ?? '',
           }
         : undefined;
-    const sectionMenu = isPinnedBucket ? statusList.sectionHeaderMenu(pinSectionId ?? null) : null;
+    const realItems = items.filter((item) => !item.placeholderFor);
     const onToggle = () => toggleBucket(id);
     const compactTop = index === 0;
     /* Multi-select drives a permanent delete, and "select all" operates on
@@ -1878,9 +2012,10 @@ export function MobileChatList({
            the user confirm a delete of Sessions the surface never showed them,
            so selection mode renders the buckets in full. */
     const bucketPreview: MobileChatPreviewState | undefined =
-      !capGroupPreviews ||
+      disablePreviewCaps ||
       selectionToolbarActive ||
-      (tier !== undefined && id !== STATUS_BUCKET_SETTLED)
+      (tier !== undefined && id !== STATUS_BUCKET_SETTLED) ||
+      (!capGroupPreviews && id !== STATUS_BUCKET_SETTLED && !isPinnedBucketId(id))
         ? undefined
         : {
             revealedRows: revealedRowsByBucket[id] ?? 0,
@@ -1896,6 +2031,158 @@ export function MobileChatList({
               ? { maxRoots: STATUS_VIEW_SETTLED_FOLD_THRESHOLD }
               : {}),
           };
+    /* Pinned + date buckets: quiet collapsible text label.
+           Project buckets: identity mark (folder / avatar / chat). */
+    const labeledItem =
+      groupBy === 'project' && !isPinnedBucketId(id) && !tier
+        ? // A row nested here under its opener describes another project.
+          realItems.find((it) => it.projectKey === id && it.projectLabel != null)
+        : undefined;
+    const projectLabel = labeledItem?.projectLabel ?? null;
+    let heading = label;
+    if (!heading) {
+      if (tier) {
+        heading = t(
+          `sidebar.status.${tier}`,
+          tier === 'focus' ? 'Focus' : tier === 'later' ? 'Later' : 'Settled'
+        );
+      } else if (isPinnedBucketId(id)) {
+        heading = groupLabels[id] ?? t('chat.mobileHome.groupLabels.pinned', 'Pinned');
+      } else if (id === NO_PROJECT_BUCKET_ID) {
+        heading = groupLabels[id] ?? t('chat.mobileHome.groupLabels.chat', 'Chat');
+      } else {
+        heading =
+          groupBy === 'date'
+            ? resolveDateBucketLabel(id, groupLabels)
+            : (projectLabel ?? groupLabels[id] ?? id);
+      }
+    }
+    const buildSectionMenuActions = (): MobileSessionMenuAction[] => {
+      if (archived || disablePreviewCaps || id === FLAT_UNPINNED_BUCKET_ID) return [];
+      const actions: MobileSessionMenuAction[] = [];
+      const unreadIds = realItems.filter((item) => item.hasUnreadMessages).map((item) => item.id);
+      const isProjectBucket =
+        groupBy === 'project' && !isPinnedBucketId(id) && !tier && labeledItem != null;
+      const isChatsBucket = groupBy === 'project' && id === NO_PROJECT_BUCKET_ID;
+
+      if ((isProjectBucket || isChatsBucket) && canCreateChat && onNewChatInProject) {
+        const target: MobileChatSectionProjectTarget = isChatsBucket
+          ? { kind: 'none' }
+          : labeledItem!.kind === 'github'
+            ? { kind: 'github', repoFullName: id }
+            : { kind: 'local', projectKey: id };
+        actions.push({
+          id: 'section-new-chat',
+          icon: <SquarePen size={14} aria-hidden="true" />,
+          label: t('sidebar.repo.newChat', 'New chat'),
+          onClick: () => onNewChatInProject(target),
+        });
+      }
+
+      if (onMarkSectionRead) {
+        actions.push({
+          id: 'section-mark-read',
+          icon: <CheckCheck size={14} aria-hidden="true" />,
+          label: t('sidebar.section.markAllRead', 'Mark all as read'),
+          disabled: unreadIds.length === 0,
+          separatorBefore: actions.length > 0,
+          onClick: () => onMarkSectionRead(unreadIds),
+        });
+      }
+
+      if (isPinnedBucket) {
+        const pinActions = statusList.pinSectionMenuActions(pinSectionId ?? null);
+        pinActions.forEach((action, pinIdx) => {
+          actions.push(
+            pinIdx === 0 && actions.length > 0 ? { ...action, separatorBefore: true } : action
+          );
+        });
+      }
+
+      if (tier === 'settled' && statusWritable && onArchiveSettled) {
+        const now = getServerNow();
+        const targets = realItems.flatMap((item) =>
+          !item.readOnly &&
+          statusList.canManage(item.id) &&
+          typeof item.settledAt === 'number' &&
+          Number.isFinite(item.settledAt) &&
+          item.settledAt > 0
+            ? [{ id: item.id, settledAt: item.settledAt }]
+            : []
+        );
+        if (targets.length > 0) {
+          [30, 7].forEach((days, idx) => {
+            const older = targets.filter(({ settledAt }) => settledAt < now - days * 86_400_000);
+            actions.push({
+              id: `section-archive-${days}`,
+              icon: <Archive size={14} aria-hidden="true" />,
+              label: t(
+                'sidebar.section.archiveOlder',
+                'Archive conversations older than {{days}} days',
+                {
+                  days,
+                }
+              ),
+              disabled: older.length === 0,
+              separatorBefore: idx === 0 && actions.length > 0,
+              onClick: () => setPendingBatchArchive({ kind: 'settled', targets: older }),
+            });
+          });
+          actions.push({
+            id: 'section-archive-all',
+            icon: <Archive size={14} aria-hidden="true" />,
+            label: t('sidebar.section.archiveAll', 'Archive all conversations'),
+            onClick: () => setPendingBatchArchive({ kind: 'settled', targets }),
+          });
+        }
+      }
+
+      if (isProjectBucket && statusWritable && onArchiveProjectChats) {
+        const archivableIds = realItems
+          .filter((item) => !item.readOnly && statusList.canManage(item.id))
+          .map((item) => item.id);
+        if (archivableIds.length > 0) {
+          actions.push({
+            id: 'section-archive-project',
+            icon: <Archive size={14} aria-hidden="true" />,
+            label: t('sidebar.localProjects.archiveChats', 'Archive chats'),
+            separatorBefore: actions.length > 0,
+            onClick: () => setPendingBatchArchive({ kind: 'project', ids: archivableIds }),
+          });
+        }
+      }
+
+      return actions;
+    };
+    const hasSectionMenu =
+      !archived &&
+      !disablePreviewCaps &&
+      id !== FLAT_UNPINNED_BUCKET_ID &&
+      (Boolean(onMarkSectionRead) ||
+        (isPinnedBucket && statusList.pinSectionMenuActions(pinSectionId ?? null).length > 0) ||
+        (tier === 'settled' && statusWritable && Boolean(onArchiveSettled)) ||
+        (groupBy === 'project' &&
+          !isPinnedBucketId(id) &&
+          !tier &&
+          ((canCreateChat && Boolean(onNewChatInProject)) ||
+            (statusWritable && Boolean(onArchiveProjectChats)))));
+    const sectionMenu = hasSectionMenu ? (
+      <Button
+        variant="ghost"
+        size="small"
+        icon
+        aria-label={t('sidebar.pinSections.sectionActions', 'Section actions')}
+        data-section-menu={id}
+        data-status-section-menu={isPinnedBucket ? (pinSectionId ?? '') : undefined}
+        onClick={() => {
+          const actions = buildSectionMenuActions();
+          if (actions.length === 0) return;
+          setSectionMenuFor({ id, title: heading ?? '', actions });
+        }}
+      >
+        <Ellipsis size={16} aria-hidden="true" />
+      </Button>
+    ) : null;
     const filterTrailing =
       showFirstGroupTrailing && !trailingConsumedByFlatHeading && index === 0
         ? firstGroupTrailing
@@ -1944,25 +2231,6 @@ export function MobileChatList({
       );
     }
 
-    /* Pinned + date buckets: quiet collapsible text label.
-           Project buckets: identity mark (folder / avatar / chat). */
-    const labeledItem =
-      groupBy === 'project' && !isPinnedBucketId(id)
-        ? // A row nested here under its opener describes another project.
-          items.find((it) => it.projectKey === id && it.projectLabel != null)
-        : undefined;
-    const projectLabel = labeledItem?.projectLabel ?? null;
-    const heading = label
-      ? label
-      : tier
-        ? t(
-            `sidebar.status.${tier}`,
-            tier === 'focus' ? 'Focus' : tier === 'later' ? 'Later' : 'Settled'
-          )
-        : id === PINNED_BUCKET_ID || groupBy === 'date'
-          ? resolveDateBucketLabel(id, groupLabels)
-          : (projectLabel ?? groupLabels[id] ?? id);
-
     const isLocalBucket =
       labeledItem != null &&
       (labeledItem.kind === 'local' ||
@@ -1972,7 +2240,7 @@ export function MobileChatList({
       tier === 'later' || tier === 'settled' ? (
         <>
           {heading}
-          <span {...stylex.props(statusStyles.count)}>{items.length}</span>
+          <span {...stylex.props(statusStyles.count)}>{realItems.length}</span>
         </>
       ) : (
         heading
@@ -2044,7 +2312,7 @@ export function MobileChatList({
         ) : (
           groupedHeadingNode
         )}
-        {hiddenCount ? (
+        {expanded && hiddenCount ? (
           <div {...stylex.props(statusStyles.hiddenCount)}>
             {t('sidebar.pinSections.hiddenByScope', '{{count}} sessions hidden', {
               count: hiddenCount,
@@ -2096,6 +2364,51 @@ export function MobileChatList({
         )}
       </div>
       {statusList.overlays}
+      <MobileSessionMenuSheet
+        open={sectionMenuFor !== null}
+        onOpenChange={(open) => !open && setSectionMenuFor(null)}
+        title={sectionMenuFor?.title || t('sidebar.pinSections.sectionActions', 'Section actions')}
+        infoRows={[]}
+        actions={sectionMenuFor?.actions ?? []}
+      />
+      <AlertDialog.Root
+        open={pendingBatchArchive != null}
+        onOpenChange={(open) => !open && setPendingBatchArchive(null)}
+      >
+        <AlertDialog.Content>
+          <AlertDialog.Header>
+            <AlertDialog.Title>
+              {t('chat.mobileHome.section.archiveConfirmTitle', 'Archive conversations?')}
+            </AlertDialog.Title>
+            <AlertDialog.Description>
+              {t(
+                'chat.mobileHome.section.archiveConfirmDescription',
+                'Archive {{count}} conversations? You can restore them from Archived.',
+                {
+                  count:
+                    pendingBatchArchive?.kind === 'settled'
+                      ? pendingBatchArchive.targets.length
+                      : (pendingBatchArchive?.ids.length ?? 0),
+                }
+              )}
+            </AlertDialog.Description>
+          </AlertDialog.Header>
+          <AlertDialog.Footer>
+            <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
+            <Button
+              onClick={() => {
+                const pending = pendingBatchArchive;
+                setPendingBatchArchive(null);
+                if (!pending) return;
+                if (pending.kind === 'settled') onArchiveSettled?.(pending.targets);
+                else onArchiveProjectChats?.(pending.ids);
+              }}
+            >
+              {t('sessions.archiveConfirm.confirm', 'Archive')}
+            </Button>
+          </AlertDialog.Footer>
+        </AlertDialog.Content>
+      </AlertDialog.Root>
       <AlertDialog.Root
         open={pendingDelete != null}
         onOpenChange={(open) => !open && setPendingDelete(null)}
@@ -2192,7 +2505,8 @@ const statusStyles = stylex.create({
   hiddenCount: {
     paddingInline: space[4],
     paddingBottom: space[2],
-    fontSize: 13,
+    fontSize: text.subheadlineSize,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   trailingCluster: { display: 'flex', alignItems: 'center', gap: space[1] },

@@ -227,7 +227,6 @@ import {
   type SessionHistoryWriteResponse,
   type PermissionOutcome,
   type SessionLegacyMetaFields,
-  PERMISSION_REQUEST_TIMEOUT_MS,
   type ChatFailedCode,
   type ChatFailedReason,
   type ProjectRef,
@@ -258,7 +257,7 @@ import {
   E2EE_SESSION_FORK_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
   SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION,
   SORBET_LOCAL_PROVIDERS_REMOTE_PROTOCOL_VERSION,
   SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
@@ -341,7 +340,6 @@ import {
 import { getHostMachineProtocolCapabilities } from '../agent/managed-agent-runtime';
 import { ISession, SessionManager } from '../session/session-manager';
 import { getDefaultSessionWorkdir } from '../session/session';
-import { captureCli } from '@/lib/analytics/posthog';
 import { LoroDocumentManager, SessionDocument, subscribeSessionChanges } from './loro/doc';
 import {
   createSessionBackend,
@@ -879,15 +877,13 @@ export interface MessageHandlerConfig {
     ) => Promise<import('@lody/shared/local-machine-rpc').SorbetLocalGatewayProbeResult[]>;
     /** Machine-wide Sorbet Host settings; not bound to a config. */
     getHostSettings: (
-      options:
-        | boolean
-        | { includeHarnessFeedback: boolean; includeLocale?: boolean; includeTools?: boolean },
+      options: boolean | { includeHarnessFeedback: boolean; includeLocale?: boolean },
       signal?: AbortSignal
     ) => Promise<SorbetHostSettings>;
     updateHostSettings: (
       patch: SorbetHostSettingsUpdate,
       signal?: AbortSignal,
-      options?: { includeLocale?: boolean; includeTools?: boolean }
+      options?: { includeLocale?: boolean }
     ) => Promise<SorbetHostSettings>;
     /** Machine-wide Sorbet/Pi plugin scan and `plugins.json` configuration. */
     scanPlugins: (
@@ -2232,20 +2228,23 @@ export class MessageHandler {
   }
 
   /**
-   * Settings > Lody Agent stores per-machine session defaults on the Provider.
-   * A request that names a value keeps it; the defaults only fill what it left
-   * out, e.g. a session created from the CLI or MCP without a run config.
+   * Provider `sessionDefaults` (and Bot-level `runConfig` for Bot sessions)
+   * supply defaults for whatever a turn leaves unset — covering CLI, MCP, and
+   * Agent Role turns without overriding any value the turn explicitly names.
    */
   private async withProviderSessionDefaults(
     config: AcpSessionRunConfig,
     sessionDoc: SessionDocument,
     agentConfigIdOverride?: AgentConfigId | null
   ): Promise<AcpSessionRunConfig> {
-    if (config.cliType !== 'builtin' || config.agentType !== 'sorbet') return config;
     let resolved = config;
     try {
       const sessionMeta = await sessionDoc.getMetaState();
-      if (isBotSession(sessionMeta)) {
+      if (
+        config.cliType === 'builtin' &&
+        config.agentType === 'sorbet' &&
+        isBotSession(sessionMeta)
+      ) {
         const bot = await readWorkspaceBotForSession(
           this.workspaceDocument.repo,
           this.workspaceId,
@@ -2330,6 +2329,7 @@ export class MessageHandler {
       sessionDoc: SessionDocument;
       basedOnUserTurnId?: string;
       agentConfigId?: AgentConfigId | null;
+      skipProviderSessionDefaults?: boolean;
       signal?: AbortSignal;
     }
   ): Promise<void> {
@@ -2339,11 +2339,12 @@ export class MessageHandler {
         : typeof session.getAgentIdentity === 'function'
           ? (session.getAgentIdentity().agentConfigId ?? null)
           : undefined;
-    const resolvedConfig = await this.withProviderSessionDefaults(
-      config,
-      context.sessionDoc,
-      targetAgentConfigId
-    );
+    // Goal-control turns deliberately carry no run configuration so resuming
+    // preserves the session's active model/mode/permission instead of resetting
+    // them to Provider defaults.
+    const resolvedConfig = context.skipProviderSessionDefaults
+      ? config
+      : await this.withProviderSessionDefaults(config, context.sessionDoc, targetAgentConfigId);
     const state = this.store.get(session.sessionId);
     state.applyingConfigDepth += 1;
     let result: AcpSessionRunConfigApplyResult;
@@ -4610,6 +4611,21 @@ export class MessageHandler {
           { noticeId: `native-work-interrupted-${turnId}` }
         );
       },
+      recordTurnCancelledByAgent: async (sessionId, turnId) => {
+        if (
+          this.deletedSessionIds.has(sessionId) ||
+          this.sessionManager.isArchiveInFlight(sessionId)
+        )
+          return;
+        await this.recordAgentWarning(
+          sessionId,
+          {
+            message: 'The agent stopped before finishing this turn.',
+            source: 'turnCancelledByAgent',
+          },
+          { noticeId: `turn-cancelled-by-agent:${turnId}` }
+        );
+      },
       maybeGenerateAndStoreSessionTitle: async (
         sessionId,
         cliType,
@@ -5629,7 +5645,7 @@ export class MessageHandler {
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
                 sorbetProviderEndpoints: SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION,
                 sorbetLocalProviders: SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
                 sorbetPlugins: SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
@@ -5638,7 +5654,7 @@ export class MessageHandler {
                       sorbetProviderEndpointsRemote:
                         SORBET_PROVIDER_ENDPOINTS_REMOTE_PROTOCOL_VERSION,
                       sorbetLocalProvidersRemote: SORBET_LOCAL_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
                       sorbetPluginsRemote: SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
                     }
                   : {
@@ -8522,7 +8538,7 @@ export class MessageHandler {
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
                 sorbetProviderEndpoints: SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION,
                 sorbetLocalProviders: SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
                 sorbetPlugins: SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
@@ -8531,7 +8547,7 @@ export class MessageHandler {
                       sorbetProviderEndpointsRemote:
                         SORBET_PROVIDER_ENDPOINTS_REMOTE_PROTOCOL_VERSION,
                       sorbetLocalProvidersRemote: SORBET_LOCAL_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
                       sorbetPluginsRemote: SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
                     }
                   : {
@@ -10403,7 +10419,6 @@ export class MessageHandler {
                   {
                     includeHarnessFeedback: request.params.includeHarnessFeedback === true,
                     includeLocale: request.params.includeLocale === true,
-                    includeTools: request.params.includeTools === true,
                   },
                   signal
                 ),
@@ -10414,10 +10429,7 @@ export class MessageHandler {
               settings: await this.sorbetCredentials.updateHostSettings(
                 request.params.patch,
                 signal,
-                {
-                  includeLocale: request.params.includeLocale === true,
-                  includeTools: request.params.includeTools === true,
-                }
+                { includeLocale: request.params.includeLocale === true }
               ),
             });
           } catch {
@@ -13829,19 +13841,14 @@ export class MessageHandler {
       stopSignal && agentSignal
         ? AbortSignal.any([stopSignal, agentSignal])
         : (stopSignal ?? agentSignal);
-    const abortSource = () => (stopSignal?.aborted ? 'turn_stopped' : 'agent_aborted');
     const isAskUserQuestionRequest = isAskUserQuestionPermissionRequest(request);
     const askUserQuestionMeta = isAskUserQuestionRequest
       ? parseAskUserQuestionPermissionMeta(request._meta)
       : null;
     const permissionTimeoutMs =
       typeof askUserQuestionMeta?.autoResolveAt === 'number'
-        ? Math.min(
-            PERMISSION_REQUEST_TIMEOUT_MS,
-            Math.max(0, askUserQuestionMeta.autoResolveAt - getServerNow())
-          )
-        : PERMISSION_REQUEST_TIMEOUT_MS;
-    const usesProviderAutoResolution = permissionTimeoutMs < PERMISSION_REQUEST_TIMEOUT_MS;
+        ? Math.max(0, askUserQuestionMeta.autoResolveAt - getServerNow())
+        : undefined;
     const requestKind = isAskUserQuestionRequest ? 'ask_user_question' : 'permission';
     const questionTitle = isAskUserQuestionRequest
       ? getAskUserQuestionPermissionDisplayTitle(request)
@@ -13857,42 +13864,7 @@ export class MessageHandler {
       `[${sessionId}] Processing permission request ${requestId} for tool call ${request.toolCall.toolCallId}`
     );
 
-    const permissionRequestedAt = Date.now();
-    // acp/permission_requested (spec §8c, P0). Non-PII: only request/tool kinds.
-    captureCli(
-      'acp/permission_requested',
-      {
-        session_id: sessionId,
-        workspace_id: this.workspaceId,
-        request_kind: requestKind,
-        ...(toolKind ? { tool_kind: toolKind } : {}),
-      },
-      { tier: 'A' }
-    );
-    const capturePermissionResolved = (
-      outcome: 'allow' | 'deny' | 'cancelled' | 'timeout',
-      opts: { resolutionSource: string }
-    ): void => {
-      captureCli(
-        'acp/permission_resolved',
-        {
-          session_id: sessionId,
-          workspace_id: this.workspaceId,
-          request_kind: requestKind,
-          ...(toolKind ? { tool_kind: toolKind } : {}),
-          outcome,
-          wait_ms: Date.now() - permissionRequestedAt,
-          was_timeout: outcome === 'timeout',
-          resolution_source: opts.resolutionSource,
-        },
-        { tier: 'A' }
-      );
-    };
-
     if (signal?.aborted) {
-      capturePermissionResolved('cancelled', {
-        resolutionSource: abortSource(),
-      });
       return { outcome: { outcome: 'cancelled' } };
     }
 
@@ -13977,9 +13949,6 @@ export class MessageHandler {
 
     if (signal?.aborted) {
       await persistCancellationIfNeeded();
-      capturePermissionResolved('cancelled', {
-        resolutionSource: abortSource(),
-      });
       return { outcome: { outcome: 'cancelled' } };
     }
 
@@ -13991,9 +13960,6 @@ export class MessageHandler {
       this.logger.warn(
         `[${sessionId}] Permission request ${requestId} owner turn ended before waiting; cancelling`
       );
-      capturePermissionResolved('cancelled', {
-        resolutionSource: 'turn_ended',
-      });
       return { outcome: { outcome: 'cancelled' } };
     }
 
@@ -14001,9 +13967,6 @@ export class MessageHandler {
       this.logger.warn(
         `[${sessionId}] Permission request ${requestId} for tool call ${request.toolCall.toolCallId} could not be attached to an active assistant entry; cancelling to avoid waiting for an unobservable permission outcome`
       );
-      capturePermissionResolved('cancelled', {
-        resolutionSource: 'unobservable',
-      });
       return { outcome: { outcome: 'cancelled' } };
     }
 
@@ -14036,10 +13999,8 @@ export class MessageHandler {
         return { outcome: { outcome: 'cancelled' } };
       }
       if (stopSignal?.aborted) {
-        capturePermissionResolved('cancelled', { resolutionSource: 'turn_stopped' });
         return { outcome: { outcome: 'cancelled' } };
       }
-      capturePermissionResolved('allow', { resolutionSource: 'run_config_auto_approve' });
       return { outcome: automaticOutcome };
     }
 
@@ -14173,14 +14134,13 @@ export class MessageHandler {
     this.permissionRequestStartTimes.set(requestId, Date.now());
 
     return new Promise<RequestPermissionResponse>((resolve) => {
-      let timedOutResolution = false;
       let unsubscribe: (() => void) | null = null;
       let unsubscribeConfig: (() => void) | undefined;
       let timeoutId: NodeJS.Timeout | null = null;
       let resolving = false;
       const onSignalAbort = () => {
         if (resolved) return;
-        void resolveWithOutcome({ outcome: 'cancelled' }, abortSource(), true);
+        void resolveWithOutcome({ outcome: 'cancelled' }, true);
       };
 
       const cleanup = () => {
@@ -14204,7 +14164,6 @@ export class MessageHandler {
 
       const resolveWithOutcome = async (
         outcome: RequestPermissionResponse['outcome'],
-        resolutionSource: string = 'client',
         persistOutcome = false
       ) => {
         if (resolved || resolving) return;
@@ -14320,14 +14279,6 @@ export class MessageHandler {
                 : { outcome: 'cancelled' },
           })
         );
-        if (!timedOutResolution) {
-          capturePermissionResolved(
-            effectiveOutcome.outcome === 'selected' ? 'allow' : 'cancelled',
-            {
-              resolutionSource,
-            }
-          );
-        }
         if (notificationService) {
           void permissionInboxRecordPromise.then(async () => {
             await this.runTurnCloudSideEffect(
@@ -14504,7 +14455,7 @@ export class MessageHandler {
         await checkForOutcome();
         if (resolved || isAskUserQuestionRequest) return;
         const outcome = agentClient?.getAutomaticToolPermissionOutcome(request, pending);
-        if (outcome) await resolveWithOutcome(outcome, 'run_config_auto_approve', true);
+        if (outcome) await resolveWithOutcome(outcome, true);
       };
       if (agentClient && !isAskUserQuestionRequest) {
         let wasAutomatic =
@@ -14528,53 +14479,43 @@ export class MessageHandler {
         void checkAutomaticOutcome(false);
       }
 
-      timeoutId = setTimeout(() => {
-        void (async () => {
-          if (resolved) return;
+      if (permissionTimeoutMs !== undefined) {
+        timeoutId = setTimeout(() => {
+          void (async () => {
+            if (resolved) return;
 
-          if (usesProviderAutoResolution) {
             this.logger.debug(
-              `[${sessionId}] Provider auto-resolved permission request ${requestId}`
+              `[${sessionId}] Provider auto-resolved permission request ${requestId} after ${permissionTimeoutMs}ms`
             );
-          } else {
-            this.logger.warn(`Permission request timed out for session ${sessionId}`);
-          }
-          this.logger.debug(
-            `[${sessionId}] Permission request ${requestId} timed out after ${permissionTimeoutMs}ms`
-          );
 
-          timedOutResolution = true;
-          capturePermissionResolved('timeout', {
-            resolutionSource: usesProviderAutoResolution ? 'provider_auto_resolution' : 'timeout',
-          });
-
-          if (
-            !(
-              backend.kind === 'roost' &&
-              backend.adoptPermissionOutcome &&
-              this.workspaceDocument.isEncryptedWorkspace?.()
-            )
-          ) {
-            try {
-              await updatePermissionOutcomeInHistory(
-                doc,
-                requestId,
-                { outcome: 'cancelled' },
-                this.logger,
-                backend
-              );
-            } catch (error) {
-              this.logger.error(
-                `[${sessionId}] Failed to update permission timeout in history: ${formatErrorMessage(
-                  error
-                )}`
-              );
+            if (
+              !(
+                backend.kind === 'roost' &&
+                backend.adoptPermissionOutcome &&
+                this.workspaceDocument.isEncryptedWorkspace?.()
+              )
+            ) {
+              try {
+                await updatePermissionOutcomeInHistory(
+                  doc,
+                  requestId,
+                  { outcome: 'cancelled' },
+                  this.logger,
+                  backend
+                );
+              } catch (error) {
+                this.logger.error(
+                  `[${sessionId}] Failed to update permission timeout in history: ${formatErrorMessage(
+                    error
+                  )}`
+                );
+              }
             }
-          }
 
-          void resolveWithOutcome({ outcome: 'cancelled' });
-        })();
-      }, permissionTimeoutMs);
+            void resolveWithOutcome({ outcome: 'cancelled' });
+          })();
+        }, permissionTimeoutMs);
+      }
     });
   }
 
@@ -16094,6 +16035,11 @@ export class MessageHandler {
         this.hasSessionActivePresence(sessionId) ||
         this.pendingPermissionRequests.has(sessionId) ||
         this.sessionDispatchWatcher.hasPendingDispatch(sessionId),
+      hasOtherWorkExcluding: (sessionId, turnId) =>
+        this.operationCoordinator.hasPendingWorkForRequester(sessionId) ||
+        this.hasSessionActivePresence(sessionId) ||
+        this.pendingPermissionRequests.has(sessionId) ||
+        this.sessionDispatchWatcher.hasPendingDispatchOtherThan(sessionId, turnId),
       hasGoal: (sessionId) => this.hasActiveGoal(sessionId),
       nativeActivity: (sessionId) => {
         const work = this.getNativeWork(sessionId);

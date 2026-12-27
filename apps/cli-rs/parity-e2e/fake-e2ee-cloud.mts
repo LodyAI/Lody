@@ -268,6 +268,11 @@ export async function startFakeE2eeCloud(options: {
     return true;
   };
   const failures: { pattern: string | RegExp; status: number }[] = [];
+  const persistentFailures: {
+    pattern: string | RegExp;
+    status: number;
+    methods?: ReadonlySet<string>;
+  }[] = [];
   const modifications: (string | RegExp)[] = [];
   const holds: {
     pattern: string | RegExp;
@@ -676,6 +681,7 @@ export async function startFakeE2eeCloud(options: {
     offsetMs = 0;
     streamsFaults.length = 0;
     failures.length = 0;
+    persistentFailures.length = 0;
     modifications.length = 0;
     holds.length = 0;
     tokens.clear();
@@ -836,6 +842,11 @@ export async function startFakeE2eeCloud(options: {
         if (url.pathname.startsWith(`/ds/${bucketId}/`) && takeStreamsFault(503)) {
           return json(503, { error: 'injected_streams_failure' });
         }
+        const persistentFault = persistentFailures.find(
+          ({ pattern, methods }) =>
+            (!methods || methods.has((req.method ?? 'GET').toUpperCase())) &&
+            (matches(pattern, url.pathname) || matches(pattern, convexPath))
+        );
         const faultIndex = failures.findIndex(
           ({ pattern }) => matches(pattern, url.pathname) || matches(pattern, convexPath)
         );
@@ -852,6 +863,7 @@ export async function startFakeE2eeCloud(options: {
             if (res.destroyed || req.destroyed) return null;
           }
         }
+        if (persistentFault) return json(persistentFault.status, { error: 'injected_failure' });
         if (faultIndex >= 0)
           return json(failures.splice(faultIndex, 1)[0]!.status, { error: 'injected_failure' });
         if (url.pathname === '/api/time' && req.method === 'GET') {
@@ -1506,6 +1518,24 @@ export async function startFakeE2eeCloud(options: {
     },
     failOnce(pathPattern: string | RegExp, status: number) {
       failures.push({ pattern: pathPattern, status });
+    },
+    failWhile(
+      pathPattern: string | RegExp,
+      status: number,
+      options?: { methods?: readonly string[] }
+    ) {
+      const rule = {
+        pattern: pathPattern,
+        status,
+        methods: options?.methods
+          ? new Set(options.methods.map((method) => method.toUpperCase()))
+          : undefined,
+      };
+      persistentFailures.push(rule);
+      return () => {
+        const index = persistentFailures.indexOf(rule);
+        if (index >= 0) persistentFailures.splice(index, 1);
+      };
     },
     tamperNextCiphertext(streamPattern: string | RegExp) {
       modifications.push(streamPattern);

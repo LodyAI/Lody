@@ -3,6 +3,7 @@ import {
   ACP_CAPABILITY_FETCH_TIME_RENEW_AFTER_MS,
   canStartBotSession,
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  getAcpCapabilityCacheEntryAuthority,
   getAcpCapabilityCacheKey,
   getMachineFlockAcpCapabilities,
   machineFlockKeys,
@@ -145,87 +146,82 @@ describe('MachineDocument ACP capabilities', () => {
     expect((await document.getAcpCapabilities(configId))?.availableCommands).toEqual(commands);
   });
 
-  it.each([
-    { cliType: 'builtin' as const, agentType: 'antigravity' },
-    { cliType: 'registry' as const, agentType: 'antigravity-acp' },
-  ])(
-    'keeps all Antigravity quota windows visible after $cliType session snapshots',
-    async (agent) => {
-      const flock = new FakeMachineFlock();
-      const document = new MachineDocument(
+  it('keeps all Antigravity quota windows visible after builtin session snapshots', async () => {
+    const agent = { cliType: 'builtin' as const, agentType: 'antigravity' };
+    const flock = new FakeMachineFlock();
+    const document = new MachineDocument(
+      {
+        openFlockDoc: async () => ({ flock, syncOnce: async () => {} }),
+        flush: async () => {},
+      } as unknown as LoroRepo,
+      'workspace-1' as WorkspaceId,
+      'machine-1' as MachineId
+    );
+    const configId = 'quota-provider' as AgentConfigId;
+    const windows = ['Gemini Models', 'Claude and GPT models'].flatMap((label) =>
+      [604_800, 18_000].map((windowDurationSeconds) => ({
+        label,
+        windowDurationSeconds,
+        usedPercent: 25,
+        resetsAtEpochSeconds: null,
+      }))
+    );
+    await document.updateRateLimits(configId, agent.agentType, {
+      limitId: agent.agentType,
+      scope: { providerId: 'antigravity' },
+      windows,
+    });
+    const write = async (rateLimits?: { version: 1; query?: true }) => {
+      await document.updateAcpCapabilities(
+        configId,
+        agent.cliType,
+        agent.agentType,
+        [],
+        [],
+        undefined,
+        undefined,
+        false,
+        'same-runtime',
+        undefined,
+        false,
+        undefined,
+        { rateLimits }
+      );
+      const rows = readMachineFlockRowsFromFlock(flock);
+      const capability = getMachineFlockAcpCapabilities(rows)[configId]?.rateLimits;
+      expect(capability).toEqual({ version: 1, query: true });
+      expect(
+        canShowSubscriptionRateLimits({
+          ...agent,
+          config: { env: { LANG: 'en_US.UTF-8', HTTPS_PROXY: 'http://localhost:8080' } },
+          capability,
+        })
+      ).toBe(true);
+      expect(
+        getAgentRateLimitEntries(getMachineFlockRateLimits(rows), agent.agentType, configId)[0]
+          ?.limits.windows
+      ).toEqual(windows);
+    };
+    await write({ version: 1, query: true });
+    for (const modelId of ['model-a', 'model-b']) {
+      const session = normalizeAcpSessionCapabilities(
         {
-          openFlockDoc: async () => ({ flock, syncOnce: async () => {} }),
-          flush: async () => {},
-        } as unknown as LoroRepo,
-        'workspace-1' as WorkspaceId,
-        'machine-1' as MachineId
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: modelId,
+              options: [{ value: modelId, name: modelId }],
+            },
+          ],
+        },
+        { agent }
       );
-      const configId = 'quota-provider' as AgentConfigId;
-      const windows = ['Gemini Models', 'Claude and GPT models'].flatMap((label) =>
-        [604_800, 18_000].map((windowDurationSeconds) => ({
-          label,
-          windowDurationSeconds,
-          usedPercent: 25,
-          resetsAtEpochSeconds: null,
-        }))
-      );
-      await document.updateRateLimits(configId, agent.agentType, {
-        limitId: agent.agentType,
-        scope: { providerId: 'antigravity' },
-        windows,
-      });
-      const write = async (rateLimits?: { version: 1; query?: true }) => {
-        await document.updateAcpCapabilities(
-          configId,
-          agent.cliType,
-          agent.agentType,
-          [],
-          [],
-          undefined,
-          undefined,
-          false,
-          'same-runtime',
-          undefined,
-          false,
-          undefined,
-          { rateLimits }
-        );
-        const rows = readMachineFlockRowsFromFlock(flock);
-        const capability = getMachineFlockAcpCapabilities(rows)[configId]?.rateLimits;
-        expect(capability).toEqual({ version: 1, query: true });
-        expect(
-          canShowSubscriptionRateLimits({
-            ...agent,
-            config: { env: { LANG: 'en_US.UTF-8', HTTPS_PROXY: 'http://localhost:8080' } },
-            capability,
-          })
-        ).toBe(true);
-        expect(
-          getAgentRateLimitEntries(getMachineFlockRateLimits(rows), agent.agentType, configId)[0]
-            ?.limits.windows
-        ).toEqual(windows);
-      };
-      await write({ version: 1, query: true });
-      for (const modelId of ['model-a', 'model-b']) {
-        const session = normalizeAcpSessionCapabilities(
-          {
-            configOptions: [
-              {
-                id: 'model',
-                name: 'Model',
-                category: 'model',
-                type: 'select',
-                currentValue: modelId,
-                options: [{ value: modelId, name: modelId }],
-              },
-            ],
-          },
-          { agent }
-        );
-        await write(session.rateLimits);
-      }
+      await write(session.rateLimits);
     }
-  );
+  });
 
   it('keeps advertised sign-in methods when the writer did not ask the agent again', async () => {
     vi.useFakeTimers();
@@ -321,13 +317,14 @@ describe('MachineDocument ACP capabilities', () => {
     const write = (
       models: { modelId: string; name: string }[],
       configOptions: AcpConfigOptionSummary[] | undefined,
-      sourceVersion = 'runtime-1'
+      sourceVersion = 'runtime-1',
+      modes: { id: string; name: string }[] = []
     ) =>
       document.updateAcpCapabilities(
         configId,
         'registry',
         'example',
-        [],
+        modes,
         models,
         configOptions,
         undefined,
@@ -336,17 +333,45 @@ describe('MachineDocument ACP capabilities', () => {
       );
     const usable = await write([{ modelId: 'a', name: 'A' }], undefined);
 
-    // A network blip or auth lag answers with nothing, or with a model picker without choices.
+    // A network blip or auth lag answers with nothing, a model picker without choices,
+    // or mode-only non-model capabilities with the model catalog omitted.
     const emptyPicker: AcpConfigOptionSummary[] = [
       { id: 'model', name: 'Model', category: 'model', type: 'select', options: [] },
     ];
-    for (const configOptions of [undefined, emptyPicker]) {
-      await expect(write([], configOptions)).resolves.toEqual(usable);
+    const modeOnlyPicker: AcpConfigOptionSummary[] = [
+      {
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        type: 'select',
+        currentValue: 'default',
+        options: [{ value: 'default', name: 'Default' }],
+      },
+    ];
+    for (const [configOptions, modes] of [
+      [undefined, []],
+      [emptyPicker, []],
+      [modeOnlyPicker, [{ id: 'default', name: 'Default' }]],
+    ] as const) {
+      await expect(write([], configOptions, 'runtime-1', [...modes])).resolves.toEqual(usable);
       expect(await document.getAcpCapabilities(configId)).toEqual(usable);
     }
 
+    // A degraded empty-select row must never be overwritten by a mode-only snapshot of the
+    // same launch, which would flip authority from degraded to authoritative.
+    const degraded = await write([], emptyPicker, 'runtime-2', [
+      { id: 'default', name: 'Default' },
+    ]);
+    expect(getAcpCapabilityCacheEntryAuthority(degraded, undefined)).toBe('degraded');
+    await expect(
+      write([], modeOnlyPicker, 'runtime-2', [{ id: 'default', name: 'Default' }])
+    ).resolves.toEqual(degraded);
+    const storedAfterModeOnly = await document.getAcpCapabilities(configId);
+    expect(storedAfterModeOnly).toEqual(degraded);
+    expect(getAcpCapabilityCacheEntryAuthority(storedAfterModeOnly, undefined)).toBe('degraded');
+
     // A changed launch describes a different catalog, so its answer is recorded as is.
-    const relaunched = await write([], undefined, 'runtime-2');
+    const relaunched = await write([], undefined, 'runtime-3');
     expect(relaunched.models).toEqual([]);
     expect(await document.getAcpCapabilities(configId)).toEqual(relaunched);
   });

@@ -2166,3 +2166,105 @@ async fn e2ee_rpc_stays_in_the_encrypted_bucket_and_halts_on_upgrade() {
         "halted workspace must not issue any remote stream requests"
     );
 }
+
+#[tokio::test]
+async fn e2ee_controller_local_activate_maps_e2ee_not_authenticated_to_account_unavailable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let account_id = "acc-e2ee-auth";
+    let ws_id = "ws_e2ee_auth";
+    let machine_id = "machine-e2ee-auth";
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+
+    let mut owner = new_owner_group(account_id);
+    let cloud = Arc::new(Mutex::new(MockCloudState {
+        expected_auth_token: "cli-tok-1".to_string(),
+        streams_token: "ec-tok-auth".to_string(),
+        workspace_id: ws_id.to_string(),
+        account_id: account_id.to_string(),
+        genesis_hash: to_lower_hex(&owner.genesis_hash),
+        ..Default::default()
+    }));
+    owner.sync_into_cloud(&mut cloud.lock());
+    let (origin, _srv) = spawn_mock_cloud(Arc::clone(&cloud)).await;
+    cloud.lock().gateway_origin = origin.clone();
+
+    let bridge = Arc::new(RecordingKeyringBridge::default());
+    let wipe_fence = Arc::new(LocalFsE2eeWipeFence::new(tmp.path()));
+
+    let mut cfg = E2eeMachineControllerConfig::new(
+        build_test_profile(&origin),
+        tmp.path().to_path_buf(),
+        machine_id,
+        Arc::clone(&clock) as Arc<dyn ClockPort>,
+    );
+    cfg.custody_mode = ControllerCustodyMode::DeterministicDev;
+    cfg.auth_token = None;
+    cfg.cli_token = None;
+    cfg.keyring_bridge = Arc::clone(&bridge) as Arc<dyn E2eeKeyringBridgePort>;
+    cfg.wipe_fence = Arc::clone(&wipe_fence) as Arc<dyn E2eeWipeFencePort>;
+    let controller = Arc::new(E2eeMachineLifecycleController::new(cfg).unwrap());
+
+    let psid = [0x44u8; 16];
+    let prep_val = controller
+        .handle_local_pairing(prepare_request_json(
+            machine_id, account_id, ws_id, &owner, psid,
+        ))
+        .await
+        .unwrap();
+    let prep: LocalE2eePrepareResponseV2 = serde_json::from_value(prep_val).unwrap();
+    {
+        let mut g = cloud.lock();
+        owner.admit_prepared_machine(&prep, &mut g);
+        owner.sync_into_cloud(&mut g);
+        g.mailboxes.push(owner.mail_epoch_to_machine(0, &prep));
+    }
+    let act_req =
+        activate_request_json(machine_id, account_id, ws_id, &owner, psid, prep.device_id);
+
+    // 1. Backend e2ee_not_authenticated flows through fetch_and_verify_ledger_for_join
+    //    -> JoinLedgerNotAuthenticated -> handle_activate -> e2ee_account_unavailable.
+    cloud.lock().history_failure = Some((
+        StatusCode::OK,
+        json!({
+            "status": "error",
+            "errorMessage": "e2ee_not_authenticated",
+            "errorData": { "code": "e2ee_not_authenticated" },
+        }),
+    ));
+    let err = controller
+        .handle_local_pairing(act_req.clone())
+        .await
+        .expect_err("e2ee_not_authenticated must fail activate");
+    assert_eq!(err.kind, PortErrorKind::Unauthorized);
+    assert_eq!(err.message(), "e2ee_account_unavailable");
+
+    // 2. Other Unauthorized codes stay Unauthorized without mapping to e2ee_account_unavailable.
+    cloud.lock().history_failure = Some((
+        StatusCode::OK,
+        json!({
+            "status": "error",
+            "errorMessage": "e2ee_unauthorized",
+            "errorData": { "code": "e2ee_unauthorized" },
+        }),
+    ));
+    let other_err = controller
+        .handle_local_pairing(act_req.clone())
+        .await
+        .expect_err("e2ee_unauthorized must fail activate");
+    assert_eq!(other_err.kind, PortErrorKind::Unauthorized);
+    assert_ne!(other_err.message(), "e2ee_account_unavailable");
+
+    // 3. Clearing the failure and setting cli_token lets activate succeed and unlock epoch 0.
+    cloud.lock().history_failure = None;
+    controller.set_cli_token(Some("cli-tok-1".to_string()));
+    let act_res = controller.handle_local_pairing(act_req).await.unwrap();
+    assert_eq!(act_res, json!({ "ok": true, "type": "activate" }));
+    assert!(matches!(
+        controller.mount_state(ws_id),
+        E2eeWorkspaceMountState::Unlocked {
+            active_epoch: 0,
+            sealing_held: false,
+            ..
+        }
+    ));
+}

@@ -319,10 +319,12 @@ impl DaemonRuntime {
                     },
                 );
             }));
-        if let Ok(h) = tokio::runtime::Handle::try_current() {
-            runner.start_idle_gc_loop(&h);
-        } else if let Some(rt) = &self.owned_tokio {
-            runner.start_idle_gc_loop(rt.handle());
+        if self.deps.storage_lease_mode == lody_ports::StorageLeaseMode::OnlineHost {
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                runner.start_idle_gc_loop(&h);
+            } else if let Some(rt) = &self.owned_tokio {
+                runner.start_idle_gc_loop(rt.handle());
+            }
         }
         runner
     }
@@ -342,9 +344,9 @@ impl DaemonRuntime {
     }
 
     pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
-        self.permission_timeout = timeout;
+        self.permission_timeout = Some(timeout);
         if let Some(runner) = &self.loro_runner {
-            runner.set_permission_timeout(timeout);
+            runner.set_permission_timeout(Some(timeout));
         }
         self
     }
@@ -352,6 +354,12 @@ impl DaemonRuntime {
     pub fn set_history_sync_timeout(&self, timeout: Duration) {
         if let Some(runner) = &self.loro_runner {
             runner.set_history_sync_timeout(timeout);
+        }
+    }
+
+    pub fn set_degraded_retry_delay(&self, delay: Duration) {
+        if let Some(runner) = &self.loro_runner {
+            runner.set_degraded_retry_delay(delay);
         }
     }
 

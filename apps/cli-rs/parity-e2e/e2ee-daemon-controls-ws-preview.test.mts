@@ -59,12 +59,14 @@ import {
   createLoroStreamUrl,
   getLoroStreamIdForDocId,
 } from '../../../packages/shared/src/loro-streams-routing.ts';
+import { streamsSnapshotCodec } from '../../../packages/shared/src/streams-snapshot-codec.ts';
 import {
   assistantText,
   journeyDeps,
   parseMcpCallRaw,
   runLoroTurnAndWaitReply,
   seedLoroSessionMetaAndOpen,
+  signUserTurn,
   waitForDaemonUnlocked,
 } from './e2ee-rig.mts';
 import { repoRoot, scanDirectoryForCanaries, spawnRustDaemon } from './e2ee-e2e-lib.mts';
@@ -261,6 +263,7 @@ async function readEncryptedSessionHistoryIndependent(rig: Rig, sessionId: strin
           const reader = new StreamsCrdt({
             streamUrl,
             adapter: createLoroDocAdapter(doc),
+            snapshotCodec: streamsSnapshotCodec,
             auth: tokRes.token,
             e2ee: {
               readPolicy: 'encrypted-only',
@@ -679,33 +682,47 @@ test(
           scope: 'flock-doc' as const,
           flockDocId: `${rig.workspaceId}:mf:${rig.ownerMachineId}`,
         };
-        const setupPeer = `setup-${rig.rng.hex(4)}`;
-        await dp.join(rig.workspaceId, setupPeer, mfRoom);
-        const mf = new Flock(setupPeer);
-        mf.set(['agentConfig', cfgId], {
-          id: cfgId,
-          machineId: rig.ownerMachineId,
-          cliType: 'custom',
-          agentType: 'scripted-acp',
-          name: 'Scripted ACP Traced E2EE',
-          description: 'Real scripted ACP binary with event-log trace',
-          env: {},
-          customAcp: { command: rig.acpBin, args: ['--event-log', acpEventLogPath] },
-        });
-        mf.set(['agentConfig', ctrlCfgId], {
-          id: ctrlCfgId,
-          machineId: rig.ownerMachineId,
-          cliType: 'custom',
-          agentType: 'scripted-acp',
-          name: 'Scripted ACP Controller',
-          description: 'Untraced controller scripted ACP binary',
-          env: {},
-          customAcp: { command: rig.acpBin, args: [] },
-        });
-        dp.sendUpdate(rig.workspaceId, setupPeer, mfRoom, {
-          kind: 'flock-json',
-          bundle: mf.exportJson(),
-        });
+        for (const agentCfg of [
+          {
+            id: cfgId,
+            machineId: rig.ownerMachineId,
+            cliType: 'custom',
+            agentType: 'scripted-acp',
+            name: 'Scripted ACP Traced E2EE',
+            description: 'Real scripted ACP binary with event-log trace',
+            env: {},
+            customAcp: { command: rig.acpBin, args: ['--event-log', acpEventLogPath] },
+          },
+          {
+            id: ctrlCfgId,
+            machineId: rig.ownerMachineId,
+            cliType: 'custom',
+            agentType: 'scripted-acp',
+            name: 'Scripted ACP Controller',
+            description: 'Untraced controller scripted ACP binary',
+            env: {},
+            customAcp: { command: rig.acpBin, args: [] },
+          },
+        ]) {
+          const saved = await journeyDeps.udsRequest(run, '/machine-rpc', {
+            body: {
+              workspaceId: rig.workspaceId,
+              machineId: rig.ownerMachineId,
+              method: 'machine/agent-config',
+              params: {
+                action: 'save',
+                operationId: randomUUID(),
+                expectedRevision: null,
+                config: agentCfg,
+              },
+            },
+          });
+          assert.equal(saved.status, 200, `machine/agent-config save failed: ${saved.raw}`);
+          assert.ok(
+            saved.data?.ok && saved.data.result?.outcome?.ok,
+            `scripted Agent save failed for ${agentCfg.id}: ${saved.raw}`
+          );
+        }
         await journeyDeps.waitFor(
           async () => {
             const snap = await dp.join(rig.workspaceId, `cfg-chk-${rig.rng.hex(3)}`, mfRoom);
@@ -745,6 +762,8 @@ test(
           userId: rig.accountId,
           prompt: '[SCRIPTED:REPLY:ctrl-ready]',
           turnId: `t-ctrl-init-${rig.rng.hex(4)}`,
+          rig,
+          machineId: rig.ownerMachineId,
         });
 
         const callCtrlMcp = async (toolName: string, argsObj: Record<string, unknown>) => {
@@ -760,6 +779,8 @@ test(
             prompt: `[SCRIPTED:MCP_CALL:lody:${toolName}:${JSON.stringify(argsObj)}]`,
             turnId: `t-mcp-${toolName}-${rig.rng.hex(4)}`,
             timeoutMs: 30_000,
+            rig,
+            machineId: rig.ownerMachineId,
           });
           const raw = parseMcpCallRaw(assistantText(res.replyEntry), 'lody', toolName);
           let parsed: any = raw;
@@ -789,12 +810,25 @@ test(
           });
 
         const submitDirectTurn = async (turnId: string, prompt: string) => {
+          const e2eeIntent = await signUserTurn(rig, {
+            machineId: rig.ownerMachineId,
+            sessionId: targetSid,
+            turnId,
+            inputConfig: {
+              prompt,
+              cliType: 'custom',
+              agentType: 'scripted-acp',
+              modelId: 'v2-pro',
+              modeId: 'agent',
+            },
+          });
           const doc = new LoroDoc();
           appendSessionUserTurn(doc, targetSid, turnId, prompt, {
             userId: rig.accountId,
             agentType: 'scripted-acp',
             modelId: 'v2-pro',
             modeId: 'agent',
+            e2eeIntent,
           });
           dp.sendUpdate(rig.workspaceId, 'target-peer', targetSessionRoom, {
             kind: 'doc-update',
@@ -894,7 +928,11 @@ test(
         invalidVectors.push({
           label: 'session/preview-status:ambiguous-session',
           method: 'session/preview-status',
-          params: { sessionId: targetSid, sourceSessionId: ctrlSid, requestedByUserId: rig.accountId },
+          params: {
+            sessionId: targetSid,
+            sourceSessionId: ctrlSid,
+            requestedByUserId: rig.accountId,
+          },
           extra: { feature: true },
         });
         for (const [label, extra] of Object.entries({
@@ -1521,6 +1559,40 @@ test(
           requestId: `revoke-peer-${rig.rng.hex(6)}`,
           recordHex: hex(revokePeerRec),
         });
+        // Admit a fresh sentinel device strictly after RevokeDevice(peerDev) so the
+        // hash-chained ledger proves the daemon ingested the revocation before probing.
+        const postRevokeCustody = await openIsolatedNodeCustody(
+          join(rig.sandbox.root, 'post-revoke-sentinel-custody'),
+          rig.sandbox
+        );
+        const preparedPostRevoke = await Effect.runPromise(postRevokeCustody.prepareDevice());
+        const postRevokeAdmission = await Effect.runPromise(
+          prepareDeviceAdmission({
+            genesis: rig.genesis,
+            membershipId: rig.membershipId,
+            kind: 'personal',
+            signer: preparedPostRevoke.ledgerSigner,
+          })
+        );
+        const admitPostRevokeRec = await Effect.runPromise(
+          signLedgerRecord(
+            ok(
+              prepareLedgerCommand(
+                rig.currentView(),
+                ok(Bytes.deviceId(rig.owner.deviceId)),
+                postRevokeAdmission.command
+              )
+            ),
+            rig.owner.ledgerSigner
+          )
+        );
+        await rig.appendLedger({
+          requestId: `admit-post-revoke-${rig.rng.hex(6)}`,
+          recordHex: hex(admitPostRevokeRec),
+        });
+        const postRevokeDev = await Effect.runPromise(
+          postRevokeCustody.retainDevice(rig.genesis, preparedPostRevoke)
+        );
         await journeyDeps.waitFor(
           async () => {
             const ping = await sendEncryptedRpcEx({
@@ -1529,7 +1601,8 @@ test(
               machineDeviceId,
               method: 'session/preview-status',
               params: { sessionId: targetSid, requestedByUserId: rig.accountId },
-              signIntent: true,
+              signer: postRevokeDev,
+              signIntent: false,
               feature: true,
               waitForResponse: false,
             });
@@ -1537,7 +1610,7 @@ test(
             const resUrl = createLoroStreamUrl({
               baseUrl: gatewayBaseUrl,
               bucketId: 'lody-ec',
-              streamId: e2eeRpcResponseStream(rig.workspaceId, hex(rig.owner.deviceId)),
+              streamId: e2eeRpcResponseStream(rig.workspaceId, hex(postRevokeDev.deviceId)),
             });
             for (let i = 0; i < 6; i++) {
               const r = await fetch(`${resUrl}?offset=-1`, {

@@ -52,6 +52,12 @@ impl ApplicationService for PairingService {
                         .with_source(std::io::Error::other(SYNTHETIC_SECRET)),
                 );
             }
+            Some("not-authenticated") => {
+                return Err(PortError::new(
+                    PortErrorKind::Unauthorized,
+                    "e2ee_not_authenticated",
+                ));
+            }
             Some("invalid-response") => {
                 return Ok(json!({
                     "ok": true, "type": "activate", "secret": SYNTHETIC_SECRET
@@ -263,6 +269,12 @@ async fn electron_pairing_contract_over_the_daemons_control_socket() {
             pairing_request("prepare", "known-error"),
             503,
             json!({ "ok": false, "error": "e2ee_binding_conflict" }),
+        ),
+        (
+            PAIR_PATH,
+            pairing_request("activate", "not-authenticated"),
+            503,
+            json!({ "ok": false, "error": "e2ee_account_unavailable" }),
         ),
         (
             PAIR_PATH,

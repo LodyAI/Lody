@@ -2,7 +2,7 @@ import { absolutePageUrl, SITE_URL } from './site-url.mjs';
 import type { SiteBcp47Locale } from '../src/site-pages/shared';
 
 const DEFAULT_DESCRIPTION =
-  'Lody is a team workspace for running AI coding agents in parallel with isolated Git worktrees, live diff review, GitHub integration, and mobile access.';
+  'Lody is a workspace for running AI coding agents in parallel with isolated Git worktrees, live diff review, GitHub integration, and mobile access.';
 
 const OG_LOCALE_BY_BCP47: Record<SiteBcp47Locale, string> = {
   'en-US': 'en_US',
@@ -13,6 +13,17 @@ const OG_LOCALE_BY_BCP47: Record<SiteBcp47Locale, string> = {
   es: 'es_ES',
   fr: 'fr_FR',
   ru: 'ru_RU',
+};
+
+const HREFLANG_BY_BCP47: Record<SiteBcp47Locale, string> = {
+  'en-US': 'en',
+  'zh-CN': 'zh-CN',
+  'zh-Hant': 'zh-Hant',
+  ja: 'ja',
+  ko: 'ko',
+  es: 'es',
+  fr: 'fr',
+  ru: 'ru',
 };
 
 /** Append `| Lody` to a document head title unless it is already branded. */
@@ -99,7 +110,7 @@ export function pageHead(args: {
       ...(canonical ? [{ rel: 'canonical', href: canonical }] : []),
       ...(args.alternates ?? []).map((alternate) => ({
         rel: 'alternate',
-        hrefLang: alternate.lang,
+        hrefLang: HREFLANG_BY_BCP47[alternate.lang],
         href: absolutePageUrl(alternate.path),
       })),
       ...(args.alternates && args.alternates.length > 0

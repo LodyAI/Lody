@@ -54,6 +54,7 @@ import { DeletedWorkspaceBilling } from './deleted-workspace-billing';
 import { AccountMachinesOverview } from './account-machines-overview';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { AccountActionError } from '@/lib/account-action-error';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 
 const styles = stylex.create({
   empty: { margin: 0, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
@@ -135,7 +136,8 @@ function CloudAccountSettings({
   encryptedMembers: ((context: EncryptedMembersContext) => ReactNode) | undefined;
   workspaceSecuritySlot: ReactNode;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const billingLocale = i18n ? toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language) : undefined;
   const authClient = useAuthClient();
   const transferOwnership = useLegacyWorkspaceMutation(
     cloudOperations.auth.transferWorkspaceOwnership
@@ -197,8 +199,8 @@ function CloudAccountSettings({
     activeOrganizationId ? { workspaceId: activeOrganizationId } : 'skip'
   );
   const deleteBillingGuard = useMemo(
-    () => deriveWorkspaceDeleteBillingGuard(billingOverview, Date.now()),
-    [billingOverview]
+    () => deriveWorkspaceDeleteBillingGuard(billingOverview, Date.now(), billingLocale),
+    [billingOverview, billingLocale]
   );
 
   const sortedMembers = useMemo(() => {

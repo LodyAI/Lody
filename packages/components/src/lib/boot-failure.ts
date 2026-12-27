@@ -329,7 +329,7 @@ const LIGHT_VARS = `
 const DARK_VARS = `
   --bf-background: hsl(0 0% 6.3%);
   --bf-raised: hsl(0 0% 13.7%);
-  --bf-label: hsl(0 0% 100%);
+  --bf-label: hsl(0 0% 93%);
   --bf-secondary-label: hsl(0 0% 62.7%);
   --bf-tertiary-label: hsl(0 0% 45%);
   --bf-accent: hsl(27 100% 80%);
@@ -361,15 +361,17 @@ const STYLESHEET = `
 ${R} {${LIGHT_VARS}
   position: fixed; inset: 0; box-sizing: border-box; overflow-y: auto;
   display: flex; align-items: center; justify-content: center;
-  padding: 32px 24px 12vh;
+  padding: 52px 24px 12vh;
   background: var(--bf-background); color: var(--bf-label);
-  font-family: var(--font-sans, 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica Neue', Arial, 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif);
-  -webkit-font-smoothing: antialiased;
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'Inter Variable', 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif);
+  -webkit-font-smoothing: auto;
+  -moz-osx-font-smoothing: auto;
+  text-autospace: normal;
 }
-@media (prefers-color-scheme: dark) { ${R}:not([data-theme="light"]) {${DARK_VARS} } }
-${R}[data-theme="dark"] {${DARK_VARS} }
+@media (prefers-color-scheme: dark) { ${R}:not([data-theme="light"]) {${DARK_VARS} -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; } }
+${R}[data-theme="dark"] {${DARK_VARS} -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
 ${R} *, ${R} *::before, ${R} *::after { box-sizing: border-box; }
-${R} .bf-drag { position: fixed; inset: 0 0 auto 0; height: 44px; -webkit-app-region: drag; }
+${R} .bf-drag { position: fixed; inset: 0 0 auto 0; z-index: 10; height: 44px; -webkit-app-region: drag; }
 ${R} .bf-column {
   display: flex; flex-direction: column; align-items: center; gap: 16px; text-align: center;
   width: 100%; max-width: 440px; min-width: 0; margin-block: auto;
@@ -389,6 +391,7 @@ ${R} pre {
   align-self: stretch; text-align: start;
   margin: 0; min-width: 0; padding: 10px 12px; overflow: auto;
   border-radius: 10px; corner-shape: squircle; background: var(--bf-region);
+  box-shadow: inset 0 0 0 1px var(--si-edge);
   font-family: var(--font-mono, 'JetBrains Mono', ui-monospace, 'SF Mono', 'SFMono-Regular', Menlo, Consolas, monospace);
   font-size: 12px; line-height: 18px; color: var(--bf-secondary-label);
   white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text;
@@ -423,16 +426,17 @@ ${R} .bf-status { margin: 0; font-size: 12px; line-height: 16px; color: var(--bf
 ${R} .bf-status:empty { display: none; }
 ${R} .bf-status[data-tone="danger"] { color: var(--bf-destructive); }
 ${R} .bf-disclosure {
-  display: inline-flex; align-items: center; align-self: center; gap: 4px;
-  margin: 0; padding: 0; border: 0; background: transparent; box-shadow: none; outline: none;
+  display: inline-flex; align-items: center; justify-content: center; align-self: center; gap: 4px;
+  min-height: 28px; margin: 0; padding: 4px 10px; border: 0; border-radius: 7px;
+  background: transparent; box-shadow: none; outline: none;
   font: inherit; font-size: 12px; line-height: 16px; color: var(--bf-secondary-label); cursor: pointer;
-  transition: color 120ms ${EASE};
+  transition: color 120ms ${EASE}, background-color 120ms ${EASE}, box-shadow 120ms ${EASE};
 }
-${R} .bf-disclosure:hover { color: var(--bf-label); }
-${R} .bf-disclosure:focus-visible { color: var(--bf-label); text-decoration: underline; }
+${R} .bf-disclosure:hover { color: var(--bf-label); background-color: var(--bf-hover); }
+${R} .bf-disclosure:focus-visible { color: var(--bf-label); box-shadow: 0 0 0 2px var(--bf-accent); }
 ${R} .bf-disclosure svg { width: 14px; height: 14px; transition: transform 120ms ${EASE}; }
 ${R} .bf-disclosure[aria-expanded="true"] svg { transform: rotate(90deg); }
-${R} .bf-footnote { margin: 0; font-size: 12px; line-height: 16px; color: var(--bf-tertiary-label); text-wrap: pretty; }
+${R} .bf-footnote { margin: 0; font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; color: var(--bf-tertiary-label); text-wrap: pretty; }
 @media (prefers-reduced-motion: reduce) { ${R} * { transition: none !important; } }
 ${STATUS_ILLUSTRATION_CSS}
 `;
@@ -691,13 +695,18 @@ export function renderBootFailure(
   rootElement.innerHTML = '';
 
   const language = resolveBootFailureLanguage();
+  const bcp47Language = toBcp47Language(language);
   const copy = COPY[language];
   const { title, description } = describeFailure(copy, failureKind, options.surface ?? 'boot');
   const footnote = buildFootnote(copy, options.buildInfo);
 
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.lang = bcp47Language;
+  }
+
   const page = document.createElement('div');
   page.className = ROOT_CLASS;
-  page.setAttribute('lang', toBcp47Language(language));
+  page.setAttribute('lang', bcp47Language);
   const forcedTheme = resolveForcedTheme();
   if (forcedTheme) page.dataset.theme = forcedTheme;
 
@@ -706,8 +715,8 @@ export function renderBootFailure(
 
   page.innerHTML =
     `<div class="bf-drag" aria-hidden="true"></div>` +
-    `<div class="bf-column" role="alert">` +
-    `<div class="bf-header"><span class="bf-art">${STATUS_ILLUSTRATIONS.broken}</span>` +
+    `<div class="bf-column">` +
+    `<div class="bf-header" role="alert"><span class="bf-art">${STATUS_ILLUSTRATIONS.broken}</span>` +
     `<h1>${escapeHtml(title)}</h1>` +
     `<p class="bf-description">${escapeHtml(description)}</p>` +
     (diag.hint ? `<p class="bf-description">${escapeHtml(diag.hint)}</p>` : '') +

@@ -171,7 +171,7 @@ describe('logical parent, quiet unread, and watermark planning', () => {
     });
     const byId = new Map(layout.focus.map((row) => [row.id, row]));
     expect(byId.get('quiet')).toMatchObject({ unread: false, activityAt: NOW });
-    expect(byId.get('quiet-woken')).toMatchObject({ unread: true, woken: true });
+    expect(byId.get('quiet-woken')).toMatchObject({ unread: false, woken: true });
     expect(byId.get('human-prior-unread')).toMatchObject({ unread: true });
     expect(byId.get('legacy-fallback')).toMatchObject({ unread: true });
   });

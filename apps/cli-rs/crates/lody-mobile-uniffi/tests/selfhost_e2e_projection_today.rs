@@ -157,12 +157,14 @@ impl Drop for SelfhostServer {
 }
 
 struct EventCollector {
+    changed: std::sync::Condvar,
     events: Mutex<Vec<MobileClientEvent>>,
 }
 
 impl EventCollector {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            changed: std::sync::Condvar::new(),
             events: Mutex::new(Vec::new()),
         })
     }
@@ -185,6 +187,7 @@ impl EventCollector {
 impl MobileEventListener for EventCollector {
     fn on_client_event(&self, event: MobileClientEvent) {
         self.events.lock().unwrap().push(event);
+        self.changed.notify_all();
     }
 }
 
@@ -891,6 +894,12 @@ fn selfhost_projection_today_journey() {
         failures.push(format!(
             "BUG 5 (localProjects / projectSettings / schedules): {err}"
         ));
+    }
+
+    if let Err(err) =
+        long_history::check_long_history(&rt, &client_a, &peer_ns, &client_a_events, &ws, &user_id)
+    {
+        failures.push(format!("Long Loro history: {err}"));
     }
 
     if let Err(err) = check_bug4_presence_roost_and_items(
@@ -2780,3 +2789,6 @@ fn check_bug6_today(
     }
     Ok(())
 }
+
+#[path = "support/long_history.rs"]
+mod long_history;

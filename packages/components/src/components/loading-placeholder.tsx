@@ -50,6 +50,7 @@ const styles = stylex.create({
     fontSize: themeFontSize.sm,
     lineHeight: themeLineHeight.sm,
     fontWeight: themeFontWeight.medium,
+    textWrap: 'balance',
     color: themeColors.foreground,
   },
   description: {
@@ -57,6 +58,7 @@ const styles = stylex.create({
     maxWidth: '320px',
     fontSize: themeFontSize.xs,
     lineHeight: themeSpace[5],
+    textWrap: 'pretty',
   },
   contentDescription: {
     marginTop: themeSpace[1],

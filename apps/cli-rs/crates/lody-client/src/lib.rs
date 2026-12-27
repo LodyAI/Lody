@@ -71,5 +71,8 @@ pub use port::{
     ClientStatus, ConnectivityMode, E2eeState, LodyClientPort, SessionEvent, WorkspaceRolePolicy,
 };
 pub use rpc::roost_access::{check_workspace_e2ee_read_pregate, pregate_workspace_write};
-pub use runtime::{LodyClientRuntime, RuntimeRpcAccessClass, RuntimeRpcMethod};
+pub use runtime::{
+    LodyClientRuntime, ProfileBackendFactory, RuntimeRpcAccessClass, RuntimeRpcMethod,
+    SwappedProfileBackends,
+};
 pub use today::{MetaSessionTitleResolver, RepoTodayMetaStore};

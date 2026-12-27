@@ -32,6 +32,7 @@ import {
   BotConnectionPendingPairingSchema,
   BotConnectionRuntimeStatusSchema,
   ConnectorPluginIdSchema,
+  ConnectorPluginManifestSchema,
 } from './bot-connectors';
 import {
   BotConnectorStatusSummarySchema,
@@ -955,6 +956,7 @@ export const SessionForkSpecSchema = z
     targetContext: z
       .discriminatedUnion('kind', [
         z.object({ kind: z.literal('shared') }).strict(),
+        z.object({ kind: z.literal('new-session') }).strict(),
         z
           .object({
             kind: z.literal('new-worktree'),
@@ -966,10 +968,18 @@ export const SessionForkSpecSchema = z
     targetPlacement: z.literal('side-panel').optional(),
   })
   .strict()
-  .refine((spec) => !(spec.targetContext?.kind === 'new-worktree' && spec.targetPlacement), {
-    message: 'A new-worktree fork cannot use child-session placement.',
-    path: ['targetPlacement'],
-  });
+  .refine(
+    (spec) =>
+      !(
+        (spec.targetContext?.kind === 'new-worktree' ||
+          spec.targetContext?.kind === 'new-session') &&
+        spec.targetPlacement
+      ),
+    {
+      message: 'A standalone or new-worktree fork cannot use child-session placement.',
+      path: ['targetPlacement'],
+    }
+  );
 
 export const SessionForkResponseSchema = z
   .object({
@@ -2849,6 +2859,7 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
       remoteBotName: z.string().optional(),
       remoteBotId: z.string().optional(),
       connectors: BotConnectorStatusSummarySchema.optional(),
+      pluginManifests: z.array(ConnectorPluginManifestSchema).optional(),
       lastCheckAtByTriggerId: z.record(z.string(), z.number()).optional(),
       triggers: z.array(BotTriggerDocSchema).optional(),
       connections: z.array(BotConnectionDocSchema).optional(),

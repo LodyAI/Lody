@@ -234,7 +234,7 @@ pub struct AcpCapabilityRefreshOutcome {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpObservedSessionCapabilities {
     pub modes: Vec<AcpModeSummary>,
@@ -254,6 +254,14 @@ pub struct AcpObservedSessionCapabilities {
 }
 
 impl AcpObservedSessionCapabilities {
+    pub fn catalog_summary(&self) -> crate::data_plane::AcpCatalogSummary {
+        crate::data_plane::AcpCatalogSummary::from_parts(
+            !self.modes.is_empty(),
+            !self.models.is_empty(),
+            &self.config_options,
+        )
+    }
+
     pub fn into_refresh_outcome(self, cfg: &AgentConfigRecord) -> AcpCapabilityRefreshOutcome {
         AcpCapabilityRefreshOutcome {
             config_id: cfg.id.clone(),
@@ -551,6 +559,22 @@ pub struct AcpSessionStartupConfig {
     pub config_option_values: BTreeMap<String, Value>,
     #[serde(skip)]
     pub resolve_additional_directories: Option<AcpAdditionalDirectoriesResolver>,
+}
+
+impl AcpSessionStartupConfig {
+    pub fn requested_model_id(&self) -> Option<&str> {
+        self.model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.config_option_values
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

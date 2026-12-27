@@ -572,6 +572,7 @@ impl ConvexE2eeBackend {
             error: BackendError::Unauthorized(ref reason),
             ..
         }) = result
+            && !lody_core::e2ee::is_e2ee_domain_authorization_refusal(reason)
             && let (Some(provider), Some(rejected)) = (&self.auth_provider, rejected)
             && provider.invalidate(rejected.expose_secret())
         {
@@ -1987,18 +1988,21 @@ fn classify_convex_envelope(
 }
 
 fn classify_e2ee_code(code: &str) -> Option<BackendError> {
-    if matches!(
-        code,
-        "e2ee_device_revoked"
-            | "e2ee_member_removed"
-            | "e2ee_unauthorized"
-            | "e2ee_account_mismatch"
-            | "e2ee_not_authenticated"
-            | "e2ee_invalid_credential"
-            | "e2ee_pairing_key_revoked"
-            | "e2ee_pairing_mac_invalid"
-            | "e2ee_pairing_forbidden"
-    ) {
+    if lody_core::e2ee::is_e2ee_domain_authorization_refusal(code)
+        || matches!(
+            code,
+            "e2ee_device_revoked"
+                | "e2ee_device_unauthorized"
+                | "e2ee_member_removed"
+                | "e2ee_unauthorized"
+                | "e2ee_account_mismatch"
+                | "e2ee_not_authenticated"
+                | "e2ee_invalid_credential"
+                | "e2ee_pairing_key_revoked"
+                | "e2ee_pairing_mac_invalid"
+                | "e2ee_pairing_forbidden"
+        )
+    {
         return Some(BackendError::Unauthorized(code.to_string()));
     }
     if code.ends_with("_conflict")
@@ -2027,7 +2031,7 @@ fn classify_e2ee_code(code: &str) -> Option<BackendError> {
     if code == "e2ee_not_found" {
         return Some(BackendError::NotFound);
     }
-    if matches!(code, "e2ee_staging_invalid" | "e2ee_staging_corrupt") {
+    if lody_core::e2ee::is_e2ee_staging_protocol_refusal(code) {
         return Some(BackendError::Protocol(code.to_string()));
     }
     if code == "e2ee_account_pairing_disabled" {
@@ -2055,5 +2059,20 @@ fn classify_http_status(
         _ => BackendError::Network(format!(
             "{path} HTTP {status} (retry_after_ms={retry_after_ms:?}): {bounded}"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e2ee_device_unauthorized_classifies_as_unauthorized() {
+        assert_eq!(
+            classify_e2ee_code("e2ee_device_unauthorized"),
+            Some(BackendError::Unauthorized(
+                "e2ee_device_unauthorized".to_string()
+            ))
+        );
     }
 }

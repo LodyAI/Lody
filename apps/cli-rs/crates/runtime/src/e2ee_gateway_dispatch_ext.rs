@@ -4,8 +4,8 @@ use lody_app::{
     SessionId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_core::e2ee::rpc_secret::{
-    RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RpcSecretEnvelopeV2, RpcSecretPublicKeyV2,
-    RpcSecretRecipientV2, agent_config_exchange_context, encrypt_rpc_secret_v2_with_max_chars,
+    RpcSecretEnvelopeV2, RpcSecretPublicKeyV2, RpcSecretRecipientV2, agent_config_exchange_context,
+    encrypt_rpc_secret_v2,
 };
 use lody_ports::MachineId;
 use parking_lot::Mutex;
@@ -594,11 +594,7 @@ pub(super) fn handle_machine_agent_config(
                 requester_device,
                 &exchange_id,
             )?;
-            let decrypted = exchange.recipient.decrypt_with_max_chars(
-                &p.operation_envelope,
-                &op_ctx,
-                RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-            );
+            let decrypted = exchange.recipient.decrypt(&p.operation_envelope, &op_ctx);
             exchange.recipient.dispose();
             let operation_raw = decrypted.map_err(|_| {
                 PortError::new(
@@ -627,12 +623,7 @@ pub(super) fn handle_machine_agent_config(
                 requester_device,
                 &exchange_id,
             )?;
-            let outcome_envelope = encrypt_rpc_secret_v2_with_max_chars(
-                &p.response_key,
-                &outcome_json,
-                &out_ctx,
-                RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-            )?;
+            let outcome_envelope = encrypt_rpc_secret_v2(&p.response_key, &outcome_json, &out_ctx)?;
             Ok(json!({
                 "type": "machine/agent-config",
                 "action": "execute",

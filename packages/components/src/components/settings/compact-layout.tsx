@@ -17,8 +17,8 @@ export const settingsCard = surface.card;
 /**
  * A group of records a person manages (servers, roles, repositories, machines,
  * projects) rather than questions about a preference: it keeps its card even
- * on a flat page, since the box says "this set" and the rules between records
- * carry the eye from a name to its controls.
+ * on a flat page, since the box says "this set" while quiet inset hairlines
+ * and light hover fills guide wide rows from name to control.
  */
 export const settingsRecordsCard = [settingsBoxed, surface.card] as const;
 
@@ -93,7 +93,12 @@ export function CompactSection({
       )}
     >
       {title || headerRight ? (
-        <header {...stylex.props(surface.sectionHeader)}>
+        <header
+          {...stylex.props(
+            surface.sectionHeader,
+            Boolean(description) && surface.sectionHeaderWithDescription
+          )}
+        >
           <div {...stylex.props(surface.sectionHeading)}>
             {title ? (
               <p

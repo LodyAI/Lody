@@ -120,7 +120,6 @@ export {
 } from './session-agent-switch';
 export * from './conversation-markdown';
 export * from './token-estimate';
-export * from './reliable-message';
 export * from './worktree-paths';
 export * from './loro-streams-auth';
 export * from './rpc-secret';

@@ -48,6 +48,7 @@ const styles = stylex.create({
   // of its own, so a caller's width lands on it and reaches the control below.
   root: { minWidth: 0 },
   input: { display: 'block' },
+  tabular: { fontVariantNumeric: 'tabular-nums' },
   small: {
     height: field.heightSmall,
     paddingInline: field.paddingXSmall,
@@ -166,10 +167,11 @@ export const NumberFieldInput = forwardRef<HTMLInputElement, NumberFieldInputPro
         className={(state) =>
           appendClassName(
             insideGroup
-              ? stylex.props(well.bare).className
+              ? stylex.props(well.bare, styles.tabular).className
               : stylex.props(
                   well.base,
                   styles.input,
+                  styles.tabular,
                   sizeStyles[size],
                   isInvalid(state.valid, ariaInvalid) && well.invalid
                 ).className,

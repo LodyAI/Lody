@@ -13,6 +13,8 @@ import {
   useElectronUpdater,
   type ElectronUpdaterController,
 } from '../src/hooks/use-electron-updater-state';
+import { SidebarUpdateBanner } from '../src/components/sidebar-update-banner';
+import { initI18n } from '../src/i18n';
 
 function state(overrides: Partial<ElectronUpdaterState>): ElectronUpdaterState {
   return { phase: 'idle', currentVersion: '1.0.0', ...overrides };
@@ -320,5 +322,131 @@ describe('Electron update state subscription and room lifecycle', () => {
 
     publish(state({ phase: 'error', error: 'sparkle_failed' }));
     expect(read().isInstalling).toBe(false);
+  });
+});
+
+describe('SidebarUpdateBanner', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+
+  beforeEach(async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('groups changelog and actions in one footer row and keeps progress outside the polite status region', async () => {
+    const onViewChangelog = vi.fn();
+    const onRestart = vi.fn();
+    const onLater = vi.fn();
+
+    await act(async () => {
+      root.render(
+        createElement(SidebarUpdateBanner, {
+          stage: 'downloading',
+          version: '2.4.0',
+          percent: 38,
+          isRestarting: false,
+          onViewChangelog,
+          onRestart,
+          onLater,
+        })
+      );
+    });
+
+    const status = container.querySelector('[role="status"]');
+    expect(status?.getAttribute('aria-live')).toBe('polite');
+    expect(status?.textContent).toContain('2.4.0');
+    expect(status?.textContent).not.toContain('38%');
+    expect(container.textContent).toContain('38%');
+
+    const buttons = [...container.querySelectorAll('button')];
+    const changelogBtn = buttons.find((b) => b.textContent?.includes('View changelog'));
+    const laterBtn = buttons.find((b) => b.textContent?.includes('Later'));
+    expect(changelogBtn).toBeDefined();
+    expect(laterBtn).toBeDefined();
+    expect(buttons.find((b) => b.textContent?.includes('Update & Restart'))).toBeUndefined();
+    // Changelog and action buttons share the same footer wrapper.
+    expect(changelogBtn?.parentElement).toBe(laterBtn?.parentElement?.parentElement);
+
+    await act(async () => {
+      changelogBtn!.click();
+      laterBtn!.click();
+    });
+    expect(onViewChangelog).toHaveBeenCalledOnce();
+    expect(onLater).toHaveBeenCalledOnce();
+    expect(onRestart).not.toHaveBeenCalled();
+  });
+
+  it('wires downloaded footer actions and disables repeat clicks while restarting', async () => {
+    const onViewChangelog = vi.fn();
+    const onRestart = vi.fn();
+    const onLater = vi.fn();
+
+    await act(async () => {
+      root.render(
+        createElement(SidebarUpdateBanner, {
+          stage: 'downloaded',
+          version: '2.4.0',
+          isRestarting: false,
+          onViewChangelog,
+          onRestart,
+          onLater,
+        })
+      );
+    });
+
+    const buttons = [...container.querySelectorAll('button')];
+    const changelogBtn = buttons.find((b) => b.textContent?.includes('View changelog'));
+    const laterBtn = buttons.find((b) => b.textContent?.includes('Later'));
+    const restartBtn = buttons.find((b) => b.textContent?.includes('Update & Restart'));
+    expect(changelogBtn).toBeDefined();
+    expect(laterBtn).toBeDefined();
+    expect(restartBtn).toBeDefined();
+    expect(changelogBtn?.parentElement).toBe(laterBtn?.parentElement?.parentElement);
+    expect(laterBtn?.parentElement).toBe(restartBtn?.parentElement);
+
+    await act(async () => {
+      changelogBtn!.click();
+      laterBtn!.click();
+      restartBtn!.click();
+    });
+    expect(onViewChangelog).toHaveBeenCalledOnce();
+    expect(onLater).toHaveBeenCalledOnce();
+    expect(onRestart).toHaveBeenCalledOnce();
+
+    await act(async () => {
+      root.render(
+        createElement(SidebarUpdateBanner, {
+          stage: 'downloaded',
+          version: '2.4.0',
+          isRestarting: true,
+          onViewChangelog,
+          onRestart,
+          onLater,
+        })
+      );
+    });
+
+    const restartingBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Update & Restart')
+    );
+    expect(restartingBtn?.disabled).toBe(true);
+    expect(restartingBtn?.getAttribute('aria-busy')).toBe('true');
+    const spinnerSvg = restartingBtn?.querySelector('[data-slot="spinner"] svg');
+    expect(spinnerSvg?.getAttribute('aria-hidden')).toBe('true');
+    expect(spinnerSvg?.getAttribute('role')).toBe('presentation');
+
+    await act(async () => {
+      restartingBtn!.click();
+    });
+    expect(onRestart).toHaveBeenCalledOnce();
   });
 });

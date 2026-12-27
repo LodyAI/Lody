@@ -227,7 +227,7 @@ const triggerWakeStyles = stylex.create({
     borderRadius: radius.full,
     backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 6%)`,
     color: colors.secondaryLabel,
-    fontSize: 11,
+    fontSize: textScale.captionSize,
     fontWeight: 500,
   },
   badgeDelegate: {
@@ -235,7 +235,7 @@ const triggerWakeStyles = stylex.create({
     color: colors.accent,
   },
   timeLabel: {
-    fontSize: 11,
+    fontSize: textScale.captionSize,
     color: colors.tertiaryLabel,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -260,7 +260,7 @@ const triggerWakeStyles = stylex.create({
       ':hover': `color-mix(in oklab, transparent, ${colors.label} 6%)`,
     },
     color: colors.label,
-    fontSize: 12,
+    fontSize: textScale.footnoteSize,
     cursor: 'pointer',
   },
   eventChipStatic: {
@@ -407,7 +407,7 @@ const styles = stylex.create({
     flexShrink: 0,
   },
   userReactionEmoji: {
-    fontSize: 13,
+    fontSize: textScale.subheadlineSize,
     lineHeight: 1,
   },
   iconSm: {
@@ -2196,7 +2196,10 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
                       working={isWorking}
                       ariaLabel={
                         isWorking
-                          ? t('sessions.scrollToLatestWorking', 'Scroll to latest message (working)')
+                          ? t(
+                              'sessions.scrollToLatestWorking',
+                              'Scroll to latest message (working)'
+                            )
                           : t('sessions.scrollToLatest')
                       }
                       onClick={scrollToBottom}

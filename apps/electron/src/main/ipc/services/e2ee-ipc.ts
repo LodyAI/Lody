@@ -16,7 +16,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { app, BrowserWindow, dialog } from 'electron'
 import {
   E2eeDeviceRevokedError,
-  E2eeMemberRemovedError
+  E2eeMemberRemovedError,
+  E2eeStreamGcError
 } from '../../services/e2ee-cloud-errors.mjs'
 import { Effect, Exit, Layer, Result } from 'effect'
 import { z } from 'zod'
@@ -2691,6 +2692,52 @@ export class E2eeIpc extends ProductWindowIpcService {
       })
     ).catch((error) => {
       if (accessLoss(error)) return this.removeLocalWorkspace(access, accessLoss(error)!)
+      throw error
+    })
+    if (getIpcServiceDeps().authService.getCachedSessionIdentity().userId !== access.accountId)
+      throw new Error('e2ee_account_mismatch')
+    return result
+  }
+  @IpcMethod()
+  async contentStreamGcToken(workspaceId: string, rejectedToken?: string) {
+    const id = sender()
+    return observeClientLossOperation('token', workspaceId, id, () =>
+      this.contentStreamGcTokenFor(id, workspaceId, rejectedToken)
+    )
+  }
+  private async contentStreamGcTokenFor(id: number, workspaceId: string, rejectedToken?: string) {
+    if (
+      rejectedToken !== undefined &&
+      (typeof rejectedToken !== 'string' || rejectedToken.length > 16384)
+    )
+      throw new Error('e2ee_invalid-input')
+    const access = await withDesktopE2eeAccount(
+      (owner) =>
+        owner.readers.get(workspaceId)?.has(id)
+          ? Effect.gen(function* () {
+              return {
+                accountId: owner.accountId,
+                credential: yield* owner.bootstrap.deviceCredential(workspaceId),
+                status: yield* owner.host.status(workspaceId)
+              }
+            })
+          : refuseUnopened(owner, workspaceId),
+      workspaceId,
+      false
+    )
+    const cloud = await desktopE2eeCloudClient()
+    if (cloud.accountId !== access.accountId) throw new Error('e2ee_account_mismatch')
+    const result = await Effect.runPromise(
+      cloud.client.contentStreamGcToken({
+        workspaceId,
+        credential: access.credential,
+        ...(rejectedToken ? { rejectedToken } : {})
+      })
+    ).catch((error) => {
+      if (accessLoss(error)) return this.removeLocalWorkspace(access, accessLoss(error)!)
+      if (error instanceof E2eeStreamGcError) {
+        throw new Error(error.code)
+      }
       throw error
     })
     if (getIpcServiceDeps().authService.getCachedSessionIdentity().userId !== access.accountId)

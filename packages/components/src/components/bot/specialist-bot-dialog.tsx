@@ -62,10 +62,7 @@ import {
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { toast } from '@/lib/toast';
-import {
-  deleteWorkspaceBotAvatar,
-  writeWorkspaceBotAvatar,
-} from '@/lib/workspace-catalog-write';
+import { deleteWorkspaceBotAvatar, writeWorkspaceBotAvatar } from '@/lib/workspace-catalog-write';
 import {
   BotAvatarPicker,
   BotMachineAgentPicker,
@@ -107,9 +104,6 @@ const styles = stylex.create({
     paddingBottom: space[3],
     paddingLeft: space[4],
     paddingRight: 48,
-    borderBottomWidth: 1,
-    borderBottomStyle: 'solid',
-    borderBottomColor: colors.separator,
     backgroundColor: colors.elevatedBackground,
     flexShrink: 0,
   },
@@ -131,7 +125,7 @@ const styles = stylex.create({
     borderColor: 'transparent',
     backgroundColor: { default: SUBTLE_FILL, ':hover': SUBTLE_HOVER },
     color: colors.secondaryLabel,
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     fontWeight: 500,
     cursor: 'pointer',
     whiteSpace: 'nowrap',
@@ -154,7 +148,7 @@ const styles = stylex.create({
     height: 15,
     borderRadius: radius.full,
     backgroundColor: SUBTLE_HOVER,
-    fontSize: 10,
+    fontSize: text.captionSize,
     fontWeight: 600,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -218,7 +212,7 @@ const styles = stylex.create({
     borderRadius: radius.full,
     backgroundColor: ACCENT_SOFT,
     color: colors.accent,
-    fontSize: 10,
+    fontSize: text.captionSize,
     fontWeight: 600,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -244,7 +238,7 @@ const styles = stylex.create({
     borderStyle: 'solid',
     borderColor: colors.separator,
     color: colors.secondaryLabel,
-    fontSize: 11,
+    fontSize: text.captionSize,
     fontWeight: 500,
     flexShrink: 0,
   },
@@ -260,11 +254,9 @@ const styles = stylex.create({
     gap: 6,
   },
   presetLabel: {
-    fontSize: 11,
+    fontSize: text.captionSize,
     fontWeight: 600,
     color: colors.tertiaryLabel,
-    textTransform: 'uppercase',
-    letterSpacing: '0.03em',
   },
   presetChipRow: {
     display: 'flex',
@@ -283,7 +275,7 @@ const styles = stylex.create({
     borderColor: colors.separator,
     backgroundColor: { default: colors.elevatedBackground, ':hover': SUBTLE_HOVER },
     color: colors.secondaryLabel,
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     fontWeight: 500,
     cursor: 'pointer',
   },
@@ -317,7 +309,7 @@ const styles = stylex.create({
     color: colors.label,
   },
   sectionHint: {
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     lineHeight: '1.45',
     color: colors.secondaryLabel,
   },
@@ -439,7 +431,7 @@ const styles = stylex.create({
     borderColor: colors.separator,
     backgroundColor: { default: colors.background, ':hover': SUBTLE_HOVER },
     color: colors.secondaryLabel,
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     cursor: 'pointer',
   },
   choiceChipActive: {
@@ -466,7 +458,7 @@ const styles = stylex.create({
     borderColor: ACCENT_BORDER,
     backgroundColor: ACCENT_SOFT,
     color: colors.accent,
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     fontWeight: 500,
   },
   chipRemoveBtn: {
@@ -880,7 +872,7 @@ export function SpecialistBotDialog({
           setInitialLoadedSoul(response.file.content);
           setSoulLoaded(true);
           setSoulUnavailable(false);
-        } else if (response.errorCode === 'not_found') {
+        } else if (!response.ok && response.errorCode === 'not_found') {
           loadedMemoryIdRef.current = selectedMemoryId;
           setSoul('');
           setInitialLoadedSoul('');

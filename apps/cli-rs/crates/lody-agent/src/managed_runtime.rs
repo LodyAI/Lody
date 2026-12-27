@@ -572,19 +572,156 @@ fn node_version_at_least(current: &str, required: &str) -> bool {
     }
 }
 
+const NODE_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+const NODE_VERSION_EXIT_GRACE: Duration = Duration::from_millis(250);
+const NODE_VERSION_MAX_OUTPUT_BYTES: usize = 4096;
+
+fn kill_and_reap_probe_child(
+    child: &mut std::process::Child,
+    #[cfg_attr(not(unix), allow(unused_variables))] pid: u32,
+    #[cfg_attr(not(windows), allow(unused_variables))] job: Option<lody_win_pipe_acl::JobObject>,
+) {
+    use lody_telemetry::ResultObserveExt as _;
+    #[cfg(unix)]
+    crate::session::process::send_pgid_signal(
+        pid,
+        rustix::process::Signal::KILL,
+        "managed_runtime.node_version_kill_pgid",
+    );
+    #[cfg(windows)]
+    drop(job);
+    child
+        .kill()
+        .log_trace_if_err("managed_runtime.node_version_kill");
+    child
+        .wait()
+        .log_debug_if_err("managed_runtime.node_version_wait");
+}
+
+fn run_node_version_probe(cmd: Command, timeout: Duration) -> Option<String> {
+    run_node_version_probe_inner(
+        cmd,
+        timeout,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn run_node_version_probe_inner(
+    mut cmd: Command,
+    timeout: Duration,
+    #[cfg(test)] ready_file: Option<&Path>,
+) -> Option<String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    #[cfg(windows)]
+    let job = match lody_win_pipe_acl::JobObject::new_kill_on_close() {
+        Ok(job) if job.assign_child(&child).is_ok() => Some(job),
+        _ => None,
+    };
+    #[cfg(not(windows))]
+    let job: Option<lody_win_pipe_acl::JobObject> = None;
+
+    let Some(stdout) = child.stdout.take() else {
+        kill_and_reap_probe_child(&mut child, pid, job);
+        return None;
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    if std::thread::Builder::new()
+        .name("lody-node-version-stdout".to_string())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let mut limited = stdout.take((NODE_VERSION_MAX_OUTPUT_BYTES + 1) as u64);
+            if limited.read_to_end(&mut buf).is_err() {
+                buf.clear();
+            }
+            drop(tx.send(buf));
+        })
+        .is_err()
+    {
+        kill_and_reap_probe_child(&mut child, pid, job);
+        return None;
+    }
+
+    #[cfg(test)]
+    let mut pre_received: Option<Result<Vec<u8>, std::sync::mpsc::RecvTimeoutError>> = None;
+    #[cfg(test)]
+    if let Some(ready_path) = ready_file {
+        for _ in 0..500 {
+            if fs::read_to_string(ready_path).is_ok_and(|s| s.ends_with('\n')) {
+                break;
+            }
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                other => {
+                    pre_received = Some(other);
+                    break;
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    let recv_result = match pre_received {
+        Some(res) => res,
+        None => rx.recv_timeout(timeout),
+    };
+    #[cfg(not(test))]
+    let recv_result = rx.recv_timeout(timeout);
+
+    let bytes = match recv_result {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            lody_telemetry::tracing::debug!(
+                pid = pid,
+                timeout_ms = timeout.as_millis() as u64,
+                "managed_runtime.node_version_probe_timed_out"
+            );
+            // Do not join the reader thread on timeout: a grandchild may still hold stdout open.
+            kill_and_reap_probe_child(&mut child, pid, job);
+            return None;
+        }
+    };
+    if bytes.len() > NODE_VERSION_MAX_OUTPUT_BYTES {
+        kill_and_reap_probe_child(&mut child, pid, job);
+        return None;
+    }
+
+    let status = match crate::authentication::wait_auth_child_exit_bounded(
+        &mut child,
+        NODE_VERSION_EXIT_GRACE,
+    ) {
+        Ok(Some(status)) => status,
+        Ok(None) | Err(_) => {
+            kill_and_reap_probe_child(&mut child, pid, job);
+            return None;
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes).trim().to_string();
+    let normalized = text.trim_start_matches('v').to_string();
+    parse_semver_triple(&normalized).map(|_| normalized)
+}
+
 fn detect_host_node_version() -> Option<String> {
     if let Some(shell_env) = crate::login_shell_env::get_cached_login_shell_env()
         && let Some(ver) = detect_node_version_for_env(&BTreeMap::new(), Some(&shell_env))
     {
         return Some(ver);
     }
-    let output = Command::new("node").arg("--version").output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let normalized = text.trim_start_matches('v').to_string();
-    parse_semver_triple(&normalized).map(|_| normalized)
+    let mut cmd = Command::new("node");
+    cmd.arg("--version");
+    run_node_version_probe(cmd, NODE_VERSION_PROBE_TIMEOUT)
 }
 
 /// Resolves the host Node version using the same merged `base_env` + login-shell `PATH`
@@ -592,6 +729,39 @@ fn detect_host_node_version() -> Option<String> {
 pub fn detect_node_version_for_env(
     base_env: &BTreeMap<String, String>,
     login_shell_env: Option<&BTreeMap<String, String>>,
+) -> Option<String> {
+    detect_node_version_for_env_with_timeout(base_env, login_shell_env, NODE_VERSION_PROBE_TIMEOUT)
+}
+
+fn detect_node_version_for_env_with_timeout(
+    base_env: &BTreeMap<String, String>,
+    login_shell_env: Option<&BTreeMap<String, String>>,
+    timeout: Duration,
+) -> Option<String> {
+    detect_node_version_for_env_with_timeout_inner(
+        base_env,
+        login_shell_env,
+        timeout,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+fn detect_node_version_for_env_with_timeout_and_ready_file(
+    base_env: &BTreeMap<String, String>,
+    login_shell_env: Option<&BTreeMap<String, String>>,
+    timeout: Duration,
+    ready_file: Option<&Path>,
+) -> Option<String> {
+    detect_node_version_for_env_with_timeout_inner(base_env, login_shell_env, timeout, ready_file)
+}
+
+fn detect_node_version_for_env_with_timeout_inner(
+    base_env: &BTreeMap<String, String>,
+    login_shell_env: Option<&BTreeMap<String, String>>,
+    timeout: Duration,
+    #[cfg(test)] ready_file: Option<&Path>,
 ) -> Option<String> {
     if crate::node_runtime::EMBEDDED {
         return Some(crate::node_runtime::VERSION.to_string());
@@ -611,18 +781,14 @@ pub fn detect_node_version_for_env(
     let node_bin = std::env::split_paths(path_val)
         .map(|dir| dir.join(bin_name))
         .find(|p| p.is_file())?;
-    let output = Command::new(node_bin)
-        .arg("--version")
-        .env_clear()
-        .envs(&merged)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let normalized = text.trim_start_matches('v').to_string();
-    parse_semver_triple(&normalized).map(|_| normalized)
+    let mut cmd = Command::new(node_bin);
+    cmd.arg("--version").env_clear().envs(&merged);
+    run_node_version_probe_inner(
+        cmd,
+        timeout,
+        #[cfg(test)]
+        ready_file,
+    )
 }
 
 fn map_runtime_name(agent_type: &str) -> Option<&'static str> {

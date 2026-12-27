@@ -1348,7 +1348,7 @@ describe('SessionExecutionService', () => {
       true,
       // Goal actions: this runtime advertises no goal extension.
       undefined,
-      { signal: expect.any(AbortSignal) }
+      { signal: expect.any(AbortSignal), refreshConfigOptionDefaults: true }
     );
     expect(result).toEqual(
       expect.objectContaining({
@@ -1504,6 +1504,7 @@ describe('SessionExecutionService', () => {
         expectedSourceVersion?: () => string | undefined;
         getAcpCapabilities?: () => Promise<AcpCapabilityCacheEntry | undefined>;
         probeConfigOptions?: () => AcpConfigOptionSummary[] | undefined;
+        probeModels?: () => Array<{ modelId: string; name: string }>;
       } = {}
     ) => {
       const flock = new InMemoryMachineFlock();
@@ -1550,7 +1551,7 @@ describe('SessionExecutionService', () => {
           probes += 1;
           return {
             modes: [{ id: 'default', name: 'Default' }],
-            models: [{ modelId: 'model-a', name: 'Model A' }],
+            models: options.probeModels?.() ?? [{ modelId: 'model-a', name: 'Model A' }],
             configOptions: options.probeConfigOptions?.(),
             availableCommands: probeCommands,
             sessionFork: false,
@@ -1839,6 +1840,37 @@ describe('SessionExecutionService', () => {
         const cached = await harness.service.refreshMachineAcpCapabilities(request);
         expect(harness.probes()).toBe(3);
         expect(cached.success).toBe(true);
+      }));
+
+    it('reports a failed refresh when a probe omits models while keeping modes for the same launch', () =>
+      withClock(async () => {
+        const modeOption: AcpConfigOptionSummary = {
+          id: 'mode',
+          name: 'Mode',
+          category: 'mode',
+          type: 'select',
+          currentValue: 'default',
+          options: [{ value: 'default', name: 'Default' }],
+        };
+        let models = [{ modelId: 'model-a', name: 'Model A' }];
+        const harness = createHarness({
+          probeConfigOptions: () => [modeOption],
+          probeModels: () => models,
+        });
+
+        await expect(harness.service.refreshMachineAcpCapabilities(request)).resolves.toMatchObject(
+          {
+            success: true,
+          }
+        );
+        models = [];
+        await expect(
+          harness.service.refreshMachineAcpCapabilities({ ...request, force: true })
+        ).resolves.toMatchObject({
+          success: false,
+          error: 'The agent omitted its model catalog; kept the last known ones.',
+        });
+        expect(harness.storedEntry()?.models).toEqual([{ modelId: 'model-a', name: 'Model A' }]);
       }));
   });
 

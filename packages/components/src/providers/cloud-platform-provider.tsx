@@ -30,7 +30,9 @@ import {
   CLOUD_PLATFORM_CAPABILITIES,
   accountPairingErrorCode,
   createCapabilitySet,
+  createCloudFsMemoryStoragePort,
   createStore,
+  type CloudMemoryStoragePort,
   type PlatformProvider,
   type MutableStore,
   type E2eeRuntimeFactory,
@@ -96,11 +98,6 @@ function toWorkspaceSummary(
   };
 }
 
-/** Cloud capabilities before a private cloud composition opts into managed Lody Memory storage. */
-const DEFAULT_CLOUD_PLATFORM_CAPABILITIES = createCapabilitySet(
-  CLOUD_PLATFORM_CAPABILITIES.list().filter((capability) => capability !== 'cloudMemory')
-);
-
 /**
  * Cloud assembly for the shared frontend platform contract. Better Auth and
  * Convex remain behind this component in Phase 0; Phase 1 moves this file to
@@ -110,12 +107,12 @@ export function CloudPlatformProvider({
   children,
   createE2eeRuntime,
   prepareE2eeCreation,
-  enableCloudMemory = false,
+  cloudMemory,
 }: {
   children: ReactNode;
   createE2eeRuntime?: E2eeRuntimeFactory;
   prepareE2eeCreation?: PlatformE2eeWorkspaces['prepareCreation'];
-  enableCloudMemory?: boolean;
+  cloudMemory?: CloudMemoryStoragePort | null;
 }) {
   const electron = isElectronRenderer();
   const cloudClient = useCloudPlatformClient();
@@ -442,6 +439,12 @@ export function CloudPlatformProvider({
               refresh: (workspaceId, options) => native.refresh(workspaceId, options),
               contentStreamsToken: (workspaceId, rejectedToken, rpcOnly) =>
                 native.contentStreamsToken(workspaceId, rejectedToken, rpcOnly),
+              ...(typeof native.contentStreamGcToken === 'function'
+                ? {
+                    contentStreamGcToken: (workspaceId, rejectedToken) =>
+                      native.contentStreamGcToken!(workspaceId, rejectedToken),
+                  }
+                : {}),
               prepareFeatureRpc: (workspaceId, input) =>
                 native.prepareFeatureRpc(workspaceId, input),
               acceptFeatureRpcResponse: (workspaceId, input, frame) =>
@@ -720,6 +723,25 @@ export function CloudPlatformProvider({
     [cloudClient, e2eeWorkspaces, atomStore, sessionStore, workspacesStore]
   );
 
+  const resolvedCloudMemory = useMemo<CloudMemoryStoragePort | null>(() => {
+    if (cloudMemory !== undefined) return cloudMemory;
+    if (!CLOUD_HTTP_PORT.authBaseUrl) return null;
+    return createCloudFsMemoryStoragePort({
+      apiBaseUrl: CLOUD_HTTP_PORT.authBaseUrl,
+      getBearerToken: () => {
+        const live = telemetryLive.current;
+        if (
+          !live.hasAuthenticatedConvex ||
+          live.session.loginReplaced ||
+          live.session.confirmedUnauthenticated
+        ) {
+          return null;
+        }
+        return live.session.data?.session?.token ?? null;
+      },
+    });
+  }, [cloudMemory]);
+
   const provider = useMemo<PlatformProvider>(
     () => ({
       kind: 'cloud',
@@ -770,11 +792,9 @@ export function CloudPlatformProvider({
           return toWorkspaceSummary(created, 'owner');
         },
       },
+      cloudMemory: resolvedCloudMemory,
       capabilities: createCapabilitySet([
-        ...(enableCloudMemory
-          ? CLOUD_PLATFORM_CAPABILITIES
-          : DEFAULT_CLOUD_PLATFORM_CAPABILITIES
-        ).list(),
+        ...CLOUD_PLATFORM_CAPABILITIES.list(),
         ...(localWorkspacesSupported() ? (['localWorkspaces'] as const) : []),
       ]),
       cloudApi: cloudPlatformApi,
@@ -784,7 +804,7 @@ export function CloudPlatformProvider({
     }),
     [
       e2eeWorkspaces,
-      enableCloudMemory,
+      resolvedCloudMemory,
       sessionAccess,
       localAgentSyncMode,
       readOrganization,
@@ -883,9 +903,11 @@ function AuthenticatedCloudWorkspaceBridge({
         )
       ),
       activeWorkspaceId: organization.activeOrganization?.id ?? null,
+      ...(organization.encryptedDirectoryPending ? { incomplete: true as const } : {}),
     });
   }, [
     organization.activeOrganization?.id,
+    organization.encryptedDirectoryPending,
     organization.organizations,
     organization.organizationsError,
     organization.role,

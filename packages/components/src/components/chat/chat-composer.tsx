@@ -106,6 +106,10 @@ import {
 import { colors, shadow, media } from '@lody/ui/tokens/colors.stylex';
 import { card } from '@lody/ui/card/card.tokens.stylex';
 import { field } from '@lody/ui/field/field.tokens.stylex';
+import {
+  useQuoteNavigation,
+  type QuoteSourceNavigator,
+} from '@/components/ai-gui/quote-source-context';
 import { FileSheet } from '@/components/ai-gui/session-file-sheet';
 import type { ChatLandingFileDraftItem } from '@/hooks/use-chat-landing-file-draft';
 import { ForkedConversationCard } from './forked-conversation-card';
@@ -224,6 +228,7 @@ const styles = stylex.create({
     fontSize: textScale.titleSize,
     lineHeight: textScale.titleLeading,
     fontWeight: 600,
+    textWrap: 'balance',
   },
   column: { display: 'flex', flexDirection: 'column' },
   columnLanding: { gap: themeSpace[2] },
@@ -311,6 +316,7 @@ const styles = stylex.create({
     paddingInline: themeSpace[1],
     paddingBlock: themeSpace[0.5],
     textAlign: 'center',
+    fontVariantNumeric: 'tabular-nums',
     color: media.label,
   },
   imageFailure: {
@@ -782,6 +788,8 @@ export interface ChatComposerProps {
   promptRef?: Ref<ComposerInputElement>;
   pastedTextDrafts?: PastedTextDraft[];
   onPastedTextDraftsChange?: (drafts: PastedTextDraft[]) => void;
+  /** Follows a clicked quote to its source; without one, its text opens in a dialog. */
+  onNavigateToQuote?: QuoteSourceNavigator;
   /**
    * Every committed mention range. The send path needs these to record which
    * regions of the sent text were mentions; see `useMentionPromptExpansion`.
@@ -926,6 +934,7 @@ export function ChatComposer({
   promptRef,
   pastedTextDrafts = [],
   onPastedTextDraftsChange,
+  onNavigateToQuote,
   onMentionRangesChange,
   persistedMentions,
   draftKey,
@@ -1193,12 +1202,10 @@ export function ChatComposer({
           const meta = readPastedTextMentionMeta(mention.meta);
           if (meta) {
             return {
+              ...meta,
               id: mention.value,
-              text: meta.text,
-              displayText: meta.displayText,
               start: mention.start,
               end: mention.end,
-              ...(meta.kind ? { kind: meta.kind } : {}),
             } satisfies PastedTextDraft;
           }
           const currentDraft = pastedTextDrafts.find((item) => item.id === mention.value);
@@ -1221,6 +1228,9 @@ export function ChatComposer({
     },
     [onPastedTextDraftsChange, pastedTextDrafts, promptDisabled]
   );
+  const navigateToQuote = useQuoteNavigation(onNavigateToQuote);
+  const latestPastedTextDrafts = useRef(pastedTextDrafts);
+  latestPastedTextDrafts.current = pastedTextDrafts;
   const handleMentionClick = useCallback(
     (mention: MentionRange) => {
       if (mention.kind === 'attachment') {
@@ -1231,11 +1241,21 @@ export function ChatComposer({
       }
       if (mention.kind !== 'pasted_text') return;
       const draft = pastedTextDrafts.find((item) => item.id === mention.value);
-      pastedTextModalEditCommittedRef.current = false;
-      setPreviewPastedTextEditorValue(draft?.text ?? '');
-      setPreviewPastedTextDraftId(mention.value);
+      const openPreview = () => {
+        pastedTextModalEditCommittedRef.current = false;
+        setPreviewPastedTextEditorValue(draft?.text ?? '');
+        setPreviewPastedTextDraftId(mention.value);
+      };
+      if (draft?.kind !== 'message_quote') {
+        openPreview();
+        return;
+      }
+      navigateToQuote({ snapshot: draft.text, source: draft.source }, () => {
+        // The quote may be gone by the time its source turns out to be missing.
+        if (latestPastedTextDrafts.current.some((item) => item.id === draft.id)) openPreview();
+      });
     },
-    [attachmentMentionById, pastedTextDrafts]
+    [attachmentMentionById, navigateToQuote, pastedTextDrafts]
   );
   const handlePastedTextDraftTextChange = useCallback(
     (event: ChangeEvent<HTMLTextAreaElement>) => {
@@ -1401,7 +1421,13 @@ export function ChatComposer({
     if (dangling) {
       internalMentionActionsRef.current?.removeAttachmentMentions(dangling.value);
     }
-  }, [attachmentMentionItems, inlineAttachmentsPolicy, mentionRanges, promptComposing, promptDisabled]);
+  }, [
+    attachmentMentionItems,
+    inlineAttachmentsPolicy,
+    mentionRanges,
+    promptComposing,
+    promptDisabled,
+  ]);
 
   const handleImageRemoveWithInlineCleanup = useCallback(
     (id: string) => {

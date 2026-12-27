@@ -56,6 +56,7 @@ import {
   Image,
   Link,
   LockKeyhole,
+  MessageSquarePlus,
   Monitor,
   Pencil,
   Pin,
@@ -139,7 +140,11 @@ import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import { useStableCallback } from '@/hooks/use-stable-callback';
 import { atom, useAtomValue, useSetAtom, useStore } from 'jotai';
-import { dismissOptimisticFork, optimisticForkRegistryAtom } from '@/lib/optimistic-session-fork';
+import {
+  dismissOptimisticFork,
+  isStandaloneOptimisticForkPlacement,
+  optimisticForkRegistryAtom,
+} from '@/lib/optimistic-session-fork';
 import {
   useOptimisticForkRecord,
   useOptimisticRootForkSessions,
@@ -491,10 +496,7 @@ import {
   getDurationSinceMs,
   getPerformanceNowMs,
 } from '@/lib/posthog-analytics';
-import {
-  SESSION_ACP_CONFIG_USED_EVENT,
-  buildSessionCreateAcpAnalyticsProperties,
-} from '@/lib/session-create-analytics';
+import { buildSessionCreateAcpAnalyticsProperties } from '@/lib/session-create-analytics';
 import { persistAgentSessionDefaults } from '@/lib/local-storage-cache';
 import { SubConversationsPanel, useHasSubConversations } from './sub-conversations-panel';
 import { SessionChangesSidebar } from './session-changes-sidebar';
@@ -803,7 +805,7 @@ const detailStyles = stylex.create({
     minWidth: 0,
     flexDirection: 'column',
     justifyContent: 'center',
-    lineHeight: 1.25,
+    lineHeight: 1.4,
   },
   projectPrimaryRow: {
     display: 'flex',
@@ -1716,7 +1718,8 @@ const SessionDetail = ({
   const docMetaCacheSettled = useAtomValue(sessionMetaCacheSettledAtomFamily(sessionId));
   const activeSession =
     session ??
-    (activeOptimisticWorktreeFork?.placement === 'worktree'
+    (activeOptimisticWorktreeFork &&
+    isStandaloneOptimisticForkPlacement(activeOptimisticWorktreeFork.placement)
       ? activeOptimisticWorktreeFork.optimisticMeta
       : null);
   const hasHostedGitHub = usePlatformCapability('githubIntegration');
@@ -2262,10 +2265,12 @@ const SessionDetail = ({
   const activeSessionMachineId = activeSession?.machineId ?? null;
   const { machine: sessionMachine, machineFlockRows } =
     useResolvedMachineMeta(activeSessionMachineId);
-  const { canForkSession, canForkSessionToWorktree } = useSessionForkCapabilities(
-    activeSessionMachineId,
-    sessionMachine?.acpCapabilities
-  );
+  const { canForkSession, canForkSessionToWorktree, canForkSessionToNewSession } =
+    useSessionForkCapabilities(
+      activeSessionMachineId,
+      sessionMachine?.acpCapabilities,
+      sessionMachine
+    );
   const canForkActiveTab = Boolean(
     !activeDraftTab &&
     activeTabSession &&
@@ -2305,6 +2310,10 @@ const SessionDetail = ({
       return 'checking';
     },
     [canForkSessionToWorktree, getSourceLocalProjectMeta, worktreeAvailabilityBySessionId]
+  );
+  const getForkNewSessionAvailable = useCallback(
+    (source: SessionMeta): boolean => canForkSessionToNewSession(source, activeSession),
+    [activeSession, canForkSessionToNewSession]
   );
   const resolveForkWorktreeAvailability = useCallback(
     async (source: SessionMeta) => {
@@ -3321,18 +3330,6 @@ const SessionDetail = ({
           modeId: payload.inputConfig.modeId,
           modelId: payload.inputConfig.modelId,
           configOptionValues: payload.inputConfig.configOptionValues,
-        });
-
-        captureSessionDetailEvent(SESSION_ACP_CONFIG_USED_EVENT, {
-          session_id: childSessionId,
-          source_session_id: activeSession.id,
-          draft_tab_id: payload.draftId,
-          child_session_id: childSessionId,
-          cli_type: payload.cliType,
-          agent_type: payload.agentType,
-          agent_config_id: payload.agentConfigId ?? null,
-          ...acpAnalyticsProperties,
-          entrypoint: 'session_child_tab',
         });
 
         // Draft tabs reuse the future child session id. Clear input caches before promotion;
@@ -5040,10 +5037,12 @@ const SessionDetail = ({
         const resolution = await resolveSessionFileProviderOpenPath(
           activeSessionFileProvider,
           openingPath
-        ).catch((): SessionFileProviderOpenPathResolution => ({
-          path: openingPath,
-          redirected: false,
-        }));
+        ).catch(
+          (): SessionFileProviderOpenPathResolution => ({
+            path: openingPath,
+            redirected: false,
+          })
+        );
         if (request !== fileLinkRequestSeqsRef.current.get(destinationKey)) return;
         const resolvedFilePath = resolution.path;
 
@@ -5063,15 +5062,6 @@ const SessionDetail = ({
           },
           claimCloseTarget ? () => claimCloseTarget() : undefined
         );
-        if (destination.kind === 'sidebar') {
-          captureSessionDetailEvent('session/viewer_file_opened', {
-            source: target.fromMarkdownLink ? 'markdown_link' : (options.source ?? 'file_tree'),
-            file_extension: getFileExtension(resolvedFilePath),
-            has_line_anchor: target.startLine != null,
-            line_suffix_format: target.lineSuffixFormat ?? null,
-            symlink_redirected: resolution.redirected,
-          });
-        }
       })();
     }
   );
@@ -5150,10 +5140,12 @@ const SessionDetail = ({
           const resolution = await resolveSessionFileProviderOpenPath(
             activeSessionFileProvider,
             tab.filePath
-          ).catch((): SessionFileProviderOpenPathResolution => ({
-            path: tab.filePath,
-            redirected: false,
-          }));
+          ).catch(
+            (): SessionFileProviderOpenPathResolution => ({
+              path: tab.filePath,
+              redirected: false,
+            })
+          );
           if (!resolution.redirected || resolution.path === tab.filePath) {
             return { tab, next: tab };
           }
@@ -5371,7 +5363,11 @@ const SessionDetail = ({
       void forkController.startFork(
         source,
         turnId,
-        destination === 'new-worktree' ? 'worktree' : 'tab',
+        destination === 'new-worktree'
+          ? 'worktree'
+          : destination === 'new-session'
+            ? 'new-session'
+            : 'tab',
         { draft }
       );
     },
@@ -5379,9 +5375,9 @@ const SessionDetail = ({
   );
 
   // Single fork entry point for every launcher: the header/footer action forks
-  // into a top tab, the side-panel launcher forks into a right-hand panel.
+  // into a top tab (or standalone session/worktree), the side-panel launcher forks into a right-hand panel.
   const forkActiveConversation = useCallback(
-    (placement: 'tab' | 'side-panel' | 'worktree' = 'tab') => {
+    (placement: 'tab' | 'side-panel' | 'new-session' | 'worktree' = 'tab') => {
       if (
         !canForkActiveTab ||
         !activeTabSession ||
@@ -5411,7 +5407,13 @@ const SessionDetail = ({
   );
   const handleForkCurrentSession = useCallback(
     (destination?: SessionForkDestination) => {
-      forkActiveConversation(destination === 'new-worktree' ? 'worktree' : 'tab');
+      forkActiveConversation(
+        destination === 'new-worktree'
+          ? 'worktree'
+          : destination === 'new-session'
+            ? 'new-session'
+            : 'tab'
+      );
     },
     [forkActiveConversation]
   );
@@ -5719,18 +5721,22 @@ const SessionDetail = ({
     });
     const combined: SessionSidePanelTabItem[] = [
       ...instanceTabs,
-      ...visibleSideSessions.map((sideSession): SessionSidePanelTabItem => ({
-        id: getSideSessionPanelTabId(sideSession.id),
-        label: sideSession.title?.trim() || t('sessions.detailTabs.sideSession', 'Side Chat'),
-        kind: 'session',
-        closeable: !isWorkspaceArchived,
-        pending: closingSideSessionIds.has(sideSession.id),
-      })),
-      ...viewerTabItems.map((tab): SessionSidePanelTabItem => ({
-        ...tab,
-        kind: tab.type === 'url' ? 'browser' : tab.type,
-        closeable: true,
-      })),
+      ...visibleSideSessions.map(
+        (sideSession): SessionSidePanelTabItem => ({
+          id: getSideSessionPanelTabId(sideSession.id),
+          label: sideSession.title?.trim() || t('sessions.detailTabs.sideSession', 'Side Chat'),
+          kind: 'session',
+          closeable: !isWorkspaceArchived,
+          pending: closingSideSessionIds.has(sideSession.id),
+        })
+      ),
+      ...viewerTabItems.map(
+        (tab): SessionSidePanelTabItem => ({
+          ...tab,
+          kind: tab.type === 'url' ? 'browser' : tab.type,
+          closeable: true,
+        })
+      ),
     ];
     return orderSidePanelTabs(combined, sidePanelTabOrder);
   }, [
@@ -6036,10 +6042,6 @@ const SessionDetail = ({
         if (!sidebarOpen) {
           setIsSidebarOpen(false);
         }
-        captureSessionDetailEvent('session/viewer_tab_closed', {
-          viewer_tab_type: getViewerTabAnalyticsType(tabId),
-          remaining_viewer_tab_count: Math.max(0, viewerTabs.length - 1),
-        });
       }
       if (activeViewerTabId === tabId) {
         selectSidePanelTab(getSidePanelTabCloseFallback(sidePanelTabIds, tabId));
@@ -6048,7 +6050,6 @@ const SessionDetail = ({
     },
     [
       activeViewerTabId,
-      captureSessionDetailEvent,
       confirmCloseDirtyViewerTab,
       selectSidePanelTab,
       sidePanelTabIds,
@@ -7403,7 +7404,9 @@ const SessionDetail = ({
       activeTabSessionId
     )}${activeTabIsPendingChild ? '(pending)' : ''} children=[${visibleChildSessions
       .map((s) => shortTraceId(s.id))
-      .join(',')}] side=${workspaceSideSessions.length} archived=${archivedChildSessions.length} drafts=${
+      .join(
+        ','
+      )}] side=${workspaceSideSessions.length} archived=${archivedChildSessions.length} drafts=${
       draftTabs.length
     } meta=${activeSession ? 'y' : 'n'} presence=${sessionPresenceState} ready=${
       docMetaCacheReady ? 'y' : 'n'
@@ -7461,6 +7464,9 @@ const SessionDetail = ({
         forkWorktreeAvailability: activeTabSession
           ? getForkWorktreeAvailability(activeTabSession)
           : 'hidden',
+        forkNewSessionAvailable: activeTabSession
+          ? getForkNewSessionAvailable(activeTabSession)
+          : false,
         onForkWorktreeMenuOpen: activeTabSession
           ? () => {
               void resolveForkWorktreeAvailability(activeTabSession);
@@ -7503,6 +7509,7 @@ const SessionDetail = ({
     canForkActiveTab,
     handleForkCurrentSession,
     getForkWorktreeAvailability,
+    getForkNewSessionAvailable,
     resolveForkWorktreeAvailability,
     forkController.getForkingTurnId,
     activeSessionSharing,
@@ -7936,7 +7943,8 @@ const SessionDetail = ({
       if (canForkActiveTab && activeTabSession) {
         const pendingForkTurnId = forkController.getForkingTurnId(activeTabSession.id);
         const worktreeAvailability = getForkWorktreeAvailability(activeTabSession);
-        if (worktreeAvailability === 'hidden') {
+        const newSessionAvailable = getForkNewSessionAvailable(activeTabSession);
+        if (worktreeAvailability === 'hidden' && !newSessionAvailable) {
           mobileMenuActions.push({
             id: 'fork',
             icon: pendingForkTurnId ? (
@@ -7949,12 +7957,16 @@ const SessionDetail = ({
             disabled: pendingForkTurnId !== undefined,
           });
         } else {
-          for (const option of getSessionForkDestinationOptions(t, worktreeAvailability)) {
+          for (const option of getSessionForkDestinationOptions(t, worktreeAvailability, {
+            newSessionAvailable,
+          })) {
             mobileMenuActions.push({
               id: `fork-${option.id}`,
               icon:
                 option.id === 'new-worktree' ? (
                   <WorktreeIcon className={stylex.props(detailStyles.icon14).className} />
+                ) : option.id === 'new-session' ? (
+                  <MessageSquarePlus {...stylex.props(detailStyles.icon14)} />
                 ) : (
                   <Folder {...stylex.props(detailStyles.icon14)} />
                 ),
@@ -8414,6 +8426,7 @@ const SessionDetail = ({
                         : undefined
                     }
                     forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
+                    forkNewSessionAvailable={getForkNewSessionAvailable(tabSession)}
                     forkingAssistantMessageId={forkController.getForkingTurnId(tabSession.id)}
                     onNavigateSession={handleNavigateSession}
                     onRetryOptimisticFork={forkController.retryFork}
@@ -9307,6 +9320,7 @@ const SessionDetail = ({
                     : undefined
                 }
                 forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
+                forkNewSessionAvailable={getForkNewSessionAvailable(tabSession)}
                 forkingAssistantMessageId={forkController.getForkingTurnId(tabSession.id)}
               />
             </div>

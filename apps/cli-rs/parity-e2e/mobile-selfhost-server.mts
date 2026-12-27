@@ -31,6 +31,7 @@ import {
   MACHINE_PAIRING_TTL_MS,
   type MachinePairingView,
 } from '../../../packages/shared/src/machine-pairing.ts';
+import { streamsSnapshotCodec } from '../../../packages/shared/src/streams-snapshot-codec.ts';
 import type {
   E2eeAccountPairingApproval,
   E2eeAccountPairingReplies,
@@ -524,6 +525,7 @@ export interface MobileSelfhostServerOptions {
   host?: string;
   httpOnly?: boolean;
   splitOrigins?: boolean;
+  splitStreams?: boolean;
   certDir?: string;
   readyFile?: string;
   rustBin?: string;
@@ -533,6 +535,8 @@ export interface MobileSelfhostServerOptions {
   enableDaemonStreamsWs?: boolean;
   enableCodeCollabWrites?: boolean;
   seedE2ee?: boolean;
+  /** Strip Set-Cookie on auth responses and emit only Set-Better-Auth-Cookie (crossDomain mirror). */
+  mirrorCrossDomainCookiesOnly?: boolean;
   email?: string;
   password?: string;
   signal?: AbortSignal;
@@ -543,6 +547,7 @@ export interface MobileSelfhostReadyInfo {
   convexUrl: string;
   siteUrl: string;
   workerUrl: string;
+  streamsUrl?: string;
   httpsOrigin: string;
   wsOrigin: string;
   caCertPath: string | null;
@@ -588,6 +593,14 @@ const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp
 function isAllowedOrigin(origin: string): boolean {
   return /^(?:null|capacitor:\/\/localhost|lody:\/\/\S*|https?:\/\/(?:127\.0\.0\.1|(?:[a-z0-9-]+\.)*localhost)(?::\d+)?)$/i.test(
     origin
+  );
+}
+
+function isTrustedAuthOrigin(origin: string | undefined): boolean {
+  const trimmed = origin?.trim();
+  if (!trimmed || trimmed === 'null') return false;
+  return /^(?:capacitor:\/\/localhost|(?:lody|ai\.lody\.(?:stable|nightly)):\/(?:\S*)?|https?:\/\/(?:127\.0\.0\.1|(?:[a-z0-9-]+\.)*localhost)(?::\d+)?)$/i.test(
+    trimmed
   );
 }
 
@@ -713,6 +726,9 @@ export async function startMobileSelfhostServer(
     throw new Error('Expected an HTTP(S) origin for --public-url or PORTLESS_URL');
   }
   const httpOnly = options.httpOnly ?? false;
+  if (options.splitStreams && !options.splitOrigins) {
+    throw new Error('--split-streams requires --split-origins');
+  }
   if (options.splitOrigins && (httpOnly || advertised || host !== DEFAULT_HOST)) {
     throw new Error('--split-origins requires direct HTTPS on 127.0.0.1');
   }
@@ -1050,12 +1066,15 @@ export async function startMobileSelfhostServer(
     let publicOrigin = '';
     let siteOrigin = '';
     let workerOrigin = '';
+    let streamsOrigin = '';
     let internalHttpOrigin = '';
 
     const resolvePublicOriginForReq = (req?: IncomingMessage): string => {
       const header = req?.headers['x-lody-public-origin'];
       if (typeof header === 'string' && header.trim()) {
-        return options.splitOrigins && header !== internalHttpOrigin ? workerOrigin : header.trim();
+        return options.splitOrigins && header !== internalHttpOrigin
+          ? streamsOrigin
+          : header.trim();
       }
       return internalHttpOrigin || publicOrigin;
     };
@@ -2358,21 +2377,86 @@ export async function startMobileSelfhostServer(
     };
     if (options.seedE2ee !== false) await seedE2eeWorkspace();
 
+    const isMissingStreamSyncError = (error: unknown): boolean => {
+      const seen = new Set<unknown>();
+      let current: unknown = error;
+      while (current && typeof current === 'object' && !seen.has(current)) {
+        seen.add(current);
+        const record = current as {
+          code?: unknown;
+          status?: unknown;
+          context?: { status?: unknown; originalCode?: unknown } | null;
+          cause?: unknown;
+        };
+        if (
+          record.code === 'stream_not_found' ||
+          record.code === 'not_found' ||
+          record.status === 404 ||
+          record.context?.status === 404 ||
+          record.context?.originalCode === 'stream_not_found' ||
+          record.context?.originalCode === 'not_found'
+        ) {
+          return true;
+        }
+        current = record.cause;
+      }
+      return false;
+    };
+
+    const formatStreamsSyncError = (error: unknown): string => {
+      if (error instanceof Error) return error.message || error.name;
+      if (error && typeof error === 'object') {
+        const record = error as {
+          code?: unknown;
+          status?: unknown;
+          message?: unknown;
+        };
+        if (typeof record.message === 'string' && record.message.length > 0) {
+          const prefix = [
+            typeof record.code === 'string' ? record.code : null,
+            typeof record.status === 'number' ? String(record.status) : null,
+          ]
+            .filter(Boolean)
+            .join(' ');
+          return prefix ? `${prefix}: ${record.message}` : record.message;
+        }
+        try {
+          return JSON.stringify(error);
+        } catch {
+          return String(error);
+        }
+      }
+      return String(error);
+    };
+
     const readMetaFlock = async (): Promise<InstanceType<typeof Flock> | null> => {
       const flock = new Flock(`meta-reader-${randomUUID().slice(0, 8)}`);
+      const streamId = `${workspaceId}:meta`;
       const crdt = new streamsFlock.StreamsCrdt({
-        streamUrl: `${riverrun.baseUrl}/ds/lody/${encodeURIComponent(`${workspaceId}:meta`)}`,
+        streamUrl: `${riverrun.baseUrl}/ds/lody/${encodeURIComponent(streamId)}`,
         adapter: streamsFlock.createFlockAdapter(flock),
+        snapshotCodec: streamsSnapshotCodec,
         auth: async () => 'parity-cloud-streams-token',
       });
       try {
         const res = await crdt.sync();
         if (!res.ok) {
+          const error = res.error ?? res;
+          if (!isMissingStreamSyncError(error)) {
+            const msg = formatStreamsSyncError(error);
+            console.warn(`[mobile-selfhost] readMetaFlock sync failed (${streamId}): ${msg}`);
+            recordError('riverrun:readMetaFlock', msg);
+          }
           flock.free?.();
           return null;
         }
         return flock;
-      } catch {
+      } catch (err) {
+        if (!isMissingStreamSyncError(err)) {
+          const msg = formatStreamsSyncError(err);
+          console.warn(`[mobile-selfhost] readMetaFlock threw (${streamId}): ${msg}`);
+          recordError('riverrun:readMetaFlock', msg);
+        }
         flock.free?.();
         return null;
       } finally {
@@ -2382,19 +2466,32 @@ export async function startMobileSelfhostServer(
 
     const readSessionDoc = async (sid: string): Promise<InstanceType<typeof LoroDoc> | null> => {
       const doc = new LoroDoc();
+      const streamId = `${workspaceId}:s:${sid}`;
       const crdt = new streamsLoro.StreamsCrdt({
-        streamUrl: `${riverrun.baseUrl}/ds/lody/${encodeURIComponent(`${workspaceId}:s:${sid}`)}`,
+        streamUrl: `${riverrun.baseUrl}/ds/lody/${encodeURIComponent(streamId)}`,
         adapter: streamsLoro.createLoroDocAdapter(doc),
+        snapshotCodec: streamsSnapshotCodec,
         auth: async () => 'parity-cloud-streams-token',
       });
       try {
         const res = await crdt.sync();
         if (!res.ok) {
+          const error = res.error ?? res;
+          if (!isMissingStreamSyncError(error)) {
+            const msg = formatStreamsSyncError(error);
+            console.warn(`[mobile-selfhost] readSessionDoc sync failed (${streamId}): ${msg}`);
+            recordError(`riverrun:readSessionDoc:${sid}`, msg);
+          }
           doc.free();
           return null;
         }
         return doc;
-      } catch {
+      } catch (err) {
+        if (!isMissingStreamSyncError(err)) {
+          const msg = formatStreamsSyncError(err);
+          console.warn(`[mobile-selfhost] readSessionDoc threw (${streamId}): ${msg}`);
+          recordError(`riverrun:readSessionDoc:${sid}`, msg);
+        }
         doc.free();
         return null;
       } finally {
@@ -2846,7 +2943,7 @@ export async function startMobileSelfhostServer(
             authIssuerUrl: split ? siteOrigin : callerOrigin,
             siteOrigin: split ? siteOrigin : callerOrigin,
             authMethods: [{ kind: 'personal_access_token' }, { kind: 'browser_token_exchange' }],
-            streamsSyncUrl: split ? workerOrigin : callerOrigin,
+            streamsSyncUrl: split ? streamsOrigin : callerOrigin,
             blobServiceUrl: split ? workerOrigin : callerOrigin,
             capabilities: {
               features: {
@@ -2886,6 +2983,22 @@ export async function startMobileSelfhostServer(
           return;
         }
 
+        if (
+          pathname.startsWith('/api/auth/') &&
+          method !== 'GET' &&
+          method !== 'HEAD' &&
+          method !== 'OPTIONS' &&
+          typeof req.headers.cookie === 'string' &&
+          req.headers.cookie.trim().length > 0 &&
+          !isTrustedAuthOrigin(req.headers.origin)
+        ) {
+          sendJson(res, 403, {
+            code: 'MISSING_OR_NULL_ORIGIN',
+            message: 'Missing or null origin',
+          });
+          return;
+        }
+
         if (pathname === '/api/auth/sign-in/email' && method === 'POST') {
           const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
             email?: string;
@@ -2916,7 +3029,9 @@ export async function startMobileSelfhostServer(
           };
           authSessions.set(token, session);
           const cookieVal = `better-auth.session_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`;
-          res.setHeader('Set-Cookie', cookieVal);
+          if (!options.mirrorCrossDomainCookiesOnly) {
+            res.setHeader('Set-Cookie', cookieVal);
+          }
           res.setHeader('Set-Better-Auth-Cookie', cookieVal);
           const { password: _, ...safeUser } = user;
           sendJson(res, 200, {
@@ -2989,7 +3104,9 @@ export async function startMobileSelfhostServer(
           };
           authSessions.set(token, session);
           const cookieVal = `better-auth.session_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`;
-          res.setHeader('Set-Cookie', cookieVal);
+          if (!options.mirrorCrossDomainCookiesOnly) {
+            res.setHeader('Set-Cookie', cookieVal);
+          }
           res.setHeader('Set-Better-Auth-Cookie', cookieVal);
           const { password: _, ...safeUser } = newUser;
           sendJson(res, 200, { token, user: safeUser, session });
@@ -3001,7 +3118,9 @@ export async function startMobileSelfhostServer(
           const resolved = resolveSessionFromRequest(req);
           if (resolved) authSessions.delete(resolved.session.token);
           const clearCookie = 'better-auth.session_token=; Path=/; HttpOnly; Max-Age=0';
-          res.setHeader('Set-Cookie', clearCookie);
+          if (!options.mirrorCrossDomainCookiesOnly) {
+            res.setHeader('Set-Cookie', clearCookie);
+          }
           res.setHeader('Set-Better-Auth-Cookie', clearCookie);
           sendJson(res, 200, { success: true });
           return;
@@ -4191,7 +4310,18 @@ export async function startMobileSelfhostServer(
 
     const listenPublic = async (port: number): Promise<string> => {
       let origin = '';
+      // A split deployment has no proxy between the Worker and the Streams gateway.
+      const wrongListener = (req: IncomingMessage) => {
+        if (!options.splitStreams) return false;
+        const path = req.url?.split('?')[0];
+        const streams = path === '/readyz' || !!path?.startsWith('/ds/');
+        return streams !== (origin === streamsOrigin);
+      };
       const serve = (req: IncomingMessage, res: ServerResponse) => {
+        if (wrongListener(req)) {
+          res.writeHead(404).end();
+          return;
+        }
         void handleGatewayRequest(req, res, origin);
       };
       const server = tlsBundle
@@ -4204,6 +4334,10 @@ export async function startMobileSelfhostServer(
           )
         : http.createServer(serve);
       server.on('upgrade', (req, socket, head) => {
+        if (wrongListener(req)) {
+          socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+          return;
+        }
         proxyUpgradeToBackend(req, socket as net.Socket, head, origin);
       });
       await new Promise<void>((done, fail) => {
@@ -4224,6 +4358,7 @@ export async function startMobileSelfhostServer(
     publicOrigin = await listenPublic(requestedPort);
     siteOrigin = options.splitOrigins ? await listenPublic(0) : publicOrigin;
     workerOrigin = options.splitOrigins ? await listenPublic(0) : publicOrigin;
+    streamsOrigin = options.splitStreams ? await listenPublic(0) : workerOrigin;
 
     if (shouldStartDaemon) {
       const rustBin = await resolveRustBinaryOrBuild(
@@ -4262,6 +4397,7 @@ export async function startMobileSelfhostServer(
       const seedMetaCrdt = new streamsFlock.StreamsCrdt({
         streamUrl: metaStreamUrl,
         adapter: streamsFlock.createFlockAdapter(seedMetaFlock),
+        snapshotCodec: streamsSnapshotCodec,
         auth: remoteAuth,
       });
       await seedMetaCrdt.join();
@@ -4285,6 +4421,7 @@ export async function startMobileSelfhostServer(
       const seedMfCrdt = new streamsFlock.StreamsCrdt({
         streamUrl: mfStreamUrl,
         adapter: streamsFlock.createFlockAdapter(seedMfFlock),
+        snapshotCodec: streamsSnapshotCodec,
         auth: remoteAuth,
       });
       await seedMfCrdt.join();
@@ -4362,6 +4499,7 @@ export async function startMobileSelfhostServer(
       convexUrl: publicOrigin,
       siteUrl: siteOrigin,
       workerUrl: workerOrigin,
+      ...(options.splitStreams ? { streamsUrl: streamsOrigin } : {}),
       httpsOrigin: publicOrigin,
       wsOrigin: publicOrigin.replace(/^http/i, 'ws'),
       caCertPath:
@@ -4444,6 +4582,7 @@ async function runCli() {
       'public-url': { type: 'string' },
       host: { type: 'string', default: DEFAULT_HOST },
       'split-origins': { type: 'boolean', default: false },
+      'split-streams': { type: 'boolean', default: false },
       'http-only': { type: 'boolean', default: false },
       'cert-dir': { type: 'string' },
       'ready-file': { type: 'string' },
@@ -4473,6 +4612,7 @@ async function runCli() {
     host: values.host,
     httpOnly: values['http-only'],
     splitOrigins: values['split-origins'],
+    splitStreams: values['split-streams'],
     certDir: values['cert-dir'],
     readyFile: values['ready-file'],
     rustBin: values['rust-bin'],

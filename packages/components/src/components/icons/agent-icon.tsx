@@ -44,7 +44,6 @@ export function getAgentDisplayName(
   // Custom agentTypes are per-config uuid slugs; the config's `name` is the
   // real display name, which callers with access to the config should prefer.
   if (cliType === 'custom') return 'Custom Agent';
-  if (agentType === 'antigravity-acp') return 'Antigravity ACP (Legacy)';
   return getRegistryNameMap().get(agentType) ?? agentType;
 }
 

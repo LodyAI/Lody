@@ -142,6 +142,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     evidence: sourcePlatform.evidence.bind(sourcePlatform),
     rpc: sourcePlatform.rpc?.bind(sourcePlatform),
     contentToken: sourcePlatform.contentToken?.bind(sourcePlatform),
+    contentStreamGcToken: sourcePlatform.contentStreamGcToken?.bind(sourcePlatform),
     machineSharing: sourcePlatform.machineSharing?.bind(sourcePlatform),
     drainOld: sourcePlatform.drainOld?.bind(sourcePlatform),
   });

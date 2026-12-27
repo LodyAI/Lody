@@ -98,7 +98,7 @@ export const queueRowStyles = stylex.create({
   },
   leadingIndex: {
     transform: 'translateY(1px)',
-    fontSize: '11px',
+    fontSize: type.captionSize,
     fontWeight: themeFontWeight.medium,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -110,11 +110,8 @@ export const queueRowStyles = stylex.create({
       default: null,
       '@media (hover: hover)': { ':hover': 'hsl(var(--hover) / 1)' },
     },
-    // The old Tailwind `focus-visible:ring-*` painted nothing — the app forces
-    // Tailwind's own ring transparent — but it still declared a `box-shadow`,
-    // and a utility-layer shadow beats the base layer's inset focus ring. So
-    // the handle showed NO focus indicator at all. Keep it that way.
-    boxShadow: { default: null, ':focus-visible': 'none' },
+    boxShadow: { default: 'none', ':focus-visible': `inset 0 0 0 2px ${colors.accent}` },
+    outline: 'none',
   },
   leadingButtonInk: {
     color: {
@@ -155,7 +152,7 @@ export const queueRowStyles = stylex.create({
     paddingInline: themeSpace[1],
     borderRadius: '0.25rem',
     borderWidth: 0,
-    fontSize: '11px',
+    fontSize: type.captionSize,
     fontWeight: themeFontWeight.medium,
     whiteSpace: 'nowrap',
     backgroundColor: {
@@ -164,7 +161,8 @@ export const queueRowStyles = stylex.create({
     },
     color: colors.accent,
     cursor: 'pointer',
-    boxShadow: { default: null, ':focus-visible': 'none' },
+    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${colors.accent}` },
+    outline: 'none',
   },
   // Why a saved edit did not land, kept to one quiet line; details carry the rest.
   heldFailure: {
@@ -173,8 +171,8 @@ export const queueRowStyles = stylex.create({
     gap: themeSpace[1],
     minWidth: 0,
     marginTop: '1px',
-    fontSize: '11.5px',
-    lineHeight: '16px',
+    fontSize: type.footnoteSize,
+    lineHeight: type.footnoteLeading,
     color: colors.destructive,
   },
   heldFailureText: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
@@ -183,7 +181,7 @@ export const queueRowStyles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: themeSpace[1],
-    fontSize: '11px',
+    fontSize: type.captionSize,
     color: 'hsl(var(--muted-foreground) / 1)',
     fontVariantNumeric: 'tabular-nums',
     whiteSpace: 'nowrap',
@@ -202,14 +200,14 @@ export const queueRowStyles = stylex.create({
     marginInlineEnd: themeSpace[1.5],
     paddingInline: themeSpace[1.5],
     borderRadius: '0.25rem',
-    fontSize: '11px',
+    fontSize: type.captionSize,
     lineHeight: '18px',
     marginTop: '3px',
     fontWeight: themeFontWeight.medium,
     backgroundColor: 'hsl(var(--foreground) / 0.06)',
     color: 'hsl(var(--muted-foreground) / 1)',
   },
-  overflowCount: { fontSize: '10px', color: MUTED_FOREGROUND_70 },
+  overflowCount: { fontSize: type.captionSize, color: MUTED_FOREGROUND_70 },
   externalOrigin: {
     marginRight: themeSpace[1],
     fontSize: type.captionSize,
@@ -234,7 +232,7 @@ export const queueRowStyles = stylex.create({
   },
   rowOverflow: {
     marginLeft: themeSpace[0.5],
-    fontSize: '10px',
+    fontSize: type.captionSize,
     color: MUTED_FOREGROUND_70,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -246,6 +244,12 @@ export const queueRowStyles = stylex.create({
     overflow: 'hidden',
   },
   rowActions: { display: 'flex', flexShrink: 0, alignItems: 'center' },
+  secondaryActions: {
+    display: 'inline-flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: '2px',
+  },
   actionButton: {
     display: 'flex',
     height: themeSpace[5],
@@ -254,13 +258,11 @@ export const queueRowStyles = stylex.create({
     justifyContent: 'center',
     borderRadius: '0.25rem',
     paddingInline: themeSpace[1.5],
-    // Same as the drag handle above: the old Tailwind `focus-visible:ring-*`
-    // erased the base layer's inset focus ring, so the button showed NO focus
-    // indicator. Keep it that way.
-    boxShadow: { default: null, ':focus-visible': 'none' },
+    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${colors.accent}` },
+    outline: 'none',
   },
   actionInk: {
-    fontSize: '11px',
+    fontSize: type.captionSize,
     fontWeight: themeFontWeight.medium,
     backgroundColor: {
       default: null,
@@ -278,10 +280,8 @@ export const queueRowStyles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: sharedRadius.mini,
-    // Same as the drag handle above: the old Tailwind `focus-visible:ring-*`
-    // erased the base layer's inset focus ring, so the button showed NO focus
-    // indicator. Keep it that way.
-    boxShadow: { default: null, ':focus-visible': 'none' },
+    boxShadow: { default: 'none', ':focus-visible': `inset 0 0 0 2px ${colors.accent}` },
+    outline: 'none',
   },
   iconInk: {
     backgroundColor: {
@@ -323,6 +323,8 @@ export type MessageQueueRowProps = {
   showSteerAction: boolean;
   nativeSteerAvailable: boolean;
   sendWhileIdle?: boolean;
+  /** Interrupt-and-send or finalizing handoff is already in progress for this row. */
+  sending?: boolean;
   canReorder: boolean;
   /** This device is editing the row in the composer. */
   isEditing: boolean;
@@ -391,7 +393,9 @@ export function MessageQueueRow(props: MessageQueueRowProps) {
   return (
     <div
       ref={setRowRef}
+      data-queue-row=""
       data-message-queue-row=""
+      data-queue-row-open={detailsOpen ? '' : undefined}
       data-queue-row-state={isEditing ? 'editing' : pendingEdit ? 'saving' : 'idle'}
       {...rowProps}
       style={style}
@@ -738,6 +742,7 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
     isFirst,
     showSteerAction,
     nativeSteerAvailable,
+    sending = false,
     held,
     editBlocked,
     onStartEdit,
@@ -809,6 +814,8 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
         ? t('sessions.messageQueue.guide', 'Steer the active response with this message')
         : interruptLabel;
 
+  const sendingLabel = t('sessions.messageSending', 'Sending…');
+
   // Phones, native Capacitor shells, coarse-pointer devices, and any sheet too
   // narrow for inline actions fold every action into More.
   if (useMenu) {
@@ -823,12 +830,16 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
         <Menu.Root>
           <Menu.Trigger render={<MoreTrigger fine={fine} />} />
           <Menu.Content align="end" width="compact">
-            {steer ? (
+            {sending ? (
+              <Menu.Item icon={Send} disabled>
+                {sendingLabel}
+              </Menu.Item>
+            ) : steer ? (
               <Menu.Item icon={Send} onClick={() => void onSteer(item)}>
                 {primaryActionText}
               </Menu.Item>
             ) : null}
-            {offerInterrupt ? (
+            {!sending && offerInterrupt ? (
               <Menu.Item icon={Send} onClick={() => void onSteer(item, true)}>
                 {interruptText}
               </Menu.Item>
@@ -873,8 +884,22 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
         props.roomy && queueSurface.roomyActions
       )}
     >
-      {steer ? (
+      {sending ? (
         <div {...stylex.props(queueSurface.primaryActions)}>
+          <Button
+            type="button"
+            variant="secondary"
+            size="mini"
+            disabled
+            aria-label={sendingLabel}
+            data-message-queue-sending=""
+          >
+            <SessionSendProgressRing />
+            {sendingLabel}
+          </Button>
+        </div>
+      ) : steer ? (
+        <div {...stylex.props(queueSurface.primaryActions, !isFirst && queueSurface.revealAction)}>
           <QueueActionButton
             variant="secondary"
             label={primaryActionText}
@@ -893,23 +918,30 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
           ) : null}
         </div>
       ) : null}
-      <IconAction roomy={props.roomy} icon={Info} label={detailsLabel} onClick={onOpenDetails} />
-      <IconAction
-        roomy={props.roomy}
-        icon={Pencil}
-        label={t('sessions.messageQueue.editMessage', 'Edit queued message')}
-        disabled={editBlocked}
-        onClick={() => onStartEdit(item)}
-      />
-      <IconAction
-        roomy={props.roomy}
-        icon={X}
-        label={t('sessions.messageQueue.remove', 'Remove from queue')}
-        destructive
-        onClick={() => {
-          void onRemove(item.$cid);
-        }}
-      />
+      <span
+        {...stylex.props(
+          queueRowStyles.secondaryActions,
+          (sending || steer) && isFirst ? queueSurface.quietAction : queueSurface.revealAction
+        )}
+      >
+        <IconAction roomy={props.roomy} icon={Info} label={detailsLabel} onClick={onOpenDetails} />
+        <IconAction
+          roomy={props.roomy}
+          icon={Pencil}
+          label={t('sessions.messageQueue.editMessage', 'Edit queued message')}
+          disabled={editBlocked}
+          onClick={() => onStartEdit(item)}
+        />
+        <IconAction
+          roomy={props.roomy}
+          icon={X}
+          label={t('sessions.messageQueue.remove', 'Remove from queue')}
+          destructive
+          onClick={() => {
+            void onRemove(item.$cid);
+          }}
+        />
+      </span>
     </div>
   );
 }

@@ -42,7 +42,6 @@ function clearablePatch(
 export interface HostSettingsReplyOptions {
   includeHarnessFeedback?: boolean;
   includeLocale?: boolean;
-  includeTools?: boolean;
 }
 
 // Legacy clients strictly validate settings replies and reject new keys.
@@ -56,7 +55,6 @@ function settingsReply(
     defaultChildModel,
     harnessFeedback,
     locale,
-    tools,
   }: SorbetHostSettings,
   options: HostSettingsReplyOptions
 ) {
@@ -71,7 +69,6 @@ function settingsReply(
       ? { harnessFeedback: harnessFeedback ?? { enabled: false } }
       : {}),
     ...(options.includeLocale && locale !== undefined ? { locale } : {}),
-    ...(options.includeTools && tools !== undefined ? { tools } : {}),
   };
 }
 
@@ -432,18 +429,15 @@ export function createSorbetCredentialsHandler(
      * config, so they read and patch without the per-config credential check.
      */
     async getHostSettings(
-      options:
-        | boolean
-        | { includeHarnessFeedback: boolean; includeLocale?: boolean; includeTools?: boolean },
+      options: boolean | { includeHarnessFeedback: boolean; includeLocale?: boolean },
       signal?: AbortSignal
     ) {
       const normalized =
         typeof options === 'boolean'
-          ? { includeHarnessFeedback: options, includeLocale: false, includeTools: false }
+          ? { includeHarnessFeedback: options, includeLocale: false }
           : {
               includeHarnessFeedback: options.includeHarnessFeedback,
               includeLocale: options.includeLocale === true,
-              includeTools: options.includeTools === true,
             };
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
@@ -455,19 +449,16 @@ export function createSorbetCredentialsHandler(
     async updateHostSettings(
       patch: SorbetHostSettingsUpdate,
       signal?: AbortSignal,
-      options?: { includeLocale?: boolean; includeTools?: boolean }
+      options?: { includeLocale?: boolean }
     ) {
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
         return settingsReply(await control.hostSettings.update(clearablePatch(patch), { signal }), {
-          // v4+ clients already send includeLocale/includeTools and expect harnessFeedback
+          // v4+ clients already send includeLocale and expect harnessFeedback
           // on the updated snapshot; legacy v1 clients send none of these flags.
           includeHarnessFeedback:
-            patch.harnessFeedback !== undefined ||
-            options?.includeLocale === true ||
-            options?.includeTools === true,
+            patch.harnessFeedback !== undefined || options?.includeLocale === true,
           includeLocale: options?.includeLocale === true || patch.locale !== undefined,
-          includeTools: options?.includeTools === true || patch.tools !== undefined,
         });
       } finally {
         await control.close();

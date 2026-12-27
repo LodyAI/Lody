@@ -45,9 +45,6 @@ const styles = stylex.create({
   },
   content: { overflow: 'hidden', maxWidth: '28rem' },
   header: {
-    borderBottomWidth: 1,
-    borderBottomStyle: 'solid',
-    borderColor: 'color-mix(in oklab, hsl(var(--border) / 1) 70%, transparent)',
     paddingLeft: { default: themeSpace[4], '@media (min-width: 40rem)': themeSpace[5] },
     paddingRight: themeSpace[12],
     paddingBlock: themeSpace[4],
@@ -170,6 +167,7 @@ const styles = stylex.create({
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
     color: themeColors.mutedForeground,
+    textWrap: 'balance',
   },
   footer: {
     borderTopWidth: 1,

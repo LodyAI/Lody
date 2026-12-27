@@ -25,6 +25,7 @@ import { WorkspaceMachineMonitorTransport } from '../src/providers/workspace-mac
 import { mergePresenceSnapshots } from '../src/providers/presence-snapshot-merge';
 import type { ElectronPowerState } from '@lody/shared/electron-ipc';
 import { startDesktopForegroundPublisher } from '../src/lib/desktop-foreground-presence';
+import { createAppServerEphemeralAdapter } from '../src/providers/app-server-ephemeral-transport';
 import type {
   EphemeralRoomAuthCallback,
   EphemeralRoomStoreEvent,
@@ -1571,5 +1572,171 @@ describe('desktop-foreground-presence', () => {
     expect(published).toEqual(['user-1', null, 'user-1']);
     stop();
     expect(published).toEqual(['user-1', null, 'user-1', null]);
+  });
+});
+
+describe('createAppServerEphemeralAdapter', () => {
+  it('routes presence snapshots, deltas, syncState, writes, and release through desktopWorkspace', async () => {
+    const invocations: Array<{ channel: string; payload: unknown }> = [];
+    const listeners = new Map<string, Set<(payload: unknown) => void>>();
+    const bridge = {
+      nativeWorkspaceMeta: true,
+      appServerStreams: true,
+      invoke: vi.fn(async (channel: string, payload?: unknown) => {
+        invocations.push({ channel, payload });
+        if (channel === 'nativeWorkspaceMeta.observeEphemeral') {
+          return {
+            entries: {
+              'desktop:peer:inst-peer': {
+                kind: 'desktop-foreground',
+                userId: 'peer',
+                instanceId: 'inst-peer',
+                updatedAt: 1,
+              },
+            },
+            syncState: 'synced',
+          };
+        }
+        return null;
+      }),
+      on: vi.fn((channel: string, listener: (payload: unknown) => void) => {
+        const set = listeners.get(channel) ?? new Set();
+        set.add(listener);
+        listeners.set(channel, set);
+        return () => set.delete(listener);
+      }),
+      send: vi.fn(),
+    };
+    const emit = (channel: string, payload: unknown) => {
+      for (const listener of listeners.get(channel) ?? []) listener(payload);
+    };
+    const adapter = createAppServerEphemeralAdapter({
+      bridge,
+      workspaceId: 'ws-eph-adapter',
+      channel: 'presence',
+      ttlMs: LODY_PRESENCE_TTL_MS,
+    });
+    const snapshots: LodyPresenceStateMap[] = [];
+    const presence = new WorkspacePresenceTransport({
+      workspaceId: 'ws-eph-adapter' as WorkspaceId,
+      createStore: adapter.createStore as ConstructorParameters<
+        typeof WorkspacePresenceTransport
+      >[0]['createStore'],
+      createTransport: adapter.createTransport,
+      onSnapshot: (states) => snapshots.push(states),
+    });
+
+    presence.start({
+      webSocketEnabled: false,
+      baseUrl: 'https://app-server.invalid',
+      auth: async () => undefined,
+    });
+    await vi.waitFor(() => expect(presence.getSyncState()).toBe('synced'));
+    expect(snapshots.at(-1)).toHaveProperty('desktop:peer:inst-peer');
+
+    const observeCall = invocations.find(
+      (entry) => entry.channel === 'nativeWorkspaceMeta.observeEphemeral'
+    );
+    const observationId = (observeCall?.payload as { observationId: string }).observationId;
+
+    emit('nativeWorkspaceMeta.ephemeral', {
+      observationId,
+      event: {
+        kind: 'entries',
+        entries: {
+          'desktop:peer2:inst-2': {
+            kind: 'desktop-foreground',
+            userId: 'peer2',
+            instanceId: 'inst-2',
+            updatedAt: 2,
+          },
+        },
+        syncState: 'reconnecting',
+      },
+    });
+    expect(presence.getSyncState()).toBe('reconnecting');
+    expect(snapshots.at(-1)).toHaveProperty('desktop:peer2:inst-2');
+    expect(snapshots.at(-1)).not.toHaveProperty('desktop:peer:inst-peer');
+
+    presence.publishDesktopForeground('user-1');
+    await vi.waitFor(() =>
+      expect(
+        invocations.some(
+          (entry) =>
+            entry.channel === 'nativeWorkspaceMeta.setEphemeral' &&
+            (entry.payload as { key: string; value: unknown }).value !== null
+        )
+      ).toBe(true)
+    );
+    const writesAfterPublish = invocations.filter(
+      (entry) => entry.channel === 'nativeWorkspaceMeta.setEphemeral'
+    ).length;
+
+    // Transitioning back from `reconnecting` to `synced` re-emits `'joined'` once to
+    // re-assert local presence; subsequent `entries` updates with unchanged `syncState: 'synced'`
+    // must not re-emit `'joined'` (which would re-write local presence in an infinite RPC loop).
+    const flushMicrotasks = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    emit('nativeWorkspaceMeta.ephemeral', {
+      observationId,
+      event: {
+        kind: 'entries',
+        entries: {
+          'desktop:peer2:inst-2': {
+            kind: 'desktop-foreground',
+            userId: 'peer2',
+            instanceId: 'inst-2',
+            updatedAt: 3,
+          },
+        },
+        syncState: 'synced',
+      },
+    });
+    await vi.waitFor(() =>
+      expect(
+        invocations.filter((entry) => entry.channel === 'nativeWorkspaceMeta.setEphemeral').length
+      ).toBeGreaterThan(writesAfterPublish)
+    );
+    const writesAfterResync = invocations.filter(
+      (entry) => entry.channel === 'nativeWorkspaceMeta.setEphemeral'
+    ).length;
+
+    emit('nativeWorkspaceMeta.ephemeral', {
+      observationId,
+      event: {
+        kind: 'entries',
+        entries: {
+          'desktop:peer2:inst-2': {
+            kind: 'desktop-foreground',
+            userId: 'peer2',
+            instanceId: 'inst-2',
+            updatedAt: 4,
+          },
+        },
+        syncState: 'synced',
+      },
+    });
+    await flushMicrotasks();
+    expect(
+      invocations.filter((entry) => entry.channel === 'nativeWorkspaceMeta.setEphemeral').length
+    ).toBe(writesAfterResync);
+
+    await presence.stop();
+    expect(
+      invocations.some(
+        (entry) =>
+          entry.channel === 'nativeWorkspaceMeta.setEphemeral' &&
+          (entry.payload as { value: unknown }).value === null
+      )
+    ).toBe(true);
+    expect(
+      invocations.some(
+        (entry) =>
+          entry.channel === 'nativeWorkspaceMeta.release' &&
+          (entry.payload as { observationId: string }).observationId === observationId
+      )
+    ).toBe(true);
   });
 });

@@ -95,6 +95,7 @@ describe('Lody Skills MCP server contract', () => {
     const listed = await client.request({ method: 'skills/list', params: {} }, listingSchema);
     expect(listed.skills.map((skill) => skill.uri)).toEqual([
       'skill://lody-automations/SKILL.md',
+      'skill://lody-connectors/SKILL.md',
       'skill://genui/SKILL.md',
       'skill://lody/SKILL.md',
     ]);
@@ -131,6 +132,31 @@ describe('Lody Skills MCP server contract', () => {
         }
       }
     }
+    const connectorsEntry = listed.skills.find(
+      (skill) => skill.frontmatter.name === 'lody-connectors'
+    );
+    expect(connectorsEntry?.resources.map((file) => file.uri)).toEqual(
+      expect.arrayContaining([
+        'skill://lody-connectors/SKILL.md',
+        'skill://lody-connectors/references/catalog.json',
+        'skill://lody-connectors/references/discord/skill.md',
+        'skill://lody-connectors/references/feishu/skill.md',
+        'skill://lody-connectors/references/github/skill.md',
+      ])
+    );
+    const connectorsCatalog = JSON.parse(
+      await readText(client, 'skill://lody-connectors/references/catalog.json')
+    ) as { connectors: Array<{ pluginId: string; steps: Array<{ id: string }> }> };
+    expect(
+      connectorsCatalog.connectors.find((item) => item.pluginId === 'discord')?.steps.map((s) => s.id)
+    ).toEqual(['portal', 'invite', 'policy']);
+    expect(
+      connectorsCatalog.connectors.find((item) => item.pluginId === 'feishu')?.steps.map((s) => s.id)
+    ).toEqual(['portal', 'pairing', 'policy']);
+    expect(
+      connectorsCatalog.connectors.find((item) => item.pluginId === 'github')?.steps.map((s) => s.id)
+    ).toEqual(['auth', 'trigger']);
+
     const lodyEntry = listed.skills.find((skill) => skill.frontmatter.name === 'lody');
     expect(lodyEntry?.resources.map((file) => file.uri)).toEqual([
       'skill://lody/SKILL.md',

@@ -1013,6 +1013,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       refresh: (id, input) => call(id, 'refresh', [id, input], statusLoss),
       readIdentity: (input) => call(input.workspaceId, 'readIdentity', [input]),
       contentStreamsToken: (id, ...args) => call(id, 'contentStreamsToken', [id, ...args]),
+      contentStreamGcToken: (id, ...args) => call(id, 'contentStreamGcToken', [id, ...args]),
       seal: async (id, input) => {
         // Snapshot before lazy account/pin lookup. Copy plaintext last, then
         // synchronously establish cleanup even if no lower runtime starts.

@@ -3,7 +3,7 @@
 
 use super::{
     RawTier, StatusViewRow, StatusViewSessionInput, compare_fractional_indices, is_pin_order_key,
-    status_view_woken_at, sv_row_activity, sv_tier,
+    status_view_woken_at, sv_tier,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -88,26 +88,31 @@ pub(super) fn resolve_placements(
     placements
 }
 
-/// An expired snooze still floating; only a row that places itself has one.
+/// An expired snooze still showing its quiet woken alarm mark (24h, not yet
+/// opened or manually placed); only a row that places itself has one.
 pub(super) fn sv_woken(
     session: &StatusViewSessionInput,
     placement: &Placement<'_>,
     now_ms: f64,
 ) -> bool {
     !placement.follows_parent
-        && status_view_woken_at(session.snoozed_until, session.focus_restored_at, now_ms).is_some()
+        && status_view_woken_at(
+            session.snoozed_until,
+            session.focus_restored_at,
+            now_ms,
+            session.last_read_at,
+        )
+        .is_some()
 }
 
 /// A followed row ignores the Later its own fields still name.
 pub(super) fn placed_input(
     session: &StatusViewSessionInput,
     placement: &Placement<'_>,
-    now_ms: f64,
+    _now_ms: f64,
 ) -> StatusViewSessionInput {
     let mut input = session.clone();
     if placement.follows_parent {
-        // The wake-up still counts as activity.
-        input.activity_at = sv_row_activity(session, now_ms);
         input.snoozed_until = None;
     }
     input

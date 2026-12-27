@@ -1558,6 +1558,245 @@ describe('recovery vault settings actions', () => {
     }
   });
 
+  it('updates vault mode immediately after file creation while plan refresh is pending so Back up uses the file and never opens passkey creation', async () => {
+    const firstRefreshStarted = Promise.withResolvers<void>();
+    const firstRefresh = Promise.withResolvers<RecoveryPlan>();
+    const secondRefreshStarted = Promise.withResolvers<void>();
+    const secondRefresh = Promise.withResolvers<RecoveryPlan>();
+    let planCall = 0;
+    const calls: unknown[] = [];
+    const port = fakeRecoveryPort(
+      {
+        hasVault: false,
+        replacing: false,
+        covered: [workspace('a', { kind: 'notSet' })],
+        uncovered: [],
+      },
+      {
+        plan: async () => {
+          planCall += 1;
+          if (planCall === 1) {
+            return {
+              hasVault: false,
+              replacing: false,
+              covered: [workspace('a', { kind: 'notSet' })],
+              uncovered: [],
+            };
+          }
+          if (planCall === 2) {
+            firstRefreshStarted.resolve();
+            return firstRefresh.promise;
+          }
+          if (planCall === 3) {
+            secondRefreshStarted.resolve();
+            return secondRefresh.promise;
+          }
+          return {
+            hasVault: true,
+            replacing: false,
+            methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+            covered: [workspace('a', { kind: 'verified', update: 1 })],
+            uncovered: [],
+          };
+        },
+        passkeyAvailable: async () => true,
+        passkeyDefaultLabel: async () => {
+          calls.push(['passkeyDefaultLabel']);
+          return 'Work Mac';
+        },
+        createWithPasskey: async (label, backupWorkspaceId) => {
+          calls.push(['createWithPasskey', label, backupWorkspaceId]);
+          return { outcome: 'created', vaultId: 'p'.repeat(32) };
+        },
+        create: async () => {
+          calls.push(['create']);
+          return { outcome: 'created', vaultId: 'v'.repeat(32) };
+        },
+        setupWorkspace: async (id, method) => {
+          calls.push(['setupWorkspace', id, method]);
+          return { outcome: 'Committed', recoverable: true };
+        },
+      }
+    );
+    const view = await mount(undefined, {}, port, { workspaceId: 'a' });
+    try {
+      const createFileButton = document.body.querySelector<HTMLButtonElement>(
+        'button[aria-label="e2ee.recovery.create"]'
+      )!;
+      await act(async () => {
+        createFileButton.click();
+      });
+      await firstRefreshStarted.promise;
+      for (let tick = 0; tick < 5; tick++) await act(async () => {});
+
+      const backupHereAfterCreate = document.querySelector<HTMLButtonElement>(
+        '[data-testid="e2ee-recovery-backup-here"]'
+      )!;
+      expect(view.text).toContain('e2ee.recovery.createdNeedsBackup');
+      expect(backupHereAfterCreate.disabled).toBe(false);
+
+      await act(async () => {
+        backupHereAfterCreate.click();
+      });
+      await secondRefreshStarted.promise;
+      for (let tick = 0; tick < 5; tick++) await act(async () => {});
+      expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(document.body.textContent).not.toContain('e2ee.recovery.passkeyNameTitle');
+      expect(calls).toEqual([['create'], ['setupWorkspace', 'a', 'file']]);
+      expect(view.text).toContain('e2ee.recovery.setupDone');
+
+      // Resolving the earlier stale refresh must not revert mode back to 'none'.
+      await act(async () => {
+        firstRefresh.resolve({
+          hasVault: false,
+          replacing: false,
+          covered: [workspace('a', { kind: 'notSet' })],
+          uncovered: [],
+        });
+      });
+      for (let tick = 0; tick < 5; tick++) await act(async () => {});
+
+      // Even after result is setupDone and secondRefresh is still pending, Back up still uses the file.
+      await view.clickId('e2ee-recovery-backup-here');
+      expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(document.body.textContent).not.toContain('e2ee.recovery.passkeyNameTitle');
+      expect(calls).toEqual([
+        ['create'],
+        ['setupWorkspace', 'a', 'file'],
+        ['setupWorkspace', 'a', 'file'],
+      ]);
+      expect(view.statuses).toEqual({ here: 'done' });
+      expect(document.querySelector('[data-testid="e2ee-recovery-backup-here"]')).toBeNull();
+    } finally {
+      firstRefresh.resolve({
+        hasVault: true,
+        replacing: false,
+        methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+        covered: [workspace('a', { kind: 'verified', update: 1 })],
+        uncovered: [],
+      });
+      secondRefresh.resolve({
+        hasVault: true,
+        replacing: false,
+        methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+        covered: [workspace('a', { kind: 'verified', update: 1 })],
+        uncovered: [],
+      });
+      view.done();
+    }
+  });
+
+  it('shows an action error and re-enables controls immediately while the plan refresh is still pending', async () => {
+    const refreshStarted = Promise.withResolvers<void>();
+    const pendingRefresh = Promise.withResolvers<RecoveryPlan>();
+    let planCall = 0;
+    const port = fakeRecoveryPort(
+      {
+        hasVault: true,
+        replacing: false,
+        methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+        covered: [workspace('a', { kind: 'notSet' })],
+        uncovered: [],
+      },
+      {
+        plan: async () => {
+          planCall += 1;
+          if (planCall === 1) {
+            return {
+              hasVault: true,
+              replacing: false,
+              methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+              covered: [workspace('a', { kind: 'notSet' })],
+              uncovered: [],
+            };
+          }
+          refreshStarted.resolve();
+          return pendingRefresh.promise;
+        },
+        setupWorkspace: async () => {
+          throw new Error('e2ee_recovery_authentication');
+        },
+      }
+    );
+    const view = await mount(undefined, {}, port, { workspaceId: 'a' });
+    try {
+      const backupButton = document.querySelector<HTMLButtonElement>(
+        '[data-testid="e2ee-recovery-backup-here"]'
+      )!;
+      await act(async () => {
+        backupButton.click();
+      });
+      await refreshStarted.promise;
+      for (let tick = 0; tick < 5; tick++) await act(async () => {});
+
+      const backupButtonAfterError = document.querySelector<HTMLButtonElement>(
+        '[data-testid="e2ee-recovery-backup-here"]'
+      )!;
+      expect(view.text).toContain('e2ee.recovery.wrongFile');
+      expect(backupButtonAfterError.disabled).toBe(false);
+      expect(backupButtonAfterError.textContent).not.toContain('e2ee.recovery.backingUp');
+    } finally {
+      pendingRefresh.resolve({
+        hasVault: true,
+        replacing: false,
+        methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+        covered: [workspace('a', { kind: 'notSet' })],
+        uncovered: [],
+      });
+      view.done();
+    }
+  });
+
+  it('still runs chained workspace backup after unmounting while password vault creation is in flight', async () => {
+    const createStarted = Promise.withResolvers<void>();
+    const creation = Promise.withResolvers<
+      { outcome: 'cancelled' } | { outcome: 'created'; vaultId: string }
+    >();
+    const setupCalls: unknown[] = [];
+    const port = fakeRecoveryPort(
+      {
+        hasVault: false,
+        replacing: false,
+        covered: [workspace('a', { kind: 'notSet' })],
+        uncovered: [],
+      },
+      {
+        passkeyAvailable: async () => false,
+        createWithPasskey: null,
+        createWithPassword: async () => {
+          createStarted.resolve();
+          return creation.promise;
+        },
+        setupWorkspace: async (id, method, options) => {
+          setupCalls.push([id, method, options]);
+          return { outcome: 'Committed', recoverable: true };
+        },
+      }
+    );
+    const view = await mount(undefined, {}, port, { workspaceId: 'a' });
+    let unmounted = false;
+    try {
+      await view.clickId('e2ee-recovery-backup-here');
+      await typeInput('e2ee-recovery-new-password', 'correct-horse-battery-staple');
+      await typeInput('e2ee-recovery-confirm-password', 'correct-horse-battery-staple');
+      await act(async () => dialogButton('e2ee.recovery.createWithPassword')!.click());
+      await createStarted.promise;
+
+      unmounted = true;
+      view.done();
+
+      await act(async () => {
+        creation.resolve({ outcome: 'created', vaultId: 'v'.repeat(32) });
+      });
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
+
+      expect(setupCalls).toEqual([['a', 'password', { password: 'correct-horse-battery-staple' }]]);
+    } finally {
+      creation.resolve({ outcome: 'cancelled' });
+      if (!unmounted) view.done();
+    }
+  });
+
   it('dismisses E2eeRecoveryNotice immediately once backup completes in RecoveryVaultSection', async () => {
     let planState: RecoveryPlan = {
       hasVault: true,

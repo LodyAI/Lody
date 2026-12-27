@@ -20,7 +20,6 @@ import {
   SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
   SORBET_LOCAL_PROVIDERS_PROTOCOL_VERSION,
   SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
   SORBET_PLUGINS_PROTOCOL_VERSION,
@@ -112,6 +111,8 @@ export interface SorbetState {
   configurableEndpoints: ConfigurableEndpoint[];
   localProbeResults: LocalGatewayProbeResult[];
   localProbeScanning: boolean;
+  credentialsFetching: boolean;
+  modelsFetching: boolean;
 }
 
 export interface SorbetHostSettingsState {
@@ -121,7 +122,6 @@ export interface SorbetHostSettingsState {
   feedbackSupported: boolean;
   clearSupported: boolean;
   localeSupported: boolean;
-  toolsSupported: boolean;
   saving: boolean;
   update: (patch: SorbetHostSettingsUpdate) => Promise<void>;
   retry: () => void;
@@ -190,6 +190,8 @@ const defaultSorbetState: SorbetState = {
   configurableEndpoints: [],
   localProbeResults: [],
   localProbeScanning: false,
+  credentialsFetching: false,
+  modelsFetching: false,
 };
 
 const defaultHostSettingsState: SorbetHostSettingsState = {
@@ -199,7 +201,6 @@ const defaultHostSettingsState: SorbetHostSettingsState = {
   feedbackSupported: false,
   clearSupported: false,
   localeSupported: false,
-  toolsSupported: false,
   saving: false,
   update: noopUpdateHostSettings,
   retry: () => {},
@@ -489,18 +490,6 @@ export function supportsSorbetHostSettingsLocale(
   );
 }
 
-/** Whether the machine's Host settings carry the `tools` execution policy (protocol v5+). */
-export function supportsSorbetToolPolicy(
-  machine: MachineViewMeta,
-  localMachineId: MachineId | null
-) {
-  return supportsSorbetHostSettings(
-    machine,
-    localMachineId,
-    SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION
-  );
-}
-
 /** Whether the machine serves `sorbet/plugins-{scan,config-*,entry-configure}` over local, sealed, or E2EE RPC. */
 export function supportsSorbetPlugins(
   machine: MachineViewMeta,
@@ -769,7 +758,6 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
   const hostLocaleCapable = Boolean(
     machine && supportsSorbetHostSettingsLocale(machine, localMachineId)
   );
-  const hostToolsCapable = Boolean(machine && supportsSorbetToolPolicy(machine, localMachineId));
 
   const hostSettings = useSorbetHostSettingsQuery({
     runtime,
@@ -780,7 +768,6 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     hostFeedbackCapable,
     hostClearCapable,
     hostLocaleCapable,
-    hostToolsCapable,
   });
 
   const sorbetState = useMemo<SorbetState>(() => {
@@ -819,6 +806,8 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         configurableEndpoints: EMPTY_ENDPOINTS,
         localProbeResults: EMPTY_LOCAL_PROBES,
         localProbeScanning: false,
+        credentialsFetching: false,
+        modelsFetching: false,
       };
     }
     if (!hasMachine) {
@@ -833,6 +822,8 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         configurableEndpoints: EMPTY_ENDPOINTS,
         localProbeResults: EMPTY_LOCAL_PROBES,
         localProbeScanning: false,
+        credentialsFetching: false,
+        modelsFetching: false,
       };
     }
     if (access !== 'store') {
@@ -849,6 +840,8 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
           configurableEndpoints: EMPTY_ENDPOINTS,
           localProbeResults: EMPTY_LOCAL_PROBES,
           localProbeScanning: false,
+          credentialsFetching: false,
+          modelsFetching: false,
         };
       }
       return {
@@ -862,6 +855,8 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         configurableEndpoints: EMPTY_ENDPOINTS,
         localProbeResults: EMPTY_LOCAL_PROBES,
         localProbeScanning: false,
+        credentialsFetching: false,
+        modelsFetching: false,
       };
     }
     if (!target) {
@@ -876,6 +871,8 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         configurableEndpoints,
         localProbeResults,
         localProbeScanning,
+        credentialsFetching: false,
+        modelsFetching: false,
       };
     }
     if (!runtime) {
@@ -890,6 +887,8 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         configurableEndpoints: EMPTY_ENDPOINTS,
         localProbeResults: EMPTY_LOCAL_PROBES,
         localProbeScanning: false,
+        credentialsFetching: false,
+        modelsFetching: false,
       };
     }
 
@@ -915,6 +914,8 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
       configurableEndpoints,
       localProbeResults,
       localProbeScanning,
+      credentialsFetching: Boolean(storeRpcEnabled && credentialsQuery.isFetching),
+      modelsFetching: Boolean(storeRpcEnabled && modelsQuery.isFetching),
     };
   }, [
     access,
@@ -923,6 +924,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     catalogEnabled,
     credentialsQuery.data,
     credentialsQuery.isError,
+    credentialsQuery.isFetching,
     credentialsQuery.isPending,
     effectiveLoading,
     hasMachine,
@@ -931,11 +933,13 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     localProvidersCapable,
     mirrored,
     modelsQuery.data,
+    modelsQuery.isFetching,
     providerEndpointsQuery.data,
     providersQuery.data,
     providersQuery.isError,
     providersQuery.isPending,
     runtime,
+    storeRpcEnabled,
     target,
   ]);
 
@@ -1110,6 +1114,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     return {
       disconnect: async (providerId) => {
         let disconnected = false;
+        let refreshPromise: Promise<void>;
         try {
           await runtime.requestLocalSorbetCredentials(activeMachineId, {
             method: 'sorbet/credentials-logout',
@@ -1120,12 +1125,17 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
           // An interrupted logout may still have happened on the machine; a
           // targeted store/catalog re-read settles the row either way without
           // re-fetching unrelated host settings.
-          void invalidateStoreAndCatalog();
+          refreshPromise = invalidateStoreAndCatalog()
+            .then(() => undefined)
+            .catch(() => undefined);
+          if (!disconnected) {
+            await refreshPromise;
+          }
         }
-        if (disconnected) {
-          await clearOrphanedProviderModels(providerId);
-          await reprobe().catch(() => {});
-        }
+        await Promise.all([
+          refreshPromise,
+          clearOrphanedProviderModels(providerId).then(() => reprobe().catch(() => {})),
+        ]);
       },
       createEndpoint: async (endpoint) => {
         const { models = [], authMode, kind, presetId, ...rest } = endpoint;

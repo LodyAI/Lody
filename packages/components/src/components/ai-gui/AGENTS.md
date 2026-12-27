@@ -19,6 +19,9 @@ Ownership: [README.md](README.md).
   Manual disclosure scrolling follows [the header-position contract](README.md#manual-disclosures).
 - Native selection retains its row corridor and history leases: hold prose/folding,
   keep actions live, release on clear. [Contract](README.md#native-text-selection).
+- Quote positions: capture and locate share `contentTextNodes`; changing what it skips or
+  counts breaks saved drafts. The draft alone decides highlights; sources are never sent,
+  and ambiguous text stays unpainted.
 - `buildChatStreamItems()` must drop empty assistant entries and de-duplicate
   history ids.
 - `leadingContent` is a real first row: include it in sticky counts and scroll

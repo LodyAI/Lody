@@ -2458,4 +2458,70 @@ describe('SessionExecutionService', () => {
       SessionStatusFactory.idle(),
     ]);
   });
+
+  it('skips Code Collab workspace refresh when session startup fails before a prompt runs', async () => {
+    let history: Array<{
+      id: string;
+      role: 'user' | 'assistant';
+      status?: string;
+      read?: boolean;
+      error?: string;
+    }> = [{ id: 'turn-user-1', role: 'user', status: 'pending', read: false }];
+    const sessionDoc = withHistoryPort({
+      getMetaState: vi.fn(async () => ({ isArchived: false })),
+      setStatus: vi.fn(async () => {}),
+      setBaseBranch: vi.fn(async () => {}),
+      getHistory: vi.fn(() => history),
+      updateHistory: vi.fn(async (updater: (prev: typeof history) => typeof history) => {
+        history = updater(history);
+      }),
+      roomId: 'session-session-1',
+    });
+    const refreshCodeCollabSharedState = vi.fn(async () => {});
+    const deps = createBaseDeps({
+      sessionManager: {
+        getSession: vi.fn(() => null),
+        getPendingSession: vi.fn(() => null),
+        createSession: vi.fn(async () => {
+          throw new Error('[ACP_STARTUP_FAILED] Invalid extension path');
+        }),
+        setSessionError: vi.fn(),
+        terminateSession: vi.fn(),
+        validateSessionCredentials: vi.fn(async () => {}),
+      } as unknown as SessionManager,
+      workspaceDocument: {
+        repo: {
+          upsertDocMeta: vi.fn(async () => {}),
+          getDocMeta: vi.fn(async () => undefined),
+        },
+        getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+        updateAcpCapabilities: vi.fn(async () => {}),
+      } as unknown as LoroDocumentManager,
+      turnFinalization: {
+        finalizeACPState: vi.fn(async () => {}),
+        flushSessionUsage: vi.fn(async () => {}),
+        refreshCodeCollabSharedState,
+        detectAndAssociatePR: vi.fn(async () => undefined),
+        syncWorkspaceGitState: vi.fn(async () => {}),
+        onTurnOutcome: vi.fn(async () => {}),
+      },
+    });
+
+    const service = new SessionExecutionService(deps);
+    await service.startSession({
+      type: 'session/create',
+      sessionId: 'session-1' as SessionId,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      project: undefined,
+      acpSessionConfig: { prompt: 'hi', cliType: 'builtin', agentType: 'pi' },
+      userTurnId: 'turn-user-1',
+      userId: 'user-1',
+      userName: 'User',
+      userEmail: 'user@example.com',
+    });
+
+    expect(history[0]?.status).toBe('failed');
+    expect(refreshCodeCollabSharedState).not.toHaveBeenCalled();
+  });
 });

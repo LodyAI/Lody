@@ -6,9 +6,12 @@ Parent shared source contracts also apply.
 - Apply tool updates as sparse per-toolCallId patches; present content/locations
   lists replace the previous list. ACP content lists are replacements, never
   appends; dedupe replayed notifications.
-- Terminal output arrives both in notification streams and tool results: keep
-  one canonical combined output block, merge snapshot-style updates by overlap,
-  never concatenate. In-place replacement avoids delete+reinsert CRDT churn.
+- Merge terminal snapshots by overlap into one combined block. Apply the same
+  [retention policy](../../../../.agents/notes/implemented/bug-fix/2026-10-22-bound-child-tool-history.md)
+  to root and child tools after merging sparse fields. For ordinary live
+  `exec_command` successes with a duplicate title and explicit zero exit, keep a
+  128-byte UTF-8 title preview and omit terminal detail before writing history.
+  Preserve failure and approval information. Never summarize external imports.
 - Plan/tool status only advances monotonically; `null` means "no information",
   never a cleared value. Keep `recordedAtMs` from the first persisted sighting.
 - Parse `<thinking>`/`<proposed_plan>` only when a tag occupies its own line;

@@ -20,7 +20,7 @@ import type { OrchestrationConnection } from '@/orchestration/platform/database'
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import { parseJsonSafely, pruneRowsByLimit } from './dispatch';
-import type { ConnectorPluginRegistry } from './registry';
+import { getChannelPlugin, resolvePluginManifest, type ConnectorPluginRegistry } from './registry';
 import type {
   StoredChannelContextRow,
   StoredConnectionRow,
@@ -123,7 +123,51 @@ export function pluginDisplayName(
   registry: ConnectorPluginRegistry,
   pluginId: ConnectorPluginId | string
 ): string {
-  return registry.get(pluginId as ConnectorPluginId)?.displayName || pluginId;
+  const id = pluginId as ConnectorPluginId;
+  return registry.get(id)?.displayName || resolvePluginManifest(registry, id)?.defaultTitle || id;
+}
+
+export interface ChannelActorAuthorization {
+  readonly identity: StoredIdentityRow | undefined;
+  readonly isOwner: boolean;
+  readonly hasBoundOwner: boolean;
+  readonly isAuthorizedGroup: boolean;
+}
+
+/**
+ * Single source of truth for inbound message & card-action authorization.
+ *
+ * Invariant: group authorization requires BOTH a bound owner identity
+ * (`lody_user_id === ownerUserId`) AND at least one candidate scope ID matching
+ * `allowedGroupIds` (so threads inherit parent-channel allowlists uniformly).
+ */
+export function authorizeChannelActor(
+  connection: OrchestrationConnection,
+  args: {
+    readonly connectionId: string;
+    readonly ownerUserId: string;
+    readonly externalUserId: string;
+    readonly tenantKey: string;
+    readonly chatType: 'p2p' | 'group';
+    readonly scopeIds: readonly string[];
+    readonly allowedGroupIds: readonly string[];
+  }
+): ChannelActorAuthorization {
+  const identity = findBoundIdentity(
+    connection,
+    args.connectionId,
+    args.externalUserId,
+    args.tenantKey
+  );
+  const isOwner = Boolean(identity && identity.lody_user_id === args.ownerUserId);
+  const hasBoundOwner = listConnectionIdentities(connection, args.connectionId).some(
+    (bound) => bound.lodyUserId === args.ownerUserId
+  );
+  const isAuthorizedGroup =
+    args.chatType === 'group' &&
+    hasBoundOwner &&
+    args.scopeIds.some((scopeId) => Boolean(scopeId) && args.allowedGroupIds.includes(scopeId));
+  return { identity, isOwner, hasBoundOwner, isAuthorizedGroup };
 }
 
 export function listConnectionIdentities(
@@ -411,51 +455,29 @@ export function stageChannelInboundTurn(
   }
 ): void {
   connection.withImmediate(() => {
-    if (args.updateContextThreadId) {
-      connection.raw
-        .prepare(
-          `UPDATE bot_channel_contexts
-           SET primary_session_id = ?,
-               thread_id = ?,
-               last_inbound_message_id = ?,
-               last_inbound_user_turn_id = ?,
-               work_item_id = ?,
-               turn_count = turn_count + 1,
-               last_used_at = ?
-           WHERE connection_id = ? AND conversation_key = ?`
-        )
-        .run(
-          args.primarySessionId,
-          args.threadId,
-          args.messageId,
-          args.userTurnId,
-          args.workItemId,
-          args.now,
-          args.connectionId,
-          args.conversationKey
-        );
-    } else {
-      connection.raw
-        .prepare(
-          `UPDATE bot_channel_contexts
-           SET primary_session_id = ?,
-               last_inbound_message_id = ?,
-               last_inbound_user_turn_id = ?,
-               work_item_id = ?,
-               turn_count = turn_count + 1,
-               last_used_at = ?
-           WHERE connection_id = ? AND conversation_key = ?`
-        )
-        .run(
-          args.primarySessionId,
-          args.messageId,
-          args.userTurnId,
-          args.workItemId,
-          args.now,
-          args.connectionId,
-          args.conversationKey
-        );
-    }
+    connection.raw
+      .prepare(
+        `UPDATE bot_channel_contexts
+         SET primary_session_id = ?,
+             thread_id = CASE WHEN ? THEN ? ELSE thread_id END,
+             last_inbound_message_id = ?,
+             last_inbound_user_turn_id = ?,
+             work_item_id = ?,
+             turn_count = turn_count + 1,
+             last_used_at = ?
+         WHERE connection_id = ? AND conversation_key = ?`
+      )
+      .run(
+        args.primarySessionId,
+        args.updateContextThreadId ? 1 : 0,
+        args.threadId,
+        args.messageId,
+        args.userTurnId,
+        args.workItemId,
+        args.now,
+        args.connectionId,
+        args.conversationKey
+      );
     connection.raw
       .prepare(
         `INSERT OR REPLACE INTO bot_channel_inbound_turns (
@@ -483,9 +505,8 @@ function readAllowedGroupIds(
     .prepare(`SELECT config_json FROM bot_connections WHERE id = ?`)
     .get(connectionId) as { config_json: string } | undefined;
   const parsed = parseJsonSafely<unknown>(row?.config_json);
-  if (parsed === null) return [];
-  const validated = BotConnectionConfigSchema.safeParse(parsed);
-  return validated.success ? validated.data.channel.allowedGroupIds : [];
+  const validated = parsed !== null ? BotConnectionConfigSchema.safeParse(parsed) : null;
+  return validated?.success ? validated.data.channel.allowedGroupIds : [];
 }
 
 /**
@@ -528,13 +549,14 @@ export async function recordKnownGroup(
     readonly connectionId: string;
     readonly chatId: string;
     readonly tenantKey: string;
+    readonly knownTitle?: string;
     readonly now: number;
   }
 ): Promise<string | undefined> {
   const existing = connection.raw
     .prepare(`SELECT title FROM bot_connector_groups WHERE connection_id = ? AND chat_id = ?`)
     .get(args.connectionId, args.chatId) as { title: string | null } | undefined;
-  let title = existing?.title?.trim() || undefined;
+  let title = args.knownTitle?.trim() || existing?.title?.trim() || undefined;
   if (!title) {
     title =
       (await handle?.messenger?.getChatTitle?.(args.chatId).catch(() => undefined))?.trim() ||
@@ -563,8 +585,8 @@ export function toConnectionDoc(
   try {
     const config = parseConnectionConfig(row.config_json, row.id, ctx.logger);
     if (!config) return null;
-    const plugin = ctx.registry.get(config.pluginId);
-    const accountLabel = plugin?.formatConnectionSummary?.(config);
+    const plugin = getChannelPlugin(ctx.registry, config.pluginId);
+    const accountLabel = plugin?.formatConnectionSummary(config);
     const boundIdentities = listConnectionIdentities(ctx.connection, row.id);
     const boundIdentityCount = boundIdentities.length;
     return {
@@ -666,11 +688,12 @@ export function readConnectionStatusSnapshot(
         lastUsedAt: item.last_used_at,
       });
       if (item.chat_type === 'group') {
-        const mapKey = `${item.connection_id}:${item.chat_id}`;
+        const groupChatId = item.group_scope_id?.trim() || item.chat_id;
+        const mapKey = `${item.connection_id}:${groupChatId}`;
         if (!knownGroupsMap.has(mapKey)) {
           knownGroupsMap.set(mapKey, {
             connectionId: item.connection_id,
-            chatId: item.chat_id,
+            chatId: groupChatId,
             ...(item.title ? { title: item.title } : {}),
             lastSeenAt: item.last_used_at,
           });

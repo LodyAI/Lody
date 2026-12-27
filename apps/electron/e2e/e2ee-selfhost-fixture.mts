@@ -62,10 +62,15 @@ export async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 
   expect(child.exitCode).toBe(0)
 }
 
-export async function createDesktop(appServer?: {
-  binary: string
-  attach?: () => Promise<{ endpoint: string; uiToken: string }>
-}) {
+export async function createDesktop(
+  appServer?: {
+    binary: string
+    attach?: () => Promise<{ endpoint: string; uiToken: string }>
+  },
+  serverOptions?: {
+    mirrorCrossDomainCookiesOnly?: boolean
+  }
+) {
   const { startMobileSelfhostServer } =
     await import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
   const {
@@ -85,7 +90,8 @@ export async function createDesktop(appServer?: {
     httpOnly: true,
     publicUrl: '',
     startDaemon: false,
-    seedE2ee: false
+    seedE2ee: false,
+    mirrorCrossDomainCookiesOnly: serverOptions?.mirrorCrossDomainCookiesOnly
   })
   const {
     convexUrl: url,

@@ -1440,9 +1440,10 @@ pub(super) async fn handle_mcp_catalog(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
 ) -> PortResult<Value> {
-    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
-    let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
-    let result = build_mcp_catalog(&snap.workspace_rows, snap.workspace_synced);
+    let (ws, ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
+    let ws_sync =
+        super::collab::sync_workspace_flock_rows(runtime, &ws, &ns, &coord, false).await?;
+    let result = build_mcp_catalog(&ws_sync.rows, ws_sync.synced);
     encode_result("mcpCatalog", result)
 }
 

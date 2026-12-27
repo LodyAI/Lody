@@ -21,10 +21,12 @@ import {
   type ScheduleRecurrence,
   type ScheduleTrigger,
 } from '@lody/shared';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
 import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
 import { formatUpcoming, triggerTimeZone } from './schedule-format';
+import { settingsCard } from '../settings/compact-layout';
 import { PropertyRow, scheduleCardProps } from './schedule-property-row';
 import { FieldIssueMark } from './schedule-field-issue-mark';
 import type { ScheduleSaveIssue } from './schedule-save-blockers';
@@ -56,36 +58,18 @@ const styles = stylex.create({
   composerBox: {
     display: 'flex',
     flexDirection: 'column',
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: {
-      default: 'hsl(var(--foreground) / 1)',
-      [COLOR_MIX]: 'color-mix(in oklab, hsl(var(--foreground) / 1) 8%, transparent)',
-      ':focus-within': {
-        default: 'hsl(var(--foreground) / 1)',
-        [COLOR_MIX]: 'color-mix(in oklab, hsl(var(--foreground) / 1) 16%, transparent)',
-      },
-      [DARK]: {
-        default: 'color-mix(in srgb, #fff 8%, transparent)',
-        [COLOR_MIX]: 'color-mix(in oklab, var(--color-white) 8%, transparent)',
-        ':focus-within': {
-          default: 'color-mix(in srgb, #fff 16%, transparent)',
-          [COLOR_MIX]: 'color-mix(in oklab, var(--color-white) 16%, transparent)',
-        },
-      },
-    },
-    borderRadius: 'var(--radius-xl)',
-    backgroundColor: {
-      default: 'hsl(var(--card) / 1)',
-      [DARK]: {
-        default: 'hsl(var(--foreground) / 1)',
-        [COLOR_MIX]: 'color-mix(in oklab, hsl(var(--foreground) / 1) 3%, transparent)',
-      },
-    },
-    transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    outlineWidth: '1px',
+    outlineStyle: 'solid',
+    outlineOffset: '-1px',
+    outlineColor: { default: 'transparent', ':focus-within': 'hsl(var(--ring) / 0.45)' },
+    transitionProperty: 'outline-color',
     transitionDuration: 'var(--default-transition-duration)',
-    transitionTimingFunction: 'var(--default-transition-timing-function)',
+  },
+  composerWarning: {
+    outlineColor: {
+      default: 'hsl(var(--status-warning) / 0.45)',
+      ':focus-within': 'hsl(var(--status-warning) / 0.6)',
+    },
   },
   titleRow: {
     display: 'flex',
@@ -98,7 +82,9 @@ const styles = stylex.create({
     minWidth: 0,
     flex: '1',
     backgroundColor: 'transparent',
-    fontSize: '1.2em',
+    fontSize: text.headlineSize,
+    lineHeight: text.headlineLeading,
+    letterSpacing: text.headingTracking,
     fontWeight: 600,
     outlineStyle: { default: 'none', '@media (forced-colors: active)': 'solid' },
     outlineWidth: { default: null, '@media (forced-colors: active)': '2px' },
@@ -147,8 +133,8 @@ const styles = stylex.create({
     overflowY: 'auto',
     backgroundColor: 'transparent',
     padding: 0,
-    fontSize: '0.95em',
-    lineHeight: 1.625,
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     fieldSizing: 'content',
     outlineStyle: { default: 'none', '@media (forced-colors: active)': 'solid' },
     outlineWidth: { default: null, '@media (forced-colors: active)': '2px' },
@@ -192,9 +178,10 @@ const styles = stylex.create({
   contextNote: {
     margin: 0,
     paddingInline: 'calc(var(--spacing) * 1.5)',
-    fontSize: '0.8em',
-    lineHeight: 1.375,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: 'hsl(var(--muted-foreground) / 1)',
+    textWrap: 'pretty',
   },
   manualHelp: {
     display: 'flex',
@@ -202,8 +189,10 @@ const styles = stylex.create({
     alignItems: 'center',
     paddingInline: 'calc(var(--spacing) * 3)',
     paddingBlock: 'calc(var(--spacing) * 2)',
-    fontSize: '0.9em',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     color: 'hsl(var(--muted-foreground) / 1)',
+    textWrap: 'pretty',
   },
   nextRuns: {
     display: 'flex',
@@ -214,7 +203,9 @@ const styles = stylex.create({
     rowGap: 'calc(var(--spacing) * 0.5)',
     paddingInline: 'calc(var(--spacing) * 3)',
     paddingBlock: 'calc(var(--spacing) * 2)',
-    fontSize: '0.85em',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground) / 1)',
   },
   nextRunsWarning: {
@@ -223,7 +214,7 @@ const styles = stylex.create({
     gap: 'calc(var(--spacing) * 1.5)',
     color: 'hsl(var(--status-warning) / 1)',
   },
-  nextRunsValue: { color: 'hsl(var(--foreground) / 1)' },
+  nextRunsValue: { fontVariantNumeric: 'tabular-nums', color: 'hsl(var(--foreground) / 1)' },
   footer: {
     display: 'flex',
     flexDirection: { default: 'column', [WIDE]: 'row' },
@@ -252,13 +243,21 @@ const styles = stylex.create({
     alignSelf: { default: 'flex-end', [WIDE]: 'auto' },
   },
   footerNote: { minWidth: 0, flex: '1', paddingInline: 'calc(var(--spacing) * 3)' },
-  footerMessage: { margin: 0, fontSize: '0.85em', color: 'hsl(var(--destructive) / 1)' },
+  footerMessage: {
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    overflowWrap: 'anywhere',
+    color: 'hsl(var(--destructive) / 1)',
+  },
   footerIssues: {
     display: 'flex',
     alignItems: 'flex-start',
     gap: 'calc(var(--spacing) * 1.5)',
     margin: 0,
-    fontSize: '0.85em',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    overflowWrap: 'anywhere',
     color: 'hsl(var(--muted-foreground) / 1)',
   },
   warningIcon: {
@@ -273,7 +272,12 @@ const styles = stylex.create({
     height: 'calc(var(--spacing) * 3.5)',
     flexShrink: 0,
   },
-  footerHint: { margin: 0, fontSize: '0.85em', color: 'hsl(var(--muted-foreground) / 1)' },
+  footerHint: {
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: 'hsl(var(--muted-foreground) / 1)',
+  },
   saveButton: { flexShrink: 0, alignSelf: { default: 'flex-end', [WIDE]: 'auto' } },
 });
 
@@ -452,7 +456,13 @@ export function ScheduleForm({
         }}
       >
         <div {...stylex.props(styles.composer)}>
-          <div {...stylex.props(styles.composerBox)}>
+          <div
+            {...stylex.props(
+              settingsCard,
+              styles.composerBox,
+              attempted && (titleMissing || promptMissing) && styles.composerWarning
+            )}
+          >
             <div {...stylex.props(styles.titleRow)}>
               <input
                 ref={titleRef}

@@ -126,6 +126,7 @@ const styles = stylex.create({
     fontSize: text.titleSize,
     lineHeight: text.titleLeading,
     fontWeight: 600,
+    textWrap: 'balance',
     color: colors.label,
   },
   emptyBody: {
@@ -133,6 +134,7 @@ const styles = stylex.create({
     maxWidth: 380,
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
 });
@@ -592,7 +594,7 @@ export function BotSetting() {
           setInitialSoul(response.file.content);
           setSoulDisabled(false);
           setSoulHelperNote(null);
-        } else if (response.errorCode === 'not_found') {
+        } else if (!response.ok && response.errorCode === 'not_found') {
           loadedMemoryKeyRef.current = scopeKey;
           setInitialSoul('');
           setSoulDisabled(false);

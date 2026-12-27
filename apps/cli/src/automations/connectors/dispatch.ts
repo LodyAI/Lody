@@ -291,6 +291,28 @@ export async function resolveActivePrimaryBotSession(
   return { ok: true, meta, cliType: meta.cliType, agentType: meta.agentType };
 }
 
+export function formatPrimarySessionUnavailableReason(
+  reason: 'archived' | 'stopped' | 'missing_runtime'
+): { readonly text: string; readonly suffix: string } {
+  switch (reason) {
+    case 'archived':
+      return {
+        text: '当前 Bot 主对话已归档，请先在 Lody 中开启对话。',
+        suffix: 'no-primary',
+      };
+    case 'stopped':
+      return {
+        text: '当前 Bot 已暂停执行，请在 Lody 中恢复后再试。',
+        suffix: 'stopped',
+      };
+    case 'missing_runtime':
+      return {
+        text: 'Bot 尚未配置可用的 Agent 运行时，请先在 Lody 中完成配置。',
+        suffix: 'no-agent',
+      };
+  }
+}
+
 export async function createHiddenBotContextSession(args: {
   readonly manager: LoroDocumentManager;
   readonly machineId: MachineId;

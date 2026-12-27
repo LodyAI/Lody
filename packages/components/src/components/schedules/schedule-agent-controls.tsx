@@ -6,6 +6,10 @@ import type {
   MachineLegacyMetaFields,
   MachineMeta,
 } from '@lody/shared';
+import {
+  isModelConfigOptionSelector,
+  withPreservedUnlistedModelOptions,
+} from '@/components/shared/acp-selector-options';
 import { useAcpSelectorOptions } from '@/hooks/use-acp-selector-options';
 import type { AgentRunRef } from '@/components/shared/agent-run-ref';
 import {
@@ -58,7 +62,7 @@ export function ScheduleAgentControls({
         machine?.acpCapabilities?.[getAcpCapabilityCacheKey(value.agentConfigId)]?.configOptions
       ).configOptionValues
     : undefined;
-  const options = useAcpSelectorOptions(
+  const rawOptions = useAcpSelectorOptions(
     selected
       ? {
           configId: selected.id,
@@ -72,6 +76,30 @@ export function ScheduleAgentControls({
         }
       : undefined
   );
+  const genericModelSelector = rawOptions.configOptionSelectors.find(isModelConfigOptionSelector);
+  const genericModelValue =
+    optionValues?.[genericModelSelector?.configId ?? 'model'] ?? optionValues?.model;
+  const hasUnlistedGenericModel =
+    typeof genericModelValue === 'string' &&
+    genericModelValue.length > 0 &&
+    (!genericModelSelector ||
+      genericModelSelector.type !== 'select' ||
+      !genericModelSelector.options.some((o) => o.value === genericModelValue));
+  const options = selectedRole
+    ? {
+        ...rawOptions,
+        ...withPreservedUnlistedModelOptions(rawOptions, {
+          agentType: selected?.agentType,
+          selectedModelId: value?.modelId,
+          configOptionValues: optionValues,
+          synthesizeDedicatedModel: rawOptions.unnormalizedConfigOptionSelectors === undefined,
+          preserveUnlistedPerModelValues:
+            Boolean(
+              value?.modelId && !rawOptions.modelOptions.some((o) => o.value === value.modelId)
+            ) || hasUnlistedGenericModel,
+        }),
+      }
+    : rawOptions;
   const rolePinsPermissionMode = isPermissionModePinnedByRole(selectedRole, {
     modeOptions: options.modeOptions,
     selectedModeId: value?.modeId ?? null,

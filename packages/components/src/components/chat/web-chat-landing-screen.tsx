@@ -47,8 +47,7 @@ const stage = stylex.create({
     alignItems: 'center',
     gap: '20px',
   },
-  /* A plain heading in the interface font; named so it glides when the boards below change
-     height (`style/index.css`). */
+  /* A plain heading in the interface font. */
   heading: {
     margin: 0,
     fontSize: 'calc(var(--ui-font-size, 14px) * 36 / 14)',
@@ -215,9 +214,7 @@ export function WebChatLandingScreen({
           <div aria-hidden="true" {...stylex.props(stage.above)} />
           <div ref={setGroupElement} {...stylex.props(stage.group)}>
             {topNotice}
-            <h1 {...stylex.props(stage.heading)} style={{ viewTransitionName: 'home-heading' }}>
-              {title}
-            </h1>
+            <h1 {...stylex.props(stage.heading)}>{title}</h1>
             {/* The same column as the composer, so the card and the input share edges. */}
             {ambient != null ? (
               <LandingStageContext.Provider value={landingStage}>

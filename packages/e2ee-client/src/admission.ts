@@ -13,13 +13,11 @@ import { fromHex, toHex } from './bytes';
 import { fail } from './errors';
 import type { PersonalPairingOffer } from './pairing';
 
-/** Capture bounded public pages before parsing or copying their contents. No page checksum/label grants authority. */
+/** Check each public page's size before parsing or copying it; a ledger has no total limit. No page checksum/label grants authority. */
 export function captureHistoryPages(source: unknown) {
   return Result.try({
     try: () => {
-      if (!Array.isArray(source) || source.length < 1 || source.length > 256)
-        throw fail('invalid-input');
-      let bytes = 0;
+      if (!Array.isArray(source) || source.length < 1) throw fail('invalid-input');
       for (const value of source) {
         if (
           typeof value !== 'object' ||
@@ -29,11 +27,8 @@ export function captureHistoryPages(source: unknown) {
           value.recordsHex.length > 129
         )
           throw fail('invalid-input');
-        for (const record of value.recordsHex) {
+        for (const record of value.recordsHex)
           if (typeof record !== 'string' || record.length > 32768) throw fail('invalid-input');
-          bytes += record.length / 2;
-          if (bytes > 32 * 1024 * 1024) throw fail('invalid-input');
-        }
       }
       return z
         .array(
@@ -62,7 +57,6 @@ export function captureHistoryPages(source: unknown) {
             .strict()
         )
         .min(1)
-        .max(256)
         .parse(source);
     },
     catch: (cause) => fail('invalid-input', cause),
@@ -76,7 +70,6 @@ export const verifyPersonalHistory = Effect.fnUntraced(function* (
   const pages = yield* Effect.fromResult(captureHistoryPages(source));
   const records: Uint8Array[] = [],
     endpoint = pages[0].checkpoint;
-  let total = 0;
   for (let index = 0; index < pages.length; index++) {
     const page = pages[index];
     if (
@@ -88,11 +81,7 @@ export const verifyPersonalHistory = Effect.fnUntraced(function* (
       (index < pages.length - 1 && page.nextCursor === null)
     )
       return yield* fail('conflict');
-    for (const record of page.recordsHex) {
-      total += record.length / 2;
-      if (total > 32 * 1024 * 1024) return yield* fail('invalid-input');
-      records.push(fromHex(record));
-    }
+    for (const record of page.recordsHex) records.push(fromHex(record));
   }
   if (
     pages.at(-1)!.nextCursor !== null ||

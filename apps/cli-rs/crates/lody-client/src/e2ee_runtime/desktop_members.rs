@@ -632,12 +632,15 @@ impl LoroE2eeRuntimeEngine {
         }
         if actor == Role::Owner {
             // Finishes a rotation that was interrupted before starting a new one.
-            let _resumed = Box::pin(rt.resume_pending_rotations())
+            let _resumed = Box::pin(self.run_resume_pending_rotations(&rt))
                 .await
                 .map_err(|e| self.finish_runtime_err(ws, e))?;
-            let _epoch = Box::pin(rt.rotate_epoch(RotationKind::RemoveMemberAndPublishEpoch {
-                membership_id: target,
-            }))
+            let _epoch = Box::pin(self.run_rotate_epoch(
+                &rt,
+                RotationKind::RemoveMemberAndPublishEpoch {
+                    membership_id: target,
+                },
+            ))
             .await
             .map_err(|e| self.finish_runtime_err(ws, e))?;
         } else {

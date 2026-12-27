@@ -67,6 +67,7 @@ const styles = stylex.create({
     fontSize: themeFontSize['3xl'],
     lineHeight: themeLineHeight['3xl'],
     fontWeight: themeFontWeight.semibold,
+    textWrap: 'balance',
     color: themeColors.foreground,
   },
   composerBlock: {

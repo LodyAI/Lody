@@ -54,7 +54,10 @@ client recovery and all-platform Beta decisions remain unchanged.
 New seals require host crypto.getRandomValues; absent/throwing randomness returns
 only a fixed code. Inputs are captured before the host call. No nonce/random
 override or plaintext fallback is exposed. Retries retain exact sealed bytes.
-Size limits apply before large copies. Length failures are distinct from tag
+Content has no plaintext size limit: a workspace directory snapshot is sealed as one
+frame and grows with the workspace, so a cap stopped its snapshots from uploading.
+Transports keep their own limits. Additional data stays bounded at 1024 bytes before it
+is copied. Length failures are distinct from tag
 failures. Temporary epoch/key/PRK/plaintext copies are wiped; leaf lifetime follows
 object reachability. JavaScript cleanup does not guarantee runtime memory erasure.
 
@@ -62,8 +65,8 @@ object reachability. JavaScript cleanup does not guarantee runtime memory erasur
 
 - Public entry: 64/64 tests, 46 inherited and 18 crypto; typecheck passes. Eight
   independently encoded Python HMAC/libsodium fixed vectors, native HKDF, nine
-  purposes, wrong context/key/header/binding, tampering, exact 16 MiB/1024-byte
-  limits, randomness failure and input ownership are covered. Generator is checked in.
+  purposes, wrong context/key/header/binding, tampering, the exact 1024-byte
+  binding limit, randomness failure and input ownership are covered. Generator is checked in.
 - Actual candidate content suite: 25/25 pass in a disposable copy. Additional
   actual candidate WebCrypto/AEAD comparison covers nine purposes × two bindings.
 - Public browser bundle builds and executes in Chromium with real secure randomness,

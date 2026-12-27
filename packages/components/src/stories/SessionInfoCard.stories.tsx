@@ -261,6 +261,91 @@ export const LongBranchName: Story = {
   },
 };
 
+export const WokenFromSnooze: Story = {
+  args: {
+    ...githubArgs,
+    title: 'Re-run flaky Safari suite',
+    latestMessageAt: daysAgo(3),
+    snoozedUntil: hoursAgo(2).getTime(),
+    prCiRuns: ciPassing,
+  },
+};
+
+export const SnoozedSameDay: Story = {
+  args: {
+    ...githubArgs,
+    title: 'Re-run flaky Safari suite',
+    latestMessageAt: hoursAgo(3),
+    snoozedUntil: now.getTime() + 2 * 60 * 60_000,
+    prCiRuns: ciPassing,
+  },
+};
+
+export const SnoozedFutureDate: Story = {
+  args: {
+    ...githubArgs,
+    title: 'Upgrade Electron to v36 beta',
+    latestMessageAt: daysAgo(2),
+    snoozedUntil: now.getTime() + 3 * 24 * 60 * 60_000,
+    prCiRuns: undefined,
+  },
+};
+
+export const Settled: Story = {
+  args: {
+    ...githubArgs,
+    title: 'Ship fractional-index pin sections',
+    latestMessageAt: hoursAgo(5),
+    settledAt: hoursAgo(2).getTime(),
+    prStatus: 'merged',
+    prCiRuns: ciPassing,
+  },
+};
+
+export const SettledMinimalChat: Story = {
+  args: {
+    kind: 'chat',
+    title: 'Brainstorm onboarding copy',
+    latestMessageAt: daysAgo(2),
+    settledAt: daysAgo(1).getTime(),
+  },
+};
+
+export const PlaceholderParentSnoozed: Story = {
+  args: {
+    ...githubArgs,
+    title: 'Refactor sidebar Status view',
+    note: 'The real conversation is not settled yet',
+    latestMessageAt: hoursAgo(4),
+    snoozedUntil: now.getTime() + 3 * 24 * 60 * 60_000,
+  },
+};
+
+const galleryStyles = stylex.create({
+  grid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+    gap: 'calc(var(--spacing) * 4)',
+    padding: 'calc(var(--spacing) * 6)',
+    alignItems: 'start',
+    backgroundColor: 'hsl(var(--background) / 1)',
+  },
+});
+
+export const StatusGallery: Story = {
+  parameters: { layout: 'fullscreen' },
+  render: (args) => (
+    <div {...stylex.props(galleryStyles.grid)}>
+      <SessionInfoCard {...args} {...WokenFromSnooze.args} />
+      <SessionInfoCard {...args} {...SnoozedSameDay.args} />
+      <SessionInfoCard {...args} {...SnoozedFutureDate.args} />
+      <SessionInfoCard {...args} {...Settled.args} />
+      <SessionInfoCard {...args} {...SettledMinimalChat.args} />
+      <SessionInfoCard {...args} {...PlaceholderParentSnoozed.args} />
+    </div>
+  ),
+};
+
 /**
  * Interactive: hover the row to open the card, then move the cursor into the card —
  * it stays open (hoverable), and the branch is copyable / the PR is clickable.

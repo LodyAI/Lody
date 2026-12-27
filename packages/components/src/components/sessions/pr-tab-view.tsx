@@ -2988,6 +2988,7 @@ export const PrTabView = memo(function PrTabView({
     <div {...stylex.props(styles.gutter, embedded && styles.gutterEmbedded)}>
       <div {...stylex.props(styles.column, styles.body, embedded && styles.bodyEmbedded)}>
         <PrChangesView
+          key={statsScopeKey}
           state={changes.state}
           commits={changes.commits}
           files={changes.files}

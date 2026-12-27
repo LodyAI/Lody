@@ -747,6 +747,8 @@ export const getAcpCapabilityCacheEntryAuthority = (
   // read while the agent's catalog was unavailable — the picker the user sees
   // renders that select directly, so the entry is verified-but-degraded rather
   // than authoritative.
+  // Stays keyed on `hasEmptyModelSelectOption` (not `hasUsableAcpModelCatalog`) so
+  // legitimate model-less custom ACP stubs remain authoritative without a cached baseline.
   if (hasEmptyModelSelectOption(readableEntry.configOptions)) {
     return 'degraded';
   }
@@ -770,19 +772,132 @@ export const hasEmptyModelSelectOption = (
       option.type === 'select' && option.category === 'model' && option.options.length === 0
   );
 
+type AcpCapabilityCatalogSnapshot = {
+  modes: readonly unknown[];
+  models: readonly unknown[];
+  configOptions?: AcpConfigOptionSummary[];
+};
+
+type AcpModelCatalogState = 'empty_select' | 'usable' | 'absent';
+
+const inspectAcpModelCatalog = (
+  entry: Pick<AcpCapabilityCatalogSnapshot, 'models' | 'configOptions'>
+): AcpModelCatalogState => {
+  if (hasEmptyModelSelectOption(entry.configOptions)) {
+    return 'empty_select';
+  }
+  const hasNonEmptyModelSelect = (entry.configOptions ?? []).some(
+    (option) => option.type === 'select' && option.category === 'model' && option.options.length > 0
+  );
+  return entry.models.length > 0 || hasNonEmptyModelSelect ? 'usable' : 'absent';
+};
+
 /**
  * Whether a capability reports no usable catalog: no model, mode or config option at
  * all, or a model select with no choices. Agents report this when a network blip or an
  * auth lag prevented them from reading their catalog, so such a result must never
  * replace a usable entry of the same launch (`MachineDocument.updateAcpCapabilities`).
  */
-export const isEmptyAcpCapabilityCatalog = (entry: {
-  modes: readonly unknown[];
-  models: readonly unknown[];
-  configOptions?: AcpConfigOptionSummary[];
-}): boolean =>
+const isEmptyAcpCapabilityCatalog = (entry: AcpCapabilityCatalogSnapshot): boolean =>
   hasEmptyModelSelectOption(entry.configOptions) ||
   (entry.modes.length === 0 && entry.models.length === 0 && !entry.configOptions?.length);
+
+export type AcpCapabilityRegressionKind = 'empty_catalog' | 'missing_model_catalog';
+
+export type DegradedAcpStartupReason =
+  | 'empty_model_select_option'
+  | 'missing_cached_model_catalog'
+  | 'missing_requested_model_catalog';
+
+/**
+ * Whether a capability snapshot exposes at least one selectable model (via
+ * `models` or a non-empty `model` select option) without advertising an empty
+ * `model` select.
+ */
+export const hasUsableAcpModelCatalog = (
+  entry: Pick<AcpCapabilityCatalogSnapshot, 'models' | 'configOptions'>
+): boolean => inspectAcpModelCatalog(entry) === 'usable';
+
+/**
+ * Classifies whether replacing `existing` with `incoming` would regress a
+ * usable ACP capability snapshot into an empty catalog or drop its usable
+ * model catalog.
+ */
+export const classifyAcpCapabilityRegression = (
+  incoming: AcpCapabilityCatalogSnapshot,
+  existing: AcpCapabilityCatalogSnapshot
+): AcpCapabilityRegressionKind | null => {
+  if (isEmptyAcpCapabilityCatalog(incoming) && !isEmptyAcpCapabilityCatalog(existing)) {
+    return 'empty_catalog';
+  }
+  const incomingModelState = inspectAcpModelCatalog(incoming);
+  if (incomingModelState === 'usable') {
+    return null;
+  }
+  const existingModelState = inspectAcpModelCatalog(existing);
+  if (existingModelState === 'usable') {
+    return 'missing_model_catalog';
+  }
+  // Prevent a mode-only snapshot from overwriting a degraded empty-select row and
+  // flipping authority from degraded to authoritative.
+  if (incomingModelState === 'absent' && existingModelState === 'empty_select') {
+    return 'missing_model_catalog';
+  }
+  return null;
+};
+
+/**
+ * Classifies a freshly opened ACP session whose capabilities indicate a
+ * degraded startup (for example, an agent that started while auth/model
+ * metadata was unreachable and omitted its model catalog).
+ */
+export const classifyDegradedAcpStartup = (input: {
+  live: AcpCapabilityCatalogSnapshot;
+  cached?: Pick<
+    AcpCapabilityCacheEntry,
+    'cliType' | 'agentType' | 'sourceVersion' | 'models' | 'configOptions'
+  > & { modes?: readonly unknown[] };
+  cliType: AgentConfigCliType;
+  agentType: string;
+  sourceVersion?: string | null;
+  requestedModelId?: string | null;
+}): DegradedAcpStartupReason | null => {
+  const liveState = inspectAcpModelCatalog(input.live);
+  if (liveState === 'empty_select') {
+    return 'empty_model_select_option';
+  }
+  if (liveState === 'usable') {
+    return null;
+  }
+  const cached = input.cached;
+  const cachedMatchesAgent =
+    cached !== undefined &&
+    cached.cliType === input.cliType &&
+    cached.agentType === input.agentType &&
+    (input.cliType !== 'custom' ||
+      !cached.sourceVersion?.trim() ||
+      !input.sourceVersion?.trim() ||
+      cached.sourceVersion === input.sourceVersion);
+  const cachedModelState = cachedMatchesAgent ? inspectAcpModelCatalog(cached) : undefined;
+  if (cachedModelState === 'usable' || cachedModelState === 'empty_select') {
+    return 'missing_cached_model_catalog';
+  }
+  const cachedIsTrustedModelLessBaseline =
+    cachedMatchesAgent &&
+    !isEmptyAcpCapabilityCatalog({
+      modes: cached.modes ?? [],
+      models: cached.models,
+      configOptions: cached.configOptions,
+    });
+  const hasRequestedModel =
+    typeof input.requestedModelId === 'string' && input.requestedModelId.trim().length > 0;
+  const hasLiveNonModelCapabilities =
+    input.live.modes.length > 0 || (input.live.configOptions?.length ?? 0) > 0;
+  if (!cachedIsTrustedModelLessBaseline && hasRequestedModel && hasLiveNonModelCapabilities) {
+    return 'missing_requested_model_catalog';
+  }
+  return null;
+};
 
 export type AcpCapabilityCacheStaleReason =
   | 'missing'
@@ -803,6 +918,8 @@ export const getAcpCapabilityCacheStaleReason = (
   if (entry.sourceVersion !== expectedSourceVersion) {
     return 'source-version-mismatch';
   }
+  // Stays keyed on `hasEmptyModelSelectOption` (not `hasUsableAcpModelCatalog`) so
+  // legitimate model-less custom ACP stubs are not falsely marked stale.
   if (hasEmptyModelSelectOption(entry.configOptions)) {
     return 'empty-model-catalog';
   }

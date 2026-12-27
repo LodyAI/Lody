@@ -82,11 +82,26 @@ html.dark {
   font-weight: 590;
   text-wrap: balance;
 }
+#nd-page > h1:is(:lang(zh), :lang(ja), :lang(ko)) {
+  letter-spacing: 0;
+}
+#nd-page > p {
+  text-wrap: pretty;
+}
 #nd-page .prose {
   font: inherit;
   color: hsl(var(--landing-ink) / 0.86);
-  line-height: 1.78;
+  line-height: 1.65;
   overflow-wrap: anywhere;
+}
+#nd-page .prose:is(:lang(zh), :lang(ja), :lang(ko)) {
+  line-height: 1.78;
+}
+#nd-page .prose p:not(.lody-app-preview *, .not-prose *) {
+  text-wrap: pretty;
+}
+#nd-page .prose table:not(.lody-app-preview *, .not-prose *) {
+  font-variant-numeric: tabular-nums;
 }
 /* Fumadocs draws the callout stripe as a decorative child. */
 #nd-page .prose [data-callout] {
@@ -99,6 +114,10 @@ html.dark {
   color: hsl(var(--landing-ink));
   font-weight: 570;
   letter-spacing: -0.022em;
+  text-wrap: balance;
+}
+#nd-page .prose :is(h2, h3, h4):not(.lody-app-preview *, .not-prose *):is(:lang(zh), :lang(ja), :lang(ko)) {
+  letter-spacing: 0;
 }
 #nd-page
   .prose

@@ -1,8 +1,6 @@
 //! Built-in provider management for ordinary workspace RPC.
 use super::*;
-use lody_ports::{
-    AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress, DataPlaneRoom,
-};
+use lody_ports::{AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress};
 
 // Remote configuration cannot supply a binary, loader, shell, home or plugin path.
 fn provider_variable(agent: &str, key: &str) -> bool {
@@ -135,27 +133,26 @@ impl DaemonRuntime {
                     &entry,
                 )
                 .log_warn_if_err("runtime.write_acp_capabilities");
-                if lody_ports::is_empty_acp_capability_catalog(&entry)
-                    && dp
-                        .flock_get_value(
-                            &request.workspace_id,
-                            &DataPlaneRoom::FlockDoc {
-                                flock_doc_id: format!(
-                                    "{}:mf:{}",
-                                    request.workspace_id.0, self.deps.machine_id.0
-                                ),
-                            },
-                            &["acpCapability", &request.config_id],
-                        )
-                        .ok()
-                        .flatten()
-                        .is_some_and(|kept| !lody_ports::is_empty_acp_capability_catalog(&kept))
+                if let Some(kept) = crate::acp_helpers::read_cached_acp_capability(
+                    dp.as_ref(),
+                    &self.deps.machine_id.0,
+                    &request.workspace_id,
+                    &request.config_id,
+                ) && let Some(regression) = lody_ports::AcpCatalogSummary::from_json(&entry)
+                    .regression_from(lody_ports::AcpCatalogSummary::from_json(&kept))
                 {
                     // The write kept the earlier usable row; report this probe as failed.
                     outcome.success = false;
                     outcome.error = Some(
-                        "The agent reported no models, modes or options; kept the last known ones."
-                            .to_owned(),
+                        match regression {
+                            lody_ports::AcpCapabilityRegressionKind::EmptyCatalog => {
+                                "The agent reported no models, modes or options; kept the last known ones."
+                            }
+                            lody_ports::AcpCapabilityRegressionKind::MissingModelCatalog => {
+                                "The agent omitted its model catalog; kept the last known ones."
+                            }
+                        }
+                        .to_owned(),
                     );
                     return Ok(outcome);
                 }

@@ -854,7 +854,7 @@ fn lody_catalog_agent_configs_roles_mcp_allowlist_selectors_and_pagination() {
         .find(|r| r["id"] == "role-multi-2222" && r["machineId"] == m1)
         .unwrap();
     assert_eq!(multi_m1["machineCount"], 2);
-    assert_eq!(multi_m1["availability"]["reason"], "model_unavailable");
+    assert_eq!(multi_m1["availability"]["state"], "available");
 
     // Get role by bracket mention / name / prefix returns promptPrefix and targets
     let got_role = unwrap_json(

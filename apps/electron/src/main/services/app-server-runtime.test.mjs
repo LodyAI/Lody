@@ -8,6 +8,9 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { runInNewContext } from 'node:vm'
 import test from 'node:test'
+import { createAuthClient } from 'better-auth/client'
+import { parseSetCookieHeader } from 'better-auth/cookies'
+import Conf from 'conf'
 import ts from 'typescript'
 import { AppServerHostControl } from './app-server-host-control.ts'
 import { createHostRequestHandlers } from './app-server-host-handlers.ts'
@@ -90,6 +93,7 @@ async function loadRuntimeModules(options = {}) {
   const runtimeExports = transpileIntoRealm(runtimeSource, {
     electron: electronMock,
     './app-server-host-handlers': await import('./app-server-host-handlers.ts'),
+    '@lody/shared/node/app-server-pipe': sharedPipe,
     '@lody/shared/node/process': {
       nodeProcessLive: { kill() {} },
       runCommandTextLegacy:
@@ -127,7 +131,7 @@ async function loadRuntimeModules(options = {}) {
       await import('../../shared/rust-e2ee-incompatibility.ts')
   })
 
-  return { discovery: discoveryExports, runtime: runtimeExports, mgr: mgrExports }
+  return { discovery: discoveryExports, runtime: runtimeExports, mgr: mgrExports, sharedPipe }
 }
 
 void test('the packaged app finds lody-app-server where the packager unpacks it, beside the bundled lody', async () => {
@@ -347,6 +351,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
       ipcPath: '/tmp/lody-app.sock',
       hostSecret: 'secret-host-1'
     }),
+    probeEndpoint: async () => ({ status: 'reachable' }),
     authService: {
       getCachedSessionIdentity: () => authIdentity,
       getSessionToken: async () => (authIdentity.userId ? 'session-' + authIdentity.userId : null),
@@ -2572,6 +2577,411 @@ void test('Round 7 P0: unverified fallback cookie is never paired with cached us
   await rt.shutdown('test_done')
 })
 
+void test('BUG-020: LODY_DESKTOP_APP_SERVER=1 handles Set-Better-Auth-Cookie-only servers and migrates legacy better-auth_cookie', async (t) => {
+  const { createDesktopAuthFetch } = await import('../auth-fetch.ts')
+  const {
+    ELECTRON_AUTH_COOKIE_KEY,
+    LEGACY_CROSS_DOMAIN_COOKIE_KEY,
+    LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY,
+    backupAuthStorageFile,
+    createElectronAuthStorageWithLegacyMigration,
+    createRecoveringAuthStorage,
+    makeOfflineAuthIdentityCache
+  } = await import('../auth-storage.ts')
+  const electronIpc = await import('@lody/shared/electron-ipc')
+
+  const authSource = await readFile(new URL('./auth-service.ts', import.meta.url), 'utf8')
+  const PREFIX = 'synthetic-cipher-v1:'
+  const cipher = {
+    isReady: () => true,
+    isEncryptionAvailable: () => true,
+    encryptString: (plainText) => Buffer.from(`${PREFIX}${plainText}`, 'utf8'),
+    decryptString: (encrypted) => {
+      const text = encrypted.toString('utf8')
+      if (!text.startsWith(PREFIX)) throw new Error('Error while decrypting the ciphertext')
+      return text.slice(PREFIX.length)
+    }
+  }
+
+  function createAuthHarness(dir) {
+    const conf = new Conf({ cwd: dir, projectName: 'lody-bug020-test' })
+    const offlineAuthIdentity = makeOfflineAuthIdentityCache({
+      get: (key) => conf.get(key, null),
+      set: (key, value) => conf.set(key, value),
+      delete: (key) => conf.delete(key)
+    })
+    const backend = {
+      path: join(dir, 'config.json'),
+      get: (key) => conf.get(key, null),
+      set: (key, value) => conf.set(key, value),
+      delete: (key) => conf.delete(key)
+    }
+    const recovering = createRecoveringAuthStorage(backend, {
+      encryptedKeys: [ELECTRON_AUTH_COOKIE_KEY, 'better-auth.local_cache'],
+      cipher,
+      backup: (path) => backupAuthStorageFile(path),
+      onRecovered: () => {}
+    })
+    const storage = createElectronAuthStorageWithLegacyMigration(recovering, backend, {
+      cipher,
+      matchesOfflineIdentity: (token) => offlineAuthIdentity.read(token) !== null
+    })
+    const readCookieJar = () => {
+      const encrypted = storage.getItem(ELECTRON_AUTH_COOKIE_KEY)
+      if (!encrypted) return {}
+      try {
+        return JSON.parse(cipher.decryptString(Buffer.from(encrypted, 'base64')))
+      } catch {
+        return {}
+      }
+    }
+    const writeCookieJar = (jar) => {
+      storage.setItem(
+        ELECTRON_AUTH_COOKIE_KEY,
+        cipher.encryptString(JSON.stringify(jar)).toString('base64')
+      )
+    }
+    const formatCookieHeader = (jar) =>
+      Object.entries(jar)
+        .filter(([, entry]) => !entry.expires || Date.parse(entry.expires) > Date.now())
+        .map(([name, entry]) => `${name}=${encodeURIComponent(entry.value)}`)
+        .join('; ')
+
+    const requests = []
+    let activeToken = null
+    const sessionUser = { id: 'user-bug020', email: 'bug020@example.test', name: 'Bug020' }
+    const serverFetch = async (input, init) => {
+      const request = new Request(input, init)
+      const method = request.method.toUpperCase()
+      const pathname = new URL(request.url).pathname
+      const rawCookie = request.headers.get('cookie') ?? ''
+      const crossDomainCookie = request.headers.get('better-auth-cookie') ?? ''
+      const authHeader = request.headers.get('authorization') ?? ''
+      requests.push({
+        method,
+        pathname,
+        hasCookie: request.headers.has('cookie'),
+        hasBetterAuthCookie: request.headers.has('better-auth-cookie'),
+        cookie: rawCookie,
+        crossDomainCookie,
+        authorization: authHeader
+      })
+      if (
+        pathname.startsWith('/api/auth/') &&
+        method !== 'GET' &&
+        method !== 'HEAD' &&
+        method !== 'OPTIONS' &&
+        rawCookie.trim().length > 0
+      ) {
+        return Response.json(
+          { code: 'MISSING_OR_NULL_ORIGIN', message: 'Missing or null origin' },
+          { status: 403 }
+        )
+      }
+      if (pathname === '/api/auth/sign-in/email' && method === 'POST') {
+        activeToken = 'tok-bug020-live'
+        return Response.json(
+          {
+            token: activeToken,
+            user: sessionUser,
+            session: { token: activeToken, userId: sessionUser.id }
+          },
+          {
+            status: 200,
+            headers: {
+              'Set-Better-Auth-Cookie': `better-auth.session_token=${activeToken}; Path=/; HttpOnly; Max-Age=3600`
+            }
+          }
+        )
+      }
+      if (pathname === '/api/auth/get-session') {
+        const matched =
+          activeToken &&
+          (crossDomainCookie.includes(`better-auth.session_token=${activeToken}`) ||
+            authHeader === `Bearer ${activeToken}`)
+        if (!matched) {
+          return Response.json(null, { status: 200 })
+        }
+        return Response.json(
+          { user: sessionUser, session: { token: activeToken, userId: sessionUser.id } },
+          { status: 200 }
+        )
+      }
+      if (pathname === '/api/auth/update-user' && method === 'POST') {
+        const matched =
+          activeToken &&
+          (crossDomainCookie.includes(`better-auth.session_token=${activeToken}`) ||
+            authHeader === `Bearer ${activeToken}`)
+        if (!matched) {
+          return Response.json({ code: 'UNAUTHORIZED', message: 'Not signed in' }, { status: 401 })
+        }
+        const body = await request.json()
+        return Response.json(
+          { status: true, user: { ...sessionUser, name: body.name } },
+          { status: 200 }
+        )
+      }
+      if (pathname === '/api/auth/sign-out' && method === 'POST') {
+        if (activeToken && crossDomainCookie.includes(`better-auth.session_token=${activeToken}`)) {
+          activeToken = null
+        }
+        return Response.json(
+          { success: true },
+          {
+            status: 200,
+            headers: {
+              'Set-Better-Auth-Cookie': 'better-auth.session_token=; Path=/; HttpOnly; Max-Age=0'
+            }
+          }
+        )
+      }
+      return Response.json({ error: 'not found' }, { status: 404 })
+    }
+
+    const authClient = createAuthClient({
+      baseURL: 'https://auth.lody.example',
+      fetchOptions: {
+        customFetchImpl: createDesktopAuthFetch({
+          whenReady: async () => undefined,
+          fetch: serverFetch
+        }),
+        plugins: [
+          {
+            id: 'lody-legacy-auth-cleanup',
+            name: 'Lody legacy auth cleanup',
+            init(url, options) {
+              if (url.endsWith('/sign-out')) {
+                conf.delete(LEGACY_CROSS_DOMAIN_COOKIE_KEY)
+                conf.delete(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY)
+              }
+              return { url, options }
+            }
+          }
+        ]
+      },
+      plugins: [
+        {
+          id: 'electron',
+          fetchPlugins: [
+            {
+              id: 'electron',
+              name: 'Electron',
+              async init(url, options) {
+                options ||= {}
+                options.credentials = 'omit'
+                options.headers = {
+                  ...options.headers,
+                  cookie: formatCookieHeader(readCookieJar())
+                }
+                if (url.endsWith('/sign-out')) writeCookieJar({})
+                return { url, options }
+              },
+              hooks: {
+                async onSuccess(context) {
+                  const setCookie = context.response.headers.get('set-cookie')
+                  if (setCookie) {
+                    const nextJar = { ...readCookieJar() }
+                    parseSetCookieHeader(setCookie).forEach((attrs, name) => {
+                      const maxAge = attrs['max-age']
+                      const expiresAt = attrs.expires
+                      const expires = maxAge
+                        ? new Date(Date.now() + Number(maxAge) * 1000).toISOString()
+                        : expiresAt
+                          ? new Date(String(expiresAt)).toISOString()
+                          : null
+                      nextJar[name] = { value: attrs.value, expires }
+                    })
+                    writeCookieJar(nextJar)
+                  }
+                  if (context.request.url.toString().includes('/sign-out')) writeCookieJar({})
+                }
+              }
+            }
+          ],
+          getActions: () => ({
+            getCookie: () => formatCookieHeader(readCookieJar())
+          })
+        }
+      ]
+    })
+
+    const { AuthService } = transpileIntoRealm(
+      authSource.replaceAll('import.meta.env', '({})'),
+      {
+        electron: { app: { isPackaged: false }, safeStorage: cipher, shell: {} },
+        '../auth': { offlineAuthIdentity, authClient },
+        '../posthog-error-reporting': {},
+        './desktop-login': {
+          DesktopLogin: class {
+            cancel() {}
+            publishAuthenticated() {}
+            getState() {
+              return { phase: 'idle' }
+            }
+          }
+        },
+        '../platform': {
+          desktopInstallationProfile: { releaseChannel: 'stable' },
+          isLocalPlatform: () => false
+        },
+        '../app-server-cutover-switch': { localWorkspacesAvailable: () => true },
+        '@lody/shared/electron-ipc': {
+          ElectronAuthCallbackSessionSchema: electronIpc.ElectronAuthCallbackSessionSchema,
+          isDevEmailPasswordLoginEnabled: () => true
+        }
+      },
+      { console: { ...console, warn: () => {} } }
+    )
+    const authService = new AuthService()
+    const handlers = createHostRequestHandlers({
+      dataDir: dir,
+      packaged: false,
+      devCustody: true,
+      safeStorage: cipher,
+      authSiteOrigin: 'https://auth.lody.example',
+      controlApiOrigin: 'https://convex.lody.example',
+      authService
+    })
+    return {
+      conf,
+      offlineAuthIdentity,
+      authService,
+      handlers,
+      requests,
+      setActiveToken: (token) => {
+        activeToken = token
+      },
+      sessionUser
+    }
+  }
+
+  // Scenario 1: Fresh sign-in against Set-Better-Auth-Cookie-only server.
+  const freshDir = await mkdtemp(join(tmpdir(), 'lody-bug020-fresh-'))
+  t.after(() => rm(freshDir, { recursive: true, force: true }))
+  const fresh = createAuthHarness(freshDir)
+
+  assert.deepEqual({ ...(await fresh.authService.getSession()) }, { data: null, error: null })
+  assert.deepEqual(
+    await fresh.handlers['host/auth-token']({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example'
+    }),
+    {}
+  )
+  assert.equal(fresh.requests.length, 0, 'signed-out local workspace mode must make 0 requests')
+
+  const observed = []
+  fresh.authService.subscribeCachedSessionIdentity(() => {
+    const next = fresh.authService.getCachedSessionIdentity()
+    const prev = observed.at(-1)
+    if (!prev || prev.userId !== next.userId || prev.generation !== next.generation) {
+      observed.push({ userId: next.userId, generation: next.generation })
+    }
+  })
+
+  await fresh.authService.signInWithDevEmailPassword({
+    email: fresh.sessionUser.email,
+    password: 'synthetic-password',
+    rememberMe: true
+  })
+  const signInReq = fresh.requests.find((r) => r.pathname === '/api/auth/sign-in/email')
+  assert.ok(signInReq)
+  assert.equal(signInReq.hasCookie, false)
+  assert.equal(signInReq.hasBetterAuthCookie, false)
+  assert.equal(typeof fresh.conf.get(ELECTRON_AUTH_COOKIE_KEY, null), 'string')
+  assert.equal(fresh.conf.get(LEGACY_CROSS_DOMAIN_COOKIE_KEY, null), null)
+  assert.deepEqual(
+    await fresh.handlers['host/auth-token']({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example'
+    }),
+    { token: 'tok-bug020-live', userId: fresh.sessionUser.id }
+  )
+  const getSessionReq = fresh.requests.find((r) => r.pathname === '/api/auth/get-session')
+  assert.ok(getSessionReq)
+  assert.equal(getSessionReq.hasCookie, false)
+  assert.equal(getSessionReq.hasBetterAuthCookie, true)
+  assert.equal(observed.length, 1)
+  assert.equal(observed[0].userId, fresh.sessionUser.id)
+
+  const updateRes = await fresh.authService.updateUser({ name: 'Bug020 Updated' })
+  assert.equal(updateRes.error, null)
+  assert.equal(updateRes.data?.user?.name, 'Bug020 Updated')
+  const updateReq = fresh.requests.find(
+    (r) => r.method === 'POST' && r.pathname === '/api/auth/update-user'
+  )
+  assert.ok(updateReq)
+  assert.equal(updateReq.hasCookie, false)
+  assert.equal(updateReq.hasBetterAuthCookie, true)
+
+  await fresh.authService.signOut()
+  const signOutReq = fresh.requests.find(
+    (r) => r.method === 'POST' && r.pathname === '/api/auth/sign-out'
+  )
+  assert.ok(signOutReq)
+  assert.equal(signOutReq.hasCookie, false)
+  assert.equal(signOutReq.hasBetterAuthCookie, true)
+  // Server session must actually have been revoked on sign-out.
+  const revokedCheck = await fresh.authService.getSession({
+    fetchOptions: { headers: { Authorization: 'Bearer tok-bug020-live' } }
+  })
+  assert.equal(revokedCheck.data, null)
+  fresh.requests.length = 0
+  assert.deepEqual({ ...(await fresh.authService.getSession()) }, { data: null, error: null })
+  assert.deepEqual(
+    await fresh.handlers['host/auth-token']({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example'
+    }),
+    {}
+  )
+  assert.equal(fresh.requests.length, 0, 'signed-out state after signOut must make 0 requests')
+
+  // Scenario 2: Legacy TS -> Rust upgrade with plaintext better-auth_cookie only.
+  const upgradeDir = await mkdtemp(join(tmpdir(), 'lody-bug020-upgrade-'))
+  t.after(() => rm(upgradeDir, { recursive: true, force: true }))
+  const seedConf = new Conf({ cwd: upgradeDir, projectName: 'lody-bug020-test' })
+  const legacyToken = 'tok-bug020-legacy'
+  seedConf.set(
+    LEGACY_CROSS_DOMAIN_COOKIE_KEY,
+    JSON.stringify({
+      'better-auth.session_token': {
+        value: legacyToken,
+        expires: new Date(Date.now() + 3_600_000).toISOString()
+      }
+    })
+  )
+  seedConf.set(LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY, '{}')
+  const seedOffline = makeOfflineAuthIdentityCache({
+    get: (key) => seedConf.get(key, null),
+    set: (key, value) => seedConf.set(key, value),
+    delete: (key) => seedConf.delete(key)
+  })
+  seedOffline.remember(legacyToken, 'user-bug020')
+
+  const upgraded = createAuthHarness(upgradeDir)
+  upgraded.setActiveToken(legacyToken)
+  assert.deepEqual(
+    { ...upgraded.authService.getCachedSessionIdentity() },
+    {
+      userId: 'user-bug020',
+      generation: 0,
+      source: 'offline'
+    }
+  )
+  assert.deepEqual(
+    await upgraded.handlers['host/auth-token']({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example'
+    }),
+    { token: legacyToken, userId: 'user-bug020' }
+  )
+  const rawConfig = JSON.parse(await readFile(join(upgradeDir, 'config.json'), 'utf8'))
+  assert.equal(typeof rawConfig['better-auth']?.cookie, 'string')
+  assert.equal(rawConfig[LEGACY_CROSS_DOMAIN_COOKIE_KEY], undefined)
+  assert.equal(rawConfig[LEGACY_CROSS_DOMAIN_SESSION_DATA_KEY], undefined)
+})
+
 void test('E2EE-PR1 P1-2: workspace client starts via daemon/start independently of local-agent auto-start on cold start, sign-out/sign-in, and account switch', async () => {
   const { runtime } = await loadRuntimeModules()
   const hostCalls = []
@@ -3353,4 +3763,569 @@ test('AppServerRuntime tracks recovery state in getStatus, notifies listeners, a
   await runtime.shutdown()
   assert.equal(runtime.getStatus().recovery, null)
   assert.deepEqual(stateChanges, [recoveryEvent, null, fatalEvent, null])
+})
+
+async function createListeningUnixServer(sockPath, t) {
+  const net = await import('node:net')
+  const sockets = new Set()
+  const server = net.createServer((sock) => {
+    sockets.add(sock)
+    sock.on('error', () => {})
+    sock.on('close', () => sockets.delete(sock))
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(sockPath, () => {
+      server.off('error', reject)
+      resolve()
+    })
+  })
+  t.after(async () => {
+    for (const sock of sockets) sock.destroy()
+    await new Promise((resolve) => server.close(() => resolve()))
+  })
+  return server
+}
+
+function makeReadyMetadata(pid, endpoint, version = '0.121.0') {
+  return {
+    pid,
+    endpoint,
+    protocolVersion: 1,
+    version,
+    transport: 'raw-pipe-v1'
+  }
+}
+
+void test('BUG-036: dead-PID stale app-server.json without hostSecret is cleaned up and spawns fresh server without touching lockfiles', async (t) => {
+  const { discovery, runtime } = await loadRuntimeModules()
+  const dir = await mkdtemp(join(tmpdir(), 'lody-bug036-dead-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const runDir = join(dir, 'run')
+  mkdirSync(runDir, { mode: 0o700 })
+  if (process.platform !== 'win32') chmodSync(dir, 0o700)
+  const metaPath = join(runDir, 'app-server.json')
+  const sockPath = join(runDir, 'app-server.sock')
+  const dataDirLock = join(dir, 'app-server.lock')
+  const sockLock = join(runDir, 'app-server.sock.lock')
+  const deadPid = 999_999_999
+  const spawnedPid = 424242
+
+  writeFileSync(metaPath, JSON.stringify(makeReadyMetadata(deadPid, `unix://${sockPath}`)), {
+    mode: 0o600
+  })
+  writeFileSync(dataDirLock, '', { mode: 0o600 })
+  writeFileSync(sockLock, '', { mode: 0o600 })
+
+  let spawnCount = 0
+  let seenHostSecret = null
+  let metadataExistedBeforeSpawn = null
+  let locksExistedBeforeSpawn = null
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    discoverEndpoint: () => discovery.discoverAppServerForDesktop({ dataDir: dir, env: {} }),
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    isPidAlive: (pid) => pid !== deadPid,
+    spawnAppServer: async () => {
+      spawnCount += 1
+      const { existsSync } = await import('node:fs')
+      metadataExistedBeforeSpawn = existsSync(metaPath)
+      locksExistedBeforeSpawn = existsSync(dataDirLock) && existsSync(sockLock)
+      writeFileSync(metaPath, JSON.stringify(makeReadyMetadata(spawnedPid, `unix://${sockPath}`)), {
+        mode: 0o600
+      })
+      return { pid: spawnedPid, hostSecret: 'fresh-spawn-secret', stop: async () => {} }
+    },
+    createHostControl: (opts) => {
+      seenHostSecret = opts.hostSecret
+      return {
+        isConnected: true,
+        connect: async () => ({
+          serverInstanceId: 'srv-fresh',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c-fresh',
+          serverVersion: '0.121.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({ running: false, state: 'stopped', connectionEpoch: 1 }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+        },
+        mintUiToken: async () => ({ uiToken: 'ui-fresh' }),
+        close: () => {}
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    assert.equal(spawnCount, 1)
+    assert.equal(metadataExistedBeforeSpawn, false)
+    assert.equal(locksExistedBeforeSpawn, true)
+    assert.equal(seenHostSecret, 'fresh-spawn-secret')
+    assert.equal(rt.getStatus().ownership, 'spawned')
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})
+
+void test('BUG-036: live/reused PID with missing or refused socket spawns without unlinking metadata and waits for spawned PID', async (t) => {
+  const { discovery, runtime, sharedPipe } = await loadRuntimeModules()
+  const { existsSync, linkSync } = await import('node:fs')
+  const { rename } = await import('node:fs/promises')
+  const dir = await mkdtemp(join(tmpdir(), 'lody-bug036-reused-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const runDir = join(dir, 'run')
+  mkdirSync(runDir, { mode: 0o700 })
+  if (process.platform !== 'win32') chmodSync(dir, 0o700)
+  const metaPath = join(runDir, 'app-server.json')
+  const missingSockPath = join(runDir, 'missing.sock')
+  const staleSockPath = join(runDir, 'stale.sock')
+
+  let linkedStaleSocket = false
+  if (process.platform !== 'win32') {
+    const tmpSockPath = join(runDir, 'listener.sock')
+    const server = await createListeningUnixServer(tmpSockPath, t)
+    try {
+      linkSync(tmpSockPath, staleSockPath)
+      linkedStaleSocket = true
+    } catch {
+      linkedStaleSocket = false
+    }
+    await new Promise((resolve) => server.close(() => resolve()))
+  }
+
+  const cases = [
+    { name: 'missing', sockPath: missingSockPath, probeEndpoint: undefined },
+    {
+      name: 'refused',
+      sockPath: staleSockPath,
+      probeEndpoint: linkedStaleSocket
+        ? undefined
+        : (ipcPath) =>
+            sharedPipe.probeAppServerEndpoint(ipcPath, {
+              timeoutMs: 250,
+              createSocket: () => {
+                const sock = new EventEmitter()
+                sock.destroy = () => {}
+                queueMicrotask(() =>
+                  sock.emit(
+                    'error',
+                    Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })
+                  )
+                )
+                return sock
+              }
+            })
+    }
+  ]
+
+  for (const [index, entry] of cases.entries()) {
+    const spawnedPid = 434343 + index
+    writeFileSync(
+      metaPath,
+      JSON.stringify(makeReadyMetadata(process.pid, `unix://${entry.sockPath}`)),
+      { mode: 0o600 }
+    )
+
+    let spawnCount = 0
+    let seenHostSecret = null
+    let metadataExistedBeforeSpawn = null
+    let pendingReplaceTimer = null
+
+    const rt = new runtime.AppServerRuntime({
+      getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+      discoverEndpoint: () => discovery.discoverAppServerForDesktop({ dataDir: dir, env: {} }),
+      resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+      queryBinaryVersion: async () => '0.121.0',
+      ...(entry.probeEndpoint ? { probeEndpoint: entry.probeEndpoint } : {}),
+      spawnAppServer: async () => {
+        spawnCount += 1
+        metadataExistedBeforeSpawn = existsSync(metaPath)
+        // Replace atomically after a poll tick so waitForSpawnedServerReady must ignore
+        // the untouched pre-existing process.pid metadata until spawnedPid writes it.
+        const tmpPath = join(runDir, `.tmp-app-server-${spawnedPid}.json`)
+        pendingReplaceTimer = setTimeout(() => {
+          writeFileSync(
+            tmpPath,
+            JSON.stringify(makeReadyMetadata(spawnedPid, `unix://${entry.sockPath}`)),
+            { mode: 0o600 }
+          )
+          void rename(tmpPath, metaPath)
+        }, 40)
+        return { pid: spawnedPid, hostSecret: 'reused-pid-fresh-secret', stop: async () => {} }
+      },
+      spawnReadyTimeoutMs: 1_000,
+      createHostControl: (opts) => {
+        seenHostSecret = opts.hostSecret
+        return {
+          isConnected: true,
+          connect: async () => ({
+            serverInstanceId: `srv-reused-${entry.name}`,
+            connectionEpoch: 1,
+            assignedConnectionId: `c-reused-${entry.name}`,
+            serverVersion: '0.121.0'
+          }),
+          agentSubsystem: {
+            status: async () => ({ running: false, state: 'stopped', connectionEpoch: 1 }),
+            setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+          },
+          mintUiToken: async () => ({ uiToken: 'ui-reused' }),
+          close: () => {}
+        }
+      },
+      createBridgeManager: () => ({
+        isReady: true,
+        start: async () => {},
+        updateAccessFence: () => {},
+        shutdown: async () => {}
+      }),
+      registerPortBroker: () => () => {}
+    })
+
+    try {
+      assert.equal(await rt.start(), true, entry.name)
+      assert.equal(spawnCount, 1, entry.name)
+      assert.equal(metadataExistedBeforeSpawn, true, entry.name)
+      assert.equal(seenHostSecret, 'reused-pid-fresh-secret', entry.name)
+      assert.equal(rt.getStatus().ownership, 'spawned', entry.name)
+    } finally {
+      if (pendingReplaceTimer) clearTimeout(pendingReplaceTimer)
+      await rt.shutdown('test_done')
+    }
+  }
+})
+
+void test('BUG-036: live PID with inconclusive probe (timeout or pipe busy) attaches with hostSecret without spawning or unlinking metadata', async (t) => {
+  const { discovery, runtime, sharedPipe } = await loadRuntimeModules()
+  const { existsSync } = await import('node:fs')
+  const dir = await mkdtemp(join(tmpdir(), 'lody-bug036-inconclusive-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const runDir = join(dir, 'run')
+  mkdirSync(runDir, { mode: 0o700 })
+  if (process.platform !== 'win32') chmodSync(dir, 0o700)
+  const metaPath = join(runDir, 'app-server.json')
+  const secretPath = join(runDir, 'app-server.host-secret')
+  const sockPath = join(runDir, 'app-server.sock')
+
+  writeFileSync(metaPath, JSON.stringify(makeReadyMetadata(process.pid, `unix://${sockPath}`)), {
+    mode: 0o600
+  })
+  writeFileSync(secretPath, 'live-inconclusive-secret\n', { mode: 0o600 })
+
+  const probes = [
+    {
+      name: 'timeout',
+      probeEndpoint: (ipcPath) =>
+        sharedPipe.probeAppServerEndpoint(ipcPath, {
+          timeoutMs: 30,
+          createSocket: () => {
+            const sock = new EventEmitter()
+            sock.destroy = () => {}
+            return sock
+          }
+        })
+    },
+    {
+      name: 'pipe_busy',
+      probeEndpoint: (ipcPath) =>
+        sharedPipe.probeAppServerEndpoint(ipcPath, {
+          kind: 'pipe',
+          pipeBusyMaxRetries: 1,
+          pipeBusyInitialDelayMs: 1,
+          createSocket: () => {
+            const sock = new EventEmitter()
+            sock.destroy = () => {}
+            queueMicrotask(() =>
+              sock.emit('error', Object.assign(new Error('ERROR_PIPE_BUSY'), { code: 'EBUSY' }))
+            )
+            return sock
+          }
+        })
+    }
+  ]
+
+  for (const entry of probes) {
+    let spawnCount = 0
+    let seenHostSecret = null
+    const rt = new runtime.AppServerRuntime({
+      getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+      discoverEndpoint: () => discovery.discoverAppServerForDesktop({ dataDir: dir, env: {} }),
+      resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+      queryBinaryVersion: async () => '0.121.0',
+      probeEndpoint: entry.probeEndpoint,
+      spawnAppServer: async () => {
+        spawnCount += 1
+        throw new Error(`must not spawn on inconclusive probe (${entry.name})`)
+      },
+      createHostControl: (opts) => {
+        seenHostSecret = opts.hostSecret
+        return {
+          isConnected: true,
+          connect: async () => ({
+            serverInstanceId: `srv-inconclusive-${entry.name}`,
+            connectionEpoch: 1,
+            assignedConnectionId: `c-inconclusive-${entry.name}`,
+            serverVersion: '0.121.0'
+          }),
+          agentSubsystem: {
+            status: async () => ({ running: true, state: 'running', connectionEpoch: 1 }),
+            setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+          },
+          mintUiToken: async () => ({ uiToken: 'ui-inconclusive' }),
+          close: () => {}
+        }
+      },
+      createBridgeManager: () => ({
+        isReady: true,
+        start: async () => {},
+        updateAccessFence: () => {},
+        shutdown: async () => {}
+      }),
+      registerPortBroker: () => () => {}
+    })
+
+    try {
+      assert.equal(await rt.start(), true, entry.name)
+      assert.equal(spawnCount, 0, entry.name)
+      assert.equal(existsSync(metaPath), true, entry.name)
+      const storedMeta = JSON.parse(await readFile(metaPath, 'utf8'))
+      assert.equal(storedMeta.pid, process.pid, entry.name)
+      assert.equal(seenHostSecret, 'live-inconclusive-secret', entry.name)
+      assert.equal(rt.getStatus().ownership, 'attached', entry.name)
+    } finally {
+      await rt.shutdown('test_done')
+    }
+  }
+})
+
+void test('BUG-036: waitForSpawnedServerReady ignores stale pre-existing metadata PID until spawned PID writes metadata, and times out cleanly', async () => {
+  const { runtime } = await loadRuntimeModules()
+  const stalePid = 11111
+  const spawnedPid = 22222
+  let pollsAfterSpawn = 0
+  let spawned = false
+  let seenHostSecret = null
+
+  const makeDiscovery = (pid) => ({
+    status: 'ready',
+    source: 'metadata',
+    dataDir: '/tmp/lody-wait-pid',
+    endpoint: 'unix:///tmp/lody-wait-pid/run/app-server.sock',
+    ipcPath: '/tmp/lody-wait-pid/run/app-server.sock',
+    metadata: makeReadyMetadata(pid, 'unix:///tmp/lody-wait-pid/run/app-server.sock')
+  })
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    isPidAlive: () => false,
+    discoverEndpoint: () => {
+      if (!spawned) {
+        return makeDiscovery(stalePid)
+      }
+      pollsAfterSpawn += 1
+      return pollsAfterSpawn < 3 ? makeDiscovery(stalePid) : makeDiscovery(spawnedPid)
+    },
+    spawnAppServer: async () => {
+      spawned = true
+      return { pid: spawnedPid, hostSecret: 'fresh-secret', stop: async () => {} }
+    },
+    spawnReadyTimeoutMs: 1_000,
+    createHostControl: (opts) => {
+      seenHostSecret = opts.hostSecret
+      return {
+        isConnected: true,
+        connect: async () => ({
+          serverInstanceId: 'srv-wait',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c-wait',
+          serverVersion: '0.121.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({ running: false, state: 'stopped', connectionEpoch: 1 }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+        },
+        mintUiToken: async () => ({ uiToken: 'ui-wait' }),
+        close: () => {}
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    assert.ok(pollsAfterSpawn >= 3, `expected at least 3 polls after spawn, got ${pollsAfterSpawn}`)
+    assert.equal(seenHostSecret, 'fresh-secret')
+    assert.equal(rt.getStatus().ownership, 'spawned')
+  } finally {
+    await rt.shutdown('test_done')
+  }
+
+  let timeoutStopped = false
+  let hostCreated = false
+  const timeoutRt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    isPidAlive: () => false,
+    discoverEndpoint: () => makeDiscovery(stalePid),
+    spawnAppServer: async () => ({
+      pid: spawnedPid,
+      hostSecret: 'fresh-secret',
+      stop: async () => {
+        timeoutStopped = true
+      }
+    }),
+    spawnReadyTimeoutMs: 80,
+    createHostControl: () => {
+      hostCreated = true
+      throw new Error('must not connect on stale-PID timeout')
+    },
+    createBridgeManager: () => {
+      throw new Error('must not create bridge on stale-PID timeout')
+    },
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await timeoutRt.start(), false)
+  assert.equal(timeoutStopped, true)
+  assert.equal(hostCreated, false)
+  assert.equal(timeoutRt.getStatus().ownership, 'none')
+})
+
+void test('BUG-036: live reachable server attachment remains unchanged for metadata and env discovery', async (t) => {
+  const { discovery, runtime } = await loadRuntimeModules()
+  const dir = await mkdtemp(join(tmpdir(), 'lody-bug036-live-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const runDir = join(dir, 'run')
+  mkdirSync(runDir, { mode: 0o700 })
+  if (process.platform !== 'win32') chmodSync(dir, 0o700)
+  const metaPath = join(runDir, 'app-server.json')
+  const secretPath = join(runDir, 'app-server.host-secret')
+  const sockPath = join(runDir, 'app-server.sock')
+
+  await createListeningUnixServer(sockPath, t)
+  writeFileSync(metaPath, JSON.stringify(makeReadyMetadata(process.pid, `unix://${sockPath}`)), {
+    mode: 0o600
+  })
+  writeFileSync(secretPath, 'live-host-secret\n', { mode: 0o600 })
+
+  let metaSpawns = 0
+  let metaSeenSecret = null
+  const metaRt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    discoverEndpoint: () => discovery.discoverAppServerForDesktop({ dataDir: dir, env: {} }),
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    spawnAppServer: async () => {
+      metaSpawns += 1
+      throw new Error('must not spawn when metadata server is live and reachable')
+    },
+    createHostControl: (opts) => {
+      metaSeenSecret = opts.hostSecret
+      return {
+        isConnected: true,
+        connect: async () => ({
+          serverInstanceId: 'srv-live-meta',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c-live-meta',
+          serverVersion: '0.121.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({ running: true, state: 'running', connectionEpoch: 1 }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+        },
+        mintUiToken: async () => ({ uiToken: 'ui-live-meta' }),
+        close: () => {}
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    const { existsSync } = await import('node:fs')
+    assert.equal(await metaRt.start(), true)
+    assert.equal(metaSpawns, 0)
+    assert.equal(existsSync(metaPath), true)
+    assert.equal(metaSeenSecret, 'live-host-secret')
+    assert.equal(metaRt.getStatus().ownership, 'attached')
+  } finally {
+    await metaRt.shutdown('test_done')
+  }
+
+  let envSpawns = 0
+  let envSeenSecret = null
+  const envRt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    discoverEndpoint: () =>
+      discovery.discoverAppServerForDesktop({
+        dataDir: dir,
+        env: {
+          LODY_APP_SERVER_ENDPOINT: `unix://${sockPath}`,
+          LODY_APP_SERVER_HOST_SECRET: 'env-host-secret'
+        }
+      }),
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    spawnAppServer: async () => {
+      envSpawns += 1
+      throw new Error('must not spawn for explicit env endpoint')
+    },
+    createHostControl: (opts) => {
+      envSeenSecret = opts.hostSecret
+      return {
+        isConnected: true,
+        connect: async () => ({
+          serverInstanceId: 'srv-live-env',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c-live-env',
+          serverVersion: '0.121.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({ running: true, state: 'running', connectionEpoch: 1 }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+        },
+        mintUiToken: async () => ({ uiToken: 'ui-live-env' }),
+        close: () => {}
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await envRt.start(), true)
+    assert.equal(envSpawns, 0)
+    assert.equal(envSeenSecret, 'env-host-secret')
+    assert.equal(envRt.getStatus().ownership, 'attached')
+  } finally {
+    await envRt.shutdown('test_done')
+  }
 })

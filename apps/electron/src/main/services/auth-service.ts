@@ -1277,7 +1277,10 @@ export class AuthService {
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        const response = await authClient.crossDomain.oneTimeToken.verify({ token })
+        const response = await authClient.$fetch('/cross-domain/one-time-token/verify', {
+          method: 'POST',
+          body: { token }
+        })
         const sessionToken = readSessionTokenFromResponse(response)
         if (sessionToken) {
           console.info('[Auth] One-time token verified, hydrating session with bearer token')

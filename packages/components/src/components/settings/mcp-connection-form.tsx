@@ -30,7 +30,13 @@ import { CollapsibleSection, Field, FormMessage, Section } from './form-primitiv
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
 
 const styles = stylex.create({
-  list: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: space[1.5] },
+  list: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    gap: space[1.5],
+    width: '100%',
+  },
   listRow: { display: 'flex', alignItems: 'center', gap: space[1.5], width: '100%' },
   keyValueRow: {
     display: 'grid',
@@ -628,7 +634,7 @@ function StringListEditor({
             placeholder={placeholder}
             autoComplete="off"
             spellCheck={false}
-            className={stylex.props(styles.grow).className}
+            xstyle={styles.grow}
             onChange={(event) =>
               onChange(
                 values.map((item, itemIndex) => (itemIndex === index ? event.target.value : item))

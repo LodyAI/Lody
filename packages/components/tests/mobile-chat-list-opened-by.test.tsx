@@ -15,6 +15,8 @@ import {
   ConversationRow,
 } from '../src/components/mobile/mobile-project-screen';
 import { sidebarCollapsedOpenedBySessionsAtom } from '../src/atoms/focus-layer';
+import { MobileInitialLetterAvatar } from '../src/components/mobile/mobile-initial-letter-avatar';
+import { MobileHomeScreen } from '../src/components/mobile/mobile-home-screen';
 import { initI18n } from '../src/i18n';
 import { flushSync } from 'react-dom';
 
@@ -304,6 +306,160 @@ describe('mobile-chat-list-opened-by', () => {
       }),
       makeItem({ id: 'plain-chat', latestMessageAt: NOW - 3 * HOUR }),
     ];
+
+    it('paints a solid background behind the initial letter even with a caller class', async () => {
+      await act(async () => {
+        root.render(
+          <>
+            <MobileInitialLetterAvatar name="loro-dev/lody" hashSeed="loro-dev/lody" />
+            <MobileInitialLetterAvatar
+              name="anthropic/claude-code"
+              hashSeed="anthropic/claude-code"
+              className="avatar"
+            />
+          </>
+        );
+      });
+      const avatars = container.querySelectorAll<HTMLSpanElement>('span');
+      expect(avatars).toHaveLength(2);
+      expect(avatars[0]?.textContent).toBe('L');
+      expect(avatars[0]?.style.backgroundColor).toBeTruthy();
+      expect(avatars[1]?.textContent).toBe('A');
+      expect(avatars[1]?.classList.contains('avatar')).toBe(true);
+      expect(avatars[1]?.style.backgroundColor).toBeTruthy();
+    });
+
+    it('localizes unassigned and pinned bucket headings without exposing raw sentinel ids', async () => {
+      const chats = [
+        makeItem({ id: 'pin', isPinned: true }),
+        makeItem({ id: 'plain' }),
+        makeItem({
+          id: 'real-dunder',
+          kind: 'local',
+          projectKey: '__custom__',
+          projectLabel: '__custom__',
+        }),
+      ];
+      try {
+        await initI18n('en');
+        await act(async () => {
+          root.render(
+            <Provider store={store}>
+              <MobileChatList chats={chats} groupBy="project" />
+            </Provider>
+          );
+        });
+        const enHeadings = Array.from(
+          container.querySelectorAll('button[aria-expanded]'),
+          (button) => button.textContent?.trim()
+        );
+        expect(enHeadings).toContain('Pinned');
+        expect(enHeadings).toContain('Chat');
+        expect(enHeadings).toContain('__custom__');
+        expect(container.textContent).not.toContain('__no-project__');
+        expect(container.textContent).not.toContain('__pinned__');
+
+        await initI18n('zh_CN');
+        await act(async () => {
+          root.render(
+            <Provider store={store}>
+              <MobileChatList chats={chats} groupBy="project" />
+            </Provider>
+          );
+        });
+        const zhHeadings = Array.from(
+          container.querySelectorAll('button[aria-expanded]'),
+          (button) => button.textContent?.trim()
+        );
+        expect(zhHeadings).toContain('置顶');
+        expect(zhHeadings).toContain('对话');
+        expect(container.textContent).not.toContain('__no-project__');
+        expect(container.textContent).not.toContain('__pinned__');
+      } finally {
+        await initI18n('en');
+      }
+    });
+
+    it('localizes MobileHomeScreen search placeholder and bottom tabbar defaults', async () => {
+      const originalMatchMedia = window.matchMedia;
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        value: vi.fn().mockImplementation((query: string) => ({
+          matches: false,
+          media: query,
+          onchange: null,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        })),
+      });
+      vi.stubGlobal(
+        'ResizeObserver',
+        class ResizeObserver {
+          observe() {}
+          unobserve() {}
+          disconnect() {}
+        }
+      );
+      try {
+        for (const [lang, expected] of [
+          [
+            'en',
+            {
+              placeholder: 'Search conversations',
+              tabs: ['Chat', 'Schedules', 'Projects'],
+              tablist: 'Primary navigation',
+              newChat: 'New chat',
+            },
+          ],
+          [
+            'zh_CN',
+            {
+              placeholder: '搜索对话',
+              tabs: ['对话', '定时任务', '项目'],
+              tablist: '主导航',
+              newChat: '新建对话',
+            },
+          ],
+        ] as const) {
+          await initI18n(lang);
+          await act(async () => {
+            root.render(
+              <Provider store={store}>
+                <MobileHomeScreen
+                  workspace={{ id: 'ws-1', name: 'Lody' }}
+                  machines={[]}
+                  selectedTab="chat"
+                  localProjects={[]}
+                  githubRepositories={[]}
+                  chats={[makeItem({ id: 'c1' })]}
+                  onNewChat={() => {}}
+                />
+              </Provider>
+            );
+          });
+          const searchInput = container.querySelector<HTMLInputElement>('input[type="search"]');
+          expect(searchInput?.getAttribute('placeholder')).toBe(expected.placeholder);
+          const tablist = container.querySelector('[role="tablist"]');
+          expect(tablist?.getAttribute('aria-label')).toBe(expected.tablist);
+          const tabLabels = Array.from(container.querySelectorAll('[role="tab"]'), (tab) =>
+            tab.getAttribute('aria-label')
+          );
+          expect(tabLabels).toEqual(expected.tabs);
+          expect(
+            container.querySelector(`button[aria-label="${expected.newChat}"]`)
+          ).not.toBeNull();
+        }
+      } finally {
+        Object.defineProperty(window, 'matchMedia', {
+          configurable: true,
+          value: originalMatchMedia,
+        });
+        await initI18n('en');
+      }
+    });
 
     it('dates a whole opened-by tree by its freshest member', () => {
       const DAY = 24 * HOUR;

@@ -136,6 +136,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[2],
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   tooltipDetail: { display: 'block', color: colors.secondaryLabel },
@@ -144,6 +145,7 @@ const styles = stylex.create({
     paddingInlineEnd: space[4],
     paddingBottom: space[2],
     fontSize: uiText.captionSize,
+    lineHeight: uiText.captionLeading,
     color: colors.secondaryLabel,
   },
 });
@@ -581,7 +583,6 @@ export function labelForAgent(cliType: AgentConfigCliType, agentType: string): s
   if (cliType === 'custom') {
     return 'Custom';
   }
-  if (agentType === 'antigravity-acp') return 'Antigravity ACP (Legacy)';
   const registry = REGISTRY_ACP_AGENTS.find((a) => a.id === agentType);
   return registry?.name ?? agentType;
 }

@@ -207,6 +207,34 @@ export const getACPErrorFailureCode = (error: unknown): ChatFailedCode | undefin
   return undefined;
 };
 
+const MODEL_REJECTION_PATTERN =
+  /\b(invalid|unsupported|unknown|unavailable|not found|not offered|retired|deprecated|does not exist)\b/i;
+
+/**
+ * True when an agent rejected initial session model/config during establishment
+ * (`session/new`, `session/resume`, `session/load`, or `session/fork`) so the
+ * client may retry once without initial config to fall back to the agent default.
+ * Never matches auth, verification, billing, quota, or non-RPC transport errors.
+ */
+export const isAcpInitialSessionConfigRejection = (error: unknown): boolean => {
+  const parsed = parseACPError(error);
+  if (!parsed) return false;
+  if (
+    isAuthenticationRequiredACPError(error) ||
+    getACPErrorFailureCode(error) !== undefined ||
+    isBillingExhaustedACPError(error) ||
+    isQuotaExhaustedACPError(error)
+  ) {
+    return false;
+  }
+  if (parsed.code === ACP_ERROR_CODES.INVALID_PARAMS) {
+    return true;
+  }
+  return [parsed.message, ...readStructuredErrorDataMessages(parsed.data)].some(
+    (text) => /\bmodel\b/i.test(text) && MODEL_REJECTION_PATTERN.test(text)
+  );
+};
+
 const BILLING_EXHAUSTION_PATTERNS = [
   /\b402\b[\s\S]{0,120}\b(?:payment|billing|balance|credits?|deposit)/i,
   /\b(?:payment|billing|balance|credits?)\b[\s\S]{0,120}\b402\b/i,

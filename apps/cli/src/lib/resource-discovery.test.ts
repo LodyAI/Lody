@@ -213,7 +213,7 @@ describe('resource discovery across MCP and CLI', () => {
     await expect(discovery.get('agent_config', 'agent')).rejects.toThrow('RESOURCE_NOT_FOUND');
   });
 
-  it('downgrades stale model and capability negatives while preserving denied machine access', async () => {
+  it('downgrades stale mode and capability negatives while preserving denied machine access', async () => {
     const readiness = {
       metadata: false,
       workspace: false,
@@ -221,13 +221,20 @@ describe('resource discovery across MCP and CLI', () => {
     };
     const stale = new ResourceDiscovery(
       source({
-        roles: async () => [role('model', { runConfig: { modelId: 'new-model' } })],
+        roles: async () => [
+          role('mode', { runConfig: { modeId: 'new-mode' } }),
+          role('model', { runConfig: { modelId: 'new-model' } }),
+        ],
         catalogReadiness: () => readiness,
       })
     );
-    expect((await stale.list('agent_role')).items[0]?.availability).toEqual({
+    const staleItems = (await stale.list('agent_role')).items;
+    expect(staleItems.find((item) => item.id === 'mode')?.availability).toEqual({
       state: 'unknown',
       reason: 'catalog_syncing',
+    });
+    expect(staleItems.find((item) => item.id === 'model')?.availability).toEqual({
+      state: 'available',
     });
     const denied = new ResourceDiscovery(
       source({
@@ -332,9 +339,7 @@ describe('resource discovery across MCP and CLI', () => {
     expect(page.items.find((row) => row.id === 'missing')?.availability?.reason).toBe(
       'machine_inaccessible_or_missing'
     );
-    expect(page.items.find((row) => row.id === 'model')?.availability?.reason).toBe(
-      'model_unavailable'
-    );
+    expect(page.items.find((row) => row.id === 'model')?.availability?.state).toBe('available');
     expect(page.items.find((row) => row.id === 'mode')?.availability?.reason).toBe(
       'mode_unavailable'
     );

@@ -33,6 +33,7 @@ const styles = stylex.create({
     gap: themeSpace[1],
     borderRadius: themeRadius.md,
     fontWeight: themeFontWeight.normal,
+    fontVariantNumeric: 'tabular-nums',
     backgroundColor: {
       default: 'color-mix(in oklab, hsl(var(--foreground) / 1) 6%, transparent)',
       '@media (hover: hover)': {

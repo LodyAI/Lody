@@ -307,7 +307,7 @@ impl AgentStore {
                 ));
                 let mut initial = Self {
                     version: 1,
-                    migrated: true,
+                    migrated: false,
                     ..Self::default()
                 };
                 match fs::read(legacy) {
@@ -911,13 +911,25 @@ impl LoroEngineHub {
             return Ok(());
         }
         let mid = &self.machine_id().0;
-        let room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
+        let room_id = format!("{}:mf:{mid}", ws.0);
+        let room = RoomKey::flock(room_id.clone());
         if !self.is_remote_room_bootstrapped(ws, &room) {
             return Ok(());
         }
         let file = self.owner_path(ws)?;
-        let mut stores = self.agents.lock();
-        self.load_and_migrate_store(&mut stores, ws, mid, &file, &room, false)
+        let published = {
+            let mut stores = self.agents.lock();
+            self.load_and_migrate_store_report(&mut stores, ws, mid, &file, &room, false)?
+        };
+        if published {
+            self.notify_push_sink(
+                &ws.0,
+                lody_ports::DataPlaneRoom::FlockDoc {
+                    flock_doc_id: room_id,
+                },
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn load_and_migrate_store(
@@ -929,6 +941,19 @@ impl LoroEngineHub {
         room: &RoomKey,
         keep_all: bool,
     ) -> PortResult<()> {
+        self.load_and_migrate_store_report(stores, ws, mid, file, room, keep_all)
+            .map(|_| ())
+    }
+
+    fn load_and_migrate_store_report(
+        &self,
+        stores: &mut BTreeMap<WorkspaceId, AgentStore>,
+        ws: &WorkspaceId,
+        mid: &str,
+        file: &Path,
+        room: &RoomKey,
+        keep_all: bool,
+    ) -> PortResult<bool> {
         let can_migrate = if keep_all {
             Self::is_local_only_workspace(ws) || self.is_remote_room_bootstrapped(ws, room)
         } else {
@@ -938,24 +963,24 @@ impl LoroEngineHub {
             .get(ws)
             .is_some_and(|store| store.migrated || !can_migrate)
         {
-            return Ok(());
+            return Ok(false);
         }
         let existed = file.try_exists().map_err(|_| unavailable())?;
         if !stores.contains_key(ws) {
-            let mut initial =
+            let initial =
                 AgentStore::load(self.data_dir().ok_or_else(unavailable)?, ws, mid, file)?;
-            if !existed && !can_migrate {
-                initial.migrated = false;
-            }
             stores.insert(ws.clone(), initial);
         }
         if !can_migrate {
-            return Ok(());
+            return Ok(false);
         }
         let store = stores.get_mut(ws).ok_or_else(unavailable)?;
         if !existed || !store.migrated {
             // An untouched empty store that stays empty is already on disk.
-            let mut changed = !existed || !store.is_untouched_empty();
+            let mut changed = !existed
+                || !store.is_untouched_empty()
+                || !store.approved.is_empty()
+                || !store.awaiting.is_empty();
             let mut migrated = if keep_all {
                 self.collect_legacy_meta_agent_configs(ws, mid)?
             } else {
@@ -1040,9 +1065,9 @@ impl LoroEngineHub {
             if changed {
                 store.persist(file)?;
             }
-            self.publish_agent_store_to_flock(ws, room, mid, store)?;
+            return self.publish_agent_store_to_flock(ws, room, mid, store);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn control_agents_with_capabilities(
@@ -1245,13 +1270,20 @@ impl LoroEngineHub {
         mid: &str,
         store: &AgentStore,
     ) -> PortResult<bool> {
-        if !store.migrated {
+        // Before first sync completes, an untouched store must not touch the shared
+        // Machine Flock; explicit local mutations publish additively without pruning.
+        if !store.migrated
+            && store.rows.is_empty()
+            && store.pending_review.is_empty()
+            && store.deleted.is_empty()
+        {
             return Ok(false);
         }
-        // In an encrypted workspace a shared row this machine does not know is never usable, so
-        // it is removed. An ordinary workspace keeps it: a store that once missed the first sync
-        // must not erase the synced Agents it failed to import.
-        let prune_unknown = !self.is_ordinary_workspace(ws);
+        // After migration in an encrypted workspace, a shared row this machine does not know is
+        // never usable and is removed. Before migration finishes, or in an ordinary workspace,
+        // unknown shared rows are kept so synced Agents that have not been imported yet are not
+        // erased.
+        let prune_unknown = store.migrated && !self.is_ordinary_workspace(ws);
         let mut changed = false;
         for family in ["agentConfig", "providerSetup"] {
             let mut desired = Rows::new();
@@ -1318,7 +1350,12 @@ impl LoroEngineHub {
                     self.flock_put(ws, room, &["builtinAgentOptOut", agent_type], &v)?;
                     changed = true;
                 }
-                None => {
+                None if store.migrated
+                    || store.rows.iter().any(|r| {
+                        r["key"][0] == "agentConfig"
+                            && managed_builtin_agent_type(&r["value"]) == Some(agent_type.as_str())
+                    }) =>
+                {
                     self.flock_delete(ws, room, &["builtinAgentOptOut", agent_type])?;
                     changed = true;
                 }

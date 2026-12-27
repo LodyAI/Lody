@@ -359,10 +359,13 @@ describe('useOrganization setActive dedupe', () => {
     await render('old-workspace', 0, true);
     expect(latestOrganizationState!.organizationsLoading).toBe(false);
     expect(latestGlobalState!.organizationsLoading).toBe(false);
+    expect(latestOrganizationState!.encryptedDirectoryPending).toBe(true);
     organizationMocks.directoryError = new Error('directory unavailable');
     await render('old-workspace', 1, true);
     expect(latestOrganizationState!.activeOrganization?.id).toBe('workspace-old');
     expect(latestOrganizationState!.error).toBeNull();
+    // A failed directory still may hide encrypted workspaces, so the list stays incomplete.
+    expect(latestOrganizationState!.encryptedDirectoryPending).toBe(true);
     await render('unknown-encrypted', 2, true);
     expect(latestOrganizationState!.activeOrganization).toBeNull();
     expect(latestOrganizationState!.organizationsError?.message).toContain(

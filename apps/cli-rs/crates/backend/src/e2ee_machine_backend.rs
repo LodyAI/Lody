@@ -27,8 +27,8 @@ use lody_core::e2ee::machine_pairing::{
     RemoteMachineStatusV2,
 };
 use lody_core::e2ee::machine_sharing::{
-    MACHINE_SHARING_OUTER_CBOR_MAX_BYTES, MACHINE_SHARING_V4_VERSION, MachineSharingHead,
-    MachineSharingHeadStatus, MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4,
+    MACHINE_SHARING_V4_VERSION, MachineSharingHead, MachineSharingHeadStatus,
+    MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4,
 };
 use lody_ports::{
     ErrorCode, ErrorDisposition, MachineId, PortError, PortErrorKind, PortResult, WorkspaceId,
@@ -1182,7 +1182,6 @@ impl E2eeMachineBackend {
         validate_hex32_id(&req.request_id, "requestId")?;
         if req.frame_hex.is_empty()
             || !req.frame_hex.len().is_multiple_of(2)
-            || req.frame_hex.len() > MACHINE_SHARING_OUTER_CBOR_MAX_BYTES * 2
             || !req
                 .frame_hex
                 .bytes()
@@ -1190,7 +1189,7 @@ impl E2eeMachineBackend {
         {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
-                "machine sharing frameHex must be non-empty even lowercase hex within outer CBOR budget",
+                "machine sharing frameHex must be non-empty even lowercase hex",
             ));
         }
         let expected_head_val = match &req.expected_head {
@@ -1309,9 +1308,17 @@ impl E2eeMachineBackend {
         if let Some(rej) = rejected_token {
             secrets.push(rej);
         }
-        let wire: ContentTokenWire = self
-            .call_convex_typed("action", "e2eeContent:contentStreamsToken", args, &secrets)
+        let val = self
+            .call_convex_value("action", "e2eeContent:contentStreamsToken", args, &secrets)
             .await?;
+        crate::loro_streams::validate_e2ee_content_bucket_value(&val)?;
+        let wire: ContentTokenWire = serde_json::from_value(val).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("e2eeContent:contentStreamsToken response decode error: {e}"),
+                e,
+            )
+        })?;
         Ok(E2eeContentTokenReply {
             token: SecretString::new(wire.token),
             attachment_token: wire

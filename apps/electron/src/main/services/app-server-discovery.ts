@@ -2,6 +2,8 @@ import {
   APP_SERVER_HOST_SECRET_FILENAME,
   APP_SERVER_METADATA_FILENAME,
   discoverAppServerForDesktop as sharedDiscoverAppServerForDesktop,
+  getAppServerMetadataPath,
+  removeStaleAppServerMetadata,
   tryParseAppServerEndpoint,
   type AppServerDesktopDiscoveryResult,
   type AppServerEndpointMetadata
@@ -12,7 +14,9 @@ import { mainPlatformKind } from '../platform'
 export {
   APP_SERVER_HOST_SECRET_FILENAME,
   APP_SERVER_METADATA_FILENAME,
-  APP_SERVER_TRANSPORT_RAW_PIPE_V1
+  APP_SERVER_TRANSPORT_RAW_PIPE_V1,
+  getAppServerMetadataPath,
+  removeStaleAppServerMetadata
 }
 
 export type DiscoveredAppServerMetadata = AppServerEndpointMetadata

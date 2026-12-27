@@ -8,7 +8,7 @@ use lody_ports::{
 };
 use parking_lot::RwLock;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub struct RoostHistoryStore {
@@ -17,8 +17,45 @@ pub struct RoostHistoryStore {
 }
 
 fn encode_turn_content(record: &HistoryTurnRecord) -> PortResult<Value> {
-    let blocks = serde_json::to_value(&record.assistant_blocks)
+    // The standalone actor stores typed blocks. Approvals are siblings of the
+    // tool in this format, so check the whole turn before projecting a success.
+    let approved: HashSet<&str> = record
+        .assistant_blocks
+        .iter()
+        .filter_map(|block| match block {
+            HistoryBlock::PermissionRequest { tool_call_id, .. } => Some(tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut blocks = serde_json::to_value(&record.assistant_blocks)
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    if let Value::Array(items) = &mut blocks {
+        for block in items {
+            if block["kind"] == "tool_call"
+                && block["status"] == "completed"
+                && block["tool_kind"] == "execute"
+                && block["tool_name"] == "exec_command"
+                && block.get("locations").is_none()
+                && let Some(id) = block["tool_call_id"].as_str()
+                && !approved.contains(id)
+                && let Some(title) = block["title"].as_str()
+                && let Some(short) = crate::session_loro::command_history::successful_preview(
+                    title,
+                    &block["raw_input"],
+                    &block["raw_output"],
+                    &block["content"],
+                    &block["meta"],
+                    None,
+                )
+                && let Some(item) = block.as_object_mut()
+            {
+                item.insert("title".into(), Value::String(short));
+                for key in ["raw_input", "raw_output", "content", "meta"] {
+                    item.remove(key);
+                }
+            }
+        }
+    }
     let outcome = serde_json::to_value(record.outcome)
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
     Ok(json!({
@@ -314,6 +351,74 @@ mod tests {
     use super::*;
     use crate::session_loro::roost_append_raw_entry;
     use lody_ports::{MachineId, TurnTerminalOutcome, UserId};
+
+    #[test]
+    fn typed_turns_omit_v1_terminal_echoes_only_for_unambiguous_successes_without_approval() {
+        let hub = LoroEngineHub::in_memory(MachineId("m".into()));
+        let store = RoostHistoryStore::new(hub);
+        let ws = WorkspaceId("ws".into());
+        let sid = SessionId("sess".into());
+        let tool = |id: &str, code: Value| HistoryBlock::ToolCall {
+            tool_call_id: id.into(),
+            title: "export TEST=1; git status".into(),
+            status: "completed".into(),
+            tool_kind: Some("execute".into()),
+            tool_name: Some("exec_command".into()),
+            locations: vec![],
+            raw_input: Some(json!({"command":"export TEST=1; git status"})),
+            raw_output: None,
+            content: Some(json!([{"type":"terminal","terminalId":id}])),
+            meta: Some(json!({
+                "terminal_info":{"terminal_id":id,"cwd":"/example"},
+                "terminal_output_delta":{"terminal_id":id,"data":"diagnostic"},
+                "terminal_exit":{"terminal_id":id,"exit_code":code,"signal":null}
+            })),
+        };
+        let mut extension = tool("extended", json!(0));
+        if let HistoryBlock::ToolCall { meta: Some(m), .. } = &mut extension {
+            m["provider"] = json!({"revision":1});
+        }
+        let mut structured = tool("structured", json!(0));
+        if let HistoryBlock::ToolCall { raw_output, .. } = &mut structured {
+            *raw_output = Some(json!({"exitCode":0,"output":{"reportId":"retain"}}));
+        }
+        let mut mismatched = tool("mismatched", json!(0));
+        if let HistoryBlock::ToolCall { meta: Some(m), .. } = &mut mismatched {
+            m["terminal_exit"]["terminal_id"] = json!("another-terminal");
+        }
+        let mut interrupted = tool("interrupted", json!(0));
+        if let HistoryBlock::ToolCall { meta: Some(m), .. } = &mut interrupted {
+            m["terminal_exit"]["signal"] = json!("SIGTERM");
+        }
+        let record = HistoryTurnRecord {
+            turn_id: TurnId("u1".into()),
+            author_user_id: None,
+            user_prompt: "go".into(),
+            outcome: None,
+            assistant_blocks: vec![
+                tool("ok", json!(0)),
+                tool("unknown", Value::Null),
+                extension,
+                structured,
+                mismatched,
+                interrupted,
+                tool("approved", json!(0)),
+                HistoryBlock::PermissionRequest {
+                    request_id: "request".into(),
+                    tool_call_id: "approved".into(),
+                    resolved_option_id: Some("once".into()),
+                },
+            ],
+        };
+        store.upsert_turn_record(&ws, &sid, &record).unwrap();
+        let saved = store.read_session_turns(&ws, &sid).unwrap().remove(0);
+        assert!(
+            matches!(&saved.assistant_blocks[0], HistoryBlock::ToolCall {
+                title, raw_input:None,raw_output:None,content:None,meta:None,..} if title=="… git status"
+            )
+        );
+        assert_eq!(saved.assistant_blocks[1..], record.assistant_blocks[1..]);
+    }
 
     #[test]
     fn decodes_ts_session_turns_and_updates_sealed_turn_records() {

@@ -378,12 +378,23 @@ pub(super) fn read_local_machine_data_plane_config(
                     else {
                         continue;
                     };
-                    let is_local_workspace = lody_ports::is_local_workspace_id(ws_id)
-                        || ws.get("slug").and_then(Value::as_str) == Some("local");
-                    if crate::data_plane::has_e2ee_evidence(ws)
-                        || (!is_local_workspace
-                            && ws.get("contentMode").and_then(Value::as_str) != Some("plaintext"))
-                    {
+                    let disk_evidence = if lody_ports::names_local_workspace(ws_id) {
+                        lody_ports::CatalogE2eeEvidence::None
+                    } else {
+                        catalog_path
+                            .parent()
+                            .map_or(lody_ports::CatalogE2eeEvidence::None, |dir| {
+                                crate::startup_workspaces::classify_disk_e2ee_catalog_or_binding(
+                                    dir, ws_id,
+                                )
+                            })
+                    };
+                    if !lody_ports::allows_cached_plaintext_catalog_workspace(
+                        &parsed,
+                        ws,
+                        ws_id,
+                        disk_evidence,
+                    ) {
                         continue;
                     }
                     let ws_owner = ws

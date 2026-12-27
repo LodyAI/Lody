@@ -161,8 +161,15 @@ const PasswordSchema = Schema.Struct({
   generation: Schema.Number,
 });
 const MAX_VAULT_PASSKEYS = 8;
-/** Maximum number of monotonic password-wrap generations a single vault can allocate. */
-export const MAX_VAULT_PASSWORD_GENERATIONS = 8;
+/** Slots per `readEntries` call; the hosted store refuses more. */
+const PASSWORD_SLOT_PAGE = 8;
+/**
+ * Generations (`0..count`) that can exist at an index revision. Each committed password advances
+ * the revision, so only wraps whose index commit failed run ahead; four of those are allowed for.
+ * A young vault stays within one page.
+ */
+const passwordSlotCount = (indexRevision: number) =>
+  Math.max(PASSWORD_SLOT_PAGE, indexRevision + 5);
 const IndexSchema = Schema.Struct({
   entries: Schema.Array(ReferenceSchema),
   passkeys: Schema.optional(Schema.Array(PasskeySchema)),
@@ -178,15 +185,10 @@ const decodePasswordRemoval = (raw: Uint8Array) =>
   Result.getOrThrow(Schema.decodeUnknownResult(PasswordRemovalSchema)(parseCanonical(raw)));
 const passkeysOf = (value: RecoveryVaultIndex): readonly RecoveryPasskeyReference[] =>
   value.passkeys ?? [];
-/** Deterministic entry ID for one vault's password wrap at `generation` (`0..7`). */
+/** Deterministic entry ID for one vault's password wrap at `generation`. */
 export const passwordWrapEntryId = (vaultId: string, generation: number): string => {
   fromHex(vaultId);
-  if (
-    !Number.isSafeInteger(generation) ||
-    generation < 0 ||
-    generation >= MAX_VAULT_PASSWORD_GENERATIONS
-  )
-    throw vaultError('invalid-input');
+  if (!Number.isSafeInteger(generation) || generation < 0) throw vaultError('invalid-input');
   return digest(canonical(['vault-v1', vaultId, 'password-wrap', generation]));
 };
 /** Generate a fresh 32-byte hex vault identifier before running a creation ceremony. */
@@ -233,7 +235,6 @@ function parseIndex(input: Uint8Array, vaultId: string): RecoveryVaultIndex {
     if (
       !Number.isSafeInteger(value.password.generation) ||
       value.password.generation < 0 ||
-      value.password.generation >= MAX_VAULT_PASSWORD_GENERATIONS ||
       value.password.entryId !== passwordWrapEntryId(vaultId, value.password.generation)
     )
       throw vaultError('invalid-input');
@@ -242,7 +243,6 @@ function parseIndex(input: Uint8Array, vaultId: string): RecoveryVaultIndex {
     if (
       !Number.isSafeInteger(value.passwordGeneration) ||
       value.passwordGeneration < 0 ||
-      value.passwordGeneration > MAX_VAULT_PASSWORD_GENERATIONS ||
       (value.password !== undefined && value.passwordGeneration <= value.password.generation)
     )
       throw vaultError('invalid-input');
@@ -767,7 +767,9 @@ const makeSession = Effect.fnUntraced(function* (input: {
                   before.value.passwordGeneration ?? 0
                 );
                 let generation = -1;
-                for (let g = startGen; g < MAX_VAULT_PASSWORD_GENERATIONS; g++) {
+                // Password unlock finds the wrap from the index revision alone.
+                const slotCount = passwordSlotCount((before.header?.revision ?? -1) + 1);
+                for (let g = startGen; g < slotCount; g++) {
                   const candidateId = yield* attempt(() => passwordWrapEntryId(vaultId, g));
                   if (!(yield* store.readEntry(vaultId, candidateId))) {
                     generation = g;
@@ -1321,6 +1323,40 @@ export const openRecoveryVaultWithPasskey = Effect.fnUntraced(function* (input: 
     (prf) => Effect.sync(() => prf.fill(0))
   );
 });
+/**
+ * The newest stored password wraps, latest generation first. Needs no V: the index revision
+ * bounds the generation, so the scan runs down from it instead of from a fixed slot count.
+ */
+export const readLatestPasswordWraps = Effect.fnUntraced(function* (
+  store: RecoveryVaultStore,
+  vaultId: string,
+  indexRevision: number,
+  limit: number,
+  /** Lowest generation to look at, when the caller has already read the ones below it. */
+  from = 0
+) {
+  const found: { readonly generation: number; readonly entry: VaultCiphertext }[] = [];
+  for (let end = passwordSlotCount(indexRevision); end > from; end -= PASSWORD_SLOT_PAGE) {
+    const start = Math.max(from, end - PASSWORD_SLOT_PAGE);
+    const ids = yield* attempt(() =>
+      Array.from({ length: end - start }, (_, i) => passwordWrapEntryId(vaultId, start + i))
+    );
+    const entries = store.readEntries
+      ? yield* store.readEntries(vaultId, ids)
+      : yield* Effect.forEach(ids, (id) => store.readEntry(vaultId, id), { concurrency: 4 });
+    if (
+      entries.length !== ids.length ||
+      entries.some((entry, i) => entry !== null && entry.entryId !== ids[i])
+    )
+      return yield* vaultError('authentication');
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (entry) found.push({ generation: start + i, entry });
+      if (found.length === limit) return found;
+    }
+  }
+  return found;
+});
 /** Unlock an existing recovery vault with its password, verifying the active index reference. */
 export const openRecoveryVaultWithPassword = Effect.fnUntraced(function* (input: {
   vaultId: string;
@@ -1356,26 +1392,12 @@ export const openRecoveryVaultWithPassword = Effect.fnUntraced(function* (input:
       (indexHeader.revision === pin.revision && indexHash !== pin.digest))
   )
     return yield* vaultError('rollback');
-  const ids = yield* attempt(() =>
-    Array.from({ length: MAX_VAULT_PASSWORD_GENERATIONS }, (_, generation) =>
-      passwordWrapEntryId(input.vaultId, generation)
-    )
+  const candidates = yield* readLatestPasswordWraps(
+    input.store,
+    input.vaultId,
+    indexHeader.revision,
+    2
   );
-  const entries = input.store.readEntries
-    ? yield* input.store.readEntries(input.vaultId, ids)
-    : yield* Effect.forEach(ids, (id) => input.store.readEntry(input.vaultId, id), {
-        concurrency: 4,
-      });
-  if (
-    entries.length !== ids.length ||
-    entries.some((entry, i) => entry !== null && entry.entryId !== ids[i])
-  )
-    return yield* vaultError('authentication');
-  const slots = entries.map((entry, generation) => (entry ? { generation, entry } : null));
-  const candidates = slots
-    .filter((row): row is NonNullable<typeof row> => row !== null)
-    .sort((a, b) => b.generation - a.generation)
-    .slice(0, 2);
   if (candidates.length === 0) return yield* vaultError('missing');
   const passwordBytes = yield* Effect.try({
     try: () => normalizeRecoveryPassword(input.password),

@@ -2137,7 +2137,7 @@
     },
     {
       "name": "move-in-focus-materializes-expired-snoozes",
-      "description": "Reordering Focus first keys the woken rows at the top, clearing their snooze and keeping focusRestoredAt, then keys unkeyed rows above the drop and the moved row.",
+      "description": "Reordering Focus leaves untouched woken rows in place without rewriting their keys or snooze fields; only unkeyed rows above the drop and the moved row are keyed.",
       "state": {
         "sessions": [
           {
@@ -2318,28 +2318,10 @@
       "expected": [
         {
           "type": "session",
-          "sessionId": "woke-b",
-          "access": "manage",
-          "patch": {
-            "orderKey": "7E80112233",
-            "focusRestoredAt": 1795212000000
-          }
-        },
-        {
-          "type": "session",
-          "sessionId": "woke-a",
-          "access": "manage",
-          "patch": {
-            "orderKey": "7D80112233",
-            "focusRestoredAt": 1795215600000
-          }
-        },
-        {
-          "type": "session",
           "sessionId": "f3",
           "access": "manage",
           "patch": {
-            "orderKey": "8180112233"
+            "orderKey": "8380112233"
           }
         },
         {
@@ -2347,7 +2329,7 @@
           "sessionId": "f1",
           "access": "manage",
           "patch": {
-            "orderKey": "8280112233"
+            "orderKey": "8480112233"
           }
         }
       ]
@@ -2535,28 +2517,10 @@
       "expected": [
         {
           "type": "session",
-          "sessionId": "woke-b",
-          "access": "manage",
-          "patch": {
-            "orderKey": "7E80112233",
-            "focusRestoredAt": 1795212000000
-          }
-        },
-        {
-          "type": "session",
-          "sessionId": "woke-a",
-          "access": "manage",
-          "patch": {
-            "orderKey": "7D80112233",
-            "focusRestoredAt": 1795215600000
-          }
-        },
-        {
-          "type": "session",
           "sessionId": "f3",
           "access": "manage",
           "patch": {
-            "orderKey": "80112233"
+            "orderKey": "8380112233"
           }
         },
         {
@@ -2564,7 +2528,15 @@
           "sessionId": "f4",
           "access": "manage",
           "patch": {
-            "orderKey": "8180112233"
+            "orderKey": "8480112233"
+          }
+        },
+        {
+          "type": "session",
+          "sessionId": "woke-b",
+          "access": "manage",
+          "patch": {
+            "orderKey": "8580112233"
           }
         },
         {
@@ -2572,7 +2544,7 @@
           "sessionId": "f2",
           "access": "manage",
           "patch": {
-            "orderKey": "8280112233"
+            "orderKey": "8680112233"
           }
         }
       ]
@@ -2760,28 +2732,10 @@
       "expected": [
         {
           "type": "session",
-          "sessionId": "woke-b",
-          "access": "manage",
-          "patch": {
-            "orderKey": "7E80112233",
-            "focusRestoredAt": 1795212000000
-          }
-        },
-        {
-          "type": "session",
-          "sessionId": "woke-a",
-          "access": "manage",
-          "patch": {
-            "orderKey": "7D80112233",
-            "focusRestoredAt": 1795215600000
-          }
-        },
-        {
-          "type": "session",
           "sessionId": "f3",
           "access": "manage",
           "patch": {
-            "orderKey": "80112233"
+            "orderKey": "8380112233"
           }
         },
         {
@@ -2789,7 +2743,15 @@
           "sessionId": "f4",
           "access": "manage",
           "patch": {
-            "orderKey": "8180112233"
+            "orderKey": "8480112233"
+          }
+        },
+        {
+          "type": "session",
+          "sessionId": "woke-b",
+          "access": "manage",
+          "patch": {
+            "orderKey": "8580112233"
           }
         },
         {
@@ -2797,7 +2759,7 @@
           "sessionId": "f2",
           "access": "manage",
           "patch": {
-            "orderKey": "8280112233"
+            "orderKey": "8680112233"
           }
         }
       ]
@@ -2985,28 +2947,10 @@
       "expected": [
         {
           "type": "session",
-          "sessionId": "woke-b",
-          "access": "manage",
-          "patch": {
-            "orderKey": "7E80112233",
-            "focusRestoredAt": 1795212000000
-          }
-        },
-        {
-          "type": "session",
-          "sessionId": "woke-a",
-          "access": "manage",
-          "patch": {
-            "orderKey": "7D80112233",
-            "focusRestoredAt": 1795215600000
-          }
-        },
-        {
-          "type": "session",
           "sessionId": "later-row",
           "access": "manage",
           "patch": {
-            "orderKey": "7E8180112233",
+            "orderKey": "7E80112233",
             "snoozedUntil": null,
             "settledAt": null,
             "focusRestoredAt": 1795219200000
@@ -3197,24 +3141,6 @@
       "expected": [
         {
           "type": "session",
-          "sessionId": "woke-b",
-          "access": "manage",
-          "patch": {
-            "orderKey": "7E80112233",
-            "focusRestoredAt": 1795212000000
-          }
-        },
-        {
-          "type": "session",
-          "sessionId": "woke-a",
-          "access": "manage",
-          "patch": {
-            "orderKey": "7D80112233",
-            "focusRestoredAt": 1795215600000
-          }
-        },
-        {
-          "type": "session",
           "sessionId": "pinned-row",
           "access": "manage",
           "patch": {
@@ -3230,7 +3156,7 @@
     },
     {
       "name": "move-woken-row-keeps-its-wake-up",
-      "description": "Dragging a woken row places it by key and records focusRestoredAt at its wake-up; its expired snoozedUntil stays, so it remains unread.",
+      "description": "Dragging a woken row places it by key, clears its expired snoozedUntil, and records focusRestoredAt at nowMs to dismiss its woken mark.",
       "state": {
         "sessions": [
           {
@@ -3414,17 +3340,9 @@
           "sessionId": "woke-b",
           "access": "manage",
           "patch": {
-            "orderKey": "8180112233",
-            "focusRestoredAt": 1795212000000
-          }
-        },
-        {
-          "type": "session",
-          "sessionId": "woke-a",
-          "access": "manage",
-          "patch": {
-            "orderKey": "7D80112233",
-            "focusRestoredAt": 1795215600000
+            "orderKey": "8380112233",
+            "snoozedUntil": null,
+            "focusRestoredAt": 1795219200000
           }
         }
       ]
@@ -3520,7 +3438,7 @@
     },
     {
       "name": "pinned-woken-row-dropped-into-focus-keeps-its-wake-up",
-      "description": "A pinned row with an expired snooze dropped into Focus is unpinned and placed without clearing the snooze, so it stays unread.",
+      "description": "A pinned row with an expired snooze dropped into Focus is unpinned, placed, and cleared of snoozedUntil with focusRestoredAt at nowMs.",
       "state": {
         "sessions": [
           {
@@ -3605,6 +3523,7 @@
             "orderKey": "7F8180112233",
             "isPinned": false,
             "pinSectionId": null,
+            "snoozedUntil": null,
             "settledAt": null,
             "focusRestoredAt": 1795219200000
           }
@@ -3705,7 +3624,7 @@
     },
     {
       "name": "move-to-focus-tree-keeps-woken-child-wake-up",
-      "description": "Move to Focus with its opened sub-conversations clears a future snooze and settle state but keeps an expired snooze on a woken child.",
+      "description": "Move to Focus with its opened sub-conversations clears snoozedUntil (future or expired) and settledAt, and records focusRestoredAt at nowMs.",
       "state": {
         "sessions": [
           {
@@ -3794,6 +3713,7 @@
           "sessionId": "woken-child",
           "access": "manage",
           "patch": {
+            "snoozedUntil": null,
             "settledAt": null,
             "focusRestoredAt": 1795219200000
           }

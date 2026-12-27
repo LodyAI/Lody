@@ -66,11 +66,7 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: space[3],
-    paddingTop: '20px',
-    marginTop: space[1],
-    borderTopWidth: 1,
-    borderTopStyle: 'solid',
-    borderTopColor: colors.separator,
+    paddingTop: space[3],
   },
   sectionHeading: {
     margin: 0,
@@ -116,8 +112,7 @@ const styles = stylex.create({
     paddingBlock: space[3],
     borderRadius: radius.medium,
     cornerShape: corner.shape,
-    backgroundColor: colors.secondaryBackground,
-    boxShadow: `inset 0 0 0 1px ${colors.separator}`,
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 3%)`,
   },
   requestHeader: {
     display: 'flex',
