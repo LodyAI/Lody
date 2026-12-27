@@ -6450,6 +6450,7 @@
   "sessions.fileViewer.spreadsheet.copyTooLarge": "请选择较小的区域再复制",
   "sessions.fileViewer.spreadsheet.resizeColumn": "调整 {{column}} 列宽",
   "sessions.fileViewer.csv.dimensions": "{{rows}} 行 · {{columns}} 列",
+  "sessions.fileViewer.csv.empty": "此表格没有数据行",
   "sessions.fileViewer.csv.failed": "无法预览此表格，请切换到源码视图。",
   "sessions.fileViewer.csv.loading": "正在加载表格…",
   "sessions.fileViewer.csv.nextMatch": "下一个匹配项",

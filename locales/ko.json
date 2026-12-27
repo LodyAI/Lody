@@ -6161,6 +6161,7 @@
   "sessions.fileViewer.spreadsheet.copyTooLarge": "복사할 범위를 더 작게 선택하세요",
   "sessions.fileViewer.spreadsheet.resizeColumn": "{{column}} 열 너비 조절",
   "sessions.fileViewer.csv.dimensions": "{{rows}}행 · {{columns}}열",
+  "sessions.fileViewer.csv.empty": "이 표에 행이 없습니다",
   "sessions.fileViewer.csv.failed": "이 표를 미리 볼 수 없습니다. 원본 보기로 전환해 주세요.",
   "sessions.fileViewer.csv.loading": "표 불러오는 중…",
   "sessions.fileViewer.csv.nextMatch": "다음 일치 항목",
