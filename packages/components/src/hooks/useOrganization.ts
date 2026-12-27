@@ -1197,9 +1197,8 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
         activeOrganizationIsPending),
     /** Final failure of the organization list alone; routes that only need the list gate on it. */
     organizationsError: organizationsListError,
-    /** The list may still gain encrypted workspaces once their directory answers. */
-    encryptedDirectoryPending:
-      Boolean(user) && encryptedWorkspaces === undefined && !encryptedDirectory.error,
+    /** The list may still gain encrypted workspaces: their directory has no answer yet, or failed. */
+    encryptedDirectoryPending: Boolean(user) && encryptedWorkspaces === undefined,
     error:
       (!user ? sessionError : null) ||
       organizationsListError ||

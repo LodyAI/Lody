@@ -450,6 +450,41 @@ describe('desktop onboarding flow', () => {
     }
   });
 
+  it('does not re-lock the step with an automatic confirm after a manual one times out', async () => {
+    vi.useFakeTimers();
+    try {
+      const setActive = vi.fn(() => new Promise<void>(() => undefined));
+      const inactive = {
+        status: 'ready' as const,
+        workspaces: [personalWorkspace],
+        activeWorkspaceId: null,
+      };
+      const state = createPlatformStore<WorkspacesState>({ ...inactive, incomplete: true });
+      store.set(desktopOnboardingPhaseAtom, 'workspace');
+      await renderOverlay(root, store, signedInPlatform([], { state, setActive }));
+      await act(async () => {
+        findButton(container, "octocat's workspace").click();
+      });
+      await act(async () => {
+        findButton(container, 'Next').click();
+      });
+      await act(async () => {
+        state.set(inactive);
+      });
+
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await act(async () => undefined);
+
+      expect(setActive).toHaveBeenCalledTimes(1);
+      expect(findButton(container, 'Next').disabled).toBe(false);
+      expect(findButton(container, 'Back').disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('activates a sole workspace that is not active yet, without asking', async () => {
     const setActive = vi.fn(async (_id: string) => undefined);
     store.set(desktopOnboardingPhaseAtom, 'workspace');

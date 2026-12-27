@@ -918,8 +918,12 @@ export function WorkspaceScreen({ onBack, onNext, autoConfirmWorkspaceId }: Work
     return null;
   }, [creating, matchingSlugAvailability?.status, newSlug]);
 
+  // One attempt per mount, spent by a manual confirm too; a failure leaves the list and its
+  // toast for a manual retry.
+  const autoConfirmedRef = useRef(false);
   const handleConfirmSelection = useCallback(() => {
     if (selectedWorkspaceId === null || writePending) return;
+    autoConfirmedRef.current = true;
     const target = workspaces.find((workspace) => workspace.id === selectedWorkspaceId);
     if (!target?.slug) return;
     // Only a workspace that may be encrypted needs its mode before activation;
@@ -1051,8 +1055,6 @@ export function WorkspaceScreen({ onBack, onNext, autoConfirmWorkspaceId }: Work
     workspaces,
   ]);
 
-  // One attempt per mount; a failure leaves the list and its toast for a manual retry.
-  const autoConfirmedRef = useRef(false);
   useEffect(() => {
     if (autoConfirmedRef.current || !autoConfirmWorkspaceId || writePending) return;
     if (creating || repairingWorkspaceId !== null) return;
@@ -1061,7 +1063,6 @@ export function WorkspaceScreen({ onBack, onNext, autoConfirmWorkspaceId }: Work
       setSelectedWorkspaceId(autoConfirmWorkspaceId);
       return;
     }
-    autoConfirmedRef.current = true;
     handleConfirmSelection();
   }, [
     autoConfirmWorkspaceId,
