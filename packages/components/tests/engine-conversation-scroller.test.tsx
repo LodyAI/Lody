@@ -1408,6 +1408,29 @@ it('a suppression (selection, a jump, search) stops following at the next change
   }
 });
 
+it('scrollToBottom while suppressed still jumps to the real bottom, clears disclosure room, and stays in read mode', async () => {
+  const suppress = { current: false };
+  const { ctx, keys } = await openFollowing('engine-suppressed-scroll-to-bottom', { suppress });
+  try {
+    suppress.current = true;
+    const grown = await appendRows(ctx, keys);
+    expect(ctx.harness.scrollTop).toBe(BOTTOM(40));
+    expect(ctx.state.current?.isSticky).toBe(false);
+
+    act(() => ctx.handle.current?.scrollToBottom());
+    await ctx.settle();
+    expect(ctx.harness.scrollTop).toBe(BOTTOM(42));
+    expect(ctx.state.current?.isSticky).toBe(false);
+
+    // Subsequent streaming output still respects suppression and does not pull downward.
+    await appendRows(ctx, grown);
+    expect(ctx.harness.scrollTop).toBe(BOTTOM(42));
+    expect(ctx.state.current?.isSticky).toBe(false);
+  } finally {
+    unmount(ctx);
+  }
+});
+
 it('a hidden tab reports no offset, so a view feeding it back cannot loop; shown again, it reads where it was', async () => {
   const hidden = { current: false };
   const { ctx, keys } = await openFollowing('engine-hidden', { hidden, feedback: true });

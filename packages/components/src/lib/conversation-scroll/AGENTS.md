@@ -71,8 +71,14 @@ Design, invariants I1–I8 and the coverage lemma:
   position. Only mobile expansion with entirely invisible details may reveal up
   to 96px. Temporary reply room is bounded by one viewport, persists with `read`
   state (`replyRoom` / `disclosureSpace`) across unmount/remount so commit 0 does
-  not clamp upward, and shrinks as content grows or the reader scrolls; layout
-  changes must not re-arm follow.
+  not clamp upward, stops growing on reader movement, keeps its disclosure tag
+  while non-zero so the return FAB remains available, and shrinks as content
+  grows or the reader scrolls; layout changes must not re-arm follow.
+- Explicit `scrollToBottom()` clears disclosure reply room and jumps to the real
+  bottom even while `isSuppressed()` is true, then settles in `read` mode at the
+  bottom so subsequent streaming does not pull a suppressed reader. Likewise, a
+  `sent` handoff (`needed <= 0` or overflow) releases to `read` at the current
+  position instead of following while suppressed.
 - Upward conversation touch input releases follow before the first scroll event;
   post-touch momentum is reader input too. Touch listeners run in the capture
   phase, and `touchcancel` after conversation movement ends the drag like

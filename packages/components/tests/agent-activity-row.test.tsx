@@ -1094,4 +1094,40 @@ describe('live agent status', () => {
       container.querySelector('[data-scroll-to-latest-state="hidden"]')?.closest('[inert]')
     ).not.toBeNull();
   });
+
+  it('clears an active viewport text selection and re-enters follow when the scroll-to-bottom FAB is clicked', async () => {
+    await render(
+      liveTurn([{ type: 'text', text: 'Selectable assistant prose.' }], { finished: true }),
+      { label: 'Working' },
+      { scrollAway: true }
+    );
+    const viewport = container.querySelector<HTMLElement>('[data-message-selection-scroll]')!;
+    const fab = container.querySelector<HTMLButtonElement>('[data-scroll-to-latest]');
+    expect(fab).not.toBeNull();
+
+    // Select prose inside the viewport, suppressing auto-follow until cleared.
+    const walker = document.createTreeWalker(viewport, NodeFilter.SHOW_TEXT);
+    let textNode: Node | null = null;
+    while (walker.nextNode()) {
+      if (walker.currentNode.textContent?.includes('Selectable assistant prose.')) {
+        textNode = walker.currentNode;
+        break;
+      }
+    }
+    expect(textNode).not.toBeNull();
+    await act(async () => {
+      document
+        .getSelection()!
+        .setBaseAndExtent(textNode!, 0, textNode!, textNode!.textContent!.length);
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+    expect(document.getSelection()!.isCollapsed).toBe(false);
+
+    // Clicking the FAB clears the viewport selection so follow resumes instead of no-oping.
+    await act(async () => {
+      fab!.click();
+    });
+    expect(document.getSelection()!.isCollapsed).toBe(true);
+    expect(container.querySelector('[data-scroll-to-latest]')).toBeNull();
+  });
 });
