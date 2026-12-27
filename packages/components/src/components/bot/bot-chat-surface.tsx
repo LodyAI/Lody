@@ -22,7 +22,7 @@ import {
   useWorkspaceBotsCatalog,
 } from '@/hooks/use-workspace-bots-catalog';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
 import {
   forwardRef,
@@ -143,10 +143,7 @@ import {
 } from './bot-collab-request-send';
 import { buildBotThreadDirectoryIndex, type BotThreadDirectoryIndex } from './bot-thread-model';
 import { useBotRunConfig } from './bot-run-config';
-import {
-  ConnectorSetupDialog,
-  type ConnectorSetupCompletedEvent,
-} from './connector-setup-dialog';
+import { ConnectorSetupDialog, type ConnectorSetupCompletedEvent } from './connector-setup-dialog';
 
 const NOOP_CAPTURE_RUN_CONFIG = () => undefined;
 
@@ -246,7 +243,7 @@ const styles = stylex.create({
     borderStyle: 'solid',
     borderColor: colors.separator,
     color: colors.label,
-    fontSize: 13,
+    fontSize: text.subheadlineSize,
     fontWeight: 500,
   },
 });

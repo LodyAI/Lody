@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { button } from '@lody/ui/button/button.tokens.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { control, space } from '@lody/ui/tokens/scales.stylex';
+import { control, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   SessionSettledMetaSchema,
   type MessageContent,
@@ -177,7 +177,7 @@ const styles = stylex.create({
     flexShrink: 0,
     width: '14px',
     height: '14px',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: 1,
   },
   agentName: {

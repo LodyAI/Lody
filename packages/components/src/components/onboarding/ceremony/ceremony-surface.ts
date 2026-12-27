@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { themeFontWeight, themeSpace } from '../../../style/theme-scale.stylex';
 
 /**
@@ -81,7 +82,7 @@ export const ceremonySurface = stylex.create({
   },
   /** The sentence in the Latin face. */
   descriptionLatin: {
-    fontSize: '16px',
+    fontSize: text.headlineSize,
     lineHeight: 1.625,
   },
   /**
@@ -261,7 +262,7 @@ export const ceremonySurface = stylex.create({
     borderRadius: '6px',
     backgroundColor: 'transparent',
     fontFamily: 'inherit',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     fontWeight: themeFontWeight.medium,
     letterSpacing: '0.01em',
     color: 'var(--color-slate-600)',

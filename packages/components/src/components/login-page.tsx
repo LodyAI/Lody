@@ -2186,7 +2186,7 @@ const styles = stylex.create({
   description: {
     margin: 0,
     marginTop: space[2],
-    fontSize: '14px',
+    fontSize: text.bodySize,
     lineHeight: 1.5,
     textWrap: 'pretty',
     color: colors.secondaryLabel,
@@ -2225,7 +2225,7 @@ const styles = stylex.create({
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
     borderTopColor: colors.separator,
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: 1.6,
     textWrap: 'pretty',
     color: colors.tertiaryLabel,
@@ -2397,7 +2397,7 @@ const styles = stylex.create({
     textAlign: 'center',
   },
   handoffCardLabel: {
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: 'hsl(var(--muted-foreground) / 0.8)',
   },
   handoffAccount: {
@@ -2427,7 +2427,7 @@ const styles = stylex.create({
     marginTop: themeSpace[1],
     userSelect: 'text',
     wordBreak: 'break-all',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     opacity: 0.8,
   },
 });

@@ -1,6 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { corner, duration, ease, radius, space } from '@lody/ui/tokens/scales.stylex';
+import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { themeFontWeight, themeSpace } from '../../style/theme-scale.stylex';
 
 const GRID_LINE = `color-mix(in oklab, ${colors.label} 4.5%, transparent)`;
@@ -149,8 +149,8 @@ export const onboardingShellSurface = stylex.create({
   },
   /** The step counter above the title. */
   eyebrow: {
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     fontWeight: themeFontWeight.medium,
     letterSpacing: '0.02em',
     fontVariantNumeric: 'tabular-nums',
@@ -168,7 +168,7 @@ export const onboardingShellSurface = stylex.create({
   /** The sentence under the title. */
   description: {
     maxWidth: '40ch',
-    fontSize: '14.5px',
+    fontSize: text.calloutSize,
     lineHeight: 1.625,
     textWrap: 'pretty',
     color: colors.secondaryLabel,

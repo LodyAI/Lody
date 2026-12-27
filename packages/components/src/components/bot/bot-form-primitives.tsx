@@ -385,7 +385,7 @@ export const botFormStyles = stylex.create({
     whiteSpace: 'nowrap',
   },
   choiceMetaCompact: {
-    fontSize: 11,
+    fontSize: text.captionSize,
   },
   statusDotOnline: {
     width: 7,

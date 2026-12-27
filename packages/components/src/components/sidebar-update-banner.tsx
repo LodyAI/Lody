@@ -6,7 +6,7 @@ import { Button } from '@lody/ui/button';
 import { Progress } from '@lody/ui/progress';
 import { Tooltip } from '@lody/ui/tooltip';
 import { colors as uiColors, shadow as uiShadow } from '@lody/ui/tokens/colors.stylex';
-import { corner, duration, ease, focus } from '@lody/ui/tokens/scales.stylex';
+import { corner, duration, ease, focus, text } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
 import { button } from '@lody/ui/button/button.tokens.stylex';
 import { useElectronUpdater } from '@/hooks/use-electron-updater-state';
@@ -81,7 +81,7 @@ const styles = stylex.create({
     marginTop: themeSpace[2],
   },
   percent: {
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },

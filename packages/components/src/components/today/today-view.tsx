@@ -1468,7 +1468,7 @@ function TodayDragLayer() {
                 marginInlineStart: 6,
                 padding: '1px 5px',
                 borderRadius: 999,
-                fontSize: 11,
+                fontSize: text.captionSize,
                 fontWeight: 600,
                 backgroundColor: 'var(--accent)',
                 color: 'var(--accent-foreground)',
