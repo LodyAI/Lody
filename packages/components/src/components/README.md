@@ -113,7 +113,7 @@ On desktop, hovering a section header or focusing its **…** button reveals the
 section menu (`sidebar-section-menu.tsx`). Its **Mark all as read** uses the same
 receipts, restricted to the section after filtering and before collapse or preview
 limits. Project, repository and pin section menus keep their existing actions.
-Each organize mode ends with Settled even at zero. The hover shortcut is Settle on active rows and Archive in Settled. Partition conversations before building each section’s tree.
+Each organize mode ends with Later (when non-empty) and Settled (even at zero). The hover shortcut is Settle on active rows and Archive in Settled. Partition conversations before building each section’s tree.
 
 In every organize mode, **Settled → Archive** targets manageable conversations in
 that section, either all or those settled strictly more than 30 or 7 days ago.
@@ -143,8 +143,9 @@ Focus, Later and Settled tiers of the [Status view Spec](../../../../specs/sideb
 The shared Status view in `packages/shared/src/status-view/` decides each row's tier,
 order and opened-by nesting and plans every Status and pin-section write;
 `buildSidebarUpdatedBuckets` renders the layout's tiers in layout order for both the
-renderer and keyboard navigation (Workspace and Updated end with the layout's Settled
-tier as one collapsed section; `lib/sidebar-status-group.ts` picks the idle rows), and `hooks/use-session-actions.ts` performs the planned writes. Focus stays
+renderer and keyboard navigation (Workspace and Updated extract snoozed rows into a
+collapsed Later section when non-empty ahead of the collapsed Settled section;
+`lib/sidebar-status-group.ts` picks the idle rows), and `hooks/use-session-actions.ts` performs the planned writes. Focus stays
 mounted while empty as a drop target, only Settled folds behind Show all, and tier
 collapse and Show all share Updated's persisted per-bucket maps. Members who cannot
 write shared state (an encrypted workspace's Guest, a read-only membership) are not

@@ -5,7 +5,7 @@ import type { Meta, StoryObj } from '@storybook/react';
 import { useState } from 'react';
 import type { PinSection } from '@lody/shared';
 import { LoroSidebar } from '@/components/loro-sidebar';
-import { SidebarIdleSessionsSync } from '@/components/sidebar-row-shared';
+import { SidebarIdleSessionsSync, SidebarWokenSessionsSync } from '@/components/sidebar-row-shared';
 import { isSidebarBucketCollapsed } from '@/lib/sidebar-status-group';
 import type {
   SidebarUpdatedBucketKey,
@@ -90,6 +90,28 @@ const INITIAL_SESSIONS: DemoSession[] = [
     prStatus: 'open',
     prCiState: 's',
     prUrl: 'https://github.com/lodyai/lody/pull/412',
+  },
+  {
+    // Expired snooze (2h ago) on a 3-day-old conversation: stays in its manual slot, not unread.
+    id: 'woken-1',
+    title: 'Review mobile drawer spacing notes',
+    subtitle: 'lodyai/lody',
+    latestMessageAt: NOW - 3 * DAY,
+    isPinned: false,
+    orderKey: '8280',
+    snoozedUntil: NOW - 2 * HOUR,
+  },
+  {
+    id: 'woken-2',
+    title: 'Check retry backoff on flaky stream',
+    subtitle: 'lodyai/lody',
+    latestMessageAt: NOW - 3 * DAY,
+    isPinned: false,
+    orderKey: '8380',
+    snoozedUntil: NOW - 45 * MINUTE,
+    prStatus: 'open',
+    prCiState: 's',
+    prUrl: 'https://github.com/lodyai/lody/pull/418',
   },
   {
     id: 'focus-4',
@@ -196,6 +218,7 @@ const toItem = (session: DemoSession): SidebarUpdatedItem => ({
   hasUnreadMessages: session.hasUnreadMessages,
   snoozedUntil: session.snoozedUntil ?? null,
   settledAt: session.settledAt ?? null,
+  lastReadAt: session.hasUnreadMessages ? null : session.latestMessageAt,
   openedByRowSessionId: session.openedByRowSessionId ?? null,
   focusRestoredAt: session.focusRestoredAt ?? null,
   prStatus: session.prStatus,
@@ -223,6 +246,7 @@ function StatusViewPlayground({
   return (
     <div {...stylex.props(themeStyles.row)}>
       <SidebarIdleSessionsSync idleSessionIds={state.idleSessionIds} />
+      <SidebarWokenSessionsSync wokenSessionIds={state.wokenSessionIds} />
       <LoroSidebar
         workspaceName="Lody"
         userEmail="alex@lody.ai"

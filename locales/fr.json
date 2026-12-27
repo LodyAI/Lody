@@ -3458,7 +3458,7 @@
   "sessions.prTab.historicalReadOnly": "Affichage d’une sélection historique de commits. Les sélections historiques sont en lecture seule.",
   "sessions.prTab.loadingChanges": "Chargement des fichiers modifiés…",
   "sessions.prTab.changesError": "Échec du chargement des modifications.",
-  "sessions.prTab.noMatchingFiles": "Aucun fichier ne correspond à «\u00a0{{query}}\u00a0».",
+  "sessions.prTab.noMatchingFiles": "Aucun fichier ne correspond à « {{query}} ».",
   "sessions.prTab.noChanges": "Aucun fichier modifié dans cette sélection.",
   "sessions.prTab.loadingFile": "Chargement du fichier…",
   "sessions.prTab.diffLargeFile": "Ce fichier est trop volumineux pour être affiché ici.",
@@ -10602,5 +10602,14 @@
   "bot.triggers.channel.pairTitle": "Associer le propriétaire {{provider}}",
   "bot.triggers.channel.manageTitle": "Gérer {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
-  "bot.triggers.channel.unsupportedPlugin": "Le connecteur « {{pluginId}} » ne prend pas en charge la configuration interactive de canal sur cette machine."
+  "bot.triggers.channel.unsupportedPlugin": "Le connecteur « {{pluginId}} » ne prend pas en charge la configuration interactive de canal sur cette machine.",
+  "chat.mobileHome.section.archiveConfirmDescription": "Archiver {{count}} conversations ? Vous pourrez les restaurer depuis les archives.",
+  "chat.mobileHome.section.archiveConfirmTitle": "Archiver les conversations ?",
+  "chat.mobileHome.swipeActions.focus": "Focus",
+  "sessions.infoCard.settled": "Traitée",
+  "sessions.infoCard.snoozed": "Reportée",
+  "sessions.infoCard.snoozedUntil": "jusqu'à {{time}}",
+  "sessions.infoCard.status": "Statut",
+  "sessions.infoCard.woken": "Report arrivé à échéance",
+  "sidebar.status.woken": "Report arrivé à échéance"
 }

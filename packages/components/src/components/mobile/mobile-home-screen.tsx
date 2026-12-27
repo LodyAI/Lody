@@ -62,6 +62,7 @@ import {
   groupChats,
   type MobileChatGroupBy,
   type MobileChatListSelectionLabels,
+  type MobileChatSectionProjectTarget,
 } from './mobile-chat-list';
 import type { MobileStatusCommands } from './use-mobile-status-list';
 import {
@@ -1686,6 +1687,12 @@ export type MobileHomeScreenProps = {
   chatStatusPreferable?: boolean;
   /** Pinned rows the Chat list's scope hid, by pin section id (`""` = default). */
   chatScopeHiddenCounts?: Record<string, number>;
+  /** Section header menu actions on the Chat list. */
+  onMarkSectionRead?: (sessionIds: readonly string[]) => void;
+  onArchiveSettled?: (targets: { id: string; settledAt: number }[]) => void;
+  onArchiveProjectChats?: (sessionIds: readonly string[]) => void;
+  onNewChatInProject?: (target: MobileChatSectionProjectTarget) => void;
+  canCreateChat?: boolean;
   /** Archive a chat from the swipe-to-reveal drawer (or from the
      super-swipe). */
   onChatArchive?: (chatId: string) => void;
@@ -2507,6 +2514,11 @@ export function MobileHomeScreen({
   chatStatusWritable,
   chatStatusPreferable,
   chatScopeHiddenCounts,
+  onMarkSectionRead,
+  onArchiveSettled,
+  onArchiveProjectChats,
+  onNewChatInProject,
+  canCreateChat,
   onChatArchive,
   onChatAddToToday,
   onChatSetParentConversation,
@@ -2980,6 +2992,11 @@ export function MobileHomeScreen({
                     statusWritable={chatStatusWritable}
                     statusPreferable={chatStatusPreferable}
                     scopeHiddenCounts={chatScopeHiddenCounts}
+                    onMarkSectionRead={onMarkSectionRead}
+                    onArchiveSettled={onArchiveSettled}
+                    onArchiveProjectChats={onArchiveProjectChats}
+                    onNewChatInProject={onNewChatInProject}
+                    canCreateChat={canCreateChat}
                     onArchive={onChatArchive}
                     onAddToToday={onChatAddToToday}
                     onSetParentConversation={onChatSetParentConversation}
@@ -3567,12 +3584,22 @@ function ChatsFlatView({
   statusWritable,
   statusPreferable,
   scopeHiddenCounts,
+  onMarkSectionRead,
+  onArchiveSettled,
+  onArchiveProjectChats,
+  onNewChatInProject,
+  canCreateChat,
 }: {
   chats: MobileConversationItem[];
   statusCommands?: MobileStatusCommands;
   statusWritable?: boolean;
   statusPreferable?: boolean;
   scopeHiddenCounts?: Record<string, number>;
+  onMarkSectionRead?: (sessionIds: readonly string[]) => void;
+  onArchiveSettled?: (targets: { id: string; settledAt: number }[]) => void;
+  onArchiveProjectChats?: (sessionIds: readonly string[]) => void;
+  onNewChatInProject?: (target: MobileChatSectionProjectTarget) => void;
+  canCreateChat?: boolean;
   groupBy: MobileChatGroupBy;
   labels: MobileHomeScreenLabels;
   query: string;
@@ -3680,6 +3707,12 @@ function ChatsFlatView({
         statusWritable={statusWritable}
         statusPreferable={statusPreferable}
         scopeHiddenCounts={scopeHiddenCounts}
+        onMarkSectionRead={onMarkSectionRead}
+        onArchiveSettled={onArchiveSettled}
+        onArchiveProjectChats={onArchiveProjectChats}
+        onNewChatInProject={onNewChatInProject}
+        canCreateChat={canCreateChat}
+        disablePreviewCaps={Boolean(query)}
       />
     </section>
   );

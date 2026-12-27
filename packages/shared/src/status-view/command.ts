@@ -120,16 +120,16 @@ const sessionWrite = (
 ): StatusViewWrite => ({ type: 'session', sessionId, access, patch });
 
 /**
- * A restore into Focus: clears settle state and a snooze that is still ahead.
- * An expired snooze is kept, so the restored row stays unread until it is read;
- * `focusRestoredAt` marks it placed, so it does not float.
+ * A restore into Focus: clears settle state and any snooze (including an expired
+ * one), and records `focusRestoredAt` so the woken mark dismisses immediately
+ * and the 7-day idle grace resets.
  */
 const leaveSection = (session: StatusViewSession) =>
   session.isPinned ? { isPinned: false, pinSectionId: null } : {};
 
 const restorePatch = (session: StatusViewSession, nowMs: number): StatusViewSessionPatch => ({
   ...leaveSection(session),
-  ...(expiredSnoozeTimestamp(session.snoozedUntil, nowMs) === null ? { snoozedUntil: null } : {}),
+  snoozedUntil: null,
   settledAt: null,
   focusRestoredAt: nowMs,
 });
@@ -216,12 +216,9 @@ function indexBefore(ids: readonly string[], beforeId: string | null): number {
 }
 
 /**
- * Expired snoozes float at the top of Focus without writes; an explicit drag
- * gives them real keys first, so the drop lands where it was shown. Placing a
- * woken row records `focusRestoredAt` at its wake-up and keeps the expired
- * `snoozedUntil`, so it stops floating but stays unread until it is read. A row
- * dropped in from Later, Settled or the Pinned area (unpinned) is restored
- * independently. Only an explicit includeOpened command moves other rows.
+ * Reorder or restore a row into Focus. Expired snoozes sit at their manual
+ * position already, so dragging one only dismisses its own woken mark (clearing
+ * `snoozedUntil` and stamping `focusRestoredAt`) without disturbing other rows.
  */
 function planFocusMove(
   state: StatusViewState,
@@ -238,19 +235,11 @@ function planFocusMove(
   const wasInFocus = focusRoots.some((row) => row.id === sessionId);
 
   const orderKeys = statusViewFocusOrderKeys(state.sessions, nowMs);
-  const placements: { id: string; orderKey: string | null }[] = [];
-  for (const row of focusRoots) {
-    if (row.woken) continue;
-    placements.push({ id: row.id, orderKey: orderKeys.get(row.id) ?? null });
-  }
+  const placements = focusRoots.map((row) => ({
+    id: row.id,
+    orderKey: orderKeys.get(row.id) ?? null,
+  }));
   const keyed = new Map<string, string>();
-  const woken = focusRoots.filter((row) => row.woken && pool.get(row.id)?.canManage);
-  for (let i = woken.length - 1; i >= 0; i -= 1) {
-    const row = woken[i]!;
-    const key = planTopOrderKey(placements, jitter);
-    placements.unshift({ id: row.id, orderKey: key });
-    keyed.set(row.id, key);
-  }
   const toIndex = indexBefore(
     placements.filter((entry) => entry.id !== sessionId).map((entry) => entry.id),
     beforeId
@@ -264,11 +253,11 @@ function planFocusMove(
   for (const [id, orderKey] of keyed) {
     const session = pool.get(id)!;
     const patch: StatusViewSessionPatch = { orderKey };
-    const wokeAt = expiredSnoozeTimestamp(session.snoozedUntil, nowMs);
     if (restored.delete(id)) {
       Object.assign(patch, restorePatch(session, nowMs));
-    } else if (wokeAt !== null && wokeAt > (session.focusRestoredAt ?? 0)) {
-      patch.focusRestoredAt = wokeAt;
+    } else if (id === sessionId && expiredSnoozeTimestamp(session.snoozedUntil, nowMs) !== null) {
+      patch.snoozedUntil = null;
+      patch.focusRestoredAt = nowMs;
     }
     if (id === sessionId && moved.isPinned)
       Object.assign(patch, { isPinned: false, pinSectionId: null });

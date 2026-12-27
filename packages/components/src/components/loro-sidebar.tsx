@@ -690,6 +690,7 @@ export interface LoroSidebarProps {
 
   activeNav?: LoroSidebarNavKey | null;
 
+  deviceRequestsBanner?: ReactNode;
   topContent?: ReactNode;
   /** Trailing attention badge count on the standalone Bot nav entry. */
   botBadge?: number;
@@ -747,12 +748,13 @@ export interface LoroSidebarProps {
   onClearNarrowedFilters?: () => void;
   /**
    * Items rendered when {@link organizeMode} is 'updated' or 'status', and the
-   * source of the Settled section every organize mode ends with.
+   * source of the Later and Settled sections every organize mode ends with.
    */
   updatedItems?: SidebarUpdatedItem[];
   /**
    * The shared layout's Focus, Later and Settled rows: the Status view renders
-   * them as laid out, and the other organize modes end with its Settled section.
+   * them as laid out, and the other organize modes end with its Later and
+   * Settled sections.
    */
   statusTiers?: SidebarStatusTiers;
   /** Pinned sessions rendered as a dedicated section above every organize mode. */
@@ -776,6 +778,10 @@ export interface LoroSidebarProps {
   /** Pin sections hidden on this device, by `pinSectionKey(section.id)`. */
   hiddenPinSectionKeys?: Readonly<Record<string, boolean>>;
   onSetPinSectionHidden?: (sectionKey: string, hidden: boolean) => void;
+  /** Extra top-level rows revealed per pin section, keyed by `pinSectionKey(section.id)`. */
+  pinnedRevealedRows?: Readonly<Record<string, number>>;
+  onShowMorePinSection?: (sectionKey: string) => void;
+  onShowLessPinSection?: (sectionKey: string) => void;
   /** Create, rename, delete and move between pin sections; absent hides those controls. */
   pinSectionActions?: SidebarPinSectionActions;
   /** Selected item id used to highlight a row in 'updated' mode. */
@@ -1379,6 +1385,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   minWidth,
   maxWidth = MAX_DESKTOP_SIDEBAR_WIDTH,
   activeNav = null,
+  deviceRequestsBanner,
   topContent,
   botBadge,
   hasBot = false,
@@ -1408,6 +1415,9 @@ export const LoroSidebar = memo(function LoroSidebar({
   onTogglePinSection,
   hiddenPinSectionKeys,
   onSetPinSectionHidden,
+  pinnedRevealedRows,
+  onShowMorePinSection,
+  onShowLessPinSection,
   pinSectionActions,
   updatedSelectedItemId,
   updatedBucketsCollapsed,
@@ -1789,6 +1799,7 @@ export const LoroSidebar = memo(function LoroSidebar({
     !topContent &&
     !hasPinnedItems &&
     !afterSessionListContent &&
+    !statusTiers?.later.length &&
     !statusTiers?.settled.length &&
     !sessionListProps?.isLoading;
   const chatScopeIsFiltered = chatScope === 'my' || chatScopeNarrowed;
@@ -2416,6 +2427,9 @@ export const LoroSidebar = memo(function LoroSidebar({
                     onToggleSection={onTogglePinSection}
                     hiddenSectionKeys={hiddenPinSectionKeys}
                     onSetSectionHidden={onSetPinSectionHidden}
+                    revealedRowsBySection={pinnedRevealedRows}
+                    onShowMoreSection={onShowMorePinSection}
+                    onShowLessSection={onShowLessPinSection}
                     headerAction={sectionHeaderFilterAction ?? undefined}
                     actions={pinSectionActions}
                     onDropIntoFocus={organizeMode === 'status' ? onDropFocusItem : undefined}
@@ -2480,6 +2494,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                 <>
                   {/* pb-1 (not pb-3): the Repositories section, header and
                   repo list, renders just below as the sibling SessionList. */}
+                  {deviceRequestsBanner}
                   {topContent ? (
                     <div
                       className={
@@ -2491,56 +2506,85 @@ export const LoroSidebar = memo(function LoroSidebar({
                       {topContent}
                     </div>
                   ) : null}
-                  {sessionListProps ? (
-                    <SessionList
-                      {...sessionListProps}
-                      pinSectionMenu={sessionListProps.pinSectionMenu ?? unpinnedPinSectionMenu}
-                      onMarkSectionRead={onMarkSectionRead}
-                      className={sessionListClassName}
-                      emptyState={workspaceEmptyState}
-                      headerAction={
-                        topContent || hasPinnedItems || afterSessionListContent
-                          ? sessionListProps.headerAction
-                          : (sessionListProps.headerAction ??
-                            sectionHeaderFilterAction ??
-                            undefined)
-                      }
-                    />
-                  ) : null}
-                  {afterSessionListContent}
-                  {statusTiers ? (
-                    // Settled conversations leave their groups for one section at the end.
-                    <SidebarUpdatedSessionList
-                      items={updatedItems ?? []}
-                      now={now}
-                      isMobile={isMobile}
-                      grouping="settled"
-                      statusTiers={statusTiers}
-                      selectedItemId={updatedSelectedItemId ?? null}
-                      labels={mergedLabels.updated}
-                      collapsedBuckets={updatedBucketsCollapsed}
-                      revealedRowsByBucket={updatedRevealedRows}
-                      onSelectItem={onSelectUpdatedItem}
-                      onToggleBucket={onToggleUpdatedBucket}
-                      onShowMore={onShowMoreUpdatedRows}
-                      onShowLess={onShowLessUpdatedRows}
-                      onMarkSectionRead={onMarkSectionRead}
-                      onArchiveSettled={onArchiveSettled}
-                      onArchiveItem={onArchiveUpdatedItem}
-                      onMarkItemUnread={onMarkUpdatedItemUnread}
-                      onRenameItem={onRenameUpdatedItem}
-                      onSetItemParentConversation={onSetUpdatedItemParentConversation}
-                      onTogglePinItem={onToggleUpdatedItemPinned}
-                      onSnoozeItem={onSnoozeUpdatedItem}
-                      onSettleItem={onSettleUpdatedItem}
-                      onMoveItemToFocus={onMoveUpdatedItemToFocus}
-                      pinSectionMenu={unpinnedPinSectionMenu}
-                      onCopyItemUrl={onCopyUpdatedItemUrl}
-                      onShareItemWithTeam={onShareUpdatedItemWithTeam}
-                      onOpenPullRequest={onOpenUpdatedItemPullRequest}
-                      getItemHref={getUpdatedItemHref}
-                    />
-                  ) : null}
+                  {(() => {
+                    const hasWorkspaceSessionGroups = Boolean(
+                      sessionListProps &&
+                      (sessionListProps.sessions.length > 0 ||
+                        (sessionListProps.projectGroups?.length ?? 0) > 0 ||
+                        sessionListProps.isLoading)
+                    );
+                    const assignWorkspaceFilterToTail = Boolean(
+                      statusTiers &&
+                      !topContent &&
+                      !hasPinnedItems &&
+                      !afterSessionListContent &&
+                      !hasWorkspaceSessionGroups
+                    );
+                    return (
+                      <>
+                        {sessionListProps ? (
+                          <SessionList
+                            {...sessionListProps}
+                            pinSectionMenu={
+                              sessionListProps.pinSectionMenu ?? unpinnedPinSectionMenu
+                            }
+                            onMarkSectionRead={onMarkSectionRead}
+                            className={sessionListClassName}
+                            emptyState={workspaceEmptyState}
+                            headerAction={
+                              topContent ||
+                              hasPinnedItems ||
+                              afterSessionListContent ||
+                              assignWorkspaceFilterToTail
+                                ? sessionListProps.headerAction
+                                : (sessionListProps.headerAction ??
+                                  sectionHeaderFilterAction ??
+                                  undefined)
+                            }
+                          />
+                        ) : null}
+                        {afterSessionListContent}
+                        {statusTiers ? (
+                          // Snoozed and settled conversations leave their groups for sections at the end.
+                          <SidebarUpdatedSessionList
+                            items={updatedItems ?? []}
+                            now={now}
+                            isMobile={isMobile}
+                            grouping="status-tail"
+                            statusTiers={statusTiers}
+                            selectedItemId={updatedSelectedItemId ?? null}
+                            labels={mergedLabels.updated}
+                            collapsedBuckets={updatedBucketsCollapsed}
+                            revealedRowsByBucket={updatedRevealedRows}
+                            onSelectItem={onSelectUpdatedItem}
+                            onToggleBucket={onToggleUpdatedBucket}
+                            onShowMore={onShowMoreUpdatedRows}
+                            onShowLess={onShowLessUpdatedRows}
+                            onMarkSectionRead={onMarkSectionRead}
+                            onArchiveSettled={onArchiveSettled}
+                            onArchiveItem={onArchiveUpdatedItem}
+                            onMarkItemUnread={onMarkUpdatedItemUnread}
+                            onRenameItem={onRenameUpdatedItem}
+                            onSetItemParentConversation={onSetUpdatedItemParentConversation}
+                            onTogglePinItem={onToggleUpdatedItemPinned}
+                            onSnoozeItem={onSnoozeUpdatedItem}
+                            onSettleItem={onSettleUpdatedItem}
+                            onMoveItemToFocus={onMoveUpdatedItemToFocus}
+                            pinSectionMenu={unpinnedPinSectionMenu}
+                            onCopyItemUrl={onCopyUpdatedItemUrl}
+                            onShareItemWithTeam={onShareUpdatedItemWithTeam}
+                            onOpenPullRequest={onOpenUpdatedItemPullRequest}
+                            getItemHref={getUpdatedItemHref}
+                            headerAction={
+                              assignWorkspaceFilterToTail
+                                ? (sectionHeaderFilterAction ?? undefined)
+                                : undefined
+                            }
+                          />
+                        ) : null}
+                      </>
+                    );
+                  })()}
                 </>
               )}
               {organizeMode === 'workspace' && !topContent && !sessionListProps ? (

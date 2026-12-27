@@ -10602,5 +10602,14 @@
   "bot.triggers.channel.pairTitle": "Vincular propietario de {{provider}}",
   "bot.triggers.channel.manageTitle": "Administrar {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
-  "bot.triggers.channel.unsupportedPlugin": "El conector \"{{pluginId}}\" no admite la configuración interactiva de canal en esta máquina."
+  "bot.triggers.channel.unsupportedPlugin": "El conector \"{{pluginId}}\" no admite la configuración interactiva de canal en esta máquina.",
+  "chat.mobileHome.section.archiveConfirmDescription": "¿Archivar {{count}} conversaciones? Puedes restaurarlas desde Archivadas.",
+  "chat.mobileHome.section.archiveConfirmTitle": "¿Archivar conversaciones?",
+  "chat.mobileHome.swipeActions.focus": "Enfoque",
+  "sessions.infoCard.settled": "Resuelto",
+  "sessions.infoCard.snoozed": "Pospuesta",
+  "sessions.infoCard.snoozedUntil": "hasta {{time}}",
+  "sessions.infoCard.status": "Estado",
+  "sessions.infoCard.woken": "Pospuesto finalizado",
+  "sidebar.status.woken": "Pospuesto finalizado"
 }

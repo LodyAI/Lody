@@ -19,6 +19,7 @@ import {
   SessionRowWorktreeIndicator,
   SidebarIdleSessionsSync,
   SidebarRowEndSlot,
+  SidebarWokenSessionsSync,
 } from '@/components/sidebar-row-shared';
 import {
   SidebarUpdatedSessionList,
@@ -59,6 +60,7 @@ const styles = stylex.create({
 });
 
 const IDLE_ROW_IDS = new Set(['idle-only', 'idle-pr']);
+const WOKEN_ROW_IDS = new Set(['woken-only', 'woken-pr']);
 
 const rows: Array<{
   id: string;
@@ -66,11 +68,14 @@ const rows: Array<{
   worktree: boolean;
   pr: boolean;
   idle?: boolean;
+  woken?: boolean;
   unread?: boolean;
 }> = [
   { id: 'open-pr', title: 'Open PR', worktree: false, pr: true },
   { id: 'worktree-only', title: 'Worktree only', worktree: true, pr: false },
   { id: 'worktree-pr', title: 'Worktree with PR', worktree: true, pr: true },
+  { id: 'woken-only', title: 'Woken only', worktree: false, pr: false, woken: true },
+  { id: 'woken-pr', title: 'Woken with PR', worktree: false, pr: true, woken: true },
   { id: 'idle-only', title: 'Idle only', worktree: false, pr: false, idle: true },
   { id: 'idle-pr', title: 'Idle with PR', worktree: false, pr: true, idle: true },
   { id: 'unread', title: 'Unread', worktree: true, pr: true, unread: true },
@@ -158,6 +163,7 @@ function Rows() {
   return (
     <div {...stylex.props(styles.list)} data-trailing-column-story="">
       <SidebarIdleSessionsSync idleSessionIds={IDLE_ROW_IDS} />
+      <SidebarWokenSessionsSync wokenSessionIds={WOKEN_ROW_IDS} />
       {rows.map((row) => (
         <div key={row.id} data-end-slot-row={row.title} {...stylex.props(styles.row)}>
           <span {...stylex.props(styles.title)}>{row.title}</span>

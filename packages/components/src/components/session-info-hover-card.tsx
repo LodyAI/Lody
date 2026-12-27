@@ -9,7 +9,9 @@ import {
 } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import {
+  AlarmClock,
   Check,
+  CheckCircle2,
   CircleCheck,
   CircleDot,
   CircleX,
@@ -30,10 +32,12 @@ import { InteractionArmedProvider, useInteractionArm } from '@/ui/interaction-ar
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
-import type {
-  PrDisplayStatus,
-  SessionHistoryBackendKind,
-  SessionPullRequestCiState,
+import {
+  statusViewTier,
+  statusViewWokenAt,
+  type PrDisplayStatus,
+  type SessionHistoryBackendKind,
+  type SessionPullRequestCiState,
 } from '@lody/shared';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { CachedAvatarImg } from '@/components/cached-avatar-img';
@@ -44,7 +48,12 @@ import { RemoteRepoIcon, type SidebarRowKind } from '@/components/sidebar-row-sh
 import type { SessionRepoIdentity } from '@/lib/session-repo';
 import { WorktreeIcon } from '@/components/icons/worktree-icon';
 import { useStableNow } from '@/hooks/use-stable-now';
-import { formatCompactRelativeTime, type RelativeTimeValue } from '@/lib/format-relative-time';
+import {
+  formatCompactRelativeTime,
+  formatLocalizedRelativeTime,
+  type RelativeTimeValue,
+} from '@/lib/format-relative-time';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import type { SessionSharingState } from '@/lib/session-sharing';
 import { getSessionSharingDescription, getSessionSharingLabel } from '@/components/session-sharing';
 
@@ -172,6 +181,20 @@ const styles = stylex.create({
   },
   mono: { fontFamily: 'var(--font-mono, ui-monospace, monospace)' },
   dot: { flexShrink: 0 },
+  statusFact: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    minWidth: 0,
+  },
+  statusDetail: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    color: colors.secondaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+  },
   fixed: { flexShrink: 0 },
   truncate: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   /** The pull request and what it changes: one line under the separator. */
@@ -375,6 +398,16 @@ export type SessionInfoCardProps = {
   note?: string;
   isWorktree?: boolean;
   latestMessageAt: RelativeTimeValue;
+  /** Epoch ms until which the conversation is snoozed (shown only while active). */
+  snoozedUntil?: number | null;
+  /** Epoch ms when the conversation was settled (shown only while no newer activity supersedes it). */
+  settledAt?: number | null;
+  /** Epoch ms when the conversation was last read (clears the woken status line). */
+  lastReadAt?: number | null;
+  /** Epoch ms when the conversation was explicitly restored to Focus (clears the woken status line). */
+  focusRestoredAt?: number | null;
+  /** Waiting permission approvals always surface as active in Focus. */
+  isWaitingPermission?: boolean;
   now: Date;
   /** Remote repository identity (path + host), including local projects linked to a remote. */
   repo?: SessionRepoIdentity | null;
@@ -406,16 +439,55 @@ export type SessionInfoCardProps = {
   className?: string;
 };
 
+function parseTimestampMs(value: RelativeTimeValue): number | null {
+  if (value == null) return null;
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function formatFullDateTime(ms: number, locale: string): string {
+  return new Intl.DateTimeFormat(locale, {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  }).format(new Date(ms));
+}
+
+function formatSnoozeTargetTime(
+  targetMs: number,
+  now: Date,
+  locale: string
+): { short: string; full: string } {
+  const target = new Date(targetMs);
+  const sameYear = target.getFullYear() === now.getFullYear();
+  const sameDay =
+    sameYear && target.getMonth() === now.getMonth() && target.getDate() === now.getDate();
+  const shortOptions: Intl.DateTimeFormatOptions = sameDay
+    ? { hour: 'numeric', minute: '2-digit' }
+    : sameYear
+      ? { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }
+      : { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' };
+  return {
+    short: new Intl.DateTimeFormat(locale, shortOptions).format(target),
+    full: formatFullDateTime(targetMs, locale),
+  };
+}
+
 /**
  * The presentational hover-card surface. Only renders the fields it has, so a
  * chat shows just its title and elapsed time. Time is always relative
  * ("elapsed"), never a raw timestamp.
  *
- * One kind of fact per row, each behind a 14px mark in one column: where the
- * work lives (the owner's avatar or a folder), the branch (its glyph says
- * worktree or plain branch), whose it is and on which machine, its history
- * backend, who may open it. Under the one separator, the pull request, its CI
- * verdict and the diff share a status line; CI jobs belong to the PR tab.
+ * One kind of fact per row, each behind a 14px mark in one column: status
+ * (snoozed or settled, when active), where the work lives (the owner's avatar
+ * or a folder), the branch (its glyph says worktree or plain branch), whose it
+ * is and on which machine, its history backend, who may open it. Under the one
+ * separator, the pull request, its CI verdict and the diff share a status line;
+ * CI jobs belong to the PR tab.
  */
 export function SessionInfoCard({
   kind,
@@ -424,6 +496,11 @@ export function SessionInfoCard({
   note,
   isWorktree,
   latestMessageAt,
+  snoozedUntil,
+  settledAt,
+  lastReadAt,
+  focusRestoredAt,
+  isWaitingPermission,
   now,
   repo,
   folderName,
@@ -442,7 +519,8 @@ export function SessionInfoCard({
   standalone,
   className,
 }: SessionInfoCardProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const relative = formatCompactRelativeTime(latestMessageAt, now);
   const hasChanges =
     typeof addedLines === 'number' &&
@@ -473,9 +551,83 @@ export function SessionInfoCard({
 
   const repoFullName = repo?.fullName.trim() || null;
 
-  // Where the work lives, then on which branch, then whose it is and on which
-  // machine, then its history backend, then who may open it.
+  // Status (when snoozed or settled), then where the work lives, then on which
+  // branch, then whose it is and on which machine, then its history backend,
+  // then who may open it.
   const rows: { key: string; mark: ReactNode; label: string; value: ReactNode }[] = [];
+  const tier = statusViewTier(
+    {
+      activityAt: parseTimestampMs(latestMessageAt),
+      isWaitingPermission,
+      snoozedUntil,
+      settledAt,
+    },
+    now.getTime()
+  );
+  if (tier === 'later' && typeof snoozedUntil === 'number' && Number.isFinite(snoozedUntil)) {
+    const snoozeTime = formatSnoozeTargetTime(snoozedUntil, now, locale);
+    rows.push({
+      key: 'status',
+      mark: <AlarmClock {...glyph} aria-hidden="true" />,
+      label: t('sessions.infoCard.status', 'Status'),
+      value: (
+        <span {...stylex.props(styles.statusFact)} data-session-info-status="snoozed">
+          <span {...stylex.props(styles.fixed)}>{t('sessions.infoCard.snoozed', 'Snoozed')}</span>
+          <span {...stylex.props(styles.dot, styles.statusDetail)} aria-hidden="true">
+            ·
+          </span>
+          <span {...stylex.props(styles.statusDetail)} title={snoozeTime.full}>
+            {t('sessions.infoCard.snoozedUntil', 'until {{time}}', { time: snoozeTime.short })}
+          </span>
+        </span>
+      ),
+    });
+  } else if (tier === 'settled' && typeof settledAt === 'number' && Number.isFinite(settledAt)) {
+    rows.push({
+      key: 'status',
+      mark: <CheckCircle2 {...glyph} aria-hidden="true" />,
+      label: t('sessions.infoCard.status', 'Status'),
+      value: (
+        <span {...stylex.props(styles.statusFact)} data-session-info-status="settled">
+          <span {...stylex.props(styles.fixed)}>{t('sessions.infoCard.settled', 'Settled')}</span>
+          <span {...stylex.props(styles.dot, styles.statusDetail)} aria-hidden="true">
+            ·
+          </span>
+          <span
+            {...stylex.props(styles.statusDetail)}
+            title={formatFullDateTime(settledAt, locale)}
+          >
+            {formatLocalizedRelativeTime(settledAt, t, now)}
+          </span>
+        </span>
+      ),
+    });
+  } else if (tier === 'focus') {
+    const wokenAt = statusViewWokenAt(snoozedUntil, focusRestoredAt, now.getTime(), lastReadAt);
+    if (wokenAt !== null) {
+      rows.push({
+        key: 'status',
+        mark: <AlarmClock {...stylex.props(styles.glyph, styles.pending)} aria-hidden="true" />,
+        label: t('sessions.infoCard.status', 'Status'),
+        value: (
+          <span {...stylex.props(styles.statusFact)} data-session-info-status="woken">
+            <span {...stylex.props(styles.fixed)}>
+              {t('sessions.infoCard.woken', 'Returned from snooze')}
+            </span>
+            <span {...stylex.props(styles.dot, styles.statusDetail)} aria-hidden="true">
+              ·
+            </span>
+            <span
+              {...stylex.props(styles.statusDetail)}
+              title={formatFullDateTime(wokenAt, locale)}
+            >
+              {formatLocalizedRelativeTime(wokenAt, t, now)}
+            </span>
+          </span>
+        ),
+      });
+    }
+  }
   if (repoFullName || folderName) {
     rows.push({
       key: 'place',

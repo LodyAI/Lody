@@ -16,6 +16,9 @@ export type StatusViewTier = (typeof STATUS_VIEW_TIERS)[number];
 /** Quiet window after which an active conversation reads as idle (7 days). Display only. */
 export const STATUS_VIEW_IDLE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** Window during which an expired snooze shows its quiet woken alarm mark (24 hours). Display only. */
+export const STATUS_VIEW_WOKEN_DURATION_MS = 24 * 60 * 60 * 1000;
+
 /** Rows past this many top-level entries fold behind "Show all" in Settled. */
 export const STATUS_VIEW_SETTLED_FOLD_THRESHOLD = 20;
 
@@ -23,6 +26,7 @@ export const STATUS_VIEW_SETTLED_FOLD_THRESHOLD = 20;
 export type StatusViewTierInput = {
   /** Latest activity in epoch ms; 0 or null when unknown. */
   activityAt?: number | null;
+  lastReadAt?: number | null;
   isWorking?: boolean;
   isWaitingPermission?: boolean;
   snoozedUntil?: number | null;
@@ -72,8 +76,7 @@ export function isStatusTierCollapsedByDefault(key: string): boolean {
 
 /**
  * The elapsed `snoozedUntil` once `nowMs >= snoozedUntil`, otherwise `null`.
- * Derives wake-up activity, unread state and Focus top placement without
- * background writes.
+ * Derives quiet wake-up marks and 7-day idle grace without background writes.
  */
 export function expiredSnoozeTimestamp(
   snoozedUntil: number | null | undefined,
@@ -85,32 +88,51 @@ export function expiredSnoozeTimestamp(
 }
 
 /**
- * The wake-up time of a row still floating at the top of Focus, or `null`. A
- * woken row stops floating once it has been placed by hand (`focusRestoredAt`
- * at or past the wake-up); its unread mark stays until it is read.
+ * The wake-up time of a row still showing its quiet woken alarm mark, or `null`.
+ * The mark clears when opened (`lastReadAt >= wokeAt`), manually placed or restored
+ * (`focusRestoredAt >= wokeAt`), or after `STATUS_VIEW_WOKEN_DURATION_MS` (24 hours).
  */
 export function statusViewWokenAt(
   snoozedUntil: number | null | undefined,
   focusRestoredAt: number | null | undefined,
-  nowMs: number
+  nowMs: number,
+  lastReadAt?: number | null
 ): number | null {
   const wokeAt = expiredSnoozeTimestamp(snoozedUntil, nowMs);
-  return wokeAt !== null && wokeAt > (finite(focusRestoredAt) ?? 0) ? wokeAt : null;
+  if (wokeAt === null) return null;
+  if (nowMs - wokeAt >= STATUS_VIEW_WOKEN_DURATION_MS) return null;
+  if (wokeAt <= (finite(focusRestoredAt) ?? 0)) return null;
+  const read = finite(lastReadAt);
+  if (read !== null && read >= wokeAt) return null;
+  return wokeAt;
 }
 
-/** `max(activityAt, expired snoozedUntil)`: the activity a row shows and sorts by. */
+/** Real activity timestamp of a row; an expired snooze never bumps displayed or sorted time. */
 export function statusViewActivityAt(
   activityAt: number | null | undefined,
-  snoozedUntil: number | null | undefined,
-  nowMs: number
+  _snoozedUntil?: number | null,
+  _nowMs?: number
 ): number {
-  return Math.max(finite(activityAt) ?? 0, expiredSnoozeTimestamp(snoozedUntil, nowMs) ?? 0);
+  return finite(activityAt) ?? 0;
 }
 
 /**
- * Unread when the latest human-alertable message, or an expired snooze, is newer
- * than the read receipt. `unreadMessageAt === null` suppresses unread for quiet
- * Agent-consumed turns; `undefined` falls back to `lastMessageAt`.
+ * Latest activity a quiet-time rule measures from: real messages, an expired
+ * snooze (preventing an old woken row from turning idle immediately), or a
+ * restore to Focus.
+ */
+export function statusViewAttentionAt(input: StatusViewTierInput, nowMs: number): number {
+  return Math.max(
+    finite(input.activityAt) ?? 0,
+    expiredSnoozeTimestamp(input.snoozedUntil, nowMs) ?? 0,
+    finite(input.focusRestoredAt) ?? 0
+  );
+}
+
+/**
+ * Unread when the latest human-alertable message is newer than the read receipt.
+ * `unreadMessageAt === null` suppresses unread for quiet Agent-consumed turns;
+ * `undefined` falls back to `lastMessageAt`. Expired snoozes never mark unread.
  */
 export function statusViewUnread(
   input: {
@@ -119,12 +141,9 @@ export function statusViewUnread(
     lastReadAt?: number | null;
     snoozedUntil?: number | null;
   },
-  nowMs: number
+  _nowMs?: number
 ): boolean {
-  const message = resolveSessionEffectiveUnreadAt(input);
-  const woken = expiredSnoozeTimestamp(input.snoozedUntil, nowMs);
-  const effective =
-    message !== null && woken !== null ? Math.max(message, woken) : (message ?? woken);
+  const effective = resolveSessionEffectiveUnreadAt(input);
   if (effective === null) return false;
   const read = finite(input.lastReadAt);
   return read === null || effective > read;
@@ -143,19 +162,14 @@ export function statusViewTier(input: StatusViewTierInput, nowMs: number): Statu
   const snoozedUntil = finite(input.snoozedUntil);
   if (snoozedUntil !== null && snoozedUntil > nowMs) return 'later';
 
-  const effectiveMessageMs = statusViewActivityAt(input.activityAt, snoozedUntil, nowMs);
+  const effectiveMessageMs = Math.max(
+    finite(input.activityAt) ?? 0,
+    expiredSnoozeTimestamp(snoozedUntil, nowMs) ?? 0
+  );
   const settledAt = finite(input.settledAt);
   if (settledAt !== null && settledAt > 0 && effectiveMessageMs <= settledAt) return 'settled';
 
   return 'focus';
-}
-
-/** Latest activity a quiet-time rule measures from: messages, an expired snooze or a restore to Focus. */
-function attentionAt(input: StatusViewTierInput, nowMs: number): number {
-  return Math.max(
-    statusViewActivityAt(input.activityAt, input.snoozedUntil, nowMs),
-    finite(input.focusRestoredAt) ?? 0
-  );
 }
 
 /**
@@ -166,23 +180,36 @@ function attentionAt(input: StatusViewTierInput, nowMs: number): number {
 export function statusViewIdle(input: StatusViewTierInput, nowMs: number): boolean {
   if (input.isWaitingPermission || input.isWorking) return false;
   if (statusViewTier(input, nowMs) !== 'focus') return false;
-  const at = attentionAt(input, nowMs);
+  const at = statusViewAttentionAt(input, nowMs);
   return at > 0 && nowMs - at >= STATUS_VIEW_IDLE_AFTER_MS;
 }
 
 /**
- * The next instant after `nowMs` at which this row's tier, wake-up or idle mark
- * can change by time alone, or `null`.
+ * The next instant after `nowMs` at which this row's tier, woken mark or idle
+ * mark can change by time alone, or `null`.
  */
 export function statusViewTierChangeAt(input: StatusViewTierInput, nowMs: number): number | null {
   const snoozedUntil = finite(input.snoozedUntil);
   if (snoozedUntil !== null && snoozedUntil > nowMs) return snoozedUntil;
-  if (input.isWaitingPermission || input.isWorking) return null;
   if (statusViewTier(input, nowMs) !== 'focus') return null;
-  const at = attentionAt(input, nowMs);
-  if (at <= 0) return null;
-  const idleAt = at + STATUS_VIEW_IDLE_AFTER_MS;
-  return idleAt > nowMs ? idleAt : null;
+  let next: number | null = null;
+  const consider = (at: number | null) => {
+    if (at !== null && at > nowMs && (next === null || at < next)) next = at;
+  };
+  const wokeAt = statusViewWokenAt(
+    input.snoozedUntil,
+    input.focusRestoredAt,
+    nowMs,
+    input.lastReadAt
+  );
+  if (wokeAt !== null) {
+    consider(wokeAt + STATUS_VIEW_WOKEN_DURATION_MS);
+  }
+  if (!input.isWaitingPermission && !input.isWorking) {
+    const at = statusViewAttentionAt(input, nowMs);
+    if (at > 0) consider(at + STATUS_VIEW_IDLE_AFTER_MS);
+  }
+  return next;
 }
 
 /**

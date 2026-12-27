@@ -10599,5 +10599,14 @@
   "bot.triggers.channel.pairTitle": "配對 {{provider}} 擁有者",
   "bot.triggers.channel.manageTitle": "管理 {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
-  "bot.triggers.channel.unsupportedPlugin": "連接器「{{pluginId}}」不支援在此機器上進行互動式管道設定。"
+  "bot.triggers.channel.unsupportedPlugin": "連接器「{{pluginId}}」不支援在此機器上進行互動式管道設定。",
+  "chat.mobileHome.section.archiveConfirmDescription": "封存這 {{count}} 個對話？之後可在「已封存」中還原。",
+  "chat.mobileHome.section.archiveConfirmTitle": "封存對話？",
+  "chat.mobileHome.swipeActions.focus": "進行中",
+  "sessions.infoCard.settled": "已完成",
+  "sessions.infoCard.snoozed": "已延後",
+  "sessions.infoCard.snoozedUntil": "至 {{time}}",
+  "sessions.infoCard.status": "狀態",
+  "sessions.infoCard.woken": "延後已到期",
+  "sidebar.status.woken": "延後已到期"
 }

@@ -10595,5 +10595,14 @@
   "bot.triggers.channel.pairTitle": "配对 {{provider}} 拥有者",
   "bot.triggers.channel.manageTitle": "管理 {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
-  "bot.triggers.channel.unsupportedPlugin": "连接器「{{pluginId}}」不支持在此机器上进行交互式渠道配置。"
+  "bot.triggers.channel.unsupportedPlugin": "连接器「{{pluginId}}」不支持在此机器上进行交互式渠道配置。",
+  "chat.mobileHome.section.archiveConfirmDescription": "归档这 {{count}} 个对话？之后可在「已归档」中恢复。",
+  "chat.mobileHome.section.archiveConfirmTitle": "归档对话？",
+  "chat.mobileHome.swipeActions.focus": "进行中",
+  "sessions.infoCard.settled": "已完成",
+  "sessions.infoCard.snoozed": "已延后",
+  "sessions.infoCard.snoozedUntil": "至 {{time}}",
+  "sessions.infoCard.status": "状态",
+  "sessions.infoCard.woken": "延后已到期",
+  "sidebar.status.woken": "延后已到期"
 }

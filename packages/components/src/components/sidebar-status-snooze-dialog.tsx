@@ -4,12 +4,14 @@ import { themeSpace as appSpace } from '../style/theme-scale.stylex';
 import * as stylex from '@stylexjs/stylex';
 import { useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Timer } from 'lucide-react';
+import { AlarmClock, Timer } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
+import { ContextMenu } from '@/ui/armed-overlays';
 import { Dialog } from '@/ui/dialog';
 import { useTheme } from '@/theme-provider';
 import { formatSnoozeCountdown } from '@lody/shared';
+import { buildLocalizedSnoozePresets } from '@/lib/sidebar-status-group';
 
 export type CustomSnoozeDialogTarget = {
   sessionId: string;
@@ -211,7 +213,61 @@ export function CustomSnoozeDialog({
   );
 }
 
+/**
+ * Shared Later submenu for Workspace session context menus. Base UI portals
+ * mount submenu content only when opened, so presets evaluate on demand.
+ */
+export function SessionRowSnoozeSubmenu({
+  sessionId,
+  title,
+  onSnooze,
+  onBeginCustomSnooze,
+}: {
+  sessionId: string;
+  title: string;
+  onSnooze: (sessionId: string, snoozedUntil: number) => void;
+  onBeginCustomSnooze: (sessionId: string, title: string) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <ContextMenu.Submenu>
+      <ContextMenu.SubmenuTrigger icon={AlarmClock}>
+        {t('sessions.contextMenu.snooze', 'Later')}
+      </ContextMenu.SubmenuTrigger>
+      <ContextMenu.SubmenuContent xstyle={styles.submenuContent}>
+        {buildLocalizedSnoozePresets(new Date(), t).map((preset) => (
+          <ContextMenu.Item key={preset.id} onClick={() => onSnooze(sessionId, preset.timestamp)}>
+            <span {...stylex.props(styles.presetRow)}>
+              <span>{preset.label}</span>
+              <span {...stylex.props(styles.presetCountdown)}>{preset.countdown}</span>
+            </span>
+          </ContextMenu.Item>
+        ))}
+        <ContextMenu.Separator />
+        <ContextMenu.Item icon={Timer} onClick={() => onBeginCustomSnooze(sessionId, title)}>
+          {t('sessions.contextMenu.snoozeCustom', 'Custom time…')}
+        </ContextMenu.Item>
+      </ContextMenu.SubmenuContent>
+    </ContextMenu.Submenu>
+  );
+}
+
 const styles = stylex.create({
+  submenuContent: {
+    minWidth: '188px',
+  },
+  presetRow: {
+    display: 'flex',
+    width: '100%',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: appSpace[3],
+  },
+  presetCountdown: {
+    fontSize: uiText.captionSize,
+    fontVariantNumeric: 'tabular-nums',
+    color: uiColors.secondaryLabel,
+  },
   // The browser draws the native calendar icon and picker popup from color-scheme
   // rather than the app's CSS variables, so match the active resolved theme.
   colorSchemeDark: {

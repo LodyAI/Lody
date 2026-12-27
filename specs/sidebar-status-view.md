@@ -36,13 +36,20 @@ and what can wait or has settled.
      conversations with `snoozedUntil > now`. Sorted by `snoozedUntil`
      ascending (soonest wake-up first) when expanded. Each row displays a
      compact countdown indicator (countdown icon + `3d`, `2h`, `45m`, `<1m`)
-     showing when it returns to Focus. Once `now >= snoozedUntil` (on the
-     synced server clock), wake-up is derived directly from `snoozedUntil`
-     without background CRDT writes: the conversation surfaces in **Focus**,
-     floats to the top of Focus (below Pinned),
-     and derives unread state and activity time from
-     `max(lastMessageAt, snoozedUntil)`. Real `lastMessageAt`, user-reordered
-     `orderKey`, and newer re-snoozes are never overwritten by another device.
+     showing when it returns to Focus. Once `now >= snoozedUntil` (on the synced
+     server clock), wake-up is derived directly from `snoozedUntil` without
+     background CRDT writes: the conversation returns quietly to **Focus** at
+     its own `orderKey` position (never floating to the top) and to its real
+     `lastMessageAt` position in other groupings, **without marking unread** or
+     bumping displayed activity time. Instead it shows a quiet amber alarm-clock
+     mark (no left border), yielding to higher-priority active states (waiting,
+     working, failed, real unread) and outranking the 7-day idle moon. On
+     desktop, the hover info card explains "Returned from snooze" with its
+     relative wake-up time while keeping the real last-message time in the
+     corner. The alarm mark clears when opened (`lastReadAt >= snoozedUntil`),
+     manually moved/restored, re-snoozed, or settled, and otherwise fades
+     automatically after 24 hours. Real `lastMessageAt` and user-reordered
+     `orderKey` are never overwritten by another device.
   3. **Settled** (`已完成`): Collapsed by default (showing its count).
      Contains only conversations someone explicitly settled (`settledAt` with
      no newer message); time alone never settles a conversation. Sorted by
@@ -71,7 +78,7 @@ version stored on one no longer place it.
   under a dimmed placeholder of that parent, so it still reads as the parent's. The
   placeholder is not a conversation of the section: it is not counted, archived or
   reached by keyboard navigation, shows the real conversation's info card on hover with a line
-  saying it is not settled, and opens the real conversation. Phones keep such siblings together without a placeholder. When the parent is settled and the
+  saying it is not settled, and opens the real conversation. Phones (WebView, iOS and Android) render the same dimmed placeholder row and keep those settled siblings together under it (excluded from counts, batch archive, Mark all as read, swipes, menus, and drag). When the parent is settled and the
   sub-conversation is not, the sub-conversation is an ordinary Focus row. Until it
   is given an order of its own it sorts where its parent stood.
 - **An approval request is never hidden by Later.** When the parent is in Later and
@@ -91,17 +98,23 @@ version stored on one no longer place it.
   its hidden children (`Waiting > Working > Failed > Unread`), with counts in the
   hover title and screen-reader label.
 
-### Settled in every organize mode
+### Later and Settled in every organize mode
 
 - In the desktop sidebar's Workspace and Updated organize modes, and in every
-  phone grouping (time, project, and a project's own list), explicitly settled
-  conversations leave their normal group and appear in one **Settled** section
-  at the end of the list. It is a single section for the whole list, not one per
-  group, collapsed by default with its count, ordered newest settle first, and
-  each row names its project or workspace context.
-- Its rows offer the same actions as Settled in the Status view: **Move to
-  Focus**, Later, pin, and Archive in the hover or swipe slot.
-- Keep one Settled header even at zero. Settling removes any previous section placement.
+  phone grouping (time, project, and a project's own list), snoozed
+  conversations leave their normal group and appear in one **Later** section
+  (only while non-empty, collapsed by default with its count, ordered soonest
+  wake-up first, with countdown and clock/timer icon on placed rows only),
+  immediately before one **Settled** section at the end of the list. Explicitly
+  settled conversations appear in **Settled**, a single section for the whole
+  list, not one per group, collapsed by default with its count, ordered newest
+  settle first. Both sections name each row's project or workspace context
+  (except in a single-project list).
+- Their rows offer the same actions as **Later** and **Settled** in the Status
+  view: **Move to Focus**, **Later**, **Settle** (on Later rows), pin, and
+  Archive in the hover or swipe slot (Archive shortcut in Settled only).
+- Keep one Settled header even at zero. Settling or snoozing removes any
+  previous section placement.
 - Conversations that are merely quiet stay in their groups with the idle mark.
 
 ### Entry points and actions
@@ -121,17 +134,14 @@ version stored on one no longer place it.
   Focus restores only the dropped row and what follows it.
 - Sending a message in a snoozed or settled conversation clears its
   `snoozedUntil` / `settledAt` state so it returns to Focus.
-- Dragging a row in Focus materializes real `orderKey`s for any expired-snooze
-  rows at the top of Focus so the user's explicit drag placement always wins
-  cleanly. Dragging a row from Later, Settled or the Pinned area (which unpins
-  it) into Focus restores it at the dropped `orderKey`, and Move to Focus
-  restores it in place. Placement and
-  restore never consume a wake-up; only opening the conversation, sending in it
-  or settling it does. A placed or restored row records `focusRestoredAt` and
-  keeps an expired `snoozedUntil`, so it stays where it was put and stays unread
-  until it is read; a snooze still in the future is cleared on restore. A woken
-  row floats to the top of Focus only while its expired `snoozedUntil` is later
-  than its `focusRestoredAt`, so a new snooze floats it again when it expires.
+- Dragging a row in Focus leaves untouched expired-snooze rows in place
+  without rewriting their keys or snooze fields. Dragging a row from Later,
+  Settled or the Pinned area (which unpins it) into Focus restores it at the
+  dropped `orderKey`, and Move to Focus restores it in place. Dragging a woken
+  row, Move to Focus, opening the conversation, sending in it or settling it
+  clears its `snoozedUntil` (or advances `lastReadAt`) and records
+  `focusRestoredAt`, immediately dismissing the woken alarm mark and resetting
+  the 7-day idle grace.
 
 ### Phones
 
@@ -147,7 +157,8 @@ All three ship this; the design, its limits and what was verified are in the
   into a drag: reorder Focus, or drop a Later or Settled row into Focus. Every drag
   outcome is also a menu item and an accessibility action.
 - A trailing swipe offers Settle and Later on Focus and Later rows and Archive on
-  Settled rows. On iOS and Android, Settled rows also offer Move to Focus.
+  Settled rows. Across WebView, iOS and Android, Settled rows also offer Move to Focus.
+  On every platform, Pinned sections (default and named), active Time buckets, and Project buckets preview 5 top-level roots behind incremental "Show more" / "Show less" (Desktop Updated flat list and Settled preview 20 top-level roots; Focus, Later, and Search never cap). Active section headers on mobile WebView, iOS, and Android expose a ⋯ menu matching Desktop (Mark all as read scoped to the full section, New chat on Project/Chats buckets, Archive older than 30/7 days or all on Settled and Archive chats on Project buckets with confirmation, plus Pinned section management).
   Later opens a bottom sheet with the presets and a custom date and time.
   Settle and Later confirm with an Undo notice; Undo is a phone affordance and the
   desktop sidebar has none. The conversation page's "…" sheet carries the same
