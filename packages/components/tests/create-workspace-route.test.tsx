@@ -1296,3 +1296,15 @@ it('follows an in-app post-creation redirect through the desktop hash router', a
   router.history.destroy();
   window.location.hash = '';
 });
+
+it('submits the workspace form when pressing Enter inside the slug input', async () => {
+  await render();
+  await typeInto('workspace-name', 'Studio');
+  await typeInto('workspace-slug', 'studio');
+  const form = container!.querySelector('form')!;
+  expect(form).not.toBeNull();
+  await act(async () => {
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  expect(fixture.createOrganization).toHaveBeenCalledWith('Studio', 'studio');
+});
