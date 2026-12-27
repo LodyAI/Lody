@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SessionFileBinaryPreview } from '../src/components/sessions/session-file-binary-preview';
 import { SessionFilePdfPreview } from '../src/components/sessions/session-file-pdf-preview';
+import { ThemeProvider } from '../src/theme-provider';
 import { PopupWindowShell } from '../src/lib/popup-window-portal';
 import {
   SessionFileXlsxRenderer,
@@ -418,6 +419,70 @@ describe('media preview lifecycle', () => {
     });
     expect(container.querySelector('audio')).toBeNull();
     expect(container.textContent).toContain('Binary file');
+  });
+
+  it('renders audio basename card, matches theme colorScheme, and falls back with file actions on error', async () => {
+    let copied = false;
+    const renderWithTheme = async (theme: 'light' | 'dark', url: string) => {
+      localStorage.setItem('test-audio-theme', theme);
+      await act(async () =>
+        root.render(
+          withTestI18n(
+            createElement(
+              ThemeProvider,
+              { key: theme, defaultTheme: theme, storageKey: 'test-audio-theme' },
+              createElement(SessionFileBinaryPreview, {
+                path: 'assets/audio/recording.wav',
+                url,
+                fileActions: {
+                  onCopyPath: () => {
+                    copied = true;
+                  },
+                },
+              })
+            ),
+            testI18n
+          )
+        )
+      );
+    };
+
+    const previousRootClassName = document.documentElement.className;
+    const previousRootColorScheme = document.documentElement.style.colorScheme;
+    try {
+      await renderWithTheme('light', 'blob:audio-first');
+      const lightAudio = container.querySelector('audio')!;
+      expect(lightAudio.getAttribute('aria-label')).toBe('assets/audio/recording.wav');
+      const fileNameLabel = container.querySelector('[title="recording.wav"]');
+      expect(fileNameLabel?.textContent).toBe('recording.wav');
+      const lightClassName = lightAudio.className;
+
+      await renderWithTheme('dark', 'blob:audio-first');
+      const darkAudio = container.querySelector('audio')!;
+      expect(darkAudio.className).not.toBe(lightClassName);
+
+      await act(async () => {
+        darkAudio.dispatchEvent(new Event('error'));
+      });
+      expect(container.querySelector('audio')).toBeNull();
+      expect(darkAudio.hasAttribute('src')).toBe(false);
+      expect(container.textContent).toContain('Binary file');
+      const copyButton = Array.from(container.querySelectorAll('button')).find((button) =>
+        button.textContent?.includes('Copy file path')
+      );
+      expect(copyButton).toBeDefined();
+      await act(async () => {
+        copyButton!.click();
+      });
+      expect(copied).toBe(true);
+
+      await renderWithTheme('dark', 'blob:audio-second');
+      expect(container.querySelector('audio')?.getAttribute('src')).toBe('blob:audio-second');
+    } finally {
+      localStorage.removeItem('test-audio-theme');
+      document.documentElement.className = previousRootClassName;
+      document.documentElement.style.colorScheme = previousRootColorScheme;
+    }
   });
 
   it('uses complete WebM bytes and disposes the player when hidden or replaced', async () => {
