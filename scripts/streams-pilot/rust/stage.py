@@ -8,7 +8,7 @@ import tempfile
 
 here = Path(__file__).resolve().parent
 lody = here.parents[2]
-rev = "be0be5c5b617d0f4f1be2eb32ea389d81c95ded3"
+rev = "7301b3a9262e807e24f2565c1868c7874f3d1d1a"
 args = argparse.ArgumentParser(description=__doc__)
 args.add_argument("target", choices=["cli", "repo", "sdk"])
 args.add_argument("--repo", type=Path, default=lody.parent / "loro-repo")
