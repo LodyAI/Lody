@@ -19,21 +19,28 @@ type WebCommandOptions = {
 };
 
 function resolveDefaultUiDir(explicit?: string): string | null {
+  if (explicit?.trim()) {
+    return path.resolve(explicit.trim());
+  }
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
-    explicit,
     process.env.LODY_WEB_UI_DIR,
-    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../local-web'),
-    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../local-web/dist'),
+    path.resolve(currentDir, 'local-web'),
+    path.resolve(currentDir, '../../local-web/dist'),
+    path.resolve(currentDir, '../../../local-web/dist'),
     path.resolve(process.cwd(), 'apps/local-web/dist'),
   ].filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
 
   for (const candidate of candidates) {
     const resolved = path.resolve(candidate);
-    if (existsSync(path.join(resolved, 'index.html'))) {
+    if (
+      existsSync(path.join(resolved, 'index.html')) &&
+      !existsSync(path.join(resolved, 'vite.config.ts'))
+    ) {
       return resolved;
     }
   }
-  return explicit ? path.resolve(explicit) : null;
+  return null;
 }
 
 async function ensureLocalDaemonRunning(): Promise<boolean> {
