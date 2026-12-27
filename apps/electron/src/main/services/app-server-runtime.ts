@@ -364,6 +364,12 @@ export class AppServerRuntime {
   private targetServerVersion: string | null = null
   private hostPreempted = false
   private recoveryRequired: BridgeRecoveryEvent | null = null
+  /**
+   * Account id the live workspace client/agent was last started with, `null` when
+   * started unauthenticated (local-only or before cold-start session resolution),
+   * or `'not_started'` before startup and after shutdown/stop.
+   */
+  private workspaceClientAccountId: string | null | 'not_started' = 'not_started'
 
   constructor(options: AppServerRuntimeOptions = {}) {
     this.getCutoverSwitch = options.getCutoverSwitch ?? (() => initAppServerCutoverSwitch())
@@ -733,6 +739,7 @@ export class AppServerRuntime {
               error
             )
           })
+          this.workspaceClientAccountId = 'not_started'
         }
       })
     }
@@ -743,6 +750,7 @@ export class AppServerRuntime {
     await this.enqueueAgentControl(async () => {
       const owner = this.hostControl
       if (!this.isHostControlActive || !owner) return
+      if (this.workspaceClientAccountId === nextUserId) return
       await owner.agentSubsystem.setEnabled(false).catch((error) => {
         this.logWarn('[app-server-runtime] failed to stop embedded agent on account change', error)
       })
@@ -755,6 +763,7 @@ export class AppServerRuntime {
         })
       }
       if (owner !== this.hostControl) return
+      this.workspaceClientAccountId = 'not_started'
       this.daemonPid = null
       this.agentSubsystemMachineId = null
       this.agentSubsystemCloudSyncActive = false
@@ -1496,6 +1505,7 @@ export class AppServerRuntime {
     if (!owner.startDaemon || owner !== this.hostControl || owner.isPreempted) return
     const accountId = explicitAccountId ?? this.resolveVerifiedAccountId()
     const params: DaemonStartParams = accountId ? { accountId } : {}
+    this.workspaceClientAccountId = accountId ?? null
     await owner.startDaemon(params).catch((error) => {
       this.logWarn('[app-server-runtime] failed to start workspace client runtime', error)
     })
@@ -1540,19 +1550,16 @@ export class AppServerRuntime {
     this.agentSubsystemMessage = undefined
     this.agentSubsystemUpdatedAtMs = Date.now()
     this.onAgentSubsystemStateChanged?.()
-    const verifiedAccountId =
-      enabled && !this.checkLocalPlatform() && this.authService && options?.accountId === undefined
-        ? this.authService.getVerifiedSessionAccountId
-          ? this.authService.getVerifiedSessionAccountId()
-          : this.authService.getCachedSessionIdentity().userId
-        : undefined
-    const effectiveOptions =
-      typeof verifiedAccountId === 'string' && verifiedAccountId.trim().length > 0
-        ? {
-            ...options,
-            accountId: verifiedAccountId
-          }
-        : options
+    const effectiveAccountId = enabled
+      ? (options?.accountId ?? this.resolveVerifiedAccountId())
+      : undefined
+    if (enabled) this.workspaceClientAccountId = effectiveAccountId ?? null
+    const effectiveOptions = effectiveAccountId
+      ? {
+          ...options,
+          accountId: effectiveAccountId
+        }
+      : options
     try {
       const result = await owner.agentSubsystem.setEnabled(enabled, effectiveOptions)
       if (owner === this.hostControl) {
@@ -1640,6 +1647,7 @@ export class AppServerRuntime {
       this.spawnedServer !== null
     this.active = false
     this.started = false
+    this.workspaceClientAccountId = 'not_started'
     this.setRecoveryRequired(null)
 
     for (const unsub of this.unsubscribers.splice(0, this.unsubscribers.length)) {
@@ -1770,7 +1778,12 @@ export class AppServerRuntime {
         const reason = next.userId === null ? 'account_signed_out' : 'account_switched'
         lastIdentity = next
         this.bumpAccessFence('account', reason)
-        if (previousUserId !== null && next.userId !== previousUserId && this.isHostControlActive) {
+        const needsClientReauth =
+          previousUserId !== null ||
+          (next.userId !== null &&
+            this.workspaceClientAccountId !== 'not_started' &&
+            this.workspaceClientAccountId !== next.userId)
+        if (next.userId !== previousUserId && this.isHostControlActive && needsClientReauth) {
           void this.handleAccountIdentityChange(next.userId)
         }
       })

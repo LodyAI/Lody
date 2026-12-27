@@ -3001,6 +3001,7 @@ void test('E2EE-PR1 P1-2: workspace client starts via daemon/start independently
   }
 
   let autoStartEnabled = false
+  let onAgentEnable = null
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
@@ -3040,6 +3041,7 @@ void test('E2EE-PR1 P1-2: workspace client starts via daemon/start independently
       agentSubsystem: {
         setEnabled: async (enabled, params = {}) => {
           hostCalls.push({ op: enabled ? 'agent/enable' : 'agent/disable', params })
+          if (enabled) onAgentEnable?.(params)
           return enabled
             ? { running: true, state: 'running', pid: 4242, cloudSyncActive: true }
             : { stopped: true }
@@ -3104,6 +3106,32 @@ void test('E2EE-PR1 P1-2: workspace client starts via daemon/start independently
   assert.equal(
     rt.getAgentSubsystemCliState({ localAgentEnabled: false, preventSleepEnabled: false }).phase,
     'stopped'
+  )
+
+  // 3. Cold start before session resolution: if initializeWorkspaceAndAgent already started
+  //    the client unauthenticated (userId === null), resolving the account later via getSession
+  //    must re-authenticate the embedded agent without waiting for an interactive login.
+  await rt.shutdown('reset_for_cold_auth')
+  activeAccount = { userId: null, generation: 0 }
+  autoStartEnabled = true
+  hostCalls.length = 0
+  assert.equal(await rt.start(), true)
+  await rt.initializeWorkspaceAndAgent(() => true)
+  assert.equal(hostCalls.at(-1)?.op, 'agent/enable')
+  assert.equal(hostCalls.at(-1)?.params?.accountId, undefined)
+
+  hostCalls.length = 0
+  const recoveredEnable = new Promise((resolve) => {
+    onAgentEnable = (params) => {
+      if (params?.accountId === 'user-recovered') resolve()
+    }
+  })
+  emitIdentity({ userId: 'user-recovered', generation: 1 })
+  await recoveredEnable
+  onAgentEnable = null
+  assert.ok(
+    hostCalls.some((c) => c.op === 'agent/enable' && c.params?.accountId === 'user-recovered'),
+    `expected agent/enable with user-recovered after cold-start session resolution, got ${JSON.stringify(hostCalls)}`
   )
 
   await rt.shutdown('test_done')

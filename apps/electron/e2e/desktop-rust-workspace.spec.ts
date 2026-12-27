@@ -16,6 +16,23 @@ const bridge = <T>(page: Page, method: string, ...args: unknown[]): Promise<T> =
 
 const route = (page: Page): string => new URL(page.url()).hash.slice(1).split('?')[0]
 
+const sendPrompt = async (page: Page, text: string) => {
+  await page.locator('[data-keyboard-nav="composer"]').fill(text, { timeout: 20000 })
+  await page.getByRole('button', { name: 'Send', exact: true }).click({ timeout: 15000 })
+}
+
+const saveFailureArtifacts = async (
+  d: { app?: { windows(): Page[] }; box: { dataDir: string; root: string } },
+  prefix: string
+) => {
+  for (const [index, page] of (d.app?.windows() ?? []).entries())
+    await page
+      .screenshot({ path: test.info().outputPath(`${prefix}-${index}.png`) })
+      .catch(() => {})
+  await cp(join(d.box.dataDir, 'logs'), test.info().outputPath('logs'), { recursive: true })
+  await cp(join(d.box.root, 'console.log'), test.info().outputPath('console.log'))
+}
+
 for (const roost of [false, true])
   test(`two windows share sessions, ${roost ? 'Roost' : 'Loro'} chat and Today through the app server`, async () => {
     const { createDesktop } = await fixture()
@@ -45,12 +62,7 @@ for (const roost of [false, true])
 
       const prompt = 'prompt-' + randomUUID()
       const barrier = join(d.box.root, 'hold')
-      const composer = (page: Page) => page.locator('[data-keyboard-nav="composer"]')
-      const send = async (page: Page, text: string) => {
-        await composer(page).fill(text, { timeout: 20000 })
-        await page.getByRole('button', { name: 'Send', exact: true }).click({ timeout: 15000 })
-      }
-      await send(d.page, `[MARK:${prompt}] [SCRIPTED:HOLD:${barrier}]`)
+      await sendPrompt(d.page, `[MARK:${prompt}] [SCRIPTED:HOLD:${barrier}]`)
       await expect(d.page.getByText('Hold started.', { exact: true })).toBeVisible({
         timeout: 30000
       })
@@ -70,7 +82,7 @@ for (const roost of [false, true])
       }
 
       const fromSecond = 'from-second-' + randomUUID()
-      await send(second, `[MARK:${fromSecond}]`)
+      await sendPrompt(second, `[MARK:${fromSecond}]`)
       await expect(d.page.getByText(fromSecond, { exact: false }).first()).toBeVisible({
         timeout: 20000
       })
@@ -120,14 +132,97 @@ for (const roost of [false, true])
       for (const text of [note, afterDrop])
         await expect(d.page.getByText(text, { exact: true })).toBeVisible({ timeout: 30000 })
     } catch (error) {
-      for (const [index, page] of (d.app?.windows() ?? []).entries())
-        await page
-          .screenshot({ path: test.info().outputPath(`window-${index}.png`) })
-          .catch(() => {})
-      await cp(join(d.box.dataDir, 'logs'), test.info().outputPath('logs'), { recursive: true })
-      await cp(join(d.box.root, 'console.log'), test.info().outputPath('console.log'))
+      await saveFailureArtifacts(d, 'window')
       throw error
     } finally {
       await d.dispose()
     }
   })
+
+test('switching a signed-in cloud workspace to the Rust engine stays on that cloud workspace and keeps chatting', async () => {
+  const { createDesktop } = await fixture()
+  const d = await createDesktop({ binary })
+  const { testAccount, workspaceId, workspaceSlug } = d.server.readyInfo
+  const { email, password, userId } = testAccount
+  try {
+    // 1. Start in legacy (non-Rust-engine) cloud desktop mode and use the cloud workspace.
+    await d.launch({ appServer: null })
+    const log = join(d.box.root, 'console.log')
+    d.app.context().on('console', (m) => void appendFile(log, `[${m.type()}] ${m.text()}\n`))
+    const login = await d.invoke<{ data: { user: { id: string } } }>(
+      'auth.signInWithDevEmailPassword',
+      { email, password, rememberMe: true }
+    )
+    expect(login.data.user.id).toBe(userId)
+    await d.invoke('auth.setActive', { organizationId: workspaceId })
+    await d.presetPage({ roost: false })
+    await d.page.waitForFunction(() => Reflect.get(window, '__LODY_E2E_BRIDGE__'))
+    await bridge(d.page, 'navigate', `/${workspaceSlug}/chat`)
+    await expect
+      .poll(() => bridge(d.page, 'getState'), { timeout: 40000 })
+      .toMatchObject({ workspaceId, runtimeReady: true })
+    await d.configure()
+
+    const beforeCutover = 'before-cutover-' + randomUUID()
+    const beforeReply = 'reply-before-' + randomUUID()
+    await sendPrompt(d.page, `[MARK:${beforeCutover}] [SCRIPTED:REPLY:${beforeReply}]`)
+    await expect(d.page.getByText(beforeReply, { exact: false }).first()).toBeVisible({
+      timeout: 30000
+    })
+    const sessionId = route(d.page).split('/').at(-1)!
+
+    // Reproduce the real-world Desktop state where Electron main holds the signed-in cookie
+    // while renderer localStorage lacks `lody_auth_token`.
+    await d.page.evaluate(() => {
+      localStorage.removeItem('lody_auth_token')
+    })
+
+    // 2. Restart with the Rust engine enabled: must boot directly into cloud mode and
+    //    reconnect to the same cloud workspace without getting stuck on local_workspace_starting.
+    await d.close()
+    await d.launch({ appServer: { binary } })
+    d.app.context().on('console', (m) => void appendFile(log, `[${m.type()}] ${m.text()}\n`))
+    await expect
+      .poll(() => d.invoke('app.getAppServerBridgeStatus'), { timeout: 25000 })
+      .toMatchObject({ active: true, bridgeReady: true, ownership: 'spawned' })
+
+    // Do NOT manually navigate: the app must land on the existing cloud workspace automatically.
+    await expect
+      .poll(
+        async () => {
+          const state = await bridge<{ workspaceId?: string; runtimeReady?: boolean } | undefined>(
+            d.page,
+            'getState'
+          ).catch(() => undefined)
+          return {
+            path: route(d.page),
+            workspaceId: state?.workspaceId ?? null,
+            runtimeReady: state?.runtimeReady === true
+          }
+        },
+        { timeout: 40000 }
+      )
+      .toEqual({
+        path: `/${workspaceSlug}/chat`,
+        workspaceId,
+        runtimeReady: true
+      })
+
+    // The prior conversation syncs back from cloud and the user can continue chatting in it.
+    await bridge(d.page, 'navigate', `/${workspaceSlug}/sessions/${sessionId}`)
+    await expect(d.page.getByText(beforeReply, { exact: false }).first()).toBeVisible({
+      timeout: 30000
+    })
+    const afterCutover = 'after-cutover-' + randomUUID()
+    const afterReply = 'reply-after-' + randomUUID()
+    await sendPrompt(d.page, `[MARK:${afterCutover}] [SCRIPTED:REPLY:${afterReply}]`)
+    await expect(d.page.getByText(afterReply, { exact: false }).first()).toBeVisible({
+      timeout: 30000
+    })
+  } catch (error) {
+    await saveFailureArtifacts(d, 'cutover-window')
+    throw error
+  } finally {
+    await d.dispose()
+  }
+})

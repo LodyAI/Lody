@@ -16,7 +16,7 @@ use lody_app::{
 };
 use lody_wire::ControlOkResponse;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::error_map;
 use crate::ipc::{ServerState, check_token, write_private_file_atomic};
@@ -143,6 +143,83 @@ fn list(st: &ServerState, port: &dyn LocalWorkspacesPort) -> Vec<Listed> {
     list_workspaces(&st.data_dir, port)
 }
 
+/// Folder workspaces store `slug == workspaceId`; the data-dir default workspace uses `slug == "local"`.
+fn is_default_local_catalog_row(data_dir: &Path, row: &Value) -> bool {
+    let Some(id) = row.get("workspaceId").and_then(Value::as_str) else {
+        return false;
+    };
+    is_local_workspace_id(id)
+        && row.get("state").and_then(Value::as_str).unwrap_or("active") == "active"
+        && row.get("slug").and_then(Value::as_str) != Some(id)
+        && !workspace_move::view(data_dir, id).is_some_and(|view| view.is_moved())
+}
+
+/// Ensures an unauthenticated daemon always exposes a default data-dir local workspace in
+/// `workspace-catalog.json`, including when an existing cloud catalog already sits on disk.
+pub(crate) fn ensure_local_catalog(
+    data_dir: &Path,
+    catalog_path: &Path,
+    machine_id: &str,
+    default_machine_name: &str,
+    uid: &str,
+    derived_workspace_id: &str,
+    now_ms: u64,
+    has_folder_workspaces: bool,
+) {
+    let default_row = json!({
+        "workspaceId": derived_workspace_id,
+        "name": "Lody",
+        "slug": "local",
+        "role": "owner",
+        "contentMode": "plaintext",
+        "state": "active",
+        "cachedAt": now_ms,
+        "machine": {
+            "machineId": machine_id,
+            "machineName": default_machine_name,
+            "cachedAt": now_ms
+        }
+    });
+    let write_catalog = |catalog: &Value| {
+        let written = serde_json::to_vec_pretty(catalog)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| write_private_file_atomic(catalog_path, &bytes));
+        if let Err(err) = written {
+            lody_telemetry::tracing::warn!(error = %err, "default local workspace catalog could not be written");
+        }
+    };
+    if !catalog_path.exists() {
+        write_catalog(&json!({
+            "version": 1,
+            "identity": { "userId": uid },
+            "machine": {
+                "machineId": machine_id,
+                "machineName": default_machine_name
+            },
+            "workspaces": [default_row],
+            "sessions": []
+        }));
+        return;
+    }
+    if has_folder_workspaces {
+        return;
+    }
+    let Some(mut catalog) = read_catalog(catalog_path) else {
+        return;
+    };
+    let Some(workspaces) = catalog.get_mut("workspaces").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if workspaces
+        .iter()
+        .any(|row| is_default_local_catalog_row(data_dir, row))
+    {
+        return;
+    }
+    workspaces.push(default_row);
+    write_catalog(&catalog);
+}
+
 fn list_workspaces(data_dir: &Path, port: &dyn LocalWorkspacesPort) -> Vec<Listed> {
     let folders = port.list();
     let catalog = read_catalog(&data_dir.join("workspace-catalog.json")).unwrap_or_default();
@@ -163,9 +240,8 @@ fn list_workspaces(data_dir: &Path, port: &dyn LocalWorkspacesPort) -> Vec<Liste
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|row| is_default_local_catalog_row(data_dir, row))
         .filter_map(|row| Some((row["workspaceId"].as_str()?, row)))
-        .filter(|(id, _)| is_local_workspace_id(id))
-        .filter(|(id, row)| row["slug"].as_str() != Some(*id))
         .filter(|(id, _)| !folders.iter().any(|ws| ws.workspace_id.0 == *id))
         .filter_map(|(id, row)| {
             let name = row["name"].as_str().unwrap_or_default().to_string();
@@ -451,5 +527,76 @@ mod tests {
         write_move(tmp.path(), "lw_default", "moved");
         let rows = list_workspaces(tmp.path(), &StubWorkspaces(vec![folder_ws]));
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn ensure_local_catalog_adds_default_local_workspace_to_existing_cloud_catalog() {
+        let tmp = TempDir::new().unwrap();
+        let catalog = tmp.path().join("workspace-catalog.json");
+        write_catalog(
+            &catalog,
+            json!([{
+                "workspaceId": "org_cloud_1",
+                "name": "Acme Cloud",
+                "slug": "acme",
+                "role": "owner",
+                "contentMode": "plaintext",
+                "state": "active",
+                "cachedAt": 1,
+            }]),
+        );
+
+        // Skips adding a data-dir default when folder workspaces are already registered.
+        ensure_local_catalog(
+            tmp.path(),
+            &catalog,
+            "m_1",
+            "Mac",
+            "local:abc",
+            "lw_default_1",
+            2,
+            true,
+        );
+        assert!(list_workspaces(tmp.path(), &StubWorkspaces(vec![])).is_empty());
+
+        ensure_local_catalog(
+            tmp.path(),
+            &catalog,
+            "m_1",
+            "Mac",
+            "local:abc",
+            "lw_default_1",
+            2,
+            false,
+        );
+
+        let rows = list_workspaces(tmp.path(), &StubWorkspaces(vec![]));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].workspace_id, "lw_default_1");
+        assert_eq!(rows[0].directory, None);
+
+        let saved = read_catalog(&catalog).unwrap();
+        let saved_ids: Vec<&str> = saved["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["workspaceId"].as_str())
+            .collect();
+        assert_eq!(saved_ids, vec!["org_cloud_1", "lw_default_1"]);
+
+        // Idempotent when an active default local workspace is already present.
+        ensure_local_catalog(
+            tmp.path(),
+            &catalog,
+            "m_1",
+            "Mac",
+            "local:abc",
+            "lw_default_2",
+            3,
+            false,
+        );
+        let rows_after = list_workspaces(tmp.path(), &StubWorkspaces(vec![]));
+        assert_eq!(rows_after.len(), 1);
+        assert_eq!(rows_after[0].workspace_id, "lw_default_1");
     }
 }
