@@ -1922,7 +1922,7 @@ pub(crate) async fn resolve_loro_turn_config(
     meta: &LoroMetaSessionInfo,
     turn: &LoroPendingUserTurn,
 ) -> PortResult<AgentConfigRecord> {
-    let (cfg, _profile) = resolve_loro_turn_config_with_profile(
+    let (cfg, _profile, _session_defaults) = resolve_loro_turn_config_with_profile(
         data_plane,
         None,
         machine_id,
@@ -1944,6 +1944,7 @@ pub(crate) async fn resolve_loro_turn_config_with_profile(
 ) -> PortResult<(
     AgentConfigRecord,
     Option<crate::managed_profile::ResolvedManagedProfile>,
+    Option<Value>,
 )> {
     let requested_cli_type = non_empty_trimmed(turn.cli_type.as_deref())
         .unwrap_or(&meta.cli_type)
@@ -2026,14 +2027,19 @@ pub(crate) async fn resolve_loro_turn_config_with_profile(
             &requested_agent_type,
             &configs,
         )?;
+        let raw_cfg = raw_by_id.get(&cfg.id);
         let profile = crate::DaemonRuntime::resolve_loro_profile_from_raw(
             data_dir_owned.as_deref(),
             &ws.0,
             &machine_id,
             &cfg,
-            raw_by_id.get(&cfg.id),
+            raw_cfg,
         )?;
-        Ok((cfg, profile))
+        let session_defaults = raw_cfg
+            .and_then(|raw| raw.get("sessionDefaults"))
+            .filter(|v| v.is_object())
+            .cloned();
+        Ok((cfg, profile, session_defaults))
     })
     .await
     .map_err(|error| {
@@ -2204,6 +2210,132 @@ pub(crate) async fn publish_running_presence_for_slot(
         switched_cfg,
     )
     .await;
+}
+
+fn is_model_scoped_session_default_key(key: &str) -> bool {
+    matches!(
+        key,
+        "reasoning_effort"
+            | "effort"
+            | "thinking"
+            | "thought_level"
+            | "fast-mode"
+            | "fast"
+            | "fast_mode"
+            | "speed"
+    )
+}
+
+fn is_valid_session_default_value(value: &Value) -> bool {
+    value.is_boolean() || value.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Fills gaps in a turn's runtime run config from the bound Provider's `sessionDefaults`.
+/// Explicit turn values (`mode_id`, `model_id`, `config_option_values`) always win, and
+/// model-scoped defaults never leak across different models.
+pub(crate) fn apply_provider_session_defaults_to_turn(
+    turn: &LoroPendingUserTurn,
+    session_defaults: Option<&Value>,
+) -> LoroPendingUserTurn {
+    let Some(defaults) = session_defaults.and_then(Value::as_object) else {
+        return turn.clone();
+    };
+    let mut resolved = turn.clone();
+    let default_mode_id = defaults
+        .get("modeId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let default_model_id = defaults
+        .get("modelId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_default_options = defaults
+        .get("configOptionValues")
+        .and_then(Value::as_object);
+
+    let explicit_mode_id = resolved
+        .mode_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            resolved
+                .config_option_values
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if explicit_mode_id.is_none()
+        && let Some(mode_id) = default_mode_id
+    {
+        resolved.mode_id = Some(mode_id.to_owned());
+    }
+
+    let explicit_model_id = resolved
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            resolved
+                .config_option_values
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_owned);
+    if explicit_model_id.is_none()
+        && let Some(model_id) = default_model_id
+    {
+        resolved.model_id = Some(model_id.to_owned());
+    }
+
+    let defaults_model_id = default_model_id.or_else(|| {
+        raw_default_options
+            .and_then(|opts| opts.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+    let effective_model_id = explicit_model_id.as_deref().or(defaults_model_id);
+    let matches_defaults_model = match (defaults_model_id, effective_model_id) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+
+    let mut base_options: BTreeMap<String, Value> = BTreeMap::new();
+    if let Some(opts) = raw_default_options {
+        for (key, val) in opts {
+            if !is_valid_session_default_value(val) {
+                continue;
+            }
+            if !matches_defaults_model && is_model_scoped_session_default_key(key) {
+                continue;
+            }
+            base_options.insert(key.clone(), val.clone());
+        }
+    }
+    if let Some(model_id) = effective_model_id
+        && let Some(per_model) = defaults
+            .get("modelConfigOptionValues")
+            .and_then(Value::as_object)
+            .and_then(|map| map.get(model_id))
+            .and_then(Value::as_object)
+    {
+        for (key, val) in per_model {
+            if is_valid_session_default_value(val) {
+                base_options.insert(key.clone(), val.clone());
+            }
+        }
+    }
+    for (key, val) in base_options {
+        resolved.config_option_values.entry(key).or_insert(val);
+    }
+    resolved
 }
 
 pub(crate) fn session_startup_config_from_turn(

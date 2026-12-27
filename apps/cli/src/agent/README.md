@@ -448,6 +448,10 @@ and a tools-free Responses probe. [Account profiles](../../../../specs/codex-acc
 owns isolation, generation rotation, concurrency and compatibility guarantees.
 Each new ChatGPT profile lets Codex use its native credential-storage default inside
 the profile's private `CODEX_HOME`; older ready profiles retain their keyring setting.
+Spawned authentication child processes suppress host OS browser launching
+(`BROWSER=none`, stripping Linux desktop display variables while keeping keyring D-Bus
+vars, and prepending a temporary no-op opener shim on Linux/macOS) so Lody's UI remains
+the sole owner of opening or pausing authorization pages.
 The host never moves a global `auth.json` to switch accounts.
 [Builtin agent account profiles](../../../../specs/agent-account-profiles.md) extends
 host-bound account isolation (`CLAUDE_CONFIG_DIR`, `GROK_HOME`, `MINIMAX_DATA_DIR`)

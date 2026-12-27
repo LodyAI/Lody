@@ -1,0 +1,175 @@
+const suggested = Array.isArray(CTX.suggestedRepos) ? CTX.suggestedRepos : []
+const [selectedRepos, setSelectedRepos] = useState(suggested.length > 0 ? [suggested[0]] : [])
+const [customRepo, setCustomRepo] = useState('')
+const [events, setEvents] = useState(['pr.review_requested', 'workflow_run.failed'])
+const [labelsText, setLabelsText] = useState('')
+const [excludeBots, setExcludeBots] = useState(true)
+const [policyMode, setPolicyMode] = useState('summarize_and_notify')
+const [instruction, setInstruction] = useState('Summarize the event with key context and suggested next actions.')
+
+const EVENT_OPTIONS = [
+  { id: 'issue.opened', label: 'New Issue' },
+  { id: 'issue.commented', label: 'Issue Comment' },
+  { id: 'pr.opened', label: 'New Pull Request' },
+  { id: 'pr.review_requested', label: 'PR Review Requested' },
+  { id: 'workflow_run.failed', label: 'CI Workflow Failed' },
+  { id: 'release.published', label: 'Release Published' },
+]
+
+const toggleRepo = (repo, checked) => {
+  if (checked) {
+    if (!selectedRepos.includes(repo) && selectedRepos.length < 16) {
+      setSelectedRepos([...selectedRepos, repo])
+    }
+  } else {
+    setSelectedRepos(selectedRepos.filter((r) => r !== repo))
+  }
+}
+
+const addCustomRepo = (raw) => {
+  const clean = String(raw).trim()
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(clean)) return
+  if (!selectedRepos.includes(clean) && selectedRepos.length < 16) {
+    setSelectedRepos([...selectedRepos, clean])
+  }
+  setCustomRepo('')
+}
+
+const toggleEvent = (id, checked) => {
+  if (checked) {
+    if (!events.includes(id)) setEvents([...events, id])
+  } else if (events.length > 1) {
+    setEvents(events.filter((e) => e !== id))
+  }
+}
+
+const cleanCustom = String(customRepo).trim()
+const allRepos =
+  cleanCustom &&
+  /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleanCustom) &&
+  !selectedRepos.includes(cleanCustom) &&
+  selectedRepos.length < 16
+    ? [...selectedRepos, cleanCustom]
+    : selectedRepos
+const parsedLabels = String(labelsText)
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean)
+const canSubmit = allRepos.length > 0 && events.length > 0
+
+const proposePrompt =
+  `Propose a GitHub Bot trigger with repos=${JSON.stringify(allRepos)}, ` +
+  `events=${JSON.stringify(events)}, ` +
+  (parsedLabels.length > 0 ? `labels=${JSON.stringify(parsedLabels)}, ` : '') +
+  `excludeBots=${excludeBots}, policyMode="${policyMode}", ` +
+  `instruction=${JSON.stringify(String(instruction).trim() || 'Summarize the event and recommend next steps.')}.`
+
+<Card
+  title="Step 2 · Configure GitHub Trigger"
+  subtitle="Pick repositories, events, and response mode. The Bot will send a 1-click confirmation card before enabling."
+>
+  <Column gap={10}>
+    <Row justify="between" align="center" gap={8}>
+      <Text muted>GitHub auth</Text>
+      <Badge tone={CTX.authStatus === 'connected' || CTX.authStatus === 'local_cli' ? 'success' : 'warning'}>
+        {CTX.authSource ? `${CTX.authStatus} (${CTX.authSource})` : (CTX.authStatus || 'unknown')}
+      </Badge>
+    </Row>
+
+    {suggested.length > 0 ? (
+      <Box variant="subtle" padding={10} radius="md">
+        <Column gap={6}>
+          <Text weight="medium">Workspace repositories</Text>
+          {suggested.slice(0, 8).map((repo) => (
+            <Checkbox
+              key={repo}
+              checked={selectedRepos.includes(repo)}
+              onChange={(checked) => toggleRepo(repo, checked)}
+            >
+              {repo}
+            </Checkbox>
+          ))}
+        </Column>
+      </Box>
+    ) : null}
+
+    <Input
+      label="Add repository (owner/repo)"
+      value={customRepo}
+      placeholder="e.g. LodyAI/Lody (press Enter to add)"
+      onChange={setCustomRepo}
+      onSubmit={addCustomRepo}
+    />
+
+    {selectedRepos.length > 0 ? (
+      <Row gap={6}>
+        {selectedRepos.map((repo) => (
+          <Badge key={repo} tone="accent" onClick={() => toggleRepo(repo, false)}>
+            {repo} ×
+          </Badge>
+        ))}
+      </Row>
+    ) : null}
+
+    <Box variant="subtle" padding={10} radius="md">
+      <Column gap={6}>
+        <Text weight="medium">Events to watch</Text>
+        {EVENT_OPTIONS.map((ev) => (
+          <Checkbox
+            key={ev.id}
+            checked={events.includes(ev.id)}
+            onChange={(checked) => toggleEvent(ev.id, checked)}
+          >
+            {ev.label}
+          </Checkbox>
+        ))}
+      </Column>
+    </Box>
+
+    <Input
+      label="Optional label filter (comma-separated)"
+      value={labelsText}
+      placeholder="bug, priority:high"
+      onChange={setLabelsText}
+    />
+
+    <Switch checked={excludeBots} onChange={setExcludeBots}>
+      Ignore automated bot authors (Dependabot / GitHub Actions)
+    </Switch>
+
+    <Column gap={6}>
+      <Text weight="medium">Action policy</Text>
+      <SegmentedControl
+        block
+        value={policyMode}
+        onChange={setPolicyMode}
+        options={[
+          { value: 'summarize_and_notify', label: 'Summarize & Notify' },
+          { value: 'auto_delegate', label: 'Auto-Delegate' },
+        ]}
+      />
+    </Column>
+
+    <Textarea
+      label="Instruction for the Bot"
+      value={instruction}
+      rows={2}
+      onChange={setInstruction}
+    />
+
+    <Divider />
+    <Row justify="between" align="center" gap={8}>
+      <Text muted size="sm">
+        {allRepos.length} repo(s) · {events.length} event(s)
+      </Text>
+      <Button
+        variant="primary"
+        size="small"
+        disabled={!canSubmit}
+        onClick={() => lody.sendPrompt(proposePrompt)}
+      >
+        Propose GitHub Trigger
+      </Button>
+    </Row>
+  </Column>
+</Card>

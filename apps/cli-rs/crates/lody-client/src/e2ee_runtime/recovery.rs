@@ -1014,7 +1014,7 @@ pub(super) async fn s5_replace_checkpoint(
                         .map_err(|e| engine.handle_runtime_err(&ws, e))?,
                 );
             } else {
-                drop(engine.handle_sync_ledger(&ws, &json!({})).await?);
+                drop(engine.handle_sync_ledger(&ws, &json!({}), false).await?);
             }
         } else {
             let norm = strip_pairing_uri_prefix(code);

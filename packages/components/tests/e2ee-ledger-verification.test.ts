@@ -20,7 +20,7 @@ import {
   ledgerVerificationCode,
 } from '../src/lib/e2ee-ledger-verification';
 import type { E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
-import { auditLedgerHistory } from '../src/lib/e2ee-ledger-audit';
+import { auditLedgerHistory, mergeAuditedLedgerHistory } from '../src/lib/e2ee-ledger-audit';
 
 describe('e2ee-ledger-verification', () => {
   // Independent synthetic ledger v2 vector signed by fixed test keys.
@@ -332,7 +332,8 @@ describe('e2ee-ledger-audit', () => {
               };
         },
       });
-      expect(result).toEqual({ length: 11, stateDigest: expected.stateDigest });
+      expect(result).toMatchObject({ length: 11, stateDigest: expected.stateDigest });
+      expect(result.history.records).toHaveLength(11);
       expect(progress).toEqual([4, 11]);
       expect(ledgerVerificationCode(trusted).stateDigest).toBe(expected.stateDigest);
     });
@@ -440,6 +441,32 @@ describe('e2ee-ledger-overview', () => {
       ).toEqual([['machine', 'personal', 'recovery'], ['personal'], ['personal', 'recovery']]);
       expect(overview.deviceCount).toBe(6);
       expect(overview.epoch).toEqual({ number: 2, rotationRequired: true });
+    });
+
+    it('merges audited full records into sparse local snapshot history when tip is confirmed', () => {
+      const full = history();
+      const sparse = {
+        ...full,
+        records: [full.records[0]!, full.records[full.records.length - 2]!, full.records[full.records.length - 1]!],
+      };
+      const merged = mergeAuditedLedgerHistory(sparse, full);
+      expect(merged.records.map((r) => r.index)).toEqual(full.records.map((r) => r.index));
+      // Audited records take precedence over stale/misplaced local middle records.
+      const corruptedMiddle = {
+        ...sparse,
+        records: [
+          full.records[0]!,
+          { ...full.records[1]!, index: full.records.length - 2 },
+          full.records[full.records.length - 1]!,
+        ],
+      };
+      const repaired = mergeAuditedLedgerHistory(corruptedMiddle, full);
+      expect(repaired.records[full.records.length - 2]!.hash).toBe(
+        full.records[full.records.length - 2]!.hash
+      );
+      // Unchanged when audited history is null or already complete.
+      expect(mergeAuditedLedgerHistory(sparse, null)).toBe(sparse);
+      expect(mergeAuditedLedgerHistory(full, full)).toBe(full);
     });
   });
 });

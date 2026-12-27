@@ -5903,6 +5903,7 @@
   "settings.agentRoles.form.noAgentConfigs": "이 머신에는 아직 에이전트 설정이 없습니다. 설정 → AI 프로바이더에서 추가하세요.",
   "settings.agentRoles.form.model": "모델",
   "settings.agentRoles.form.mode": "모드",
+  "settings.agentRoles.form.notSet": "설정 안 함",
   "settings.agentRoles.form.capabilitiesUnavailable": "이 에이전트가 아직 지원 기능을 보고하지 않아 고정할 수 있는 항목이 없습니다. 머신을 연결하고 에이전트를 한 번 연 뒤 이 역할을 편집하세요.",
   "settings.agentRoles.form.incompatibleTitle": "이 역할에 선택한 에이전트가 더 이상 지원하지 않는 설정이 저장되어 있습니다:",
   "settings.agentRoles.form.sectionPrompt": "기본 지침 (선택 사항)",
@@ -10569,5 +10570,14 @@
   "bot.triggers.plugins.discord.description": "Chat with your Bot in Discord DMs, channels, and threads over a local Gateway WebSocket connection.",
   "bot.triggers.plugins.discord.title": "Discord",
   "bot.triggers.channel.connectTitle": "{{provider}} 연결",
-  "bot.triggers.channel.editTitle": "{{provider}} 연결 편집"
+  "bot.triggers.channel.editTitle": "{{provider}} 연결 편집",
+  "e2ee.control.omittedRecords": "이전 기록 {{count}}개가 이 기기에 저장되지 않았습니다 (확인된 스냅샷으로 참여)",
+  "e2ee.control.loadFullHistory": "전체 기록 불러오기",
+  "e2ee.control.loadingFullHistory": "불러오는 중…",
+  "e2ee.control.loadFullHistoryFailed": "이전 기록을 불러오지 못했습니다. 연결을 확인하고 다시 시도하세요.",
+  "bot.triggers.ownerOnly": "Bot 소유자만 커넥터를 구성할 수 있습니다",
+  "bot.triggers.channel.pairTitle": "{{provider}} 소유자 페어링",
+  "bot.triggers.channel.manageTitle": "{{provider}} 관리",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "커넥터 \"{{pluginId}}\"은(는) 이 머신에서 대화형 채널 설정을 지원하지 않습니다."
 }

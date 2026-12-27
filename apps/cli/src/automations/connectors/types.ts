@@ -301,12 +301,39 @@ export interface ConnectorPollResult<TCursor = Record<string, unknown>> {
   readonly partialError?: string;
 }
 
+export interface ConnectorSetupCardStep {
+  /** Stable step ID referenced by the plugin's setup skill and `lody_bot_connector`. */
+  readonly id: string;
+  /** Short human-readable title shown in catalog & tool replies. */
+  readonly title: string;
+  /** Concise description telling the Agent when to present this preset GenUI card. */
+  readonly summary: string;
+  /**
+   * Static `.genui` template source (bundled via `?raw`).
+   * Rendered with a strictly non-secret `const CTX = <json>;` prelude injected by the daemon.
+   * Credential entry and pairing buttons invoke `lody.openConnectorSetup({ pluginId, mode, connectionId })`
+   * so secrets never enter GenUI state, LLM context, or conversation history.
+   */
+  readonly genuiTemplate: string;
+}
+
+export interface ConnectorSetupKit {
+  /** Plugin-owned setup & troubleshooting skill Markdown (bundled via `?raw`). */
+  readonly skillMarkdown: string;
+  /** Optional additional reference Markdown files mounted under `references/<pluginId>/<name>`. */
+  readonly references?: Readonly<Record<string, string>>;
+  /** Ordered preset GenUI step cards owned and maintained by this plugin. */
+  readonly steps: readonly ConnectorSetupCardStep[];
+}
+
 interface ConnectorPluginBase {
   readonly pluginId: ConnectorPluginId;
   /** Declarative plugin manifest published to clients for schema-driven catalog & form UI. */
   readonly manifest?: ConnectorPluginManifest;
   /** Human-readable provider name used in generic runtime messages and WorkItem labels. */
   readonly displayName: string;
+  /** Optional plugin-owned interactive setup kit (bundled Skill + preset `.genui` step cards). */
+  readonly setupKit?: ConnectorSetupKit;
 }
 
 /**

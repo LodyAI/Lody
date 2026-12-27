@@ -525,6 +525,7 @@ export interface MobileSelfhostServerOptions {
   host?: string;
   httpOnly?: boolean;
   splitOrigins?: boolean;
+  splitStreams?: boolean;
   certDir?: string;
   readyFile?: string;
   rustBin?: string;
@@ -546,6 +547,7 @@ export interface MobileSelfhostReadyInfo {
   convexUrl: string;
   siteUrl: string;
   workerUrl: string;
+  streamsUrl?: string;
   httpsOrigin: string;
   wsOrigin: string;
   caCertPath: string | null;
@@ -724,6 +726,9 @@ export async function startMobileSelfhostServer(
     throw new Error('Expected an HTTP(S) origin for --public-url or PORTLESS_URL');
   }
   const httpOnly = options.httpOnly ?? false;
+  if (options.splitStreams && !options.splitOrigins) {
+    throw new Error('--split-streams requires --split-origins');
+  }
   if (options.splitOrigins && (httpOnly || advertised || host !== DEFAULT_HOST)) {
     throw new Error('--split-origins requires direct HTTPS on 127.0.0.1');
   }
@@ -1061,12 +1066,15 @@ export async function startMobileSelfhostServer(
     let publicOrigin = '';
     let siteOrigin = '';
     let workerOrigin = '';
+    let streamsOrigin = '';
     let internalHttpOrigin = '';
 
     const resolvePublicOriginForReq = (req?: IncomingMessage): string => {
       const header = req?.headers['x-lody-public-origin'];
       if (typeof header === 'string' && header.trim()) {
-        return options.splitOrigins && header !== internalHttpOrigin ? workerOrigin : header.trim();
+        return options.splitOrigins && header !== internalHttpOrigin
+          ? streamsOrigin
+          : header.trim();
       }
       return internalHttpOrigin || publicOrigin;
     };
@@ -2935,7 +2943,7 @@ export async function startMobileSelfhostServer(
             authIssuerUrl: split ? siteOrigin : callerOrigin,
             siteOrigin: split ? siteOrigin : callerOrigin,
             authMethods: [{ kind: 'personal_access_token' }, { kind: 'browser_token_exchange' }],
-            streamsSyncUrl: split ? workerOrigin : callerOrigin,
+            streamsSyncUrl: split ? streamsOrigin : callerOrigin,
             blobServiceUrl: split ? workerOrigin : callerOrigin,
             capabilities: {
               features: {
@@ -4302,7 +4310,18 @@ export async function startMobileSelfhostServer(
 
     const listenPublic = async (port: number): Promise<string> => {
       let origin = '';
+      // A split deployment has no proxy between the Worker and the Streams gateway.
+      const wrongListener = (req: IncomingMessage) => {
+        if (!options.splitStreams) return false;
+        const path = req.url?.split('?')[0];
+        const streams = path === '/readyz' || !!path?.startsWith('/ds/');
+        return streams !== (origin === streamsOrigin);
+      };
       const serve = (req: IncomingMessage, res: ServerResponse) => {
+        if (wrongListener(req)) {
+          res.writeHead(404).end();
+          return;
+        }
         void handleGatewayRequest(req, res, origin);
       };
       const server = tlsBundle
@@ -4315,6 +4334,10 @@ export async function startMobileSelfhostServer(
           )
         : http.createServer(serve);
       server.on('upgrade', (req, socket, head) => {
+        if (wrongListener(req)) {
+          socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+          return;
+        }
         proxyUpgradeToBackend(req, socket as net.Socket, head, origin);
       });
       await new Promise<void>((done, fail) => {
@@ -4335,6 +4358,7 @@ export async function startMobileSelfhostServer(
     publicOrigin = await listenPublic(requestedPort);
     siteOrigin = options.splitOrigins ? await listenPublic(0) : publicOrigin;
     workerOrigin = options.splitOrigins ? await listenPublic(0) : publicOrigin;
+    streamsOrigin = options.splitStreams ? await listenPublic(0) : workerOrigin;
 
     if (shouldStartDaemon) {
       const rustBin = await resolveRustBinaryOrBuild(
@@ -4475,6 +4499,7 @@ export async function startMobileSelfhostServer(
       convexUrl: publicOrigin,
       siteUrl: siteOrigin,
       workerUrl: workerOrigin,
+      ...(options.splitStreams ? { streamsUrl: streamsOrigin } : {}),
       httpsOrigin: publicOrigin,
       wsOrigin: publicOrigin.replace(/^http/i, 'ws'),
       caCertPath:
@@ -4557,6 +4582,7 @@ async function runCli() {
       'public-url': { type: 'string' },
       host: { type: 'string', default: DEFAULT_HOST },
       'split-origins': { type: 'boolean', default: false },
+      'split-streams': { type: 'boolean', default: false },
       'http-only': { type: 'boolean', default: false },
       'cert-dir': { type: 'string' },
       'ready-file': { type: 'string' },
@@ -4586,6 +4612,7 @@ async function runCli() {
     host: values.host,
     httpOnly: values['http-only'],
     splitOrigins: values['split-origins'],
+    splitStreams: values['split-streams'],
     certDir: values['cert-dir'],
     readyFile: values['ready-file'],
     rustBin: values['rust-bin'],

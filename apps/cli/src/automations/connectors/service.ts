@@ -14,6 +14,12 @@ import {
   resolveEffectivePrimaryChatDelivery,
   schedulePolicyTriggerId,
   verifyWorkspaceBot,
+  type BotChannelSettings,
+  type BotChannelSettingsPatch,
+  type BotConnectionDoc,
+  type BotConnectionGroupSummary,
+  type BotConnectionPendingPairing,
+  type BotConnectionRuntimeStatus,
   type BotConnectorStatusSummary,
   type BotExternalRef,
   type BotId,
@@ -83,6 +89,16 @@ import {
   type ConnectorSecretStore,
 } from './secret-store';
 import {
+  CONNECTOR_SETUP_SKILL_URI,
+  buildConnectorSetupRenderContext,
+  getConnectorSetupStep,
+  listConnectorSetupCatalogEntries,
+  renderConnectorSetupStepGenui,
+  type ConnectorSetupCatalogEntry,
+  type ConnectorSetupRenderContext,
+} from './setup-kit';
+import {
+  isChannelConnectorPlugin,
   isTriggerConnectorPlugin,
   type AnyTriggerConnectorPlugin,
   type BotChannelMediaStore,
@@ -498,6 +514,239 @@ export class BotTriggerService {
     return this.connectionRuntime.listConnectedChannels(botId);
   }
 
+  private async resolveOwnedBotId(botSessionId: SessionId): Promise<BotId | null> {
+    const botId = await resolveBotIdForSession(
+      this.deps.manager,
+      this.deps.workspaceId,
+      botSessionId
+    );
+    if (this.lifecycle.isDisposingOrDisposed) {
+      throw new Error('Bot trigger service is disposed');
+    }
+    if (botId) {
+      const [sessionRecord, bot] = await Promise.all([
+        this.deps.manager.repo.getDocMeta(getSessionRoomId(botSessionId)).catch(() => undefined),
+        readWorkspaceBotByIdFromRepo(this.deps.manager.repo, this.deps.workspaceId, botId),
+      ]);
+      const sessionMeta = sessionRecord?.meta as SessionMeta | undefined;
+      if (bot && sessionMeta?.userId && bot.ownerUserId !== sessionMeta.userId) {
+        throw new Error('Only the Bot owner can manage connectors');
+      }
+    }
+    return botId;
+  }
+
+  /**
+   * Scoped non-secret connector inspection for `lody_bot_connector`.
+   * Avoids unrelated external auth probes or channel group HTTP refreshes when filtered to one plugin.
+   */
+  async inspectConnectorSetup(
+    botSessionId: SessionId,
+    args?: { readonly pluginId?: ConnectorPluginId }
+  ): Promise<{
+    readonly skillUri: string;
+    readonly plugins: readonly ConnectorSetupCatalogEntry[];
+    readonly connectorStatus: Partial<Record<ConnectorPluginId, ConnectorPluginStatus>>;
+    readonly triggers: readonly BotTriggerDoc[];
+    readonly connections: readonly BotConnectionDoc[];
+    readonly connectionRuntimeById: Record<string, BotConnectionRuntimeStatus>;
+    readonly pendingPairings: readonly BotConnectionPendingPairing[];
+    readonly knownGroups: readonly BotConnectionGroupSummary[];
+  }> {
+    if (this.lifecycle.isDisposingOrDisposed) {
+      throw new Error('Bot trigger service is disposed');
+    }
+    return await this.lifecycle.track(
+      (async () => {
+        const botId = await this.resolveOwnedBotId(botSessionId);
+        const filterPluginId = args?.pluginId;
+        const filterPlugin = filterPluginId ? this.registry.get(filterPluginId) : undefined;
+        if (filterPluginId && !filterPlugin) {
+          throw new Error(`Unknown connector plugin: ${filterPluginId}`);
+        }
+
+        const shouldRefreshGroups = !filterPlugin || isChannelConnectorPlugin(filterPlugin);
+        const shouldReadTriggerAuth = !filterPlugin || isTriggerConnectorPlugin(filterPlugin);
+
+        const connectorStatusSummary = shouldReadTriggerAuth
+          ? await this.readConnectorStatuses(botSessionId, filterPluginId)
+          : { plugins: {} as Partial<Record<ConnectorPluginId, ConnectorPluginStatus>> };
+
+        if (shouldRefreshGroups) {
+          await this.connectionRuntime.refreshDiscoveredGroups(botSessionId, botId).catch(() => {});
+        }
+        const connSnapshot = this.connectionRuntime.readStatusSnapshot(botSessionId, botId);
+        for (const connectedPluginId of connSnapshot.connectedPlugins) {
+          if (!filterPluginId || connectedPluginId === filterPluginId) {
+            connectorStatusSummary.plugins[connectedPluginId] = {
+              status: 'connected',
+              source: connectedPluginId,
+            };
+          }
+        }
+        if (
+          filterPlugin &&
+          isChannelConnectorPlugin(filterPlugin) &&
+          !connectorStatusSummary.plugins[filterPlugin.pluginId]
+        ) {
+          connectorStatusSummary.plugins[filterPlugin.pluginId] = { status: 'needs_auth' };
+        }
+
+        const allTriggers = this.listForSession(botSessionId, botId);
+        const triggers = filterPluginId
+          ? allTriggers.filter((trg) => trg.pluginId === filterPluginId)
+          : allTriggers;
+        const connections = filterPluginId
+          ? connSnapshot.connections.filter((conn) => conn.pluginId === filterPluginId)
+          : connSnapshot.connections;
+        const connIds = new Set(connections.map((conn) => conn.id));
+        const connectionRuntimeById = Object.fromEntries(
+          Object.entries(connSnapshot.connectionRuntimeById).filter(
+            ([id]) => !filterPluginId || connIds.has(id)
+          )
+        );
+        const pendingPairings = filterPluginId
+          ? connSnapshot.pendingPairings.filter((item) => connIds.has(item.connectionId))
+          : connSnapshot.pendingPairings;
+        const knownGroups = filterPluginId
+          ? connSnapshot.knownGroups.filter((item) => connIds.has(item.connectionId))
+          : connSnapshot.knownGroups;
+
+        const plugins = listConnectorSetupCatalogEntries(this.registry).filter(
+          (entry) => !filterPluginId || entry.pluginId === filterPluginId
+        );
+
+        return {
+          skillUri: CONNECTOR_SETUP_SKILL_URI,
+          plugins,
+          connectorStatus: connectorStatusSummary.plugins,
+          triggers,
+          connections,
+          connectionRuntimeById,
+          pendingPairings,
+          knownGroups,
+        };
+      })()
+    );
+  }
+
+  /**
+   * Builds live non-secret context and renders a plugin's preset GenUI setup card.
+   * Fails closed on unknown plugin/step, unknown/mismatched connectionId, or ambiguous multi-connection pluginId.
+   */
+  async renderConnectorSetupStep(
+    botSessionId: SessionId,
+    args: {
+      readonly pluginId: ConnectorPluginId;
+      readonly stepId: string;
+      readonly connectionId?: string;
+    }
+  ): Promise<{
+    readonly genuiFence: string;
+    readonly ctx: ConnectorSetupRenderContext;
+  }> {
+    if (this.lifecycle.isDisposingOrDisposed) {
+      throw new Error('Bot trigger service is disposed');
+    }
+    return await this.lifecycle.track(
+      (async () => {
+        const botId = await this.resolveOwnedBotId(botSessionId);
+        const plugin = this.registry.get(args.pluginId);
+        if (!plugin) {
+          throw new Error(`Unknown connector plugin: ${args.pluginId}`);
+        }
+        const step = getConnectorSetupStep(plugin, args.stepId);
+        if (!step) {
+          const available = (plugin.setupKit?.steps ?? []).map((s) => s.id);
+          throw new Error(
+            available.length > 0
+              ? `Unknown setup step "${args.stepId}" for plugin "${args.pluginId}". Available steps: ${available.join(', ')}`
+              : `Connector plugin "${args.pluginId}" does not define preset setup steps`
+          );
+        }
+
+        if (isChannelConnectorPlugin(plugin)) {
+          if (step.id === 'policy') {
+            await this.connectionRuntime
+              .refreshDiscoveredGroups(botSessionId, botId)
+              .catch(() => {});
+          }
+          const connSnapshot = this.connectionRuntime.readStatusSnapshot(botSessionId, botId);
+          let targetConnection: BotConnectionDoc | undefined;
+          if (args.connectionId) {
+            const found = connSnapshot.connections.find((conn) => conn.id === args.connectionId);
+            if (!found) {
+              throw new Error(`Connection "${args.connectionId}" not found for this Bot`);
+            }
+            if (found.pluginId !== args.pluginId) {
+              throw new Error(
+                `Connection "${args.connectionId}" belongs to plugin "${found.pluginId}", not "${args.pluginId}"`
+              );
+            }
+            targetConnection = found;
+          } else {
+            const matching = connSnapshot.connections.filter(
+              (conn) => conn.pluginId === args.pluginId
+            );
+            if (matching.length > 1) {
+              throw new Error(
+                `Multiple ${args.pluginId} connections found (${matching.map((c) => c.id).join(', ')}); pass connectionId explicitly`
+              );
+            }
+            targetConnection = matching[0];
+          }
+          const pendingPairingsCount = targetConnection
+            ? connSnapshot.pendingPairings.filter(
+                (item) => item.connectionId === targetConnection.id
+              ).length
+            : 0;
+          const ctx = buildConnectorSetupRenderContext({
+            plugin,
+            connection: targetConnection,
+            runtimeStatus: targetConnection
+              ? connSnapshot.connectionRuntimeById[targetConnection.id]
+              : undefined,
+            pendingPairingsCount,
+            knownGroups: connSnapshot.knownGroups,
+          });
+          return { genuiFence: renderConnectorSetupStepGenui(step, ctx), ctx };
+        }
+
+        const statusSummary = await this.readConnectorStatuses(botSessionId, args.pluginId);
+        const triggers = this.listForSession(botSessionId, botId);
+        const ctx = buildConnectorSetupRenderContext({
+          plugin,
+          pluginStatus: statusSummary.plugins[args.pluginId],
+          triggers,
+        });
+        return { genuiFence: renderConnectorSetupStepGenui(step, ctx), ctx };
+      })()
+    );
+  }
+
+  async updateChannelPolicy(
+    botSessionId: SessionId,
+    args: {
+      readonly connectionId?: string;
+      readonly pluginId?: ConnectorPluginId;
+      readonly patch: BotChannelSettingsPatch;
+    }
+  ): Promise<{
+    readonly connectionId: string;
+    readonly pluginId: ConnectorPluginId;
+    readonly channel: BotChannelSettings;
+  }> {
+    if (this.lifecycle.isDisposingOrDisposed) {
+      throw new Error('Bot trigger service is disposed');
+    }
+    return await this.lifecycle.track(
+      (async () => {
+        const botId = await this.resolveOwnedBotId(botSessionId);
+        return await this.connectionRuntime.handleUpdateChannelPolicy(botSessionId, botId, args);
+      })()
+    );
+  }
+
   private getRow(triggerId: string): StoredTriggerRow | undefined {
     return this.connection.raw.prepare(`SELECT * FROM bot_triggers WHERE id = ?`).get(triggerId) as
       | StoredTriggerRow
@@ -569,26 +818,7 @@ export class BotTriggerService {
     return await this.lifecycle.track(
       (async (): Promise<SessionBotTriggersResponse> => {
         try {
-          const botId = await resolveBotIdForSession(
-            this.deps.manager,
-            this.deps.workspaceId,
-            botSessionId
-          );
-          if (this.lifecycle.isDisposingOrDisposed) {
-            throw new Error('Bot trigger service is disposed');
-          }
-          if (botId) {
-            const [sessionRecord, bot] = await Promise.all([
-              this.deps.manager.repo
-                .getDocMeta(getSessionRoomId(botSessionId))
-                .catch(() => undefined),
-              readWorkspaceBotByIdFromRepo(this.deps.manager.repo, this.deps.workspaceId, botId),
-            ]);
-            const sessionMeta = sessionRecord?.meta as SessionMeta | undefined;
-            if (bot && sessionMeta?.userId && bot.ownerUserId !== sessionMeta.userId) {
-              throw new Error('Only the Bot owner can manage connectors');
-            }
-          }
+          const botId = await this.resolveOwnedBotId(botSessionId);
           switch (action.kind) {
             case 'status': {
               const connectors = await this.readConnectorStatuses(botSessionId);
@@ -960,13 +1190,17 @@ export class BotTriggerService {
     );
   }
 
-  private async readConnectorStatuses(botSessionId: SessionId): Promise<BotConnectorStatusSummary> {
+  private async readConnectorStatuses(
+    botSessionId: SessionId,
+    pluginIdFilter?: ConnectorPluginId
+  ): Promise<BotConnectorStatusSummary> {
     const hints = await collectWorkspaceHints(this.deps.manager, botSessionId);
     const ctx = this.hostContext(botSessionId);
-    const plugins: Partial<Record<ConnectorPluginId, ConnectorPluginStatus>> = {
-      schedule: { status: 'builtin' },
-    };
+    const plugins: Partial<Record<ConnectorPluginId, ConnectorPluginStatus>> = pluginIdFilter
+      ? {}
+      : { schedule: { status: 'builtin' } };
     for (const plugin of this.registry.values()) {
+      if (pluginIdFilter && plugin.pluginId !== pluginIdFilter) continue;
       if (!isTriggerConnectorPlugin(plugin)) {
         plugins[plugin.pluginId] = { status: 'needs_auth' };
         continue;

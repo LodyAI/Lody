@@ -5904,6 +5904,7 @@
   "settings.agentRoles.form.noAgentConfigs": "Esta máquina aún no tiene configuraciones de agente. Agrega una en Ajustes → Proveedores de IA.",
   "settings.agentRoles.form.model": "Modelo",
   "settings.agentRoles.form.mode": "Modo",
+  "settings.agentRoles.form.notSet": "Sin definir",
   "settings.agentRoles.form.capabilitiesUnavailable": "Este agente aún no ha informado sus capacidades, así que no hay nada que fijar. Conecta la máquina, abre el agente una vez y luego edita este rol.",
   "settings.agentRoles.form.incompatibleTitle": "Este rol guarda ajustes que el agente seleccionado ya no admite:",
   "settings.agentRoles.form.sectionPrompt": "Instrucción predeterminada (opcional)",
@@ -10569,5 +10570,16 @@
   "bot.triggers.plugins.discord.description": "Chat with your Bot in Discord DMs, channels, and threads over a local Gateway WebSocket connection.",
   "bot.triggers.plugins.discord.title": "Discord",
   "bot.triggers.channel.connectTitle": "Conectar {{provider}}",
-  "bot.triggers.channel.editTitle": "Editar conexión de {{provider}}"
+  "bot.triggers.channel.editTitle": "Editar conexión de {{provider}}",
+  "e2ee.control.omittedRecords": "{{count}} registros anteriores no guardados en este dispositivo (unido desde una instantánea verificada)",
+  "e2ee.control.omittedRecords_one": "1 registro anterior no guardado en este dispositivo (unido desde una instantánea verificada)",
+  "e2ee.control.omittedRecords_other": "{{count}} registros anteriores no guardados en este dispositivo (unido desde una instantánea verificada)",
+  "e2ee.control.loadFullHistory": "Cargar historial completo",
+  "e2ee.control.loadingFullHistory": "Cargando…",
+  "e2ee.control.loadFullHistoryFailed": "No se pudieron cargar los registros anteriores. Comprueba tu conexión e inténtalo de nuevo.",
+  "bot.triggers.ownerOnly": "Solo el propietario del Bot puede configurar conectores",
+  "bot.triggers.channel.pairTitle": "Vincular propietario de {{provider}}",
+  "bot.triggers.channel.manageTitle": "Administrar {{provider}}",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "El conector \"{{pluginId}}\" no admite la configuración interactiva de canal en esta máquina."
 }

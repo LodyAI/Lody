@@ -5,6 +5,23 @@ Android shells. Invariants live in [`apps/cli-rs/AGENTS.md`](../../AGENTS.md#mob
 and the module docs of `src/lib.rs`; this page lists API surfaces native
 sessions build on.
 
+## Account pairing
+
+When `e2eePairStart` in requester mode recognizes a verified pending request
+shown by a new device, `MobileClientError.Failed.code` is
+`e2ee_pairing_shown_by_new_device`. The shell can use the same code in
+approver mode to show the device for review. Approval still requires an explicit
+user action. A generic `conflict` never triggers this switch.
+
+## Returning after a key rotation
+
+During activation, `syncLedger` can recover the current epoch key for an
+unlocked personal device from a committed publication, even if a mailbox
+copy never arrived. The publication must match the locally verified ledger
+and contain a valid envelope for this device. Both activation and explicit
+refresh also check the ordinary mailbox when staged delivery is unavailable.
+A device that still lacks the key remains in `awaiting_keys`.
+
 ## Encrypted Roost sessions
 
 The iOS and Android shells use `runtime_call` for the same session operations.

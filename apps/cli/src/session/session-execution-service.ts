@@ -890,6 +890,7 @@ export type SessionExecutionServiceDeps = {
       sessionDoc: SessionDocument;
       basedOnUserTurnId?: string;
       agentConfigId?: AgentConfigId | null;
+      skipProviderSessionDefaults?: boolean;
       signal?: AbortSignal;
     }
   ) => Promise<void>;
@@ -8672,6 +8673,9 @@ export class SessionExecutionService {
                   ...(targetAgentConfigId !== undefined
                     ? { agentConfigId: targetAgentConfigId }
                     : {}),
+                  ...(dispatchOptions?.goalControl || dispatchOptions?.dispatchSource === 'goal'
+                    ? { skipProviderSessionDefaults: true }
+                    : {}),
                   signal,
                 }
               )
@@ -11109,6 +11113,7 @@ export class SessionExecutionService {
           modelCapabilities,
           authMethods: advertisedAuthMethods,
           modelConfigOptions,
+          refreshConfigOptionDefaults: true,
         }
       );
       if (

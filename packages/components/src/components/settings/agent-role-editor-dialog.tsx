@@ -5,6 +5,7 @@ import { useAtomValue } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
 import { useTranslation } from 'react-i18next';
 import {
+  getAgentRoleTarget,
   getServerNow,
   type AgentConfigMeta,
   type AgentRole,
@@ -192,16 +193,22 @@ export function AgentRoleEditorDialog({
     }
   );
 
-  // A Role pins concrete values, so as soon as an agent config's capabilities
-  // are known its own defaults fill the unset fields of the target being
-  // edited. The user then adjusts a real selection instead of accepting an
-  // "Agent default" that says nothing about what would run. A stored value is
-  // never overwritten — that is what keeps an incompatible one visible.
-  // Derived rather than written back: the defaults are a function of the value
-  // and the capabilities, and the helper returns the value itself when it
-  // changes nothing.
+  // Seed concrete defaults only when authoring a new target (creating a Role,
+  // adding a machine target, or switching a target to a different agent config).
+  // An existing saved target on its original agent config must display only
+  // what is actually stored — never fabricating a pinned value for an option
+  // the agent introduced after the Role was saved (e.g. Pi's `permission_mode`).
+  const existingTargetForActiveMachine =
+    editor?.mode === 'edit' && activeTarget
+      ? getAgentRoleTarget(editor.role, activeTarget.machineId)
+      : undefined;
+  const shouldSeedActiveTargetDefaults =
+    activeTarget !== undefined &&
+    selectedAgentConfig !== undefined &&
+    (editor?.mode === 'add' ||
+      existingTargetForActiveMachine?.agentConfigId !== activeTarget.agentConfigId);
   const editorValue = editor
-    ? activeTarget && selectedAgentConfig
+    ? shouldSeedActiveTargetDefaults
       ? putAgentRoleFormTarget(
           editor.value,
           applyAgentRoleRunConfigDefaults(activeTarget, selectorOptions)

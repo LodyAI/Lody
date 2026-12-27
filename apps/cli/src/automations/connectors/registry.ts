@@ -8,6 +8,7 @@ import { githubConnectorPlugin } from './github';
 import { discordConnectorPlugin } from './plugins/discord';
 import { feishuConnectorPlugin } from './plugins/feishu';
 import { scheduleConnectorPlugin } from './schedule';
+import { validateConnectorSetupKit } from './setup-kit';
 import {
   isChannelConnectorPlugin,
   isTriggerConnectorPlugin,
@@ -32,10 +33,16 @@ export function createDefaultConnectorRegistry(
 ): ConnectorPluginRegistry {
   const plugins = new Map<ConnectorPluginId, AnyConnectorPlugin>();
   for (const plugin of DEFAULT_CONNECTOR_PLUGINS) {
+    if (plugin.setupKit) {
+      validateConnectorSetupKit(plugin.pluginId, plugin.setupKit);
+    }
     plugins.set(plugin.pluginId, plugin);
   }
   if (overrides) {
     for (const plugin of overrides) {
+      if (plugin.setupKit) {
+        validateConnectorSetupKit(plugin.pluginId, plugin.setupKit);
+      }
       plugins.set(plugin.pluginId, plugin);
     }
   }

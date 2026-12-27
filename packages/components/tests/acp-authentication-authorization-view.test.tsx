@@ -379,7 +379,8 @@ describe('AcpAuthenticationAuthorizationView', () => {
   ])(
     'handles authentication progress=$progress and verification=$verified',
     async ({ progress, verified }) => {
-      vi.spyOn(window, 'open').mockReturnValue(null);
+      const preopened = createFakePopup();
+      vi.spyOn(window, 'open').mockReturnValueOnce(preopened.popup);
       const store = createStore();
       const machineId = 'local' as MachineId;
       store.set(machineMetaCacheAtom, {
@@ -445,6 +446,7 @@ describe('AcpAuthenticationAuthorizationView', () => {
           interactionId: 'consent-1',
         });
       });
+      expect(preopened.popup.closed).toBe(true);
       expect(container.textContent).toContain('Finish signing in');
       if (progress) {
         await act(async () => {
@@ -1195,6 +1197,61 @@ describe('AcpAuthenticationAuthorizationView', () => {
           value: prevBridge,
         });
       }
+    }
+  });
+
+  it('does not pre-open a blank popup for protocol-authenticated builtins before URL consent', async () => {
+    const signInUrl = 'https://platform.minimaxi.com/oauth/device?user_code=WXYZ5678';
+    const { openSpy, openedPopups, store, machineId, findButton } = setupClipboardAndStore();
+    let onProgress: authenticationHook.MachineAcpAuthenticationArgs['onProgress'];
+    vi.spyOn(authenticationHook, 'useMachineAcpAuthentication').mockReturnValue({
+      startAuthentication: (args) => {
+        onProgress = args.onProgress;
+        return {
+          requestId: 'auth-minimax-consent-1',
+          promise: new Promise<MachineAcpAuthenticateResponse>(() => {}),
+        };
+      },
+      cancelAuthentication: vi.fn(),
+      submitAuthorizationCode: vi.fn(),
+      submitAuthenticationInput: vi.fn(async () => {}),
+    });
+
+    try {
+      await act(async () => {
+        root.render(
+          <Provider store={store}>
+            <AcpAuthenticationPanel
+              machineId={machineId}
+              configId={'provider-minimax-default' as AgentConfigId}
+              cliType="builtin"
+              agentType="minimax"
+            />
+          </Provider>
+        );
+      });
+
+      await act(async () => findButton('Sign in with MiniMax')?.click());
+      await act(async () => {
+        onProgress?.({
+          type: 'machine/acp-authentication-progress',
+          machineId,
+          agentType: 'minimax',
+          requestId: 'auth-minimax-consent-1',
+          status: 'authorization',
+          authorizationUrl: signInUrl,
+          userCode: 'WXYZ5678',
+          requiresAuthorizationConsent: true,
+          interactionId: 'consent-minimax-default',
+        });
+      });
+      expect(openSpy).not.toHaveBeenCalled();
+
+      await act(async () => findButton('Authorize and open page')?.click());
+      expect(openSpy).toHaveBeenCalledTimes(1);
+      expect(openedPopups[0]?.popup.location.href).toBe(signInUrl);
+    } finally {
+      Reflect.deleteProperty(window, '__LODY_CLIPBOARD__');
     }
   });
 });
