@@ -68,6 +68,8 @@ export type WorkspacesState =
       status: 'ready';
       workspaces: readonly WorkspaceSummary[];
       activeWorkspaceId: string | null;
+      /** A directory that can add workspaces, such as encrypted ones, has not answered yet. */
+      incomplete?: true;
     };
 
 export interface WorkspaceCreateInput {

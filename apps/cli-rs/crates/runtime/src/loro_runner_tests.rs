@@ -253,6 +253,7 @@ async fn out_of_turn_commands_config_and_native_activity_persist_in_loro_runner(
                         mcp_selection_digest: "mcp".to_string(),
                         owner_user_id: "u_host".to_string(),
                         advertises_session_activity: true,
+                        reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
                     },
                 },
             )
@@ -2718,6 +2719,7 @@ async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_s
             events_rx: Arc::new(tokio::sync::Mutex::new(ev_rx)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             is_builtin_grok: true,
+            reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
             github_credential_lease: None,
             _mcp_relay_leases: Vec::new(),
             credential_owner_user_id: None,
@@ -2757,6 +2759,7 @@ async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_s
                         mcp_selection_digest: "mcp".to_string(),
                         owner_user_id: "u_host".to_string(),
                         advertises_session_activity: false,
+                        reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
                     },
                 },
             )
@@ -3121,6 +3124,7 @@ async fn native_work_delays_success_notification_until_settled_interrupted_or_su
                                 mcp_selection_digest: "mcp".to_string(),
                                 owner_user_id: "u-1".to_string(),
                                 advertises_session_activity: true,
+                                reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
                             },
                         },
                     )

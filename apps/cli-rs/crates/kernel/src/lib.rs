@@ -71,5 +71,5 @@ pub use types::{
     LATE_STREAM_ACTIVITY_TTL_MS, MAX_BATCHED_RECEIPTS_PER_WAKE, MAX_CHILD_DELEGATION_DEPTH,
     MAX_STALE_ACP_RETRIES_PER_TURN, NativeSessionActivity, PresencePublishReason, RetainedTurn,
     SteerOutcome, SubmissionFence, TurnSourceKind, TurnTerminalReason, WarmAgentHandle,
-    classify_turn_failure,
+    WarmAgentReusePolicy, classify_turn_failure,
 };

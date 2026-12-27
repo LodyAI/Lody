@@ -1093,7 +1093,7 @@ import { getSessionProjectAnalytics } from '@/lib/session-repo';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { shouldShowCodexProposedPlanDecision } from '@/lib/codex-plan-decision';
 import { buildExecutionTurnConfigOverrides } from '@/lib/execution-turn-config';
-import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
+import { canShowSubscriptionRateLimits, resolveSessionRateLimits } from '@/lib/session-usage';
 import { useWindowClipboard } from '@/lib/popup-window-context';
 
 type ActionId = 'copy-path';
@@ -3374,18 +3374,13 @@ export const SessionChatInterface = memo(
       [agentSwitch.resolveComposerAgent, queuedEdit]
     );
     const composerTarget = composerAgent.target;
-    const sessionRateLimits =
-      (!composerTarget.agentConfigId || composerTarget.agentConfig) &&
-      canShowSubscriptionRateLimits({
-        cliType: composerTarget.cliType,
-        agentType: composerTarget.agentType,
-        config: composerTarget.agentConfig,
-        capability: composerTarget.agentConfigId
-          ? sessionMachine?.acpCapabilities?.[composerTarget.agentConfigId]?.rateLimits
-          : undefined,
-      })
-        ? sessionMachine?.raceLimits
-        : undefined;
+    const sessionRateLimits = resolveSessionRateLimits({
+      cliType: composerTarget.cliType,
+      agentType: composerTarget.agentType,
+      agentConfigId: composerTarget.agentConfigId,
+      agentConfig: composerTarget.agentConfig,
+      machine: sessionMachine,
+    });
     const sessionDividerLabel = useMemo(() => {
       if (!session) return '';
       return formatSessionDate(session.createdAt, localeObj) || session.id;

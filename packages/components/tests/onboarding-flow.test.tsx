@@ -96,8 +96,11 @@ import {
   createStore as createPlatformStore,
   type CloudApi,
   type PlatformSessionState,
+  type ReadonlyStore,
+  type WorkspacesState,
 } from '@lody/platform';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
+import { recordWorkspaceModeRejection } from '../src/lib/e2ee-workspace-storage';
 import {
   desktopOnboardingPhaseAtom,
   developerModeEnabledAtom,
@@ -151,6 +154,60 @@ function setInputValue(input: HTMLInputElement, value: string) {
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
   setter?.call(input, value);
   input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+const personalWorkspace = {
+  id: 'personal',
+  slug: 'octocat',
+  name: "octocat's workspace",
+  role: 'owner',
+};
+const teamWorkspace = { id: 'team', slug: 'acme', name: 'Acme', role: 'member' };
+
+function signedInPlatform(
+  workspaces: readonly object[],
+  options: {
+    activeWorkspaceId?: string | null;
+    setActive?: (id: string) => Promise<void>;
+    incomplete?: true;
+    state?: ReadonlyStore<WorkspacesState>;
+  } = {}
+) {
+  return {
+    ...TEST_CLOUD_PLATFORM,
+    identity: {
+      ...TEST_CLOUD_PLATFORM.identity,
+      session: createStaticStore<PlatformSessionState>({
+        status: 'authenticated',
+        user: { id: 'account' },
+      }),
+    },
+    workspaces: {
+      ...TEST_CLOUD_PLATFORM.workspaces,
+      state:
+        options.state ??
+        createStaticStore({
+          status: 'ready',
+          workspaces,
+          activeWorkspaceId:
+            options.activeWorkspaceId === undefined ? 'personal' : options.activeWorkspaceId,
+          ...(options.incomplete ? { incomplete: true } : {}),
+        } as never),
+      ...(options.setActive ? { setActive: options.setActive } : {}),
+    },
+  };
+}
+
+async function renderOverlay(root: Root | undefined, store: Store, platform: object) {
+  await act(async () => {
+    root?.render(
+      <PlatformContext.Provider value={platform as typeof TEST_CLOUD_PLATFORM}>
+        <Provider store={store}>
+          <OnboardingOverlay onCompleted={vi.fn()} />
+        </Provider>
+      </PlatformContext.Provider>
+    );
+  });
 }
 
 function findButton(container: HTMLElement, label: string): HTMLButtonElement {
@@ -233,6 +290,7 @@ describe('desktop onboarding flow', () => {
         cloudAccount: false,
         multiWorkspace: false,
         localWorkspaces: false,
+        soleWorkspace: false,
       })
     ).toEqual(['ceremony', 'providers', 'projects', 'firstTask']);
     expect(
@@ -240,6 +298,7 @@ describe('desktop onboarding flow', () => {
         cloudAccount: true,
         multiWorkspace: true,
         localWorkspaces: false,
+        soleWorkspace: false,
       })
     ).toEqual(['ceremony', 'login', 'workspace', 'providers', 'projects', 'firstTask']);
     expect(
@@ -247,12 +306,18 @@ describe('desktop onboarding flow', () => {
         cloudAccount: false,
         multiWorkspace: false,
         localWorkspaces: false,
+        soleWorkspace: false,
         hasAgent: false,
         hasProject: false,
       })
     ).toBe('providers');
     // Without an account, a desktop with local workspaces still offers signing in.
-    const local = { cloudAccount: false, multiWorkspace: false, localWorkspaces: true };
+    const local = {
+      cloudAccount: false,
+      multiWorkspace: false,
+      localWorkspaces: true,
+      soleWorkspace: false,
+    };
     expect(getDesktopOnboardingSteps(local)).toEqual([
       'ceremony',
       'login',
@@ -268,10 +333,214 @@ describe('desktop onboarding flow', () => {
         cloudAccount: false,
         multiWorkspace: false,
         localWorkspaces: false,
+        soleWorkspace: false,
         hasAgent: true,
         hasProject: false,
       })
     ).toBe('projects');
+    const soleCloud = {
+      cloudAccount: true,
+      multiWorkspace: true,
+      localWorkspaces: false,
+      soleWorkspace: true,
+    };
+    expect(getDesktopOnboardingSteps(soleCloud)).toEqual([
+      'ceremony',
+      'login',
+      'providers',
+      'projects',
+      'firstTask',
+    ]);
+  });
+
+  it.each([
+    {
+      name: 'enters the only active workspace without asking',
+      workspaces: [personalWorkspace],
+      skips: true,
+    },
+    {
+      name: 'asks which workspace when there are several',
+      workspaces: [personalWorkspace, teamWorkspace],
+      skips: false,
+    },
+    {
+      name: 'asks for a sole workspace listed as encrypted',
+      workspaces: [{ ...personalWorkspace, contentMode: 'e2ee' }],
+      skips: false,
+    },
+    {
+      name: 'asks while the encrypted workspace directory has not answered',
+      workspaces: [personalWorkspace],
+      incomplete: true as const,
+      skips: false,
+    },
+    {
+      name: 'asks for a sole workspace with local encrypted evidence',
+      workspaces: [personalWorkspace],
+      localEvidence: true,
+      skips: false,
+    },
+  ])('$name', async ({ workspaces, skips, ...input }) => {
+    if ('localEvidence' in input) {
+      recordWorkspaceModeRejection(localStorage, 'account', personalWorkspace.id, 'e2ee');
+    }
+    store.set(desktopOnboardingPhaseAtom, 'workspace');
+    await renderOverlay(
+      root,
+      store,
+      signedInPlatform(workspaces, 'incomplete' in input ? { incomplete: input.incomplete } : {})
+    );
+    await act(async () => undefined);
+
+    if (skips) {
+      await vi.waitFor(() => expect(container.textContent).toContain('Connect a coding agent'));
+      expect(store.get(desktopOnboardingPhaseAtom)).toBe('providers');
+      expect(store.get(currentWorkspaceSlugAtom)).toBe('octocat');
+      expect(store.get(currentWorkspaceIdAtom)).toBe('personal');
+    } else {
+      expect(container.textContent).toContain('Choose your workspace');
+      expect(store.get(desktopOnboardingPhaseAtom)).toBe('workspace');
+    }
+  });
+
+  it('restores the sole workspace context when onboarding reloads past the Workspace step', async () => {
+    store.set(desktopOnboardingPhaseAtom, 'providers');
+    await renderOverlay(root, store, signedInPlatform([personalWorkspace]));
+
+    expect(store.get(currentWorkspaceIdAtom)).toBe('personal');
+    expect(container.textContent).toContain('Connect a coding agent');
+  });
+
+  it('stays on the create form when a timed-out activation finishes late', async () => {
+    vi.useFakeTimers();
+    try {
+      let finish: (() => void) | undefined;
+      const setActive = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finish = resolve;
+          })
+      );
+      const state = createPlatformStore<WorkspacesState>({
+        status: 'ready',
+        workspaces: [personalWorkspace],
+        activeWorkspaceId: null,
+      });
+      store.set(desktopOnboardingPhaseAtom, 'workspace');
+      await renderOverlay(root, store, signedInPlatform([], { state, setActive }));
+      await act(async () => undefined);
+      expect(setActive).toHaveBeenCalledWith('personal');
+
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await act(async () => {
+        findButton(container, 'Create a new workspace').click();
+      });
+      await act(async () => {
+        finish?.();
+        state.set({
+          status: 'ready',
+          workspaces: [personalWorkspace],
+          activeWorkspaceId: 'personal',
+        });
+        await Promise.resolve();
+      });
+
+      expect(store.get(desktopOnboardingPhaseAtom)).toBe('workspace');
+      expect(container.textContent).toContain('Create a workspace');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not re-lock the step with an automatic confirm after a manual one times out', async () => {
+    vi.useFakeTimers();
+    try {
+      const setActive = vi.fn(() => new Promise<void>(() => undefined));
+      const inactive = {
+        status: 'ready' as const,
+        workspaces: [personalWorkspace],
+        activeWorkspaceId: null,
+      };
+      const state = createPlatformStore<WorkspacesState>({ ...inactive, incomplete: true });
+      store.set(desktopOnboardingPhaseAtom, 'workspace');
+      await renderOverlay(root, store, signedInPlatform([], { state, setActive }));
+      await act(async () => {
+        findButton(container, "octocat's workspace").click();
+      });
+      await act(async () => {
+        findButton(container, 'Next').click();
+      });
+      await act(async () => {
+        state.set(inactive);
+      });
+
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await act(async () => undefined);
+
+      expect(setActive).toHaveBeenCalledTimes(1);
+      expect(findButton(container, 'Next').disabled).toBe(false);
+      expect(findButton(container, 'Back').disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('activates a sole workspace that is not active yet, without asking', async () => {
+    const setActive = vi.fn(async (_id: string) => undefined);
+    store.set(desktopOnboardingPhaseAtom, 'workspace');
+    await renderOverlay(
+      root,
+      store,
+      signedInPlatform([personalWorkspace], { activeWorkspaceId: null, setActive })
+    );
+    await act(async () => undefined);
+
+    expect(setActive).toHaveBeenCalledWith('personal');
+    expect(store.get(desktopOnboardingPhaseAtom)).toBe('providers');
+    expect(store.get(currentWorkspaceIdAtom)).toBe('personal');
+  });
+
+  it('keeps the Workspace step retryable when activating the sole workspace fails', async () => {
+    const setActive = vi.fn(async (_id: string) => {
+      throw new Error('network down');
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    store.set(desktopOnboardingPhaseAtom, 'workspace');
+    await renderOverlay(
+      root,
+      store,
+      signedInPlatform([personalWorkspace], { activeWorkspaceId: null, setActive })
+    );
+    await act(async () => undefined);
+
+    expect(store.get(desktopOnboardingPhaseAtom)).toBe('workspace');
+    expect(container.textContent).toContain('Choose your workspace');
+    expect(findButton(container, 'Next').disabled).toBe(false);
+  });
+
+  it.each([
+    { from: 'providers', workspaces: [personalWorkspace] },
+    { from: 'workspace', workspaces: [personalWorkspace, teamWorkspace] },
+  ] as const)('goes Back from $from to the intro without passing sign-in', async (input) => {
+    store.set(desktopOnboardingPhaseAtom, input.from);
+    const visited: unknown[] = [];
+    const unsubscribe = store.sub(desktopOnboardingPhaseAtom, () => {
+      visited.push(store.get(desktopOnboardingPhaseAtom));
+    });
+    await renderOverlay(root, store, signedInPlatform(input.workspaces));
+
+    await act(async () => {
+      findButton(container, 'Back').click();
+    });
+    unsubscribe();
+
+    expect(visited).not.toContain('login');
+    expect(store.get(desktopOnboardingPhaseAtom)).toBe('ceremony');
   });
 
   it.each(['unknown', 'provisional'] as const)(
@@ -1014,6 +1283,7 @@ describe('desktop onboarding flow', () => {
       cloudAccount: false,
       multiWorkspace: false,
       localWorkspaces: false,
+      soleWorkspace: false,
     });
     await act(async () => {
       root?.render(
@@ -1044,6 +1314,7 @@ describe('desktop onboarding flow', () => {
       cloudAccount: false,
       multiWorkspace: false,
       localWorkspaces: true,
+      soleWorkspace: false,
     });
     await act(async () => {
       root?.render(

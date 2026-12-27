@@ -616,6 +616,27 @@ worktree already skips setup. Authentication, resume and every other error fail 
 attempt. See the
 [retry decision](../../../../.agents/notes/implemented/feature/2026-10-16-session-start-transient-retry.md).
 
+After a session opens, `openSessionWithRecovery` checks live ACP capabilities via
+`classifyDegradedAcpStartup` (empty `model` select option, missing model catalog compared
+with cached capabilities for the same agent with matching `sourceVersion` for custom agents,
+including degraded empty-select rows so a cached failure never masks recovery, or non-empty
+non-model capabilities without any model catalog when the turn explicitly requested a model
+and no trusted non-empty model-less baseline exists), reading Machine Flock only when the
+live response lacks a usable model catalog. Each `createSession` attempt receives a shallow
+clone of `config` because `SessionManager` mutates `config.env` in place. A degraded startup
+retires attempt 1 (bounded by `TURN_BUDGETS.agentCleanupMs`) before retrying once (sharing
+`SESSION_START_RETRY_BUDGET`, skipped on deferred-fork materialization and replay fallbacks,
+and never spawning an overlapping replacement if retiring attempt 1 fails or times out); on a
+new Session the retry forces `resume: true` so worktree setup never runs twice. If
+degradation persists or retry is skipped, the session is quarantined in
+`SessionExecutionService`, never publishes capabilities, and is retired with
+`TURN_BUDGETS.agentCleanupMs` (falling back to `detachSession` and bounded release recovery
+on failure or timeout) once the turn exits — or after active native background work settles
+when a completed turn still has `running` / `requires_action` / `background` work (with
+`background` publishing turn completion immediately while retaining the non-reusable process
+until native work ends or GC caps apply) — while remaining ineligible for reuse. Both TypeScript and Rust `cli-rs` enforce the same capability
+regression guard and retirement contract.
+
 ### No draft preparation
 
 Every Session starts its ACP process and worktree when its first turn is dispatched.

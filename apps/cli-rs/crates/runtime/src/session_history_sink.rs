@@ -2831,6 +2831,7 @@ rl.on("line", (line) => {
                         mcp_selection_digest: String::new(),
                         owner_user_id: "u1".to_string(),
                         advertises_session_activity: false,
+                        reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
                     },
                 },
             );

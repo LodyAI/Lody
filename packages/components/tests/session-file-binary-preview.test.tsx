@@ -8,6 +8,7 @@ import { SessionFileBinaryPreview } from '../src/components/sessions/session-fil
 import { SessionFilePdfPreview } from '../src/components/sessions/session-file-pdf-preview';
 import { ThemeProvider } from '../src/theme-provider';
 import { SessionFilePptxRenderer } from '../src/components/sessions/session-file-pptx-renderer';
+import { SessionFileCsvPreview } from '../src/components/sessions/session-file-csv-preview';
 import { PopupWindowShell } from '../src/lib/popup-window-portal';
 import {
   SessionFileXlsxRenderer,
@@ -1045,5 +1046,219 @@ describe('PPTX preview', () => {
     });
     expect(pptxViewerMock.lastProps?.showThumbnails).toBe(true);
     widthSpy.mockRestore();
+  });
+});
+
+describe('CSV preview search and empty state', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('renders CSV empty state and supports Cmd/Ctrl+F search with settled 0/0 feedback and Escape close', async () => {
+    let workerInstance: {
+      onmessage: ((event: MessageEvent) => void) | null;
+      postMessage: ReturnType<typeof vi.fn>;
+      terminate: ReturnType<typeof vi.fn>;
+    } | null = null;
+    const pendingSearches: string[] = [];
+    class FakeWorker {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      postMessage = vi.fn((message: { type: string; query?: string }) => {
+        if (message.type === 'parse') {
+          this.onmessage?.({
+            data: { type: 'parsed', rows: [], truncated: false },
+          } as MessageEvent);
+        } else if (message.type === 'search') {
+          pendingSearches.push(message.query ?? '');
+        }
+      });
+      terminate = vi.fn();
+      constructor() {
+        workerInstance = this;
+      }
+    }
+    vi.stubGlobal('Worker', FakeWorker);
+    vi.useFakeTimers();
+
+    await act(async () =>
+      root.render(withTestI18n(<SessionFileCsvPreview text="" path="empty.csv" active />, testI18n))
+    );
+    await act(async () => {
+      vi.runAllTimers();
+    });
+
+    expect(workerInstance).not.toBeNull();
+    expect(container.textContent).toContain('No rows in this table');
+
+    const section = container.querySelector('section[aria-label="CSV viewer"]')!;
+    // Global find-in-files chord must not be hijacked by the CSV viewer.
+    await act(async () => {
+      section.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'f',
+          ctrlKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+    expect(container.querySelector('input[aria-label="Search cells"]')).toBeNull();
+
+    await act(async () => {
+      section.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true, cancelable: true })
+      );
+    });
+
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="Search cells"]')!;
+    expect(input).not.toBeNull();
+    expect(input.type).toBe('text');
+    expect(document.activeElement).toBe(input);
+
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setter.call(input, 'missing');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    // Do not flash 0/0 before the worker settles the search for this query.
+    expect(container.textContent).not.toContain('0/0');
+
+    await act(async () => {
+      workerInstance?.onmessage?.({
+        data: { type: 'matches', query: pendingSearches.at(-1) ?? '', matches: [], total: 0 },
+      } as MessageEvent);
+    });
+    expect(container.textContent).toContain('0/0');
+
+    await act(async () => {
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(container.querySelector('input[aria-label="Search cells"]')).toBeNull();
+  });
+
+  it('navigates matches with Enter/Shift+Enter and clears match count when query is cleared', async () => {
+    let workerInstance: {
+      onmessage: ((event: MessageEvent) => void) | null;
+      postMessage: ReturnType<typeof vi.fn>;
+      terminate: ReturnType<typeof vi.fn>;
+    } | null = null;
+    class FakeWorker {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      postMessage = vi.fn((message: { type: string; query?: string }) => {
+        if (message.type === 'parse') {
+          this.onmessage?.({
+            data: {
+              type: 'parsed',
+              rows: [
+                ['Region', 'Quarter', 'Revenue'],
+                ['North', 'Q1', '125000'],
+                ['North East', 'Q2', '98000'],
+              ],
+              truncated: false,
+            },
+          } as MessageEvent);
+        } else if (message.type === 'search') {
+          const matches =
+            message.query === 'North'
+              ? [
+                  { row: 1, col: 0 },
+                  { row: 2, col: 0 },
+                ]
+              : [];
+          this.onmessage?.({
+            data: {
+              type: 'matches',
+              query: message.query ?? '',
+              matches,
+              total: matches.length,
+            },
+          } as MessageEvent);
+        }
+      });
+      terminate = vi.fn();
+      constructor() {
+        workerInstance = this;
+      }
+    }
+    vi.stubGlobal('Worker', FakeWorker);
+    vi.useFakeTimers();
+
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <SessionFileCsvPreview
+            text={'Region,Quarter,Revenue\nNorth,Q1,125000\nNorth East,Q2,98000\n'}
+            path="revenue.csv"
+            active
+          />,
+          testI18n
+        )
+      )
+    );
+    await act(async () => {
+      vi.runAllTimers();
+    });
+    expect(workerInstance).not.toBeNull();
+
+    const searchToggle = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Search cells"]'
+    )!;
+    expect(searchToggle.getAttribute('aria-expanded')).toBe('false');
+    await act(async () => searchToggle.click());
+    expect(searchToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(searchToggle.dataset.variant).toBe('secondary');
+
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="Search cells"]')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setter.call(input, 'North');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('1/2');
+
+    await act(async () => {
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+    expect(container.textContent).toContain('2/2');
+
+    await act(async () => {
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Enter',
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+    expect(container.textContent).toContain('1/2');
+
+    await act(async () => {
+      setter.call(input, '');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container.textContent).not.toContain('1/2');
+    expect(container.textContent).not.toContain('0/0');
   });
 });

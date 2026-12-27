@@ -122,6 +122,7 @@ impl LoroSessionRunner {
         let workdir_for_diff = workdir.clone();
         let scope_for_diff = fallback_diff_scope.clone();
         let mut baseline_rx_slot = Some(baseline_rx_for_diff);
+        let retire_agent_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink_ref: &dyn SessionHistorySink = sink;
         let hooks = FinalizationHooks {
             // On rollback Node may see the pending row before its completion
@@ -250,34 +251,42 @@ impl LoroSessionRunner {
                     .await;
                 })
             })),
-            release_turn_slot: Some(Box::new(move || {
-                let started_mono = deps_owned.clock.now_monotonic_ms().as_u64();
-                let mut guard = slot_for_release.lock();
-                guard.turn_generation_active = None;
-                let phase_before = guard.state.phase.name();
-                let generation = settle_gen_or(generation, &guard.state.phase);
-                let (_, _actions) = step(
-                    &mut guard.state,
-                    KernelEvent::SettlingCompleted { generation },
-                );
-                guard.sync_work_hold(&sid_owned);
-                let phase_after = guard.state.phase.name();
-                guard.resolve_cancel_waiters();
-                let duration_ms = deps_owned
-                    .clock
-                    .now_monotonic_ms()
-                    .as_u64()
-                    .saturating_sub(started_mono);
-                trace_kernel_step(
-                    &sid_owned,
-                    None,
-                    phase_before,
-                    phase_after,
-                    "release_turn_slot",
-                    "step",
-                    duration_ms,
-                );
-            })),
+            release_turn_slot: {
+                let retire_ids = Arc::clone(&retire_agent_ids);
+                Some(Box::new(move || {
+                    let started_mono = deps_owned.clock.now_monotonic_ms().as_u64();
+                    let mut guard = slot_for_release.lock();
+                    guard.turn_generation_active = None;
+                    let phase_before = guard.state.phase.name();
+                    let generation = settle_gen_or(generation, &guard.state.phase);
+                    let (_, actions) = step(
+                        &mut guard.state,
+                        KernelEvent::SettlingCompleted { generation },
+                    );
+                    for action in actions {
+                        if let KernelAction::RetireAgent { agent_instance_id } = action {
+                            retire_ids.lock().push(agent_instance_id);
+                        }
+                    }
+                    guard.sync_work_hold(&sid_owned);
+                    let phase_after = guard.state.phase.name();
+                    guard.resolve_cancel_waiters();
+                    let duration_ms = deps_owned
+                        .clock
+                        .now_monotonic_ms()
+                        .as_u64()
+                        .saturating_sub(started_mono);
+                    trace_kernel_step(
+                        &sid_owned,
+                        None,
+                        phase_before,
+                        phase_after,
+                        "release_turn_slot",
+                        "step",
+                        duration_ms,
+                    );
+                }))
+            },
             await_native_work: None,
             notify_completion: {
                 let defer_for_native_work = outcome == TurnOutcome::Completed
@@ -382,6 +391,11 @@ impl LoroSessionRunner {
                 slot,
             );
         }
+        let ids_to_retire = std::mem::take(&mut *retire_agent_ids.lock());
+        for instance_id in ids_to_retire {
+            self.retire_warm_agent_bounded(slot, Some(&instance_id), self.cancel_drain_timeout)
+                .await;
+        }
     }
 
     pub(super) async fn flush_text_thought(
@@ -405,6 +419,15 @@ impl LoroSessionRunner {
         expected_instance_id: Option<&str>,
     ) {
         SessionSlot::retire_warm_from_slot(slot, expected_instance_id).await;
+    }
+
+    pub(super) async fn retire_warm_agent_bounded(
+        &self,
+        slot: &Arc<Mutex<SessionSlot>>,
+        expected_instance_id: Option<&str>,
+        timeout: Duration,
+    ) {
+        SessionSlot::retire_warm_from_slot_bounded(slot, expected_instance_id, timeout).await;
     }
 
     pub(super) fn detach_warm_agent_background(

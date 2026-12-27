@@ -905,9 +905,11 @@ function AuthenticatedCloudWorkspaceBridge({
         )
       ),
       activeWorkspaceId: organization.activeOrganization?.id ?? null,
+      ...(organization.encryptedDirectoryPending ? { incomplete: true as const } : {}),
     });
   }, [
     organization.activeOrganization?.id,
+    organization.encryptedDirectoryPending,
     organization.organizations,
     organization.organizationsError,
     organization.role,
