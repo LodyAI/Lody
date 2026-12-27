@@ -55,14 +55,32 @@ function isReadOnlyControlRequest(value: unknown): value is Record<string, unkno
   )
 }
 
-function throwForListError(response: LocalProjectControlReply, fallbackMessage: string): never {
+function unwrapErrorReply(response: LocalProjectControlReply, expectedType: string): unknown {
+  if (!response.ok) return { error: response.message }
+  if (response.type !== expectedType) return { error: `Unexpected response type: ${response.type}` }
+  return response.result
+}
+
+function unwrapListReply(
+  response: LocalProjectControlReply,
+  expectedType: string,
+  fallbackMessage: string
+): unknown {
   if (!response.ok) {
     if (response.error === 'daemon_unavailable' || response.error === 'local_agent_disabled') {
       throw new Error('cli_not_running')
     }
     throw new Error(response.message ?? fallbackMessage)
   }
-  throw new Error(`Unexpected response type: ${response.type}`)
+  if (response.type !== expectedType) {
+    throw new Error(`Unexpected response type: ${response.type}`)
+  }
+  return response.result
+}
+
+function unwrapNullableReply(response: LocalProjectControlReply, expectedType: string): unknown {
+  if (!response.ok || response.type !== expectedType) return null
+  return response.result
 }
 
 /** Listing or searching a large project takes longer than an ordinary request. */
@@ -151,17 +169,10 @@ export function createAppServerTerminalAndFilesBridge(options: {
 
       if (channel === 'localProjects.getGitState') {
         const [workspaceId, localProjectId] = args as [string, string]
-        return sendProjectRead({
-          type: 'local-project/git-state',
-          workspaceId,
-          localProjectId
-        }).then((response) => {
-          if (!response.ok) return { error: response.message }
-          if (response.type !== 'local-project/git-state') {
-            return { error: `Unexpected response type: ${response.type}` }
-          }
-          return response.result
-        })
+        const type = 'local-project/git-state'
+        return sendProjectRead({ type, workspaceId, localProjectId }).then((response) =>
+          unwrapErrorReply(response, type)
+        )
       }
 
       if (channel === 'localProjects.listBranches') {
@@ -170,20 +181,15 @@ export function createAppServerTerminalAndFilesBridge(options: {
           string,
           { query?: string; limit?: number; cursor?: string } | undefined
         ]
+        const type = 'local-project/list-branches'
         return sendProjectRead({
-          type: 'local-project/list-branches',
+          type,
           workspaceId,
           localProjectId,
           ...(opts?.query ? { query: opts.query } : {}),
           ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
           ...(opts?.cursor ? { cursor: opts.cursor } : {})
-        }).then((response) => {
-          if (!response.ok) return { error: response.message }
-          if (response.type !== 'local-project/list-branches') {
-            return { error: `Unexpected response type: ${response.type}` }
-          }
-          return response.result
-        })
+        }).then((response) => unwrapErrorReply(response, type))
       }
 
       if (channel === 'localProjects.listFiles') {
@@ -192,17 +198,13 @@ export function createAppServerTerminalAndFilesBridge(options: {
           string,
           { maxFiles?: number } | undefined
         ]
+        const type = 'local-project/list-files'
         return sendProjectRead({
-          type: 'local-project/list-files',
+          type,
           workspaceId,
           localProjectId,
           ...(opts?.maxFiles !== undefined ? { maxFiles: opts.maxFiles } : {})
-        }).then((response) => {
-          if (!response.ok || response.type !== 'local-project/list-files') {
-            throwForListError(response, 'Failed to list project files')
-          }
-          return response.result
-        })
+        }).then((response) => unwrapListReply(response, type, 'Failed to list project files'))
       }
 
       if (channel === 'localProjects.listDir') {
@@ -212,18 +214,14 @@ export function createAppServerTerminalAndFilesBridge(options: {
           string,
           { limit?: number } | undefined
         ]
+        const type = 'local-project/list-dir'
         return sendProjectRead({
-          type: 'local-project/list-dir',
+          type,
           workspaceId,
           localProjectId,
           relativePath,
           ...(opts?.limit !== undefined ? { limit: opts.limit } : {})
-        }).then((response) => {
-          if (!response.ok || response.type !== 'local-project/list-dir') {
-            throwForListError(response, 'Failed to list project directory')
-          }
-          return response.result
-        })
+        }).then((response) => unwrapListReply(response, type, 'Failed to list project directory'))
       }
 
       if (channel === 'localProjects.readFile') {
@@ -233,16 +231,14 @@ export function createAppServerTerminalAndFilesBridge(options: {
           string,
           { maxBytes?: number } | undefined
         ]
+        const type = 'local-project/read-file'
         return sendProjectRead({
-          type: 'local-project/read-file',
+          type,
           workspaceId,
           localProjectId,
           relativePath,
           ...(opts?.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {})
-        }).then((response) => {
-          if (!response.ok || response.type !== 'local-project/read-file') return null
-          return response.result
-        })
+        }).then((response) => unwrapNullableReply(response, type))
       }
 
       if (channel === 'localProjects.listSessionWorktreeFiles') {
@@ -251,17 +247,13 @@ export function createAppServerTerminalAndFilesBridge(options: {
           string,
           { maxFiles?: number } | undefined
         ]
+        const type = 'worktree/list-files'
         return sendProjectRead({
-          type: 'worktree/list-files',
+          type,
           repoFullName,
           sessionId,
           ...(opts?.maxFiles !== undefined ? { maxFiles: opts.maxFiles } : {})
-        }).then((response) => {
-          if (!response.ok || response.type !== 'worktree/list-files') {
-            throwForListError(response, 'Failed to list worktree files')
-          }
-          return response.result
-        })
+        }).then((response) => unwrapListReply(response, type, 'Failed to list worktree files'))
       }
 
       if (channel === 'localProjects.readSessionWorktreeFile') {
@@ -271,16 +263,14 @@ export function createAppServerTerminalAndFilesBridge(options: {
           string,
           { maxBytes?: number } | undefined
         ]
+        const type = 'worktree/read-file'
         return sendProjectRead({
-          type: 'worktree/read-file',
+          type,
           repoFullName,
           sessionId,
           relativePath,
           ...(opts?.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {})
-        }).then((response) => {
-          if (!response.ok || response.type !== 'worktree/read-file') return null
-          return response.result
-        })
+        }).then((response) => unwrapNullableReply(response, type))
       }
 
       return undefined

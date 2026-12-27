@@ -145,7 +145,7 @@ pub(super) fn account_id_from_ledger_user_id(
 
 /// A content grant is a scoped Streams bearer: never empty, never the raw device
 /// credential (`token != credential`, invariant 3), and not already expired.
-fn is_usable_content_grant(
+pub(super) fn is_usable_content_grant(
     grant: &lody_ports::StreamsSyncToken,
     credential: &str,
     now_epoch_ms: u64,
@@ -512,9 +512,18 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         self.clear_slot_content_remotes();
     }
 
+    fn release_desktop_reader(&self, workspace_id: &WorkspaceId, reader_owner: &str) {
+        self.release_desktop_reader_lease(workspace_id, Some(reader_owner));
+    }
+
     async fn clear_runtime_secrets(&self) {
         // 1. Perform all synchronous, non-blocking secret erasure up front so a stalled cloud HTTP
         //    request or a `Reconnecting` `RepoClient` can never delay key scrubbing or teardown.
+        //    Bump `logout_gen` before clearing `private_rings` so an in-flight `load_ring`
+        //    cannot insert a stale ring back after the clear.
+        self.logout_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.private_rings.lock().clear();
         let (vault_cleared_sync, vault_state_cleared_sync) = self.clear_cached_vault_sync();
         let mounted: Vec<(WorkspaceId, Arc<loro_e2ee::E2eeRuntime>)> = self
             .workspaces
@@ -572,30 +581,6 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
                 "timed out waiting for async E2EE runtime lock during stop; continuing teardown"
             );
         }
-    }
-
-    fn replace_profile_backends(
-        &self,
-        control_backend: Arc<dyn LodyControlBackend>,
-        cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
-        blind_backend_factory: Option<BlindE2eeBackendFactory>,
-    ) {
-        {
-            let mut backend_guard = self.control_backend.write();
-            let server_changed =
-                backend_guard.profile().server_id != control_backend.profile().server_id;
-            *backend_guard = control_backend;
-            *self.cloud_rpc.write() = cloud_rpc;
-            *self.blind_backend_factory.write() = blind_backend_factory;
-            if server_changed {
-                self.pins.clear_in_memory();
-            }
-        }
-        self.workspaces.write().clear();
-        self.desktop_ledger_records.write().clear();
-        self.desktop_ledger_positions.write().clear();
-        self.last_unlocked_epoch.write().clear();
-        self.private_rings.lock().clear();
     }
 
     async fn content_grant(

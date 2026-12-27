@@ -23,11 +23,20 @@ type EphemeralPushPayload = {
     | { kind: 'invalidated' };
 };
 
-type AppServerEphemeralStore = EphemeralRoomStoreLike & {
+export type AppServerEphemeralStore = EphemeralRoomStoreLike & {
   set(key: string, value: unknown): void;
   delete(key: string): void;
   applyRemoteSnapshot(entries: Record<string, unknown>): void;
 };
+
+function isAppServerEphemeralStore(
+  store: EphemeralRoomStoreLike
+): store is AppServerEphemeralStore {
+  return (
+    'applyRemoteSnapshot' in store &&
+    typeof (store as Partial<AppServerEphemeralStore>).applyRemoteSnapshot === 'function'
+  );
+}
 
 const SYNC_STATE_TO_EPHEMERAL_STATUS: Record<string, EphemeralConnectionStatus> = {
   synced: 'joined',
@@ -38,6 +47,8 @@ const SYNC_STATE_TO_EPHEMERAL_STATUS: Record<string, EphemeralConnectionStatus> 
 };
 
 const NATIVE_EPHEMERAL_EVENT_CHANNEL = 'nativeWorkspaceMeta.ephemeral';
+const EPHEMERAL_RETRY_BASE_MS = 1_000;
+const EPHEMERAL_RETRY_MAX_MS = 30_000;
 
 function networkError(error: unknown): TransportError {
   return {
@@ -47,13 +58,36 @@ function networkError(error: unknown): TransportError {
   };
 }
 
-function valuesEqual(a: unknown, b: unknown): boolean {
+function valuesEqual(a: unknown, b: unknown, depth = 0): boolean {
   if (Object.is(a, b)) return true;
-  try {
-    return JSON.stringify(a) === JSON.stringify(b);
-  } catch {
+  if (depth > 32) return false;
+  if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) {
     return false;
   }
+  const aIsArray = Array.isArray(a);
+  if (aIsArray !== Array.isArray(b)) return false;
+  if (aIsArray) {
+    const bArr = b as unknown[];
+    if (a.length !== bArr.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!valuesEqual(a[i], bArr[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const aProto = Object.getPrototypeOf(a);
+  const bProto = Object.getPrototypeOf(b);
+  if (aProto !== bProto) return false;
+  if (aProto !== Object.prototype && aProto !== null) return false;
+  const aObj = a as Record<string, unknown>;
+  const bObj = b as Record<string, unknown>;
+  const aKeys = Object.keys(aObj);
+  const bKeys = Object.keys(bObj);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.hasOwn(bObj, key)) return false;
+    if (!valuesEqual(aObj[key], bObj[key], depth + 1)) return false;
+  }
+  return true;
 }
 
 /**
@@ -70,10 +104,6 @@ export function createAppServerEphemeralAdapter(options: {
   onWarning?: (message: string, context?: Record<string, unknown>) => void;
 }) {
   const { bridge, workspaceId, channel, ttlMs, readOnly, onWarning } = options;
-  const snapshotAppliers = new WeakMap<
-    EphemeralRoomStoreLike,
-    (snapshot: Record<string, unknown>) => void
-  >();
 
   const createStore = (): AppServerEphemeralStore => {
     const entries = new Map<string, unknown>();
@@ -162,19 +192,28 @@ export function createAppServerEphemeralAdapter(options: {
         entries.clear();
       },
     };
-    snapshotAppliers.set(store, (snapshot) => store.applyRemoteSnapshot(snapshot));
     return store;
   };
 
-  const createTransport = (args: {
-    store: EphemeralRoomStoreLike;
-  }): EphemeralRoomTransportLike => {
+  const createTransport = (args: { store: EphemeralRoomStoreLike }): EphemeralRoomTransportLike => {
+    if (!isAppServerEphemeralStore(args.store)) {
+      throw new Error(`app_server_ephemeral_store_mismatch (${channel})`);
+    }
+    const store = args.store;
     const applySnapshot = (snapshot: Record<string, unknown>) => {
-      snapshotAppliers.get(args.store)?.(snapshot);
+      store.applyRemoteSnapshot(snapshot);
     };
     let observationId: string | null = null;
     let detachListener: (() => void) | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryAttempt = 0;
     let closed = false;
+
+    const clearRetryTimer = () => {
+      if (retryTimer === null) return;
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    };
 
     const release = () => {
       const id = observationId;
@@ -191,87 +230,130 @@ export function createAppServerEphemeralAdapter(options: {
         if (closed) {
           return { ok: false as const, error: networkError('ephemeral_transport_closed') };
         }
-        const id = crypto.randomUUID();
-        observationId = id;
+        clearRetryTimer();
+        release();
+        retryAttempt = 0;
+        let unsubscribed = false;
+        const isStopped = () => closed || unsubscribed;
         let currentStatus: EphemeralConnectionStatus = 'connecting';
         let emittedStatus: EphemeralConnectionStatus | null = null;
         const statusListeners = new Set<(status: EphemeralConnectionStatus) => void>();
         const emitStatus = (syncState: string | undefined) => {
           const nextStatus =
             (syncState && SYNC_STATE_TO_EPHEMERAL_STATUS[syncState]) || 'connecting';
+          if (nextStatus === 'joined') {
+            retryAttempt = 0;
+          }
           if (emittedStatus === nextStatus) return;
           emittedStatus = nextStatus;
           currentStatus = nextStatus;
           joinOptions?.onStatusChange?.(currentStatus);
           for (const listener of statusListeners) listener(currentStatus);
         };
-        const unsub = bridge.on?.(NATIVE_EPHEMERAL_EVENT_CHANNEL, (raw) => {
-          if (closed || observationId !== id) return;
-          const payload = raw as EphemeralPushPayload | undefined;
-          if (payload?.observationId !== id || !payload.event) return;
-          const ev = payload.event;
-          if (ev.kind === 'invalidated') {
-            emitStatus('disconnected');
-            return;
-          }
-          if (ev.kind === 'syncState') {
-            emitStatus(ev.syncState);
-            return;
-          }
-          if (ev.kind === 'entries') {
-            applySnapshot(ev.entries ?? {});
-            if (ev.syncState) emitStatus(ev.syncState);
-          }
-        });
-        detachListener = unsub ?? null;
 
-        try {
-          const initial = (await bridge.invoke('nativeWorkspaceMeta.observeEphemeral', {
-            workspaceId,
-            observationId: id,
-            channel,
-          })) as { entries?: Record<string, unknown>; syncState?: string } | undefined;
-          if (closed || observationId !== id) {
+        const scheduleRetry = () => {
+          if (isStopped() || retryTimer !== null) return;
+          const delayMs = Math.min(
+            EPHEMERAL_RETRY_BASE_MS * 2 ** Math.min(retryAttempt, 5),
+            EPHEMERAL_RETRY_MAX_MS
+          );
+          retryAttempt += 1;
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            if (isStopped()) return;
+            void startObservation();
+          }, delayMs);
+        };
+
+        const startObservation = async (): Promise<void> => {
+          if (isStopped()) return;
+          const id = crypto.randomUUID();
+          observationId = id;
+          const unsub = bridge.on?.(NATIVE_EPHEMERAL_EVENT_CHANNEL, (raw) => {
+            if (isStopped() || observationId !== id) return;
+            const payload = raw as EphemeralPushPayload | undefined;
+            if (payload?.observationId !== id || !payload.event) return;
+            const ev = payload.event;
+            if (ev.kind === 'invalidated') {
+              release();
+              emitStatus('disconnected');
+              scheduleRetry();
+              return;
+            }
+            if (ev.kind === 'syncState') {
+              emitStatus(ev.syncState);
+              return;
+            }
+            if (ev.kind === 'entries') {
+              applySnapshot(ev.entries ?? {});
+              if (ev.syncState) emitStatus(ev.syncState);
+            }
+          });
+          detachListener = unsub ?? null;
+
+          try {
+            const initial = (await bridge.invoke('nativeWorkspaceMeta.observeEphemeral', {
+              workspaceId,
+              observationId: id,
+              channel,
+            })) as { entries?: Record<string, unknown>; syncState?: string } | undefined;
+            if (isStopped() || observationId !== id) {
+              if (observationId === id) release();
+              else {
+                void bridge
+                  .invoke('nativeWorkspaceMeta.release', { observationId: id })
+                  .catch(() => {});
+              }
+              return;
+            }
+            applySnapshot(initial?.entries ?? {});
+            emitStatus(initial?.syncState);
+          } catch (error) {
+            if (isStopped() || observationId !== id) return;
             release();
-            return { ok: false as const, error: networkError('ephemeral_transport_closed') };
+            emitStatus('error');
+            onWarning?.(`app-server ephemeral observe failed (${channel})`, { error });
+            scheduleRetry();
           }
-          applySnapshot(initial?.entries ?? {});
-          emitStatus(initial?.syncState);
-          return {
-            ok: true as const,
-            value: {
-              unsubscribe: () => {
-                statusListeners.clear();
-                release();
-              },
-              get connected() {
-                return currentStatus === 'joined';
-              },
-              get status() {
-                return currentStatus === 'connecting' ? 'reconnecting' : currentStatus;
-              },
-              pendingLocalCount: 0,
-              writeBlocked: false,
-              resumeWrites: () => {},
-              onStatusChange: (listener) => {
-                statusListeners.add(listener);
-                return () => {
-                  statusListeners.delete(listener);
-                };
-              },
-              waitUntilSynced: async () => {},
-            },
-          };
-        } catch (error) {
+        };
+
+        await startObservation();
+        if (closed) {
+          clearRetryTimer();
           release();
-          return {
-            ok: false as const,
-            error: networkError(error),
-          };
+          return { ok: false as const, error: networkError('ephemeral_transport_closed') };
         }
+        return {
+          ok: true as const,
+          value: {
+            unsubscribe: () => {
+              unsubscribed = true;
+              clearRetryTimer();
+              statusListeners.clear();
+              release();
+            },
+            get connected() {
+              return currentStatus === 'joined';
+            },
+            get status() {
+              return currentStatus === 'connecting' ? 'reconnecting' : currentStatus;
+            },
+            pendingLocalCount: 0,
+            writeBlocked: false,
+            resumeWrites: () => {},
+            onStatusChange: (listener) => {
+              statusListeners.add(listener);
+              return () => {
+                statusListeners.delete(listener);
+              };
+            },
+            waitUntilSynced: async () => {},
+          },
+        };
       },
       async close() {
         closed = true;
+        clearRetryTimer();
         release();
       },
     };

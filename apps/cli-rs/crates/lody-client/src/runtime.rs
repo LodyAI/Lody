@@ -124,6 +124,15 @@ pub(crate) enum WorkspaceEvictionReason {
     Revoked,
 }
 
+/// Cached plaintext Streams RPC token scoped to one [`LodyClientRuntime`] instance.
+#[derive(Clone)]
+pub(crate) struct CachedPlaintextRpcToken {
+    pub(crate) token: zeroize::Zeroizing<String>,
+    pub(crate) gateway_base_url: String,
+    pub(crate) bucket_id: String,
+    pub(crate) expires_at_ms: u64,
+}
+
 /// Shared handles for idempotent, reentrancy-safe workspace eviction (`REQ-SYNC-07`).
 #[derive(Clone)]
 struct WorkspaceEvictionHandles {
@@ -133,6 +142,7 @@ struct WorkspaceEvictionHandles {
     session_sync: Arc<SessionSyncHub>,
     state: Arc<Mutex<RuntimePhase>>,
     plain_reads: Arc<Mutex<Option<Arc<crate::streams_remote_rpc::plain_reads::PlainReads>>>>,
+    plaintext_rpc_tokens: Arc<Mutex<BTreeMap<WorkspaceId, CachedPlaintextRpcToken>>>,
     role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
 }
 
@@ -188,6 +198,7 @@ impl WorkspaceEvictionHandles {
             }
         }
         let _removed_policy = self.role_policies.write().remove(workspace_id);
+        let _removed_plain_rpc_token = self.plaintext_rpc_tokens.lock().remove(workspace_id);
 
         if reason == WorkspaceEvictionReason::Revoked
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -226,22 +237,6 @@ impl WorkspaceEvictionHandles {
     }
 }
 
-/// Rebuilt profile-scoped transports returned by [`ProfileBackendFactory::build_for_profile`].
-pub struct SwappedProfileBackends {
-    pub control_backend: Arc<dyn LodyControlBackend>,
-    pub cloud_rpc: Option<Arc<dyn crate::e2ee::E2eeCloudRpcPort>>,
-    pub blind_backend_factory: Option<crate::e2ee_runtime::BlindE2eeBackendFactory>,
-    /// Optional synchronous commit hook invoked only after `LodyClientRuntime` has
-    /// swapped its own control backend, auth provider, and E2EE engine backends.
-    pub on_applied: Option<Box<dyn FnOnce() + Send>>,
-}
-
-/// Factory allowing L3 composition roots to rebuild profile-scoped control and E2EE
-/// transports when [`LodyClientRuntime::start`] switches to a different [`ServerProfile`].
-pub trait ProfileBackendFactory: Send + Sync {
-    fn build_for_profile(&self, profile: &ServerProfile) -> PortResult<SwappedProfileBackends>;
-}
-
 /// Shared L2 client runtime implementing [`LodyClientPort`] over [`loro_repo_client::RepoClient`].
 ///
 /// Enforces fail-closed E2EE anti-downgrade pinning before opening or writing any
@@ -251,10 +246,10 @@ pub trait ProfileBackendFactory: Send + Sync {
 pub struct LodyClientRuntime {
     pub(crate) plain_reads:
         Arc<Mutex<Option<Arc<crate::streams_remote_rpc::plain_reads::PlainReads>>>>,
+    pub(crate) plaintext_rpc_tokens: Arc<Mutex<BTreeMap<WorkspaceId, CachedPlaintextRpcToken>>>,
     pub(crate) mobile_cursor_key: std::sync::OnceLock<zeroize::Zeroizing<[u8; 32]>>,
     repo_client: Arc<RepoClient>,
     control_backend: RwLock<Arc<dyn LodyControlBackend>>,
-    profile_backend_factory: std::sync::OnceLock<Arc<dyn ProfileBackendFactory>>,
     host_bridge: Arc<dyn ClientHostBridge>,
     e2ee_engine: Arc<dyn ClientE2eeEngine>,
     clock: Arc<dyn ClockPort>,
@@ -320,6 +315,7 @@ impl LodyClientRuntime {
             Arc::clone(&default_role_policy),
         ));
         let plain_reads = Arc::new(Mutex::new(None));
+        let plaintext_rpc_tokens = Arc::new(Mutex::new(BTreeMap::new()));
         let state = Arc::new(Mutex::new(RuntimePhase::Stopped));
         let eviction = WorkspaceEvictionHandles {
             repo_client: Arc::clone(&repo_client),
@@ -328,6 +324,7 @@ impl LodyClientRuntime {
             session_sync: Arc::clone(&session_sync),
             state: Arc::clone(&state),
             plain_reads: Arc::clone(&plain_reads),
+            plaintext_rpc_tokens: Arc::clone(&plaintext_rpc_tokens),
             role_policies: Arc::clone(&role_policies),
         };
         let bus_for_e2ee_v1 = Arc::clone(&event_bus);
@@ -335,8 +332,10 @@ impl LodyClientRuntime {
         let eviction_v1 = eviction.clone();
         let e2ee_engine_v1 = Arc::clone(&e2ee_engine);
         let session_sync_pre_logout = Arc::clone(&session_sync);
+        let plaintext_tokens_pre_logout = Arc::clone(&plaintext_rpc_tokens);
         e2ee_engine.attach_pre_logout_hook(Arc::new(move || {
             session_sync_pre_logout.halt_all_for_logout();
+            plaintext_tokens_pre_logout.lock().clear();
         }));
         e2ee_engine.attach_event_sink(Arc::new(move |state| {
             match &state {
@@ -392,10 +391,10 @@ impl LodyClientRuntime {
         }));
         let runtime = Self {
             plain_reads,
+            plaintext_rpc_tokens,
             mobile_cursor_key: std::sync::OnceLock::new(),
             repo_client,
             control_backend: RwLock::new(control_backend),
-            profile_backend_factory: std::sync::OnceLock::new(),
             host_bridge,
             e2ee_engine,
             clock,
@@ -496,6 +495,7 @@ impl LodyClientRuntime {
             session_sync: Arc::clone(&self.session_sync),
             state: Arc::clone(&self.state),
             plain_reads: Arc::clone(&self.plain_reads),
+            plaintext_rpc_tokens: Arc::clone(&self.plaintext_rpc_tokens),
             role_policies: Arc::clone(&self.role_policies),
         }
     }
@@ -992,18 +992,6 @@ impl LodyClientRuntime {
         }
     }
 
-    /// Registers a [`ProfileBackendFactory`] invoked when [`Self::start`] switches server profiles.
-    #[must_use]
-    pub fn with_profile_backend_factory(self, factory: Arc<dyn ProfileBackendFactory>) -> Self {
-        drop(self.profile_backend_factory.set(factory));
-        self
-    }
-
-    /// Registers a [`ProfileBackendFactory`] invoked when [`Self::start`] switches server profiles.
-    pub fn set_profile_backend_factory(&self, factory: Arc<dyn ProfileBackendFactory>) {
-        drop(self.profile_backend_factory.set(factory));
-    }
-
     pub(crate) fn control_backend(&self) -> Arc<dyn LodyControlBackend> {
         Arc::clone(&self.control_backend.read())
     }
@@ -1287,6 +1275,7 @@ impl LodyClientRuntime {
     pub fn abort_unpublished_start(&self) {
         let prev = std::mem::replace(&mut *self.state.lock(), RuntimePhase::Stopped);
         self.close_plain_reads();
+        self.plaintext_rpc_tokens.lock().clear();
         self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();
         self.catalog_sync.stop_all();
@@ -1886,30 +1875,18 @@ impl LodyClientRuntime {
 
 #[async_trait]
 impl LodyClientPort for LodyClientRuntime {
+    fn open_desktop_window(
+        self: Arc<Self>,
+        sink: crate::desktop_workspace::DesktopEventSink,
+    ) -> Option<Arc<crate::desktop_workspace::DesktopWindow>> {
+        Some(Arc::new(crate::desktop_workspace::DesktopWindow::new(
+            self, sink,
+        )))
+    }
+
     async fn start(&self, config: ClientStartConfig) -> PortResult<()> {
         config.server_profile.validate()?;
         let connectivity = config.connectivity_mode()?;
-        let needs_backend_swap = *self.control_backend.read().profile() != config.server_profile;
-        if needs_backend_swap && let Some(factory) = self.profile_backend_factory.get() {
-            let swapped = factory.build_for_profile(&config.server_profile)?;
-            self.close_plain_reads();
-            self.e2ee_engine.clear_content_remotes();
-            self.session_sync.stop_all();
-            self.catalog_sync.stop_all();
-            self.doc_bridge.close_all();
-            self.e2ee_engine.clear_runtime_secrets().await;
-            self.e2ee_engine.replace_profile_backends(
-                Arc::clone(&swapped.control_backend),
-                swapped.cloud_rpc,
-                swapped.blind_backend_factory,
-            );
-            *self.control_backend.write() = Arc::clone(&swapped.control_backend);
-            self.auth_provider
-                .set_control_backend(swapped.control_backend);
-            if let Some(on_applied) = swapped.on_applied {
-                on_applied();
-            }
-        }
         let scoped_dir = config.server_profile.scoped_data_dir(&config.base_data_dir);
         self.e2ee_engine.set_legacy_ts_data_dir(&scoped_dir);
         self.e2ee_engine.set_pin_store_dir(&scoped_dir)?;
@@ -1924,6 +1901,7 @@ impl LodyClientPort for LodyClientRuntime {
             workspaces: BTreeMap::new(),
             title_gen_cancels: BTreeMap::new(),
         };
+        self.plaintext_rpc_tokens.lock().clear();
         self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();
         self.catalog_sync.stop_all();
@@ -1979,7 +1957,9 @@ impl LodyClientPort for LodyClientRuntime {
     async fn stop(&self) -> PortResult<()> {
         let prev = std::mem::replace(&mut *self.state.lock(), RuntimePhase::Stopped);
         self.close_plain_reads();
+        self.plaintext_rpc_tokens.lock().clear();
         let was_started = prev.is_running();
+        self.plaintext_rpc_tokens.lock().clear();
         self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();
         self.catalog_sync.stop_all();

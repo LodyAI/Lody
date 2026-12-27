@@ -17,6 +17,8 @@ import {
 } from '../src/app-server-wire';
 import {
   AppServerDiscoveryError,
+  AppServerUpgradeRequiredError,
+  detectAppServerUpgradeWhenLegacyMissing,
   discoverAppServer,
   discoverAppServerForDesktop,
   getAppServerMetadataPath,
@@ -420,9 +422,9 @@ describe('app-server-discovery & app-server-pipe', () => {
       await expect(abortedPromise).rejects.toThrow();
 
       holdClientReads = true;
-      await expect(
-        conn.request('never/responds', {}, { timeoutMs: 25 })
-      ).rejects.toThrow(/timed out/);
+      await expect(conn.request('never/responds', {}, { timeoutMs: 25 })).rejects.toThrow(
+        /timed out/
+      );
 
       const closeStart = Date.now();
       await conn.close();
@@ -535,6 +537,33 @@ describe('app-server-discovery & app-server-pipe', () => {
       ).toBe(false);
       expect(fs.existsSync(metaPath)).toBe(true);
     }
+  });
+
+  it('ignores dead-PID stale app-server.json in detectAppServerUpgradeWhenLegacyMissing', () => {
+    const dataDir = makePrivateDataDir();
+    writeMetadata(dataDir, {
+      pid: 999_999_999,
+      endpoint: 'unix:///tmp/stale-app-server.sock',
+      protocolVersion: APP_PROTOCOL_VERSION,
+      version: '0.125.0',
+      transport: APP_SERVER_TRANSPORT_RAW_PIPE_V1,
+    });
+
+    expect(
+      detectAppServerUpgradeWhenLegacyMissing({
+        dataDir,
+        env: {},
+        isPidAlive: () => false,
+      })
+    ).toBeNull();
+
+    expect(
+      detectAppServerUpgradeWhenLegacyMissing({
+        dataDir,
+        env: {},
+        isPidAlive: () => true,
+      })
+    ).toBeInstanceOf(AppServerUpgradeRequiredError);
   });
 
   it('classifies endpoint probe results into reachable, not_listening, and inconclusive', async () => {

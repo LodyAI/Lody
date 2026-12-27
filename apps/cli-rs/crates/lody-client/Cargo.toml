@@ -43,5 +43,8 @@ zeroize.workspace = true
 [target.'cfg(target_os = "android")'.dependencies]
 rustix = { workspace = true, features = ["fs"] }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

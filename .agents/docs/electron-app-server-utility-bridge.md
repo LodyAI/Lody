@@ -137,7 +137,7 @@ sequenceDiagram
 5. **Attach listeners before `port.start()` (`electron/electron#38121`, 2023-04-25)**: `MessagePortMain` buffers incoming messages silently until `port.start()` is called. Attach `'message'` and `'close'` first, route incoming messages through a `BufferedEmitter` (microtask-ordered drain) if downstream consumers attach asynchronously, and **drop empty frames (`data.byteLength === 0`)** emitted during port teardown (`common/ipc.mp.ts`).
 6. **Teardown on BOTH reload and close (`microsoft/vscode#291346`, 2026-01-28)**:
    - Main hooks `webContents.on('did-navigate', ...)`, `webContents.on('render-process-gone', ...)`, and `webContents.on('destroyed', ...)` to notify `app-server-bridge` to `.close()` the old window port immediately.
-   - Inside `app-server-bridge`, `port2.on('close', ...)` cancels all in-flight RPCs for that window, sends cleanup `doc-bridge/close` and `client/unsubscribe-events` plus a wire `close` frame, closes only that window's UDS/Named Pipe connection so `lody-app-server` frees its subscriptions and `DesktopWindow`, and clears that window's send/credit queues without affecting other windows.
+   - Inside `app-server-bridge`, `port2.on('close', ...)` cancels all in-flight RPCs for that window, sends a wire `close` frame, closes only that window's UDS/Named Pipe connection so `lody-app-server` frees its observations and `DesktopWindow`, and clears that window's send/credit queues without affecting other windows.
    - Inside Renderer, teardown rejects every pending RPC promise with a cancellation error and sets `port.onmessage = null; port.close()`.
 
 ---
@@ -214,7 +214,7 @@ Applies to `lody-app-server` (Rust server) and `app-server-bridge` (Node client)
 
 Status: being built behind the Nightly/Canary Rust engine switch. Until the switch takes over the UI data path, the renderer still uses its JS repository.
 
-The renderer keeps the `nativeWorkspaceMeta.*` contract (`packages/shared/src/native-workspace-meta-ipc.ts`). `app-server-doc-bridge.ts` sends each method over the bridge as `client/execute` with `Extended { namespace: "desktopWorkspace", action }`; Rust serves it in `crates/lody-client/src/desktop_workspace/`. Bytes travel as `{ "$bytes": "<base64>" }`. Loro replica documents such as Today keep using `doc-bridge/*`.
+The renderer keeps the `nativeWorkspaceMeta.*` contract (`packages/shared/src/native-workspace-meta-ipc.ts`). `app-server-doc-bridge.ts` sends each method over the bridge as `client/execute` with `Extended { namespace: "desktopWorkspace", action }`; Rust serves it in `crates/lody-client/src/desktop_workspace/`. Bytes travel as `{ "$bytes": "<base64>" }`.
 
 - **One connection per window.** Each connection owns one `DesktopWindow`. Its pushes (`desktop-workspace/event`) go only to that connection, and closing the connection ends its observations. The shared engine stays open.
 - **One store and one sync.** The daemon and the UI share one `LoroEngineHub`. `LodyClientRuntime::attach_workspace` is the only place that configures a workspace remote on the desktop. The daemon watches the engine for changes that must wake an Agent; it does not run a second room transport, which would upload downloaded content again.

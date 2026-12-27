@@ -270,6 +270,7 @@ import {
   getIpcServices,
   onIpcEvent,
   sendLocalSessionControl,
+  type LodyIpcInvokeBridge,
 } from '@/lib/electron-ipc-client';
 import { createRoostHistoryReplica, type RoostHistoryReplica } from '@/lib/roost-history-replica';
 import { encryptedRoostReplicaDbName } from '@/lib/roost-replica/db-names';
@@ -327,6 +328,11 @@ export function resolveWorkspaceRuntimeCacheIdentity(
     remoteCursorDbName: `lody-loro-stream-cursors-${namespace}`,
   };
 }
+
+export type WorkspaceStreamsPlane =
+  | { readonly kind: 'local-only' }
+  | { readonly kind: 'app-server'; readonly bridge: LodyIpcInvokeBridge }
+  | { readonly kind: 'renderer-streams' };
 
 export type ProtectedCodeCollabRole = {
   get(): 'read' | 'write';
@@ -841,15 +847,27 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   // Only the Rust app-server supports native per-session protection. The
   // shared TS host uses the paired provider for these documents and history.
   const externalPrivate = protectedContent && !getElectronIpcBridgeOverride()?.privateSessions;
+  const syncMode: PlatformSyncMode = protectedContent
+    ? 'cloud'
+    : (deps.syncMode ?? (isElectronLocalDataPlaneEnabled() ? 'dual' : 'cloud'));
+  // Historical name: true whenever a local plane exists (dual OR local).
+  const electronLocalDataPlane = syncMode !== 'cloud';
+  // False only on the local-only platform: no Streams member, no token
+  // provider, no cloud presence/RPC — zero cloud I/O by construction.
+  const cloudPlaneEnabled = syncMode !== 'local';
   const appServerBridge = getElectronIpcBridgeOverride();
-  const appServerOwnsStreams = nativeMeta !== null && appServerBridge?.appServerStreams === true;
+  const streamsPlane: WorkspaceStreamsPlane = !cloudPlaneEnabled
+    ? { kind: 'local-only' }
+    : nativeMeta !== null && appServerBridge?.appServerStreams === true
+      ? { kind: 'app-server', bridge: appServerBridge }
+      : { kind: 'renderer-streams' };
   const protectedDispatchAvailable =
     protectedContent &&
     Boolean(
       deps.e2ee?.supportsDispatch !== false &&
       deps.e2ee?.prepareDispatch &&
       deps.e2ee.acceptDispatchResponse &&
-      (appServerOwnsStreams || deps.e2ee.createRpcTokenProvider)
+      (streamsPlane.kind === 'app-server' || deps.e2ee.createRpcTokenProvider)
     );
   const protectedRpcAvailable =
     protectedDispatchAvailable &&
@@ -859,7 +877,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       deps.e2ee.acceptFeatureRpcResponse &&
       deps.e2ee.prepareDispatch &&
       deps.e2ee.acceptDispatchResponse &&
-      (appServerOwnsStreams || deps.e2ee.createRpcTokenProvider)
+      (streamsPlane.kind === 'app-server' || deps.e2ee.createRpcTokenProvider)
     );
   const ownsNativeDoc = (docId: string) =>
     !(externalPrivate && docId.startsWith('session-ps1_')) &&
@@ -981,14 +999,6 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const transportReady = createDeferred<void>();
   // Runtime dispose intentionally rejects this deferred; swallow that expected rejection.
   void transportReady.promise.catch(() => {});
-  const syncMode: PlatformSyncMode = protectedContent
-    ? 'cloud'
-    : (deps.syncMode ?? (isElectronLocalDataPlaneEnabled() ? 'dual' : 'cloud'));
-  // Historical name: true whenever a local plane exists (dual OR local).
-  const electronLocalDataPlane = syncMode !== 'cloud';
-  // False only on the local-only platform: no Streams member, no token
-  // provider, no cloud presence/RPC — zero cloud I/O by construction.
-  const cloudPlaneEnabled = syncMode !== 'local';
   const sharedWindowDocuments = new Map<string, LoroDoc>();
   const windowBootstrap =
     syncMode === 'local' && typeof BroadcastChannel !== 'undefined'
@@ -1109,12 +1119,15 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     repo.metadataMode === 'external' ? 'synced' : (metaTracker?.getSyncState() ?? 'idle');
 
   const workspaceId: WorkspaceId = deps.workspaceId;
-  const streamsWebSocketEnabled = appServerOwnsStreams
-    ? false
-    : isLoroStreamsWebSocketEnabled(
-        deps.streamsWebSocketEnabled,
-        import.meta.env.VITE_LORO_STREAMS_WS_ENABLED
-      );
+  const streamsWebSocketEnabled =
+    streamsPlane.kind === 'renderer-streams'
+      ? isLoroStreamsWebSocketEnabled(
+          deps.streamsWebSocketEnabled,
+          import.meta.env.VITE_LORO_STREAMS_WS_ENABLED
+        )
+      : false;
+  const encryptedRpcWarmEnabled =
+    protectedDispatchAvailable && (streamsPlane.kind === 'app-server' || streamsWebSocketEnabled);
 
   // Analytics is side-effect-only: never let a capture path throw into the
   // runtime control flow. The caller wires `onAnalyticsEvent` to PostHog.
@@ -1171,10 +1184,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     deps.onPresenceSnapshot?.(latestPresenceStates);
   };
   const wsAuthPoolKey = loroStreamsWebSocketAuthPoolKey(workspaceId, deps.accountId);
+  const ephemeralMode = streamsPlane.kind === 'app-server' ? 'app-server' : 'streams';
   const appServerPresenceAdapter =
-    appServerOwnsStreams && appServerBridge
+    streamsPlane.kind === 'app-server'
       ? createAppServerEphemeralAdapter({
-          bridge: appServerBridge,
+          bridge: streamsPlane.bridge,
           workspaceId,
           channel: 'presence',
           ttlMs: LODY_PRESENCE_TTL_MS,
@@ -1182,9 +1196,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         })
       : undefined;
   const appServerMonitorAdapter =
-    appServerOwnsStreams && appServerBridge
+    streamsPlane.kind === 'app-server'
       ? createAppServerEphemeralAdapter({
-          bridge: appServerBridge,
+          bridge: streamsPlane.bridge,
           workspaceId,
           channel: 'machine-monitor',
           ttlMs: LODY_MACHINE_MONITOR_STATE_TTL_MS,
@@ -1192,9 +1206,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         })
       : undefined;
   const appServerSuggestionsAdapter =
-    appServerOwnsStreams && appServerBridge
+    streamsPlane.kind === 'app-server'
       ? createAppServerEphemeralAdapter({
-          bridge: appServerBridge,
+          bridge: streamsPlane.bridge,
           workspaceId,
           channel: 'prompt-suggestions',
           ttlMs: PROMPT_SUGGESTION_TTL_MS,
@@ -1205,12 +1219,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const presenceTransport = new WorkspacePresenceTransport({
     workspaceId,
     authPoolKey: wsAuthPoolKey,
+    mode: ephemeralMode,
     minimal: protectedContent,
     ...(appServerPresenceAdapter
       ? {
-          createStore: appServerPresenceAdapter.createStore as ConstructorParameters<
-            typeof WorkspacePresenceTransport
-          >[0]['createStore'],
+          createStore: appServerPresenceAdapter.createStore,
           createTransport: appServerPresenceAdapter.createTransport,
         }
       : {}),
@@ -1225,11 +1238,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const machineMonitorTransport = new WorkspaceMachineMonitorTransport({
     workspaceId,
     authPoolKey: wsAuthPoolKey,
+    mode: ephemeralMode,
     ...(appServerMonitorAdapter
       ? {
-          createStore: appServerMonitorAdapter.createStore as ConstructorParameters<
-            typeof WorkspaceMachineMonitorTransport
-          >[0]['createStore'],
+          createStore: appServerMonitorAdapter.createStore,
           createTransport: appServerMonitorAdapter.createTransport,
         }
       : {}),
@@ -1238,6 +1250,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const promptSuggestions = new WorkspacePromptSuggestions({
     workspaceId,
     authPoolKey: wsAuthPoolKey,
+    mode: ephemeralMode,
     resolvePlane: (machineId) => targetRouter.getPlaneForMachine(machineId),
     ...(appServerSuggestionsAdapter
       ? {
@@ -1512,12 +1525,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     (electronLocalDataPlane || (!!authToken && isBrowserOnline()));
 
   const cloudMetaSyncRoomId = `cloud-meta:${getLoroMetaStreamId(workspaceId)}`;
+  const isEphemeralHealthRoom = (roomId: string): boolean =>
+    roomId.startsWith('presence:') ||
+    roomId.startsWith('machine-monitor:') ||
+    roomId.startsWith('prompt-suggestions:');
   const isCloudHealthRoom = (roomId: string): boolean => {
-    if (
-      roomId.startsWith('presence:') ||
-      roomId.startsWith('machine-monitor:') ||
-      roomId.startsWith('prompt-suggestions:')
-    ) {
+    if (isEphemeralHealthRoom(roomId)) {
       return true;
     }
     if (roomId === cloudMetaSyncRoomId) {
@@ -1534,10 +1547,16 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   // health into roomSyncRegistry, so "anything broken?" is a single scan.
   const hasReconnectableProblem = (): boolean =>
     canRunLocalReconnect() &&
-    roomSyncRegistry.anyNeedsReconnect(electronLocalDataPlane ? isLocalHealthRoom : undefined);
+    roomSyncRegistry.anyNeedsReconnect(
+      electronLocalDataPlane
+        ? isLocalHealthRoom
+        : streamsPlane.kind === 'app-server'
+          ? (roomId) => !isEphemeralHealthRoom(roomId)
+          : undefined
+    );
 
   const canRunCloudReconnect = (): boolean =>
-    cloudPlaneEnabled &&
+    streamsPlane.kind !== 'local-only' &&
     electronLocalDataPlane &&
     !disposePromise &&
     !!authToken &&
@@ -1556,11 +1575,15 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const listCloudTransportProblemRooms = (): string[] =>
     listCloudTransportProblemEntries().map((entry) => `${entry.room.kind}:${entry.room.id}`);
 
-  const hasCloudReconnectableProblem = (): boolean =>
-    canRunCloudReconnect() &&
-    (!cloudTransportAttached ||
+  const hasCloudReconnectableProblem = (): boolean => {
+    if (!canRunCloudReconnect()) return false;
+    if (!cloudTransportAttached) return true;
+    if (streamsPlane.kind !== 'renderer-streams') return false;
+    return (
       roomSyncRegistry.anyNeedsReconnect(isCloudHealthRoom) ||
-      listCloudTransportProblemRooms().length > 0);
+      listCloudTransportProblemRooms().length > 0
+    );
+  };
 
   const notifyConnectionStateInputsChanged = () => {
     for (const wake of sessionReaderWakeListeners) wake();
@@ -2401,11 +2424,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     shardHostSuffix?: string;
   }> => {
     await waitForContentAdmission(options?.signal);
-    if (!cloudPlaneEnabled) {
-      throw new Error('Streams access is disabled in local-only sync mode');
-    }
-    if (appServerOwnsStreams) {
-      throw new Error('app_server_owns_streams');
+    switch (streamsPlane.kind) {
+      case 'local-only':
+        throw new Error('Streams access is disabled in local-only sync mode');
+      case 'app-server':
+        throw new Error('app_server_owns_streams');
+      case 'renderer-streams':
+        break;
     }
     const readGrantToken = async (provider: LoroStreamsTokenProviderLegacy): Promise<string> => {
       if (!options?.forceRefresh) {
@@ -2512,6 +2537,23 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     }
   };
 
+  const prewarmMachineRpcDispatcher = (client: LoroStreamsJsonStreamClient): void => {
+    // Pre-warm the shared RPC response dispatcher (create/join of the
+    // response stream) so the first machine RPC of the session doesn't pay
+    // those round-trips on its critical path. This is RPC-only: it never
+    // attaches a durable StreamsTransportAdapter to the renderer repo.
+    void (async () => {
+      try {
+        await getMachineRpcResponseDispatcher(client).start();
+      } catch (error) {
+        console.warn('Failed to pre-warm machine RPC response dispatcher', {
+          workspaceId,
+          error,
+        });
+      }
+    })();
+  };
+
   const createMachineRpcJsonStreamClient = (
     provider: LoroStreamsTokenProviderLegacy,
     streamsBaseUrl: string
@@ -2543,21 +2585,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           getStreamsShardHostSuffixForProvider(provider)
         ),
       });
-      // Pre-warm the shared RPC response dispatcher (create/join of the
-      // response stream) so the first machine RPC of the session doesn't pay
-      // those round-trips on its critical path. This is RPC-only: it never
-      // attaches a durable StreamsTransportAdapter to the renderer repo.
-      const warmClient = jsonStreamClient;
-      void (async () => {
-        try {
-          await getMachineRpcResponseDispatcher(warmClient).start();
-        } catch (error) {
-          console.warn('Failed to pre-warm machine RPC response dispatcher', {
-            workspaceId,
-            error,
-          });
-        }
-      })();
+      prewarmMachineRpcDispatcher(jsonStreamClient);
     }
     return jsonStreamClient;
   };
@@ -2571,26 +2599,24 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     }
 
     const ready = (async () => {
-      if (appServerOwnsStreams && appServerBridge && !protectedContent) {
-        await waitForContentAdmission();
-        if (!cloudPlaneEnabled) {
+      switch (streamsPlane.kind) {
+        case 'local-only':
           throw new Error('Streams RPC is disabled in local-only sync mode');
-        }
-        if (!jsonStreamClient) {
-          jsonStreamClient = createAppServerPlaintextRpcClient(appServerBridge, workspaceId);
-          const warmClient = jsonStreamClient;
-          void (async () => {
-            try {
-              await getMachineRpcResponseDispatcher(warmClient).start();
-            } catch (error) {
-              console.warn('Failed to pre-warm machine RPC response dispatcher', {
-                workspaceId,
-                error,
-              });
+        case 'app-server':
+          if (!protectedContent) {
+            await waitForContentAdmission();
+            if (!jsonStreamClient) {
+              jsonStreamClient = createAppServerPlaintextRpcClient(
+                streamsPlane.bridge,
+                workspaceId
+              );
+              prewarmMachineRpcDispatcher(jsonStreamClient);
             }
-          })();
-        }
-        return jsonStreamClient;
+            return jsonStreamClient;
+          }
+          break;
+        case 'renderer-streams':
+          break;
       }
       const { provider, streamsBaseUrl } = await prepareStreamsAccess();
       return createMachineRpcJsonStreamClient(provider, streamsBaseUrl);
@@ -2617,6 +2643,23 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     | ReturnType<typeof import('./encrypted-dispatch-legacy').createEncryptedDispatchLegacy>
     | ReturnType<typeof createAppServerEncryptedDispatch>
     | undefined;
+  const ensureAppServerEncryptedDispatch = () => {
+    if (streamsPlane.kind !== 'app-server') {
+      throw new Error('e2ee_rpc_unavailable');
+    }
+    const native = deps.e2ee;
+    if (!native?.prepareDispatch || !native.acceptDispatchResponse) {
+      throw new Error('e2ee_rpc_unavailable');
+    }
+    encryptedDispatch ??= createAppServerEncryptedDispatch({
+      bridge: streamsPlane.bridge,
+      workspaceId,
+      prepare: native.prepareDispatch,
+      prepareFeature: native.prepareFeatureRpc,
+      acceptFeature: native.acceptFeatureRpcResponse,
+    });
+    return encryptedDispatch;
+  };
   const getOrCreateEncryptedDispatch = (
     createEncryptedDispatchLegacy: typeof import('./encrypted-dispatch-legacy').createEncryptedDispatchLegacy
   ) => {
@@ -2624,15 +2667,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     if (!native?.prepareDispatch || !native.acceptDispatchResponse)
       throw new Error('e2ee_rpc_unavailable');
     if (!encryptedDispatch) {
-      if (appServerOwnsStreams && appServerBridge) {
-        encryptedDispatch = createAppServerEncryptedDispatch({
-          bridge: appServerBridge,
-          workspaceId,
-          prepare: native.prepareDispatch,
-          prepareFeature: native.prepareFeatureRpc,
-          acceptFeature: native.acceptFeatureRpcResponse,
-        });
-        return encryptedDispatch;
+      if (streamsPlane.kind === 'app-server') {
+        return ensureAppServerEncryptedDispatch();
       }
       let dispatchRpcToken:
         | ReturnType<NonNullable<typeof deps.e2ee>['createRpcTokenProvider']>
@@ -2703,19 +2739,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const ensureEncryptedRpc = async () => {
     if (disposePromise) throw new Error('Runtime disposed');
     if (!encryptedDispatch) {
-      if (appServerOwnsStreams && appServerBridge) {
-        const native = deps.e2ee;
-        if (!native?.prepareDispatch || !native.acceptDispatchResponse) {
-          throw new Error('e2ee_rpc_unavailable');
-        }
-        encryptedDispatch = createAppServerEncryptedDispatch({
-          bridge: appServerBridge,
-          workspaceId,
-          prepare: native.prepareDispatch,
-          prepareFeature: native.prepareFeatureRpc,
-          acceptFeature: native.acceptFeatureRpcResponse,
-        });
-        return encryptedDispatch;
+      if (streamsPlane.kind === 'app-server') {
+        return ensureAppServerEncryptedDispatch();
       }
       const { createEncryptedDispatchLegacy } = await import('./encrypted-dispatch-legacy');
       if (disposePromise) throw new Error('Runtime disposed');
@@ -2726,9 +2751,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const warmEncryptedRpc = (targetGeneration?: number): void => {
     if (
       disposePromise ||
-      !protectedDispatchAvailable ||
-      (!streamsWebSocketEnabled && !appServerOwnsStreams) ||
-      !cloudPlaneEnabled ||
+      !encryptedRpcWarmEnabled ||
+      streamsPlane.kind === 'local-only' ||
       !authToken
     ) {
       return;
@@ -2775,7 +2799,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         !protectedRpcAvailable ||
         !deps.e2ee?.prepareFeatureRpc ||
         !deps.e2ee.acceptFeatureRpcResponse ||
-        (!appServerOwnsStreams && !deps.e2ee.createRpcTokenProvider)
+        (streamsPlane.kind !== 'app-server' && !deps.e2ee.createRpcTokenProvider)
       )
         throw new Error('e2ee_rpc_unavailable');
       const existing = machineRpcClients.get(machineId);
@@ -4606,75 +4630,68 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   };
 
   const startPresenceTransport = () => {
-    if (appServerOwnsStreams) {
-      const noopAuth = async () => undefined;
-      presenceTransport.start({
-        webSocketEnabled: false,
-        baseUrl: 'https://app-server.invalid',
-        auth: noopAuth,
-      });
-      if (protectedContent) return;
-      promptSuggestions.start({
-        webSocketEnabled: false,
-        baseUrl: 'https://app-server.invalid',
-        auth: noopAuth,
-      });
-      machineMonitorTransport.start({
-        webSocketEnabled: false,
-        baseUrl: 'https://app-server.invalid',
-        auth: noopAuth,
-      });
-      return;
-    }
-    if (!streamsTokenProvider) {
-      console.warn(
-        'createWorkspaceRuntime: cannot start presence transport without token provider',
-        {
-          workspaceId,
+    switch (streamsPlane.kind) {
+      case 'local-only':
+        return;
+      case 'app-server': {
+        presenceTransport.start({ mode: 'app-server' });
+        if (protectedContent) return;
+        promptSuggestions.start({ mode: 'app-server' });
+        machineMonitorTransport.start({ mode: 'app-server' });
+        return;
+      }
+      case 'renderer-streams': {
+        if (!streamsTokenProvider) {
+          console.warn(
+            'createWorkspaceRuntime: cannot start presence transport without token provider',
+            {
+              workspaceId,
+            }
+          );
+          return;
         }
-      );
-      return;
+        const durableBaseUrl = getStreamsBaseUrlForProvider(streamsTokenProvider);
+        const shardHostSuffix = getStreamsShardHostSuffixForProvider(streamsTokenProvider);
+        const presenceBaseUrl = getLoroStreamsPresenceBaseUrl(
+          durableBaseUrl,
+          undefined,
+          shardHostSuffix
+        );
+        console.info('createWorkspaceRuntime: starting workspace presence transport', {
+          workspaceId,
+          baseUrl: presenceBaseUrl,
+          durableBaseUrl,
+          shardHostSuffix,
+        });
+        const bucketId = protectedContent ? deps.e2ee?.bucketId() : undefined;
+        if (protectedContent && !bucketId) throw new Error('e2ee_content_configuration');
+        const sharedAuth = streamsTokenAuthCallback ?? streamsTokenProvider.createAuthCallback();
+        const sharedWsAuth = streamsWebSocketEnabled ? workspaceStreamsWebSocketAuth : undefined;
+        presenceTransport.start({
+          ...(bucketId ? { bucketId } : {}),
+          webSocketEnabled: streamsWebSocketEnabled,
+          webSocketAuth: sharedWsAuth,
+          baseUrl: durableBaseUrl,
+          auth: sharedAuth,
+          shardHostSuffix,
+        });
+        if (protectedContent) return;
+        promptSuggestions.start({
+          webSocketEnabled: streamsWebSocketEnabled,
+          webSocketAuth: sharedWsAuth,
+          baseUrl: durableBaseUrl,
+          auth: sharedAuth,
+          shardHostSuffix,
+        });
+        machineMonitorTransport.start({
+          webSocketEnabled: streamsWebSocketEnabled,
+          webSocketAuth: sharedWsAuth,
+          baseUrl: durableBaseUrl,
+          auth: sharedAuth,
+          shardHostSuffix,
+        });
+      }
     }
-    const durableBaseUrl = getStreamsBaseUrlForProvider(streamsTokenProvider);
-    const shardHostSuffix = getStreamsShardHostSuffixForProvider(streamsTokenProvider);
-    const presenceBaseUrl = getLoroStreamsPresenceBaseUrl(
-      durableBaseUrl,
-      undefined,
-      shardHostSuffix
-    );
-    console.info('createWorkspaceRuntime: starting workspace presence transport', {
-      workspaceId,
-      baseUrl: presenceBaseUrl,
-      durableBaseUrl,
-      shardHostSuffix,
-    });
-    const bucketId = protectedContent ? deps.e2ee?.bucketId() : undefined;
-    if (protectedContent && !bucketId) throw new Error('e2ee_content_configuration');
-    const sharedAuth = streamsTokenAuthCallback ?? streamsTokenProvider.createAuthCallback();
-    const sharedWsAuth = streamsWebSocketEnabled ? workspaceStreamsWebSocketAuth : undefined;
-    presenceTransport.start({
-      ...(bucketId ? { bucketId } : {}),
-      webSocketEnabled: streamsWebSocketEnabled,
-      webSocketAuth: sharedWsAuth,
-      baseUrl: durableBaseUrl,
-      auth: sharedAuth,
-      shardHostSuffix,
-    });
-    if (protectedContent) return;
-    promptSuggestions.start({
-      webSocketEnabled: streamsWebSocketEnabled,
-      webSocketAuth: sharedWsAuth,
-      baseUrl: durableBaseUrl,
-      auth: sharedAuth,
-      shardHostSuffix,
-    });
-    machineMonitorTransport.start({
-      webSocketEnabled: streamsWebSocketEnabled,
-      webSocketAuth: sharedWsAuth,
-      baseUrl: durableBaseUrl,
-      auth: sharedAuth,
-      shardHostSuffix,
-    });
   };
 
   const attachLocalLoroDataPlaneTransport = async () => {
@@ -4812,6 +4829,38 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       });
   };
 
+  const mountAppServerPlane = async (options: {
+    startPresence: boolean;
+    generation?: number;
+    isCurrent: () => boolean;
+    onMounted: () => void;
+    label: string;
+    startedAt: number;
+  }): Promise<void> => {
+    await waitForContentAdmission();
+    if (!options.isCurrent()) {
+      return;
+    }
+    if (options.startPresence) {
+      startPresenceTransport();
+    }
+    if (!protectedContent) {
+      void ensureMachineRpcStreamsClient().catch((error) => {
+        console.warn('Failed to initialize app-server plaintext RPC client', {
+          workspaceId,
+          error,
+        });
+      });
+    } else if (encryptedRpcWarmEnabled) {
+      warmEncryptedRpc(options.generation);
+    }
+    options.onMounted();
+    console.info(options.label, {
+      workspaceId,
+      elapsedMs: Date.now() - options.startedAt,
+    });
+  };
+
   const attachTransportAdapter = async (options: {
     startPresence: boolean;
     generation: number;
@@ -4828,29 +4877,22 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       hasAuthToken: !!authToken,
     });
     try {
-      if (appServerOwnsStreams) {
-        await waitForContentAdmission();
-        assertCurrentGeneration();
-        if (shouldStartPresence) {
-          startPresenceTransport();
-        }
-        if (!protectedContent) {
-          void ensureMachineRpcStreamsClient().catch((error) => {
-            console.warn('Failed to initialize app-server plaintext RPC client', {
-              workspaceId,
-              error,
-            });
-          });
-        } else if (protectedDispatchAvailable) {
-          warmEncryptedRpc(options.generation);
-        }
-        transportAttached = true;
-        transportReady.resolve();
-        console.info('createWorkspaceRuntime: app-server owns workspace streams', {
-          workspaceId,
-          elapsedMs: Date.now() - startedAt,
+      if (streamsPlane.kind === 'app-server') {
+        await mountAppServerPlane({
+          startPresence: shouldStartPresence,
+          generation: options.generation,
+          isCurrent: () => {
+            assertCurrentGeneration();
+            return true;
+          },
+          onMounted: () => {
+            transportAttached = true;
+            transportReady.resolve();
+            emitControlConnectionState();
+          },
+          label: 'createWorkspaceRuntime: app-server owns workspace streams',
+          startedAt,
         });
-        emitControlConnectionState();
         return;
       }
       console.debug('createWorkspaceRuntime: prefetching Loro Streams token', { workspaceId });
@@ -5012,27 +5054,16 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     }
     const pendingAttach = (async () => {
       const startedAt = Date.now();
-      if (appServerOwnsStreams) {
-        await waitForContentAdmission();
-        if (disposePromise || !authToken || !transportAttached) {
-          return;
-        }
-        startPresenceTransport();
-        if (!protectedContent) {
-          void ensureMachineRpcStreamsClient().catch((error) => {
-            console.warn('Failed to initialize app-server plaintext RPC client', {
-              workspaceId,
-              error,
-            });
-          });
-        } else if (protectedDispatchAvailable) {
-          warmEncryptedRpc();
-        }
-        cloudTransportAttached = true;
-        notifyConnectionStateInputsChanged();
-        console.info('createWorkspaceRuntime: app-server owns cloud data plane', {
-          workspaceId,
-          elapsedMs: Date.now() - startedAt,
+      if (streamsPlane.kind === 'app-server') {
+        await mountAppServerPlane({
+          startPresence: true,
+          isCurrent: () => !disposePromise && Boolean(authToken) && transportAttached,
+          onMounted: () => {
+            cloudTransportAttached = true;
+            notifyConnectionStateInputsChanged();
+          },
+          label: 'createWorkspaceRuntime: app-server owns cloud data plane',
+          startedAt,
         });
         return;
       }
@@ -5548,8 +5579,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       for (const replica of activeRoostReplicas) replica.refresh();
       if (previousAuthToken && cloudTransportAttached) {
         cloudReconnectLoop?.trigger('token-refresh');
-        if (protectedDispatchAvailable && (streamsWebSocketEnabled || appServerOwnsStreams))
-          warmEncryptedRpc();
+        if (encryptedRpcWarmEnabled) warmEncryptedRpc();
         return;
       }
       try {
@@ -5577,8 +5607,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       // recover now. The forced run is immediate but remains part of the same
       // recovery episode, so repeated rotations cannot erase its backoff.
       localReconnectLoop?.trigger('token-refresh');
-      if (protectedDispatchAvailable && (streamsWebSocketEnabled || appServerOwnsStreams))
-        warmEncryptedRpc();
+      if (encryptedRpcWarmEnabled) warmEncryptedRpc();
       return;
     }
 
@@ -5715,17 +5744,18 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       // Presence restart is a real teardown. Do it for known terminal states,
       // and for browser wake/online edges when the ephemeral stream looks stale
       // or stuck in a non-synced state.
-      const presenceProblem = !electronLocalDataPlane && presenceTransport.needsReconnect();
+      const managesEphemeral = !electronLocalDataPlane && streamsPlane.kind === 'renderer-streams';
+      const presenceProblem = managesEphemeral && presenceTransport.needsReconnect();
       const machineMonitorProblem =
-        !electronLocalDataPlane &&
+        managesEphemeral &&
         (machineMonitorTransport.needsReconnect() || promptSuggestions.needsReconnect());
       const restartPresenceForWake =
-        !electronLocalDataPlane &&
+        managesEphemeral &&
         force &&
         (triggerReason === 'visibility-wake' || triggerReason === 'network-online') &&
         presenceTransport.shouldRestartOnExternalWake();
       const restartMachineMonitorForWake =
-        !electronLocalDataPlane &&
+        managesEphemeral &&
         force &&
         (triggerReason === 'visibility-wake' || triggerReason === 'network-online') &&
         (machineMonitorTransport.shouldRestartOnExternalWake() ||
@@ -5770,8 +5800,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           });
         }
         if (initialMetaSyncFailed && !initialMetaSyncCompleted && !electronLocalDataPlane) {
-          await restartDurableTransportForMetaSyncRecovery(reason);
-        } else {
+          if (streamsPlane.kind === 'renderer-streams') {
+            await restartDurableTransportForMetaSyncRecovery(reason);
+          }
+        } else if (electronLocalDataPlane || streamsPlane.kind === 'renderer-streams') {
           const shouldVerifyLive =
             !electronLocalDataPlane && force && streamsWebSocketEnabled && Boolean(verifyLive);
           await repo.reconnect(
@@ -5788,13 +5820,14 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         }
       }
       if (
+        managesEphemeral &&
         (presenceProblem ||
           restartPresenceForWake ||
           machineMonitorProblem ||
           restartMachineMonitorForWake) &&
         !disposePromise &&
         transportAttached &&
-        (streamsTokenProvider || appServerOwnsStreams)
+        streamsTokenProvider
       ) {
         console.info(
           'createWorkspaceRuntime: restarting ephemeral transports after reconnect signal',
@@ -5813,7 +5846,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           promptSuggestions.stop(),
         ]);
         // Re-check: teardownTransport() may have run while stop() awaited.
-        if (!disposePromise && transportAttached && (streamsTokenProvider || appServerOwnsStreams)) {
+        if (!disposePromise && transportAttached && streamsTokenProvider) {
           startPresenceTransport();
         }
       }
@@ -5863,15 +5896,19 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       getRetryDelayMs: (defaultDelayMs) => {
         const roomDelayMs = cloudRoomRecovery.getRetryDelayMs(defaultDelayMs);
         return !cloudTransportAttached ||
-          presenceTransport.needsReconnect() ||
-          machineMonitorTransport.needsReconnect() ||
-          promptSuggestions.needsReconnect()
+          (streamsPlane.kind === 'renderer-streams' &&
+            (presenceTransport.needsReconnect() ||
+              machineMonitorTransport.needsReconnect() ||
+              promptSuggestions.needsReconnect()))
           ? Math.min(defaultDelayMs, roomDelayMs)
           : roomDelayMs;
       },
       reconnect: async ({ force, triggerReason, verifyLive }) => {
         if (!cloudTransportAttached) {
           await attachCloudPlaneTransport();
+          return;
+        }
+        if (streamsPlane.kind !== 'renderer-streams') {
           return;
         }
         const durableProblemRooms = roomSyncRegistry.listNeedsReconnect(
@@ -5909,18 +5946,14 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           (restartPresence || restartMachineMonitor) &&
           !disposePromise &&
           cloudTransportAttached &&
-          (streamsTokenProvider || appServerOwnsStreams)
+          streamsTokenProvider
         ) {
           await Promise.all([
             presenceTransport.stop({ retainSnapshot: true }),
             machineMonitorTransport.stop(),
             promptSuggestions.stop(),
           ]);
-          if (
-            !disposePromise &&
-            cloudTransportAttached &&
-            (streamsTokenProvider || appServerOwnsStreams)
-          ) {
+          if (!disposePromise && cloudTransportAttached && streamsTokenProvider) {
             startPresenceTransport();
           }
         }
@@ -7777,11 +7810,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     notifyBackgroundSyncEnvChange();
     triggerReconnect('network-online', { verifyLive: true });
     machineRpcResponseDispatcher?.wake?.();
-    if (
-      protectedDispatchAvailable &&
-      (streamsWebSocketEnabled || appServerOwnsStreams) &&
-      (transportAttached || cloudTransportAttached)
-    ) {
+    if (encryptedRpcWarmEnabled && (transportAttached || cloudTransportAttached)) {
       warmEncryptedRpc();
     }
     resumePendingInputs?.();

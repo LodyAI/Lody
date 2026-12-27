@@ -1288,6 +1288,26 @@ impl LoroE2eeRuntimeEngine {
         Ok(status)
     }
 
+    pub(super) fn release_desktop_reader_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        reader_owner: Option<&str>,
+    ) {
+        let mut readers_map = self.desktop_readers.write();
+        if let Some(entries) = readers_map.get_mut(workspace_id) {
+            if let Some(owner) = reader_owner {
+                entries.remove(owner);
+            } else {
+                entries.clear();
+            }
+            if entries.is_empty() {
+                readers_map.remove(workspace_id);
+                drop(readers_map);
+                self.open_key_rounds.cancel_workspace(workspace_id);
+            }
+        }
+    }
+
     pub(super) async fn handle_desktop_close(
         &self,
         workspace_id: &WorkspaceId,
@@ -1303,23 +1323,7 @@ impl LoroE2eeRuntimeEngine {
         }
 
         let reader_owner = optional_str(payload, "readerOwner");
-        let mut readers_map = self.desktop_readers.write();
-        if let Some(entries) = readers_map.get_mut(workspace_id) {
-            if let Some(owner) = reader_owner {
-                entries.remove(owner);
-            } else {
-                entries.clear();
-            }
-            if entries.is_empty() {
-                readers_map.remove(workspace_id);
-                drop(readers_map);
-                self.open_key_rounds.cancel_workspace(workspace_id);
-            } else {
-                drop(readers_map);
-            }
-        } else {
-            drop(readers_map);
-        }
+        self.release_desktop_reader_lease(workspace_id, reader_owner);
 
         Ok(json!({ "workspaceId": workspace_id.0, "closed": true }))
     }
@@ -1360,7 +1364,7 @@ impl LoroE2eeRuntimeEngine {
 
         let has_matching_reader =
             self.has_matching_desktop_reader(workspace_id, expected_account, &acct_res);
-        if !has_matching_reader && !self.is_workspace_unlocked(workspace_id) {
+        if !has_matching_reader {
             return match self.pinned_mode(workspace_id) {
                 Some(WorkspaceSecurityMode::Encrypted { .. }) => {
                     Err(PortError::new(PortErrorKind::Unavailable, "e2ee_not_open"))
@@ -1410,7 +1414,7 @@ impl LoroE2eeRuntimeEngine {
         let gid = decode_hex_32(&genesis_hash, "genesisHash")?;
         let has_matching_reader =
             self.has_matching_desktop_reader(workspace_id, expected_account, &acct_res);
-        if !has_matching_reader && !self.is_workspace_unlocked(workspace_id) {
+        if !has_matching_reader {
             if let Some(stored) = self
                 .store
                 .load(&self.custody_scope(gid))

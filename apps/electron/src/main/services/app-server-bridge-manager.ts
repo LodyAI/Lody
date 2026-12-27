@@ -7,8 +7,7 @@ import {
   MessageChannelMain,
   utilityProcess,
   type IpcMainEvent,
-  type MessagePortMain,
-  type WebContents
+  type MessagePortMain
 } from 'electron'
 import { nodeProcessLive } from '@lody/shared/node/process'
 import {
@@ -16,7 +15,7 @@ import {
   APP_SERVER_BRIDGE_PORT_CHANNEL,
   APP_SERVER_BRIDGE_REISSUE_CHANNEL,
   type AppServerWindowScope
-} from '../../shared/app-server-wire'
+} from '@lody/shared/app-server-wire'
 import type { BridgeToMainMessage, MainToBridgeMessage } from '../app-server-bridge'
 import { getDesktopLog } from '../desktop-log'
 import { redactDesktopLogText, type DesktopLog } from '../desktop-log-core'
@@ -562,6 +561,20 @@ export class AppServerBridgeManager {
     await this.waitUntilReady()
   }
 
+  async reconfigure(): Promise<void> {
+    if (this.disposed || this.shuttingDown) {
+      throw new Error('AppServerBridgeManager has been shut down')
+    }
+    if (!this.activeInstance || !this.ipcReady) {
+      await this.retryRecovery()
+      return
+    }
+    const instance = this.activeInstance
+    this.bridgeReady = false
+    await this.configureBridgeInstanceAsync(instance)
+    await this.waitUntilReady()
+  }
+
   async waitUntilReady(timeoutMs = this.readyTimeoutMs): Promise<void> {
     if (this.bridgeReady && this.activeInstance) {
       return
@@ -908,11 +921,14 @@ export class AppServerBridgeManager {
         clearTimeout(record.reconnectTimer)
         record.reconnectTimer = null
       }
+      record.detachListeners?.()
     }
+    this.activeWindows.clear()
     this.rejectReadyWaiters(new Error('AppServerBridgeManager shutting down'))
 
     const instance = this.activeInstance
     if (!instance) {
+      this.instancesByServiceName.clear()
       this.unsubscribeGone?.()
       this.unsubscribeGone = null
       for (const timer of this.zombieTimers) clearTimeout(timer)
@@ -961,6 +977,7 @@ export class AppServerBridgeManager {
     }
 
     this.activeInstance = null
+    this.instancesByServiceName.clear()
     this.unsubscribeGone?.()
     this.unsubscribeGone = null
   }
@@ -1025,38 +1042,39 @@ export class AppServerBridgeManager {
     sender.on('destroyed', onDestroyed)
   }
 
+  private async configureBridgeInstanceAsync(instance: ActiveChildInstance): Promise<void> {
+    const cfg = await Promise.resolve(this.resolveConfig())
+    if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
+    this.currentAccountEpoch = Math.max(this.currentAccountEpoch, cfg.accountEpoch)
+    this.currentWorkspaceEpoch = Math.max(this.currentWorkspaceEpoch, cfg.workspaceEpoch)
+    const effectiveLocalAgentEnabled =
+      this.dataPlaneEnabled !== undefined ? this.dataPlaneEnabled : cfg.localAgentEnabled
+    instance.child.postMessage({
+      type: 'bridge:configure',
+      endpoint: cfg.endpoint,
+      uiToken: cfg.uiToken,
+      ...(cfg.clientInstanceId ? { clientInstanceId: cfg.clientInstanceId } : {}),
+      ...(cfg.daemonRunFilePath ? { daemonRunFilePath: cfg.daemonRunFilePath } : {}),
+      ...(cfg.fallbackTerminalSocketPath
+        ? { fallbackTerminalSocketPath: cfg.fallbackTerminalSocketPath }
+        : {}),
+      ...(effectiveLocalAgentEnabled !== undefined
+        ? { localAgentEnabled: effectiveLocalAgentEnabled }
+        : {}),
+      accountEpoch: this.currentAccountEpoch,
+      workspaceEpoch: this.currentWorkspaceEpoch
+    })
+  }
+
   private configureBridgeInstance(instance: ActiveChildInstance): void {
-    void Promise.resolve(this.resolveConfig())
-      .then((cfg) => {
-        if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
-        this.currentAccountEpoch = Math.max(this.currentAccountEpoch, cfg.accountEpoch)
-        this.currentWorkspaceEpoch = Math.max(this.currentWorkspaceEpoch, cfg.workspaceEpoch)
-        const effectiveLocalAgentEnabled =
-          this.dataPlaneEnabled !== undefined ? this.dataPlaneEnabled : cfg.localAgentEnabled
-        instance.child.postMessage({
-          type: 'bridge:configure',
-          endpoint: cfg.endpoint,
-          uiToken: cfg.uiToken,
-          ...(cfg.clientInstanceId ? { clientInstanceId: cfg.clientInstanceId } : {}),
-          ...(cfg.daemonRunFilePath ? { daemonRunFilePath: cfg.daemonRunFilePath } : {}),
-          ...(cfg.fallbackTerminalSocketPath
-            ? { fallbackTerminalSocketPath: cfg.fallbackTerminalSocketPath }
-            : {}),
-          ...(effectiveLocalAgentEnabled !== undefined
-            ? { localAgentEnabled: effectiveLocalAgentEnabled }
-            : {}),
-          accountEpoch: this.currentAccountEpoch,
-          workspaceEpoch: this.currentWorkspaceEpoch
-        })
-      })
-      .catch((err) => {
-        if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
-        this.getLog().error(
-          'app-server-bridge',
-          `Failed to resolve config for ${instance.serviceName}: ${err instanceof Error ? err.message : String(err)}`
-        )
-        this.rejectReadyWaiters(err instanceof Error ? err : new Error(String(err)))
-      })
+    void this.configureBridgeInstanceAsync(instance).catch((err) => {
+      if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
+      this.getLog().error(
+        'app-server-bridge',
+        `Failed to resolve config for ${instance.serviceName}: ${err instanceof Error ? err.message : String(err)}`
+      )
+      this.rejectReadyWaiters(err instanceof Error ? err : new Error(String(err)))
+    })
   }
 
   private scheduleWindowReconnect(
@@ -1181,7 +1199,9 @@ export class AppServerBridgeManager {
       if (msg.type === 'bridge:ready') {
         const shouldNotifyRestarted = isRestart || this.hasEverBeenReady
         this.hasEverBeenReady = true
-        this.reconnectAttempts = 0
+        if (msg.connectionEpoch > 0) {
+          this.reconnectAttempts = 0
+        }
         this.bridgeReady = true
         this.resolveReadyWaiters()
         this.onReady?.({
@@ -1195,6 +1215,9 @@ export class AppServerBridgeManager {
       }
 
       if (msg.type === 'bridge:window-ready') {
+        if (msg.connectionEpoch > 0) {
+          this.reconnectAttempts = 0
+        }
         const record = this.activeWindows.get(msg.windowId)
         if (record && record.portLeaseId === msg.portLeaseId) {
           record.reconnectAttempts = 0
@@ -1237,8 +1260,11 @@ export class AppServerBridgeManager {
         this.ipcReady = false
         this.bridgeReady = false
       }
-      if (this.shuttingDown || this.disposed) return
       const reason = instance.goneDetails?.reason ?? (code === 0 ? 'clean-exit' : 'abnormal-exit')
+      if (this.instancesByServiceName.get(instance.serviceName) === instance) {
+        this.instancesByServiceName.delete(instance.serviceName)
+      }
+      if (this.shuttingDown || this.disposed) return
       this.handleUnexpectedTermination(instance, reason, `exitCode=${code}`)
     })
   }
@@ -1280,9 +1306,17 @@ export class AppServerBridgeManager {
     const instance = this.instancesByServiceName.get(targetName)
     if (!instance) return
     instance.goneDetails = details
-    if (this.shuttingDown || this.disposed) return
+    if (this.shuttingDown || this.disposed) {
+      if (this.instancesByServiceName.get(targetName) === instance) {
+        this.instancesByServiceName.delete(targetName)
+      }
+      return
+    }
     if (FATAL_GONE_REASONS.has(details.reason)) {
       this.handleUnexpectedTermination(instance, details.reason, `exitCode=${details.exitCode}`)
+      if (this.instancesByServiceName.get(targetName) === instance) {
+        this.instancesByServiceName.delete(targetName)
+      }
     }
   }
 
@@ -1416,8 +1450,4 @@ export function registerBridgePortBroker(
   return () => {
     ipcMain.removeListener(APP_SERVER_BRIDGE_ACQUIRE_CHANNEL, handler)
   }
-}
-
-export function getMainWebContentsSender(webContents: WebContents): BridgeSenderLike {
-  return webContents as unknown as BridgeSenderLike
 }

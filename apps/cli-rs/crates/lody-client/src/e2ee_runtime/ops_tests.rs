@@ -2898,3 +2898,131 @@ async fn s5_ledger_history_supports_sparse_local_and_verified_audit_without_muta
     wire_srv.abort();
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[tokio::test]
+async fn desktop_close_blocks_status_and_refresh_without_dropping_at_rest_key() {
+    use crate::ClientReply;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+
+    let dir = std::env::temp_dir().join(format!(
+        "lody-desktop-close-align-{}",
+        hex::encode(crate::util::random_bytes::<8>().unwrap())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (wire, wire_srv) = spawn_dummy_wire();
+    let backend = Arc::new(OfferTestBackend(test_profile()));
+    let kek = Arc::new(TestKekPort::default());
+    let bridge = Arc::new(OfferTestBridge {
+        kek: Arc::clone(&kek),
+    });
+    let store = Arc::new(MemE2eeStore::new());
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let sim_cloud = Arc::new(SimControlCloud::default());
+    let at_rest = crate::AtRestKeyRing::new();
+    let engine = LoroE2eeRuntimeEngine::new(wire, backend, bridge, store, clock)
+        .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn E2eeBackend>)
+        .with_at_rest_key_ring(Arc::clone(&at_rest));
+    engine
+        .pins
+        .load_and_bind(&dir, test_profile().server_id.as_str())
+        .expect("bind pins");
+
+    let ws = WorkspaceId("ws-close-align".to_string());
+    let ClientReply::Json { data: prep, .. } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "user-race-owner",
+                "requestId": "req_close_align_0001",
+                "name": "Close Align",
+                "slug": "close-align",
+            }),
+        )
+        .await
+        .expect("prepare")
+    else {
+        panic!("json");
+    };
+    engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws.0,
+                "genesisHash": prep["genesisHashHex"],
+                "requestId": "req_close_align_0001",
+            }),
+        )
+        .await
+        .expect("record");
+    engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_open",
+            json!({ "expectedAccountId": "user-race-owner", "readerOwner": "win-1" }),
+        )
+        .await
+        .expect("open");
+
+    assert!(at_rest.key_for(&ws.0).is_some());
+    assert!(engine.is_workspace_unlocked(&ws));
+    engine
+        .execute_e2ee_command(&ws, "desktop_status", json!({}))
+        .await
+        .expect("status while open");
+    engine
+        .execute_e2ee_command(&ws, "desktop_refresh", json!({}))
+        .await
+        .expect("refresh while open");
+
+    engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_close",
+            json!({ "expectedAccountId": "user-race-owner", "readerOwner": "win-1" }),
+        )
+        .await
+        .expect("close");
+
+    let status_err = engine
+        .execute_e2ee_command(&ws, "desktop_status", json!({}))
+        .await
+        .expect_err("desktop_status after close must fail");
+    assert_eq!(status_err.message, "e2ee_not_open");
+
+    let refresh_err = engine
+        .execute_e2ee_command(&ws, "desktop_refresh", json!({}))
+        .await
+        .expect_err("desktop_refresh after close must fail");
+    assert_eq!(refresh_err.message, "e2ee_not_open");
+
+    let seal_err = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_seal",
+            json!({
+                "epoch": 0,
+                "room": { "kind": "meta" },
+                "context": {
+                    "protocol": "loro-streams-crdt-payload-protection",
+                    "version": 2,
+                    "kind": "update_batch",
+                },
+                "plaintextB64": B64.encode(b"x"),
+                "additionalDataB64": B64.encode(b"aad"),
+            }),
+        )
+        .await
+        .expect_err("desktop_seal after close must fail");
+    assert_eq!(seal_err.message, "e2ee_not_open");
+
+    // Closing the reader must not lock E2eeRuntime or wipe the at-rest key for syncing rooms.
+    assert!(engine.is_workspace_unlocked(&ws));
+    assert!(at_rest.key_for(&ws.0).is_some());
+
+    wire_srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}

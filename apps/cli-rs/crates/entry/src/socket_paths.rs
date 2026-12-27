@@ -115,7 +115,7 @@ fn is_safe_user_owned_root(root: &Path, strict_private: bool) -> bool {
 /// 3. `$HOME/.lody-run/ld-<hash>` when `$HOME` is owned by current UID and not group/world-writable (`0700` parent + subdir)
 /// 4. Fails closed with `local_ipc_socket_path_too_long` if no private root fits within 103 bytes.
 #[cfg(unix)]
-pub(crate) fn resolve_private_short_socket_dir(
+pub fn resolve_private_short_socket_dir(
     data_dir: &Path,
     socket_filename: &str,
     runtime_dir: Option<&Path>,

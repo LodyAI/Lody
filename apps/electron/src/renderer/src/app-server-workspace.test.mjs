@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { WINDOW_CONNECTION_LOST } from '../../shared/app-server-wire.ts'
+import { WINDOW_CONNECTION_LOST } from '@lody/shared/app-server-wire'
 import { BridgePortClosedError, BridgeRpcClientError } from './app-server-bridge-client.ts'
 import { createAppServerWorkspace } from './app-server-workspace.ts'
 
@@ -28,6 +28,7 @@ function fakeConnection(answer) {
       }
     },
     ready: () => listeners.ready.forEach((listener) => listener({})),
+    fence: () => listeners.fence.forEach((listener) => listener({})),
     push: (channel, payload) =>
       listeners.notification.forEach((listener) =>
         listener({ method: 'desktop-workspace/event', params: { channel, payload } })
@@ -290,4 +291,175 @@ void test('app-server RPC send actions are never replayed after a disconnect', a
     'sendEncryptedFeatureRpc',
     'appendPlaintextRpcRequest'
   ])
+})
+
+void test('reopen stops retrying on permanent access-loss errors and emits lost events while explicit close forgets quietly', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let failMode = null
+  const connection = fakeConnection(({ action, payload }) => {
+    if (action === 'available') {
+      if (failMode === 'account-mismatch' && payload.workspaceId === 'ws-perm') {
+        throw new BridgeRpcClientError({ code: -32002, message: 'e2ee_account_mismatch' })
+      }
+      if (failMode === 'revoked' && payload.workspaceId === 'ws-revoked') {
+        throw new Error('e2ee_device_revoked')
+      }
+    }
+    return { ready: true }
+  })
+  const workspace = createAppServerWorkspace({ client: connection.client })
+  const docEvents = []
+  const flockEvents = []
+  workspace.on('nativeWorkspaceMeta.doc', (event) => docEvents.push(event))
+  workspace.on('nativeWorkspaceMeta.flock', (event) => flockEvents.push(event))
+  connection.ready()
+
+  await call(workspace, 'available', { workspaceId: 'ws-keep' })
+  await call(workspace, 'available', { workspaceId: 'ws-perm' })
+  await call(workspace, 'open', { workspaceId: 'ws-perm', observationId: 'obs-perm-open' })
+  await call(workspace, 'openDoc', { workspaceId: 'ws-perm', observationId: 'obs-perm-doc' })
+  await call(workspace, 'openFlockDoc', { workspaceId: 'ws-perm', observationId: 'obs-perm-flock' })
+  connection.calls.length = 0
+
+  // Fence update followed by reconnect must keep reopening valid workspaces.
+  connection.fence()
+  connection.ready()
+  await settle()
+  assert.deepEqual(connection.methods(), [
+    'available',
+    'available',
+    'open',
+    'openDoc',
+    'openFlockDoc'
+  ])
+  connection.calls.length = 0
+
+  // Permanent access loss (e2ee_account_mismatch) must stop reopen(), emit LOST_EVENTS, and forget only ws-perm.
+  failMode = 'account-mismatch'
+  connection.ready()
+  await settle()
+  t.mock.timers.tick(2_000)
+  await settle()
+  assert.deepEqual(
+    connection.calls.map((c) => [c.action, c.payload.workspaceId]),
+    [
+      ['available', 'ws-keep'],
+      ['available', 'ws-perm']
+    ]
+  )
+  assert.deepEqual(docEvents, [{ observationId: 'obs-perm-doc', event: { kind: 'invalidated' } }])
+  assert.deepEqual(flockEvents, [
+    { observationId: 'obs-perm-flock', event: { kind: 'invalidated' } }
+  ])
+  docEvents.length = 0
+  flockEvents.length = 0
+  connection.calls.length = 0
+
+  // Second canonical access-loss reason (e2ee_device_revoked) also stops cleanly.
+  failMode = null
+  await call(workspace, 'available', { workspaceId: 'ws-revoked' })
+  await call(workspace, 'openDoc', { workspaceId: 'ws-revoked', observationId: 'obs-rev-doc' })
+  connection.calls.length = 0
+  failMode = 'revoked'
+  connection.ready()
+  await settle()
+  t.mock.timers.tick(2_000)
+  await settle()
+  failMode = null
+  connection.ready()
+  await settle()
+  assert.deepEqual(
+    connection.calls.map((c) => [c.action, c.payload.workspaceId]),
+    [
+      ['available', 'ws-keep'],
+      ['available', 'ws-revoked'],
+      ['available', 'ws-keep']
+    ]
+  )
+  assert.deepEqual(docEvents, [{ observationId: 'obs-rev-doc', event: { kind: 'invalidated' } }])
+  docEvents.length = 0
+  connection.calls.length = 0
+
+  // Explicit forgetWorkspace (e2ee.close) and release must forget quietly without emitting lost events.
+  await call(workspace, 'openDoc', { workspaceId: 'ws-keep', observationId: 'obs-keep-doc' })
+  workspace.forgetWorkspace('ws-keep')
+  assert.deepEqual(docEvents, [])
+  connection.calls.length = 0
+  connection.ready()
+  await settle()
+  assert.deepEqual(connection.calls, [])
+
+  await call(workspace, 'available', { workspaceId: 'ws-keep' })
+  await call(workspace, 'open', { workspaceId: 'ws-keep', observationId: 'obs-root' })
+  await call(workspace, 'release', { observationId: 'obs-root' })
+  connection.calls.length = 0
+  connection.ready()
+  await settle()
+  assert.deepEqual(connection.calls, [])
+  assert.deepEqual(docEvents, [])
+})
+
+void test('reopen keeps retrying transient startup errors (-32004 runtime stopped, -32002 unverified, -32006 not signed in, e2ee_missing-binding) until recovery and restores observations', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const transientError of [
+    new BridgeRpcClientError({
+      code: -32004,
+      message: 'lody client runtime is stopped; call start() first'
+    }),
+    new BridgeRpcClientError({
+      code: -32002,
+      message: 'security mode is unverified; plaintext access blocked'
+    }),
+    new BridgeRpcClientError({ code: -32006, message: 'not signed in yet' }),
+    new Error('e2ee_missing-binding')
+  ]) {
+    let failCount = 0
+    let revision = 1
+    const connection = fakeConnection(({ action }) => {
+      if (action === 'available') {
+        if (failCount > 0) {
+          failCount -= 1
+          throw transientError
+        }
+        return { ready: true }
+      }
+      if (action === 'open') return { revision }
+      return {}
+    })
+    const workspace = createAppServerWorkspace({ client: connection.client })
+    const updates = []
+    const docEvents = []
+    workspace.on('nativeWorkspaceMeta.update', (event) => updates.push(event))
+    workspace.on('nativeWorkspaceMeta.doc', (event) => docEvents.push(event))
+
+    connection.ready()
+    await call(workspace, 'available', { workspaceId: 'ws' })
+    await call(workspace, 'open', { workspaceId: 'ws', observationId: 'obs-open' })
+    await call(workspace, 'openDoc', { workspaceId: 'ws', observationId: 'obs-doc' })
+    connection.calls.length = 0
+
+    failCount = 1
+    revision = 2
+    connection.ready()
+    await settle()
+    assert.deepEqual(connection.methods(), ['available'])
+    assert.deepEqual(docEvents, [])
+
+    t.mock.timers.tick(2_000)
+    await settle()
+
+    assert.deepEqual(connection.methods(), ['available', 'available', 'open', 'openDoc'])
+    assert.deepEqual(docEvents, [])
+    assert.deepEqual(updates, [
+      { observationId: 'obs-open', update: { kind: 'snapshot', snapshot: { revision: 2 } } }
+    ])
+
+    // Observations stay live after recovery.
+    connection.push('doc', {
+      observationId: 'obs-doc',
+      event: { kind: 'changes', updates: [{ $bytes: 'AAH/' }] }
+    })
+    assert.equal(docEvents.length, 1)
+    assert.equal(docEvents[0].observationId, 'obs-doc')
+  }
 })

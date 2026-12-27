@@ -2,7 +2,7 @@
 //! served directly from the shared engine so the renderer opens no Loro Streams connections.
 
 use super::access::WorkspaceAccessMode;
-use super::{DesktopChannel, DesktopWindow, params, unsupported, validate_id, validate_uuid};
+use super::{DesktopChannel, DesktopWindow, ObservationId, params, unsupported, validate_id};
 use crate::rooms::{PresenceRows, wire_value_from_json};
 use crate::runtime::DEFAULT_REMOTE_ID;
 use lody_ports::{
@@ -239,7 +239,7 @@ async fn authorize_ephemeral_read(window: &Arc<DesktopWindow>, ws: &WorkspaceId)
 async fn observe_ephemeral(window: &Arc<DesktopWindow>, payload: Value) -> PortResult<Value> {
     let input: ObserveEphemeralParams = params(payload)?;
     validate_id(&input.workspace_id, "workspaceId")?;
-    validate_uuid(&input.observation_id)?;
+    let obs_id = ObservationId::parse_uuid(&input.observation_id)?;
     validate_channel(&input.channel)?;
 
     let ws = WorkspaceId(input.workspace_id);
@@ -250,6 +250,9 @@ async fn observe_ephemeral(window: &Arc<DesktopWindow>, payload: Value) -> PortR
     if !is_local {
         authorize_ephemeral_read(window, &ws).await?;
     }
+
+    let guard = window.register_observation(obs_id.clone())?;
+    let cancel = guard.token().clone();
 
     let ns = window.runtime().open_namespace(&ws).await?;
     let channel = input.channel;
@@ -271,7 +274,6 @@ async fn observe_ephemeral(window: &Arc<DesktopWindow>, payload: Value) -> PortR
     };
 
     let window_for_task = Arc::clone(window);
-    let obs_id = input.observation_id.clone();
     let ws_for_allowed = ws.clone();
     let ws_for_task = ws.clone();
     let initial_state = initial_sync_state.to_owned();
@@ -283,9 +285,16 @@ async fn observe_ephemeral(window: &Arc<DesktopWindow>, payload: Value) -> PortR
             .ok()
     };
 
-    window.observe_while_allowed(
+    if cancel.is_cancelled() {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "desktop window closed",
+        ));
+    }
+
+    window.spawn_observation_while_allowed(
+        guard,
         DesktopChannel::Ephemeral,
-        &input.observation_id,
         move |win| {
             let ws = ws_for_allowed.clone();
             async move {
@@ -305,13 +314,13 @@ async fn observe_ephemeral(window: &Arc<DesktopWindow>, payload: Value) -> PortR
                         let Some(ev) = ev else {
                             let mut event = Map::new();
                             event.insert("event".to_owned(), json!({ "kind": "invalidated" }));
-                            window_for_task.push(DesktopChannel::Ephemeral, &obs_id, event);
+                            window_for_task.push(DesktopChannel::Ephemeral, obs_id.as_str(), event);
                             return;
                         };
                         if matches!(ev, Observed::Invalidated) {
                             let mut event = Map::new();
                             event.insert("event".to_owned(), json!({ "kind": "invalidated" }));
-                            window_for_task.push(DesktopChannel::Ephemeral, &obs_id, event);
+                            window_for_task.push(DesktopChannel::Ephemeral, obs_id.as_str(), event);
                             return;
                         }
                         if let Some(entries) = rows.apply(ev) {
@@ -324,7 +333,7 @@ async fn observe_ephemeral(window: &Arc<DesktopWindow>, payload: Value) -> PortR
                                     "syncState": last_sync_state,
                                 }),
                             );
-                            window_for_task.push(DesktopChannel::Ephemeral, &obs_id, event);
+                            window_for_task.push(DesktopChannel::Ephemeral, obs_id.as_str(), event);
                         }
                     }
                     changed = async {
@@ -348,13 +357,13 @@ async fn observe_ephemeral(window: &Arc<DesktopWindow>, payload: Value) -> PortR
                                     "syncState": next_state,
                                 }),
                             );
-                            window_for_task.push(DesktopChannel::Ephemeral, &obs_id, event);
+                            window_for_task.push(DesktopChannel::Ephemeral, obs_id.as_str(), event);
                         }
                     }
                 }
             }
         },
-    )?;
+    );
 
     Ok(json!({
         "entries": Value::Object(initial_entries),
