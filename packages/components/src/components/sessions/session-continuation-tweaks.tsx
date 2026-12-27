@@ -42,6 +42,10 @@ export type SessionContinuationTweaksProps = {
   className?: string;
 };
 
+export const sessionAutomationMenuStyles = stylex.create({
+  content: { width: 290, padding: space[3] },
+});
+
 const styles = stylex.create({
   root: {
     display: 'flex',
@@ -170,7 +174,7 @@ export function SessionContinuationTweaks({
               <AutoDeliveryOptionsFields
                 size="mini"
                 value={autoDeliverOptions}
-                disabled={disabled}
+                disabled={disabled || !supported}
                 onChange={(next) => onAutoDeliverOptionsChange?.(next)}
               />
             </div>
@@ -178,6 +182,7 @@ export function SessionContinuationTweaks({
         return (
           <div key={row.key}>
             <SessionAutomationTweakRow
+              menuItem
               icon={Icon}
               title={t(row.titleKey, row.title)}
               description={

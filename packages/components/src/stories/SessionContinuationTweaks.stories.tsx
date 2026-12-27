@@ -1,49 +1,12 @@
-import { useState, type ReactNode } from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
 import { fn } from 'storybook/test';
-import {
-  SessionContinuationTweaks,
-  type SessionContinuationTweaksProps,
-  type SessionContinuationTweaksValue,
-} from '@/components/sessions/session-continuation-tweaks';
-
-function Card({ children }: { children: ReactNode }) {
-  return (
-    <div
-      style={{
-        width: 340,
-        padding: 14,
-        borderRadius: 12,
-        background: 'var(--popover)',
-        color: 'var(--popover-foreground)',
-        boxShadow: 'var(--shadow-popover)',
-      }}
-    >
-      {children}
-    </div>
-  );
-}
-
-function StatefulTweaks(props: SessionContinuationTweaksProps) {
-  const [value, setValue] = useState<SessionContinuationTweaksValue>(props.value);
-  return (
-    <Card>
-      <SessionContinuationTweaks
-        {...props}
-        value={value}
-        onChange={(key, checked) => {
-          props.onChange(key, checked);
-          setValue((current) => ({ ...current, [key]: checked }));
-        }}
-      />
-    </Card>
-  );
-}
+import { SessionContinuationTweaks } from '@/components/sessions/session-continuation-tweaks';
+import { SessionAutomationMenu } from './fixtures/session-automation-menu';
 
 const meta = {
   title: 'Sessions/SessionContinuationTweaks',
   component: SessionContinuationTweaks,
-  parameters: { layout: 'centered' },
+  parameters: { layout: 'padded' },
   args: {
     value: {
       recoverCapacity: false,
@@ -53,7 +16,7 @@ const meta = {
     },
     onChange: fn(),
   },
-  render: (args) => <StatefulTweaks {...args} />,
+  render: (args) => <SessionAutomationMenu {...args} />,
 } satisfies Meta<typeof SessionContinuationTweaks>;
 
 export default meta;

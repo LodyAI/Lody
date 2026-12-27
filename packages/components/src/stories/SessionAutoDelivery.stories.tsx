@@ -5,21 +5,17 @@ import {
   text as uiText,
 } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
-import { useState, type ReactNode } from 'react';
+import { useState } from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
 import { fn } from 'storybook/test';
 import type { SessionAutoDelivery, SessionId } from '@lody/shared';
-import type { AutoDeliverOptions } from '@lody/shared/automations';
 import {
   AutoDeliveryDialog,
   DEFAULT_AUTO_DELIVER_OPTIONS,
   SessionAutoDeliveryNote,
 } from '@/components/sessions/session-auto-delivery';
 import { useAutoDeliveryDisplay } from '@/components/sessions/use-auto-delivery-display';
-import {
-  SessionContinuationTweaks,
-  type SessionContinuationTweaksValue,
-} from '@/components/sessions/session-continuation-tweaks';
+import { SessionAutomationMenu } from './fixtures/session-automation-menu';
 import { SessionRowStatusIndicator } from '@/components/sidebar-row-shared';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 
@@ -35,23 +31,6 @@ const meta = {
 
 export default meta;
 type Story = StoryObj<typeof meta>;
-
-function Popover({ children }: { children: ReactNode }) {
-  return (
-    <div
-      style={{
-        width: 340,
-        padding: 14,
-        borderRadius: 12,
-        background: 'var(--popover)',
-        color: 'var(--popover-foreground)',
-        boxShadow: 'var(--shadow-popover)',
-      }}
-    >
-      {children}
-    </div>
-  );
-}
 
 /** Info Bar → Auto delivery: merge defaults on, merge method is configurable, and multi-PR sessions let you pick PRs. */
 export const StartDialog: Story = {
@@ -123,34 +102,25 @@ function SlowHostConversation() {
 /** Start closes the dialog and shows the choice even while the Host never answers. */
 export const StartWithUnresponsiveHost: Story = { render: () => <SlowHostConversation /> };
 
-function Tweaks({ on }: { on: boolean }) {
-  const [value, setValue] = useState<SessionContinuationTweaksValue>({
-    recoverCapacity: false,
-    archiveAfterMerge: true,
-    compactWhenIdle: false,
-    autoDeliver: on,
-  });
-  const [options, setOptions] = useState<AutoDeliverOptions>({
-    ...DEFAULT_AUTO_DELIVER_OPTIONS,
-    merge: true,
-  });
-  return (
-    <Popover>
-      <SessionContinuationTweaks
-        value={value}
-        onChange={(key, checked) => setValue((current) => ({ ...current, [key]: checked }))}
-        autoDeliverOptions={options}
-        onAutoDeliverOptionsChange={setOptions}
+function automationMenu(autoDeliver: boolean): Story {
+  return {
+    parameters: { layout: 'padded' },
+    render: () => (
+      <SessionAutomationMenu
+        value={{
+          recoverCapacity: false,
+          archiveAfterMerge: true,
+          compactWhenIdle: false,
+          autoDeliver,
+        }}
+        onChange={fn()}
       />
-    </Popover>
-  );
+    ),
+  };
 }
 
-/** More → Automation, with Auto delivery off. */
-export const AutomationMenuOff: Story = { render: () => <Tweaks on={false} /> };
-
-/** More → Automation, with Auto delivery on and its steps shown under the switch. */
-export const AutomationMenuOn: Story = { render: () => <Tweaks on /> };
+export const AutomationMenuOff: Story = automationMenu(false);
+export const AutomationMenuOn: Story = automationMenu(true);
 
 const STATES: SessionAutoDelivery[] = (
   [

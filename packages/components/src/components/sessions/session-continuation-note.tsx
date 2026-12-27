@@ -18,6 +18,7 @@ import { Separator } from '@lody/ui/separator';
 import { Switch } from '@lody/ui/switch';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { Menu } from '@/ui/menu';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import {
@@ -297,6 +298,12 @@ const styles = stylex.create({
     gap: space[2],
     paddingBlock: space[1.5],
   },
+  tweakMenuItem: {
+    marginInline: `calc(-1 * ${space[2]})`,
+    paddingBlock: space[1.5],
+    // The Switch already dims. Keep the reason for an unavailable setting legible.
+    opacity: 1,
+  },
   tweakIcon: {
     display: 'flex',
     alignItems: 'center',
@@ -314,6 +321,7 @@ const styles = stylex.create({
     flexDirection: 'column',
     minWidth: 0,
     flex: 1,
+    whiteSpace: 'normal',
   },
   tweakTitle: {
     color: colors.label,
@@ -567,6 +575,7 @@ export function SessionAutomationNoteFooterSpacer() {
 }
 
 export type SessionAutomationTweakRowProps = {
+  menuItem?: boolean;
   icon: LucideIcon;
   title: string;
   description?: string;
@@ -579,6 +588,7 @@ export type SessionAutomationTweakRowProps = {
 
 /** Shared automation switch row (icon well + title/description + Switch). */
 export function SessionAutomationTweakRow({
+  menuItem = false,
   icon: Icon,
   title,
   description,
@@ -588,8 +598,8 @@ export function SessionAutomationTweakRow({
   onCheckedChange,
   dataAttributes,
 }: SessionAutomationTweakRowProps) {
-  return (
-    <div {...dataAttributes} {...stylex.props(styles.tweakRow)}>
+  const label = (
+    <>
       <span {...stylex.props(styles.tweakIcon)} aria-hidden="true">
         <Icon size={14} strokeWidth={1.8} />
       </span>
@@ -601,12 +611,38 @@ export function SessionAutomationTweakRow({
           </span>
         ) : null}
       </span>
-      <Switch
-        checked={checked}
-        disabled={disabled}
-        onCheckedChange={onCheckedChange}
+    </>
+  );
+  const control = (
+    <Switch
+      checked={checked}
+      disabled={disabled}
+      onCheckedChange={onCheckedChange}
+      aria-label={title}
+      tabIndex={menuItem ? -1 : undefined}
+      onClick={menuItem ? (event) => event.stopPropagation() : undefined}
+    />
+  );
+  if (menuItem) {
+    return (
+      <Menu.Item
+        {...dataAttributes}
+        xstyle={styles.tweakMenuItem}
         aria-label={title}
-      />
+        aria-description={description}
+        disabled={disabled}
+        closeOnClick={false}
+        onClick={() => onCheckedChange(!checked)}
+        endContent={control}
+      >
+        {label}
+      </Menu.Item>
+    );
+  }
+  return (
+    <div {...dataAttributes} {...stylex.props(styles.tweakRow)}>
+      {label}
+      {control}
     </div>
   );
 }
