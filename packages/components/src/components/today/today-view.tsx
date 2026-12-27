@@ -291,6 +291,7 @@ const styles = stylex.create({
     background: 'none',
     color: colors.label,
     fontSize: text.footnoteSize,
+    fontVariantNumeric: 'tabular-nums',
     cursor: 'pointer',
     ':hover': { backgroundColor: colors.hoverFill },
   },

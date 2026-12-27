@@ -4,7 +4,7 @@ import { useId, useMemo, useState, type ComponentType, type ReactNode } from 're
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import type { FileTreeItem } from '@lody/shared';
 import {
   useFileIconFactory,
@@ -80,10 +80,9 @@ const styles = stylex.create({
   },
   heading: {
     color: 'hsl(var(--muted-foreground))',
-    fontSize: '11px',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     fontWeight: 600,
-    textTransform: 'uppercase',
-    letterSpacing: '0.05em',
   },
   totals: {
     display: 'flex',
@@ -151,10 +150,9 @@ const styles = stylex.create({
   },
   categoryLabel: {
     color: 'hsl(var(--muted-foreground))',
-    fontSize: '11px',
-    fontWeight: 600,
-    textTransform: 'uppercase',
-    letterSpacing: '0.08em',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    fontWeight: 500,
   },
   categoryCount: {
     color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 60%, transparent)',
@@ -223,14 +221,14 @@ const styles = stylex.create({
     flex: '1 1 0%',
     flexDirection: 'column',
     justifyContent: 'center',
-    lineHeight: 1.25,
+    lineHeight: 1.4,
   },
   fileName: {
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '14px',
-    lineHeight: '20px',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
   },
   parentPath: {
     overflow: 'hidden',
@@ -246,8 +244,8 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '14px',
-    lineHeight: '20px',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
   },
   treeLeafName: { color: 'color-mix(in oklab, hsl(var(--foreground)) 90%, transparent)' },
   treeDirectoryName: { color: 'hsl(var(--foreground))' },
@@ -305,6 +303,7 @@ const styles = stylex.create({
     fontSize: '14px',
     lineHeight: '20px',
     textAlign: 'center',
+    textWrap: 'balance',
   },
   refreshButton: {
     display: 'inline-flex',
@@ -336,6 +335,7 @@ const styles = stylex.create({
     fontSize: '11px',
     lineHeight: '16px',
     textAlign: 'center',
+    textWrap: 'pretty',
   },
 });
 

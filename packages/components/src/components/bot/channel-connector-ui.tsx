@@ -148,6 +148,7 @@ const styles = stylex.create({
   metaVal: {
     color: colors.label,
     fontWeight: 500,
+    fontVariantNumeric: 'tabular-nums',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
@@ -192,6 +193,7 @@ const styles = stylex.create({
   pairInput: {
     flex: 1,
     minWidth: 0,
+    fontVariantNumeric: 'tabular-nums',
   },
   identityList: {
     display: 'flex',
@@ -223,6 +225,7 @@ const styles = stylex.create({
   },
   identitySub: {
     fontSize: 11,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   contextBtn: {

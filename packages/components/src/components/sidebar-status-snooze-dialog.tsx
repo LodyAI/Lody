@@ -191,6 +191,7 @@ const themeStyles = stylex.create({
     gap: appSpace[1.5],
     fontSize: uiText.footnoteSize,
     lineHeight: uiText.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: uiColors.secondaryLabel,
   },
   copy3: { height: appSpace[3.5], width: appSpace[3.5], color: uiColors.warning },

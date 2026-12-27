@@ -97,8 +97,9 @@ const styles = stylex.create({
     paddingBottom: themeSpace[1],
     textAlign: 'right',
     fontSize: '0.8em',
-    lineHeight: 'var(--leading-tight)',
+    lineHeight: 1.45,
     color: themeColors.mutedForeground,
+    textWrap: 'pretty',
   },
   wideRow: {
     display: { default: 'flex', '@media (min-width: 40rem)': 'grid' },

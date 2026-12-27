@@ -131,6 +131,7 @@ const styles = stylex.create({
   reset: {
     fontSize: '10.5px',
     lineHeight: '15px',
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   cardFoot: {

@@ -491,6 +491,7 @@ const styles = stylex.create({
     borderTopStyle: 'solid',
     borderTopColor: colors.separator,
     fontSize: '11px',
+    fontVariantNumeric: 'tabular-nums',
     color: colors.tertiaryLabel,
     userSelect: 'none',
   },
@@ -531,6 +532,7 @@ const styles = stylex.create({
     fontWeight: 500,
     lineHeight: '20px',
     color: colors.label,
+    textWrap: 'balance',
   },
   emptyMessage: {
     margin: 0,
@@ -538,6 +540,7 @@ const styles = stylex.create({
     lineHeight: '18px',
     color: colors.secondaryLabel,
     overflowWrap: 'anywhere',
+    textWrap: 'pretty',
   },
   footer: {
     display: 'flex',
