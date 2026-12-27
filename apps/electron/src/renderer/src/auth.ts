@@ -351,21 +351,7 @@ function createElectronAuthClientAdapter() {
       }
     },
     signOut: async () => {
-      try {
-        await getAuthApi().signOut()
-      } finally {
-        // When local workspaces are enabled on the Rust engine, AuthIpc.signOut
-        // already stops the signed-in daemon and transitions the embedded agent
-        // to local-only mode; calling cli.terminate() here would tear down the
-        // local-workspace daemon immediately.
-        if (window.__LODY_LOCAL_WORKSPACES__ !== true) {
-          try {
-            await getIpcServices()?.cli.terminate()
-          } catch (error) {
-            console.warn('[Auth] Failed to terminate CLI after sign-out', error)
-          }
-        }
-      }
+      await getAuthApi().signOut()
     },
     changeEmail: async (payload: unknown) => {
       const response = await getAuthApi().changeEmail(withStoredSessionAuthorization(payload))

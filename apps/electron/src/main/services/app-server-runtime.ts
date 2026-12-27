@@ -747,6 +747,40 @@ export class AppServerRuntime {
     }
   }
 
+  private async resumeWorkspaceClientLocked(
+    owner: HostControlLike,
+    nextUserId: string | null
+  ): Promise<void> {
+    const confirmedUserId = this.authService?.getCachedSessionIdentity().userId ?? null
+    // Without an account the Agent goes on in the local workspaces.
+    if (confirmedUserId !== nextUserId) return
+    if (this.getLocalAgentAutoStartEnabled()) {
+      await this.runAgentSubsystemToggle(true).catch((error) => {
+        this.logWarn(
+          '[app-server-runtime] failed to resume embedded agent for current account',
+          error
+        )
+      })
+    } else {
+      await this.startWorkspaceClientLocked(owner, nextUserId ?? undefined)
+    }
+  }
+
+  /**
+   * Ensures local-workspace services are running again after sign-out completes,
+   * even when the account identity already transitioned to `null` before
+   * `prepareSignOut()` ran (for example after automatic session expiry).
+   */
+  async finishSignOut(): Promise<void> {
+    if (!this.isHostControlActive || !localWorkspacesAvailable()) return
+    await this.enqueueAgentControl(async () => {
+      const owner = this.hostControl
+      if (!this.isHostControlActive || !owner) return
+      if (this.workspaceClientSession !== null) return
+      await this.resumeWorkspaceClientLocked(owner, null)
+    })
+  }
+
   private async handleAccountIdentityChange(nextUserId: string | null): Promise<void> {
     if (!this.isHostControlActive) return
     await this.enqueueAgentControl(async () => {
@@ -775,20 +809,7 @@ export class AppServerRuntime {
       this.agentSubsystemUpdatedAtMs = Date.now()
       this.onAgentSubsystemStateChanged?.()
 
-      const confirmedUserId = this.authService?.getCachedSessionIdentity().userId ?? null
-      // Without an account the Agent goes on in the local workspaces.
-      if (confirmedUserId === nextUserId) {
-        if (this.getLocalAgentAutoStartEnabled()) {
-          await this.runAgentSubsystemToggle(true).catch((error) => {
-            this.logWarn(
-              '[app-server-runtime] failed to resume embedded agent for new account',
-              error
-            )
-          })
-        } else {
-          await this.startWorkspaceClientLocked(owner, nextUserId ?? undefined)
-        }
-      }
+      await this.resumeWorkspaceClientLocked(owner, nextUserId)
     })
   }
 

@@ -26,7 +26,11 @@ import {
   themeSpace,
 } from '../style/theme-scale.stylex';
 import { usePostHog } from '@/lib/posthog-context';
-import { localWorkspacesSupported, writeLastLocalWorkspace } from '@/lib/app-composition';
+import {
+  localWorkspacesSupported,
+  signInRequestStore,
+  writeLastLocalWorkspace,
+} from '@/lib/app-composition';
 import {
   consumePendingOAuthLastMethod,
   inferIsNewUser,
@@ -65,7 +69,7 @@ import {
   readElectronAuthorizationCode,
   redirectToElectronDeepLink,
 } from '@/lib/electron-oauth';
-import { signOutWithoutRedirect } from '@/lib/auth';
+import { clearLocalAuthState, signOutWithoutRedirect } from '@/lib/auth';
 import { getSiteLocalizedUrl } from '@/lib/lody-urls';
 import { useAuthClient } from '../providers/convex-provider';
 import {
@@ -1759,7 +1763,16 @@ export function LoginPage({
             )}
       </p>
       {localWorkspacesSupported() ? (
-        <Button type="button" variant="ghost" width="100%" onClick={() => replaceLocation('/')}>
+        <Button
+          type="button"
+          variant="ghost"
+          width="100%"
+          onClick={() => {
+            signInRequestStore.set('none');
+            clearLocalAuthState();
+            replaceLocation('/');
+          }}
+        >
           {t('onboarding.start.useLocally')}
         </Button>
       ) : null}

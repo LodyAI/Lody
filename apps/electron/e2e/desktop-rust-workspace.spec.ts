@@ -359,21 +359,42 @@ test('switching a signed-in cloud workspace with all experimental flags to the R
     watchConsole(log)
     expect(await waitForReadyWorkspace((id) => id === localWsId)).toBe(localWsId)
 
-    // 5. Signing back in returns cleanly to cloud mode, and rolling back to the legacy engine
-    //    keeps the cloud workspace working as well.
-    await d.invoke('auth.signInWithDevEmailPassword', { email, password, rememberMe: true })
+    // 5. Same-window re-login from local mode returns to the cloud workspace (without restart
+    //    or manually clearing lastLocalWorkspace).
+    const relogin = await d.invoke<{ data: { user: { id: string }; token: string } }>(
+      'auth.signInWithDevEmailPassword',
+      { email, password, rememberMe: true }
+    )
+    expect(relogin.data.user.id).toBe(userId)
+    await bridge(d.page, 'navigate', `/${secondSlug}/chat`)
+    expect(await waitForReadyWorkspace((id) => id === secondOrg.id)).toBe(secondOrg.id)
+    expect(await d.page.evaluate(() => localStorage.getItem('lody:lastLocalWorkspace'))).toBeNull()
+
+    // 6. Revoked server session with stored Electron cookie and absent localStorage token:
+    //    cold start must redirect to /login, and "Use without an account" must enter local mode
+    //    instead of looping back to /login.
+    const serverSignOut = await fetch(`${convexUrl}/api/auth/sign-out`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${relogin.data.token}`
+      },
+      body: '{}'
+    })
+    expect(serverSignOut.ok).toBe(true)
     await d.page.evaluate(() => {
-      localStorage.removeItem('lody:lastLocalWorkspace')
+      localStorage.removeItem('lody_auth_token')
     })
     await d.close()
     await d.launch({ appServer: { binary } })
     watchConsole(log)
-    const cloudAfterRelogin = await waitForReadyWorkspace(
-      (id) => id !== '' && !id.startsWith('lw_')
-    )
-    expect([firstWorkspaceId, secondOrg.id]).toContain(cloudAfterRelogin)
-    expect(route(d.page)).toMatch(new RegExp(`^/(${firstSlug}|${secondSlug})/chat$`))
+    const useLocallyAfterRevoke = d.page.getByRole('button', { name: 'Use without an account' })
+    await expect(useLocallyAfterRevoke).toBeVisible({ timeout: 25000 })
+    await useLocallyAfterRevoke.click()
+    expect(await waitForReadyWorkspace((id) => id === localWsId)).toBe(localWsId)
 
+    // 7. Sign back in and roll back to the legacy engine: cloud workspace still opens cleanly.
+    await d.invoke('auth.signInWithDevEmailPassword', { email, password, rememberMe: true })
     await d.close()
     await d.launch({ appServer: null })
     watchConsole(log)
@@ -381,6 +402,7 @@ test('switching a signed-in cloud workspace with all experimental flags to the R
       (id) => id !== '' && !id.startsWith('lw_')
     )
     expect([firstWorkspaceId, secondOrg.id]).toContain(cloudAfterRollback)
+    expect(route(d.page)).toMatch(new RegExp(`^/(${firstSlug}|${secondSlug})/chat$`))
     expect(deniedErrors).toEqual([])
   } catch (error) {
     await saveFailureArtifacts(d, 'cutover-window')

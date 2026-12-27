@@ -3393,6 +3393,92 @@ void test('AppServerRuntime: sign-out reissues local-only window ports when loca
   }
 })
 
+void test('AppServerRuntime: finishSignOut restores local agent after automatic expiry + prepareSignOut without double-starting', async () => {
+  const { runtime } = await loadRuntimeModules({ localWorkspacesAvailable: () => true })
+  let activeAccount = { userId: 'user-a', generation: 1 }
+  const identityListeners = new Set()
+  const authService = {
+    getCachedSessionIdentity: () => activeAccount,
+    subscribeCachedSessionIdentity: (listener) => {
+      identityListeners.add(listener)
+      return () => identityListeners.delete(listener)
+    }
+  }
+  const agentToggleCalls = []
+  const rt = new runtime.AppServerRuntime({
+    isLocalPlatform: () => false,
+    authService,
+    getLocalAgentAutoStartEnabled: () => true,
+    getCutoverSwitch: () => ({ enabled: true, source: 'setting' }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      ipcPath: '/tmp/lody-finish-signout.sock',
+      dataDir: '/tmp/lody-finish-signout',
+      hostSecret: 'host-secret-finish-signout',
+      uiToken: 'ui-tok-finish-signout'
+    }),
+    createHostControl: () => ({
+      connect: async () => ({ serverInstanceId: 'srv-finish-signout', connectionEpoch: 1 }),
+      mintUiToken: async () => ({ uiToken: 'ui-tok-finish-signout' }),
+      startDaemon: async () => ({ running: true, pid: 8890 }),
+      stopDaemon: async () => ({ stopped: true }),
+      agentSubsystem: {
+        setEnabled: async (enabled, opts) => {
+          agentToggleCalls.push({ enabled, accountId: opts?.accountId ?? null })
+          return enabled ? { running: true, pid: 8890 } : { stopped: true }
+        },
+        status: async () => ({ running: true, pid: 8890 })
+      },
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      reissueActiveWindowPorts: async () => 1,
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    await rt.initializeWorkspaceAndAgent(() => true)
+    // 1. Session expires in main: user-a -> null transitions embedded agent to local mode.
+    activeAccount = { userId: null, generation: 2 }
+    for (const listener of identityListeners) listener()
+    await rt.finishSignOut()
+    // finishSignOut is a no-op when local mode is already active.
+    assert.equal(
+      agentToggleCalls.filter((c) => c.enabled && c.accountId === null).length,
+      1,
+      'finishSignOut must not double-start an already-running local agent'
+    )
+
+    // 2. Renderer follows up with signOut(): prepareSignOut stops local agent, authService.signOut
+    //    sees null -> null (no identity edge), and finishSignOut restores the local agent.
+    await rt.prepareSignOut()
+    assert.equal(
+      rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: false }).phase,
+      'stopped'
+    )
+    await rt.finishSignOut()
+    assert.equal(
+      rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: false }).phase,
+      'running'
+    )
+    assert.equal(
+      agentToggleCalls.filter((c) => c.enabled && c.accountId === null).length,
+      2,
+      'finishSignOut must restore local agent after prepareSignOut when identity was already null'
+    )
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})
+
 void test('DesktopHost handlers: host/recovery-file-dialog and host/passkey-assert bridge native dialog and passkey port without leaking secret files', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lody-host-recovery-'))
   try {
