@@ -16,7 +16,8 @@ const copy = RECOVERY_PAGE_COPY[resolveBootFailureLanguage()]
 document.title = copy.documentTitle
 
 const params = new URLSearchParams(window.location.hash.slice(1))
-const message = params.get('message') ?? copy.fallbackMessage
+const rawMessage = params.get('message')?.trim() || null
+const message = rawMessage ?? copy.fallbackMessage
 const details = params.get('details') ?? ''
 const source = params.get('source') ?? 'unknown'
 
@@ -24,6 +25,10 @@ const source = params.get('source') ?? 'unknown'
 // full payload also lives on disk under app.getPath('logs')/renderer-fatal.log
 // in case the URL hash had to be truncated.
 const reconstructed = new Error(message)
+if (rawMessage === null) {
+  // Avoid prepending an English "Error: " prefix onto a localized fallback sentence.
+  reconstructed.name = ''
+}
 if (details) {
   reconstructed.stack = `${message}\n${details}`
 }

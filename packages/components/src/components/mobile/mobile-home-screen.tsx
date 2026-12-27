@@ -1,3 +1,5 @@
+import type { TFunction } from 'i18next';
+import { useTranslation } from 'react-i18next';
 import { SchedulesWorkspace } from '../schedules/schedules-workspace';
 import { Button } from '@lody/ui/button';
 import {
@@ -2213,6 +2215,7 @@ function RecentItemsRow<TItem extends { id: string }>({
    render of the parent, and the tab callbacks are passed to
    `<MobileWorkspaceTabBar>` via plain props, not closures. */
 function workspaceTabSpecs(
+  t: TFunction,
   labels: MobileHomeScreenLabels,
   showInboxTab = false
 ): ReadonlyArray<MobileBottomTabBarTabSpec<MobileHomeTab>> {
@@ -2228,7 +2231,7 @@ function workspaceTabSpecs(
             material: (
               <BellRing className={stylex.props(styles.icon6).className} strokeWidth={1.75} />
             ),
-            label: labels.inboxTab ?? 'Inbox',
+            label: labels.inboxTab ?? t('chat.contextSwitch.inbox', 'Inbox'),
           },
         ]
       : []),
@@ -2236,13 +2239,13 @@ function workspaceTabSpecs(
       key: 'chat',
       ios: <MessageCircle className={stylex.props(styles.icon6).className} strokeWidth={1.75} />,
       material: <MobileReactIcon icon={MdChat} className={stylex.props(styles.icon6).className} />,
-      label: labels.chatTab ?? 'Chat',
+      label: labels.chatTab ?? t('chat.contextSwitch.chat', 'Chat'),
     },
     {
       key: 'schedules',
       ios: <Clock3 className={stylex.props(styles.icon6).className} />,
       material: <Clock3 className={stylex.props(styles.icon6).className} />,
-      label: labels.schedulesTab ?? 'Schedules',
+      label: labels.schedulesTab ?? t('schedules.title', 'Schedules'),
     },
     {
       key: 'projects',
@@ -2250,27 +2253,21 @@ function workspaceTabSpecs(
       material: (
         <MobileReactIcon icon={MdFolderCopy} className={stylex.props(styles.icon6).className} />
       ),
-      label: labels.projectsTab ?? '项目',
+      label: labels.projectsTab ?? t('chat.contextSwitch.projects', 'Projects'),
     },
   ];
 }
 
-/* Storybook / unconfigured callers see hard-coded Chinese fallbacks
-   here — in production every caller threads through chat-landing,
-   which supplies its own localized `labels.searchPlaceholder` (see
-   the `useMemo` in chat-landing that picks the per-tab i18n key).
-   Keep the fallbacks Chinese to match this repo's dev language; the
-   i18n scanner can't reach inline literals like these because they
-   aren't wrapped in `t()`. */
 function defaultSearchPlaceholder(
+  t: TFunction,
   tab: MobileHomeTab,
   sub: MobileProjectsSubTab | undefined
 ): string {
-  if (tab === 'inbox') return '搜索';
-  if (tab === 'chat') return '搜索对话';
-  if (tab === 'schedules') return '搜索定时任务';
-  if (sub === 'github') return '搜索仓库';
-  return '搜索项目';
+  if (tab === 'inbox') return t('chat.mobileHome.searchPlaceholderInbox', 'Search');
+  if (tab === 'chat') return t('chat.mobileHome.searchPlaceholderChat', 'Search conversations');
+  if (tab === 'schedules') return t('schedules.search', 'Search schedules');
+  if (sub === 'github') return t('chat.mobileHome.searchPlaceholderGithub', 'Search repositories');
+  return t('chat.mobileHome.searchPlaceholderLocal', 'Search projects');
 }
 
 /* Merge the two recent arrays into a single newest-first sorted list,
@@ -2523,6 +2520,7 @@ export function MobileHomeScreen({
   showArchived = false,
   onShowArchivedToggle,
 }: MobileHomeScreenProps) {
+  const { t } = useTranslation();
   /* `workspaceOptions` was the source for the inline workspace dropdown
      menu — that's now handled by `MobileWorkspaceSwitcherSheet` rendered
      by the parent. The prop stays on the type for backward compatibility
@@ -2624,7 +2622,7 @@ export function MobileHomeScreen({
     theme ?? (isIOSRuntimeEnvironment() ? 'ios' : 'material');
 
   const searchPlaceholder =
-    labels.searchPlaceholder ?? defaultSearchPlaceholder(selectedTab, selectedProjectsSubTab);
+    labels.searchPlaceholder ?? defaultSearchPlaceholder(t, selectedTab, selectedProjectsSubTab);
 
   /* Unified recents list for the Projects tab. Merged inside the
      component so callers stay close to their own per-kind data. The
@@ -2637,7 +2635,7 @@ export function MobileHomeScreen({
     selectedTab === 'projects' && homeFold && !normalizedQuery && recentProjectsMerged.length > 0
   );
   const searchAriaLabel = labels.searchAriaLabel ?? searchPlaceholder;
-  const clearSearchAriaLabel = labels.clearSearchAriaLabel ?? 'Clear search';
+  const clearSearchAriaLabel = labels.clearSearchAriaLabel ?? t('common.clear', 'Clear');
 
   /* Status/pull owns the middle chrome while pulling, refreshing, or
      ambient connection needs attention. Search and status must never
@@ -2906,9 +2904,7 @@ export function MobileHomeScreen({
                heading's trailing chip. Stays ABOVE the list scroll region
                (pinned) and rides pull-to-refresh with the list. */}
             <AnimatePresence initial={false}>
-              {selectedTab === 'chat' &&
-              chatFiltersOpen &&
-              effectiveChatFilterPills.length > 0 ? (
+              {selectedTab === 'chat' && chatFiltersOpen && effectiveChatFilterPills.length > 0 ? (
                 <motion.div
                   key="chat-filter-pills"
                   initial={{ height: 0, opacity: 0 }}
@@ -2932,7 +2928,7 @@ export function MobileHomeScreen({
             >
               {selectedTab === 'inbox' ? (
                 <InboxTabView
-                  label={labels.inboxTab ?? 'Inbox'}
+                  label={labels.inboxTab ?? t('chat.contextSwitch.inbox', 'Inbox')}
                   placeholder={labels.inboxPlaceholder}
                   loadingLabel={labels.inboxLoading ?? 'Loading…'}
                   dismissAriaLabel={labels.inboxDismissAriaLabel ?? 'Dismiss'}
@@ -3058,14 +3054,15 @@ export function MobileHomeScreen({
             bottom tabs. Tabs are built locally so the translations stay
             co-located with the other screen copy. */}
         <MobileWorkspaceTabBar<MobileHomeTab>
-          tabs={workspaceTabSpecs(labels, showInboxTab)}
+          tabs={workspaceTabSpecs(t, labels, showInboxTab)}
           selectedTab={selectedTab}
           onTabSelect={(tab) => onTabSelect?.(tab)}
           onNewChat={scheduleTabActive ? () => createScheduleRef.current?.() : onNewChat}
           newChatAriaLabel={
-            scheduleTabActive ? (labels.newSchedule ?? '新建定时任务') : labels.newChatAriaLabel
+            scheduleTabActive
+              ? (labels.newSchedule ?? t('schedules.new', 'New schedule'))
+              : labels.newChatAriaLabel
           }
-          ariaLabel={labels.chatTab ?? '导航'}
           theme={resolvedTheme}
           scrollContainerRef={listScrollRef}
         />

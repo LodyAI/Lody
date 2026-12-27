@@ -2413,7 +2413,7 @@
   "organization.backToPreviousWorkspace": "Back to previous workspace",
   "organization.createFailed": "Failed to create workspace",
   "organization.continueToCheckout": "Continue to checkout",
-  "organization.createNew": "Create New Workspace",
+  "organization.createNew": "Create workspace",
   "organization.createNewWorkspace": "Create New Workspace",
   "organization.createNewWorkspaceDescription": "Create a new workspace for your team",
   "organization.createPlusWorkspaceDescription": "Your free workspace limit is full. This workspace will activate after checkout.",

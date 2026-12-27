@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, Plus, ScanLine, Users } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
@@ -104,6 +104,7 @@ const styles = stylex.create({
   row: {
     display: 'flex',
     width: '100%',
+    minHeight: themeSpace[12],
     alignItems: 'center',
     gap: themeSpace[3],
     paddingInline: themeSpace[2],
@@ -136,6 +137,7 @@ const styles = stylex.create({
     flexShrink: 1,
     flexBasis: '0%',
     alignItems: 'center',
+    gap: themeSpace[1.5],
   },
   /** The row's name. */
   rowLabel: {
@@ -191,7 +193,7 @@ export function MobileWorkspaceSwitcherSheet({
   const scanToJoinLabel =
     labels.scanToJoin ?? t('e2ee.scanJoin.action', 'Scan the code on your computer');
   const createWorkspaceLabel =
-    labels.createWorkspace ?? t('organization.createNew', 'Create Workspace');
+    labels.createWorkspace ?? t('organization.createNew', 'Create workspace');
   const inviteMembersLabel =
     labels.inviteMembers ?? t('organization.inviteMembers', 'Invite members');
 
@@ -257,25 +259,23 @@ export function MobileWorkspaceSwitcherSheet({
                   </SheetRow>
                 ) : null}
                 {onCreateWorkspace ? (
-                  <Fragment>
-                    <SheetRow
-                      onClick={() => {
-                        onOpenChange(false);
-                        onCreateWorkspace();
-                      }}
-                      leading={
-                        <span {...stylex.props(styles.actionGlyph)}>
-                          <Plus
-                            {...stylex.props(sheetSurface.glyph16)}
-                            strokeWidth={1.8}
-                            aria-hidden="true"
-                          />
-                        </span>
-                      }
-                    >
-                      <span {...stylex.props(styles.rowLabel)}>{createWorkspaceLabel}</span>
-                    </SheetRow>
-                  </Fragment>
+                  <SheetRow
+                    onClick={() => {
+                      onOpenChange(false);
+                      onCreateWorkspace();
+                    }}
+                    leading={
+                      <span {...stylex.props(styles.actionGlyph)}>
+                        <Plus
+                          {...stylex.props(sheetSurface.glyph16)}
+                          strokeWidth={1.8}
+                          aria-hidden="true"
+                        />
+                      </span>
+                    }
+                  >
+                    <span {...stylex.props(styles.rowLabel)}>{createWorkspaceLabel}</span>
+                  </SheetRow>
                 ) : null}
                 {onInviteMembers ? (
                   <SheetRow
