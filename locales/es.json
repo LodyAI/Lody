@@ -3368,6 +3368,7 @@
   "sessions.pr.historyCurrent": "Actual",
   "sessions.prLinks.checking": "Comprobando con GitHub…",
   "sessions.prLinks.checkingShort": "Comprobando",
+  "sessions.prLinks.empty": "No hay pull requests vinculados.",
   "sessions.prLinks.primary": "Principal",
   "sessions.prLinks.title": "Pull requests vinculados",
   "sessions.prLinks.unlink": "Desvincular",

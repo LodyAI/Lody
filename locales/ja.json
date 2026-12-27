@@ -3368,6 +3368,7 @@
   "sessions.pr.historyCurrent": "現在",
   "sessions.prLinks.checking": "GitHub に確認中…",
   "sessions.prLinks.checkingShort": "確認中",
+  "sessions.prLinks.empty": "リンクされたプルリクエストはありません。",
   "sessions.prLinks.primary": "メイン",
   "sessions.prLinks.title": "リンクされたプルリクエスト",
   "sessions.prLinks.unlink": "リンクを解除",

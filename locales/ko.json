@@ -3368,6 +3368,7 @@
   "sessions.pr.historyCurrent": "현재",
   "sessions.prLinks.checking": "GitHub에서 확인 중…",
   "sessions.prLinks.checkingShort": "확인 중",
+  "sessions.prLinks.empty": "연결된 Pull Request가 없습니다.",
   "sessions.prLinks.primary": "기본",
   "sessions.prLinks.title": "연결된 Pull Request",
   "sessions.prLinks.unlink": "연결 해제",
