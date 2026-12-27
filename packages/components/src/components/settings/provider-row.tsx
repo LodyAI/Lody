@@ -136,6 +136,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[2],
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   tooltipDetail: { display: 'block', color: colors.secondaryLabel },
@@ -144,6 +145,7 @@ const styles = stylex.create({
     paddingInlineEnd: space[4],
     paddingBottom: space[2],
     fontSize: uiText.captionSize,
+    lineHeight: uiText.captionLeading,
     color: colors.secondaryLabel,
   },
 });
