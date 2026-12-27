@@ -913,6 +913,7 @@ export function LoginPage({
             keepNativeSignInFence = true;
             return;
           }
+          writeLastLocalWorkspace(null);
           setLoginHintCookie(true);
           replaceLocation(getRedirectTarget());
           keepNativeSignInFence = true;

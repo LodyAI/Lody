@@ -1254,7 +1254,7 @@ export class AppServerRuntime {
       this.workspaceEpoch += 1
     }
     this.manager?.updateAccessFence(this.accountEpoch, this.workspaceEpoch, reason)
-    if (reason !== 'account_signed_out') {
+    if (reason !== 'account_signed_out' || localWorkspacesAvailable()) {
       void this.manager?.reissueActiveWindowPorts?.(() => this.resolveWindowScope())
     }
   }

@@ -237,6 +237,13 @@ export async function createDesktop(
         reactErrors.push(m.text())
     })
     page = await app.firstWindow()
+    // Playwright's default unhandled-dialog path calls `dialog.close()` without catching;
+    // during Electron window teardown (`beforeunload`), Electron may close the dialog first
+    // and surface an unhandled CDP `No dialog is showing` error.
+    page.on('dialog', (dialog) => {
+      const action = dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()
+      void action.catch(() => undefined)
+    })
     await page.waitForFunction(() => !!Reflect.get(window, 'ipc'))
     expect(
       await page.evaluate(

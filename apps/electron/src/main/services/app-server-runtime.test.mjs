@@ -112,7 +112,8 @@ async function loadRuntimeModules(options = {}) {
       initAppServerCutoverSwitch: () => ({
         enabled: false,
         source: 'default'
-      })
+      }),
+      localWorkspacesAvailable: options.localWorkspacesAvailable ?? (() => false)
     },
     '../platform': {
       desktopInstallationProfile: { releaseChannel: 'nightly' },
@@ -3314,6 +3315,77 @@ void test('E2EE-PR 2: logout invalidates access fence without reissuing ports an
       accountId: 'user-a',
       workspaceIds: ['*'],
       accountEpoch: 3,
+      workspaceEpoch: 1
+    })
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})
+
+void test('AppServerRuntime: sign-out reissues local-only window ports when local workspaces are available', async () => {
+  const { runtime } = await loadRuntimeModules({ localWorkspacesAvailable: () => true })
+  let activeAccount = { userId: 'user-a', generation: 1 }
+  const identityListeners = new Set()
+  const authService = {
+    getCachedSessionIdentity: () => activeAccount,
+    subscribeCachedSessionIdentity: (listener) => {
+      identityListeners.add(listener)
+      return () => identityListeners.delete(listener)
+    }
+  }
+  const reissuedScopes = []
+  const rt = new runtime.AppServerRuntime({
+    isLocalPlatform: () => false,
+    authService,
+    getCutoverSwitch: () => ({ enabled: true, source: 'setting' }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      ipcPath: '/tmp/lody-reissue-local.sock',
+      dataDir: '/tmp/lody-reissue-local',
+      hostSecret: 'host-secret-reissue-local',
+      uiToken: 'ui-tok-reissue-local'
+    }),
+    createHostControl: () => ({
+      connect: async () => ({ serverInstanceId: 'srv-reissue-local', connectionEpoch: 1 }),
+      mintUiToken: async () => ({ uiToken: 'ui-tok-reissue-local' }),
+      startDaemon: async () => ({ running: true, pid: 8889 }),
+      stopDaemon: async () => ({ stopped: true }),
+      agentSubsystem: {
+        setEnabled: async (enabled) => (enabled ? { running: true, pid: 8889 } : { stopped: true }),
+        status: async () => ({ running: true, pid: 8889 })
+      },
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      reissueActiveWindowPorts: async (resolveScope) => {
+        const scope = await resolveScope({})
+        reissuedScopes.push(JSON.parse(JSON.stringify(scope)))
+        return 1
+      },
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    activeAccount = { userId: null, generation: 2 }
+    for (const listener of identityListeners) listener()
+    await new Promise((r) => setImmediate(r))
+    assert.equal(
+      reissuedScopes.length,
+      1,
+      'sign-out with local workspaces available must reissue ports at the bumped accountEpoch'
+    )
+    assert.deepEqual(reissuedScopes[0], {
+      accountId: 'unauthenticated',
+      workspaceIds: ['lw_*'],
+      accountEpoch: 2,
       workspaceEpoch: 1
     })
   } finally {

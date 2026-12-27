@@ -141,30 +141,106 @@ for (const roost of [false, true])
     }
   })
 
-test('switching a signed-in cloud workspace to the Rust engine stays on that cloud workspace and keeps chatting', async () => {
+test('switching a signed-in cloud workspace with all experimental flags to the Rust engine preserves active workspace, chat, Today, and sign-out/local/sign-in', async () => {
+  test.setTimeout(240000)
   const { createDesktop } = await fixture()
   const d = await createDesktop({ binary })
-  const { testAccount, workspaceId, workspaceSlug } = d.server.readyInfo
+  const {
+    convexUrl,
+    testAccount,
+    workspaceId: firstWorkspaceId,
+    workspaceSlug: firstSlug
+  } = d.server.readyInfo
   const { email, password, userId } = testAccount
+  const deniedErrors: string[] = []
+  const watchConsole = (log: string) => {
+    d.app.context().on('console', (m) => {
+      const text = m.text()
+      if (text.includes('native_meta_scope_denied')) deniedErrors.push(text)
+      void appendFile(log, `[${m.type()}] ${text}\n`)
+    })
+  }
+  const waitForReadyWorkspace = async (matches: (id: string) => boolean): Promise<string> => {
+    let resolvedId = ''
+    await expect
+      .poll(
+        async () => {
+          const state = await bridge<{ workspaceId?: string; runtimeReady?: boolean } | undefined>(
+            d.page,
+            'getState'
+          ).catch(() => undefined)
+          resolvedId = state?.workspaceId ?? ''
+          return state?.runtimeReady === true && matches(resolvedId)
+        },
+        { timeout: 40000 }
+      )
+      .toBe(true)
+    return resolvedId
+  }
   try {
-    // 1. Start in legacy (non-Rust-engine) cloud desktop mode and use the cloud workspace.
+    // 1. Start in legacy (non-Rust-engine) cloud desktop mode and sign in.
     await d.launch({ appServer: null })
     const log = join(d.box.root, 'console.log')
-    d.app.context().on('console', (m) => void appendFile(log, `[${m.type()}] ${m.text()}\n`))
-    const login = await d.invoke<{ data: { user: { id: string } } }>(
+    watchConsole(log)
+    const login = await d.invoke<{ data: { user: { id: string }; token: string } }>(
       'auth.signInWithDevEmailPassword',
       { email, password, rememberMe: true }
     )
     expect(login.data.user.id).toBe(userId)
-    await d.invoke('auth.setActive', { organizationId: workspaceId })
-    await d.presetPage({ roost: false })
+
+    // Create a second cloud workspace, then reset the server's activeOrganization back to the
+    // first workspace so we prove cutover lands on the user's actual active workspace slug
+    // rather than Better Auth's stale activeOrganization.
+    const secondSlug = 'second-cloud-' + randomUUID().slice(0, 6)
+    const createOrgRes = await fetch(`${convexUrl}/api/auth/organization/create`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${login.data.token}`
+      },
+      body: JSON.stringify({ name: 'Second Cloud Workspace', slug: secondSlug })
+    })
+    expect(createOrgRes.ok).toBe(true)
+    const secondOrg = (await createOrgRes.json()) as { id: string; slug: string }
+    expect(secondOrg.slug).toBe(secondSlug)
+    const resetActiveRes = await fetch(`${convexUrl}/api/auth/organization/set-active`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${login.data.token}`
+      },
+      body: JSON.stringify({ organizationId: firstWorkspaceId })
+    })
+    expect(resetActiveRes.ok).toBe(true)
+
+    // Enable every experimental and beta switch alongside the Rust engine.
+    await d.page.evaluate(() => {
+      localStorage.setItem('lody-language', JSON.stringify('en'))
+      for (const key of [
+        'lody-developer-mode-enabled',
+        'lody-experimental-features-enabled',
+        'lody-bot-mode-beta-enabled',
+        'lody-roost-history-enabled',
+        'lody-e2ee-workspace-creation-enabled',
+        'lody-inbox-beta-enabled',
+        'lody-internal-extensions-beta-enabled',
+        'lody-agent-beta-enabled',
+        'lody-cloud-machines-beta-enabled',
+        'lody-rust-daemon-beta-enabled',
+        'lody-semantic-shortcuts-beta-enabled'
+      ]) {
+        localStorage.setItem(key, 'true')
+      }
+    })
+    await d.page.reload()
     await d.page.waitForFunction(() => Reflect.get(window, '__LODY_E2E_BRIDGE__'))
-    await bridge(d.page, 'navigate', `/${workspaceSlug}/chat`)
+    await bridge(d.page, 'navigate', `/${secondSlug}/chat`)
     await expect
       .poll(() => bridge(d.page, 'getState'), { timeout: 40000 })
-      .toMatchObject({ workspaceId, runtimeReady: true })
+      .toMatchObject({ workspaceId: secondOrg.id, runtimeReady: true })
     await d.configure()
 
+    // Create a conversation and a Today note in the second cloud workspace before cutover.
     const beforeCutover = 'before-cutover-' + randomUUID()
     const beforeReply = 'reply-before-' + randomUUID()
     await sendPrompt(d.page, `[MARK:${beforeCutover}] [SCRIPTED:REPLY:${beforeReply}]`)
@@ -173,6 +249,18 @@ test('switching a signed-in cloud workspace to the Rust engine stays on that clo
     })
     const sessionId = route(d.page).split('/').at(-1)!
 
+    await bridge(d.page, 'navigate', `/${secondSlug}/today`)
+    const legacySection = d.page.locator('[data-today-date]').first()
+    const beforeToday = 'today-before-' + randomUUID()
+    await legacySection
+      .locator('[data-today-bullet]')
+      .first()
+      .locator('..')
+      .click({ timeout: 15000 })
+    await legacySection.getByRole('textbox').pressSequentially(beforeToday, { timeout: 15000 })
+    await legacySection.getByRole('textbox').press('Enter')
+    await expect(d.page.getByText(beforeToday, { exact: true })).toBeVisible({ timeout: 20000 })
+
     // Reproduce the real-world Desktop state where Electron main holds the signed-in cookie
     // while renderer localStorage lacks `lody_auth_token`.
     await d.page.evaluate(() => {
@@ -180,15 +268,15 @@ test('switching a signed-in cloud workspace to the Rust engine stays on that clo
     })
 
     // 2. Restart with the Rust engine enabled: must boot directly into cloud mode and
-    //    reconnect to the same cloud workspace without getting stuck on local_workspace_starting.
+    //    reconnect to the exact second cloud workspace without hanging or rejecting Bot flocks.
     await d.close()
     await d.launch({ appServer: { binary } })
-    d.app.context().on('console', (m) => void appendFile(log, `[${m.type()}] ${m.text()}\n`))
+    watchConsole(log)
     await expect
       .poll(() => d.invoke('app.getAppServerBridgeStatus'), { timeout: 25000 })
       .toMatchObject({ active: true, bridgeReady: true, ownership: 'spawned' })
 
-    // Do NOT manually navigate: the app must land on the existing cloud workspace automatically.
+    // Do NOT manually navigate: the app must land on the active second cloud workspace automatically.
     await expect
       .poll(
         async () => {
@@ -205,13 +293,13 @@ test('switching a signed-in cloud workspace to the Rust engine stays on that clo
         { timeout: 40000 }
       )
       .toEqual({
-        path: `/${workspaceSlug}/chat`,
-        workspaceId,
+        path: `/${secondSlug}/chat`,
+        workspaceId: secondOrg.id,
         runtimeReady: true
       })
 
     // The prior conversation syncs back from cloud and the user can continue chatting in it.
-    await bridge(d.page, 'navigate', `/${workspaceSlug}/sessions/${sessionId}`)
+    await bridge(d.page, 'navigate', `/${secondSlug}/sessions/${sessionId}`)
     await expect(d.page.getByText(beforeReply, { exact: false }).first()).toBeVisible({
       timeout: 30000
     })
@@ -221,8 +309,138 @@ test('switching a signed-in cloud workspace to the Rust engine stays on that clo
     await expect(d.page.getByText(afterReply, { exact: false }).first()).toBeVisible({
       timeout: 30000
     })
+
+    // A brand-new chat with Roost history enabled also works on the Rust engine.
+    await bridge(d.page, 'navigate', `/${secondSlug}/chat`)
+    const roostPrompt = 'roost-after-' + randomUUID()
+    const roostReply = 'roost-reply-' + randomUUID()
+    await sendPrompt(d.page, `[MARK:${roostPrompt}] [SCRIPTED:REPLY:${roostReply}]`)
+    await expect(d.page.getByText(roostReply, { exact: false }).first()).toBeVisible({
+      timeout: 30000
+    })
+
+    // Prior Today notes sync back and new Today notes persist cleanly.
+    await bridge(d.page, 'navigate', `/${secondSlug}/today`)
+    await expect(d.page.getByText(beforeToday, { exact: true })).toBeVisible({ timeout: 30000 })
+    const rustSection = d.page.locator('[data-today-date]').first()
+    const afterToday = 'today-after-' + randomUUID()
+    await rustSection.locator('[data-today-bullet]').last().locator('..').click({ timeout: 15000 })
+    await rustSection.getByRole('textbox').last().pressSequentially(afterToday, { timeout: 15000 })
+    await rustSection.getByRole('textbox').last().press('Enter')
+    await expect(d.page.getByText(afterToday, { exact: true })).toBeVisible({ timeout: 20000 })
+    expect(deniedErrors).toEqual([])
+
+    // 3. Sign out from Account settings -> "Use without an account" must work immediately without
+    //    restarting Lody (local daemon stays up and bridge port reissues at the new accountEpoch).
+    await bridge(d.page, 'navigate', `/${secondSlug}/settings/account`)
+    await d.page.getByRole('button', { name: 'Sign out', exact: true }).click({ timeout: 20000 })
+    const useLocally = d.page.getByRole('button', { name: 'Use without an account' })
+    await expect(useLocally).toBeVisible({ timeout: 25000 })
+    await useLocally.click()
+
+    const localWsId = await waitForReadyWorkspace((id) => id.startsWith('lw_'))
+    // Close the settings dialog if it remained open from Account settings before sign-out.
+    await d.page.keyboard.press('Escape')
+    await d.configure()
+    const localPrompt = 'local-after-signout-' + randomUUID()
+    const localReply = 'local-reply-' + randomUUID()
+    await sendPrompt(d.page, `[MARK:${localPrompt}] [SCRIPTED:REPLY:${localReply}]`)
+    await expect(d.page.getByText(localReply, { exact: false }).first()).toBeVisible({
+      timeout: 30000
+    })
+    await expect(d.page.getByRole('button', { name: 'Stop', exact: true })).toBeHidden({
+      timeout: 20000
+    })
+
+    // 4. Cold restart while signed out (with cloud workspace-catalog.json on disk) still opens
+    //    the local workspace cleanly.
+    await d.close()
+    await d.launch({ appServer: { binary } })
+    watchConsole(log)
+    expect(await waitForReadyWorkspace((id) => id === localWsId)).toBe(localWsId)
+
+    // 5. Signing back in returns cleanly to cloud mode, and rolling back to the legacy engine
+    //    keeps the cloud workspace working as well.
+    await d.invoke('auth.signInWithDevEmailPassword', { email, password, rememberMe: true })
+    await d.page.evaluate(() => {
+      localStorage.removeItem('lody:lastLocalWorkspace')
+    })
+    await d.close()
+    await d.launch({ appServer: { binary } })
+    watchConsole(log)
+    const cloudAfterRelogin = await waitForReadyWorkspace(
+      (id) => id !== '' && !id.startsWith('lw_')
+    )
+    expect([firstWorkspaceId, secondOrg.id]).toContain(cloudAfterRelogin)
+    expect(route(d.page)).toMatch(new RegExp(`^/(${firstSlug}|${secondSlug})/chat$`))
+
+    await d.close()
+    await d.launch({ appServer: null })
+    watchConsole(log)
+    const cloudAfterRollback = await waitForReadyWorkspace(
+      (id) => id !== '' && !id.startsWith('lw_')
+    )
+    expect([firstWorkspaceId, secondOrg.id]).toContain(cloudAfterRollback)
+    expect(deniedErrors).toEqual([])
   } catch (error) {
     await saveFailureArtifacts(d, 'cutover-window')
+    throw error
+  } finally {
+    await d.dispose()
+  }
+})
+
+test('switching a legacy E2EE cloud workspace to the Rust engine opens its E2EE gate cleanly without hanging', async () => {
+  test.setTimeout(240000)
+  const { createDesktop } = await fixture()
+  const d = await createDesktop()
+  const { workspaceId: plainWsId, workspaceSlug: plainSlug } = d.server.readyInfo
+  try {
+    // 1. Start in legacy (non-Rust) mode with a real E2EE cloud workspace and chat in it.
+    const e2eeWsId = await d.setup()
+    const log = join(d.box.root, 'console.log')
+    d.app.context().on('console', (m) => void appendFile(log, `[${m.type()}] ${m.text()}\n`))
+    await d.configure()
+    const secret = await d.canary('e2ee-cutover-prompt')
+    const reply = await d.canary('e2ee-cutover-reply')
+    await sendPrompt(d.page, `[MARK:${secret}] [SCRIPTED:REPLY:${reply}]`)
+    await expect(d.page.getByText(reply, { exact: false }).first()).toBeVisible({ timeout: 30000 })
+    await expect(d.page.getByRole('button', { name: 'Stop', exact: true })).toBeHidden({
+      timeout: 20000
+    })
+    const sessionId = route(d.page).split('/').at(-1)!
+    await d.waitForStream(`${e2eeWsId}:s:${sessionId}`)
+
+    // Simulate cookie-only Desktop state while the active preferred workspace is the E2EE one.
+    await d.page.evaluate(() => {
+      localStorage.removeItem('lody_auth_token')
+    })
+
+    // 2. Restart with the Rust engine enabled: must land on the E2EE workspace's admission/recovery
+    //    route (never hang on local_workspace_starting, never silently drop into another workspace).
+    await d.close()
+    await d.launch({ appServer: { binary } })
+    d.app.context().on('console', (m) => void appendFile(log, `[${m.type()}] ${m.text()}\n`))
+    await expect
+      .poll(() => d.invoke('app.getAppServerBridgeStatus'), { timeout: 25000 })
+      .toMatchObject({ active: true, bridgeReady: true, ownership: 'spawned' })
+
+    await expect.poll(() => route(d.page), { timeout: 40000 }).toBe(`/workspace/e2ee/${e2eeWsId}`)
+
+    // Ordinary cloud workspaces remain immediately usable after switching to the Rust engine.
+    await d.page.waitForFunction(() => Reflect.get(window, '__LODY_E2E_BRIDGE__'))
+    await bridge(d.page, 'navigate', `/${plainSlug}/chat`)
+    await expect
+      .poll(() => bridge(d.page, 'getState'), { timeout: 40000 })
+      .toMatchObject({ workspaceId: plainWsId, runtimeReady: true })
+    expect(
+      await d.invoke('nativeWorkspaceMeta.waitForContentRemote', {
+        workspaceId: plainWsId,
+        timeoutMs: 15000
+      })
+    ).toBe(true)
+  } catch (error) {
+    await saveFailureArtifacts(d, 'e2ee-cutover-window')
     throw error
   } finally {
     await d.dispose()

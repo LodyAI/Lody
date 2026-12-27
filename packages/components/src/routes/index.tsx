@@ -124,6 +124,15 @@ function CloudHomeRoute({ destination }: { destination?: HomeDestination }) {
     return <BootNavigate to="/login" search={{ redirect: redirectPath }} replace />;
   }
 
+  if (!destination) {
+    const preferredSlug = readPreferredWorkspaceSlug();
+    if (preferredSlug) {
+      return (
+        <BootNavigate to="/$workspaceName/chat" params={{ workspaceName: preferredSlug }} replace />
+      );
+    }
+  }
+
   return <AuthedHomeRoute destination={destination} />;
 }
 

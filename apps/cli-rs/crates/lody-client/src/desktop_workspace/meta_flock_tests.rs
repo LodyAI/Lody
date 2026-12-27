@@ -1562,6 +1562,12 @@ fn room_id_classifiers_match_typescript_contract() {
     assert!(flock::is_native_flock_doc_id("ws1", "ws1:mf:m1"));
     assert!(!flock::is_native_flock_doc_id("ws1", "ws1:mf:"));
     assert!(flock::is_native_flock_doc_id("ws1", "ws1:dn"));
+    assert!(flock::is_native_flock_doc_id("ws1", "ws1:br"));
+    assert!(flock::is_native_flock_doc_id("ws1", "ws1:ba"));
+    assert!(flock::is_native_flock_doc_id("ws1", "ws1:bot:Ym90LTE"));
+    assert!(!flock::is_native_flock_doc_id("ws1", "ws1:bot:"));
+    assert!(!flock::is_native_flock_doc_id("ws1", "ws1:bot:a:b"));
+    assert!(!flock::is_native_flock_doc_id("ws1", "ws2:br"));
     assert!(flock::is_native_flock_doc_id("ws1", "ws1:shortcut-index"));
     assert!(flock::is_native_flock_doc_id(
         "ws1",
