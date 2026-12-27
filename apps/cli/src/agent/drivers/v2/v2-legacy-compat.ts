@@ -454,6 +454,23 @@ const wrapSubagentOutput = (
   },
 });
 
+// Child output travels through rawOutput because ACP child content only
+// accepts wire blocks. Both paths must carry the signal as well as the code.
+const childTerminalOutput = (terminal: StoredTerminalSnapshot) => ({
+  output: terminal.outputTail,
+  truncated: terminal.truncated,
+  ...(terminal.exitStatus?.exitCode != null ? { exit_code: terminal.exitStatus.exitCode } : {}),
+  ...(terminal.exitStatus?.signal ? { signal: terminal.exitStatus.signal } : {}),
+});
+
+const terminalOutputBlock = (terminal: StoredTerminalSnapshot) => ({
+  type: 'terminal_output' as const,
+  output: terminal.outputTail,
+  stream: terminal.stream,
+  truncated: terminal.truncated,
+  ...(terminal.exitStatus ? { exitStatus: terminal.exitStatus } : {}),
+});
+
 const buildLegacyToolCallUpdatePayload = (
   entity: StoredToolCallEntity,
   isInitial: boolean,
@@ -465,33 +482,17 @@ const buildLegacyToolCallUpdatePayload = (
     entity.content,
     exactDiff
   );
+  const terminal =
+    linkedTerminal && (linkedTerminal.outputTail || linkedTerminal.exitStatus)
+      ? linkedTerminal
+      : undefined;
   const contentWithTerminal =
-    !isChild &&
-    linkedTerminal &&
-    (linkedTerminal.outputTail.length > 0 || linkedTerminal.exitStatus !== undefined)
-      ? [
-          ...(legacyContent ?? []),
-          {
-            type: 'terminal_output',
-            output: linkedTerminal.outputTail,
-            stream: linkedTerminal.stream,
-            truncated: linkedTerminal.truncated,
-            ...(linkedTerminal.exitStatus ? { exitStatus: linkedTerminal.exitStatus } : {}),
-          },
-        ]
+    !isChild && terminal
+      ? [...(legacyContent ?? []), terminalOutputBlock(terminal)]
       : legacyContent;
   const rawOutput =
-    isChild &&
-    entity.rawOutput === undefined &&
-    linkedTerminal &&
-    (linkedTerminal.outputTail.length > 0 || linkedTerminal.exitStatus !== undefined)
-      ? {
-          output: linkedTerminal.outputTail,
-          truncated: linkedTerminal.truncated,
-          ...(linkedTerminal.exitStatus?.exitCode != null
-            ? { exit_code: linkedTerminal.exitStatus.exitCode }
-            : {}),
-        }
+    isChild && entity.rawOutput === undefined && terminal
+      ? childTerminalOutput(terminal)
       : entity.rawOutput;
   const baseMetaObj = domainToolMetaToLegacy(entity.meta);
   const metaObj =
@@ -675,13 +676,7 @@ export const projectEntityTransitionsToLegacyNotifications = (
         if (transition.scope.kind === 'child') {
           const childPayload = {
             ...tool,
-            rawOutput: {
-              output: terminal.outputTail,
-              truncated: terminal.truncated,
-              ...(terminal.exitStatus?.exitCode != null
-                ? { exit_code: terminal.exitStatus.exitCode }
-                : {}),
-            },
+            rawOutput: childTerminalOutput(terminal),
           };
           out.push(
             wrapSubagentOutput(rootSessionId, transition.scope.sessionId, childPayload as never)
@@ -689,15 +684,7 @@ export const projectEntityTransitionsToLegacyNotifications = (
         } else {
           const rootPayload = {
             ...tool,
-            content: [
-              {
-                type: 'terminal_output',
-                output: terminal.outputTail,
-                stream: terminal.stream,
-                truncated: terminal.truncated,
-                ...(terminal.exitStatus ? { exitStatus: terminal.exitStatus } : {}),
-              },
-            ],
+            content: [terminalOutputBlock(terminal)],
           };
           out.push({
             sessionId: transition.scope.sessionId,

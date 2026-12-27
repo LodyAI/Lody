@@ -5365,6 +5365,7 @@ const createNodeServicesForLease = async (
                 ? { targetAssistantEntryId: input.targetAssistantEntryId }
                 : {}),
               stampToolTimings: true,
+              summarizeSuccessfulCommands: true,
             });
             const next = planned.history;
             if (

@@ -31,7 +31,7 @@ import { BUB_ACP_INSTALL_DOCS_URL, BubInstallGuide } from './bub-install-guide';
 import { settingsCatalog as catalog } from './surface';
 
 /** Where the agent's text column starts: the mark, its gap, and the row's inset. */
-const TEXT_INSET = '52px';
+const TEXT_INSET = '68px';
 const DIMCODE_INSTALL_COMMAND = 'npm install -g dimcode';
 const MINIMAX_INSTALL_COMMAND = 'npm install -g @minimax-ai/code';
 
@@ -43,7 +43,7 @@ const styles = stylex.create({
     gap: space[3],
     minWidth: 0,
     paddingBlock: space[3],
-    paddingInlineStart: space[3],
+    paddingInlineStart: space[4],
   },
   text: { flexGrow: 1, minWidth: 0 },
   name: {
@@ -51,6 +51,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.label,
   },
   agent: {
@@ -58,6 +59,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
   },
   /** The provider row's status column, reserved so the actions line up with it. */
@@ -98,10 +100,16 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontFamily: 'var(--font-mono, ui-monospace, monospace)',
     fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.label,
     userSelect: 'all',
   },
-  status: { margin: 0, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
+  status: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
   /** A failure says so in its sentence; the row takes no border for it. */
   statusFailed: { color: colors.destructive },
 });

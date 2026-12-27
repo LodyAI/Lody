@@ -147,6 +147,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[2],
     fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
   },
   errorAlert: {
     display: 'inline-flex',
@@ -179,8 +180,8 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
-    fontSize: text.subheadlineSize,
-    lineHeight: 1.375,
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     color: colors.label,
     cursor: 'pointer',
   },

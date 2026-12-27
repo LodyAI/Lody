@@ -21,6 +21,10 @@ authentication flows, and launch resolution for Rust Lody.
 
 ## Launch and quirks invariants
 
+- A tool detail already carries status. Forward it once, preserving absent
+  titles on sparse updates. Link ACP v2 exits by session and terminal ID,
+  discard the link on replacement or completion, and never buffer stdout here.
+  See [command history](../../../../.agents/notes/implemented/bug-fix/2026-10-22-bound-child-tool-history.md).
 - Emit a single prompt for each ACP permission request. Include the supplied
   options in that event so a second publication cannot race the user's reply.
 - All builtin and registry launch metadata must come from the shared JSON

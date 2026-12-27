@@ -407,6 +407,96 @@ mod cases {
     }
 
     #[test]
+    fn live_command_successes_sync_once_without_output_but_diagnostics_survive() {
+        let hub = LoroEngineHub::in_memory(MachineId("shell".into()));
+        let ws = WorkspaceId("ws".into());
+        for (roost, sid) in [(false, "legacy"), (true, "roost")] {
+            let mutate = |op| {
+                mutate_loro_session_doc(&hub, &ws, sid, roost, &op, None).unwrap();
+            };
+            mutate(LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "a1".into(),
+                user_turn_id: "u1".into(),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                started_at: 1_000,
+                model_info: None,
+            });
+            let cmd = "export TEST=1; git status";
+            let tool = |id: &str, start: bool, code: i32| {
+                LoroSessionDocMutation::UpsertAssistantToolCall {
+                    assistant_id: "a1".into(),
+                    tool_call_id: id.into(),
+                    title: start.then(|| cmd.into()),
+                    status: if start { "in_progress" } else { "completed" }.into(),
+                    kind: start.then(|| "execute".into()),
+                    raw_input: start.then(|| json!({"command":cmd,"cwd":"/example"})),
+                    raw_output: (!start).then(|| {
+                        json!({
+                            "exit_code":code, "aggregated_output":format!("output-{id}")
+                        })
+                    }),
+                    content: start.then(|| json!([{"type":"terminal","terminalId":id}])),
+                    meta: None,
+                    locations: vec![],
+                    tool_name: start.then(|| "exec_command".into()),
+                    permission_request: (id == "approved" && start)
+                        .then(|| json!({"requestId":"req"})),
+                    now_ms: if start { 1010 } else { 1020 },
+                }
+            };
+            for (id, code) in [("ok", 0), ("approved", 0), ("error", 1), ("ok", 0)] {
+                mutate(tool(id, true, code));
+                mutate(tool(id, false, code));
+            }
+            // A provider's later description is not a duplicate of the shell command.
+            mutate(tool("renamed", true, 0));
+            mutate(tool("renamed", false, 0));
+            let mut other = tool("renamed", false, 0);
+            if let LoroSessionDocMutation::UpsertAssistantToolCall {
+                title, raw_input, ..
+            } = &mut other
+            {
+                *title = Some("Check working tree".into());
+                *raw_input = Some(json!({"command":cmd}));
+            }
+            mutate(other);
+            let entry = if roost {
+                roost_read_stored_entries(&hub, &ws, sid)
+                    .unwrap()
+                    .remove(0)
+                    .entry
+            } else {
+                let (_, doc) = load_session_doc(&hub, &ws, sid).unwrap();
+                let ops = doc
+                    .export_json_updates(&Default::default(), &doc.oplog_vv())
+                    .unwrap();
+                assert!(!serde_json::to_string(&ops).unwrap().contains("output-ok"));
+                read_loro_session_history_entry(&hub, &ws, sid, "a1")
+                    .unwrap()
+                    .unwrap()
+            };
+            let items = entry["items"].as_array().unwrap();
+            assert_eq!(items.len(), 4);
+            assert_eq!(items[3]["title"], "Check working tree");
+            assert_eq!(items[3]["rawInput"]["command"], cmd);
+            assert_eq!(
+                items[0],
+                json!({
+                    "type":"tool_call", "toolCallId":"ok","toolName":"exec_command","kind":"execute",
+                    "status":"completed","title":"… git status","startedAtMs":1010,"endedAtMs":1020,
+                })
+            );
+            assert_eq!(items[1]["permissionRequest"]["requestId"], "req");
+            assert_eq!(
+                items[1]["rawOutput"]["aggregated_output"],
+                "output-approved"
+            );
+            assert_eq!(items[2]["rawInput"]["command"], cmd);
+            assert_eq!(items[2]["rawOutput"]["aggregated_output"], "output-error");
+        }
+    }
+
+    #[test]
     fn roost_pagination_reads_multiple_pages_and_upserts_via_edit_turn() {
         let hub = LoroEngineHub::in_memory(MachineId("m_roost_page".to_string()));
         let ws = WorkspaceId("ws_roost_page".to_string());
