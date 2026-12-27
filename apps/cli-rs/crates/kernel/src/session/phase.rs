@@ -1262,7 +1262,11 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
         } => {
             if warm_generation_matches(&state.phase, generation) {
                 state.native_activity = activity;
-                if let SessionPhase::Idle { retained_turn, .. } = &mut state.phase {
+                if let SessionPhase::Idle {
+                    retained_turn,
+                    warm_agent,
+                } = &mut state.phase
+                {
                     let retained_turn_id = retained_turn
                         .as_ref()
                         .map(|r| r.invocation.turn_id.clone())
@@ -1293,6 +1297,17 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                                     turn_id: retained_turn_id,
                                     interrupted: false,
                                 });
+                            }
+                            if warm_agent.as_ref().is_some_and(|a| {
+                                a.reuse_policy
+                                    == crate::types::WarmAgentReusePolicy::RetireAfterTurn
+                            }) {
+                                state.native_activity = NativeSessionActivity::Unsupported;
+                                if let Some(a) = warm_agent.take() {
+                                    actions.push(KernelAction::RetireAgent {
+                                        agent_instance_id: a.agent_instance_id,
+                                    });
+                                }
                             }
                             actions.push(KernelAction::ClearRunningPresence);
                             maybe_dispatch_when_idle(state, &mut actions);
@@ -1827,10 +1842,20 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
             match take_phase(&mut state.phase) {
                 SessionPhase::Idle {
                     mut retained_turn,
-                    warm_agent,
+                    mut warm_agent,
                 } => {
                     if let Some(r) = &mut retained_turn {
                         r.late_activity_until_ms = None;
+                    }
+                    if warm_agent.as_ref().is_some_and(|a| {
+                        a.reuse_policy == crate::types::WarmAgentReusePolicy::RetireAfterTurn
+                    }) {
+                        state.native_activity = NativeSessionActivity::Unsupported;
+                        if let Some(a) = warm_agent.take() {
+                            actions.push(KernelAction::RetireAgent {
+                                agent_instance_id: a.agent_instance_id,
+                            });
+                        }
                     }
                     actions.push(KernelAction::ClearRunningPresence);
                     state.phase = SessionPhase::Idle {
@@ -1922,11 +1947,30 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                         generation,
                         late_activity_until_ms: None,
                     });
-                let warm_agent = if matches!(reason, TurnTerminalReason::AgentFailed { .. }) {
-                    state.native_activity = NativeSessionActivity::Unsupported;
-                    None
-                } else {
-                    agent
+                let keep_for_native_work = matches!(reason, TurnTerminalReason::Completed)
+                    && matches!(
+                        state.native_activity,
+                        NativeSessionActivity::Running
+                            | NativeSessionActivity::RequiresAction
+                            | NativeSessionActivity::Background
+                    );
+                let warm_agent = match agent {
+                    Some(a)
+                        if a.reuse_policy
+                            == crate::types::WarmAgentReusePolicy::RetireAfterTurn
+                            && !keep_for_native_work =>
+                    {
+                        state.native_activity = NativeSessionActivity::Unsupported;
+                        actions.push(KernelAction::RetireAgent {
+                            agent_instance_id: a.agent_instance_id,
+                        });
+                        None
+                    }
+                    Some(_) if matches!(reason, TurnTerminalReason::AgentFailed { .. }) => {
+                        state.native_activity = NativeSessionActivity::Unsupported;
+                        None
+                    }
+                    other => other,
                 };
                 actions.push(KernelAction::FinalizeTurn {
                     turn_id,
