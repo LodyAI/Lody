@@ -113,7 +113,7 @@
                          Err(()) if attempt + 1 < self.opts.max_failed_connects.max(1) => {
 -                            tokio::time::sleep(
 +                            crate::pilot::wait_backoff(
-+                                &self.opts.url,
++                                &self.ws_url,
                                  self.opts
                                      .reconnect_initial_delay
                                      .saturating_mul(1 << attempt.min(10)),
