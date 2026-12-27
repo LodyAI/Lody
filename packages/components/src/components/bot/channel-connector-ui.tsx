@@ -57,7 +57,10 @@ export interface SchemaDrivenChannelConnectFormProps {
   readonly onDispatchAction: (
     action: BotTriggerAction
   ) => Promise<SessionBotTriggersResponse | null>;
-  readonly onConnected: (connectionId: string) => void;
+  readonly onConnected: (
+    connectionId: string,
+    info?: { readonly remoteBotName?: string }
+  ) => void;
   readonly onCancel: () => void;
 }
 
@@ -78,6 +81,10 @@ export interface ChannelConnectionDetailViewProps {
   readonly onRefreshStatus: () => Promise<void>;
   readonly onEditCredentials: () => void;
   readonly onOpenSession?: (sessionId: SessionId) => void;
+  readonly onPaired?: (
+    connectionId: string,
+    info?: { readonly remoteBotName?: string }
+  ) => void;
   readonly onDeleted: () => void;
 }
 
@@ -306,6 +313,7 @@ export function ChannelConnectionDetailView({
   onRefreshStatus,
   onEditCredentials,
   onOpenSession,
+  onPaired,
   onDeleted,
 }: ChannelConnectionDetailViewProps) {
   const { t } = useTranslation();
@@ -382,6 +390,9 @@ export function ChannelConnectionDetailView({
             { provider: providerLabel }
           )
         );
+        onPaired?.(connection.id, {
+          remoteBotName: reply.remoteBotName ?? connection.remoteBotName,
+        });
       } else {
         void onRefreshStatus();
       }
@@ -561,15 +572,25 @@ export function ChannelConnectionDetailView({
               <Input
                 value={pairingCode}
                 onChange={(event) => setPairingCode(event.target.value)}
+                onKeyDown={(event) => {
+                  if (
+                    event.key === 'Enter' &&
+                    !saving &&
+                    pairingCode.replace(/\s+/g, '').length >= 6
+                  ) {
+                    event.preventDefault();
+                    void handleConfirmPairing();
+                  }
+                }}
                 placeholder={t('bot.triggers.channel.pairingPlaceholder', '6-digit pairing code')}
-                maxLength={6}
+                maxLength={12}
                 inputMode="numeric"
                 data-testid="channel-pairing-code-input"
               />
             </div>
             <Button
               variant="primary"
-              disabled={saving || pairingCode.trim().length < 6}
+              disabled={saving || pairingCode.replace(/\s+/g, '').length < 6}
               onClick={() => void handleConfirmPairing()}
               data-testid="channel-pairing-confirm-btn"
             >
@@ -916,7 +937,7 @@ export function SchemaDrivenChannelConnectForm({
             name: reply.remoteBotName || botName,
           })
         );
-        onConnected(reply.connectionId);
+        onConnected(reply.connectionId, { remoteBotName: reply.remoteBotName });
       }
     });
   };

@@ -10569,5 +10569,10 @@
   "e2ee.control.omittedRecords": "本地未保存更早的 {{count}} 条记录（此设备从已验证快照加入）",
   "e2ee.control.loadFullHistory": "加载完整历史",
   "e2ee.control.loadingFullHistory": "正在加载…",
-  "e2ee.control.loadFullHistoryFailed": "无法加载更早的记录，请检查网络后重试。"
+  "e2ee.control.loadFullHistoryFailed": "无法加载更早的记录，请检查网络后重试。",
+  "bot.triggers.ownerOnly": "仅 Bot 拥有者可配置连接器",
+  "bot.triggers.channel.pairTitle": "配对 {{provider}} 拥有者",
+  "bot.triggers.channel.manageTitle": "管理 {{provider}}",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "连接器「{{pluginId}}」不支持在此机器上进行交互式渠道配置。"
 }

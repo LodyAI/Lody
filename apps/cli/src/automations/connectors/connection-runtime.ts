@@ -7,6 +7,8 @@ import {
   formatBotChannelMessagePrompt,
   maskExternalId,
   verifyWorkspaceBot,
+  type BotChannelSettings,
+  type BotChannelSettingsPatch,
   type BotConnectionConfig,
   type BotConnectionRuntimeStatus,
   type BotId,
@@ -928,6 +930,120 @@ export class BotConnectionRuntime {
         ...(remoteBotId ? { remoteBotId } : {}),
       });
     });
+  }
+
+  /**
+   * Atomically patches non-secret channel routing settings under `connectionLocks`,
+   * preserving `title`, `enabled`, `config.settings`, secrets, and `last_error`.
+   */
+  async handleUpdateChannelPolicy(
+    botSessionId: SessionId,
+    botId: BotId | null,
+    args: {
+      readonly connectionId?: string;
+      readonly pluginId?: ConnectorPluginId;
+      readonly patch: BotChannelSettingsPatch;
+    }
+  ): Promise<{
+    readonly connectionId: string;
+    readonly pluginId: ConnectorPluginId;
+    readonly channel: BotChannelSettings;
+  }> {
+    this.assertNotDisposed();
+    let targetConnectionId: string;
+    if (args.connectionId) {
+      const candidate = this.requireOwnedConnection(args.connectionId, botSessionId, botId);
+      if (args.pluginId && candidate.plugin_id !== args.pluginId) {
+        throw new Error(
+          `Connection "${args.connectionId}" belongs to plugin "${candidate.plugin_id}", not "${args.pluginId}"`
+        );
+      }
+      targetConnectionId = candidate.id;
+    } else if (args.pluginId) {
+      const matching = listConnectionRowsForBot(this.deps.connection, botSessionId, botId).filter(
+        (row) => row.plugin_id === args.pluginId
+      );
+      if (matching.length === 0) {
+        throw new Error(`No ${args.pluginId} connection found for this Bot`);
+      }
+      if (matching.length > 1) {
+        throw new Error(
+          `Multiple ${args.pluginId} connections found (${matching.map((row) => row.id).join(', ')}); pass connectionId explicitly`
+        );
+      }
+      targetConnectionId = matching[0]!.id;
+    } else {
+      throw new Error('Provide connectionId or pluginId when updating channel policy');
+    }
+
+    return await this.lifecycle.track(
+      withKeyedLock(this.connectionLocks, targetConnectionId, async () => {
+        this.assertNotDisposed();
+        const existing = this.requireOwnedConnection(targetConnectionId, botSessionId, botId);
+        if (args.pluginId && existing.plugin_id !== args.pluginId) {
+          throw new Error(
+            `Connection "${targetConnectionId}" belongs to plugin "${existing.plugin_id}", not "${args.pluginId}"`
+          );
+        }
+        const plugin = getChannelPlugin(this.deps.registry, existing.plugin_id);
+        if (!plugin) {
+          throw new Error(`Unsupported channel connector plugin: ${existing.plugin_id}`);
+        }
+        const existingConfig = parseConnectionConfig(
+          existing.config_json,
+          targetConnectionId,
+          this.deps.logger
+        );
+        if (!existingConfig) {
+          throw new Error(`Malformed connection config for "${targetConnectionId}"`);
+        }
+        const mergedChannel: BotChannelSettings = {
+          ...existingConfig.channel,
+          ...args.patch,
+          allowedGroupIds: [
+            ...new Set(args.patch.allowedGroupIds ?? existingConfig.channel.allowedGroupIds),
+          ],
+        };
+        if (
+          mergedChannel.groupSessionScope === 'per_thread' &&
+          plugin.manifest?.channelUi?.supportsThreads === false
+        ) {
+          throw new Error(
+            `Connector plugin "${existing.plugin_id}" does not support per_thread groupSessionScope`
+          );
+        }
+        const nextConfig: BotConnectionConfig = {
+          pluginId: existingConfig.pluginId,
+          settings: { ...existingConfig.settings },
+          channel: mergedChannel,
+        };
+        plugin.validateConnectionConfig(nextConfig);
+        const now = this.deps.now();
+        this.deps.connection.withImmediate(() => {
+          this.deps.connection.raw
+            .prepare(`UPDATE bot_connections SET config_json = ?, updated_at = ? WHERE id = ?`)
+            .run(JSON.stringify(nextConfig), now, targetConnectionId);
+        });
+
+        const transportChanged =
+          existingConfig.channel.enableDm !== mergedChannel.enableDm ||
+          existingConfig.channel.enableGroupAt !== mergedChannel.enableGroupAt ||
+          (existingConfig.channel.groupSessionScope ?? 'per_chat') !==
+            (mergedChannel.groupSessionScope ?? 'per_chat');
+        if (existing.enabled && transportChanged) {
+          const updatedRow = this.getRow(targetConnectionId);
+          if (updatedRow) {
+            await this.syncConnectionHandleUnlocked(updatedRow);
+          }
+        }
+
+        return {
+          connectionId: targetConnectionId,
+          pluginId: existing.plugin_id,
+          channel: mergedChannel,
+        };
+      })
+    );
   }
 
   async handleToggleConnection(

@@ -10722,5 +10722,10 @@
   "e2ee.control.omittedRecords": "Более ранние записи ({{count}}) не хранятся на этом устройстве (подключено из проверенного снимка)",
   "e2ee.control.loadFullHistory": "Загрузить всю историю",
   "e2ee.control.loadingFullHistory": "Загрузка…",
-  "e2ee.control.loadFullHistoryFailed": "Не удалось загрузить более ранние записи. Проверьте подключение и повторите попытку."
+  "e2ee.control.loadFullHistoryFailed": "Не удалось загрузить более ранние записи. Проверьте подключение и повторите попытку.",
+  "bot.triggers.ownerOnly": "Настраивать коннекторы может только владелец Bot",
+  "bot.triggers.channel.pairTitle": "Привязать владельца {{provider}}",
+  "bot.triggers.channel.manageTitle": "Управление {{provider}}",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "Коннектор «{{pluginId}}» не поддерживает интерактивную настройку канала на этой машине."
 }

@@ -10574,5 +10574,10 @@
   "e2ee.control.omittedRecords": "これより前の {{count}} 件のレコードはこのデバイスに保存されていません（検証済みスナップショットから参加）",
   "e2ee.control.loadFullHistory": "すべての履歴を読み込む",
   "e2ee.control.loadingFullHistory": "読み込み中…",
-  "e2ee.control.loadFullHistoryFailed": "以前のレコードを読み込めませんでした。接続を確認して再試行してください。"
+  "e2ee.control.loadFullHistoryFailed": "以前のレコードを読み込めませんでした。接続を確認して再試行してください。",
+  "bot.triggers.ownerOnly": "コネクターを設定できるのは Bot の所有者のみです",
+  "bot.triggers.channel.pairTitle": "{{provider}} の所有者をペアリング",
+  "bot.triggers.channel.manageTitle": "{{provider}} を管理",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "コネクター「{{pluginId}}」はこのマシンでの対話型チャネル設定に対応していません。"
 }

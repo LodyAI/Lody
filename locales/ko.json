@@ -10574,5 +10574,10 @@
   "e2ee.control.omittedRecords": "이전 기록 {{count}}개가 이 기기에 저장되지 않았습니다 (확인된 스냅샷으로 참여)",
   "e2ee.control.loadFullHistory": "전체 기록 불러오기",
   "e2ee.control.loadingFullHistory": "불러오는 중…",
-  "e2ee.control.loadFullHistoryFailed": "이전 기록을 불러오지 못했습니다. 연결을 확인하고 다시 시도하세요."
+  "e2ee.control.loadFullHistoryFailed": "이전 기록을 불러오지 못했습니다. 연결을 확인하고 다시 시도하세요.",
+  "bot.triggers.ownerOnly": "Bot 소유자만 커넥터를 구성할 수 있습니다",
+  "bot.triggers.channel.pairTitle": "{{provider}} 소유자 페어링",
+  "bot.triggers.channel.manageTitle": "{{provider}} 관리",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "커넥터 \"{{pluginId}}\"은(는) 이 머신에서 대화형 채널 설정을 지원하지 않습니다."
 }

@@ -10573,5 +10573,10 @@
   "e2ee.control.omittedRecords": "本機未儲存更早的 {{count}} 筆記錄（此裝置從已驗證快照加入）",
   "e2ee.control.loadFullHistory": "載入完整紀錄",
   "e2ee.control.loadingFullHistory": "載入中…",
-  "e2ee.control.loadFullHistoryFailed": "無法載入更早的記錄，請檢查網路後重試。"
+  "e2ee.control.loadFullHistoryFailed": "無法載入更早的記錄，請檢查網路後重試。",
+  "bot.triggers.ownerOnly": "僅 Bot 擁有者可設定連接器",
+  "bot.triggers.channel.pairTitle": "配對 {{provider}} 擁有者",
+  "bot.triggers.channel.manageTitle": "管理 {{provider}}",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "連接器「{{pluginId}}」不支援在此機器上進行互動式管道設定。"
 }

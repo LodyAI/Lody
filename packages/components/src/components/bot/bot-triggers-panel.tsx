@@ -1,6 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
 import {
-  CONNECTOR_PLUGIN_CATALOG,
   GITHUB_TRIGGER_EVENT_KINDS,
   applyScheduleRecurrence,
   defaultScheduleRecurrence,
@@ -11,21 +10,16 @@ import {
   isChannelConnectorManifest,
   isTimedScheduleTrigger,
   maskExternalId,
-  mergeConnectorPluginManifests,
   resolveGitHubTriggerRepos,
   schedulePolicyTriggerId,
   triggerToRecurrence,
   withScheduleRecurrenceTimeZone,
-  type BotChannelContextSummary,
   type BotConnectionDoc,
   type BotConnectionGroupSummary,
-  type BotConnectionPendingPairing,
-  type BotConnectionRuntimeStatus,
   type BotId,
   type ConnectorPluginId,
   type ConnectorPluginManifest,
   type ConnectorPluginStatus,
-  type BotConnectorStatusSummary,
   type BotTriggerAction,
   type BotTriggerDeliveryTarget,
   type BotTriggerDoc,
@@ -40,7 +34,6 @@ import {
   type SessionBotTriggersResponse,
   type SessionId,
   type SessionMeta,
-  type WorkspaceId,
 } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
@@ -108,8 +101,8 @@ import {
 } from './bot-connector-shared';
 import { ConnectorBrandLogo } from './connector-brand-logo';
 import { useBotRunConfigSummary } from './bot-run-config';
+import { shouldPollBotConnection, useBotConnectorDaemonState } from './use-bot-connectors';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
-import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import { openScheduleRepository } from '@/lib/schedule-repository-client';
 import { toast } from '@/lib/toast';
@@ -1693,19 +1686,6 @@ export function BotConnectorsPanel({
   const schedules = useSchedules();
 
   const [view, setView] = useState<PanelView>({ kind: 'list' });
-  const [connectorsStatus, setConnectorsStatus] = useState<BotConnectorStatusSummary | null>(null);
-  const [daemonPluginManifests, setDaemonPluginManifests] = useState<ConnectorPluginManifest[] | null>(
-    null
-  );
-  const [lastCheckAtByTriggerId, setLastCheckAtByTriggerId] = useState<Record<string, number>>({});
-  const [daemonTriggers, setDaemonTriggers] = useState<BotTriggerDoc[]>([]);
-  const [daemonConnections, setDaemonConnections] = useState<BotConnectionDoc[]>([]);
-  const [connectionRuntimeById, setConnectionRuntimeById] = useState<
-    Record<string, BotConnectionRuntimeStatus>
-  >({});
-  const [pendingPairings, setPendingPairings] = useState<BotConnectionPendingPairing[]>([]);
-  const [channelContexts, setChannelContexts] = useState<BotChannelContextSummary[]>([]);
-  const [knownGroups, setKnownGroups] = useState<BotConnectionGroupSummary[]>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -1719,15 +1699,28 @@ export function BotConnectorsPanel({
     agentConfigId: resolvedBot?.agentConfigId ?? coordinatorSession?.agentConfigId,
   });
 
-  const effectiveCatalog = useMemo<readonly ConnectorPluginManifest[]>(
-    () => mergeConnectorPluginManifests(daemonPluginManifests ?? undefined, CONNECTOR_PLUGIN_CATALOG),
-    [daemonPluginManifests]
-  );
-
-  const manifestById = useMemo(
-    () => new Map<ConnectorPluginId, ConnectorPluginManifest>(effectiveCatalog.map((m) => [m.id, m])),
-    [effectiveCatalog]
-  );
+  const {
+    state: daemonState,
+    effectiveCatalog,
+    manifestById,
+    dispatchAction: dispatchTriggerAction,
+    refreshStatus,
+  } = useBotConnectorDaemonState({
+    coordinatorSessionId,
+    machineId: effectiveMachineId,
+    workspaceId,
+    active,
+  });
+  const {
+    connectorsStatus,
+    lastCheckAtByTriggerId,
+    triggers: daemonTriggers,
+    connections: daemonConnections,
+    runtimeById: connectionRuntimeById,
+    pendingPairings,
+    channelContexts,
+    knownGroups,
+  } = daemonState;
 
   const mountedConnections = useMemo(
     () =>
@@ -1739,13 +1732,6 @@ export function BotConnectorsPanel({
 
   useEffect(() => {
     setView({ kind: 'list' });
-    setLastCheckAtByTriggerId({});
-    setDaemonTriggers([]);
-    setDaemonConnections([]);
-    setConnectionRuntimeById({});
-    setPendingPairings([]);
-    setChannelContexts([]);
-    setKnownGroups([]);
   }, [coordinatorSessionId]);
 
   const mountedItems = useMemo<UnifiedMountedItem[]>(() => {
@@ -1816,111 +1802,20 @@ export function BotConnectorsPanel({
     t,
   ]);
 
-  const applyTriggerResponse = useCallback(
-    (reply: SessionBotTriggersResponse, mergeLastCheck: boolean) => {
-      if (reply.connectors) setConnectorsStatus(reply.connectors);
-      if (reply.pluginManifests) setDaemonPluginManifests(reply.pluginManifests);
-      if (reply.lastCheckAtByTriggerId) {
-        setLastCheckAtByTriggerId(
-          mergeLastCheck
-            ? (prev) => ({ ...prev, ...reply.lastCheckAtByTriggerId })
-            : reply.lastCheckAtByTriggerId
-        );
-      }
-      if (reply.triggers) setDaemonTriggers(reply.triggers);
-      if (reply.connections) setDaemonConnections(reply.connections);
-      if (reply.connectionRuntimeById) setConnectionRuntimeById(reply.connectionRuntimeById);
-      if (reply.pendingPairings) setPendingPairings(reply.pendingPairings);
-      if (reply.channelContexts) setChannelContexts(reply.channelContexts);
-      if (reply.knownGroups) setKnownGroups(reply.knownGroups);
-    },
-    []
-  );
-
-  const dispatchTriggerAction = useCallback(
-    async (action: BotTriggerAction): Promise<SessionBotTriggersResponse | null> => {
-      if (!workspaceId || !effectiveMachineId) {
-        toast.error(t('bot.triggers.daemonUnavailable', 'Local daemon unavailable'));
-        return null;
-      }
-      const res = await sendLocalSessionControl({
-        type: 'session/bot-triggers',
-        machineId: effectiveMachineId,
-        workspaceId: workspaceId as WorkspaceId,
-        sessionId: coordinatorSessionId,
-        action,
-      });
-      const errorTitle =
-        action.kind === 'connection_pair_confirm'
-          ? t('bot.triggers.channel.pairingFailed', 'Pairing failed')
-          : t('bot.triggers.saveError', 'Failed to save connector');
-      if (!res.ok) {
-        toast.error(errorTitle, {
-          description: res.error,
-        });
-        return null;
-      }
-      const reply = res.responses.find(
-        (item): item is SessionBotTriggersResponse => item.type === 'session/bot-triggers_response'
-      );
-      if (!reply?.ok) {
-        toast.error(errorTitle, {
-          description: reply?.error,
-        });
-        return null;
-      }
-      applyTriggerResponse(reply, true);
-      return reply;
-    },
-    [applyTriggerResponse, coordinatorSessionId, effectiveMachineId, t, workspaceId]
-  );
-
-  const refreshStatus = useCallback(async () => {
-    if (!workspaceId || !effectiveMachineId) return;
-    try {
-      const res = await sendLocalSessionControl({
-        type: 'session/bot-triggers',
-        machineId: effectiveMachineId,
-        workspaceId: workspaceId as WorkspaceId,
-        sessionId: coordinatorSessionId,
-        action: { kind: 'status' },
-      });
-      if (!res.ok || !Array.isArray(res.responses)) return;
-      const reply = res.responses.find(
-        (item): item is SessionBotTriggersResponse => item.type === 'session/bot-triggers_response'
-      );
-      if (reply) applyTriggerResponse(reply, false);
-    } catch {
-      // Ignore transient daemon status poll failures.
-    }
-  }, [applyTriggerResponse, coordinatorSessionId, effectiveMachineId, workspaceId]);
-
-  useEffect(() => {
-    if (!active || !workspaceId || !effectiveMachineId) return;
-    void refreshStatus();
-  }, [active, effectiveMachineId, refreshStatus, workspaceId]);
-
   // While the user is on a channel detail screen waiting for connection or owner pairing,
   // refresh status every 4s so incoming pairing notices and live transport state appear automatically.
   const viewedConnection =
     view.kind === 'connection_detail'
       ? mountedConnections.find((c) => c.id === view.connectionId)
       : undefined;
-  const viewedConnectionState = viewedConnection
-    ? connectionRuntimeById[viewedConnection.id]?.state
-    : undefined;
-  const viewedBoundIdentityCount = viewedConnection
-    ? getBotConnectionBoundIdentityCount(viewedConnection)
-    : 0;
   const shouldPollConnectionDetail =
     active &&
     view.kind === 'connection_detail' &&
-    Boolean(viewedConnection) &&
-    (viewedBoundIdentityCount === 0 ||
-      (viewedConnection!.machineId === effectiveMachineId &&
-        viewedConnection!.boundIdentities.length < viewedBoundIdentityCount) ||
-      viewedConnectionState === 'connecting' ||
-      viewedConnectionState === 'reconnecting');
+    shouldPollBotConnection(
+      viewedConnection,
+      viewedConnection ? connectionRuntimeById[viewedConnection.id] : undefined,
+      effectiveMachineId
+    );
 
   usePoll(shouldPollConnectionDetail, 4_000, refreshStatus);
 
