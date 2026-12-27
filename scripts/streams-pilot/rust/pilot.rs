@@ -23,7 +23,7 @@ const WS_BACKOFF_STEPS: [Duration; 3] = [
 const WS_BACKOFF_JITTER_PCT: u32 = 20;
 const RECOVERY_MIN: Duration = Duration::from_secs(2 * 60);
 const RECOVERY_MAX: Duration = Duration::from_secs(5 * 60);
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
 const BAD: u32 = 60_000;
 const SKIPPED: u32 = u32::MAX;
 const PROBE: Duration = Duration::from_millis(3500);
@@ -293,6 +293,10 @@ impl Policy {
     }
     fn should_migrate(&self, route: usize, now: Instant) -> bool {
         self.is_route_degraded(route, now) && self.selected != route
+    }
+    fn retry_after_delay(&self, now: Instant) -> Option<Duration> {
+        let until = self.retry_after[self.selected]?;
+        (until > now).then(|| until.saturating_duration_since(now).min(MAX_RETRY_AFTER))
     }
     fn schedule_routine_probe(&mut self, now: Instant) -> u64 {
         self.next = now + jittered(TTL, TTL_JITTER_PCT);
@@ -663,6 +667,63 @@ impl Route {
             }
             policy().observe_ws_fail(epoch, i, now);
         }
+    }
+    #[cfg_attr(not(feature = "ws"), allow(dead_code))]
+    pub(crate) fn ws_probe_response(
+        self,
+        status: http::StatusCode,
+        headers: &http::HeaderMap,
+        supported: bool,
+    ) -> bool {
+        let Some((_, epoch, i)) = self.sample else {
+            return false;
+        };
+        let mut p = policy();
+        Self::ws_probe_response_in(&mut p, epoch, i, status, headers, supported, Instant::now())
+    }
+    #[cfg_attr(not(feature = "ws"), allow(dead_code))]
+    fn ws_probe_response_in(
+        p: &mut Policy,
+        epoch: u64,
+        route: usize,
+        status: http::StatusCode,
+        headers: &http::HeaderMap,
+        supported: bool,
+        now: Instant,
+    ) -> bool {
+        if supported || status == 401 {
+            return false;
+        }
+        if route != DIRECT {
+            if matches!(status.as_u16(), 429 | 503) {
+                if let Some(delay) = parse_retry_after(headers) {
+                    p.observe_retry_after(epoch, route, delay, now);
+                    return true;
+                }
+            }
+            p.observe_ws_fail(epoch, route, now);
+            return true;
+        }
+        if matches!(status.as_u16(), 429 | 503) {
+            if let Some(delay) = parse_retry_after(headers) {
+                p.observe_retry_after(epoch, route, delay, now);
+                return false;
+            }
+        }
+        if status.is_server_error() || status == 408 {
+            p.observe(epoch, route, None, now);
+        }
+        false
+    }
+    #[cfg_attr(not(feature = "ws"), allow(dead_code))]
+    pub(crate) fn retry_after_delay(self) -> Option<Duration> {
+        let (sample_path_gen, _, _) = self.sample?;
+        let now = Instant::now();
+        let p = policy();
+        if p.path_gen != sample_path_gen {
+            return None;
+        }
+        p.retry_after_delay(now)
     }
     #[cfg_attr(not(feature = "ws"), allow(dead_code))]
     pub(crate) fn socket(url: &str) -> (String, Self) {
@@ -1072,6 +1133,129 @@ mod tests {
         assert!(p.next <= later + RECOVERY_MAX);
         assert!(!p.should_probe(later + Duration::from_secs(60), Some((DIRECT, true))));
         assert!(p.should_probe(later + RECOVERY_MAX, Some((DIRECT, true))));
+    }
+
+    #[test]
+    fn proxied_ws_probe_non_426_marks_ws_fail_and_switches_to_direct_while_401_and_direct_do_not() {
+        let now = Instant::now();
+        let empty = http::HeaderMap::new();
+
+        // Proxied 403 on GET /ds/ws marks TOKYO ws_fail, switches to DIRECT, and requests retry.
+        let mut p = Policy::new(now);
+        p.choose(now, [200, 50, 300]);
+        assert_eq!(p.selected, TOKYO);
+        let epoch = p.epoch;
+        assert!(Route::ws_probe_response_in(
+            &mut p,
+            epoch,
+            TOKYO,
+            http::StatusCode::FORBIDDEN,
+            &empty,
+            false,
+            now,
+        ));
+        assert_eq!(p.selected, DIRECT);
+        assert_eq!(p.ws_fail_streak[TOKYO], 1);
+        assert!(p.is_route_degraded(TOKYO, now));
+
+        // Second attempt on DIRECT returning 426+subprotocol (supported=true) succeeds without retry.
+        let epoch = p.epoch;
+        assert!(!Route::ws_probe_response_in(
+            &mut p,
+            epoch,
+            DIRECT,
+            http::StatusCode::UPGRADE_REQUIRED,
+            &empty,
+            true,
+            now,
+        ));
+
+        // Proxied Captive Portal 200 also marks ws_fail and retries on DIRECT.
+        let mut p2 = Policy::new(now);
+        p2.choose(now, [200, 50, 300]);
+        let epoch = p2.epoch;
+        assert!(Route::ws_probe_response_in(
+            &mut p2,
+            epoch,
+            TOKYO,
+            http::StatusCode::OK,
+            &empty,
+            false,
+            now,
+        ));
+        assert_eq!(p2.selected, DIRECT);
+        assert_eq!(p2.ws_fail_streak[TOKYO], 1);
+
+        // 401 auth error never penalizes proxy route or triggers fallback retry.
+        let mut p3 = Policy::new(now);
+        p3.choose(now, [200, 50, 300]);
+        let epoch = p3.epoch;
+        assert!(!Route::ws_probe_response_in(
+            &mut p3,
+            epoch,
+            TOKYO,
+            http::StatusCode::UNAUTHORIZED,
+            &empty,
+            false,
+            now,
+        ));
+        assert_eq!(p3.selected, TOKYO);
+        assert_eq!(p3.ws_fail_streak[TOKYO], 0);
+        assert!(!p3.is_route_degraded(TOKYO, now));
+
+        // Direct 403 does not penalize DIRECT or request retry.
+        let mut p4 = Policy::new(now);
+        p4.choose(now, [50, 200, 300]);
+        assert_eq!(p4.selected, DIRECT);
+        let epoch = p4.epoch;
+        assert!(!Route::ws_probe_response_in(
+            &mut p4,
+            epoch,
+            DIRECT,
+            http::StatusCode::FORBIDDEN,
+            &empty,
+            false,
+            now,
+        ));
+        assert_eq!(p4.selected, DIRECT);
+        assert!(!p4.is_route_degraded(DIRECT, now));
+    }
+
+    #[test]
+    fn retry_after_delay_applies_only_when_no_healthy_alternate_exists() {
+        let now = Instant::now();
+
+        // With a healthy alternate (DIRECT), 429 Retry-After on TOKYO switches immediately: no delay.
+        let mut p = Policy::new(now);
+        p.choose(now, [200, 50, 300]);
+        assert_eq!(p.selected, TOKYO);
+        p.observe_retry_after(p.epoch, TOKYO, Duration::from_secs(180), now);
+        assert_eq!(p.selected, DIRECT);
+        assert_eq!(p.retry_after_delay(now), None);
+
+        // With no healthy alternate (cold start on DIRECT), 429 Retry-After returns remaining delay.
+        let mut cold = Policy::new(now);
+        assert_eq!(cold.selected, DIRECT);
+        cold.observe_retry_after(cold.epoch, DIRECT, Duration::from_secs(180), now);
+        assert_eq!(cold.selected, DIRECT);
+        assert_eq!(
+            cold.retry_after_delay(now + Duration::from_secs(30)),
+            Some(Duration::from_secs(150))
+        );
+        assert_eq!(cold.retry_after_delay(now + Duration::from_secs(181)), None);
+
+        // Retry-After is capped at MAX_RETRY_AFTER (300s).
+        let mut capped = Policy::new(now);
+        capped.observe_retry_after(capped.epoch, DIRECT, Duration::from_secs(3600), now);
+        assert_eq!(
+            capped.retry_after_delay(now),
+            Some(Duration::from_secs(300))
+        );
+
+        // Ordinary ws_fail without Retry-After never returns retry_after_delay.
+        let mut plain = Policy::new(now);
+        plain.observe_ws_fail(plain.epoch, DIRECT, now);
+        assert_eq!(plain.retry_after_delay(now), None);
     }
 }
 

@@ -227,7 +227,10 @@ export function configureLodyStreamsRoutes(grant, owner) {
   const now = Date.now();
   let origin = '';
   try {
-    origin = new URL(grant?.gatewayBaseUrl).origin;
+    const parsed = new URL(grant?.gatewayBaseUrl);
+    if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.origin !== 'null') {
+      origin = parsed.origin;
+    }
   } catch {
     // Missing or invalid gatewayBaseUrl: cannot prove it is another origin, so
     // while live it conservatively constrains the managed gateway.

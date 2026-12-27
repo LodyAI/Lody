@@ -589,6 +589,19 @@ test('adapter isolates cross-origin owners while keeping same-gateway intersecti
   await fetchVia(url, { method: 'GET' });
   assert.equal(calls.at(-1), url);
   adapter.releaseLodyStreamsRoutes(unknownGatewayOwner);
+  await selector.refresh();
+  await fetchVia(url, { method: 'GET' });
+  assert.equal(calls.at(-1), url.replace(direct, tokyo));
+
+  // Security boundary: non-HTTP(S) / opaque 'null' origin (e.g. file://) fails closed too.
+  const fileGatewayOwner = {};
+  await adapter.configureLodyStreamsRoutes(
+    { gatewayBaseUrl: 'file:///tmp/gateway', expiresAtMs: now + 300_000 },
+    fileGatewayOwner
+  );
+  await fetchVia(url, { method: 'GET' });
+  assert.equal(calls.at(-1), url);
+  adapter.releaseLodyStreamsRoutes(fileGatewayOwner);
   adapter.releaseLodyStreamsRoutes(managedOwner);
   selector.reset();
 });
