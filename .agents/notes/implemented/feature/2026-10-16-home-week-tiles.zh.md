@@ -153,7 +153,19 @@ owner 的截图就是页面大多数时候的样子:没有事在等他,有一个
 
 所有者曾认为切换面板的动效没有意义,要求移除:漂移和交叉淡化、滑块滑动、随折叠行的进出动画,`morph.ts` 和带类型的 `home-board` 过渡规则都被删除。几天后同一所有者抱怨打开页面没有动效,要求恢复,移除被撤回,View Transition 按原设计恢复:它并非装饰,而是唯一能说清面板、滑块和折叠行几何变化发生了什么的动效。设置页标签栏指示线的滑动仍然移除——那是独立的另一处修改,所有者没有撤回。如果这套过渡再次被质疑,两个方向都已经各试过一次:除非有能保持几何变化可读的替代方案,不要再删。
 
-## 验证与局限## 验证与局限
+## 真实 DOM WAAPI 过渡与零位移舞台(2026-12-27)
+
+录屏逐帧分析与 Headless Chrome 实测暴露出整页 `startViewTransition` 加负边距悬挂方案的两处结构性问题:
+
+- **体感发慢与悬停闪烁。** 调用 `document.startViewTransition()` 会冻结整个 Electron 窗口以光栅化 `root` 及 7–8 个命名快照,在同步 `flushSync` 和布局读取期间阻塞 22–61ms 才开始首帧,随后 `::view-transition` 顶层锁死 pointer events 长达 298–414ms。锁死期间光标在 `pointer → default → pointer` 间闪跳,且 `:hover` 在旧快照采集前就已丢失,导致展开时胶囊先白闪再慢淡、收起结束后 `:hover` 突然回弹;同时每次重新挂载 `NowBoard` 都会重播 500ms 的用量条填充动画。
+- **折叠与切板的垂直位移。** `hangPx` 最多只吃掉 70% 的面板高度,且 `useLayoutEffect` 每次高度变化都会覆写 `boardHeight`,导致忙碌面板或 `Now ↔ Last 7 days` 切换时标题与标签行位移 31–109px,把按钮直接顶离鼠标坐标。
+
+现已移除 `morph.ts`、`style/index.css` 中全部 `home-board` View Transition 规则及 `viewTransitionName` 绑定,在 `home-dashboard.tsx` 中改为真实 DOM 的 Web Animations API 过渡与脱离文档流的面板槽位:
+
+- **脱离文档流槽位 + 稳定重心留白。** 在 `LandingStageContext` 中面板以绝对定位挂在标签行下方,`<section>` 保持稳定的底部留白(`HOME_FOLDED_LIFT = 0.1`),桌面窗口下折叠、展开与 `Now ↔ Last 7 days` 切换时标题与标签行位移恒为 `0px`。仅在矮窗口面板确实放不下时才按溢出量扩大留白(`boardSpacerPx`),并对 `landing.group` 做整体 FLIP 平滑上抬(或在极矮窗口强制展开时让舞台自然滚动)。
+- **共享滑动胶囊与纯合成层面板动效。** 单个位于按钮之下的布局隔离共享胶囊在展开时直接贴合并在实时 `:hover` 之上 `100ms` 淡入,切板时 `150ms` 滑移 `transform + width`,折叠时 `100ms` 淡出,全程不锁 pointer events 也不丢 `:hover`。退场面板直接克隆当前 DOM 到静态惰性退场层(零 React 重挂),仅对 `transform` 和 `opacity` 做动画(`150ms` 进、`100ms` 出、切板 `±10px` 方向滑移),随时可打断,离开首次访问后不再重播进度条/活动墙进场动画,并在 `prefers-reduced-motion: reduce` 下立即切换。
+
+## 验证与局限
 
 - 纯逻辑测试覆盖窗口、行数与对比、已合并 PR、Agent、仓库、空状态以及套餐用量的选取;jsdom 测试覆盖格子的文字、省略对比、两个用量窗口及其重置时间、provider 选择器的收起状态(菜单本身未在 jsdom 中操作)、会话数回退、forecast 行、柱数量和单复数单位。使用固定日期,但未在此运行:作者沙箱没有 Node 运行时,类型检查、lint、格式化、测试、Storybook 和文档检查都还需运行。
 - 视觉重量、间距和深色对比未在真实窗口中评审;用量格的高度(两条进度条放在较矮的第一行)以及窗口很矮时的情形(格子和标题位于输入框上方,舞台区域会滚动)也未验证。
