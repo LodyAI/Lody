@@ -821,7 +821,8 @@ impl DesktopWindow {
             | RuntimeRpcMethod::E2eeManageAction
             | RuntimeRpcMethod::E2eeMemberRetire
             | RuntimeRpcMethod::E2eeRecovery
-            | RuntimeRpcMethod::E2eeReplaceCheckpoint => Ok(ClientReplyFilter::None),
+            | RuntimeRpcMethod::E2eeReplaceCheckpoint
+            | RuntimeRpcMethod::E2eeLedgerHistory => Ok(ClientReplyFilter::None),
 
             RuntimeRpcMethod::CreateSession => {
                 let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
