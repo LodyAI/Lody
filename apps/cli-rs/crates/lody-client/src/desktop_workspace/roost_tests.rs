@@ -152,6 +152,9 @@ struct TestRoostStore {
     next_tx: u64,
     next_sub: u64,
     roost_subs: Vec<(u64, String)>, // (sub_id, room_id)
+    on_roost_subscribe_notify: Option<tokio::sync::oneshot::Sender<()>>,
+    hold_roost_subscribe: Option<tokio::sync::oneshot::Receiver<()>>,
+    fail_next_roost_subscribe: bool,
 }
 
 impl TestRoostStore {
@@ -165,6 +168,9 @@ impl TestRoostStore {
             next_tx: 1,
             next_sub: 1,
             roost_subs: Vec::new(),
+            on_roost_subscribe_notify: None,
+            hold_roost_subscribe: None,
+            fail_next_roost_subscribe: false,
         }
     }
 
@@ -243,34 +249,57 @@ fn spawn_test_roost_engine(
             let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
                 continue;
             };
-            let (reply, broadcasts) = {
+            let (reply_opt, broadcasts, delayed_reply) = {
                 let mut st = store.lock();
                 let mut broadcasts: Vec<ServerMessage> = Vec::new();
+                let mut delayed_reply: Option<(tokio::sync::oneshot::Receiver<()>, ServerMessage)> =
+                    None;
                 let reply = match env.request {
                     ClientRequest::Unsubscribe { sub_id } => {
                         st.roost_subs.retain(|(id, _)| *id != sub_id);
-                        ServerMessage::Ok {
+                        Some(ServerMessage::Ok {
                             req_id: env.req_id,
                             data: RpcResult::ack(TxId(st.next_tx), TxId(st.next_tx)),
-                        }
+                        })
                     }
                     ClientRequest::RoostSubscribe { room, .. } => {
-                        let sub_id = st.next_sub;
-                        st.next_sub += 1;
-                        st.roost_subs.push((sub_id, room.id.clone()));
-                        let cur = st.max_cursor();
-                        let snap = wire_value_from_json(&json!({
-                            "data": { "cursor": cur.to_string() }
-                        }))
-                        .expect("snap");
-                        ServerMessage::Ok {
-                            req_id: env.req_id,
-                            data: RpcResult::Subscribed {
-                                sub_id,
-                                tx_id: TxId(st.next_tx),
-                                room_tx_id: TxId(st.next_tx),
-                                snapshot: snap,
-                            },
+                        if let Some(tx) = st.on_roost_subscribe_notify.take()
+                            && tx.send(()).is_err()
+                        {
+                            // Test receiver already dropped.
+                        }
+                        if st.fail_next_roost_subscribe {
+                            st.fail_next_roost_subscribe = false;
+                            Some(ServerMessage::Err {
+                                req_id: env.req_id,
+                                error: loro_repo_client::loro_repo_types::RepoError::Unsupported(
+                                    "test_invalidated".to_owned(),
+                                ),
+                            })
+                        } else {
+                            let sub_id = st.next_sub;
+                            st.next_sub += 1;
+                            st.roost_subs.push((sub_id, room.id.clone()));
+                            let cur = st.max_cursor();
+                            let snap = wire_value_from_json(&json!({
+                                "data": { "cursor": cur.to_string() }
+                            }))
+                            .expect("snap");
+                            let msg = ServerMessage::Ok {
+                                req_id: env.req_id,
+                                data: RpcResult::Subscribed {
+                                    sub_id,
+                                    tx_id: TxId(st.next_tx),
+                                    room_tx_id: TxId(st.next_tx),
+                                    snapshot: snap,
+                                },
+                            };
+                            if let Some(gate) = st.hold_roost_subscribe.take() {
+                                delayed_reply = Some((gate, msg));
+                                None
+                            } else {
+                                Some(msg)
+                            }
                         }
                     }
                     ClientRequest::RoostRead { query, .. } => {
@@ -425,14 +454,14 @@ fn spawn_test_roost_engine(
                             }
                             _ => json!({ "data": {} }),
                         };
-                        ServerMessage::Ok {
+                        Some(ServerMessage::Ok {
                             req_id: env.req_id,
                             data: RpcResult::DocSnapshot {
                                 tx_id: TxId(st.next_tx),
                                 room_tx_id: TxId(st.next_tx),
                                 value: wire_value_from_json(&data_json).expect("wire"),
                             },
-                        }
+                        })
                     }
                     ClientRequest::RoostCompareAndWriteIndex {
                         expected, changes, ..
@@ -459,13 +488,13 @@ fn spawn_test_roost_engine(
                                 }
                             }
                         }
-                        ServerMessage::Ok {
+                        Some(ServerMessage::Ok {
                             req_id: env.req_id,
                             data: RpcResult::RoostIndexCas {
                                 tx_id: TxId(st.next_tx),
                                 committed: matched,
                             },
-                        }
+                        })
                     }
                     ClientRequest::RoostWriteBatch {
                         room,
@@ -548,7 +577,7 @@ fn spawn_test_roost_engine(
                             }
                         }
                         let through = st.max_cursor();
-                        ServerMessage::Ok {
+                        Some(ServerMessage::Ok {
                             req_id: env.req_id,
                             data: RpcResult::RoostBatch {
                                 tx_id: TxId(st.next_tx),
@@ -560,20 +589,29 @@ fn spawn_test_roost_engine(
                                 replayed: vec![receipt_already_present],
                                 once_results: Vec::new(),
                             },
-                        }
+                        })
                     }
-                    _ => ServerMessage::Ok {
+                    _ => Some(ServerMessage::Ok {
                         req_id: env.req_id,
                         data: RpcResult::Ack {
                             tx_id: TxId(st.next_tx),
                             room_tx_id: TxId(st.next_tx),
                             receiving_held: false,
                         },
-                    },
+                    }),
                 };
-                (reply, broadcasts)
+                (reply, broadcasts, delayed_reply)
             };
-            if out_tx.send(reply).is_err() {
+            if let Some((gate, delayed)) = delayed_reply {
+                let out_tx_delayed = out_tx.clone();
+                tokio::spawn(async move {
+                    drop(gate.await);
+                    drop(out_tx_delayed.send(delayed));
+                });
+            }
+            if let Some(reply) = reply_opt
+                && out_tx.send(reply).is_err()
+            {
                 break;
             }
             for b in broadcasts {
@@ -1415,4 +1453,135 @@ async fn apply_history_action_and_encrypted_intent_guards() {
 
     srv.abort();
     enc_srv.abort();
+}
+
+#[tokio::test]
+async fn roost_observe_cancels_cleanly_while_waiting_for_initial_snapshot_on_window_close() {
+    let ws = WorkspaceId("ws-obs-close".to_string());
+    let sid = "s-obs-close";
+    let (runtime, store, _owner_hex, srv) =
+        setup_runtime(&ws, WorkspaceSecurityMode::Plaintext).await;
+    let (win, events, _rx) = make_window(&runtime, sid);
+
+    let (sub_tx, sub_rx) = tokio::sync::oneshot::channel::<()>();
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    {
+        let mut st = store.lock();
+        st.on_roost_subscribe_notify = Some(sub_tx);
+        st.hold_roost_subscribe = Some(gate_rx);
+    }
+
+    let win_task = Arc::clone(&win);
+    let ws_id = ws.0.clone();
+    let observe_handle = tokio::spawn(async move {
+        win_task
+            .execute(
+                "roostObserve",
+                json!({
+                    "workspaceId": ws_id,
+                    "sessionId": sid,
+                    "observationId": "obs-pending-close",
+                }),
+            )
+            .await
+    });
+
+    // Wait until `handle_observe` has registered the observation and sent RoostSubscribe.
+    sub_rx.await.expect("roost subscribe received");
+    assert_eq!(win.active_observation_count(), 1);
+
+    // Close the window while `handle_observe` is still awaiting the first `obs.next().await`.
+    win.close();
+    assert!(win.is_closed());
+    assert_eq!(win.active_observation_count(), 0);
+
+    let res = tokio::time::timeout(Duration::from_secs(2), observe_handle)
+        .await
+        .expect("roostObserve must cancel promptly on window.close()")
+        .expect("observe task join");
+    let err = res.expect_err("roostObserve must fail closed when window closes");
+    assert_eq!(err.kind, PortErrorKind::Unavailable);
+    assert_eq!(win.active_observation_count(), 0);
+    assert!(events.lock().is_empty());
+
+    drop(gate_tx);
+
+    // Subsequent registration on closed window fails closed immediately with no retained entries.
+    let after_err = win
+        .execute(
+            "roostObserve",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "observationId": "obs-after-close",
+            }),
+        )
+        .await
+        .expect_err("roostObserve after close must fail closed");
+    assert_eq!(after_err.kind, PortErrorKind::Unavailable);
+    assert_eq!(win.active_observation_count(), 0);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn roost_observe_unregisters_cleanly_when_invalidated_before_and_after_initial_snapshot() {
+    let ws = WorkspaceId("ws-obs-inv".to_string());
+    let sid = "s-obs-inv";
+    let (runtime, store, _owner_hex, srv) =
+        setup_runtime(&ws, WorkspaceSecurityMode::Plaintext).await;
+    let (win, events, mut rx) = make_window(&runtime, sid);
+
+    // 1. Invalidation on initial `obs.next().await` drops the guard and leaves 0 active entries.
+    store.lock().fail_next_roost_subscribe = true;
+    let init_err = win
+        .execute(
+            "roostObserve",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid,
+                "observationId": "obs-init-invalidated",
+            }),
+        )
+        .await
+        .expect_err("initial invalidation must return Unavailable");
+    assert_eq!(init_err.kind, PortErrorKind::Unavailable);
+    assert_eq!(init_err.message, "native_roost_observation_invalidated");
+    assert_eq!(win.active_observation_count(), 0);
+    assert!(events.lock().is_empty());
+
+    // 2. Active observation invalidated mid-stream emits `invalidated: true` and unregisters.
+    win.execute(
+        "roostObserve",
+        json!({
+            "workspaceId": ws.0,
+            "sessionId": sid,
+            "observationId": "obs-stream-invalidated",
+        }),
+    )
+    .await
+    .expect("active roostObserve");
+    assert_eq!(win.active_observation_count(), 1);
+
+    // Closing the engine server ends the observation stream, triggering invalidation + guard drop.
+    srv.abort();
+    tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|&n| n >= 1))
+        .await
+        .expect("timed out waiting for invalidated event")
+        .expect("watch open");
+    {
+        let list = events.lock();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].channel, DesktopChannel::Roost);
+        assert_eq!(
+            list[0].payload["observationId"],
+            json!("obs-stream-invalidated")
+        );
+        assert_eq!(list[0].payload["invalidated"], json!(true));
+    }
+
+    while win.active_observation_count() > 0 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(win.active_observation_count(), 0);
 }
