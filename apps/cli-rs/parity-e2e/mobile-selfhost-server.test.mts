@@ -1393,6 +1393,33 @@ test('--split-origins separates Convex, site and worker HTTPS routes', async (t)
   assert.partialDeepStrictEqual(await upload.json(), { image: { type: 'image' } });
 });
 
+test('a separate Streams gateway cannot serve the Worker routes or accept traffic on its behalf', async (t) => {
+  const certDir = mkdtempSync(join(tmpdir(), 'lody-streams-'));
+  t.after(() => rmSync(certDir, { recursive: true, force: true }));
+  const server = await startMobileSelfhostServer({
+    splitOrigins: true,
+    splitStreams: true,
+    certDir,
+    port: 0,
+    startDaemon: false,
+    seedE2ee: false,
+  });
+  t.after(() => server.close());
+  const dispatcher = new Agent({ connect: { ca: readFileSync(server.caCertPath!, 'utf8') } });
+  t.after(() => dispatcher.close());
+  const { convexUrl, siteUrl, workerUrl, streamsUrl } = server.readyInfo;
+  assert.ok(streamsUrl);
+  assert.equal(new Set([convexUrl, siteUrl, workerUrl, streamsUrl]).size, 4);
+  const get = (url: string) => undiciFetch(url, { dispatcher });
+  const discovery = await get(convexUrl + '/.well-known/lody-configuration');
+  assert.partialDeepStrictEqual(await discovery.json(), {
+    streamsSyncUrl: streamsUrl,
+    blobServiceUrl: workerUrl,
+  });
+  assert.equal((await get(workerUrl + '/ds/lody-ec/workspace:meta')).status, 404);
+  assert.equal((await get(streamsUrl + '/api/auth/get-session')).status, 404);
+});
+
 async function openTestCustody(dir: string) {
   const wrappingKey = randomBytes(32);
   const scope = Effect.runSync(Scope.make());

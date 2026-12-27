@@ -31,6 +31,9 @@ pub const E2EE_REASON_AWAITING_APPROVAL: &str = "awaiting_approval:";
 /// Canonical `E2eeState::PinRejected.reason` prefix for missing epoch keys (`awaiting_keys`).
 pub const E2EE_REASON_AWAITING_KEYS: &str = "awaiting_keys:";
 
+/// A scanned code identifies a verified incoming request. Review still requires explicit approval.
+pub const E2EE_PAIRING_SHOWN_BY_NEW_DEVICE: &str = "e2ee_pairing_shown_by_new_device";
+
 /// Typed V2 E2EE state projection carrying `epoch`, `wiped_reason`, and `upgrade_required`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
