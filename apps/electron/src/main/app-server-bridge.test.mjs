@@ -2534,7 +2534,7 @@ void test('WindowBridgeConnection sends periodic Ack frames during server push b
         domain: 'extended',
         namespace: 'desktopWorkspace',
         action: 'ping',
-        workspaceId: 'ws-1'
+        payload: { workspaceId: 'ws-1' }
       }
     })
   }
@@ -2543,4 +2543,195 @@ void test('WindowBridgeConnection sends periodic Ack frames during server push b
   assert.equal(biAcks.length, 0)
   assert.equal(biRpcs.length, 20)
   assert.ok(biRpcs[19].ackId > biRpcs[0].ackId)
+})
+
+void test('non-JSON payloads (BigInt and cyclic objects) fail locally in AppServerBridgeClient and are isolated in WindowBridgeConnection without affecting sibling windows', async (t) => {
+  const appServer = makeFakeUdsServer()
+  await appServer.start()
+  t.after(() => appServer.close())
+
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({ parentPort })
+  t.after(() => runtime.shutdown('test_cleanup'))
+
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ipc-ready')
+  parentPort.deliver({
+    type: 'bridge:configure',
+    endpoint: appServer.sockPath,
+    uiToken: 'ui-tok-isolation',
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
+
+  const pair1 = new MockPortPair()
+  const pair2 = new MockPortPair()
+  const client2 = new AppServerBridgeClient()
+  t.after(() => {
+    pair1.port1.close()
+    client2.close('test_done')
+  })
+  client2.attachPort(pair2.port1)
+  const ready2 = new Promise((resolve) => client2.onReady(resolve))
+
+  const w1Messages = []
+  pair1.port1.onmessage = (ev) => w1Messages.push(ev.data)
+  pair1.port1.start()
+
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 911,
+      portLeaseId: 'lease-911',
+      scope: { accountId: 'acc-1', workspaceIds: ['ws-1'], accountEpoch: 1, workspaceEpoch: 1 }
+    },
+    [pair1.port2]
+  )
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 912,
+      portLeaseId: 'lease-912',
+      scope: { accountId: 'acc-1', workspaceIds: ['ws-1'], accountEpoch: 1, workspaceEpoch: 1 }
+    },
+    [pair2.port2]
+  )
+  await ready2
+
+  const waitUntil = async (pred) => {
+    const deadline = Date.now() + 2000
+    while (!pred() && Date.now() < deadline) {
+      await new Promise((r) => setImmediate(r))
+    }
+  }
+  await waitUntil(() => w1Messages.some((m) => m.type === 'ready'))
+
+  // Client-side parity: AppServerBridgeClient rejects request() and throws notify() on BigInt/cyclic.
+  const cyclic = { ok: true }
+  cyclic.self = cyclic
+  await assert.rejects(
+    client2.request(METHOD_CLIENT_EXECUTE, {
+      command: {
+        domain: 'extended',
+        namespace: 'desktopWorkspace',
+        action: 'commit',
+        payload: { patch: { seq: 1n } }
+      }
+    }),
+    TypeError
+  )
+  await assert.rejects(
+    client2.request(METHOD_CLIENT_EXECUTE, {
+      command: {
+        domain: 'extended',
+        namespace: 'desktopWorkspace',
+        action: 'commit',
+        payload: cyclic
+      }
+    }),
+    TypeError
+  )
+  assert.throws(
+    () =>
+      client2.notify(METHOD_CLIENT_EXECUTE, {
+        command: {
+          domain: 'extended',
+          namespace: 'desktopWorkspace',
+          action: 'ping',
+          payload: { seq: 1n }
+        }
+      }),
+    TypeError
+  )
+  assert.throws(
+    () =>
+      client2.notify(METHOD_CLIENT_EXECUTE, {
+        command: {
+          domain: 'extended',
+          namespace: 'desktopWorkspace',
+          action: 'ping',
+          payload: cyclic
+        }
+      }),
+    TypeError
+  )
+
+  // Raw MessagePort bypass: Window 1 sends BigInt & cyclic rpc-request and rpc-notification straight to the bridge.
+  const largeCredit = APP_SERVER_PORT_REPLENISH_THRESHOLD + 64
+  const badCommand = (payload) => ({
+    command: {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'commit',
+      payload:
+        payload === cyclic
+          ? Object.assign({ workspaceId: 'ws-1' }, payload)
+          : { workspaceId: 'ws-1', ...payload }
+    }
+  })
+  pair1.port1.postMessage({
+    type: 'rpc-request',
+    id: 'bad-bigint',
+    method: METHOD_CLIENT_EXECUTE,
+    params: badCommand({ patch: { seq: 1n } }),
+    creditBytes: largeCredit,
+    creditEpoch: 42
+  })
+  pair1.port1.postMessage({
+    type: 'rpc-request',
+    id: 'bad-cyclic',
+    method: METHOD_CLIENT_EXECUTE,
+    params: badCommand(cyclic),
+    creditBytes: 64,
+    creditEpoch: 42
+  })
+  pair1.port1.postMessage({
+    type: 'rpc-notification',
+    method: METHOD_CLIENT_EXECUTE,
+    params: badCommand({ patch: { seq: 1n } }),
+    creditBytes: 64,
+    creditEpoch: 42
+  })
+  pair1.port1.postMessage({
+    type: 'rpc-notification',
+    method: METHOD_CLIENT_EXECUTE,
+    params: badCommand(cyclic),
+    creditBytes: 64,
+    creditEpoch: 42
+  })
+
+  await waitUntil(
+    () =>
+      w1Messages.filter((m) => m.type === 'rpc-response').length === 2 &&
+      w1Messages.filter((m) => m.type === 'error').length === 2 &&
+      w1Messages.some((m) => m.type === 'credit')
+  )
+
+  const rpcResponses = w1Messages.filter((m) => m.type === 'rpc-response')
+  assert.deepEqual(
+    rpcResponses.map((r) => ({ id: r.id, code: r.error?.code })),
+    [
+      { id: 'bad-bigint', code: -32602 },
+      { id: 'bad-cyclic', code: -32602 }
+    ]
+  )
+  const errors = w1Messages.filter((m) => m.type === 'error')
+  assert.deepEqual(
+    errors.map((e) => e.code),
+    ['invalid_message', 'invalid_message']
+  )
+  const creditAck = w1Messages.find((m) => m.type === 'credit')
+  assert.ok(creditAck && creditAck.bytes >= largeCredit)
+
+  // Window 2 stays completely healthy on the same shared bridge process.
+  const okReply = await client2.request(METHOD_CLIENT_EXECUTE, {
+    command: {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'ping',
+      payload: { workspaceId: 'ws-1' }
+    }
+  })
+  assert.equal(okReply.echoMethod, METHOD_CLIENT_EXECUTE)
+  assert.equal(appServer.receivedRpcs.filter((r) => r.method === METHOD_CLIENT_EXECUTE).length, 1)
 })

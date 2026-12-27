@@ -1525,13 +1525,14 @@ function estimateJsonValueBytes(
   value: unknown,
   cap: number,
   depth: number,
-  seen: Set<object> | null
+  seen: Set<object> | null,
+  strictJson: boolean
 ): number {
-  if (cap <= 0) return 0;
+  if (cap <= 0 && !strictJson) return 0;
   if (value === null) return 4;
   switch (typeof value) {
     case 'string':
-      return estimateJsonStringBytes(value, cap);
+      return cap <= 0 ? 0 : estimateJsonStringBytes(value, cap);
     case 'number':
       return estimateJsonNumberBytes(value);
     case 'boolean':
@@ -1541,6 +1542,9 @@ function estimateJsonValueBytes(
     case 'symbol':
       return 0;
     case 'bigint':
+      if (strictJson) {
+        throw new TypeError('Do not know how to serialize a BigInt');
+      }
       return 24;
     case 'object':
       break;
@@ -1555,9 +1559,14 @@ function estimateJsonValueBytes(
 
   let activeSeen = seen;
   let addedToSeen = false;
-  if (activeSeen !== null || depth >= LAZY_CYCLE_SET_DEPTH) {
+  if (strictJson || activeSeen !== null || depth >= LAZY_CYCLE_SET_DEPTH) {
     if (activeSeen === null) activeSeen = new Set<object>();
-    if (activeSeen.has(value)) return 4;
+    if (activeSeen.has(value)) {
+      if (strictJson) {
+        throw new TypeError('Converting circular structure to JSON');
+      }
+      return 4;
+    }
     activeSeen.add(value);
     addedToSeen = true;
   }
@@ -1565,13 +1574,13 @@ function estimateJsonValueBytes(
   try {
     if (Array.isArray(value)) {
       let total = 2;
-      for (let i = 0; i < value.length && total < cap; i += 1) {
+      for (let i = 0; i < value.length && (strictJson || total < cap); i += 1) {
         if (i > 0) total += 1;
         const item = value[i];
         if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
           total += 4;
         } else {
-          total += estimateJsonValueBytes(item, cap - total, depth + 1, activeSeen);
+          total += estimateJsonValueBytes(item, cap - total, depth + 1, activeSeen, strictJson);
         }
       }
       return total;
@@ -1586,10 +1595,10 @@ function estimateJsonValueBytes(
       if (prop === undefined || typeof prop === 'function' || typeof prop === 'symbol') continue;
       if (!first) total += 1;
       first = false;
-      total += estimateJsonStringBytes(key, cap - total) + 1;
-      if (total >= cap) break;
-      total += estimateJsonValueBytes(prop, cap - total, depth + 1, activeSeen);
-      if (total >= cap) break;
+      total += (cap - total > 0 ? estimateJsonStringBytes(key, cap - total) : 0) + 1;
+      if (!strictJson && total >= cap) break;
+      total += estimateJsonValueBytes(prop, cap - total, depth + 1, activeSeen, strictJson);
+      if (!strictJson && total >= cap) break;
     }
     return total;
   } finally {
@@ -1597,21 +1606,29 @@ function estimateJsonValueBytes(
   }
 }
 
+export interface EstimateJsonWireBytesOptions {
+  /** Reject `bigint` and circular object references with `TypeError`, matching `JSON.stringify`. */
+  readonly strictJson?: boolean;
+}
+
 /**
  * Estimate the UTF-8 JSON wire size of `value` without calling `JSON.stringify` or
  * `TextEncoder.encode`. Exact for strings, safe integers, booleans, null, arrays,
  * and plain objects; conservative for non-integer floats; counts raw `byteLength` for
  * `Uint8Array`/`ArrayBuffer`/views; stops early at `maxBytes` and guards cycles/depth.
+ * When `options.strictJson` is `true`, throws `TypeError` on `bigint` or circular objects.
  */
 export function estimateJsonWireBytes(
   value: unknown,
-  maxBytes: number = MAX_REASSEMBLED_MESSAGE_BYTES
+  maxBytes: number = MAX_REASSEMBLED_MESSAGE_BYTES,
+  options?: EstimateJsonWireBytesOptions
 ): number {
   const cap =
     Number.isFinite(maxBytes) && maxBytes > 0
       ? Math.trunc(maxBytes)
       : MAX_REASSEMBLED_MESSAGE_BYTES;
-  const estimated = estimateJsonValueBytes(value, cap, 0, null);
+  const strictJson = options?.strictJson === true;
+  const estimated = estimateJsonValueBytes(value, cap, 0, null, strictJson);
   return estimated > cap ? cap : estimated;
 }
 

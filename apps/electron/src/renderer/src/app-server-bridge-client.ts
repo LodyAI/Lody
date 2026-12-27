@@ -395,17 +395,22 @@ export class AppServerBridgeClient {
     const key = String(id)
     const baseCost =
       RPC_REQUEST_ENVELOPE_BASE_BYTES + estimateJsonWireBytes(id) + estimateJsonWireBytes(method)
-    const rawCost =
-      params !== undefined && baseCost + RPC_PARAMS_KEY_BYTES < MAX_REASSEMBLED_MESSAGE_BYTES
-        ? baseCost +
-          RPC_PARAMS_KEY_BYTES +
-          estimateJsonWireBytes(
-            params,
-            MAX_REASSEMBLED_MESSAGE_BYTES - baseCost - RPC_PARAMS_KEY_BYTES
-          )
-        : params !== undefined
-          ? MAX_REASSEMBLED_MESSAGE_BYTES
-          : baseCost
+    let rawCost = baseCost
+    if (params !== undefined) {
+      try {
+        const paramsCost = estimateJsonWireBytes(
+          params,
+          Math.max(1, MAX_REASSEMBLED_MESSAGE_BYTES - baseCost - RPC_PARAMS_KEY_BYTES),
+          { strictJson: true }
+        )
+        rawCost =
+          baseCost + RPC_PARAMS_KEY_BYTES < MAX_REASSEMBLED_MESSAGE_BYTES
+            ? baseCost + RPC_PARAMS_KEY_BYTES + paramsCost
+            : MAX_REASSEMBLED_MESSAGE_BYTES
+      } catch (err) {
+        return Promise.reject(err instanceof Error ? err : new Error(String(err)))
+      }
+    }
     const byteCost = Math.max(1, Math.min(MAX_REASSEMBLED_MESSAGE_BYTES, rawCost))
 
     return new Promise<TResult>((resolve, reject) => {
@@ -445,17 +450,18 @@ export class AppServerBridgeClient {
       throw new BridgePortClosedError()
     }
     const baseCost = RPC_NOTIFICATION_ENVELOPE_BASE_BYTES + estimateJsonWireBytes(method)
-    const rawCost =
-      params !== undefined && baseCost + RPC_PARAMS_KEY_BYTES < MAX_REASSEMBLED_MESSAGE_BYTES
-        ? baseCost +
-          RPC_PARAMS_KEY_BYTES +
-          estimateJsonWireBytes(
-            params,
-            MAX_REASSEMBLED_MESSAGE_BYTES - baseCost - RPC_PARAMS_KEY_BYTES
-          )
-        : params !== undefined
-          ? MAX_REASSEMBLED_MESSAGE_BYTES
-          : baseCost
+    let rawCost = baseCost
+    if (params !== undefined) {
+      const paramsCost = estimateJsonWireBytes(
+        params,
+        Math.max(1, MAX_REASSEMBLED_MESSAGE_BYTES - baseCost - RPC_PARAMS_KEY_BYTES),
+        { strictJson: true }
+      )
+      rawCost =
+        baseCost + RPC_PARAMS_KEY_BYTES < MAX_REASSEMBLED_MESSAGE_BYTES
+          ? baseCost + RPC_PARAMS_KEY_BYTES + paramsCost
+          : MAX_REASSEMBLED_MESSAGE_BYTES
+    }
     const byteCost = Math.max(1, Math.min(MAX_REASSEMBLED_MESSAGE_BYTES, rawCost))
     this.enqueueOrSend(
       {

@@ -425,12 +425,23 @@ describe('app-server-wire', () => {
     expect(estimateJsonWireBytes(big, 1024)).toBe(1024);
     expect(estimateJsonWireBytes({ payload: big })).toBe(exact({ payload: big }));
 
-    // Handles cycles and deep nesting safely with a bounded positive result.
+    // Handles cycles and deep nesting safely with a bounded positive result by default.
     const cyclic: Record<string, unknown> = { a: 1 };
     cyclic.self = cyclic;
     const cyclicBytes = estimateJsonWireBytes(cyclic, 4096);
     expect(cyclicBytes).toBeGreaterThan(0);
     expect(cyclicBytes).toBeLessThanOrEqual(4096);
+    expect(estimateJsonWireBytes({ seq: 1n })).toBeGreaterThan(0);
+
+    // strictJson rejects BigInt and circular structures (even under a small cap) while allowing Uint8Array.
+    expect(() =>
+      estimateJsonWireBytes({ patch: { seq: 1n } }, 4096, { strictJson: true })
+    ).toThrowError(TypeError);
+    expect(() => estimateJsonWireBytes(cyclic, 16, { strictJson: true })).toThrowError(TypeError);
+    expect(() =>
+      estimateJsonWireBytes({ huge: 'x'.repeat(2048), bad: 1n }, 64, { strictJson: true })
+    ).toThrowError(TypeError);
+    expect(estimateJsonWireBytes(new Uint8Array(32), 4096, { strictJson: true })).toBe(32);
 
     let deep: Record<string, unknown> = { leaf: 'x' };
     for (let i = 0; i < 100; i += 1) {
