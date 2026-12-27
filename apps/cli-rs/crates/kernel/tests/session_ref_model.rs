@@ -208,6 +208,7 @@ fn make_agent(id: String) -> WarmAgentHandle {
         mcp_selection_digest: "mcp_v1".to_string(),
         owner_user_id: "u_sim".to_string(),
         advertises_session_activity: false,
+        reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
     }
 }
 
@@ -324,6 +325,32 @@ fn assert_step_invariants(
             )),
             "retired turn {} must be rejected with RejectedRetiredId",
             invocation.turn_id
+        );
+    }
+
+    if let SessionPhase::Idle {
+        warm_agent: Some(a),
+        ..
+    } = &next_state.phase
+    {
+        assert_eq!(
+            a.reuse_policy,
+            lody_kernel::WarmAgentReusePolicy::Reusable,
+            "Idle.warm_agent must never retain a RetireAfterTurn agent"
+        );
+    }
+    if actions
+        .iter()
+        .any(|a| matches!(a, KernelAction::ReuseWarmAgent { .. }))
+        && let SessionPhase::Preparing {
+            prior_warm_agent: Some(prior),
+            ..
+        } = &prev_state.phase
+    {
+        assert_eq!(
+            prior.reuse_policy,
+            lody_kernel::WarmAgentReusePolicy::Reusable,
+            "ReuseWarmAgent must never target a RetireAfterTurn agent"
         );
     }
 
@@ -481,10 +508,11 @@ fn reference_model_50_seeds_x_200_steps_satisfies_all_invariants() {
                 } else {
                     covered_ops.insert("SubmitTurn");
                     model.agent_seq += 1;
-                    KernelEvent::AgentPrepared {
-                        generation,
-                        agent: make_agent(format!("agent_{}", model.agent_seq)),
+                    let mut agent = make_agent(format!("agent_{}", model.agent_seq));
+                    if rng.gen_range(4) == 0 {
+                        agent.reuse_policy = lody_kernel::WarmAgentReusePolicy::RetireAfterTurn;
                     }
+                    KernelEvent::AgentPrepared { generation, agent }
                 }
             } else if matches!(state.phase, SessionPhase::Settling { .. }) && rng.gen_range(3) < 2 {
                 let SessionPhase::Settling { generation, .. } = state.phase else {

@@ -6,6 +6,7 @@ import {
   type PromptResponse,
 } from '@agentclientprotocol/sdk';
 import {
+  type AcpConfigOptionSummary,
   SessionStatusFactory,
   type ACPSessionId,
   type ChatFailedReason,
@@ -37,6 +38,8 @@ import {
 } from '../src/session/session-start-stage';
 import type { SessionConfig } from '../src/session/types';
 import { GitExecutableNotFoundError } from '../src/session/worktree/git-process-error';
+import type { AgentConfigId } from '@lody/shared';
+import type { SessionActivePresencePhase } from '../src/lib/loro/session-active-presence';
 import { withHistoryPort } from './history-port-fixture';
 import { composeTestSessionDoc } from './session-doc-fixture';
 import {
@@ -1074,6 +1077,208 @@ describe('SessionExecutionService', () => {
 
     expect(sessionManager.createSession).toHaveBeenCalledTimes(1);
     expect(notices()).toHaveLength(0);
+  });
+
+  const createDegradedHarness = (
+    attempts: Array<{
+      capabilities: {
+        modes: Array<{ id: string; name: string }>;
+        models: Array<{ modelId: string; name: string }>;
+        configOptions?: AcpConfigOptionSummary[];
+        sessionFork: boolean;
+      };
+      onRetire?: () => Promise<void>;
+      promptError?: Error;
+    }>
+  ) => {
+    const events: string[] = [];
+    const resumeFlags: Array<boolean | undefined> = [];
+    let attemptIndex = 0;
+    let activeSession: unknown = null;
+    const sessionIds: string[] = [];
+    const fixture = createRetryFixture(
+      async (config) => {
+        const index = attemptIndex++;
+        const spec = attempts[Math.min(index, attempts.length - 1)]!;
+        resumeFlags.push(config.resume);
+        events.push(`create-${index + 1}`);
+        const acpSessionId = `acp-degraded-${index + 1}` as ACPSessionId;
+        sessionIds.push(acpSessionId);
+        const session = {
+          sessionId: 'session-start-retry' as SessionId,
+          acpSessionId,
+          agentClient: {
+            isCreated: vi.fn(() => true),
+            cancel: vi.fn(async () => {}),
+            prompt: vi.fn(async () => {
+              events.push(`prompt-${index + 1}`);
+              if (spec.promptError) throw spec.promptError;
+              return { stopReason: 'end_turn' as const };
+            }),
+            getConfigOptions: () => spec.capabilities.configOptions ?? [],
+            currentModel: undefined,
+          },
+          terminalManager: {} as unknown,
+          getWorkdir: () => '/tmp',
+          getGitHubCredentials: () => nativeSessionCredentials,
+          getHostWorkdir: () => '/tmp',
+          getParentSessionId: () => undefined,
+          getAcpCapabilities: () => spec.capabilities,
+          getAcpCapabilitySourceVersion: () => 'src-1',
+          exec: vi.fn(async () => ''),
+          terminate: vi.fn(async () => {
+            events.push(`terminate-${index + 1}`);
+          }),
+          updateGitIdentity: vi.fn(),
+          createAgent: vi.fn(async () => acpSessionId),
+          applyExecutionPlaneLimits: vi.fn(async () => {}),
+        };
+        activeSession = session;
+        return session;
+      },
+      {
+        acpSessionConfig: {
+          cliType: 'builtin',
+          agentType: 'antigravity',
+          agentConfigId: 'cfg-1' as AgentConfigId,
+          modelId: 'm1',
+        },
+        backoffDetail: 'Retrying after an incomplete agent startup',
+        createAssistantEntry: true,
+        getAcpCapabilities: async () => undefined,
+        sessionManagerOverrides: {
+          getSession: vi.fn(() => activeSession),
+          retireSessionForReconfiguration: vi.fn(async (session: { acpSessionId: string }) => {
+            const idx = sessionIds.indexOf(session.acpSessionId);
+            events.push(`retire-${idx + 1}`);
+            const spec = attempts[Math.min(Math.max(idx, 0), attempts.length - 1)]!;
+            if (spec.onRetire) await spec.onRetire();
+            if (activeSession === session) activeSession = null;
+          }),
+          detachSession: vi.fn((session: unknown) => {
+            events.push('detach');
+            if (activeSession === session) activeSession = null;
+          }),
+          terminateSession: vi.fn(async () => {
+            activeSession = null;
+          }),
+        },
+      }
+    );
+    return { ...fixture, events, resumeFlags, getActiveSession: () => activeSession };
+  };
+
+  const emptyModelSelect: AcpConfigOptionSummary = {
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    options: [],
+  };
+  const degradedCaps = {
+    modes: [{ id: 'default', name: 'Default' }],
+    models: [],
+    configOptions: [emptyModelSelect],
+    sessionFork: false,
+  };
+  const healthyCaps = {
+    modes: [{ id: 'default', name: 'Default' }],
+    models: [{ modelId: 'm1', name: 'Model 1' }],
+    configOptions: [],
+    sessionFork: false,
+  };
+
+  it('recovers from a degraded ACP startup by retiring attempt 1 before retrying once with resume', async () => {
+    vi.useFakeTimers();
+    const fx = createDegradedHarness([
+      { capabilities: degradedCaps },
+      { capabilities: healthyCaps },
+    ]);
+    const execution = fx.start();
+    await fx.backoff;
+    await vi.advanceTimersByTimeAsync(2000);
+    await execution;
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2']);
+    expect(fx.resumeFlags).toEqual([undefined, true]);
+    expect(fx.updateAcpCapabilities).toHaveBeenCalledTimes(1);
+    expect(fx.getActiveSession()).not.toBeNull();
+    expect(fx.notices()).toHaveLength(0);
+  });
+
+  it('quarantines a persistently degraded ACP startup and retires it after the turn', async () => {
+    vi.useFakeTimers();
+    const fx = createDegradedHarness([
+      { capabilities: degradedCaps },
+      { capabilities: degradedCaps },
+    ]);
+    const execution = fx.start();
+    await fx.backoff;
+    await vi.advanceTimersByTimeAsync(2000);
+    await execution;
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2', 'retire-2']);
+    expect(fx.updateAcpCapabilities).not.toHaveBeenCalled();
+    expect(fx.getActiveSession()).toBeNull();
+  });
+
+  it('does not spawn a replacement ACP session after Stop during degraded startup retry delay', async () => {
+    vi.useFakeTimers();
+    const fx = createDegradedHarness([{ capabilities: degradedCaps }]);
+    const execution = fx.start();
+    await fx.backoff;
+    const cancelling = fx.service.cancelSession({
+      type: 'session/cancel',
+      sessionId: 'session-start-retry' as SessionId,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      turnId: 'assistant-start-retry',
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    await expect(cancelling).resolves.toEqual({ success: true });
+    await execution;
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual(['create-1', 'retire-1']);
+    expect(fx.notices()).toHaveLength(0);
+  });
+
+  it('does not spawn an overlapping replacement when retiring degraded attempt 1 fails', async () => {
+    vi.useFakeTimers();
+    const fx = createDegradedHarness([
+      {
+        capabilities: degradedCaps,
+        onRetire: async () => {
+          throw new Error('terminate failed');
+        },
+      },
+    ]);
+    const execution = fx.start();
+    await vi.advanceTimersByTimeAsync(2000);
+    await execution;
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'prompt-1', 'retire-1', 'detach']);
+    expect(fx.updateAcpCapabilities).not.toHaveBeenCalled();
+    expect(fx.getActiveSession()).toBeNull();
+  });
+
+  it('retires a quarantined session via acquireRelease when a non-inbox prompt fails', async () => {
+    vi.useFakeTimers();
+    const fx = createDegradedHarness([
+      { capabilities: degradedCaps },
+      { capabilities: degradedCaps, promptError: new Error('prompt boom') },
+    ]);
+    const execution = fx.start();
+    await fx.backoff;
+    await vi.advanceTimersByTimeAsync(2000);
+    await execution;
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2', 'retire-2']);
+    expect(fx.getActiveSession()).toBeNull();
   });
 
   it.each<{

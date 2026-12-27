@@ -69,9 +69,17 @@ pub(crate) struct WarmLoroAgent {
     pub events_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<TaggedAcpEvent>>>,
     pub exited: Arc<AtomicBool>,
     pub is_builtin_grok: bool,
+    pub reuse_policy: lody_kernel::WarmAgentReusePolicy,
     pub github_credential_lease: Option<Arc<crate::git_credential_broker::GitCredentialLease>>,
     pub credential_owner_user_id: Option<String>,
     pub _mcp_relay_leases: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl WarmLoroAgent {
+    pub(crate) fn is_reusable(&self) -> bool {
+        !self.exited.load(Ordering::SeqCst)
+            && self.reuse_policy == lody_kernel::WarmAgentReusePolicy::Reusable
+    }
 }
 
 impl Drop for WarmLoroAgent {
@@ -385,7 +393,7 @@ impl SessionSlot {
             .is_err()
         });
         if let Some(warm) = &self.warm
-            && (warm.exited.load(Ordering::SeqCst) || warm.cwd != cwd || credentials_stale)
+            && (!warm.is_reusable() || warm.cwd != cwd || credentials_stale)
         {
             // Retire dead warm handle inside kernel phase if still cached.
             if let Some(w) = self.warm.take() {
@@ -421,6 +429,7 @@ impl SessionSlot {
                         owner_uid
                     },
                     advertises_session_activity: warm.port.advertises_session_activity(),
+                    reuse_policy: warm.reuse_policy,
                 }),
             };
         }
@@ -1759,6 +1768,7 @@ pub(crate) async fn install_warm_acp_port(
     port: Arc<dyn AcpSessionPort>,
     active_generation: Arc<AtomicU64>,
     ev_rx: mpsc::UnboundedReceiver<TaggedAcpEvent>,
+    reuse_policy: lody_kernel::WarmAgentReusePolicy,
 ) -> Result<WarmAgentHandle, String> {
     let seq = req.warm_agent_seq.fetch_add(1, Ordering::Relaxed);
     let instance_id = format!("loro-warm-{seq}");
@@ -1782,6 +1792,7 @@ pub(crate) async fn install_warm_acp_port(
                 events_rx: Arc::new(tokio::sync::Mutex::new(ev_rx)),
                 exited,
                 is_builtin_grok: req.cfg.cli_type == "builtin" && req.cfg.agent_type == "grok",
+                reuse_policy,
                 github_credential_lease: req
                     .github_cred_launch
                     .and_then(|g| g.lease.as_ref().map(Arc::clone)),
@@ -1827,6 +1838,7 @@ pub(crate) async fn install_warm_acp_port(
         mcp_selection_digest: req.mcp_selection_digest.to_string(),
         owner_user_id: requester_uid,
         advertises_session_activity: port.advertises_session_activity(),
+        reuse_policy,
     })
 }
 

@@ -2467,12 +2467,16 @@ mod wave_b_controls {
         prompts: Mutex<Vec<(String, String)>>,
         terminated: Mutex<Vec<String>>,
         sinks_by_id: Mutex<BTreeMap<String, Arc<dyn AcpEventSink>>>,
+        observed_queue:
+            Mutex<std::collections::VecDeque<lody_ports::AcpObservedSessionCapabilities>>,
         prompt_notify: WatchSignal,
+        terminated_notify: WatchSignal,
     }
 
     struct WaveBAcpSession {
         acp_session_id: String,
         acknowledged_steer: bool,
+        observed: Option<lody_ports::AcpObservedSessionCapabilities>,
         state: Arc<WaveBAcpState>,
         sink: Arc<dyn AcpEventSink>,
     }
@@ -2482,27 +2486,29 @@ mod wave_b_controls {
             &self.acp_session_id
         }
         fn observed_capabilities(&self) -> Option<lody_ports::AcpObservedSessionCapabilities> {
-            Some(lody_ports::AcpObservedSessionCapabilities {
-                modes: vec![AcpModeSummary {
-                    id: "default".to_string(),
-                    name: "Default".to_string(),
-                    description: None,
-                }],
-                models: vec![AcpModelSummary {
-                    model_id: "model-x".to_string(),
-                    name: "Model X".to_string(),
-                    description: None,
-                }],
-                config_options: Vec::new(),
-                observed_model_config_options: BTreeMap::new(),
-                available_commands: Vec::new(),
-                session_fork: true,
-                acknowledged_steer: self.acknowledged_steer,
-                session_title: true,
-                goal_actions: vec!["approve".to_string(), "reject".to_string()],
-                rate_limits_query: false,
-                source_version: "custom-live-1.0".to_string(),
-                auth_methods: Vec::new(),
+            self.observed.clone().or_else(|| {
+                Some(lody_ports::AcpObservedSessionCapabilities {
+                    modes: vec![AcpModeSummary {
+                        id: "default".to_string(),
+                        name: "Default".to_string(),
+                        description: None,
+                    }],
+                    models: vec![AcpModelSummary {
+                        model_id: "model-x".to_string(),
+                        name: "Model X".to_string(),
+                        description: None,
+                    }],
+                    config_options: Vec::new(),
+                    observed_model_config_options: BTreeMap::new(),
+                    available_commands: Vec::new(),
+                    session_fork: true,
+                    acknowledged_steer: self.acknowledged_steer,
+                    session_title: true,
+                    goal_actions: vec!["approve".to_string(), "reject".to_string()],
+                    rate_limits_query: false,
+                    source_version: "custom-live-1.0".to_string(),
+                    auth_methods: Vec::new(),
+                })
             })
         }
         fn send_prompt(&self, prompt: &str) -> PortResult<()> {
@@ -2532,6 +2538,7 @@ mod wave_b_controls {
                 .lock()
                 .expect("terminated")
                 .push(self.acp_session_id.clone());
+            self.state.terminated_notify.signal();
             self.sink.on_acp_event(AcpInboundEvent::ProcessExited {
                 exit_code: Some(0),
                 prompt_was_in_flight: false,
@@ -2568,9 +2575,16 @@ mod wave_b_controls {
                 .lock()
                 .expect("sinks")
                 .insert(acp_sid.clone(), Arc::clone(&sink));
+            let observed = self
+                .state
+                .observed_queue
+                .lock()
+                .expect("observed")
+                .pop_front();
             Ok(Box::new(WaveBAcpSession {
                 acp_session_id: acp_sid,
                 acknowledged_steer: self.acknowledged_steer,
+                observed,
                 state: Arc::clone(&self.state),
                 sink,
             }))
@@ -2785,6 +2799,224 @@ mod wave_b_controls {
         .with_mcp_stdio_mount_builder(Arc::new(|_, _, _, _| None));
         runtime.set_data_plane_push_sink(Arc::new(PushSignalSink(Arc::clone(&push_sig))));
         (runtime, hub, acp_state, push_sig)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn degraded_acp_startup_retries_to_recover_and_quarantines_persistent_degradation() {
+        let temp = tempfile::tempdir().unwrap();
+        let mid = MachineId("m-degraded-startup".to_string());
+        let ws = WorkspaceId("ws-degraded-startup".to_string());
+        let (runtime, hub, acp_state, push_sig) = build_wave_b_runtime(temp.path(), &mid, false);
+        runtime.set_degraded_retry_delay(Duration::ZERO);
+
+        let mf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        };
+        let initial_cap = json!({
+            "cliType": "custom",
+            "agentType": "custom",
+            "cacheVersion": 14,
+            "acknowledgedSteer": false,
+            "provenance": "runtime",
+            "sourceVersion": "custom-live-1.0",
+            "fetchedAt": 1_000,
+            "modes": [{ "id": "default", "name": "Default" }],
+            "models": [{ "modelId": "model-ok", "name": "Model OK" }],
+        });
+        flock_put_at(
+            &hub,
+            &ws,
+            &mf_room,
+            &[
+                (
+                    &["agentConfig", "cfg-degraded"],
+                    json!({
+                        "id": "cfg-degraded",
+                        "machineId": mid.0,
+                        "name": "Degraded Test",
+                        "cliType": "custom",
+                        "agentType": "custom",
+                        "customAcp": { "command": "/opt/lody-test/degraded-acp", "args": [] },
+                    }),
+                ),
+                (&["acpCapability", "cfg-degraded"], initial_cap.clone()),
+            ],
+            1_000,
+        );
+
+        let degraded_obs = lody_ports::AcpObservedSessionCapabilities {
+            modes: vec![AcpModeSummary {
+                id: "default".to_string(),
+                name: "Default".to_string(),
+                description: None,
+            }],
+            source_version: "custom-live-1.0".to_string(),
+            ..Default::default()
+        };
+        let healthy_obs = lody_ports::AcpObservedSessionCapabilities {
+            modes: vec![AcpModeSummary {
+                id: "default".to_string(),
+                name: "Default".to_string(),
+                description: None,
+            }],
+            models: vec![AcpModelSummary {
+                model_id: "model-healed".to_string(),
+                name: "Model Healed".to_string(),
+                description: None,
+            }],
+            source_version: "custom-live-1.0".to_string(),
+            ..Default::default()
+        };
+
+        // Scenario A: Session 1 attempt 1 is degraded -> terminated before attempt 2 -> recovers.
+        {
+            let mut q = acp_state.observed_queue.lock().expect("observed");
+            q.push_back(degraded_obs.clone());
+            q.push_back(healthy_obs);
+        }
+        let sid1 = "s-degraded-recover";
+        let meta1 = BTreeMap::from([
+            ("id".to_string(), json!(sid1)),
+            ("machineId".to_string(), json!(mid.0)),
+            ("userId".to_string(), json!("u-owner")),
+            ("agentConfigId".to_string(), json!("cfg-degraded")),
+            ("cliType".to_string(), json!("custom")),
+            ("agentType".to_string(), json!("custom")),
+            ("isArchived".to_string(), json!(false)),
+            ("historyBackend".to_string(), json!("loro")),
+            ("latestUserMsgId".to_string(), json!("t1")),
+        ]);
+        hub.create_loro_session_meta(&ws, sid1, &meta1).unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid1,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t1".to_string(),
+                user_id: "u-owner".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "recover".to_string(),
+                items: None,
+                input_config: json!({
+                    "prompt": "recover",
+                    "agentConfigId": "cfg-degraded",
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "modelId": "model-ok",
+                }),
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            },
+        )
+        .unwrap();
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+        let (acp_sid_recovered, _) = wait_for_prompt_count(&acp_state, 1).await;
+        assert_eq!(acp_state.launches.lock().unwrap().len(), 2);
+        assert_eq!(acp_state.terminated.lock().unwrap().len(), 1);
+        assert_ne!(acp_sid_recovered, acp_state.terminated.lock().unwrap()[0]);
+        finish_prompt(&acp_state, &acp_sid_recovered, "recovered");
+        wait_for_settled(&hub, &push_sig, &ws, sid1, "t1").await;
+
+        // Scenario B: Session 2 stays degraded across both attempts -> completes turn, keeps
+        // Flock capability row untouched, retires warm agent after Turn 1, and Turn 2 launches fresh.
+        {
+            let mut q = acp_state.observed_queue.lock().expect("observed");
+            q.push_back(degraded_obs.clone());
+            q.push_back(degraded_obs.clone());
+            q.push_back(degraded_obs);
+        }
+        let sid2 = "s-degraded-quarantine";
+        let mut meta2 = meta1.clone();
+        meta2.insert("id".to_string(), json!(sid2));
+        meta2.insert("latestUserMsgId".to_string(), json!("t2"));
+        hub.create_loro_session_meta(&ws, sid2, &meta2).unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid2,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t2".to_string(),
+                user_id: "u-owner".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "turn 2".to_string(),
+                items: None,
+                input_config: json!({
+                    "prompt": "turn 2",
+                    "agentConfigId": "cfg-degraded",
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "modelId": "model-ok",
+                }),
+                timestamp: "2026-01-01T00:00:01.000Z".to_string(),
+            },
+        )
+        .unwrap();
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+        let (acp_sid_q1, _) = wait_for_prompt_count(&acp_state, 2).await;
+        finish_prompt(&acp_state, &acp_sid_q1, "degraded-ok");
+        wait_for_settled(&hub, &push_sig, &ws, sid2, "t2").await;
+
+        let kept = hub
+            .flock_get_value(&ws, &mf_room, &["acpCapability", "cfg-degraded"])
+            .unwrap()
+            .expect("capability row kept");
+        assert_eq!(kept["models"], initial_cap["models"]);
+
+        // Wait until the quarantined warm agent is retired by SettlingCompleted -> RetireAgent.
+        let mut terminated_rx = acp_state.terminated_notify.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if acp_state.terminated.lock().unwrap().contains(&acp_sid_q1) {
+                    return;
+                }
+                if terminated_rx.changed().await.is_err() {
+                    panic!("terminated signal dropped");
+                }
+            }
+        })
+        .await
+        .expect("quarantined warm agent must be retired after turn");
+
+        let launches_before_t3 = acp_state.launches.lock().unwrap().len();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid2,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t3".to_string(),
+                user_id: "u-owner".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "turn 3".to_string(),
+                items: None,
+                input_config: json!({
+                    "prompt": "turn 3",
+                    "agentConfigId": "cfg-degraded",
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "modelId": "model-ok",
+                }),
+                timestamp: "2026-01-01T00:00:02.000Z".to_string(),
+            },
+        )
+        .unwrap();
+        let mut meta2_t3 = meta2.clone();
+        meta2_t3.insert("latestUserMsgId".to_string(), json!("t3"));
+        hub.create_loro_session_meta(&ws, sid2, &meta2_t3).unwrap();
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+        let (acp_sid_t3, _) = wait_for_prompt_count(&acp_state, 3).await;
+        assert_ne!(
+            acp_sid_t3, acp_sid_q1,
+            "next turn must not reuse quarantined agent"
+        );
+        assert!(acp_state.launches.lock().unwrap().len() > launches_before_t3);
+        finish_prompt(&acp_state, &acp_sid_t3, "fresh-ok");
+        wait_for_settled(&hub, &push_sig, &ws, sid2, "t3").await;
+        let _ = runtime.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

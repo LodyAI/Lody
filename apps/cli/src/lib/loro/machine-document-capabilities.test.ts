@@ -316,13 +316,14 @@ describe('MachineDocument ACP capabilities', () => {
     const write = (
       models: { modelId: string; name: string }[],
       configOptions: AcpConfigOptionSummary[] | undefined,
-      sourceVersion = 'runtime-1'
+      sourceVersion = 'runtime-1',
+      modes: { id: string; name: string }[] = []
     ) =>
       document.updateAcpCapabilities(
         configId,
         'registry',
         'example',
-        [],
+        modes,
         models,
         configOptions,
         undefined,
@@ -331,12 +332,27 @@ describe('MachineDocument ACP capabilities', () => {
       );
     const usable = await write([{ modelId: 'a', name: 'A' }], undefined);
 
-    // A network blip or auth lag answers with nothing, or with a model picker without choices.
+    // A network blip or auth lag answers with nothing, a model picker without choices,
+    // or mode-only non-model capabilities with the model catalog omitted.
     const emptyPicker: AcpConfigOptionSummary[] = [
       { id: 'model', name: 'Model', category: 'model', type: 'select', options: [] },
     ];
-    for (const configOptions of [undefined, emptyPicker]) {
-      await expect(write([], configOptions)).resolves.toEqual(usable);
+    const modeOnlyPicker: AcpConfigOptionSummary[] = [
+      {
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        type: 'select',
+        currentValue: 'default',
+        options: [{ value: 'default', name: 'Default' }],
+      },
+    ];
+    for (const [configOptions, modes] of [
+      [undefined, []],
+      [emptyPicker, []],
+      [modeOnlyPicker, [{ id: 'default', name: 'Default' }]],
+    ] as const) {
+      await expect(write([], configOptions, 'runtime-1', [...modes])).resolves.toEqual(usable);
       expect(await document.getAcpCapabilities(configId)).toEqual(usable);
     }
 

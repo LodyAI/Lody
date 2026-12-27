@@ -227,14 +227,24 @@ fn an_empty_catalog_never_replaces_a_usable_row_of_the_same_launch() {
     );
     write(&usable);
 
-    // A network blip or auth lag answers with nothing, or with a model picker without choices.
+    // A network blip or auth lag answers with nothing, a model picker without choices,
+    // or mode-only non-model capabilities with the model catalog omitted.
     let empty = row("runtime-1", json!([]), json!([]));
     let empty_picker = row(
         "runtime-1",
         json!([]),
         json!([{"id": "model", "name": "Model", "category": "model", "type": "select", "options": []}]),
     );
-    for failed_read in [&empty, &empty_picker] {
+    let mode_only = json!({
+        "cliType": "registry",
+        "agentType": "test-agent",
+        "models": [],
+        "modes": [{"id": "default", "name": "Default"}],
+        "configOptions": [{"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "default", "options": [{"value": "default", "name": "Default"}]}],
+        "fetchedAt": 2,
+        "sourceVersion": "runtime-1"
+    });
+    for failed_read in [&empty, &empty_picker, &mode_only] {
         write(failed_read);
         assert_eq!(read(), usable);
     }

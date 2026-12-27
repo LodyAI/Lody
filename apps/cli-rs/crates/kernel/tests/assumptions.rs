@@ -46,6 +46,7 @@ fn agent_handle(id: &str) -> WarmAgentHandle {
         mcp_selection_digest: "mcp_v1".to_string(),
         owner_user_id: "u_1".to_string(),
         advertises_session_activity: false,
+        reuse_policy: lody_kernel::WarmAgentReusePolicy::Reusable,
     }
 }
 
@@ -1452,4 +1453,63 @@ fn d04_kernel_cancel_validates_target_turn_id_dedups_markers_and_guards_pause_in
     );
     assert!(s9.inbox.paused);
     let _ = s9;
+}
+
+#[test]
+fn retire_after_turn_agent_is_retired_on_settling_suppresses_bg_work_and_never_reused() {
+    let s0 = SessionState::new("s_quarantine", false, 0);
+    let (s1, prep_actions) = step(
+        s0,
+        KernelEvent::SubmitInput {
+            invocation: human_turn("t1", "hi"),
+        },
+    );
+    let gen1 = match prep_actions.as_slice() {
+        [KernelAction::PrepareNewAgent { generation, .. }] => *generation,
+        other => panic!("expected PrepareNewAgent, got {other:?}"),
+    };
+    let mut quarantined = agent_handle("a_quarantined");
+    quarantined.reuse_policy = lody_kernel::WarmAgentReusePolicy::RetireAfterTurn;
+    let (mut s2, _) = step(
+        s1,
+        KernelEvent::AgentPrepared {
+            generation: gen1,
+            agent: quarantined,
+        },
+    );
+    s2.native_activity = NativeSessionActivity::Background;
+    let (s3, finish_actions) = step(s2, KernelEvent::AgentPromptFinished { generation: gen1 });
+    assert!(finish_actions.iter().any(|a| matches!(
+        a,
+        KernelAction::BeginSettling { finalization_ctx, .. }
+            if !finalization_ctx.has_native_background_work
+    )));
+    let (s4, settle_actions) = step(s3, KernelEvent::SettlingCompleted { generation: gen1 });
+    assert!(settle_actions.iter().any(|a| matches!(
+        a,
+        KernelAction::RetireAgent { agent_instance_id } if agent_instance_id == "a_quarantined"
+    )));
+    assert!(matches!(
+        s4.phase,
+        SessionPhase::Idle {
+            warm_agent: None,
+            ..
+        }
+    ));
+    let (_, next_actions) = step(
+        s4,
+        KernelEvent::SubmitInput {
+            invocation: human_turn("t2", "hi"),
+        },
+    );
+    assert!(
+        next_actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::PrepareNewAgent { .. }))
+    );
+    assert!(
+        !next_actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::ReuseWarmAgent { .. }))
+    );
 }

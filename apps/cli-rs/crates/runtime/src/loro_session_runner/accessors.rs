@@ -140,6 +140,10 @@ impl LoroSessionRunner {
         *self.history_sync_timeout.write() = timeout;
     }
 
+    pub(crate) fn set_degraded_retry_delay(&self, delay: Duration) {
+        *self.degraded_retry_delay.write() = delay;
+    }
+
     pub(crate) fn set_offered_message_wait(&self, wait: Duration) {
         *self.offered_message_wait.write() = wait;
     }

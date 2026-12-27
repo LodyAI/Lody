@@ -140,6 +140,7 @@ pub(crate) struct LoroSessionRunner {
     settling_timeout: Duration,
     permission_timeout: Arc<RwLock<Option<Duration>>>,
     history_sync_timeout: Arc<RwLock<Duration>>,
+    degraded_retry_delay: Arc<RwLock<Duration>>,
     offered_message_wait: Arc<RwLock<Duration>>,
     cancel_drain_timeout: Duration,
     pub(crate) slots: Arc<Mutex<SessionSlotMap>>,
@@ -239,6 +240,9 @@ impl LoroSessionRunner {
             settling_timeout,
             permission_timeout: Arc::new(RwLock::new(permission_timeout.into())),
             history_sync_timeout: Arc::new(RwLock::new(DEFAULT_HISTORY_SYNC_TIMEOUT)),
+            degraded_retry_delay: Arc::new(RwLock::new(Duration::from_millis(
+                crate::turn_robustness::DEGRADED_ACP_STARTUP_RETRY_DELAY_MS,
+            ))),
             offered_message_wait: Arc::new(RwLock::new(DEFAULT_OFFERED_MESSAGE_WAIT)),
             cancel_drain_timeout,
             slots: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1737,6 +1741,7 @@ impl LoroSessionRunner {
                             continue;
                         }
                         let history_sync_timeout = *self.history_sync_timeout.read();
+                        let degraded_retry_delay = *self.degraded_retry_delay.read();
                         let push_sink = self.push_sink.read().clone();
                         let github_cred_launch = self
                             .prepare_github_cred_launch(
@@ -1755,6 +1760,7 @@ impl LoroSessionRunner {
                                 warm_agent_seq: Arc::clone(&self.warm_agent_seq),
                                 shutdown_token: self.shutdown_token.clone(),
                                 history_sync_timeout,
+                                degraded_retry_delay,
                                 workspace_id: workspace_id.clone(),
                                 session_id: session_id.to_string(),
                                 cfg: cfg.clone(),
@@ -1830,25 +1836,22 @@ impl LoroSessionRunner {
                             } else {
                                 guard.state.default_requester_user_id.clone()
                             };
-                            guard
-                                .warm
-                                .as_ref()
-                                .filter(|w| !w.exited.load(Ordering::SeqCst))
-                                .map(|w| {
-                                    w.active_generation.store(generation.0, Ordering::SeqCst);
-                                    (
-                                        WarmAgentHandle {
-                                            agent_instance_id: w.instance_id.clone(),
-                                            adapter_id: w.fingerprint.clone(),
-                                            mcp_selection_digest: w.mcp_selection_digest.clone(),
-                                            owner_user_id: owner_uid,
-                                            advertises_session_activity: w
-                                                .port
-                                                .advertises_session_activity(),
-                                        },
-                                        Arc::clone(&w.events_rx),
-                                    )
-                                })
+                            guard.warm.as_ref().filter(|w| w.is_reusable()).map(|w| {
+                                w.active_generation.store(generation.0, Ordering::SeqCst);
+                                (
+                                    WarmAgentHandle {
+                                        agent_instance_id: w.instance_id.clone(),
+                                        adapter_id: w.fingerprint.clone(),
+                                        mcp_selection_digest: w.mcp_selection_digest.clone(),
+                                        owner_user_id: owner_uid,
+                                        advertises_session_activity: w
+                                            .port
+                                            .advertises_session_activity(),
+                                        reuse_policy: w.reuse_policy,
+                                    },
+                                    Arc::clone(&w.events_rx),
+                                )
+                            })
                         };
                         if let Some((handle, rx)) = warm_info {
                             active_events_rx = Some(rx);
@@ -2559,6 +2562,11 @@ impl LoroSessionRunner {
             }
             match compute_pending_exit(slot) {
                 LoroPendingExit::Done => {
+                    // Closes cancel-before-AgentPrepared race where a quarantined warm agent
+                    // was installed into `slot.warm` without entering `Settling.agent`.
+                    if slot.lock().warm.as_ref().is_some_and(|w| !w.is_reusable()) {
+                        self.drop_warm_agent(slot).await;
+                    }
                     slot.lock().resolve_cancel_waiters();
                     break;
                 }

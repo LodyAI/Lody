@@ -111,8 +111,8 @@ import {
   LEGACY_SESSION_HISTORY_BACKEND,
   getMachineFlockAcpCapabilities,
   getAcpConfigOptionsModelId,
+  classifyAcpCapabilityRegression,
   hasEmptyModelSelectOption,
-  isEmptyAcpCapabilityCatalog,
   getAcpConfigOptionStructureKey,
   writeAcpModelConfigOptionsToFlock,
   getMachineFlockProviderSetupCancellations,
@@ -7582,12 +7582,12 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
     )[capabilityKey];
-    // An empty catalog from the same launch is a failed read (network blip, auth lag),
-    // not the agent's real catalog. Keep the usable entry and write nothing.
+    // An empty or model-less degraded catalog from the same launch is a failed read
+    // (network blip, auth lag), not the agent's real catalog. Keep the usable entry
+    // and write nothing.
     if (
       existing?.sourceVersion === sourceVersion &&
-      isEmptyAcpCapabilityCatalog(entry) &&
-      !isEmptyAcpCapabilityCatalog(existing)
+      classifyAcpCapabilityRegression(entry, existing) !== null
     ) {
       return existing;
     }

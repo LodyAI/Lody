@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   ACP_CAPABILITY_CACHE_VERSION,
+  classifyAcpCapabilityRegression,
+  classifyDegradedAcpStartup,
   decideAcpCapabilityRefreshCache,
   getAcpCapabilityCacheEntryAuthority,
   getAcpCapabilityCacheStaleReason,
@@ -9,6 +11,7 @@ import {
   hasEmptyModelSelectOption,
   isAcpCapabilityCacheEntryCurrent,
   type AcpCapabilityCacheEntry,
+  type AcpConfigOptionSummary,
 } from '../src/ai';
 import {
   getModelEffortChoices,
@@ -247,6 +250,134 @@ describe('ACP capability refresh cache decision', () => {
       ])
     ).toBe(false);
     expect(hasEmptyModelSelectOption(undefined)).toBe(false);
+  });
+
+  it('classifies ACP capability regressions distinctly', () => {
+    const modeOption: AcpConfigOptionSummary = {
+      id: 'mode',
+      name: 'Mode',
+      category: 'mode',
+      type: 'select',
+      currentValue: 'default',
+      options: [{ value: 'default', name: 'Default' }],
+    };
+    const usable = {
+      modes: [{ id: 'default' }],
+      models: [{ modelId: 'm1' }],
+      configOptions: [modeOption],
+    };
+    expect(classifyAcpCapabilityRegression({ modes: [], models: [] }, usable)).toBe(
+      'empty_catalog'
+    );
+    expect(
+      classifyAcpCapabilityRegression(
+        { modes: [{ id: 'default' }], models: [], configOptions: [modeOption] },
+        usable
+      )
+    ).toBe('missing_model_catalog');
+    expect(classifyAcpCapabilityRegression(usable, usable)).toBeNull();
+  });
+
+  it.each<{
+    name: string;
+    input: Parameters<typeof classifyDegradedAcpStartup>[0];
+    expected: ReturnType<typeof classifyDegradedAcpStartup>;
+  }>([
+    {
+      name: 'flags empty model select even when models array is populated',
+      input: {
+        live: {
+          modes: [],
+          models: [{ modelId: 'm1' }],
+          configOptions: [
+            { id: 'model', name: 'Model', category: 'model', type: 'select', options: [] },
+          ],
+        },
+        cliType: 'builtin',
+        agentType: 'antigravity',
+      },
+      expected: 'empty_model_select_option',
+    },
+    {
+      name: 'accepts populated model select with empty models array',
+      input: {
+        live: {
+          modes: [{ id: 'default' }],
+          models: [],
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              options: [{ value: 'm1', name: 'Model 1' }],
+            },
+          ],
+        },
+        cached: {
+          cliType: 'builtin',
+          agentType: 'antigravity',
+          sourceVersion: 'v1',
+          models: [{ modelId: 'm1', name: 'Model 1' }],
+        },
+        cliType: 'builtin',
+        agentType: 'antigravity',
+      },
+      expected: null,
+    },
+    {
+      name: 'flags missing model catalog when matching cache has models',
+      input: {
+        live: { modes: [{ id: 'default' }], models: [] },
+        cached: {
+          cliType: 'builtin',
+          agentType: 'antigravity',
+          sourceVersion: 'v1',
+          models: [{ modelId: 'm1', name: 'Model 1' }],
+        },
+        cliType: 'builtin',
+        agentType: 'antigravity',
+      },
+      expected: 'missing_cached_model_catalog',
+    },
+    {
+      name: 'ignores custom cache with different sourceVersion',
+      input: {
+        live: { modes: [{ id: 'default' }], models: [] },
+        cached: {
+          cliType: 'custom',
+          agentType: 'custom',
+          sourceVersion: 'src-a',
+          models: [{ modelId: 'm1', name: 'Model 1' }],
+        },
+        cliType: 'custom',
+        agentType: 'custom',
+        sourceVersion: 'src-b',
+      },
+      expected: null,
+    },
+    {
+      name: 'flags non-empty non-model response when model was requested without matching cache',
+      input: {
+        live: { modes: [{ id: 'default' }], models: [] },
+        cliType: 'builtin',
+        agentType: 'antigravity',
+        requestedModelId: 'm1',
+      },
+      expected: 'missing_requested_model_catalog',
+    },
+    {
+      name: 'ignores empty live stubs even when model was requested',
+      input: {
+        live: { modes: [], models: [] },
+        cliType: 'builtin',
+        agentType: 'antigravity',
+        requestedModelId: 'm1',
+      },
+      expected: null,
+    },
+  ])('classifyDegradedAcpStartup: $name', ({ input, expected }) => {
+    expect(classifyDegradedAcpStartup(input)).toBe(expected);
   });
 
   it('never answers a refresh with an entry no probe produced', () => {

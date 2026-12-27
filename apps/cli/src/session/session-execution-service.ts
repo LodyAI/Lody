@@ -116,6 +116,7 @@ import { sessionExecutionResource } from '@/orchestration/platform/session-resou
 import { TURN_BUDGETS } from './turn-budgets';
 import { formatErrorMessage, formatReportedError } from '@/utils/format-error';
 import {
+  DEGRADED_ACP_STARTUP_RETRY_DELAY_MS,
   describeSessionStartFailure,
   hadIncompleteStartCleanup,
   isTransientSessionStartError,
@@ -144,6 +145,8 @@ import {
   type AgentType,
   assertManagedAgentAccountProfileConfig,
   assertManagedCodexProfileConfig,
+  classifyAcpCapabilityRegression,
+  classifyDegradedAcpStartup,
   createReplayPromptBuilder,
   type BuiltinRuntimeOverrides,
   type ReplayPromptBuilderOptions,
@@ -151,6 +154,7 @@ import {
   type ChatFailedReason,
   type CustomAcpLaunchSpec,
   decideAcpCapabilityRefreshCache,
+  type DegradedAcpStartupReason,
   getMachineHostType,
   getMachineRoomId,
   getManagedBuiltinRuntimeByAgentType,
@@ -159,7 +163,7 @@ import {
   getSessionRoomId,
   hasBuiltinRuntimeOverrideValues,
   hasEmptyModelSelectOption,
-  isEmptyAcpCapabilityCatalog,
+  hasUsableAcpModelCatalog,
   hasManagedAccountProfile,
   hasRecentResumeNotice,
   isAgentIdentityDifferent,
@@ -193,6 +197,7 @@ import {
   type ReplayPromptResult,
   resolveActiveAssistantTurnId,
   resolveBaseBranchPreference,
+  resolveConfiguredModelId,
   resolvePendingAgentSwitchHandover,
   resolveProjectGitHubRepo,
   resolveProjectRemoteRepo,
@@ -1602,6 +1607,8 @@ export class SessionExecutionService {
   private readonly liveInboxExecutionIds = new Set<string>();
   /** Start times of recent start retries, shared by every Session this service runs. */
   private readonly startRetryStartedAt: number[] = [];
+  /** Quarantined sessions whose ACP startup was degraded; retired in `acquireRelease`. */
+  private readonly quarantinedSessions = new WeakMap<ISession, DegradedAcpStartupReason>();
   private readonly rewriteBarrierSessions = new Set<SessionId>();
   private readonly childAdmissions = new Map<SessionId, number>();
   private readonly rewriteConflictLeaseSessions = new Set<SessionId>();
@@ -1955,11 +1962,12 @@ export class SessionExecutionService {
     const hasActiveTurn = typeof activeTurnId === 'string' && activeTurnId.length > 0;
     const pendingSession = this.deps.sessionManager.getPendingSession(sessionId);
 
+    const mountedSession = this.deps.sessionManager.getSession(sessionId);
     return {
       ...(activeTurnId ? { activeTurnId } : {}),
       hasActiveTurn,
       hasBlockingPendingCreate: Boolean(runtime?.pendingSession || (runtime && pendingSession)),
-      hasReusableSession: Boolean(this.deps.sessionManager.getSession(sessionId)),
+      hasReusableSession: Boolean(mountedSession && !this.quarantinedSessions.has(mountedSession)),
       hasRewriteBarrier: this.rewriteBarrierSessions.has(sessionId),
       ...(runtime?.releaseFailure !== undefined
         ? { releaseBlocked: { reason: describeReleaseFailure(runtime.releaseFailure) } }
@@ -4728,31 +4736,82 @@ export class SessionExecutionService {
   }
 
   /**
-   * Runs one Session start and repeats it after a temporary system failure, before
-   * any agent output exists. Each repeat is a new start (the failed one already
-   * released its process and credentials); a start that already finished the
-   * worktree setup script repeats as a resume so the script never runs twice.
+   * Opens one Session with bounded recovery for temporary system failures and
+   * degraded ACP startups (empty model select or missing model catalog).
+   * Clones `config` before every `createSession` call because `SessionManager`
+   * mutates `config.env` in place, and only publishes capabilities when healthy.
    */
-  private startWithTransientRetry(options: {
-    sessionId: SessionId;
-    runtime: TurnRuntimeState;
-    config: SessionConfig;
-    abortIfCancelled: () => Effect.Effect<void, unknown, never>;
-    start: () => Effect.Effect<ISession, unknown, never>;
-  }): Effect.Effect<ISession, unknown, never> {
+  private openSessionWithRecovery(options: {
+    readonly sessionId: SessionId;
+    readonly runtime: TurnRuntimeState;
+    readonly config: SessionConfig;
+    readonly createOptions?: Parameters<SessionManager['createSession']>[1];
+    readonly retryTransientErrors: boolean;
+    readonly retryDegradedStartup: boolean;
+    readonly publishCapabilities?: boolean;
+    readonly trackPendingSession: VisibleSessionTurnContext['trackPendingSession'];
+    readonly bindSession: VisibleSessionTurnContext['bindSession'];
+    readonly abortIfCancelled: VisibleSessionTurnContext['abortIfCancelled'];
+  }): Effect.Effect<
+    | { readonly status: 'healthy'; readonly session: ISession }
+    | {
+        readonly status: 'quarantined';
+        readonly session: ISession;
+        readonly reason: DegradedAcpStartupReason;
+      },
+    unknown,
+    never
+  > {
     const self = this;
-    const { sessionId, runtime, config } = options;
+    const { sessionId, runtime } = options;
+    const baseConfig: SessionConfig = { ...options.config };
     const attempts = SESSION_START_RETRY_DELAYS_MS.length + 1;
-    const attempt = (index: number): Effect.Effect<ISession, unknown, never> =>
+
+    const makeAttemptConfig = (forceResume: boolean): SessionConfig => ({
+      ...baseConfig,
+      ...(forceResume ? { resume: true } : {}),
+    });
+
+    const waitForStartRetry = (
+      delayMs: number,
+      presenceDetail: string,
+      onWait: (waitMs: number) => void
+    ): Effect.Effect<void, unknown, never> =>
+      Effect.gen(function* () {
+        const waitMs = jitterSessionStartRetryDelay(delayMs, yield* Random.next);
+        onWait(waitMs);
+        if (self.turnControl.get(sessionId)?.data === runtime) {
+          self.deps.setSessionActivePresencePhase(sessionId, 'initializing', presenceDetail);
+        }
+        yield* Effect.sleep(waitMs);
+        yield* options.abortIfCancelled();
+      });
+
+    const attemptOpen = (
+      index: number,
+      forceResume: boolean
+    ): Effect.Effect<ISession, unknown, never> =>
       Effect.suspend(() => {
         // Each attempt reports its own steps; a stale one would misname a failure
         // that happens before the next report and choose the wrong retry mode.
         runtime.startStage = undefined;
-        return options.start();
+        const attemptConfig = makeAttemptConfig(forceResume);
+        return options.trackPendingSession(
+          () =>
+            options.createOptions !== undefined
+              ? self.deps.sessionManager.createSession(attemptConfig, options.createOptions)
+              : self.deps.sessionManager.createSession(attemptConfig),
+          { terminateOnCancel: true }
+        );
       }).pipe(
         Effect.catch((error) => {
-          const delayMs = SESSION_START_RETRY_DELAYS_MS[index];
-          const mode = sessionStartRetryMode(runtime.startStage, config.resume === true);
+          const delayMs = options.retryTransientErrors
+            ? SESSION_START_RETRY_DELAYS_MS[index]
+            : undefined;
+          const mode = sessionStartRetryMode(
+            runtime.startStage,
+            baseConfig.resume === true || forceResume
+          );
           if (
             delayMs === undefined ||
             mode === 'none' ||
@@ -4774,25 +4833,159 @@ export class SessionExecutionService {
               );
               return yield* Effect.fail(error);
             }
-            const waitMs = jitterSessionStartRetryDelay(delayMs, yield* Random.next);
-            self.deps.logger.warn(
-              `[${sessionId}] Session start hit a temporary system error (${failure}); starting attempt ${index + 2} of ${attempts} in ${waitMs}ms`
+            yield* waitForStartRetry(delayMs, 'Retrying after a temporary system error', (waitMs) =>
+              self.deps.logger.warn(
+                `[${sessionId}] Session start hit a temporary system error (${failure}); starting attempt ${index + 2} of ${attempts} in ${waitMs}ms`
+              )
             );
-            if (self.turnControl.get(sessionId)?.data === runtime) {
-              self.deps.setSessionActivePresencePhase(
-                sessionId,
-                'initializing',
-                'Retrying after a temporary system error'
-              );
-            }
-            yield* Effect.sleep(waitMs);
-            yield* options.abortIfCancelled();
-            if (mode === 'resume') config.resume = true;
-            return yield* attempt(index + 1);
+            return yield* attemptOpen(index + 1, forceResume || mode === 'resume');
           });
         })
       );
-    return attempt(0);
+
+    const classifyStartup = async (target: ISession): Promise<DegradedAcpStartupReason | null> => {
+      const live = target.getAcpCapabilities?.();
+      if (!live) return null;
+      if (hasEmptyModelSelectOption(live.configOptions)) {
+        return 'empty_model_select_option';
+      }
+      if (hasUsableAcpModelCatalog(live)) {
+        return null;
+      }
+      let cached: AcpCapabilityCacheEntry | undefined;
+      if (baseConfig.agentConfigId) {
+        try {
+          cached = await self.deps.workspaceDocument.getAcpCapabilities(
+            self.deps.machineId,
+            baseConfig.agentConfigId
+          );
+        } catch (error) {
+          self.deps.logger.debug(
+            `[${sessionId}] Failed to read cached ACP capabilities for startup check: ${formatErrorMessage(error)}`
+          );
+        }
+      }
+      return classifyDegradedAcpStartup({
+        live,
+        cached,
+        cliType: baseConfig.agentCliType,
+        agentType: baseConfig.agentType,
+        sourceVersion: target.getAcpCapabilitySourceVersion?.() ?? null,
+        requestedModelId: resolveConfiguredModelId(baseConfig),
+      });
+    };
+
+    const finalize = (
+      session: ISession,
+      reason: DegradedAcpStartupReason | null
+    ):
+      | { readonly status: 'healthy'; readonly session: ISession }
+      | {
+          readonly status: 'quarantined';
+          readonly session: ISession;
+          readonly reason: DegradedAcpStartupReason;
+        } => {
+      if (reason) {
+        self.quarantinedSessions.set(session, reason);
+        return { status: 'quarantined', session, reason };
+      }
+      if (options.publishCapabilities) {
+        self.scheduleCreatedSessionCapabilityUpdate(session, baseConfig);
+      }
+      return { status: 'healthy', session };
+    };
+
+    return Effect.gen(function* () {
+      const firstSession = yield* attemptOpen(0, false);
+      options.bindSession(firstSession);
+      yield* options.abortIfCancelled({ terminateSession: true });
+
+      const firstReason = yield* self.tryPromise(() => classifyStartup(firstSession));
+      if (!firstReason) {
+        return finalize(firstSession, null);
+      }
+      if (
+        !options.retryDegradedStartup ||
+        runtime.cancelRequested ||
+        runtime.initializationStalled ||
+        !takeSessionStartRetry(self.startRetryStartedAt, yield* Clock.currentTimeMillis)
+      ) {
+        self.deps.logger.warn(
+          `[${sessionId}] ACP startup returned degraded capabilities (reason=${firstReason}); quarantining session for post-turn retirement without retry`
+        );
+        return finalize(firstSession, firstReason);
+      }
+
+      // Retire attempt 1 before sleeping; if retirement fails, keep it quarantined
+      // rather than spawning an overlapping replacement process.
+      const retiredFirst = yield* self
+        .tryPromise(() =>
+          self.deps.sessionManager.retireSessionForReconfiguration
+            ? self.deps.sessionManager.retireSessionForReconfiguration(firstSession)
+            : firstSession.terminate(true)
+        )
+        .pipe(
+          Effect.map(() => true),
+          Effect.catch((error) => {
+            self.deps.logger.warn(
+              `[${sessionId}] Failed to retire degraded ACP startup attempt 1; keeping it quarantined without spawning an overlapping replacement: ${formatErrorMessage(error)}`
+            );
+            return Effect.succeed(false);
+          })
+        );
+      if (!retiredFirst) {
+        return finalize(firstSession, firstReason);
+      }
+      if (runtime.session === firstSession) {
+        runtime.session = undefined;
+      }
+      yield* waitForStartRetry(
+        DEGRADED_ACP_STARTUP_RETRY_DELAY_MS,
+        'Retrying after an incomplete agent startup',
+        (waitMs) =>
+          self.deps.logger.warn(
+            `[${sessionId}] ACP startup returned degraded capabilities (reason=${firstReason}); retiring attempt 1 and retrying once in ${waitMs}ms`
+          )
+      );
+
+      // Force `resume: true` so a new Session retry never re-runs worktree setup.
+      const replacement = yield* attemptOpen(0, baseConfig.resume !== true);
+      options.bindSession(replacement);
+      yield* options.abortIfCancelled({ terminateSession: true });
+      const secondReason = yield* self.tryPromise(() => classifyStartup(replacement));
+      if (secondReason) {
+        self.deps.logger.warn(
+          `[${sessionId}] ACP startup retry still returned degraded capabilities (reason=${secondReason}); continuing turn and quarantining session for post-turn retirement`
+        );
+      } else {
+        self.deps.logger.info(
+          `[${sessionId}] ACP startup recovered healthy capabilities after retrying degraded attempt 1 (reason=${firstReason})`
+        );
+      }
+      return finalize(replacement, secondReason);
+    });
+  }
+
+  private async retireQuarantinedSession(
+    sessionId: SessionId,
+    session: ISession,
+    reason: DegradedAcpStartupReason
+  ): Promise<void> {
+    this.deps.logger.warn(
+      `[${sessionId}] Retiring session after turn because ACP startup was degraded (reason=${reason})`
+    );
+    try {
+      if (this.deps.sessionManager.retireSessionForReconfiguration) {
+        await this.deps.sessionManager.retireSessionForReconfiguration(session);
+      } else {
+        await session.terminate(true);
+      }
+    } catch (error) {
+      this.deps.logger.warn(
+        `[${sessionId}] Failed to retire degraded ACP session after turn: ${formatErrorMessage(error)}`
+      );
+      this.deps.sessionManager.detachSession?.(session);
+    }
   }
 
   private recordKnownChatFailureAndHaltEffect(options: {
@@ -5765,6 +5958,23 @@ export class SessionExecutionService {
                   ),
                   Effect.orDie
                 );
+            }
+            // Runs on every turn exit (normal, error, Stop/cancel, stall) before
+            // `releaseTurnRuntime` frees the slot, falling back to `detachSession` on failure.
+            const quarantinedReason = turnRuntime.session
+              ? self.quarantinedSessions.get(turnRuntime.session)
+              : undefined;
+            if (
+              quarantinedReason &&
+              turnRuntime.session &&
+              !turnRuntime.disconnectedTransport &&
+              self.deps.sessionManager.getSession(sessionId) === turnRuntime.session
+            ) {
+              yield* self
+                .tryPromise(() =>
+                  self.retireQuarantinedSession(sessionId, turnRuntime.session!, quarantinedReason)
+                )
+                .pipe(Effect.orDie);
             }
             const yielded = self.ownBookkeeping(sessionId, turnRuntime.yieldedFinalization);
             yield* self.ignoreWithWarning(
@@ -8310,38 +8520,33 @@ export class SessionExecutionService {
               : ''
           })`
         );
-        const restoredSession = yield* self.startWithTransientRetry({
+        const started = yield* self.openSessionWithRecovery({
           sessionId,
           runtime: ctx.runtime,
           config: restoreConfig,
+          createOptions: deferSwitchPersistence
+            ? { deferAcpSessionIdPersistence: true }
+            : restorePlan.kind === 'materialize-fork'
+              ? {
+                  forkSessionId: restorePlan.pendingAcpFork.sourceAcpSessionId,
+                  forkSessionTurnId: restorePlan.pendingAcpFork.forkSessionTurnId,
+                }
+              : {
+                  resumeSessionId:
+                    restorePlan.kind === 'resume' ? restorePlan.acpSessionId : undefined,
+                  requireExactResume: !!requiredNativeSessionId,
+                },
+          retryTransientErrors: true,
+          retryDegradedStartup: restorePlan.kind !== 'materialize-fork',
+          trackPendingSession: ctx.trackPendingSession,
+          bindSession: ctx.bindSession,
           abortIfCancelled: ctx.abortIfCancelled,
-          start: () =>
-            ctx.trackPendingSession(
-              () =>
-                self.deps.sessionManager.createSession(
-                  restoreConfig,
-                  deferSwitchPersistence
-                    ? { deferAcpSessionIdPersistence: true }
-                    : restorePlan.kind === 'materialize-fork'
-                      ? {
-                          forkSessionId: restorePlan.pendingAcpFork.sourceAcpSessionId,
-                          forkSessionTurnId: restorePlan.pendingAcpFork.forkSessionTurnId,
-                        }
-                      : {
-                          resumeSessionId:
-                            restorePlan.kind === 'resume' ? restorePlan.acpSessionId : undefined,
-                          requireExactResume: !!requiredNativeSessionId,
-                        }
-                ),
-              { terminateOnCancel: true }
-            ),
         });
+        const recoveredSession = started.session;
         self.deps.logger.debug(
-          `[${sessionId}] Session restore createSession returned (acpSessionId=${restoredSession.acpSessionId ?? 'null'})`
+          `[${sessionId}] Session restore createSession returned (acpSessionId=${recoveredSession.acpSessionId ?? 'null'})`
         );
-        ctx.bindSession(restoredSession);
-        yield* ctx.abortIfCancelled({ terminateSession: true });
-        const actual = restoredSession.acpSessionId ?? null;
+        const actual = recoveredSession.acpSessionId ?? null;
         if (requiredNativeSessionId && actual !== requiredNativeSessionId)
           return yield* Effect.fail(new Error('AUTOMATION_NATIVE_RESUME_UNCONFIRMED'));
         if (isActiveHandoverPlan(nextHandoverPlan)) {
@@ -8387,7 +8592,7 @@ export class SessionExecutionService {
             }
           }
         }
-        return restoredSession;
+        return recoveredSession;
       });
 
       return yield* restoreAttempt.pipe(
@@ -8459,22 +8664,26 @@ export class SessionExecutionService {
 
               const fallbackAttempt = Effect.gen(function* () {
                 self.deps.logger.debug(`[${sessionId}] Fallback restore createSession started`);
-                const fallbackSession = yield* ctx.trackPendingSession(
-                  () => self.deps.sessionManager.createSession(fallbackConfig),
-                  { terminateOnCancel: true }
-                );
+                const checkedFallbackSession = (yield* self.openSessionWithRecovery({
+                  sessionId,
+                  runtime: ctx.runtime,
+                  config: fallbackConfig,
+                  retryTransientErrors: false,
+                  retryDegradedStartup: false,
+                  trackPendingSession: ctx.trackPendingSession,
+                  bindSession: ctx.bindSession,
+                  abortIfCancelled: ctx.abortIfCancelled,
+                })).session;
                 self.deps.logger.debug(
-                  `[${sessionId}] Fallback restore createSession returned (acpSessionId=${fallbackSession.acpSessionId ?? 'null'})`
+                  `[${sessionId}] Fallback restore createSession returned (acpSessionId=${checkedFallbackSession.acpSessionId ?? 'null'})`
                 );
-                ctx.bindSession(fallbackSession);
-                yield* ctx.abortIfCancelled({ terminateSession: true });
                 usedHistoryReplay = true;
                 replayPromptResult = fallbackReplay;
 
                 self.deps.logger.debug(
                   `[${sessionId}] Built replay prompt (chars=${fallbackReplay.stats.usedChars} messages=${fallbackReplay.stats.messagesIncluded} paths=${fallbackReplay.stats.pathsCount} truncated=${fallbackReplay.stats.truncated} terminalOmitted=${fallbackReplay.stats.terminalOmitted} thinkingOmitted=${fallbackReplay.stats.thinkingOmitted})`
                 );
-                return fallbackSession;
+                return checkedFallbackSession;
               });
 
               return yield* fallbackAttempt.pipe(
@@ -9085,6 +9294,7 @@ export class SessionExecutionService {
                 (mountedMemory?.providerId ?? null) !== (effectiveMemory?.providerId ?? null) ||
                 (mountedMemory?.memoryId ?? null) !== (effectiveMemory?.memoryId ?? null);
               const nonIdentityReconfigure = Boolean(
+                self.quarantinedSessions.has(mounted) ||
                 self.deps.sessionManager.pluginToolMountExpired?.(mounted) ||
                 memoryChanged ||
                 (yield* self.tryPromise(() =>
@@ -9735,31 +9945,23 @@ export class SessionExecutionService {
             yield* self.tryPromise(() => self.assertEncryptedScopeWithin(allowed, scopeInputs()));
             sessionConfig.authorizeExecutionInputs = self.encryptedInputGuard(allowed);
           }
-          // Session creation enriches its config with the acquired credential environment.
-          // Preserve launch inputs for a replacement before handing them to the manager.
+          // Session creation enriches its config with the acquired credential environment;
+          // `openSessionWithRecovery` clones `sessionConfig` before every attempt.
           const deferStartHandoverPersistence = isActiveHandoverPlan(handoverPlan);
-          const replacementConfig = { ...sessionConfig, resume: true };
-          let session = yield* self.startWithTransientRetry({
+          let session = (yield* self.openSessionWithRecovery({
             sessionId,
             runtime,
             config: sessionConfig,
+            createOptions: deferStartHandoverPersistence
+              ? { deferAcpSessionIdPersistence: true }
+              : undefined,
+            retryTransientErrors: true,
+            retryDegradedStartup: true,
+            publishCapabilities: true,
+            trackPendingSession,
+            bindSession,
             abortIfCancelled,
-            start: () =>
-              trackPendingSession(
-                () =>
-                  deferStartHandoverPersistence
-                    ? self.deps.sessionManager.createSession(sessionConfig, {
-                        deferAcpSessionIdPersistence: true,
-                      })
-                    : self.deps.sessionManager.createSession(sessionConfig),
-                {
-                  terminateOnCancel: true,
-                }
-              ),
-          });
-          bindSession(session);
-          self.scheduleCreatedSessionCapabilityUpdate(session, sessionConfig);
-          yield* abortIfCancelled({ terminateSession: true });
+          })).session;
           // Use the live initialize result, including on the first uncached launch.
           if (
             !acpOwnsSessionTitleGeneration(
@@ -9856,17 +10058,20 @@ export class SessionExecutionService {
                 self.assertEncryptedScopeWithin(authorizedIds, scopeInputs())
               );
             }
-            session = yield* trackPendingSession(
-              () =>
-                deferStartHandoverPersistence
-                  ? self.deps.sessionManager.createSession(replacementConfig, {
-                      deferAcpSessionIdPersistence: true,
-                    })
-                  : self.deps.sessionManager.createSession(replacementConfig),
-              { terminateOnCancel: true }
-            );
-            bindSession(session);
-            yield* abortIfCancelled({ terminateSession: true });
+            session = (yield* self.openSessionWithRecovery({
+              sessionId,
+              runtime,
+              config: { ...sessionConfig, resume: true },
+              createOptions: deferStartHandoverPersistence
+                ? { deferAcpSessionIdPersistence: true }
+                : undefined,
+              retryTransientErrors: false,
+              retryDegradedStartup: false,
+              publishCapabilities: true,
+              trackPendingSession,
+              bindSession,
+              abortIfCancelled,
+            })).session;
             yield* configurePrompt(session);
             promptBlocks = yield* self.tryPromise(() => startPromptBlocksBuild(session));
             yield* self.tryPromise(() =>
@@ -11116,15 +11321,20 @@ export class SessionExecutionService {
           refreshConfigOptionDefaults: true,
         }
       );
-      if (
-        isEmptyAcpCapabilityCatalog({ modes, models, configOptions }) &&
-        !isEmptyAcpCapabilityCatalog(capability)
-      ) {
+      const regression = classifyAcpCapabilityRegression(
+        { modes, models, configOptions },
+        capability
+      );
+      if (regression) {
         // The write kept the earlier usable entry. Report this probe as failed, and leave
         // the launch fingerprint unset, so the next refresh asks the agent again.
         return await this.buildFailedAcpRefreshResponse(
           message,
-          new Error('The agent reported no models, modes or options; kept the last known ones.')
+          new Error(
+            regression === 'empty_catalog'
+              ? 'The agent reported no models, modes or options; kept the last known ones.'
+              : 'The agent omitted its model catalog; kept the last known ones.'
+          )
         );
       }
       this.acpCapabilityLaunchInputFingerprints.set(
