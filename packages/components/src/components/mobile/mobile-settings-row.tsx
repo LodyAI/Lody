@@ -54,6 +54,7 @@ const styles = stylex.create({
   /** One row: the label column and the control beside it. */
   row: {
     display: 'flex',
+    minHeight: themeSpace[11],
     gap: themeSpace[3],
     paddingInline: themeSpace[4],
     paddingBlock: themeSpace[3],
