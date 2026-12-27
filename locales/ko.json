@@ -1734,6 +1734,8 @@
   "inbox.sharingReview.selectedProject": "선택한 프로젝트가 비공개 상태입니다. 팀원이 사용할 수 있도록 공유하세요.",
   "inbox.sharingReview.title": "팀에 공개되는 항목 확인",
   "invite.accountMismatch.description": "이 초대는 <strong>{{invited}}</strong>님에게 전송되었지만, 현재 <current>{{current}}</current> 계정으로 로그인되어 있습니다.",
+  "invite.accountMismatch.invitedEmail": "초대된 이메일",
+  "invite.accountMismatch.signedInAs": "로그인된 계정",
   "invite.accountMismatch.switch": "계정 전환",
   "invite.accountMismatch.title": "계속하려면 계정을 전환하세요",
   "invite.accountMismatch.workspace": "{{workspace}} 초대",

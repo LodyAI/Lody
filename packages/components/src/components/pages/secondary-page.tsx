@@ -48,11 +48,6 @@ const rise = stylex.keyframes({
   to: { opacity: 1, transform: 'none' },
 });
 
-const flow = stylex.keyframes({
-  from: { strokeDashoffset: 0 },
-  to: { strokeDashoffset: -10 },
-});
-
 const blink = stylex.keyframes({
   '0%, 100%': { opacity: 0.25 },
   '30%': { opacity: 1 },
@@ -124,45 +119,8 @@ const styles = stylex.create({
     flexShrink: 0,
     overflow: 'visible',
   },
-  line: {
-    fill: 'none',
-    strokeWidth: 1.5,
-    strokeLinecap: 'round',
-    transitionProperty: 'stroke',
-    transitionDuration: duration.slow,
-  },
-  pending: {
-    stroke: colors.gray3,
-    strokeDasharray: '1 4',
-  },
-  flowing: {
-    animationName: { default: flow, [REDUCED_MOTION]: 'none' },
-    animationDuration: '600ms',
-    animationTimingFunction: 'linear',
-    animationIterationCount: 'infinite',
-  },
-  solid: {
-    stroke: colors.label,
-  },
-  node: {
-    strokeWidth: 1.5,
-    transitionProperty: 'fill, stroke',
-    transitionDuration: duration.slow,
-  },
-  nodeOpen: {
-    fill: colors.background,
-    stroke: colors.gray3,
-  },
-  nodeDone: {
-    fill: colors.label,
-    stroke: colors.label,
-  },
-  nodeBlocked: {
-    fill: colors.background,
-    stroke: colors.destructive,
-  },
   dot: {
-    fill: colors.label,
+    fill: colors.tertiaryLabel,
     opacity: 0.25,
     animationName: { default: blink, [REDUCED_MOTION]: 'none' },
     animationDuration: '1200ms',
@@ -170,13 +128,13 @@ const styles = stylex.create({
   },
   glyph: {
     fill: 'none',
-    strokeWidth: 1.6,
+    strokeWidth: 1.5,
     strokeLinecap: 'round',
     strokeLinejoin: 'round',
   },
-  glyphMuted: { stroke: colors.secondaryLabel },
-  glyphOnInk: { stroke: colors.background },
-  glyphDestructive: { stroke: colors.destructive },
+  glyphTertiary: { stroke: colors.tertiaryLabel },
+  glyphSuccess: { stroke: colors.success, strokeWidth: 1.65 },
+  glyphDestructive: { stroke: colors.destructive, strokeWidth: 1.6 },
   copy: {
     display: 'flex',
     flexDirection: 'column',
@@ -297,71 +255,40 @@ function LodyMark() {
 }
 
 function Connector({ state }: { state: SecondaryPageState }) {
-  const leftSolid = state === 'done' || state === 'blocked';
-  const rightSolid = state === 'done';
   return (
     <svg
-      width="76"
+      width="40"
       height="48"
-      viewBox="0 0 76 48"
+      viewBox="0 0 40 48"
       aria-hidden="true"
       {...stylex.props(styles.connector)}
     >
-      <line
-        x1="7"
-        y1="24"
-        x2="27"
-        y2="24"
-        {...stylex.props(
-          styles.line,
-          leftSolid ? styles.solid : styles.pending,
-          state === 'arrive' && styles.flowing
-        )}
-      />
-      <line
-        x1="49"
-        y1="24"
-        x2="69"
-        y2="24"
-        {...stylex.props(
-          styles.line,
-          rightSolid ? styles.solid : styles.pending,
-          state === 'arrive' && styles.flowing
-        )}
-      />
-      <circle
-        cx="38"
-        cy="24"
-        r="9.5"
-        {...stylex.props(
-          styles.node,
-          state === 'done'
-            ? styles.nodeDone
-            : state === 'blocked'
-              ? styles.nodeBlocked
-              : styles.nodeOpen
-        )}
-      />
       {state === 'arrive'
-        ? [34, 38, 42].map((cx, index) => (
+        ? [13, 20, 27].map((cx, index) => (
             <circle
               key={cx}
               cx={cx}
               cy="24"
-              r="1.4"
+              r="1.5"
               {...stylex.props(styles.dot)}
               style={{ animationDelay: `${index * 200}ms` }}
             />
           ))
         : null}
       {state === 'ask' ? (
-        <path d="M34.5 24h7M39 21l3 3-3 3" {...stylex.props(styles.glyph, styles.glyphMuted)} />
+        <path
+          d="M12.5 24h15M23 19.5 27.5 24 23 28.5"
+          {...stylex.props(styles.glyph, styles.glyphTertiary)}
+        />
       ) : null}
       {state === 'done' ? (
-        <path d="M34 24.2l2.7 2.6 5.3-5.6" {...stylex.props(styles.glyph, styles.glyphOnInk)} />
+        <path d="M14 24.5 18 28.5 26.5 19.5" {...stylex.props(styles.glyph, styles.glyphSuccess)} />
       ) : null}
       {state === 'blocked' ? (
-        <path d="M35 21l6 6M41 21l-6 6" {...stylex.props(styles.glyph, styles.glyphDestructive)} />
+        <path
+          d="M15.5 19.5 24.5 28.5M24.5 19.5 15.5 28.5"
+          {...stylex.props(styles.glyph, styles.glyphDestructive)}
+        />
       ) : null}
     </svg>
   );
