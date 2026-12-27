@@ -10612,5 +10612,11 @@
   "bot.triggers.channel.pairTitle": "{{provider}} の所有者をペアリング",
   "bot.triggers.channel.manageTitle": "{{provider}} を管理",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
-  "bot.triggers.channel.unsupportedPlugin": "コネクター「{{pluginId}}」はこのマシンでの対話型チャネル設定に対応していません。"
+  "bot.triggers.channel.unsupportedPlugin": "コネクター「{{pluginId}}」はこのマシンでの対話型チャネル設定に対応していません。",
+  "settings.search.ariaLabel": "設定を検索",
+  "settings.search.clear": "検索をクリア",
+  "settings.search.noResults": "一致する設定がありません",
+  "settings.search.noResultsHint": "別のキーワードをお試しください。",
+  "settings.search.placeholder": "設定を検索...",
+  "settings.search.resultsLabel": "一致した設定"
 }

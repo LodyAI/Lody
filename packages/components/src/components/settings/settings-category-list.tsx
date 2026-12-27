@@ -7,9 +7,14 @@ import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { duration, ease, space } from '@lody/ui/tokens/scales.stylex';
 import { Card } from '@lody/ui/card';
-import { useAtomValue } from 'jotai';
+import { useAtomValue, useSetAtom } from 'jotai';
 import { useNavigate } from '@tanstack/react-router';
-import { currentWorkspaceSlugAtom, userAtom } from '@/atoms';
+import {
+  createSettingsSearchTarget,
+  currentWorkspaceSlugAtom,
+  settingsContextAtom,
+  userAtom,
+} from '@/atoms';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { useAppCapability } from '@/lib/app-platform';
 import { useOrganization } from '@/hooks/useOrganization';
@@ -21,6 +26,12 @@ import {
 import { SettingsAccountEntry } from './settings-account-entry';
 import { FocusScope, useListKeyboardNavigation } from '@/ui/focus-scope';
 import { settingsSurface as surface } from './surface';
+import {
+  SettingsSearchInput,
+  SettingsSearchResultsList,
+  useSettingsSearch,
+} from './settings-search';
+import type { SettingsSearchEntry } from './settings-search-index';
 import { useMobileSettingsFold } from '@/components/mobile/mobile-settings-fold-context';
 import { useOptionalSettingsDataCache, useSettingsUsageTimeline } from './settings-data-cache';
 import { formatCompactNumber, formatUsdTight } from '@/lib/format-compact-number';
@@ -39,6 +50,7 @@ const styles = stylex.create({
     paddingBottom: space[6],
   },
   groups: { display: 'flex', flexDirection: 'column', gap: '20px' },
+  searchWrap: { marginInline: space[3] },
   foldList: { height: '100%', minHeight: 0, paddingTop: 0, paddingBottom: 0 },
   foldPanel: { minHeight: 0, overflowY: 'auto', paddingTop: space[3], paddingBottom: space[3] },
   foldLower: { flex: '1 1 0%' },
@@ -292,12 +304,15 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
   const weekUsage = useSettingsUsageTimeline(fold && usageAvailable ? 'week' : null);
   const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const scopeId = useId();
+  const searchListboxId = useId();
   const navigate = useNavigate();
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const setSettingsContext = useSetAtom(settingsContextAtom);
   const { activeOrganization } = useOrganization();
   const user = useAtomValue(userAtom);
   const visibleTabs = useVisibleSettingsTabs().filter((tab) => tab.desktopOnly !== true);
   const navTabs = visibleTabs.filter((tab) => tab.parent === undefined);
+  const search = useSettingsSearch(visibleTabs, { mobile: true });
   const resolvedWorkspaceName = workspaceName ?? workspaceSlug ?? null;
   const isNativeApp = isNativeAppShell();
   const accountTab = visibleTabs.find((tab) => tab.section === 'account') ?? null;
@@ -332,14 +347,46 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
   const openCategory = useCallback(
     (category: SettingsTabConfig) => {
       if (!resolvedWorkspaceName) return;
+      setSettingsContext({});
       void navigate({
         to: category.path,
         params: { workspaceName: resolvedWorkspaceName },
         search: (prev) => prev,
       });
     },
-    [navigate, resolvedWorkspaceName]
+    [navigate, resolvedWorkspaceName, setSettingsContext]
   );
+
+  const selectSearchResult = useCallback(
+    (entry: SettingsSearchEntry) => {
+      if (!resolvedWorkspaceName) return;
+      const targetTab = visibleTabs.find((tab) => tab.id === entry.tabId);
+      if (!targetTab) return;
+      setSettingsContext({
+        encryptionSection: entry.encryptionSection ?? null,
+        searchTarget:
+          entry.anchorId || entry.requiresAdvanced
+            ? createSettingsSearchTarget({
+                itemId: entry.id,
+                anchorId: entry.anchorId,
+                expandAdvanced: entry.requiresAdvanced,
+              })
+            : null,
+      });
+      void navigate({
+        to: targetTab.path,
+        params: { workspaceName: resolvedWorkspaceName },
+        search: (prev) => prev,
+      });
+    },
+    [navigate, resolvedWorkspaceName, setSettingsContext, visibleTabs]
+  );
+
+  const commitActiveSearchResult = useCallback(() => {
+    const selected = search.results[search.activeIndex]?.entry;
+    if (selected) selectSearchResult(selected);
+  }, [search.activeIndex, search.results, selectSearchResult]);
+
   const handleItemFocus = useCallback(
     (item: HTMLElement) => {
       const tabId = item.dataset.settingsTabId?.trim();
@@ -351,6 +398,41 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
   useListKeyboardNavigation({ onItemFocus: handleItemFocus, scopeId });
 
   if (!resolvedWorkspaceName) return null;
+
+  const searchInput = (
+    <div {...stylex.props(styles.searchWrap)}>
+      <SettingsSearchInput
+        value={search.query}
+        onChange={search.setQuery}
+        onClear={search.clear}
+        onMoveSelection={search.moveSelection}
+        onCommitSelection={commitActiveSearchResult}
+        listboxId={search.hasQuery ? searchListboxId : undefined}
+        activeDescendantId={
+          search.hasQuery && search.activeIndex >= 0
+            ? `${searchListboxId}-option-${search.activeIndex}`
+            : undefined
+        }
+        size="medium"
+      />
+    </div>
+  );
+
+  const searchResults = (
+    <div {...stylex.props(surface.card, styles.inset)}>
+      <SettingsSearchResultsList
+        id={searchListboxId}
+        query={search.query}
+        results={search.results}
+        tabs={visibleTabs}
+        activeIndex={search.activeIndex}
+        variant="mobile"
+        onActiveIndexChange={search.setActiveIndex}
+        onSelect={selectSearchResult}
+        onClear={search.clear}
+      />
+    </div>
+  );
 
   const account = accountTab ? (
     <div
@@ -533,14 +615,24 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
           </div>
           <div aria-hidden="true" style={{ flex: `0 0 ${fold.gapHeight}px` }} />
           <div data-settings-fold-lower {...stylex.props(styles.foldPanel, styles.foldLower)}>
-            <div {...stylex.props(styles.groups)}>{renderSections()}</div>
+            <div {...stylex.props(styles.groups)}>
+              {searchInput}
+              {search.hasQuery ? searchResults : renderSections()}
+            </div>
           </div>
         </>
       ) : (
         <>
           <div {...stylex.props(styles.groups)}>
-            {account}
-            {renderSections()}
+            {searchInput}
+            {search.hasQuery ? (
+              searchResults
+            ) : (
+              <>
+                {account}
+                {renderSections()}
+              </>
+            )}
           </div>
         </>
       )}

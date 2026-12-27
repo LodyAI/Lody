@@ -61,6 +61,7 @@ export function ConversationSearchSettingRow() {
 
   return (
     <CompactRow
+      searchId="pref-conversation-search"
       labelId={labelId}
       helperId={helperId}
       label={t('settings.general.conversationSearch.label', 'Conversation content search')}

@@ -6,6 +6,7 @@ import { withClassName } from '@/lib/stylex';
 import { settingsBoxed } from './material.stylex';
 import { settingsSurface as surface } from './surface';
 import { SettingsInfo } from './settings-info';
+import { useIsSettingsSearchHighlighted } from './settings-search-highlight';
 
 /**
  * The settings card for a standalone catalog row (MCP server, Agent role,
@@ -36,6 +37,8 @@ interface CompactSectionProps {
   boxed?: boolean;
   /** Marks the section as actively loading or refreshing for assistive technologies. */
   ariaBusy?: boolean;
+  /** Stable anchor ID used by Settings search to scroll and transiently highlight this section. */
+  searchId?: string;
   children: ReactNode;
   className?: string;
 }
@@ -66,6 +69,8 @@ interface CompactRowProps {
    * control, and the helper should say why.
    */
   disabled?: boolean;
+  /** Stable anchor ID used by Settings search to scroll and transiently highlight this row. */
+  searchId?: string;
 }
 
 export function CompactSection({
@@ -77,19 +82,25 @@ export function CompactSection({
   tone = 'default',
   boxed = false,
   ariaBusy,
+  searchId,
   children,
   className,
 }: CompactSectionProps) {
+  const highlighted = useIsSettingsSearchHighlighted(searchId);
   // The section owns the lines between its rows, so every child is one line of
   // the card whether or not it is a `CompactRow`.
   const lines = React.Children.toArray(children);
   return (
     <section
       aria-busy={ariaBusy || undefined}
+      data-settings-search-id={searchId}
+      data-settings-search-highlighted={highlighted ? 'true' : undefined}
       {...stylex.props(
         surface.section,
         Boolean(title || headerRight) && surface.sectionTitled,
-        boxed && surface.sectionBoxed
+        boxed && surface.sectionBoxed,
+        searchId != null && surface.searchAnchor,
+        highlighted && surface.searchHighlight
       )}
     >
       {title || headerRight ? (
@@ -180,7 +191,9 @@ export function CompactRow({
   alignTop = false,
   inset = true,
   disabled = false,
+  searchId,
 }: CompactRowProps) {
+  const highlighted = useIsSettingsSearchHighlighted(searchId);
   const Helper = helperBlock ? 'div' : 'p';
   const text = (
     <div {...stylex.props(surface.rowText, helper != null && surface.rowTextCapped)}>
@@ -201,10 +214,18 @@ export function CompactRow({
   return (
     <div
       {...withClassName(
-        stylex.props(surface.row, alignTop && surface.rowTop, !inset && rowStyles.flush),
+        stylex.props(
+          surface.row,
+          alignTop && surface.rowTop,
+          !inset && rowStyles.flush,
+          searchId != null && surface.searchAnchor,
+          highlighted && surface.searchHighlight
+        ),
         className
       )}
       data-disabled={disabled ? '' : undefined}
+      data-settings-search-id={searchId}
+      data-settings-search-highlighted={highlighted ? 'true' : undefined}
     >
       {/* A bare label may use the whole column: long command names should not wrap early. */}
       {leading ? (
@@ -231,6 +252,8 @@ interface CompactLinkRowProps extends Omit<ComponentProps<'button'>, 'className'
   detail?: ReactNode;
   /** Where the row leads: out of Lody (`external`) or into a dialog (`open`). */
   to?: 'external' | 'open';
+  /** Stable anchor ID used by Settings search to scroll and transiently highlight this row. */
+  searchId?: string;
 }
 
 /**
@@ -241,16 +264,25 @@ interface CompactLinkRowProps extends Omit<ComponentProps<'button'>, 'className'
  */
 export const CompactLinkRow = forwardRef<HTMLButtonElement, CompactLinkRowProps>(
   function CompactLinkRow(
-    { label, helper, detail, to = 'external', type = 'button', ...rest },
+    { label, helper, detail, to = 'external', type = 'button', searchId, ...rest },
     ref
   ) {
+    const highlighted = useIsSettingsSearchHighlighted(searchId);
     const Mark = to === 'external' ? ArrowUpRight : ChevronRight;
     return (
       <button
         ref={ref}
         type={type}
+        data-settings-search-id={searchId}
+        data-settings-search-highlighted={highlighted ? 'true' : undefined}
         {...rest}
-        {...stylex.props(surface.row, surface.pressableLine, surface.linkRow)}
+        {...stylex.props(
+          surface.row,
+          surface.pressableLine,
+          surface.linkRow,
+          searchId != null && surface.searchAnchor,
+          highlighted && surface.searchHighlight
+        )}
       >
         <div {...stylex.props(surface.rowText, helper != null && surface.rowTextCapped)}>
           <p {...stylex.props(surface.rowLabel)}>{label}</p>

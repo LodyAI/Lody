@@ -156,12 +156,16 @@ export function SyncDiagnosticsRow({
   return (
     <>
       {!remoteDisabled ? (
-        <CompactRow label={optInLabel} helper={optInHelper}>
+        <CompactRow searchId="about-sync-diagnostics" label={optInLabel} helper={optInHelper}>
           {optInControl}
         </CompactRow>
       ) : null}
       {localExporter ? (
-        <CompactRow label={exportLabel} helper={exportHelper}>
+        <CompactRow
+          searchId={remoteDisabled ? 'about-sync-diagnostics' : undefined}
+          label={exportLabel}
+          helper={exportHelper}
+        >
           {exportControl}
         </CompactRow>
       ) : null}

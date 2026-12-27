@@ -10612,5 +10612,11 @@
   "bot.triggers.channel.pairTitle": "{{provider}} 소유자 페어링",
   "bot.triggers.channel.manageTitle": "{{provider}} 관리",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
-  "bot.triggers.channel.unsupportedPlugin": "커넥터 \"{{pluginId}}\"은(는) 이 머신에서 대화형 채널 설정을 지원하지 않습니다."
+  "bot.triggers.channel.unsupportedPlugin": "커넥터 \"{{pluginId}}\"은(는) 이 머신에서 대화형 채널 설정을 지원하지 않습니다.",
+  "settings.search.ariaLabel": "설정 검색",
+  "settings.search.clear": "검색 지우기",
+  "settings.search.noResults": "일치하는 설정이 없습니다",
+  "settings.search.noResultsHint": "다른 검색어를 입력해 보세요.",
+  "settings.search.placeholder": "설정 검색...",
+  "settings.search.resultsLabel": "일치하는 설정"
 }

@@ -231,11 +231,30 @@ export const parseEncryptionSettingsSection = (
   value === 'devices' || value === 'recovery' || value === 'security' ? value : undefined;
 export const settingsEncryptionSectionAtom = atom<EncryptionSettingsSection | null>(null);
 
+/** Target setting item chosen from Settings search, used to expand hidden groups and scroll/highlight. */
+export type SettingsSearchTarget = {
+  readonly itemId: string;
+  readonly anchorId?: string;
+  readonly expandAdvanced?: boolean;
+  readonly nonce: number;
+};
+
+let nextSettingsSearchTargetNonce = 0;
+
+export function createSettingsSearchTarget(
+  target: Omit<SettingsSearchTarget, 'nonce'>
+): SettingsSearchTarget {
+  nextSettingsSearchTargetNonce += 1;
+  return { ...target, nonce: nextSettingsSearchTargetNonce };
+}
+
+export const settingsSearchTargetAtom = atom<SettingsSearchTarget | null>(null);
+
 /**
  * The ONLY writer for settings navigation context: machine, project key, owner
- * filter and encryption section are always replaced together (absent means null), so no stale
- * context can leak into the next target. Any new settings context atom must be
- * added here, nowhere else.
+ * filter, encryption section, and search target are always replaced together
+ * (absent means null), so no stale context can leak into the next target.
+ * Any new settings context atom must be added here, nowhere else.
  */
 export const settingsContextAtom = atom(
   null,
@@ -247,12 +266,14 @@ export const settingsContextAtom = atom(
       projectKey?: string | null;
       machineOwnerUserId?: string | null;
       encryptionSection?: EncryptionSettingsSection | null;
+      searchTarget?: SettingsSearchTarget | null;
     }
   ) => {
     set(settingsSelectedMachineIdAtom, next.machineId ?? null);
     set(settingsSelectedProjectKeyAtom, next.projectKey ?? null);
     set(settingsMachineOwnerFilterAtom, next.machineOwnerUserId ?? null);
     set(settingsEncryptionSectionAtom, next.encryptionSection ?? null);
+    set(settingsSearchTargetAtom, next.searchTarget ?? null);
   }
 );
 

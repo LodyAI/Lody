@@ -7,6 +7,8 @@ import { withClassName } from '@/lib/stylex';
 // compiler links a theme file on its own and does not follow bundler aliases.
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeSpace } from '../../style/theme-scale.stylex';
+import { useIsSettingsSearchHighlighted } from '../settings/settings-search-highlight';
+import { settingsSurface } from '../settings/surface';
 
 /* Shared mobile form-row primitives for the settings sub-pages. They
    render the elevated-card + spacing-separated-rows pattern matching
@@ -167,6 +169,8 @@ export type MobileSettingsRowProps = {
   /** Trailing chevron (or other icon) rendered to the right of the
      control. Common for drill-into rows. */
   trailing?: ReactNode;
+  /** Stable anchor ID used by Settings search to scroll and transiently highlight this row. */
+  searchId?: string;
   className?: string;
 };
 
@@ -178,8 +182,10 @@ export function MobileSettingsRow({
   hasDivider: _hasDivider = false,
   onClick,
   trailing,
+  searchId,
   className,
 }: MobileSettingsRowProps) {
+  const highlighted = useIsSettingsSearchHighlighted(searchId);
   /* The label column always takes the remaining width (grows, shrinks, and
      starts from nothing) so long labels truncate or wrap instead of pushing
      the control off-screen. The control column hugs its content against
@@ -219,7 +225,17 @@ export function MobileSettingsRow({
 
   if (onClick) {
     return (
-      <button type="button" onClick={onClick} {...stylex.props(styles.rowButton)}>
+      <button
+        type="button"
+        onClick={onClick}
+        data-settings-search-id={searchId}
+        data-settings-search-highlighted={highlighted ? 'true' : undefined}
+        {...stylex.props(
+          styles.rowButton,
+          searchId != null && settingsSurface.searchAnchor,
+          highlighted && settingsSurface.searchHighlight
+        )}
+      >
         {body}
         {stackedControl}
       </button>
@@ -227,7 +243,14 @@ export function MobileSettingsRow({
   }
 
   return (
-    <div>
+    <div
+      data-settings-search-id={searchId}
+      data-settings-search-highlighted={highlighted ? 'true' : undefined}
+      {...stylex.props(
+        searchId != null && settingsSurface.searchAnchor,
+        highlighted && settingsSurface.searchHighlight
+      )}
+    >
       {body}
       {stackedControl}
     </div>

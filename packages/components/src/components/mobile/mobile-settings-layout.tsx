@@ -16,6 +16,10 @@ import type { MobileWorkspaceTab, MobileWorkspaceTabBarLabels } from './mobile-w
 import { MobileDrillPageLayout, useMobileDrillAnimatedBack } from './mobile-drill-page-layout';
 import { useHorizontalFoldLayout } from './use-horizontal-fold-layout';
 import { MobileSettingsFoldContext } from './mobile-settings-fold-context';
+import {
+  SettingsSearchHighlightProvider,
+  useSettingsSearchHighlight,
+} from '../settings/settings-search-highlight';
 
 export type MobileSettingsLayoutProps = {
   title: string;
@@ -177,6 +181,8 @@ function SettingsInnerContent({
   const location = useLocation();
   const pathname = location.pathname;
   const [main, setMain] = useState<HTMLElement | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const highlightedAnchorId = useSettingsSearchHighlight(mainRef);
   const isCategoryList = /\/settings\/?$/.test(pathname);
   const isUsagePage = /\/settings\/ai-usage\/?$/.test(pathname);
   const isWorkspacePage = /\/settings\/workspace\/?$/.test(pathname);
@@ -201,13 +207,21 @@ function SettingsInnerContent({
   }, []);
 
   const body = (
-    <SettingsInnerBody key={pathname} hasMounted={hasMountedRef.current}>
-      {children}
-    </SettingsInnerBody>
+    <SettingsSearchHighlightProvider value={highlightedAnchorId}>
+      <SettingsInnerBody key={pathname} hasMounted={hasMountedRef.current}>
+        {children}
+      </SettingsInnerBody>
+    </SettingsSearchHighlightProvider>
   );
 
   return (
-    <main ref={setMain} {...stylex.props(styles.main)}>
+    <main
+      ref={(node) => {
+        mainRef.current = node;
+        setMain(node);
+      }}
+      {...stylex.props(styles.main)}
+    >
       <MobileSettingsFoldContext.Provider value={fold}>
         {isAgentConfigTab ? (
           <div {...stylex.props(styles.fillMinHeight, fold && styles.foldHidden)}>{body}</div>

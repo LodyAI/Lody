@@ -19,6 +19,7 @@ import {
   queuedMessageBehaviorAtom,
   sessionSidebarCodeChangesOnlyAtom,
   setSidebarNavItemVisibility,
+  settingsSearchTargetAtom,
   steerForceInterruptAtom,
   type CustomizableSidebarNavItem,
   type PrLinkOpenDestination,
@@ -241,9 +242,11 @@ function DesktopGeneralSettings() {
   const [prLinkOpenDestination, setPrLinkOpenDestination] = useAtom(prLinkOpenDestinationAtom);
   const [prImagesEnabled, setPrImagesEnabled] = useAtom(prRemoteImagesEnabledAtom);
   const [preventSleepEnabled, setPreventSleepEnabled] = useState(true);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const searchTarget = useAtomValue(settingsSearchTargetAtom);
+  const [advancedOpen, setAdvancedOpen] = useState(() => Boolean(searchTarget?.expandAdvanced));
   const advancedToggleRef = useRef<HTMLButtonElement>(null);
   const advancedContentRef = useRef<HTMLDivElement>(null);
+  const skipNextAdvancedScrollRef = useRef(Boolean(searchTarget?.expandAdvanced));
   const [cliAutoStartEnabled, setCliAutoStartEnabled] = useState(true);
   const [cliAutoStartLoading, setCliAutoStartLoading] = useState(false);
   const clearCache = useClearCache();
@@ -293,7 +296,18 @@ function DesktopGeneralSettings() {
   useElectronEnabledSetting(isElectron, 'getCliAutoStartEnabled', setCliAutoStartEnabled);
 
   useEffect(() => {
+    if (searchTarget?.expandAdvanced) {
+      skipNextAdvancedScrollRef.current = true;
+      setAdvancedOpen(true);
+    }
+  }, [searchTarget]);
+
+  useEffect(() => {
     if (!advancedOpen || typeof window === 'undefined') {
+      return undefined;
+    }
+    if (skipNextAdvancedScrollRef.current) {
+      skipNextAdvancedScrollRef.current = false;
       return undefined;
     }
     const frameId = window.requestAnimationFrame(() => {
@@ -386,7 +400,10 @@ function DesktopGeneralSettings() {
       <div className={settingContainerClass}>
         {showMobileInputSettings ? (
           <CompactSection title={t('settings.input.title')}>
-            <CompactRow label={t('settings.input.mobileKeyboardAction.label')}>
+            <CompactRow
+              searchId="pref-mobile-keyboard-action"
+              label={t('settings.input.mobileKeyboardAction.label')}
+            >
               <Select.Root
                 items={mobileKeyboardActionOptions}
                 value={selectedMobileKeyboardAction}
@@ -419,6 +436,7 @@ function DesktopGeneralSettings() {
           and no row needs a sentence to say where it applies. */}
         <CompactSection title={t('settings.general.sections.conversations', 'Conversations')}>
           <CompactRow
+            searchId="pref-queued-message-behavior"
             label={t(
               'settings.general.sessions.queuedMessageBehavior.label',
               'Queued message behavior'
@@ -435,6 +453,7 @@ function DesktopGeneralSettings() {
           </CompactRow>
           {queuedMessageBehavior === 'guide' ? (
             <CompactRow
+              searchId="pref-steer-force-interrupt"
               labelId={steerForceInterruptLabelId}
               helperId={steerForceInterruptHelperId}
               label={t(
@@ -456,6 +475,7 @@ function DesktopGeneralSettings() {
             </CompactRow>
           ) : null}
           <CompactRow
+            searchId="pref-pr-link-destination"
             label={t('settings.general.prLinkDestination.label', 'Pull request links')}
             info={t(
               'settings.general.prLinkDestination.helper',
@@ -487,6 +507,7 @@ function DesktopGeneralSettings() {
           </CompactRow>
           <ConversationSearchSettingRow />
           <CompactRow
+            searchId="pref-notifications"
             labelId={notificationLabelId}
             helperId={notificationHelperId}
             label={
@@ -516,6 +537,7 @@ function DesktopGeneralSettings() {
           </CompactRow>
           {isElectron && mobilePushAvailable && (
             <CompactRow
+              searchId="pref-suppress-mobile-push"
               label={t(
                 'settings.general.suppressMobilePushWhenFocused.label',
                 'Pause phone notifications while using this computer'
@@ -543,7 +565,11 @@ function DesktopGeneralSettings() {
           )}
         >
           {botModeEnabled ? (
-            <CompactRow labelId={sidebarBotLabelId} label={t('bot.nav', 'Bot')}>
+            <CompactRow
+              searchId="pref-sidebar-bot"
+              labelId={sidebarBotLabelId}
+              label={t('bot.nav', 'Bot')}
+            >
               <Switch
                 id="sidebar-nav-bot-toggle"
                 aria-labelledby={sidebarBotLabelId}
@@ -552,7 +578,11 @@ function DesktopGeneralSettings() {
               />
             </CompactRow>
           ) : null}
-          <CompactRow labelId={sidebarTodayLabelId} label={t('today.nav', 'Today')}>
+          <CompactRow
+            searchId="pref-sidebar-today"
+            labelId={sidebarTodayLabelId}
+            label={t('today.nav', 'Today')}
+          >
             <Switch
               id="sidebar-nav-today-toggle"
               aria-labelledby={sidebarTodayLabelId}
@@ -560,7 +590,11 @@ function DesktopGeneralSettings() {
               onCheckedChange={(checked) => toggleSidebarNavItem('today', checked)}
             />
           </CompactRow>
-          <CompactRow labelId={sidebarPrsLabelId} label={t('prs.nav', 'Pull Requests')}>
+          <CompactRow
+            searchId="pref-sidebar-prs"
+            labelId={sidebarPrsLabelId}
+            label={t('prs.nav', 'Pull Requests')}
+          >
             <Switch
               id="sidebar-nav-prs-toggle"
               aria-labelledby={sidebarPrsLabelId}
@@ -569,7 +603,11 @@ function DesktopGeneralSettings() {
             />
           </CompactRow>
           {schedulesAllowed ? (
-            <CompactRow labelId={sidebarSchedulesLabelId} label={t('schedules.title', 'Schedules')}>
+            <CompactRow
+              searchId="pref-sidebar-schedules"
+              labelId={sidebarSchedulesLabelId}
+              label={t('schedules.title', 'Schedules')}
+            >
               <Switch
                 id="sidebar-nav-schedules-toggle"
                 aria-labelledby={sidebarSchedulesLabelId}
@@ -583,6 +621,7 @@ function DesktopGeneralSettings() {
           <CompactSection title={t('settings.general.sections.thisComputer', 'This computer')}>
             <div id="cli-auto-start" {...stylex.props(styles.anchor)}>
               <CompactRow
+                searchId="cli-auto-start"
                 label={t('settings.general.cliAutoStart.label', 'Run local agent')}
                 info={t(
                   'settings.general.cliAutoStart.helper',
@@ -629,6 +668,7 @@ function DesktopGeneralSettings() {
             <DesktopAppearanceSettings part="display" />
             <CompactSection title={t('settings.general.sections.other', 'Other')}>
               <CompactRow
+                searchId="pref-code-only-line-changes"
                 labelId={codeChangesLabelId}
                 helperId={codeChangesHelperId}
                 label={t(
@@ -651,7 +691,10 @@ function DesktopGeneralSettings() {
               {isElectron ? (
                 <>
                   <div id="prevent-sleep" {...stylex.props(styles.anchor)}>
-                    <CompactRow label={t('settings.general.preventSleep.label', 'Prevent sleep')}>
+                    <CompactRow
+                      searchId="prevent-sleep"
+                      label={t('settings.general.preventSleep.label', 'Prevent sleep')}
+                    >
                       <Switch
                         id="prevent-sleep-toggle"
                         checked={preventSleepEnabled}
@@ -669,6 +712,7 @@ function DesktopGeneralSettings() {
                     </CompactRow>
                   </div>
                   <CompactRow
+                    searchId="pref-pr-images"
                     labelId={prImagesLabelId}
                     helperId={prImagesHelperId}
                     label={t('settings.general.prImages.label', 'Automatically load PR images')}
@@ -689,6 +733,7 @@ function DesktopGeneralSettings() {
                 </>
               ) : null}
               <CompactRow
+                searchId="pref-clear-cache"
                 label={t('settings.cache.clearCache.label')}
                 info={t('settings.cache.clearCache.description')}
               >
@@ -748,6 +793,7 @@ export function AutoLaunchSettingRows({ autoLaunch }: { autoLaunch: AutoLaunchSt
   return (
     <>
       <CompactRow
+        searchId="pref-auto-launch"
         label={t('settings.general.autoLaunch.label', 'Launch at startup')}
         helper={unsupported ? unsupportedReason : undefined}
         disabled={unsupported}
@@ -768,6 +814,7 @@ export function AutoLaunchSettingRows({ autoLaunch }: { autoLaunch: AutoLaunchSt
         )}
       </CompactRow>
       <CompactRow
+        searchId="pref-auto-launch-hide"
         label={t('settings.general.autoLaunch.hideWindowLabel', 'Hide window on auto-launch')}
         helper={
           unsupported

@@ -33,17 +33,20 @@ import {
   useState,
   type ComponentProps,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type RefObject,
 } from 'react';
-import { ChevronRight, X } from 'lucide-react';
+import { ChevronRight, Search, X } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
+import { radius, space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
 import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
 import { useTranslation } from 'react-i18next';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import {
+  createSettingsSearchTarget,
   settingsActiveTabAtom,
   settingsPluginTargetAtom,
   settingsContextAtom,
@@ -91,6 +94,16 @@ import { productDarkPalette, productLightPalette } from '@/lib/vscode-theme/lody
 import { useResolvedTheme } from '@/theme-provider';
 import { settingsFlat } from './material.stylex';
 import { settingsBreadcrumbStyles, SettingsPaneHeaderProvider } from './settings-page-header';
+import {
+  SettingsSearchInput,
+  SettingsSearchResultsList,
+  useSettingsSearch,
+} from './settings-search';
+import {
+  SettingsSearchHighlightProvider,
+  useSettingsSearchHighlight,
+} from './settings-search-highlight';
+import type { SettingsSearchEntry } from './settings-search-index';
 import { settingsSurface as surface } from './surface';
 
 /**
@@ -146,6 +159,32 @@ const styles = stylex.create({
     flexShrink: 0,
     width: { default: '240px', [NARROW]: '48px' },
   },
+  navSearch: {
+    flexShrink: 0,
+    paddingTop: space[3],
+    paddingInline: { default: space[3], [NARROW]: space[1.5] },
+    paddingBottom: space[1],
+  },
+  navSearchInput: {
+    display: { default: 'block', [NARROW]: 'none' },
+  },
+  navSearchRailButton: {
+    display: { default: 'none', [NARROW]: 'flex' },
+    justifyContent: 'center',
+  },
+  narrowSearchBar: {
+    display: { default: 'none', [NARROW]: 'flex' },
+    flexDirection: 'column',
+    gap: space[2],
+    marginBottom: space[4],
+    padding: space[2],
+    borderRadius: radius.medium,
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 4%)`,
+  },
+  narrowSearchResults: {
+    maxHeight: '240px',
+    overflowY: 'auto',
+  },
   navScroll: {
     display: 'flex',
     flexDirection: 'column',
@@ -154,6 +193,7 @@ const styles = stylex.create({
     minHeight: 0,
     overflowY: 'auto',
     padding: space[3],
+    paddingTop: space[2],
     paddingInline: { default: space[3], [NARROW]: space[1.5] },
   },
   navGroupHeading: {
@@ -295,10 +335,21 @@ export function DesktopSettingsModal() {
   );
 }
 
+function isEditableKeyTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return (
+    target.isContentEditable ||
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement
+  );
+}
+
 function SettingsModalBody() {
   const { t } = useTranslation();
   const navigationScopeId = useId();
   const contentScopeId = useId();
+  const narrowSearchListboxId = useId();
   const [activeTab, setActiveTab] = useAtom(settingsActiveTabAtom);
   const resetPlugin = useSetAtom(settingsPluginTargetAtom);
   const setSettingsContext = useSetAtom(settingsContextAtom);
@@ -311,6 +362,11 @@ function SettingsModalBody() {
 
   const activeTabConfig = visibleTabs.find((tab) => tab.id === activeTab) ?? visibleTabs[0];
   const resolvedActiveTab = activeTabConfig.id;
+  const search = useSettingsSearch(visibleTabs, { mobile: false });
+  const navSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const narrowSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const [narrowSearchOpen, setNarrowSearchOpen] = useState(false);
+
   const selectTab = useCallback(
     (tabId: SettingsTabId) => {
       resetPlugin(null);
@@ -319,6 +375,65 @@ function SettingsModalBody() {
     },
     [resetPlugin, setActiveTab, setSettingsContext]
   );
+
+  const selectSearchResult = useCallback(
+    (entry: SettingsSearchEntry) => {
+      resetPlugin(null);
+      setSettingsContext({
+        encryptionSection: entry.encryptionSection ?? null,
+        searchTarget:
+          entry.anchorId || entry.requiresAdvanced
+            ? createSettingsSearchTarget({
+                itemId: entry.id,
+                anchorId: entry.anchorId,
+                expandAdvanced: entry.requiresAdvanced,
+              })
+            : null,
+      });
+      setActiveTab(entry.tabId);
+      setNarrowSearchOpen(false);
+    },
+    [resetPlugin, setActiveTab, setSettingsContext]
+  );
+
+  const commitActiveSearchResult = useCallback(() => {
+    const selected = search.results[search.activeIndex]?.entry;
+    if (selected) selectSearchResult(selected);
+  }, [search.activeIndex, search.results, selectSearchResult]);
+
+  const openNarrowSearch = useCallback(() => {
+    setNarrowSearchOpen(true);
+    window.requestAnimationFrame(() => {
+      narrowSearchInputRef.current?.focus();
+      narrowSearchInputRef.current?.select();
+    });
+  }, []);
+
+  const handleModalKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      const isFindCombo =
+        (event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'f';
+      const isSlashShortcut =
+        event.key === '/' &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !isEditableKeyTarget(event.target);
+      if (!isFindCombo && !isSlashShortcut) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+      const desktopInput = navSearchInputRef.current;
+      if (desktopInput && desktopInput.getBoundingClientRect().width > 0) {
+        desktopInput.focus();
+        desktopInput.select();
+        return;
+      }
+      openNarrowSearch();
+    },
+    [openNarrowSearch]
+  );
+
   const handleNavigationItemFocus = useCallback(
     (item: HTMLElement) => {
       const tabId = item.dataset.settingsTabId?.trim();
@@ -337,6 +452,7 @@ function SettingsModalBody() {
   const [breadcrumbSlot, setBreadcrumbSlot] = useState<HTMLElement | null>(null);
   const [breadcrumbActive, setBreadcrumbActive] = useState(false);
   const paneViewportRef = useRef<HTMLDivElement | null>(null);
+  const highlightedAnchorId = useSettingsSearchHighlight(paneViewportRef, resolvedActiveTab);
   // Reset pane scroll before paint when switching tabs or entering/leaving a
   // sub-page so the scrollable header is never stranded above the viewport.
   useLayoutEffect(() => {
@@ -369,7 +485,7 @@ function SettingsModalBody() {
         }}
         render={<div style={{ display: 'contents' }} />}
       >
-        <div {...stylex.props(styles.body)}>
+        <div {...stylex.props(styles.body)} onKeyDown={handleModalKeyDown}>
           <FocusScope
             id={navigationScopeId}
             role="navigation"
@@ -380,6 +496,10 @@ function SettingsModalBody() {
               tabs={visibleTabs}
               activeTab={resolvedActiveTab}
               onSelect={selectTab}
+              onSelectSearchResult={selectSearchResult}
+              search={search}
+              searchInputRef={navSearchInputRef}
+              onRailSearchClick={openNarrowSearch}
               user={session?.user}
             />
           </FocusScope>
@@ -416,41 +536,82 @@ function SettingsModalBody() {
                 )}
                 data-settings-surface=""
               >
-                <SettingsPaneHeaderProvider value={headerSlots}>
-                  <div {...stylex.props(styles.paneBody)}>
-                    <ScrollArea viewportRef={paneViewportRef} {...stylex.props(styles.fill)}>
-                      <div {...stylex.props(styles.paneInset)}>
-                        <div {...stylex.props(styles.paneColumn)}>
-                          <header {...stylex.props(styles.header)}>
-                            <div {...stylex.props(styles.headerColumn)}>
-                              <div {...stylex.props(styles.headerRow)}>
-                                {/* The inner box keeps page-title sizing from competing with dialog styles. */}
-                                <Dialog.Title {...stylex.props(styles.headerTitle)}>
-                                  <span
-                                    ref={setBreadcrumbSlot}
-                                    style={breadcrumbActive ? undefined : { display: 'none' }}
+                <SettingsSearchHighlightProvider value={highlightedAnchorId}>
+                  <SettingsPaneHeaderProvider value={headerSlots}>
+                    <div {...stylex.props(styles.paneBody)}>
+                      <ScrollArea viewportRef={paneViewportRef} {...stylex.props(styles.fill)}>
+                        <div {...stylex.props(styles.paneInset)}>
+                          <div {...stylex.props(styles.paneColumn)}>
+                            {narrowSearchOpen ? (
+                              <div {...stylex.props(styles.headerColumn)}>
+                                <div {...stylex.props(styles.narrowSearchBar)}>
+                                  <SettingsSearchInput
+                                    ref={narrowSearchInputRef}
+                                    value={search.query}
+                                    onChange={search.setQuery}
+                                    onClear={search.clear}
+                                    onMoveSelection={search.moveSelection}
+                                    onCommitSelection={commitActiveSearchResult}
+                                    onEscapeWhenEmpty={() => setNarrowSearchOpen(false)}
+                                    listboxId={search.hasQuery ? narrowSearchListboxId : undefined}
+                                    activeDescendantId={
+                                      search.hasQuery && search.activeIndex >= 0
+                                        ? `${narrowSearchListboxId}-option-${search.activeIndex}`
+                                        : undefined
+                                    }
                                   />
-                                  {!breadcrumbActive ? (
-                                    <SettingsPaneTitle
-                                      tab={activeTabConfig}
-                                      tabs={visibleTabs}
-                                      onSelect={selectTab}
-                                    />
+                                  {search.hasQuery ? (
+                                    <div {...stylex.props(styles.narrowSearchResults)}>
+                                      <SettingsSearchResultsList
+                                        id={narrowSearchListboxId}
+                                        query={search.query}
+                                        results={search.results}
+                                        tabs={visibleTabs}
+                                        activeIndex={search.activeIndex}
+                                        variant="sidebar"
+                                        onActiveIndexChange={search.setActiveIndex}
+                                        onSelect={selectSearchResult}
+                                        onClear={search.clear}
+                                      />
+                                    </div>
                                   ) : null}
-                                </Dialog.Title>
-                                <div ref={setActionsSlot} {...stylex.props(styles.headerActions)} />
+                                </div>
                               </div>
-                              <p ref={setLeadSlot} {...stylex.props(styles.headerLead)} />
-                            </div>
-                          </header>
-                          <Suspense fallback={null}>
-                            <SettingsTabContent tabId={resolvedActiveTab} />
-                          </Suspense>
+                            ) : null}
+                            <header {...stylex.props(styles.header)}>
+                              <div {...stylex.props(styles.headerColumn)}>
+                                <div {...stylex.props(styles.headerRow)}>
+                                  {/* The inner box keeps page-title sizing from competing with dialog styles. */}
+                                  <Dialog.Title {...stylex.props(styles.headerTitle)}>
+                                    <span
+                                      ref={setBreadcrumbSlot}
+                                      style={breadcrumbActive ? undefined : { display: 'none' }}
+                                    />
+                                    {!breadcrumbActive ? (
+                                      <SettingsPaneTitle
+                                        tab={activeTabConfig}
+                                        tabs={visibleTabs}
+                                        onSelect={selectTab}
+                                      />
+                                    ) : null}
+                                  </Dialog.Title>
+                                  <div
+                                    ref={setActionsSlot}
+                                    {...stylex.props(styles.headerActions)}
+                                  />
+                                </div>
+                                <p ref={setLeadSlot} {...stylex.props(styles.headerLead)} />
+                              </div>
+                            </header>
+                            <Suspense fallback={null}>
+                              <SettingsTabContent tabId={resolvedActiveTab} />
+                            </Suspense>
+                          </div>
                         </div>
-                      </div>
-                    </ScrollArea>
-                  </div>
-                </SettingsPaneHeaderProvider>
+                      </ScrollArea>
+                    </div>
+                  </SettingsPaneHeaderProvider>
+                </SettingsSearchHighlightProvider>
               </div>
             </FocusScope>
           </Tabs.Panel>
@@ -494,7 +655,7 @@ export function SettingsPaneTitle({
 }
 
 /**
- * The settings nav: the account entry, then the nav groups of
+ * The settings nav: the search field, the account entry, then the nav groups of
  * `SETTINGS_NAV_SECTIONS`. Sub-pages (`parent`) are not entries; while one is
  * open its parent is the current entry.
  */
@@ -502,14 +663,25 @@ export function SettingsModalNav({
   tabs,
   activeTab,
   onSelect,
+  onSelectSearchResult,
+  search: externalSearch,
+  searchInputRef,
+  onRailSearchClick,
   user,
 }: {
   tabs: SettingsTabConfig[];
   activeTab: SettingsTabId;
   onSelect: (tabId: SettingsTabId) => void;
+  onSelectSearchResult?: (entry: SettingsSearchEntry) => void;
+  search?: ReturnType<typeof useSettingsSearch>;
+  searchInputRef?: RefObject<HTMLInputElement | null>;
+  onRailSearchClick?: () => void;
   user: ComponentProps<typeof SettingsAccountEntry>['user'];
 }) {
   const { t } = useTranslation();
+  const listboxId = useId();
+  const fallbackSearch = useSettingsSearch(tabs, { mobile: false });
+  const search = externalSearch ?? fallbackSearch;
   const activeConfig = tabs.find((tab) => tab.id === activeTab);
   const currentNavTab = activeConfig ? getSettingsNavTabId(activeConfig) : activeTab;
   const accountTab = tabs.find((tab) => tab.section === 'account') ?? null;
@@ -517,6 +689,23 @@ export function SettingsModalNav({
   const [navScroller, setNavScroller] = useState<HTMLElement | null>(null);
   /** Below the rail threshold the nav answers with icons; labels hide in CSS. */
   const [navIsRail, setNavIsRail] = useState(false);
+
+  const handleSelectSearchEntry = useCallback(
+    (entry: SettingsSearchEntry) => {
+      if (onSelectSearchResult) {
+        onSelectSearchResult(entry);
+      } else {
+        onSelect(entry.tabId);
+      }
+    },
+    [onSelect, onSelectSearchResult]
+  );
+
+  const commitActiveResult = useCallback(() => {
+    const selected = search.results[search.activeIndex]?.entry;
+    if (selected) handleSelectSearchEntry(selected);
+  }, [handleSelectSearchEntry, search.activeIndex, search.results]);
+
   useLayoutEffect(() => {
     if (!navScroller) return undefined;
     const updateRail = () => {
@@ -556,80 +745,142 @@ export function SettingsModalNav({
 
   return (
     <Tooltip.Provider delay={250}>
-      <nav ref={setNavScroller} data-settings-nav-viewport="" {...stylex.props(styles.navScroll)}>
-        {SETTINGS_NAV_SECTIONS.map((section) => {
-          const sectionTabs = navTabs.filter((tab) => tab.section === section.id);
-          const showsAccountEntry = section.id === 'personal' && accountTab;
-          if (sectionTabs.length === 0 && !showsAccountEntry) return null;
-          const heading =
-            section.headingKey && section.defaultHeading
-              ? t(section.headingKey, section.defaultHeading)
-              : null;
-          return (
-            <section key={section.id} aria-label={heading ?? undefined}>
-              {heading ? <h2 {...stylex.props(styles.navGroupHeading)}>{heading}</h2> : null}
-              <div {...stylex.props(styles.navGroupRows)}>
-                {showsAccountEntry ? (
-                  <div
-                    data-id="settings:account"
-                    data-scope-item="row"
-                    data-settings-tab-id="account"
-                    onPointerEnter={() => void preloadSettingsPanel('account').catch(() => {})}
-                    onFocus={() => void preloadSettingsPanel('account').catch(() => {})}
+      <div {...stylex.props(styles.navSearch)}>
+        <div {...stylex.props(styles.navSearchInput)}>
+          <SettingsSearchInput
+            ref={searchInputRef}
+            value={search.query}
+            onChange={search.setQuery}
+            onClear={search.clear}
+            onMoveSelection={search.moveSelection}
+            onCommitSelection={commitActiveResult}
+            listboxId={search.hasQuery ? listboxId : undefined}
+            activeDescendantId={
+              search.hasQuery && search.activeIndex >= 0
+                ? `${listboxId}-option-${search.activeIndex}`
+                : undefined
+            }
+          />
+        </div>
+        {onRailSearchClick ? (
+          <div {...stylex.props(styles.navSearchRailButton)}>
+            <Tooltip.Root>
+              <Tooltip.Trigger
+                render={
+                  <button
+                    type="button"
+                    aria-label={t('settings.search.ariaLabel', 'Search settings')}
+                    data-settings-rail-search=""
+                    {...stylex.props(surface.listRow, styles.navRowRail)}
+                    onClick={onRailSearchClick}
                   >
-                    <SettingsAccountEntry
-                      user={user}
-                      active={currentNavTab === 'account'}
-                      onSelect={() => onSelect('account')}
+                    <Search
+                      {...stylex.props(surface.listRowIcon)}
+                      strokeWidth={1.75}
+                      aria-hidden="true"
                     />
-                  </div>
-                ) : null}
-                {sectionTabs.map((tab) => {
-                  const Icon = tab.icon;
-                  const active = currentNavTab === tab.id;
-                  const label = t(tab.labelKey);
-                  return (
-                    <Tooltip.Root key={tab.id}>
-                      <Tooltip.Trigger
-                        render={
-                          <button
-                            type="button"
-                            aria-label={label}
-                            aria-current={active ? 'page' : undefined}
-                            data-id={`settings:${tab.id}`}
-                            data-scope-item="row"
-                            data-settings-tab-id={tab.id}
-                            onPointerEnter={() => void preloadSettingsPanel(tab.id).catch(() => {})}
-                            onFocus={() => void preloadSettingsPanel(tab.id).catch(() => {})}
-                            {...stylex.props(
-                              surface.listRow,
-                              styles.navRowRail,
-                              active && surface.listRowSelected
-                            )}
-                            onClick={() => onSelect(tab.id)}
-                          >
-                            <Icon
-                              {...stylex.props(
-                                surface.listRowIcon,
-                                active && surface.listRowIconSelected
-                              )}
-                              strokeWidth={1.75}
-                              aria-hidden="true"
-                            />
-                            <span {...stylex.props(surface.listRowLabel, styles.navRowLabelRail)}>
-                              {label}
-                            </span>
-                          </button>
-                        }
+                  </button>
+                }
+              />
+              {navIsRail ? (
+                <Tooltip.Content side="right">
+                  {t('settings.search.ariaLabel', 'Search settings')}
+                </Tooltip.Content>
+              ) : null}
+            </Tooltip.Root>
+          </div>
+        ) : null}
+      </div>
+      <nav ref={setNavScroller} data-settings-nav-viewport="" {...stylex.props(styles.navScroll)}>
+        {search.hasQuery && !navIsRail ? (
+          <SettingsSearchResultsList
+            id={listboxId}
+            query={search.query}
+            results={search.results}
+            tabs={tabs}
+            activeIndex={search.activeIndex}
+            variant="sidebar"
+            onActiveIndexChange={search.setActiveIndex}
+            onSelect={handleSelectSearchEntry}
+            onClear={search.clear}
+          />
+        ) : (
+          SETTINGS_NAV_SECTIONS.map((section) => {
+            const sectionTabs = navTabs.filter((tab) => tab.section === section.id);
+            const showsAccountEntry = section.id === 'personal' && accountTab;
+            if (sectionTabs.length === 0 && !showsAccountEntry) return null;
+            const heading =
+              section.headingKey && section.defaultHeading
+                ? t(section.headingKey, section.defaultHeading)
+                : null;
+            return (
+              <section key={section.id} aria-label={heading ?? undefined}>
+                {heading ? <h2 {...stylex.props(styles.navGroupHeading)}>{heading}</h2> : null}
+                <div {...stylex.props(styles.navGroupRows)}>
+                  {showsAccountEntry ? (
+                    <div
+                      data-id="settings:account"
+                      data-scope-item="row"
+                      data-settings-tab-id="account"
+                      onPointerEnter={() => void preloadSettingsPanel('account').catch(() => {})}
+                      onFocus={() => void preloadSettingsPanel('account').catch(() => {})}
+                    >
+                      <SettingsAccountEntry
+                        user={user}
+                        active={currentNavTab === 'account'}
+                        onSelect={() => onSelect('account')}
                       />
-                      {navIsRail ? <Tooltip.Content side="right">{label}</Tooltip.Content> : null}
-                    </Tooltip.Root>
-                  );
-                })}
-              </div>
-            </section>
-          );
-        })}
+                    </div>
+                  ) : null}
+                  {sectionTabs.map((tab) => {
+                    const Icon = tab.icon;
+                    const active = currentNavTab === tab.id;
+                    const label = t(tab.labelKey);
+                    return (
+                      <Tooltip.Root key={tab.id}>
+                        <Tooltip.Trigger
+                          render={
+                            <button
+                              type="button"
+                              aria-label={label}
+                              aria-current={active ? 'page' : undefined}
+                              data-id={`settings:${tab.id}`}
+                              data-scope-item="row"
+                              data-settings-tab-id={tab.id}
+                              onPointerEnter={() =>
+                                void preloadSettingsPanel(tab.id).catch(() => {})
+                              }
+                              onFocus={() => void preloadSettingsPanel(tab.id).catch(() => {})}
+                              {...stylex.props(
+                                surface.listRow,
+                                styles.navRowRail,
+                                active && surface.listRowSelected
+                              )}
+                              onClick={() => onSelect(tab.id)}
+                            >
+                              <Icon
+                                {...stylex.props(
+                                  surface.listRowIcon,
+                                  active && surface.listRowIconSelected
+                                )}
+                                strokeWidth={1.75}
+                                aria-hidden="true"
+                              />
+                              <span {...stylex.props(surface.listRowLabel, styles.navRowLabelRail)}>
+                                {label}
+                              </span>
+                            </button>
+                          }
+                        />
+                        {navIsRail ? <Tooltip.Content side="right">{label}</Tooltip.Content> : null}
+                      </Tooltip.Root>
+                    );
+                  })}
+                </div>
+              </section>
+            );
+          })
+        )}
       </nav>
     </Tooltip.Provider>
   );

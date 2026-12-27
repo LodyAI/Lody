@@ -482,7 +482,10 @@ export function GitCommitIdentitySection() {
   );
 
   return (
-    <CompactSection title={t('settings.general.gitIdentity.title', 'Git commit identity')}>
+    <CompactSection
+      searchId="pref-git-commit-identity"
+      title={t('settings.general.gitIdentity.title', 'Git commit identity')}
+    >
       <CompactRow
         label={t('settings.general.gitIdentity.identityLabel', 'Lody Git identity')}
         helper={identityHelper}

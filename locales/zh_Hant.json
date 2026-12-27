@@ -10611,5 +10611,11 @@
   "bot.triggers.channel.pairTitle": "配對 {{provider}} 擁有者",
   "bot.triggers.channel.manageTitle": "管理 {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
-  "bot.triggers.channel.unsupportedPlugin": "連接器「{{pluginId}}」不支援在此機器上進行互動式管道設定。"
+  "bot.triggers.channel.unsupportedPlugin": "連接器「{{pluginId}}」不支援在此機器上進行互動式管道設定。",
+  "settings.search.ariaLabel": "搜尋設定",
+  "settings.search.clear": "清除搜尋",
+  "settings.search.noResults": "找不到相符的設定項目",
+  "settings.search.noResultsHint": "請嘗試其他關鍵字。",
+  "settings.search.placeholder": "搜尋設定...",
+  "settings.search.resultsLabel": "相符的設定項目"
 }

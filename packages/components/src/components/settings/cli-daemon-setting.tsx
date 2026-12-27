@@ -75,6 +75,7 @@ export function CliDaemonSetting() {
   return (
     <div id="cli-daemon" {...stylex.props(styles.anchor)}>
       <CompactRow
+        searchId="cli-daemon"
         label={t('settings.general.cliDaemon.label', 'Daemon')}
         helper={
           hostAccessDenied

@@ -251,6 +251,7 @@ export function MobileGeneralSettings() {
               {isNativeIOS ? (
                 <MobileSettingsSection title={t('settings.liveActivities.title', 'Dynamic Island')}>
                   <MobileSettingsRow
+                    searchId="pref-ios-live-activities"
                     label={t('settings.liveActivities.enableToggle', 'Enable Dynamic Island')}
                     helper={t(
                       'settings.liveActivities.description',
@@ -269,7 +270,10 @@ export function MobileGeneralSettings() {
               {showMobileInputSettings ? (
                 <MobileSettingsSection title={t('settings.input.title')}>
                   <MobileInlinePickerRowSlot>
-                    <MobileSettingsRow label={t('settings.input.mobileKeyboardAction.label')}>
+                    <MobileSettingsRow
+                      searchId="pref-mobile-keyboard-action"
+                      label={t('settings.input.mobileKeyboardAction.label')}
+                    >
                       <MobileSettingsPickerTrigger
                         id="settings-keyboard-action"
                         ariaLabel={String(t('settings.input.mobileKeyboardAction.label'))}
