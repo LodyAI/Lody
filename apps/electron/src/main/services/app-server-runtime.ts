@@ -365,11 +365,11 @@ export class AppServerRuntime {
   private hostPreempted = false
   private recoveryRequired: BridgeRecoveryEvent | null = null
   /**
-   * Account id the live workspace client/agent was last started with, `null` when
-   * started unauthenticated (local-only or before cold-start session resolution),
-   * or `'not_started'` before startup and after shutdown/stop.
+   * Live workspace client/agent session state: `null` when stopped or not yet started,
+   * `{ accountId: null }` when started unauthenticated (local-only or pre-session-resolution),
+   * or `{ accountId }` when started for an authenticated account.
    */
-  private workspaceClientAccountId: string | null | 'not_started' = 'not_started'
+  private workspaceClientSession: { readonly accountId: string | null } | null = null
 
   constructor(options: AppServerRuntimeOptions = {}) {
     this.getCutoverSwitch = options.getCutoverSwitch ?? (() => initAppServerCutoverSwitch())
@@ -739,7 +739,9 @@ export class AppServerRuntime {
               error
             )
           })
-          this.workspaceClientAccountId = 'not_started'
+        }
+        if (owner === this.hostControl) {
+          this.workspaceClientSession = null
         }
       })
     }
@@ -750,7 +752,7 @@ export class AppServerRuntime {
     await this.enqueueAgentControl(async () => {
       const owner = this.hostControl
       if (!this.isHostControlActive || !owner) return
-      if (this.workspaceClientAccountId === nextUserId) return
+      if (this.workspaceClientSession?.accountId === nextUserId) return
       await owner.agentSubsystem.setEnabled(false).catch((error) => {
         this.logWarn('[app-server-runtime] failed to stop embedded agent on account change', error)
       })
@@ -763,7 +765,7 @@ export class AppServerRuntime {
         })
       }
       if (owner !== this.hostControl) return
-      this.workspaceClientAccountId = 'not_started'
+      this.workspaceClientSession = null
       this.daemonPid = null
       this.agentSubsystemMachineId = null
       this.agentSubsystemCloudSyncActive = false
@@ -1505,8 +1507,12 @@ export class AppServerRuntime {
     if (!owner.startDaemon || owner !== this.hostControl || owner.isPreempted) return
     const accountId = explicitAccountId ?? this.resolveVerifiedAccountId()
     const params: DaemonStartParams = accountId ? { accountId } : {}
-    this.workspaceClientAccountId = accountId ?? null
+    const session = { accountId: accountId ?? null }
+    this.workspaceClientSession = session
     await owner.startDaemon(params).catch((error) => {
+      if (owner === this.hostControl && this.workspaceClientSession === session) {
+        this.workspaceClientSession = null
+      }
       this.logWarn('[app-server-runtime] failed to start workspace client runtime', error)
     })
   }
@@ -1553,7 +1559,8 @@ export class AppServerRuntime {
     const effectiveAccountId = enabled
       ? (options?.accountId ?? this.resolveVerifiedAccountId())
       : undefined
-    if (enabled) this.workspaceClientAccountId = effectiveAccountId ?? null
+    const session = enabled ? { accountId: effectiveAccountId ?? null } : null
+    if (session) this.workspaceClientSession = session
     const effectiveOptions = effectiveAccountId
       ? {
           ...options,
@@ -1578,6 +1585,9 @@ export class AppServerRuntime {
             : this.agentSubsystemConnectedWorkspaces
           this.agentSubsystemPhase = 'running'
         } else {
+          if (enabled && this.workspaceClientSession === session) {
+            this.workspaceClientSession = null
+          }
           this.daemonPid = null
           this.agentSubsystemMachineId = null
           this.agentSubsystemCloudSyncActive = false
@@ -1590,6 +1600,9 @@ export class AppServerRuntime {
       return result
     } catch (error) {
       if (owner === this.hostControl) {
+        if (enabled && this.workspaceClientSession === session) {
+          this.workspaceClientSession = null
+        }
         this.agentSubsystemPhase = enabled ? 'offline' : 'stopped'
         this.agentSubsystemCloudSyncActive = false
         this.agentSubsystemConnectedWorkspaces = undefined
@@ -1647,7 +1660,7 @@ export class AppServerRuntime {
       this.spawnedServer !== null
     this.active = false
     this.started = false
-    this.workspaceClientAccountId = 'not_started'
+    this.workspaceClientSession = null
     this.setRecoveryRequired(null)
 
     for (const unsub of this.unsubscribers.splice(0, this.unsubscribers.length)) {
@@ -1781,8 +1794,8 @@ export class AppServerRuntime {
         const needsClientReauth =
           previousUserId !== null ||
           (next.userId !== null &&
-            this.workspaceClientAccountId !== 'not_started' &&
-            this.workspaceClientAccountId !== next.userId)
+            this.workspaceClientSession !== null &&
+            this.workspaceClientSession.accountId !== next.userId)
         if (next.userId !== previousUserId && this.isHostControlActive && needsClientReauth) {
           void this.handleAccountIdentityChange(next.userId)
         }

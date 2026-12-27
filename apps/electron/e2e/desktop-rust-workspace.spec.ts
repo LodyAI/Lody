@@ -29,8 +29,10 @@ const saveFailureArtifacts = async (
     await page
       .screenshot({ path: test.info().outputPath(`${prefix}-${index}.png`) })
       .catch(() => {})
-  await cp(join(d.box.dataDir, 'logs'), test.info().outputPath('logs'), { recursive: true })
-  await cp(join(d.box.root, 'console.log'), test.info().outputPath('console.log'))
+  await cp(join(d.box.dataDir, 'logs'), test.info().outputPath('logs'), { recursive: true }).catch(
+    () => {}
+  )
+  await cp(join(d.box.root, 'console.log'), test.info().outputPath('console.log')).catch(() => {})
 }
 
 for (const roost of [false, true])

@@ -1787,7 +1787,6 @@ async fn serve_local_daemon_inner(
         let derived_ws = crate::workspace_move::default_workspace_id(data_dir, &machine_id);
         crate::local_workspaces_ipc::ensure_local_catalog(
             data_dir,
-            &catalog_path,
             &machine_id,
             &default_machine_name,
             &local_identity,

@@ -386,7 +386,7 @@ function signedOutLocally(options: unknown): boolean {
  * Whether Electron main holds a stored cloud auth session at window creation time.
  * Shares `readStoredSessionCookieState()` with `signedOutLocally()` so a cleared cookie
  * never contradicts main's signed-out short-circuit; falls back to `offlineAuthIdentity`
- * only when the cookie store is temporarily unreadable (locked keychain).
+ * only when reading the cookie store throws.
  */
 export function hasStoredDesktopAuthSession(): boolean {
   if (isLocalPlatform()) return false

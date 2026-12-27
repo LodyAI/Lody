@@ -3108,12 +3108,20 @@ void test('E2EE-PR1 P1-2: workspace client starts via daemon/start independently
     'stopped'
   )
 
-  // 3. Cold start before session resolution: if initializeWorkspaceAndAgent already started
-  //    the client unauthenticated (userId === null), resolving the account later via getSession
-  //    must re-authenticate the embedded agent without waiting for an interactive login.
+  // 3. Cold start before session resolution: an identity transition before initialization
+  //    must not start anything prematurely; once initializeWorkspaceAndAgent has started
+  //    unauthenticated (userId === null), resolving the account via getSession re-authenticates
+  //    through disable -> daemon/stop -> enable with the resolved accountId.
   await rt.shutdown('reset_for_cold_auth')
   activeAccount = { userId: null, generation: 0 }
   autoStartEnabled = true
+  hostCalls.length = 0
+  assert.equal(await rt.start(), true)
+  emitIdentity({ userId: 'user-early', generation: 1 })
+  assert.deepEqual(hostCalls, [], 'must not start client before initializeWorkspaceAndAgent')
+
+  await rt.shutdown('reset_for_cold_auth_after_init')
+  activeAccount = { userId: null, generation: 0 }
   hostCalls.length = 0
   assert.equal(await rt.start(), true)
   await rt.initializeWorkspaceAndAgent(() => true)
@@ -3129,10 +3137,11 @@ void test('E2EE-PR1 P1-2: workspace client starts via daemon/start independently
   emitIdentity({ userId: 'user-recovered', generation: 1 })
   await recoveredEnable
   onAgentEnable = null
-  assert.ok(
-    hostCalls.some((c) => c.op === 'agent/enable' && c.params?.accountId === 'user-recovered'),
-    `expected agent/enable with user-recovered after cold-start session resolution, got ${JSON.stringify(hostCalls)}`
+  assert.deepEqual(
+    hostCalls.map((c) => c.op),
+    ['agent/disable', 'daemon/stop', 'agent/enable']
   )
+  assert.equal(hostCalls.at(-1)?.params?.accountId, 'user-recovered')
 
   await rt.shutdown('test_done')
 })
