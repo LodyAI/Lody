@@ -232,6 +232,8 @@ const styles = stylex.create({
     minHeight: text.footnoteLeading,
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
+    textWrap: 'pretty',
     color: colors.tertiaryLabel,
   },
   footer: {

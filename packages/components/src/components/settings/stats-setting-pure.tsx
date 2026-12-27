@@ -84,7 +84,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '1.125rem',
     fontWeight: 400,
-    lineHeight: 1.25,
+    lineHeight: 1.35,
     color: 'hsl(var(--foreground))',
   },
   windowCaption: {
@@ -152,7 +152,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: 'clamp(1.5rem, 16cqw, 2.75rem)',
     fontWeight: 400,
-    lineHeight: 1,
+    lineHeight: 1.15,
     letterSpacing: '-0.025em',
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--foreground))',

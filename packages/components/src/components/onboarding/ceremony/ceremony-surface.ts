@@ -70,6 +70,7 @@ export const ceremonySurface = stylex.create({
   description: {
     marginTop: themeSpace[5],
     maxWidth: '33ch',
+    textWrap: 'pretty',
     color: 'var(--color-slate-600)',
   },
   /** The sentence in the Chinese face. */

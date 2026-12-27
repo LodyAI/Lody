@@ -48,6 +48,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1],
     fontSize: uiText.footnoteSize,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   statusError: { color: colors.destructive },

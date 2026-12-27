@@ -794,7 +794,7 @@ function formatBytes(bytes: number | null): string {
     value /= 1024;
     unit += 1;
   }
-  return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+  return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)}\u00A0${units[unit]}`;
 }
 
 function formatBytePair(usedBytes: number, totalBytes: number): string {

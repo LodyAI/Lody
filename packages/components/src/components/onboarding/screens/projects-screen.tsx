@@ -61,7 +61,12 @@ const styles = stylex.create({
     fontWeight: 500,
     color: colors.secondaryLabel,
   },
-  listCount: { fontSize: text.captionSize, fontWeight: 400, color: colors.tertiaryLabel },
+  listCount: {
+    fontSize: text.captionSize,
+    fontWeight: 400,
+    fontVariantNumeric: 'tabular-nums',
+    color: colors.tertiaryLabel,
+  },
   searchBox: { paddingInline: space[4], paddingBottom: space[2] },
   emptyState: {
     display: 'flex',
