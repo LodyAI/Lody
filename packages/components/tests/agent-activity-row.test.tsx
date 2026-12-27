@@ -975,6 +975,31 @@ describe('live agent status', () => {
         clientHeight: 600,
         scrollTop: 1800,
         replyRoomHeight: 240,
+        disclosureSpace: true,
+        isSticky: false,
+      })
+    ).toBe(true);
+    // Long conversation with residual sent-message reply room (not disclosure space)
+    // stays hidden when real content ends inside the viewport.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 2400,
+        clientHeight: 600,
+        scrollTop: 1800,
+        replyRoomHeight: 500,
+        disclosureSpace: false,
+        isSticky: false,
+      })
+    ).toBe(false);
+    // Once real content extends >120px below the viewport, residual sent reply room
+    // does not suppress the FAB.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 2400,
+        clientHeight: 600,
+        scrollTop: 1000,
+        replyRoomHeight: 500,
+        disclosureSpace: false,
         isSticky: false,
       })
     ).toBe(true);
