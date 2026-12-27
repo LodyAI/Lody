@@ -60,7 +60,7 @@ import {
   useKnownIssuePrItems,
 } from '@/components/mentions/issue-pr-hash-mention';
 import { useSessionMcpSelection } from '@/hooks/use-session-mcp-selection';
-import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
+import { resolveSessionRateLimits } from '@/lib/session-usage';
 import { useResolvedTheme } from '../../theme-provider';
 import {
   SessionChatInputArea,
@@ -801,19 +801,13 @@ export const DraftSessionChatInterface = memo(
             modeOptions={modeOptions}
             modelOptions={modelOptions}
             quotaConfig={sessionAgentConfig}
-            rateLimits={
-              (!draft.agentConfigId || sessionAgentConfig) &&
-              canShowSubscriptionRateLimits({
-                cliType: draft.cliType,
-                agentType: draft.agentType,
-                config: sessionAgentConfig,
-                capability: draft.agentConfigId
-                  ? sessionMachine?.acpCapabilities?.[draft.agentConfigId]?.rateLimits
-                  : undefined,
-              })
-                ? sessionMachine?.raceLimits
-                : undefined
-            }
+            rateLimits={resolveSessionRateLimits({
+              cliType: draft.cliType,
+              agentType: draft.agentType,
+              agentConfigId: draft.agentConfigId,
+              agentConfig: sessionAgentConfig,
+              machine: sessionMachine,
+            })}
             configOptionSelectors={configOptionSelectors}
             configOptionValues={configOptionValues}
             isRepoPublic={isRepoPublic}

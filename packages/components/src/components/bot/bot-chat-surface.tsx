@@ -119,12 +119,14 @@ import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { hasFileTransfer, readDroppedTransfer } from '@/lib/file-drop';
 import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
 import { ownDisplayName } from '@/lib/session-attachment-draft';
+import { isSessionContextCompacting } from '@/lib/session-context-compaction';
 import {
   resolveUnstartedTrailingDispatchAtMs,
   UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS,
 } from '@/lib/session-dispatch-state';
 import { useWindowClipboard } from '@/lib/popup-window-context';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
+import { resolveSessionRateLimits } from '@/lib/session-usage';
 import { toast } from '@/lib/toast';
 import { useResolvedTheme } from '@/theme-provider';
 import { BotConversationEmptyState } from './bot-conversation-empty-state';
@@ -386,6 +388,14 @@ export const BotChatSurface = memo(
       sessionCommands: sessionDoc?.acpRuntimeConfig?.availableCommands,
     });
     const isArchivedSession = session.isArchived === true;
+    const composerTarget = composerAgent.target;
+    const sessionRateLimits = resolveSessionRateLimits({
+      cliType: composerTarget.cliType,
+      agentType: composerTarget.agentType,
+      agentConfigId: composerTarget.agentConfigId,
+      agentConfig: composerTarget.agentConfig,
+      machine: sessionMachine,
+    });
 
     const thinkEffortSelector = useMemo(
       () =>
@@ -491,6 +501,10 @@ export const BotChatSurface = memo(
     const isFinalizing = isSessionFinalizing(liveSessionStatus);
 
     const sessionHistory = sessionTailHistory;
+    const isContextCompacting = useMemo(
+      () => isSessionContextCompacting(sessionHistory),
+      [sessionHistory]
+    );
     const activeAssistantTurnId = useMemo(
       () => resolveActiveAssistantTurnId(sessionHistory),
       [sessionHistory]
@@ -1180,7 +1194,9 @@ export const BotChatSurface = memo(
                   disableAgentRole
                   runConfigDisabledReason={runConfigDisabledReason}
                   modelOptions={modelOptions}
+                  rateLimits={sessionRateLimits}
                   quotaConfig={committedAgentConfig}
+                  isContextCompacting={isContextCompacting}
                   configOptionSelectors={configOptionSelectors}
                   configOptionValues={configOptionValues}
                   availableCommands={availableCommands}
