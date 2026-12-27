@@ -561,6 +561,20 @@ export class AppServerBridgeManager {
     await this.waitUntilReady()
   }
 
+  async reconfigure(): Promise<void> {
+    if (this.disposed || this.shuttingDown) {
+      throw new Error('AppServerBridgeManager has been shut down')
+    }
+    if (!this.activeInstance || !this.ipcReady) {
+      await this.retryRecovery()
+      return
+    }
+    const instance = this.activeInstance
+    this.bridgeReady = false
+    await this.configureBridgeInstanceAsync(instance)
+    await this.waitUntilReady()
+  }
+
   async waitUntilReady(timeoutMs = this.readyTimeoutMs): Promise<void> {
     if (this.bridgeReady && this.activeInstance) {
       return
@@ -1028,38 +1042,39 @@ export class AppServerBridgeManager {
     sender.on('destroyed', onDestroyed)
   }
 
+  private async configureBridgeInstanceAsync(instance: ActiveChildInstance): Promise<void> {
+    const cfg = await Promise.resolve(this.resolveConfig())
+    if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
+    this.currentAccountEpoch = Math.max(this.currentAccountEpoch, cfg.accountEpoch)
+    this.currentWorkspaceEpoch = Math.max(this.currentWorkspaceEpoch, cfg.workspaceEpoch)
+    const effectiveLocalAgentEnabled =
+      this.dataPlaneEnabled !== undefined ? this.dataPlaneEnabled : cfg.localAgentEnabled
+    instance.child.postMessage({
+      type: 'bridge:configure',
+      endpoint: cfg.endpoint,
+      uiToken: cfg.uiToken,
+      ...(cfg.clientInstanceId ? { clientInstanceId: cfg.clientInstanceId } : {}),
+      ...(cfg.daemonRunFilePath ? { daemonRunFilePath: cfg.daemonRunFilePath } : {}),
+      ...(cfg.fallbackTerminalSocketPath
+        ? { fallbackTerminalSocketPath: cfg.fallbackTerminalSocketPath }
+        : {}),
+      ...(effectiveLocalAgentEnabled !== undefined
+        ? { localAgentEnabled: effectiveLocalAgentEnabled }
+        : {}),
+      accountEpoch: this.currentAccountEpoch,
+      workspaceEpoch: this.currentWorkspaceEpoch
+    })
+  }
+
   private configureBridgeInstance(instance: ActiveChildInstance): void {
-    void Promise.resolve(this.resolveConfig())
-      .then((cfg) => {
-        if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
-        this.currentAccountEpoch = Math.max(this.currentAccountEpoch, cfg.accountEpoch)
-        this.currentWorkspaceEpoch = Math.max(this.currentWorkspaceEpoch, cfg.workspaceEpoch)
-        const effectiveLocalAgentEnabled =
-          this.dataPlaneEnabled !== undefined ? this.dataPlaneEnabled : cfg.localAgentEnabled
-        instance.child.postMessage({
-          type: 'bridge:configure',
-          endpoint: cfg.endpoint,
-          uiToken: cfg.uiToken,
-          ...(cfg.clientInstanceId ? { clientInstanceId: cfg.clientInstanceId } : {}),
-          ...(cfg.daemonRunFilePath ? { daemonRunFilePath: cfg.daemonRunFilePath } : {}),
-          ...(cfg.fallbackTerminalSocketPath
-            ? { fallbackTerminalSocketPath: cfg.fallbackTerminalSocketPath }
-            : {}),
-          ...(effectiveLocalAgentEnabled !== undefined
-            ? { localAgentEnabled: effectiveLocalAgentEnabled }
-            : {}),
-          accountEpoch: this.currentAccountEpoch,
-          workspaceEpoch: this.currentWorkspaceEpoch
-        })
-      })
-      .catch((err) => {
-        if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
-        this.getLog().error(
-          'app-server-bridge',
-          `Failed to resolve config for ${instance.serviceName}: ${err instanceof Error ? err.message : String(err)}`
-        )
-        this.rejectReadyWaiters(err instanceof Error ? err : new Error(String(err)))
-      })
+    void this.configureBridgeInstanceAsync(instance).catch((err) => {
+      if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
+      this.getLog().error(
+        'app-server-bridge',
+        `Failed to resolve config for ${instance.serviceName}: ${err instanceof Error ? err.message : String(err)}`
+      )
+      this.rejectReadyWaiters(err instanceof Error ? err : new Error(String(err)))
+    })
   }
 
   private scheduleWindowReconnect(

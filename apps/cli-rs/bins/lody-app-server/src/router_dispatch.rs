@@ -1074,13 +1074,27 @@ impl ReadySessionContext {
         let window = self
             .desktop_window()
             .ok_or_else(|| PortError::capability_unavailable(DESKTOP_WORKSPACE_NAMESPACE))?;
-        match &cmd {
+        let e2ee_lease_op = match &cmd {
             ClientCommand::E2ee {
                 action,
                 workspace_id,
-                ..
+                payload,
             } if action.trim().to_ascii_lowercase().starts_with("desktop_") => {
                 window.track_e2ee_workspace(workspace_id);
+                if action == "desktop_open" {
+                    Some((workspace_id.clone(), true, None))
+                } else if action == "desktop_close" {
+                    Some((
+                        workspace_id.clone(),
+                        false,
+                        payload
+                            .get("readerOwner")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                    ))
+                } else {
+                    None
+                }
             }
             _ => {
                 return Err(PortError::new(
@@ -1088,8 +1102,20 @@ impl ReadySessionContext {
                     "UiClient is forbidden from non-desktop client/execute command",
                 ));
             }
+        };
+        let reply = self.server.ports.client_port.execute(cmd).await?;
+        if let Some((workspace_id, is_open, requested_owner)) = e2ee_lease_op
+            && let ClientReply::Json { ref data, .. } = reply
+        {
+            if is_open {
+                if let Some(owner) = data.get("readerOwner").and_then(Value::as_str) {
+                    window.record_e2ee_reader(workspace_id, owner.to_owned());
+                }
+            } else if data.get("closed").and_then(Value::as_bool) != Some(false) {
+                window.remove_e2ee_reader(&workspace_id, requested_owner.as_deref());
+            }
         }
-        self.server.ports.client_port.execute(cmd).await
+        Ok(reply)
     }
 
     /// Runs a `desktopWorkspace` method on this connection's window, opening it on first use.

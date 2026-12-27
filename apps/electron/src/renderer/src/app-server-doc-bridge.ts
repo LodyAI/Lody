@@ -159,7 +159,7 @@ interface E2eeRouteContext {
     timeoutMs?: number
   ) => Promise<TResult>
   readonly fallbackIpc: RendererIpcFallback
-  readonly openedE2ee: Map<string, unknown>
+  readonly openedE2ee: Map<string, Map<string, Record<string, unknown>>>
   readonly forgetWorkspace: (workspaceId: string) => void
   readonly emitRecoveryProgress: (payload: unknown) => void
 }
@@ -244,18 +244,34 @@ const E2EE_METHOD_ROUTES: Readonly<Record<string, E2eeMethodHandler>> = {
       ...(typeof args[2] === 'string' ? { expectedAccountId: args[2] } : {}),
       ...(typeof args[3] === 'string' ? { readerOwner: args[3] } : {})
     }
-    const opened = await ctx.execute('desktop_open', workspaceId, input)
-    ctx.openedE2ee.set(workspaceId, input)
+    const opened = await ctx.execute<{ readerOwner?: unknown } | undefined>(
+      'desktop_open',
+      workspaceId,
+      input
+    )
+    const resolvedOwner =
+      typeof opened?.readerOwner === 'string'
+        ? opened.readerOwner
+        : typeof input.readerOwner === 'string'
+          ? input.readerOwner
+          : undefined
+    const leaseKey = resolvedOwner ?? ''
+    const savedInput = resolvedOwner ? { ...input, readerOwner: resolvedOwner } : input
+    let leases = ctx.openedE2ee.get(workspaceId)
+    if (!leases) {
+      leases = new Map()
+      ctx.openedE2ee.set(workspaceId, leases)
+    }
+    leases.set(leaseKey, savedInput)
     return opened
   },
   close: async (args, ctx) => {
     const workspaceId = extractWorkspaceIdArg(args[0])
     if (!workspaceId) throw new Error('e2ee_invalid-input')
-    ctx.openedE2ee.delete(workspaceId)
-    ctx.forgetWorkspace(workspaceId)
+    const readerOwner = typeof args[2] === 'string' ? args[2] : undefined
     await ctx.execute('desktop_close', workspaceId, {
       ...(typeof args[1] === 'string' ? { expectedAccountId: args[1] } : {}),
-      ...(typeof args[2] === 'string' ? { readerOwner: args[2] } : {})
+      ...(readerOwner !== undefined ? { readerOwner } : {})
     })
     return undefined
   },
@@ -674,8 +690,8 @@ export function createAppServerIpcRouter(options: {
   readonly client: AppServerBridgeClient
   readonly fallbackIpc: RendererIpcFallback
 }): RendererIpcFallback {
-  /** How each encrypted workspace was last opened, to open it again on a new connection. */
-  const openedE2ee = new Map<string, unknown>()
+  /** Active E2EE reader leases per workspace, keyed by `readerOwner`, to reopen on reconnect. */
+  const openedE2ee = new Map<string, Map<string, Record<string, unknown>>>()
   const e2eeAccessLostListeners = new Set<(payload: unknown) => void>()
   const e2eeSealingHeldListeners = new Set<(payload: unknown) => void>()
   const e2eeRecoveryProgressListeners = new Set<(payload: unknown) => void>()
@@ -738,8 +754,32 @@ export function createAppServerIpcRouter(options: {
   const workspace = createAppServerWorkspace({
     client: options.client,
     beforeReopen: async (workspaceId) => {
-      const input = openedE2ee.get(workspaceId)
-      if (input) await executeE2ee('desktop_open', workspaceId, input)
+      const leases = openedE2ee.get(workspaceId)
+      if (!leases || leases.size === 0) return
+      for (const [leaseKey, input] of [...leases.entries()]) {
+        if (openedE2ee.get(workspaceId)?.get(leaseKey) !== input) {
+          continue
+        }
+        const reopened = await executeE2ee<{ readerOwner?: unknown } | undefined>(
+          'desktop_open',
+          workspaceId,
+          input
+        )
+        if (openedE2ee.get(workspaceId)?.get(leaseKey) !== input) {
+          const reopenedOwner =
+            typeof reopened?.readerOwner === 'string'
+              ? reopened.readerOwner
+              : typeof input.readerOwner === 'string'
+                ? input.readerOwner
+                : undefined
+          const expectedAccountId =
+            typeof input.expectedAccountId === 'string' ? input.expectedAccountId : undefined
+          void executeE2ee('desktop_close', workspaceId, {
+            ...(expectedAccountId !== undefined ? { expectedAccountId } : {}),
+            ...(reopenedOwner !== undefined ? { readerOwner: reopenedOwner } : {})
+          }).catch(() => {})
+        }
+      }
     }
   })
 
@@ -778,6 +818,25 @@ export function createAppServerIpcRouter(options: {
       if (!route) {
         // `e2ee.account` and everything only the desktop shell can do.
         return await options.fallbackIpc.invoke(channel, ...args)
+      }
+      if (channel === 'e2ee.close') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        const readerOwner = typeof args[2] === 'string' ? args[2] : undefined
+        const leases = openedE2ee.get(workspaceId)
+        if (leases) {
+          if (readerOwner !== undefined) {
+            leases.delete(readerOwner)
+          } else {
+            leases.clear()
+          }
+          if (leases.size === 0) {
+            openedE2ee.delete(workspaceId)
+            workspace.forgetWorkspace(workspaceId)
+          }
+        } else {
+          workspace.forgetWorkspace(workspaceId)
+        }
       }
       await workspace.whenConnected()
       return await route(args, routeContext)

@@ -1,4 +1,9 @@
 use super::*;
+use async_trait::async_trait;
+use lody_client::ExternalDocBridgePort;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use tokio::sync::broadcast;
 
 #[tokio::test]
 async fn abort_all_marks_subscriptions_closed_and_prevents_new_desktop_window() {
@@ -14,4 +19,327 @@ async fn abort_all_marks_subscriptions_closed_and_prevents_new_desktop_window() 
         subs.open_desktop_window(&client_port, Arc::new(|_| {}))
             .is_none()
     );
+}
+
+#[derive(Default)]
+struct SpyE2eeEngine {
+    readers: Mutex<HashMap<WorkspaceId, HashSet<String>>>,
+    cancelled_workspaces: Mutex<Vec<WorkspaceId>>,
+}
+
+#[async_trait]
+impl lody_client::ClientE2eeEngine for SpyE2eeEngine {
+    fn pinned_mode(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> Option<lody_ports::WorkspaceSecurityMode> {
+        Some(lody_ports::WorkspaceSecurityMode::Plaintext)
+    }
+
+    fn verify_and_pin_mode(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _next_mode: &lody_ports::WorkspaceSecurityMode,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    async fn seal_outbound_bytes(
+        &self,
+        _workspace_id: &WorkspaceId,
+        plaintext: &[u8],
+    ) -> PortResult<Vec<u8>> {
+        Ok(plaintext.to_vec())
+    }
+
+    async fn open_inbound_bytes(
+        &self,
+        _workspace_id: &WorkspaceId,
+        payload: &[u8],
+    ) -> PortResult<Vec<u8>> {
+        Ok(payload.to_vec())
+    }
+
+    async fn execute_e2ee_command(
+        &self,
+        workspace_id: &WorkspaceId,
+        action: &str,
+        payload: Value,
+    ) -> PortResult<ClientReply> {
+        match action {
+            "desktop_open" => {
+                let owner = payload
+                    .get("readerOwner")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                self.readers
+                    .lock()
+                    .entry(workspace_id.clone())
+                    .or_default()
+                    .insert(owner.clone());
+                Ok(ClientReply::Json {
+                    schema_version: 1,
+                    data: json!({ "workspaceId": workspace_id.0, "readerOwner": owner }),
+                })
+            }
+            "desktop_close" => {
+                if let Some(owner) = payload.get("readerOwner").and_then(Value::as_str) {
+                    lody_client::ClientE2eeEngine::release_desktop_reader(
+                        self,
+                        workspace_id,
+                        owner,
+                    );
+                } else {
+                    self.readers.lock().remove(workspace_id);
+                    self.cancelled_workspaces.lock().push(workspace_id.clone());
+                }
+                Ok(ClientReply::Json {
+                    schema_version: 1,
+                    data: json!({ "workspaceId": workspace_id.0, "closed": true }),
+                })
+            }
+            _ => Err(PortError::capability_unavailable("unsupported")),
+        }
+    }
+
+    fn release_desktop_reader(&self, workspace_id: &WorkspaceId, reader_owner: &str) {
+        let mut map = self.readers.lock();
+        if let Some(set) = map.get_mut(workspace_id) {
+            set.remove(reader_owner);
+            if set.is_empty() {
+                map.remove(workspace_id);
+                drop(map);
+                self.cancelled_workspaces.lock().push(workspace_id.clone());
+            }
+        }
+    }
+}
+
+struct WindowTestBackend(lody_core::ServerProfile);
+
+#[async_trait]
+impl lody_core::AuthAndAccessPort for WindowTestBackend {
+    async fn verify_machine_access(
+        &self,
+        _check: &lody_ports::MachineAccessCheck,
+    ) -> PortResult<lody_ports::MachineAccessDecision> {
+        Ok(lody_ports::MachineAccessDecision::Allowed)
+    }
+    async fn verify_delegated_machine_access(
+        &self,
+        _check: &lody_ports::MachineAccessCheck,
+    ) -> PortResult<lody_ports::MachineAccessDecision> {
+        Ok(lody_ports::MachineAccessDecision::Allowed)
+    }
+    async fn register_machine(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &lody_ports::MachineId,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+    async fn current_user_id(&self) -> PortResult<Option<lody_ports::UserId>> {
+        Ok(Some(lody_ports::UserId("acct-1".to_owned())))
+    }
+}
+
+#[async_trait]
+impl lody_core::StreamsTokenPort for WindowTestBackend {
+    async fn mint_streams_sync_token(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<lody_ports::StreamsSyncToken> {
+        Err(PortError::capability_unavailable("offline"))
+    }
+}
+
+impl lody_core::LodyControlBackend for WindowTestBackend {
+    fn profile(&self) -> &lody_core::ServerProfile {
+        &self.0
+    }
+    fn auth_and_access(&self) -> &dyn lody_core::AuthAndAccessPort {
+        self
+    }
+    fn streams_tokens(&self) -> &dyn lody_core::StreamsTokenPort {
+        self
+    }
+}
+
+struct WindowTestBridge;
+
+#[async_trait]
+impl lody_client::ClientHostBridge for WindowTestBridge {
+    async fn current_auth_token(
+        &self,
+        _server_id: &lody_core::ServerId,
+    ) -> PortResult<Option<String>> {
+        Ok(None)
+    }
+}
+
+struct WindowTestClientPort {
+    runtime: Arc<lody_client::LodyClientRuntime>,
+    e2ee: Arc<SpyE2eeEngine>,
+}
+
+#[async_trait]
+impl lody_client::LodyClientPort for WindowTestClientPort {
+    async fn start(&self, _: lody_client::ClientStartConfig) -> PortResult<()> {
+        Ok(())
+    }
+    async fn set_active(&self, _: Option<WorkspaceId>) -> PortResult<()> {
+        Ok(())
+    }
+    async fn stop(&self) -> PortResult<()> {
+        Ok(())
+    }
+    async fn execute(&self, command: ClientCommand) -> PortResult<ClientReply> {
+        match command {
+            ClientCommand::E2ee {
+                workspace_id,
+                action,
+                payload,
+            } => {
+                lody_client::ClientE2eeEngine::execute_e2ee_command(
+                    self.e2ee.as_ref(),
+                    &workspace_id,
+                    &action,
+                    payload,
+                )
+                .await
+            }
+            _ => Err(PortError::capability_unavailable("unsupported")),
+        }
+    }
+    async fn subscribe_events(&self) -> PortResult<broadcast::Receiver<lody_client::ClientEvent>> {
+        Ok(broadcast::channel(1).1)
+    }
+    fn doc_bridge(&self) -> &dyn ExternalDocBridgePort {
+        self.runtime.doc_bridge()
+    }
+    fn open_desktop_window(self: Arc<Self>, sink: DesktopEventSink) -> Option<Arc<DesktopWindow>> {
+        Some(Arc::new(DesktopWindow::new(
+            Arc::clone(&self.runtime),
+            sink,
+        )))
+    }
+}
+
+fn make_ui_session(server: &Arc<AppServerState>, id: &'static str) -> ReadySessionContext {
+    ReadySessionContext {
+        server: Arc::clone(server),
+        connection_id: id.to_owned(),
+        role: ClientRole::UiClient,
+        runner_scope: None,
+        desktop_epoch: None,
+        outbound: Arc::new(OutboundQueue::new(
+            crate::queue::OutboundQueueConfig::default(),
+        )),
+        graceful_closed: Arc::new(AtomicBool::new(false)),
+        subscriptions: Arc::new(ConnectionSubscriptions::new()),
+        business_cancel: CancellationToken::new(),
+        host_preempted: None,
+    }
+}
+
+#[tokio::test]
+async fn dropping_one_ui_client_releases_only_its_e2ee_reader_lease() -> PortResult<()> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (client_io, _server_io) = tokio::io::duplex(4096);
+    let repo_client = loro_repo_client::RepoClient::new(
+        Box::new(loro_repo_client::FramedStreamTransport::new(client_io)),
+        loro_repo_client::ClientOptions::default(),
+    );
+    let profile = lody_core::ServerProfile {
+        server_id: lody_core::ServerId::official_cloud(),
+        server_origin: "https://api.lody.ai".to_owned(),
+        discovery: lody_core::WellKnownDiscoveryDoc {
+            schema_version: 1,
+            instance_id: "inst-router-tests".to_owned(),
+            control_api_url: "https://api.lody.ai/api".to_owned(),
+            auth_issuer_url: "https://api.lody.ai".to_owned(),
+            site_origin: None,
+            auth_methods: Vec::new(),
+            streams_sync_url: None,
+            blob_service_url: None,
+            artifact_mirror_url: None,
+            preview_tunnel_url: None,
+            iroh_relays: None,
+            capabilities: lody_core::BackendCapabilities::local_only(),
+        },
+        network: lody_core::BackendNetworkPolicy::default(),
+    };
+    let e2ee = Arc::new(SpyE2eeEngine::default());
+    let runtime = Arc::new(lody_client::LodyClientRuntime::new(
+        repo_client,
+        Arc::new(WindowTestBackend(profile)),
+        Arc::new(WindowTestBridge),
+        Arc::clone(&e2ee) as Arc<dyn lody_client::ClientE2eeEngine>,
+        Arc::new(lody_ports::VirtualClock::new(1_760_000_000_000)),
+    ));
+    let client_port: Arc<dyn lody_client::LodyClientPort> = Arc::new(WindowTestClientPort {
+        runtime,
+        e2ee: Arc::clone(&e2ee),
+    });
+    let ports = Arc::new(crate::ports::AppServerPorts {
+        host_control: Arc::new(crate::ports::DefaultHostControlPort::new(
+            dir.path().to_path_buf(),
+            Arc::clone(&client_port),
+        )),
+        agent_port: Arc::new(crate::ports::StubAgentRunnerPort::new(
+            dir.path().to_path_buf(),
+        )),
+        client_port,
+        clock: Arc::new(lody_ports::VirtualClock::new(1_760_000_000_000)),
+        ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+    });
+    let server = crate::build_server_state_with_data_dir_and_ports(
+        dir.path().to_path_buf(),
+        "test-secret".to_owned(),
+        None,
+        ports,
+        Duration::from_secs(5),
+    )?;
+    let ws = WorkspaceId("ws-e2ee-shared".to_owned());
+    let win_a = make_ui_session(&server, "conn-a");
+    let win_b = make_ui_session(&server, "conn-b");
+
+    let ClientReply::Json { data: open_a, .. } = win_a
+        .execute_authorized_ui_command(ClientCommand::E2ee {
+            workspace_id: ws.clone(),
+            action: "desktop_open".to_owned(),
+            payload: json!({}),
+        })
+        .await?
+    else {
+        panic!("expected json reply");
+    };
+    let ClientReply::Json { data: open_b, .. } = win_b
+        .execute_authorized_ui_command(ClientCommand::E2ee {
+            workspace_id: ws.clone(),
+            action: "desktop_open".to_owned(),
+            payload: json!({}),
+        })
+        .await?
+    else {
+        panic!("expected json reply");
+    };
+    let owner_a = open_a["readerOwner"].as_str().expect("owner_a").to_owned();
+    let owner_b = open_b["readerOwner"].as_str().expect("owner_b").to_owned();
+    assert_ne!(owner_a, owner_b);
+
+    win_a.subscriptions.abort_all();
+    {
+        let map = e2ee.readers.lock();
+        let set = map.get(&ws).expect("win_b must remain open");
+        assert!(!set.contains(&owner_a));
+        assert!(set.contains(&owner_b));
+    }
+    assert!(e2ee.cancelled_workspaces.lock().is_empty());
+
+    win_b.subscriptions.abort_all();
+    assert!(!e2ee.readers.lock().contains_key(&ws));
+    assert_eq!(e2ee.cancelled_workspaces.lock().as_slice(), &[ws]);
+    Ok(())
 }

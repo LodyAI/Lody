@@ -4563,3 +4563,629 @@ void test('startInternal leaves no dirty ownership or epoch fields when 2A hando
   assert.equal(status.activeAgentTurns, null)
   assert.equal(status.upgradeState, 'idle')
 })
+
+void test('PR1: DesktopHost disconnect reconnects live server, restores agent, and preserves E2EE cutover fence', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let hostDisconnected = null
+  let hostConnected = true
+  let connectCalls = 0
+  let setEnabledCalls = 0
+  let spawnCalls = 0
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    recoveryBackoffMs: [5, 5, 5],
+    resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    isPidAlive: () => true,
+    probeEndpoint: async () => ({ status: 'listening' }),
+    spawnAppServer: async () => {
+      spawnCalls += 1
+      throw new Error('must not respawn when server is still reachable')
+    },
+    discoverEndpoint: () => ({
+      status: 'ready',
+      source: 'metadata',
+      endpoint: 'unix:///tmp/lody-reconnect.sock',
+      ipcPath: '/tmp/lody-reconnect.sock',
+      hostSecret: 'secret-1',
+      uiToken: 'ui-1',
+      dataDir: '/tmp/lody-reconnect',
+      metadata: { version: '0.121.0', pid: 4444 }
+    }),
+    createHostControl: (opts) => {
+      hostDisconnected = opts.onDisconnected
+      return {
+        get isConnected() {
+          return hostConnected
+        },
+        connect: async () => {
+          connectCalls += 1
+          hostConnected = true
+          return {
+            serverInstanceId: `srv-${connectCalls}`,
+            connectionEpoch: connectCalls,
+            assignedConnectionId: `c-${connectCalls}`,
+            serverVersion: '0.121.0'
+          }
+        },
+        agentSubsystem: {
+          status: async () => ({ running: true, state: 'running', connectionEpoch: connectCalls }),
+          setEnabled: async () => {
+            setEnabledCalls += 1
+            return {
+              running: true,
+              state: 'running',
+              connectionEpoch: connectCalls,
+              cloudSyncActive: true
+            }
+          }
+        },
+        mintUiToken: async () => ({ uiToken: `mint-${connectCalls}` }),
+        close: () => {
+          hostConnected = false
+        }
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      reconfigure: async () => {},
+      updateAccessFence: () => {},
+      reissueActiveWindowPorts: async () => 1,
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(rt.isE2eeCutoverActive(), false)
+    assert.equal(await rt.start(), true)
+    await rt.initializeWorkspaceAndAgent(() => true)
+    assert.equal(rt.isE2eeCutoverActive(), true)
+    assert.equal(connectCalls, 1)
+    assert.equal(setEnabledCalls, 1)
+
+    // Simulate transient DesktopHost disconnect while server stays alive.
+    hostConnected = false
+    hostDisconnected('host_control_disconnected')
+    assert.equal(rt.isE2eeCutoverActive(), true, 'E2EE fence must stay active during disconnect')
+
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(spawnCalls, 0)
+    assert.equal(connectCalls, 2)
+    assert.equal(setEnabledCalls, 2)
+    assert.equal(rt.isE2eeCutoverActive(), true)
+    assert.equal(
+      rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+      'running'
+    )
+  } finally {
+    await rt.shutdown('test_done')
+  }
+  assert.equal(rt.isE2eeCutoverActive(), false)
+})
+
+void test('PR1: spawned server crash respawns, reconfigures bridge with fresh uiToken, reissues ports, and trips breaker after 3 crashes', async () => {
+  const exitHandlers = []
+  let spawnCount = 0
+  let hostCount = 0
+  let reconfigureCalls = 0
+  let reissueCalls = 0
+  let mintedTokens = []
+  let resolvedConfigs = []
+  let agentEnableCalls = 0
+  const recoveryEvents = []
+  let capturedResolveConfig = null
+  let capturedOnBridgeRestarted = null
+
+  const { runtime } = await loadRuntimeModules({
+    startProcessLegacy: () => {
+      spawnCount += 1
+      const pid = 8000 + spawnCount
+      return {
+        child: {
+          pid,
+          stdin: { on() {}, end() {} },
+          once(ev, fn) {
+            if (ev === 'exit') exitHandlers.push(fn)
+          }
+        },
+        terminate: async () => {}
+      }
+    }
+  })
+
+  const makeDiscovery = (pid) => ({
+    status: 'ready',
+    source: 'metadata',
+    endpoint: `unix:///tmp/lody-respawn-${pid}.sock`,
+    ipcPath: `/tmp/lody-respawn-${pid}.sock`,
+    hostSecret: 'ignored',
+    uiToken: `seed-ui-${pid}`,
+    dataDir: '/tmp/lody-respawn',
+    metadata: { version: '0.121.0', pid }
+  })
+
+  let alivePid = 8001
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    recoveryBackoffMs: [5, 5, 5],
+    resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    isPidAlive: (pid) => pid === alivePid,
+    probeEndpoint: async () => ({ status: 'listening' }),
+    discoverEndpoint: () => {
+      if (spawnCount === 0) return { status: 'absent', dataDir: '/tmp/lody-respawn' }
+      return { status: 'absent', dataDir: '/tmp/lody-respawn' }
+    },
+    waitForServerReady: async (_timeout, expectedPid) => {
+      alivePid = expectedPid
+      return makeDiscovery(expectedPid)
+    },
+    createHostControl: () => {
+      hostCount += 1
+      const id = hostCount
+      return {
+        isConnected: true,
+        connect: async () => ({
+          serverInstanceId: `srv-${id}`,
+          connectionEpoch: id,
+          assignedConnectionId: `c-${id}`,
+          serverVersion: '0.121.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: id,
+            pid: 8000 + id
+          }),
+          setEnabled: async () => {
+            agentEnableCalls += 1
+            return {
+              running: true,
+              state: 'running',
+              connectionEpoch: id,
+              pid: 8000 + id,
+              cloudSyncActive: true
+            }
+          }
+        },
+        mintUiToken: async () => {
+          const tok = `fresh-ui-token-${id}`
+          mintedTokens.push(tok)
+          return { uiToken: tok }
+        },
+        close: () => {}
+      }
+    },
+    createBridgeManager: (opts) => {
+      capturedResolveConfig = opts.resolveConfig
+      capturedOnBridgeRestarted = opts.onBridgeRestarted
+      return {
+        isReady: true,
+        start: async () => {
+          resolvedConfigs.push(await opts.resolveConfig())
+        },
+        reconfigure: async () => {
+          reconfigureCalls += 1
+          resolvedConfigs.push(await capturedResolveConfig())
+          capturedOnBridgeRestarted?.()
+        },
+        updateAccessFence: () => {},
+        reissueActiveWindowPorts: async () => {
+          reissueCalls += 1
+          return 2
+        },
+        shutdown: async () => {}
+      }
+    },
+    registerPortBroker: () => () => {},
+    onRecoveryRequired: (ev) => recoveryEvents.push(ev)
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    await rt.initializeWorkspaceAndAgent(() => true)
+    assert.equal(spawnCount, 1)
+    assert.equal(agentEnableCalls, 1)
+    assert.equal(mintedTokens[0], 'fresh-ui-token-1')
+
+    // Crash 1 -> respawn 2, fresh uiToken, bridge reconfigure, port reissue, agent restored.
+    alivePid = -1
+    exitHandlers[0](137, 'SIGKILL')
+    assert.equal(rt.isE2eeCutoverActive(), true)
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(spawnCount, 2)
+    assert.equal(reconfigureCalls, 1)
+    assert.equal(reissueCalls, 1)
+    assert.equal(agentEnableCalls, 2)
+    assert.equal(resolvedConfigs[1].endpoint, '/tmp/lody-respawn-8002.sock')
+    assert.equal(resolvedConfigs[1].uiToken, 'fresh-ui-token-2')
+    assert.equal(recoveryEvents.length, 0)
+
+    // Crash 2 -> respawn 3.
+    alivePid = -1
+    exitHandlers[1](137, 'SIGKILL')
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(spawnCount, 3)
+    assert.equal(recoveryEvents.length, 0)
+
+    // Crash 3 -> circuit breaker opens, stops auto-retrying, emits onRecoveryRequired, keeps E2EE fence.
+    alivePid = -1
+    exitHandlers[2](137, 'SIGKILL')
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(spawnCount, 3)
+    assert.equal(recoveryEvents.length, 1)
+    assert.equal(recoveryEvents[0].crashCount, 3)
+    assert.equal(recoveryEvents[0].fatal, false)
+    assert.equal(rt.getStatus().recovery?.crashCount, 3)
+    assert.equal(rt.isE2eeCutoverActive(), true)
+
+    // Explicit retryBridgeRecovery resets breaker and performs full respawn/reconnect.
+    const retryRes = await rt.retryBridgeRecovery()
+    assert.equal(retryRes.ok, true)
+    assert.equal(spawnCount, 4)
+    assert.equal(reconfigureCalls, 3)
+    assert.equal(reissueCalls, 3)
+    assert.equal(rt.getStatus().recovery, null)
+    assert.equal(resolvedConfigs.at(-1).endpoint, '/tmp/lody-respawn-8004.sock')
+    assert.equal(resolvedConfigs.at(-1).uiToken, 'fresh-ui-token-4')
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})
+
+void test('PR1: preempted DesktopHost never auto-respawns and keeps E2EE fence active until shutdown', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let hostOnPreempted = null
+  let hostOnDisconnected = null
+  let spawnCalls = 0
+  let hostPreempted = false
+  let serverAlive = true
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    recoveryBackoffMs: [5, 5, 5],
+    resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    spawnAppServer: async () => {
+      spawnCalls += 1
+      throw new Error('must not respawn when preempted')
+    },
+    discoverEndpoint: () => ({
+      status: 'ready',
+      source: 'metadata',
+      endpoint: 'unix:///tmp/lody-preempt.sock',
+      ipcPath: '/tmp/lody-preempt.sock',
+      hostSecret: 'secret-p',
+      uiToken: 'ui-p',
+      dataDir: '/tmp/lody-preempt',
+      metadata: { version: '0.121.0', pid: 5555 }
+    }),
+    isPidAlive: () => serverAlive,
+    probeEndpoint: async () =>
+      serverAlive ? { status: 'listening' } : { status: 'not_listening', code: 'ECONNREFUSED' },
+    createHostControl: (opts) => {
+      hostOnPreempted = opts.onPreempted
+      hostOnDisconnected = opts.onDisconnected
+      return {
+        get isPreempted() {
+          return hostPreempted
+        },
+        isConnected: true,
+        connect: async () => ({
+          serverInstanceId: 'srv-p',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c-p',
+          serverVersion: '0.121.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({ running: true, state: 'running', connectionEpoch: 1 }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+        },
+        mintUiToken: async () => ({ uiToken: 'ui-p' }),
+        close: () => {}
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    hostPreempted = true
+    serverAlive = false
+    hostOnPreempted({ oldEpoch: 1, newEpoch: 2, reason: 'replaced_by_new_host' })
+    hostOnDisconnected('host_control_disconnected')
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(spawnCalls, 0)
+    assert.equal(rt.isE2eeCutoverActive(), true)
+    const retryRes = await rt.retryBridgeRecovery()
+    assert.equal(retryRes.ok, false)
+    assert.equal(retryRes.error, 'host_preempted')
+    assert.equal(spawnCalls, 0)
+  } finally {
+    await rt.shutdown('test_done')
+  }
+  assert.equal(rt.isE2eeCutoverActive(), false)
+})
+
+void test('PR1 P1-1: crash of respawned server during agent restore triggers follow-up retry and breaker', async () => {
+  const exitHandlers = []
+  let spawnCount = 0
+  let hostCount = 0
+  let alivePid = -1
+  let crashDuringRestore = true
+  const recoveryEvents = []
+
+  const { runtime } = await loadRuntimeModules({
+    startProcessLegacy: () => {
+      spawnCount += 1
+      const pid = 9000 + spawnCount
+      return {
+        child: {
+          pid,
+          stdin: { on() {}, end() {} },
+          once(ev, fn) {
+            if (ev === 'exit') exitHandlers.push(fn)
+          }
+        },
+        terminate: async () => {}
+      }
+    }
+  })
+
+  const makeDiscovery = (pid) => ({
+    status: 'ready',
+    source: 'metadata',
+    endpoint: `unix:///tmp/lody-p1-1-${pid}.sock`,
+    ipcPath: `/tmp/lody-p1-1-${pid}.sock`,
+    hostSecret: 'ignored',
+    uiToken: `ui-${pid}`,
+    dataDir: '/tmp/lody-p1-1',
+    metadata: { version: '0.121.0', pid }
+  })
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    recoveryBackoffMs: [5, 5, 5],
+    resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    isPidAlive: (pid) => pid === alivePid,
+    probeEndpoint: async () => ({ status: 'listening' }),
+    discoverEndpoint: () => ({ status: 'absent', dataDir: '/tmp/lody-p1-1' }),
+    waitForServerReady: async (_timeout, expectedPid) => {
+      alivePid = expectedPid
+      return makeDiscovery(expectedPid)
+    },
+    createHostControl: () => {
+      hostCount += 1
+      const id = hostCount
+      return {
+        isConnected: true,
+        connect: async () => ({
+          serverInstanceId: `srv-${id}`,
+          connectionEpoch: id,
+          assignedConnectionId: `c-${id}`,
+          serverVersion: '0.121.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: id,
+            pid: 9000 + id
+          }),
+          setEnabled: async () => {
+            // Fault injection: spawned server #2 dies while agent restore is still awaiting.
+            if (id === 2 && crashDuringRestore) {
+              crashDuringRestore = false
+              alivePid = -1
+              exitHandlers[1](137, 'SIGKILL')
+              throw new Error('server_died_during_restore')
+            }
+            return {
+              running: true,
+              state: 'running',
+              connectionEpoch: id,
+              pid: 9000 + id,
+              cloudSyncActive: true
+            }
+          }
+        },
+        mintUiToken: async () => ({ uiToken: `tok-${id}` }),
+        close: () => {}
+      }
+    },
+    createBridgeManager: (opts) => ({
+      isReady: true,
+      start: async () => {},
+      reconfigure: async () => {
+        opts.onBridgeRestarted?.()
+      },
+      updateAccessFence: () => {},
+      reissueActiveWindowPorts: async () => 1,
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {},
+    onRecoveryRequired: (ev) => recoveryEvents.push(ev)
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    await rt.initializeWorkspaceAndAgent(() => true)
+    assert.equal(spawnCount, 1)
+
+    // Crash #1 spawns #2, which dies mid-restore; P1-1 must schedule crash #2 and respawn #3.
+    alivePid = -1
+    exitHandlers[0](137, 'SIGKILL')
+    await new Promise((r) => setTimeout(r, 80))
+    assert.equal(spawnCount, 3, 'mid-recovery crash must trigger follow-up respawn #3')
+    assert.equal(recoveryEvents.length, 0)
+    assert.equal(
+      rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+      'running'
+    )
+
+    // Crash #3 opens the circuit breaker and surfaces recovery banner.
+    alivePid = -1
+    exitHandlers[2](137, 'SIGKILL')
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(spawnCount, 3)
+    assert.equal(recoveryEvents.length, 1)
+    assert.equal(recoveryEvents[0].crashCount, 3)
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})
+
+void test('PR1 P1-2: failed bridge reconfigure after respawn still completes on next retry even when server is reachable', async () => {
+  const exitHandlers = []
+  let spawnCount = 0
+  let hostCount = 0
+  let alivePid = -1
+  let failNextMint = true
+  let bridgeReady = true
+  let reconfigureCalls = 0
+  let reissueCalls = 0
+  const resolvedConfigs = []
+  let capturedResolveConfig = null
+  let capturedOnBridgeRestarted = null
+
+  const { runtime } = await loadRuntimeModules({
+    startProcessLegacy: () => {
+      spawnCount += 1
+      const pid = 9500 + spawnCount
+      return {
+        child: {
+          pid,
+          stdin: { on() {}, end() {} },
+          once(ev, fn) {
+            if (ev === 'exit') exitHandlers.push(fn)
+          }
+        },
+        terminate: async () => {}
+      }
+    }
+  })
+
+  const makeDiscovery = (pid) => ({
+    status: 'ready',
+    source: 'metadata',
+    endpoint: `unix:///tmp/lody-p1-2-${pid}.sock`,
+    ipcPath: `/tmp/lody-p1-2-${pid}.sock`,
+    hostSecret: 'ignored',
+    uiToken: `ui-${pid}`,
+    dataDir: '/tmp/lody-p1-2',
+    metadata: { version: '0.121.0', pid }
+  })
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    recoveryBackoffMs: [10, 10, 10],
+    resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    isPidAlive: (pid) => pid === alivePid,
+    probeEndpoint: async () =>
+      alivePid > 0 ? { status: 'listening' } : { status: 'not_listening', code: 'ECONNREFUSED' },
+    discoverEndpoint: () => ({ status: 'absent', dataDir: '/tmp/lody-p1-2' }),
+    waitForServerReady: async (_timeout, expectedPid) => {
+      alivePid = expectedPid
+      return makeDiscovery(expectedPid)
+    },
+    createHostControl: () => {
+      hostCount += 1
+      const id = hostCount
+      return {
+        isConnected: true,
+        connect: async () => ({
+          serverInstanceId: `srv-${id}`,
+          connectionEpoch: id,
+          assignedConnectionId: `c-${id}`,
+          serverVersion: '0.121.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: id,
+            pid: 9500 + id
+          }),
+          setEnabled: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: id,
+            pid: 9500 + id,
+            cloudSyncActive: true
+          })
+        },
+        mintUiToken: async () => {
+          if (id === 2 && failNextMint) {
+            failNextMint = false
+            throw new Error('transient_mint_timeout')
+          }
+          return { uiToken: `fresh-tok-${id}` }
+        },
+        close: () => {}
+      }
+    },
+    createBridgeManager: (opts) => {
+      capturedResolveConfig = opts.resolveConfig
+      capturedOnBridgeRestarted = opts.onBridgeRestarted
+      return {
+        get isReady() {
+          return bridgeReady
+        },
+        start: async () => {
+          resolvedConfigs.push(await opts.resolveConfig())
+        },
+        reconfigure: async () => {
+          reconfigureCalls += 1
+          bridgeReady = false
+          const cfg = await capturedResolveConfig()
+          resolvedConfigs.push(cfg)
+          bridgeReady = true
+          capturedOnBridgeRestarted?.()
+        },
+        updateAccessFence: () => {},
+        reissueActiveWindowPorts: async () => {
+          reissueCalls += 1
+          return 1
+        },
+        shutdown: async () => {}
+      }
+    },
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    await rt.initializeWorkspaceAndAgent(() => true)
+    assert.equal(spawnCount, 1)
+
+    // Crash server #1 -> spawns server #2 -> mintUiToken fails on reconfigure attempt #1
+    // -> retry #2 probes server #2 as reachable and MUST still complete reconfigure + port reissue.
+    alivePid = -1
+    exitHandlers[0](137, 'SIGKILL')
+    await new Promise((r) => setTimeout(r, 80))
+
+    assert.equal(spawnCount, 2, 'must reuse reachable server #2 instead of respawning again')
+    assert.equal(
+      reconfigureCalls,
+      2,
+      'must retry incomplete reconfigure even on host-ready fast path'
+    )
+    assert.equal(reissueCalls, 1)
+    assert.equal(bridgeReady, true)
+    assert.equal(resolvedConfigs.at(-1).endpoint, '/tmp/lody-p1-2-9502.sock')
+    assert.equal(resolvedConfigs.at(-1).uiToken, 'fresh-tok-2')
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})

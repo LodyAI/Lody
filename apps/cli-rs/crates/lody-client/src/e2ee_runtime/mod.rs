@@ -512,6 +512,10 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         self.clear_slot_content_remotes();
     }
 
+    fn release_desktop_reader(&self, workspace_id: &WorkspaceId, reader_owner: &str) {
+        self.release_desktop_reader_lease(workspace_id, Some(reader_owner));
+    }
+
     async fn clear_runtime_secrets(&self) {
         // 1. Perform all synchronous, non-blocking secret erasure up front so a stalled cloud HTTP
         //    request or a `Reconnecting` `RepoClient` can never delay key scrubbing or teardown.

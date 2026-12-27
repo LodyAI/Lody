@@ -404,6 +404,12 @@ pub trait ClientE2eeEngine: Send + Sync {
         Err(PortError::capability_unavailable("e2ee_engine"))
     }
 
+    /// Releases a single desktop reader lease acquired via `desktop_open`.
+    ///
+    /// Other reader leases on the same workspace stay active; background
+    /// `open_key_round` work is cancelled only when no readers remain.
+    fn release_desktop_reader(&self, _workspace_id: &WorkspaceId, _reader_owner: &str) {}
+
     /// Executes any of the 21 `RuntimeContract` `e2ee*` JSON-RPC methods (`e2eeStatus`,
     /// `e2eeInviteJoin`, `e2eeMachineOffer`, etc.) on the unified E2EE runtime.
     async fn execute_s5_rpc(&self, _method: &str, _params: Value) -> PortResult<Value> {

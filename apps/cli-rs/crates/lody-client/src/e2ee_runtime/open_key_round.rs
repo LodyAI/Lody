@@ -1242,4 +1242,54 @@ mod tests {
         assert!(cloud.puts.lock().is_empty());
         drop(std::fs::remove_dir_all(&dir));
     }
+
+    #[tokio::test]
+    async fn releasing_one_desktop_reader_keeps_other_and_cancels_key_round_only_when_empty() {
+        let (dir, engine, _cloud, _sim_cloud, _clock, ws, _genesis) =
+            make_fixture("multi-reader", "2w8hg7s65mt3pgj9a1bnwsbcedx48w4").await;
+        engine
+            .open_key_rounds
+            .set_timing_for_tests(60_000, 10 * 60_000);
+
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": "2w8hg7s65mt3pgj9a1bnwsbcedx48w4", "readerOwner": "win-1" }),
+            )
+            .await
+            .expect("open win-1");
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": "2w8hg7s65mt3pgj9a1bnwsbcedx48w4", "readerOwner": "win-2" }),
+            )
+            .await
+            .expect("open win-2");
+
+        assert!(engine.open_key_rounds.is_running_for_tests(&ws));
+        assert_eq!(
+            engine.desktop_readers.read().get(&ws).map(|m| m.len()),
+            Some(2)
+        );
+
+        engine.release_desktop_reader(&ws, "win-1");
+        assert!(engine.open_key_rounds.is_running_for_tests(&ws));
+        let remaining = engine
+            .desktop_readers
+            .read()
+            .get(&ws)
+            .cloned()
+            .expect("win-2 must stay active");
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining.contains_key("win-2"));
+
+        engine.release_desktop_reader(&ws, "win-2");
+        assert!(engine.desktop_readers.read().get(&ws).is_none());
+        engine.open_key_rounds.wait_idle_for_tests(&ws).await;
+        assert!(!engine.open_key_rounds.is_running_for_tests(&ws));
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
 }
