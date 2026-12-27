@@ -285,7 +285,7 @@ export const getLoroStreamsRemoteCursorUrlAliases = (streamUrl: string): string[
   }
 };
 
-export const SUPPORTED_CLI_TYPES: CliType[] = ['kimi', 'grok', 'claude', 'codex'];
+export const SUPPORTED_CLI_TYPES: CliType[] = ['kimi', 'grok', 'claude', 'codex', 'antigravity'];
 export const AGENT_CONFIG_DOC_PREFIX = 'agent-';
 export const SESSION_DOC_PREFIX = 'session-';
 // Compatibility tombstone: session comment docs were removed in 2026, but their

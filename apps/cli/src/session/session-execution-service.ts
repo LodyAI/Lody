@@ -11647,6 +11647,8 @@ export class SessionExecutionService {
           success: true,
           status: status.kind,
           ...(runtimeUpdate && { runtimeUpdate }),
+          ...(status.kind === 'not-installed' &&
+            status.installError && { error: status.installError }),
           command: status.kind === 'installed' ? status.command : undefined,
           installPath: status.kind === 'installed' ? status.command : undefined,
           platformArch: 'platformArch' in status ? status.platformArch : undefined,

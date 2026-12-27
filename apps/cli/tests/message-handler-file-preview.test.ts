@@ -329,6 +329,41 @@ describe('MessageHandler file preview workspace lifecycle', () => {
     }
   });
 
+  it('reports a failed managed download without disclosing the private mirror or requiring update opt-in', async () => {
+    await encryptedHandler();
+    const runtime = new managedRuntime.ManagedAgentRuntimeManager({
+      rootDir: path.join(dataDir, 'agent-binaries'),
+      platform: 'linux',
+      arch: 'x64',
+      runtimeBaseUrl: 'https://private-mirror.example.test',
+      fetchImpl: async () => new Response(null, { status: 404 }),
+    });
+    const managerRead = vi
+      .spyOn(managedRuntime, 'getManagedAgentRuntimeManager')
+      .mockReturnValue(runtime);
+    try {
+      const query = async () => {
+        const outcome = await readFeature('machine/acp-binary-status', {
+          agentType: 'antigravity',
+        });
+        if (!outcome.ok) throw new Error('Status query was rejected');
+        return outcome.result;
+      };
+      expect(await query()).not.toHaveProperty('error');
+      await expect(runtime.ensureCurrentRuntime('antigravity')).rejects.toThrow('HTTP 404');
+      const failed = await query();
+      expect(failed).toMatchObject({
+        success: true,
+        status: 'not-installed',
+        error: expect.stringContaining('HTTP 404'),
+      });
+      expect(failed).not.toHaveProperty('runtimeUpdate');
+      expect(JSON.stringify(failed)).not.toContain('private-mirror');
+    } finally {
+      managerRead.mockRestore();
+    }
+  });
+
   it('keeps Guest encrypted file reads from recreating an evicted active chat directory', async () => {
     await encryptedHandler();
     resident = new Session({ sessionId } as never, logger);

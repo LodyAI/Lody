@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { resolveCliTypesSelection } from './start-options';
+import { detectAntigravity, resolveCliTypesSelection } from './start-options';
 import { createStartShutdownController, handleLoroMemoryRestart } from './start-shutdown';
 import {
   drainMachineTurnsForRestart,
@@ -51,6 +51,72 @@ afterEach(() => {
 });
 
 describe('start command cli type selection', () => {
+  it('does not block startup on a stalled Antigravity cache', async () => {
+    vi.useFakeTimers();
+    const detection = detectAntigravity({ getRuntimeStatus: () => new Promise(() => {}) }, '');
+    await vi.runAllTimersAsync();
+    expect(await detection).toBe(false);
+  });
+
+  it('discovers Antigravity from the managed cache or an executable on PATH without overriding explicit selection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lody-agy-'));
+    try {
+      const missing = {
+        getRuntimeStatus: async () => ({
+          kind: 'not-installed' as const,
+          platformArch: 'linux-x64',
+          version: '1.6.1',
+        }),
+      };
+      const available = async () => ({
+        kimi: false as const,
+        grok: false as const,
+        claude: 'configured',
+        codex: 'configured',
+        pi: 'managed-runtime',
+        devin: 'managed-runtime',
+        antigravity: await detectAntigravity(missing, dir),
+      });
+      expect(
+        resolveCliTypesSelection({ availability: await available() }).configuredCliTypes
+      ).toEqual(['claude', 'codex']);
+      const executable = join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy');
+      mkdirSync(executable);
+      expect(await detectAntigravity(missing, dir)).toBe(false);
+      rmSync(executable, { recursive: true });
+      writeFileSync(executable, 'synthetic agy', { mode: 0o755 });
+      const availability = await available();
+      expect(resolveCliTypesSelection({ availability }).configuredCliTypes).toEqual([
+        'claude',
+        'codex',
+        'antigravity',
+      ]);
+      expect(
+        resolveCliTypesSelection({ availability, requestedCliTypes: ['codex'] }).configuredCliTypes
+      ).toEqual(['codex']);
+      expect(
+        resolveCliTypesSelection({ availability, requestedCliTypes: ['antigravity'] }).cliTypes
+      ).toEqual(['antigravity']);
+      expect(
+        await detectAntigravity(
+          {
+            getRuntimeStatus: async () => ({
+              kind: 'installed',
+              command: executable,
+              platformArch: 'linux-x64',
+              version: '1.6.1',
+              targetVersion: '1.6.1',
+              updateAvailable: false,
+            }),
+          },
+          ''
+        )
+      ).toBe('managed-runtime');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('defaults Kimi and Grok only when their credential files exist', () => {
     const home = mkdtempSync(join(tmpdir(), 'lody-agent-auth-'));
     try {

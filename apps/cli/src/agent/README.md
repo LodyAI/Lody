@@ -297,7 +297,11 @@ rebind or global MCP reload drops it (`server name lody not found`) while
 keeping local `mcp_config.json` servers. Its only
 version/archive pins are in `antigravity-runtime-manifest.json`; downloads use the
 same public runtime channel, cache and verification as other managed agents.
-`runtimeOverrides.antigravityPath` selects a user-managed binary.
+At daemon startup, a launchable managed installation or an executable `agy`
+on the daemon's PATH selects Antigravity for default registration. Explicit
+`--cli-types` selections and prior removals still apply. Discovery neither runs
+the PATH candidate nor treats it as proof of login. Launch installs the verified
+runtime on demand unless `runtimeOverrides.antigravityPath` selects a user-managed binary.
 `runtimeOverrides.antigravitySkipPermissions: true` (Provider setting "Skip
 permission requests", off by default) appends `--dangerously-skip-permissions`,
 so agy approves every tool permission request itself; agy's Auto mode still asks
@@ -391,7 +395,9 @@ returns `runtimeUpdate` only for a host-installable missing or replacement targe
 The installed `version` still identifies what a launch can use. Download progress
 comes from the shared installer, including background updates, and observing it
 does not start a download. Explicit updates reuse `machine/acp-binary-install`,
-so only the daemon's verified pin can be installed. [Download ownership](../../../../.agents/notes/implemented/bug-fix/2026-09-21-acp-auth-runtime-download.md).
+so only the daemon's verified pin can be installed. When a first installation
+fails, the status remains `not-installed` (retryable) and `error` gives a safe
+reason, including an HTTP status if available, until retry or daemon restart. [Download ownership](../../../../.agents/notes/implemented/bug-fix/2026-09-21-acp-auth-runtime-download.md).
 
 Codex version/archive pins come from `codex-runtime-manifest.json`, which the outer
 `mirror:agent-runtimes` operator command atomically refreshes from the exact official GitHub
