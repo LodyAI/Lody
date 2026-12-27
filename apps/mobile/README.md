@@ -24,6 +24,10 @@ it hides after scrolling and interaction stop. An opaque capsule keeps the icons
 legible over conversation rows. Time/status grouping, search, and conversation
 pages keep their existing scrolling.
 
+The native iOS client provides small and medium Home Screen widgets for
+[conversation progress, token usage and agent limits](ios/README.md#home-screen-widgets).
+They work independently of Live Activities.
+
 iOS keeps application icon selection under Settings → Preferences. Both native
 settings homes follow the desktop and Web groups in their order: the account,
 headerless Preferences, Workspace (General, Members, encryption, Machines,
