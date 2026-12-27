@@ -52,11 +52,14 @@ import {
 } from '../../style/theme-scale.stylex';
 
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
+const TOUCH_BUTTON_HEIGHT = 'calc(var(--spacing) * 9)';
+const TOUCH_ICON_BUTTON_SIZE = 'calc(var(--spacing) * 10)';
 
 const styles = stylex.create({
   keyGroupTrigger: {
     display: 'flex',
     width: '100%',
+    minHeight: themeSpace[11],
     alignItems: 'center',
     gap: themeSpace[3],
     paddingInline: themeSpace[4],
@@ -166,8 +169,10 @@ const styles = stylex.create({
     display: 'flex',
     minWidth: 0,
     maxWidth: '60vw',
+    minHeight: themeSpace[9],
     alignItems: 'center',
     gap: themeSpace[1.5],
+    paddingInline: themeSpace[1.5],
     borderRadius: themeRadius.md,
     textAlign: 'right',
     fontSize: '0.95rem',
@@ -331,6 +336,7 @@ const styles = stylex.create({
     marginTop: themeSpace[1],
     display: 'flex',
     flexWrap: 'wrap',
+    alignItems: 'center',
     columnGap: themeSpace[3],
     rowGap: themeSpace[1],
     fontSize: '0.72rem',
@@ -509,6 +515,7 @@ export function MobileAccountSettings({
                   type="button"
                   variant="link"
                   size="small"
+                  height={TOUCH_BUTTON_HEIGHT}
                   onClick={() => onOpenCliApiKeyMachine(linkedMachineId)}
                 >
                   {cliApiKeyMachineNames.get(linkedMachineId)}
@@ -524,6 +531,7 @@ export function MobileAccountSettings({
           <Button
             variant="secondary"
             size="small"
+            height={TOUCH_BUTTON_HEIGHT}
             xstyle={styles.destructiveOutline}
             onClick={() => setCliApiKeyToRevoke(apiKey)}
             disabled={revokingCliApiKeyId === apiKey.id}
@@ -854,6 +862,7 @@ export function MobileAccountSettings({
                 <Button
                   variant="secondary"
                   size="small"
+                  height={TOUCH_BUTTON_HEIGHT}
                   onClick={() => {
                     void onSignOut();
                   }}
@@ -941,7 +950,7 @@ export function MobileAccountSettings({
                       <Button
                         size="small"
                         variant="secondary"
-                        height="calc(var(--spacing) * 8)"
+                        height={TOUCH_BUTTON_HEIGHT}
                         className={stylex.props(styles.actionSpacing).className}
                         onClick={() => setInviteDialogOpen(true)}
                       >
@@ -988,6 +997,7 @@ export function MobileAccountSettings({
                               type="button"
                               variant="link"
                               size="small"
+                              height={TOUCH_BUTTON_HEIGHT}
                               onClick={() => onOpenMachinesForOwner(member.userId)}
                             >
                               {t('workspace.members.machineCount', '{{count}} machines', {
@@ -997,7 +1007,15 @@ export function MobileAccountSettings({
                           ) : null}
                           {isEditable ? (
                             <Menu.Root>
-                              <Menu.Trigger render={<Button variant="ghost" size="mini" />}>
+                              <Menu.Trigger
+                                render={
+                                  <Button
+                                    variant="ghost"
+                                    size="small"
+                                    height={TOUCH_BUTTON_HEIGHT}
+                                  />
+                                }
+                              >
                                 {t(`organization.role.${member.role}`)}
                                 <ChevronDown {...stylex.props(styles.chevron)} />
                               </Menu.Trigger>
@@ -1027,8 +1045,8 @@ export function MobileAccountSettings({
                               variant="ghost"
                               icon
                               aria-label={t('workspace.removeMember.title')}
-                              height="calc(var(--spacing) * 9)"
-                              width="calc(var(--spacing) * 9)"
+                              height={TOUCH_ICON_BUTTON_SIZE}
+                              width={TOUCH_ICON_BUTTON_SIZE}
                               className={
                                 stylex.props(styles.workspaceDestructiveActionInk).className
                               }
@@ -1076,8 +1094,8 @@ export function MobileAccountSettings({
                         variant="ghost"
                         icon
                         aria-label={t('workspace.invitations.copyLink')}
-                        height="calc(var(--spacing) * 9)"
-                        width="calc(var(--spacing) * 9)"
+                        height={TOUCH_ICON_BUTTON_SIZE}
+                        width={TOUCH_ICON_BUTTON_SIZE}
                         className={stylex.props(styles.workspaceActionInk).className}
                         onClick={() => {
                           void onCopyInviteLink(getInviteLink(invitation));
@@ -1090,8 +1108,8 @@ export function MobileAccountSettings({
                           variant="ghost"
                           icon
                           aria-label={t('common.cancel')}
-                          height="calc(var(--spacing) * 9)"
-                          width="calc(var(--spacing) * 9)"
+                          height={TOUCH_ICON_BUTTON_SIZE}
+                          width={TOUCH_ICON_BUTTON_SIZE}
                           className={stylex.props(styles.workspaceDestructiveActionInk).className}
                           disabled={cancellingInvitationIds.has(invitation.id)}
                           onClick={() => {
@@ -1145,7 +1163,7 @@ export function MobileAccountSettings({
               actions={
                 <Button
                   size="small"
-                  height="calc(var(--spacing) * 8)"
+                  height={TOUCH_BUTTON_HEIGHT}
                   className={stylex.props(styles.actionSpacing).className}
                   onClick={() => {
                     setCliApiKeyDialogOpen(true);
@@ -1236,6 +1254,7 @@ export function MobileAccountSettings({
                     <Button
                       variant="secondary"
                       size="small"
+                      height={TOUCH_BUTTON_HEIGHT}
                       xstyle={styles.destructiveOutline}
                       onClick={() => setLeaveDialogOpen(true)}
                     >
@@ -1257,6 +1276,7 @@ export function MobileAccountSettings({
                   <Button
                     variant="secondary"
                     size="small"
+                    height={TOUCH_BUTTON_HEIGHT}
                     xstyle={styles.destructiveOutline}
                     onClick={() => {
                       // A live subscription blocks deletion; explain instead of
@@ -1285,6 +1305,7 @@ export function MobileAccountSettings({
                 <Button
                   variant="secondary"
                   size="small"
+                  height={TOUCH_BUTTON_HEIGHT}
                   data-testid="e2ee-account-recovery"
                   onClick={onOpenRecovery}
                 >
@@ -1304,6 +1325,7 @@ export function MobileAccountSettings({
                 <Button
                   variant="secondary"
                   size="small"
+                  height={TOUCH_BUTTON_HEIGHT}
                   xstyle={styles.destructiveOutline}
                   onClick={() => setDeleteAccountDialogOpen(true)}
                 >

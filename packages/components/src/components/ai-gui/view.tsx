@@ -678,6 +678,7 @@ const viewStyles = stylex.create({
     flexGrow: 0,
     flexShrink: 1,
     flexBasis: 'auto',
+    fontVariantNumeric: 'tabular-nums',
   },
   activityGroupLabelDesktop: {
     minWidth: 0,
@@ -685,6 +686,7 @@ const viewStyles = stylex.create({
     flexShrink: 1,
     flexBasis: 'auto',
     fontWeight: themeFontWeight.normal,
+    fontVariantNumeric: 'tabular-nums',
   },
 
   emptyState: {

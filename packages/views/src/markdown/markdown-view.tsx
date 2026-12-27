@@ -20,14 +20,40 @@ const styles = stylex.create({
   p: {
     marginBlock: 0,
     marginBottom: space[2],
+    textWrap: 'pretty',
     ':last-child': { marginBottom: 0 },
   },
   heading: {
-    marginTop: space[3],
-    marginBottom: space[1.5],
+    marginInline: 0,
     fontWeight: 600,
+    textWrap: 'balance',
+  },
+  h1: {
+    marginTop: { default: space[4], ':first-child': 0 },
+    marginBottom: space[1.5],
+    fontSize: '1.28em',
     lineHeight: 1.3,
-    ':first-child': { marginTop: 0 },
+    letterSpacing: '-0.025em',
+  },
+  h2: {
+    marginTop: { default: space[4], ':first-child': 0 },
+    marginBottom: space[1.5],
+    fontSize: '1.14em',
+    lineHeight: 1.3,
+    letterSpacing: '-0.02em',
+  },
+  h3: {
+    marginTop: { default: space[3], ':first-child': 0 },
+    marginBottom: space[1],
+    fontSize: '1em',
+    lineHeight: 1.35,
+    letterSpacing: '-0.01em',
+  },
+  h4: {
+    marginTop: { default: space[2], ':first-child': 0 },
+    marginBottom: space[1],
+    fontSize: '0.93em',
+    lineHeight: 1.35,
   },
   list: {
     marginBlock: 0,
@@ -78,6 +104,7 @@ const styles = stylex.create({
     width: '100%',
     borderCollapse: 'collapse',
     fontSize: '0.9em',
+    fontVariantNumeric: 'tabular-nums',
   },
   cell: {
     borderWidth: '1px',
@@ -120,9 +147,12 @@ export function MarkdownView({
         remarkPlugins={[remarkGfm]}
         components={{
           p: ({ children }) => <p {...stylex.props(styles.p)}>{children}</p>,
-          h1: ({ children }) => <h3 {...stylex.props(styles.heading)}>{children}</h3>,
-          h2: ({ children }) => <h3 {...stylex.props(styles.heading)}>{children}</h3>,
-          h3: ({ children }) => <h4 {...stylex.props(styles.heading)}>{children}</h4>,
+          h1: ({ children }) => <h3 {...stylex.props(styles.heading, styles.h1)}>{children}</h3>,
+          h2: ({ children }) => <h3 {...stylex.props(styles.heading, styles.h2)}>{children}</h3>,
+          h3: ({ children }) => <h4 {...stylex.props(styles.heading, styles.h3)}>{children}</h4>,
+          h4: ({ children }) => <h5 {...stylex.props(styles.heading, styles.h4)}>{children}</h5>,
+          h5: ({ children }) => <h6 {...stylex.props(styles.heading, styles.h4)}>{children}</h6>,
+          h6: ({ children }) => <h6 {...stylex.props(styles.heading, styles.h4)}>{children}</h6>,
           ul: ({ children }) => <ul {...stylex.props(styles.list)}>{children}</ul>,
           ol: ({ children }) => <ol {...stylex.props(styles.list)}>{children}</ol>,
           li: ({ children }) => <li {...stylex.props(styles.listItem)}>{children}</li>,

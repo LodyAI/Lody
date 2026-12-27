@@ -205,6 +205,9 @@
     font-family: var(--font-mono);
     font-size: 1em;
   }
+  :not(pre) > code {
+    font-size: 0.875em;
+  }
   small {
     font-size: 80%;
   }
@@ -336,8 +339,16 @@
     background: hsl(var(--background));
     color: hsl(var(--foreground));
     font-family: var(--font-sans);
-    -webkit-font-smoothing: antialiased;
+    -webkit-font-smoothing: auto;
+    -moz-osx-font-smoothing: auto;
+    text-autospace: normal;
     text-rendering: optimizeLegibility;
+  }
+
+  .dark body,
+  .crh-shell.dark {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 
   button:not(:disabled),

@@ -2,12 +2,13 @@ import { colors as uiColors } from '@lody/ui/tokens/colors.stylex';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { themeSpace as appSpace } from '../style/theme-scale.stylex';
 import * as stylex from '@stylexjs/stylex';
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Timer } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Dialog } from '@/ui/dialog';
+import { useTheme } from '@/theme-provider';
 import { formatSnoozeCountdown } from '@lody/shared';
 
 export type CustomSnoozeDialogTarget = {
@@ -41,18 +42,30 @@ export function CustomSnoozeDialog({
   onConfirm: (sessionId: string, snoozedUntil: number) => void;
 }) {
   const { t } = useTranslation();
+  const { theme, resolvedTheme } = useTheme();
+  const inputId = useId();
+  const feedbackId = useId();
   const safeNow = now instanceof Date ? now : new Date();
   const [openFor, setOpenFor] = useState<CustomSnoozeDialogTarget | null>(null);
   const [value, setValue] = useState(() =>
     toLocalDateTimeInputValue(defaultCustomSnoozeMs(safeNow))
   );
+  const [selectedPresetKey, setSelectedPresetKey] = useState<string | null>(null);
 
   if (target !== openFor) {
     setOpenFor(target);
     if (target) {
       setValue(toLocalDateTimeInputValue(defaultCustomSnoozeMs(safeNow)));
+      setSelectedPresetKey(null);
     }
   }
+
+  const isDark =
+    resolvedTheme === 'dark' ||
+    (theme === 'system' &&
+      typeof document !== 'undefined' &&
+      document.documentElement.classList.contains('dark'));
+  const colorSchemeStyle = isDark ? styles.colorSchemeDark : styles.colorSchemeLight;
 
   const nowMs = safeNow.getTime();
   const parsedMs = useMemo(() => {
@@ -65,13 +78,33 @@ export function CustomSnoozeDialog({
 
   const quickOffsets = useMemo(
     () => [
-      { label: t('sidebar.status.snooze.quick1h', '1h'), ms: nowMs + 60 * 60 * 1000 },
-      { label: t('sidebar.status.snooze.quick4h', '4h'), ms: nowMs + 4 * 60 * 60 * 1000 },
-      { label: t('sidebar.status.snooze.quick2d', '2d'), ms: nowMs + 2 * 24 * 60 * 60 * 1000 },
-      { label: t('sidebar.status.snooze.quick1w', '1w'), ms: nowMs + 7 * 24 * 60 * 60 * 1000 },
+      {
+        key: '1h',
+        label: t('sidebar.status.snooze.quick1h', '1h'),
+        inputValue: toLocalDateTimeInputValue(nowMs + 60 * 60 * 1000),
+      },
+      {
+        key: '4h',
+        label: t('sidebar.status.snooze.quick4h', '4h'),
+        inputValue: toLocalDateTimeInputValue(nowMs + 4 * 60 * 60 * 1000),
+      },
+      {
+        key: '2d',
+        label: t('sidebar.status.snooze.quick2d', '2d'),
+        inputValue: toLocalDateTimeInputValue(nowMs + 2 * 24 * 60 * 60 * 1000),
+      },
+      {
+        key: '1w',
+        label: t('sidebar.status.snooze.quick1w', '1w'),
+        inputValue: toLocalDateTimeInputValue(nowMs + 7 * 24 * 60 * 60 * 1000),
+      },
     ],
     [nowMs, t]
   );
+
+  const activePresetKey = isValid
+    ? (quickOffsets.find((preset) => preset.inputValue === value)?.key ?? selectedPresetKey)
+    : null;
 
   const handleSubmit = () => {
     if (!target || !isValid || parsedMs === null) return;
@@ -86,47 +119,72 @@ export function CustomSnoozeDialog({
         if (!open) onClose();
       }}
     >
-      <Dialog.Content xstyle={themeStyles.glyph}>
-        <Dialog.Header xstyle={themeStyles.copy}>
+      <Dialog.Content width={384} xstyle={colorSchemeStyle}>
+        <Dialog.Header>
           <Dialog.Title>{t('sidebar.status.snooze.customTitle', 'Snooze until…')}</Dialog.Title>
           {target?.title ? (
-            <Dialog.Description xstyle={themeStyles.hint}>{target.title}</Dialog.Description>
+            <Dialog.Description xstyle={styles.targetTitle}>{target.title}</Dialog.Description>
           ) : null}
         </Dialog.Header>
 
-        <div {...stylex.props(themeStyles.column)}>
-          <div {...stylex.props(themeStyles.row)}>
-            {quickOffsets.map((preset) => (
-              <Button
-                key={preset.label}
-                type="button"
-                variant="secondary"
-                size="small"
-                onClick={() => setValue(toLocalDateTimeInputValue(preset.ms))}
-              >
-                <Timer {...stylex.props(themeStyles.hint2)} aria-hidden="true" />
-                <span>{preset.label}</span>
-              </Button>
-            ))}
+        <div {...stylex.props(styles.body)}>
+          <div {...stylex.props(styles.presets)}>
+            {quickOffsets.map((preset) => {
+              const isActive = activePresetKey === preset.key;
+              return (
+                <Button
+                  key={preset.key}
+                  type="button"
+                  variant={isActive ? 'primary' : 'secondary'}
+                  size="small"
+                  aria-pressed={isActive}
+                  xstyle={styles.presetButton}
+                  onClick={() => {
+                    setValue(preset.inputValue);
+                    setSelectedPresetKey(preset.key);
+                  }}
+                >
+                  {preset.label}
+                </Button>
+              );
+            })}
           </div>
 
-          <Input
-            type="datetime-local"
-            value={value}
-            min={toLocalDateTimeInputValue(nowMs + 60_000)}
-            aria-label={t('sidebar.status.snooze.pickDateTime', 'Return to Focus at')}
-            onChange={(event) => setValue(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') {
-                event.preventDefault();
-                handleSubmit();
-              }
-            }}
-          />
+          <div {...stylex.props(styles.field)}>
+            <label htmlFor={inputId} {...stylex.props(styles.fieldLabel)}>
+              {t('sidebar.status.snooze.pickDateTime', 'Return to Focus at')}
+            </label>
+            <Input
+              id={inputId}
+              type="datetime-local"
+              value={value}
+              min={toLocalDateTimeInputValue(nowMs + 60_000)}
+              aria-invalid={!isValid}
+              aria-describedby={feedbackId}
+              xstyle={[styles.dateInput, colorSchemeStyle]}
+              onChange={(event) => {
+                const nextValue = event.target.value;
+                setValue(nextValue);
+                const matched = quickOffsets.find((preset) => preset.inputValue === nextValue);
+                setSelectedPresetKey(matched?.key ?? null);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  handleSubmit();
+                }
+              }}
+            />
+          </div>
 
           {previewCountdown ? (
-            <div {...stylex.props(themeStyles.row2)}>
-              <Timer {...stylex.props(themeStyles.copy3)} />
+            <div
+              id={feedbackId}
+              role="status"
+              aria-live="polite"
+              {...stylex.props(styles.countdownRow)}
+            >
+              <Timer {...stylex.props(styles.countdownIcon)} aria-hidden="true" />
               <span>
                 {t('sidebar.status.snooze.returnsIn', 'Returns to Focus in {{countdown}}', {
                   countdown: previewCountdown,
@@ -134,13 +192,13 @@ export function CustomSnoozeDialog({
               </span>
             </div>
           ) : (
-            <div {...stylex.props(themeStyles.copy4)}>
+            <div id={feedbackId} role="alert" {...stylex.props(styles.errorText)}>
               {t('sidebar.status.snooze.mustBeFuture', 'Choose a time in the future.')}
             </div>
           )}
         </div>
 
-        <Dialog.Footer xstyle={themeStyles.panel}>
+        <Dialog.Footer xstyle={styles.footer}>
           <Button variant="secondary" size="small" onClick={onClose}>
             {t('common.cancel', 'Cancel')}
           </Button>
@@ -153,21 +211,16 @@ export function CustomSnoozeDialog({
   );
 }
 
-const themeStyles = stylex.create({
-  glyph: {
-    maxWidth: '24rem',
-    gap: 0,
-    overflow: 'hidden',
-    padding: { default: 0, '@media (min-width: 640px)': 0 },
+const styles = stylex.create({
+  // The browser draws the native calendar icon and picker popup from color-scheme
+  // rather than the app's CSS variables, so match the active resolved theme.
+  colorSchemeDark: {
+    colorScheme: 'dark',
   },
-  copy: {
-    paddingInline: { default: appSpace[4], '@media (min-width: 640px)': appSpace[5] },
-    paddingBlock: appSpace[4],
-    paddingRight: { default: appSpace[12], '@media (min-width: 640px)': appSpace[12] },
-    textAlign: 'start',
+  colorSchemeLight: {
+    colorScheme: 'light',
   },
-  copy2: { fontSize: uiText.bodySize, lineHeight: uiText.bodyLeading },
-  hint: {
+  targetTitle: {
     minWidth: 0,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -176,32 +229,59 @@ const themeStyles = stylex.create({
     lineHeight: uiText.footnoteLeading,
     color: uiColors.secondaryLabel,
   },
-  column: {
+  body: {
     display: 'flex',
     flexDirection: 'column',
     gap: appSpace[3],
-    paddingInline: { default: appSpace[4], '@media (min-width: 640px)': appSpace[5] },
-    paddingBlock: appSpace[4],
   },
-  row: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: appSpace[1.5] },
-  hint2: { height: appSpace[3], width: appSpace[3], color: uiColors.secondaryLabel },
-  row2: {
+  presets: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: appSpace[1.5],
+  },
+  presetButton: {
+    fontVariantNumeric: 'tabular-nums',
+  },
+  field: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: appSpace[1.5],
+  },
+  fieldLabel: {
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontWeight: 500,
+    color: uiColors.secondaryLabel,
+  },
+  dateInput: {
+    fontVariantNumeric: 'tabular-nums',
+    '::-webkit-calendar-picker-indicator': {
+      cursor: 'pointer',
+      opacity: 0.78,
+    },
+  },
+  countdownRow: {
     display: 'flex',
     alignItems: 'center',
     gap: appSpace[1.5],
     fontSize: uiText.footnoteSize,
     lineHeight: uiText.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: uiColors.secondaryLabel,
   },
-  copy3: { height: appSpace[3.5], width: appSpace[3.5], color: uiColors.warning },
-  copy4: {
+  countdownIcon: {
+    height: appSpace[3.5],
+    width: appSpace[3.5],
+    flexShrink: 0,
+    color: uiColors.warning,
+  },
+  errorText: {
     fontSize: uiText.footnoteSize,
     lineHeight: uiText.footnoteLeading,
     color: uiColors.destructive,
   },
-  panel: {
-    backgroundColor: uiColors.secondaryBackground,
-    paddingInline: { default: appSpace[4], '@media (min-width: 640px)': appSpace[5] },
-    paddingBlock: appSpace[3],
+  footer: {
+    paddingBlockStart: appSpace[1],
   },
 });

@@ -97,6 +97,7 @@ vi.mock('../src/providers/convex-provider', () => ({
 }));
 
 import { AcceptInvitationComponent } from '../src/routes/invite/$invitationId';
+import { AcceptInvitationPage } from '../src/components/pages/accept-invitation-page';
 
 describe('AcceptInvitationComponent', () => {
   let container: HTMLDivElement;
@@ -288,5 +289,41 @@ describe('AcceptInvitationComponent', () => {
     expect(mocks.previewArgs.at(-1)).toEqual({ invitationId: 'inv-2' });
     expect(container.textContent).toContain('Beta Labs');
     expect(buttonByText('Accept invitation')).toBeDefined();
+  });
+
+  it('orders Back to home before Retry in error states and compares emails in account_mismatch', async () => {
+    await act(async () =>
+      root.render(
+        <AcceptInvitationPage
+          state="error"
+          errorMessage="Unavailable"
+          onRetry={vi.fn()}
+          onBackHome={vi.fn()}
+        />
+      )
+    );
+    const errorButtons = [...container.querySelectorAll('button')].map((b) => b.textContent);
+    expect(errorButtons).toEqual(['Back to home', 'Retry']);
+
+    await act(async () =>
+      root.render(
+        <AcceptInvitationPage
+          state="account_mismatch"
+          invitationOrganizationName="PKU Research Lab"
+          recipientEmailMasked="h***@nsd.pku.edu.cn"
+          currentUserEmail="personal@example.com"
+          invitationRole="member"
+          onBackHome={vi.fn()}
+          onSwitchAccount={vi.fn()}
+        />
+      )
+    );
+    expect(container.querySelector('dl')).not.toBeNull();
+    expect(container.textContent).toContain('Invited email');
+    expect(container.textContent).toContain('h***@nsd.pku.edu.cn');
+    expect(container.textContent).toContain('Signed in as');
+    expect(container.textContent).toContain('personal@example.com');
+    const mismatchButtons = [...container.querySelectorAll('button')].map((b) => b.textContent);
+    expect(mismatchButtons).toEqual(['Back to home', 'Switch account']);
   });
 });

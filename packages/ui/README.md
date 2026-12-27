@@ -5,27 +5,27 @@ tokens. Product surfaces compose these primitives through
 `@lody/components`; the package does not contain product workflows or platform
 behavior.
 
-| Area                | Responsibility                                                                                                                            |
-| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/tokens`        | Semantic color, type, spacing, motion, radius, and elevation tokens                                                                       |
-| `src/theme`         | Applies light or dark StyleX themes to a subtree                                                                                          |
-| `src/button`        | Base UI Button behavior and Lody variants, sizes, tones, and shapes; `ButtonGroup` joins buttons into one segmented control               |
+| Area                | Responsibility                                                                                                                                    |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/tokens`        | Semantic color, type, spacing, motion, radius, and elevation tokens                                                                               |
+| `src/theme`         | Applies light or dark StyleX themes to a subtree                                                                                                  |
+| `src/button`        | Base UI Button behavior and Lody variants, sizes, tones, and shapes; `ButtonGroup` joins buttons into one segmented control                       |
 | `src/field`         | Base UI Field composition: label, Input, Textarea, NumberField, PasswordInput, Slider, Checkbox, Radio, Switch, Select, Combobox, help, and error |
-| `src/popup`         | The floating surface a list, a menu or a popover opens on, and its tokens                                                                 |
-| `src/menu`          | Menu, ContextMenu and Menubar: commands on that surface                                                                                   |
-| `src/popover`       | The same surface holding content rather than rows: `Popover` pressed open, `PreviewCard` hovered open                                     |
-| `src/dialog`        | Dialog and AlertDialog: the modal rung, and its tokens                                                                                    |
-| `src/drawer`        | The same rung, arriving from an edge and draggable back out                                                                               |
-| `src/tooltip`       | The small floating chip that names what is under the pointer                                                                              |
-| `src/focus`         | Focus modality: rings for keyboard navigation, none for focus a pointer user never moved                                                  |
-| `src/disclosure`    | Tabs, Accordion and Collapsible: a trigger, and the thing it shows                                                                        |
-| `src/toggle`        | Toggle, ToggleGroup and Toolbar: a control that stays pressed, and the bar holding it                                                     |
-| `src/feedback`      | Alert, Toast, Progress, Skeleton and Spinner: what the system says back                                                                   |
-| `src/card`          | The card rung as a component: a block of a page, and its tokens                                                                           |
-| `src/badge`         | A standing fact about the thing beside it, on no rung at all                                                                              |
-| `src/separator`     | The one line the rules allow: between the rows of a list or a table                                                                       |
-| `src/gallery`       | The token board: every token and primitive state, in both palettes                                                                        |
-| `stylex-options.ts` | Shared compiler configuration for source-consuming hosts                                                                                  |
+| `src/popup`         | The floating surface a list, a menu or a popover opens on, and its tokens                                                                         |
+| `src/menu`          | Menu, ContextMenu and Menubar: commands on that surface                                                                                           |
+| `src/popover`       | The same surface holding content rather than rows: `Popover` pressed open, `PreviewCard` hovered open                                             |
+| `src/dialog`        | Dialog and AlertDialog: the modal rung, and its tokens                                                                                            |
+| `src/drawer`        | The same rung, arriving from an edge and draggable back out                                                                                       |
+| `src/tooltip`       | The small floating chip that names what is under the pointer                                                                                      |
+| `src/focus`         | Focus modality: rings for keyboard navigation, none for focus a pointer user never moved                                                          |
+| `src/disclosure`    | Tabs, Accordion and Collapsible: a trigger, and the thing it shows                                                                                |
+| `src/toggle`        | Toggle, ToggleGroup and Toolbar: a control that stays pressed, and the bar holding it                                                             |
+| `src/feedback`      | Alert, Toast, Progress, Skeleton and Spinner: what the system says back                                                                           |
+| `src/card`          | The card rung as a component: a block of a page, and its tokens                                                                                   |
+| `src/badge`         | A standing fact about the thing beside it, on no rung at all                                                                                      |
+| `src/separator`     | The one line the rules allow: between the rows of a list or a table                                                                               |
+| `src/gallery`       | The token board: every token and primitive state, in both palettes                                                                                |
+| `stylex-options.ts` | Shared compiler configuration for source-consuming hosts                                                                                          |
 
 Consumers compile this package's source with `@stylexjs/unplugin` and its exported
 StyleX options. Visual choices use component props. `className` is available for
@@ -45,7 +45,7 @@ Card's existing surface and title tokens are available at
 `@lody/ui/card/card.tokens.stylex`.
 
 `Card.Title` accepts optional `fontWeight` and `letterSpacing` for owned title
-typography. Omission keeps weight600 and the live `text.controlTracking` reader.
+typography. Omission keeps weight 600 and the live `text.headingTracking` reader.
 Explicit values write those physical CSS fields with inline priority; CSS-wide
 keywords and invalid variable references keep their browser inheritance behavior.
 The Gallery measures550 and0.04em without changing other card titles.
@@ -97,7 +97,9 @@ between states on their existing variant or verified styling contract.
 The existing `text` tokens derive sizes and leading from document `--ui-font-size`
 (14px when unset), so body, controls, hints and headings scale once, including
 portalled overlays. Their 14px-baseline roles are caption 11/16, footnote 12/16,
-subheadline 13/18, body 14/20, headline 16/24 and title 18/24 (size/leading).
+subheadline 13/18, body 14/20, callout 15/21, headline 16/22 and title 18/24
+(size/leading), with `controlTracking` (-0.01em) on controls and `headingTracking`
+(-0.015em) on `headline`/`title` headings.
 Product integration and terminal preference behavior are specified in
 [Interface typography](../../specs/interface-typography.md).
 

@@ -293,6 +293,7 @@ export function MobileAboutSettings() {
                 {isDownloaded ? (
                   <Button
                     size="small"
+                    height="calc(var(--spacing) * 9)"
                     onClick={() => {
                       void handleQuitAndInstall();
                     }}
@@ -312,6 +313,7 @@ export function MobileAboutSettings() {
                   <Button
                     variant="secondary"
                     size="small"
+                    height="calc(var(--spacing) * 9)"
                     onClick={() => {
                       void handleCheckForUpdates();
                     }}

@@ -191,6 +191,7 @@ const styles = stylex.create({
     letterSpacing: '-0.02em',
     fontWeight: 600,
     color: colors.label,
+    textWrap: 'balance',
   },
   copy: {
     margin: 0,

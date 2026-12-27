@@ -16,6 +16,7 @@ import {
   toStatusViewSession,
   type SidebarUpdatedItem,
 } from '@/components/sidebar-updated-session-list';
+import { CustomSnoozeDialog } from '@/components/sidebar-status-snooze-dialog';
 import { SidebarRowEndSlot, sidebarIdleSessionIdsAtom } from '@/components/sidebar-row-shared';
 import { sidebarIdleSessionIds } from '@/lib/sidebar-status-group';
 import { pinnedDropBeforeId } from '@/lib/status-view-state';
@@ -734,5 +735,152 @@ describe('Status view write gate', () => {
     flushSync(() => gateRoot?.unmount());
     gateContainer?.remove();
     expect(writableFor(ordinary)()).toBe(true);
+  });
+});
+
+describe('CustomSnoozeDialog', () => {
+  let dialogRoot: Root | undefined;
+  let dialogContainer: HTMLDivElement | undefined;
+
+  beforeEach(async () => {
+    await initI18n('en');
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    dialogContainer = document.createElement('div');
+    document.body.appendChild(dialogContainer);
+    dialogRoot = createRoot(dialogContainer);
+  });
+
+  afterEach(async () => {
+    if (dialogRoot) {
+      await act(async () => {
+        dialogRoot?.unmount();
+      });
+    }
+    dialogRoot = undefined;
+    dialogContainer?.remove();
+    dialogContainer = undefined;
+    document.documentElement.classList.remove('dark', 'light');
+  });
+
+  it('wires label and live feedback, tracks active icon-free presets, and validates future times', async () => {
+    const now = new Date('2026-12-22T10:00:00');
+    const onClose = vi.fn();
+    const onConfirm = vi.fn();
+
+    await act(async () => {
+      dialogRoot?.render(
+        React.createElement(CustomSnoozeDialog, {
+          target: { sessionId: 'sess-1', title: 'Refactor sidebar' },
+          now,
+          onClose,
+          onConfirm,
+        })
+      );
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      );
+    });
+
+    const input = document.body.querySelector<HTMLInputElement>('input[type="datetime-local"]');
+    expect(input).not.toBeNull();
+    const label = document.body.querySelector<HTMLLabelElement>(`label[for="${input?.id}"]`);
+    expect(label?.textContent).toContain('Return to Focus at');
+    expect(input?.getAttribute('aria-invalid')).toBe('false');
+
+    const describedBy = input?.getAttribute('aria-describedby');
+    expect(describedBy).toBeTruthy();
+    const feedback = document.getElementById(describedBy!);
+    expect(feedback?.getAttribute('role')).toBe('status');
+    expect(feedback?.getAttribute('aria-live')).toBe('polite');
+
+    const presetButtons = [...document.body.querySelectorAll<HTMLButtonElement>('button')].filter(
+      (btn) => ['1h', '4h', '2d', '1w'].includes(btn.textContent?.trim() ?? '')
+    );
+    expect(presetButtons.map((b) => b.textContent?.trim())).toEqual(['1h', '4h', '2d', '1w']);
+    for (const btn of presetButtons) {
+      expect(btn.querySelector('svg')).toBeNull();
+      expect(btn.getAttribute('aria-pressed')).toBe('false');
+    }
+
+    await act(async () => {
+      presetButtons[1]?.click();
+    });
+    expect(presetButtons[1]?.getAttribute('aria-pressed')).toBe('true');
+    expect(presetButtons[1]?.getAttribute('data-variant')).toBe('primary');
+    expect(presetButtons[0]?.getAttribute('aria-pressed')).toBe('false');
+
+    const nativeValueSetter = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      'value'
+    )?.set;
+    await act(async () => {
+      nativeValueSetter?.call(input, '2026-12-22T09:00');
+      input?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(presetButtons[1]?.getAttribute('aria-pressed')).toBe('false');
+    expect(input?.getAttribute('aria-invalid')).toBe('true');
+    const alertFeedback = document.getElementById(input?.getAttribute('aria-describedby') ?? '');
+    expect(alertFeedback?.getAttribute('role')).toBe('alert');
+    expect(alertFeedback?.textContent).toContain('Choose a time in the future.');
+
+    const submitBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
+      (btn) => btn.textContent?.trim() === 'Snooze'
+    );
+    expect(submitBtn?.disabled).toBe(true);
+
+    await act(async () => {
+      presetButtons[0]?.click();
+    });
+    expect(submitBtn?.disabled).toBe(false);
+    await act(async () => {
+      submitBtn?.click();
+    });
+    expect(onConfirm).toHaveBeenCalledOnce();
+    expect(onConfirm.mock.calls[0]?.[0]).toBe('sess-1');
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it('switches the datetime input color-scheme class when dark mode is active', async () => {
+    const now = new Date('2026-12-22T10:00:00');
+    const target = { sessionId: 'sess-2', title: 'Dark theme snooze' };
+
+    await act(async () => {
+      dialogRoot?.render(
+        React.createElement(CustomSnoozeDialog, {
+          target,
+          now,
+          onClose: vi.fn(),
+          onConfirm: vi.fn(),
+        })
+      );
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      );
+    });
+    const lightClassName = document.body.querySelector<HTMLInputElement>(
+      'input[type="datetime-local"]'
+    )?.className;
+
+    document.documentElement.classList.add('dark');
+    await act(async () => {
+      dialogRoot?.render(
+        React.createElement(CustomSnoozeDialog, {
+          target: { sessionId: 'sess-2', title: 'Dark theme snooze' },
+          now,
+          onClose: vi.fn(),
+          onConfirm: vi.fn(),
+        })
+      );
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      );
+    });
+    const darkClassName = document.body.querySelector<HTMLInputElement>(
+      'input[type="datetime-local"]'
+    )?.className;
+
+    expect(lightClassName).toBeTruthy();
+    expect(darkClassName).toBeTruthy();
+    expect(darkClassName).not.toBe(lightClassName);
   });
 });

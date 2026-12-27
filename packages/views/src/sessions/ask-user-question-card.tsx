@@ -212,6 +212,7 @@ const styles = stylex.create({
     gap: space[1],
     fontSize: text.captionSize,
     lineHeight: text.captionLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.tertiaryLabel,
   },
   glyph12: { display: 'block', flexShrink: 0, width: '12px', height: '12px' },
