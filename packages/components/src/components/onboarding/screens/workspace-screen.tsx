@@ -609,6 +609,8 @@ export function WorkspaceScreenView({
 interface WorkspaceScreenProps {
   onBack: () => void;
   onNext: () => void;
+  /** The only workspace, not yet active: enter it once without asking. */
+  autoConfirmWorkspaceId?: string | null;
 }
 
 /** Wraps a failed content-mode check so the toast keeps the generic switch copy. */
@@ -679,7 +681,7 @@ function WorkspaceSlugAvailabilityProbe({
   return null;
 }
 
-export function WorkspaceScreen({ onBack, onNext }: WorkspaceScreenProps) {
+export function WorkspaceScreen({ onBack, onNext, autoConfirmWorkspaceId }: WorkspaceScreenProps) {
   const navigate = useNavigate();
   const { t } = useTranslation();
   const analytics = useOnboardingAnalytics();
@@ -1048,6 +1050,19 @@ export function WorkspaceScreen({ onBack, onNext }: WorkspaceScreenProps) {
     writePending,
     workspaces,
   ]);
+
+  // One attempt per mount; a failure leaves the list and its toast for a manual retry.
+  const autoConfirmedRef = useRef(false);
+  useEffect(() => {
+    if (autoConfirmedRef.current || !autoConfirmWorkspaceId || writePending) return;
+    if (!workspaces.some((workspace) => workspace.id === autoConfirmWorkspaceId)) return;
+    if (selectedWorkspaceId !== autoConfirmWorkspaceId) {
+      setSelectedWorkspaceId(autoConfirmWorkspaceId);
+      return;
+    }
+    autoConfirmedRef.current = true;
+    handleConfirmSelection();
+  }, [autoConfirmWorkspaceId, handleConfirmSelection, selectedWorkspaceId, workspaces, writePending]);
 
   const handleSubmitCreate = useCallback(() => {
     const trimmedName = newName.trim();

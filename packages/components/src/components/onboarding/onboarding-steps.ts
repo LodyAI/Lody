@@ -39,12 +39,15 @@ export function getDesktopOnboardingSteps(input: {
 export function resolveSoleOnboardingWorkspace(
   state: WorkspacesState,
   mayBeEncrypted: (workspace: WorkspaceSummary) => boolean
-): { id: string; slug: string } | null {
+): { id: string; slug: string; active: boolean } | null {
   if (state.status !== 'ready' || state.workspaces.length !== 1) return null;
   const [workspace] = state.workspaces;
-  if (!workspace?.slug || workspace.id !== state.activeWorkspaceId) return null;
-  if (mayBeEncrypted(workspace)) return null;
-  return { id: workspace.id, slug: workspace.slug };
+  if (!workspace?.slug || mayBeEncrypted(workspace)) return null;
+  return {
+    id: workspace.id,
+    slug: workspace.slug,
+    active: workspace.id === state.activeWorkspaceId,
+  };
 }
 
 const DEFAULT_DESKTOP_STEPS = getDesktopOnboardingSteps({

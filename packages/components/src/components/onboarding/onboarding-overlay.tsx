@@ -26,7 +26,7 @@ import {
   getAllProviderSetupsAtom,
 } from '@/atoms/agents';
 import { localMachineIdAtom } from '@/atoms/local-probe';
-import { setWorkspaceContextAtom } from '@/atoms/workspace-context';
+import { currentWorkspaceIdAtom, setWorkspaceContextAtom } from '@/atoms/workspace-context';
 import { isListedEncryptedWorkspace } from '@/components/e2ee/encrypted-workspace-mark';
 import { lodyAgentSpotlightEnabledAtom, lodyAgentSpotlightSeenAtom } from '@/atoms/settings';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
@@ -148,6 +148,9 @@ export function OnboardingOverlay({
         : null,
     [accountId, multiWorkspace, workspaceState]
   );
+  // Only an already active workspace is entered without the step; otherwise the step activates it.
+  const enteredSoleWorkspace = soleWorkspace?.active ? soleWorkspace : null;
+  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
   const setWorkspaceContext = useSetAtom(setWorkspaceContextAtom);
   const [persistedPhase, setPersistedPhase] = useAtom(desktopOnboardingPhaseAtom);
   const [draft, setDraft] = useAtom(desktopOnboardingDraftAtom);
@@ -166,15 +169,15 @@ export function OnboardingOverlay({
         cloudAccount,
         multiWorkspace,
         localWorkspaces,
-        soleWorkspace: soleWorkspace !== null,
+        soleWorkspace: enteredSoleWorkspace !== null,
       }),
-    [cloudAccount, localWorkspaces, multiWorkspace, soleWorkspace]
+    [cloudAccount, enteredSoleWorkspace, localWorkspaces, multiWorkspace]
   );
   const phase = resolveDesktopOnboardingPhase(persistedPhase, {
     cloudAccount,
     multiWorkspace,
     localWorkspaces,
-    soleWorkspace: soleWorkspace !== null,
+    soleWorkspace: enteredSoleWorkspace !== null,
     hasAgent: draft.provider?.kind === 'agentConfig',
     hasProject: draft.project !== null,
   });
@@ -217,14 +220,15 @@ export function OnboardingOverlay({
   );
   // A signed-in account would only flash the login step, which advances itself.
   const visitsLogin = hasLoginStep && !(cloudAccount && session.status === 'authenticated');
+  const workspaceStepAhead = multiWorkspace && enteredSoleWorkspace === null;
   const goAfterCeremony = useCallback(
     () =>
-      advanceTo(visitsLogin ? 'login' : multiWorkspace ? 'workspace' : 'providers', 'continue'),
-    [advanceTo, multiWorkspace, visitsLogin]
+      advanceTo(visitsLogin ? 'login' : workspaceStepAhead ? 'workspace' : 'providers', 'continue'),
+    [advanceTo, visitsLogin, workspaceStepAhead]
   );
   const goAfterLogin = useCallback(
-    () => advanceTo(multiWorkspace ? 'workspace' : 'providers', 'authenticated'),
-    [advanceTo, multiWorkspace]
+    () => advanceTo(workspaceStepAhead ? 'workspace' : 'providers', 'authenticated'),
+    [advanceTo, workspaceStepAhead]
   );
   const startWithoutAccount = useCallback(() => {
     advanceTo('providers', 'skip');
@@ -242,15 +246,24 @@ export function OnboardingOverlay({
       ),
     [advanceTo, multiWorkspace, soleWorkspace, visitsLogin]
   );
-  // The Workspace step would only confirm the one active workspace, so enter it directly.
+  // The onboarding route publishes no workspace context, and it is lost on reload.
+  const soleContextPending =
+    enteredSoleWorkspace !== null &&
+    phase !== 'ceremony' &&
+    phase !== 'login' &&
+    currentWorkspaceId !== enteredSoleWorkspace.id;
   useEffect(() => {
-    if (persistedPhase !== 'workspace' || soleWorkspace === null) return;
+    if (!soleContextPending || enteredSoleWorkspace === null) return;
     setWorkspaceContext({
-      slug: soleWorkspace.slug,
-      workspaceId: soleWorkspace.id as WorkspaceId,
+      slug: enteredSoleWorkspace.slug,
+      workspaceId: enteredSoleWorkspace.id as WorkspaceId,
     });
-    setPersistedPhase('providers');
-  }, [persistedPhase, setPersistedPhase, setWorkspaceContext, soleWorkspace]);
+  }, [enteredSoleWorkspace, setWorkspaceContext, soleContextPending]);
+  useEffect(() => {
+    if (persistedPhase === 'workspace' && enteredSoleWorkspace !== null) {
+      setPersistedPhase('providers');
+    }
+  }, [enteredSoleWorkspace, persistedPhase, setPersistedPhase]);
 
   // The summary must tell the truth about a pending setup: a failed task is
   // not "still progressing", and a deleted one is no longer pending at all.
@@ -426,6 +439,7 @@ export function OnboardingOverlay({
         key="workspace"
         onBack={() => advanceTo(cloudAccount && visitsLogin ? 'login' : 'ceremony', 'back')}
         onNext={() => advanceTo('providers')}
+        autoConfirmWorkspaceId={soleWorkspace && !soleWorkspace.active ? soleWorkspace.id : null}
       />
     ),
     providers: (
@@ -520,7 +534,7 @@ export function OnboardingOverlay({
             <div {...stylex.props(styles.screen)}>{screens[phase]}</div>
           ) : (
             <div {...stylex.props(styles.screen)}>
-              <OnboardingShellHost>{screens[phase]}</OnboardingShellHost>
+              <OnboardingShellHost>{soleContextPending ? null : screens[phase]}</OnboardingShellHost>
             </div>
           )}
         </div>
