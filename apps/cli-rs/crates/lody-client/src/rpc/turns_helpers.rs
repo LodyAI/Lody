@@ -901,7 +901,7 @@ pub(super) fn resolve_agent_identity(
         .then_some((cli, trimmed_str(config.get("agentType"))?))
 }
 
-pub(super) fn resolve_project_object(
+pub(crate) fn resolve_project_object(
     workspace_rows: &[FlockRow],
     meta_rows: &[FlockRow],
     project_id: Option<&str>,
