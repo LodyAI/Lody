@@ -17,6 +17,7 @@ import {
   type PrTabViewProps,
   type PrTabViewState,
 } from '../src/components/sessions/pr-tab-view';
+import { PrMergeButton } from '../src/components/sessions/pr-merge-button';
 import { PrLinkProvider, type PrLinkTarget } from '../src/components/ai-gui/pr-link-context';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
@@ -910,5 +911,87 @@ describe('PrTabView merge card', () => {
     expect(menuTrigger).not.toBeNull();
     expect(menuTrigger?.textContent).toContain('Environments (2)');
     expect(card?.querySelector('[data-pr-environment-menu]')).toBeNull();
+  });
+});
+
+describe('PrMergeButton', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  afterEach(() => {
+    if (root) flushSync(() => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+  });
+
+  const renderMergeButton = (props: Parameters<typeof PrMergeButton>[0]) => {
+    if (!container) {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+    }
+    flushSync(() => {
+      root?.render(withTestI18n(createElement(PrMergeButton, props), testI18n));
+    });
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>('button')];
+    return { main: buttons[0], trigger: buttons[1] };
+  };
+
+  it('uses primary for enabled ready split buttons and unifies disabled ready buttons to secondary', () => {
+    const onMerge = vi.fn();
+    const onSelectMethod = vi.fn();
+
+    const enabled = renderMergeButton({
+      method: 'squash',
+      tone: 'ready',
+      onMerge,
+      onSelectMethod,
+    });
+    expect(enabled.main?.getAttribute('data-variant')).toBe('primary');
+    expect(enabled.trigger?.getAttribute('data-variant')).toBe('primary');
+    expect(enabled.main?.disabled).toBe(false);
+    expect(enabled.trigger?.disabled).toBe(false);
+    flushSync(() => enabled.main?.click());
+    expect(onMerge).toHaveBeenCalledWith('squash');
+
+    const disabledReady = renderMergeButton({
+      method: 'squash',
+      tone: 'ready',
+      disabled: true,
+      onMerge,
+      onSelectMethod,
+    });
+    expect(disabledReady.main?.getAttribute('data-variant')).toBe('secondary');
+    expect(disabledReady.trigger?.getAttribute('data-variant')).toBe('secondary');
+    expect(disabledReady.main?.disabled).toBe(true);
+    expect(disabledReady.trigger?.disabled).toBe(false);
+  });
+
+  it('keeps both segments primary while merging and unifies to secondary when onMerge is omitted', () => {
+    const onSelectMethod = vi.fn();
+
+    const merging = renderMergeButton({
+      method: 'squash',
+      tone: 'ready',
+      isMerging: true,
+      onMerge: vi.fn(),
+      onSelectMethod,
+    });
+    expect(merging.main?.getAttribute('data-variant')).toBe('primary');
+    expect(merging.trigger?.getAttribute('data-variant')).toBe('primary');
+    expect(merging.main?.disabled).toBe(true);
+    expect(merging.trigger?.disabled).toBe(true);
+    expect(merging.main?.textContent).toContain('Merging…');
+
+    const noHandler = renderMergeButton({
+      method: 'squash',
+      tone: 'ready',
+      onSelectMethod,
+    });
+    expect(noHandler.main?.getAttribute('data-variant')).toBe('secondary');
+    expect(noHandler.trigger?.getAttribute('data-variant')).toBe('secondary');
+    expect(noHandler.main?.disabled).toBe(true);
+    expect(noHandler.trigger?.disabled).toBe(false);
   });
 });
