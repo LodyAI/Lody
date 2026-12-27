@@ -2463,6 +2463,7 @@ mod wave_b_controls {
     struct WaveBAcpState {
         seq: AtomicUsize,
         probe_count: AtomicUsize,
+        advertises_session_activity: std::sync::atomic::AtomicBool,
         launches: Mutex<Vec<(String, PathBuf, Option<String>)>>,
         prompts: Mutex<Vec<(String, String)>>,
         terminated: Mutex<Vec<String>>,
@@ -2484,6 +2485,11 @@ mod wave_b_controls {
     impl AcpSessionPort for WaveBAcpSession {
         fn acp_session_id(&self) -> &str {
             &self.acp_session_id
+        }
+        fn advertises_session_activity(&self) -> bool {
+            self.state
+                .advertises_session_activity
+                .load(Ordering::SeqCst)
         }
         fn observed_capabilities(&self) -> Option<lody_ports::AcpObservedSessionCapabilities> {
             self.observed.clone().or_else(|| {
@@ -2924,7 +2930,7 @@ mod wave_b_controls {
             let mut q = acp_state.observed_queue.lock().expect("observed");
             q.push_back(degraded_obs.clone());
             q.push_back(degraded_obs.clone());
-            q.push_back(degraded_obs);
+            q.push_back(degraded_obs.clone());
         }
         let sid2 = "s-degraded-quarantine";
         let mut meta2 = meta1.clone();
@@ -3016,6 +3022,150 @@ mod wave_b_controls {
         assert!(acp_state.launches.lock().unwrap().len() > launches_before_t3);
         finish_prompt(&acp_state, &acp_sid_t3, "fresh-ok");
         wait_for_settled(&hub, &push_sig, &ws, sid2, "t3").await;
+
+        // Scenario C: Degraded startup with active native background work stays alive through
+        // `Running` -> `Background` (emitting late chunks) and retires once `Idle` arrives.
+        acp_state
+            .advertises_session_activity
+            .store(true, Ordering::SeqCst);
+        {
+            let mut q = acp_state.observed_queue.lock().expect("observed");
+            q.push_back(degraded_obs.clone());
+            q.push_back(degraded_obs);
+        }
+        let sid3 = "s-degraded-native-work";
+        let mut meta3 = meta1.clone();
+        meta3.insert("id".to_string(), json!(sid3));
+        meta3.insert("latestUserMsgId".to_string(), json!("t4"));
+        hub.create_loro_session_meta(&ws, sid3, &meta3).unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid3,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t4".to_string(),
+                user_id: "u-owner".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "start background work".to_string(),
+                items: None,
+                input_config: json!({
+                    "prompt": "start background work",
+                    "agentConfigId": "cfg-degraded",
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "modelId": "model-ok",
+                }),
+                timestamp: "2026-01-01T00:00:03.000Z".to_string(),
+            },
+        )
+        .unwrap();
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+        let (acp_sid_bg, _) = wait_for_prompt_count(&acp_state, 4).await;
+        let bg_sink = acp_state
+            .sinks_by_id
+            .lock()
+            .expect("sinks")
+            .get(&acp_sid_bg)
+            .cloned()
+            .expect("bg sink");
+        bg_sink.on_acp_event(AcpInboundEvent::SessionActivity {
+            activity: lody_ports::AcpNativeActivity::Running,
+        });
+        bg_sink.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "subagent started".to_string(),
+        });
+        bg_sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+
+        // Wait until turn t4 is marked handled while native activity is Running.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut rx = push_sig.subscribe();
+            loop {
+                if let Ok(Some(meta)) = hub.read_session_meta_entry(&ws, sid3)
+                    && meta.last_handled_user_msg_id.as_deref() == Some("t4")
+                {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    panic!("push_sig dropped");
+                }
+            }
+        })
+        .await
+        .expect("turn t4 handled while native work running");
+
+        let wait_history_contains = |needle: &str| {
+            let hub = &hub;
+            let push_sig = &push_sig;
+            let ws = &ws;
+            let needle = needle.to_string();
+            async move {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    let mut rx = push_sig.subscribe();
+                    loop {
+                        let entries = hub
+                            .read_loro_session_history_entries(ws, sid3)
+                            .unwrap_or_default();
+                        if entries
+                            .iter()
+                            .any(|entry| entry.to_string().contains(&needle))
+                        {
+                            return;
+                        }
+                        if rx.changed().await.is_err() {
+                            panic!("push_sig dropped while waiting for {needle}");
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for history containing {needle}"));
+            }
+        };
+
+        // Late chunk during Running proves ensure_turn_settled_on_exit kept the agent alive.
+        bg_sink.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: " late-running".to_string(),
+        });
+        wait_history_contains("late-running").await;
+        assert!(
+            !acp_state.terminated.lock().unwrap().contains(&acp_sid_bg),
+            "degraded agent must not be terminated while native work is Running"
+        );
+
+        // Transition Running -> Background: agent must remain alive.
+        bg_sink.on_acp_event(AcpInboundEvent::SessionActivity {
+            activity: lody_ports::AcpNativeActivity::Background,
+        });
+        bg_sink.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: " late-bg".to_string(),
+        });
+        wait_history_contains("late-bg").await;
+        assert!(
+            !acp_state.terminated.lock().unwrap().contains(&acp_sid_bg),
+            "degraded agent must not be terminated while native work is Background"
+        );
+
+        // Transition Background -> Idle: idle pump retires agent cleanly without deadlocking.
+        bg_sink.on_acp_event(AcpInboundEvent::SessionActivity {
+            activity: lody_ports::AcpNativeActivity::Idle,
+        });
+        let mut terminated_rx = acp_state.terminated_notify.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if acp_state.terminated.lock().unwrap().contains(&acp_sid_bg) {
+                    return;
+                }
+                if terminated_rx.changed().await.is_err() {
+                    panic!("terminated signal dropped");
+                }
+            }
+        })
+        .await
+        .expect("degraded agent must retire once native work reports Idle");
+        wait_for_settled(&hub, &push_sig, &ws, sid3, "t4").await;
         let _ = runtime.shutdown().await;
     }
 

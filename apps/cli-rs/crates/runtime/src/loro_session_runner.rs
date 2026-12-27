@@ -2563,9 +2563,34 @@ impl LoroSessionRunner {
             match compute_pending_exit(slot) {
                 LoroPendingExit::Done => {
                     // Closes cancel-before-AgentPrepared race where a quarantined warm agent
-                    // was installed into `slot.warm` without entering `Settling.agent`.
-                    if slot.lock().warm.as_ref().is_some_and(|w| !w.is_reusable()) {
-                        self.drop_warm_agent(slot).await;
+                    // was installed into `slot.warm` without entering `Settling.agent`, without
+                    // terminating a degraded instance intentionally retained by `Idle.warm_agent`
+                    // for active native background work.
+                    let orphan_non_reusable_id = {
+                        let guard = slot.lock();
+                        let kernel_retained_id = match &guard.state.phase {
+                            SessionPhase::Idle {
+                                warm_agent: Some(a),
+                                ..
+                            } => Some(a.agent_instance_id.as_str()),
+                            _ => None,
+                        };
+                        guard
+                            .warm
+                            .as_ref()
+                            .filter(|w| {
+                                !w.is_reusable()
+                                    && kernel_retained_id != Some(w.instance_id.as_str())
+                            })
+                            .map(|w| w.instance_id.clone())
+                    };
+                    if let Some(instance_id) = orphan_non_reusable_id {
+                        self.retire_warm_agent_bounded(
+                            slot,
+                            Some(&instance_id),
+                            self.cancel_drain_timeout,
+                        )
+                        .await;
                     }
                     slot.lock().resolve_cancel_waiters();
                     break;

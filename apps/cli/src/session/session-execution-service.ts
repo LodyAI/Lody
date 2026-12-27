@@ -1609,8 +1609,9 @@ export class SessionExecutionService {
   private readonly liveInboxExecutionIds = new Set<string>();
   /** Start times of recent start retries, shared by every Session this service runs. */
   private readonly startRetryStartedAt: number[] = [];
-  /** Quarantined sessions whose ACP startup was degraded; retired in `acquireRelease`. */
+  /** Quarantined sessions whose ACP startup was degraded; retired once turn and native work end. */
   private readonly quarantinedSessions = new WeakMap<ISession, DegradedAcpStartupReason>();
+  private readonly quarantinedRetirementWatchers = new WeakSet<ISession>();
   private readonly rewriteBarrierSessions = new Set<SessionId>();
   private readonly childAdmissions = new Map<SessionId, number>();
   private readonly rewriteConflictLeaseSessions = new Set<SessionId>();
@@ -4991,13 +4992,74 @@ export class SessionExecutionService {
     );
   }
 
-  private hasActiveNativeWork(session: ISession): boolean {
+  private hasAnyNativeWork(session: ISession): boolean {
     if (session.hasLiveAgentProcess?.() === false) return false;
     try {
       const work = session.agentClient?.getNativeWork?.();
-      return work === 'running' || work === 'requires_action';
+      return work === 'running' || work === 'requires_action' || work === 'background';
     } catch {
       return false;
+    }
+  }
+
+  private scheduleQuarantinedRetirementWhenIdle(
+    sessionId: SessionId,
+    session: ISession,
+    reason: DegradedAcpStartupReason,
+    own: (work: Promise<unknown>) => void
+  ): void {
+    const sessionManager = this.deps.sessionManager;
+    if (sessionManager.getSession(sessionId) !== session) return;
+    if (!this.hasAnyNativeWork(session)) {
+      own(this.retireQuarantinedSession(sessionId, session, reason));
+      return;
+    }
+    if (
+      this.quarantinedRetirementWatchers.has(session) ||
+      typeof sessionManager.on !== 'function' ||
+      typeof sessionManager.off !== 'function'
+    ) {
+      return;
+    }
+    this.quarantinedRetirementWatchers.add(session);
+    const signal = this.completionPublicationAbort.signal;
+    let disposed = false;
+    const cleanup = () => {
+      if (disposed) return;
+      disposed = true;
+      this.quarantinedRetirementWatchers.delete(session);
+      sessionManager.off('onNativeWorkChanged', onChanged);
+      sessionManager.off('exit', onEnded);
+      sessionManager.off('terminated', onEnded);
+      signal.removeEventListener('abort', cleanup);
+    };
+    const evaluate = () => {
+      if (disposed || signal.aborted || sessionManager.getSession(sessionId) !== session) {
+        cleanup();
+        return;
+      }
+      if (!this.turnControl.get(sessionId) && !this.hasAnyNativeWork(session)) {
+        cleanup();
+        own(this.retireQuarantinedSession(sessionId, session, reason));
+      }
+    };
+    const onChanged = (changed: SessionId) => {
+      if (changed !== sessionId) return;
+      queueMicrotask(evaluate);
+    };
+    const onEnded = (event: { sessionId: SessionId }) => {
+      if (event.sessionId === sessionId) cleanup();
+    };
+    sessionManager.on('onNativeWorkChanged', onChanged);
+    sessionManager.on('exit', onEnded);
+    sessionManager.on('terminated', onEnded);
+    signal.addEventListener('abort', cleanup, { once: true });
+    if (
+      signal.aborted ||
+      sessionManager.getSession(sessionId) !== session ||
+      !this.hasAnyNativeWork(session)
+    ) {
+      queueMicrotask(evaluate);
     }
   }
 
@@ -6027,7 +6089,7 @@ export class SessionExecutionService {
               !turnRuntime.initializationStalled &&
               !turnRuntime.disconnectedTransport &&
               !turnRuntime.releaseFailure &&
-              Boolean(turnRuntime.session && self.hasActiveNativeWork(turnRuntime.session));
+              Boolean(turnRuntime.session && self.hasAnyNativeWork(turnRuntime.session));
             if (
               quarantinedReason &&
               !deferQuarantinedForNativeWork &&
@@ -7103,7 +7165,7 @@ export class SessionExecutionService {
           if (!quarantinedReason || this.deps.sessionManager.getSession(sessionId) !== session) {
             return;
           }
-          own(this.retireQuarantinedSession(sessionId, session, quarantinedReason));
+          this.scheduleQuarantinedRetirementWhenIdle(sessionId, session, quarantinedReason, own);
         };
         // Agent work that outlived the Turn keeps it unfinished for its reader. The wait
         // holds no write, so only the publication after it is owned bookkeeping.

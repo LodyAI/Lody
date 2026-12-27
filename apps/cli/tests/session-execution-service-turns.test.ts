@@ -1094,12 +1094,14 @@ describe('SessionExecutionService', () => {
       promptError?: Error;
     }>,
     options?: {
+      onNativeWorkChangedRegistered?: (count: number) => void;
       getAcpCapabilities?: () => Promise<undefined | Record<string, unknown>>;
     }
   ) => {
     const events: string[] = [];
     const resumeFlags: Array<boolean | undefined> = [];
     const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+    let nativeWorkListenerCount = 0;
     const emit = (event: string, ...args: unknown[]) => {
       for (const listener of [...(listeners.get(event) ?? [])]) {
         listener(...args);
@@ -1167,6 +1169,10 @@ describe('SessionExecutionService', () => {
             const set = listeners.get(event) ?? new Set();
             set.add(listener);
             listeners.set(event, set);
+            if (event === 'onNativeWorkChanged') {
+              nativeWorkListenerCount += 1;
+              options?.onNativeWorkChangedRegistered?.(nativeWorkListenerCount);
+            }
           }),
           off: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
             listeners.get(event)?.delete(listener);
@@ -1351,6 +1357,81 @@ describe('SessionExecutionService', () => {
     nativeWork = null;
     fx.emit('onNativeWorkChanged', 'session-start-retry' as SessionId);
     await vi.advanceTimersByTimeAsync(0);
+    await Promise.resolve();
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2', 'retire-2']);
+    expect(fx.getActiveSession()).toBeNull();
+  });
+
+  it('keeps a quarantined session alive for background native work and retires it once idle', async () => {
+    vi.useFakeTimers();
+    let nativeWork: 'background' | null = 'background';
+    const fx = createDegradedHarness([
+      { capabilities: degradedCaps },
+      { capabilities: degradedCaps, getNativeWork: () => nativeWork },
+    ]);
+    const execution = fx.start();
+    await fx.backoff;
+    await vi.advanceTimersByTimeAsync(2000);
+    await execution;
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2']);
+    expect(fx.getActiveSession()).not.toBeNull();
+    expect(
+      fx.service.getExecutionSnapshot('session-start-retry' as SessionId).hasReusableSession
+    ).toBe(false);
+
+    nativeWork = null;
+    fx.emit('onNativeWorkChanged', 'session-start-retry' as SessionId);
+    await Promise.resolve();
+    await Promise.resolve();
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2', 'retire-2']);
+    expect(fx.getActiveSession()).toBeNull();
+  });
+
+  it('retains a quarantined session across running-to-background transition until native work clears', async () => {
+    vi.useFakeTimers();
+    let nativeWork: 'running' | 'background' | null = 'running';
+    const bgWatcherReady = createDeferred<void>();
+    const retire2Finished = createDeferred<void>();
+    const fx = createDegradedHarness(
+      [
+        { capabilities: degradedCaps },
+        {
+          capabilities: degradedCaps,
+          getNativeWork: () => nativeWork,
+          onRetire: async () => {
+            retire2Finished.resolve();
+          },
+        },
+      ],
+      {
+        onNativeWorkChangedRegistered: (count) => {
+          if (count === 2) bgWatcherReady.resolve();
+        },
+      }
+    );
+    const execution = fx.start();
+    await fx.backoff;
+    await vi.advanceTimersByTimeAsync(2000);
+    await execution;
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2']);
+    expect(fx.getActiveSession()).not.toBeNull();
+
+    nativeWork = 'background';
+    fx.emit('onNativeWorkChanged', 'session-start-retry' as SessionId);
+    await bgWatcherReady.promise;
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2']);
+    expect(fx.getActiveSession()).not.toBeNull();
+
+    nativeWork = null;
+    fx.emit('onNativeWorkChanged', 'session-start-retry' as SessionId);
+    await retire2Finished.promise;
     await Promise.resolve();
     vi.useRealTimers();
 

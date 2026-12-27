@@ -623,8 +623,9 @@ degradation persists or retry is skipped, the session is quarantined in
 `SessionExecutionService`, never publishes capabilities, and is retired with
 `TURN_BUDGETS.agentCleanupMs` (falling back to `detachSession` and bounded release recovery
 on failure or timeout) once the turn exits — or after active native background work settles
-when a completed turn still has `running` / `requires_action` work — while remaining
-ineligible for reuse. Both TypeScript and Rust `cli-rs` enforce the same capability
+when a completed turn still has `running` / `requires_action` / `background` work (with
+`background` publishing turn completion immediately while retaining the non-reusable process
+until native work ends or GC caps apply) — while remaining ineligible for reuse. Both TypeScript and Rust `cli-rs` enforce the same capability
 regression guard and retirement contract.
 
 ### No draft preparation
