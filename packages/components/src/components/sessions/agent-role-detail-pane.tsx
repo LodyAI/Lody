@@ -92,7 +92,7 @@ const styles = stylex.create({
     minWidth: 0,
     alignItems: 'center',
     gap: themeSpace[1.5],
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: themeColors.mutedForeground,
   },
   agentIcon: {
@@ -146,7 +146,7 @@ const styles = stylex.create({
     marginTop: themeSpace[1.5],
     whiteSpace: 'pre-wrap',
     overflowWrap: 'break-word',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: 1.7,
     color: themeColors.mutedForeground,
   },
@@ -171,7 +171,7 @@ const styles = stylex.create({
     },
     paddingInline: themeSpace[2.5],
     paddingBlock: themeSpace[1.5],
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: themeFontWeight.medium,
     color: themeColors.foreground,
     transitionProperty:
@@ -197,7 +197,7 @@ const styles = stylex.create({
   rowGlyphMuted: { color: 'hsl(var(--muted-foreground) / 0.7)' },
   rowLabel: {
     flexShrink: 0,
-    fontSize: '10.5px',
+    fontSize: text.captionSize,
     lineHeight: 1.4,
     color: 'hsl(var(--muted-foreground) / 0.7)',
   },
