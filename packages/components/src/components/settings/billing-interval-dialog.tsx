@@ -3,6 +3,7 @@ import type { FunctionReturnType } from 'convex/server';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { Dialog } from '@/ui/dialog';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -21,12 +22,21 @@ const styles = stylex.create({
     justifyContent: 'space-between',
     gap: space[4],
     fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+  },
+  lineTotal: {
+    paddingTop: space[2],
+    borderTopWidth: '0.5px',
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+    fontWeight: 500,
   },
   amount: { fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
   note: {
     margin: 0,
     fontSize: text.subheadlineSize,
-    lineHeight: 1.5,
+    lineHeight: text.subheadlineLeading,
+    overflowWrap: 'anywhere',
     color: colors.secondaryLabel,
   },
   error: { color: colors.destructive },
@@ -74,12 +84,15 @@ export function BillingIntervalDialog({
   onCancelSwitch?: () => void;
 }) {
   const { t, i18n } = useTranslation();
+  const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const money = (value: number, currency = preview?.currency ?? 'usd') =>
-    new Intl.NumberFormat(i18n.language.replace('_', '-'), { style: 'currency', currency }).format(
-      value / 100
-    );
+    new Intl.NumberFormat(locale, {
+      style: 'currency',
+      currency,
+      currencyDisplay: 'narrowSymbol',
+    }).format(value / 100);
   const date = (value: number) =>
-    new Intl.DateTimeFormat(i18n.language.replace('_', '-'), { dateStyle: 'medium' }).format(value);
+    new Intl.DateTimeFormat(locale, { dateStyle: 'medium' }).format(value);
   const payment = result?.payment;
   const isPendingSwitch = result?.pending === true;
   const pendingTargetInterval = result?.pendingTargetInterval ?? interval;
@@ -120,15 +133,19 @@ export function BillingIntervalDialog({
   const checking = payment?.status === 'checking';
   const confirmDisabled = pending || !preview || Boolean(errorCode);
 
-  const rows: Array<[string, number]> = [];
+  const rows: Array<{ key: string; label: string; amount: number; total?: boolean }> = [];
   if (preview) {
-    rows.push([
-      t(interval === 'year' ? 'billing.switchLineSeatsYearly' : 'billing.switchLineSeatsMonthly', {
-        count: preview.quantity,
-        price: money(preview.unitAmount),
-      }),
-      preview.subtotalAmount,
-    ]);
+    rows.push({
+      key: 'seats',
+      label: t(
+        interval === 'year' ? 'billing.switchLineSeatsYearly' : 'billing.switchLineSeatsMonthly',
+        {
+          count: preview.quantity,
+          price: money(preview.unitAmount),
+        }
+      ),
+      amount: preview.subtotalAmount,
+    });
     if (preview.promoDiscountAmount) {
       const customPromoName =
         preview.promoKind === 'campaign_once'
@@ -146,18 +163,46 @@ export function BillingIntervalDialog({
                 discountBadgeValues(preview.promoDiscountPercent)
               )
           : t('billing.upcomingDiscount');
-      rows.push([promoLabel, preview.promoDiscountAmount]);
+      rows.push({ key: 'promo', label: promoLabel, amount: preview.promoDiscountAmount });
     }
     if (preview.accruedSeatAmount)
-      rows.push([t('billing.switchAccruedSeats'), preview.accruedSeatAmount]);
-    if (preview.creditAmount) rows.push([t('billing.switchLineCredit'), preview.creditAmount]);
+      rows.push({
+        key: 'accrued',
+        label: t('billing.switchAccruedSeats'),
+        amount: preview.accruedSeatAmount,
+      });
+    if (preview.creditAmount)
+      rows.push({
+        key: 'credit',
+        label: t('billing.switchLineCredit'),
+        amount: preview.creditAmount,
+      });
     if (preview.deferredToBalanceAmount)
-      rows.push([t('billing.switchLineDeferredCredit'), preview.deferredToBalanceAmount]);
-    if (preview.taxAmount) rows.push([t('billing.switchTax'), preview.taxAmount]);
-    if (preview.balanceAmount) rows.push([t('billing.switchBalance'), preview.balanceAmount]);
+      rows.push({
+        key: 'deferred',
+        label: t('billing.switchLineDeferredCredit'),
+        amount: preview.deferredToBalanceAmount,
+      });
+    if (preview.taxAmount)
+      rows.push({ key: 'tax', label: t('billing.switchTax'), amount: preview.taxAmount });
+    if (preview.balanceAmount)
+      rows.push({
+        key: 'balance',
+        label: t('billing.switchBalance'),
+        amount: preview.balanceAmount,
+      });
     if (preview.adjustmentAmount)
-      rows.push([t('billing.switchAdjustments'), preview.adjustmentAmount]);
-    rows.push([t('billing.switchLineDueNow'), preview.amountDueNow]);
+      rows.push({
+        key: 'adjustments',
+        label: t('billing.switchAdjustments'),
+        amount: preview.adjustmentAmount,
+      });
+    rows.push({
+      key: 'dueNow',
+      label: t('billing.switchLineDueNow'),
+      amount: preview.amountDueNow,
+      total: true,
+    });
   }
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -283,10 +328,14 @@ export function BillingIntervalDialog({
                 </p>
               ) : (
                 <div {...stylex.props(settingsSurface.formBlock, styles.stack)}>
-                  {rows.map(([label, amount]) => (
-                    <div key={label} {...stylex.props(styles.line)}>
-                      <span>{label}</span>
-                      <span {...stylex.props(styles.amount)}>{money(Number(amount))}</span>
+                  {rows.map((row) => (
+                    <div
+                      key={row.key}
+                      data-billing-line={row.total ? 'due-now' : undefined}
+                      {...stylex.props(styles.line, row.total && styles.lineTotal)}
+                    >
+                      <span>{row.label}</span>
+                      <span {...stylex.props(styles.amount)}>{money(Number(row.amount))}</span>
                     </div>
                   ))}
                   {preview.nextRenewalAt && (

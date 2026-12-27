@@ -1305,7 +1305,7 @@
   "billing.giftHeroEnds": "到期后结束，未安排自动扣费。",
   "billing.planRenewsAt": "下次续费",
   "billing.planEndsAt": "权益到期",
-  "billing.loading": "正在加载账单...",
+  "billing.loading": "正在加载账单…",
   "billing.manage": "账单门户",
   "billing.monthly": "月付",
   "billing.monthlyPrice": "{{price}} / 席位 / 月",

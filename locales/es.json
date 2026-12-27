@@ -1136,7 +1136,7 @@
   "billing.giftHeroEnds": "El acceso de regalo finaliza en esta fecha. No hay ningún cargo automático programado.",
   "billing.planRenewsAt": "Próxima renovación",
   "billing.planEndsAt": "El acceso finaliza",
-  "billing.loading": "Cargando facturación...",
+  "billing.loading": "Cargando facturación…",
   "billing.manage": "Portal de facturación",
   "billing.monthly": "Mensual",
   "billing.monthlyPrice": "{{price}} / puesto / mes",

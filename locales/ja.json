@@ -1136,7 +1136,7 @@
   "billing.giftHeroEnds": "ギフト利用はこの日に終了します。自動請求は予定されていません。",
   "billing.planRenewsAt": "次回更新日",
   "billing.planEndsAt": "利用終了日",
-  "billing.loading": "請求情報を読み込み中...",
+  "billing.loading": "請求情報を読み込み中…",
   "billing.manage": "請求ポータル",
   "billing.monthly": "月払い",
   "billing.monthlyPrice": "{{price}} / シート / 月",

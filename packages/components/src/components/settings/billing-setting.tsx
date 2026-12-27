@@ -95,7 +95,8 @@ function BillingSettingsScope() {
 }
 
 function CloudBillingSettings() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const locale = i18n.resolvedLanguage ?? i18n.language;
   const { openSettings } = useOpenSettings();
   const visibleSettingsTabs = useVisibleSettingsTabs();
   const postHog = usePostHog();
@@ -879,7 +880,7 @@ function CloudBillingSettings() {
         setInterval('month');
         reloadInvoices();
       } else if (result.status === 'gift_redeemed') {
-        toast.success(t('billing.redeemPlusSuccess', { date: formatDate(result.endsAt) }));
+        toast.success(t('billing.redeemPlusSuccess', { date: formatDate(result.endsAt, locale) }));
         reloadInvoices();
       } else if (result.status === 'checkout_required') {
         checkoutRequired = true;
@@ -1090,7 +1091,8 @@ function CloudBillingSettings() {
                 date: formatDate(
                   overview?.giftEndsAt && overview.giftEndsAt > Date.now()
                     ? overview.giftEndsAt
-                    : overview?.currentPeriodEnd
+                    : overview?.currentPeriodEnd,
+                  locale
                 ),
               })}
             </AlertDialog.Description>

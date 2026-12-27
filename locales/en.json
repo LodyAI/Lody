@@ -1305,7 +1305,7 @@
   "billing.giftHeroEnds": "Gift access ends on this date. No automatic charge is scheduled.",
   "billing.planRenewsAt": "Next renewal",
   "billing.planEndsAt": "Access ends",
-  "billing.loading": "Loading billing...",
+  "billing.loading": "Loading billing…",
   "billing.manage": "Billing portal",
   "billing.monthly": "Monthly",
   "billing.monthlyPrice": "{{price}} / seat / month",
