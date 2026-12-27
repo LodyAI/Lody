@@ -111,6 +111,7 @@ const SKIP_REASON_KEYS: Record<string, string> = {
 const styles = stylex.create({
   result: { fontSize: text.footnoteSize, color: colors.secondaryLabel, overflowWrap: 'anywhere' },
   error: { fontSize: text.footnoteSize, color: colors.destructive, overflowWrap: 'anywhere' },
+  reviewTitle: { display: 'block', minWidth: 0, overflowWrap: 'anywhere' },
   review: {
     display: 'flex',
     flexDirection: 'column',
@@ -121,6 +122,12 @@ const styles = stylex.create({
     overflowY: 'auto',
   },
   group: { display: 'flex', flexDirection: 'column', gap: space[1] },
+  groupDivided: {
+    paddingTop: space[3],
+    borderTopWidth: '0.5px',
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+  },
   heading: { fontWeight: 600, color: colors.label },
   row: {
     display: 'flex',
@@ -359,7 +366,9 @@ export function WorkspaceDataSettingContent({
           <AlertDialog.Content>
             <AlertDialog.Header>
               <AlertDialog.Title>
-                {t('settings.workspaceData.review.title', { file: review.fileName })}
+                <span {...stylex.props(styles.reviewTitle)}>
+                  {t('settings.workspaceData.review.title', { file: review.fileName })}
+                </span>
               </AlertDialog.Title>
               <AlertDialog.Description>
                 {t('settings.workspaceData.review.description')}
@@ -380,7 +389,7 @@ export function WorkspaceDataSettingContent({
                 ))}
               </div>
               {review.summary.skipped.length > 0 ? (
-                <div {...stylex.props(styles.group)}>
+                <div {...stylex.props(styles.group, styles.groupDivided)}>
                   <span {...stylex.props(styles.heading)}>
                     {t('settings.workspaceData.review.skipped', {
                       count: review.summary.skipped.length,

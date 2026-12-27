@@ -10,6 +10,7 @@ import {
 } from '../src/components/settings/workspace-data-setting';
 import type { WorkspaceBundlePlan } from '@lody/shared/workspace-bundle-control';
 import { createTestI18n } from './test-i18n';
+import { initI18n } from '../src/i18n';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -198,6 +199,48 @@ describe('workspace data settings', () => {
     expect(byTestId('workspace-bundle-choose')).toBeNull();
     expect(byTestId('workspace-bundle-e2ee-note')?.textContent).toContain(
       'settings.workspaceData.e2eeUnavailable'
+    );
+  });
+
+  it('uses singular and plural phrasing for missing bundle gaps', async () => {
+    const i18n = await initI18n('en');
+    const renderWithGaps = async (gapsCount: number) => {
+      host?.remove();
+      host = document.createElement('div');
+      document.body.append(host);
+      root = createRoot(host);
+      const gaps = Array.from({ length: gapsCount }, (_, idx) => ({
+        id: `session-r-${idx}`,
+        kind: 'roost' as const,
+        reason: 'cannot read',
+      }));
+      await act(async () =>
+        root!.render(
+          createElement(
+            I18nextProvider,
+            { i18n },
+            createElement(WorkspaceDataSettingContent, {
+              workspaceId: 'ws_b',
+              workspaceName: 'Team',
+              canManage: true,
+              api: fakeApi({
+                previewImport: async () => ({
+                  status: 'planned',
+                  plan: { ...plan, gaps },
+                }),
+              }),
+            })
+          )
+        )
+      );
+      await click('workspace-bundle-choose');
+      return byTestId('workspace-bundle-review')?.textContent ?? '';
+    };
+
+    expect(await renderWithGaps(1)).toContain("1 item wasn't included when this bundle was made.");
+    await act(async () => root?.unmount());
+    expect(await renderWithGaps(2)).toContain(
+      "2 items weren't included when this bundle was made."
     );
   });
 });
