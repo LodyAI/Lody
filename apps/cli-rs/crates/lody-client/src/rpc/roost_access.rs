@@ -255,7 +255,10 @@ fn refused_sync_state(http_status: Option<u16>) -> RoostHistorySyncState {
 /// touching `PortError.message` directly (preserving `I-6 = 0`).
 pub(crate) fn canonical_e2ee_prefix_reason(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
-    if trimmed == "e2ee_upgrade_required" || trimmed.starts_with(E2EE_REASON_UPGRADE_REQUIRED) {
+    if trimmed == "e2ee_upgrade_required"
+        || trimmed == "e2ee_upgrade-required"
+        || trimmed.starts_with(E2EE_REASON_UPGRADE_REQUIRED)
+    {
         return Some("e2ee_upgrade_required");
     }
     if trimmed == "e2ee_device_revoked"
@@ -291,7 +294,10 @@ pub(crate) fn classify_e2ee_reason_str(raw: &str) -> (&'static str, Option<u16>,
         };
     }
     let lower = raw.trim().to_ascii_lowercase();
-    if lower.contains("upgrade_required") || lower.contains("upgrade required") {
+    if lower.contains("upgrade_required")
+        || lower.contains("upgrade-required")
+        || lower.contains("upgrade required")
+    {
         ("e2ee_upgrade_required", None, false)
     } else if lower.contains("pending_wipe") || lower.contains("revoked") || lower.contains("wiped")
     {

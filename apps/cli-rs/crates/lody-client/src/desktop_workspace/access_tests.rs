@@ -688,6 +688,16 @@ impl MockControlBackend {
         }
     }
 
+    fn cloud_with_streams_url(
+        user_id: Option<&str>,
+        facts: WorkspaceVisibilityFacts,
+        streams_url: &str,
+    ) -> Self {
+        let mut backend = Self::cloud(user_id, facts);
+        backend.profile.discovery.streams_sync_url = Some(streams_url.to_owned());
+        backend
+    }
+
     fn local_only() -> Self {
         let mut backend = Self::cloud(None, WorkspaceVisibilityFacts::default());
         backend.profile.discovery.capabilities = BackendCapabilities::local_only();
@@ -727,6 +737,13 @@ impl StreamsTokenPort for MockControlBackend {
         &self,
         _workspace_id: &WorkspaceId,
     ) -> PortResult<StreamsSyncToken> {
+        if let Some(url) = &self.profile.discovery.streams_sync_url {
+            return Ok(StreamsSyncToken {
+                token: "test-streams-token".to_owned(),
+                expires_at_epoch_ms: 1_800_000_000_000,
+                sync_url: url.clone(),
+            });
+        }
         Err(PortError::capability_unavailable("offline"))
     }
 }
@@ -771,6 +788,8 @@ impl ClientHostBridge for StubHostBridge {
 struct MockE2eeEngine {
     modes: RwLock<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     workspace_state: RwLock<DesktopEncryptedWorkspaceState>,
+    workspace_state_err: RwLock<Option<PortError>>,
+    state_v2_override: RwLock<Option<PortResult<Option<crate::e2ee::E2eeStateV2>>>>,
     views: RwLock<HashMap<String, DesktopEncryptedMachineSharing>>,
     read_calls: RwLock<Vec<String>>,
     verified_role: RwLock<Option<crate::e2ee::VerifiedWorkspaceRole>>,
@@ -787,10 +806,20 @@ impl MockE2eeEngine {
         Self {
             modes: RwLock::new(modes),
             workspace_state: RwLock::new(workspace_state),
+            workspace_state_err: RwLock::new(None),
+            state_v2_override: RwLock::new(None),
             views: RwLock::new(HashMap::new()),
             read_calls: RwLock::new(Vec::new()),
             verified_role: RwLock::new(None),
         }
+    }
+
+    fn set_workspace_state_err(&self, err: Option<PortError>) {
+        *self.workspace_state_err.write() = err;
+    }
+
+    fn set_state_v2_override(&self, val: Option<PortResult<Option<crate::e2ee::E2eeStateV2>>>) {
+        *self.state_v2_override.write() = val;
     }
 
     fn set_verified_role(&self, role: Option<crate::e2ee::VerifiedWorkspaceRole>) {
@@ -854,6 +883,9 @@ impl ClientE2eeEngine for MockE2eeEngine {
         &self,
         _workspace_id: &WorkspaceId,
     ) -> PortResult<DesktopEncryptedWorkspaceState> {
+        if let Some(err) = self.workspace_state_err.read().clone() {
+            return Err(err);
+        }
         Ok(self.workspace_state.read().clone())
     }
 
@@ -875,6 +907,9 @@ impl ClientE2eeEngine for MockE2eeEngine {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<Option<crate::e2ee::E2eeStateV2>> {
+        if let Some(res) = self.state_v2_override.read().clone() {
+            return res;
+        }
         match self.modes.read().get(workspace_id) {
             Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => {
                 Ok(Some(crate::e2ee::E2eeStateV2::Unlocked {
@@ -2177,7 +2212,7 @@ async fn client_execute_enforces_session_history_workspace_private_guest_and_ext
         })
         .await
         .expect_err("upgrade_required must block read");
-    assert_eq!(err.message, "native_doc_read_denied");
+    assert_eq!(err.message, "e2ee_upgrade_required");
 }
 
 #[tokio::test]
@@ -2366,32 +2401,22 @@ async fn client_execute_review_adversarial_runtime_and_cas_retry() {
             .expect("member section command allowed");
     }
 
-    // Item 7: restoreSessions checks ids, current, and reserved.
-    for (label, payload) in [
-        (
-            "ids",
-            json!({ "workspaceId": ws.0, "ids": ["alice-hidden"] }),
-        ),
-        (
-            "current",
-            json!({ "workspaceId": ws.0, "current": "alice-hidden" }),
-        ),
-        (
-            "reserved",
-            json!({ "workspaceId": ws.0, "reserved": ["alice-hidden"] }),
-        ),
-    ] {
-        let err = window
-            .authorize_client_command(&ClientCommand::Extended {
-                namespace: "runtime".to_owned(),
-                action: "restoreSessions".to_owned(),
-                schema_version: 1,
-                payload,
-            })
-            .await
-            .expect_err(&format!("restoreSessions must deny {label}"));
-        assert_eq!(err.message, "native_doc_read_denied", "{label}");
-    }
+    // Item 7: restoreSessions filters ids, current, and reserved instead of rejecting the batch.
+    let filtered_restore = window
+        .filter_restore_sessions_payload(
+            &ws,
+            &json!({
+                "workspaceId": ws.0,
+                "ids": ["bob-shared", "alice-hidden"],
+                "current": "alice-hidden",
+                "reserved": ["bob-shared", "alice-hidden"]
+            }),
+        )
+        .await
+        .expect("restoreSessions filters out hidden sessions");
+    assert_eq!(filtered_restore["ids"], json!(["bob-shared"]));
+    assert_eq!(filtered_restore["reserved"], json!(["bob-shared"]));
+    assert!(filtered_restore["current"].is_null());
 
     // Item 8: setParentConversation checks parentConversationId (not parentSessionId).
     let err = window
@@ -2422,7 +2447,7 @@ async fn client_execute_review_adversarial_runtime_and_cas_retry() {
                 })
                 .await
                 .expect_err(&format!("{namespace}/{action} must deny upgrade_required"));
-            assert_eq!(err.message, "native_doc_read_denied");
+            assert_eq!(err.message, "e2ee_upgrade_required");
         }
     }
     e2ee.workspace_state.write().upgrade_required = false;
@@ -2645,3 +2670,7 @@ async fn client_execute_review_adversarial_runtime_and_cas_retry() {
         "extraField must not be injected: {final_row:?}"
     );
 }
+
+#[cfg(test)]
+#[path = "client_auth_tests.rs"]
+mod client_auth_tests;

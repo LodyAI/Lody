@@ -837,7 +837,7 @@ async fn bug_041_ui_client_enforces_session_and_workspace_auth_over_uds() {
         ClientCommandDto::History {
             action: "append_turn".to_owned(),
             workspace_id: ws.clone(),
-            session_id: SessionId(private_sid),
+            session_id: SessionId(private_sid.clone()),
             payload: json!({ "ownerB64": "AAAA", "content": {} }),
         },
     )
@@ -1506,37 +1506,180 @@ async fn bug_041_ui_client_enforces_session_and_workspace_auth_over_uds() {
         );
     }
 
-    // Item 7: runtime/restoreSessions checks ids, current, and reserved.
-    for (req_id, payload, label) in [
-        (
-            150,
-            json!({ "workspaceId": ws.0, "ids": ["alice-unshared"] }),
-            "restoreSessions ids",
-        ),
-        (
-            151,
-            json!({ "workspaceId": ws.0, "current": "alice-unshared" }),
-            "restoreSessions current",
-        ),
-        (
-            152,
-            json!({ "workspaceId": ws.0, "reserved": ["alice-unshared"] }),
-            "restoreSessions reserved",
-        ),
-    ] {
-        let resp = ui_exec(
-            &mut bob_adv,
-            req_id,
-            ClientCommandDto::Extended {
-                namespace: "runtime".to_owned(),
-                action: "restoreSessions".to_owned(),
-                schema_version: 1,
-                payload,
-            },
-        )
-        .await;
-        assert_forbidden(&resp, "native_doc_read_denied", label);
+    // Item 7: runtime/restoreSessions filters ids, current, and reserved per session
+    // instead of rejecting the entire batch.
+    let mut rt_rx = runtime
+        .subscribe_events()
+        .await
+        .expect("subscribe runtime events for restoreSessions");
+    let mixed_restore = ui_exec(
+        &mut bob_adv,
+        150,
+        ClientCommandDto::Extended {
+            namespace: "runtime".to_owned(),
+            action: "restoreSessions".to_owned(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "ids": ["bob-own", "alice-unshared", "deleted-nonexistent", private_sid],
+                "reserved": ["alice-shared", "alice-unshared"],
+                "current": "alice-unshared",
+            }),
+        },
+    )
+    .await;
+    assert!(
+        mixed_restore.error.is_none(),
+        "mixed restoreSessions must succeed: {:?}",
+        mixed_restore.error
+    );
+    let mut last_subs: Option<Value> = None;
+    let mut all_seen_ids: HashSet<String> = HashSet::new();
+    let mut all_seen_reserved: HashSet<String> = HashSet::new();
+    while let Ok(ev) = rt_rx.try_recv() {
+        if let lody_client::ClientEventKind::Runtime { event_json } = ev.kind
+            && let Ok(parsed) = serde_json::from_str::<Value>(&event_json)
+            && parsed.get("method").and_then(Value::as_str) == Some("sessionSubscriptions")
+            && let Some(payload) = parsed.get("payload")
+        {
+            if let Some(arr) = payload["ids"].as_array() {
+                all_seen_ids.extend(arr.iter().filter_map(|v| v.as_str().map(ToOwned::to_owned)));
+            }
+            if let Some(arr) = payload["reserved"].as_array() {
+                all_seen_reserved
+                    .extend(arr.iter().filter_map(|v| v.as_str().map(ToOwned::to_owned)));
+            }
+            last_subs = Some(payload.clone());
+        }
     }
+    let subs = last_subs.expect("restoreSessions must emit sessionSubscriptions");
+    let sub_reserved: HashSet<String> = subs["reserved"]
+        .as_array()
+        .expect("reserved array")
+        .iter()
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect();
+    assert!(all_seen_ids.contains("bob-own"), "{all_seen_ids:?}");
+    assert!(sub_reserved.contains("alice-shared"), "{subs:?}");
+    assert!(!all_seen_ids.contains("alice-unshared"), "{all_seen_ids:?}");
+    assert!(
+        !all_seen_ids.contains("deleted-nonexistent"),
+        "{all_seen_ids:?}"
+    );
+    assert!(!all_seen_ids.contains(&private_sid), "{all_seen_ids:?}");
+    assert!(
+        !all_seen_reserved.contains("alice-unshared"),
+        "{all_seen_reserved:?}"
+    );
+    assert!(
+        !all_seen_reserved.contains("deleted-nonexistent"),
+        "{all_seen_reserved:?}"
+    );
+    assert!(
+        !all_seen_reserved.contains(&private_sid),
+        "{all_seen_reserved:?}"
+    );
+
+    let mixed_current_restore = ui_exec(
+        &mut bob_adv,
+        151,
+        ClientCommandDto::Extended {
+            namespace: "runtime".to_owned(),
+            action: "restoreSessions".to_owned(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "ids": ["bob-own", "alice-unshared"],
+                "current": "bob-own",
+            }),
+        },
+    )
+    .await;
+    assert!(
+        mixed_current_restore.error.is_none(),
+        "mixed restoreSessions with valid current must succeed: {:?}",
+        mixed_current_restore.error
+    );
+    let mut current_last_subs: Option<Value> = None;
+    let mut current_seen_ids: HashSet<String> = HashSet::new();
+    while let Ok(ev) = rt_rx.try_recv() {
+        if let lody_client::ClientEventKind::Runtime { event_json } = ev.kind
+            && let Ok(parsed) = serde_json::from_str::<Value>(&event_json)
+            && parsed.get("method").and_then(Value::as_str) == Some("sessionSubscriptions")
+            && let Some(payload) = parsed.get("payload")
+        {
+            if let Some(arr) = payload["ids"].as_array() {
+                current_seen_ids
+                    .extend(arr.iter().filter_map(|v| v.as_str().map(ToOwned::to_owned)));
+            }
+            current_last_subs = Some(payload.clone());
+        }
+    }
+    let current_subs =
+        current_last_subs.expect("mixed current restoreSessions must emit sessionSubscriptions");
+    let current_sub_ids: HashSet<String> = current_subs["ids"]
+        .as_array()
+        .expect("ids array")
+        .iter()
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect();
+    assert!(current_sub_ids.contains("bob-own"), "{current_subs:?}");
+    assert!(
+        !current_seen_ids.contains("alice-unshared"),
+        "{current_seen_ids:?}"
+    );
+
+    let all_denied_restore = ui_exec(
+        &mut bob_adv,
+        152,
+        ClientCommandDto::Extended {
+            namespace: "runtime".to_owned(),
+            action: "restoreSessions".to_owned(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws.0,
+                "ids": ["alice-unshared"],
+                "current": "alice-unshared",
+                "reserved": ["alice-unshared"],
+            }),
+        },
+    )
+    .await;
+    assert!(
+        all_denied_restore.error.is_none(),
+        "all-unauthorized restoreSessions must safely drop all IDs: {:?}",
+        all_denied_restore.error
+    );
+    let mut cleared_subs: Option<Value> = None;
+    let mut cleared_seen_ids: HashSet<String> = HashSet::new();
+    while let Ok(ev) = rt_rx.try_recv() {
+        if let lody_client::ClientEventKind::Runtime { event_json } = ev.kind
+            && let Ok(parsed) = serde_json::from_str::<Value>(&event_json)
+            && parsed.get("method").and_then(Value::as_str) == Some("sessionSubscriptions")
+            && let Some(payload) = parsed.get("payload")
+        {
+            if let Some(arr) = payload["ids"].as_array() {
+                cleared_seen_ids
+                    .extend(arr.iter().filter_map(|v| v.as_str().map(ToOwned::to_owned)));
+            }
+            cleared_subs = Some(payload.clone());
+        }
+    }
+    let cleared = cleared_subs.expect("all-unauthorized restoreSessions must emit cleared subs");
+    let cleared_ids: HashSet<String> = cleared["ids"]
+        .as_array()
+        .expect("ids array")
+        .iter()
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect();
+    // Previously reserved `alice-shared` (authorized) may remain until background sync finishes,
+    // while `current` (`bob-own`) is cleared and denied IDs never appear.
+    assert!(
+        !cleared_seen_ids.contains("alice-unshared"),
+        "{cleared_seen_ids:?}"
+    );
+    assert!(!cleared_ids.contains("bob-own"), "{cleared:?}");
+    assert_eq!(cleared["reserved"], json!([]));
 
     // Item 8: runtime/setParentConversation checks parentConversationId.
     let spc = ui_exec(

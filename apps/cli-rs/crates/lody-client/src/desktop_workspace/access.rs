@@ -12,7 +12,7 @@ use super::visibility::{
     target_session_doc_id,
 };
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
-use crate::e2ee::DesktopEncryptedMachineSharing;
+use crate::e2ee::{DesktopEncryptedMachineSharing, E2eeStateV2};
 use crate::e2ee_runtime::desktop_sharing_policy_epoch;
 use crate::error::map_client_err;
 use crate::port::{CatalogEvent, ClientEventKind};
@@ -65,17 +65,27 @@ pub(super) struct AccessCheckOptions {
     /// Permit non-private, non-imported sessions that have no `machineId` bound yet
     /// when `userId` is unset or matches the signed-in account.
     pub(super) allow_unbound_machine_session: bool,
+    /// On a local Meta miss before the workspace's initial remote Meta pull completes,
+    /// perform one bounded Meta sync before re-checking and failing closed.
+    pub(super) sync_meta_on_cold_miss: bool,
 }
 
 pub(super) const DESKTOP_WINDOW_ACCESS: AccessCheckOptions = AccessCheckOptions {
     require_attached: true,
     allow_unbound_machine_session: false,
+    sync_meta_on_cold_miss: false,
 };
 
 pub(super) const CLIENT_EXECUTE_ACCESS: AccessCheckOptions = AccessCheckOptions {
     require_attached: false,
     allow_unbound_machine_session: true,
+    sync_meta_on_cold_miss: true,
 };
+
+enum SessionAuthDecision {
+    Allowed,
+    SessionDenied,
+}
 
 /// A chat this window may use. Only [`DesktopWindow::authorize_roost_session`] makes one, so code
 /// that takes it does not check the ids or the access again.
@@ -115,12 +125,15 @@ struct AccessCacheInner {
     account_id: Option<String>,
     cloud: HashMap<String, CachedCloudVisibility>,
     encrypted_machines: HashMap<(String, String), CachedEncryptedMachine>,
+    cold_meta_synced: HashSet<String>,
 }
 
 /// Per-window access fact cache and invalidation signal.
 pub(super) struct DesktopAccessState {
     cache: Mutex<AccessCacheInner>,
     changes_tx: watch::Sender<u64>,
+    #[cfg(test)]
+    meta_sync_timeout_override: Mutex<Option<std::time::Duration>>,
 }
 
 impl DesktopAccessState {
@@ -129,6 +142,8 @@ impl DesktopAccessState {
         Self {
             cache: Mutex::new(AccessCacheInner::default()),
             changes_tx,
+            #[cfg(test)]
+            meta_sync_timeout_override: Mutex::new(None),
         }
     }
 
@@ -151,6 +166,7 @@ impl DesktopAccessState {
                 inner.account_id = current_account.map(ToOwned::to_owned);
                 inner.cloud.clear();
                 inner.encrypted_machines.clear();
+                inner.cold_meta_synced.clear();
                 true
             } else {
                 false
@@ -168,6 +184,7 @@ impl DesktopAccessState {
             inner
                 .encrypted_machines
                 .retain(|(ws, _), _| ws != &workspace_id.0);
+            inner.cold_meta_synced.remove(&workspace_id.0);
         }
         self.notify_change();
     }
@@ -177,6 +194,7 @@ impl DesktopAccessState {
             let mut inner = self.cache.lock();
             inner.cloud.clear();
             inner.encrypted_machines.clear();
+            inner.cold_meta_synced.clear();
         }
         self.notify_change();
     }
@@ -618,6 +636,142 @@ impl DesktopWindow {
         })
     }
 
+    /// Resolves workspace access for `CLIENT_EXECUTE_ACCESS` while preserving canonical E2EE
+    /// custody errors (`e2ee_upgrade_required`, `e2ee_device_revoked`, `e2ee_workspace_locked`,
+    /// `ReceiveHalted`) instead of downgrading them to `native_doc_*_denied`.
+    async fn resolve_client_workspace_access_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+        access: SessionAccess,
+    ) -> PortResult<WorkspaceAccessMode> {
+        if self.is_local_only_workspace(workspace_id) {
+            return Ok(WorkspaceAccessMode::LocalOnly);
+        }
+        if self.runtime.is_workspace_receive_halted(workspace_id) {
+            let reason = crate::rpc::roost_access::resolve_terminal_receive_halted_reason(
+                &self.runtime,
+                workspace_id,
+            )
+            .await;
+            return Err(PortError::new(PortErrorKind::Forbidden, reason));
+        }
+        let is_e2ee = self.runtime.is_workspace_e2ee(workspace_id);
+        let is_plain = self.runtime.verified_plain_workspace(workspace_id);
+        if !is_e2ee && !is_plain {
+            return Err(denied_error(access));
+        }
+        let Some(account_id) = self.resolve_signed_in_account().await else {
+            return Err(denied_error(access));
+        };
+        if is_e2ee {
+            let e2ee = self.runtime.e2ee_engine();
+            let write_sealing_blocked = match e2ee.state_v2(workspace_id).await {
+                Ok(Some(E2eeStateV2::UpgradeRequired { .. })) => {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2ee_upgrade_required",
+                    ));
+                }
+                Ok(Some(E2eeStateV2::PendingWipe { .. } | E2eeStateV2::Wiped { .. })) => {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2ee_device_revoked",
+                    ));
+                }
+                Ok(Some(
+                    E2eeStateV2::Locked { .. }
+                    | E2eeStateV2::AwaitingApproval { .. }
+                    | E2eeStateV2::LocalDataIncompatible { .. },
+                )) => {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2ee_workspace_locked",
+                    ));
+                }
+                Ok(Some(state)) => matches!(
+                    state,
+                    E2eeStateV2::SealingHeld { .. }
+                        | E2eeStateV2::AwaitingKeys { .. }
+                        | E2eeStateV2::Unlocked {
+                            can_seal_writes: false,
+                            ..
+                        }
+                ),
+                Ok(None) => false,
+                Err(err) => {
+                    let (reason, _, _) =
+                        crate::rpc::roost_access::classify_e2ee_error_details(&err);
+                    return Err(PortError::new(PortErrorKind::Forbidden, reason));
+                }
+            };
+            let state = e2ee
+                .desktop_encrypted_workspace_state(workspace_id)
+                .await
+                .map_err(|err| {
+                    let (reason, _, _) =
+                        crate::rpc::roost_access::classify_e2ee_error_details(&err);
+                    PortError::new(PortErrorKind::Forbidden, reason)
+                })?;
+            if state.upgrade_required {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_upgrade_required",
+                ));
+            }
+            let may_write = state.may_write && !self.runtime.workspace_read_only_for(workspace_id);
+            if access == SessionAccess::Write {
+                if !may_write {
+                    return Err(denied_error(SessionAccess::Write));
+                }
+                if write_sealing_blocked {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2ee_workspace_locked",
+                    ));
+                }
+            }
+            return Ok(WorkspaceAccessMode::Encrypted {
+                account_id,
+                membership_id: state.membership_id,
+                may_write,
+                upgrade_required: false,
+                ledger_head_hex: state.ledger_head_hex,
+            });
+        }
+        let may_write = !self.runtime.workspace_read_only_for(workspace_id);
+        if access == SessionAccess::Write && !may_write {
+            return Err(denied_error(SessionAccess::Write));
+        }
+        Ok(WorkspaceAccessMode::PlaintextCloud {
+            account_id,
+            may_write,
+        })
+    }
+
+    fn initial_remote_meta_sync_completed(&self, workspace_id: &WorkspaceId) -> bool {
+        if self
+            .runtime
+            .catalog_sync()
+            .get_workspace(workspace_id)
+            .is_some_and(|coord| coord.has_remote_pulled())
+        {
+            return true;
+        }
+        self.access
+            .cache
+            .lock()
+            .cold_meta_synced
+            .contains(&workspace_id.0)
+    }
+
+    fn mark_cold_meta_synced(&self, workspace_id: &WorkspaceId) {
+        self.access
+            .cache
+            .lock()
+            .cold_meta_synced
+            .insert(workspace_id.0.clone());
+    }
+
     async fn load_cloud_visibility(
         &self,
         workspace_id: &WorkspaceId,
@@ -809,26 +963,76 @@ impl DesktopWindow {
         access: SessionAccess,
         opts: AccessCheckOptions,
     ) -> PortResult<()> {
+        match self
+            .evaluate_session_access_with_options(workspace_id, doc_id, access, opts)
+            .await?
+        {
+            SessionAuthDecision::Allowed => Ok(()),
+            SessionAuthDecision::SessionDenied => Err(denied_error(access)),
+        }
+    }
+
+    pub(super) async fn is_client_session_readable(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<bool> {
+        let doc_id = session_doc_id(&SessionId(session_id.to_owned()));
+        if !is_native_session_doc_id(&doc_id) {
+            return Ok(false);
+        }
+        match self
+            .evaluate_session_access_with_options(
+                workspace_id,
+                &doc_id,
+                SessionAccess::Read,
+                CLIENT_EXECUTE_ACCESS,
+            )
+            .await?
+        {
+            SessionAuthDecision::Allowed => Ok(true),
+            SessionAuthDecision::SessionDenied => Ok(false),
+        }
+    }
+
+    async fn evaluate_session_access_with_options(
+        &self,
+        workspace_id: &WorkspaceId,
+        doc_id: &str,
+        access: SessionAccess,
+        opts: AccessCheckOptions,
+    ) -> PortResult<SessionAuthDecision> {
         #[cfg(test)]
         if let Some(hook) = &self.test_access {
             if opts.require_attached {
                 self.require_attached(workspace_id)?;
             }
-            return hook.authorize_session(doc_id, access);
+            return match hook.authorize_session(doc_id, access) {
+                Ok(()) => Ok(SessionAuthDecision::Allowed),
+                Err(err) if err.kind == PortErrorKind::Forbidden => {
+                    Ok(SessionAuthDecision::SessionDenied)
+                }
+                Err(err) => Err(err),
+            };
         }
         if opts.require_attached {
             self.require_attached(workspace_id)?;
         }
         let Some(session_doc_id) = target_session_doc_id(doc_id) else {
-            return Ok(());
+            return Ok(SessionAuthDecision::Allowed);
         };
-        let mode = match self.resolve_workspace_access_mode(workspace_id).await {
-            Ok(mode) => mode,
-            Err(_) => return Err(denied_error(access)),
+        let mode = if opts.require_attached {
+            match self.resolve_workspace_access_mode(workspace_id).await {
+                Ok(mode) => mode,
+                Err(_) => return Err(denied_error(access)),
+            }
+        } else {
+            self.resolve_client_workspace_access_mode(workspace_id, access)
+                .await?
         };
 
         let visibility = match &mode {
-            WorkspaceAccessMode::LocalOnly => return Ok(()),
+            WorkspaceAccessMode::LocalOnly => return Ok(SessionAuthDecision::Allowed),
             WorkspaceAccessMode::PlaintextCloud {
                 account_id,
                 may_write,
@@ -855,36 +1059,55 @@ impl DesktopWindow {
             }
         };
 
-        if !opts.require_attached {
-            drop(
-                self.runtime
-                    .open_namespace(workspace_id)
-                    .await
-                    .map_err(|_| denied_error(access))?,
-            );
-        }
+        let ns = if opts.require_attached {
+            None
+        } else {
+            Some(self.runtime.open_namespace(workspace_id).await?)
+        };
         let repo = self.runtime.repo_client();
-        let Some(fields) =
-            read_live_meta_doc_or_missing(repo, workspace_id, &session_doc_id).await?
-        else {
-            return Err(denied_error(access));
+        let mut fields = read_live_meta_doc_or_missing(repo, workspace_id, &session_doc_id).await?;
+        if fields.is_none()
+            && opts.sync_meta_on_cold_miss
+            && !self.runtime.read_only_offline()
+            && self.runtime.namespace_has_remote(workspace_id)
+            && !self.initial_remote_meta_sync_completed(workspace_id)
+            && let Some(ref ns) = ns
+        {
+            self.sync_meta_room_if_remote(workspace_id, ns).await?;
+            self.mark_cold_meta_synced(workspace_id);
+            fields = read_live_meta_doc_or_missing(repo, workspace_id, &session_doc_id).await?;
+        }
+        let Some(fields) = fields else {
+            return Ok(SessionAuthDecision::SessionDenied);
         };
         let session_id = session_doc_id[SESSION_DOC_PREFIX.len()..].to_owned();
         if is_private_session(&session_id) {
-            return self
+            return match self
                 .authorize_private_session(workspace_id, &mode, &session_id, access)
-                .await;
+                .await
+            {
+                Ok(()) => Ok(SessionAuthDecision::Allowed),
+                Err(_) => Ok(SessionAuthDecision::SessionDenied),
+            };
         }
-        self.authorize_non_private_session_fields(
-            workspace_id,
-            &mode,
-            &session_id,
-            &fields,
-            access,
-            opts,
-            visibility,
-        )
-        .await
+        match self
+            .authorize_non_private_session_fields(
+                workspace_id,
+                &mode,
+                &session_id,
+                &fields,
+                access,
+                opts,
+                visibility,
+            )
+            .await
+        {
+            Ok(()) => Ok(SessionAuthDecision::Allowed),
+            Err(err) if err.kind == PortErrorKind::Forbidden => {
+                Ok(SessionAuthDecision::SessionDenied)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1024,21 +1247,48 @@ impl DesktopWindow {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn set_meta_sync_timeout_for_test(&self, timeout: Option<std::time::Duration>) {
+        *self.access.meta_sync_timeout_override.lock() = timeout;
+    }
+
     async fn sync_meta_room_if_remote(
         &self,
         workspace_id: &WorkspaceId,
         ns: &Namespace,
-        access: SessionAccess,
     ) -> PortResult<()> {
         if !self.runtime.read_only_offline() && self.runtime.namespace_has_remote(workspace_id) {
+            #[cfg(test)]
+            let timeout = self
+                .access
+                .meta_sync_timeout_override
+                .lock()
+                .unwrap_or_else(|| NamespaceConfig::default().cold_pull_timeout);
+            #[cfg(not(test))]
             let timeout = NamespaceConfig::default().cold_pull_timeout;
             let report =
                 tokio::time::timeout(timeout, ns.sync_rooms(vec![RoomKey::meta()], None, true))
                     .await
-                    .map_err(|_| denied_error(access))?
-                    .map_err(|_| denied_error(access))?;
+                    .map_err(|_elapsed| {
+                        PortError::new(
+                            PortErrorKind::Unavailable,
+                            "timed out cold-pulling workspace meta room",
+                        )
+                    })?
+                    .map_err(map_client_err)?;
             if report.blocked_rooms > 0 {
-                return Err(denied_error(access));
+                if self.runtime.is_workspace_receive_halted(workspace_id) {
+                    let reason = crate::rpc::roost_access::resolve_terminal_receive_halted_reason(
+                        &self.runtime,
+                        workspace_id,
+                    )
+                    .await;
+                    return Err(PortError::new(PortErrorKind::Forbidden, reason));
+                }
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "workspace meta room sync is blocked; refusing unverified metadata operation",
+                ));
             }
         }
         Ok(())
@@ -1047,15 +1297,9 @@ impl DesktopWindow {
     async fn read_live_meta_and_workspace_rows(
         &self,
         workspace_id: &WorkspaceId,
-        access: SessionAccess,
     ) -> PortResult<(Vec<FlockRow>, Vec<FlockRow>)> {
-        let ns = self
-            .runtime
-            .open_namespace(workspace_id)
-            .await
-            .map_err(|_| denied_error(access))?;
-        self.sync_meta_room_if_remote(workspace_id, &ns, access)
-            .await?;
+        let ns = self.runtime.open_namespace(workspace_id).await?;
+        self.sync_meta_room_if_remote(workspace_id, &ns).await?;
         let repo = self.runtime.repo_client();
         let meta_rows = match scan_flock_room_all(repo, workspace_id, RoomKey::meta()).await {
             Ok(snap) => map_to_flock_rows(&snap.rows),
@@ -1081,22 +1325,11 @@ impl DesktopWindow {
             hook.authorize_workspace_write()?;
             return Ok(WorkspaceAccessMode::LocalOnly);
         }
-        let mode = match self.resolve_workspace_access_mode(workspace_id).await {
-            Ok(mode) => mode,
-            Err(_) => return Err(denied_error(SessionAccess::Write)),
-        };
-        match &mode {
-            WorkspaceAccessMode::LocalOnly => return Ok(mode),
-            WorkspaceAccessMode::PlaintextCloud { may_write, .. } => {
-                assert_native_write_allowed(true, *may_write, false, false)?;
-            }
-            WorkspaceAccessMode::Encrypted {
-                may_write,
-                upgrade_required,
-                ..
-            } => {
-                assert_native_write_allowed(false, *may_write, *upgrade_required, false)?;
-            }
+        let mode = self
+            .resolve_client_workspace_access_mode(workspace_id, SessionAccess::Write)
+            .await?;
+        if matches!(mode, WorkspaceAccessMode::LocalOnly) {
+            return Ok(mode);
         }
         if let Some(sid) = session_id {
             if sid.0.trim().is_empty() {
@@ -1196,13 +1429,8 @@ impl DesktopWindow {
         if matches!(mode, WorkspaceAccessMode::LocalOnly) {
             return Ok(());
         }
-        let ns = self
-            .runtime
-            .open_namespace(workspace_id)
-            .await
-            .map_err(|_| denied_error(SessionAccess::Write))?;
-        self.sync_meta_room_if_remote(workspace_id, &ns, SessionAccess::Write)
-            .await?;
+        let ns = self.runtime.open_namespace(workspace_id).await?;
+        self.sync_meta_room_if_remote(workspace_id, &ns).await?;
         let existing = match session_id {
             Some(sid) => {
                 let doc_id = session_doc_id(sid);
@@ -1267,9 +1495,8 @@ impl DesktopWindow {
             )
             .await?;
         }
-        let (meta_rows, workspace_rows) = self
-            .read_live_meta_and_workspace_rows(workspace_id, SessionAccess::Write)
-            .await?;
+        let (meta_rows, workspace_rows) =
+            self.read_live_meta_and_workspace_rows(workspace_id).await?;
         if let Some(ref sid) = sid {
             let doc_id = session_doc_id(sid);
             if session_present(&meta_rows, &doc_id) && !is_private_session(&sid.0) {
@@ -1385,9 +1612,7 @@ impl DesktopWindow {
             CLIENT_EXECUTE_ACCESS,
         )
         .await?;
-        let (meta_rows, _) = self
-            .read_live_meta_and_workspace_rows(workspace_id, SessionAccess::Write)
-            .await?;
+        let (meta_rows, _) = self.read_live_meta_and_workspace_rows(workspace_id).await?;
         if let Some((owner_sid, _)) =
             lody_mobile_projection::resolve_tab_owner_meta(&meta_rows, parent_id)
             && owner_sid != parent_id
@@ -1429,21 +1654,11 @@ impl DesktopWindow {
         if self.test_access.is_some() {
             return Ok(());
         }
-        let mode = match self.resolve_workspace_access_mode(workspace_id).await {
-            Ok(mode) => mode,
-            Err(_) => return Err(denied_error(SessionAccess::Read)),
-        };
+        let mode = self
+            .resolve_client_workspace_access_mode(workspace_id, SessionAccess::Read)
+            .await?;
         if matches!(mode, WorkspaceAccessMode::LocalOnly) {
             return Ok(());
-        }
-        if matches!(
-            mode,
-            WorkspaceAccessMode::Encrypted {
-                upgrade_required: true,
-                ..
-            }
-        ) {
-            return Err(denied_error(SessionAccess::Read));
         }
         let mut fields = Map::new();
         fields.insert("machineId".to_owned(), Value::String(machine_id.to_owned()));
@@ -1497,9 +1712,8 @@ impl DesktopWindow {
             CLIENT_EXECUTE_ACCESS,
         )
         .await?;
-        let (meta_rows, workspace_rows) = self
-            .read_live_meta_and_workspace_rows(workspace_id, SessionAccess::Write)
-            .await?;
+        let (meta_rows, workspace_rows) =
+            self.read_live_meta_and_workspace_rows(workspace_id).await?;
         let catalog = merge_workspace_catalog(
             &meta_rows,
             &BTreeMap::new(),
@@ -1559,9 +1773,7 @@ impl DesktopWindow {
         if !parsed.archived {
             return Ok(());
         }
-        let (meta_rows, _) = self
-            .read_live_meta_and_workspace_rows(workspace_id, SessionAccess::Write)
-            .await?;
+        let (meta_rows, _) = self.read_live_meta_and_workspace_rows(workspace_id).await?;
         for target_id in lifecycle_session_ids(&meta_rows, sid) {
             if target_id != sid {
                 self.authorize_session_with_options(
@@ -1613,29 +1825,73 @@ impl DesktopWindow {
         Ok(urls)
     }
 
+    async fn readable_session_ids_strict_for_client(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<HashSet<String>> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_access {
+            return Ok(hook.readable_session_ids());
+        }
+        let mode = self
+            .resolve_client_workspace_access_mode(workspace_id, SessionAccess::Read)
+            .await?;
+        drop(self.runtime.open_namespace(workspace_id).await?);
+        let (sessions_by_id, machines_in_meta) =
+            match scan_all_meta_sessions_and_machines(self.runtime.repo_client(), workspace_id)
+                .await
+            {
+                Ok(res) => res,
+                Err(err) if err.kind == PortErrorKind::NotFound => return Ok(HashSet::new()),
+                Err(err) => return Err(err),
+            };
+        let sessions: Vec<SessionMachineRecord> = sessions_by_id.values().cloned().collect();
+        if sessions.is_empty() {
+            return Ok(HashSet::new());
+        }
+        if let WorkspaceAccessMode::PlaintextCloud { account_id, .. } = &mode
+            && self
+                .load_cloud_visibility(workspace_id, account_id)
+                .await
+                .is_none()
+        {
+            return Err(denied_error(SessionAccess::Read));
+        }
+        self.filter_readable_sessions_with_options(
+            workspace_id,
+            &sessions,
+            &sessions_by_id,
+            &machines_in_meta,
+            CLIENT_EXECUTE_ACCESS,
+        )
+        .await
+    }
+
     pub(super) async fn filter_workspace_status_session_count(
         &self,
         workspace_id: &WorkspaceId,
         current_count: u64,
-    ) -> u64 {
+    ) -> Option<u64> {
         if current_count == 0 {
-            return 0;
+            return Some(0);
         }
         let Ok(readable) = self
-            .readable_session_ids_with_options(workspace_id, CLIENT_EXECUTE_ACCESS)
+            .readable_session_ids_strict_for_client(workspace_id)
             .await
         else {
-            return 0;
+            return None;
         };
-        match self.runtime.catalog_sync().get_workspace(workspace_id) {
-            Some(coord) => coord
-                .legacy_catalog_snapshot()
-                .sessions
-                .iter()
-                .filter(|s| readable.contains(&s.id))
-                .count() as u64,
-            None => readable.len() as u64,
-        }
+        Some(
+            match self.runtime.catalog_sync().get_workspace(workspace_id) {
+                Some(coord) => coord
+                    .legacy_catalog_snapshot()
+                    .sessions
+                    .iter()
+                    .filter(|s| readable.contains(&s.id))
+                    .count() as u64,
+                None => readable.len() as u64,
+            },
+        )
     }
 
     pub(super) async fn authorize_existing_session_if_present(
@@ -1656,10 +1912,9 @@ impl DesktopWindow {
         if let Some(hook) = &self.test_access {
             return hook.authorize_session(&doc_id, access);
         }
-        let mode = match self.resolve_workspace_access_mode(workspace_id).await {
-            Ok(mode) => mode,
-            Err(_) => return Err(denied_error(access)),
-        };
+        let mode = self
+            .resolve_client_workspace_access_mode(workspace_id, access)
+            .await?;
         if matches!(mode, WorkspaceAccessMode::LocalOnly) {
             return Ok(());
         }
@@ -1668,13 +1923,8 @@ impl DesktopWindow {
                 .authorize_private_session(workspace_id, &mode, trimmed, access)
                 .await;
         }
-        let ns = self
-            .runtime
-            .open_namespace(workspace_id)
-            .await
-            .map_err(|_| denied_error(access))?;
-        self.sync_meta_room_if_remote(workspace_id, &ns, access)
-            .await?;
+        let ns = self.runtime.open_namespace(workspace_id).await?;
+        self.sync_meta_room_if_remote(workspace_id, &ns).await?;
         if let Some(existing) =
             read_live_meta_doc_or_missing(self.runtime.repo_client(), workspace_id, &doc_id).await?
         {
@@ -1706,10 +1956,9 @@ impl DesktopWindow {
         if let Some(hook) = &self.test_access {
             return hook.authorize_session(&format!("{SESSION_DOC_PREFIX}{session_id}"), access);
         }
-        let mode = match self.resolve_workspace_access_mode(workspace_id).await {
-            Ok(mode) => mode,
-            Err(_) => return Err(denied_error(access)),
-        };
+        let mode = self
+            .resolve_client_workspace_access_mode(workspace_id, access)
+            .await?;
         if matches!(mode, WorkspaceAccessMode::LocalOnly) {
             return Ok(());
         }
@@ -1925,22 +2174,11 @@ impl DesktopWindow {
         if self.test_access.is_some() {
             return Ok(());
         }
-        let mode = match self.resolve_workspace_access_mode(workspace_id).await {
-            Ok(mode) => mode,
-            Err(_) => return Err(denied_error(SessionAccess::Read)),
-        };
-        match mode {
-            WorkspaceAccessMode::LocalOnly | WorkspaceAccessMode::PlaintextCloud { .. } => Ok(()),
-            WorkspaceAccessMode::Encrypted {
-                upgrade_required, ..
-            } => {
-                if upgrade_required {
-                    Err(denied_error(SessionAccess::Read))
-                } else {
-                    Ok(())
-                }
-            }
-        }
+        drop(
+            self.resolve_client_workspace_access_mode(workspace_id, SessionAccess::Read)
+                .await?,
+        );
+        Ok(())
     }
 
     /// Fails unless the account's workspace role may write shared content without requiring
@@ -1976,6 +2214,13 @@ impl DesktopWindow {
         }
         if require_attached {
             self.require_attached(workspace_id)?;
+        }
+        if !require_attached {
+            drop(
+                self.resolve_client_workspace_access_mode(workspace_id, SessionAccess::Write)
+                    .await?,
+            );
+            return Ok(());
         }
         let mode = match self.resolve_workspace_access_mode(workspace_id).await {
             Ok(mode) => mode,

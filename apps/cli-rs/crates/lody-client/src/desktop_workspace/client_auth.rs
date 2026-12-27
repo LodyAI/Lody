@@ -98,8 +98,91 @@ impl DesktopWindow {
                         .await,
                 )
             }
+            ClientCommand::Extended {
+                namespace,
+                action,
+                schema_version,
+                payload,
+                ..
+            } if namespace == "runtime" && action.trim() == "restoreSessions" => Some(
+                self.execute_authorized_restore_sessions(*schema_version, payload)
+                    .await,
+            ),
             _ => None,
         }
+    }
+
+    pub(super) async fn filter_restore_sessions_payload(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        let parsed: RestoreSessionsParams = decode_params("restoreSessions", payload.clone())?;
+        self.authorize_client_workspace_read(workspace_id).await?;
+        let mut seen = HashSet::new();
+        let mut allowed = HashSet::new();
+        for candidate in parsed
+            .ids
+            .iter()
+            .chain(parsed.session_ids.iter())
+            .chain(parsed.reserved.iter())
+            .map(String::as_str)
+            .chain(parsed.session_id.as_deref())
+            .chain(parsed.current.as_deref())
+        {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty()
+                && seen.insert(trimmed.to_owned())
+                && self
+                    .is_client_session_readable(workspace_id, trimmed)
+                    .await?
+            {
+                allowed.insert(trimmed.to_owned());
+            }
+        }
+        let mut filtered = payload.clone();
+        if let Some(obj) = filtered.as_object_mut() {
+            for key in ["ids", "reserved", "sessionIds"] {
+                if let Some(Value::Array(arr)) = obj.get_mut(key) {
+                    arr.retain(|item| {
+                        item.as_str()
+                            .map(str::trim)
+                            .is_some_and(|id| allowed.contains(id))
+                    });
+                }
+            }
+            for key in ["current", "sessionId"] {
+                if let Some(val) = obj.get(key) {
+                    let keep = val
+                        .as_str()
+                        .map(str::trim)
+                        .is_some_and(|id| allowed.contains(id));
+                    if !keep {
+                        obj.insert(key.to_owned(), Value::Null);
+                    }
+                }
+            }
+        }
+        Ok(filtered)
+    }
+
+    async fn execute_authorized_restore_sessions(
+        &self,
+        schema_version: u32,
+        payload: &Value,
+    ) -> PortResult<ClientReply> {
+        let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
+        let filtered_payload = self.filter_restore_sessions_payload(&ws, payload).await?;
+        crate::commands::execute_command(
+            self.runtime(),
+            ClientCommand::Extended {
+                namespace: "runtime".to_owned(),
+                action: "restoreSessions".to_owned(),
+                schema_version,
+                payload: filtered_payload,
+            },
+        )
+        .await
     }
 
     async fn execute_authorized_session_create(
@@ -468,13 +551,21 @@ impl DesktopWindow {
                         .filter(|s| !s.is_empty()),
                     data.get("sessionCount").and_then(Value::as_u64),
                 ) {
-                    let filtered = self
+                    match self
                         .filter_workspace_status_session_count(
                             &WorkspaceId(ws_str.to_owned()),
                             count,
                         )
-                        .await;
-                    data["sessionCount"] = Value::from(filtered);
+                        .await
+                    {
+                        Some(filtered) => {
+                            data["sessionCount"] = Value::from(filtered);
+                        }
+                        None => {
+                            data["sessionCount"] = Value::from(0_u64);
+                            data["stale"] = Value::Bool(true);
+                        }
+                    }
                 }
                 Ok(ClientReply::Json {
                     schema_version,
@@ -769,27 +860,8 @@ impl DesktopWindow {
                 let ws = require_workspace_id(self.runtime(), payload_workspace_id(payload))?;
                 let parsed: RestoreSessionsParams =
                     decode_params("restoreSessions", payload.clone())?;
+                drop(parsed);
                 self.authorize_client_workspace_read(&ws).await?;
-                let mut seen = HashSet::new();
-                for candidate in parsed
-                    .ids
-                    .iter()
-                    .chain(parsed.session_ids.iter())
-                    .chain(parsed.reserved.iter())
-                    .map(String::as_str)
-                    .chain(parsed.session_id.as_deref())
-                    .chain(parsed.current.as_deref())
-                {
-                    let trimmed = candidate.trim();
-                    if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
-                        self.authorize_client_session_doc(
-                            &ws,
-                            &session_doc_id(&SessionId(trimmed.to_owned())),
-                            SessionAccess::Read,
-                        )
-                        .await?;
-                    }
-                }
                 Ok(ClientReplyFilter::None)
             }
             RuntimeRpcMethod::ArchiveSession => {
