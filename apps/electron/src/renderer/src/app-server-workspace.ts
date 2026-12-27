@@ -104,26 +104,14 @@ const isDisconnect = (error: unknown): boolean =>
   error instanceof BridgePortClosedError ||
   (error instanceof BridgeRpcClientError && error.code === WINDOW_CONNECTION_LOST)
 
-const PERMANENT_REOPEN_RPC_CODES = new Set([
-  -32600, // INVALID_REQUEST
-  -32601, // METHOD_NOT_FOUND
-  -32602, // INVALID_PARAMS
-  -32002, // FORBIDDEN
-  -32004, // CONFLICT
-  -32006, // UNAUTHORIZED
-  -32008 // NOT_FOUND
-])
-
-const PERMANENT_REOPEN_MESSAGE_RE =
-  /\bforbidden\b|account[\s_-]*mismatch|expected[\s_-]*account|signed[\s_-]*in|e2ee[_-]missing[_-]binding|missing[_-]binding|e2ee[_-](?:device[_-]?revoked|pending[_-]?wipe|wiped|not[_-]?member|unauthorized|local[_-]?data[_-]?incompatible|upgrade[_-]?required|invalid[_-]?input)|native_(?:doc_read_denied|doc_write_denied|access_lost)/i
+/** Canonical reasons that mean access for this account or device is permanently gone. */
+const PERMANENT_REOPEN_REASON_RE =
+  /\b(?:e2ee[_-])?account[_-]mismatch\b|\b(?:e2ee[_-])?(?:device[_-]revoked|member[_-]removed)\b|\brevoked:|\b(?:e2ee[_-])?pending[_-]wipe(?::|_active\b|\b)|\b(?:e2ee[_-])?wiped\b|\b(?:(?:e2ee|unauthorized)[_-])?(?:machine[_-])?not(?:[_-]a)?[_-]member\b|\bnot a member\b/i
 
 const isPermanentReopenError = (error: unknown): boolean => {
   if (isDisconnect(error)) return false
-  if (error instanceof BridgeRpcClientError && PERMANENT_REOPEN_RPC_CODES.has(error.code)) {
-    return true
-  }
   const message = error instanceof Error ? error.message : String(error ?? '')
-  return PERMANENT_REOPEN_MESSAGE_RE.test(message)
+  return PERMANENT_REOPEN_REASON_RE.test(message)
 }
 
 /**
@@ -243,16 +231,21 @@ export function createAppServerWorkspace(options: {
     }
   }
 
-  const forgetWorkspace = (workspaceId: string): void => {
+  const dropWorkspace = (workspaceId: string, emitLost: boolean): void => {
     if (!workspaceId) return
     workspaces.delete(workspaceId)
     reopening.delete(workspaceId)
     for (const [observationId, obs] of [...observations]) {
-      if (obs.input.workspaceId === workspaceId) {
+      if (obs.input.workspaceId !== workspaceId) continue
+      if (emitLost) {
+        lose(observationId, obs.method)
+      } else {
         observations.delete(observationId)
       }
     }
   }
+
+  const forgetWorkspace = (workspaceId: string): void => dropWorkspace(workspaceId, false)
 
   const reopen = async (workspaceId: string, on: number, opened: () => void): Promise<void> => {
     while (on === connection && workspaces.has(workspaceId)) {
@@ -270,7 +263,7 @@ export function createAppServerWorkspace(options: {
         opened()
         if (isDisconnect(error)) return
         if (isPermanentReopenError(error)) {
-          forgetWorkspace(workspaceId)
+          dropWorkspace(workspaceId, true)
           return
         }
         await new Promise((resolve) => setTimeout(resolve, REOPEN_RETRY_MS))
