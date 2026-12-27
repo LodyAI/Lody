@@ -1149,6 +1149,85 @@ describe('desktop onboarding flow', () => {
     );
     expect(moreButton?.disabled).toBe(true);
   });
+
+  it('supports ceremony beat navigation, keyboard stepping, Skip intro, and pauses auto-advance on manual step', async () => {
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        root?.render(
+          <TestCloudPlatformProvider>
+            <Provider store={store}>
+              <OnboardingOverlay onCompleted={vi.fn()} />
+            </Provider>
+          </TestCloudPlatformProvider>
+        );
+      });
+
+      const progressGroup = container.querySelector('[aria-label="Intro progress"]');
+      expect(progressGroup).not.toBeNull();
+      const pills = Array.from(progressGroup!.querySelectorAll<HTMLButtonElement>('button'));
+      expect(pills).toHaveLength(4);
+      expect(pills[0]?.getAttribute('aria-current')).toBe('step');
+
+      const prevBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Previous step"]'
+      );
+      const nextBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Next step"]');
+      expect(prevBtn?.disabled).toBe(true);
+      expect(nextBtn?.disabled).toBe(false);
+      expect(container.textContent).not.toContain('Configure Lody');
+
+      // Step forward via Next button — pauses auto-advance.
+      await act(async () => {
+        nextBtn!.click();
+      });
+      expect(container.textContent).toContain('Step away with confidence.');
+      expect(pills[1]?.getAttribute('aria-current')).toBe('step');
+      expect(prevBtn?.disabled).toBe(false);
+
+      // Even after 10 seconds, manual step keeps auto-advance paused on beat 1.
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(pills[1]?.getAttribute('aria-current')).toBe('step');
+
+      // ArrowRight advances to beat 2; ArrowLeft steps back to beat 1.
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      });
+      expect(pills[2]?.getAttribute('aria-current')).toBe('step');
+      expect(container.textContent).toContain('Pick up anytime.');
+
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+      });
+      expect(pills[1]?.getAttribute('aria-current')).toBe('step');
+
+      // Previous step button returns to beat 0 and disables itself at the start.
+      await act(async () => {
+        prevBtn!.click();
+      });
+      expect(pills[0]?.getAttribute('aria-current')).toBe('step');
+      expect(prevBtn?.disabled).toBe(true);
+
+      // Skip intro jumps to beat 4 and reveals Configure Lody while hiding Next and Skip.
+      await act(async () => {
+        findButton(container, 'Skip intro').click();
+      });
+      expect(pills[3]?.getAttribute('aria-current')).toBe('step');
+      expect(container.textContent).toContain('Configure Lody');
+      expect(container.querySelector('button[aria-label="Next step"]')).toBeNull();
+
+      // Users can still revisit beat 0 from beat 4.
+      await act(async () => {
+        pills[0]!.click();
+      });
+      expect(pills[0]?.getAttribute('aria-current')).toBe('step');
+      expect(container.textContent).not.toContain('Configure Lody');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 it('parks the onboarding tour at its new shot when reduced motion interrupts a pan', () => {
