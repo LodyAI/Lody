@@ -7118,6 +7118,8 @@
   "workspace.projects.editProjectHint": "Ajoutez d'autres dépôts ou dossiers pour travailler dessus ensemble",
   "storageGuard.checkFailed": "Impossible de vérifier l'espace disque. Réessayez ou quittez Lody et relancez-le après avoir libéré de l'espace.",
   "storageGuard.title": "Votre disque est plein",
+  "storageGuard.availableSpace": "Espace disque disponible",
+  "storageGuard.spaceNeeded": "{{needed}} requis",
   "storageGuard.description": "Le disque contenant les données de Lody ne dispose plus que de {{free}} d'espace libre ; Lody ne peut donc plus enregistrer de données synchronisées sur cet appareil. Libérez de l'espace jusqu'à disposer d'au moins {{needed}} — videz la Corbeille ou supprimez les fichiers volumineux dont vous n'avez plus besoin — puis vérifiez à nouveau et redémarrez Lody.",
   "storageGuard.descriptionUnknownSpace": "Lody n'a pas pu enregistrer de données sur cet appareil car le disque est plein. Libérez de l'espace — videz la Corbeille ou supprimez les fichiers volumineux dont vous n'avez plus besoin — puis vérifiez à nouveau et redémarrez Lody.",
   "storageGuard.agentsKeepRunning": "Les agents déjà en cours d'exécution en arrière-plan ne sont pas interrompus. Redémarrer ou quitter Lody les arrête.",

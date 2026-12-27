@@ -7401,6 +7401,8 @@
   "workspace.projects.editProjectHint": "加入更多仓库或文件夹，一起修改",
   "storageGuard.checkFailed": "无法检查磁盘空间。请重试，或退出 Lody，清理空间后重新打开。",
   "storageGuard.title": "磁盘空间不足",
+  "storageGuard.availableSpace": "可用磁盘空间",
+  "storageGuard.spaceNeeded": "至少需要 {{needed}}",
   "storageGuard.description": "Lody 数据所在的磁盘只剩 {{free}} 可用，本机已无法保存同步数据。请先清理出至少 {{needed}} 的可用空间（例如清空废纸篓、删除不再需要的大文件），然后重新检查并重启 Lody。",
   "storageGuard.descriptionUnknownSpace": "磁盘空间不足，Lody 无法在本机保存数据。请先清理磁盘空间（例如清空废纸篓、删除不再需要的大文件），然后重新检查并重启 Lody。",
   "storageGuard.agentsKeepRunning": "后台正在运行的 Agent 不会被中断；重启或退出 Lody 时它们会停止。",

@@ -7117,6 +7117,8 @@
   "workspace.projects.editProjectHint": "一緒に作業するリポジトリやフォルダを追加します",
   "storageGuard.checkFailed": "ディスクの空き容量を確認できませんでした。もう一度お試しいただくか、空き容量を確保してから Lody を終了して再起動してください。",
   "storageGuard.title": "ディスクがいっぱいです",
+  "storageGuard.availableSpace": "利用可能なディスク容量",
+  "storageGuard.spaceNeeded": "{{needed}} 必要",
   "storageGuard.description": "Lody のデータを保存しているディスクの空き容量が {{free}} しかなく、このデバイスに同期データを保存できなくなりました。ゴミ箱を空にするか不要な大きなファイルを削除して、少なくとも {{needed}} の空き容量を確保してから、再確認して Lody を再起動してください。",
   "storageGuard.descriptionUnknownSpace": "ディスクがいっぱいのため、Lody はこのデバイスにデータを保存できませんでした。ゴミ箱を空にするか不要な大きなファイルを削除して空き容量を確保してから、再確認して Lody を再起動してください。",
   "storageGuard.agentsKeepRunning": "バックグラウンドですでに実行中のエージェントは中断されません。Lody を再起動または終了すると停止します。",

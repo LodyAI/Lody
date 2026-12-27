@@ -7404,6 +7404,8 @@
   "workspace.projects.editProjectHint": "加入更多儲存庫或資料夾以一起作業",
   "storageGuard.checkFailed": "無法檢查磁碟空間。請再試一次，或結束 Lody 並在釋放空間後重新啟動。",
   "storageGuard.title": "磁碟空間已滿",
+  "storageGuard.availableSpace": "可用磁碟空間",
+  "storageGuard.spaceNeeded": "至少需要 {{needed}}",
   "storageGuard.description": "存放 Lody 資料的磁碟僅剩 {{free}} 可用空間，因此 Lody 無法再於此裝置儲存同步資料。請至少釋放出 {{needed}} 可用空間（例如清空垃圾桶或刪除不再需要的大型檔案），然後重新檢查並重新啟動 Lody。",
   "storageGuard.descriptionUnknownSpace": "由於磁碟已滿，Lody 無法將資料儲存至此裝置。請釋放空間（例如清空垃圾桶或刪除不再需要的大型檔案），然後重新檢查並重新啟動 Lody。",
   "storageGuard.agentsKeepRunning": "已在背景執行的 Agent 不會受到中斷；重新啟動或結束 Lody 將會停止它們。",
