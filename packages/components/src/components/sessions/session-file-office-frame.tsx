@@ -11,7 +11,9 @@ const styles = stylex.create({
     flex: '0 0 auto',
     flexWrap: 'nowrap',
     alignItems: 'center',
-    gap: space[1],
+    minHeight: '38px',
+    boxSizing: 'border-box',
+    gap: space[1.5],
     paddingInline: space[2],
     paddingBlock: space[1],
     borderBottomWidth: '1px',
@@ -27,10 +29,17 @@ const styles = stylex.create({
     overflow: 'auto',
     backgroundColor: colors.secondaryBackground,
   },
-  group: { display: 'inline-flex', alignItems: 'center', gap: space[1] },
+  group: { display: 'inline-flex', alignItems: 'center', gap: space[1], flexShrink: 0 },
+  divider: {
+    width: '1px',
+    height: '14px',
+    backgroundColor: colors.separator,
+    flexShrink: 0,
+  },
   spacer: { flex: '1 1 auto' },
   zoom: { minWidth: '6rem' },
-  label: { color: colors.secondaryLabel, fontSize: '0.75rem' },
+  label: { color: colors.secondaryLabel, fontSize: '0.75rem', whiteSpace: 'nowrap' },
+  tabularLabel: { fontVariantNumeric: 'tabular-nums' },
 });
 
 export const officeFrameStyles = styles;

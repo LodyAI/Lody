@@ -110,11 +110,8 @@ export const queueRowStyles = stylex.create({
       default: null,
       '@media (hover: hover)': { ':hover': 'hsl(var(--hover) / 1)' },
     },
-    // The old Tailwind `focus-visible:ring-*` painted nothing — the app forces
-    // Tailwind's own ring transparent — but it still declared a `box-shadow`,
-    // and a utility-layer shadow beats the base layer's inset focus ring. So
-    // the handle showed NO focus indicator at all. Keep it that way.
-    boxShadow: { default: null, ':focus-visible': 'none' },
+    boxShadow: { default: 'none', ':focus-visible': `inset 0 0 0 2px ${colors.accent}` },
+    outline: 'none',
   },
   leadingButtonInk: {
     color: {
@@ -164,7 +161,8 @@ export const queueRowStyles = stylex.create({
     },
     color: colors.accent,
     cursor: 'pointer',
-    boxShadow: { default: null, ':focus-visible': 'none' },
+    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${colors.accent}` },
+    outline: 'none',
   },
   // Why a saved edit did not land, kept to one quiet line; details carry the rest.
   heldFailure: {
@@ -246,6 +244,12 @@ export const queueRowStyles = stylex.create({
     overflow: 'hidden',
   },
   rowActions: { display: 'flex', flexShrink: 0, alignItems: 'center' },
+  secondaryActions: {
+    display: 'inline-flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: '2px',
+  },
   actionButton: {
     display: 'flex',
     height: themeSpace[5],
@@ -254,10 +258,8 @@ export const queueRowStyles = stylex.create({
     justifyContent: 'center',
     borderRadius: '0.25rem',
     paddingInline: themeSpace[1.5],
-    // Same as the drag handle above: the old Tailwind `focus-visible:ring-*`
-    // erased the base layer's inset focus ring, so the button showed NO focus
-    // indicator. Keep it that way.
-    boxShadow: { default: null, ':focus-visible': 'none' },
+    boxShadow: { default: 'none', ':focus-visible': `0 0 0 2px ${colors.accent}` },
+    outline: 'none',
   },
   actionInk: {
     fontSize: '11px',
@@ -278,10 +280,8 @@ export const queueRowStyles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: sharedRadius.mini,
-    // Same as the drag handle above: the old Tailwind `focus-visible:ring-*`
-    // erased the base layer's inset focus ring, so the button showed NO focus
-    // indicator. Keep it that way.
-    boxShadow: { default: null, ':focus-visible': 'none' },
+    boxShadow: { default: 'none', ':focus-visible': `inset 0 0 0 2px ${colors.accent}` },
+    outline: 'none',
   },
   iconInk: {
     backgroundColor: {
@@ -392,7 +392,9 @@ export function MessageQueueRow(props: MessageQueueRowProps) {
   return (
     <div
       ref={setRowRef}
+      data-queue-row=""
       data-message-queue-row=""
+      data-queue-row-open={detailsOpen ? '' : undefined}
       data-queue-row-state={
         props.removing ? 'removing' : isEditing ? 'editing' : pendingEdit ? 'saving' : 'idle'
       }
@@ -887,7 +889,7 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
       )}
     >
       {steer ? (
-        <div {...stylex.props(queueSurface.primaryActions)}>
+        <div {...stylex.props(queueSurface.primaryActions, !isFirst && queueSurface.revealAction)}>
           <QueueActionButton
             variant="secondary"
             label={primaryActionText}
@@ -906,15 +908,22 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
           ) : null}
         </div>
       ) : null}
-      <IconAction roomy={props.roomy} icon={Info} label={detailsLabel} onClick={onOpenDetails} />
-      <IconAction
-        roomy={props.roomy}
-        icon={Pencil}
-        label={t('sessions.messageQueue.editMessage', 'Edit queued message')}
-        disabled={editBlocked}
-        onClick={() => onStartEdit(item)}
-      />
-      {removeAction}
+      <span
+        {...stylex.props(
+          queueRowStyles.secondaryActions,
+          steer && isFirst ? queueSurface.quietAction : queueSurface.revealAction
+        )}
+      >
+        <IconAction roomy={props.roomy} icon={Info} label={detailsLabel} onClick={onOpenDetails} />
+        <IconAction
+          roomy={props.roomy}
+          icon={Pencil}
+          label={t('sessions.messageQueue.editMessage', 'Edit queued message')}
+          disabled={editBlocked}
+          onClick={() => onStartEdit(item)}
+        />
+        {removeAction}
+      </span>
     </div>
   );
 }

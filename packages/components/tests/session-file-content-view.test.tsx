@@ -22,8 +22,10 @@ import {
   SessionFileContentView,
   type SessionFileSaveViewState,
 } from '../src/components/sessions/session-file-content-view';
+import { SessionFileQuickOpen } from '../src/components/sessions/session-file-quick-open';
 import { PlatformContext } from '@lody/platform/react';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
+import { createFrameHarness } from './support/scroll-frame-harness';
 import { createTestI18n, withTestI18n } from './test-i18n';
 import { setWorkspaceContextAtom } from '../src/atoms/workspace-context';
 import { settingsActiveTabAtom, settingsDialogOpenAtom } from '../src/atoms';
@@ -390,6 +392,127 @@ async function renderCodeCollabProviderFile(
   await flushMicrotasks();
   return view;
 }
+
+function installFileListLayout(onTestFinished: TestContext['onTestFinished']) {
+  const layout = createFrameHarness({
+    viewportHeight: () => 200,
+    scrollHeightOf: () => 200,
+    sizeOf: () => 200,
+  });
+  onTestFinished(layout.restore);
+  const scrollIntoView = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = () => {};
+  onTestFinished(() => {
+    Element.prototype.scrollIntoView = scrollIntoView;
+  });
+  return layout;
+}
+
+async function searchFiles(input: HTMLInputElement, value: string) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+it('limits mounted Quick Open rows and finds files outside the visible window', async ({
+  onTestFinished,
+}) => {
+  installFileListLayout(onTestFinished);
+  const paths = Array.from({ length: 80 }, (_, index) => `src/file-${100 + index}.ts`);
+  await render(
+    <PlatformContext.Provider value={TEST_CLOUD_PLATFORM}>
+      <SessionFileQuickOpen
+        open
+        fallbackPaths={paths}
+        onOpenChange={() => {}}
+        onOpenFile={() => {}}
+      />
+    </PlatformContext.Provider>
+  );
+  const dialog = document.querySelector('[role="dialog"]')!;
+  const options = () => dialog.querySelectorAll('[role="option"]');
+  expect(options().length).toBeGreaterThan(0);
+  expect(options().length).toBeLessThan(paths.length);
+  expect(dialog.textContent).toContain('80 files');
+  expect(dialog.textContent).not.toContain('file-179.ts');
+  const input = dialog.querySelector('input')!;
+  await searchFiles(input, 'src/file-179');
+  expect(options()).toHaveLength(1);
+  expect([...dialog.querySelectorAll('mark')].map((mark) => mark.textContent)).toEqual([
+    'file-179',
+    'src',
+  ]);
+  await searchFiles(input, '');
+  expect(options()[0]?.textContent).toContain('file-100.ts');
+  expect(options().length).toBeLessThan(paths.length);
+});
+
+it('highlights file and directory matches, restores search focus and opens the selected path', async ({
+  onTestFinished,
+}) => {
+  installFileListLayout(onTestFinished);
+  const provider = createFakeSessionFileProvider({
+    files: [
+      { path: 'package.json', kind: 'text', sourceState: 'live-collaborative' },
+      {
+        path: 'src/ui.test/UI.test.ts',
+        kind: 'text',
+        sourceState: 'live-readonly',
+        readonly: true,
+      },
+    ],
+  });
+  let opened: string | undefined;
+  let open = true;
+  await render(
+    <PlatformContext.Provider value={TEST_CLOUD_PLATFORM}>
+      <SessionFileQuickOpen
+        open={open}
+        provider={provider}
+        onOpenChange={(value) => {
+          open = value;
+        }}
+        onOpenFile={(path) => {
+          opened = path;
+        }}
+      />
+    </PlatformContext.Provider>
+  );
+  const dialog = document.querySelector('[role="dialog"]')!;
+  const input = dialog.querySelector('input')!;
+  const rows = () => [...dialog.querySelectorAll('[role="option"]')];
+  expect(dialog.querySelector('button')).toBeNull();
+  expect(rows()[0]?.textContent).toBe('package.json');
+  expect(rows()[1]?.textContent).toContain('Read-only');
+  expect(rows()[1]?.textContent).not.toContain('src/ui.test/UI.test.ts');
+  expect(dialog.textContent).toContain('2 files');
+  await searchFiles(input, 'ui.test');
+  expect([...dialog.querySelectorAll('mark')].map((mark) => mark.textContent)).toEqual([
+    'UI.test',
+    'ui.test',
+  ]);
+  await act(async () =>
+    dialog.querySelector<HTMLButtonElement>('button[aria-label="Clear search"]')!.click()
+  );
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe('');
+  await searchFiles(input, '  [missing]  ');
+  expect(dialog.textContent).toContain('No files matching “[missing]”');
+  const clear = [...dialog.querySelectorAll('button')].find(
+    (button) => button.textContent === 'Clear search'
+  )!;
+  await act(async () => clear.click());
+  expect(document.activeElement).toBe(input);
+  expect(rows()).toHaveLength(2);
+  for (const key of ['ArrowDown', 'Enter']) {
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key }));
+    });
+  }
+  expect(opened).toBe('src/ui.test/UI.test.ts');
+  expect(open).toBe(false);
+});
 
 describe('SessionFileContentView', () => {
   it('cancels a hidden preview and discards a late response before reopening', async () => {

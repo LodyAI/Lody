@@ -65,9 +65,11 @@ export function ScheduledQueueRow({
 
   return (
     <div
+      data-queue-row=""
       data-scheduled-row=""
       title={item.content}
       {...stylex.props(
+        stylex.defaultMarker(),
         queueSurface.row,
         roomy && queueSurface.roomyRow,
         touch && queueSurface.touchRow
@@ -105,7 +107,8 @@ export function ScheduledQueueRow({
           {...stylex.props(
             queueSurface.actions,
             roomy && queueSurface.roomyActions,
-            touch && queueSurface.touchActions
+            touch && queueSurface.touchActions,
+            !menu && queueSurface.revealAction
           )}
         >
           {menu ? (
