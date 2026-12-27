@@ -357,6 +357,7 @@ export const DraftSessionChatInterface = memo(
       const dispatchConfigOptionValues = useMemo(
         () =>
           filterAcpSessionConfigOptionValues(configOptionValues, configOptionSelectors, {
+            preserveUnlistedModel: selectorOptions.capabilityAuthority === 'authoritative',
             preserveUnlistedPerModelValues: selectorOptions.capabilityAuthority === 'authoritative',
           }),
         [configOptionValues, configOptionSelectors, selectorOptions.capabilityAuthority]

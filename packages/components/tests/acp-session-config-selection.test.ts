@@ -720,6 +720,74 @@ describe('ACP session config derivation', () => {
         { preserveUnlistedPerModelValues: true }
       )
     ).toEqual({ thought_level: 'medium' });
+
+    // Round 2 P1 #2: custom-agent Role pinning configOptionValues.model survives when the probe omits the model selector.
+    const customModelPrefs = {
+      preserveUnlistedModel: true,
+      configOptionValues: { model: 'B', thought_level: 'xhigh' },
+    };
+    for (const modelOptions of [[], [{ value: 'A', label: 'A' }]]) {
+      const absentModelAuth: AcpSessionSelectorOptionsInput = {
+        ...authoritative,
+        modelOptions,
+        defaultModelId: modelOptions[0]?.value ?? null,
+        configOptionSelectors: borrowedEffortSelectors,
+        modelConfigOptionsSource: 'borrowed',
+      };
+      const resolved = resolveAcpSessionConfigSelection(
+        { edits: emptyEdits, preferences: customModelPrefs },
+        absentModelAuth
+      );
+      expect(resolved.configOptionValues).toEqual({ model: 'B', thought_level: 'xhigh' });
+      expect(
+        resolved.configOptionSelectors[0]?.options.map((option) => option.value)
+      ).toEqual(['medium', 'high', 'xhigh']);
+      expect(
+        filterAcpSessionConfigOptionValues(
+          resolved.configOptionValues,
+          resolved.configOptionSelectors,
+          { preserveUnlistedModel: true, preserveUnlistedPerModelValues: true }
+        )
+      ).toEqual({ model: 'B', thought_level: 'xhigh' });
+
+      expect(
+        resolveAcpSessionConfigSelection(
+          {
+            edits: emptyEdits,
+            preferences: customModelPrefs,
+            runtimePreferences: { configOptionValues: { model: 'B', thought_level: 'xhigh' } },
+          },
+          absentModelAuth
+        ).configOptionValues
+      ).toEqual({ model: 'B', thought_level: 'xhigh' });
+
+      const fallenBack = resolveAcpSessionConfigSelection(
+        {
+          edits: emptyEdits,
+          preferences: customModelPrefs,
+          runtimePreferences: { configOptionValues: { model: 'A', thought_level: 'medium' } },
+        },
+        absentModelAuth
+      );
+      expect(fallenBack.configOptionValues).toEqual({ model: 'A', thought_level: 'medium' });
+      expect(
+        fallenBack.configOptionSelectors[0]?.options.map((option) => option.value)
+      ).toEqual(['medium', 'high']);
+
+      const edited = resolveAcpSessionConfigSelection(
+        {
+          edits: {
+            configOptions: { model: 'B' },
+            unlistedModelPin: { kind: 'config', configId: 'model', value: 'B' },
+            modelConfigOptions: { B: { thought_level: 'xhigh' } },
+          },
+          preferences: {},
+          runtimePreferences: { configOptionValues: { model: 'A', thought_level: 'medium' } },
+        },
+        absentModelAuth
+      );
+      expect(edited.configOptionValues).toEqual({ model: 'B', thought_level: 'xhigh' });
+    }
   });
 });
 

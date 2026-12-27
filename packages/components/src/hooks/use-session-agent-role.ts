@@ -299,23 +299,41 @@ export function useSessionAgentRole({
       // An option this agent dropped, or whose value it no longer offers, is
       // skipped rather than forced back in — through the same filter every
       // other surface applies to remembered values. A Role that also pins a
-      // different model is the exception: the selectors describe the outgoing
-      // model, whose ladder must not decide the pinned effort. Saved model
-      // pins are kept even when absent from the probed list.
-      for (const [configId, value] of Object.entries(
+      // model (dedicated or generic config option) is the exception: the
+      // selectors may describe another model or omit the model selector, so
+      // saved model pins and per-model controls are kept and the model option
+      // is applied before per-model controls.
+      const modelSelector = configOptionSelectors.find(isModelConfigOptionSelector);
+      const modelConfigId = modelSelector?.configId ?? 'model';
+      const pinnedConfigModelId =
+        typeof pinned?.[modelConfigId] === 'string' && pinned[modelConfigId].length > 0
+          ? pinned[modelConfigId]
+          : undefined;
+      const pinnedModelId = modelId ?? pinnedConfigModelId;
+      const currentModelId =
+        selectedModelId ||
+        (typeof configOptionValues?.[modelConfigId] === 'string'
+          ? configOptionValues[modelConfigId]
+          : null);
+      const filteredEntries = Object.entries(
         filterAcpSessionConfigOptionValues(pinned, configOptionSelectors, {
-          switchesModel: modelId !== undefined && modelId !== selectedModelId,
+          switchesModel: Boolean(pinnedModelId && pinnedModelId !== currentModelId),
           preserveUnlistedModel: true,
-          preserveUnlistedPerModelValues: Boolean(modelId),
+          preserveUnlistedPerModelValues: Boolean(pinnedModelId),
         })
-      )) {
+      ).sort(([leftId], [rightId]) =>
+        leftId === modelConfigId ? -1 : rightId === modelConfigId ? 1 : 0
+      );
+      for (const [configId, value] of filteredEntries) {
         const selector = configOptionSelectors.find(
           (candidate) => candidate.configId === configId
         );
         onConfigOptionChange?.(
           configId,
           value,
-          selector && isModelConfigOptionSelector(selector) ? { preserveUnlisted: true } : undefined
+          (selector && isModelConfigOptionSelector(selector)) || configId === modelConfigId
+            ? { preserveUnlisted: true }
+            : undefined
         );
       }
       // Offered Roles are bound to this Session's own machine and Agent Config.
@@ -323,6 +341,7 @@ export function useSessionAgentRole({
     },
     [
       configOptionSelectors,
+      configOptionValues,
       durableRoleReady,
       effectiveKnownTurnKeys,
       items,

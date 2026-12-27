@@ -33,6 +33,10 @@ import {
   useSessionAgentRole,
   type SessionAgentRoleControl,
 } from '../src/hooks/use-session-agent-role';
+import type {
+  AcpConfigOptionSelector,
+  AcpConfigOptionValue,
+} from '../src/components/shared/acp-selector-options';
 import { resolveProgrammaticTurnAgentRole } from '../src/lib/composer-agent-roles';
 import {
   sessionAgentRoleDurableSnapshotAtomFamily,
@@ -78,8 +82,15 @@ describe('useSessionAgentRole', () => {
     durableKnownSourceTurnKeys?: readonly string[];
     durableRoleReady?: boolean;
     runConfigHasUserEdits?: boolean;
-    selectedModelId: string;
+    selectedModelId: string | null;
     planMode?: boolean;
+    configOptionSelectors?: ReadonlyArray<AcpConfigOptionSelector>;
+    configOptionValues?: Record<string, AcpConfigOptionValue | undefined>;
+    onConfigOptionChange?: (
+      configId: string,
+      value: AcpConfigOptionValue,
+      options?: { preserveUnlisted?: boolean }
+    ) => void;
   };
 
   function Harness() {
@@ -97,8 +108,11 @@ describe('useSessionAgentRole', () => {
       selectedModelId: hookProps.selectedModelId,
       modeOptions: [],
       selectedModeId: null,
-      configOptionSelectors: [],
-      configOptionValues: hookProps.planMode === undefined ? {} : { plan_mode: hookProps.planMode },
+      configOptionSelectors: hookProps.configOptionSelectors ?? [],
+      configOptionValues:
+        hookProps.configOptionValues ??
+        (hookProps.planMode === undefined ? {} : { plan_mode: hookProps.planMode }),
+      onConfigOptionChange: hookProps.onConfigOptionChange,
     });
     return null;
   }
@@ -114,6 +128,9 @@ describe('useSessionAgentRole', () => {
     runConfigHasUserEdits,
     selectedModelId = 'model-1',
     planMode,
+    configOptionSelectors,
+    configOptionValues,
+    onConfigOptionChange,
   }: {
     sessionId?: string;
     provenanceRoleId?: AgentRoleId;
@@ -123,8 +140,15 @@ describe('useSessionAgentRole', () => {
     durableKnownSourceTurnKeys?: readonly string[];
     durableRoleReady?: boolean;
     runConfigHasUserEdits?: boolean;
-    selectedModelId?: string;
+    selectedModelId?: string | null;
     planMode?: boolean;
+    configOptionSelectors?: ReadonlyArray<AcpConfigOptionSelector>;
+    configOptionValues?: Record<string, AcpConfigOptionValue | undefined>;
+    onConfigOptionChange?: (
+      configId: string,
+      value: AcpConfigOptionValue,
+      options?: { preserveUnlisted?: boolean }
+    ) => void;
   }) => {
     hookProps = {
       sessionId,
@@ -137,6 +161,9 @@ describe('useSessionAgentRole', () => {
       runConfigHasUserEdits,
       selectedModelId,
       planMode,
+      configOptionSelectors,
+      configOptionValues,
+      onConfigOptionChange,
     };
     await act(async () => root?.render(createElement(Harness)));
   };
@@ -374,5 +401,55 @@ describe('useSessionAgentRole', () => {
     await render({ provenanceRoleId, selectedModelId: 'model-2' });
 
     expect(control?.selectedRoleId).toBeNull();
+  });
+
+  it('applies custom-agent Role config model first with preserveUnlisted and keeps per-model effort', async () => {
+    const customRole: AgentRole = {
+      ...role('role-custom', 'model-1'),
+      runConfig: {
+        configOptionValues: {
+          thought_level: 'xhigh',
+          model: 'B',
+        },
+      },
+    };
+    catalog.roles = [customRole];
+    const effortSelector: AcpConfigOptionSelector = {
+      configId: 'thought_level',
+      category: 'thought_level',
+      label: 'Thinking Level',
+      type: 'select',
+      currentValue: 'medium',
+      options: [
+        { value: 'medium', label: 'Medium' },
+        { value: 'high', label: 'High' },
+      ],
+    };
+    const modelSelector: AcpConfigOptionSelector = {
+      configId: 'model',
+      category: 'model',
+      label: 'Model',
+      type: 'select',
+      currentValue: 'A',
+      options: [{ value: 'A', label: 'A' }],
+    };
+
+    for (const selectors of [[effortSelector, modelSelector], [effortSelector]]) {
+      const calls: Array<[string, AcpConfigOptionValue, { preserveUnlisted?: boolean } | undefined]> =
+        [];
+      await render({
+        selectedModelId: null,
+        configOptionSelectors: selectors,
+        configOptionValues: { model: 'A', thought_level: 'medium' },
+        onConfigOptionChange: (configId, value, options) => {
+          calls.push([configId, value, options]);
+        },
+      });
+      await act(async () => control?.onSelect(customRole.id));
+      expect(calls).toEqual([
+        ['model', 'B', { preserveUnlisted: true }],
+        ['thought_level', 'xhigh', undefined],
+      ]);
+    }
   });
 });

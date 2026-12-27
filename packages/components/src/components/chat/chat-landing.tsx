@@ -2468,6 +2468,7 @@ function WorkspaceChatLanding({
   const dispatchConfigOptionValues = useMemo(
     () =>
       filterAcpSessionConfigOptionValues(configOptionValues, configOptionSelectors, {
+        preserveUnlistedModel: selectorOptions.capabilityAuthority === 'authoritative',
         preserveUnlistedPerModelValues: selectorOptions.capabilityAuthority === 'authoritative',
       }),
     [configOptionValues, configOptionSelectors, selectorOptions.capabilityAuthority]
