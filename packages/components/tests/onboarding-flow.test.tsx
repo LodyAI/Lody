@@ -83,6 +83,11 @@ import { LoginScreen } from '../src/components/onboarding/screens/login-screen';
 import { ProjectsScreen } from '../src/components/onboarding/screens/projects-screen';
 import { ProvidersScreenView } from '../src/components/onboarding/screens/providers-screen';
 import { SummaryScreen } from '../src/components/onboarding/screens/summary-screen';
+import { ThemeScreenView } from '../src/components/onboarding/screens/theme-screen';
+import {
+  OnboardingShell,
+  OnboardingShellHost,
+} from '../src/components/onboarding/onboarding-shell';
 import { initI18n } from '../src/i18n';
 import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
 import { PlatformContext } from '@lody/platform/react';
@@ -1226,6 +1231,105 @@ describe('desktop onboarding flow', () => {
       expect(container.textContent).not.toContain('Configure Lody');
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('renders ThemeScreenView preview swatches, commits mode on click only, and avoids hardcoded light inline backdrop/veil styles', async () => {
+    const onModeChange = vi.fn();
+    const onBack = vi.fn();
+    const onNext = vi.fn();
+
+    await act(async () => {
+      root?.render(
+        <ThemeScreenView mode="dark" onModeChange={onModeChange} onBack={onBack} onNext={onNext} />
+      );
+    });
+
+    const stage = container.querySelector<HTMLElement>('[data-onboarding-stage="theme"]');
+    expect(stage).not.toBeNull();
+    // Backdrop must be token-driven via StyleX rather than an inline light-mode radial gradient.
+    const backdrop = stage!.querySelector<HTMLElement>(':scope > [aria-hidden="true"]');
+    expect(backdrop).not.toBeNull();
+    expect(backdrop!.style.backgroundImage).toBe('');
+
+    const radiogroup = container.querySelector<HTMLElement>('[role="radiogroup"]');
+    expect(radiogroup).not.toBeNull();
+    const labelledBy = radiogroup!.getAttribute('aria-labelledby');
+    expect(labelledBy).toBeTruthy();
+    expect(document.getElementById(labelledBy!)?.textContent).toBe('Mode');
+
+    const radios = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+    expect(radios.map((radio) => radio.textContent)).toEqual(['Light', 'Dark', 'System']);
+    expect(radios.map((radio) => radio.getAttribute('aria-checked'))).toEqual([
+      'false',
+      'true',
+      'false',
+    ]);
+
+    // Each card renders a decorative preview swatch; System splits light and dark halves.
+    const lightSwatch = radios[0]!.querySelector('[data-theme-swatch="light"]');
+    const darkSwatch = radios[1]!.querySelector('[data-theme-swatch="dark"]');
+    const systemSwatch = radios[2]!.querySelector('[data-theme-swatch="system"]');
+    expect(lightSwatch?.getAttribute('aria-hidden')).toBe('true');
+    expect(darkSwatch?.getAttribute('aria-hidden')).toBe('true');
+    expect(systemSwatch?.getAttribute('aria-hidden')).toBe('true');
+    expect(
+      Array.from(lightSwatch!.querySelectorAll('[data-theme-swatch-tone]')).map((el) =>
+        el.getAttribute('data-theme-swatch-tone')
+      )
+    ).toEqual(['light']);
+    expect(
+      Array.from(darkSwatch!.querySelectorAll('[data-theme-swatch-tone]')).map((el) =>
+        el.getAttribute('data-theme-swatch-tone')
+      )
+    ).toEqual(['dark']);
+    expect(
+      Array.from(systemSwatch!.querySelectorAll('[data-theme-swatch-tone]')).map((el) =>
+        el.getAttribute('data-theme-swatch-tone')
+      )
+    ).toEqual(['light', 'dark']);
+
+    // Hover does not preview; click commits the selected mode.
+    await act(async () => {
+      radios[0]!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    });
+    expect(onModeChange).not.toHaveBeenCalled();
+
+    await act(async () => {
+      radios[0]!.click();
+      radios[2]!.click();
+    });
+    expect(onModeChange.mock.calls).toEqual([['light'], ['system']]);
+
+    await act(async () => {
+      findButton(container, 'Back').click();
+      findButton(container, 'Next').click();
+    });
+    expect(onBack).toHaveBeenCalledOnce();
+    expect(onNext).toHaveBeenCalledOnce();
+
+    // When the stage veil mounts beside the product preview, its background is also token-driven.
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <OnboardingShellHost>
+            <OnboardingShell stepKey="appearance" title="Appearance">
+              <div>Content</div>
+            </OnboardingShell>
+          </OnboardingShellHost>
+        </TestCloudPlatformProvider>
+      );
+    });
+    const appearanceStage = container.querySelector<HTMLElement>(
+      '[data-onboarding-stage="appearance"]'
+    );
+    expect(appearanceStage).not.toBeNull();
+    const ariaHiddenLayers = Array.from(
+      appearanceStage!.querySelectorAll<HTMLElement>(':scope > [aria-hidden="true"]')
+    );
+    expect(ariaHiddenLayers.length).toBe(2);
+    for (const layer of ariaHiddenLayers) {
+      expect(layer.style.backgroundImage).toBe('');
     }
   });
 });

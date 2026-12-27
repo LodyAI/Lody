@@ -3,13 +3,17 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { themeFontWeight, themeSpace } from '../../style/theme-scale.stylex';
 
+const GRID_LINE = `color-mix(in oklab, ${colors.label} 4.5%, transparent)`;
+const STAGE_CENTER = `color-mix(in oklab, ${colors.elevatedBackground} 94%, transparent)`;
+const STAGE_MID = `color-mix(in oklab, ${colors.secondaryBackground} 78%, transparent)`;
+const STAGE_EDGE = `color-mix(in oklab, ${colors.secondaryBackground}, ${colors.label} 4.5%)`;
+
 /**
  * The onboarding stage: the product's window on one side, the configuration
  * form on the other.
  *
- * The stage's own ink is the printed slate of the ceremony, not the app's
- * palette, so the colours are written as the Tailwind palette expressions they
- * came from.
+ * Uses `@lody/ui` semantic tokens so both Light and Dark themes (including
+ * ThemeScreen's live mode switch) keep crisp ink and surface contrast.
  */
 export const onboardingShellSurface = stylex.create({
   /** The stage the whole flow stands on. */
@@ -18,8 +22,15 @@ export const onboardingShellSurface = stylex.create({
     inset: 0,
     isolation: 'isolate',
     overflow: 'hidden',
-    backgroundColor: 'transparent',
-    color: 'var(--color-slate-950)',
+    backgroundColor: colors.background,
+    color: colors.label,
+  },
+  /** Subtle architectural 44px grid and neutral depth wash behind the stage. */
+  gridBackdrop: {
+    position: 'absolute',
+    inset: 0,
+    backgroundImage: `linear-gradient(${GRID_LINE} 1px, transparent 1px), linear-gradient(90deg, ${GRID_LINE} 1px, transparent 1px), radial-gradient(circle at 52% 42%, ${STAGE_CENTER}, ${STAGE_MID} 58%, ${STAGE_EDGE})`,
+    backgroundSize: '44px 44px, 44px 44px, 100% 100%',
   },
   /**
    * The product's window, behind the form.
@@ -46,7 +57,22 @@ export const onboardingShellSurface = stylex.create({
     '@media (width < 1080px)': { opacity: 0 },
   },
   /** The veil drawn over the product, so the form reads first. */
-  veil: { position: 'absolute', inset: 0, zIndex: 1, pointerEvents: 'none' },
+  veil: {
+    position: 'absolute',
+    inset: 0,
+    zIndex: 1,
+    pointerEvents: 'none',
+    backdropFilter: 'blur(40px)',
+  },
+  veilLeft: {
+    backgroundImage: `linear-gradient(90deg, color-mix(in oklab, ${colors.background} 76%, transparent) 0%, color-mix(in oklab, ${colors.background} 52%, transparent) 32%, color-mix(in oklab, ${colors.background} 16%, transparent) 52%, transparent 72%)`,
+  },
+  veilRight: {
+    backgroundImage: `linear-gradient(270deg, color-mix(in oklab, ${colors.background} 76%, transparent) 0%, color-mix(in oklab, ${colors.background} 52%, transparent) 32%, color-mix(in oklab, ${colors.background} 16%, transparent) 52%, transparent 72%)`,
+  },
+  veilCentre: {
+    backgroundImage: `radial-gradient(ellipse at center, color-mix(in oklab, ${colors.background} 68%, transparent) 0%, color-mix(in oklab, ${colors.background} 28%, transparent) 54%, transparent 78%)`,
+  },
   /** The form's own column. */
   form: {
     position: 'absolute',
@@ -137,7 +163,7 @@ export const onboardingShellSurface = stylex.create({
     lineHeight: 1.25,
     letterSpacing: '-0.025em',
     textWrap: 'balance',
-    color: 'var(--color-slate-950)',
+    color: colors.label,
   },
   /** The sentence under the title. */
   description: {
@@ -145,7 +171,7 @@ export const onboardingShellSurface = stylex.create({
     fontSize: '14.5px',
     lineHeight: 1.625,
     textWrap: 'pretty',
-    color: 'var(--color-slate-600)',
+    color: colors.secondaryLabel,
   },
   /** The slot the form's own fields live in. */
   content: { minHeight: 0 },

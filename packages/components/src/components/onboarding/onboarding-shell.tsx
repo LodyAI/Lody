@@ -96,13 +96,11 @@ interface StageComposition {
   veil: 'left' | 'right' | 'centre';
 }
 
-const VEIL_BACKGROUND: Record<StageComposition['veil'], string> = {
-  left: 'linear-gradient(90deg, rgba(239,244,245,0.58) 0%, rgba(239,244,245,0.38) 30%, rgba(239,244,245,0.12) 50%, rgba(239,244,245,0) 70%)',
-  right:
-    'linear-gradient(270deg, rgba(239,244,245,0.58) 0%, rgba(239,244,245,0.38) 30%, rgba(239,244,245,0.12) 50%, rgba(239,244,245,0) 70%)',
-  centre:
-    'radial-gradient(ellipse at center, rgba(239,244,245,0.5) 0%, rgba(239,244,245,0.2) 54%, rgba(239,244,245,0) 78%)',
-};
+const VEIL_STYLE = {
+  left: onboardingShellSurface.veilLeft,
+  right: onboardingShellSurface.veilRight,
+  centre: onboardingShellSurface.veilCentre,
+} as const;
 
 const VEIL_MASK: Record<StageComposition['veil'], string> = {
   left: 'radial-gradient(ellipse 72% 50% at 0% 50%, black 0%, black 60%, transparent 100%)',
@@ -499,9 +497,10 @@ function OnboardingShellSurface({
   const resolvedEyebrow = eyebrow ?? stepCounterLabel;
 
   const stage = stylex.props(onboardingShellSurface.stage);
+  const gridBackdrop = stylex.props(onboardingShellSurface.gridBackdrop);
   const camera = stylex.props(onboardingShellSurface.camera);
   const form = stylex.props(onboardingShellSurface.form, onboardingShellSurface.formCompact);
-  const veil = stylex.props(onboardingShellSurface.veil);
+  const veil = stylex.props(onboardingShellSurface.veil, VEIL_STYLE[composition.veil]);
   const scroller = stylex.props(onboardingShellSurface.scroller);
   const column = stylex.props(onboardingShellSurface.column);
   const actions = stylex.props(
@@ -516,13 +515,7 @@ function OnboardingShellSurface({
         initial={{ opacity: shouldReduceMotion ? 0.82 : 0 }}
         animate={{ opacity: 0.82 }}
         transition={{ duration: shouldReduceMotion ? 0 : 0.72, ease: [0.22, 1, 0.36, 1] }}
-        style={{
-          position: 'absolute',
-          inset: 0,
-          backgroundImage:
-            'linear-gradient(rgba(33,68,79,0.055) 1px, transparent 1px), linear-gradient(90deg, rgba(33,68,79,0.055) 1px, transparent 1px), radial-gradient(circle at 52% 42%, rgba(255,255,255,0.92), rgba(239,244,245,0.72) 58%, rgba(220,229,231,0.78))',
-          backgroundSize: '44px 44px, 44px 44px, 100% 100%',
-        }}
+        {...gridBackdrop}
       />
 
       {showsSession ? (
@@ -574,8 +567,6 @@ function OnboardingShellSurface({
             animate={{ opacity: 1 }}
             transition={{ duration: shouldReduceMotion ? 0 : 0.56, ease: [0.22, 1, 0.36, 1] }}
             style={{
-              backgroundImage: VEIL_BACKGROUND[composition.veil],
-              backdropFilter: 'blur(40px)',
               maskImage: VEIL_MASK[composition.veil],
               WebkitMaskImage: VEIL_MASK[composition.veil],
             }}
