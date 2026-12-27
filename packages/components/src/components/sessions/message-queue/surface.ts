@@ -1,7 +1,16 @@
-import type { CSSProperties } from 'react';
+import { createContext, useContext, type CSSProperties } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { duration, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+
+export type QueueDockMode = 'standalone' | 'infobar';
+
+/** Tells `MessageQueueDisplay` when it is hosted inside `SessionInfoBar`'s unified tray. */
+export const QueueDockContext = createContext<QueueDockMode>('standalone');
+
+export function useQueueDockMode(): QueueDockMode {
+  return useContext(QueueDockContext);
+}
 
 const TOUCH = '@media (pointer: coarse), (max-width: 600px)';
 const NO_HOVER = '@media (hover: none)';
@@ -51,7 +60,7 @@ export const queueSurface = stylex.create({
     gap: space[2],
     paddingBlock: space[1.5],
     paddingInline: space[1.5],
-    borderRadius: radius.mini,
+    borderRadius: radius.small,
     backgroundColor: {
       default: 'transparent',
       ':hover': { default: colors.hoverFill, [NO_HOVER]: 'transparent' },
@@ -166,8 +175,16 @@ export const queueSurface = stylex.create({
     padding: 0,
     borderWidth: 0,
     borderRadius: radius.small,
-    backgroundColor: { default: 'transparent', ':hover': colors.selectedFill },
-    color: colors.secondaryLabel,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.selectedFill,
+      ':is([data-popup-open])': colors.selectedFill,
+    },
+    color: {
+      default: colors.secondaryLabel,
+      ':hover': colors.label,
+      ':is([data-popup-open])': colors.label,
+    },
     cursor: 'pointer',
     boxShadow: { default: 'none', ':focus-visible': `inset 0 0 0 2px ${colors.accent}` },
     outline: 'none',
@@ -178,6 +195,39 @@ export const queueSurface = stylex.create({
     flexShrink: 0,
     gap: space[1],
     marginInlineEnd: space[1],
+  },
+  // Secondary row controls rest hidden on hover-capable desktops and reveal on
+  // row hover, keyboard focus, or while a row menu/popover is open.
+  revealAction: {
+    opacity: {
+      default: 1,
+      '@media (hover: hover)': {
+        default: 0,
+        [stylex.when.ancestor(':is([data-queue-row]):hover')]: 1,
+        [stylex.when.ancestor(':is([data-queue-row]):focus-within')]: 1,
+        [stylex.when.ancestor(':is([data-queue-row][data-queue-row-open])')]: 1,
+        [stylex.when.ancestor(':is([data-queue-row]):has([data-popup-open])')]: 1,
+      },
+    },
+    transitionProperty: 'opacity',
+    transitionDuration: duration.fast,
+  },
+  // On the first row where the primary steer/send button stays visible at rest,
+  // keep trailing icon actions subtly present so the button never floats
+  // stranded with an empty right gap and never shifts sideways on hover.
+  quietAction: {
+    opacity: {
+      default: 1,
+      '@media (hover: hover)': {
+        default: 0.45,
+        [stylex.when.ancestor(':is([data-queue-row]):hover')]: 1,
+        [stylex.when.ancestor(':is([data-queue-row]):focus-within')]: 1,
+        [stylex.when.ancestor(':is([data-queue-row][data-queue-row-open])')]: 1,
+        [stylex.when.ancestor(':is([data-queue-row]):has([data-popup-open])')]: 1,
+      },
+    },
+    transitionProperty: 'opacity',
+    transitionDuration: duration.fast,
   },
 
   sectionLabel: {
