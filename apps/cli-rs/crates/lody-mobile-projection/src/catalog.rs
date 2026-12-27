@@ -2726,9 +2726,7 @@ pub fn build_catalog_status_view(
             let Some(parent_id) = normalize_row_id(current.parent_session_id.as_deref()) else {
                 return Some(current.id.clone());
             };
-            let Some(parent) = by_id.get(parent_id.as_str()).copied() else {
-                return None;
-            };
+            let parent = by_id.get(parent_id.as_str()).copied()?;
             if !seen.insert(parent.id.as_str()) {
                 return Some(current.id.clone());
             }

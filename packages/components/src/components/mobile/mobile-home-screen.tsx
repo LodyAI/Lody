@@ -2594,7 +2594,7 @@ export function MobileHomeScreen({
     selectedTab === 'chat' &&
     homeFold &&
     !normalizedQuery &&
-    groupChats(chats, chatGroupBy).length >= 2
+    groupChats(chats, chatGroupBy, undefined, undefined, true, undefined, !showArchived).length >= 2
   );
 
   /* First-run onboarding: the user opened the mobile app before ever

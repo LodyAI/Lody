@@ -260,7 +260,8 @@ describe('mobile-session-list-scroll-layer', () => {
             chats={Array.from({ length: 8 }, (_, i) => ({
               id: `${i}`,
               title: `Archive ${i}`,
-              isPinned: i < 2,
+              projectKey: i < 2 ? 'proj-a' : 'proj-b',
+              projectLabel: i < 2 ? 'Alpha' : 'Beta',
             }))}
           />
         );
