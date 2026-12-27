@@ -16,6 +16,11 @@
   font-weight: 700;
   letter-spacing: -0.02em;
   line-height: 1.2;
+  text-wrap: balance;
+}
+
+.legal-page__header h1:is(:lang(zh), :lang(ja), :lang(ko)) {
+  letter-spacing: 0;
 }
 
 .legal-page__lead {
@@ -23,11 +28,16 @@
   color: hsl(var(--landing-ink-muted));
   font-size: 1.05rem;
   line-height: 1.6;
+  text-wrap: pretty;
 }
 
 .legal-page__body {
   font-size: 0.98rem;
-  line-height: 1.7;
+  line-height: 1.65;
+}
+
+.legal-page__body:is(:lang(zh), :lang(ja), :lang(ko)) {
+  line-height: 1.78;
 }
 
 .legal-page__body :where(h1) {
@@ -40,6 +50,7 @@
   margin-bottom: 0.75rem;
   font-size: 1.25rem;
   font-weight: 700;
+  text-wrap: balance;
 }
 
 .legal-page__body :where(h3) {
@@ -47,10 +58,15 @@
   margin-bottom: 0.5rem;
   font-size: 1.05rem;
   font-weight: 650;
+  text-wrap: balance;
 }
 
 .legal-page__body :where(p, ul, ol) {
   margin: 0.75rem 0;
+}
+
+.legal-page__body :where(p) {
+  text-wrap: pretty;
 }
 
 .legal-page__body :where(ul, ol) {
@@ -65,4 +81,11 @@
 
 .legal-page__body :where(a:hover) {
   opacity: 0.9;
+}
+
+.legal-page__body :not(pre) > code {
+  font-size: 0.88em;
+  padding: 0.12em 0.32em;
+  border-radius: 5px;
+  background: var(--control-fill);
 }
