@@ -86,7 +86,7 @@ export default defineConfig(() => {
       },
     },
     resolve: {
-      dedupe: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'convex'],
+      dedupe: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime'],
       alias: [
         ...loroCrdtBundlerAlias(),
         ...rendererBundleAliases(),
