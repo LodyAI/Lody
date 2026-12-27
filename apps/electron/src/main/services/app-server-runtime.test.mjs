@@ -3797,7 +3797,7 @@ function makeReadyMetadata(pid, endpoint, version = '0.121.0') {
   }
 }
 
-void test('BUG-036: dead-PID stale app-server.json without hostSecret is cleaned up and spawns fresh server without touching lockfiles', async (t) => {
+void test('BUG-036: dead-PID stale app-server.json without hostSecret spawns fresh server without unlinking metadata or lockfiles', async (t) => {
   const { discovery, runtime } = await loadRuntimeModules()
   const dir = await mkdtemp(join(tmpdir(), 'lody-bug036-dead-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
@@ -3868,7 +3868,7 @@ void test('BUG-036: dead-PID stale app-server.json without hostSecret is cleaned
   try {
     assert.equal(await rt.start(), true)
     assert.equal(spawnCount, 1)
-    assert.equal(metadataExistedBeforeSpawn, false)
+    assert.equal(metadataExistedBeforeSpawn, true)
     assert.equal(locksExistedBeforeSpawn, true)
     assert.equal(seenHostSecret, 'fresh-spawn-secret')
     assert.equal(rt.getStatus().ownership, 'spawned')
@@ -3879,8 +3879,7 @@ void test('BUG-036: dead-PID stale app-server.json without hostSecret is cleaned
 
 void test('BUG-036: live/reused PID with missing or refused socket spawns without unlinking metadata and waits for spawned PID', async (t) => {
   const { discovery, runtime, sharedPipe } = await loadRuntimeModules()
-  const { existsSync, linkSync } = await import('node:fs')
-  const { rename } = await import('node:fs/promises')
+  const { existsSync, linkSync, renameSync } = await import('node:fs')
   const dir = await mkdtemp(join(tmpdir(), 'lody-bug036-reused-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   const runDir = join(dir, 'run')
@@ -3937,30 +3936,37 @@ void test('BUG-036: live/reused PID with missing or refused socket spawns withou
     )
 
     let spawnCount = 0
+    let spawned = false
+    let pollsAfterSpawn = 0
     let seenHostSecret = null
     let metadataExistedBeforeSpawn = null
-    let pendingReplaceTimer = null
 
     const rt = new runtime.AppServerRuntime({
       getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
-      discoverEndpoint: () => discovery.discoverAppServerForDesktop({ dataDir: dir, env: {} }),
+      discoverEndpoint: () => {
+        if (spawned) {
+          pollsAfterSpawn += 1
+          // Atomically replace on the 2nd poll after spawn so waitForSpawnedServerReady
+          // deterministically observes and ignores the pre-existing process.pid metadata first.
+          if (pollsAfterSpawn === 2) {
+            const tmpPath = join(runDir, `.tmp-app-server-${spawnedPid}.json`)
+            writeFileSync(
+              tmpPath,
+              JSON.stringify(makeReadyMetadata(spawnedPid, `unix://${entry.sockPath}`)),
+              { mode: 0o600 }
+            )
+            renameSync(tmpPath, metaPath)
+          }
+        }
+        return discovery.discoverAppServerForDesktop({ dataDir: dir, env: {} })
+      },
       resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
       queryBinaryVersion: async () => '0.121.0',
       ...(entry.probeEndpoint ? { probeEndpoint: entry.probeEndpoint } : {}),
       spawnAppServer: async () => {
         spawnCount += 1
         metadataExistedBeforeSpawn = existsSync(metaPath)
-        // Replace atomically after a poll tick so waitForSpawnedServerReady must ignore
-        // the untouched pre-existing process.pid metadata until spawnedPid writes it.
-        const tmpPath = join(runDir, `.tmp-app-server-${spawnedPid}.json`)
-        pendingReplaceTimer = setTimeout(() => {
-          writeFileSync(
-            tmpPath,
-            JSON.stringify(makeReadyMetadata(spawnedPid, `unix://${entry.sockPath}`)),
-            { mode: 0o600 }
-          )
-          void rename(tmpPath, metaPath)
-        }, 40)
+        spawned = true
         return { pid: spawnedPid, hostSecret: 'reused-pid-fresh-secret', stop: async () => {} }
       },
       spawnReadyTimeoutMs: 1_000,
@@ -3994,11 +4000,11 @@ void test('BUG-036: live/reused PID with missing or refused socket spawns withou
     try {
       assert.equal(await rt.start(), true, entry.name)
       assert.equal(spawnCount, 1, entry.name)
+      assert.ok(pollsAfterSpawn >= 2, entry.name)
       assert.equal(metadataExistedBeforeSpawn, true, entry.name)
       assert.equal(seenHostSecret, 'reused-pid-fresh-secret', entry.name)
       assert.equal(rt.getStatus().ownership, 'spawned', entry.name)
     } finally {
-      if (pendingReplaceTimer) clearTimeout(pendingReplaceTimer)
       await rt.shutdown('test_done')
     }
   }
@@ -4328,4 +4334,232 @@ void test('BUG-036: live reachable server attachment remains unchanged for metad
   } finally {
     await envRt.shutdown('test_done')
   }
+})
+
+void test('early spawned child exit stops waitForSpawnedServerReady immediately and leaves clean state', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let stopCalled = false
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.121.0',
+    discoverEndpoint: () => ({
+      status: 'absent',
+      dataDir: '/tmp/lody-early-exit',
+      metadataPath: '/tmp/lody-early-exit/run/app-server.json'
+    }),
+    spawnAppServer: async () => ({
+      pid: 77777,
+      hostSecret: 'early-exit-secret',
+      exited: Promise.resolve({ code: 1, signal: null }),
+      stop: async () => {
+        stopCalled = true
+      }
+    }),
+    spawnReadyTimeoutMs: 60_000,
+    createHostControl: () => {
+      throw new Error('must not create hostControl after early exit')
+    }
+  })
+
+  assert.equal(await rt.start(), false)
+  assert.equal(stopCalled, true)
+  const status = rt.getStatus()
+  assert.equal(status.ownership, 'none')
+  assert.equal(status.serverInstanceId, null)
+  assert.equal(status.connectionEpoch, null)
+  assert.equal(status.runningServerVersion, null)
+  assert.equal(status.upgradeState, 'idle')
+})
+
+void test('waitForOldServerExit returns once known PID dies even if stale metadata remains, and cancels on shutdown', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let oldAlive = true
+  let newAlive = true
+  let spawned = false
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.2.0',
+    isPidAlive: (pid) => (pid === 4444 ? oldAlive : newAlive),
+    probeEndpoint: async () => ({ status: 'reachable' }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      source: 'metadata',
+      dataDir: '/tmp/lody-handoff-exit',
+      endpoint: 'unix:///tmp/lody-handoff-exit/run/app-server.sock',
+      ipcPath: '/tmp/lody-handoff-exit/run/app-server.sock',
+      hostSecret: spawned ? 'new-secret' : 'old-secret',
+      metadata: makeReadyMetadata(
+        spawned ? 5555 : 4444,
+        'unix:///tmp/lody-handoff-exit/run/app-server.sock',
+        spawned ? '0.2.0' : '0.1.0'
+      )
+    }),
+    shutdownHandoffTimeoutMs: 5_000,
+    spawnAppServer: async () => {
+      spawned = true
+      return { pid: 5555, hostSecret: 'new-secret', stop: async () => {} }
+    },
+    createHostControl: (opts) => ({
+      connect: async () => ({
+        serverInstanceId: opts.hostSecret === 'old-secret' ? 'srv-old' : 'srv-new',
+        connectionEpoch: opts.hostSecret === 'old-secret' ? 1 : 2,
+        assignedConnectionId: 'c1',
+        serverVersion: opts.hostSecret === 'old-secret' ? '0.1.0' : '0.2.0'
+      }),
+      agentSubsystem: {
+        status: async () => ({
+          running: true,
+          state: 'running',
+          connectionEpoch: 1,
+          version: '0.1.0',
+          serverInstanceId: 'srv-old',
+          activeAgentTurns: 0,
+          pid: 4444
+        }),
+        setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 2 })
+      },
+      shutdownServer: async () => {
+        // Old PID dies, but stale metadata still reports status: 'ready' until new server replaces it.
+        if (opts.hostSecret === 'old-secret') oldAlive = false
+        else newAlive = false
+        return { accepted: true, shuttingDown: true }
+      },
+      mintUiToken: async () => ({ uiToken: 'ui-new' }),
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    assert.equal(spawned, true)
+    assert.equal(rt.getStatus().ownership, 'spawned')
+    assert.equal(rt.getStatus().serverInstanceId, 'srv-new')
+  } finally {
+    await rt.shutdown('test_done')
+  }
+
+  let notifyWaiting
+  const waitingStarted = new Promise((resolve) => {
+    notifyWaiting = resolve
+  })
+  const cancelRt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.2.0',
+    isPidAlive: () => true,
+    probeEndpoint: async () => ({ status: 'reachable' }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      source: 'metadata',
+      dataDir: '/tmp/lody-handoff-cancel',
+      endpoint: 'unix:///tmp/lody-handoff-cancel/run/app-server.sock',
+      ipcPath: '/tmp/lody-handoff-cancel/run/app-server.sock',
+      hostSecret: 'old-secret',
+      metadata: makeReadyMetadata(
+        4444,
+        'unix:///tmp/lody-handoff-cancel/run/app-server.sock',
+        '0.1.0'
+      )
+    }),
+    shutdownHandoffTimeoutMs: 60_000,
+    createHostControl: () => ({
+      connect: async () => ({
+        serverInstanceId: 'srv-old',
+        connectionEpoch: 7,
+        assignedConnectionId: 'c1',
+        serverVersion: '0.1.0'
+      }),
+      agentSubsystem: {
+        status: async () => ({
+          running: true,
+          state: 'running',
+          connectionEpoch: 7,
+          version: '0.1.0',
+          serverInstanceId: 'srv-old',
+          activeAgentTurns: 0,
+          pid: 4444
+        }),
+        setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 7 })
+      },
+      shutdownServer: async () => {
+        queueMicrotask(notifyWaiting)
+        return { accepted: true, shuttingDown: true }
+      },
+      mintUiToken: async () => ({ uiToken: 'ui-old' }),
+      close: () => {}
+    })
+  })
+
+  const startPromise = cancelRt.start()
+  await waitingStarted
+  await cancelRt.shutdown('cancelled')
+  assert.equal(await startPromise, false)
+  const cancelStatus = cancelRt.getStatus()
+  assert.equal(cancelStatus.ownership, 'none')
+  assert.equal(cancelStatus.serverInstanceId, null)
+  assert.equal(cancelStatus.connectionEpoch, null)
+  assert.equal(cancelStatus.runningServerVersion, null)
+  assert.equal(cancelStatus.activeAgentTurns, null)
+})
+
+void test('startInternal leaves no dirty ownership or epoch fields when 2A handoff fails', async () => {
+  const { runtime } = await loadRuntimeModules()
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled: true, source: 'environment' }),
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.2.0',
+    probeEndpoint: async () => ({ status: 'reachable' }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      source: 'metadata',
+      dataDir: '/tmp/lody-dirty-state',
+      endpoint: 'unix:///tmp/lody-dirty-state/run/app-server.sock',
+      ipcPath: '/tmp/lody-dirty-state/run/app-server.sock',
+      hostSecret: 'old-secret',
+      metadata: makeReadyMetadata(8888, 'unix:///tmp/lody-dirty-state/run/app-server.sock', '0.1.0')
+    }),
+    waitForServerExit: async () => false,
+    createHostControl: () => ({
+      connect: async () => ({
+        serverInstanceId: 'srv-old',
+        connectionEpoch: 9,
+        assignedConnectionId: 'c-old',
+        serverVersion: '0.1.0'
+      }),
+      agentSubsystem: {
+        status: async () => ({
+          running: true,
+          state: 'running',
+          connectionEpoch: 9,
+          version: '0.1.0',
+          serverInstanceId: 'srv-old',
+          activeAgentTurns: 0,
+          pid: 8888
+        }),
+        setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 9 })
+      },
+      shutdownServer: async () => ({ accepted: true, shuttingDown: true }),
+      mintUiToken: async () => ({ uiToken: 'ui-old' }),
+      close: () => {}
+    })
+  })
+
+  assert.equal(await rt.start(), false)
+  const status = rt.getStatus()
+  assert.equal(status.active, false)
+  assert.equal(status.ownership, 'none')
+  assert.equal(status.serverInstanceId, null)
+  assert.equal(status.connectionEpoch, null)
+  assert.equal(status.runningServerVersion, null)
+  assert.equal(status.activeAgentTurns, null)
+  assert.equal(status.upgradeState, 'idle')
 })
