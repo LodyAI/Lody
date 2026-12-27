@@ -81,6 +81,9 @@ export function ScheduleAgentControls({
           selectedModelId: value?.modelId,
           configOptionValues: optionValues,
           synthesizeDedicatedModel: rawOptions.unnormalizedConfigOptionSelectors === undefined,
+          preserveUnlistedPerModelValues: Boolean(
+            value?.modelId && !rawOptions.modelOptions.some((o) => o.value === value.modelId)
+          ),
         }),
       }
     : rawOptions;

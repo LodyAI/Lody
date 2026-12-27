@@ -595,6 +595,131 @@ describe('ACP session config derivation', () => {
     });
     acceptModel?.();
     expect(store.get(sessionRunConfigDraftsAtom).get(draftKey)).toBeUndefined();
+
+    // P1 #1: runtime confirming an unlisted Role model keeps it; fallback to A detaches it.
+    expect(
+      resolveAcpSessionConfigSelection(
+        {
+          edits: emptyEdits,
+          preferences: rolePrefs,
+          runtimePreferences: { modelId: 'unlisted-role-model' },
+        },
+        authoritative
+      )
+    ).toMatchObject({
+      selectedModelId: 'unlisted-role-model',
+      modelOptions: expect.arrayContaining([
+        expect.objectContaining({ value: 'unlisted-role-model' }),
+      ]),
+    });
+    expect(
+      resolveAcpSessionConfigSelection(
+        {
+          edits: emptyEdits,
+          preferences: {
+            configOptionValues: { agent_model: 'unlisted-generic' },
+            preserveUnlistedModel: true,
+          },
+          runtimePreferences: { configOptionValues: { agent_model: 'unlisted-generic' } },
+        },
+        genericAuth
+      ).configOptionValues
+    ).toMatchObject({ agent_model: 'unlisted-generic' });
+
+    // P1 #2: borrowed effort ladder and absent thought_level selector preserve Role-pinned values.
+    const borrowedEffortSelectors: AcpSessionSelectorOptionsInput['configOptionSelectors'] = [
+      {
+        configId: 'thought_level',
+        category: 'thought_level',
+        label: 'Thinking Level',
+        type: 'select',
+        currentValue: 'medium',
+        options: [
+          { value: 'medium', label: 'Medium' },
+          { value: 'high', label: 'High' },
+        ],
+      },
+    ];
+    const borrowedAuth: AcpSessionSelectorOptionsInput = {
+      ...authoritative,
+      configOptionSelectors: borrowedEffortSelectors,
+      modelConfigOptionsSource: 'borrowed',
+    };
+    const borrowedPrefs = {
+      modelId: 'unlisted-role-model',
+      preserveUnlistedModel: true,
+      configOptionValues: { thought_level: 'xhigh' },
+    };
+    const borrowedResolved = resolveAcpSessionConfigSelection(
+      { edits: emptyEdits, preferences: borrowedPrefs },
+      borrowedAuth
+    );
+    expect(borrowedResolved.selectedModelId).toBe('unlisted-role-model');
+    expect(borrowedResolved.configOptionValues.thought_level).toBe('xhigh');
+    expect(
+      borrowedResolved.configOptionSelectors[0]?.options.map((option) => option.value)
+    ).toEqual(['medium', 'high', 'xhigh']);
+    expect(
+      filterAcpSessionConfigOptionValues(
+        borrowedResolved.configOptionValues,
+        borrowedResolved.configOptionSelectors,
+        { preserveUnlistedPerModelValues: true }
+      )
+    ).toEqual({ thought_level: 'xhigh' });
+    expect(
+      resolveAcpSessionConfigSelection(
+        {
+          edits: emptyEdits,
+          preferences: borrowedPrefs,
+          runtimePreferences: {
+            modelId: 'unlisted-role-model',
+            configOptionValues: { thought_level: 'xhigh' },
+          },
+        },
+        borrowedAuth
+      ).configOptionValues.thought_level
+    ).toBe('xhigh');
+    expect(
+      resolveAcpSessionConfigSelection(
+        {
+          edits: emptyEdits,
+          preferences: borrowedPrefs,
+          runtimePreferences: {
+            modelId: 'listed',
+            configOptionValues: { thought_level: 'medium' },
+          },
+        },
+        borrowedAuth
+      )
+    ).toMatchObject({
+      selectedModelId: 'listed',
+      configOptionValues: { thought_level: 'medium' },
+    });
+
+    const absentEffortAuth: AcpSessionSelectorOptionsInput = {
+      ...authoritative,
+      configOptionSelectors: [],
+      modelConfigOptionsSource: 'borrowed',
+    };
+    const absentEffortResolved = resolveAcpSessionConfigSelection(
+      {
+        edits: emptyEdits,
+        preferences: {
+          modelId: 'unlisted-role-model',
+          preserveUnlistedModel: true,
+          configOptionValues: { thought_level: 'medium' },
+        },
+      },
+      absentEffortAuth
+    );
+    expect(absentEffortResolved.configOptionValues.thought_level).toBe('medium');
+    expect(
+      filterAcpSessionConfigOptionValues(
+        absentEffortResolved.configOptionValues,
+        absentEffortResolved.configOptionSelectors,
+        { preserveUnlistedPerModelValues: true }
+      )
+    ).toEqual({ thought_level: 'medium' });
   });
 });
 

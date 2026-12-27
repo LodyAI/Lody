@@ -355,8 +355,11 @@ export const DraftSessionChatInterface = memo(
         agentType: draft.agentType,
       });
       const dispatchConfigOptionValues = useMemo(
-        () => filterAcpSessionConfigOptionValues(configOptionValues, configOptionSelectors),
-        [configOptionValues, configOptionSelectors]
+        () =>
+          filterAcpSessionConfigOptionValues(configOptionValues, configOptionSelectors, {
+            preserveUnlistedPerModelValues: selectorOptions.capabilityAuthority === 'authoritative',
+          }),
+        [configOptionValues, configOptionSelectors, selectorOptions.capabilityAuthority]
       );
       const thinkEffortSelector = useMemo(
         () =>

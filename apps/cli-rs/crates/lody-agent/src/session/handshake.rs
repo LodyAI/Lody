@@ -903,7 +903,8 @@ fn with_fork_at_turn_meta(
 
 /// Builds `session/fork` params like the TS V1/V2 drivers: V1 carries
 /// `_meta.lody.forkAtTurn`, V2 additionally carries `ai.lody/fork_at_turn`.
-pub(crate) fn build_session_fork_params(
+#[cfg(test)]
+fn build_session_fork_params(
     protocol_version: AcpProtocolVersion,
     cwd: &std::path::Path,
     mcp_servers: &[Value],

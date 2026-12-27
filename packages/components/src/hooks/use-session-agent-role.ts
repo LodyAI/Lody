@@ -306,6 +306,7 @@ export function useSessionAgentRole({
         filterAcpSessionConfigOptionValues(pinned, configOptionSelectors, {
           switchesModel: modelId !== undefined && modelId !== selectedModelId,
           preserveUnlistedModel: true,
+          preserveUnlistedPerModelValues: Boolean(modelId),
         })
       )) {
         const selector = configOptionSelectors.find(

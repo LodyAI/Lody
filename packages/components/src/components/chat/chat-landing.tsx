@@ -2466,8 +2466,11 @@ function WorkspaceChatLanding({
     });
   const permissionDefault = useAgentPermissionDefault(selectedConfig?.id);
   const dispatchConfigOptionValues = useMemo(
-    () => filterAcpSessionConfigOptionValues(configOptionValues, configOptionSelectors),
-    [configOptionValues, configOptionSelectors]
+    () =>
+      filterAcpSessionConfigOptionValues(configOptionValues, configOptionSelectors, {
+        preserveUnlistedPerModelValues: selectorOptions.capabilityAuthority === 'authoritative',
+      }),
+    [configOptionValues, configOptionSelectors, selectorOptions.capabilityAuthority]
   );
   const refreshQuota = useProviderQuotaRefresh(
     selectedMachine?.id,

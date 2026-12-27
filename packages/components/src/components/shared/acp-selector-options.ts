@@ -11,6 +11,8 @@ import {
   isAcpFastModeConfigId,
   isAcpNormalSpeedAlias,
   isAcpThoughtLevelConfigOption,
+  isModelScopedSessionDefaultConfigId,
+  isPerModelControlConfigId,
   getAcpCapabilityCacheKey,
   getAcpCapabilityCacheEntryAuthority,
   getBuiltinDefaultModeId,
@@ -226,6 +228,13 @@ export const togglePlanModeSelectorValue = (
  */
 export const isThoughtLevelSelector = (selector: AcpConfigOptionSelector): boolean =>
   isAcpThoughtLevelConfigOption({ id: selector.configId, category: selector.category });
+
+export const isPerModelSelector = (selector: AcpConfigOptionSelector): boolean =>
+  isThoughtLevelSelector(selector) ||
+  isFastModeSelector(selector) ||
+  isSpeedTierSelector(selector) ||
+  isPerModelControlConfigId(selector.configId) ||
+  isModelScopedSessionDefaultConfigId(selector.configId);
 
 export type AcpSelectorOptions = {
   capabilityAuthority: AcpCapabilityAuthority;
@@ -974,6 +983,7 @@ export const withPreservedUnlistedModelOptions = (
   options: Pick<AcpSelectorOptions, 'modelOptions' | 'configOptionSelectors'>,
   target: Pick<AcpSelectorTarget, 'agentType' | 'selectedModelId' | 'configOptionValues'> & {
     synthesizeDedicatedModel?: boolean;
+    preserveUnlistedPerModelValues?: boolean;
   }
 ): Pick<AcpSelectorOptions, 'modelOptions' | 'configOptionSelectors'> => {
   let modelOptions = options.modelOptions;
@@ -993,7 +1003,11 @@ export const withPreservedUnlistedModelOptions = (
   }
   let selectorsChanged = false;
   const nextSelectors = options.configOptionSelectors.map((selector) => {
-    if (!isModelConfigOptionSelector(selector)) return selector;
+    if (selector.type !== 'select') return selector;
+    const isModel = isModelConfigOptionSelector(selector);
+    const preservePerModel =
+      !isModel && target.preserveUnlistedPerModelValues === true && isPerModelSelector(selector);
+    if (!isModel && !preservePerModel) return selector;
     const value = target.configOptionValues?.[selector.configId];
     if (
       typeof value !== 'string' ||
@@ -1003,12 +1017,14 @@ export const withPreservedUnlistedModelOptions = (
       return selector;
     }
     selectorsChanged = true;
+    const label = isModel
+      ? formatModelLabel(value, target)
+      : isThoughtLevelSelector(selector)
+        ? formatThoughtLevelLabel(value, value)
+        : value;
     return {
       ...selector,
-      options: [
-        ...selector.options,
-        { value, label: formatModelLabel(value, target), description: undefined },
-      ],
+      options: [...selector.options, { value, label, description: undefined }],
     };
   });
   const configOptionSelectors = selectorsChanged ? nextSelectors : options.configOptionSelectors;
