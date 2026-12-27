@@ -17,7 +17,7 @@ import { Input } from '@lody/ui/input';
 import { Textarea } from '@lody/ui/textarea';
 import { Select } from '@lody/ui/select';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import type { PersistedMentionRange } from '@/components/mentions/mention-persistence';
 import {
   shortcutMentionRanges,
@@ -55,7 +55,8 @@ const styles = stylex.create({
     padding: 0,
     borderWidth: 0,
   },
-  axisIcon: { flexShrink: 0, width: '12px', height: '12px', color: colors.tertiaryLabel },
+  axisIcon: { flexShrink: 0, width: '12px', height: '12px', color: colors.secondaryLabel },
+  axisIconUnset: { color: colors.tertiaryLabel },
   /** An unset axis reads as the default it is, quieter than a chosen value. */
   unset: { color: colors.secondaryLabel },
   /** A trigger's content: not a <span>, which the trigger line-clamps. */
@@ -80,8 +81,8 @@ const styles = stylex.create({
     alignItems: 'flex-start',
     gap: space[1.5],
     maxWidth: '240px',
-    fontSize: text.footnoteSize,
-    lineHeight: 1.375,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.label,
   },
   slugWarningMark: {
@@ -519,7 +520,10 @@ function ScopeSelect({
         {/* Not a <span>: the trigger line-clamps its direct span children, which
             turns a flex row into a stacked box. */}
         <div {...stylex.props(styles.trigger)}>
-          <ScopeAxisIcon axis={axis} {...stylex.props(styles.axisIcon)} />
+          <ScopeAxisIcon
+            axis={axis}
+            {...stylex.props(styles.axisIcon, !selected && styles.axisIconUnset)}
+          />
           <span {...stylex.props(styles.value, !selected && styles.unset)}>
             {selected?.label ?? unsetLabel}
           </span>
