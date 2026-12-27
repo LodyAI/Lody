@@ -111,8 +111,11 @@ the pinned native mobile submodules (`apps/mobile/ios` and `apps/mobile/android`
 Nightly calls `publish-ios-native.yml`; Stable (`release-clients.yml` and manual
 recovery `publish-ios.yml`) builds the same pinned `apps/mobile/ios` submodule,
 including its nested dependencies. Each workflow installs the native client's own
-pnpm workspace and lockfile, generates runtime assets and the XcodeGen project,
-then archives the `Lody` scheme for `ai.lody.mobile`.
+pnpm workspace and lockfile. The iOS prebuild verifies the Rust SDK pinned in
+`packages/LodyKit/rust-uniffi.lock.json` and generates runtime assets and the
+XcodeGen project. Each publisher checks the Swift package dependency before
+archiving the `Lody` scheme for `ai.lody.mobile`. Before export it also checks
+the app's arm64 link map for the live Rust production client symbol.
 
 The native publishers keep the reserved Nightly marketing version or Release Please
 stable version, App Store Connect build-number lookup (or pinned build `1` with
