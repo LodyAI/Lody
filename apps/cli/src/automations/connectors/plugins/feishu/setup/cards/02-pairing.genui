@@ -1,0 +1,67 @@
+const [longConnSaved, setLongConnSaved] = useState(false)
+const [versionPublished, setVersionPublished] = useState(false)
+
+<Card
+  title="Step 2 · Finish Long Connection & Pair Owner"
+  subtitle={
+    CTX.remoteBotName
+      ? `Connected as ${CTX.remoteBotName}. Confirm Long Connection + published version, then DM the Bot to pair.`
+      : 'Confirm Long Connection + published version in Feishu, then DM the Bot to receive a 6-digit pairing code.'
+  }
+>
+  <Column gap={10}>
+    <Row justify="between" align="center" gap={8}>
+      <Text muted>WebSocket status</Text>
+      <Badge tone={CTX.state === 'connected' ? 'success' : CTX.state === 'error' ? 'danger' : 'warning'}>
+        {CTX.state}
+      </Badge>
+    </Row>
+
+    {CTX.lastError ? (
+      <Alert tone="danger" title="Connection error">
+        {CTX.lastError}
+      </Alert>
+    ) : null}
+
+    <Box variant="subtle" padding={10} radius="md">
+      <Column gap={6}>
+        <Checkbox checked={longConnSaved} onChange={setLongConnSaved}>
+          Event subscription set to Long Connection + im.message.receive_v1 added
+        </Checkbox>
+        <Checkbox checked={versionPublished} onChange={setVersionPublished}>
+          New app version created and published
+        </Checkbox>
+      </Column>
+    </Box>
+
+    <Text muted size="sm">
+      Send any Direct Message to the Feishu Bot to get a 6-digit pairing code, then approve it in Lody.
+      {CTX.pendingPairingsCount > 0 ? ` (${CTX.pendingPairingsCount} pending pairing request ready)` : ''}
+    </Text>
+
+    <Divider />
+    <Row justify="between" align="center" gap={8}>
+      <Button
+        variant="ghost"
+        size="small"
+        onClick={() => lody.sendPrompt('I sent a DM to the Feishu bot but did not receive a pairing code. Can you troubleshoot?')}
+      >
+        No pairing code?
+      </Button>
+      <Button
+        variant="primary"
+        size="small"
+        disabled={!CTX.connectionId}
+        onClick={() =>
+          lody.openConnectorSetup({
+            pluginId: 'feishu',
+            mode: 'pairing',
+            ...(CTX.connectionId ? { connectionId: CTX.connectionId } : {}),
+          })
+        }
+      >
+        Open Pairing Approval
+      </Button>
+    </Row>
+  </Column>
+</Card>

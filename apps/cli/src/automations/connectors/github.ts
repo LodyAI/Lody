@@ -5,6 +5,7 @@ import {
   type NormalizedTriggerEvent,
 } from '@lody/shared';
 import type { ConnectorHostContext, TriggerConnectorPlugin } from './types';
+import { githubSetupKit } from './plugins/github/setup';
 
 export interface GitHubConnectorCursor {
   seededAt: number;
@@ -152,6 +153,7 @@ export const githubConnectorPlugin: TriggerConnectorPlugin<
   kind: 'trigger',
   pluginId: 'github',
   displayName: 'GitHub',
+  setupKit: githubSetupKit,
   deliveryMode: 'poll',
 
   getPollIntervalMs(config) {

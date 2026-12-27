@@ -336,26 +336,18 @@ import SessionChatStream, {
   type UserMessageEditMentionContext,
   type UserMessageEditSubmission,
 } from '../ai-gui';
-import { createGenuiCapabilities } from '../ai-gui/genui/genui-capabilities';
-import { GenuiCapabilitiesContext } from '../ai-gui/genui/genui-capabilities-context';
 import {
-  appendGenuiDiagnosticsNote,
-  createGenuiDiagnosticsQueue,
-  createStoredGenuiFingerprintStore,
-} from '../ai-gui/genui/genui-diagnostics';
-import { GenuiDiagnosticsContext } from '../ai-gui/genui/genui-diagnostics-context';
-import { GenuiStateContext } from '../ai-gui/genui/genui-state-context';
-import {
-  appendGenuiStateNote,
-  createGenuiStateTracker,
-} from '../ai-gui/genui/genui-state-feedback';
+  SessionGenuiProvider,
+  useSessionGenuiHost,
+  useSessionGenuiTurnNotes,
+} from '../ai-gui/genui/use-session-genui-host';
 import { MessageSendStatusContext } from '../ai-gui/message-send-status-context';
 import { format, formatDistanceToNow } from 'date-fns';
 import type { Locale } from 'date-fns';
 import { getDateFnsLocale } from '@/lib/date-fns-locale';
 import { buildSessionLink } from '@lody/shared/session-link';
 import { buildAppSessionUrl } from '@/lib/session-app-url';
-import { openSessionDeepLink, openTodayDeepLink } from '@/lib/session-deep-link';
+import { openSessionDeepLink } from '@/lib/session-deep-link';
 import { resolveSessionOpenInIdePathTarget } from '@/lib/session-open-in-ide-path';
 import {
   normalizeSessionFileActionPlatform,
@@ -3136,20 +3128,9 @@ export const SessionChatInterface = memo(
       pendingRemoteHtmlFile?.sessionId === session.id ? pendingRemoteHtmlFile.fileName : null;
     // Set by the confirm action so the dialog's close does not also count as a deny.
     const remotePortAllowedRef = useRef(false);
-    // Settled `genui` render failures for this session, deduplicated and bounded.
-    // They ride the next turn's execution prompt; authored input blocks stay as typed.
-    const genuiDiagnostics = useMemo(
-      () =>
-        createGenuiDiagnosticsQueue({
-          fingerprintStore: createStoredGenuiFingerprintStore(
-            `lody:genui-diagnostics:v1:${session.id}`
-          ),
-        }),
-      [session.id]
-    );
-    // User-modified `genui` surface state for this session; only changed slots ride
-    // the next turn's execution prompt so follow-up questions see adjusted controls.
-    const genuiStateTracker = useMemo(() => createGenuiStateTracker(), [session.id]);
+    // Settled `genui` render failures and user-modified surface state for this session;
+    // they ride the next turn's execution prompt without mutating authored input blocks.
+    const genuiTurnNotes = useSessionGenuiTurnNotes(session.id);
     const optimisticFork = useOptimisticForkRecord(session.id);
     const isOptimisticForkRequesting = optimisticFork?.status.kind === 'requesting';
     const {
@@ -5533,19 +5514,13 @@ export const SessionChatInterface = memo(
       resolveTurnExtras: (inputBlocks) => {
         const prompt = extractPromptPreviewFromInputBlocks(inputBlocks);
         return {
-          prompt: appendGenuiStateNote(
-            appendGenuiDiagnosticsNote(prompt, genuiDiagnostics.formatNote()),
-            genuiStateTracker.formatNote()
-          ),
+          prompt: genuiTurnNotes.formatTurnPrompt(prompt),
           issuePRMentions: prompt
             ? extractIssuePRMentionsFromText(prompt, knownIssuePrItems, repoFullName)
             : undefined,
         };
       },
-      onTurnAccepted: () => {
-        genuiDiagnostics.clear();
-        genuiStateTracker.markSent();
-      },
+      onTurnAccepted: genuiTurnNotes.markTurnSent,
       observer: {
         onInterruptStart: () => {
           pendingUserInterruptRef.current = true;
@@ -5929,67 +5904,33 @@ export const SessionChatInterface = memo(
       ]
     );
 
-    /**
-     * The `lody.*` manifest surfaces expose to genui programs. Every member is
-     * fire-and-forget (the confined evaluator is synchronous) and gated by
-     * `GenuiSurface` to run only inside user-triggered event handlers.
-     */
-    const genuiCapabilities = useMemo<Record<string, unknown>>(
-      () =>
-        ({
-          ...createGenuiCapabilities({
-            workspaceId,
-            currentUserId: currentUser?.id ?? session.userId,
-            sendPrompt: (prompt) => {
-              void dispatchPrompt(prompt).catch((error: unknown) => {
-                console.warn('genui lody.sendPrompt failed', { sessionId: session.id, error });
-              });
-            },
-            fillPrompt: isArchivedSession
-              ? undefined
-              : (text) => {
-                  inputAreaRef.current?.setInputText(text);
-                  inputAreaRef.current?.focusInput();
-                },
-            copyText: copyTextToClipboard,
-            openFile: onFilePathClick ? (filePath) => onFilePathClick(filePath) : undefined,
-            openSession: onNavigateSession
-              ? (target) => {
-                  if (target.workspaceId && target.workspaceId !== workspaceId) {
-                    openSessionDeepLink(target);
-                    return;
-                  }
-                  onNavigateSession(target);
-                }
-              : undefined,
-            openToday: onNavigateSession ? openTodayDeepLink : undefined,
-            showToast: (message, tone) => {
-              if (tone === 'success') toast.success(message);
-              else if (tone === 'warning') toast.warning(message);
-              else if (tone === 'danger') toast.error(message);
-              else toast.info(message);
-            },
-            copiedLabel: t('common.copied', 'Copied'),
-            copyFailedLabel: t('sessions.copyFailed', 'Unable to copy'),
-            downloadTooLargeLabel: t(
-              'sessions.genui.downloadTooLarge',
-              'Download content exceeds size limit'
-            ),
-          }),
-        }) satisfies Record<string, unknown>,
-      [
-        copyTextToClipboard,
-        currentUser?.id,
-        dispatchPrompt,
-        isArchivedSession,
-        onFilePathClick,
-        onNavigateSession,
-        session.id,
-        session.userId,
-        t,
-        workspaceId,
-      ]
+    const handleGenuiSendPrompt = useCallback(
+      (prompt: string) => {
+        void dispatchPrompt(prompt).catch((error: unknown) => {
+          console.warn('genui lody.sendPrompt failed', { sessionId: session.id, error });
+        });
+      },
+      [dispatchPrompt, session.id]
     );
+
+    const handleGenuiFillPrompt = useCallback((text: string) => {
+      inputAreaRef.current?.setInputText(text);
+      inputAreaRef.current?.focusInput();
+    }, []);
+
+    const genuiHost = useSessionGenuiHost(genuiTurnNotes, {
+      workspaceId,
+      currentUserId:
+        (runtime?.contentMode === 'e2ee' ? runtime.accountId : null) ??
+        currentUser?.id ??
+        session.userId,
+      isArchivedSession,
+      sendPrompt: handleGenuiSendPrompt,
+      fillPrompt: handleGenuiFillPrompt,
+      copyText: copyTextToClipboard,
+      openFile: onFilePathClick,
+      onNavigateSession,
+    });
 
     const capacityRetry = useCapacityAutoRetry({
       sessionId: session.id,
@@ -9200,10 +9141,8 @@ export const SessionChatInterface = memo(
                                 onOpenUrl={onOpenBrowserUrl}
                                 canOpenManagedPreview={canOpenBrowserLoopbackUrl}
                               >
-                                <GenuiDiagnosticsContext.Provider value={genuiDiagnostics.record}>
-                                  <GenuiStateContext.Provider value={genuiStateTracker.record}>
-                                    <GenuiCapabilitiesContext.Provider value={genuiCapabilities}>
-                                      <SessionChatStream
+                                <SessionGenuiProvider host={genuiHost}>
+                                  <SessionChatStream
                                         key={session.id}
                                         ref={chatStreamRef}
                                         sessionId={session?.id}
@@ -9345,9 +9284,7 @@ export const SessionChatInterface = memo(
                                         suppressStickyAutoScrollRef={suppressStickyAutoScrollRef}
                                         outlineOverlayRoot={outlineOverlayRoot}
                                       />
-                                    </GenuiCapabilitiesContext.Provider>
-                                  </GenuiStateContext.Provider>
-                                </GenuiDiagnosticsContext.Provider>
+                                </SessionGenuiProvider>
                               </ExternalLinkBrowserProvider>
                             </SessionAgentFileLinkMenuProvider>
                           </MessageSelectionContext.Provider>

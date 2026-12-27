@@ -12,6 +12,7 @@ export const BOT_SET_STATUS_TOOL_NAME = 'lody_bot_set_status';
 export const BOT_REACT_TOOL_NAME = 'lody_bot_react';
 export const BOT_WORK_ITEM_TOOL_NAME = 'lody_bot_work_item';
 export const BOT_TRIGGER_TOOL_NAME = 'lody_bot_trigger';
+export const BOT_CONNECTOR_TOOL_NAME = 'lody_bot_connector';
 export const BOT_REQUEST_TOOL_NAME = 'lody_bot_request';
 
 const BOT_TOOL_PREFIX = 'lody_bot_';
@@ -63,6 +64,7 @@ const OWNER_SPECIALIST_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_REACT_TOOL_NAME,
   BOT_WORK_ITEM_TOOL_NAME,
   BOT_TRIGGER_TOOL_NAME,
+  BOT_CONNECTOR_TOOL_NAME,
 ]);
 
 const OWNER_PRIMARY_BOT_TOOLS: ReadonlySet<string> = new Set([
@@ -71,6 +73,7 @@ const OWNER_PRIMARY_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_REACT_TOOL_NAME,
   BOT_WORK_ITEM_TOOL_NAME,
   BOT_TRIGGER_TOOL_NAME,
+  BOT_CONNECTOR_TOOL_NAME,
   BOT_REQUEST_TOOL_NAME,
 ]);
 

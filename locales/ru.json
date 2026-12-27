@@ -10347,6 +10347,7 @@
   "bot.triggers.runNow": "Запустить сейчас",
   "bot.triggers.saveAndEnable": "Сохранить и включить",
   "bot.triggers.saveError": "Не удалось сохранить коннектор",
+  "bot.triggers.ownerOnly": "Настраивать коннекторы может только владелец Bot",
   "bot.triggers.schedule.defaultPrompt": "Проверь текущие задачи проекта и открытые pull request и пришли краткую сводку прогресса.",
   "bot.triggers.schedule.defaultTitle": "Плановая проверка",
   "bot.triggers.schedule.editTitle": "Редактировать коннектор расписания",
@@ -10719,5 +10720,9 @@
   "bot.triggers.plugins.discord.description": "Chat with your Bot in Discord DMs, channels, and threads over a local Gateway WebSocket connection.",
   "bot.triggers.plugins.discord.title": "Discord",
   "bot.triggers.channel.connectTitle": "Подключить {{provider}}",
-  "bot.triggers.channel.editTitle": "Изменить подключение {{provider}}"
+  "bot.triggers.channel.editTitle": "Изменить подключение {{provider}}",
+  "bot.triggers.channel.pairTitle": "Привязать владельца {{provider}}",
+  "bot.triggers.channel.manageTitle": "Управление {{provider}}",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "Коннектор «{{pluginId}}» не поддерживает интерактивную настройку канала на этой машине."
 }

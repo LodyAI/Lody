@@ -10197,6 +10197,7 @@
   "bot.triggers.runNow": "立即运行",
   "bot.triggers.saveAndEnable": "保存并启用",
   "bot.triggers.saveError": "连接器保存失败",
+  "bot.triggers.ownerOnly": "仅 Bot 拥有者可配置连接器",
   "bot.triggers.schedule.defaultPrompt": "检查当前项目任务进展与开放中的 Pull Request，给我一份简明的进度汇报。",
   "bot.triggers.schedule.defaultTitle": "定时巡检",
   "bot.triggers.schedule.editTitle": "编辑定时连接器",
@@ -10566,5 +10567,9 @@
   "bot.triggers.plugins.discord.description": "通过本地 Gateway WebSocket 长连接，在 Discord 私聊、频道与线程中与 Bot 对话。",
   "bot.triggers.plugins.discord.title": "Discord",
   "bot.triggers.channel.connectTitle": "连接 {{provider}}",
-  "bot.triggers.channel.editTitle": "编辑 {{provider}} 连接"
+  "bot.triggers.channel.editTitle": "编辑 {{provider}} 连接",
+  "bot.triggers.channel.pairTitle": "配对 {{provider}} 拥有者",
+  "bot.triggers.channel.manageTitle": "管理 {{provider}}",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "连接器「{{pluginId}}」不支持在此机器上进行交互式渠道配置。"
 }

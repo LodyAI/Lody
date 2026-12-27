@@ -1,0 +1,121 @@
+const [appIdOverride, setAppIdOverride] = useState(CTX.remoteBotId || (CTX.settings && CTX.settings.applicationId) || '')
+const [permThreads, setPermThreads] = useState(true)
+const [permMedia, setPermMedia] = useState(true)
+const [permReactions, setPermReactions] = useState(true)
+
+const cleanAppId = String(appIdOverride).trim()
+const validAppId = /^\d{15,24}$/.test(cleanAppId)
+const basePerms = 1024 + 2048 + 65536
+const permissions =
+  basePerms +
+  (permThreads ? 274877906944 : 0) +
+  (permMedia ? 16384 + 32768 : 0) +
+  (permReactions ? 64 : 0)
+
+const inviteUrl = validAppId
+  ? `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(cleanAppId)}&scope=bot&permissions=${permissions}`
+  : ''
+
+<Card
+  title="Step 2 · Invite Bot to Server & Pair Owner"
+  subtitle={
+    CTX.remoteBotName
+      ? `Connected as ${CTX.remoteBotName}. Add the Bot to your Discord server, then DM it to get a 6-digit pairing code.`
+      : 'Generate a 1-click invite link for your Discord server, then DM the Bot to pair your account.'
+  }
+>
+  <Column gap={10}>
+    <Row justify="between" align="center" gap={8}>
+      <Text muted>Gateway status</Text>
+      <Badge tone={CTX.state === 'connected' ? 'success' : CTX.state === 'error' ? 'danger' : 'warning'}>
+        {CTX.state}
+      </Badge>
+    </Row>
+
+    {CTX.lastError ? (
+      <Alert tone="danger" title="Connection error">
+        {CTX.lastError}
+      </Alert>
+    ) : null}
+
+    {!CTX.remoteBotId ? (
+      <Input
+        label="Discord Application ID"
+        value={appIdOverride}
+        placeholder="18–19 digit numeric Application ID"
+        onChange={setAppIdOverride}
+      />
+    ) : null}
+
+    <Box variant="subtle" padding={10} radius="md">
+      <Column gap={6}>
+        <Text weight="medium">Bot permissions in server</Text>
+        <Text muted size="sm">
+          Base included: View Channels, Send Messages, Read Message History
+        </Text>
+        <Checkbox checked={permThreads} onChange={setPermThreads}>
+          Send Messages in Threads (recommended for thread isolation)
+        </Checkbox>
+        <Checkbox checked={permMedia} onChange={setPermMedia}>
+          Embed Links & Attach Files (rich cards & media replies)
+        </Checkbox>
+        <Checkbox checked={permReactions} onChange={setPermReactions}>
+          Add Reactions (acknowledge incoming messages)
+        </Checkbox>
+      </Column>
+    </Box>
+
+    {validAppId ? (
+      <Box variant="outlined" padding={10} radius="md">
+        <Column gap={6}>
+          <Row justify="between" align="center" gap={8}>
+            <Text weight="medium">1-Click Server Invite</Text>
+            <Link href={inviteUrl}>Add Bot to Discord Server</Link>
+          </Row>
+          <Row justify="between" align="center" gap={8}>
+            <Text muted size="sm" tabular>
+              Permissions bitmask: {permissions}
+            </Text>
+            <Button variant="secondary" size="small" onClick={() => lody.copy(inviteUrl)}>
+              Copy Invite Link
+            </Button>
+          </Row>
+        </Column>
+      </Box>
+    ) : (
+      <Alert tone="info" title="Application ID needed">
+        Connect your Bot Token first or paste the numeric Application ID above to generate the invite link.
+      </Alert>
+    )}
+
+    <Text muted size="sm">
+      After adding the Bot, send it any Direct Message in Discord to receive a 6-digit pairing code, then approve it below.
+      {CTX.pendingPairingsCount > 0 ? ` (${CTX.pendingPairingsCount} pending pairing request ready)` : ''}
+    </Text>
+
+    <Divider />
+    <Row justify="between" align="center" gap={8}>
+      <Button
+        variant="ghost"
+        size="small"
+        onClick={() => lody.sendPrompt('The Discord bot is not responding to my DM or invite link failed. Can you troubleshoot?')}
+      >
+        Troubleshoot
+      </Button>
+      <Button
+        variant="primary"
+        size="small"
+        disabled={!CTX.connectionId}
+        onClick={() =>
+          lody.openConnectorSetup({
+            pluginId: 'discord',
+            mode: 'pairing',
+            ...(CTX.connectionId ? { connectionId: CTX.connectionId } : {}),
+          })
+        }
+      >
+        Open Pairing Approval
+      </Button>
+    </Row>
+  </Column>
+</Card>

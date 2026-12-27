@@ -19,6 +19,13 @@ import {
   disposeTrackedServices,
 } from './connector-test-harness.test-support';
 import { githubConnectorPlugin, type GitHubConnectorCursor } from './github';
+import { createDefaultConnectorRegistry } from './registry';
+import {
+  buildConnectorSetupRenderContext,
+  defineConnectorSetupKit,
+  getConnectorSetupStep,
+  renderConnectorSetupStepGenui,
+} from './setup-kit';
 
 const json = (body: unknown, init?: ResponseInit) =>
   new Response(JSON.stringify(body), { status: 200, ...init });
@@ -1089,5 +1096,135 @@ describe('BotTriggerService & pluggable connectors', () => {
     );
     expect(delta.events.map((e) => e.dedupKey)).toEqual(['github:acme/healthy:issue.opened:9']);
     expect(delta.nextCursor.repoStreamSince?.['acme/newrepo:issue.opened']).toBe(t1);
+  });
+
+  it('enforces setupKit invariants, scopes non-secret context strictly, and renders fence-safe GenUI cards', () => {
+    // defineConnectorSetupKit fails closed on duplicate step IDs, empty/fence-breaking templates, and unsafe reference keys.
+    expect(() =>
+      defineConnectorSetupKit('test-plugin', {
+        skillMarkdown: '# Guide',
+        steps: [
+          { id: 'portal', title: 'A', summary: 'a', genuiTemplate: '<Card />' },
+          { id: 'portal', title: 'B', summary: 'b', genuiTemplate: '<Card />' },
+        ],
+      })
+    ).toThrow(/duplicate setup step id/);
+    expect(() =>
+      defineConnectorSetupKit('test-plugin', {
+        skillMarkdown: '# Guide',
+        steps: [{ id: 'portal', title: 'A', summary: 'a', genuiTemplate: '```evil```' }],
+      })
+    ).toThrow(/triple backticks/);
+    expect(() =>
+      defineConnectorSetupKit('test-plugin', {
+        skillMarkdown: '# Guide',
+        steps: [{ id: 'portal', title: 'A', summary: 'a', genuiTemplate: '<Card />' }],
+        references: { 'skill.md': 'collision' },
+      })
+    ).toThrow(/invalid setupKit reference path/);
+    expect(() =>
+      defineConnectorSetupKit('test-plugin', {
+        skillMarkdown: '# Guide',
+        steps: [{ id: 'portal', title: 'A', summary: 'a', genuiTemplate: '<Card />' }],
+        references: { '../escape.md': 'bad' },
+      })
+    ).toThrow(/invalid setupKit reference path/);
+
+    const registry = createDefaultConnectorRegistry();
+    const github = registry.get('github')!;
+    const githubCtx = buildConnectorSetupRenderContext({
+      plugin: github,
+      pluginStatus: {
+        status: 'local_cli',
+        source: 'gh',
+        hints: { suggestedRepos: ['LodyAI/Lody'] },
+      },
+    });
+    expect(githubCtx.pluginKind).toBe('trigger');
+    expect(githubCtx.connected).toBe(true);
+    expect(githubCtx.authStatus).toBe('local_cli');
+    expect(githubCtx.suggestedRepos).toEqual(['LodyAI/Lody']);
+    const githubFenced = renderConnectorSetupStepGenui(
+      getConnectorSetupStep(github, 'trigger')!,
+      githubCtx
+    );
+    expect(githubFenced.startsWith('```genui\nconst CTX = ')).toBe(true);
+    expect(githubFenced).toContain('LodyAI/Lody');
+
+    const discord = registry.get('discord')!;
+    // Unconnected channel context never leaks knownGroups belonging to other connections.
+    const unconnectedCtx = buildConnectorSetupRenderContext({
+      plugin: discord,
+      knownGroups: [
+        { connectionId: 'conn_other', chatId: 'ch_foreign', title: 'Foreign', lastSeenAt: 10 },
+      ],
+    });
+    expect(unconnectedCtx.pluginKind).toBe('channel');
+    if (unconnectedCtx.pluginKind === 'channel') {
+      expect(unconnectedCtx.knownGroups).toEqual([]);
+      expect(unconnectedCtx.supportsThreads).toBe(true);
+    }
+
+    const ctx = buildConnectorSetupRenderContext({
+      plugin: discord,
+      connection: {
+        id: 'conn_dc_1',
+        pluginId: 'discord',
+        title: 'Discord · Lody',
+        enabled: true,
+        machineId: 'm1' as import('@lody/shared').MachineId,
+        remoteBotId: '123456789012345678',
+        remoteBotName: 'LodyBot',
+        config: {
+          pluginId: 'discord',
+          // Undeclared keys and secret keys are stripped defensively by allowlist + secret exclusion.
+          settings: {
+            applicationId: '123456789012345678',
+            botToken: 'MUST_NEVER_LEAK',
+            undeclaredKey: 'SHOULD_BE_STRIPPED',
+          },
+          channel: {
+            enableDm: true,
+            enableGroupAt: true,
+            replyToMessage: true,
+            accessPolicy: 'owner_only',
+            groupSessionScope: 'per_thread',
+            allowedGroupIds: ['ch_1'],
+          },
+        },
+        boundIdentities: [],
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      knownGroups: [
+        {
+          connectionId: 'conn_dc_1',
+          chatId: 'ch_1',
+          title: 'eng ```</script>',
+          lastSeenAt: 10,
+        },
+        {
+          connectionId: 'conn_other',
+          chatId: 'ch_2',
+          title: 'Other Connection Group',
+          lastSeenAt: 20,
+        },
+      ],
+    });
+
+    expect(ctx.pluginKind).toBe('channel');
+    if (ctx.pluginKind !== 'channel') throw new Error('expected channel context');
+    expect(ctx.settings).toEqual({ applicationId: '123456789012345678' });
+    expect(ctx.knownGroups).toEqual([{ chatId: 'ch_1', title: 'eng ```</script>', allowed: true }]);
+    const inviteStep = getConnectorSetupStep(discord, 'invite')!;
+    const fenced = renderConnectorSetupStepGenui(inviteStep, ctx);
+    expect(fenced.startsWith('```genui\nconst CTX = ')).toBe(true);
+    expect(fenced.endsWith('\n```')).toBe(true);
+    expect(fenced).not.toContain('MUST_NEVER_LEAK');
+    expect(fenced).not.toContain('SHOULD_BE_STRIPPED');
+    // Untrusted group title backticks/brackets are escaped so they cannot break out of the fence.
+    const inner = fenced.slice('```genui\n'.length, -'\n```'.length);
+    expect(inner).not.toContain('```');
+    expect(inner).not.toContain('</script>');
   });
 });

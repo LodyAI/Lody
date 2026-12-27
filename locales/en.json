@@ -10198,6 +10198,7 @@
   "bot.triggers.runNow": "Run now",
   "bot.triggers.saveAndEnable": "Save & Enable",
   "bot.triggers.saveError": "Failed to save connector",
+  "bot.triggers.ownerOnly": "Only the Bot owner can configure connectors",
   "bot.triggers.schedule.defaultPrompt": "Review current project tasks and open pull requests, and send me a concise progress summary.",
   "bot.triggers.schedule.defaultTitle": "Scheduled Check-in",
   "bot.triggers.schedule.editTitle": "Edit Schedule Connector",
@@ -10568,5 +10569,9 @@
   "bot.triggers.plugins.discord.description": "Chat with your Bot in Discord DMs, channels, and threads over a local Gateway WebSocket connection.",
   "bot.triggers.plugins.discord.title": "Discord",
   "bot.triggers.channel.connectTitle": "Connect {{provider}}",
-  "bot.triggers.channel.editTitle": "Edit {{provider}} Connection"
+  "bot.triggers.channel.editTitle": "Edit {{provider}} Connection",
+  "bot.triggers.channel.pairTitle": "Pair {{provider}} Owner",
+  "bot.triggers.channel.manageTitle": "Manage {{provider}}",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "Connector \"{{pluginId}}\" does not support interactive channel setup on this machine."
 }

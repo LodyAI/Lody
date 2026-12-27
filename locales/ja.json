@@ -10201,6 +10201,7 @@
   "bot.triggers.runNow": "今すぐ実行",
   "bot.triggers.saveAndEnable": "保存して有効化",
   "bot.triggers.saveError": "コネクタの保存に失敗しました",
+  "bot.triggers.ownerOnly": "コネクターを設定できるのは Bot の所有者のみです",
   "bot.triggers.schedule.defaultPrompt": "現在のプロジェクトタスクとオープン中のプルリクエストを確認し、簡潔な進捗サマリーを送ってください。",
   "bot.triggers.schedule.defaultTitle": "定期チェック",
   "bot.triggers.schedule.editTitle": "スケジュールコネクタを編集",
@@ -10571,5 +10572,9 @@
   "bot.triggers.plugins.discord.description": "Chat with your Bot in Discord DMs, channels, and threads over a local Gateway WebSocket connection.",
   "bot.triggers.plugins.discord.title": "Discord",
   "bot.triggers.channel.connectTitle": "{{provider}} を接続",
-  "bot.triggers.channel.editTitle": "{{provider}} 接続を編集"
+  "bot.triggers.channel.editTitle": "{{provider}} 接続を編集",
+  "bot.triggers.channel.pairTitle": "{{provider}} の所有者をペアリング",
+  "bot.triggers.channel.manageTitle": "{{provider}} を管理",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "コネクター「{{pluginId}}」はこのマシンでの対話型チャネル設定に対応していません。"
 }

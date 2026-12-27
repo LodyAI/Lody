@@ -10201,6 +10201,7 @@
   "bot.triggers.runNow": "立即執行",
   "bot.triggers.saveAndEnable": "儲存並啟用",
   "bot.triggers.saveError": "連接器儲存失敗",
+  "bot.triggers.ownerOnly": "僅 Bot 擁有者可設定連接器",
   "bot.triggers.schedule.defaultPrompt": "檢視目前的專案任務進度與開啟中的 Pull Request，並提供一份簡明的進度摘要。",
   "bot.triggers.schedule.defaultTitle": "定時巡檢",
   "bot.triggers.schedule.editTitle": "編輯排程連接器",
@@ -10570,5 +10571,9 @@
   "bot.triggers.plugins.discord.description": "透過本機 Gateway WebSocket 長連線，在 Discord 私訊、頻道與討論串與 Bot 對話。",
   "bot.triggers.plugins.discord.title": "Discord",
   "bot.triggers.channel.connectTitle": "連接 {{provider}}",
-  "bot.triggers.channel.editTitle": "編輯 {{provider}} 連接"
+  "bot.triggers.channel.editTitle": "編輯 {{provider}} 連接",
+  "bot.triggers.channel.pairTitle": "配對 {{provider}} 擁有者",
+  "bot.triggers.channel.manageTitle": "管理 {{provider}}",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "連接器「{{pluginId}}」不支援在此機器上進行互動式管道設定。"
 }

@@ -10201,6 +10201,7 @@
   "bot.triggers.runNow": "Ejecutar ahora",
   "bot.triggers.saveAndEnable": "Guardar y activar",
   "bot.triggers.saveError": "No se pudo guardar el conector",
+  "bot.triggers.ownerOnly": "Solo el propietario del Bot puede configurar conectores",
   "bot.triggers.schedule.defaultPrompt": "Revisa las tareas actuales del proyecto y los pull requests abiertos, y envíame un resumen conciso del progreso.",
   "bot.triggers.schedule.defaultTitle": "Revisión programada",
   "bot.triggers.schedule.editTitle": "Editar conector de horario",
@@ -10571,5 +10572,9 @@
   "bot.triggers.plugins.discord.description": "Chat with your Bot in Discord DMs, channels, and threads over a local Gateway WebSocket connection.",
   "bot.triggers.plugins.discord.title": "Discord",
   "bot.triggers.channel.connectTitle": "Conectar {{provider}}",
-  "bot.triggers.channel.editTitle": "Editar conexión de {{provider}}"
+  "bot.triggers.channel.editTitle": "Editar conexión de {{provider}}",
+  "bot.triggers.channel.pairTitle": "Vincular propietario de {{provider}}",
+  "bot.triggers.channel.manageTitle": "Administrar {{provider}}",
+  "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
+  "bot.triggers.channel.unsupportedPlugin": "El conector \"{{pluginId}}\" no admite la configuración interactiva de canal en esta máquina."
 }
