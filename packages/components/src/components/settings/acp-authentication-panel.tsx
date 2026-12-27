@@ -42,7 +42,7 @@ import { Field as UiField } from '@lody/ui/field';
 import { Select } from '@lody/ui/select';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { control, space } from '@lody/ui/tokens/scales.stylex';
+import { control, space, text } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontSize, themeLineHeight } from '../../style/theme-scale.stylex';
 import { isElectronRenderer } from '@/lib/electron';
@@ -70,15 +70,15 @@ const styles = stylex.create({
     gap: space[2],
   },
   text: { minWidth: 0 },
-  title: { margin: 0, fontSize: '14px', lineHeight: 1.375, color: colors.label },
+  title: { margin: 0, fontSize: text.bodySize, lineHeight: 1.375, color: colors.label },
   hint: {
     margin: 0,
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.375,
     color: colors.secondaryLabel,
   },
   titleHint: { marginTop: '2px' },
-  success: { fontSize: '12px', lineHeight: 1.375, color: colors.success },
+  success: { fontSize: text.footnoteSize, lineHeight: 1.375, color: colors.success },
   /** The managed-runtime note under the sign-in actions, in the theme's own ink. */
   runtimeNote: {
     margin: 0,
@@ -86,7 +86,7 @@ const styles = stylex.create({
     lineHeight: themeLineHeight.xs,
     color: themeColors.mutedForeground,
   },
-  error: { margin: 0, fontSize: '12px', lineHeight: 1.375, color: colors.destructive },
+  error: { margin: 0, fontSize: text.footnoteSize, lineHeight: 1.375, color: colors.destructive },
   fallbackLink: {
     color: colors.accent,
     textDecorationLine: 'underline',
@@ -97,7 +97,7 @@ const styles = stylex.create({
     display: 'block',
     margin: 0,
     fontFamily: 'var(--font-mono, ui-monospace, monospace)',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.375,
     wordBreak: 'break-all',
     color: colors.secondaryLabel,
@@ -111,7 +111,7 @@ const styles = stylex.create({
   },
   codeLabel: {
     margin: 0,
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: 1.375,
     color: colors.tertiaryLabel,
   },
@@ -119,7 +119,7 @@ const styles = stylex.create({
     display: 'block',
     marginTop: space[1],
     fontFamily: 'var(--font-mono, ui-monospace, monospace)',
-    fontSize: '16px',
+    fontSize: text.headlineSize,
     lineHeight: 1.375,
     letterSpacing: '0.14em',
     userSelect: 'all',
@@ -143,15 +143,19 @@ const styles = stylex.create({
   },
   methodDisabled: { opacity: control.disabledOpacity, cursor: 'not-allowed' },
   methodBody: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 },
-  methodName: { fontSize: '13px', lineHeight: 1.375, color: colors.label },
-  methodDescription: { fontSize: '12px', lineHeight: 1.375, color: colors.secondaryLabel },
+  methodName: { fontSize: text.subheadlineSize, lineHeight: 1.375, color: colors.label },
+  methodDescription: {
+    fontSize: text.footnoteSize,
+    lineHeight: 1.375,
+    color: colors.secondaryLabel,
+  },
   /** What the sign-in is waiting on, beside how long it has waited: never a button. */
   waiting: {
     display: 'flex',
     alignItems: 'baseline',
     gap: space[2],
     minWidth: 0,
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: 1.375,
     color: colors.secondaryLabel,
   },
@@ -160,7 +164,7 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: space[1.5],
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.375,
     color: colors.secondaryLabel,
   },

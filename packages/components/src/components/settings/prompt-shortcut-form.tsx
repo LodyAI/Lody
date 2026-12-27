@@ -17,7 +17,7 @@ import { Input } from '@lody/ui/input';
 import { Textarea } from '@lody/ui/textarea';
 import { Select } from '@lody/ui/select';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import type { PersistedMentionRange } from '@/components/mentions/mention-persistence';
 import {
   shortcutMentionRanges,
@@ -80,7 +80,7 @@ const styles = stylex.create({
     alignItems: 'flex-start',
     gap: space[1.5],
     maxWidth: '240px',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.375,
     color: colors.label,
   },

@@ -4,7 +4,7 @@ import { CreditCard, Shield, User } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { getServerNow } from '@lody/shared';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { Spinner } from '@lody/ui/spinner';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
@@ -20,7 +20,7 @@ const styles = stylex.create({
   form: { display: 'flex', flexDirection: 'column', gap: space[4] },
   field: { display: 'flex', flexDirection: 'column', gap: space[1.5] },
   /** A note inside the dialog's form is the region rung: a fill, no edge. */
-  note: { margin: 0, fontSize: '12px', lineHeight: 1.5, color: colors.secondaryLabel },
+  note: { margin: 0, fontSize: text.footnoteSize, lineHeight: 1.5, color: colors.secondaryLabel },
   loading: { display: 'flex', alignItems: 'center', gap: space[2] },
   option: { display: 'flex', alignItems: 'center', gap: space[2] },
   optionIcon: { width: '14px', height: '14px', flexShrink: 0, color: colors.tertiaryLabel },
@@ -30,7 +30,7 @@ const styles = stylex.create({
     alignItems: 'baseline',
     justifyContent: 'space-between',
     gap: space[4],
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     color: colors.label,
   },
   amount: { fontVariantNumeric: 'tabular-nums' },
@@ -39,7 +39,7 @@ const styles = stylex.create({
   costNote: {
     margin: 0,
     marginTop: space[1],
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.5,
     color: colors.secondaryLabel,
   },

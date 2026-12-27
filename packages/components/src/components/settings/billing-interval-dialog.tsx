@@ -6,7 +6,7 @@ import { Spinner } from '@lody/ui/spinner';
 import { Dialog } from '@/ui/dialog';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { settingsSurface } from './surface';
 import { discountBadgeValues, resolvePromoCampaignName } from './discount-badge-values';
 
@@ -16,9 +16,19 @@ export type IntervalPreview = FunctionReturnType<
 export type IntervalResult = FunctionReturnType<CloudApi['billing']['setSubscriptionInterval']>;
 const styles = stylex.create({
   stack: { display: 'flex', flexDirection: 'column', gap: space[2] },
-  line: { display: 'flex', justifyContent: 'space-between', gap: space[4], fontSize: '13px' },
+  line: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    gap: space[4],
+    fontSize: text.subheadlineSize,
+  },
   amount: { fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
-  note: { margin: 0, fontSize: '13px', lineHeight: 1.5, color: colors.secondaryLabel },
+  note: {
+    margin: 0,
+    fontSize: text.subheadlineSize,
+    lineHeight: 1.5,
+    color: colors.secondaryLabel,
+  },
   error: { color: colors.destructive },
   actions: { display: 'flex', flexWrap: 'wrap', gap: space[2] },
 });

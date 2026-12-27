@@ -178,7 +178,7 @@ const styles = stylex.create({
   },
   tabSaveTag: {
     marginLeft: space[1.5],
-    fontSize: '11px',
+    fontSize: uiText.captionSize,
     fontVariantNumeric: 'tabular-nums',
     color: colors.accent,
   },
