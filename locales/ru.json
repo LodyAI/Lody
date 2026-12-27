@@ -10759,5 +10759,11 @@
   "bot.triggers.channel.pairTitle": "Привязать владельца {{provider}}",
   "bot.triggers.channel.manageTitle": "Управление {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
-  "bot.triggers.channel.unsupportedPlugin": "Коннектор «{{pluginId}}» не поддерживает интерактивную настройку канала на этой машине."
+  "bot.triggers.channel.unsupportedPlugin": "Коннектор «{{pluginId}}» не поддерживает интерактивную настройку канала на этой машине.",
+  "settings.search.ariaLabel": "Поиск настроек",
+  "settings.search.clear": "Очистить поиск",
+  "settings.search.noResults": "Подходящие настройки не найдены",
+  "settings.search.noResultsHint": "Попробуйте другое ключевое слово.",
+  "settings.search.placeholder": "Поиск настроек...",
+  "settings.search.resultsLabel": "Найденные настройки"
 }

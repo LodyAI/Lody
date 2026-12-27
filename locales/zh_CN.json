@@ -10606,5 +10606,11 @@
   "bot.triggers.channel.pairTitle": "配对 {{provider}} 拥有者",
   "bot.triggers.channel.manageTitle": "管理 {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
-  "bot.triggers.channel.unsupportedPlugin": "连接器「{{pluginId}}」不支持在此机器上进行交互式渠道配置。"
+  "bot.triggers.channel.unsupportedPlugin": "连接器「{{pluginId}}」不支持在此机器上进行交互式渠道配置。",
+  "settings.search.ariaLabel": "搜索设置",
+  "settings.search.clear": "清除搜索",
+  "settings.search.noResults": "未找到匹配的设置项",
+  "settings.search.noResultsHint": "请尝试其他关键词。",
+  "settings.search.placeholder": "搜索设置...",
+  "settings.search.resultsLabel": "匹配的设置项"
 }

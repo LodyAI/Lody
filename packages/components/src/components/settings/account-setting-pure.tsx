@@ -754,7 +754,7 @@ export function AccountSettingsPure({
               </span>
             </CompactRow>
           ) : null}
-          <CompactRow label={t('settings.profile.name')}>
+          <CompactRow searchId="account-profile-name" label={t('settings.profile.name')}>
             {canEditUserName ? (
               isEditingUserName ? (
                 <Input
@@ -794,7 +794,7 @@ export function AccountSettingsPure({
               <span {...stylex.props(styles.valueText)}>{userNameBaseline || '—'}</span>
             )}
           </CompactRow>
-          <CompactRow label={t('settings.profile.avatar.label')}>
+          <CompactRow searchId="account-profile-avatar" label={t('settings.profile.avatar.label')}>
             <AvatarEditor
               kind="user"
               name={userNameBaseline}
@@ -805,7 +805,10 @@ export function AccountSettingsPure({
             />
           </CompactRow>
           {showLinkedAccounts ? (
-            <CompactRow label={t('settings.profile.bindings.label')}>
+            <CompactRow
+              searchId="account-linked-accounts"
+              label={t('settings.profile.bindings.label')}
+            >
               <LinkedAccountsList
                 accounts={linkedAccounts}
                 loading={isLoadingLinkedAccounts}
@@ -826,7 +829,7 @@ export function AccountSettingsPure({
       {/* Workspace: name + logo. */}
       {isWorkspaceSurface ? (
         <CompactSection title={t('settings.workspace.title')}>
-          <CompactRow label={t('settings.account.workspaceName')}>
+          <CompactRow searchId="workspace-name-row" label={t('settings.account.workspaceName')}>
             {canRenameOrganization ? (
               isEditingWorkspaceName ? (
                 <Input
@@ -864,7 +867,7 @@ export function AccountSettingsPure({
               <span {...stylex.props(styles.valueText)}>{organization.name}</span>
             )}
           </CompactRow>
-          <CompactRow label={t('settings.workspace.avatar.label')}>
+          <CompactRow searchId="workspace-logo-row" label={t('settings.workspace.avatar.label')}>
             <AvatarEditor
               kind="workspace"
               name={workspaceNameBaseline}
@@ -1139,6 +1142,7 @@ export function AccountSettingsPure({
       {/* CLI tokens: each a row saying what it is and when it was used, answered by Revoke. */}
       {surface === 'account' && canGenerateCliApiKey ? (
         <CompactSection
+          searchId="account-cli-tokens"
           title={t('settings.account.cliAuth.title')}
           actions={
             <Button
@@ -1246,6 +1250,7 @@ export function AccountSettingsPure({
         <CompactSection title={t('settings.account.signIn.title')}>
           {onChangePassword && onSetupPassword ? (
             <CompactRow
+              searchId="account-password"
               label={t('settings.profile.password.label')}
               helper={
                 hasPasswordCredential
@@ -1261,7 +1266,7 @@ export function AccountSettingsPure({
               />
             </CompactRow>
           ) : null}
-          <CompactRow label={t('settings.account.signOut')}>
+          <CompactRow searchId="account-sign-out" label={t('settings.account.signOut')}>
             <Button
               variant="secondary"
               size="small"

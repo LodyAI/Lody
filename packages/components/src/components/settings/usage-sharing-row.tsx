@@ -100,7 +100,7 @@ function SharingPreference({ mobile }: { mobile: boolean }) {
       </MobileSettingsRow>
     </MobileSettingsRowGroup>
   ) : (
-    <CompactRow label={label} helper={helper}>
+    <CompactRow searchId="about-usage-sharing" label={label} helper={helper}>
       {control}
     </CompactRow>
   );

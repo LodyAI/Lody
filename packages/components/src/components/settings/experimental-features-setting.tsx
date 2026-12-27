@@ -25,7 +25,10 @@ export function ExperimentalFeatureRows() {
   const [experimentalEnabled, setExperimentalEnabled] = useAtom(experimentalFeaturesEnabledAtom);
 
   return (
-    <CompactRow label={t('settings.experimental.enable', 'Enable experimental features')}>
+    <CompactRow
+      searchId="about-experimental-features"
+      label={t('settings.experimental.enable', 'Enable experimental features')}
+    >
       <Switch
         checked={experimentalEnabled}
         onCheckedChange={setExperimentalEnabled}

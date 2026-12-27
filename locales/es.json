@@ -10613,5 +10613,11 @@
   "bot.triggers.channel.pairTitle": "Vincular propietario de {{provider}}",
   "bot.triggers.channel.manageTitle": "Administrar {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
-  "bot.triggers.channel.unsupportedPlugin": "El conector \"{{pluginId}}\" no admite la configuración interactiva de canal en esta máquina."
+  "bot.triggers.channel.unsupportedPlugin": "El conector \"{{pluginId}}\" no admite la configuración interactiva de canal en esta máquina.",
+  "settings.search.ariaLabel": "Buscar ajustes",
+  "settings.search.clear": "Borrar búsqueda",
+  "settings.search.noResults": "No hay ajustes coincidentes",
+  "settings.search.noResultsHint": "Prueba con otra palabra clave.",
+  "settings.search.placeholder": "Buscar ajustes...",
+  "settings.search.resultsLabel": "Ajustes coincidentes"
 }

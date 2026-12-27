@@ -62,7 +62,10 @@ export function BetaFeaturesSection() {
   return (
     <CompactSection title={t('settings.beta.title', 'Beta features')}>
       <div>
-        <CompactRow label={t('settings.beta.internalExtensions', 'Internal extensions')}>
+        <CompactRow
+          searchId="beta-internal-extensions"
+          label={t('settings.beta.internalExtensions', 'Internal extensions')}
+        >
           <Switch
             checked={internalExtensions}
             onCheckedChange={setInternalExtensions}
@@ -78,7 +81,10 @@ export function BetaFeaturesSection() {
         ) : null}
       </div>
       <div>
-        <CompactRow label={t('settings.beta.lodyAgent', 'Lody Agent')}>
+        <CompactRow
+          searchId="beta-lody-agent"
+          label={t('settings.beta.lodyAgent', 'Lody Agent')}
+        >
           <Switch
             checked={lodyAgentEnabled}
             onCheckedChange={setLodyAgentEnabled}
@@ -95,6 +101,7 @@ export function BetaFeaturesSection() {
       </div>
       <div>
         <CompactRow
+          searchId="beta-bot"
           label={t('settings.beta.bot', 'Bot')}
           info={t(
             'settings.beta.botHelper',
@@ -110,6 +117,7 @@ export function BetaFeaturesSection() {
       </div>
       {e2eeWorkspacesAvailable ? (
         <CompactRow
+          searchId="beta-e2ee-workspace"
           label={t('settings.beta.e2eeWorkspace', 'Encrypted workspace creation')}
           info={t(
             'settings.beta.e2eeWorkspaceHelper',
@@ -124,6 +132,7 @@ export function BetaFeaturesSection() {
         </CompactRow>
       ) : null}
       <CompactRow
+        searchId="beta-inbox"
         label={t('settings.beta.inbox', 'Inbox')}
         info={t(
           'settings.beta.inboxHelper',
@@ -138,6 +147,7 @@ export function BetaFeaturesSection() {
       </CompactRow>
 
       <CompactRow
+        searchId="beta-semantic-shortcuts"
         label={t('settings.beta.semanticShortcuts', 'Pointer-aware close shortcut')}
         info={t(
           'settings.beta.semanticShortcutsHelper',
@@ -152,6 +162,7 @@ export function BetaFeaturesSection() {
       </CompactRow>
 
       <CompactRow
+        searchId="beta-roost-history"
         label={t('settings.experimental.roostHistory', 'Roost history')}
         info={t(
           'settings.experimental.roostHistoryHelper',
@@ -166,6 +177,7 @@ export function BetaFeaturesSection() {
       </CompactRow>
 
       <CompactRow
+        searchId="beta-rust-daemon"
         label={t(
           'settings.beta.rustDaemon',
           'Install the Rust version of Lody on new machines (experimental)'

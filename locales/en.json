@@ -10610,5 +10610,11 @@
   "bot.triggers.channel.pairTitle": "Pair {{provider}} Owner",
   "bot.triggers.channel.manageTitle": "Manage {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",
-  "bot.triggers.channel.unsupportedPlugin": "Connector \"{{pluginId}}\" does not support interactive channel setup on this machine."
+  "bot.triggers.channel.unsupportedPlugin": "Connector \"{{pluginId}}\" does not support interactive channel setup on this machine.",
+  "settings.search.ariaLabel": "Search settings",
+  "settings.search.clear": "Clear search",
+  "settings.search.noResults": "No matching settings",
+  "settings.search.noResultsHint": "Try another keyword.",
+  "settings.search.placeholder": "Search settings...",
+  "settings.search.resultsLabel": "Matching settings"
 }

@@ -334,7 +334,7 @@ export function AppearanceSettingsView({
     <Column {...(part ? {} : { className: settingContainerClass })}>
       {showBasic ? (
         <CompactSection title={t('settings.tabs.appearance', 'Appearance')}>
-          <CompactRow label={t('settings.theme.label')}>
+          <CompactRow searchId="pref-theme" label={t('settings.theme.label')}>
             <div {...stylex.props(styles.picker)}>
               <PreviewSelect
                 aria-label={t('settings.theme.label')}
@@ -346,12 +346,15 @@ export function AppearanceSettingsView({
               />
             </div>
           </CompactRow>
-          <CompactRow label={t('settings.language.label')}>
+          <CompactRow searchId="pref-language" label={t('settings.language.label')}>
             <div {...stylex.props(styles.picker)}>
               <LanguageSelector />
             </div>
           </CompactRow>
-          <CompactRow label={t('settings.conversationFontSize.label', 'Font size')}>
+          <CompactRow
+            searchId="pref-font-size"
+            label={t('settings.conversationFontSize.label', 'Font size')}
+          >
             <div {...stylex.props(styles.picker)}>
               <PreviewSelect
                 aria-label={t('settings.conversationFontSize.label', 'Font size')}
@@ -361,7 +364,10 @@ export function AppearanceSettingsView({
               />
             </div>
           </CompactRow>
-          <CompactRow label={t('settings.conversationWideMode.label', 'Full width')}>
+          <CompactRow
+            searchId="pref-wide-mode"
+            label={t('settings.conversationWideMode.label', 'Full width')}
+          >
             <Switch
               checked={conversationWideMode}
               onCheckedChange={onConversationWideModeChange}
@@ -375,6 +381,7 @@ export function AppearanceSettingsView({
         <CompactSection title={t('settings.appearance.sections.text', 'Text')}>
           {isElectron ? (
             <CompactRow
+              searchId="pref-interface-font"
               label={t('settings.interfaceFontFamily.label', 'Interface font')}
               helper={fontLoadStatus}
             >
@@ -393,6 +400,7 @@ export function AppearanceSettingsView({
             </CompactRow>
           ) : null}
           <CompactRow
+            searchId="pref-inline-math"
             label={t('settings.inlineMath.label', 'Render inline math')}
             info={t('settings.inlineMath.helper', 'Typeset $...$ and \\(...\\) in Markdown.')}
           >
@@ -403,6 +411,7 @@ export function AppearanceSettingsView({
             />
           </CompactRow>
           <CompactRow
+            searchId="pref-extended-code-languages"
             label={t('settings.extendedCodeLanguages.label', 'Extended code languages')}
             info={t(
               'settings.extendedCodeLanguages.helper',
@@ -416,6 +425,7 @@ export function AppearanceSettingsView({
             />
           </CompactRow>
           <CompactRow
+            searchId="pref-font-ligatures"
             label={t('settings.fontLigatures.label', 'Font ligatures')}
             info={t(
               'settings.fontLigatures.helper',
@@ -434,6 +444,7 @@ export function AppearanceSettingsView({
       {showDisplay && isElectron ? (
         <CompactSection title={t('settings.terminal.title', 'Terminal')}>
           <CompactRow
+            searchId="pref-terminal-font"
             label={t('settings.terminal.fontFamily.label', 'Font')}
             helper={fontLoadStatus}
           >
@@ -450,7 +461,10 @@ export function AppearanceSettingsView({
               emptyText={t('settings.terminal.fontFamily.empty', 'No matching fonts')}
             />
           </CompactRow>
-          <CompactRow label={t('settings.terminal.fontSize.label', 'Font size')}>
+          <CompactRow
+            searchId="pref-terminal-font-size"
+            label={t('settings.terminal.fontSize.label', 'Font size')}
+          >
             {/* A size somebody nudges, so the range owns the clamp and the steppers
                 rather than a bare number box parsing what was typed. */}
             <NumberField.Root

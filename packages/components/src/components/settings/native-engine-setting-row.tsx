@@ -58,7 +58,12 @@ export function NativeEngineSettingRow() {
       : t('settings.nativeEngine.restartNote', 'Changes apply after Lody restarts.');
 
   return (
-    <CompactRow label={label} helper={`${scope} ${status}`} disabled={locked}>
+    <CompactRow
+      searchId="pref-native-engine"
+      label={label}
+      helper={`${scope} ${status}`}
+      disabled={locked}
+    >
       {view.restartRequired ? (
         <Button
           variant="secondary"

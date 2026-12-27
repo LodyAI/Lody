@@ -153,6 +153,7 @@ function DefaultLinkHandlerSetting() {
   if (!app) return null;
   return (
     <CompactRow
+      searchId="about-default-link-handler"
       label={t('deepLink.defaultHandler', 'Open Lody links with this app')}
       helper={message ?? undefined}
       info={t(
@@ -442,6 +443,7 @@ export function AboutSettingsComponent() {
       <CompactSection>
         <DefaultLinkHandlerSetting />
         <CompactRow
+          searchId="about-updates"
           label={
             displayVersion
               ? t('settings.about.versionLine', 'Lody {{version}}', { version: displayVersion })
@@ -523,11 +525,15 @@ export function AboutSettingsComponent() {
         names the two channels, in the same quiet ink. */}
       <CompactSection>
         <CompactLinkRow
+          searchId="about-community"
           label={t('settings.about.community', 'Community')}
           to="open"
           onClick={() => setCommunityOpen(true)}
         />
-        <CompactRow label={t('settings.about.downloadApps', 'Download apps')}>
+        <CompactRow
+          searchId="about-download-apps"
+          label={t('settings.about.downloadApps', 'Download apps')}
+        >
           <Button variant="ghost" size="small" onClick={handleOpenDownloadPage}>
             {t('settings.about.downloadStable', 'Stable')}
             <ArrowUpRight {...stylex.props(styles.linkMark)} aria-hidden="true" />
@@ -548,6 +554,7 @@ export function AboutSettingsComponent() {
         <OpenSourceAttributionsDialog
           trigger={
             <CompactLinkRow
+              searchId="about-open-source-licenses"
               label={t('settings.about.openSourceAttributions', 'Open Source Licenses')}
               to="open"
             />
@@ -588,6 +595,7 @@ export function EarlyAccessSection({
       <ExperimentalFeatureRows />
       {showDeveloperModeSwitch && (
         <CompactRow
+          searchId="about-developer-mode"
           label={t('settings.about.developerMode', 'Developer mode')}
           info={t(
             'settings.about.developerModeHelper',

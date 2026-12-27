@@ -189,6 +189,19 @@ export const settingsSurface = stylex.create({
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
   },
+  /** Transient focus wash when jumping to a setting from Settings search. */
+  searchAnchor: {
+    scrollMarginTop: '96px',
+    borderRadius: material.rowRadius,
+    cornerShape: corner.shape,
+    transitionProperty: 'background-color, box-shadow',
+    transitionDuration: duration.normal,
+    transitionTimingFunction: ease.standard,
+  },
+  searchHighlight: {
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.accent} 12%)`,
+    boxShadow: `inset 0 0 0 1px color-mix(in oklab, transparent, ${colors.accent} 32%)`,
+  },
 
   /**
    * A group of an editor: a form is one surface, so a group is set apart by the
