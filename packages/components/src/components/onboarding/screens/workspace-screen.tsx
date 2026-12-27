@@ -609,7 +609,7 @@ export function WorkspaceScreenView({
 interface WorkspaceScreenProps {
   onBack: () => void;
   onNext: () => void;
-  /** The only workspace, not yet active: enter it once without asking. */
+  /** The account's only workspace: enter it once without asking. */
   autoConfirmWorkspaceId?: string | null;
 }
 
@@ -1055,6 +1055,7 @@ export function WorkspaceScreen({ onBack, onNext, autoConfirmWorkspaceId }: Work
   const autoConfirmedRef = useRef(false);
   useEffect(() => {
     if (autoConfirmedRef.current || !autoConfirmWorkspaceId || writePending) return;
+    if (creating || repairingWorkspaceId !== null) return;
     if (!workspaces.some((workspace) => workspace.id === autoConfirmWorkspaceId)) return;
     if (selectedWorkspaceId !== autoConfirmWorkspaceId) {
       setSelectedWorkspaceId(autoConfirmWorkspaceId);
@@ -1062,7 +1063,15 @@ export function WorkspaceScreen({ onBack, onNext, autoConfirmWorkspaceId }: Work
     }
     autoConfirmedRef.current = true;
     handleConfirmSelection();
-  }, [autoConfirmWorkspaceId, handleConfirmSelection, selectedWorkspaceId, workspaces, writePending]);
+  }, [
+    autoConfirmWorkspaceId,
+    creating,
+    handleConfirmSelection,
+    repairingWorkspaceId,
+    selectedWorkspaceId,
+    workspaces,
+    writePending,
+  ]);
 
   const handleSubmitCreate = useCallback(() => {
     const trimmedName = newName.trim();

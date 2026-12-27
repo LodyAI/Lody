@@ -40,7 +40,7 @@ export function resolveSoleOnboardingWorkspace(
   state: WorkspacesState,
   mayBeEncrypted: (workspace: WorkspaceSummary) => boolean
 ): { id: string; slug: string; active: boolean } | null {
-  if (state.status !== 'ready' || state.workspaces.length !== 1) return null;
+  if (state.status !== 'ready' || state.incomplete || state.workspaces.length !== 1) return null;
   const [workspace] = state.workspaces;
   if (!workspace?.slug || mayBeEncrypted(workspace)) return null;
   return {

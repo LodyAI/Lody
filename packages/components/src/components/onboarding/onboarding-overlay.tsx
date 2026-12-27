@@ -110,14 +110,13 @@ export function resolveDesktopOnboardingPhase(
     cloudAccount: boolean;
     multiWorkspace: boolean;
     localWorkspaces: boolean;
-    soleWorkspace: boolean;
     hasAgent: boolean;
     hasProject: boolean;
   }
 ): DesktopOnboardingResumePhase {
   if (!phase) return 'ceremony';
   if (phase === 'login' && !input.cloudAccount && !input.localWorkspaces) return 'providers';
-  if (phase === 'workspace' && (!input.multiWorkspace || input.soleWorkspace)) return 'providers';
+  if (phase === 'workspace' && !input.multiWorkspace) return 'providers';
   if (phase === 'firstTask' && (!input.hasAgent || !input.hasProject)) return 'projects';
   return phase;
 }
@@ -169,15 +168,14 @@ export function OnboardingOverlay({
         cloudAccount,
         multiWorkspace,
         localWorkspaces,
-        soleWorkspace: enteredSoleWorkspace !== null,
+        soleWorkspace: enteredSoleWorkspace !== null && persistedPhase !== 'workspace',
       }),
-    [cloudAccount, enteredSoleWorkspace, localWorkspaces, multiWorkspace]
+    [cloudAccount, enteredSoleWorkspace, localWorkspaces, multiWorkspace, persistedPhase]
   );
   const phase = resolveDesktopOnboardingPhase(persistedPhase, {
     cloudAccount,
     multiWorkspace,
     localWorkspaces,
-    soleWorkspace: enteredSoleWorkspace !== null,
     hasAgent: draft.provider?.kind === 'agentConfig',
     hasProject: draft.project !== null,
   });
@@ -237,33 +235,26 @@ export function OnboardingOverlay({
   const goBeforeProviders = useCallback(
     () =>
       advanceTo(
-        multiWorkspace && soleWorkspace === null
-          ? 'workspace'
-          : visitsLogin
-            ? 'login'
-            : 'ceremony',
+        multiWorkspace && soleWorkspace === null ? 'workspace' : visitsLogin ? 'login' : 'ceremony',
         'back'
       ),
     [advanceTo, multiWorkspace, soleWorkspace, visitsLogin]
   );
-  // The onboarding route publishes no workspace context, and it is lost on reload.
-  const soleContextPending =
+  // The onboarding route publishes no workspace context, and a reload loses it. Mounted
+  // steps stay mounted while it is restored; the Workspace step commits its own choice.
+  const soleContextMissing =
     enteredSoleWorkspace !== null &&
     phase !== 'ceremony' &&
     phase !== 'login' &&
+    phase !== 'workspace' &&
     currentWorkspaceId !== enteredSoleWorkspace.id;
   useEffect(() => {
-    if (!soleContextPending || enteredSoleWorkspace === null) return;
+    if (!soleContextMissing || enteredSoleWorkspace === null) return;
     setWorkspaceContext({
       slug: enteredSoleWorkspace.slug,
       workspaceId: enteredSoleWorkspace.id as WorkspaceId,
     });
-  }, [enteredSoleWorkspace, setWorkspaceContext, soleContextPending]);
-  useEffect(() => {
-    if (persistedPhase === 'workspace' && enteredSoleWorkspace !== null) {
-      setPersistedPhase('providers');
-    }
-  }, [enteredSoleWorkspace, persistedPhase, setPersistedPhase]);
+  }, [enteredSoleWorkspace, setWorkspaceContext, soleContextMissing]);
 
   // The summary must tell the truth about a pending setup: a failed task is
   // not "still progressing", and a deleted one is no longer pending at all.
@@ -439,7 +430,7 @@ export function OnboardingOverlay({
         key="workspace"
         onBack={() => advanceTo(cloudAccount && visitsLogin ? 'login' : 'ceremony', 'back')}
         onNext={() => advanceTo('providers')}
-        autoConfirmWorkspaceId={soleWorkspace && !soleWorkspace.active ? soleWorkspace.id : null}
+        autoConfirmWorkspaceId={soleWorkspace?.id ?? null}
       />
     ),
     providers: (
@@ -534,7 +525,7 @@ export function OnboardingOverlay({
             <div {...stylex.props(styles.screen)}>{screens[phase]}</div>
           ) : (
             <div {...stylex.props(styles.screen)}>
-              <OnboardingShellHost>{soleContextPending ? null : screens[phase]}</OnboardingShellHost>
+              <OnboardingShellHost>{screens[phase]}</OnboardingShellHost>
             </div>
           )}
         </div>

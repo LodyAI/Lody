@@ -91,6 +91,8 @@ import {
   createStore as createPlatformStore,
   type CloudApi,
   type PlatformSessionState,
+  type ReadonlyStore,
+  type WorkspacesState,
 } from '@lody/platform';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import { recordWorkspaceModeRejection } from '../src/lib/e2ee-workspace-storage';
@@ -159,7 +161,12 @@ const teamWorkspace = { id: 'team', slug: 'acme', name: 'Acme', role: 'member' }
 
 function signedInPlatform(
   workspaces: readonly object[],
-  options: { activeWorkspaceId?: string | null; setActive?: (id: string) => Promise<void> } = {}
+  options: {
+    activeWorkspaceId?: string | null;
+    setActive?: (id: string) => Promise<void>;
+    incomplete?: true;
+    state?: ReadonlyStore<WorkspacesState>;
+  } = {}
 ) {
   return {
     ...TEST_CLOUD_PLATFORM,
@@ -172,12 +179,15 @@ function signedInPlatform(
     },
     workspaces: {
       ...TEST_CLOUD_PLATFORM.workspaces,
-      state: createStaticStore({
-        status: 'ready',
-        workspaces,
-        activeWorkspaceId:
-          options.activeWorkspaceId === undefined ? 'personal' : options.activeWorkspaceId,
-      } as never),
+      state:
+        options.state ??
+        createStaticStore({
+          status: 'ready',
+          workspaces,
+          activeWorkspaceId:
+            options.activeWorkspaceId === undefined ? 'personal' : options.activeWorkspaceId,
+          ...(options.incomplete ? { incomplete: true } : {}),
+        } as never),
       ...(options.setActive ? { setActive: options.setActive } : {}),
     },
   };
@@ -336,13 +346,6 @@ describe('desktop onboarding flow', () => {
       'projects',
       'firstTask',
     ]);
-    expect(
-      resolveDesktopOnboardingPhase('workspace', {
-        ...soleCloud,
-        hasAgent: false,
-        hasProject: false,
-      })
-    ).toBe('providers');
   });
 
   it.each([
@@ -362,6 +365,12 @@ describe('desktop onboarding flow', () => {
       skips: false,
     },
     {
+      name: 'asks while the encrypted workspace directory has not answered',
+      workspaces: [personalWorkspace],
+      incomplete: true as const,
+      skips: false,
+    },
+    {
       name: 'asks for a sole workspace with local encrypted evidence',
       workspaces: [personalWorkspace],
       localEvidence: true,
@@ -372,11 +381,15 @@ describe('desktop onboarding flow', () => {
       recordWorkspaceModeRejection(localStorage, 'account', personalWorkspace.id, 'e2ee');
     }
     store.set(desktopOnboardingPhaseAtom, 'workspace');
-    await renderOverlay(root, store, signedInPlatform(workspaces));
+    await renderOverlay(
+      root,
+      store,
+      signedInPlatform(workspaces, 'incomplete' in input ? { incomplete: input.incomplete } : {})
+    );
+    await act(async () => undefined);
 
     if (skips) {
-      expect(container.textContent).toContain('Connect a coding agent');
-      expect(container.textContent).not.toContain('Choose your workspace');
+      await vi.waitFor(() => expect(container.textContent).toContain('Connect a coding agent'));
       expect(store.get(desktopOnboardingPhaseAtom)).toBe('providers');
       expect(store.get(currentWorkspaceSlugAtom)).toBe('octocat');
       expect(store.get(currentWorkspaceIdAtom)).toBe('personal');
@@ -392,6 +405,49 @@ describe('desktop onboarding flow', () => {
 
     expect(store.get(currentWorkspaceIdAtom)).toBe('personal');
     expect(container.textContent).toContain('Connect a coding agent');
+  });
+
+  it('stays on the create form when a timed-out activation finishes late', async () => {
+    vi.useFakeTimers();
+    try {
+      let finish: (() => void) | undefined;
+      const setActive = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finish = resolve;
+          })
+      );
+      const state = createPlatformStore<WorkspacesState>({
+        status: 'ready',
+        workspaces: [personalWorkspace],
+        activeWorkspaceId: null,
+      });
+      store.set(desktopOnboardingPhaseAtom, 'workspace');
+      await renderOverlay(root, store, signedInPlatform([], { state, setActive }));
+      await act(async () => undefined);
+      expect(setActive).toHaveBeenCalledWith('personal');
+
+      await act(async () => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await act(async () => {
+        findButton(container, 'Create a new workspace').click();
+      });
+      await act(async () => {
+        finish?.();
+        state.set({
+          status: 'ready',
+          workspaces: [personalWorkspace],
+          activeWorkspaceId: 'personal',
+        });
+        await Promise.resolve();
+      });
+
+      expect(store.get(desktopOnboardingPhaseAtom)).toBe('workspace');
+      expect(container.textContent).toContain('Create a workspace');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('activates a sole workspace that is not active yet, without asking', async () => {
