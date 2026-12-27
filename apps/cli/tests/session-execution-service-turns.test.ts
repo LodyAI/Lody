@@ -32,6 +32,7 @@ import { Session } from '../src/session/session';
 import { SessionEditAndResendService } from '../src/session/session-edit-and-resend-service';
 import { SessionExecutionService } from '../src/session/session-execution-service';
 import type { SessionManager } from '../src/session/session-manager';
+import { TURN_BUDGETS } from '../src/session/turn-budgets';
 import {
   recordIncompleteStartCleanup,
   type SessionStartStage,
@@ -1088,11 +1089,22 @@ describe('SessionExecutionService', () => {
         sessionFork: boolean;
       };
       onRetire?: () => Promise<void>;
+      onTerminate?: () => Promise<void>;
+      getNativeWork?: () => 'running' | 'requires_action' | 'background' | null;
       promptError?: Error;
-    }>
+    }>,
+    options?: {
+      getAcpCapabilities?: () => Promise<undefined | Record<string, unknown>>;
+    }
   ) => {
     const events: string[] = [];
     const resumeFlags: Array<boolean | undefined> = [];
+    const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+    const emit = (event: string, ...args: unknown[]) => {
+      for (const listener of [...(listeners.get(event) ?? [])]) {
+        listener(...args);
+      }
+    };
     let attemptIndex = 0;
     let activeSession: unknown = null;
     const sessionIds: string[] = [];
@@ -1116,6 +1128,7 @@ describe('SessionExecutionService', () => {
               return { stopReason: 'end_turn' as const };
             }),
             getConfigOptions: () => spec.capabilities.configOptions ?? [],
+            getNativeWork: () => spec.getNativeWork?.() ?? null,
             currentModel: undefined,
           },
           terminalManager: {} as unknown,
@@ -1125,9 +1138,11 @@ describe('SessionExecutionService', () => {
           getParentSessionId: () => undefined,
           getAcpCapabilities: () => spec.capabilities,
           getAcpCapabilitySourceVersion: () => 'src-1',
+          hasLiveAgentProcess: () => activeSession === session,
           exec: vi.fn(async () => ''),
           terminate: vi.fn(async () => {
             events.push(`terminate-${index + 1}`);
+            if (spec.onTerminate) await spec.onTerminate();
           }),
           updateGitIdentity: vi.fn(),
           createAgent: vi.fn(async () => acpSessionId),
@@ -1145,9 +1160,17 @@ describe('SessionExecutionService', () => {
         },
         backoffDetail: 'Retrying after an incomplete agent startup',
         createAssistantEntry: true,
-        getAcpCapabilities: async () => undefined,
+        getAcpCapabilities: (options?.getAcpCapabilities ?? (async () => undefined)) as never,
         sessionManagerOverrides: {
           getSession: vi.fn(() => activeSession),
+          on: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+            const set = listeners.get(event) ?? new Set();
+            set.add(listener);
+            listeners.set(event, set);
+          }),
+          off: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+            listeners.get(event)?.delete(listener);
+          }),
           retireSessionForReconfiguration: vi.fn(async (session: { acpSessionId: string }) => {
             const idx = sessionIds.indexOf(session.acpSessionId);
             events.push(`retire-${idx + 1}`);
@@ -1165,7 +1188,7 @@ describe('SessionExecutionService', () => {
         },
       }
     );
-    return { ...fixture, events, resumeFlags, getActiveSession: () => activeSession };
+    return { ...fixture, events, resumeFlags, emit, getActiveSession: () => activeSession };
   };
 
   const emptyModelSelect: AcpConfigOptionSummary = {
@@ -1260,8 +1283,78 @@ describe('SessionExecutionService', () => {
     await execution;
     vi.useRealTimers();
 
-    expect(fx.events).toEqual(['create-1', 'retire-1', 'prompt-1', 'retire-1', 'detach']);
+    expect(fx.events).toEqual([
+      'create-1',
+      'retire-1',
+      'prompt-1',
+      'retire-1',
+      'detach',
+      'terminate-1',
+    ]);
     expect(fx.updateAcpCapabilities).not.toHaveBeenCalled();
+    expect(fx.getActiveSession()).toBeNull();
+  });
+
+  it('bounds hung degraded session retirement at agentCleanupMs and releases the turn slot', async () => {
+    vi.useFakeTimers();
+    const retire2Started = createDeferred<void>();
+    const fx = createDegradedHarness([
+      { capabilities: degradedCaps },
+      {
+        capabilities: degradedCaps,
+        onRetire: () => {
+          retire2Started.resolve();
+          return new Promise<void>(() => {});
+        },
+        onTerminate: () => new Promise<void>(() => {}),
+      },
+    ]);
+    const execution = fx.start();
+    await fx.backoff;
+    await vi.advanceTimersByTimeAsync(2000);
+    await retire2Started.promise;
+    await vi.advanceTimersByTimeAsync(TURN_BUDGETS.agentCleanupMs);
+    await execution;
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual([
+      'create-1',
+      'retire-1',
+      'create-2',
+      'prompt-2',
+      'retire-2',
+      'detach',
+      'terminate-2',
+    ]);
+    expect(fx.getActiveSession()).toBeNull();
+    expect(fx.service.getActiveTurnIds()).toEqual([]);
+  });
+
+  it('keeps a quarantined session alive while native background work runs and retires it once idle', async () => {
+    vi.useFakeTimers();
+    let nativeWork: 'running' | null = 'running';
+    const fx = createDegradedHarness([
+      { capabilities: degradedCaps },
+      { capabilities: degradedCaps, getNativeWork: () => nativeWork },
+    ]);
+    const execution = fx.start();
+    await fx.backoff;
+    await vi.advanceTimersByTimeAsync(2000);
+    await execution;
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2']);
+    expect(fx.getActiveSession()).not.toBeNull();
+    expect(
+      fx.service.getExecutionSnapshot('session-start-retry' as SessionId).hasReusableSession
+    ).toBe(false);
+
+    nativeWork = null;
+    fx.emit('onNativeWorkChanged', 'session-start-retry' as SessionId);
+    await vi.advanceTimersByTimeAsync(0);
+    await Promise.resolve();
+    vi.useRealTimers();
+
+    expect(fx.events).toEqual(['create-1', 'retire-1', 'create-2', 'prompt-2', 'retire-2']);
     expect(fx.getActiveSession()).toBeNull();
   });
 

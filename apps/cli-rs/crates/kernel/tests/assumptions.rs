@@ -1456,52 +1456,113 @@ fn d04_kernel_cancel_validates_target_turn_id_dedups_markers_and_guards_pause_in
 }
 
 #[test]
-fn retire_after_turn_agent_is_retired_on_settling_suppresses_bg_work_and_never_reused() {
-    let s0 = SessionState::new("s_quarantine", false, 0);
-    let (s1, prep_actions) = step(
-        s0,
-        KernelEvent::SubmitInput {
-            invocation: human_turn("t1", "hi"),
-        },
-    );
-    let gen1 = match prep_actions.as_slice() {
-        [KernelAction::PrepareNewAgent { generation, .. }] => *generation,
-        other => panic!("expected PrepareNewAgent, got {other:?}"),
+fn retire_after_turn_agent_waits_for_native_work_then_retires_and_is_never_reused() {
+    let run_turn_with_quarantined_agent = |activity: NativeSessionActivity| {
+        let s0 = SessionState::new("s_quarantine", false, 0);
+        let (s1, prep_actions) = step(
+            s0,
+            KernelEvent::SubmitInput {
+                invocation: human_turn("t1", "hi"),
+            },
+        );
+        let gen1 = match prep_actions.as_slice() {
+            [KernelAction::PrepareNewAgent { generation, .. }] => *generation,
+            other => panic!("expected PrepareNewAgent, got {other:?}"),
+        };
+        let mut quarantined = agent_handle("a_quarantined");
+        quarantined.reuse_policy = lody_kernel::WarmAgentReusePolicy::RetireAfterTurn;
+        quarantined.advertises_session_activity = true;
+        let (mut s2, _) = step(
+            s1,
+            KernelEvent::AgentPrepared {
+                generation: gen1,
+                agent: quarantined,
+            },
+        );
+        s2.native_activity = activity;
+        let (s2, _) = step(
+            s2,
+            KernelEvent::AgentOutputChunk {
+                generation: gen1,
+                text: "working".to_string(),
+                observed_at_ms: 100,
+            },
+        );
+        let (s3, finish_actions) = step(s2, KernelEvent::AgentPromptFinished { generation: gen1 });
+        (gen1, s3, finish_actions)
     };
-    let mut quarantined = agent_handle("a_quarantined");
-    quarantined.reuse_policy = lody_kernel::WarmAgentReusePolicy::RetireAfterTurn;
-    let (mut s2, _) = step(
-        s1,
-        KernelEvent::AgentPrepared {
-            generation: gen1,
-            agent: quarantined,
-        },
-    );
-    s2.native_activity = NativeSessionActivity::Background;
-    let (s3, finish_actions) = step(s2, KernelEvent::AgentPromptFinished { generation: gen1 });
-    assert!(finish_actions.iter().any(|a| matches!(
+
+    // Case A: no active native work -> retires immediately on SettlingCompleted.
+    let (gen_idle, s3_idle, finish_idle) =
+        run_turn_with_quarantined_agent(NativeSessionActivity::Idle);
+    assert!(finish_idle.iter().any(|a| matches!(
         a,
         KernelAction::BeginSettling { finalization_ctx, .. }
             if !finalization_ctx.has_native_background_work
     )));
-    let (s4, settle_actions) = step(s3, KernelEvent::SettlingCompleted { generation: gen1 });
-    assert!(settle_actions.iter().any(|a| matches!(
+    let (s4_idle, settle_idle) = step(
+        s3_idle,
+        KernelEvent::SettlingCompleted {
+            generation: gen_idle,
+        },
+    );
+    assert!(settle_idle.iter().any(|a| matches!(
         a,
         KernelAction::RetireAgent { agent_instance_id } if agent_instance_id == "a_quarantined"
     )));
     assert!(matches!(
-        s4.phase,
+        s4_idle.phase,
         SessionPhase::Idle {
             warm_agent: None,
             ..
         }
     ));
+
+    // Case B: active native work -> keeps agent alive until native activity goes Idle.
+    let (gen_run, s3_run, finish_run) =
+        run_turn_with_quarantined_agent(NativeSessionActivity::Running);
+    assert!(finish_run.iter().any(|a| matches!(
+        a,
+        KernelAction::BeginSettling { finalization_ctx, .. }
+            if finalization_ctx.has_native_background_work
+    )));
+    let (s4_run, settle_run) = step(
+        s3_run,
+        KernelEvent::SettlingCompleted {
+            generation: gen_run,
+        },
+    );
+    assert!(
+        !settle_run
+            .iter()
+            .any(|a| matches!(a, KernelAction::RetireAgent { .. })),
+        "must not retire degraded agent while native background work is Running"
+    );
+    assert!(settle_run.iter().any(|a| matches!(
+        a,
+        KernelAction::PublishRunningPresence {
+            reason: PresencePublishReason::NativeWorkRunning
+        }
+    )));
+    assert!(matches!(
+        s4_run.phase,
+        SessionPhase::Idle {
+            warm_agent: Some(ref a),
+            ..
+        } if a.reuse_policy == lody_kernel::WarmAgentReusePolicy::RetireAfterTurn
+    ));
+
+    // Still ineligible for reuse if a new turn arrives while native work is active.
     let (_, next_actions) = step(
-        s4,
+        s4_run.clone(),
         KernelEvent::SubmitInput {
             invocation: human_turn("t2", "hi"),
         },
     );
+    assert!(next_actions.iter().any(|a| matches!(
+        a,
+        KernelAction::RetireAgent { agent_instance_id } if agent_instance_id == "a_quarantined"
+    )));
     assert!(
         next_actions
             .iter()
@@ -1512,4 +1573,31 @@ fn retire_after_turn_agent_is_retired_on_settling_suppresses_bg_work_and_never_r
             .iter()
             .any(|a| matches!(a, KernelAction::ReuseWarmAgent { .. }))
     );
+
+    // Once native work finishes cleanly, the agent retires and completes the deferred work.
+    let (s5_run, idle_actions) = step(
+        s4_run,
+        KernelEvent::AgentNativeActivityUpdated {
+            generation: gen_run,
+            activity: NativeSessionActivity::Idle,
+        },
+    );
+    assert!(idle_actions.iter().any(|a| matches!(
+        a,
+        KernelAction::CompleteNativeBackgroundWork {
+            turn_id,
+            interrupted: false
+        } if turn_id == "t1"
+    )));
+    assert!(idle_actions.iter().any(|a| matches!(
+        a,
+        KernelAction::RetireAgent { agent_instance_id } if agent_instance_id == "a_quarantined"
+    )));
+    assert!(matches!(
+        s5_run.phase,
+        SessionPhase::Idle {
+            warm_agent: None,
+            ..
+        }
+    ));
 }

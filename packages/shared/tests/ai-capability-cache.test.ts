@@ -266,6 +266,18 @@ describe('ACP capability refresh cache decision', () => {
       models: [{ modelId: 'm1' }],
       configOptions: [modeOption],
     };
+    const emptyModelOption: AcpConfigOptionSummary = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      options: [],
+    };
+    const emptySelect = {
+      modes: [{ id: 'default' }],
+      models: [],
+      configOptions: [emptyModelOption],
+    };
     expect(classifyAcpCapabilityRegression({ modes: [], models: [] }, usable)).toBe(
       'empty_catalog'
     );
@@ -275,6 +287,14 @@ describe('ACP capability refresh cache decision', () => {
         usable
       )
     ).toBe('missing_model_catalog');
+    expect(
+      classifyAcpCapabilityRegression(
+        { modes: [{ id: 'default' }], models: [], configOptions: [modeOption] },
+        emptySelect
+      )
+    ).toBe('missing_model_catalog');
+    expect(classifyAcpCapabilityRegression(emptySelect, emptySelect)).toBeNull();
+    expect(classifyAcpCapabilityRegression(usable, emptySelect)).toBeNull();
     expect(classifyAcpCapabilityRegression(usable, usable)).toBeNull();
   });
 
@@ -339,6 +359,80 @@ describe('ACP capability refresh cache decision', () => {
         agentType: 'antigravity',
       },
       expected: 'missing_cached_model_catalog',
+    },
+    {
+      name: 'flags mode-only live response against degraded empty-select cache without requested model',
+      input: {
+        live: { modes: [{ id: 'default' }], models: [] },
+        cached: {
+          cliType: 'builtin',
+          agentType: 'antigravity',
+          sourceVersion: 'v1',
+          modes: [{ id: 'default' }],
+          models: [],
+          configOptions: [
+            { id: 'model', name: 'Model', category: 'model', type: 'select', options: [] },
+          ],
+        },
+        cliType: 'builtin',
+        agentType: 'antigravity',
+      },
+      expected: 'missing_cached_model_catalog',
+    },
+    {
+      name: 'flags mode-only live response against degraded empty-select cache with requested model',
+      input: {
+        live: { modes: [{ id: 'default' }], models: [] },
+        cached: {
+          cliType: 'builtin',
+          agentType: 'antigravity',
+          sourceVersion: 'v1',
+          modes: [{ id: 'default' }],
+          models: [],
+          configOptions: [
+            { id: 'model', name: 'Model', category: 'model', type: 'select', options: [] },
+          ],
+        },
+        cliType: 'builtin',
+        agentType: 'antigravity',
+        requestedModelId: 'm1',
+      },
+      expected: 'missing_cached_model_catalog',
+    },
+    {
+      name: 'flags mode-only live response with requested model when matching cache is totally empty',
+      input: {
+        live: { modes: [{ id: 'default' }], models: [] },
+        cached: {
+          cliType: 'builtin',
+          agentType: 'antigravity',
+          sourceVersion: 'v1',
+          modes: [],
+          models: [],
+          configOptions: [],
+        },
+        cliType: 'builtin',
+        agentType: 'antigravity',
+        requestedModelId: 'm1',
+      },
+      expected: 'missing_requested_model_catalog',
+    },
+    {
+      name: 'accepts mode-only live response against trusted non-empty model-less baseline',
+      input: {
+        live: { modes: [{ id: 'default' }], models: [] },
+        cached: {
+          cliType: 'builtin',
+          agentType: 'antigravity',
+          sourceVersion: 'v1',
+          modes: [{ id: 'default' }],
+          models: [],
+        },
+        cliType: 'builtin',
+        agentType: 'antigravity',
+        requestedModelId: 'm1',
+      },
+      expected: null,
     },
     {
       name: 'ignores custom cache with different sourceVersion',

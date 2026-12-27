@@ -1144,6 +1144,8 @@ type TurnAnalyticsState = {
   hasReplayPrompt: boolean;
 };
 
+class DegradedRetirementTimeoutError extends Error {}
+
 export class SessionExecutionService {
   private readonly clientLossRawWork = createDaemonLossTasks();
   inspectClientLoss() {
@@ -4916,24 +4918,34 @@ export class SessionExecutionService {
         return finalize(firstSession, firstReason);
       }
 
-      // Retire attempt 1 before sleeping; if retirement fails, keep it quarantined
-      // rather than spawning an overlapping replacement process.
+      // Retire attempt 1 before sleeping; if retirement fails or times out, never spawn an
+      // overlapping replacement process. On timeout, abort the turn via `releaseFailure` so
+      // `releaseVisibleTurn` detaches and runs bounded background recovery instead of sending
+      // a prompt to a half-terminated event-detached process.
       const retiredFirst = yield* self
         .tryPromise(() =>
-          self.deps.sessionManager.retireSessionForReconfiguration
-            ? self.deps.sessionManager.retireSessionForReconfiguration(firstSession)
-            : firstSession.terminate(true)
+          self.retireSessionBounded(
+            firstSession,
+            'Degraded ACP startup attempt 1 retirement timed out'
+          )
         )
         .pipe(
-          Effect.map(() => true),
+          Effect.map(() => 'retired' as const),
           Effect.catch((error) => {
+            if (error instanceof DegradedRetirementTimeoutError) {
+              self.deps.logger.warn(
+                `[${sessionId}] Timed out retiring degraded ACP startup attempt 1; aborting turn for bounded background recovery: ${formatErrorMessage(error)}`
+              );
+              runtime.releaseFailure ??= error;
+              return Effect.fail(error);
+            }
             self.deps.logger.warn(
               `[${sessionId}] Failed to retire degraded ACP startup attempt 1; keeping it quarantined without spawning an overlapping replacement: ${formatErrorMessage(error)}`
             );
-            return Effect.succeed(false);
+            return Effect.succeed('failed' as const);
           })
         );
-      if (!retiredFirst) {
+      if (retiredFirst === 'failed') {
         return finalize(firstSession, firstReason);
       }
       if (runtime.session === firstSession) {
@@ -4966,25 +4978,68 @@ export class SessionExecutionService {
     });
   }
 
+  private retireSessionBounded(session: ISession, timeoutMessage: string): Promise<void> {
+    const retirePromise = this.deps.sessionManager.retireSessionForReconfiguration
+      ? this.deps.sessionManager.retireSessionForReconfiguration(session)
+      : session.terminate(true);
+    // Avoid unhandled rejection if the underlying retirement rejects after timing out.
+    void retirePromise.catch(() => {});
+    return withTimeout(
+      retirePromise,
+      TURN_BUDGETS.agentCleanupMs,
+      new DegradedRetirementTimeoutError(timeoutMessage)
+    );
+  }
+
+  private hasActiveNativeWork(session: ISession): boolean {
+    if (session.hasLiveAgentProcess?.() === false) return false;
+    try {
+      const work = session.agentClient?.getNativeWork?.();
+      return work === 'running' || work === 'requires_action';
+    } catch {
+      return false;
+    }
+  }
+
   private async retireQuarantinedSession(
     sessionId: SessionId,
     session: ISession,
-    reason: DegradedAcpStartupReason
+    reason: DegradedAcpStartupReason,
+    runtime?: TurnRuntimeState
   ): Promise<void> {
     this.deps.logger.warn(
       `[${sessionId}] Retiring session after turn because ACP startup was degraded (reason=${reason})`
     );
     try {
-      if (this.deps.sessionManager.retireSessionForReconfiguration) {
-        await this.deps.sessionManager.retireSessionForReconfiguration(session);
-      } else {
-        await session.terminate(true);
-      }
+      await this.retireSessionBounded(session, 'Degraded ACP session retirement timed out');
     } catch (error) {
       this.deps.logger.warn(
         `[${sessionId}] Failed to retire degraded ACP session after turn: ${formatErrorMessage(error)}`
       );
+      if (runtime) {
+        // Delegate detach, stop-failure reporting, bounded background recovery, and slot release
+        // to `releaseVisibleTurn` so a hung cleanup never pins the turn slot.
+        runtime.releaseFailure ??= error;
+        return;
+      }
       this.deps.sessionManager.detachSession?.(session);
+      const termPromise = session.terminate(true);
+      void termPromise.catch(() => {});
+      const cleanup = withTimeout(
+        termPromise,
+        TURN_BUDGETS.agentCleanupMs,
+        'Deferred degraded ACP session cleanup timed out'
+      )
+        .catch((cleanupError: unknown) => {
+          this.deps.logger.warn(
+            `[${sessionId}] Background cleanup of degraded ACP session incomplete: ${formatErrorMessage(cleanupError)}`
+          );
+        })
+        .finally(() => {
+          this.ownedWork.delete(cleanup);
+          daemonLossObserver.changed();
+        });
+      this.ownedWork.add(cleanup);
     }
   }
 
@@ -5960,19 +6015,34 @@ export class SessionExecutionService {
                 );
             }
             // Runs on every turn exit (normal, error, Stop/cancel, stall) before
-            // `releaseTurnRuntime` frees the slot, falling back to `detachSession` on failure.
+            // `releaseTurnRuntime` frees the slot, unless a completed turn still has active
+            // native background work (in which case `releaseVisibleTurn` retires after it ends).
             const quarantinedReason = turnRuntime.session
               ? self.quarantinedSessions.get(turnRuntime.session)
               : undefined;
+            const deferQuarantinedForNativeWork =
+              Boolean(quarantinedReason) &&
+              turnRuntime.finalizeCompleted &&
+              !wasCancelled &&
+              !turnRuntime.initializationStalled &&
+              !turnRuntime.disconnectedTransport &&
+              !turnRuntime.releaseFailure &&
+              Boolean(turnRuntime.session && self.hasActiveNativeWork(turnRuntime.session));
             if (
               quarantinedReason &&
+              !deferQuarantinedForNativeWork &&
               turnRuntime.session &&
               !turnRuntime.disconnectedTransport &&
               self.deps.sessionManager.getSession(sessionId) === turnRuntime.session
             ) {
               yield* self
                 .tryPromise(() =>
-                  self.retireQuarantinedSession(sessionId, turnRuntime.session!, quarantinedReason)
+                  self.retireQuarantinedSession(
+                    sessionId,
+                    turnRuntime.session!,
+                    quarantinedReason,
+                    turnRuntime
+                  )
                 )
                 .pipe(Effect.orDie);
             }
@@ -7026,6 +7096,15 @@ export class SessionExecutionService {
             })
             .finally(clearPendingSettle);
         };
+        const retireDeferredQuarantinedSession = () => {
+          const session = runtime.session;
+          if (!session) return;
+          const quarantinedReason = this.quarantinedSessions.get(session);
+          if (!quarantinedReason || this.deps.sessionManager.getSession(sessionId) !== session) {
+            return;
+          }
+          own(this.retireQuarantinedSession(sessionId, session, quarantinedReason));
+        };
         // Agent work that outlived the Turn keeps it unfinished for its reader. The wait
         // holds no write, so only the publication after it is owned bookkeeping.
         const nativeWork = completion ? this.watchNativeWork(sessionId, runtime.turnId) : undefined;
@@ -7061,6 +7140,7 @@ export class SessionExecutionService {
                   } finally {
                     unregisterWithdraw();
                     clearPendingSettle();
+                    retireDeferredQuarantinedSession();
                   }
                 })()
               );
@@ -7070,7 +7150,10 @@ export class SessionExecutionService {
               unregisterWithdraw();
               clearPendingSettle();
             });
-        } else if (completion) own(publishCompletion('settled', completedAt));
+        } else if (completion) {
+          own(publishCompletion('settled', completedAt));
+          retireDeferredQuarantinedSession();
+        }
         if (
           !completion &&
           outcome !== 'execution-deferred' &&
@@ -11321,10 +11404,9 @@ export class SessionExecutionService {
           refreshConfigOptionDefaults: true,
         }
       );
-      const regression = classifyAcpCapabilityRegression(
-        { modes, models, configOptions },
-        capability
-      );
+      const regression = capability
+        ? classifyAcpCapabilityRegression({ modes, models, configOptions }, capability)
+        : null;
       if (regression) {
         // The write kept the earlier usable entry. Report this probe as failed, and leave
         // the launch fingerprint unset, so the next refresh asks the agent again.

@@ -3,6 +3,7 @@ import {
   ACP_CAPABILITY_FETCH_TIME_RENEW_AFTER_MS,
   canStartBotSession,
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  getAcpCapabilityCacheEntryAuthority,
   getAcpCapabilityCacheKey,
   getMachineFlockAcpCapabilities,
   machineFlockKeys,
@@ -356,8 +357,21 @@ describe('MachineDocument ACP capabilities', () => {
       expect(await document.getAcpCapabilities(configId)).toEqual(usable);
     }
 
+    // A degraded empty-select row must never be overwritten by a mode-only snapshot of the
+    // same launch, which would flip authority from degraded to authoritative.
+    const degraded = await write([], emptyPicker, 'runtime-2', [
+      { id: 'default', name: 'Default' },
+    ]);
+    expect(getAcpCapabilityCacheEntryAuthority(degraded, undefined)).toBe('degraded');
+    await expect(
+      write([], modeOnlyPicker, 'runtime-2', [{ id: 'default', name: 'Default' }])
+    ).resolves.toEqual(degraded);
+    const storedAfterModeOnly = await document.getAcpCapabilities(configId);
+    expect(storedAfterModeOnly).toEqual(degraded);
+    expect(getAcpCapabilityCacheEntryAuthority(storedAfterModeOnly, undefined)).toBe('degraded');
+
     // A changed launch describes a different catalog, so its answer is recorded as is.
-    const relaunched = await write([], undefined, 'runtime-2');
+    const relaunched = await write([], undefined, 'runtime-3');
     expect(relaunched.models).toEqual([]);
     expect(await document.getAcpCapabilities(configId)).toEqual(relaunched);
   });

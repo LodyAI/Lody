@@ -249,8 +249,26 @@ fn an_empty_catalog_never_replaces_a_usable_row_of_the_same_launch() {
         assert_eq!(read(), usable);
     }
 
+    // A degraded empty-select row must never be overwritten by a mode-only snapshot of the
+    // same launch, which would launder authority from degraded to authoritative.
+    let degraded = json!({
+        "cliType": "registry",
+        "agentType": "test-agent",
+        "models": [],
+        "modes": [{"id": "default", "name": "Default"}],
+        "configOptions": [{"id": "model", "name": "Model", "category": "model", "type": "select", "options": []}],
+        "fetchedAt": 3,
+        "sourceVersion": "runtime-2"
+    });
+    write(&degraded);
+    assert_eq!(read(), degraded);
+    let mut mode_only_r2 = mode_only.clone();
+    mode_only_r2["sourceVersion"] = json!("runtime-2");
+    write(&mode_only_r2);
+    assert_eq!(read(), degraded);
+
     // A changed launch describes a different catalog, so its answer is recorded as is.
-    let relaunched = row("runtime-2", json!([]), json!([]));
+    let relaunched = row("runtime-3", json!([]), json!([]));
     write(&relaunched);
     assert_eq!(read(), relaunched);
 }

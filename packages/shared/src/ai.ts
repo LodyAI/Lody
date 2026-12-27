@@ -830,10 +830,17 @@ export const classifyAcpCapabilityRegression = (
   if (isEmptyAcpCapabilityCatalog(incoming) && !isEmptyAcpCapabilityCatalog(existing)) {
     return 'empty_catalog';
   }
-  if (
-    inspectAcpModelCatalog(incoming) !== 'usable' &&
-    inspectAcpModelCatalog(existing) === 'usable'
-  ) {
+  const incomingModelState = inspectAcpModelCatalog(incoming);
+  if (incomingModelState === 'usable') {
+    return null;
+  }
+  const existingModelState = inspectAcpModelCatalog(existing);
+  if (existingModelState === 'usable') {
+    return 'missing_model_catalog';
+  }
+  // Prevent a mode-only snapshot from overwriting a degraded empty-select row and
+  // flipping authority from degraded to authoritative.
+  if (incomingModelState === 'absent' && existingModelState === 'empty_select') {
     return 'missing_model_catalog';
   }
   return null;
@@ -849,7 +856,7 @@ export const classifyDegradedAcpStartup = (input: {
   cached?: Pick<
     AcpCapabilityCacheEntry,
     'cliType' | 'agentType' | 'sourceVersion' | 'models' | 'configOptions'
-  >;
+  > & { modes?: readonly unknown[] };
   cliType: AgentConfigCliType;
   agentType: string;
   sourceVersion?: string | null;
@@ -871,14 +878,22 @@ export const classifyDegradedAcpStartup = (input: {
       !cached.sourceVersion?.trim() ||
       !input.sourceVersion?.trim() ||
       cached.sourceVersion === input.sourceVersion);
-  if (cachedMatchesAgent && inspectAcpModelCatalog(cached) === 'usable') {
+  const cachedModelState = cachedMatchesAgent ? inspectAcpModelCatalog(cached) : undefined;
+  if (cachedModelState === 'usable' || cachedModelState === 'empty_select') {
     return 'missing_cached_model_catalog';
   }
+  const cachedIsTrustedModelLessBaseline =
+    cachedMatchesAgent &&
+    !isEmptyAcpCapabilityCatalog({
+      modes: cached.modes ?? [],
+      models: cached.models,
+      configOptions: cached.configOptions,
+    });
   const hasRequestedModel =
     typeof input.requestedModelId === 'string' && input.requestedModelId.trim().length > 0;
   const hasLiveNonModelCapabilities =
     input.live.modes.length > 0 || (input.live.configOptions?.length ?? 0) > 0;
-  if (!cachedMatchesAgent && hasRequestedModel && hasLiveNonModelCapabilities) {
+  if (!cachedIsTrustedModelLessBaseline && hasRequestedModel && hasLiveNonModelCapabilities) {
     return 'missing_requested_model_catalog';
   }
   return null;

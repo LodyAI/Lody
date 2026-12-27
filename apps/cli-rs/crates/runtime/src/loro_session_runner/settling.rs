@@ -365,7 +365,8 @@ impl LoroSessionRunner {
         }
         let ids_to_retire = std::mem::take(&mut *retire_agent_ids.lock());
         for instance_id in ids_to_retire {
-            self.retire_warm_agent(slot, Some(&instance_id)).await;
+            self.retire_warm_agent_bounded(slot, Some(&instance_id), self.cancel_drain_timeout)
+                .await;
         }
     }
 
@@ -390,6 +391,15 @@ impl LoroSessionRunner {
         expected_instance_id: Option<&str>,
     ) {
         SessionSlot::retire_warm_from_slot(slot, expected_instance_id).await;
+    }
+
+    pub(super) async fn retire_warm_agent_bounded(
+        &self,
+        slot: &Arc<Mutex<SessionSlot>>,
+        expected_instance_id: Option<&str>,
+        timeout: Duration,
+    ) {
+        SessionSlot::retire_warm_from_slot_bounded(slot, expected_instance_id, timeout).await;
     }
 
     pub(super) fn detach_warm_agent_background(

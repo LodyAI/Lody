@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod acp_capabilities;
 pub mod acp_failure;
 pub mod agent_history;
 pub mod attachments;
@@ -30,6 +31,11 @@ pub mod storage;
 pub mod workspace_bundle;
 pub mod workspace_catalog;
 
+pub use acp_capabilities::{
+    AcpCapabilityRegressionKind, AcpCatalogSummary, AcpModelSelectState, DegradedAcpStartupReason,
+    classify_degraded_acp_startup, has_usable_acp_model_catalog,
+    is_degraded_acp_capability_regression, is_empty_acp_capability_catalog,
+};
 pub use acp_failure::{AcpFailure, AcpOp, AcpPhase, AcpUserAction, MissingRuntime};
 pub use agent_history::{AgentHistoryListQuery, AgentHistoryReplay, AgentHistorySession};
 pub use attachments::{
@@ -130,15 +136,13 @@ pub use code_collab_v3_files::{
     validate_v3_save_request,
 };
 pub use data_plane::{
-    AcpCapabilityRegressionKind, AcpCatalogSummary, AcpModelSelectState, DataPlaneDelta,
-    DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
-    DegradedAcpStartupReason, EnginePort, EpochKeyMaterial, HistoryBlock, HistoryPort,
-    HistoryTurnRecord, LocalMachineRegistration, LoroMetaSessionInfo, LoroPendingUserTurn,
-    LoroSessionControlSnapshot, LoroSessionDocMutation, LoroSessionWriter,
-    LoroUserTurnRepairOutcome, LoroUserTurnStatusRepair, MAX_SCHEDULE_PROMPT_BYTES,
-    MachineHostType, MachinePrDiscoveryRepo, MachinePrPollSessionMeta, MachineSessionLifecycleScan,
-    MachineSignTurnRequest, MachineSignedTurnIntent, QueuedDraftItem, RemoteCatalogBootstrap,
-    RemoteCatalogWorkspace, RemoteCloudDiagnostics, RemoteMachinePresence,
+    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
+    EnginePort, EpochKeyMaterial, HistoryBlock, HistoryPort, HistoryTurnRecord,
+    LocalMachineRegistration, LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot,
+    LoroSessionDocMutation, LoroSessionWriter, LoroUserTurnRepairOutcome, LoroUserTurnStatusRepair,
+    MAX_SCHEDULE_PROMPT_BYTES, MachineHostType, MachinePrDiscoveryRepo, MachinePrPollSessionMeta,
+    MachineSessionLifecycleScan, MachineSignTurnRequest, MachineSignedTurnIntent, QueuedDraftItem,
+    RemoteCatalogBootstrap, RemoteCatalogWorkspace, RemoteCloudDiagnostics, RemoteMachinePresence,
     RemoteMachineRpcProxyInput, RemoteRegistrationState, RemoteRoomConnectionSyncStatus,
     RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle, RemoteWorkspaceDiagnostic,
     RoomChangedNotifier, RoomObserverGeneration, RoostRawEntryRecord, RpcTurnState,
@@ -148,12 +152,10 @@ pub use data_plane::{
     ScheduleSummary, SessionDocAutomationTurnProbe, SessionDocReadSnapshot, SessionMetaSnapshot,
     SessionPullRequestLink, SessionRunStatus, StorageWriteFailureSnapshot, TsExecutableSchedule,
     TsManualRunRequest, TsScheduleAuthSnapshot, TurnTerminalOutcome, UnavailableScheduleRepo,
-    WorkspaceCatalogBaselineStatus, classify_degraded_acp_startup, classify_provider_setup_outcome,
-    has_usable_acp_model_catalog, is_degraded_acp_capability_regression,
-    is_empty_acp_capability_catalog, is_meta_map_excluding_turn, is_sensitive_acp_config_id,
-    is_user_turn_repair_candidate_entry, read_turn_agent_config_id, read_turn_mcp_server_ids,
-    validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
-    validate_schedule_title,
+    WorkspaceCatalogBaselineStatus, classify_provider_setup_outcome, is_meta_map_excluding_turn,
+    is_sensitive_acp_config_id, is_user_turn_repair_candidate_entry, read_turn_agent_config_id,
+    read_turn_mcp_server_ids, validate_schedule_identifier, validate_schedule_prompt,
+    validate_schedule_rule, validate_schedule_title,
 };
 pub use effects::{
     ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SERVER_CLOCK_DISCONTINUITY_MS,

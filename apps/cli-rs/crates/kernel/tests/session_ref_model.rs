@@ -2,8 +2,9 @@
 
 use lody_kernel::{
     FinalizationContext, FinalizationStage, FrozenTurnInvocation, Generation, InboxAdmitOutcome,
-    KernelAction, KernelEvent, SessionPhase, SessionState, SteerOutcome, TurnOutcome,
-    TurnSourceKind, WarmAgentHandle, effective_permission_timeout_ms, plan_finalization, step,
+    KernelAction, KernelEvent, NativeSessionActivity, SessionPhase, SessionState, SteerOutcome,
+    TurnOutcome, TurnSourceKind, WarmAgentHandle, effective_permission_timeout_ms,
+    plan_finalization, step,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,13 +50,14 @@ enum OpKind {
     AgentEventVisible,
     AgentEventWhitespace,
     AgentEventToolCall,
+    AgentNativeActivity,
     TurnFinished,
     CrashRecovery,
     Archive,
 }
 
 impl OpKind {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::SubmitTurn,
         Self::Steer,
         Self::Cancel,
@@ -65,6 +67,7 @@ impl OpKind {
         Self::AgentEventVisible,
         Self::AgentEventWhitespace,
         Self::AgentEventToolCall,
+        Self::AgentNativeActivity,
         Self::TurnFinished,
         Self::CrashRecovery,
         Self::Archive,
@@ -332,11 +335,17 @@ fn assert_step_invariants(
         warm_agent: Some(a),
         ..
     } = &next_state.phase
+        && a.reuse_policy == lody_kernel::WarmAgentReusePolicy::RetireAfterTurn
     {
-        assert_eq!(
-            a.reuse_policy,
-            lody_kernel::WarmAgentReusePolicy::Reusable,
-            "Idle.warm_agent must never retain a RetireAfterTurn agent"
+        assert!(
+            matches!(
+                next_state.native_activity,
+                NativeSessionActivity::Running
+                    | NativeSessionActivity::RequiresAction
+                    | NativeSessionActivity::Background
+            ),
+            "Idle.warm_agent may only retain a RetireAfterTurn agent while native activity is active, got {:?}",
+            next_state.native_activity
         );
     }
     if actions
@@ -698,6 +707,20 @@ fn reference_model_50_seeds_x_200_steps_satisfies_all_invariants() {
                             observed_at_ms: model.now_ms.saturating_add(5),
                         }
                     }
+                    OpKind::AgentNativeActivity => {
+                        covered_ops.insert("AgentNativeActivity");
+                        let generation = model.active_generation.unwrap_or(Generation(1));
+                        let activity = match rng.gen_range(4) {
+                            0 => NativeSessionActivity::Running,
+                            1 => NativeSessionActivity::RequiresAction,
+                            2 => NativeSessionActivity::Background,
+                            _ => NativeSessionActivity::Idle,
+                        };
+                        KernelEvent::AgentNativeActivityUpdated {
+                            generation,
+                            activity,
+                        }
+                    }
                     OpKind::TurnFinished => {
                         covered_ops.insert("TurnFinished");
                         let generation = model.active_generation.unwrap_or(Generation(1));
@@ -749,8 +772,8 @@ fn reference_model_50_seeds_x_200_steps_satisfies_all_invariants() {
 
     assert_eq!(
         covered_ops.len(),
-        12,
-        "all 12 operation categories must be exercised across 50x200 steps, got {covered_ops:?}"
+        13,
+        "all 13 operation categories must be exercised across 50x200 steps, got {covered_ops:?}"
     );
 
     // Exhaustively verify plan_finalization across every TurnOutcome x FinalizationContext boolean combination.

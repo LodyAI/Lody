@@ -348,6 +348,48 @@ impl SessionSlot {
         }
     }
 
+    pub(crate) async fn retire_warm_from_slot_bounded(
+        slot: &Arc<Mutex<SessionSlot>>,
+        expected_instance_id: Option<&str>,
+        timeout: Duration,
+    ) {
+        let (pump, warm) = {
+            let mut guard = slot.lock();
+            let matches = match expected_instance_id {
+                Some(id) => guard.warm.as_ref().is_some_and(|w| w.instance_id == id),
+                None => guard.warm.is_some(),
+            };
+            if !matches {
+                return;
+            }
+            (guard.idle_pump.take(), guard.warm.take())
+        };
+        if let Some(p) = pump {
+            p.stop_notify.notify_one();
+            drop(p.join.await);
+        }
+        if let Some(w) = warm {
+            w.active_generation.store(0, Ordering::SeqCst);
+            let port = Arc::clone(&w.port);
+            let handle = tokio::task::spawn_blocking(move || port.terminate());
+            match tokio::time::timeout(timeout, handle).await {
+                Ok(join_res) => {
+                    if let Some(res) = join_res.warn_on_err("loro_runner.drop_warm_terminate_join")
+                    {
+                        res.log_debug_if_err("loro_runner.drop_warm_terminate");
+                    }
+                }
+                Err(_) => {
+                    lody_telemetry::tracing::warn!(
+                        timeout_ms = timeout.as_millis() as u64,
+                        instance_id = %w.instance_id,
+                        "loro_runner.drop_warm_terminate timed out; continuing without blocking slot"
+                    );
+                }
+            }
+        }
+    }
+
     pub(crate) fn detach_warm_from_slot(slot: &Arc<Mutex<SessionSlot>>, agent_instance_id: &str) {
         let (pump, warm) = {
             let mut guard = slot.lock();
