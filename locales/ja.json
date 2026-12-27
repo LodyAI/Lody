@@ -5410,6 +5410,7 @@
   "workspace.usage.shareImage.footer": "フッター",
   "workspace.usage.shareImage.footerCard": "カード内",
   "workspace.usage.shareImage.footerCanvas": "背景上",
+  "workspace.usage.shareImage.footerNoBackdropHint": "背景がない場合、フッターはカード内に固定されます。",
   "workspace.usage.shareImage.exportFailed": "画像の処理を完了できませんでした。もう一度お試しください。",
   "workspace.usage.shareImage.calendarCaption": "過去 53 週間",
   "workspace.usage.shareImage.hoursCaption": "時間帯別",

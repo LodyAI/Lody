@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { usePostHog } from '@/lib/posthog-context';
 import * as stylex from '@stylexjs/stylex';
 import { dialog } from '@lody/ui/dialog/dialog.tokens.stylex';
+import { focus, text } from '@lody/ui/tokens/scales.stylex';
 import { media } from '@lody/ui/tokens/colors.stylex';
 import { Check, Copy, Download } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
@@ -37,14 +38,18 @@ import type {
 } from './settings-data-cache';
 
 const BACKDROPS: Exclude<UsageShareCardBackdrop, 'none'>[] = ['lody', 'aurora', 'ocean', 'sunset'];
+const BACKDROP_FOCUS_RING = `0 0 0 2px hsl(var(--background)), 0 0 0 calc(2px + ${focus.ringWidth}) hsl(var(--ring))`;
+const BACKDROP_NONE_SELECTED_SHADOW =
+  '0 0 0 2px color-mix(in oklab, hsl(var(--primary)) 25%, transparent)';
+const BACKDROP_CHOICE_SELECTED_SHADOW = '0 0 0 2px hsl(var(--primary))';
 
 const styles = stylex.create({
   titleTypography: {
-    [dialog.titleSize]: 'var(--text-base)',
-    [dialog.titleLeading]: 'var(--text-base--line-height)',
+    [dialog.titleSize]: text.headlineSize,
+    [dialog.titleLeading]: text.headlineLeading,
   },
   descriptionLeading: {
-    [dialog.descriptionLeading]: 'calc(var(--spacing) * 5)',
+    [dialog.descriptionLeading]: text.bodyLeading,
   },
   qrLabelInk: {
     [fieldTokens.label]: 'hsl(var(--muted-foreground) / 1)',
@@ -93,7 +98,7 @@ const styles = stylex.create({
     minHeight: 0,
     minWidth: 0,
     overflowY: 'auto',
-    padding: '16px',
+    paddingBlock: '14px',
     borderBottomWidth: {
       default: '1px',
       '@media (min-width: 640px)': '0px',
@@ -101,7 +106,7 @@ const styles = stylex.create({
     borderBottomStyle: 'solid',
     borderBottomColor: 'color-mix(in oklab, hsl(var(--border)) 70%, transparent)',
     paddingInline: {
-      default: null,
+      default: '16px',
       '@media (min-width: 640px)': '20px',
     },
     borderRightWidth: {
@@ -111,22 +116,42 @@ const styles = stylex.create({
     borderRightStyle: 'solid',
     borderRightColor: 'color-mix(in oklab, hsl(var(--border)) 70%, transparent)',
   },
-  controlGroup: { marginBlockEnd: { default: '20px', ':last-child': 0 } },
-  controlSpacing: { marginBlockEnd: { default: '8px', ':last-child': 0 } },
-  hint: { fontSize: '0.75rem', lineHeight: '1.375', color: 'hsl(var(--muted-foreground))' },
+  controlGroup: {
+    display: 'grid',
+    gridTemplateColumns: 'minmax(0, 1fr)',
+    rowGap: '4px',
+    marginBlockEnd: { default: '10px', ':last-child': 0 },
+  },
+  inlineControl: {
+    gridTemplateColumns: 'minmax(0, 30%) minmax(0, 1fr)',
+    alignItems: 'center',
+    columnGap: '8px',
+  },
+  hint: {
+    gridColumn: '1 / -1',
+    margin: 0,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: 'hsl(var(--muted-foreground))',
+  },
+  backdropButton: {
+    cursor: 'pointer',
+  },
   backdropGrid: { display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '8px' },
   backdropNone: {
     gridColumn: '1 / -1',
     display: 'flex',
-    height: '36px',
+    height: '32px',
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: '6px',
     borderWidth: '1px',
     borderStyle: 'solid',
-    fontSize: '0.875rem',
-    lineHeight: '20px',
-    fontWeight: 400,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    letterSpacing: text.controlTracking,
+    fontWeight: 500,
+    boxShadow: { default: 'none', ':focus-visible': BACKDROP_FOCUS_RING },
     transitionProperty:
       'color, background-color, border-color, text-decoration-color, fill, stroke',
     transitionDuration: '150ms',
@@ -135,7 +160,10 @@ const styles = stylex.create({
     borderColor: 'hsl(var(--primary))',
     backgroundColor: 'color-mix(in oklab, hsl(var(--primary)) 10%, transparent)',
     color: 'hsl(var(--primary))',
-    boxShadow: '0 0 0 2px color-mix(in oklab, hsl(var(--primary)) 25%, transparent)',
+    boxShadow: {
+      default: BACKDROP_NONE_SELECTED_SHADOW,
+      ':focus-visible': `${BACKDROP_NONE_SELECTED_SHADOW}, ${BACKDROP_FOCUS_RING}`,
+    },
   },
   backdropNoneIdle: {
     borderColor: 'hsl(var(--border))',
@@ -156,11 +184,15 @@ const styles = stylex.create({
     boxShadow: {
       default: null,
       ':hover': '0 0 0 2px color-mix(in oklab, hsl(var(--primary)) 40%, transparent)',
+      ':focus-visible': BACKDROP_FOCUS_RING,
     },
   },
   backdropChoiceSelected: {
     borderColor: 'hsl(var(--primary))',
-    boxShadow: '0 0 0 2px hsl(var(--primary))',
+    boxShadow: {
+      default: BACKDROP_CHOICE_SELECTED_SHADOW,
+      ':focus-visible': `${BACKDROP_CHOICE_SELECTED_SHADOW}, 0 0 0 calc(2px + ${focus.ringWidth}) hsl(var(--ring))`,
+    },
   },
   backdropChoiceIdle: { borderColor: 'color-mix(in oklab, hsl(var(--border)) 70%, transparent)' },
   backdropCheck: {
@@ -196,7 +228,13 @@ const styles = stylex.create({
       '@media (min-width: 640px)': '20px',
     },
   },
-  status: { marginInlineEnd: 'auto', fontSize: '0.875rem', color: 'hsl(var(--muted-foreground))' },
+  status: {
+    marginInlineEnd: 'auto',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    overflowWrap: 'anywhere',
+    color: 'hsl(var(--muted-foreground))',
+  },
   error: { color: 'hsl(var(--destructive))' },
 });
 
@@ -281,6 +319,7 @@ export function UsageShareImageDialog({
   const [backdrop, setBackdrop] = useState<UsageShareCardBackdrop>('lody');
   const [theme, setTheme] = useState<'app' | 'light' | 'dark'>('dark');
   const [footer, setFooter] = useState<UsageShareCardFooter>('card');
+  const effectiveFooter = backdrop === 'none' ? 'card' : footer;
   const [metric, setMetric] = useState<UsageCalendarMetric>('tokens');
   const [showQr, setShowQr] = useState(true);
   const exportRef = useRef<HTMLDivElement>(null);
@@ -396,11 +435,8 @@ export function UsageShareImageDialog({
 
         <div {...stylex.props(styles.body)}>
           <fieldset disabled={exporting} {...stylex.props(styles.controls)}>
-            <div {...stylex.props(styles.controlGroup)}>
-              <UiField.Label
-                className={stylex.props(styles.controlSpacing).className}
-                htmlFor="usage-share-metric"
-              >
+            <div {...stylex.props(styles.controlGroup, styles.inlineControl)}>
+              <UiField.Label htmlFor="usage-share-metric">
                 {t('workspace.usage.shareImage.metric')}
               </UiField.Label>
               <Select.Root
@@ -413,10 +449,7 @@ export function UsageShareImageDialog({
                   if (value != null) setMetric(value as UsageCalendarMetric);
                 }}
               >
-                <Select.Trigger
-                  id="usage-share-metric"
-                  className={stylex.props(styles.controlSpacing).className}
-                >
+                <Select.Trigger id="usage-share-metric">
                   <Select.Value />
                 </Select.Trigger>
                 <Select.Content>
@@ -431,11 +464,8 @@ export function UsageShareImageDialog({
               ) : null}
             </div>
 
-            <div {...stylex.props(styles.controlGroup)}>
-              <UiField.Label
-                className={stylex.props(styles.controlSpacing).className}
-                htmlFor="usage-share-aspect"
-              >
+            <div {...stylex.props(styles.controlGroup, styles.inlineControl)}>
+              <UiField.Label htmlFor="usage-share-aspect">
                 {t('workspace.usage.shareImage.aspect')}
               </UiField.Label>
               <Select.Root
@@ -451,10 +481,7 @@ export function UsageShareImageDialog({
                   if (value != null) setAspect(value as UsageShareCardAspect);
                 }}
               >
-                <Select.Trigger
-                  id="usage-share-aspect"
-                  className={stylex.props(styles.controlSpacing).className}
-                >
+                <Select.Trigger id="usage-share-aspect">
                   <Select.Value />
                 </Select.Trigger>
                 <Select.Content>
@@ -469,10 +496,7 @@ export function UsageShareImageDialog({
             </div>
 
             <div {...stylex.props(styles.controlGroup)}>
-              <UiField.Label
-                className={stylex.props(styles.controlSpacing).className}
-                htmlFor="usage-share-subject"
-              >
+              <UiField.Label htmlFor="usage-share-subject">
                 {t('workspace.usage.shareImage.subject')}
               </UiField.Label>
               <Select.Root
@@ -488,10 +512,7 @@ export function UsageShareImageDialog({
                   if (value != null) setSubject(value as UsageShareCardSubject);
                 }}
               >
-                <Select.Trigger
-                  id="usage-share-subject"
-                  className={stylex.props(styles.controlSpacing).className}
-                >
+                <Select.Trigger id="usage-share-subject">
                   <Select.Value />
                 </Select.Trigger>
                 <Select.Content>
@@ -510,11 +531,8 @@ export function UsageShareImageDialog({
               ) : null}
             </div>
 
-            <div {...stylex.props(styles.controlGroup)}>
-              <UiField.Label
-                className={stylex.props(styles.controlSpacing).className}
-                htmlFor="usage-share-theme"
-              >
+            <div {...stylex.props(styles.controlGroup, styles.inlineControl)}>
+              <UiField.Label htmlFor="usage-share-theme">
                 {t('workspace.usage.shareImage.theme')}
               </UiField.Label>
               <Select.Root
@@ -528,10 +546,7 @@ export function UsageShareImageDialog({
                   if (value != null) setTheme(value as 'app' | 'light' | 'dark');
                 }}
               >
-                <Select.Trigger
-                  id="usage-share-theme"
-                  className={stylex.props(styles.controlSpacing).className}
-                >
+                <Select.Trigger id="usage-share-theme">
                   <Select.Value />
                 </Select.Trigger>
                 <Select.Content>
@@ -546,11 +561,8 @@ export function UsageShareImageDialog({
               </Select.Root>
             </div>
 
-            <div {...stylex.props(styles.controlGroup)}>
-              <UiField.Label
-                className={stylex.props(styles.controlSpacing).className}
-                htmlFor="usage-share-footer"
-              >
+            <div {...stylex.props(styles.controlGroup, styles.inlineControl)}>
+              <UiField.Label htmlFor="usage-share-footer">
                 {t('workspace.usage.shareImage.footer')}
               </UiField.Label>
               <Select.Root
@@ -558,7 +570,7 @@ export function UsageShareImageDialog({
                   { value: 'card', label: t('workspace.usage.shareImage.footerCard') },
                   { value: 'canvas', label: t('workspace.usage.shareImage.footerCanvas') },
                 ]}
-                value={footer}
+                value={effectiveFooter}
                 onValueChange={(value) => {
                   if (value != null) setFooter(value as UsageShareCardFooter);
                 }}
@@ -566,7 +578,7 @@ export function UsageShareImageDialog({
               >
                 <Select.Trigger
                   id="usage-share-footer"
-                  className={stylex.props(styles.controlSpacing).className}
+                  aria-describedby={backdrop === 'none' ? 'usage-share-footer-hint' : undefined}
                 >
                   <Select.Value />
                 </Select.Trigger>
@@ -579,17 +591,21 @@ export function UsageShareImageDialog({
                   </Select.Item>
                 </Select.Content>
               </Select.Root>
+              {backdrop === 'none' ? (
+                <p id="usage-share-footer-hint" {...stylex.props(styles.hint)}>
+                  {t('workspace.usage.shareImage.footerNoBackdropHint')}
+                </p>
+              ) : null}
             </div>
 
             <div {...stylex.props(styles.controlGroup)}>
-              <UiField.Label className={stylex.props(styles.controlSpacing).className}>
-                {t('workspace.usage.shareImage.backdrop')}
-              </UiField.Label>
+              <UiField.Label>{t('workspace.usage.shareImage.backdrop')}</UiField.Label>
               <div {...stylex.props(styles.backdropGrid)} role="group">
                 <button
                   type="button"
                   aria-pressed={backdrop === 'none'}
                   {...stylex.props(
+                    styles.backdropButton,
                     styles.backdropNone,
                     backdrop === 'none' ? styles.backdropNoneSelected : styles.backdropNoneIdle
                   )}
@@ -606,6 +622,7 @@ export function UsageShareImageDialog({
                       aria-label={value}
                       aria-pressed={selected}
                       {...stylex.props(
+                        styles.backdropButton,
                         styles.backdropChoice,
                         selected ? styles.backdropChoiceSelected : styles.backdropChoiceIdle,
                         USAGE_SHARE_BACKDROP_STYLES[value]
@@ -627,9 +644,7 @@ export function UsageShareImageDialog({
             </div>
 
             <div {...stylex.props(styles.controlGroup)}>
-              <UiField.Label className={stylex.props(styles.controlSpacing).className}>
-                {t('workspace.usage.shareImage.content')}
-              </UiField.Label>
+              <UiField.Label>{t('workspace.usage.shareImage.content')}</UiField.Label>
               <div {...stylex.props(styles.qrRow)}>
                 <UiField.Label
                   htmlFor="usage-share-qr"
@@ -656,7 +671,7 @@ export function UsageShareImageDialog({
                   aspect={aspect}
                   subject={subject}
                   backdrop={backdrop}
-                  footer={footer}
+                  footer={effectiveFooter}
                   showQr={showQr}
                   theme={theme === 'app' ? undefined : theme}
                   onAssetsReadyChange={setAssetsReady}

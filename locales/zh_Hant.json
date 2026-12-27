@@ -5697,6 +5697,7 @@
   "workspace.usage.shareImage.footer": "署名位置",
   "workspace.usage.shareImage.footerCard": "卡片內",
   "workspace.usage.shareImage.footerCanvas": "背景上",
+  "workspace.usage.shareImage.footerNoBackdropHint": "未設定背景時，署名只能放在卡片內。",
   "workspace.usage.shareImage.exportFailed": "無法完成圖片操作，請重試。",
   "workspace.usage.shareImage.calendarCaption": "過去 53 週",
   "workspace.usage.shareImage.hoursCaption": "每日時段",

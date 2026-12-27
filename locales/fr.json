@@ -5411,6 +5411,7 @@
   "workspace.usage.shareImage.footer": "Signature",
   "workspace.usage.shareImage.footerCard": "Dans la carte",
   "workspace.usage.shareImage.footerCanvas": "Sur l'arrière-plan",
+  "workspace.usage.shareImage.footerNoBackdropHint": "Sans arrière-plan, la signature reste dans la carte.",
   "workspace.usage.shareImage.exportFailed": "Impossible de finaliser l'action sur l'image. Veuillez réessayer.",
   "workspace.usage.shareImage.calendarCaption": "53 dernières semaines",
   "workspace.usage.shareImage.hoursCaption": "Heure de la journée",

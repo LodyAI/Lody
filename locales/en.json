@@ -5700,6 +5700,7 @@
   "workspace.usage.shareImage.footer": "Sign-off",
   "workspace.usage.shareImage.footerCard": "Inside the card",
   "workspace.usage.shareImage.footerCanvas": "On the background",
+  "workspace.usage.shareImage.footerNoBackdropHint": "Without a background, the sign-off stays inside the card.",
   "workspace.usage.shareImage.exportFailed": "Could not complete the image action. Please try again.",
   "workspace.usage.shareImage.calendarCaption": "Past 53 weeks",
   "workspace.usage.shareImage.hoursCaption": "Hour of day",
