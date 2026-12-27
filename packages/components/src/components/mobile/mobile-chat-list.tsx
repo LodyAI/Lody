@@ -1952,16 +1952,24 @@ export function MobileChatList({
           items.find((it) => it.projectKey === id && it.projectLabel != null)
         : undefined;
     const projectLabel = labeledItem?.projectLabel ?? null;
-    const heading = label
-      ? label
-      : tier
-        ? t(
-            `sidebar.status.${tier}`,
-            tier === 'focus' ? 'Focus' : tier === 'later' ? 'Later' : 'Settled'
-          )
-        : id === PINNED_BUCKET_ID || groupBy === 'date'
-          ? resolveDateBucketLabel(id, groupLabels)
-          : (projectLabel ?? groupLabels[id] ?? id);
+    let heading = label;
+    if (!heading) {
+      if (tier) {
+        heading = t(
+          `sidebar.status.${tier}`,
+          tier === 'focus' ? 'Focus' : tier === 'later' ? 'Later' : 'Settled'
+        );
+      } else if (isPinnedBucketId(id)) {
+        heading = groupLabels[id] ?? t('chat.mobileHome.groupLabels.pinned', 'Pinned');
+      } else if (id === NO_PROJECT_BUCKET_ID) {
+        heading = groupLabels[id] ?? t('chat.mobileHome.groupLabels.chat', 'Chat');
+      } else {
+        heading =
+          groupBy === 'date'
+            ? resolveDateBucketLabel(id, groupLabels)
+            : (projectLabel ?? groupLabels[id] ?? id);
+      }
+    }
 
     const isLocalBucket =
       labeledItem != null &&
