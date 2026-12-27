@@ -143,6 +143,14 @@ describe('workspace deletion billing guard', () => {
       kind: 'cancel-scheduled',
       formattedPeriodEnd: expect.any(String),
     });
+    expect(
+      deriveWorkspaceDeleteBillingGuard({ ...overview, cancelAtPeriodEnd: true }, NOW, 'zh_CN')
+    ).toEqual({
+      kind: 'cancel-scheduled',
+      formattedPeriodEnd: new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium' }).format(
+        new Date(overview.currentPeriodEnd)
+      ),
+    });
   });
 });
 
