@@ -74,6 +74,8 @@ pub(crate) fn extract_v2_tool_content_chunk_text(update: &Value) -> Option<&str>
 #[derive(Debug, Default)]
 struct V2ToolCallContentEntry {
     content: Vec<Value>,
+    terminal_exit: Option<Value>,
+    has_raw_output: bool,
     status: Option<String>,
     title: Option<String>,
 }
@@ -88,35 +90,70 @@ pub(crate) struct V2ToolCallContentTracker {
 }
 
 impl V2ToolCallContentTracker {
+    /// ACP v2 sends an exit separately, before the tool finishes. Join only
+    /// through the explicit terminal link in the same session. Never buffer stdout.
+    pub(crate) fn on_terminal_update(&mut self, session_id: &str, update: &Value) {
+        let Some(id) = update["terminalId"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let exit = &update["exitStatus"];
+        if !exit.as_object().is_some_and(|status| {
+            status
+                .keys()
+                .all(|k| matches!(k.as_str(), "exitCode" | "signal"))
+                && (exit["exitCode"].is_null() || exit["exitCode"].is_i64())
+                && (exit["signal"].is_null() || exit["signal"].is_string())
+        }) {
+            return;
+        }
+        for ((session, _), entry) in &mut self.entries {
+            if session == session_id
+                && !entry.has_raw_output
+                && let [block] = entry.content.as_slice()
+                && block["type"] == "terminal"
+                && block["terminalId"] == id
+            {
+                entry.terminal_exit = Some(exit.clone());
+            }
+        }
+    }
+
     pub(crate) fn on_tool_call_update(
         &mut self,
         session_id: &str,
         tool_call_id: &str,
-        status: Option<&str>,
-        title: Option<&str>,
-        content: Option<&Value>,
-    ) {
+        update: &Value,
+    ) -> Option<Value> {
+        let status = update["status"].as_str();
+        let title = update["title"].as_str();
+        let content = update.get("content");
         let key = (session_id.to_string(), tool_call_id.to_string());
         if matches!(status, Some("completed" | "failed")) {
-            self.entries.remove(&key);
-            return;
+            let entry = self.entries.remove(&key)?;
+            if content.is_some_and(|next| next.as_array() != Some(&entry.content)) {
+                return None;
+            }
+            return entry.terminal_exit;
         }
         let entry = self.entries.entry(key).or_default();
+        // An explicit result, including one on a previous patch, takes precedence.
+        if update.get("rawOutput").is_some() {
+            entry.terminal_exit = None;
+            entry.has_raw_output = true;
+        }
         if let Some(s) = status.filter(|s| !s.is_empty()) {
             entry.status = Some(s.to_string());
         }
         if let Some(t) = title.filter(|t| !t.is_empty()) {
             entry.title = Some(t.to_string());
         }
-        match content {
-            Some(Value::Array(blocks)) => {
-                entry.content = blocks.clone();
-            }
-            Some(Value::Null) => {
-                entry.content.clear();
-            }
-            _ => {}
+        if let Some(content) = content
+            && content.as_array() != Some(&entry.content)
+        {
+            entry.terminal_exit = None;
+            entry.content = content.as_array().cloned().unwrap_or_default();
         }
+        None
     }
 
     pub(crate) fn on_content_chunk(
@@ -127,6 +164,7 @@ impl V2ToolCallContentTracker {
     ) -> (Value, String, Option<String>) {
         let key = (session_id.to_string(), tool_call_id.to_string());
         let entry = self.entries.entry(key).or_default();
+        entry.terminal_exit = None;
         entry.content.push(json!({
             "type": "content",
             "content": {
@@ -456,6 +494,7 @@ pub(crate) fn translate_v2_child_session_update(
                 }
             }
         }
+        "terminal_update" => tool_tracker.on_terminal_update(child_sid, update),
         "tool_call" | "tool_call_update" => {
             if let Some(tool_call_id) = update
                 .get("toolCallId")
@@ -463,14 +502,14 @@ pub(crate) fn translate_v2_child_session_update(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                tool_tracker.on_tool_call_update(
-                    child_sid,
-                    tool_call_id,
-                    update.get("status").and_then(Value::as_str),
-                    update.get("title").and_then(Value::as_str),
-                    update.get("content"),
-                );
-                events.push(wrap_output_event(root_sid, child_sid, update.clone(), None));
+                let exit = tool_tracker.on_tool_call_update(child_sid, tool_call_id, update);
+                let mut tool = update.clone();
+                if let Some(exit) = exit
+                    && tool.get("rawOutput").is_none()
+                {
+                    tool["rawOutput"] = exit;
+                }
+                events.push(wrap_output_event(root_sid, child_sid, tool, None));
             }
         }
         "tool_call_content_chunk" => {

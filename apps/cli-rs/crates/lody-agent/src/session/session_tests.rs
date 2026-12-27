@@ -381,7 +381,7 @@ fn finish_turn_flushes_codex_retry_across_all_paths_and_clears_antigravity_track
         );
         assert!(routed.events.iter().any(|ev| matches!(
             ev,
-            AcpInboundEvent::ToolStatus {
+            AcpInboundEvent::ToolCallDetail {
                 tool_call_id,
                 status,
                 ..
@@ -399,7 +399,7 @@ fn finish_turn_flushes_codex_retry_across_all_paths_and_clears_antigravity_track
             .position(|eff| {
                 matches!(
                     eff,
-                    ConnEffect::EmitEvent(AcpInboundEvent::ToolStatus {
+                    ConnEffect::EmitEvent(AcpInboundEvent::ToolCallDetail {
                         tool_call_id,
                         status,
                         ..
