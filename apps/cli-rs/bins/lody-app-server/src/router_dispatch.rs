@@ -36,7 +36,7 @@ use lody_client::desktop_workspace::{
     DESKTOP_WORKSPACE_NAMESPACE, DesktopEventSink, DesktopWindow,
 };
 use lody_client::{ClientCommand, ClientReply, ExternalDocBridgePort};
-use lody_ports::{PortError, PortResult, WorkspaceId};
+use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
 use lody_runtime::TaskSpawner;
 use lody_telemetry::ErrorClass;
 use parking_lot::Mutex;
@@ -471,6 +471,15 @@ impl ReadySessionContext {
                             return;
                         }
                     };
+                if let Err(err) = self.authorize_ui_doc_bridge(&ws_id, &doc_id, true).await {
+                    let req_id = if correlation_id.is_empty() {
+                        RequestId::Number(0)
+                    } else {
+                        RequestId::String(correlation_id)
+                    };
+                    self.send_port_err(req_id, &err);
+                    return;
+                }
                 let res = self
                     .server
                     .ports
@@ -1128,7 +1137,7 @@ impl ReadySessionContext {
                     } if namespace == DESKTOP_WORKSPACE_NAMESPACE => {
                         self.execute_desktop_workspace(&action, payload).await
                     }
-                    cmd => self.server.ports.client_port.execute(cmd).await,
+                    cmd => self.execute_authorized_ui_command(cmd).await,
                 };
                 match result {
                     Ok(reply) => {
@@ -1270,6 +1279,18 @@ impl ReadySessionContext {
                             return;
                         }
                     };
+                if let Err(err) = self.authorize_ui_doc_bridge(&ws_id, &doc_id, false).await {
+                    self.record_and_send_port_err(
+                        Some(ClientRole::UiClient),
+                        req_id_str,
+                        method,
+                        Some(&ws_id.0),
+                        req_start_ms,
+                        id,
+                        &err,
+                    );
+                    return;
+                }
                 let snapshot = match self
                     .subscriptions
                     .open_doc(self.server.ports.client_port.doc_bridge(), &scoped_key)
@@ -1413,6 +1434,18 @@ impl ReadySessionContext {
                             return;
                         }
                     };
+                if let Err(err) = self.authorize_ui_doc_bridge(&ws_id, &doc_id, true).await {
+                    self.record_and_send_port_err(
+                        Some(ClientRole::UiClient),
+                        req_id_str,
+                        method,
+                        Some(&ws_id.0),
+                        req_start_ms,
+                        id,
+                        &err,
+                    );
+                    return;
+                }
                 self.record_rpc_debug(
                     ClientRole::UiClient,
                     req_id_str,
@@ -1461,6 +1494,18 @@ impl ReadySessionContext {
                             return;
                         }
                     };
+                if let Err(err) = self.authorize_ui_doc_bridge(&ws_id, &doc_id, false).await {
+                    self.record_and_send_port_err(
+                        Some(ClientRole::UiClient),
+                        req_id_str,
+                        method,
+                        Some(&ws_id.0),
+                        req_start_ms,
+                        id,
+                        &err,
+                    );
+                    return;
+                }
                 let _sub_guard = self.subscriptions.doc_subs_lock.lock().await;
                 if self.subscriptions.is_closed() {
                     return;
@@ -1651,12 +1696,7 @@ impl ReadySessionContext {
         .await
     }
 
-    /// Runs a `desktopWorkspace` method on this connection's window, opening it on first use.
-    async fn execute_desktop_workspace(
-        &self,
-        action: &str,
-        payload: Value,
-    ) -> PortResult<ClientReply> {
+    fn desktop_window(&self) -> Option<Arc<DesktopWindow>> {
         let window = self
             .subscriptions
             .desktop_window
@@ -1666,11 +1706,59 @@ impl ReadySessionContext {
                     .client_port
                     .open_desktop_window(self.desktop_event_sink())
             })
-            .clone()
-            .ok_or_else(|| PortError::capability_unavailable(DESKTOP_WORKSPACE_NAMESPACE))?;
+            .clone()?;
         if self.subscriptions.is_closed() {
             window.close();
         }
+        Some(window)
+    }
+
+    async fn execute_authorized_ui_command(&self, cmd: ClientCommand) -> PortResult<ClientReply> {
+        if let Some(window) = self.desktop_window() {
+            if let Some(res) = window.try_execute_authorized_client_command(&cmd).await {
+                return res;
+            }
+            let post_filter = window.authorize_client_command(&cmd).await?;
+            let reply = self.server.ports.client_port.execute(cmd).await?;
+            window.filter_client_reply(post_filter, reply).await
+        } else {
+            self.server.ports.client_port.execute(cmd).await
+        }
+    }
+
+    async fn authorize_ui_doc_bridge(
+        &self,
+        workspace_id: &WorkspaceId,
+        doc_id: &str,
+        write: bool,
+    ) -> PortResult<()> {
+        if lody_client::desktop_workspace::is_session_scoped_doc_id(doc_id) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!("Session-scoped document '{doc_id}' requires per-session authorization"),
+            ));
+        }
+        if let Some(window) = self.desktop_window() {
+            if write {
+                window
+                    .authorize_client_workspace_write(workspace_id)
+                    .await?;
+            } else {
+                window.authorize_client_workspace_read(workspace_id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs a `desktopWorkspace` method on this connection's window, opening it on first use.
+    async fn execute_desktop_workspace(
+        &self,
+        action: &str,
+        payload: Value,
+    ) -> PortResult<ClientReply> {
+        let window = self
+            .desktop_window()
+            .ok_or_else(|| PortError::capability_unavailable(DESKTOP_WORKSPACE_NAMESPACE))?;
         let data = window.execute(action, payload).await?;
         Ok(ClientReply::Json {
             schema_version: 1,

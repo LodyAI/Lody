@@ -9,6 +9,7 @@
 //! events keep the TypeScript shapes; bytes travel as `{ "$bytes": "<base64>" }`.
 
 mod access;
+mod client_auth;
 mod docs;
 mod ephemeral;
 mod flock;
@@ -23,6 +24,9 @@ mod search;
 #[path = "test_support.rs"]
 mod test_support;
 pub(crate) mod visibility;
+
+pub use client_auth::ClientReplyFilter;
+pub use visibility::is_session_scoped_doc_id;
 
 use crate::runtime::LodyClientRuntime;
 use base64::Engine as _;
