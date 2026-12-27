@@ -23,11 +23,20 @@ type EphemeralPushPayload = {
     | { kind: 'invalidated' };
 };
 
-type AppServerEphemeralStore = EphemeralRoomStoreLike & {
+export type AppServerEphemeralStore = EphemeralRoomStoreLike & {
   set(key: string, value: unknown): void;
   delete(key: string): void;
   applyRemoteSnapshot(entries: Record<string, unknown>): void;
 };
+
+function isAppServerEphemeralStore(
+  store: EphemeralRoomStoreLike
+): store is AppServerEphemeralStore {
+  return (
+    'applyRemoteSnapshot' in store &&
+    typeof (store as Partial<AppServerEphemeralStore>).applyRemoteSnapshot === 'function'
+  );
+}
 
 const SYNC_STATE_TO_EPHEMERAL_STATUS: Record<string, EphemeralConnectionStatus> = {
   synced: 'joined',
@@ -47,13 +56,36 @@ function networkError(error: unknown): TransportError {
   };
 }
 
-function valuesEqual(a: unknown, b: unknown): boolean {
+function valuesEqual(a: unknown, b: unknown, depth = 0): boolean {
   if (Object.is(a, b)) return true;
-  try {
-    return JSON.stringify(a) === JSON.stringify(b);
-  } catch {
+  if (depth > 32) return false;
+  if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) {
     return false;
   }
+  const aIsArray = Array.isArray(a);
+  if (aIsArray !== Array.isArray(b)) return false;
+  if (aIsArray) {
+    const bArr = b as unknown[];
+    if (a.length !== bArr.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!valuesEqual(a[i], bArr[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const aProto = Object.getPrototypeOf(a);
+  const bProto = Object.getPrototypeOf(b);
+  if (aProto !== bProto) return false;
+  if (aProto !== Object.prototype && aProto !== null) return false;
+  const aObj = a as Record<string, unknown>;
+  const bObj = b as Record<string, unknown>;
+  const aKeys = Object.keys(aObj);
+  const bKeys = Object.keys(bObj);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.hasOwn(bObj, key)) return false;
+    if (!valuesEqual(aObj[key], bObj[key], depth + 1)) return false;
+  }
+  return true;
 }
 
 /**
@@ -70,10 +102,6 @@ export function createAppServerEphemeralAdapter(options: {
   onWarning?: (message: string, context?: Record<string, unknown>) => void;
 }) {
   const { bridge, workspaceId, channel, ttlMs, readOnly, onWarning } = options;
-  const snapshotAppliers = new WeakMap<
-    EphemeralRoomStoreLike,
-    (snapshot: Record<string, unknown>) => void
-  >();
 
   const createStore = (): AppServerEphemeralStore => {
     const entries = new Map<string, unknown>();
@@ -162,15 +190,16 @@ export function createAppServerEphemeralAdapter(options: {
         entries.clear();
       },
     };
-    snapshotAppliers.set(store, (snapshot) => store.applyRemoteSnapshot(snapshot));
     return store;
   };
 
-  const createTransport = (args: {
-    store: EphemeralRoomStoreLike;
-  }): EphemeralRoomTransportLike => {
+  const createTransport = (args: { store: EphemeralRoomStoreLike }): EphemeralRoomTransportLike => {
+    if (!isAppServerEphemeralStore(args.store)) {
+      throw new Error(`app_server_ephemeral_store_mismatch (${channel})`);
+    }
+    const store = args.store;
     const applySnapshot = (snapshot: Record<string, unknown>) => {
-      snapshotAppliers.get(args.store)?.(snapshot);
+      store.applyRemoteSnapshot(snapshot);
     };
     let observationId: string | null = null;
     let detachListener: (() => void) | null = null;
