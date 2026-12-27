@@ -43,6 +43,7 @@ import {
   AcpAgentAuthorizationOutputParser,
   BuiltinAuthenticationOutputParser,
 } from './acp-authentication-output';
+import { prepareSuppressedBrowserLaunch } from './acp-authentication-browser-suppression';
 import {
   daemonProtocolVersionCache,
   shutdownLocalAcpAgent,
@@ -185,6 +186,7 @@ type RunningAuthentication = {
   acceptsAuthorizationCode: boolean;
   authorizationCodeSubmitted: boolean;
   abortController: AbortController;
+  cleanupBrowserSuppression?: () => Promise<void>;
   pendingInteraction?: {
     id: string;
     resolve: (input: AcpAuthenticationInteractionInput) => void;
@@ -944,6 +946,13 @@ export class AcpAuthenticationManager {
         );
         env = preparedLaunch.env;
       }
+      const suppressedBrowser = await prepareSuppressedBrowserLaunch(
+        env,
+        this.nodeProcess?.platform ?? process.platform,
+        this.logger
+      );
+      running.cleanupBrowserSuppression = suppressedBrowser.cleanup;
+      env = suppressedBrowser.env;
       const preparationInterruption = interruptedResult();
       if (preparationInterruption) return preparationInterruption;
 
@@ -1022,6 +1031,7 @@ export class AcpAuthenticationManager {
       try {
         await preparedLaunch?.release();
       } finally {
+        await running.cleanupBrowserSuppression?.();
         if (timeoutHandle) clearTimeout(timeoutHandle);
         if (this.runningByAgentType.get(slotKey) === running) {
           const child = running.child;
@@ -1227,6 +1237,13 @@ export class AcpAuthenticationManager {
     delete baseEnv.TERM;
     running.abortController.signal.throwIfAborted();
     running.hasActiveCustody = true;
+    const suppressedBrowser = await prepareSuppressedBrowserLaunch(
+      baseEnv,
+      this.nodeProcess?.platform ?? process.platform,
+      this.logger
+    );
+    running.cleanupBrowserSuppression = suppressedBrowser.cleanup;
+    const suppressedBaseEnv = suppressedBrowser.env;
     let lastStderrTail = '';
     await withAcpSessionStartSlot(
       {
@@ -1238,19 +1255,19 @@ export class AcpAuthenticationManager {
         await runNpxStartupWithRecovery({
           command: launch.command,
           args: launch.args,
-          env: baseEnv,
+          env: suppressedBaseEnv,
           logger: this.logger,
           logPrefix: '[acp-auth]',
           getStderrTail: () => lastStderrTail,
           attempt: async ({ args }) => {
             let attemptLaunch: PreparedProfileLaunch | undefined;
             try {
-              let attemptEnv = baseEnv;
+              let attemptEnv = suppressedBaseEnv;
               let attemptArgs = [...args];
               if (options.managedProfile) {
                 attemptLaunch = await prepareProfileSpawn(
                   toProfileExecution(options.managedProfile),
-                  baseEnv,
+                  suppressedBaseEnv,
                   { mode: 'acp', allowPending: true, logger: this.logger }
                 );
                 attemptEnv = attemptLaunch.env;
