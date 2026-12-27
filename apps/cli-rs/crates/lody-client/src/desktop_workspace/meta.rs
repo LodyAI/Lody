@@ -1,7 +1,7 @@
 //! Workspace Meta: availability, the catalog observation and metadata commands.
 
 use super::docs::is_native_session_doc_id;
-use super::{DesktopChannel, DesktopWindow, params, unsupported, validate_id, validate_uuid};
+use super::{DesktopChannel, DesktopWindow, ObservationId, params, unsupported, validate_id};
 use crate::e2ee::VerifiedNamespaceEncryption;
 use crate::error::map_client_err;
 use crate::rooms::{json_from_wire_value, wire_value_from_json};
@@ -378,26 +378,31 @@ async fn roost_supported(window: &Arc<DesktopWindow>, payload: Value) -> PortRes
 async fn open(window: &Arc<DesktopWindow>, payload: Value) -> PortResult<Value> {
     let input: OpenParams = params(payload)?;
     validate_id(&input.workspace_id, "workspaceId")?;
-    validate_uuid(&input.observation_id)?;
+    let obs_id = ObservationId::parse_uuid(&input.observation_id)?;
     let ws = WorkspaceId(input.workspace_id);
     window.require_attached(&ws)?;
-    open_inner(window, ws, input.observation_id).await
+    open_inner(window, ws, obs_id).await
 }
 
 async fn open_inner(
     window: &Arc<DesktopWindow>,
     ws: WorkspaceId,
-    observation_id: String,
+    obs_id: ObservationId,
 ) -> PortResult<Value> {
-    if window.is_closed() {
-        return Err(PortError::new(
-            PortErrorKind::Unavailable,
-            "desktop window closed",
-        ));
-    }
+    let guard = window.register_observation(obs_id.clone())?;
+    let cancel = guard.token().clone();
     let shared = acquire_shared_meta(window.runtime(), &ws).await?;
-    shared.wait_ready().await?;
-    if window.is_closed() {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "desktop window closed",
+            ));
+        }
+        res = shared.wait_ready() => res?,
+    }
+    if cancel.is_cancelled() {
         return Err(PortError::new(
             PortErrorKind::Unavailable,
             "desktop window closed",
@@ -406,10 +411,9 @@ async fn open_inner(
 
     let (sub_id, snapshot, mut rx) = shared.subscribe();
     let window_for_task = Arc::clone(window);
-    let obs_id = observation_id.clone();
     let shared_for_task = Arc::clone(&shared);
 
-    window.observe(&observation_id, async move {
+    window.spawn_observation(guard, async move {
         let _guard = SubscriberGuard {
             shared: shared_for_task,
             sub_id,
@@ -417,9 +421,9 @@ async fn open_inner(
         while let Some(update) = rx.recv().await {
             let mut event = Map::new();
             event.insert("update".to_owned(), update);
-            window_for_task.push(DesktopChannel::Update, &obs_id, event);
+            window_for_task.push(DesktopChannel::Update, obs_id.as_str(), event);
         }
-    })?;
+    });
 
     Ok(snapshot)
 }

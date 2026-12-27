@@ -318,32 +318,45 @@ pub struct AppServerState {
     pub storage_lease: Option<Arc<dyn lody_ports::StorageLeasePort>>,
 }
 
+pub(crate) async fn shutdown_storage_handles(
+    client_port: &dyn lody_client::LodyClientPort,
+    owned_in_process_repo_client: Option<&Arc<loro_repo_client::RepoClient>>,
+    owned_engine_hub: Option<&Arc<lody_engine::LoroEngineHub>>,
+) {
+    if let Err(err) = client_port.stop().await {
+        lody_telemetry::tracing::debug!(
+            error = %err,
+            "client_port stop returned error during app-server storage shutdown"
+        );
+    }
+    if let Some(client) = owned_in_process_repo_client
+        && let Err(err) = client.close().await
+    {
+        lody_telemetry::tracing::debug!(
+            error = %err,
+            "in-process RepoClient close returned error during app-server storage shutdown"
+        );
+    }
+    if let Some(hub) = owned_engine_hub
+        && let Err(err) = hub.suspend_storage().await
+    {
+        lody_telemetry::tracing::warn!(
+            error = %err,
+            "LoroEngineHub suspend_storage failed during app-server storage shutdown"
+        );
+    }
+}
+
 impl AppServerState {
     /// Stops the client port, closes any assembly-owned in-process `RepoClient`, and suspends
     /// `LoroEngineHub` so `loro/files.lock` and namespace SQLite handles release before locks drop.
     pub async fn shutdown_storage(&self) {
-        if let Err(err) = self.ports.client_port.stop().await {
-            lody_telemetry::tracing::debug!(
-                error = %err,
-                "client_port stop returned error during app-server storage shutdown"
-            );
-        }
-        if let Some(client) = &self.owned_in_process_repo_client
-            && let Err(err) = client.close().await
-        {
-            lody_telemetry::tracing::debug!(
-                error = %err,
-                "in-process RepoClient close returned error during app-server storage shutdown"
-            );
-        }
-        if let Some(hub) = &self.owned_engine_hub
-            && let Err(err) = hub.suspend_storage().await
-        {
-            lody_telemetry::tracing::warn!(
-                error = %err,
-                "LoroEngineHub suspend_storage failed during app-server storage shutdown"
-            );
-        }
+        shutdown_storage_handles(
+            self.ports.client_port.as_ref(),
+            self.owned_in_process_repo_client.as_ref(),
+            self.owned_engine_hub.as_ref(),
+        )
+        .await;
     }
 }
 

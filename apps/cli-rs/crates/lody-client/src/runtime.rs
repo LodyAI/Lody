@@ -33,8 +33,8 @@ use lody_ports::{
 use loro_repo_client::loro_repo_types::EncryptionPolicy;
 use loro_repo_client::{Namespace, RepoClient};
 use parking_lot::{Mutex, RwLock};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Weak};
 use tokio::sync::broadcast;
 
 /// Canonical remote ID used by `loro-repo-engine` and `lody-client`.
@@ -237,22 +237,6 @@ impl WorkspaceEvictionHandles {
     }
 }
 
-/// Rebuilt profile-scoped transports returned by [`ProfileBackendFactory::build_for_profile`].
-pub struct SwappedProfileBackends {
-    pub control_backend: Arc<dyn LodyControlBackend>,
-    pub cloud_rpc: Option<Arc<dyn crate::e2ee::E2eeCloudRpcPort>>,
-    pub blind_backend_factory: Option<crate::e2ee_runtime::BlindE2eeBackendFactory>,
-    /// Optional synchronous commit hook invoked only after `LodyClientRuntime` has
-    /// swapped its own control backend, auth provider, and E2EE engine backends.
-    pub on_applied: Option<Box<dyn FnOnce() + Send>>,
-}
-
-/// Factory allowing L3 composition roots to rebuild profile-scoped control and E2EE
-/// transports when [`LodyClientRuntime::start`] switches to a different [`ServerProfile`].
-pub trait ProfileBackendFactory: Send + Sync {
-    fn build_for_profile(&self, profile: &ServerProfile) -> PortResult<SwappedProfileBackends>;
-}
-
 /// Shared L2 client runtime implementing [`LodyClientPort`] over [`loro_repo_client::RepoClient`].
 ///
 /// Enforces fail-closed E2EE anti-downgrade pinning before opening or writing any
@@ -266,7 +250,6 @@ pub struct LodyClientRuntime {
     pub(crate) mobile_cursor_key: std::sync::OnceLock<zeroize::Zeroizing<[u8; 32]>>,
     repo_client: Arc<RepoClient>,
     control_backend: RwLock<Arc<dyn LodyControlBackend>>,
-    profile_backend_factory: std::sync::OnceLock<Arc<dyn ProfileBackendFactory>>,
     host_bridge: Arc<dyn ClientHostBridge>,
     e2ee_engine: Arc<dyn ClientE2eeEngine>,
     clock: Arc<dyn ClockPort>,
@@ -280,8 +263,9 @@ pub struct LodyClientRuntime {
     state: Arc<Mutex<RuntimePhase>>,
     provider_auth_flows: ProviderAuthFlows,
     local_edits: broadcast::Sender<(WorkspaceId, DataPlaneRoom)>,
-    /// Callers start together; the first one connects the workspace for all of them.
-    connecting: tokio::sync::Mutex<()>,
+    /// Per-workspace locks so concurrent callers for the same workspace share one connect while
+    /// different workspaces connect concurrently.
+    connecting: Mutex<HashMap<WorkspaceId, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 const LOCAL_EDITS_CAPACITY: usize = 256;
@@ -412,7 +396,6 @@ impl LodyClientRuntime {
             mobile_cursor_key: std::sync::OnceLock::new(),
             repo_client,
             control_backend: RwLock::new(control_backend),
-            profile_backend_factory: std::sync::OnceLock::new(),
             host_bridge,
             e2ee_engine,
             clock,
@@ -426,7 +409,7 @@ impl LodyClientRuntime {
             state,
             provider_auth_flows: Arc::default(),
             local_edits: broadcast::channel(LOCAL_EDITS_CAPACITY).0,
-            connecting: tokio::sync::Mutex::new(()),
+            connecting: Mutex::new(HashMap::new()),
         };
         let bus_for_e2ee = Arc::clone(&runtime.event_bus);
         let clock_for_e2ee = Arc::clone(&runtime.clock);
@@ -1008,18 +991,6 @@ impl LodyClientRuntime {
                 "workspace security mode is unresolved; verify and pin workspace mode first",
             )),
         }
-    }
-
-    /// Registers a [`ProfileBackendFactory`] invoked when [`Self::start`] switches server profiles.
-    #[must_use]
-    pub fn with_profile_backend_factory(self, factory: Arc<dyn ProfileBackendFactory>) -> Self {
-        drop(self.profile_backend_factory.set(factory));
-        self
-    }
-
-    /// Registers a [`ProfileBackendFactory`] invoked when [`Self::start`] switches server profiles.
-    pub fn set_profile_backend_factory(&self, factory: Arc<dyn ProfileBackendFactory>) {
-        drop(self.profile_backend_factory.set(factory));
     }
 
     pub(crate) fn control_backend(&self) -> Arc<dyn LodyControlBackend> {
@@ -1731,6 +1702,17 @@ impl LodyClientRuntime {
         )
     }
 
+    fn workspace_connect_lock(&self, workspace_id: &WorkspaceId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.connecting.lock();
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(workspace_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(workspace_id.clone(), Arc::downgrade(&lock));
+        lock
+    }
+
     /// Connects the workspace unless its remote already is. Windows and the daemon share the
     /// result, and one that failed to reach the remote is retried by the next caller.
     pub(crate) async fn ensure_workspace_connected(
@@ -1741,7 +1723,8 @@ impl LodyClientRuntime {
         if self.workspace_settled(workspace_id) {
             return Ok(());
         }
-        let _connecting = self.connecting.lock().await;
+        let lock = self.workspace_connect_lock(workspace_id);
+        let _connecting = lock.lock().await;
         if self.workspace_settled(workspace_id) {
             return Ok(());
         }
@@ -1917,28 +1900,6 @@ impl LodyClientPort for LodyClientRuntime {
     async fn start(&self, config: ClientStartConfig) -> PortResult<()> {
         config.server_profile.validate()?;
         let connectivity = config.connectivity_mode()?;
-        let needs_backend_swap = *self.control_backend.read().profile() != config.server_profile;
-        if needs_backend_swap && let Some(factory) = self.profile_backend_factory.get() {
-            let swapped = factory.build_for_profile(&config.server_profile)?;
-            self.close_plain_reads();
-            self.plaintext_rpc_tokens.lock().clear();
-            self.e2ee_engine.clear_content_remotes();
-            self.session_sync.stop_all();
-            self.catalog_sync.stop_all();
-            self.doc_bridge.close_all();
-            self.e2ee_engine.clear_runtime_secrets().await;
-            self.e2ee_engine.replace_profile_backends(
-                Arc::clone(&swapped.control_backend),
-                swapped.cloud_rpc,
-                swapped.blind_backend_factory,
-            );
-            *self.control_backend.write() = Arc::clone(&swapped.control_backend);
-            self.auth_provider
-                .set_control_backend(swapped.control_backend);
-            if let Some(on_applied) = swapped.on_applied {
-                on_applied();
-            }
-        }
         let scoped_dir = config.server_profile.scoped_data_dir(&config.base_data_dir);
         self.e2ee_engine.set_legacy_ts_data_dir(&scoped_dir);
         self.e2ee_engine.set_pin_store_dir(&scoped_dir)?;

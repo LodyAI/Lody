@@ -1,9 +1,8 @@
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
-use crate::e2ee_runtime::BlindE2eeBackendFactory;
 use crate::port::{ClientReply, E2eeState};
 use crate::rooms::{LODY_E2EE_STREAMS_BUCKET_ID, LODY_STREAMS_BUCKET_ID};
 use async_trait::async_trait;
-use lody_core::{GenesisHash, LodyControlBackend};
+use lody_core::GenesisHash;
 use lody_mobile_projection::{E2eeStateEvent, E2eeWorkspaceStateKind};
 use lody_ports::{
     PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode, is_local_workspace_id,
@@ -305,15 +304,6 @@ pub trait ClientE2eeEngine: Send + Sync {
     /// at-rest keys when a client runtime stops. Continues across all workspaces.
     async fn clear_runtime_secrets(&self) {}
 
-    /// Replaces profile-scoped control/E2EE transports when switching server profiles.
-    fn replace_profile_backends(
-        &self,
-        _control_backend: Arc<dyn LodyControlBackend>,
-        _cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
-        _blind_backend_factory: Option<BlindE2eeBackendFactory>,
-    ) {
-    }
-
     /// Mint a scoped grant without exposing the device credential to RepoClient.
     async fn content_grant(
         &self,
@@ -413,6 +403,12 @@ pub trait ClientE2eeEngine: Send + Sync {
     ) -> PortResult<ClientReply> {
         Err(PortError::capability_unavailable("e2ee_engine"))
     }
+
+    /// Releases a single desktop reader lease acquired via `desktop_open`.
+    ///
+    /// Other reader leases on the same workspace stay active; background
+    /// `open_key_round` work is cancelled only when no readers remain.
+    fn release_desktop_reader(&self, _workspace_id: &WorkspaceId, _reader_owner: &str) {}
 
     /// Executes any of the 21 `RuntimeContract` `e2ee*` JSON-RPC methods (`e2eeStatus`,
     /// `e2eeInviteJoin`, `e2eeMachineOffer`, etc.) on the unified E2EE runtime.

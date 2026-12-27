@@ -17,7 +17,6 @@ pub const METHOD_HOST_AUTH_TOKEN: &str = "host/auth-token";
 pub const METHOD_HOST_PREEMPTED: &str = "host/preempted";
 
 /// `DesktopHost` control-plane methods.
-pub const METHOD_PROFILE_SWITCH: &str = "profile/switch";
 pub const METHOD_DAEMON_START: &str = "daemon/start";
 pub const METHOD_DAEMON_STOP: &str = "daemon/stop";
 pub const METHOD_DAEMON_STATUS: &str = "daemon/status";
@@ -115,14 +114,6 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         params_type: "InitializedNotification",
         result_type: None,
         summary: "Handshake step 3: confirm readiness and unlock role-scoped RPC dispatch.",
-    },
-    MethodDescriptor {
-        method: METHOD_PROFILE_SWITCH,
-        direction: MethodDirection::ClientToServerRequest,
-        allowed_roles: &[ClientRole::DesktopHost],
-        params_type: "ProfileSwitchParams",
-        result_type: Some("ProfileSwitchResult"),
-        summary: "Switch active server profile (DesktopHost only).",
     },
     MethodDescriptor {
         method: METHOD_DAEMON_START,
@@ -461,31 +452,6 @@ pub struct HostPreemptedNotification {
 // ============================================================================
 // DesktopHost control-plane payloads
 // ============================================================================
-
-/// `profile/switch` request parameters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProfileSwitchParams {
-    pub server_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_origin: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub discovery_json: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_workspace_id: Option<WorkspaceId>,
-    #[serde(default)]
-    pub read_only_offline: bool,
-}
-
-/// `profile/switch` result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProfileSwitchResult {
-    pub server_id: String,
-    pub scoped_data_dir: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_workspace_id: Option<WorkspaceId>,
-}
 
 /// `daemon/start` request parameters.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

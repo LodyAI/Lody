@@ -38,7 +38,7 @@ import {
   type JsonRpcRequest,
   type RequestId,
   type WireFrame
-} from '../shared/app-server-wire'
+} from '@lody/shared/app-server-wire'
 
 export { assertLocalPipeEndpoint }
 
@@ -109,6 +109,7 @@ export type MainToBridgeMessage =
       accountEpoch: number
       workspaceEpoch: number
       reason?: string
+      workspaceId?: string
     }
   | {
       type: 'bridge:shutdown'
@@ -143,6 +144,14 @@ export type BridgeToMainMessage =
       windowId: number
       portLeaseId: string
       reason: string
+    }
+  | {
+      type: 'bridge:access-fence-applied'
+      accountEpoch: number
+      workspaceEpoch: number
+      fencedWindowIds: number[]
+      workspaceId?: string
+      reason?: string
     }
 
 export const METHOD_TERMINAL_LIST = 'terminal/list' as const
@@ -230,6 +239,72 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function readOptionalStringField(
+  obj: Record<string, unknown> | undefined,
+  key: string,
+  label: string
+): { ok: true; value: string | undefined } | { ok: false; message: string } {
+  if (!obj || !Object.hasOwn(obj, key) || obj[key] === undefined) {
+    return { ok: true, value: undefined }
+  }
+  const value = obj[key]
+  if (typeof value !== 'string') {
+    return { ok: false, message: `${label} must be a string` }
+  }
+  return { ok: true, value }
+}
+
+function resolveCanonicalClientExecuteWorkspaceId(
+  cmd: Record<string, unknown>
+): { ok: true; workspaceId: string | undefined } | { ok: false; message: string } {
+  const payloadObj = isPlainObject(cmd.payload) ? cmd.payload : undefined
+
+  if (cmd.domain === 'extended' && cmd.namespace === 'desktopWorkspace') {
+    const canonical = readOptionalStringField(
+      payloadObj,
+      'workspaceId',
+      'desktopWorkspace payload.workspaceId'
+    )
+    if (!canonical.ok) return canonical
+    const checks: Array<[Record<string, unknown> | undefined, string, string]> = [
+      [cmd, 'workspace_id', 'desktopWorkspace command.workspace_id'],
+      [cmd, 'workspaceId', 'desktopWorkspace command.workspaceId'],
+      [payloadObj, 'workspace_id', 'desktopWorkspace payload.workspace_id']
+    ]
+    for (const [target, key, label] of checks) {
+      const candidate = readOptionalStringField(target, key, label)
+      if (!candidate.ok) return candidate
+      if (candidate.value !== undefined && candidate.value !== canonical.value) {
+        return {
+          ok: false,
+          message: `${label} conflicts with canonical desktopWorkspace payload.workspaceId`
+        }
+      }
+    }
+    return { ok: true, workspaceId: canonical.value }
+  }
+
+  // `domain === 'e2ee'`: Rust reads `cmd.workspace_id`.
+  const canonical = readOptionalStringField(cmd, 'workspace_id', 'e2ee command.workspace_id')
+  if (!canonical.ok) return canonical
+  const checks: Array<[Record<string, unknown> | undefined, string, string]> = [
+    [cmd, 'workspaceId', 'e2ee command.workspaceId'],
+    [payloadObj, 'workspaceId', 'e2ee payload.workspaceId'],
+    [payloadObj, 'workspace_id', 'e2ee payload.workspace_id']
+  ]
+  for (const [target, key, label] of checks) {
+    const candidate = readOptionalStringField(target, key, label)
+    if (!candidate.ok) return candidate
+    if (candidate.value !== undefined && candidate.value !== canonical.value) {
+      return {
+        ok: false,
+        message: `${label} conflicts with canonical e2ee command.workspace_id`
+      }
+    }
+  }
+  return { ok: true, workspaceId: canonical.value }
+}
+
 export function isWorkspaceAuthorizedForScope(
   scope: AppServerWindowScope,
   workspaceId: string | undefined
@@ -291,11 +366,11 @@ export function authorizeUiClientRpc(
         message: `UiClient is forbidden from client/execute domain '${cmd.domain}'`
       }
     }
-    if (typeof cmd.workspace_id === 'string') {
-      workspaceId = cmd.workspace_id
-    } else if (typeof cmd.workspaceId === 'string') {
-      workspaceId = cmd.workspaceId
+    const resolvedWorkspace = resolveCanonicalClientExecuteWorkspaceId(cmd)
+    if (!resolvedWorkspace.ok) {
+      return { ok: false, message: resolvedWorkspace.message }
     }
+    workspaceId = resolvedWorkspace.workspaceId
   } else if (normalized === METHOD_LOCAL_PROJECT_READ) {
     if (!isPlainObject(params) || !isPlainObject(params.request)) {
       return { ok: false, message: 'local-project/read requires a request object' }
@@ -549,6 +624,11 @@ class WindowBridgeConnection {
   private readonly inboundCredit: CreditChannel<never>
   private readonly pendingRpcs = new Map<string, PendingBridgeRpc>()
   private readonly pendingTerminalRpcs = new Map<string, PendingTerminalRpc>()
+  private readonly pendingLocalProjectReads = new Set<{
+    accountEpoch: number
+    workspaceEpoch: number
+  }>()
+  private readonly accessedWorkspaceIds = new Set<string>()
   private readonly attachedTerminalIds = new Set<string>()
   private readonly pendingTerminalWrites: string[] = []
 
@@ -611,6 +691,16 @@ class WindowBridgeConnection {
 
   get isDisconnected(): boolean {
     return !this.closed && this.socket === null && this.handshakePhase === 'idle'
+  }
+
+  hasAccessedWorkspace(workspaceId: string): boolean {
+    return this.accessedWorkspaceIds.has(workspaceId)
+  }
+
+  private recordAccessedWorkspace(workspaceId: string | undefined): void {
+    if (typeof workspaceId === 'string' && workspaceId.trim().length > 0) {
+      this.accessedWorkspaceIds.add(workspaceId.trim())
+    }
   }
 
   connect(cfg: BridgeConfig): void {
@@ -748,16 +838,18 @@ class WindowBridgeConnection {
     const sock = targetSocket ?? this.socket
     if (!sock) return
     const bytes = encodeWireText(JSON.stringify(payloadObj))
+    const ackId = this.seqAck.lastReceivedSeqId
     const frames = splitIntoWireChunks({
       kind: 'rpc_json',
       streamId: bytes.byteLength > 64 * 1024 ? this.allocateStreamId() : 0,
-      ackId: this.seqAck.lastReceivedSeqId,
+      ackId,
       payload: bytes,
       nextSeq: () => this.allocateSeq()
     })
     for (const frame of frames) {
       sock.write(encodeWireFrame(frame))
     }
+    this.seqAck.markAckSent(ackId)
   }
 
   private postToWindowWithBackpressure(
@@ -815,7 +907,11 @@ class WindowBridgeConnection {
   private handleServerMessage(raw: WireFrame): void {
     this.seqAck.recordIncoming(raw.seqId, raw.ackId)
     if (raw.kind === 'ping') {
-      this.writeWireFramesToSocket([createControlWireFrame('pong', this.seqAck.lastReceivedSeqId)])
+      const ackId = this.seqAck.lastReceivedSeqId
+      const res = this.writeWireFramesToSocket([createControlWireFrame('pong', ackId)])
+      if (res.wrote) {
+        this.seqAck.markAckSent(ackId)
+      }
       return
     }
     if (raw.kind === 'close') {
@@ -824,6 +920,13 @@ class WindowBridgeConnection {
     }
     if (raw.kind === 'ack' || raw.kind === 'pong') {
       return
+    }
+    if (this.handshakePhase === 'ready' && this.seqAck.shouldSendAck()) {
+      const ackId = this.seqAck.lastReceivedSeqId
+      const res = this.writeWireFramesToSocket([createControlWireFrame('ack', ackId)])
+      if (res.wrote) {
+        this.seqAck.markAckSent(ackId)
+      }
     }
 
     const assembled = this.reassembler.push(raw)
@@ -1029,6 +1132,7 @@ class WindowBridgeConnection {
           })
           return
         }
+        this.recordAccessedWorkspace(authz.workspaceId)
         if (msg.method === METHOD_LORO_IS_CONNECTED) {
           this.postToWindowWithBackpressure({
             type: 'rpc-response',
@@ -1039,17 +1143,20 @@ class WindowBridgeConnection {
         }
         if (msg.method === METHOD_LOCAL_PROJECT_READ) {
           const reqObj = (msg.params as { request: Record<string, unknown> }).request
-          const reqAccountEpoch = currentAccountEpoch
-          const reqWorkspaceEpoch = currentWorkspaceEpoch
+          const readFence = {
+            accountEpoch: currentAccountEpoch,
+            workspaceEpoch: currentWorkspaceEpoch
+          }
+          this.pendingLocalProjectReads.add(readFence)
           void this.ctx
             .executeLocalProjectRead(reqObj)
             .then((result) => {
               if (
                 this.closed ||
-                this.ctx.getAccountEpoch() !== reqAccountEpoch ||
-                this.ctx.getWorkspaceEpoch() !== reqWorkspaceEpoch ||
-                this.scope.accountEpoch !== reqAccountEpoch ||
-                this.scope.workspaceEpoch !== reqWorkspaceEpoch
+                this.ctx.getAccountEpoch() !== readFence.accountEpoch ||
+                this.ctx.getWorkspaceEpoch() !== readFence.workspaceEpoch ||
+                this.scope.accountEpoch !== readFence.accountEpoch ||
+                this.scope.workspaceEpoch !== readFence.workspaceEpoch
               ) {
                 return
               }
@@ -1069,6 +1176,9 @@ class WindowBridgeConnection {
                   message: err instanceof Error ? err.message : String(err)
                 }
               })
+            })
+            .finally(() => {
+              this.pendingLocalProjectReads.delete(readFence)
             })
           return
         }
@@ -1099,6 +1209,7 @@ class WindowBridgeConnection {
           })
           return
         }
+        this.recordAccessedWorkspace(authz.workspaceId)
         this.handleTerminalNotification(msg.method, msg.params as Record<string, unknown>)
         return
       }
@@ -1116,6 +1227,7 @@ class WindowBridgeConnection {
           })
           return
         }
+        this.recordAccessedWorkspace(authz.workspaceId)
         if (msg.method === METHOD_LORO_SUBSCRIBE) {
           this.subscribeDataPlane()
         } else {
@@ -1145,32 +1257,47 @@ class WindowBridgeConnection {
           })
           return
         }
+        this.recordAccessedWorkspace(authz.workspaceId)
 
         const bridgeId = `w${this.windowId}:${this.nextRpcSeq++}`
-        this.pendingRpcs.set(bridgeId, {
-          originalId: msg.id,
-          method: msg.method,
-          accountEpoch: currentAccountEpoch,
-          workspaceEpoch: currentWorkspaceEpoch
-        })
-
         const req: JsonRpcRequest = {
           jsonrpc: JSONRPC_VERSION,
           id: bridgeId,
           method: msg.method,
           ...(msg.params !== undefined ? { params: msg.params } : {})
         }
-        const reqBytes = encodeWireText(JSON.stringify(req))
+        let reqJson: string
+        try {
+          reqJson = JSON.stringify(req)
+        } catch {
+          this.postToWindowWithBackpressure({
+            type: 'rpc-response',
+            id: msg.id,
+            error: { code: -32602, message: 'Invalid JSON-RPC request payload' }
+          })
+          return
+        }
+        this.pendingRpcs.set(bridgeId, {
+          originalId: msg.id,
+          method: msg.method,
+          accountEpoch: currentAccountEpoch,
+          workspaceEpoch: currentWorkspaceEpoch
+        })
+        const reqBytes = encodeWireText(reqJson)
+        const ackId = this.seqAck.lastReceivedSeqId
         const frames = splitIntoWireChunks({
           kind: 'rpc_json',
           streamId: reqBytes.byteLength > 64 * 1024 ? this.allocateStreamId() : 0,
-          ackId: this.seqAck.lastReceivedSeqId,
+          ackId,
           payload: reqBytes,
           nextSeq: () => this.allocateSeq()
         })
         const res = this.writeWireFramesToSocket(frames, true)
         wroteToSocket = res.wrote
         writeOk = res.allOk
+        if (res.wrote) {
+          this.seqAck.markAckSent(ackId)
+        }
         return
       }
 
@@ -1184,22 +1311,38 @@ class WindowBridgeConnection {
           })
           return
         }
+        this.recordAccessedWorkspace(authz.workspaceId)
         const note: JsonRpcNotification = {
           jsonrpc: JSONRPC_VERSION,
           method: msg.method,
           ...(msg.params !== undefined ? { params: msg.params } : {})
         }
-        const noteBytes = encodeWireText(JSON.stringify(note))
+        let noteJson: string
+        try {
+          noteJson = JSON.stringify(note)
+        } catch {
+          this.postToWindowWithBackpressure({
+            type: 'error',
+            code: 'invalid_message',
+            message: 'Invalid JSON-RPC notification payload'
+          })
+          return
+        }
+        const noteBytes = encodeWireText(noteJson)
+        const ackId = this.seqAck.lastReceivedSeqId
         const frames = splitIntoWireChunks({
           kind: 'rpc_json',
           streamId: noteBytes.byteLength > 64 * 1024 ? this.allocateStreamId() : 0,
-          ackId: this.seqAck.lastReceivedSeqId,
+          ackId,
           payload: noteBytes,
           nextSeq: () => this.allocateSeq()
         })
         const res = this.writeWireFramesToSocket(frames, true)
         wroteToSocket = res.wrote
         writeOk = res.allOk
+        if (res.wrote) {
+          this.seqAck.markAckSent(ackId)
+        }
         return
       }
     } finally {
@@ -1322,15 +1465,20 @@ class WindowBridgeConnection {
     return true
   }
 
-  private writeTerminalMessage(message: Record<string, unknown>): boolean {
-    if (!this.ensureTerminalSocket()) return false
-    const line = `${JSON.stringify(message)}\n`
+  private writeTerminalMessage(message: Record<string, unknown>): 'ok' | 'unavailable' | 'invalid' {
+    let line: string
+    try {
+      line = `${JSON.stringify(message)}\n`
+    } catch {
+      return 'invalid'
+    }
+    if (!this.ensureTerminalSocket()) return 'unavailable'
     if (this.terminalConnected && this.terminalSocket && !this.terminalConnecting) {
       this.terminalSocket.write(encodeWireText(line))
     } else {
       this.pendingTerminalWrites.push(line)
     }
-    return true
+    return 'ok'
   }
 
   private handleTerminalRequest(
@@ -1373,13 +1521,17 @@ class WindowBridgeConnection {
       workspaceEpoch
     })
 
-    if (!this.writeTerminalMessage(wireMsg)) {
+    const writeResult = this.writeTerminalMessage(wireMsg)
+    if (writeResult !== 'ok') {
       this.pendingTerminalRpcs.delete(requestId)
       clearTimeout(timeout)
       this.postToWindowWithBackpressure({
         type: 'rpc-response',
         id: originalId,
-        error: { code: -32005, message: 'daemon_unavailable:terminal_socket_unavailable' }
+        error:
+          writeResult === 'invalid'
+            ? { code: -32602, message: 'Invalid terminal request payload' }
+            : { code: -32005, message: 'daemon_unavailable:terminal_socket_unavailable' }
       })
     }
   }
@@ -1417,7 +1569,14 @@ class WindowBridgeConnection {
       wireMsg = { type: 'close_session', sessionId: params.sessionId }
     }
 
-    if (!this.writeTerminalMessage(wireMsg)) {
+    const writeResult = this.writeTerminalMessage(wireMsg)
+    if (writeResult === 'invalid') {
+      this.postToWindowWithBackpressure({
+        type: 'error',
+        code: 'invalid_message',
+        message: 'Invalid terminal notification payload'
+      })
+    } else if (writeResult !== 'ok') {
       this.postToWindowWithBackpressure({
         type: 'rpc-notification',
         method: METHOD_TERMINAL_EVENT,
@@ -1569,7 +1728,17 @@ class WindowBridgeConnection {
       this.ensureDataPlaneConnected()
       return
     }
-    const line = `${JSON.stringify(message)}\n`
+    let line: string
+    try {
+      line = `${JSON.stringify(message)}\n`
+    } catch {
+      this.postToWindowWithBackpressure({
+        type: 'error',
+        code: 'invalid_message',
+        message: 'Invalid Loro data-plane message payload'
+      })
+      return
+    }
     if (this.dataPlaneWriteBlocked || this.pendingDataPlaneWrites.length > 0) {
       if (this.pendingDataPlaneBytes + line.length > DATA_PLANE_PENDING_WRITES_MAX_BYTES) {
         this.dropDataPlaneSocket(new Error('loro_data_plane_socket_backpressure'))
@@ -1806,8 +1975,42 @@ class WindowBridgeConnection {
     this.dropDataPlaneSocket()
   }
 
+  advanceWorkspaceEpoch(
+    accountEpoch: number,
+    prevWorkspaceEpoch: number,
+    nextWorkspaceEpoch: number
+  ): void {
+    if (this.closed) return
+    if (
+      this.scope.accountEpoch !== accountEpoch ||
+      this.scope.workspaceEpoch !== prevWorkspaceEpoch
+    ) {
+      return
+    }
+    this.scope.workspaceEpoch = nextWorkspaceEpoch
+    for (const pending of this.pendingRpcs.values()) {
+      if (pending.accountEpoch === accountEpoch && pending.workspaceEpoch === prevWorkspaceEpoch) {
+        pending.workspaceEpoch = nextWorkspaceEpoch
+      }
+    }
+    for (const pending of this.pendingTerminalRpcs.values()) {
+      if (pending.accountEpoch === accountEpoch && pending.workspaceEpoch === prevWorkspaceEpoch) {
+        pending.workspaceEpoch = nextWorkspaceEpoch
+      }
+    }
+    for (const readFence of this.pendingLocalProjectReads) {
+      if (
+        readFence.accountEpoch === accountEpoch &&
+        readFence.workspaceEpoch === prevWorkspaceEpoch
+      ) {
+        readFence.workspaceEpoch = nextWorkspaceEpoch
+      }
+    }
+  }
+
   applyAccessFence(accountEpoch: number, workspaceEpoch: number, reason?: string): void {
     if (this.closed) return
+    this.accessedWorkspaceIds.clear()
     for (const [bridgeId, pending] of this.pendingRpcs.entries()) {
       if (pending.accountEpoch !== accountEpoch || pending.workspaceEpoch !== workspaceEpoch) {
         this.pendingRpcs.delete(bridgeId)
@@ -1840,6 +2043,8 @@ class WindowBridgeConnection {
     this.outboundCredit.close()
     this.inboundCredit.close()
     this.pendingRpcs.clear()
+    this.pendingLocalProjectReads.clear()
+    this.accessedWorkspaceIds.clear()
     this.teardownTerminal(closeReason)
     this.teardownDataPlane()
 
@@ -2183,7 +2388,8 @@ export function startAppServerBridgeRuntime(
   const handleAccessFence = (
     accountEpoch: number,
     workspaceEpoch: number,
-    reason?: string
+    reason?: string,
+    workspaceId?: string
   ): void => {
     if (accountEpoch < currentAccountEpoch || workspaceEpoch < currentWorkspaceEpoch) {
       return
@@ -2191,11 +2397,33 @@ export function startAppServerBridgeRuntime(
     if (accountEpoch === currentAccountEpoch && workspaceEpoch === currentWorkspaceEpoch) {
       return
     }
+    const accountEpochChanged = accountEpoch !== currentAccountEpoch
+    const prevWorkspaceEpoch = currentWorkspaceEpoch
+    const scopedWorkspaceId =
+      !accountEpochChanged && typeof workspaceId === 'string' && workspaceId.trim().length > 0
+        ? workspaceId.trim()
+        : undefined
     currentAccountEpoch = accountEpoch
     currentWorkspaceEpoch = workspaceEpoch
 
+    const fencedWindowIds: number[] = []
     for (const entry of windows.values()) {
+      if (scopedWorkspaceId && !entry.hasAccessedWorkspace(scopedWorkspaceId)) {
+        entry.advanceWorkspaceEpoch(currentAccountEpoch, prevWorkspaceEpoch, currentWorkspaceEpoch)
+        continue
+      }
       entry.applyAccessFence(currentAccountEpoch, currentWorkspaceEpoch, reason)
+      fencedWindowIds.push(entry.windowId)
+    }
+    if (!shuttingDown) {
+      parentPort.postMessage({
+        type: 'bridge:access-fence-applied',
+        accountEpoch: currentAccountEpoch,
+        workspaceEpoch: currentWorkspaceEpoch,
+        fencedWindowIds,
+        ...(scopedWorkspaceId ? { workspaceId: scopedWorkspaceId } : {}),
+        ...(reason ? { reason } : {})
+      })
     }
   }
 
@@ -2236,7 +2464,7 @@ export function startAppServerBridgeRuntime(
         cleanupWindowEntry(msg.windowId, true, msg.portLeaseId, msg.reason ?? 'window_detached')
         break
       case 'bridge:access-fence':
-        handleAccessFence(msg.accountEpoch, msg.workspaceEpoch, msg.reason)
+        handleAccessFence(msg.accountEpoch, msg.workspaceEpoch, msg.reason, msg.workspaceId)
         break
       case 'bridge:shutdown':
         shutdown('main_shutdown')

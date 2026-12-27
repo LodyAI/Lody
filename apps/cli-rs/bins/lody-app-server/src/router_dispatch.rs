@@ -15,13 +15,13 @@ use crate::router_helpers::{
 use lody_app_protocol::{
     APP_PROTOCOL_VERSION, ClientExecuteParams, ClientExecuteResult, ClientRole,
     DaemonDebugSnapshot, DaemonDebugSnapshotParams, DaemonStartParams, DaemonStopParams,
-    JsonRpcNotification, JsonRpcResponse, METHOD_CLIENT_EXECUTE, METHOD_DAEMON_DEBUG_SNAPSHOT,
+    JSONRPC_VERSION, JsonRpcResponse, METHOD_CLIENT_EXECUTE, METHOD_DAEMON_DEBUG_SNAPSHOT,
     METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP, METHOD_DESKTOP_WORKSPACE_EVENT,
-    METHOD_MACHINE_RPC, METHOD_PROFILE_SWITCH, METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN,
-    METHOD_UI_MINT_TOKEN, ProfileSwitchParams, ReassembledWireMessage, RequestId,
-    RunnerInvocationScope, RunnerMintTokenParams, RunnerMintTokenResult, ServerShutdownDisposition,
-    ServerShutdownParams, ServerShutdownResult, UiMintTokenParams, UiMintTokenResult,
-    WIRE_FLAG_CAS_REF, WireFrameKind, WirePriority, authorize_wire_frame, error_codes,
+    METHOD_MACHINE_RPC, METHOD_RUNNER_MINT_TOKEN, METHOD_SERVER_SHUTDOWN, METHOD_UI_MINT_TOKEN,
+    ReassembledWireMessage, RequestId, RunnerInvocationScope, RunnerMintTokenParams,
+    RunnerMintTokenResult, ServerShutdownDisposition, ServerShutdownParams, ServerShutdownResult,
+    UiMintTokenParams, UiMintTokenResult, WIRE_FLAG_CAS_REF, WireFrameKind, WirePriority,
+    authorize_wire_frame, error_codes,
 };
 use lody_client::desktop_workspace::{
     DESKTOP_WORKSPACE_NAMESPACE, DesktopEventSink, DesktopWindow,
@@ -515,41 +515,6 @@ impl ReadySessionContext {
             return;
         }
         match method {
-            METHOD_PROFILE_SWITCH => {
-                let Ok(parsed) = self.parse_rpc_params::<ProfileSwitchParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
-                    return;
-                };
-                match self.server.ports.host_control.switch_profile(parsed).await {
-                    Ok(res) => {
-                        self.record_rpc_info(
-                            ClientRole::DesktopHost,
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            "profile switched",
-                        );
-                        self.send_ok(id, &res);
-                    }
-                    Err(err) => self.record_and_send_port_err(
-                        Some(ClientRole::DesktopHost),
-                        req_id_str,
-                        method,
-                        workspace_id,
-                        req_start_ms,
-                        id,
-                        &err,
-                    ),
-                }
-            }
             METHOD_DAEMON_START => {
                 let Ok(parsed) = self.parse_rpc_params::<DaemonStartParams>(
                     ClientRole::DesktopHost,
@@ -1109,13 +1074,27 @@ impl ReadySessionContext {
         let window = self
             .desktop_window()
             .ok_or_else(|| PortError::capability_unavailable(DESKTOP_WORKSPACE_NAMESPACE))?;
-        match &cmd {
+        let e2ee_lease_op = match &cmd {
             ClientCommand::E2ee {
                 action,
                 workspace_id,
-                ..
+                payload,
             } if action.trim().to_ascii_lowercase().starts_with("desktop_") => {
                 window.track_e2ee_workspace(workspace_id);
+                if action == "desktop_open" {
+                    Some((workspace_id.clone(), true, None))
+                } else if action == "desktop_close" {
+                    Some((
+                        workspace_id.clone(),
+                        false,
+                        payload
+                            .get("readerOwner")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                    ))
+                } else {
+                    None
+                }
             }
             _ => {
                 return Err(PortError::new(
@@ -1123,8 +1102,20 @@ impl ReadySessionContext {
                     "UiClient is forbidden from non-desktop client/execute command",
                 ));
             }
+        };
+        let reply = self.server.ports.client_port.execute(cmd).await?;
+        if let Some((workspace_id, is_open, requested_owner)) = e2ee_lease_op
+            && let ClientReply::Json { ref data, .. } = reply
+        {
+            if is_open {
+                if let Some(owner) = data.get("readerOwner").and_then(Value::as_str) {
+                    window.record_e2ee_reader(workspace_id, owner.to_owned());
+                }
+            } else if data.get("closed").and_then(Value::as_bool) != Some(false) {
+                window.remove_e2ee_reader(&workspace_id, requested_owner.as_deref());
+            }
         }
-        self.server.ports.client_port.execute(cmd).await
+        Ok(reply)
     }
 
     /// Runs a `desktopWorkspace` method on this connection's window, opening it on first use.
@@ -1153,19 +1144,33 @@ impl ReadySessionContext {
     }
 
     fn desktop_event_sink(&self) -> DesktopEventSink {
+        #[derive(Serialize)]
+        struct JsonRpcNotificationRef<'a, P: Serialize> {
+            jsonrpc: &'static str,
+            method: &'a str,
+            params: P,
+        }
+
+        #[derive(Serialize)]
+        struct DesktopWorkspaceEventParamsRef<'a> {
+            channel: &'a str,
+            payload: &'a Value,
+        }
+
         let outbound = Arc::clone(&self.outbound);
         let clock = Arc::clone(&self.server.ports.clock);
         let diagnostics = Arc::clone(&self.server.diagnostics);
         let conn_id = self.connection_id.clone();
         Arc::new(move |event| {
-            let body = json!({
-                "channel": event.channel.as_str(),
-                "payload": event.payload,
-            });
-            let Ok(bytes) = serde_json::to_vec(&JsonRpcNotification::new(
-                METHOD_DESKTOP_WORKSPACE_EVENT,
-                Some(body),
-            )) else {
+            let note = JsonRpcNotificationRef {
+                jsonrpc: JSONRPC_VERSION,
+                method: METHOD_DESKTOP_WORKSPACE_EVENT,
+                params: DesktopWorkspaceEventParamsRef {
+                    channel: event.channel.as_str(),
+                    payload: &event.payload,
+                },
+            };
+            let Ok(bytes) = serde_json::to_vec(&note) else {
                 return;
             };
             let res = outbound.try_enqueue_message(OutboundMessageSpec {
@@ -1380,13 +1385,7 @@ impl ReadySessionContext {
         id: RequestId,
         value: &T,
     ) {
-        match serde_json::to_value(value) {
-            Ok(v) => self.send_response_with_priority(priority, JsonRpcResponse::ok(id, v)),
-            Err(err) => self.send_response_with_priority(
-                priority,
-                JsonRpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
-            ),
-        }
+        self.outbound.enqueue_json_ok_response(priority, &id, value);
     }
 
     fn send_port_err(&self, id: RequestId, err: &PortError) {

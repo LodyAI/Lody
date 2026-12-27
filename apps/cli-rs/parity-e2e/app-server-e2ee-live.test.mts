@@ -188,7 +188,7 @@ async function launchAppServer(args: {
   caCertPath: string;
   hostKey: Buffer;
   sessionToken: string;
-  profile: Json;
+  serverId: string;
   own: (cleanup: () => Promise<unknown>) => void;
 }): Promise<Launch> {
   const secret = randomBytes(32).toString('hex');
@@ -246,8 +246,8 @@ async function launchAppServer(args: {
   assert.equal(ui.handshakeResult.role, 'ui_client');
   await assert.rejects(ui.request('server/shutdown', { reason: 'user_exit' }), AppServerRpcError);
 
-  const switched = await host.request<Json>('profile/switch', args.profile);
-  assert.equal(switched.serverId, args.profile.serverId);
+  const started = await host.request<Json>('daemon/start', {});
+  assert.equal(started.activeServerId, args.serverId);
 
   const exec = async (command: Json) => {
     const out = await ui.request<{ reply: Json }>('client/execute', { command });
@@ -416,8 +416,6 @@ test('lody-app-server runs a live encrypted workspace over UDS with standard loc
       JSON.stringify({ token: server.cliToken }),
       { mode: 0o600 }
     );
-    const profile = { serverId, serverOrigin: origin, discoveryJson: JSON.stringify(discovery) };
-
     const run = randomBytes(12).toString('hex');
     const canaries = { today: `CANARY_TODAY_${run}`, chat: `CANARY_CHAT_${run}` };
     const control = `PLAINTEXT_CONTROL_${run}`;
@@ -442,7 +440,7 @@ test('lody-app-server runs a live encrypted workspace over UDS with standard loc
         caCertPath,
         hostKey: key,
         sessionToken,
-        profile,
+        serverId,
         own,
       });
     const todayDocId = `today-${encodeURIComponent(userId)}-${TODAY_DATE}`;

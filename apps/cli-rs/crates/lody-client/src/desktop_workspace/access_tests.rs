@@ -1842,3 +1842,475 @@ async fn desktop_window_forwards_e2ee_events_before_open_and_resyncs_current_sta
         json!({ "kind": "sealingHeld", "workspaceId": "ws-lag-tracked", "held": true })
     );
 }
+
+#[tokio::test]
+async fn shared_access_cache_dedupes_coalesces_and_invalidates_per_workspace() {
+    use tokio::sync::watch;
+
+    struct PausingVisibilityBackend {
+        inner: MockControlBackend,
+        pause_ws: RwLock<Option<WorkspaceId>>,
+        entered: watch::Sender<bool>,
+        release: watch::Sender<bool>,
+        calls: RwLock<Vec<WorkspaceId>>,
+    }
+
+    #[async_trait]
+    impl AuthAndAccessPort for PausingVisibilityBackend {
+        async fn verify_machine_access(
+            &self,
+            check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            self.inner.verify_machine_access(check).await
+        }
+        async fn register_machine(
+            &self,
+            ws: &WorkspaceId,
+            machine_id: &MachineId,
+        ) -> PortResult<()> {
+            self.inner.register_machine(ws, machine_id).await
+        }
+        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+            self.inner.current_user_id().await
+        }
+        fn cached_user_id(&self) -> Option<UserId> {
+            self.inner.cached_user_id()
+        }
+    }
+
+    #[async_trait]
+    impl StreamsTokenPort for PausingVisibilityBackend {
+        async fn mint_streams_sync_token(&self, ws: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            self.inner.mint_streams_sync_token(ws).await
+        }
+    }
+
+    #[async_trait]
+    impl WorkspaceVisibilityPort for PausingVisibilityBackend {
+        async fn fetch_workspace_visibility(
+            &self,
+            workspace_id: &WorkspaceId,
+        ) -> PortResult<WorkspaceVisibilityFacts> {
+            self.calls.write().push(workspace_id.clone());
+            let should_pause = self.pause_ws.read().as_ref() == Some(workspace_id);
+            if should_pause {
+                let _ = self.entered.send_replace(true);
+                let mut rx = self.release.subscribe();
+                drop(rx.wait_for(|v| *v).await);
+            }
+            self.inner.visibility.read().clone()
+        }
+    }
+
+    impl LodyControlBackend for PausingVisibilityBackend {
+        fn profile(&self) -> &ServerProfile {
+            self.inner.profile()
+        }
+        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+            self
+        }
+        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+            self
+        }
+        fn workspace_visibility(&self) -> Option<&dyn WorkspaceVisibilityPort> {
+            Some(self)
+        }
+    }
+
+    let ws_a = WorkspaceId("ws-shared-a".to_owned());
+    let ws_b = WorkspaceId("ws-shared-b".to_owned());
+    let tmp = TestTempDir::new("shared-access");
+    let clock = Arc::new(VirtualClock::new(200_000));
+    let facts = WorkspaceVisibilityFacts {
+        machines: vec![VisibleMachineRecord {
+            machine_id: "a".to_owned(),
+            owner_user_id: "me".to_owned(),
+            shared_with_team: false,
+            updated_at: 1,
+        }],
+        local_projects: Vec::new(),
+        session_access: Vec::new(),
+    };
+    let (entered_tx, mut entered_rx) = watch::channel(false);
+    let (release_tx, _release_rx) = watch::channel(false);
+    let backend = Arc::new(PausingVisibilityBackend {
+        inner: MockControlBackend::cloud(Some("me"), facts),
+        pause_ws: RwLock::new(Some(ws_a.clone())),
+        entered: entered_tx,
+        release: release_tx.clone(),
+        calls: RwLock::new(Vec::new()),
+    });
+    let e2ee = Arc::new(MockE2eeEngine::new(
+        &ws_a,
+        WorkspaceSecurityMode::Plaintext,
+        DesktopEncryptedWorkspaceState {
+            membership_id: None,
+            may_write: true,
+            upgrade_required: false,
+            ledger_head_hex: None,
+        },
+    ));
+    e2ee.verify_and_pin_mode(&ws_b, &WorkspaceSecurityMode::Plaintext)
+        .expect("pin ws_b");
+
+    let repo = spawn_fake_meta_repo(Arc::new(RwLock::new(synthetic_meta_rows())));
+    let profile = backend.profile().clone();
+    let rt = Arc::new(LodyClientRuntime::new(
+        repo,
+        Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
+        Arc::new(StubHostBridge),
+        e2ee,
+        clock as Arc<dyn ClockPort>,
+    ));
+    rt.start(ClientStartConfig {
+        server_profile: profile,
+        base_data_dir: tmp.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: true,
+    })
+    .await
+    .expect("start runtime");
+    drop(rt.attach_workspace(&ws_a, None).await.expect("attach ws_a"));
+    drop(rt.attach_workspace(&ws_b, None).await.expect("attach ws_b"));
+
+    let win1 = Arc::new(DesktopWindow::new(Arc::clone(&rt), Arc::new(|_| {})));
+    let win2 = Arc::new(DesktopWindow::new(Arc::clone(&rt), Arc::new(|_| {})));
+    assert!(
+        Arc::ptr_eq(&win1.access.shared, &win2.access.shared),
+        "windows on the same runtime must share one SharedDesktopAccessCache"
+    );
+    let rt_key = Arc::as_ptr(&rt) as usize;
+
+    // 1. Concurrent cold fetches for ws_a coalesce onto a single backend request.
+    let w1 = Arc::clone(&win1);
+    let w2 = Arc::clone(&win2);
+    let ws_a1 = ws_a.clone();
+    let ws_a2 = ws_a.clone();
+    let t1 = tokio::spawn(async move {
+        w1.authorize_session(&ws_a1, "session-mine", SessionAccess::Read)
+            .await
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        entered_rx.wait_for(|v| *v),
+    )
+    .await
+    .expect("leader entered fetch_workspace_visibility")
+    .expect("entered watch alive");
+    let t2 = tokio::spawn(async move {
+        w2.authorize_session(&ws_a2, "session-mine", SessionAccess::Read)
+            .await
+    });
+    for _ in 0..64 {
+        if win1.access.shared.inflight_joins.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        win1.access.shared.inflight_joins.load(Ordering::SeqCst),
+        1,
+        "second window must join the leader's in-flight visibility fetch"
+    );
+    let _ = release_tx.send_replace(true);
+    t1.await.expect("join win1").expect("win1 allowed");
+    t2.await.expect("join win2").expect("win2 allowed");
+    assert_eq!(
+        backend.calls.read().iter().filter(|w| **w == ws_a).count(),
+        1,
+        "concurrent cold fetches from two windows must coalesce into 1 backend request"
+    );
+
+    // 2. Subsequent reads across both windows hit the shared TTL cache.
+    win2.authorize_session(&ws_a, "session-mine", SessionAccess::Read)
+        .await
+        .expect("win2 hits shared cache");
+    assert_eq!(
+        backend.calls.read().iter().filter(|w| **w == ws_a).count(),
+        1,
+        "win2 must reuse cached visibility fetched by win1"
+    );
+
+    // Prime ws_b as well so we can verify targeted invalidation does not evict unrelated workspaces.
+    *backend.pause_ws.write() = None;
+    win1.authorize_session(&ws_b, "session-mine", SessionAccess::Read)
+        .await
+        .expect("ws_b allowed");
+    assert_eq!(
+        backend.calls.read().iter().filter(|w| **w == ws_b).count(),
+        1
+    );
+
+    // 3. E2ee event for ws_a invalidates ws_a only; ws_b stays cached.
+    let mut changes = win2.subscribe_access_changes();
+    let _ = *changes.borrow_and_update();
+    rt.event_bus()
+        .emit(ClientEventKind::E2ee(crate::port::E2eeState::Unlocked {
+            workspace_id: ws_a.clone(),
+            genesis_hash: "aa".repeat(32),
+        }));
+    tokio::time::timeout(std::time::Duration::from_secs(2), changes.changed())
+        .await
+        .expect("shared watcher must notify win2 on E2ee event")
+        .expect("watch channel alive");
+    assert!(
+        !win1.access.shared.cache.lock().cloud.contains_key(&ws_a.0),
+        "ws_a must be evicted on E2ee event"
+    );
+    assert!(
+        win1.access.shared.cache.lock().cloud.contains_key(&ws_b.0),
+        "unrelated ws_b must remain cached when ws_a receives E2ee event"
+    );
+
+    // Re-populate ws_a, then emit WorkspaceDetached for ws_a.
+    win1.authorize_session(&ws_a, "session-mine", SessionAccess::Read)
+        .await
+        .expect("ws_a refetched after E2ee invalidation");
+    assert_eq!(
+        backend.calls.read().iter().filter(|w| **w == ws_a).count(),
+        2
+    );
+    let _ = *changes.borrow_and_update();
+    rt.event_bus()
+        .emit(ClientEventKind::Catalog(CatalogEvent::WorkspaceDetached {
+            workspace_id: ws_a.clone(),
+        }));
+    tokio::time::timeout(std::time::Duration::from_secs(2), changes.changed())
+        .await
+        .expect("shared watcher must notify on WorkspaceDetached")
+        .expect("watch channel alive");
+    assert!(
+        !win2.access.shared.cache.lock().cloud.contains_key(&ws_a.0),
+        "ws_a must be evicted on WorkspaceDetached"
+    );
+    assert!(
+        win2.access.shared.cache.lock().cloud.contains_key(&ws_b.0),
+        "unrelated ws_b must remain cached when ws_a detaches"
+    );
+
+    // 4. Failures are never cached (subsequent call retries).
+    *backend.inner.visibility.write() = Err(PortError::new(PortErrorKind::Forbidden, "denied"));
+    let _ = win1
+        .authorize_session(&ws_a, "session-mine", SessionAccess::Read)
+        .await
+        .expect_err("forbidden denies");
+    assert_eq!(
+        backend.calls.read().iter().filter(|w| **w == ws_a).count(),
+        3
+    );
+    let _ = win2
+        .authorize_session(&ws_a, "session-mine", SessionAccess::Read)
+        .await
+        .expect_err("still denied without caching failure");
+    assert_eq!(
+        backend.calls.read().iter().filter(|w| **w == ws_a).count(),
+        4
+    );
+
+    // 5. Dropping the last window removes the registry entry once its cancelled watcher exits.
+    drop(win1);
+    assert!(
+        access_cache_registry().lock().contains_key(&rt_key),
+        "entry stays alive while win2 holds it"
+    );
+    drop(win2);
+    for _ in 0..64 {
+        if !access_cache_registry().lock().contains_key(&rt_key) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !access_cache_registry().lock().contains_key(&rt_key),
+        "entry is removed when last window drops"
+    );
+}
+
+#[tokio::test]
+async fn single_flight_visibility_discards_stale_allow_after_invalidation() {
+    use tokio::sync::watch;
+
+    struct StaleThenDenyBackend {
+        inner: MockControlBackend,
+        first_entered: watch::Sender<bool>,
+        first_release: watch::Sender<bool>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AuthAndAccessPort for StaleThenDenyBackend {
+        async fn verify_machine_access(
+            &self,
+            check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            self.inner.verify_machine_access(check).await
+        }
+        async fn register_machine(
+            &self,
+            ws: &WorkspaceId,
+            machine_id: &MachineId,
+        ) -> PortResult<()> {
+            self.inner.register_machine(ws, machine_id).await
+        }
+        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+            self.inner.current_user_id().await
+        }
+        fn cached_user_id(&self) -> Option<UserId> {
+            self.inner.cached_user_id()
+        }
+    }
+
+    #[async_trait]
+    impl StreamsTokenPort for StaleThenDenyBackend {
+        async fn mint_streams_sync_token(&self, ws: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            self.inner.mint_streams_sync_token(ws).await
+        }
+    }
+
+    #[async_trait]
+    impl WorkspaceVisibilityPort for StaleThenDenyBackend {
+        async fn fetch_workspace_visibility(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<WorkspaceVisibilityFacts> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Slow stale leader returning allow facts.
+                let _ = self.first_entered.send_replace(true);
+                let mut rx = self.first_release.subscribe();
+                drop(rx.wait_for(|v| *v).await);
+                return Ok(WorkspaceVisibilityFacts {
+                    machines: vec![VisibleMachineRecord {
+                        machine_id: "a".to_owned(),
+                        owner_user_id: "me".to_owned(),
+                        shared_with_team: false,
+                        updated_at: 1,
+                    }],
+                    local_projects: Vec::new(),
+                    session_access: Vec::new(),
+                });
+            }
+            // Post-invalidation fetches return denial (empty visibility).
+            Ok(WorkspaceVisibilityFacts::default())
+        }
+    }
+
+    impl LodyControlBackend for StaleThenDenyBackend {
+        fn profile(&self) -> &ServerProfile {
+            self.inner.profile()
+        }
+        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+            self
+        }
+        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+            self
+        }
+        fn workspace_visibility(&self) -> Option<&dyn WorkspaceVisibilityPort> {
+            Some(self)
+        }
+    }
+
+    let ws = WorkspaceId("ws-stale-race".to_owned());
+    let tmp = TestTempDir::new("stale-single-flight");
+    let clock = Arc::new(VirtualClock::new(300_000));
+    let (entered_tx, mut entered_rx) = watch::channel(false);
+    let (release_tx, _release_rx) = watch::channel(false);
+    let backend = Arc::new(StaleThenDenyBackend {
+        inner: MockControlBackend::cloud(Some("me"), WorkspaceVisibilityFacts::default()),
+        first_entered: entered_tx,
+        first_release: release_tx.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let e2ee = Arc::new(MockE2eeEngine::new(
+        &ws,
+        WorkspaceSecurityMode::Plaintext,
+        DesktopEncryptedWorkspaceState {
+            membership_id: None,
+            may_write: true,
+            upgrade_required: false,
+            ledger_head_hex: None,
+        },
+    ));
+    let repo = spawn_fake_meta_repo(Arc::new(RwLock::new(synthetic_meta_rows())));
+    let profile = backend.profile().clone();
+    let rt = Arc::new(LodyClientRuntime::new(
+        repo,
+        Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
+        Arc::new(StubHostBridge),
+        e2ee,
+        clock as Arc<dyn ClockPort>,
+    ));
+    rt.start(ClientStartConfig {
+        server_profile: profile,
+        base_data_dir: tmp.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: true,
+    })
+    .await
+    .expect("start runtime");
+    drop(rt.attach_workspace(&ws, None).await.expect("attach ws"));
+
+    let win1 = Arc::new(DesktopWindow::new(Arc::clone(&rt), Arc::new(|_| {})));
+    let win2 = Arc::new(DesktopWindow::new(Arc::clone(&rt), Arc::new(|_| {})));
+
+    let w1 = Arc::clone(&win1);
+    let w2 = Arc::clone(&win2);
+    let ws1 = ws.clone();
+    let ws2 = ws.clone();
+    let leader_task = tokio::spawn(async move {
+        w1.authorize_session(&ws1, "session-mine", SessionAccess::Read)
+            .await
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        entered_rx.wait_for(|v| *v),
+    )
+    .await
+    .expect("leader entered stale fetch")
+    .expect("watch alive");
+
+    let follower_task = tokio::spawn(async move {
+        w2.authorize_session(&ws2, "session-mine", SessionAccess::Read)
+            .await
+    });
+    for _ in 0..64 {
+        if win1.access.shared.inflight_joins.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        win1.access.shared.inflight_joins.load(Ordering::SeqCst),
+        1,
+        "window 2 must coalesce onto window 1's in-flight fetch"
+    );
+
+    // Invalidate while the stale allow fetch is still in flight; follower wakes and fetches denial.
+    win1.access.invalidate_workspace(&ws);
+    let follower_err = follower_task
+        .await
+        .expect("join follower")
+        .expect_err("follower must discard invalidated fetch and observe post-invalidation denial");
+    assert_eq!(follower_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(follower_err.message, "native_doc_read_denied");
+
+    // Release the slow stale leader; it must discard its stale allow and observe denial too.
+    let _ = release_tx.send_replace(true);
+    let leader_err = leader_task
+        .await
+        .expect("join leader")
+        .expect_err("leader must discard stale allow after invalidation and observe denial");
+    assert_eq!(leader_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(leader_err.message, "native_doc_read_denied");
+
+    // Cache must never hold the stale allow.
+    let win3_err = win1
+        .authorize_session(&ws, "session-mine", SessionAccess::Read)
+        .await
+        .expect_err("subsequent check must remain denied");
+    assert_eq!(win3_err.message, "native_doc_read_denied");
+    assert!(
+        backend.calls.load(Ordering::SeqCst) >= 2,
+        "post-invalidation fetch must have executed"
+    );
+}

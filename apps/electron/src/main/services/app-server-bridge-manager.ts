@@ -15,7 +15,7 @@ import {
   APP_SERVER_BRIDGE_PORT_CHANNEL,
   APP_SERVER_BRIDGE_REISSUE_CHANNEL,
   type AppServerWindowScope
-} from '../../shared/app-server-wire'
+} from '@lody/shared/app-server-wire'
 import type { BridgeToMainMessage, MainToBridgeMessage } from '../app-server-bridge'
 import { getDesktopLog } from '../desktop-log'
 import { redactDesktopLogText, type DesktopLog } from '../desktop-log-core'
@@ -313,6 +313,9 @@ export interface AppServerBridgeManagerOptions {
   zombieProbeDelayMs?: number
   baseEnv?: Record<string, string | undefined>
   resolveConfig: () => Promise<AppServerBridgeConfig> | AppServerBridgeConfig
+  resolveWindowScope?: (
+    sender: BridgeSenderLike
+  ) => AppServerWindowScope | Promise<AppServerWindowScope>
   senderValidation?: BridgeSenderValidationOptions
   forkUtilityProcess?: (spec: UtilityProcessForkSpec) => ManagedUtilityChild
   createMessageChannel?: () => BridgeChannelPair
@@ -413,6 +416,9 @@ export class AppServerBridgeManager {
   private readonly zombieProbeDelayMs: number
   private readonly baseEnv?: Record<string, string | undefined>
   private readonly resolveConfig: () => Promise<AppServerBridgeConfig> | AppServerBridgeConfig
+  private readonly resolveWindowScope?: (
+    sender: BridgeSenderLike
+  ) => AppServerWindowScope | Promise<AppServerWindowScope>
   private readonly senderValidation: BridgeSenderValidationOptions
   private readonly forkUtilityProcess: (spec: UtilityProcessForkSpec) => ManagedUtilityChild
   private readonly createMessageChannel: () => BridgeChannelPair
@@ -463,6 +469,7 @@ export class AppServerBridgeManager {
     this.zombieProbeDelayMs = options.zombieProbeDelayMs ?? BRIDGE_ZOMBIE_PROBE_DELAY_MS
     this.baseEnv = options.baseEnv
     this.resolveConfig = options.resolveConfig
+    this.resolveWindowScope = options.resolveWindowScope
     this.senderValidation = options.senderValidation ?? {
       isRegisteredSender: (sender) => {
         for (const win of productWindows) {
@@ -558,6 +565,20 @@ export class AppServerBridgeManager {
       })
     }
     this.spawnBridgeInstance(true)
+    await this.waitUntilReady()
+  }
+
+  async reconfigure(): Promise<void> {
+    if (this.disposed || this.shuttingDown) {
+      throw new Error('AppServerBridgeManager has been shut down')
+    }
+    if (!this.activeInstance || !this.ipcReady) {
+      await this.retryRecovery()
+      return
+    }
+    const instance = this.activeInstance
+    this.bridgeReady = false
+    await this.configureBridgeInstanceAsync(instance)
     await this.waitUntilReady()
   }
 
@@ -828,10 +849,19 @@ export class AppServerBridgeManager {
     return reissued
   }
 
-  updateAccessFence(accountEpoch: number, workspaceEpoch: number, reason?: string): void {
+  updateAccessFence(
+    accountEpoch: number,
+    workspaceEpoch: number,
+    reason?: string,
+    workspaceId?: string
+  ): void {
     if (accountEpoch < this.currentAccountEpoch || workspaceEpoch < this.currentWorkspaceEpoch) {
       return
     }
+    const scopedWorkspaceId =
+      typeof workspaceId === 'string' && workspaceId.trim().length > 0
+        ? workspaceId.trim()
+        : undefined
     this.currentAccountEpoch = accountEpoch
     this.currentWorkspaceEpoch = workspaceEpoch
     for (const record of this.activeWindows.values()) {
@@ -845,7 +875,8 @@ export class AppServerBridgeManager {
       type: 'bridge:access-fence',
       accountEpoch,
       workspaceEpoch,
-      ...(reason ? { reason } : {})
+      ...(reason ? { reason } : {}),
+      ...(scopedWorkspaceId ? { workspaceId: scopedWorkspaceId } : {})
     })
   }
 
@@ -1028,38 +1059,39 @@ export class AppServerBridgeManager {
     sender.on('destroyed', onDestroyed)
   }
 
+  private async configureBridgeInstanceAsync(instance: ActiveChildInstance): Promise<void> {
+    const cfg = await Promise.resolve(this.resolveConfig())
+    if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
+    this.currentAccountEpoch = Math.max(this.currentAccountEpoch, cfg.accountEpoch)
+    this.currentWorkspaceEpoch = Math.max(this.currentWorkspaceEpoch, cfg.workspaceEpoch)
+    const effectiveLocalAgentEnabled =
+      this.dataPlaneEnabled !== undefined ? this.dataPlaneEnabled : cfg.localAgentEnabled
+    instance.child.postMessage({
+      type: 'bridge:configure',
+      endpoint: cfg.endpoint,
+      uiToken: cfg.uiToken,
+      ...(cfg.clientInstanceId ? { clientInstanceId: cfg.clientInstanceId } : {}),
+      ...(cfg.daemonRunFilePath ? { daemonRunFilePath: cfg.daemonRunFilePath } : {}),
+      ...(cfg.fallbackTerminalSocketPath
+        ? { fallbackTerminalSocketPath: cfg.fallbackTerminalSocketPath }
+        : {}),
+      ...(effectiveLocalAgentEnabled !== undefined
+        ? { localAgentEnabled: effectiveLocalAgentEnabled }
+        : {}),
+      accountEpoch: this.currentAccountEpoch,
+      workspaceEpoch: this.currentWorkspaceEpoch
+    })
+  }
+
   private configureBridgeInstance(instance: ActiveChildInstance): void {
-    void Promise.resolve(this.resolveConfig())
-      .then((cfg) => {
-        if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
-        this.currentAccountEpoch = Math.max(this.currentAccountEpoch, cfg.accountEpoch)
-        this.currentWorkspaceEpoch = Math.max(this.currentWorkspaceEpoch, cfg.workspaceEpoch)
-        const effectiveLocalAgentEnabled =
-          this.dataPlaneEnabled !== undefined ? this.dataPlaneEnabled : cfg.localAgentEnabled
-        instance.child.postMessage({
-          type: 'bridge:configure',
-          endpoint: cfg.endpoint,
-          uiToken: cfg.uiToken,
-          ...(cfg.clientInstanceId ? { clientInstanceId: cfg.clientInstanceId } : {}),
-          ...(cfg.daemonRunFilePath ? { daemonRunFilePath: cfg.daemonRunFilePath } : {}),
-          ...(cfg.fallbackTerminalSocketPath
-            ? { fallbackTerminalSocketPath: cfg.fallbackTerminalSocketPath }
-            : {}),
-          ...(effectiveLocalAgentEnabled !== undefined
-            ? { localAgentEnabled: effectiveLocalAgentEnabled }
-            : {}),
-          accountEpoch: this.currentAccountEpoch,
-          workspaceEpoch: this.currentWorkspaceEpoch
-        })
-      })
-      .catch((err) => {
-        if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
-        this.getLog().error(
-          'app-server-bridge',
-          `Failed to resolve config for ${instance.serviceName}: ${err instanceof Error ? err.message : String(err)}`
-        )
-        this.rejectReadyWaiters(err instanceof Error ? err : new Error(String(err)))
-      })
+    void this.configureBridgeInstanceAsync(instance).catch((err) => {
+      if (this.activeInstance !== instance || this.shuttingDown || this.disposed) return
+      this.getLog().error(
+        'app-server-bridge',
+        `Failed to resolve config for ${instance.serviceName}: ${err instanceof Error ? err.message : String(err)}`
+      )
+      this.rejectReadyWaiters(err instanceof Error ? err : new Error(String(err)))
+    })
   }
 
   private scheduleWindowReconnect(
@@ -1216,6 +1248,19 @@ export class AppServerBridgeManager {
           `Bridge window ${msg.windowId} disconnected (${serviceName}): ${redactDesktopLogText(msg.reason)}`
         )
         this.scheduleWindowReconnect(instance, msg.windowId, msg.portLeaseId)
+        return
+      }
+
+      if (msg.type === 'bridge:access-fence-applied') {
+        if (
+          msg.workspaceId &&
+          msg.reason !== 'account_signed_out' &&
+          Array.isArray(msg.fencedWindowIds)
+        ) {
+          for (const windowId of msg.fencedWindowIds) {
+            void this.reissueWindowPort(windowId, this.resolveWindowScope)
+          }
+        }
         return
       }
 

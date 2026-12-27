@@ -30,7 +30,7 @@ import {
   encodeWireFrame,
   encodeWireText,
   splitIntoWireChunks
-} from '../shared/app-server-wire.ts'
+} from '@lody/shared/app-server-wire'
 import {
   authorizeUiClientRpc,
   isWorkspaceAuthorizedForScope,
@@ -190,6 +190,7 @@ function makeFakeUdsServer(options = {}) {
   const sockPath = join(dir, 's.sock')
   const receivedRpcs = []
   const receivedBinary = []
+  const receivedFrames = []
   const connections = new Set()
   let deferResponseIds = new Set()
   const deferredReplies = new Map()
@@ -230,6 +231,7 @@ function makeFakeUdsServer(options = {}) {
 
     sock.on('data', (chunk) => {
       for (const frame of decoder.pushChunk(chunk)) {
+        receivedFrames.push(frame)
         if (frame.kind === 'ping') {
           sock.write(
             encodeWireFrame({
@@ -332,6 +334,7 @@ function makeFakeUdsServer(options = {}) {
     sockPath,
     receivedRpcs,
     receivedBinary,
+    receivedFrames,
     getSockets: () => [...connections],
     sendNotification(sock, method, params) {
       const body = encodeWireText(
@@ -1225,19 +1228,19 @@ void test('two windows own independent sockets: failing or closing one leaves th
       domain: 'extended',
       namespace: 'desktopWorkspace',
       action: 'list',
-      workspaceId: 'ws-1'
+      payload: { workspaceId: 'ws-1' }
     }
   })
-  assert.equal(ws1Res.params.command.workspaceId, 'ws-1')
+  assert.equal(ws1Res.params.command.payload.workspaceId, 'ws-1')
   const ws2Res = await client2.request(METHOD_CLIENT_EXECUTE, {
     command: {
       domain: 'extended',
       namespace: 'desktopWorkspace',
       action: 'list',
-      workspaceId: 'ws-2'
+      payload: { workspaceId: 'ws-2' }
     }
   })
-  assert.equal(ws2Res.params.command.workspaceId, 'ws-2')
+  assert.equal(ws2Res.params.command.payload.workspaceId, 'ws-2')
 
   // Forward desktop-workspace/event unchanged without requiring client/subscribe-events.
   const notes1 = []
@@ -1285,7 +1288,7 @@ void test('two windows own independent sockets: failing or closing one leaves th
       domain: 'extended',
       namespace: 'desktopWorkspace',
       action: 'ping',
-      workspaceId: 'ws-2'
+      payload: { workspaceId: 'ws-2' }
     }
   })
   assert.equal(stillAliveRes.echoMethod, METHOD_CLIENT_EXECUTE)
@@ -1317,7 +1320,7 @@ void test('two windows own independent sockets: failing or closing one leaves th
       domain: 'extended',
       namespace: 'desktopWorkspace',
       action: 'ping',
-      workspaceId: 'ws-1'
+      payload: { workspaceId: 'ws-1' }
     }
   })
   assert.equal(reconnRes.echoMethod, METHOD_CLIENT_EXECUTE)
@@ -2122,4 +2125,613 @@ void test('per-window Loro data plane authenticates over MessagePort, isolates w
   parentPort.deliver({ type: 'bridge:data-plane-control', wake: true })
   await waitUntil(() => status2.at(-1) === true && dpServer2.sockets.size === 1)
   assert.equal(await bridge2.handleInvoke('loro.isConnected', []), true)
+})
+
+void test('authorizeUiClientRpc extracts desktopWorkspace payload workspaceId and enforces window scope', () => {
+  const localScope = {
+    accountId: 'local:u1',
+    workspaceIds: [LOCAL_WORKSPACES_SCOPE],
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  }
+  const explicitScope = {
+    accountId: 'acc-1',
+    workspaceIds: ['ws-allowed'],
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  }
+
+  // camelCase payload.workspaceId
+  assert.deepEqual(
+    authorizeUiClientRpc(
+      METHOD_CLIENT_EXECUTE,
+      {
+        command: {
+          domain: 'extended',
+          namespace: 'desktopWorkspace',
+          action: 'available',
+          payload: { workspaceId: 'lw_local_1' }
+        }
+      },
+      localScope
+    ),
+    { ok: true, workspaceId: 'lw_local_1' }
+  )
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_CLIENT_EXECUTE,
+      {
+        command: {
+          domain: 'extended',
+          namespace: 'desktopWorkspace',
+          action: 'available',
+          payload: { workspaceId: 'ws-cloud-denied' }
+        }
+      },
+      localScope
+    ).ok,
+    false
+  )
+
+  // Non-canonical payload.workspace_id without canonical payload.workspaceId is rejected.
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_CLIENT_EXECUTE,
+      {
+        command: {
+          domain: 'extended',
+          namespace: 'desktopWorkspace',
+          action: 'available',
+          payload: { workspace_id: 'ws-allowed' }
+        }
+      },
+      explicitScope
+    ).ok,
+    false
+  )
+
+  // Matching secondary fields are allowed; conflicting or non-string fields are rejected.
+  assert.deepEqual(
+    authorizeUiClientRpc(
+      METHOD_CLIENT_EXECUTE,
+      {
+        command: {
+          domain: 'extended',
+          namespace: 'desktopWorkspace',
+          action: 'available',
+          workspaceId: 'ws-allowed',
+          payload: { workspaceId: 'ws-allowed' }
+        }
+      },
+      explicitScope
+    ),
+    { ok: true, workspaceId: 'ws-allowed' }
+  )
+  const conflictingDesktopCommands = [
+    {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'available',
+      workspaceId: 'lw_ok',
+      payload: { workspaceId: 'ws-secret' }
+    },
+    {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'available',
+      workspace_id: 'lw_ok',
+      payload: { workspaceId: 'ws-secret' }
+    },
+    {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'available',
+      payload: { workspaceId: 'ws-allowed', workspace_id: 'ws-secret' }
+    },
+    {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'available',
+      workspaceId: 'ws-allowed',
+      payload: {}
+    },
+    {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'available',
+      payload: { workspaceId: 123 }
+    },
+    {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'available',
+      workspaceId: null,
+      payload: { workspaceId: 'ws-allowed' }
+    }
+  ]
+  for (const command of conflictingDesktopCommands) {
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_CLIENT_EXECUTE,
+        { command },
+        { ...explicitScope, workspaceIds: ['*'] }
+      ).ok,
+      false,
+      `expected rejection for desktopWorkspace command: ${JSON.stringify(command)}`
+    )
+  }
+
+  // e2ee commands use cmd.workspace_id as canonical and reject conflicting/non-string fields.
+  const conflictingE2eeCommands = [
+    { domain: 'e2ee', action: 'desktop_status', workspace_id: 'lw_ok', workspaceId: 'ws-secret' },
+    {
+      domain: 'e2ee',
+      action: 'desktop_status',
+      workspace_id: 'lw_ok',
+      payload: { workspaceId: 'ws-secret' }
+    },
+    {
+      domain: 'e2ee',
+      action: 'desktop_status',
+      workspace_id: 'lw_ok',
+      payload: { workspace_id: 'ws-secret' }
+    },
+    { domain: 'e2ee', action: 'desktop_status', workspace_id: 42 },
+    { domain: 'e2ee', action: 'desktop_status', payload: { workspaceId: 'ws-secret' } }
+  ]
+  for (const command of conflictingE2eeCommands) {
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_CLIENT_EXECUTE,
+        { command },
+        { ...explicitScope, workspaceIds: ['*'] }
+      ).ok,
+      false,
+      `expected rejection for e2ee command: ${JSON.stringify(command)}`
+    )
+  }
+})
+
+void test('workspace-scoped bridge:access-fence isolates Window A (ws-a) from Window B (ws-b)', async (t) => {
+  const server = makeFakeUdsServer()
+  await server.start()
+  t.after(() => server.close())
+
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({
+    parentPort,
+    parentPid: process.pid,
+    probePid: () => {},
+    exit: () => {}
+  })
+  t.after(() => runtime.shutdown('test_done'))
+
+  parentPort.deliver({
+    type: 'bridge:configure',
+    endpoint: server.sockPath,
+    uiToken: 'ui-scoped-fence-token',
+    accountEpoch: 5,
+    workspaceEpoch: 3
+  })
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
+
+  const attach = async (windowId, workspaceIds) => {
+    const pair = new MockPortPair()
+    const client = new AppServerBridgeClient()
+    client.attachPort(pair.port1)
+    const fences = []
+    const ready = new Promise((resolve) => client.onReady(resolve))
+    client.onFenceUpdated((ev) => fences.push(ev))
+    parentPort.deliver(
+      {
+        type: 'attach-window',
+        windowId,
+        scope: { accountId: 'acc-1', workspaceIds, accountEpoch: 5, workspaceEpoch: 3 }
+      },
+      [pair.port2]
+    )
+    await ready
+    return { client, fences }
+  }
+
+  const winA = await attach(101, ['*'])
+  const winB = await attach(102, ['*'])
+  t.after(() => {
+    winA.client.close('test_done')
+    winB.client.close('test_done')
+  })
+
+  // Record accessed workspaces and hold one in-flight request per window.
+  const pendingA = winA.client
+    .request(METHOD_CLIENT_EXECUTE, {
+      command: {
+        domain: 'extended',
+        namespace: 'desktopWorkspace',
+        action: 'inspect',
+        schema_version: 1,
+        payload: { workspaceId: 'ws-a' }
+      },
+      defer: true,
+      tag: 'a'
+    })
+    .catch((err) => {
+      throw err
+    })
+  // Attach rejection handler so closing winA during teardown never emits unhandledRejection.
+  pendingA.catch(() => {})
+  const pendingB = winB.client.request(METHOD_CLIENT_EXECUTE, {
+    command: {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'inspect',
+      schema_version: 1,
+      payload: { workspaceId: 'ws-b' }
+    },
+    defer: true,
+    tag: 'b'
+  })
+  await new Promise((r) => {
+    const check = () => {
+      const seenA = server.receivedRpcs.some((rpc) => rpc.params?.tag === 'a')
+      const seenB = server.receivedRpcs.some((rpc) => rpc.params?.tag === 'b')
+      if (seenA && seenB) return r()
+      setImmediate(check)
+    }
+    check()
+  })
+
+  // A spoofed desktopWorkspace call (conflicting top-level workspaceId vs payload.workspaceId)
+  // on Window B must be rejected before forwarding and must never poison accessedWorkspaceIds.
+  await assert.rejects(
+    winB.client.request(METHOD_CLIENT_EXECUTE, {
+      command: {
+        domain: 'extended',
+        namespace: 'desktopWorkspace',
+        action: 'available',
+        schema_version: 1,
+        workspaceId: 'lw_ok',
+        payload: { workspaceId: 'ws-a' }
+      }
+    }),
+    (err) => err.code === -32002
+  )
+
+  const appliedPromise = parentPort.waitForMessage((m) => m.type === 'bridge:access-fence-applied')
+  parentPort.deliver({
+    type: 'bridge:access-fence',
+    accountEpoch: 5,
+    workspaceEpoch: 4,
+    workspaceId: 'ws-a',
+    reason: 'member_removed'
+  })
+  const applied = await appliedPromise
+  assert.deepEqual(applied.fencedWindowIds, [101])
+  assert.equal(applied.workspaceId, 'ws-a')
+
+  server.flushDeferred()
+
+  // Window B completes its in-flight ws-b RPC and subsequent ws-b RPCs uninterrupted.
+  const resB = await pendingB
+  assert.equal(resB.deferred, true)
+  assert.equal(winB.fences.length, 0)
+  const followUpB = await winB.client.request(METHOD_CLIENT_EXECUTE, {
+    command: {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'available',
+      schema_version: 1,
+      payload: { workspaceId: 'ws-b' }
+    }
+  })
+  assert.equal(followUpB.echoMethod, METHOD_CLIENT_EXECUTE)
+
+  // Window A received fence-updated, dropped its in-flight reply, and rejects new RPCs on old port.
+  let settledA = false
+  void pendingA.then(
+    () => {
+      settledA = true
+    },
+    () => {
+      settledA = true
+    }
+  )
+  await new Promise((r) => setImmediate(r))
+  assert.equal(winA.fences.length, 1)
+  assert.equal(winA.fences[0].workspaceEpoch, 4)
+  assert.equal(settledA, false)
+  await assert.rejects(
+    winA.client.request(METHOD_CLIENT_EXECUTE, {
+      command: {
+        domain: 'extended',
+        namespace: 'desktopWorkspace',
+        action: 'available',
+        schema_version: 1,
+        payload: { workspaceId: 'ws-a' }
+      }
+    }),
+    (err) => err.code === -32050
+  )
+})
+
+void test('WindowBridgeConnection sends periodic Ack frames during server push bursts and suppresses redundant Acks during bidirectional traffic', async (t) => {
+  const appServer = makeFakeUdsServer()
+  await appServer.start()
+  t.after(() => appServer.close())
+
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({ parentPort })
+  t.after(() => runtime.shutdown('test_cleanup'))
+
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ipc-ready')
+  parentPort.deliver({
+    type: 'bridge:configure',
+    endpoint: appServer.sockPath,
+    uiToken: 'ui-tok-ack',
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
+
+  const pair = new MockPortPair()
+  const client = new AppServerBridgeClient()
+  t.after(() => client.close('test_done'))
+  client.attachPort(pair.port1)
+  const ready = new Promise((resolve) => client.onReady(resolve))
+  const receivedNotes = []
+  client.onNotification((note) => receivedNotes.push(note))
+
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 901,
+      portLeaseId: 'lease-901',
+      scope: { accountId: 'acc-1', workspaceIds: ['ws-1'], accountEpoch: 1, workspaceEpoch: 1 }
+    },
+    [pair.port2]
+  )
+  await ready
+
+  const sock = appServer.getSockets()[0]
+  assert.ok(sock)
+
+  const waitUntil = async (pred) => {
+    const deadline = Date.now() + 2000
+    while (!pred() && Date.now() < deadline) {
+      await new Promise((r) => setImmediate(r))
+    }
+  }
+
+  // Wait for initial handshake initialized notification before counting standalone Acks.
+  await waitUntil(() => appServer.receivedRpcs.some((r) => r.method === METHOD_INITIALIZED))
+  appServer.receivedFrames.length = 0
+
+  // Push 32 server notifications with zero outbound RPCs -> bridge must emit 2 Ack frames (seqId 17 and 33, i.e., +16 each).
+  const initialAckCount = () => appServer.receivedFrames.filter((f) => f.kind === 'ack').length
+  for (let i = 0; i < 32; i += 1) {
+    appServer.sendNotification(sock, METHOD_DESKTOP_WORKSPACE_EVENT, {
+      workspaceId: 'ws-1',
+      channel: 'update',
+      payload: { idx: i }
+    })
+  }
+  await waitUntil(() => receivedNotes.length === 32 && initialAckCount() === 2)
+  const ackFrames = appServer.receivedFrames.filter((f) => f.kind === 'ack')
+  assert.equal(ackFrames.length, 2)
+  assert.ok(ackFrames[1].ackId >= ackFrames[0].ackId + 16)
+
+  // Bidirectional traffic: alternate server push and client RPC -> ackId piggybacks and markAckSent prevents standalone Ack frames.
+  appServer.receivedFrames.length = 0
+  for (let i = 0; i < 20; i += 1) {
+    const prevLen = receivedNotes.length
+    appServer.sendNotification(sock, METHOD_DESKTOP_WORKSPACE_EVENT, {
+      workspaceId: 'ws-1',
+      channel: 'update',
+      payload: { bi: i }
+    })
+    await waitUntil(() => receivedNotes.length === prevLen + 1)
+    await client.request(METHOD_CLIENT_EXECUTE, {
+      command: {
+        domain: 'extended',
+        namespace: 'desktopWorkspace',
+        action: 'ping',
+        payload: { workspaceId: 'ws-1' }
+      }
+    })
+  }
+  const biAcks = appServer.receivedFrames.filter((f) => f.kind === 'ack')
+  const biRpcs = appServer.receivedFrames.filter((f) => f.kind === 'rpc_json')
+  assert.equal(biAcks.length, 0)
+  assert.equal(biRpcs.length, 20)
+  assert.ok(biRpcs[19].ackId > biRpcs[0].ackId)
+})
+
+void test('non-JSON payloads (BigInt and cyclic objects) fail locally in AppServerBridgeClient and are isolated in WindowBridgeConnection without affecting sibling windows', async (t) => {
+  const appServer = makeFakeUdsServer()
+  await appServer.start()
+  t.after(() => appServer.close())
+
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({ parentPort })
+  t.after(() => runtime.shutdown('test_cleanup'))
+
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ipc-ready')
+  parentPort.deliver({
+    type: 'bridge:configure',
+    endpoint: appServer.sockPath,
+    uiToken: 'ui-tok-isolation',
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
+
+  const pair1 = new MockPortPair()
+  const pair2 = new MockPortPair()
+  const client2 = new AppServerBridgeClient()
+  t.after(() => {
+    pair1.port1.close()
+    client2.close('test_done')
+  })
+  client2.attachPort(pair2.port1)
+  const ready2 = new Promise((resolve) => client2.onReady(resolve))
+
+  const w1Messages = []
+  pair1.port1.onmessage = (ev) => w1Messages.push(ev.data)
+  pair1.port1.start()
+
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 911,
+      portLeaseId: 'lease-911',
+      scope: { accountId: 'acc-1', workspaceIds: ['ws-1'], accountEpoch: 1, workspaceEpoch: 1 }
+    },
+    [pair1.port2]
+  )
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 912,
+      portLeaseId: 'lease-912',
+      scope: { accountId: 'acc-1', workspaceIds: ['ws-1'], accountEpoch: 1, workspaceEpoch: 1 }
+    },
+    [pair2.port2]
+  )
+  await ready2
+
+  const waitUntil = async (pred) => {
+    const deadline = Date.now() + 2000
+    while (!pred() && Date.now() < deadline) {
+      await new Promise((r) => setImmediate(r))
+    }
+  }
+  await waitUntil(() => w1Messages.some((m) => m.type === 'ready'))
+
+  // Client-side parity: AppServerBridgeClient rejects request() and throws notify() on BigInt/cyclic.
+  const cyclic = { ok: true }
+  cyclic.self = cyclic
+  await assert.rejects(
+    client2.request(METHOD_CLIENT_EXECUTE, {
+      command: {
+        domain: 'extended',
+        namespace: 'desktopWorkspace',
+        action: 'commit',
+        payload: { patch: { seq: 1n } }
+      }
+    }),
+    TypeError
+  )
+  await assert.rejects(
+    client2.request(METHOD_CLIENT_EXECUTE, {
+      command: {
+        domain: 'extended',
+        namespace: 'desktopWorkspace',
+        action: 'commit',
+        payload: cyclic
+      }
+    }),
+    TypeError
+  )
+  assert.throws(
+    () =>
+      client2.notify(METHOD_CLIENT_EXECUTE, {
+        command: {
+          domain: 'extended',
+          namespace: 'desktopWorkspace',
+          action: 'ping',
+          payload: { seq: 1n }
+        }
+      }),
+    TypeError
+  )
+  assert.throws(
+    () =>
+      client2.notify(METHOD_CLIENT_EXECUTE, {
+        command: {
+          domain: 'extended',
+          namespace: 'desktopWorkspace',
+          action: 'ping',
+          payload: cyclic
+        }
+      }),
+    TypeError
+  )
+
+  // Raw MessagePort bypass: Window 1 sends BigInt & cyclic rpc-request and rpc-notification straight to the bridge.
+  const largeCredit = APP_SERVER_PORT_REPLENISH_THRESHOLD + 64
+  const badCommand = (payload) => ({
+    command: {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'commit',
+      payload:
+        payload === cyclic
+          ? Object.assign({ workspaceId: 'ws-1' }, payload)
+          : { workspaceId: 'ws-1', ...payload }
+    }
+  })
+  pair1.port1.postMessage({
+    type: 'rpc-request',
+    id: 'bad-bigint',
+    method: METHOD_CLIENT_EXECUTE,
+    params: badCommand({ patch: { seq: 1n } }),
+    creditBytes: largeCredit,
+    creditEpoch: 42
+  })
+  pair1.port1.postMessage({
+    type: 'rpc-request',
+    id: 'bad-cyclic',
+    method: METHOD_CLIENT_EXECUTE,
+    params: badCommand(cyclic),
+    creditBytes: 64,
+    creditEpoch: 42
+  })
+  pair1.port1.postMessage({
+    type: 'rpc-notification',
+    method: METHOD_CLIENT_EXECUTE,
+    params: badCommand({ patch: { seq: 1n } }),
+    creditBytes: 64,
+    creditEpoch: 42
+  })
+  pair1.port1.postMessage({
+    type: 'rpc-notification',
+    method: METHOD_CLIENT_EXECUTE,
+    params: badCommand(cyclic),
+    creditBytes: 64,
+    creditEpoch: 42
+  })
+
+  await waitUntil(
+    () =>
+      w1Messages.filter((m) => m.type === 'rpc-response').length === 2 &&
+      w1Messages.filter((m) => m.type === 'error').length === 2 &&
+      w1Messages.some((m) => m.type === 'credit')
+  )
+
+  const rpcResponses = w1Messages.filter((m) => m.type === 'rpc-response')
+  assert.deepEqual(
+    rpcResponses.map((r) => ({ id: r.id, code: r.error?.code })),
+    [
+      { id: 'bad-bigint', code: -32602 },
+      { id: 'bad-cyclic', code: -32602 }
+    ]
+  )
+  const errors = w1Messages.filter((m) => m.type === 'error')
+  assert.deepEqual(
+    errors.map((e) => e.code),
+    ['invalid_message', 'invalid_message']
+  )
+  const creditAck = w1Messages.find((m) => m.type === 'credit')
+  assert.ok(creditAck && creditAck.bytes >= largeCredit)
+
+  // Window 2 stays completely healthy on the same shared bridge process.
+  const okReply = await client2.request(METHOD_CLIENT_EXECUTE, {
+    command: {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'ping',
+      payload: { workspaceId: 'ws-1' }
+    }
+  })
+  assert.equal(okReply.echoMethod, METHOD_CLIENT_EXECUTE)
+  assert.equal(appServer.receivedRpcs.filter((r) => r.method === METHOD_CLIENT_EXECUTE).length, 1)
 })
