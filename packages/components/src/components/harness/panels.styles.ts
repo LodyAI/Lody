@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { hx } from './harness.tokens.stylex';
 
 /**
@@ -16,8 +17,8 @@ export const panelStyles = stylex.create({
     gap: '8px',
     paddingInline: '2px',
   },
-  plugroupTitle: { margin: 0, fontSize: '13px', fontWeight: 600, color: hx.ink },
-  plugroupHint: { fontSize: '12px', color: hx.muted },
+  plugroupTitle: { margin: 0, fontSize: text.subheadlineSize, fontWeight: 600, color: hx.ink },
+  plugroupHint: { fontSize: text.footnoteSize, color: hx.muted },
   plugroupActions: {
     marginInlineStart: 'auto',
     display: 'inline-flex',
@@ -90,7 +91,7 @@ export const panelStyles = stylex.create({
     fontWeight: 560,
     color: hx.ink,
   },
-  plugBody: { fontSize: '12px', lineHeight: 1.45, color: hx.muted },
+  plugBody: { fontSize: text.footnoteSize, lineHeight: 1.45, color: hx.muted },
   plugMeta: {
     display: 'flex',
     alignItems: 'center',
@@ -101,7 +102,7 @@ export const panelStyles = stylex.create({
   },
   plugPath: {
     fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: hx.faint,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -155,7 +156,7 @@ export const panelStyles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: '6px',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     fontWeight: 580,
     color: hx.ink,
   },
@@ -173,7 +174,7 @@ export const panelStyles = stylex.create({
     height: '18px',
     padding: '0 6px',
     borderRadius: '5px',
-    fontSize: '10.5px',
+    fontSize: text.captionSize,
     fontWeight: 500,
     color: hx.muted,
     backgroundColor: hx.sunken,
@@ -190,7 +191,7 @@ export const panelStyles = stylex.create({
   plugCompatRow: {
     display: 'grid',
     gap: '2px',
-    fontSize: '11.5px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.45,
     color: hx.text,
   },
@@ -207,7 +208,7 @@ export const panelStyles = stylex.create({
     padding: '1px 5px',
     borderRadius: '5px',
     fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
-    fontSize: '10.5px',
+    fontSize: text.captionSize,
     fontWeight: 560,
     color: hx.warn,
     backgroundColor: `color-mix(in oklab, ${hx.warn} 12%, ${hx.panel})`,
@@ -219,7 +220,7 @@ export const panelStyles = stylex.create({
   },
   plugCompatFile: {
     fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
-    fontSize: '10.5px',
+    fontSize: text.captionSize,
     color: hx.faint,
     whiteSpace: 'nowrap',
   },
@@ -230,7 +231,7 @@ export const panelStyles = stylex.create({
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
     borderTopColor: hx.lineSoft,
-    fontSize: '11.5px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.45,
     color: hx.muted,
   },
@@ -239,7 +240,7 @@ export const panelStyles = stylex.create({
     borderTopWidth: 0,
   },
   plugCompatUnverifiedLabel: {
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 560,
     color: hx.text,
   },
@@ -256,7 +257,7 @@ export const panelStyles = stylex.create({
     display: 'flex',
     alignItems: 'flex-start',
     gap: '6px',
-    fontSize: '11.5px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.45,
     color: hx.muted,
   },
@@ -264,7 +265,7 @@ export const panelStyles = stylex.create({
   plugDiagWarn: { color: hx.warn },
   plugDiagCode: {
     fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 560,
     flexShrink: 0,
   },
@@ -276,7 +277,7 @@ export const panelStyles = stylex.create({
     alignItems: 'center',
     gap: '8px',
     marginBlockEnd: '-6px',
-    fontSize: '12.5px',
+    fontSize: text.subheadlineSize,
     fontWeight: 600,
     color: hx.ink,
   },
@@ -322,8 +323,8 @@ export const panelStyles = stylex.create({
     pointerEvents: 'none',
   },
   autoName: { fontWeight: 580, color: hx.ink },
-  autoBody: { fontSize: '12px', lineHeight: 1.45, color: hx.muted },
-  autoExample: { marginBlockStart: '6px', fontSize: '11.5px', color: hx.faint },
+  autoBody: { fontSize: text.footnoteSize, lineHeight: 1.45, color: hx.muted },
+  autoExample: { marginBlockStart: '6px', fontSize: text.captionSize, color: hx.faint },
   autoGlyph: { display: 'flex', gap: '3px', marginBlockEnd: '10px' },
   autoGate: {
     width: '14px',
@@ -355,7 +356,7 @@ export const panelStyles = stylex.create({
     padding: '0 11px 0 8px',
     borderRadius: '9px',
     fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: hx.muted,
     backgroundColor: hx.panel,
     boxShadow: `0 0 0 1px ${hx.line}`,
@@ -398,7 +399,7 @@ export const panelStyles = stylex.create({
   },
   summaryRowRuled: { borderTopWidth: '1px', borderTopStyle: 'solid', borderTopColor: hx.lineSoft },
   summaryTerm: {
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: hx.faint,
     gridColumn: {
       default: 'auto',
@@ -440,7 +441,7 @@ export const panelStyles = stylex.create({
   checksCount: {
     marginInlineStart: 'auto',
     fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
-    fontSize: '11.5px',
+    fontSize: text.captionSize,
     fontWeight: 400,
     color: hx.faint,
   },
@@ -450,7 +451,7 @@ export const panelStyles = stylex.create({
     alignItems: 'center',
     gap: '8px',
     padding: '6px 0',
-    fontSize: '12.5px',
+    fontSize: text.subheadlineSize,
     color: hx.muted,
   },
   checkRowDone: { color: hx.ink },
@@ -485,7 +486,7 @@ export const panelStyles = stylex.create({
     paddingInlineStart: '7px',
     paddingInlineEnd: '7px',
     borderRadius: '6px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: 1.35,
     color: hx.text,
     backgroundColor: hx.sunken,
@@ -511,7 +512,7 @@ export const panelStyles = stylex.create({
     minHeight: '20px',
     padding: '2px 7px',
     borderRadius: '6px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: hx.faint,
     outline: { default: 'none', ':focus-visible': '2px solid transparent' },
     boxShadow: {
@@ -527,7 +528,7 @@ export const panelStyles = stylex.create({
     borderWidth: 0,
     borderRadius: '6px',
     fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
-    fontSize: { default: '11px', '@media (max-width: 639px)': '16px' },
+    fontSize: { default: text.captionSize, '@media (max-width: 639px)': text.headlineSize },
     color: hx.text,
     backgroundColor: hx.panel,
     boxShadow: {
@@ -537,7 +538,7 @@ export const panelStyles = stylex.create({
     outline: { default: 'none', ':focus-visible': '2px solid transparent' },
   },
   /** The window a model offers, beside its name in the picker. */
-  modelMeta: { fontSize: '11.5px', color: hx.faint },
+  modelMeta: { fontSize: text.captionSize, color: hx.faint },
   modelValue: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 },
   modelName: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' },
 
@@ -556,7 +557,7 @@ export const panelStyles = stylex.create({
     flexWrap: 'wrap',
     gap: '10px',
     padding: '12px 14px',
-    fontSize: '12.5px',
+    fontSize: text.footnoteSize,
     color: hx.muted,
     backgroundColor: hx.sunken,
   },
@@ -579,5 +580,5 @@ export const panelStyles = stylex.create({
     marginInlineStart: 'auto',
   },
   field: { display: 'grid', gap: '5px' },
-  fieldLabel: { fontSize: '11.5px', fontWeight: 500, color: hx.muted },
+  fieldLabel: { fontSize: text.footnoteSize, fontWeight: 500, color: hx.muted },
 });

@@ -4,7 +4,7 @@ import type { OpenSourceAttributionBundle } from './open-source-attributions';
 // Do not edit manually.
 export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-26T13:32:12.636Z",
+  "generatedAt": "2026-12-27T04:41:26.909Z",
   "entries": [
     {
       "id": "bundled-theme-ayu",
@@ -2587,16 +2587,16 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-fontsource-inter-ofl-1-1",
+      "id": "pkg-fontsource-variable-inter-ofl-1-1",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "@fontsource/inter",
+      "name": "@fontsource-variable/inter",
       "license": "OFL-1.1",
       "homepage": "https://fontsource.org/fonts/inter",
       "author": "Google Inc.",
       "description": "Self-host the Inter font in a neatly bundled NPM package.",
       "versions": [
-        "5.2.8"
+        "5.3.2"
       ]
     },
     {

@@ -96,7 +96,12 @@ import {
   type E2eeControlFailure,
 } from '@/lib/e2ee-control-failure';
 import { isWebAssemblyCryptoAvailable, ledgerStateDigest } from '@lody/e2ee-core/protocol';
-import { E2eeWebAssemblyUnavailableError } from '../../providers/cloud-e2ee-workspaces';
+import { useOptionalAuthenticatedConvex } from '../../hooks/use-authenticated-convex';
+import {
+  E2EE_WORKSPACE_ACTION_TIMEOUT_MS,
+  E2eeAccountUnavailableError,
+  E2eeWebAssemblyUnavailableError,
+} from '../../providers/cloud-e2ee-workspaces';
 
 // Retain actual incomplete reader owners across control-page unmounts.
 const retiredReaders = createWorkspaceRuntimeRetirements();
@@ -210,7 +215,15 @@ export function E2eeWorkspaceConsole({
   const scope = JSON.stringify([accountId, workspaceId, generation]);
   const manualPairing = manualPairingFor === identity;
   const scopeRef = useRef(scope);
-  const readOwner = useRef<{ publish?: () => Promise<void> } | null>(null);
+  const readOwner = useRef<{ publish?: () => Promise<void>; authChanged?: () => void } | null>(
+    null
+  );
+  const auth = useOptionalAuthenticatedConvex();
+  const liveAuth = useRef({ auth, session });
+  useLayoutEffect(() => {
+    liveAuth.current = { auth, session };
+    readOwner.current?.authChanged?.();
+  }, [auth, session]);
   scopeRef.current = scope;
   const [audited, setAudited] = useState<{
     identity: string;
@@ -296,6 +309,7 @@ export function E2eeWorkspaceConsole({
     const owner: NonNullable<typeof readOwner.current> = {};
     readOwner.current = owner;
     const isCurrent = () => !disposed && scopeRef.current === scope && readOwner.current === owner;
+    const initialAuth = liveAuth.current.auth;
     void (async () => {
       try {
         if (!isElectronRenderer() && !isWebAssemblyCryptoAvailable()) {
@@ -576,8 +590,54 @@ export function E2eeWorkspaceConsole({
             return;
           }
         }
+        // A retained creator pin needs remote continuity before pairing. Wait only
+        // here, without restarting the native reader or replaying a rejected RPC.
+        const creator =
+          nativeFailure?.code === 'missing-binding' && readerGenesis && initialAuth !== null;
+        let sessionId = initialAuth?.authSessionId;
+        const authState = () => {
+          const { auth, session } = liveAuth.current;
+          if (
+            !isCurrent() ||
+            !auth ||
+            auth.confirmedUnauthenticated ||
+            (sessionId && auth.authSessionId && sessionId !== auth.authSessionId)
+          )
+            return 'failed';
+          sessionId ??= auth.authSessionId;
+          if (auth.isAuthenticated && session.status === 'authenticated')
+            return session.user.id === accountId ? 'ready' : 'failed';
+          if (
+            auth.isLoading ||
+            auth.isRecovering ||
+            (auth.isAuthenticated && session.status === 'loading')
+          )
+            return 'pending';
+          return 'failed';
+        };
+        const waitForAuth = () => {
+          const state = authState();
+          if (state === 'ready') return;
+          if (state === 'failed') throw new E2eeAccountUnavailableError();
+          return new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => finish(false), E2EE_WORKSPACE_ACTION_TIMEOUT_MS);
+            const finish = (ready: boolean) => {
+              clearTimeout(timer);
+              owner.authChanged = undefined;
+              if (ready) resolve();
+              else reject(new E2eeAccountUnavailableError());
+            };
+            owner.authChanged = () => {
+              const next = authState();
+              if (next !== 'pending') finish(next === 'ready');
+            };
+          });
+        };
+        if (creator) await waitForAuth();
+        if (!isCurrent()) return;
         const descriptor = await port.describe({ workspaceId });
-        if (disposed) return;
+        if (creator) await waitForAuth();
+        if (!isCurrent()) return;
         if (
           descriptor.workspaceId !== workspaceId ||
           !('contentMode' in descriptor) ||
@@ -597,6 +657,7 @@ export function E2eeWorkspaceConsole({
               checkpoint: history.page.checkpoint,
             }),
           });
+          if (creator) await waitForAuth();
           if (!isCurrent()) return;
           history = appendLedgerHistory(history, page, {
             workspaceId,
@@ -689,6 +750,7 @@ export function E2eeWorkspaceConsole({
     })();
     return () => {
       disposed = true;
+      owner.authChanged?.();
       try {
         unsubscribeLedger?.();
       } catch {

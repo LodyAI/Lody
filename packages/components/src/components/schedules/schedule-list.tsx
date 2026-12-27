@@ -181,12 +181,14 @@ const styles = stylex.create({
     fontSize: '0.9em',
     lineHeight: 1.55,
     color: 'hsl(var(--muted-foreground))',
+    textWrap: 'pretty',
   },
   infoTitle: {
     display: 'block',
     marginBottom: '2px',
     fontWeight: 500,
     color: 'hsl(var(--foreground))',
+    textWrap: 'balance',
   },
   card: {
     overflow: 'hidden',
@@ -274,6 +276,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     whiteSpace: 'nowrap',
     fontSize: '0.88em',
+    fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground))',
   },
   summaryPart: { overflow: 'hidden', textOverflow: 'ellipsis', flexShrink: 1, minWidth: 0 },
@@ -342,6 +345,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontSize: '0.82em',
+    fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground))',
   },
   actions: {
@@ -395,8 +399,8 @@ const styles = stylex.create({
     textAlign: 'center',
   },
   emptyIcon: { width: '20px', height: '20px', color: 'hsl(var(--muted-foreground))' },
-  emptyTitle: { fontSize: '1em', fontWeight: 400 },
-  emptyHelp: { fontSize: '0.9em', color: 'hsl(var(--muted-foreground))' },
+  emptyTitle: { fontSize: '1em', fontWeight: 400, textWrap: 'balance' },
+  emptyHelp: { fontSize: '0.9em', color: 'hsl(var(--muted-foreground))', textWrap: 'pretty' },
   emptyAction: { marginTop: '8px' },
   sectionEmpty: {
     margin: 0,

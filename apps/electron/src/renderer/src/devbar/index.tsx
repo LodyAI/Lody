@@ -13,7 +13,7 @@ type Metrics = Awaited<ReturnType<AppServices['getDevbarMetrics']>>
 
 const percent = (value: number | null | undefined): string =>
   value == null ? '—' : `${value.toFixed(1)}%`
-const memory = (value: number | null | undefined, suffix = ' MiB'): string =>
+const memory = (value: number | null | undefined, suffix = '\u00A0MiB'): string =>
   value == null ? '—' : `${(value / 1024 / 1024).toFixed(0)}${suffix}`
 
 function readHeapUsage(): number | null {

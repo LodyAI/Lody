@@ -442,13 +442,7 @@ function DesktopGeneralSettings() {
           <SettingsSubpageRow tabId="keyboard-shortcuts" />
         </CompactSection>
 
-        <CompactSection
-          title={t('settings.general.sections.sidebar', 'Sidebar')}
-          description={t(
-            'settings.general.sidebar.description',
-            'Choose which navigation items appear in the sidebar.'
-          )}
-        >
+        <CompactSection title={t('settings.general.sections.sidebar', 'Sidebar')}>
           {botModeEnabled ? (
             <CompactRow labelId={sidebarBotLabelId} label={t('bot.nav', 'Bot')}>
               <Switch

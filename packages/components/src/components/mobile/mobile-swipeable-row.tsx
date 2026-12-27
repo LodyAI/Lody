@@ -148,7 +148,7 @@ const styles = stylex.create({
   chipLabel: {
     fontSize: '0.72rem',
     fontWeight: themeFontWeight.medium,
-    lineHeight: 1,
+    lineHeight: 1.25,
   },
   /** The chip that restores a closed conversation. */
   chipRestore: {

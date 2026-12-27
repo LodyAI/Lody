@@ -39,9 +39,10 @@ export const connectorStyles = stylex.create({
     color: colors.label,
   },
   fieldHint: {
-    fontSize: 11,
+    fontSize: text.captionSize,
     lineHeight: '1.45',
     color: colors.secondaryLabel,
+    textWrap: 'pretty',
   },
   chipRow: {
     display: 'flex',
@@ -60,7 +61,7 @@ export const connectorStyles = stylex.create({
     borderColor: colors.separator,
     backgroundColor: { default: colors.elevatedBackground, ':hover': SUBTLE_HOVER },
     color: colors.secondaryLabel,
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     cursor: 'pointer',
   },
   selectChipActive: {
@@ -84,14 +85,16 @@ export const connectorStyles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: 5,
-    height: 20,
+    minHeight: 20,
+    paddingBlock: '2px',
     paddingInline: 7,
     borderRadius: radius.full,
     backgroundColor: SUBTLE_FILL,
     color: colors.secondaryLabel,
-    fontSize: 11,
-    lineHeight: '1',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontWeight: 500,
+    fontVariantNumeric: 'tabular-nums',
     whiteSpace: 'nowrap',
     flexShrink: 0,
   },
@@ -255,11 +258,7 @@ export function resolveConnectionStatus(
   };
 }
 
-export function resolveManifestText(
-  t: TFunction,
-  fallback: string,
-  key?: string
-): string {
+export function resolveManifestText(t: TFunction, fallback: string, key?: string): string {
   return key ? t(key, fallback) : fallback;
 }
 

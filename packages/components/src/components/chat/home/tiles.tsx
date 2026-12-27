@@ -92,6 +92,7 @@ export const tileStyles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: text.captionSize,
     lineHeight: text.footnoteLeading,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   track: {

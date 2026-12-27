@@ -4447,7 +4447,7 @@ const annotationStyles = stylex.create({
     borderWidth: '1px',
     'padding-inline': 'calc(var(--spacing) * 1)',
     '--crh-annotation-font-literal':
-      'Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans SC", "PingFang SC", sans-serif',
+      '"Inter Variable", Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans SC", "PingFang SC", sans-serif',
     fontFamily: 'var(--crh-annotation-font-literal)',
     fontSize: '10px',
     fontWeight: 'var(--font-weight-semibold)',
@@ -4952,7 +4952,7 @@ const commentStyles = stylex.create({
     'padding-inline': 'calc(var(--spacing) * 3)',
     'padding-block': 'calc(var(--spacing) * 2.5)',
     '--crh-composer-font-literal':
-      'Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans SC", "PingFang SC", sans-serif',
+      '"Inter Variable", Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans SC", "PingFang SC", sans-serif',
     fontFamily: 'var(--crh-composer-font-literal)',
     fontSize: '13px',
     color: {

@@ -63,9 +63,6 @@ const styles = stylex.create({
     gap: space[2],
     paddingBlock: space[3],
     paddingInline: space[4],
-    borderBottomWidth: '1px',
-    borderBottomStyle: 'solid',
-    borderBottomColor: colors.separator,
     flexShrink: 0,
   },
   headerLeft: {
@@ -118,6 +115,7 @@ const styles = stylex.create({
     textAlign: 'center',
     color: colors.secondaryLabel,
     fontSize: text.subheadlineSize,
+    textWrap: 'pretty',
   },
 });
 

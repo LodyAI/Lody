@@ -186,7 +186,7 @@ const styles = stylex.create({
     marginBottom: '7px',
     marginInline: 0,
     maxWidth: '172px',
-    fontSize: 'calc(var(--ui-font-size, 14px) * 15 / 14)',
+    fontSize: text.calloutSize,
     lineHeight: 1.25,
     letterSpacing: '-0.02em',
     fontWeight: 600,

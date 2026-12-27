@@ -60,7 +60,8 @@ vi.mock('@tanstack/react-router', () => ({
   },
   useRouter: () => ({ history: { canGoBack: () => false, back: () => {} } }),
 }));
-vi.mock('../src/hooks/use-authenticated-convex', () => ({
+vi.mock('../src/hooks/use-authenticated-convex', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/hooks/use-authenticated-convex')>()),
   useAuthenticatedConvex: () => ({ requestAuthRecovery: vi.fn() }),
 }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));

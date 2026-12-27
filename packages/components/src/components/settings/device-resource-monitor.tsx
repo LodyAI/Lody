@@ -62,7 +62,7 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     columnGap: space[2],
-    fontSize: '11px',
+    fontSize: uiText.captionSize,
   },
   waiting: {
     display: 'flex',
@@ -92,7 +92,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: { default: space[1], [METRICS_WIDE]: space[1.5] },
     minWidth: 0,
-    fontSize: { default: '11px', [METRICS_WIDE]: '12px' },
+    fontSize: { default: uiText.captionSize, [METRICS_WIDE]: uiText.footnoteSize },
     color: colors.secondaryLabel,
   },
   metricIcon: {
@@ -118,11 +118,11 @@ const styles = stylex.create({
   statLabel: {
     flexShrink: 0,
     width: { default: '28px', [METRICS_WIDE]: '32px' },
-    fontSize: '10px',
+    fontSize: uiText.captionSize,
     color: colors.tertiaryLabel,
   },
   statValue: {
-    fontSize: { default: '12px', [METRICS_WIDE]: '14px' },
+    fontSize: { default: uiText.footnoteSize, [METRICS_WIDE]: uiText.bodySize },
     fontVariantNumeric: 'tabular-nums',
     color: colors.label,
   },
@@ -137,7 +137,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1.5],
     marginTop: space[2],
-    fontSize: '12px',
+    fontSize: uiText.footnoteSize,
     color: colors.warning,
   },
   truncatedIcon: { flexShrink: 0, width: '14px', height: '14px' },
@@ -150,7 +150,7 @@ const styles = stylex.create({
     gap: '10px',
     paddingInline: space[2],
     paddingBlock: space[1.5],
-    fontSize: '11px',
+    fontSize: uiText.captionSize,
     color: colors.secondaryLabel,
   },
   center: { textAlign: 'center' },
@@ -204,7 +204,7 @@ const styles = stylex.create({
   sessionTitle: { fontSize: { default: '0.875em', [TABLE_WIDE]: '0.8em' }, fontWeight: 400 },
   agentName: {
     display: { default: 'none', [TABLE_WIDE]: 'block' },
-    fontSize: '11px',
+    fontSize: uiText.captionSize,
     color: colors.secondaryLabel,
   },
   cellStatus: {
@@ -214,7 +214,7 @@ const styles = stylex.create({
   },
   cell: {
     display: { default: 'none', [TABLE_WIDE]: 'block' },
-    fontSize: '12px',
+    fontSize: uiText.footnoteSize,
     fontVariantNumeric: 'tabular-nums',
   },
   cellActions: {
@@ -232,7 +232,7 @@ const styles = stylex.create({
     minHeight: '32px',
     minWidth: 0,
     paddingInline: space[1],
-    fontSize: { default: '11px', '@container (min-width: 360px)': '12px' },
+    fontSize: { default: uiText.captionSize, '@container (min-width: 360px)': uiText.footnoteSize },
     fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
@@ -257,7 +257,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1.5],
     width: 'fit-content',
-    fontSize: '11px',
+    fontSize: uiText.captionSize,
     color: colors.secondaryLabel,
   },
   statusMark: {

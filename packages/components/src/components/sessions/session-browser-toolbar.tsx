@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 
@@ -62,7 +63,7 @@ const styles = stylex.create({
       ':hover': 'color-mix(in oklab, hsl(var(--primary)) 16%, transparent)',
     },
     color: colors.label,
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: '14px',
     fontWeight: 500,
     cursor: 'pointer',
@@ -83,7 +84,7 @@ const styles = stylex.create({
   },
   focusKbd: {
     fontFamily: 'inherit',
-    fontSize: '10px',
+    fontSize: text.captionSize,
     lineHeight: '12px',
     paddingInline: '4px',
     paddingBlock: '1px',

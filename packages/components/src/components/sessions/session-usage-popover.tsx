@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { ArrowLeftRight } from 'lucide-react';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { themeFontSize, themeLineHeight, themeSpace } from '../../style/theme-scale.stylex';
 import { useTranslation } from 'react-i18next';
 import type { AgentConfigId, SessionContextWindowUsage } from '@lody/shared';
@@ -449,8 +449,8 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: '10px',
     height: '20px',
-    fontSize: '11.5px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
   },
@@ -466,8 +466,8 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'baseline',
     gap: '4px',
-    fontSize: '11.5px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
   },
   stripLabel: {
     color: colors.secondaryLabel,
@@ -485,7 +485,7 @@ const styles = stylex.create({
   },
   toneWarning: { color: colors.warning },
   toneCritical: { color: colors.destructive },
-  tiny: { fontSize: '11px' },
+  tiny: { fontSize: text.captionSize },
   mono: {
     fontFamily: 'var(--font-mono)',
     fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
@@ -506,8 +506,8 @@ const styles = stylex.create({
     minWidth: 0,
   },
   sectionLabel: {
-    fontSize: '11.5px',
-    lineHeight: '16px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontWeight: 560,
     color: colors.secondaryLabel,
   },
@@ -515,8 +515,8 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: space[1.5],
-    fontSize: '11px',
-    lineHeight: '16px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: colors.secondaryLabel,
     minWidth: 0,
   },
@@ -541,8 +541,8 @@ const styles = stylex.create({
     borderTopStyle: 'solid',
     borderTopColor: colors.separator,
     paddingTop: space[2],
-    fontSize: '11px',
-    lineHeight: '16px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontVariantNumeric: 'tabular-nums',
   },
   walletRow: { display: 'flex', justifyContent: 'space-between', gap: space[3] },
@@ -557,8 +557,8 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[3],
-    fontSize: '11.5px',
-    lineHeight: '16px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontVariantNumeric: 'tabular-nums',
   },
   meterLabel: {
@@ -578,8 +578,8 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '11px',
-    lineHeight: '16px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
   },

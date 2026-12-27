@@ -6,6 +6,11 @@ import { addPhonePromptOffered } from '../src/lib/e2ee-add-phone-prompt';
 import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
 import { approverHost, NOW } from './e2ee-account-pairing-test-helpers';
 import { ForceDesktopLayoutProvider } from '../src/hooks/use-mobile';
+import {
+  AuthenticatedConvexContext,
+  type AuthenticatedConvexContextValue,
+} from '../src/hooks/use-authenticated-convex';
+import { ConvexError } from 'convex/values';
 import { act, createElement, Fragment, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
@@ -105,7 +110,7 @@ vi.mock('@/components/pages/e2ee-workspace-control-page', () => ({
       notices,
       createElement(
         'p',
-        { 'data-control-state': true },
+        { 'data-control-state': true, 'data-failure': (failure as { kind?: string })?.kind },
         (failure as { kind?: string } | undefined)?.kind === 'approval-required'
           ? 'approval-required'
           : failure
@@ -1717,6 +1722,65 @@ function roleChangePort(initialLength: 2 | 3 = 3) {
 const renderedRoles = () =>
   container.querySelector('[data-member-roles]')?.getAttribute('data-member-roles');
 
+function renderCreatorAuth(overrides: Partial<AuthenticatedConvexContextValue> = {}) {
+  const auth: AuthenticatedConvexContextValue = {
+    authSessionId: 'session-a',
+    isLoading: false,
+    isAuthenticated: true,
+    confirmedUnauthenticated: false,
+    isRecovering: false,
+    claimAutomaticCommand: () => false,
+    requestAuthRecovery: () => {},
+    ...overrides,
+  };
+  return act(async () =>
+    root.render(
+      <AuthenticatedConvexContext.Provider value={auth}>
+        <E2eeWorkspaceConsole workspaceId={workspaceId} presentation="page" blocked />
+      </AuthenticatedConvexContext.Provider>
+    )
+  );
+}
+
+it.each(['signed out', 'session replaced', 'exhausted', 'timeout', 'denied', 'unmounted'])(
+  'ends the pending creator read without replay when %s',
+  async (end) => {
+    const { port } = roleChangePort();
+    saveE2eeGenesisPin(localStorage, 'account', workspaceId, vector.anchor);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => vi.useRealTimers());
+    const reads: string[] = [];
+    port.runtime!.open = async () => {
+      throw new Error('e2ee_missing-binding');
+    };
+    port.describe = async ({ workspaceId }) => {
+      reads.push(workspaceId);
+      throw new ConvexError({ kind: 'lody.auth', code: 'unauthenticated' });
+    };
+    await renderCreatorAuth({ isLoading: true, isAuthenticated: false });
+    expect(container.querySelector('[data-control-state]')?.textContent).toBe('loading');
+    if (end === 'unmounted') {
+      await act(async () => root.render(null));
+      expect(vi.getTimerCount()).toBe(0);
+    } else if (end === 'timeout') await act(async () => vi.advanceTimersByTime(30_000));
+    else if (end === 'session replaced') await renderCreatorAuth({ authSessionId: 'session-b' });
+    else if (end === 'denied') await renderCreatorAuth();
+    else
+      await renderCreatorAuth({
+        isAuthenticated: false,
+        confirmedUnauthenticated: end === 'signed out',
+      });
+    if (end !== 'unmounted') {
+      expect(container.querySelector('[data-control-state]')?.getAttribute('data-failure')).toBe(
+        'auth'
+      );
+      await renderCreatorAuth();
+    }
+    expect(reads).toEqual(end === 'denied' ? [workspaceId] : []);
+    expect(container.querySelector('[data-testid="e2ee-auto-pair-code"]')).toBeNull();
+  }
+);
+
 it.each(['single page', 'matching suffix', 'fork'] as const)(
   'checks the creator checkpoint before requesting approval on a host without a binding (%s)',
   async (branch) => {
@@ -1728,10 +1792,14 @@ it.each(['single page', 'matching suffix', 'fork'] as const)(
     const observed = readObservedLedgerTip(localStorage, 'account', workspaceId);
     const records = branch === 'fork' ? vector.records.slice(0, 4) : roleRecords;
     const checkpoint = { length: records.length, headHash: records.at(-1)!.hash };
+    const firstPage = Promise.withResolvers<void>();
     const suffix = Promise.withResolvers<void>();
     const paged = branch !== 'single page';
+    const reads: string[] = [];
     const history: PlatformE2eeWorkspaces['history'] = async ({ cursor }) => {
+      reads.push(cursor ?? 'first');
       if (cursor) await suffix.promise;
+      else if (paged) await firstPage.promise;
       const startIndex = cursor ? 2 : 0;
       const nextCursor = paged && !cursor ? 'suffix' : null;
       return {
@@ -1750,10 +1818,15 @@ it.each(['single page', 'matching suffix', 'fork'] as const)(
     const requests: string[] = [];
     fixture.port = {
       ...port,
+      describe: (input) => {
+        reads.push('describe');
+        return port.describe(input);
+      },
       history,
       runtime: {
         ...port.runtime!,
         open: async () => {
+          reads.push('open');
           throw new Error('e2ee_missing-binding');
         },
         automaticPairingState: async () => null,
@@ -1771,10 +1844,23 @@ it.each(['single page', 'matching suffix', 'fork'] as const)(
         },
       },
     };
-    await act(async () =>
-      root.render(<E2eeWorkspaceConsole workspaceId={workspaceId} presentation="page" blocked />)
-    );
-    if (paged) expect(requests).toEqual([]);
+    if (paged) {
+      await renderCreatorAuth({ isLoading: true, isAuthenticated: false });
+      expect(reads).toEqual(['open']);
+      expect(requests).toEqual([]);
+      await renderCreatorAuth();
+      expect(reads).toEqual(['open', 'describe', 'first']);
+      await renderCreatorAuth({ isAuthenticated: false, isLoading: true, isRecovering: true });
+      await act(async () => firstPage.resolve());
+      expect(reads).toEqual(['open', 'describe', 'first']);
+      await renderCreatorAuth();
+      expect(reads).toEqual(['open', 'describe', 'first', 'suffix']);
+      expect(requests).toEqual([]);
+    } else {
+      await act(async () =>
+        root.render(<E2eeWorkspaceConsole workspaceId={workspaceId} presentation="page" blocked />)
+      );
+    }
     await act(async () => suffix.resolve());
     if (branch !== 'fork') {
       expect(container.querySelector('[data-testid="e2ee-auto-pair-code"]')?.textContent).toBe(

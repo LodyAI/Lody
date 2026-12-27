@@ -515,7 +515,7 @@ const styles = stylex.create({
     padding: themeSpace[3],
     fontFamily:
       'JetBrains Mono, SF Mono, Monaco, Inconsolata, Fira Code, Droid Sans Mono, Source Code Pro, monospace',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: '1.625',
     color: themeColors.foreground,
   },
@@ -595,7 +595,7 @@ const styles = stylex.create({
     whiteSpace: 'pre-wrap',
     overflowWrap: 'anywhere',
     fontFamily: 'var(--font-mono)',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: 1.6,
     color: colors.label,
   },

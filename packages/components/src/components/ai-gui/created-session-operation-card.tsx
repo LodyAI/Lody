@@ -3,6 +3,7 @@ import { useAtomValue } from 'jotai';
 import { selectAtom } from 'jotai/utils';
 import { Ban, Check, CheckCircle2, CircleDashed, X } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -151,7 +152,7 @@ const styles = stylex.create({
     flexShrink: 0,
     width: '14px',
     height: '14px',
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: 1,
   },
   agentName: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },

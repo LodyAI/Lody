@@ -48,7 +48,7 @@
 }
 
 /*
- * Inter and JetBrains Mono are loaded via @fontsource (see fonts.css).
+ * Inter Variable and JetBrains Mono are loaded via @fontsource (see fonts.css).
  */
 
 html,
@@ -64,11 +64,25 @@ body {
   font-family: var(--font-sans);
   font-size: var(--ui-font-size, 14px);
   line-height: 1.45;
-  /* Subpixel: the macOS default weight; `antialiased` thins text app-wide. */
+  /* Subpixel: the macOS default weight; `antialiased` thins light-mode text app-wide. */
   -webkit-font-smoothing: auto;
   -moz-osx-font-smoothing: auto;
+  /* Progressive CJK/Latin spacing in Chromium 140+ (Electron 44) and Safari 18.4+. */
+  text-autospace: normal;
   /* Prevent iOS auto font-size adjustment */
   -webkit-text-size-adjust: 100%;
+}
+
+/* Dark surfaces suffer light-on-dark halation under macOS subpixel smoothing. */
+.dark body,
+.dark-scope {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.light-scope {
+  -webkit-font-smoothing: auto;
+  -moz-osx-font-smoothing: auto;
 }
 
 /* Monospace font for code */
@@ -782,7 +796,7 @@ pre {
        file and repo names do not inherit wide Latin hyphens). */
     --font-sans-default:
       -apple-system, BlinkMacSystemFont, 'Inter Variable', 'Inter', 'PingFang SC',
-      'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', 'Helvetica Neue', Arial,
+      'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial,
       'Apple Color Emoji', 'Segoe UI Emoji', sans-serif;
     --font-sans: var(
       --lody-interface-font-family,

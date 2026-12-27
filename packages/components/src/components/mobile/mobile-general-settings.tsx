@@ -65,7 +65,7 @@ const styles = stylex.create({
   rowLabel: {
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
-    lineHeight: 1.25,
+    lineHeight: 1.375,
   },
 });
 

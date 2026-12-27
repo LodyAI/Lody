@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../style/theme-colors.stylex';
 
 import { Button, type ButtonSize } from '@lody/ui/button';
@@ -167,7 +167,7 @@ const styles = stylex.create({
   youHint: {
     flexShrink: 0,
     color: colors.tertiaryLabel,
-    fontSize: 'calc(var(--ui-font-size, 14px) * 11 / 14)',
+    fontSize: text.captionSize,
   },
   /** The visual-only switch, shifted onto the icons' ink line. */
   switchEnd: {

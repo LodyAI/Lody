@@ -179,7 +179,7 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
-    fontSize: '13px',
+    fontSize: text.subheadlineSize,
     lineHeight: 1.375,
     color: colors.label,
     cursor: 'pointer',

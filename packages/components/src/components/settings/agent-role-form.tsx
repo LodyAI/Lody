@@ -85,7 +85,7 @@ const styles = stylex.create({
     borderRadius: '4px',
     backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 5%)`,
     fontFamily: 'var(--font-mono, ui-monospace, monospace)',
-    fontSize: '11.5px',
+    fontSize: uiText.captionSize,
     color: colors.secondaryLabel,
   },
   mentionOffline: { color: colors.tertiaryLabel },

@@ -2,6 +2,7 @@ import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Skeleton } from '@lody/ui/skeleton';
 import { feedback as feedbackTokens } from '@lody/ui/feedback/feedback.tokens.stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import type { SettingsUsageRange } from './settings-data-cache';
 import {
   CELL_GAP_PX,
@@ -84,14 +85,14 @@ const styles = stylex.create({
   compositionSpace: { marginBottom: '24px' },
   line: { lineHeight: 1.45 },
   lineTiny: { fontSize: '10px' },
-  lineCaption: { fontSize: '11px' },
+  lineCaption: { fontSize: text.captionSize },
   lineFootnote: { fontSize: '0.875rem' },
   heatLegend: {
     display: 'flex',
     flexShrink: 0,
     alignItems: 'center',
     gap: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: 'hsl(var(--muted-foreground))',
   },
   composition: {

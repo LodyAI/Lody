@@ -6182,6 +6182,7 @@
   "sessions.fileViewer.office.sheetCount": "시트 {{count}}개",
   "sessions.fileViewer.office.sheets": "워크시트",
   "sessions.fileViewer.office.slideCount": "{{current}} / {{count}}",
+  "sessions.fileViewer.office.slidesSidebar": "슬라이드 사이드바",
   "sessions.fileViewer.office.tooLarge": "이 문서는 25 MB 미리보기 제한을 초과합니다. 기본 앱으로 열어 주세요.",
   "sessions.fileViewer.office.xlsxViewer": "XLSX 뷰어",
   "sessions.fileViewer.pdf.automaticZoom": "자동",

@@ -175,7 +175,7 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
-    fontSize: '13px',
+    fontSize: uiText.subheadlineSize,
     color: colors.label,
     cursor: 'pointer',
   },
@@ -185,7 +185,7 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[2],
-    fontSize: '11px',
+    fontSize: uiText.captionSize,
     color: colors.secondaryLabel,
   },
   tokenBarActions: {
@@ -203,7 +203,7 @@ const styles = stylex.create({
     paddingBlock: space[2],
     borderRadius: radius.medium,
     cornerShape: corner.shape,
-    fontSize: '12px',
+    fontSize: uiText.footnoteSize,
     lineHeight: 1.35,
   },
   testOk: {

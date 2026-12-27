@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../../../style/theme-colors.stylex';
 import { themeRadius, themeSpace } from '../../../style/theme-scale.stylex';
 
@@ -114,7 +115,7 @@ export const tourSurface = stylex.create({
     paddingBlock: themeSpace[2],
     fontFamily: 'var(--font-mono)',
     fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
-    fontSize: '11.5px',
+    fontSize: text.captionSize,
     lineHeight: 1.65,
   },
   /** One line of the diff. */
@@ -187,7 +188,7 @@ export const tourSurface = stylex.create({
     paddingBlock: '0.125rem',
     fontFamily: 'var(--font-mono)',
     fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
-    fontSize: '10px',
+    fontSize: text.captionSize,
     lineHeight: 1,
   },
   /** The label over the anchor the camera is on. */

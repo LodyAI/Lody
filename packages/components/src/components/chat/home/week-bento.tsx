@@ -506,7 +506,8 @@ export function WeekSummary({ model }: { model: HomeWeekModel }) {
         })}
       </span>
       <span>
-        {numberFormat.format(model.lines)}{' '}
+        {numberFormat.format(model.lines)}
+        {'\u00A0'}
         <span {...stylex.props(styles.summaryUnit)}>
           {t('home.week.linesUnit', 'lines', { count: model.lines })}
         </span>
