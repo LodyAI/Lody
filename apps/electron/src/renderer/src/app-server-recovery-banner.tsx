@@ -119,12 +119,18 @@ export function AppServerRecoveryBannerHost() {
         </svg>
 
         <div className="min-w-0 flex-1 space-y-1">
-          <p className="m-0 text-sm font-medium text-foreground">{t(KEYS.title)}</p>
-          <p className="m-0 text-xs text-muted-foreground">
+          <p className="m-0 text-sm font-medium text-foreground" style={{ textWrap: 'balance' }}>
+            {t(KEYS.title)}
+          </p>
+          <p className="m-0 text-xs text-muted-foreground" style={{ textWrap: 'pretty' }}>
             {t(recoveryBannerDescriptionKey(recovery))}
           </p>
           {state.error ? (
-            <p role="status" className="m-0 text-xs text-destructive">
+            <p
+              role="status"
+              className="m-0 text-xs text-destructive"
+              style={{ textWrap: 'pretty' }}
+            >
               {t(recoveryBannerErrorKey(state.error))}
             </p>
           ) : null}

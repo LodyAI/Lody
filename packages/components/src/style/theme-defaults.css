@@ -112,8 +112,9 @@
   --default-transition-duration: 0.15s;
   --default-transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
   --default-font-family:
-    PingFang SC, -apple-system, BlinkMacSystemFont, Hiragino Sans GB, Microsoft YaHei,
-    Helvetica Neue, Arial, Apple Color Emoji, Segoe UI Emoji, sans-serif;
+    -apple-system, BlinkMacSystemFont, 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI',
+    'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, 'Apple Color Emoji',
+    'Segoe UI Emoji', sans-serif;
 }
 
 :root {
