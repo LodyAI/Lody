@@ -107,7 +107,11 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
   },
   foldUsageValue: { fontSize: '1.5em', fontWeight: 600, fontVariantNumeric: 'tabular-nums' },
-  foldUsageCost: { color: colors.secondaryLabel, fontSize: uiText.footnoteSize },
+  foldUsageCost: {
+    color: colors.secondaryLabel,
+    fontSize: uiText.footnoteSize,
+    fontVariantNumeric: 'tabular-nums',
+  },
   foldUsageVisuals: { display: 'flex', alignItems: 'end', gap: space[3], marginTop: space[2] },
   foldUsageModel: {
     display: 'flex',
@@ -139,6 +143,7 @@ const styles = stylex.create({
     minWidth: 0,
     fontSize: '10px',
     lineHeight: 1.4,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
   foldUsageModelName: {
@@ -170,6 +175,7 @@ const styles = stylex.create({
     color: colors.tertiaryLabel,
     fontSize: '10px',
     lineHeight: 1,
+    fontVariantNumeric: 'tabular-nums',
   },
   inset: { marginInline: space[3] },
   heading: {

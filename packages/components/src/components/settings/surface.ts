@@ -34,7 +34,7 @@ export const settingsSurface = stylex.create({
   section: {
     display: 'flex',
     flexDirection: 'column',
-    gap: space[2],
+    gap: material.sectionGap,
     minWidth: 0,
     // The page's title opens the page; only a section after another is ruled.
     // The page gap above the rule is paid back below it, so a rule sits
@@ -67,6 +67,7 @@ export const settingsSurface = stylex.create({
     fontSize: text.bodySize,
     fontWeight: type.headingWeight,
     lineHeight: type.leading,
+    textWrap: 'balance',
     color: colors.label,
   },
   /** A group that destroys something — leave, transfer, delete — says so in its name. */
@@ -75,6 +76,7 @@ export const settingsSurface = stylex.create({
     margin: 0,
     fontSize: text.footnoteSize,
     lineHeight: type.leading,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
   sectionAside: {
@@ -148,6 +150,7 @@ export const settingsSurface = stylex.create({
     margin: 0,
     fontSize: text.footnoteSize,
     lineHeight: type.leading,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
   rowControl: {
@@ -182,10 +185,11 @@ export const settingsSurface = stylex.create({
   formGroup: { display: 'flex', flexDirection: 'column', gap: space[3], paddingTop: space[2] },
   formGroupTitle: {
     margin: 0,
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    fontWeight: 400,
-    color: colors.secondaryLabel,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    fontWeight: type.headingWeight,
+    color: colors.label,
+    textWrap: 'balance',
   },
   formGroupHint: {
     margin: 0,
@@ -335,6 +339,7 @@ export const settingsSurface = stylex.create({
     paddingBlock: '10px',
     fontSize: text.footnoteSize,
     lineHeight: 1.375,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
   /** An empty list's one line when it carries the way to fill it. */
@@ -363,12 +368,14 @@ export const settingsSurface = stylex.create({
     fontSize: text.bodySize,
     fontWeight: type.headingWeight,
     lineHeight: type.leading,
+    textWrap: 'balance',
     color: colors.label,
   },
   emptyStateDescription: {
     margin: 0,
     fontSize: text.footnoteSize,
     lineHeight: type.leading,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
   emptyStateAction: { marginTop: space[3] },
@@ -402,6 +409,7 @@ export const settingsSurface = stylex.create({
     fontWeight: type.titleWeight,
     lineHeight: 1.3,
     letterSpacing: '-0.01em',
+    textWrap: 'balance',
     color: colors.label,
   },
   /** A settings page: its sections stacked, set apart by space. */
@@ -428,6 +436,7 @@ export const settingsCatalog = stylex.create({
     margin: 0,
     fontSize: text.footnoteSize,
     lineHeight: 1.375,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
   /** The heading's name, its count and what is still syncing, on one line. */

@@ -2180,6 +2180,7 @@ const styles = stylex.create({
     lineHeight: 1.2,
     fontWeight: 600,
     letterSpacing: '-0.025em',
+    textWrap: 'balance',
     color: colors.label,
   },
   description: {
@@ -2187,6 +2188,7 @@ const styles = stylex.create({
     marginTop: space[2],
     fontSize: '14px',
     lineHeight: 1.5,
+    textWrap: 'pretty',
     color: colors.secondaryLabel,
   },
   methods: {
@@ -2225,6 +2227,7 @@ const styles = stylex.create({
     borderTopColor: colors.separator,
     fontSize: '11px',
     lineHeight: 1.6,
+    textWrap: 'pretty',
     color: colors.tertiaryLabel,
   },
   legalLink: {
@@ -2275,6 +2278,7 @@ const styles = stylex.create({
   verificationBody: {
     fontSize: themeFontSize.sm,
     lineHeight: 1.625,
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   verificationStrong: {
@@ -2374,6 +2378,7 @@ const styles = stylex.create({
     textAlign: 'center',
     fontSize: themeFontSize.xs,
     lineHeight: themeSpace[5],
+    textWrap: 'pretty',
     color: themeColors.mutedForeground,
   },
   handoffPanel: {
@@ -2393,8 +2398,6 @@ const styles = stylex.create({
   },
   handoffCardLabel: {
     fontSize: '11px',
-    textTransform: 'uppercase',
-    letterSpacing: '0.12em',
     color: 'hsl(var(--muted-foreground) / 0.8)',
   },
   handoffAccount: {
@@ -2416,6 +2419,7 @@ const styles = stylex.create({
     paddingBlock: themeSpace[2],
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
+    textWrap: 'pretty',
     color: themeColors.destructive,
   },
   errorDetail: {

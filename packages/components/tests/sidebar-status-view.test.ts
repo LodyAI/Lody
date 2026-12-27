@@ -741,13 +741,10 @@ describe('Status view write gate', () => {
 describe('CustomSnoozeDialog', () => {
   let dialogRoot: Root | undefined;
   let dialogContainer: HTMLDivElement | undefined;
-  let wasDark: boolean;
 
   beforeEach(async () => {
-    wasDark = document.documentElement.classList.contains('dark');
-    document.documentElement.classList.remove('dark');
     await initI18n('en');
-    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     dialogContainer = document.createElement('div');
     document.body.appendChild(dialogContainer);
     dialogRoot = createRoot(dialogContainer);
@@ -762,8 +759,7 @@ describe('CustomSnoozeDialog', () => {
     dialogRoot = undefined;
     dialogContainer?.remove();
     dialogContainer = undefined;
-    document.documentElement.classList.toggle('dark', wasDark);
-    vi.unstubAllGlobals();
+    document.documentElement.classList.remove('dark', 'light');
   });
 
   it('wires label and live feedback, tracks active icon-free presets, and validates future times', async () => {
