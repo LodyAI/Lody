@@ -57,10 +57,7 @@ test(
     await acp.waitForEvent((e) => e.event === 'hold-started', 20_000, 'queue hold started');
 
     const queueItem = (prompt: string) =>
-      desktop.page
-        .getByRole('button', { name: /^(Remove from queue|从队列移除)$/u })
-        .locator('../..')
-        .filter({ hasText: prompt });
+      desktop.page.locator('[data-message-queue-row]').filter({ hasText: prompt });
 
     await desktop.sendPrompt(CANCELLED_PROMPT);
     await expect(queueItem(CANCELLED_PROMPT)).toBeVisible({ timeout: 20_000 });
