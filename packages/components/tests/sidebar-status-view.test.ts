@@ -738,6 +738,16 @@ describe('Status view write gate', () => {
   });
 });
 
+// Wait for the dialog's field itself: a frame wait hangs whenever an earlier file in the
+// shared worker leaves requestAnimationFrame replaced.
+async function waitForSnoozeInput() {
+  await vi.waitFor(() => {
+    if (!document.body.querySelector('input[type="datetime-local"]')) {
+      throw new Error('Snooze dialog has not mounted its time field yet');
+    }
+  });
+}
+
 describe('CustomSnoozeDialog', () => {
   let dialogRoot: Root | undefined;
   let dialogContainer: HTMLDivElement | undefined;
@@ -776,10 +786,8 @@ describe('CustomSnoozeDialog', () => {
           onConfirm,
         })
       );
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
-      );
     });
+    await waitForSnoozeInput();
 
     const input = document.body.querySelector<HTMLInputElement>('input[type="datetime-local"]');
     expect(input).not.toBeNull();
@@ -853,10 +861,8 @@ describe('CustomSnoozeDialog', () => {
           onConfirm: vi.fn(),
         })
       );
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
-      );
     });
+    await waitForSnoozeInput();
     const lightClassName = document.body.querySelector<HTMLInputElement>(
       'input[type="datetime-local"]'
     )?.className;
@@ -871,10 +877,8 @@ describe('CustomSnoozeDialog', () => {
           onConfirm: vi.fn(),
         })
       );
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
-      );
     });
+    await waitForSnoozeInput();
     const darkClassName = document.body.querySelector<HTMLInputElement>(
       'input[type="datetime-local"]'
     )?.className;
