@@ -35,6 +35,30 @@ const buildInfo: Record<string, string> = {
   BuildDate: typeof __BUILD_DATE__ === 'string' ? __BUILD_DATE__ : 'unknown',
 };
 
+let appMounted = false;
+let bootFailureShown = false;
+
+function showBootFailure(error: unknown): void {
+  if (bootFailureShown) return;
+  bootFailureShown = true;
+  renderBootFailure(rootElement!, error, {
+    buildInfo,
+    onReload: () => window.location.reload(),
+  });
+}
+
+window.addEventListener('error', (event) => {
+  if (!appMounted) {
+    showBootFailure(event.error ?? new Error(event.message || 'Uncaught boot error'));
+  }
+});
+
+window.addEventListener('unhandledrejection', (event) => {
+  if (!appMounted) {
+    showBootFailure(event.reason ?? new Error('Unhandled boot promise rejection'));
+  }
+});
+
 async function bootstrap(): Promise<void> {
   configureLoroWasmBudget();
   const bridge = await installWebIpcBridge();
@@ -58,6 +82,7 @@ async function bootstrap(): Promise<void> {
     authClient: localAuthClient,
   });
 
+  appMounted = true;
   createRoot(rootElement!).render(
     <ErrorBoundary name="AppRoot" variant="page" showErrorDetails>
       <Provider store={jotaiStore}>
@@ -67,9 +92,4 @@ async function bootstrap(): Promise<void> {
   );
 }
 
-void bootstrap().catch((error) => {
-  renderBootFailure(rootElement, error, {
-    buildInfo,
-    onReload: () => window.location.reload(),
-  });
-});
+void bootstrap().catch(showBootFailure);

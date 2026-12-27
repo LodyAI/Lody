@@ -325,6 +325,17 @@ export async function createLocalWebServer(
           writeJson(res, 403, { ok: false, error: 'forbidden_origin' });
           return;
         }
+        if (url.pathname.startsWith('/api/local-file/')) {
+          const fileToken = url.pathname.slice('/api/local-file/'.length);
+          if (!fileToken || fileToken.includes('/')) {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          await dispatcher.fileService.serveResource(fileToken, req, res);
+          return;
+        }
+
         if (!isRequestAuthenticated(req, url)) {
           writeJson(res, 401, { ok: false, error: 'unauthorized' });
           return;
@@ -352,37 +363,31 @@ export async function createLocalWebServer(
           return;
         }
 
-        if (url.pathname.startsWith('/api/local-file/')) {
-          const fileToken = url.pathname.slice('/api/local-file/'.length);
-          if (!fileToken || fileToken.includes('/')) {
-            res.writeHead(404);
-            res.end();
-            return;
-          }
-          await dispatcher.fileService.serveResource(fileToken, req, res);
-          return;
-        }
-
         writeJson(res, 404, { ok: false, error: 'not_found' });
         return;
       }
 
-      // Require session authentication before serving UI HTML/assets when not in dev-proxy mode
-      // or when cookie is not yet set, except static assets loaded by an authenticated document.
-      if (!isRequestAuthenticated(req, url)) {
-        res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(
-          '<!doctype html><html><body style="font-family:sans-serif;padding:40px"><h2>Unauthorized</h2><p>Open the tokenized launch URL printed by <code>lody web</code>.</p></body></html>'
-        );
-        return;
-      }
-
       if (devProxyUrl) {
+        const isDocumentRoute = !path.extname(url.pathname) || url.pathname.endsWith('.html');
+        if (isDocumentRoute && !isRequestAuthenticated(req, url)) {
+          res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(
+            '<!doctype html><html><body style="font-family:sans-serif;padding:40px"><h2>Unauthorized</h2><p>Open the tokenized launch URL printed by <code>lody web</code>.</p></body></html>'
+          );
+          return;
+        }
         proxyToDevServer(req, res);
         return;
       }
 
       if (!uiDir || !existsSync(uiDir)) {
+        if (!isRequestAuthenticated(req, url)) {
+          res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(
+            '<!doctype html><html><body style="font-family:sans-serif;padding:40px"><h2>Unauthorized</h2><p>Open the tokenized launch URL printed by <code>lody web</code>.</p></body></html>'
+          );
+          return;
+        }
         const html = buildMissingUiHtml(host, boundPort);
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
@@ -400,11 +405,22 @@ export async function createLocalWebServer(
         return;
       }
 
+      const ext = path.extname(filePath).toLowerCase();
+      const isHtml = ext === '.html';
+      // Vite emits `<script type="module" crossorigin>` and `<link rel="stylesheet" crossorigin>`,
+      // which omits cookies even on same-origin requests. Static bundle assets carry no user data;
+      // HTML documents, `/api/*`, and `/ws/ipc` remain strictly authenticated.
+      if (isHtml && !isRequestAuthenticated(req, url)) {
+        res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(
+          '<!doctype html><html><body style="font-family:sans-serif;padding:40px"><h2>Unauthorized</h2><p>Open the tokenized launch URL printed by <code>lody web</code>.</p></body></html>'
+        );
+        return;
+      }
+
       try {
         const content = await readFile(filePath);
-        const ext = path.extname(filePath).toLowerCase();
         const contentType = MIME_TYPES[ext] ?? 'application/octet-stream';
-        const isHtml = ext === '.html';
         res.writeHead(200, {
           'Content-Type': contentType,
           'Content-Length': String(content.length),

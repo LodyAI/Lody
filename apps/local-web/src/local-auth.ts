@@ -6,5 +6,5 @@ import { createLodyAuthClient, type LodyAuthClient } from '@lody/components/lib/
  * Better Auth network endpoints.
  */
 export const localAuthClient: LodyAuthClient = createLodyAuthClient({
-  baseURL: 'http://localhost.invalid',
+  disableCrossDomain: true,
 });
