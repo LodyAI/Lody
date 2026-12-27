@@ -9,7 +9,7 @@ export function SessionAutomationMenu({ children }: { children: ReactNode }) {
   return (
     <Menu.Root defaultOpen>
       <Menu.Trigger render={<Button />}>
-        {t('sessions.continuation.tweaks.title', '自动化设置')}
+        {t('sessions.continuation.tweaks.title', 'Automation settings')}
       </Menu.Trigger>
       <Menu.Content xstyle={sessionAutomationMenuStyles.content}>{children}</Menu.Content>
     </Menu.Root>
