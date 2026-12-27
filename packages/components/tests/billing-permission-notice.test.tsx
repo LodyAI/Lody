@@ -712,19 +712,23 @@ describe('BillingSettingsView', () => {
   it('formats plan dates according to the selected product language', async () => {
     const currentPeriodEnd = Date.UTC(2030, 0, 25);
     await initI18n('zh_CN');
-    await renderView({
-      overview: {
-        ...freeOverview,
-        billingAccountId: 'billing_zh',
-        effectivePlanTier: 'plus',
-        entitlementSource: 'stripe',
-        subscriptionStatus: 'active',
-        billingInterval: 'month',
-        currentPeriodEnd,
-      },
-      invoices: [],
-    });
+    try {
+      await renderView({
+        overview: {
+          ...freeOverview,
+          billingAccountId: 'billing_zh',
+          effectivePlanTier: 'plus',
+          entitlementSource: 'stripe',
+          subscriptionStatus: 'active',
+          billingInterval: 'month',
+          currentPeriodEnd,
+        },
+        invoices: [],
+      });
 
-    expect(container?.textContent).toContain(formatDate(currentPeriodEnd, 'zh_CN'));
+      expect(container?.textContent).toContain(formatDate(currentPeriodEnd, 'zh_CN'));
+    } finally {
+      await initI18n('en');
+    }
   });
 });
