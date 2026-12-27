@@ -838,16 +838,18 @@ class WindowBridgeConnection {
     const sock = targetSocket ?? this.socket
     if (!sock) return
     const bytes = encodeWireText(JSON.stringify(payloadObj))
+    const ackId = this.seqAck.lastReceivedSeqId
     const frames = splitIntoWireChunks({
       kind: 'rpc_json',
       streamId: bytes.byteLength > 64 * 1024 ? this.allocateStreamId() : 0,
-      ackId: this.seqAck.lastReceivedSeqId,
+      ackId,
       payload: bytes,
       nextSeq: () => this.allocateSeq()
     })
     for (const frame of frames) {
       sock.write(encodeWireFrame(frame))
     }
+    this.seqAck.markAckSent(ackId)
   }
 
   private postToWindowWithBackpressure(
@@ -905,7 +907,11 @@ class WindowBridgeConnection {
   private handleServerMessage(raw: WireFrame): void {
     this.seqAck.recordIncoming(raw.seqId, raw.ackId)
     if (raw.kind === 'ping') {
-      this.writeWireFramesToSocket([createControlWireFrame('pong', this.seqAck.lastReceivedSeqId)])
+      const ackId = this.seqAck.lastReceivedSeqId
+      const res = this.writeWireFramesToSocket([createControlWireFrame('pong', ackId)])
+      if (res.wrote) {
+        this.seqAck.markAckSent(ackId)
+      }
       return
     }
     if (raw.kind === 'close') {
@@ -914,6 +920,13 @@ class WindowBridgeConnection {
     }
     if (raw.kind === 'ack' || raw.kind === 'pong') {
       return
+    }
+    if (this.handshakePhase === 'ready' && this.seqAck.shouldSendAck()) {
+      const ackId = this.seqAck.lastReceivedSeqId
+      const res = this.writeWireFramesToSocket([createControlWireFrame('ack', ackId)])
+      if (res.wrote) {
+        this.seqAck.markAckSent(ackId)
+      }
     }
 
     const assembled = this.reassembler.push(raw)
@@ -1261,16 +1274,20 @@ class WindowBridgeConnection {
           ...(msg.params !== undefined ? { params: msg.params } : {})
         }
         const reqBytes = encodeWireText(JSON.stringify(req))
+        const ackId = this.seqAck.lastReceivedSeqId
         const frames = splitIntoWireChunks({
           kind: 'rpc_json',
           streamId: reqBytes.byteLength > 64 * 1024 ? this.allocateStreamId() : 0,
-          ackId: this.seqAck.lastReceivedSeqId,
+          ackId,
           payload: reqBytes,
           nextSeq: () => this.allocateSeq()
         })
         const res = this.writeWireFramesToSocket(frames, true)
         wroteToSocket = res.wrote
         writeOk = res.allOk
+        if (res.wrote) {
+          this.seqAck.markAckSent(ackId)
+        }
         return
       }
 
@@ -1291,16 +1308,20 @@ class WindowBridgeConnection {
           ...(msg.params !== undefined ? { params: msg.params } : {})
         }
         const noteBytes = encodeWireText(JSON.stringify(note))
+        const ackId = this.seqAck.lastReceivedSeqId
         const frames = splitIntoWireChunks({
           kind: 'rpc_json',
           streamId: noteBytes.byteLength > 64 * 1024 ? this.allocateStreamId() : 0,
-          ackId: this.seqAck.lastReceivedSeqId,
+          ackId,
           payload: noteBytes,
           nextSeq: () => this.allocateSeq()
         })
         const res = this.writeWireFramesToSocket(frames, true)
         wroteToSocket = res.wrote
         writeOk = res.allOk
+        if (res.wrote) {
+          this.seqAck.markAckSent(ackId)
+        }
         return
       }
     } finally {

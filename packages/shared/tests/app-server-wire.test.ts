@@ -21,7 +21,9 @@ import {
   decodeWireFrame,
   encodeWireFrame,
   encodeWireText,
+  estimateJsonWireBytes,
   extractPipeIpcPath,
+  measurePortMessageBytes,
   parsePortClientMessage,
   parsePortServerMessage,
   splitIntoWireChunks,
@@ -365,5 +367,96 @@ describe('app-server-wire', () => {
       bytes: 50,
     });
     expect(extractPipeIpcPath('12345')).toBe('12345');
+  });
+
+  it('estimates UTF-8 JSON wire bytes without serialization for primitives, Unicode, binary, cycles, and caps', () => {
+    const exact = (value: unknown) => encodeWireText(JSON.stringify(value)).byteLength;
+
+    const samples: unknown[] = [
+      null,
+      true,
+      false,
+      0,
+      -0,
+      42,
+      -1234567890,
+      Number.MAX_SAFE_INTEGER,
+      Number.MIN_SAFE_INTEGER,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      '',
+      'hello world',
+      'quotes " and \\ and \n\r\t\b\f and \u0001\u001f',
+      'café naïve',
+      '你好世界',
+      'emoji 🚀👨‍💻',
+      'lone high \ud800 and low \udc00',
+      [],
+      [1, 'two', true, null, undefined, { nested: ['α', '中', '😀'] }],
+      { a: 1, b: undefined, c: 'ok', d: { e: [true, false, null] }, '键\n"': '值' },
+      {
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'client/execute',
+        params: {
+          command: { domain: 'extended', action: 'open', payload: { workspaceId: 'ws-1' } },
+        },
+      },
+    ];
+    for (const sample of samples) {
+      expect(estimateJsonWireBytes(sample)).toBe(exact(sample));
+    }
+
+    // Non-integer floats stay conservative (>= exact) without allocating.
+    for (const num of [0.5, -3.141592653589793, 1.2345678901234567e-300, -1.7976931348623157e308]) {
+      const est = estimateJsonWireBytes(num);
+      expect(est).toBeGreaterThanOrEqual(exact(num));
+      expect(est).toBeLessThanOrEqual(25);
+    }
+
+    // Binary views and ArrayBuffers report raw byteLength.
+    expect(estimateJsonWireBytes(new Uint8Array(1234))).toBe(1234);
+    expect(estimateJsonWireBytes(new ArrayBuffer(512))).toBe(512);
+    expect(estimateJsonWireBytes(new Int16Array(16))).toBe(32);
+    expect(estimateJsonWireBytes(new Date(0))).toBe(exact(new Date(0).toISOString()));
+
+    // Respects maxBytes cap and stops early.
+    const big = '中'.repeat(10_000);
+    expect(estimateJsonWireBytes(big, 1024)).toBe(1024);
+    expect(estimateJsonWireBytes({ payload: big })).toBe(exact({ payload: big }));
+
+    // Handles cycles and deep nesting safely with a bounded positive result.
+    const cyclic: Record<string, unknown> = { a: 1 };
+    cyclic.self = cyclic;
+    const cyclicBytes = estimateJsonWireBytes(cyclic, 4096);
+    expect(cyclicBytes).toBeGreaterThan(0);
+    expect(cyclicBytes).toBeLessThanOrEqual(4096);
+
+    let deep: Record<string, unknown> = { leaf: 'x' };
+    for (let i = 0; i < 100; i += 1) {
+      deep = { next: deep };
+    }
+    const deepBytes = estimateJsonWireBytes(deep, 4096);
+    expect(deepBytes).toBeGreaterThan(0);
+    expect(deepBytes).toBeLessThanOrEqual(4096);
+
+    // measurePortMessageBytes honors creditBytes, uses payload length for binary, and falls back to estimateJsonWireBytes.
+    expect(measurePortMessageBytes({ type: 'credit', bytes: 100 })).toBe(0);
+    expect(
+      measurePortMessageBytes({ type: 'rpc-notification', method: 'm', creditBytes: 77 })
+    ).toBe(77);
+    expect(
+      measurePortMessageBytes({
+        type: 'binary',
+        kind: 'doc_local_update',
+        payload: new Uint8Array(250),
+      })
+    ).toBe(250);
+    const note = {
+      type: 'rpc-notification' as const,
+      method: 'desktop-workspace/event',
+      params: { ok: true },
+    };
+    expect(measurePortMessageBytes(note)).toBe(exact(note));
   });
 });
