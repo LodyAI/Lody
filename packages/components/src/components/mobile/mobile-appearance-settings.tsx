@@ -54,6 +54,7 @@ const styles = stylex.create({
   trigger: {
     display: 'inline-flex',
     width: 'auto',
+    minHeight: themeSpace[9],
     alignItems: 'center',
     gap: themeSpace[2],
     borderRadius: themeRadius.md,

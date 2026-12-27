@@ -475,6 +475,7 @@ function MobileCloudIntegrationsSettings() {
                   {canManage ? (
                     <Button
                       size="small"
+                      height="calc(var(--spacing) * 9)"
                       onClick={() => {
                         void handleConnectGitHub();
                       }}
