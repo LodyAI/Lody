@@ -40,7 +40,6 @@ import {
 import {
   discoverAppServerForDesktop,
   getAppServerMetadataPath,
-  removeStaleAppServerMetadata,
   type AppServerDesktopDiscoveryResult
 } from './app-server-discovery'
 import {
@@ -67,9 +66,15 @@ import { onNativeBridgeEpochEvent } from './native-encrypted-workspaces'
 export type AppServerOwnership = 'none' | 'spawned' | 'attached'
 export type AppServerUpgradeState = 'idle' | 'upgraded' | 'pending_active_turns' | 'preempted'
 
+export interface SpawnedAppServerExit {
+  readonly code: number | null
+  readonly signal: NodeJS.Signals | null
+}
+
 export interface SpawnedAppServerHandle {
   readonly hostSecret?: string
   readonly pid?: number
+  readonly exited?: Promise<SpawnedAppServerExit>
   stop(): Promise<void>
 }
 
@@ -429,9 +434,14 @@ export class AppServerRuntime {
         handle.child.stderr?.on('data', (chunk) => {
           onOutput?.({ runId, stream: 'stderr', chunk: String(chunk) })
         })
+        let resolveExited!: (info: SpawnedAppServerExit) => void
+        const exited = new Promise<SpawnedAppServerExit>((resolve) => {
+          resolveExited = resolve
+        })
         const spawnedHandle: SpawnedAppServerHandle = {
           hostSecret,
           pid: handle.child.pid,
+          exited,
           stop: async () => {
             await handle
               .terminate({ gracefulSignal: 'SIGTERM', graceMs: 3_000, killWaitMs: 2_000 })
@@ -439,6 +449,7 @@ export class AppServerRuntime {
           }
         }
         handle.child.once('exit', (code, signal) => {
+          resolveExited({ code, signal })
           onOutput?.({
             runId,
             stream: 'meta',
@@ -805,7 +816,6 @@ export class AppServerRuntime {
     discovery: Extract<AppServerDesktopDiscoveryResult, { status: 'ready' }>
   ): HostControlLike | null {
     if (!discovery.hostSecret) return null
-    this.activeDataDir = discovery.dataDir
     const hostOptions = {
       dataDir: discovery.dataDir,
       packaged: app.isPackaged,
@@ -850,41 +860,81 @@ export class AppServerRuntime {
     return createdHost
   }
 
-  private async waitForOldServerExit(pid: number | undefined, timeoutMs: number): Promise<boolean> {
+  private async waitForOldServerExit(
+    pid: number | undefined,
+    timeoutMs: number,
+    gen?: number
+  ): Promise<boolean> {
     if (this.waitForServerExitFn) {
       return await this.waitForServerExitFn(pid, timeoutMs)
     }
     const deadline = Date.now() + timeoutMs
     while (Date.now() <= deadline) {
-      const pidGone = pid === undefined ? true : !this.isPidAlive(pid)
-      const disc = this.discoverEndpoint()
-      if (pidGone && disc.status === 'absent') {
+      if (gen !== undefined && this.startGeneration !== gen) {
+        return false
+      }
+      if (pid !== undefined) {
+        if (!this.isPidAlive(pid)) {
+          return true
+        }
+      } else if (this.discoverEndpoint().status === 'absent') {
         return true
       }
       await new Promise((resolve) => setTimeout(resolve, 25))
     }
-    const pidGone = pid === undefined ? true : !this.isPidAlive(pid)
-    return pidGone && this.discoverEndpoint().status === 'absent'
+    if (gen !== undefined && this.startGeneration !== gen) {
+      return false
+    }
+    if (pid !== undefined) {
+      return !this.isPidAlive(pid)
+    }
+    return this.discoverEndpoint().status === 'absent'
   }
 
   private async waitForSpawnedServerReady(
     timeoutMs: number,
     expectedPid?: number,
-    gen?: number
+    gen?: number,
+    exited?: Promise<SpawnedAppServerExit>
   ): Promise<AppServerDesktopDiscoveryResult> {
     if (this.waitForServerReadyFn) {
       return await this.waitForServerReadyFn(timeoutMs, expectedPid)
     }
     const isMatchingReady = (result: AppServerDesktopDiscoveryResult): boolean =>
       result.status === 'ready' && (!expectedPid || result.metadata?.pid === expectedPid)
+    let childExited = false
+    let wakeOnExit: (() => void) | null = null
+    if (exited) {
+      void exited.then(
+        () => {
+          childExited = true
+          wakeOnExit?.()
+        },
+        () => {
+          childExited = true
+          wakeOnExit?.()
+        }
+      )
+    }
     const deadline = Date.now() + timeoutMs
     let latest = this.discoverEndpoint()
     while (
       !isMatchingReady(latest) &&
+      !childExited &&
       Date.now() < deadline &&
       (gen === undefined || this.startGeneration === gen)
     ) {
-      await new Promise((resolve) => setTimeout(resolve, 25))
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          wakeOnExit = null
+          resolve()
+        }, 25)
+        wakeOnExit = () => {
+          clearTimeout(timer)
+          wakeOnExit = null
+          resolve()
+        }
+      })
       if (gen !== undefined && this.startGeneration !== gen) {
         break
       }
@@ -899,19 +949,20 @@ export class AppServerRuntime {
       return false
     }
 
-    this.hostPreempted = false
-    this.setRecoveryRequired(null)
-    this.upgradeState = 'idle'
-    this.upgradeMessage = null
-    this.activeAgentTurns = null
-    this.runningServerVersion = null
-    this.targetServerVersion = null
-
     let discovery = this.discoverEndpoint()
     const binaryPath = this.resolveAppServerBinary()
     const targetVersion = binaryPath ? await this.queryBinaryVersion(binaryPath) : null
     if (this.startGeneration !== gen) return false
-    this.targetServerVersion = targetVersion
+
+    let nextOwnership: AppServerOwnership = 'none'
+    let nextSpawned: SpawnedAppServerHandle | null = null
+    let nextServerInstanceId: string | null = null
+    let nextConnectionEpoch: number | null = null
+    let nextUpgradeState: AppServerUpgradeState = 'idle'
+    let nextUpgradeMessage: string | null = null
+    let nextActiveAgentTurns: number | null = null
+    let nextRunningServerVersion: string | null = null
+    const nextTargetServerVersion = targetVersion
 
     if (discovery.status === 'ready' && discovery.source === 'metadata') {
       const pid = discovery.metadata?.pid
@@ -922,14 +973,9 @@ export class AppServerRuntime {
           pidAlive: false,
           endpoint: discovery.endpoint
         })
-        if (discovery.metadata) {
-          removeStaleAppServerMetadata({
-            dataDir: discovery.dataDir,
-            metadataPath: discovery.metadataPath,
-            expectedPid: discovery.metadata.pid,
-            expectedEndpoint: discovery.metadata.endpoint
-          })
-        }
+        // Do not unlink app-server.json (avoids lstat/read/unlink TOCTOU); the new
+        // lody-app-server atomically renames over it and waitForSpawnedServerReady
+        // matches spawned.pid.
         discovery = {
           status: 'absent',
           dataDir: discovery.dataDir,
@@ -987,7 +1033,8 @@ export class AppServerRuntime {
       const readyDiscovery = await this.waitForSpawnedServerReady(
         this.spawnReadyTimeoutMs,
         spawned.pid,
-        gen
+        gen,
+        spawned.exited
       )
       if (this.startGeneration !== gen) {
         await spawned.stop().catch(() => {})
@@ -1005,37 +1052,37 @@ export class AppServerRuntime {
         return false
       }
       discovery = readyDiscovery
-      this.spawnedServer = spawned
-      this.ownership = 'spawned'
-      this.runningServerVersion = targetVersion ?? discovery.metadata?.version ?? null
+      nextSpawned = spawned
+      nextOwnership = 'spawned'
+      nextRunningServerVersion = targetVersion ?? discovery.metadata?.version ?? null
     } else if (discovery.status === 'ready') {
-      this.ownership = 'attached'
-      this.runningServerVersion = discovery.metadata?.version ?? null
+      nextOwnership = 'attached'
+      nextRunningServerVersion = discovery.metadata?.version ?? null
 
       if (
         binaryPath &&
         targetVersion &&
         discovery.hostSecret &&
-        (!this.runningServerVersion ||
-          isRunningVersionOlder(this.runningServerVersion, targetVersion))
+        (!nextRunningServerVersion ||
+          isRunningVersionOlder(nextRunningServerVersion, targetVersion))
       ) {
         existingHost = this.buildHostControlInstance(discovery)
         if (existingHost) {
           try {
             const initRes = existingHost.connect ? await existingHost.connect() : null
             if (initRes) {
-              this.serverInstanceId = initRes.serverInstanceId ?? initRes.assignedConnectionId
-              this.connectionEpoch = initRes.connectionEpoch
+              nextServerInstanceId = initRes.serverInstanceId ?? initRes.assignedConnectionId
+              nextConnectionEpoch = initRes.connectionEpoch
             }
             const status = await existingHost.agentSubsystem.status()
             if (this.startGeneration !== gen) {
               existingHost.close('start_cancelled')
               return false
             }
-            const effectiveRunningVersion = status.version ?? this.runningServerVersion
-            this.runningServerVersion = effectiveRunningVersion
-            if (status.serverInstanceId) this.serverInstanceId = status.serverInstanceId
-            this.connectionEpoch = status.connectionEpoch
+            const effectiveRunningVersion = status.version ?? nextRunningServerVersion
+            nextRunningServerVersion = effectiveRunningVersion
+            if (status.serverInstanceId) nextServerInstanceId = status.serverInstanceId
+            nextConnectionEpoch = status.connectionEpoch
 
             const needsUpgrade =
               effectiveRunningVersion !== null &&
@@ -1044,7 +1091,7 @@ export class AppServerRuntime {
             if (needsUpgrade) {
               const activeTurns =
                 typeof status.activeAgentTurns === 'number' ? status.activeAgentTurns : 0
-              this.activeAgentTurns = activeTurns
+              nextActiveAgentTurns = activeTurns
 
               if (activeTurns === 0 && existingHost.shutdownServer) {
                 await existingHost.shutdownServer({ reason: 'upgrade_handoff' })
@@ -1053,7 +1100,8 @@ export class AppServerRuntime {
 
                 const exited = await this.waitForOldServerExit(
                   status.pid ?? discovery.metadata?.pid,
-                  this.shutdownHandoffTimeoutMs
+                  this.shutdownHandoffTimeoutMs,
+                  gen
                 )
                 if (this.startGeneration !== gen) return false
                 if (!exited) {
@@ -1081,7 +1129,8 @@ export class AppServerRuntime {
                 const nextDiscovery = await this.waitForSpawnedServerReady(
                   this.spawnReadyTimeoutMs,
                   spawned.pid,
-                  gen
+                  gen,
+                  spawned.exited
                 )
                 if (this.startGeneration !== gen) {
                   await spawned.stop().catch(() => {})
@@ -1099,16 +1148,16 @@ export class AppServerRuntime {
                   return false
                 }
                 discovery = nextDiscovery
-                this.spawnedServer = spawned
-                this.ownership = 'spawned'
-                this.upgradeState = 'upgraded'
-                this.runningServerVersion = targetVersion
-                this.upgradeMessage = null
-                this.serverInstanceId = null
-                this.connectionEpoch = null
+                nextSpawned = spawned
+                nextOwnership = 'spawned'
+                nextUpgradeState = 'upgraded'
+                nextRunningServerVersion = targetVersion
+                nextUpgradeMessage = null
+                nextServerInstanceId = null
+                nextConnectionEpoch = null
               } else if (activeTurns > 0) {
-                this.upgradeState = 'pending_active_turns'
-                this.upgradeMessage = `lody-app-server v${effectiveRunningVersion} has ${activeTurns} active agent turn(s); waiting until idle before upgrading to v${targetVersion}`
+                nextUpgradeState = 'pending_active_turns'
+                nextUpgradeMessage = `lody-app-server v${effectiveRunningVersion} has ${activeTurns} active agent turn(s); waiting until idle before upgrading to v${targetVersion}`
               }
             }
           } catch (err) {
@@ -1125,41 +1174,65 @@ export class AppServerRuntime {
     }
 
     if (discovery.status !== 'ready') {
+      existingHost?.close('discovery_unavailable')
+      await nextSpawned?.stop().catch(() => {})
       return false
     }
 
     // Never send our credential to a different winner of the profile lock.
-    const spawned = this.spawnedServer
-    if (spawned?.hostSecret) {
-      if (!spawned.pid || discovery.metadata?.pid !== spawned.pid) {
-        await this.shutdown('spawn_pid_mismatch')
+    if (nextSpawned?.hostSecret) {
+      if (!nextSpawned.pid || discovery.metadata?.pid !== nextSpawned.pid) {
+        existingHost?.close('spawn_pid_mismatch')
+        await nextSpawned.stop().catch(() => {})
         return false
       }
-      discovery = { ...discovery, hostSecret: spawned.hostSecret }
+      discovery = { ...discovery, hostSecret: nextSpawned.hostSecret }
     }
 
     if (!discovery.hostSecret && !discovery.uiToken) {
       this.logWarn('[app-server-runtime] missing hostSecret/uiToken; bridge remains inactive')
+      existingHost?.close('missing_credentials')
+      await nextSpawned?.stop().catch(() => {})
       return false
     }
 
-    this.started = true
     const hostControl = existingHost ?? this.buildHostControlInstance(discovery)
-    this.hostControl = hostControl
 
-    if (hostControl?.connect && this.serverInstanceId === null) {
+    if (hostControl?.connect && nextServerInstanceId === null) {
       try {
         const initRes = await hostControl.connect()
         if (this.startGeneration !== gen) {
           hostControl.close('start_cancelled')
+          await nextSpawned?.stop().catch(() => {})
           return false
         }
-        this.serverInstanceId = initRes.serverInstanceId ?? initRes.assignedConnectionId
-        this.connectionEpoch = initRes.connectionEpoch
+        nextServerInstanceId = initRes.serverInstanceId ?? initRes.assignedConnectionId
+        nextConnectionEpoch = initRes.connectionEpoch
       } catch (err) {
         this.logWarn('[app-server-runtime] HostControl connect failed', err)
       }
     }
+
+    if (this.startGeneration !== gen) {
+      hostControl?.close('start_cancelled')
+      await nextSpawned?.stop().catch(() => {})
+      return false
+    }
+
+    this.hostPreempted = false
+    this.setRecoveryRequired(null)
+    this.spawnedServer = nextSpawned
+    this.ownership = nextOwnership
+    this.serverInstanceId = nextServerInstanceId
+    this.connectionEpoch = nextConnectionEpoch
+    this.upgradeState = nextUpgradeState
+    this.upgradeMessage = nextUpgradeMessage
+    this.activeAgentTurns = nextActiveAgentTurns
+    this.runningServerVersion = nextRunningServerVersion
+    this.targetServerVersion = nextTargetServerVersion
+    this.activeDataDir = discovery.dataDir
+    this.started = true
+    this.hostControl = hostControl
 
     const activeDiscovery = discovery
     const resolveConfig = async (): Promise<AppServerBridgeConfig> => {
@@ -1224,7 +1297,7 @@ export class AppServerRuntime {
     this.active = true
     try {
       await manager.start()
-      return true
+      return this.startGeneration === gen
     } catch (error) {
       this.logWarn('[app-server-runtime] failed to start utility bridge', error)
       await this.shutdown('bridge_start_failed')

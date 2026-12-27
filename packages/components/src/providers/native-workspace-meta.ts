@@ -187,12 +187,82 @@ export function createRendererNativeFlockDocs(workspaceId: string): ExternalFloc
     capability: EXTERNAL_FLOCK_DOCS_CAPABILITY,
     owns: (id) => isNativeFlockDocId(workspaceId, id),
     async open(flockDocId, onChange) {
-      const observationId = crypto.randomUUID();
+      let currentObservationId = crypto.randomUUID();
       let snapshot: Uint8Array | undefined;
+      let closed = false;
+      let established = false;
+      let invalidatedBeforeReady = false;
+      let reopening = false;
+      let settled = false;
       let loaded!: () => void;
-      const firstSnapshot = new Promise<void>((resolve) => (loaded = resolve));
+      let failed!: (error: unknown) => void;
+      const firstSnapshot = new Promise<void>((resolve, reject) => {
+        loaded = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        failed = (error) => {
+          if (settled) return;
+          settled = true;
+          reject(error);
+        };
+      });
+      const failFirstSnapshot = (error: unknown) => {
+        if (!settled) {
+          void firstSnapshot.catch(() => {});
+          failed(error);
+        }
+      };
       const stop = onIpcEvent(NATIVE_FLOCK_CHANNEL, ({ observationId: id, event }) => {
-        if (id !== observationId) return;
+        if (closed || id !== currentObservationId) return;
+        if (event.kind === 'invalidated') {
+          if (!established) {
+            closed = true;
+            invalidatedBeforeReady = true;
+            stop();
+            failFirstSnapshot(new Error('native_flock_observation_invalidated'));
+            return;
+          }
+          if (reopening) {
+            closed = true;
+            stop();
+            return;
+          }
+          const staleObservationId = currentObservationId;
+          const nextObservationId = crypto.randomUUID();
+          currentObservationId = nextObservationId;
+          reopening = true;
+          void Promise.resolve(api.release({ observationId: staleObservationId }))
+            .catch(() => {})
+            .then(() => {
+              if (closed || currentObservationId !== nextObservationId) {
+                reopening = false;
+                return;
+              }
+              return api
+                .openFlockDoc({ workspaceId, flockDocId, observationId: nextObservationId })
+                .then(
+                  () => {
+                    reopening = false;
+                    if (closed) {
+                      void api.release({ observationId: nextObservationId }).catch(() => {});
+                    }
+                  },
+                  () => {
+                    reopening = false;
+                    if (currentObservationId === nextObservationId && !closed) {
+                      closed = true;
+                      stop();
+                    }
+                  }
+                );
+            })
+            .catch(() => {
+              reopening = false;
+            });
+          return;
+        }
         if (event.kind === 'snapshot') {
           if (snapshot === undefined) {
             snapshot = event.file;
@@ -203,17 +273,27 @@ export function createRendererNativeFlockDocs(workspaceId: string): ExternalFloc
         }
       });
       try {
-        await api.openFlockDoc({ workspaceId, flockDocId, observationId });
+        await api.openFlockDoc({ workspaceId, flockDocId, observationId: currentObservationId });
+        if (invalidatedBeforeReady) {
+          throw new Error('native_flock_observation_invalidated');
+        }
         await firstSnapshot;
+        if (invalidatedBeforeReady) {
+          throw new Error('native_flock_observation_invalidated');
+        }
+        established = true;
       } catch (error) {
+        closed = true;
         stop();
         throw error;
       }
       return {
         snapshot,
         close: async () => {
+          if (closed) return;
+          closed = true;
           stop();
-          await api.release({ observationId });
+          await api.release({ observationId: currentObservationId });
         },
       };
     },
@@ -291,12 +371,80 @@ function rendererNativeDocs(
         await migrate(docId);
         migratedDocs.add(docId);
       }
-      const observationId = crypto.randomUUID();
+      let currentObservationId = crypto.randomUUID();
       let first: Uint8Array | undefined;
+      let closed = false;
+      let established = false;
+      let invalidatedBeforeReady = false;
+      let reopening = false;
+      let settled = false;
       let loaded!: () => void;
-      const firstSnapshot = new Promise<void>((resolve) => (loaded = resolve));
+      let failed!: (error: unknown) => void;
+      const firstSnapshot = new Promise<void>((resolve, reject) => {
+        loaded = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        failed = (error) => {
+          if (settled) return;
+          settled = true;
+          reject(error);
+        };
+      });
+      const failFirstSnapshot = (error: unknown) => {
+        if (!settled) {
+          void firstSnapshot.catch(() => {});
+          failed(error);
+        }
+      };
       const stop = onIpcEvent(NATIVE_DOC_CHANNEL, ({ observationId: id, event }) => {
-        if (id !== observationId) return;
+        if (closed || id !== currentObservationId) return;
+        if (event.kind === 'invalidated') {
+          if (!established) {
+            closed = true;
+            invalidatedBeforeReady = true;
+            stop();
+            failFirstSnapshot(new Error('native_doc_observation_invalidated'));
+            return;
+          }
+          if (reopening) {
+            closed = true;
+            stop();
+            return;
+          }
+          const staleObservationId = currentObservationId;
+          const nextObservationId = crypto.randomUUID();
+          currentObservationId = nextObservationId;
+          reopening = true;
+          void Promise.resolve(api.release({ observationId: staleObservationId }))
+            .catch(() => {})
+            .then(() => {
+              if (closed || currentObservationId !== nextObservationId) {
+                reopening = false;
+                return;
+              }
+              return api.openDoc({ workspaceId, docId, observationId: nextObservationId }).then(
+                () => {
+                  reopening = false;
+                  if (closed) {
+                    void api.release({ observationId: nextObservationId }).catch(() => {});
+                  }
+                },
+                () => {
+                  reopening = false;
+                  if (currentObservationId === nextObservationId && !closed) {
+                    closed = true;
+                    stop();
+                  }
+                }
+              );
+            })
+            .catch(() => {
+              reopening = false;
+            });
+          return;
+        }
         if (event.kind === 'snapshot') {
           if (first === undefined) {
             first = event.file;
@@ -310,17 +458,27 @@ function rendererNativeDocs(
         await api.openDoc({
           workspaceId,
           docId,
-          observationId,
+          observationId: currentObservationId,
           ...(known ? { since: { ...known.version } } : {}),
         });
+        if (invalidatedBeforeReady) {
+          throw new Error('native_doc_observation_invalidated');
+        }
         await firstSnapshot;
+        if (invalidatedBeforeReady) {
+          throw new Error('native_doc_observation_invalidated');
+        }
+        established = true;
       } catch (error) {
+        closed = true;
         stop();
         throw error;
       }
       const close = async () => {
+        if (closed) return;
+        closed = true;
         stop();
-        await api.release({ observationId });
+        await api.release({ observationId: currentObservationId });
       };
       if (!first?.byteLength) return { close };
       return known ? { update: first, close } : { snapshot: first, close };
