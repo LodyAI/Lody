@@ -603,7 +603,12 @@ export function AcpAuthenticationPanel({
     }
     closePendingAuthorizationWindow();
     pendingAuthorizationWindowRef.current =
-      !disableAutoOpenBrowser && cliType === 'builtin' && layout !== 'action'
+      !disableAutoOpenBrowser &&
+      !autoStart &&
+      cliType === 'builtin' &&
+      !protocolAuthProvider &&
+      codexAuthMode !== 'api-key' &&
+      layout !== 'action'
         ? prepareAuthorizationWindow(
             t('agents.authentication.preparingBrowser', 'Preparing {{provider}} sign-in…', {
               provider,
@@ -645,6 +650,20 @@ export function AcpAuthenticationPanel({
       onProgress: (progress) => {
         if (!startedRequestId || activeAuthenticationRef.current?.requestId !== startedRequestId) {
           return;
+        }
+        const willAutoOpenAuthorization =
+          progress.status === 'authorization' &&
+          Boolean(progress.authorizationUrl) &&
+          !progress.requiresAuthorizationConsent &&
+          !autoStart &&
+          !disableAutoOpenBrowser &&
+          isAllowedAcpAuthorizationUrl(progress.authorizationUrl!);
+        if (
+          progress.status !== 'starting' &&
+          progress.status !== 'runtime-download' &&
+          !willAutoOpenAuthorization
+        ) {
+          closePendingAuthorizationWindow();
         }
         if (progress.status === 'starting') {
           // Launch resolution finished; any managed-runtime download is done.
@@ -730,7 +749,6 @@ export function AcpAuthenticationPanel({
           setAuthorization(null);
           setBrowserOpenFallback(false);
         } else if (progress.status === 'authenticated') {
-          closePendingAuthorizationWindow();
           interactionIdRef.current = null;
           setAuthorization(null);
           setBrowserOpenFallback(false);
@@ -741,7 +759,6 @@ export function AcpAuthenticationPanel({
           setError(null);
           setPhase('verifying');
         } else if (progress.status === 'cancelled') {
-          closePendingAuthorizationWindow();
           interactionIdRef.current = null;
           setBrowserOpenFallback(false);
           setFormValues({});
@@ -750,7 +767,6 @@ export function AcpAuthenticationPanel({
           setError(null);
           setPhase('cancelled');
         } else if (progress.status === 'error') {
-          closePendingAuthorizationWindow();
           interactionIdRef.current = null;
           setBrowserOpenFallback(false);
           setFormValues({});
@@ -1809,8 +1825,9 @@ function prepareAuthorizationWindow(message: string): Window | null {
   if (typeof window === 'undefined' || isElectronRenderer() || isNativeAppShell()) {
     return null;
   }
+  let popup: Window | null = null;
   try {
-    const popup = window.open('', '_blank');
+    popup = window.open('', '_blank');
     if (!popup) return null;
     popup.opener = null;
     popup.document.title = 'Lody';
@@ -1819,6 +1836,7 @@ function prepareAuthorizationWindow(message: string): Window | null {
       'margin:0;min-height:100vh;display:grid;place-items:center;font:14px system-ui;color:#555';
     return popup;
   } catch {
+    if (popup && !popup.closed) popup.close();
     return null;
   }
 }

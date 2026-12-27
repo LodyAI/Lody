@@ -114,6 +114,9 @@ Adapter repos: [apps/cli/AGENTS.md](../../AGENTS.md).
 - Machine RPC may name only a persisted Provider `configId`; the daemon freezes
   machine/CLI/agent/launch/env/runtime fields before spawning, capability refresh included, and
   later replies can never replace that launch target.
+- Spawned authentication children must call `prepareSuppressedBrowserLaunch` (`BROWSER=none`,
+  never `NO_BROWSER`), keeping Linux D-Bus keyring vars and cleaning up temporary shims on exit
+  ([details](README.md#authentication)).
 
 ## Capabilities and titles
 
