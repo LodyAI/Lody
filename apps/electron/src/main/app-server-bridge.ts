@@ -296,6 +296,17 @@ function resolveCanonicalClientExecuteWorkspaceId(
     const candidate = readOptionalStringField(target, key, label)
     if (!candidate.ok) return candidate
     if (candidate.value !== undefined && candidate.value !== canonical.value) {
+      // Rust filters pairing candidates by payload.workspaceId. Window authorization
+      // still uses the account route, even for a single requested workspace.
+      if (
+        cmd.action === 'desktop_request_account_pairing' &&
+        canonical.value === '__account__' &&
+        target === payloadObj &&
+        key === 'workspaceId' &&
+        candidate.value.trim().length > 0
+      ) {
+        continue
+      }
       return {
         ok: false,
         message: `${label} conflicts with canonical e2ee command.workspace_id`
