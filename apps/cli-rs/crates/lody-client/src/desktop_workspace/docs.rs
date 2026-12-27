@@ -4,8 +4,8 @@ use super::access::SessionAccess;
 use super::flock::encode_uri_component;
 use super::visibility::is_native_preview_comment_doc_id;
 use super::{
-    DesktopChannel, DesktopWindow, WireBytes, encode_bytes, params, unsupported, validate_id,
-    validate_uuid,
+    DesktopChannel, DesktopWindow, ObservationId, WireBytes, encode_bytes, params, unsupported,
+    validate_id,
 };
 use crate::error::map_client_err;
 use crate::rooms::{
@@ -588,7 +588,7 @@ fn push_doc_paths_changes(window: &DesktopWindow, observation_id: &str, delta: D
 async fn open_doc(window: &Arc<DesktopWindow>, input: OpenDocParams) -> PortResult<Value> {
     validate_id(&input.workspace_id, "workspaceId")?;
     validate_replica_doc_id(&input.doc_id)?;
-    validate_uuid(&input.observation_id)?;
+    let obs_id = ObservationId::parse_uuid(&input.observation_id)?;
     let since = validate_since(input.since)?;
     let has_since = since.is_some();
 
@@ -597,11 +597,24 @@ async fn open_doc(window: &Arc<DesktopWindow>, input: OpenDocParams) -> PortResu
     let ns = window.runtime().open_namespace(&ws).await?;
     let handle = doc_handle_for(&ns, &input.doc_id);
 
+    let guard = window.register_observation(obs_id.clone())?;
+    let cancel = guard.token().clone();
+
     // Subscribe before reading the baseline so no change after the snapshot can be lost.
     let mut obs = handle.observe_updates(since);
     let mut buffered_deltas: Vec<DocUpdatesDelta> = Vec::new();
     let baseline = loop {
-        match obs.next().await {
+        let next = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "desktop window closed",
+                ));
+            }
+            ev = obs.next() => ev,
+        };
+        match next {
             Some(Observed::Snapshot(snap)) => break snap,
             Some(Observed::Delta(delta)) => buffered_deltas.push(delta),
             Some(Observed::Invalidated) => buffered_deltas.clear(),
@@ -617,45 +630,39 @@ async fn open_doc(window: &Arc<DesktopWindow>, input: OpenDocParams) -> PortResu
         }
     };
 
-    if window.is_closed() {
+    if cancel.is_cancelled() {
         return Err(PortError::new(
             PortErrorKind::Unavailable,
             "desktop window closed",
         ));
     }
 
-    push_doc_snapshot(window, &input.observation_id, &baseline.bytes, has_since);
+    push_doc_snapshot(window, obs_id.as_str(), &baseline.bytes, has_since);
     for delta in buffered_deltas {
-        push_doc_changes(window, &input.observation_id, &delta.updates);
+        push_doc_changes(window, obs_id.as_str(), &delta.updates);
     }
 
-    let obs_id = input.observation_id.clone();
     let win = Arc::clone(window);
     let doc_id = input.doc_id;
     let allowed = move |window: Arc<DesktopWindow>| {
         let (ws, doc_id) = (ws.clone(), doc_id.clone());
         async move { authorize_replica_read(&window, &ws, &doc_id).await }
     };
-    window.observe_while_allowed(
-        DesktopChannel::Doc,
-        &input.observation_id,
-        allowed,
-        async move {
-            while let Some(event) = obs.next().await {
-                match event {
-                    Observed::Snapshot(snap) => {
-                        push_doc_snapshot(&win, &obs_id, &snap.bytes, false);
-                    }
-                    Observed::Delta(delta) => {
-                        push_doc_changes(&win, &obs_id, &delta.updates);
-                    }
-                    Observed::Invalidated => {
-                        push_doc_invalidated(&win, &obs_id);
-                    }
+    window.spawn_observation_while_allowed(guard, DesktopChannel::Doc, allowed, async move {
+        while let Some(event) = obs.next().await {
+            match event {
+                Observed::Snapshot(snap) => {
+                    push_doc_snapshot(&win, obs_id.as_str(), &snap.bytes, false);
+                }
+                Observed::Delta(delta) => {
+                    push_doc_changes(&win, obs_id.as_str(), &delta.updates);
+                }
+                Observed::Invalidated => {
+                    push_doc_invalidated(&win, obs_id.as_str());
                 }
             }
-        },
-    )?;
+        }
+    });
 
     Ok(Value::Null)
 }
@@ -809,7 +816,7 @@ async fn observe_doc_paths(
 ) -> PortResult<Value> {
     validate_id(&input.workspace_id, "workspaceId")?;
     validate_session_doc_id(&input.doc_id)?;
-    validate_uuid(&input.observation_id)?;
+    let obs_id = ObservationId::parse_uuid(&input.observation_id)?;
 
     let ws = WorkspaceId(input.workspace_id);
     window
@@ -818,10 +825,23 @@ async fn observe_doc_paths(
     let ns = window.runtime().open_namespace(&ws).await?;
     let handle = doc_handle_for(&ns, &input.doc_id);
 
+    let guard = window.register_observation(obs_id.clone())?;
+    let cancel = guard.token().clone();
+
     let mut obs = handle.observe_paths();
     let mut buffered_deltas: Vec<DocPathDelta> = Vec::new();
     loop {
-        match obs.next().await {
+        let next = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "desktop window closed",
+                ));
+            }
+            ev = obs.next() => ev,
+        };
+        match next {
             Some(Observed::Snapshot(_)) => break,
             Some(Observed::Delta(delta)) => buffered_deltas.push(delta),
             Some(Observed::Invalidated) => buffered_deltas.clear(),
@@ -837,19 +857,18 @@ async fn observe_doc_paths(
         }
     }
 
-    if window.is_closed() {
+    if cancel.is_cancelled() {
         return Err(PortError::new(
             PortErrorKind::Unavailable,
             "desktop window closed",
         ));
     }
 
-    push_doc_paths_reset(window, &input.observation_id);
+    push_doc_paths_reset(window, obs_id.as_str());
     for delta in buffered_deltas {
-        push_doc_paths_changes(window, &input.observation_id, delta);
+        push_doc_paths_changes(window, obs_id.as_str(), delta);
     }
 
-    let obs_id = input.observation_id.clone();
     let win = Arc::clone(window);
     let doc_id = input.doc_id;
     let allowed = move |window: Arc<DesktopWindow>| {
@@ -860,23 +879,18 @@ async fn observe_doc_paths(
                 .await
         }
     };
-    window.observe_while_allowed(
-        DesktopChannel::DocPaths,
-        &input.observation_id,
-        allowed,
-        async move {
-            while let Some(event) = obs.next().await {
-                match event {
-                    Observed::Snapshot(_) | Observed::Invalidated => {
-                        push_doc_paths_reset(&win, &obs_id);
-                    }
-                    Observed::Delta(delta) => {
-                        push_doc_paths_changes(&win, &obs_id, delta);
-                    }
+    window.spawn_observation_while_allowed(guard, DesktopChannel::DocPaths, allowed, async move {
+        while let Some(event) = obs.next().await {
+            match event {
+                Observed::Snapshot(_) | Observed::Invalidated => {
+                    push_doc_paths_reset(&win, obs_id.as_str());
+                }
+                Observed::Delta(delta) => {
+                    push_doc_paths_changes(&win, obs_id.as_str(), delta);
                 }
             }
-        },
-    )?;
+        }
+    });
 
     Ok(Value::Null)
 }

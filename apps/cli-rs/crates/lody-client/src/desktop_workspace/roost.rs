@@ -40,7 +40,7 @@ use self::projection::{
     validate_roost_session_id, validate_workspace_id,
 };
 use super::access::{AuthorizedSession, SessionAccess};
-use super::{DesktopChannel, DesktopWindow, params, unsupported};
+use super::{DesktopChannel, DesktopWindow, ObservationId, params, unsupported};
 use crate::error::{map_client_err, push_rooms};
 use crate::port::WorkspaceRolePolicy;
 use crate::rooms::{json_from_wire_value, session_doc_id, session_roost_id};
@@ -431,13 +431,25 @@ async fn handle_observe(
     session: &AuthorizedSession,
     input: ObserveParams,
 ) -> Result<Value, RoostReadError> {
-    if input.observation_id.trim().is_empty() {
-        return Err(invalid_input("missing observationId").into());
-    }
+    let obs_id = ObservationId::parse(&input.observation_id)?;
     let OpenRoost { ns: _ns, roost, .. } = open_roost(window, session).await?;
 
+    let guard = window.register_observation(obs_id.clone())?;
+    let cancel = guard.token().clone();
+
     let mut obs = roost.observe(RoostQuery::Changes, true);
-    let initial_cursor = match obs.next().await {
+    let first = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "desktop window closed",
+            )
+            .into());
+        }
+        ev = obs.next() => ev,
+    };
+    let initial_cursor = match first {
         Some(Observed::Snapshot(val)) | Some(Observed::Delta(val)) => {
             json_from_wire_value(WireValue(val))
                 .ok()
@@ -453,7 +465,10 @@ async fn handle_observe(
         }
     };
 
-    let obs_id = input.observation_id;
+    if cancel.is_cancelled() {
+        return Err(PortError::new(PortErrorKind::Unavailable, "desktop window closed").into());
+    }
+
     let win = Arc::clone(window);
     let ws = session.workspace_id().clone();
     let target = (ws.clone(), session_doc_id(session.session_id()));
@@ -465,53 +480,48 @@ async fn handle_observe(
                 .await
         }
     };
-    window.observe_while_allowed(
-        DesktopChannel::Roost,
-        &obs_id.clone(),
-        allowed,
-        async move {
-            let mut last_cursor = initial_cursor;
-            while let Some(ev) = obs.next().await {
-                if !win.runtime().is_workspace_connected(&ws)
-                    || win.runtime().is_workspace_receive_halted(&ws)
-                {
-                    push_invalidated(&win, &obs_id);
+    window.spawn_observation_while_allowed(guard, DesktopChannel::Roost, allowed, async move {
+        let mut last_cursor = initial_cursor;
+        while let Some(ev) = obs.next().await {
+            if !win.runtime().is_workspace_connected(&ws)
+                || win.runtime().is_workspace_receive_halted(&ws)
+            {
+                push_invalidated(&win, obs_id.as_str());
+                return;
+            }
+            match ev {
+                Observed::Invalidated => {
+                    push_invalidated(&win, obs_id.as_str());
                     return;
                 }
-                match ev {
-                    Observed::Invalidated => {
-                        push_invalidated(&win, &obs_id);
-                        return;
-                    }
-                    Observed::Snapshot(val) | Observed::Delta(val) => {
-                        let target_cursor = json_from_wire_value(WireValue(val))
-                            .ok()
-                            .as_ref()
-                            .and_then(parse_roost_obs_cursor_value);
-                        let change = match (last_cursor, target_cursor) {
-                            (Some(prev), Some(target)) if target <= prev => continue,
-                            (Some(prev), Some(target)) => {
-                                let (next_cursor, classified) =
-                                    classify_roost_events_since(&roost, prev, target).await;
-                                last_cursor = Some(next_cursor);
-                                classified
-                            }
-                            (_, target) => {
-                                last_cursor = target;
-                                Some(json!({ "kind": "structure" }))
-                            }
-                        };
-                        if let Some(change_val) = change {
-                            let mut event = Map::new();
-                            event.insert("change".to_string(), change_val);
-                            win.push(DesktopChannel::Roost, &obs_id, event);
+                Observed::Snapshot(val) | Observed::Delta(val) => {
+                    let target_cursor = json_from_wire_value(WireValue(val))
+                        .ok()
+                        .as_ref()
+                        .and_then(parse_roost_obs_cursor_value);
+                    let change = match (last_cursor, target_cursor) {
+                        (Some(prev), Some(target)) if target <= prev => continue,
+                        (Some(prev), Some(target)) => {
+                            let (next_cursor, classified) =
+                                classify_roost_events_since(&roost, prev, target).await;
+                            last_cursor = Some(next_cursor);
+                            classified
                         }
+                        (_, target) => {
+                            last_cursor = target;
+                            Some(json!({ "kind": "structure" }))
+                        }
+                    };
+                    if let Some(change_val) = change {
+                        let mut event = Map::new();
+                        event.insert("change".to_string(), change_val);
+                        win.push(DesktopChannel::Roost, obs_id.as_str(), event);
                     }
                 }
             }
-            push_invalidated(&win, &obs_id);
-        },
-    )?;
+        }
+        push_invalidated(&win, obs_id.as_str());
+    });
 
     Ok(Value::Null)
 }
