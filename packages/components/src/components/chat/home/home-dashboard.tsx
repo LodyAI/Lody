@@ -1,5 +1,6 @@
 import {
   Fragment,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -18,17 +19,22 @@ import { DEFAULT_HOME_BOARD, type HomeBoard } from '@/lib/home-board';
 import type { HomeNowModel } from '@/lib/home-now';
 import { HOME_NOW_COLUMN, layoutHomeNow, solveHomeNowColumn } from '@/lib/home-now-layout';
 import type { HomeWeekAgent, HomeWeekModel } from '@/lib/home-week';
-import { LANDING_STAGE_BREATHING_PX, useLandingRoom } from '../landing-stage';
-import { morph, type MorphKind } from './morph';
+import { LANDING_STAGE_BREATHING_PX, LandingStageContext, useLandingRoom } from '../landing-stage';
 import { NowBoard, NowSummary, homeNowTotals } from './now-board';
-import type { AgentIconRenderer, UsageProps } from './tiles';
+import { canAnimateElement, type AgentIconRenderer, type UsageProps } from './tiles';
 import { WeekBento, WeekSummary } from './week-bento';
+
+const MOTION = '@media (prefers-reduced-motion: no-preference)';
+const EASE_OUT = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const ENTER_MS = 150;
+const EXIT_MS = 100;
+const SLIDE_PX = 10;
 
 const styles = stylex.create({
   dashboard: {
+    position: 'relative',
     display: 'flex',
     flexDirection: 'column',
-    gap: space[1.5],
     width: '100%',
     margin: 0,
     padding: 0,
@@ -38,6 +44,7 @@ const styles = stylex.create({
    * and the fold control keeps its place, so every press lands where the last one did.
    */
   line: {
+    position: 'relative',
     display: 'flex',
     flexWrap: 'wrap',
     justifyContent: 'center',
@@ -46,9 +53,23 @@ const styles = stylex.create({
     minWidth: 0,
     minHeight: '28px',
   },
+  /* One shared pill sitting behind the segments; glides across on board switch and fades in/out
+     on unfold/fold without ever dropping the buttons' own hover state or blocking pointers. */
+  pill: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    zIndex: 0,
+    contain: 'layout style paint',
+    pointerEvents: 'none',
+    opacity: 0,
+    borderRadius: radius.full,
+    cornerShape: corner.round,
+    backgroundColor: colors.secondaryBackground,
+  },
   segment: {
     position: 'relative',
-    isolation: 'isolate',
+    zIndex: 1,
     boxSizing: 'border-box',
     display: 'inline-flex',
     alignItems: 'center',
@@ -71,21 +92,27 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     color: colors.label,
     cursor: 'pointer',
-    ':focus-visible': { boxShadow: `none` },
+    transitionProperty: { default: 'none', [MOTION]: 'background-color, transform' },
+    transitionDuration: '120ms',
+    transitionTimingFunction: 'ease-out',
+    transform: {
+      default: 'none',
+      ':active': { default: 'none', [MOTION]: 'scale(0.985)' },
+    },
+    ':focus-visible': { boxShadow: 'none' },
   },
-  /* The open board's segment sits on a pill: the tab the board hangs from. */
+  /* The open board's segment sits over the shared pill rather than painting a second fill. */
   segmentOpen: { backgroundColor: { default: 'transparent', ':hover': 'transparent' } },
-  pill: {
-    position: 'absolute',
-    inset: 0,
-    zIndex: -1,
-    borderRadius: radius.full,
-    cornerShape: corner.round,
-    backgroundColor: colors.secondaryBackground,
+  segmentLabel: {
+    color: colors.secondaryLabel,
+    transitionProperty: { default: 'none', [MOTION]: 'color' },
+    transitionDuration: '140ms',
+    transitionTimingFunction: 'ease',
   },
-  segmentLabel: { color: colors.secondaryLabel },
   segmentLabelOpen: { color: colors.label },
   end: {
+    position: 'relative',
+    zIndex: 1,
     display: 'inline-flex',
     alignItems: 'center',
     height: '28px',
@@ -95,12 +122,42 @@ const styles = stylex.create({
   /* A hairline keeps the two summaries two phrases; beside the pill it is not needed, but it
      keeps its width so nothing after it moves. */
   divider: {
+    position: 'relative',
+    zIndex: 1,
     flexShrink: 0,
     width: '1px',
     height: '12px',
     backgroundColor: colors.separator,
+    transitionProperty: { default: 'none', [MOTION]: 'opacity' },
+    transitionDuration: '140ms',
+    transitionTimingFunction: 'ease',
   },
   dividerHidden: { opacity: 0 },
+  slot: {
+    position: 'relative',
+    width: '100%',
+  },
+  slotInlineOpen: {
+    marginTop: space[1.5],
+  },
+  /* On the landing stage the board hangs out of flow under the line, so folding, unfolding, and
+     switching boards never shift the heading or line unless the window is too short to fit it. */
+  slotFloating: {
+    position: 'absolute',
+    top: `calc(100% + ${space[1.5]})`,
+    left: 0,
+    right: 0,
+  },
+  board: {
+    position: 'relative',
+    transformOrigin: 'top center',
+  },
+  exitLayer: {
+    position: 'absolute',
+    insetBlockStart: 0,
+    insetInline: 0,
+    pointerEvents: 'none',
+  },
 });
 
 /**
@@ -114,11 +171,15 @@ function nowRowPx(uiFontPx: number): number {
 
 /** The gaps between the tiles of one column, which `homeNowBlockHeight` does not count. */
 const NOW_COLUMN_GAPS_PX = 3 * 6;
+/** The gap between the line and the open board (`space[1.5]`). */
+const BOARD_GAP_PX = 6;
+/** The line itself: what the dashboard is, folded. */
+const LINE_PX = 28;
 /**
  * The line and the gap under it: fixed, so the board's room is the same whether or not it is
  * shown (measuring the board itself would hand a folded board the gap and fold it again).
  */
-const LINE_AND_GAP_PX = 28 + 6;
+const LINE_AND_GAP_PX = LINE_PX + BOARD_GAP_PX;
 
 /**
  * Keep up to two rows of air below a busy board when the stage has only just enough room for
@@ -134,62 +195,68 @@ function compactNowRows(rows: number): number {
   return Math.max(NOW_COMPACT_MIN_ROWS, rows - NOW_COMPACT_ROW_RESERVE);
 }
 
-/** The line itself: what the dashboard is, folded. */
-const LINE_PX = 28;
-
-/**
- * At most the share of an open board that hangs below what the stage centres. The rest lifts the
- * group: opening raises the heading and the line by half of it, so the heading does not jump by
- * half the board's height. None of it hanging read as far too much travel.
- */
-export const HOME_BOARD_HANG_SHARE = 0.7;
-
-/**
- * How much more space an open board may leave above the heading than under itself. Hanging the
- * whole share in a window of middling height sank the board onto the composer with every spare
- * pixel above the heading, and the page read as out of balance; so the board sits a little low,
- * never more than this. 1.5 held the board up so far that, with the folded page lifted
- * (`HOME_FOLDED_LIFT`), opening still carried the heading well above it.
- */
-export const HOME_BOARD_MAX_TILT = 2.5;
-
-/**
- * How much of an open board (`below`: the gap and the board's slot) hangs below what the stage
- * centres, in pixels. `free` is the dashboard's room on the stage (`useLandingRoom`): the stage
- * less the rest of the group and the breathing space. Centred whole, the open group would leave
- * `spare` above and below it together; hanging `hang` moves half of it from below to above. So
- * the hang is at most its share of the board, at most what keeps the space above within
- * `HOME_BOARD_MAX_TILT` of the space below, at most what keeps the breathing space under it, and
- * at most what leaves the heading where the folded page has it: opening never moves it down.
- */
-function hangPx(free: number | null, below: number): number {
-  if (free == null || below <= 0) return 0;
-  // The stage's free space with the dashboard folded: the stage less the rest and the line.
-  const span = free + LANDING_STAGE_BREATHING_PX - LINE_PX;
-  const spare = span - below;
-  const tilt = (spare * (HOME_BOARD_MAX_TILT - 1)) / (HOME_BOARD_MAX_TILT + 1);
-  const fits = spare - LANDING_STAGE_BREATHING_PX;
-  // The folded page keeps `foldedReservePx` under its line; hanging more than the board less
-  // that would put the open heading below the folded one.
-  const still = below - foldedReservePx(free);
-  return Math.max(0, Math.floor(Math.min(below * HOME_BOARD_HANG_SHARE, tilt, fits, still)));
-}
-
 /**
  * How far the folded heading and line sit above the stage's middle, as a share of the stage's
- * free space: centred exactly, the folded page read a touch low.
+ * free space. Sitting 10% above exact centre reads optically balanced over the docked composer
+ * and leaves enough room under the line for both boards to fold, unfold, and switch with zero
+ * layout shift on normal desktop windows.
  */
-export const HOME_FOLDED_LIFT = 0.03;
+const HOME_FOLDED_LIFT = 0.1;
 
 /**
- * The space kept, unseen, under the folded line so the stage centres it `HOME_FOLDED_LIFT` higher
- * (twice the lift, since the stage splits it above and below). `free` is the dashboard's room on
- * the stage (`useLandingRoom`).
+ * Bottom margin on `<section>` when inside the landing stage (`free != null`). Because the open
+ * board hangs out of flow under the line, keeping this margin equal to the folded reserve holds
+ * the heading and line completely still whenever the board fits below them. Only when a short
+ * window leaves less room than the open board needs does the margin grow — lifting the group
+ * just enough to preserve breathing space, or matching the board's full height when the stage
+ * must scroll.
  */
-function foldedReservePx(free: number | null): number {
+function boardSpacerPx(free: number | null, below: number): number {
   if (free == null) return 0;
   const span = free + LANDING_STAGE_BREATHING_PX - LINE_PX;
-  return Math.max(0, Math.floor(2 * HOME_FOLDED_LIFT * span));
+  const reserve = Math.max(0, Math.floor(2 * HOME_FOLDED_LIFT * span));
+  if (below <= 0) return reserve;
+  const total = below + LANDING_STAGE_BREATHING_PX;
+  return Math.max(reserve, Math.min(2 * total - span, total));
+}
+
+type PillRect = { x: number; y: number; width: number; height: number };
+
+function pillFrame(rect: PillRect): { transform: string; width: string; height: string } {
+  return {
+    transform: `translate3d(${rect.x}px, ${rect.y}px, 0)`,
+    width: `${rect.width}px`,
+    height: `${rect.height}px`,
+  };
+}
+
+function samePillRect(a: PillRect | null, b: PillRect): boolean {
+  return a != null && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
+function measureSegmentRect(button: HTMLElement): PillRect {
+  return {
+    x: button.offsetLeft,
+    y: button.offsetTop,
+    width: button.offsetWidth,
+    height: button.offsetHeight,
+  };
+}
+
+function sanitizeExitClone(source: HTMLElement, topOffsetPx: number): HTMLElement {
+  // `cloneNode(true)` on an HTMLElement returns an HTMLElement, typed as `Node` by DOM lib.
+  const clone = source.cloneNode(true) as HTMLElement;
+  clone.removeAttribute('id');
+  clone.removeAttribute('data-testid');
+  clone.style.animation = 'none';
+  if (topOffsetPx !== 0) clone.style.top = `${topOffsetPx}px`;
+  for (const node of clone.querySelectorAll('*')) {
+    node.removeAttribute('id');
+    node.removeAttribute('data-testid');
+    // Freeze first-visit CSS keyframe bars/wall at their resting state instead of replaying from 0.
+    if (node instanceof HTMLElement) node.style.animation = 'none';
+  }
+  return clone;
 }
 
 /**
@@ -199,27 +266,17 @@ function foldedReservePx(free: number | null): number {
  * where every segment shows its summary. A pure picture of its props (the open board is
  * controlled when `board` is passed); `HomeDashboardHost` supplies the real ones.
  *
- * On the landing stage an open board has a slot under the line, and the slot is the board's own
- * measured height: an expanded board is exactly as tall as what it shows. The slot used to
- * reserve the tallest board the lists could make, which left a band of nothing between the tiles
- * and the composer and pushed the heading up by it; the rows are still capped by the room the
- * stage has (`useLandingRoom`), so the board never grows past what the window can hold. The
- * board hangs from the line and only its own height changes.
+ * On the landing stage the board hangs out of flow under the line while `<section>` keeps a
+ * constant reserve margin (`HOME_FOLDED_LIFT`). Whenever the board fits below the line — which
+ * covers folded, quiet, week, and busy states on desktop windows — the heading and line stay at
+ * the exact same pixel with zero layout shift. Only on a short window where the open board would
+ * crowd the composer does the margin expand to lift the group smoothly, or let the stage scroll
+ * when even the lifted stage is shorter than a forced-open board.
  *
- * Folding and unfolding move the group less than centring would: part of an open board is not
- * part of what the stage centres, but hangs below the line toward the composer (its height taken
- * back with a negative bottom margin, `hangPx`), and the rest lifts the heading and the line.
- * The hang is at most a share of the board (`HOME_BOARD_HANG_SHARE`) and at most what keeps the
- * page in balance (`HOME_BOARD_MAX_TILT`), so the board sits a little low, never sunk onto the
- * composer. Centring the whole open board moved the heading by half the board's height at every
- * fold, far too much travel; hanging all of it, or 70% of it with no balance limit, sat the
- * board too low; keeping the slot while folded left a band of nothing under a one-line page.
- * Folded, the heading and the line sit a little above the stage's middle (`HOME_FOLDED_LIFT`),
- * which also leaves opening less to travel.
- *
- * The "now" board is given the rows the room holds, and when even one row per list does not fit
- * it shows folded into the line without changing the remembered board. Opening it from the line
- * then shows it anyway, and the stage scrolls: the person asked for it.
+ * All transitions run on live DOM nodes via the Web Animations API (boards animate `transform`
+ * and `opacity`; the layout-contained shared pill glides `transform` and `width`): no
+ * full-document View Transition snapshots, no `flushSync`, no pointer-event lock, and every
+ * toggle is immediately interruptible.
  */
 export function HomeDashboard({
   board,
@@ -255,18 +312,23 @@ export function HomeDashboard({
 
   const [lastOpen, setLastOpen] = useState<HomeBoard>(open ?? DEFAULT_HOME_BOARD);
 
+  const landing = useContext(LandingStageContext);
   const sectionRef = useRef<HTMLElement>(null);
   const lineRef = useRef<HTMLDivElement>(null);
+  const pillRef = useRef<HTMLSpanElement>(null);
+  const segmentRefs = useRef<Partial<Record<HomeBoard, HTMLButtonElement | null>>>({});
   const boardRef = useRef<HTMLDivElement>(null);
+  const exitLayerRef = useRef<HTMLDivElement>(null);
   const dashboardRoom = useLandingRoom(sectionRef);
   const room = dashboardRoom == null ? null : Math.max(0, dashboardRoom - LINE_AND_GAP_PX);
   const [uiFontPx, setUiFontPx] = useState(14);
   const rowsRoom =
     room == null ? null : Math.floor((room - NOW_COLUMN_GAPS_PX) / nowRowPx(uiFontPx));
-  // The slot is the measured board height, not a reserved tallest board, so an open board is
-  // exactly as tall as what it shows.
-  const [boardHeight, setBoardHeight] = useState<number | null>(null);
-  const slot = boardHeight;
+  // Cache each board's measured height separately so unfolding one board never reuses the other's.
+  const [boardHeights, setBoardHeights] = useState<Record<HomeBoard, number | null>>({
+    now: null,
+    week: null,
+  });
   // Rows taken back after the board measured taller than its room, for the room they were
   // measured in (the row arithmetic is close, not exact).
   const [slack, setSlack] = useState({ room, rows: 0 });
@@ -293,59 +355,271 @@ export function HomeDashboard({
   const [forced, setForced] = useState(false);
   if (forced && nowFits) setForced(false);
   const shown = open === 'now' && !nowFits && !forced ? null : open;
-  const below = shown && slot != null ? LINE_AND_GAP_PX - LINE_PX + slot : 0;
-  const hang = hangPx(dashboardRoom, below);
-  // Both the open hang and the folded reserve are the section's bottom margin.
-  const margin = shown ? -hang : foldedReservePx(dashboardRoom);
 
+  const activeHeight = shown != null ? boardHeights[shown] : null;
+  const below = shown != null && activeHeight != null ? BOARD_GAP_PX + activeHeight : 0;
+  const margin = boardSpacerPx(dashboardRoom, below);
+
+  // Mark a board seen only when transitioning away from it, so live updates during its first
+  // visit never cut off count-ups or first-reveal meter fills mid-flight.
+  const [seenBoards, setSeenBoards] = useState<ReadonlySet<HomeBoard>>(() => new Set());
+  const animateNow = animate && !seenBoards.has('now');
+  const animateWeek = animate && !seenBoards.has('week');
+
+  // Measure the open board's height (and react to live content changes via ResizeObserver) so
+  // compact-window fitting and short-stage bottom spacing stay exact.
   useLayoutEffect(() => {
     const section = sectionRef.current;
-    if (!section) return;
+    if (!section) return undefined;
     const size = Number.parseFloat(getComputedStyle(section).getPropertyValue('--ui-font-size'));
     if (Number.isFinite(size) && size > 0) setUiFontPx(size);
-    const height = boardRef.current?.offsetHeight ?? 0;
-    if (height > 0 && height !== boardHeight) setBoardHeight(height);
-    if (shown === 'now' && nowFits && room != null && height > room) {
-      setSlack({ room, rows: slackRows + 1 });
-    }
-  }, [room, shown, nowFits, slackRows, maxRows, boardHeight]);
+    const boardElement = boardRef.current;
+    if (!shown || !boardElement) return undefined;
+    const measure = () => {
+      const height = boardElement.offsetHeight;
+      if (height > 0) {
+        setBoardHeights((current) =>
+          current[shown] === height ? current : { ...current, [shown]: height }
+        );
+      }
+      if (shown === 'now' && nowFits && room != null && height > room) {
+        setSlack((current) =>
+          current.room === room ? { room, rows: current.rows + 1 } : { room, rows: 1 }
+        );
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(measure);
+    observer.observe(boardElement);
+    return () => observer.disconnect();
+  }, [room, shown, nowFits, maxRows]);
 
-  // The pill keeps its own transition name only across a board switch, where its
-  // snapshot glides between the segments; appearing or leaving with a fold, an own
-  // name would fade it in place instead of riding its segment's snapshot.
-  const lastShown = useRef<HomeBoard | null>(null);
+  const prevShownRef = useRef<HomeBoard | null>(shown);
+  const enterAnimRef = useRef<Animation | null>(null);
+  const exitAnimRef = useRef<Animation | null>(null);
+  const pillAnimRef = useRef<Animation | null>(null);
+  const pillRectRef = useRef<PillRect | null>(null);
+  const groupAnimRef = useRef<Animation | null>(null);
+  const lineTopBeforeToggleRef = useRef<number | null>(null);
+
+  // On short windows where the open board genuinely exceeds the space below the folded line,
+  // FLIP-glide `landing.group` as one rigid piece. Runs before pill DOM writes so the layout
+  // read never forces a style flush; `lineTopBeforeToggleRef` is cleared post-paint so multi-pass
+  // `boardHeights`/`slack` measurements settle onto the final target cleanly.
   useLayoutEffect(() => {
-    lastShown.current = shown;
-  });
-  const pillTravels = shown != null && lastShown.current != null;
+    const beforeTop = lineTopBeforeToggleRef.current;
+    if (beforeTop == null) return;
+    const line = lineRef.current;
+    const group = landing?.group ?? null;
+    if (!line || !group || !canAnimateElement(group)) return;
+    groupAnimRef.current?.cancel();
+    groupAnimRef.current = null;
+    const afterTop = line.getBoundingClientRect().top;
+    const deltaY = beforeTop - afterTop;
+    if (Math.abs(deltaY) < 0.5) return;
+    groupAnimRef.current = group.animate(
+      [{ transform: `translate3d(0, ${deltaY}px, 0)` }, { transform: 'translate3d(0, 0, 0)' }],
+      { duration: ENTER_MS, easing: EASE_OUT }
+    );
+  }, [margin, landing]);
+
+  // Sync the shared sliding pill and animate the incoming board in one layout effect so
+  // `prevShownRef` is read and updated in one place.
+  useLayoutEffect(() => {
+    const previousShown = prevShownRef.current;
+    prevShownRef.current = shown;
+
+    const pill = pillRef.current;
+    const line = lineRef.current;
+    let resizeObserver: ResizeObserver | undefined;
+
+    if (pill && line) {
+      const place = (rect: PillRect) => {
+        Object.assign(pill.style, pillFrame(rect));
+      };
+
+      let previousRect = pillRectRef.current;
+      let startOpacity: number | null = null;
+      if (pillAnimRef.current?.playState === 'running') {
+        const computed = getComputedStyle(pill);
+        const opacity = Number.parseFloat(computed.opacity);
+        if (Number.isFinite(opacity)) startOpacity = opacity;
+        if (typeof DOMMatrix === 'function') {
+          const matrix = new DOMMatrix(computed.transform);
+          const width = Number.parseFloat(computed.width);
+          const height = Number.parseFloat(computed.height);
+          if (Number.isFinite(width) && Number.isFinite(height)) {
+            previousRect = { x: matrix.m41, y: matrix.m42, width, height };
+          }
+        }
+      }
+
+      const targetButton = shown ? (segmentRefs.current[shown] ?? null) : null;
+      const nextRect = targetButton ? measureSegmentRect(targetButton) : null;
+
+      pillAnimRef.current?.cancel();
+      pillAnimRef.current = null;
+
+      if (nextRect) {
+        place(nextRect);
+        pill.style.opacity = '1';
+        pillRectRef.current = nextRect;
+        if (canAnimateElement(pill)) {
+          if (previousShown != null && previousShown !== shown && previousRect) {
+            const fromFrame =
+              previousRect.height === nextRect.height
+                ? {
+                    transform: pillFrame(previousRect).transform,
+                    width: pillFrame(previousRect).width,
+                  }
+                : pillFrame(previousRect);
+            const toFrame =
+              previousRect.height === nextRect.height
+                ? { transform: pillFrame(nextRect).transform, width: pillFrame(nextRect).width }
+                : pillFrame(nextRect);
+            pillAnimRef.current = pill.animate([fromFrame, toFrame], {
+              duration: ENTER_MS,
+              easing: EASE_OUT,
+            });
+          } else if (previousShown == null) {
+            pillAnimRef.current = pill.animate([{ opacity: startOpacity ?? 0 }, { opacity: 1 }], {
+              duration: EXIT_MS,
+              easing: EASE_OUT,
+            });
+          }
+        }
+      } else {
+        if (previousRect) place(previousRect);
+        pill.style.opacity = '0';
+        if (previousShown != null && canAnimateElement(pill)) {
+          pillAnimRef.current = pill.animate([{ opacity: startOpacity ?? 1 }, { opacity: 0 }], {
+            duration: EXIT_MS,
+            easing: EASE_OUT,
+          });
+        }
+      }
+
+      // Observe both segments as well as the line: centered siblings changing width (e.g.
+      // "All caught up" -> 3 counters) shift the active segment's offsetLeft without resizing it.
+      if (typeof ResizeObserver !== 'undefined' && targetButton) {
+        resizeObserver = new ResizeObserver(() => {
+          const updated = measureSegmentRect(targetButton);
+          if (samePillRect(pillRectRef.current, updated)) return;
+          pillRectRef.current = updated;
+          place(updated);
+        });
+        resizeObserver.observe(line);
+        for (const button of Object.values(segmentRefs.current)) {
+          if (button) resizeObserver.observe(button);
+        }
+      }
+    }
+
+    enterAnimRef.current?.cancel();
+    enterAnimRef.current = null;
+
+    const boardElement = boardRef.current;
+    if (shown && boardElement && previousShown !== shown && canAnimateElement(boardElement)) {
+      if (previousShown == null) {
+        enterAnimRef.current = boardElement.animate(
+          [
+            { opacity: 0, transform: 'translate3d(0, -4px, 0) scale(0.994)' },
+            { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+          ],
+          { duration: ENTER_MS, easing: EASE_OUT }
+        );
+      } else {
+        const dx = shown === 'week' ? SLIDE_PX : -SLIDE_PX;
+        enterAnimRef.current = boardElement.animate(
+          [
+            { opacity: 0, transform: `translate3d(${dx}px, 0, 0)` },
+            { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+          ],
+          { duration: ENTER_MS, easing: EASE_OUT }
+        );
+      }
+    }
+
+    return () => resizeObserver?.disconnect();
+  }, [shown]);
+
+  // Clear the toggle anchor after paint so all synchronous layout passes can reuse it, while a
+  // later window resize never replays a stale FLIP.
+  useEffect(() => {
+    lineTopBeforeToggleRef.current = null;
+  }, [shown, margin]);
+
+  useEffect(
+    () => () => {
+      enterAnimRef.current?.cancel();
+      exitAnimRef.current?.cancel();
+      pillAnimRef.current?.cancel();
+      groupAnimRef.current?.cancel();
+    },
+    []
+  );
 
   const show = (next: HomeBoard | null) => {
-    if (next == null) {
-      // Folding: take the pill's own name off before the transition captures
-      // the open state, so it isn't a snapshot of its own fading away where the
-      // open board was; it leaves as part of its segment, which travels home.
-      const pill = sectionRef.current?.querySelector<HTMLElement>('[data-home-pill]');
-      if (pill) pill.style.viewTransitionName = 'none';
+    // Ignore clicks on a read-only controlled board so we never spawn an orphan exit clone.
+    if (board !== undefined && !onBoardChange) return;
+
+    lineTopBeforeToggleRef.current = lineRef.current?.getBoundingClientRect().top ?? null;
+
+    // Clone the outgoing board DOM node directly into the static exit layer so folding and
+    // switching never remount a second React subtree or flash unmeasured layout.
+    exitAnimRef.current?.cancel();
+    exitAnimRef.current = null;
+    const exitLayer = exitLayerRef.current;
+    exitLayer?.replaceChildren();
+
+    const outgoing = boardRef.current;
+    if (shown != null && next !== shown) {
+      setSeenBoards((current) => {
+        if (current.has(shown)) return current;
+        const updated = new Set(current);
+        updated.add(shown);
+        return updated;
+      });
+      if (exitLayer && canAnimateElement(outgoing)) {
+        // Standalone fold drops `slotInlineOpen`'s 6px top margin immediately; offset the clone so
+        // it stays anchored while fading out.
+        const topOffsetPx = dashboardRoom == null && next == null ? BOARD_GAP_PX : 0;
+        const clone = sanitizeExitClone(outgoing, topOffsetPx);
+        exitLayer.appendChild(clone);
+        const keyframes: Keyframe[] =
+          next == null
+            ? [
+                { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+                { opacity: 0, transform: 'translate3d(0, -3px, 0) scale(0.996)' },
+              ]
+            : [
+                { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+                {
+                  opacity: 0,
+                  transform: `translate3d(${next === 'week' ? -SLIDE_PX : SLIDE_PX}px, 0, 0)`,
+                },
+              ];
+        const anim = clone.animate(keyframes, {
+          duration: EXIT_MS,
+          easing: EASE_OUT,
+          fill: 'forwards',
+        });
+        exitAnimRef.current = anim;
+        void anim.finished
+          .then(() => {
+            clone.remove();
+          })
+          .catch(() => {
+            clone.remove();
+          });
+      }
     }
-    const order: HomeBoard[] = ['now', 'week'];
-    const kind: MorphKind =
-      next == null
-        ? 'fold'
-        : shown == null
-          ? 'unfold'
-          : order.indexOf(next) > order.indexOf(shown)
-            ? 'next'
-            : 'previous';
-    morph(
-      kind,
-      () => {
-        if (next) setLastOpen(next);
-        setForced(next === 'now' && !nowFits);
-        if (board === undefined) setOwnBoard(next);
-        onBoardChange?.(next);
-      },
-      lineRef.current
-    );
+
+    if (next) setLastOpen(next);
+    setForced(next === 'now' && !nowFits);
+    if (board === undefined) setOwnBoard(next);
+    onBoardChange?.(next);
   };
 
   // Escape folds the open board from wherever the landing's focus then sits:
@@ -403,6 +677,7 @@ export function HomeDashboard({
   const endAction = shown
     ? t('home.board.fold', 'Fold into one line')
     : t('home.board.unfold', 'Unfold');
+  const floatingOnStage = dashboardRoom != null;
 
   return (
     <section
@@ -414,6 +689,7 @@ export function HomeDashboard({
       style={margin !== 0 ? { marginBottom: margin } : undefined}
     >
       <div ref={lineRef} data-testid="home-dashboard-line" {...stylex.props(styles.line)}>
+        <span ref={pillRef} aria-hidden="true" data-home-pill="" {...stylex.props(styles.pill)} />
         {segments.map((segment, index) => {
           const isOpen = shown === segment.id;
           return (
@@ -425,26 +701,17 @@ export function HomeDashboard({
                 />
               ) : null}
               <button
+                ref={(node) => {
+                  segmentRefs.current[segment.id] = node;
+                }}
                 type="button"
                 data-segment={segment.id}
                 aria-expanded={isOpen}
                 aria-controls={isOpen ? boardId : undefined}
                 onClick={() => show(isOpen ? null : segment.id)}
-                style={{ viewTransitionName: `home-${segment.id}-segment` }}
                 {...stylex.props(styles.segment, isOpen && styles.segmentOpen)}
               >
-                {isOpen ? (
-                  <span
-                    aria-hidden="true"
-                    data-home-pill=""
-                    {...stylex.props(styles.pill)}
-                    style={{ viewTransitionName: pillTravels ? 'home-pill' : undefined }}
-                  />
-                ) : null}
-                <span
-                  style={{ viewTransitionName: `home-${segment.id}-label` }}
-                  {...stylex.props(styles.segmentLabel, isOpen && styles.segmentLabelOpen)}
-                >
+                <span {...stylex.props(styles.segmentLabel, isOpen && styles.segmentLabelOpen)}>
                   {segment.label}
                 </span>
                 {/* Open or folded, the summary stays, so the segments never change width. */}
@@ -453,11 +720,7 @@ export function HomeDashboard({
             </Fragment>
           );
         })}
-        <span
-          data-testid="home-dashboard-fold-slot"
-          style={{ viewTransitionName: 'home-fold' }}
-          {...stylex.props(styles.end)}
-        >
+        <span data-testid="home-dashboard-fold-slot" {...stylex.props(styles.end)}>
           <Tooltip.Root>
             <Tooltip.Trigger
               data-testid="home-dashboard-fold"
@@ -478,17 +741,20 @@ export function HomeDashboard({
         </span>
       </div>
 
-      {/* The slot keeps one height for either board, so switching never re-centres the stage. */}
-      {shown ? (
-        <div
-          data-testid="home-dashboard-slot"
-          style={slot == null ? undefined : { minHeight: slot }}
-        >
+      <div
+        data-testid="home-dashboard-slot"
+        {...stylex.props(
+          styles.slot,
+          floatingOnStage ? styles.slotFloating : shown != null && styles.slotInlineOpen
+        )}
+      >
+        <div ref={exitLayerRef} aria-hidden="true" inert {...stylex.props(styles.exitLayer)} />
+        {shown != null ? (
           <div
             id={boardId}
             ref={boardRef}
             data-testid="home-dashboard-board"
-            style={{ viewTransitionName: 'home-board' }}
+            {...stylex.props(styles.board)}
           >
             {shown === 'now' ? (
               <NowBoard
@@ -498,6 +764,7 @@ export function HomeDashboard({
                 maxRows={forced ? undefined : maxRows}
                 column={nowColumn}
                 onOpenSession={onOpenSession}
+                animate={animateNow}
                 {...usage}
               />
             ) : (
@@ -505,12 +772,12 @@ export function HomeDashboard({
                 model={week}
                 agentLabel={agentLabel}
                 agentIcon={agentIcon}
-                animate={animate}
+                animate={animateWeek}
               />
             )}
           </div>
-        </div>
-      ) : null}
+        ) : null}
+      </div>
     </section>
   );
 }

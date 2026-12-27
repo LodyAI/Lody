@@ -143,13 +143,18 @@ test('routes only through what every live grant offers, across accounts sharing 
   // Both offered: only the routes they share race.
   await routes.configureLodyStreamsRoutes(live(['tokyo']), a);
   assert.equal(await send(), url.replace(direct, tokyo));
-  // A grant for another gateway offers nothing, so it also keeps the process direct.
+  // A grant for a distinct valid non-managed origin is isolated from the managed
+  // gateway (pilot() bypasses it) and must not disrupt active managed routing.
   const other = {};
   await routes.configureLodyStreamsRoutes(
     { ...live(['tokyo']), gatewayBaseUrl: 'https://streams.example.test' },
     other
   );
-  assert.equal(await send(), url);
+  assert.equal(await send(), url.replace(direct, tokyo));
+  assert.equal(
+    routes.pilotFetch(fetch, new URL('https://streams.example.test/ds/lody/test:meta')),
+    fetch
+  );
   routes.releaseLodyStreamsRoutes(other);
   routes.releaseLodyStreamsRoutes(a);
   routes.releaseLodyStreamsRoutes(b);
@@ -290,9 +295,9 @@ test('a grant listing gcp races the GCP endpoint too and can route to it', async
   const gcp = 'https://streams-api.loro.dev';
   const selector = routes.streamsRoutes;
   selector.reset();
-  const measured = new Set();
+  const measured = [];
   selector.measure = async (base) => {
-    measured.add(base);
+    measured.push(base);
     return base === gcp ? 30 : 400;
   };
   const calls = [];
@@ -306,6 +311,8 @@ test('a grant listing gcp races the GCP endpoint too and can route to it', async
   const offer = { ...grant(['gcp']), expiresAtMs: now + 3_600_000 };
   await routes.configureLodyStreamsRoutes(offer, holder);
   assert.deepEqual([...measured].sort(), [direct, gcp].sort());
+  // Stateless HTTPS /readyz only: one probe per route (no anonymous WS probes).
+  assert.equal(measured.length, 2);
   // The faster GCP wins the first race.
   await client.rawFetch(url, { method: 'GET' });
   assert.deepEqual(calls, [url.replace(direct, gcp)]);
