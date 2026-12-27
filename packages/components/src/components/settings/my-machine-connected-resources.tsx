@@ -617,10 +617,10 @@ const styles = stylex.create({
   name: { fontSize: uiText.footnoteSize, color: colors.label },
   path: {
     fontFamily: 'var(--font-mono, ui-monospace, monospace)',
-    fontSize: '11px',
+    fontSize: uiText.captionSize,
     color: colors.secondaryLabel,
   },
-  access: { flexShrink: 0, fontSize: '11px', color: colors.secondaryLabel },
+  access: { flexShrink: 0, fontSize: uiText.captionSize, color: colors.secondaryLabel },
   chips: { display: 'flex', flexWrap: 'wrap', gap: space[1.5] },
   chipGlyph: {
     display: 'inline-flex',

@@ -408,7 +408,7 @@ export const settingsSurface = stylex.create({
     fontSize: text.titleSize,
     fontWeight: type.titleWeight,
     lineHeight: 1.3,
-    letterSpacing: '-0.01em',
+    letterSpacing: text.headingTracking,
     textWrap: 'balance',
     color: colors.label,
   },
@@ -627,7 +627,7 @@ export const settingsCatalog = stylex.create({
   blockHint: {
     margin: 0,
     marginTop: '2px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: 1.375,
     color: colors.secondaryLabel,
   },

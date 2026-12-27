@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { hx } from './harness.tokens.stylex';
 
 /**
@@ -62,7 +63,7 @@ export const settingsStyles = stylex.create({
   navItemLayer: { position: 'relative' },
   navCount: {
     marginInlineStart: 'auto',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontVariantNumeric: 'tabular-nums',
     color: hx.faint,
   },
@@ -80,12 +81,12 @@ export const settingsStyles = stylex.create({
   },
   sectionTitle: {
     margin: 0,
-    fontSize: '15.5px',
+    fontSize: text.headlineSize,
     fontWeight: 610,
-    letterSpacing: '-0.015em',
+    letterSpacing: text.headingTracking,
     color: hx.ink,
   },
-  sectionHint: { marginTop: '2px', fontSize: '12.5px', lineHeight: 1.45, color: hx.muted },
+  sectionHint: { marginTop: '2px', fontSize: text.footnoteSize, lineHeight: 1.45, color: hx.muted },
   sectionHintEmphasis: { fontWeight: 560, color: hx.ink },
 
   devices: {
@@ -137,7 +138,7 @@ export const settingsStyles = stylex.create({
     borderWidth: 0,
     borderRadius: '6px',
     fontFamily: 'inherit',
-    fontSize: '15px',
+    fontSize: text.calloutSize,
     fontWeight: 600,
     color: hx.ink,
     backgroundColor: {
@@ -156,7 +157,7 @@ export const settingsStyles = stylex.create({
     overflowWrap: 'anywhere',
   },
   deviceNameInput: {
-    fontSize: { default: '15px', '@media (max-width: 639px)': '16px' },
+    fontSize: { default: text.calloutSize, '@media (max-width: 639px)': text.headlineSize },
   },
   /** The name drawn as a button that enters rename mode. */
   deviceNameButton: {
@@ -177,7 +178,7 @@ export const settingsStyles = stylex.create({
     alignItems: 'center',
     gap: '7px',
     fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
-    fontSize: '11.5px',
+    fontSize: text.captionSize,
     color: hx.muted,
   },
   deviceMetaDot: {
@@ -194,7 +195,7 @@ export const settingsStyles = stylex.create({
     borderTopStyle: 'solid',
     borderTopColor: hx.lineSoft,
   },
-  deviceFact: { display: 'flex', justifyContent: 'space-between', fontSize: '12px' },
+  deviceFact: { display: 'flex', justifyContent: 'space-between', fontSize: text.footnoteSize },
   deviceFactLabel: { color: hx.faint },
   deviceFactValue: { color: hx.text },
   deviceFoot: {
@@ -204,9 +205,9 @@ export const settingsStyles = stylex.create({
     gap: '6px',
     minHeight: '28px',
     marginBlockStart: '6px',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     color: hx.muted,
   },
   deviceFootText: { marginInlineEnd: 'auto' },
-  deviceAddHint: { fontSize: '12px', color: hx.faint },
+  deviceAddHint: { fontSize: text.footnoteSize, color: hx.faint },
 });

@@ -14,7 +14,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import * as stylex from '@stylexjs/stylex';
-import { radius, space } from '@lody/ui/tokens/scales.stylex';
+import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Box, Copy, Download, FileText, MousePointerClick, X } from 'lucide-react';
 import i18next from 'i18next';
@@ -94,7 +94,7 @@ const styles = stylex.create({
     borderRadius: '5px',
     paddingBlock: '4px',
     paddingInline: '10px',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     lineHeight: '1rem',
     fontWeight: 400,
     transitionProperty: 'color, background-color',
@@ -113,7 +113,7 @@ const styles = stylex.create({
     flexShrink: 0,
     alignItems: 'center',
     gap: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: 'hsl(var(--muted-foreground))',
   },
   legendRamp: { width: '80px', height: '8px', borderRadius: '9999px' },
@@ -307,13 +307,13 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '15px',
+    fontSize: text.calloutSize,
     fontWeight: 400,
     lineHeight: 1.35,
     fontVariantNumeric: 'tabular-nums',
     letterSpacing: '-0.025em',
     color: 'hsl(var(--foreground))',
-    '@media (min-width: 640px)': { fontSize: '16px' },
+    '@media (min-width: 640px)': { fontSize: text.headlineSize },
   },
   ringTotalLabel: {
     width: '100%',
@@ -360,13 +360,13 @@ const styles = stylex.create({
     rowGap: '4px',
   },
   smallTabularMuted: {
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground))',
   },
   rangeLabel: {
     minWidth: 0,
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground))',
   },
@@ -396,7 +396,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '12px',
+    fontSize: text.footnoteSize,
     lineHeight: 1.4,
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground))',
@@ -480,7 +480,7 @@ const styles = stylex.create({
     backgroundColor: 'hsl(var(--popover))',
     paddingBlock: '6px',
     paddingInline: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     lineHeight: 1.25,
     color: 'hsl(var(--popover-foreground))',
     boxShadow:
@@ -519,7 +519,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 400,
     color: 'hsl(var(--foreground))',
   },
@@ -527,7 +527,7 @@ const styles = stylex.create({
     flexShrink: 0,
     marginInlineStart: 'auto',
     paddingInlineStart: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontVariantNumeric: 'tabular-nums',
     color: 'hsl(var(--muted-foreground))',
   },
@@ -535,7 +535,7 @@ const styles = stylex.create({
     marginTop: '4px',
     paddingInline: '8px',
     paddingTop: '2px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontVariantNumeric: 'tabular-nums',
     color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 80%, transparent)',
   },
@@ -580,7 +580,7 @@ const styles = stylex.create({
   },
   detailDate: {
     margin: 0,
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 400,
     color: 'hsl(var(--muted-foreground))',
   },
@@ -619,7 +619,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: '6px',
     marginTop: '4px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     ':first-child': { marginTop: 0 },
   },
   detailColorDot: { width: '6px', height: '6px', flexShrink: 0, borderRadius: '9999px' },
@@ -651,7 +651,7 @@ const styles = stylex.create({
   detailSectionLabel: {
     margin: 0,
     marginBottom: '8px',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 400,
     color: 'hsl(var(--muted-foreground))',
   },
@@ -665,7 +665,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: 400,
     color: 'hsl(var(--muted-foreground))',
   },
@@ -686,7 +686,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     margin: 0,
-    fontSize: '11px',
+    fontSize: text.captionSize,
     color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 80%, transparent)',
   },
   summaryStats: {
@@ -721,7 +721,7 @@ const styles = stylex.create({
     lineHeight: 1.15,
     color: '#39d353',
     userSelect: 'text',
-    '@media (min-width: 640px)': { fontSize: '11px' },
+    '@media (min-width: 640px)': { fontSize: text.captionSize },
   },
   card: {
     overflow: 'hidden',

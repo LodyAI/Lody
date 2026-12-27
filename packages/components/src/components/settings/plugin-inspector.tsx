@@ -618,8 +618,8 @@ const styles = stylex.create({
     paddingInline: space[2],
     borderRadius: radius.full,
     cornerShape: corner.round,
-    fontSize: '11px',
-    lineHeight: '16px',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontWeight: 500,
   },
   stageExperimental: {

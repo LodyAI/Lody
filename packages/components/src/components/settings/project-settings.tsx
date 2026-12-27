@@ -325,7 +325,7 @@ const EDITOR_PANEL_STYLE: CSSProperties = {
 /** A script is code: it reads in the monospace face, a step under the field text. */
 const SCRIPT_TEXTAREA_STYLE: CSSProperties = {
   fontFamily: MONO,
-  fontSize: '12px',
+  fontSize: uiText.footnoteSize,
   lineHeight: 1.625,
 };
 
@@ -2719,7 +2719,7 @@ const win = stylex.create({
     gap: '6px',
     minWidth: 0,
     margin: 0,
-    fontSize: '12px',
+    fontSize: uiText.footnoteSize,
     lineHeight: 1.4,
     color: colors.secondaryLabel,
   },
@@ -2729,7 +2729,7 @@ const win = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontFamily: MONO,
-    fontSize: '11.5px',
+    fontSize: uiText.captionSize,
     color: colors.label,
   },
   headPathDim: { color: colors.tertiaryLabel },
@@ -2751,7 +2751,7 @@ const win = stylex.create({
     paddingTop: space[4],
     paddingBottom: space[2],
     paddingInline: space[6],
-    fontSize: '12px',
+    fontSize: uiText.footnoteSize,
     lineHeight: 1.45,
     color: colors.secondaryLabel,
   },
@@ -2771,7 +2771,12 @@ const win = stylex.create({
     paddingTop: space[1],
     paddingBottom: space[6],
   },
-  note: { margin: 0, fontSize: '12px', lineHeight: 1.45, color: colors.secondaryLabel },
+  note: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: 1.45,
+    color: colors.secondaryLabel,
+  },
   noteWithAction: {
     display: 'flex',
     flexWrap: 'wrap',
@@ -2805,9 +2810,9 @@ const win = stylex.create({
   /** Which agent's history, and when it was last read, with the way to re-read it. */
   sourceRow: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[2] },
   toolbarEnd: { display: 'flex', alignItems: 'center', gap: space[2], marginInlineStart: 'auto' },
-  status: { fontSize: '12px', color: colors.tertiaryLabel, whiteSpace: 'nowrap' },
+  status: { fontSize: uiText.footnoteSize, color: colors.tertiaryLabel, whiteSpace: 'nowrap' },
   report: {
-    fontSize: '12px',
+    fontSize: uiText.footnoteSize,
     lineHeight: 1.45,
     color: colors.secondaryLabel,
     paddingInline: space[3],
@@ -2867,11 +2872,11 @@ const win = stylex.create({
   emptyText: {
     margin: 0,
     maxWidth: '380px',
-    fontSize: '13px',
+    fontSize: uiText.subheadlineSize,
     lineHeight: 1.5,
     color: colors.secondaryLabel,
   },
-  error: { margin: 0, maxWidth: '420px', fontSize: '12px', color: colors.destructive },
+  error: { margin: 0, maxWidth: '420px', fontSize: uiText.footnoteSize, color: colors.destructive },
 });
 
 function isUnreachableMachineError(message: string | null | undefined): boolean {
