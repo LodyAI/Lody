@@ -5415,6 +5415,7 @@
   "workspace.usage.shareImage.footer": "Подпись",
   "workspace.usage.shareImage.footerCard": "Внутри карточки",
   "workspace.usage.shareImage.footerCanvas": "На фоне",
+  "workspace.usage.shareImage.footerNoBackdropHint": "Без фона подпись можно разместить только внутри карточки.",
   "workspace.usage.shareImage.exportFailed": "Не удалось выполнить действие с изображением. Попробуйте ещё раз.",
   "workspace.usage.shareImage.calendarCaption": "Последние 53 недели",
   "workspace.usage.shareImage.hoursCaption": "По часам дня",

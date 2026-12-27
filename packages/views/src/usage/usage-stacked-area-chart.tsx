@@ -1,7 +1,8 @@
 import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { Button } from '@lody/ui/button';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   Area,
   AreaChart,
@@ -88,9 +89,6 @@ const CHART_HEIGHT_MOBILE = 184;
 const AXIS_COLOR = 'hsl(var(--muted-foreground))';
 const GRID_COLOR = 'hsl(var(--border))';
 
-const darkTheme =
-  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
-
 const styles = stylex.create({
   card: {
     borderWidth: '1px',
@@ -100,7 +98,7 @@ const styles = stylex.create({
     backgroundColor: 'color-mix(in oklab, hsl(var(--card)) 60%, transparent)',
   },
   clippedCard: { overflow: 'hidden' },
-  emptyCard: { fontSize: '0.875rem', lineHeight: '1.25rem' },
+  emptyCard: { fontSize: text.bodySize, lineHeight: text.bodyLeading },
   header: {
     display: 'flex',
     alignItems: 'center',
@@ -111,29 +109,32 @@ const styles = stylex.create({
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: 'color-mix(in oklab, hsl(var(--border)) 70%, transparent)',
-    backgroundColor: {
-      default: 'transparent',
-      [darkTheme]: 'color-mix(in oklab, hsl(var(--muted)) 40%, transparent)',
-    },
+    backgroundColor: 'transparent',
   },
   headerTitle: {
     margin: 0,
     color: 'hsl(var(--muted-foreground))',
-    fontSize: '0.75rem',
+    fontSize: text.footnoteSize,
     fontWeight: 400,
-    lineHeight: '1rem',
+    lineHeight: text.footnoteLeading,
   },
   plotInset: { padding: space[4] },
   emptyMessage: {
+    display: 'grid',
+    placeItems: 'center',
+    textAlign: 'center',
+    minHeight: '140px',
+    padding: space[4],
     margin: 0,
     color: 'hsl(var(--muted-foreground))',
-    fontSize: '0.875rem',
-    lineHeight: '1.25rem',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     textWrap: 'pretty',
   },
   tooltip: {
     minWidth: '180px',
-    maxWidth: '260px',
+    maxWidth: '300px',
+    fontVariantNumeric: 'tabular-nums',
     paddingInline: space[3],
     paddingBlock: space[2],
     borderWidth: '1px',
@@ -143,8 +144,8 @@ const styles = stylex.create({
     backgroundColor: 'color-mix(in oklab, hsl(var(--background)) 95%, transparent)',
     boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1)',
     backdropFilter: 'blur(var(--blur-sm))',
-    fontSize: '0.75rem',
-    lineHeight: '1rem',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
   },
   tooltipLabel: { color: 'hsl(var(--foreground))', fontWeight: 400 },
   tooltipTotal: {
@@ -202,11 +203,13 @@ const styles = stylex.create({
   loadingLegend: { display: 'flex', flexWrap: 'wrap', columnGap: space[3], rowGap: space[1.5] },
   legend: { display: 'flex', flexWrap: 'wrap', columnGap: space[3], rowGap: space[1.5] },
   legendItem: {
-    display: 'inline-flex',
-    alignItems: 'center',
+    maxWidth: '100%',
+    paddingInline: space[1],
     gap: space[1.5],
-    fontSize: '0.75rem',
-    lineHeight: '1rem',
+    fontSize: text.footnoteSize,
+    fontWeight: 400,
+    lineHeight: text.footnoteLeading,
+    letterSpacing: text.controlTracking,
   },
   legendLabel: {
     maxWidth: '200px',
@@ -302,6 +305,8 @@ function prepareChart(
       }
     }
   }
+
+  if (!totalsBySeries.size) return null;
 
   const sorted = [...totalsBySeries.entries()]
     .map(([id, value]) => ({ id, ...value }))
@@ -400,7 +405,7 @@ function UsageTooltip({
       <div {...stylex.props(styles.tooltipLabel)}>{label}</div>
       <div {...stylex.props(styles.tooltipTotal)}>{tooltipValueFormatter(total)}</div>
       <div {...stylex.props(styles.tooltipRows)}>
-        {rows.slice(0, 6).map((row) => (
+        {rows.map((row) => (
           <div key={row.id} {...stylex.props(styles.tooltipRow)}>
             <span {...stylex.props(styles.tooltipMarkerLabel)}>
               {renderSeriesMarker ? (
@@ -419,7 +424,15 @@ function UsageTooltip({
                 {row.label}
               </span>
             </span>
-            <span {...stylex.props(styles.tooltipValue)}>{tooltipValueFormatter(row.value)}</span>
+            <span {...stylex.props(styles.tooltipValue)}>
+              {tooltipValueFormatter(row.value)}
+              {total > 0 && (
+                <span {...stylex.props(styles.mutedText)}>
+                  {' '}
+                  · {Math.round((row.value / total) * 100)}%
+                </span>
+              )}
+            </span>
           </div>
         ))}
       </div>
@@ -504,6 +517,10 @@ export function UsageStackedAreaChart({
     [buckets, maxSeries, otherLabel]
   );
 
+  const [hovered, setHovered] = useState<string | null>(null);
+  const [focused, setFocused] = useState<string | null>(null);
+  const highlighted = prepared?.series.find((s) => s.id === (hovered ?? focused));
+
   if (loading && !prepared) {
     return (
       <div
@@ -526,9 +543,7 @@ export function UsageStackedAreaChart({
         <header {...stylex.props(styles.header)}>
           <p {...stylex.props(styles.headerTitle)}>{title}</p>
         </header>
-        <div {...stylex.props(styles.plotInset)}>
-          <p {...stylex.props(styles.emptyMessage)}>{emptyText}</p>
-        </div>
+        <p {...stylex.props(styles.emptyMessage)}>{emptyText}</p>
       </div>
     );
   }
@@ -570,7 +585,7 @@ export function UsageStackedAreaChart({
               interval="preserveStartEnd"
               tickLine={false}
               axisLine={{ stroke: GRID_COLOR, strokeOpacity: 0.6 }}
-              tick={{ fill: AXIS_COLOR, fontSize: 10 }}
+              tick={{ fill: AXIS_COLOR, fontSize: 11 }}
               tickMargin={8}
               minTickGap={8}
             />
@@ -578,7 +593,7 @@ export function UsageStackedAreaChart({
               width={52}
               tickLine={false}
               axisLine={false}
-              tick={{ fill: AXIS_COLOR, fontSize: 10 }}
+              tick={{ fill: AXIS_COLOR, fontSize: 11 }}
               tickFormatter={(value: number) => valueFormatter(value)}
             />
             <Tooltip
@@ -605,6 +620,7 @@ export function UsageStackedAreaChart({
                 stroke={s.color}
                 strokeWidth={1.25}
                 strokeOpacity={0.9}
+                opacity={highlighted && highlighted.id !== s.id ? 0.22 : 1}
                 fill={`url(#${gradientPrefix}-${s.id})`}
                 isAnimationActive={false}
                 activeDot={{ r: 2.5, strokeWidth: 0 }}
@@ -617,7 +633,17 @@ export function UsageStackedAreaChart({
       <div {...stylex.props(styles.legendFrame)}>
         <div {...stylex.props(styles.legend)}>
           {prepared.series.map((s) => (
-            <div key={s.id} {...stylex.props(styles.legendItem)}>
+            <Button
+              key={s.id}
+              variant="ghost"
+              size="mini"
+              xstyle={styles.legendItem}
+              onMouseEnter={() => setHovered(s.id)}
+              onMouseLeave={() => setHovered((prev) => (prev === s.id ? null : prev))}
+              onFocus={() => setFocused(s.id)}
+              onBlur={() => setFocused((prev) => (prev === s.id ? null : prev))}
+              onClick={(event) => event.currentTarget.focus()}
+            >
               {renderSeriesMarker ? (
                 renderSeriesMarker(s)
               ) : (
@@ -632,7 +658,7 @@ export function UsageStackedAreaChart({
                 {s.label}
               </span>
               <span {...stylex.props(styles.totalValue)}>{valueFormatter(s.total)}</span>
-            </div>
+            </Button>
           ))}
         </div>
       </div>
@@ -689,7 +715,7 @@ export function UsagePerspectiveChart({
         <header {...stylex.props(styles.header)}>
           <p {...stylex.props(styles.headerTitle)}>{title}</p>
         </header>
-        <div {...stylex.props(styles.plotInset, styles.mutedText)}>{emptyText}</div>
+        <p {...stylex.props(styles.emptyMessage)}>{emptyText}</p>
       </div>
     );
   }
@@ -709,8 +735,8 @@ export function UsagePerspectiveChart({
           >
             <defs>
               <linearGradient id={`${gradientId}-area`} x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#22c55e" stopOpacity="0.52" />
-                <stop offset="100%" stopColor="#22c55e" stopOpacity="0.08" />
+                <stop offset="0%" stopColor="hsl(var(--chart-2))" stopOpacity="0.52" />
+                <stop offset="100%" stopColor="hsl(var(--chart-2))" stopOpacity="0.08" />
               </linearGradient>
             </defs>
             <rect
@@ -789,7 +815,7 @@ export function UsagePerspectiveChart({
             <path
               d={chart.linePath}
               fill="none"
-              stroke="#16a34a"
+              stroke="hsl(var(--chart-2))"
               strokeLinecap="round"
               strokeLinejoin="round"
               strokeWidth="5"

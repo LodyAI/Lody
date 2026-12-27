@@ -5411,6 +5411,7 @@
   "workspace.usage.shareImage.footer": "Firma",
   "workspace.usage.shareImage.footerCard": "Dentro de la tarjeta",
   "workspace.usage.shareImage.footerCanvas": "Sobre el fondo",
+  "workspace.usage.shareImage.footerNoBackdropHint": "Sin fondo, la firma solo puede ir dentro de la tarjeta.",
   "workspace.usage.shareImage.exportFailed": "No se pudo completar la acción de la imagen. Inténtalo de nuevo.",
   "workspace.usage.shareImage.calendarCaption": "Últimas 53 semanas",
   "workspace.usage.shareImage.hoursCaption": "Hora del día",
