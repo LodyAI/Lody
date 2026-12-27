@@ -1036,7 +1036,9 @@ const appendTerminalTail = (current: string, incoming: string): string => {
 const terminalOutputFromNotification = (
   message: AcpSessionNotification
 ): TerminalOutputAccumulator | undefined => {
-  const toolCall = buildMessageContentFromNotification(message).find(
+  const toolCall = buildMessageContentFromNotification(message, undefined, {
+    summarizeSuccessfulCommands: true,
+  }).find(
     (content): content is Extract<MessageContent, { type: 'tool_call' }> =>
       content.type === 'tool_call'
   );
@@ -1186,6 +1188,7 @@ const compactTerminalNotificationsForHistory = (
         rawOutput: {
           output: terminal.output,
           truncated: terminal.truncated,
+          ...(terminal.exitStatus?.signal ? { signal: terminal.exitStatus.signal } : {}),
           ...(terminal.exitStatus?.exitCode != null
             ? { exit_code: terminal.exitStatus.exitCode }
             : {}),
