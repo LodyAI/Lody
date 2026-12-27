@@ -1136,7 +1136,7 @@
   "billing.giftHeroEnds": "Подарочный доступ завершится в эту дату. Автоматическое списание не запланировано.",
   "billing.planRenewsAt": "Следующее продление",
   "billing.planEndsAt": "Доступ заканчивается",
-  "billing.loading": "Загрузка данных биллинга...",
+  "billing.loading": "Загрузка данных биллинга…",
   "billing.manage": "Портал биллинга",
   "billing.monthly": "Ежемесячно",
   "billing.monthlyPrice": "{{price}} / место / мес.",

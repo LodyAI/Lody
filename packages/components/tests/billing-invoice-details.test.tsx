@@ -117,13 +117,27 @@ describe('invoice details', () => {
     expect(button('Cancel order')).toBeUndefined();
     expect(invoiceDisplayAmount(scheduled)).toBe(5741);
   });
-  it('requires a second explicit click before canceling the pending expansion', async () => {
-    await render();
+  it('requires a second explicit click before canceling the pending expansion and lets the user step back', async () => {
+    let closed = false;
+    await render({
+      onClose: () => {
+        closed = true;
+      },
+    });
     expect(document.body.textContent).toContain('Seats added');
     expect(document.body.textContent).toContain('$57.41');
     await act(async () => button('Cancel order')!.click());
     expect(cancellations).toBe(0);
     expect(document.body.textContent).toContain('Your existing seats');
+    expect(button('Back')).toBeDefined();
+
+    await act(async () => button('Back')!.click());
+    expect(closed).toBe(false);
+    expect(cancellations).toBe(0);
+    expect(button('Cancel order')).toBeDefined();
+    expect(button('Confirm cancellation')).toBeUndefined();
+
+    await act(async () => button('Cancel order')!.click());
     await act(async () => button('Confirm cancellation')!.click());
     expect(cancellations).toBe(1);
   });

@@ -682,4 +682,49 @@ describe('BillingSettingsView', () => {
     await act(async () => viewButton!.click());
     expect(viewed).toEqual(['in_open_seat']);
   });
+
+  it('hides interval switching when past due and exposes Update payment method in the plan card for billing managers', async () => {
+    let portalOpened = 0;
+    await renderView({
+      overview: {
+        ...freeOverview,
+        billingAccountId: 'billing_past_due',
+        effectivePlanTier: 'plus',
+        entitlementSource: 'stripe',
+        subscriptionStatus: 'past_due',
+        billingInterval: 'month',
+        canManageBilling: true,
+      },
+      invoices: [],
+      onPaymentMethod: () => {
+        portalOpened += 1;
+      },
+    });
+
+    const buttons = Array.from(container!.querySelectorAll('button'));
+    expect(buttons.some((b) => b.textContent?.includes('Switch to yearly'))).toBe(false);
+    const updateButton = buttons.find((b) => b.textContent === 'Update payment method');
+    expect(updateButton).toBeDefined();
+    await act(async () => updateButton!.click());
+    expect(portalOpened).toBe(1);
+  });
+
+  it('formats plan dates according to the selected product language', async () => {
+    const currentPeriodEnd = Date.UTC(2030, 0, 25);
+    await initI18n('zh_CN');
+    await renderView({
+      overview: {
+        ...freeOverview,
+        billingAccountId: 'billing_zh',
+        effectivePlanTier: 'plus',
+        entitlementSource: 'stripe',
+        subscriptionStatus: 'active',
+        billingInterval: 'month',
+        currentPeriodEnd,
+      },
+      invoices: [],
+    });
+
+    expect(container?.textContent).toContain(formatDate(currentPeriodEnd, 'zh_CN'));
+  });
 });

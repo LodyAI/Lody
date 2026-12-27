@@ -1136,7 +1136,7 @@
   "billing.giftHeroEnds": "기프트 이용 기간은 이 날짜에 종료됩니다. 자동 결제는 예약되어 있지 않습니다.",
   "billing.planRenewsAt": "다음 갱신일",
   "billing.planEndsAt": "이용 종료일",
-  "billing.loading": "결제 정보 불러오는 중...",
+  "billing.loading": "결제 정보 불러오는 중…",
   "billing.manage": "결제 포털",
   "billing.monthly": "월간",
   "billing.monthlyPrice": "{{price}} / 시트 / 월",

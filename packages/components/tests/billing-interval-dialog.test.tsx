@@ -390,3 +390,34 @@ it('never falls back to an unrelated open invoice when pendingInvoiceId is missi
   expect(document.body.textContent).not.toContain('$20.00');
   expect(document.querySelector<HTMLAnchorElement>('a')).toBeNull();
 });
+
+it('uses narrow currency symbols in zh_CN and distinguishes the due-now row', async () => {
+  await initI18n('zh_CN');
+  await act(async () =>
+    root.render(
+      createElement(BillingIntervalDialog, {
+        ...props,
+        interval: 'month',
+        preview: {
+          quoteId: 'q_zh',
+          currency: 'usd',
+          interval: 'month',
+          quantity: 20,
+          unitAmount: 1000,
+          subtotalAmount: 20000,
+          promoDiscountAmount: 0,
+          creditAmount: -10594,
+          deferredToBalanceAmount: 0,
+          amountDueNow: 9406,
+          remainingCredit: 0,
+          nextRenewalAt: Date.UTC(2026, 11, 6),
+          promoApplied: false,
+        },
+      })
+    )
+  );
+  expect(document.body.textContent).toContain('$200.00');
+  expect(document.body.textContent).not.toContain('US$');
+  const dueNowRow = document.querySelector('[data-billing-line="due-now"]');
+  expect(dueNowRow?.textContent).toContain('$94.06');
+});

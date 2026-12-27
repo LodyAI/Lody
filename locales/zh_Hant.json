@@ -1423,7 +1423,7 @@
   "billing.giftHeroEnds": "贈送權限將於此日期結束，且未排程自動扣款。",
   "billing.planRenewsAt": "下次續訂日",
   "billing.planEndsAt": "權限到期日",
-  "billing.loading": "正在載入帳務資訊...",
+  "billing.loading": "正在載入帳務資訊…",
   "billing.manage": "帳單入口網站",
   "billing.monthly": "月繳",
   "billing.monthlyPrice": "{{price}} / 席位 / 月",
