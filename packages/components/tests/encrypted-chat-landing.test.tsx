@@ -596,7 +596,7 @@ it('desktop sidebar renders an expanded local-project section without initializa
   expect(container.textContent).toContain(DEFAULT_TOUR_IDENTITY.projectName);
 });
 
-it('desktop sidebar Mark all as read enables and clears unread local-project, woken-snooze, and open child-tab rows in Status view while preserving out-of-scope rows', async () => {
+it('desktop sidebar Mark all as read enables and clears unread local-project and open child-tab rows in Status view while leaving woken-snooze and out-of-scope rows untouched', async () => {
   const repo = await LoroRepo.create({});
   const nowMs = getServerNow();
   const localUnread: SessionMeta = {
@@ -699,11 +699,15 @@ it('desktop sidebar Mark all as read enables and clears unread local-project, wo
       });
     }, 'sidebar');
 
-    for (const id of [localUnread.id, parentReadWithChildUnread.id, wokenSnooze.id]) {
+    for (const id of [localUnread.id, parentReadWithChildUnread.id]) {
       const row = container.querySelector(`[data-sidebar-updated-id="${id}"]`);
       expect(row).not.toBeNull();
       expect(row?.querySelector('[data-session-row-indicator]')).not.toBeNull();
     }
+    const wokenRow = container.querySelector(`[data-sidebar-updated-id="${wokenSnooze.id}"]`);
+    expect(wokenRow).not.toBeNull();
+    expect(wokenRow?.querySelector('[data-session-row-indicator]')).toBeNull();
+    expect(wokenRow?.querySelector('[data-session-woken]')).not.toBeNull();
 
     const trigger = container.querySelector<HTMLElement>('button[aria-label="Filter sidebar"]');
     expect(trigger).not.toBeNull();
@@ -731,7 +735,7 @@ it('desktop sidebar Mark all as read enables and clears unread local-project, wo
         lastReadAt: openUnreadChildTab.lastMessageAt,
       });
       expect((await repo.getDocMeta(getSessionRoomId(wokenSnooze.id)))?.meta).toMatchObject({
-        lastReadAt: wokenSnooze.snoozedUntil,
+        lastReadAt: wokenSnooze.lastMessageAt,
       });
     });
     expect(
@@ -755,6 +759,11 @@ it('desktop sidebar Mark all as read enables and clears unread local-project, wo
       const row = container.querySelector(`[data-sidebar-updated-id="${id}"]`);
       expect(row?.querySelector('[data-session-row-indicator]')).toBeNull();
     }
+    expect(
+      container
+        .querySelector(`[data-sidebar-updated-id="${wokenSnooze.id}"]`)
+        ?.querySelector('[data-session-woken]')
+    ).not.toBeNull();
 
     await act(async () => {
       trigger?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));

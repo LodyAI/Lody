@@ -17,6 +17,8 @@ import {
 } from '@lody/shared/session-data';
 import { createNativeRemoteSessionStore } from './native-remote-session-store';
 import {
+  createRendererNativeFlockDocs,
+  createRendererNativeReplicaDocs,
   createRendererNativeRoostPort,
   isRendererNativeRoostSupported,
   type RendererNativeRoostPort,
@@ -269,6 +271,156 @@ describe('createRendererNativeRoostPort', () => {
     await expect(chained).rejects.toThrow('native_roost_observation_invalidated');
     expect(onInvalidated).toHaveBeenCalledOnce();
     expect(readPageSpy).not.toHaveBeenCalled();
+  });
+
+  it('handles invalidated IPC before and after first snapshot in openFlockDoc', async () => {
+    const bridge = createFakeIpcBridge();
+    const openIds: string[] = [];
+    const releasedIds: string[] = [];
+    let resolveFirstOpen!: () => void;
+    bridge.setInvoke((channel, arg) => {
+      if (channel === 'nativeWorkspaceMeta.openFlockDoc') {
+        const id = (arg as { observationId: string }).observationId;
+        openIds.push(id);
+        if (openIds.length === 1) {
+          return new Promise<void>((resolve) => {
+            resolveFirstOpen = resolve;
+          });
+        }
+        return Promise.resolve(undefined);
+      }
+      if (channel === 'nativeWorkspaceMeta.release') {
+        releasedIds.push((arg as { observationId: string }).observationId);
+        return Promise.resolve(undefined);
+      }
+      return Promise.resolve(undefined);
+    });
+    Object.defineProperty(globalThis, 'window', {
+      value: { ipc: bridge.ipc },
+      configurable: true,
+      writable: true,
+    });
+
+    const adapter = createRendererNativeFlockDocs('ws-1');
+    const preOpen = adapter.open('flock-1', () => {});
+    bridge.emit('nativeWorkspaceMeta.flock', {
+      observationId: openIds[0],
+      event: { kind: 'invalidated' },
+    });
+    resolveFirstOpen();
+    await expect(preOpen).rejects.toThrow('native_flock_observation_invalidated');
+    expect(bridge.listenerCount('nativeWorkspaceMeta.flock')).toBe(0);
+
+    const changes: unknown[] = [];
+    const liveOpen = adapter.open('flock-2', (bundle) => changes.push(bundle));
+    const { Flock } = await import('@loro-dev/flock-wasm');
+    const flock = new Flock();
+    flock.set(['k'], 'v1');
+    const snap1 = flock.exportFile();
+    bridge.emit('nativeWorkspaceMeta.flock', {
+      observationId: openIds[1],
+      event: { kind: 'snapshot', file: snap1 },
+    });
+    const handle = await liveOpen;
+    expect(handle.snapshot).toEqual(snap1);
+
+    bridge.emit('nativeWorkspaceMeta.flock', {
+      observationId: openIds[1],
+      event: { kind: 'invalidated' },
+    });
+    await vi.waitFor(() => {
+      expect(openIds.length).toBe(3);
+    });
+    expect(releasedIds).toContain(openIds[1]);
+    expect(openIds[2]).not.toBe(openIds[1]);
+
+    flock.set(['k'], 'v2');
+    bridge.emit('nativeWorkspaceMeta.flock', {
+      observationId: openIds[2],
+      event: { kind: 'snapshot', file: flock.exportFile() },
+    });
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({ entries: { '["k"]': { d: 'v2' } } });
+
+    await handle.close();
+    expect(releasedIds).toContain(openIds[2]);
+    expect(bridge.listenerCount('nativeWorkspaceMeta.flock')).toBe(0);
+  });
+
+  it('handles invalidated IPC before and after first snapshot in openDoc', async () => {
+    const bridge = createFakeIpcBridge();
+    const openIds: string[] = [];
+    const releasedIds: string[] = [];
+    let resolveFirstOpen!: () => void;
+    bridge.setInvoke((channel, arg) => {
+      if (channel === 'nativeWorkspaceMeta.openDoc') {
+        const id = (arg as { observationId: string }).observationId;
+        openIds.push(id);
+        if (openIds.length === 1) {
+          return new Promise<void>((resolve) => {
+            resolveFirstOpen = resolve;
+          });
+        }
+        return Promise.resolve(undefined);
+      }
+      if (channel === 'nativeWorkspaceMeta.release') {
+        releasedIds.push((arg as { observationId: string }).observationId);
+        return Promise.resolve(undefined);
+      }
+      return Promise.resolve(undefined);
+    });
+    Object.defineProperty(globalThis, 'window', {
+      value: { ipc: bridge.ipc },
+      configurable: true,
+      writable: true,
+    });
+
+    const adapter = createRendererNativeReplicaDocs('ws-1', () => true);
+    const preOpen = adapter.open('schedule-1', () => {});
+    await vi.waitFor(() => {
+      expect(openIds).toHaveLength(1);
+    });
+    bridge.emit('nativeWorkspaceMeta.doc', {
+      observationId: openIds[0],
+      event: { kind: 'invalidated' },
+    });
+    resolveFirstOpen();
+    await expect(preOpen).rejects.toThrow('native_doc_observation_invalidated');
+    expect(bridge.listenerCount('nativeWorkspaceMeta.doc')).toBe(0);
+
+    const updates: Uint8Array[] = [];
+    const liveOpen = adapter.open('schedule-2', (update) => updates.push(update));
+    await vi.waitFor(() => {
+      expect(openIds).toHaveLength(2);
+    });
+    const snap1 = new Uint8Array([1, 2, 3]);
+    bridge.emit('nativeWorkspaceMeta.doc', {
+      observationId: openIds[1],
+      event: { kind: 'snapshot', file: snap1, delta: false },
+    });
+    const handle = await liveOpen;
+    expect(handle.snapshot).toEqual(snap1);
+
+    bridge.emit('nativeWorkspaceMeta.doc', {
+      observationId: openIds[1],
+      event: { kind: 'invalidated' },
+    });
+    await vi.waitFor(() => {
+      expect(openIds.length).toBe(3);
+    });
+    expect(releasedIds).toContain(openIds[1]);
+    expect(openIds[2]).not.toBe(openIds[1]);
+
+    const snap2 = new Uint8Array([4, 5, 6]);
+    bridge.emit('nativeWorkspaceMeta.doc', {
+      observationId: openIds[2],
+      event: { kind: 'snapshot', file: snap2, delta: false },
+    });
+    expect(updates).toEqual([snap2]);
+
+    await handle.close();
+    expect(releasedIds).toContain(openIds[2]);
+    expect(bridge.listenerCount('nativeWorkspaceMeta.doc')).toBe(0);
   });
 
   it('chunks readTurns by 256, checks roostSupported, and translates conflict/transport errors', async () => {

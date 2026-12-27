@@ -18,6 +18,7 @@ use crate::session_sync_roost::{RoostVisiblePage, healthy_roost_sync_state};
 pub(super) struct TrackedSession {
     pub(super) tracker: SessionProjectionTracker,
     pub(super) doc_value: Option<Value>,
+    pub(super) display: super::history::DisplayCache,
     pub(super) roost_turns: Vec<RawRoostTurn>,
     pub(super) roost_has_more: Option<bool>,
     pub(super) roost_oldest_cursor: Option<String>,
@@ -72,6 +73,9 @@ impl TrackedSession {
             }
             self.last_applied_roost_watermark = Some(cur);
         }
+        // A mixed history uses Roost identities. The observer reloads any
+        // compact Loro rows before the first non-empty Roost page is published.
+        self.display.indexed = false;
         let outcome = merge_latest_roost_turns_into(&mut self.roost_turns, page.turns);
         match outcome {
             RoostWindowMergeOutcome::Extended => {
@@ -107,6 +111,7 @@ impl TrackedSession {
         Self {
             tracker: SessionProjectionTracker::new(),
             doc_value: None,
+            display: Default::default(),
             roost_turns: Vec::new(),
             roost_has_more: None,
             roost_oldest_cursor: None,

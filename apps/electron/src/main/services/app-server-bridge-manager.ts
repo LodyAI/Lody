@@ -7,8 +7,7 @@ import {
   MessageChannelMain,
   utilityProcess,
   type IpcMainEvent,
-  type MessagePortMain,
-  type WebContents
+  type MessagePortMain
 } from 'electron'
 import { nodeProcessLive } from '@lody/shared/node/process'
 import {
@@ -908,11 +907,14 @@ export class AppServerBridgeManager {
         clearTimeout(record.reconnectTimer)
         record.reconnectTimer = null
       }
+      record.detachListeners?.()
     }
+    this.activeWindows.clear()
     this.rejectReadyWaiters(new Error('AppServerBridgeManager shutting down'))
 
     const instance = this.activeInstance
     if (!instance) {
+      this.instancesByServiceName.clear()
       this.unsubscribeGone?.()
       this.unsubscribeGone = null
       for (const timer of this.zombieTimers) clearTimeout(timer)
@@ -961,6 +963,7 @@ export class AppServerBridgeManager {
     }
 
     this.activeInstance = null
+    this.instancesByServiceName.clear()
     this.unsubscribeGone?.()
     this.unsubscribeGone = null
   }
@@ -1181,7 +1184,9 @@ export class AppServerBridgeManager {
       if (msg.type === 'bridge:ready') {
         const shouldNotifyRestarted = isRestart || this.hasEverBeenReady
         this.hasEverBeenReady = true
-        this.reconnectAttempts = 0
+        if (msg.connectionEpoch > 0) {
+          this.reconnectAttempts = 0
+        }
         this.bridgeReady = true
         this.resolveReadyWaiters()
         this.onReady?.({
@@ -1195,6 +1200,9 @@ export class AppServerBridgeManager {
       }
 
       if (msg.type === 'bridge:window-ready') {
+        if (msg.connectionEpoch > 0) {
+          this.reconnectAttempts = 0
+        }
         const record = this.activeWindows.get(msg.windowId)
         if (record && record.portLeaseId === msg.portLeaseId) {
           record.reconnectAttempts = 0
@@ -1237,8 +1245,11 @@ export class AppServerBridgeManager {
         this.ipcReady = false
         this.bridgeReady = false
       }
-      if (this.shuttingDown || this.disposed) return
       const reason = instance.goneDetails?.reason ?? (code === 0 ? 'clean-exit' : 'abnormal-exit')
+      if (this.instancesByServiceName.get(instance.serviceName) === instance) {
+        this.instancesByServiceName.delete(instance.serviceName)
+      }
+      if (this.shuttingDown || this.disposed) return
       this.handleUnexpectedTermination(instance, reason, `exitCode=${code}`)
     })
   }
@@ -1280,9 +1291,17 @@ export class AppServerBridgeManager {
     const instance = this.instancesByServiceName.get(targetName)
     if (!instance) return
     instance.goneDetails = details
-    if (this.shuttingDown || this.disposed) return
+    if (this.shuttingDown || this.disposed) {
+      if (this.instancesByServiceName.get(targetName) === instance) {
+        this.instancesByServiceName.delete(targetName)
+      }
+      return
+    }
     if (FATAL_GONE_REASONS.has(details.reason)) {
       this.handleUnexpectedTermination(instance, details.reason, `exitCode=${details.exitCode}`)
+      if (this.instancesByServiceName.get(targetName) === instance) {
+        this.instancesByServiceName.delete(targetName)
+      }
     }
   }
 
@@ -1416,8 +1435,4 @@ export function registerBridgePortBroker(
   return () => {
     ipcMain.removeListener(APP_SERVER_BRIDGE_ACQUIRE_CHANNEL, handler)
   }
-}
-
-export function getMainWebContentsSender(webContents: WebContents): BridgeSenderLike {
-  return webContents as unknown as BridgeSenderLike
 }

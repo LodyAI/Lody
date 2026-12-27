@@ -3,9 +3,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lody_app_protocol::{
-    CatalogEventDto, ClientCommandDto, ClientEventDto, ClientEventKindDto, ClientReplyDto,
-    ClientStatusDto, DaemonStartParams, DaemonStatusResult, DaemonStopParams, DaemonStopResult,
-    E2eeStateDto, FileResolveLocalParams, FileResolveLocalResult, HostAuthTokenParams,
+    ClientCommandDto, ClientReplyDto, DaemonStartParams, DaemonStatusResult, DaemonStopParams,
+    DaemonStopResult, FileResolveLocalParams, FileResolveLocalResult, HostAuthTokenParams,
     HostAuthTokenResult, HostKekUnwrapParams, HostKekUnwrapResult, HostKekWrapParams,
     HostKekWrapResult, HostPasskeyAssertParams, HostPasskeyAssertResult,
     HostRecoveryFileDialogParams, HostRecoveryFileDialogResult, MachineRpcParams, MachineRpcResult,
@@ -14,13 +13,11 @@ use lody_app_protocol::{
     PreviewEndpointReportResult, PreviewEndpointRevokeParams, PreviewEndpointRevokeResult,
     PreviewEndpointStatusParams, PreviewEndpointStatusResult, ProfileSwitchParams,
     ProfileSwitchResult, RunnerInvocationScope, SessionCallToolParams, SessionCallToolResult,
-    SessionEventDto,
 };
 use lody_client::{
-    CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientHostBridge, ClientReply,
-    ClientStartConfig, ClientStatus, E2eeState, ExternalDocBridgePort, KekCustodyPort,
-    LodyClientPort, PasskeyAssertionOutcome, PasskeyAssertionPort, PasskeyRegistrationOutcome,
-    RecoveryFileDialogPort, SessionEvent,
+    ClientCommand, ClientEvent, ClientEventKind, ClientHostBridge, ClientReply, ClientStartConfig,
+    ClientStatus, ExternalDocBridgePort, KekCustodyPort, LodyClientPort, PasskeyAssertionOutcome,
+    PasskeyAssertionPort, PasskeyRegistrationOutcome, RecoveryFileDialogPort,
 };
 use lody_core::{
     BackendCapabilities, BackendNetworkPolicy, OFFICIAL_CLOUD_SERVER_ID, ServerId, ServerProfile,
@@ -1706,76 +1703,4 @@ pub fn from_lody_client_reply(reply: ClientReply) -> ClientReplyDto {
             data,
         },
     }
-}
-
-/// Converts a `lody_client::ClientEvent` to a protocol [`ClientEventDto`], returning
-/// `None` for mobile-only `ClientEventKind::Runtime` envelopes.
-pub fn from_lody_client_event(event: ClientEvent) -> Option<ClientEventDto> {
-    let kind = match event.kind {
-        ClientEventKind::Catalog(c) => ClientEventKindDto::Catalog(match c {
-            CatalogEvent::WorkspaceAttached {
-                workspace_id,
-                security_mode,
-            } => CatalogEventDto::WorkspaceAttached {
-                workspace_id,
-                security_mode,
-            },
-            CatalogEvent::WorkspaceDetached { workspace_id } => {
-                CatalogEventDto::WorkspaceDetached { workspace_id }
-            }
-            CatalogEvent::SessionListUpdated { workspace_id } => {
-                CatalogEventDto::SessionListUpdated { workspace_id }
-            }
-        }),
-        ClientEventKind::Session(s) => ClientEventKindDto::Session(match s {
-            SessionEvent::ActivityChanged {
-                workspace_id,
-                session_id,
-                state,
-            } => SessionEventDto::ActivityChanged {
-                workspace_id,
-                session_id,
-                state,
-            },
-            SessionEvent::HistoryAppended {
-                workspace_id,
-                session_id,
-                revision,
-            } => SessionEventDto::HistoryAppended {
-                workspace_id,
-                session_id,
-                revision,
-            },
-        }),
-        ClientEventKind::E2ee(e) => ClientEventKindDto::E2ee(match e {
-            E2eeState::Locked { workspace_id } => E2eeStateDto::Locked { workspace_id },
-            E2eeState::Unlocked {
-                workspace_id,
-                genesis_hash,
-            } => E2eeStateDto::Unlocked {
-                workspace_id,
-                genesis_hash,
-            },
-            E2eeState::PinRejected {
-                workspace_id,
-                reason,
-            } => E2eeStateDto::PinRejected {
-                workspace_id,
-                reason,
-            },
-        }),
-        ClientEventKind::Status(st) => ClientEventKindDto::Status(match st {
-            ClientStatus::Stopped => ClientStatusDto::Stopped,
-            ClientStatus::Starting => ClientStatusDto::Starting,
-            ClientStatus::Ready { active_workspace } => ClientStatusDto::Ready { active_workspace },
-            ClientStatus::Degraded { reason } => ClientStatusDto::Degraded { reason },
-        }),
-        ClientEventKind::Runtime { .. } => return None,
-    };
-
-    Some(ClientEventDto {
-        seq: event.seq,
-        timestamp_ms: event.timestamp_ms,
-        kind,
-    })
 }

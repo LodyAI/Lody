@@ -1,10 +1,14 @@
 import { execFileSync } from 'node:child_process'
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
 import { mkdir, mkdtemp, writeFile, readFile, stat, readdir, copyFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { request } from 'node:https'
 import { DatabaseSync } from 'node:sqlite'
 import { _electron, test, expect, type Page } from '../../../e2e/node_modules/@playwright/test'
+
+const cliReq = createRequire(resolve(__dirname, '../../cli/package.json'))
+const { LoroDoc } = cliReq('loro-crdt')
 
 const fixture = () => import('./e2ee-selfhost-fixture.mts')
 const harness = () => import('../../cli-rs/parity-e2e/e2ee-e2e-lib.mts')
@@ -55,6 +59,98 @@ async function execute<T = unknown>(page: Page, command: Record<string, unknown>
       }),
     command
   )
+}
+
+async function openDocSnapshot(page: Page, workspaceId: string, docId: string): Promise<Buffer> {
+  const obsId = randomUUID()
+  const base64 = await page.evaluate(
+    ({ workspaceId, docId, obsId }) =>
+      new Promise<string>((resolve, reject) => {
+        const nonce = crypto.randomUUID()
+        let port: MessagePort | undefined
+        let snapshotB64: string | null = null
+        let openDone = false
+        let released = false
+        const close = () => {
+          clearTimeout(deadline)
+          window.removeEventListener('message', receive)
+          port?.close()
+        }
+        const maybeFinish = () => {
+          if (!openDone || snapshotB64 === null || released) return
+          released = true
+          port?.postMessage({
+            type: 'rpc-request',
+            id: nonce + ':release',
+            method: 'client/execute',
+            params: {
+              command: {
+                domain: 'extended',
+                namespace: 'desktopWorkspace',
+                action: 'release',
+                schema_version: 1,
+                payload: { observationId: obsId }
+              }
+            }
+          })
+          close()
+          resolve(snapshotB64)
+        }
+        const deadline = setTimeout(() => {
+          close()
+          reject(new Error('Step 3 openDoc deadline exceeded for ' + docId))
+        }, 30000)
+        function receive(event: MessageEvent) {
+          if (event.source !== window || event.data !== nonce || !event.ports.length) return
+          window.removeEventListener('message', receive)
+          port = event.ports[0]
+          port.onmessage = ({ data }) => {
+            if (data.type === 'ready') {
+              port!.postMessage({
+                type: 'rpc-request',
+                id: nonce,
+                method: 'client/execute',
+                params: {
+                  command: {
+                    domain: 'extended',
+                    namespace: 'desktopWorkspace',
+                    action: 'openDoc',
+                    schema_version: 1,
+                    payload: { workspaceId, docId, observationId: obsId }
+                  }
+                }
+              })
+              return
+            }
+            if (
+              data.type === 'rpc-notification' &&
+              data.method === 'desktop-workspace/event' &&
+              data.params?.channel === 'doc' &&
+              data.params?.payload?.observationId === obsId &&
+              data.params?.payload?.event?.kind === 'snapshot' &&
+              typeof data.params?.payload?.event?.file?.$bytes === 'string'
+            ) {
+              snapshotB64 = data.params.payload.event.file.$bytes
+              maybeFinish()
+              return
+            }
+            if (data.type === 'rpc-response' && data.id === nonce) {
+              if (data.error) {
+                close()
+                reject(new Error('openDoc: ' + data.error.message))
+              } else {
+                openDone = true
+                maybeFinish()
+              }
+            }
+          }
+        }
+        window.addEventListener('message', receive)
+        Reflect.get(window, 'ipc').acquireBridgePort(nonce)
+      }),
+    { workspaceId, docId, obsId }
+  )
+  return Buffer.from(base64, 'base64')
 }
 
 async function selfhostJson(url: string, ca: Buffer, body?: unknown) {
@@ -284,66 +380,132 @@ test('Rust engine creates, syncs and reopens an encrypted Today page through the
           .poll(() => invoke('auth.getLoginState'))
           .toMatchObject({ phase: 'authenticated', session: { user: { id: userId } } })
         await noCredentials()
-        expect(
-          await execute(page, { domain: 'auth', action: 'current_token_status' })
-        ).toMatchObject({ serverId, authenticated: true })
-        const e2ee = (action: string) =>
-          execute(page, { domain: 'e2ee', action, workspace_id: workspaceId, payload: {} })
-        if (cold) await e2ee('unlock')
-        else {
-          const created = await execute<{ workspaceId: string }>(page, {
-            domain: 'extended',
-            namespace: 'runtime',
-            action: 'e2eeCreateWorkspace',
-            schema_version: 1,
-            payload: { name: 'Step 3 Vault' }
+        await expect(
+          execute(page, { domain: 'auth', action: 'current_token_status' })
+        ).rejects.toThrow()
+        await expect(
+          execute(page, {
+            domain: 'workspace',
+            action: 'attach',
+            workspace_id: workspaceId || 'ws-forbidden'
           })
-          workspaceId = created.workspaceId
+        ).rejects.toThrow()
+        await expect(
+          execute(page, {
+            domain: 'extended',
+            namespace: 'today',
+            action: 'open_page',
+            schema_version: 1,
+            payload: {}
+          })
+        ).rejects.toThrow()
+        if (cold) {
+          await execute(page, {
+            domain: 'e2ee',
+            action: 'desktop_open',
+            workspace_id: workspaceId,
+            payload: {}
+          })
+        } else {
+          const requestId = randomUUID()
+          const { genesisHashHex, ...intent } = await execute<{
+            genesisHashHex: string
+            requestId: string
+          }>(page, {
+            domain: 'e2ee',
+            action: 'desktop_prepare_creation',
+            workspace_id: '__account__',
+            payload: {
+              accountId: userId,
+              name: 'Step 3 Vault',
+              slug: 'step-3-vault',
+              requestId
+            }
+          })
+          const {
+            data: { token }
+          } = (await invoke('auth.convexToken')) as { data: { token: string } }
+          const createRes = await fetch(serverOrigin + '/api/action', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
+            body: JSON.stringify({
+              path: 'e2eeWorkspaces:create',
+              args: [{ ...intent, developerMode: true }],
+              format: 'json'
+            })
+          })
+          const receipt = (await createRes.json()) as {
+            status: string
+            value: { workspaceId: string }
+          }
+          expect(receipt.status).toBe('success')
+          workspaceId = receipt.value.workspaceId
           expect(workspaceId).toMatch(/\S/)
-          await e2ee('sync_ledger')
+          await execute(page, {
+            domain: 'e2ee',
+            action: 'desktop_record_created',
+            workspace_id: workspaceId,
+            payload: { requestId, genesisHash: genesisHashHex }
+          })
+          await execute(page, {
+            domain: 'e2ee',
+            action: 'desktop_open',
+            workspace_id: workspaceId,
+            payload: {}
+          })
         }
-        const state = (await e2ee('status')) as {
-          phase: string
-          canSealWrites: boolean
-          installedEpochs: number[]
+        const state = (await execute(page, {
+          domain: 'e2ee',
+          action: 'desktop_status',
+          workspace_id: workspaceId,
+          payload: {}
+        })) as {
+          epoch: number
+          hasCurrentKey: boolean
+          writeEpoch: number | null
         }
         console.log({
           cold,
           pid,
-          phase: state.phase,
-          canSealWrites: state.canSealWrites,
-          installedEpochs: state.installedEpochs
+          epoch: state.epoch,
+          hasCurrentKey: state.hasCurrentKey,
+          writeEpoch: state.writeEpoch
         })
         expect(state).toMatchObject({
           workspaceId,
-          phase: 'unlocked',
-          canSealWrites: true,
-          installedEpochs: expect.arrayContaining([0]),
-          securityMode: { mode: 'encrypted' }
+          epoch: 0,
+          hasCurrentKey: true,
+          writeEpoch: 0
         })
         const custody = join(dataDir, 'desktop-host-e2e-v1')
         const sealed = (await readdir(custody)).filter((name) => name.endsWith('.sealed'))
         expect(sealed.length).toBeGreaterThan(0)
         for (const name of sealed) expect((await stat(join(custody, name))).size).toBe(60)
-        const workspace = (action: string) =>
-          execute(page, { domain: 'workspace', action, workspace_id: workspaceId })
-        expect(await workspace('attach')).toMatchObject({ securityMode: { mode: 'encrypted' } })
-        const note = (action: string, command?: unknown) =>
+        const dw = (action: string, payload: Record<string, unknown>) =>
           execute(page, {
             domain: 'extended',
-            namespace: 'today',
+            namespace: 'desktopWorkspace',
             action,
             schema_version: 1,
-            payload: { workspaceId, userId, date, command }
+            payload
           })
-        const opened = await note('open_page')
+        expect(await dw('available', { workspaceId })).toBe(true)
+        expect(await dw('ownsTodayPages', { workspaceId })).toBe(true)
+        const todayDocId = 'today-' + encodeURIComponent(userId) + '-' + date
+        const snap = await openDocSnapshot(page, workspaceId, todayDocId)
+        const doc = new LoroDoc()
+        if (snap.byteLength > 0) doc.import(snap)
         if (cold) {
-          expect(opened).toMatchObject({ visible: [{ text: today }] })
+          expect(doc.getText('body').toString()).toContain(today)
         } else {
-          expect(await note('command', { type: 'insertFirst', text: today })).toMatchObject({
-            changed: true
+          doc.getText('body').insert(0, today)
+          const update: Uint8Array = doc.export({ mode: 'update' })
+          await dw('commitDoc', {
+            workspaceId,
+            docId: todayDocId,
+            updates: [{ $bytes: Buffer.from(update).toString('base64') }]
           })
-          expect(await workspace('sync')).toMatchObject({ blockedRooms: 0 })
+          await dw('waitForContentRemote', { workspaceId, timeoutMs: 30000 })
           const stream =
             server.riverrunOrigin +
             '/ds/lody-ec/' +

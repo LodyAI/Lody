@@ -802,55 +802,6 @@ where
     }))
 }
 
-#[cfg(test)]
-pub(crate) async fn run_session_create_meta_cas_retry_for_test<H, F, Fut>(
-    runtime: &LodyClientRuntime,
-    workspace_id: &WorkspaceId,
-    ns: &Namespace,
-    sid: &SessionId,
-    payload: &Value,
-    inject_concurrent_write: H,
-    mut authorize_existing_meta: F,
-) -> PortResult<(TxId, bool)>
-where
-    H: FnOnce(),
-    F: FnMut(Option<serde_json::Map<String, Value>>) -> Fut,
-    Fut: std::future::Future<Output = PortResult<()>>,
-{
-    let doc_id = session_doc_id(sid);
-    let mut fields = Vec::new();
-    if let Some(obj) = payload.as_object() {
-        for (k, v) in obj {
-            if k != "sessionId" {
-                fields.push((k.clone(), wire_value_from_json(v)?));
-            }
-        }
-    }
-    let initial_meta = read_session_meta_keys(
-        runtime,
-        workspace_id,
-        ns,
-        &doc_id,
-        session_create_meta_selectors(&doc_id)?,
-        false,
-    )
-    .await?;
-    let existing = existing_meta_fields_from_state(&initial_meta, &doc_id)?;
-    authorize_existing_meta(existing).await?;
-    inject_concurrent_write();
-    upsert_session_create_meta_cas_checked(
-        runtime,
-        workspace_id,
-        ns,
-        sid,
-        &doc_id,
-        &fields,
-        initial_meta,
-        &mut authorize_existing_meta,
-    )
-    .await
-}
-
 pub(super) async fn create_session(
     runtime: &LodyClientRuntime,
     workspace_id: &WorkspaceId,

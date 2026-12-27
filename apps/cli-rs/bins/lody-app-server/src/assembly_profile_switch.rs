@@ -381,9 +381,8 @@ impl ProfileBackendFactory for AppServerProfileBackendFactory {
 mod tests {
     use super::*;
     use lody_app_protocol::{
-        APP_PROTOCOL_VERSION, ClientCommandDto, ClientExecuteParams, ClientExecuteResult,
-        ClientReplyDto, ClientRole, HostAuthTokenParams, InitializeParams, InitializedNotification,
-        JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, METHOD_CLIENT_EXECUTE,
+        APP_PROTOCOL_VERSION, ClientRole, HostAuthTokenParams, InitializeParams,
+        InitializedNotification, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
         METHOD_HOST_AUTH_TOKEN, METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_PROFILE_SWITCH,
         METHOD_UI_MINT_TOKEN, ProfileSwitchParams, ProfileSwitchResult, RequestId,
         UiMintTokenParams, UiMintTokenResult, WireFrame, WireFrameKind, WireFrameReassembler,
@@ -506,33 +505,6 @@ mod tests {
                 .expect("ser note"),
             )
             .await;
-        }
-
-        async fn exec_ui(&mut self, req_id: i64, command: ClientCommandDto) -> JsonRpcResponse {
-            self.send(
-                &serde_json::to_value(JsonRpcRequest::new(
-                    RequestId::Number(req_id),
-                    METHOD_CLIENT_EXECUTE,
-                    Some(serde_json::to_value(ClientExecuteParams { command }).expect("ser exec")),
-                ))
-                .expect("ser req"),
-            )
-            .await;
-            serde_json::from_value(self.recv().await).expect("exec resp")
-        }
-    }
-
-    fn decode_json_reply(resp: JsonRpcResponse) -> Value {
-        assert!(
-            resp.error.is_none(),
-            "client/execute failed: {:?}",
-            resp.error
-        );
-        let out: ClientExecuteResult =
-            serde_json::from_value(resp.result.expect("result")).expect("dto");
-        match out.reply {
-            ClientReplyDto::Json { data, .. } => data,
-            other => panic!("expected json reply, got {other:?}"),
         }
     }
 
@@ -806,44 +778,74 @@ mod tests {
             )
             .await;
 
-        let status = decode_json_reply(
-            ui.exec_ui(
-                10,
-                ClientCommandDto::Auth {
-                    action: "current_token_status".to_string(),
-                    payload: json!({}),
-                },
-            )
-            .await,
+        ui.send(
+            &serde_json::to_value(JsonRpcRequest::new(
+                RequestId::Number(9),
+                lody_app_protocol::METHOD_CLIENT_EXECUTE,
+                Some(
+                    serde_json::to_value(lody_app_protocol::ClientExecuteParams {
+                        command: lody_app_protocol::ClientCommandDto::Auth {
+                            action: "current_token_status".to_string(),
+                            payload: json!({}),
+                        },
+                    })
+                    .expect("ser exec"),
+                ),
+            ))
+            .expect("ser req"),
+        )
+        .await;
+        let forbidden: JsonRpcResponse =
+            serde_json::from_value(ui.recv().await).expect("exec resp");
+        assert_eq!(
+            forbidden.error.as_ref().map(|e| e.code),
+            Some(lody_app_protocol::error_codes::FORBIDDEN),
+            "narrowed UiClient must reject auth domain commands"
         );
+
+        let exec_port = |command: lody_client::ClientCommand| {
+            let port = Arc::clone(&state.ports.client_port);
+            async move { port.execute(command).await }
+        };
+
+        let status = match exec_port(lody_client::ClientCommand::Auth {
+            action: "current_token_status".to_string(),
+            payload: json!({}),
+        })
+        .await
+        .expect("current_token_status")
+        {
+            lody_client::ClientReply::Json { data, .. } => data,
+            other => panic!("expected json reply, got {other:?}"),
+        };
         assert_eq!(status["serverId"], selfhost_server_id.as_str());
         assert_eq!(status["authenticated"], true);
         assert_eq!(status["userId"], "user-selfhost-42");
 
-        let prof = decode_json_reply(
-            ui.exec_ui(
-                11,
-                ClientCommandDto::Auth {
-                    action: "profile".to_string(),
-                    payload: json!({}),
-                },
-            )
-            .await,
-        );
+        let prof = match exec_port(lody_client::ClientCommand::Auth {
+            action: "profile".to_string(),
+            payload: json!({}),
+        })
+        .await
+        .expect("profile")
+        {
+            lody_client::ClientReply::Json { data, .. } => data,
+            other => panic!("expected json reply, got {other:?}"),
+        };
         assert_eq!(prof["serverId"], selfhost_server_id.as_str());
         assert_eq!(prof["serverOrigin"], control_origin);
 
-        let pending = decode_json_reply(
-            ui.exec_ui(
-                12,
-                ClientCommandDto::E2ee {
-                    action: "pair_list_pending".to_string(),
-                    workspace_id: WorkspaceId("ws-switched-1".to_string()),
-                    payload: json!({}),
-                },
-            )
-            .await,
-        );
+        let pending = match exec_port(lody_client::ClientCommand::E2ee {
+            action: "pair_list_pending".to_string(),
+            workspace_id: WorkspaceId("ws-switched-1".to_string()),
+            payload: json!({}),
+        })
+        .await
+        .expect("pair_list_pending")
+        {
+            lody_client::ClientReply::Json { data, .. } => data,
+            other => panic!("expected json reply, got {other:?}"),
+        };
         assert_eq!(pending["pending"], json!([]));
         assert!(auth_hits.load(Ordering::SeqCst) >= 1);
         assert!(control_hits.load(Ordering::SeqCst) >= 1);
@@ -870,29 +872,25 @@ mod tests {
                 .await
                 .expect("switch to local-only"),
         );
-        let local_prof = decode_json_reply(
-            ui.exec_ui(
-                13,
-                ClientCommandDto::Auth {
-                    action: "profile".to_string(),
-                    payload: json!({}),
-                },
-            )
-            .await,
-        );
+        let local_prof = match exec_port(lody_client::ClientCommand::Auth {
+            action: "profile".to_string(),
+            payload: json!({}),
+        })
+        .await
+        .expect("local profile")
+        {
+            lody_client::ClientReply::Json { data, .. } => data,
+            other => panic!("expected json reply, got {other:?}"),
+        };
         assert_eq!(local_prof["serverId"], "local-only");
-        let cleared_resp = ui
-            .exec_ui(
-                14,
-                ClientCommandDto::E2ee {
-                    action: "pair_list_pending".to_string(),
-                    workspace_id: WorkspaceId("ws-switched-1".to_string()),
-                    payload: json!({}),
-                },
-            )
-            .await;
+        let cleared_resp = exec_port(lody_client::ClientCommand::E2ee {
+            action: "pair_list_pending".to_string(),
+            workspace_id: WorkspaceId("ws-switched-1".to_string()),
+            payload: json!({}),
+        })
+        .await;
         assert!(
-            cleared_resp.error.is_some(),
+            cleared_resp.is_err(),
             "cloud E2EE transport must be cleared after switching to local-only profile"
         );
 
@@ -1087,29 +1085,31 @@ mod tests {
         ui.handshake(ClientRole::UiClient, ui_token, "ui-bearer")
             .await;
 
-        let status = decode_json_reply(
-            ui.exec_ui(
-                10,
-                ClientCommandDto::Auth {
-                    action: "current_token_status".to_string(),
-                    payload: json!({}),
-                },
-            )
-            .await,
-        );
+        let status = match state
+            .ports
+            .client_port
+            .execute(lody_client::ClientCommand::Auth {
+                action: "current_token_status".to_string(),
+                payload: json!({}),
+            })
+            .await
+            .expect("current_token_status")
+        {
+            lody_client::ClientReply::Json { data, .. } => data,
+            other => panic!("expected json reply, got {other:?}"),
+        };
         assert_eq!(status["userId"], "user-server-b");
 
-        drop(decode_json_reply(
-            ui.exec_ui(
-                11,
-                ClientCommandDto::E2ee {
-                    action: "pair_list_pending".to_string(),
-                    workspace_id: WorkspaceId("ws-bearer-b".to_string()),
-                    payload: json!({}),
-                },
-            )
-            .await,
-        ));
+        let _ = state
+            .ports
+            .client_port
+            .execute(lody_client::ClientCommand::E2ee {
+                action: "pair_list_pending".to_string(),
+                workspace_id: WorkspaceId("ws-bearer-b".to_string()),
+                payload: json!({}),
+            })
+            .await
+            .expect("pair_list_pending");
 
         let seen = control_auth_headers.lock().clone();
         assert!(!seen.is_empty(), "expected control listener B to be hit");
@@ -1370,16 +1370,19 @@ mod tests {
         let mut ui = TestPipe::connect(&sock_path).await;
         ui.handshake(ClientRole::UiClient, ui_token, "ui-runner")
             .await;
-        let status = decode_json_reply(
-            ui.exec_ui(
-                10,
-                ClientCommandDto::Auth {
-                    action: "current_token_status".to_string(),
-                    payload: json!({}),
-                },
-            )
-            .await,
-        );
+        let status = match state
+            .ports
+            .client_port
+            .execute(lody_client::ClientCommand::Auth {
+                action: "current_token_status".to_string(),
+                payload: json!({}),
+            })
+            .await
+            .expect("current_token_status")
+        {
+            lody_client::ClientReply::Json { data, .. } => data,
+            other => panic!("expected json reply, got {other:?}"),
+        };
         assert_eq!(status["userId"], "user-server-b");
 
         // Running daemon is still on A, so runner must still resolve A's user.
@@ -1450,7 +1453,7 @@ mod tests {
         })
         .to_string();
 
-        let (_dir, state, server, mut ui, observed, stop_tx, host_loop, selfhost_server_id) =
+        let (_dir, state, server, _ui, observed, stop_tx, host_loop, selfhost_server_id) =
             setup_server_and_switch(
                 &control_origin,
                 &auth_origin,
@@ -1460,16 +1463,19 @@ mod tests {
             )
             .await;
 
-        let status = decode_json_reply(
-            ui.exec_ui(
-                10,
-                ClientCommandDto::Auth {
-                    action: "current_token_status".to_string(),
-                    payload: json!({}),
-                },
-            )
-            .await,
-        );
+        let status = match state
+            .ports
+            .client_port
+            .execute(lody_client::ClientCommand::Auth {
+                action: "current_token_status".to_string(),
+                payload: json!({}),
+            })
+            .await
+            .expect("current_token_status")
+        {
+            lody_client::ClientReply::Json { data, .. } => data,
+            other => panic!("expected json reply, got {other:?}"),
+        };
         assert_eq!(status["serverId"], selfhost_server_id.as_str());
         assert_eq!(status["authenticated"], true);
 

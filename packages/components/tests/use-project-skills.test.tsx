@@ -28,6 +28,8 @@ vi.mock('../src/lib/project-skills-cache', async (importOriginal) => ({
 }));
 
 import { useProjectSkills } from '../src/hooks/use-project-skills';
+import { ProjectSkillsView } from '../src/components/settings/project-skills-tab';
+import { initI18n } from '../src/i18n';
 import { getLocalProjectSkillsCacheKey } from '../src/lib/project-skills-cache';
 import { KNOWN_SKILL_DIRS_VERSION } from '@lody/shared';
 
@@ -133,4 +135,52 @@ it('keeps Magpie skill results out of the ordinary provider cache when switching
   await act(async () => root.render(<Probe />));
   expect(container.textContent).toBe('ready:');
   expect(state.cache.get(key)).toMatchObject({ groups: [] });
+});
+
+it('offers a Clear button on empty skill search results that resets the query', async () => {
+  await initI18n('en');
+  await act(async () =>
+    root.render(
+      <ProjectSkillsView
+        status="ready"
+        stale={false}
+        onRefresh={() => {}}
+        groups={[
+          {
+            scope: 'project',
+            dir: '.agents/skills',
+            registration: 'registered',
+            truncated: false,
+            skills: [
+              {
+                id: 'review',
+                name: 'code-review',
+                relativePath: '.agents/skills/code-review/SKILL.md',
+                isSymlink: false,
+              },
+            ],
+          },
+        ]}
+      />
+    )
+  );
+  const search = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+  expect(container.textContent).toContain('code-review');
+
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+      search,
+      'missing-skill'
+    );
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(container.textContent).toContain('No matching skills');
+  const clearButton = Array.from(container.querySelectorAll('button')).find(
+    (el) => el.textContent === 'Clear'
+  );
+  expect(clearButton).toBeDefined();
+
+  await act(async () => clearButton!.click());
+  expect(search.value).toBe('');
+  expect(container.textContent).toContain('code-review');
 });

@@ -2132,15 +2132,16 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
 
       expect(mocks.streamsTransportConstructors).not.toHaveBeenCalled();
       expect(vi.mocked(createLoroStreamsJsonStreamClient)).not.toHaveBeenCalled();
-      expect(mocks.presenceStart).toHaveBeenCalledWith(
-        expect.objectContaining({
-          webSocketEnabled: false,
-          baseUrl: 'https://app-server.invalid',
-        })
-      );
-      await expect(runtime.getWorkspaceStreamsGrant?.()).rejects.toThrow(
-        'app_server_owns_streams'
-      );
+      expect(mocks.presenceStart).toHaveBeenCalledWith({ mode: 'app-server' });
+      mocks.presenceStop.mockClear();
+      mocks.presenceStart.mockClear();
+      mocks.reconnect.mockClear();
+      dispatchWindowEvent('online');
+      await flushPromises();
+      expect(mocks.presenceStop).not.toHaveBeenCalled();
+      expect(mocks.presenceStart).not.toHaveBeenCalled();
+      expect(mocks.reconnect).not.toHaveBeenCalled();
+      await expect(runtime.getWorkspaceStreamsGrant?.()).rejects.toThrow('app_server_owns_streams');
     } finally {
       await runtime.dispose();
       setElectronIpcBridgeOverride(null);

@@ -1463,3 +1463,79 @@ it('McpConnectionForm expands collapsed Shared configuration and focuses name on
     container.remove();
   }
 });
+
+it('hides the header Add server button while the MCP list is empty so the CTA appears once', async () => {
+  await initI18n('en');
+  catalog.servers = [];
+  const store = createStore();
+  store.set(userAtom, { id: 'owner', email: 'owner@example.test', name: 'Owner' });
+  store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+  const pane = document.createElement('div');
+  const actions = document.createElement('div');
+  const container = document.createElement('div');
+  pane.append(actions, container);
+  document.body.append(pane);
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Tooltip.Provider>
+            <SettingsPaneHeaderProvider value={{ actions, lead: null, pane }}>
+              <McpSetting />
+            </SettingsPaneHeaderProvider>
+          </Tooltip.Provider>
+        </Provider>
+      )
+    );
+
+    const headerButtons = [...actions.querySelectorAll('button')].filter(
+      (btn) => btn.textContent?.trim() === 'Add server'
+    );
+    const bodyButtons = [...container.querySelectorAll('button')].filter(
+      (btn) => btn.textContent?.trim() === 'Add server'
+    );
+    expect(headerButtons).toHaveLength(0);
+    expect(bodyButtons).toHaveLength(1);
+
+    catalog.servers = [
+      {
+        id: 'srv-1' as McpServerId,
+        name: 'Files',
+        transport: 'stdio',
+        connection: { transport: 'stdio', command: 'synthetic' },
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Tooltip.Provider>
+            <SettingsPaneHeaderProvider value={{ actions, lead: null, pane }}>
+              <McpSetting />
+            </SettingsPaneHeaderProvider>
+          </Tooltip.Provider>
+        </Provider>
+      )
+    );
+
+    expect(
+      [...actions.querySelectorAll('button')].filter(
+        (btn) => btn.textContent?.trim() === 'Add server'
+      )
+    ).toHaveLength(1);
+  } finally {
+    await act(async () => root.unmount());
+    pane.remove();
+    vi.unstubAllGlobals();
+  }
+});

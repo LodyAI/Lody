@@ -5,8 +5,6 @@ import {
   isAcpThoughtLevelConfigOption,
   isAgentRoleContentEqual,
   isBuiltinEffortConfigId,
-  isModelScopedSessionDefaultConfigId,
-  isPerModelControlConfigId,
   isSensitiveAgentRoleConfigOptionKey,
   normalizeAgentRoleEmoji,
   normalizeAgentRoleDescription,
@@ -27,19 +25,12 @@ import {
 import {
   coerceFastModeConfigOptionValue,
   isConfigOptionValueValid,
-  isFastModeSelector,
-  isSpeedTierSelector,
+  isModelConfigOptionSelector,
   isThoughtLevelSelector,
   type AcpConfigOptionSelector,
   type AcpSelectorOptions,
 } from '@/components/shared/acp-selector-options';
-
-const isModelDependentRoleSelector = (selector: AcpConfigOptionSelector): boolean =>
-  isThoughtLevelSelector(selector) ||
-  isFastModeSelector(selector) ||
-  isSpeedTierSelector(selector) ||
-  isPerModelControlConfigId(selector.configId) ||
-  isModelScopedSessionDefaultConfigId(selector.configId);
+import { isPerModelSelector } from '@/lib/acp-session-config-selection';
 
 /**
  * The authoring state of one Agent Role, and the pure rules around it.
@@ -400,10 +391,13 @@ const prepareAgentRoleTargetForSave = (
       continue;
     }
     const coerced = coerceFastModeConfigOptionValue(selector, current);
-    nextEntries.push([
-      selector.configId,
-      isConfigOptionValueValid(selector, coerced) ? coerced : selector.currentValue,
-    ]);
+    // Keep unlisted generic model pins on explicit save, matching builtin modelId.
+    const nextValue = isConfigOptionValueValid(selector, coerced)
+      ? coerced
+      : isModelConfigOptionSelector(selector) && typeof current === 'string' && current.length > 0
+        ? current
+        : selector.currentValue;
+    nextEntries.push([selector.configId, nextValue]);
   }
   return {
     ...value,
@@ -449,7 +443,7 @@ export const applyAgentRoleRunConfigDefaults = (
     selectorOptions.configOptionSelectors
   )) {
     if (configOptionValues[selector.configId] !== undefined) continue;
-    if (borrowedModelOptions && isModelDependentRoleSelector(selector)) continue;
+    if (borrowedModelOptions && isPerModelSelector(selector)) continue;
     configOptionValues[selector.configId] = selector.currentValue;
   }
 
@@ -577,7 +571,7 @@ export const buildAgentRoleRunConfigSummary = (
   };
   const isModelOption = (configId: string): boolean => {
     const selector = selectorById.get(configId);
-    return selector?.type === 'select' && selector.category === 'model';
+    return selector !== undefined && isModelConfigOptionSelector(selector);
   };
   const isModeOption = (configId: string): boolean => {
     const selector = selectorById.get(configId);

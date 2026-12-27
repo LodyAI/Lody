@@ -648,6 +648,7 @@ import {
   DATE_BUCKET_YESTERDAY,
   NO_PROJECT_BUCKET_ID,
   PINNED_BUCKET_ID,
+  type MobileChatSectionProjectTarget,
 } from '@/components/mobile/mobile-chat-list';
 import { mobileStatusFieldsOf } from '@/components/mobile/mobile-status-view';
 import { useMobileStatusActions } from '@/components/mobile/use-mobile-status-actions';
@@ -719,6 +720,7 @@ import {
   buildChildSessionsByParent,
   getEffectiveSessionActivitySummary,
   getLatestPullRequestInfo,
+  planSidebarMarkAllRead,
   resolveSidebarLogicalParentRowId,
 } from '@/components/sessions/session-list-rows';
 import {
@@ -1417,7 +1419,10 @@ function WorkspaceChatLanding({
     startSession,
     requestSessionDispatch,
     setSessionPinned,
+    markSessionRead,
     archiveSession,
+    archiveSettledSessions,
+    archiveSessions,
     restoreSession,
     deleteArchivedSessions,
     runStatusViewCommand,
@@ -2425,6 +2430,7 @@ function WorkspaceChatLanding({
         modeId: roleRunConfig.modeId ?? null,
         modelId: roleRunConfig.modelId ?? null,
         configOptionValues: roleRunConfig.configOptionValues,
+        preserveUnlistedModel: true,
       };
     }
     return selectedAgent ? (readAgentStartDefaults(selectedConfig) ?? {}) : {};
@@ -2457,20 +2463,20 @@ function WorkspaceChatLanding({
     runtimeOverrides: selectedConfig?.runtimeOverrides,
     machine: selectedMachine,
   });
-  const { modeOptions, modelOptions, configOptionSelectors } = selectorOptions;
-  const {
-    selectedModeId,
-    selectedModelId,
-    configOptionValues,
-    configOptionSelectors: resolvedConfigOptionSelectors,
-  } = useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {
-    cliType: selectedConfig?.cliType,
-    agentType: selectedConfig?.agentType,
-  });
+  const { modeOptions } = selectorOptions;
+  const { selectedModeId, selectedModelId, modelOptions, configOptionValues, configOptionSelectors } =
+    useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {
+      cliType: selectedConfig?.cliType,
+      agentType: selectedConfig?.agentType,
+    });
   const permissionDefault = useAgentPermissionDefault(selectedConfig?.id);
   const dispatchConfigOptionValues = useMemo(
-    () => filterAcpSessionConfigOptionValues(configOptionValues, resolvedConfigOptionSelectors),
-    [configOptionValues, resolvedConfigOptionSelectors]
+    () =>
+      filterAcpSessionConfigOptionValues(configOptionValues, configOptionSelectors, {
+        preserveUnlistedModel: selectorOptions.capabilityAuthority === 'authoritative',
+        preserveUnlistedPerModelValues: selectorOptions.capabilityAuthority === 'authoritative',
+      }),
+    [configOptionValues, configOptionSelectors, selectorOptions.capabilityAuthority]
   );
   const refreshQuota = useProviderQuotaRefresh(
     selectedMachine?.id,
@@ -6746,7 +6752,7 @@ function WorkspaceChatLanding({
       activityCache.set(session.id, activity);
       return activity;
     };
-    const rowCap = chatViewMode === 'status' && !mobileHomeShowArchived ? undefined : 200;
+    const rowCap = mobileHomeShowArchived ? 200 : undefined;
     return sourceSessions
       .filter((session) => {
         if (chatScope === 'my' && !isSessionInMyScope(session, myAccountId)) return false;
@@ -7508,6 +7514,91 @@ function WorkspaceChatLanding({
     [setSessionPinned]
   );
   const archiveSessionWithConfirmation = useArchiveSessionWithConfirmation(archiveSession);
+  const mobileSessionById = useMemo(() => {
+    if (!isMobile) return new Map<string, (typeof visibleAllActiveSessions)[number]>();
+    const map = new Map<string, (typeof visibleAllActiveSessions)[number]>();
+    for (const session of visibleAllActiveSessions) {
+      map.set(session.id, session);
+    }
+    return map;
+  }, [isMobile, visibleAllActiveSessions]);
+  const handleMobileMarkSectionRead = useCallback(
+    (sessionIds: readonly string[]) => {
+      if (sessionIds.length === 0) return;
+      const chains = planSidebarMarkAllRead(
+        sessionIds.map((id) => ({ id })),
+        mobileSessionById,
+        mobileChildSessionsByParent,
+        getServerNow()
+      );
+      if (chains.length === 0) return;
+      for (const chain of chains) {
+        void (async () => {
+          for (const target of chain) {
+            try {
+              await markSessionRead(target.sessionId, target.lastMessageAt);
+            } catch (error: unknown) {
+              console.warn('[mobile] Failed to mark session read:', target.sessionId, error);
+            }
+          }
+        })();
+      }
+    },
+    [markSessionRead, mobileChildSessionsByParent, mobileSessionById]
+  );
+  const handleMobileArchiveSettled = useCallback(
+    (targets: { id: string; settledAt: number }[]) => {
+      if (targets.length === 0) return;
+      void archiveSettledSessions(
+        targets.map(({ id, settledAt }) => ({ id: id as SessionId, settledAt }))
+      )
+        .then(({ firstError }) => {
+          if (firstError) {
+            toast.error(firstError instanceof Error ? firstError.message : String(firstError));
+          }
+        })
+        .catch((error: unknown) => {
+          toast.error(error instanceof Error ? error.message : String(error));
+        });
+    },
+    [archiveSettledSessions]
+  );
+  const handleMobileArchiveProjectChats = useCallback(
+    (sessionIds: readonly string[]) => {
+      if (sessionIds.length === 0) return;
+      void archiveSessions(sessionIds.map((id) => id as SessionId))
+        .then(({ firstError }) => {
+          if (firstError) {
+            toast.error(firstError instanceof Error ? firstError.message : String(firstError));
+          }
+        })
+        .catch((error: unknown) => {
+          toast.error(error instanceof Error ? error.message : String(error));
+        });
+    },
+    [archiveSessions]
+  );
+  const handleMobileNewChatInProject = useCallback(
+    (target: MobileChatSectionProjectTarget) => {
+      if (target.kind === 'local') {
+        const entry = visibleLocalProjectMap.get(target.projectKey);
+        if (!entry) return;
+        handleMachineChange(entry.machineId);
+        handleDesktopProjectChange({
+          kind: 'local',
+          machineId: entry.machineId,
+          localProjectId: entry.project.id,
+        });
+      } else if (target.kind === 'github') {
+        handleDesktopProjectChange({ kind: 'github', repoFullName: target.repoFullName });
+      } else {
+        handleDesktopProjectChange({ kind: 'none' });
+      }
+      setRestoreMobileProject(false);
+      setMobileNewChatOpen(true);
+    },
+    [handleDesktopProjectChange, handleMachineChange, visibleLocalProjectMap]
+  );
   const handleMobileChatArchive = useCallback(
     (chatId: string) => {
       void archiveSessionWithConfirmation(chatId as SessionId).catch((error: unknown) =>
@@ -8783,6 +8874,11 @@ function WorkspaceChatLanding({
           statusCommands={mobileStatusCommands}
           statusWritable={statusViewWritable}
           statusPreferable={statusViewPreferable}
+          onMarkSectionRead={handleMobileMarkSectionRead}
+          onArchiveSettled={handleMobileArchiveSettled}
+          onArchiveProjectChats={handleMobileArchiveProjectChats}
+          onNewChatInProject={handleMobileNewChatInProject}
+          canCreateChat={statusViewWritable}
           onConversationSetParent={handleMobileSetParentConversation}
           /* New-chat chip uses the same sheet the home page opens. The
              sheet reads the current project context from chat-landing
@@ -9107,6 +9203,11 @@ function WorkspaceChatLanding({
           chatStatusWritable={statusViewWritable}
           chatStatusPreferable={statusViewPreferable}
           chatScopeHiddenCounts={mobileScopeHiddenCounts}
+          onMarkSectionRead={handleMobileMarkSectionRead}
+          onArchiveSettled={handleMobileArchiveSettled}
+          onArchiveProjectChats={handleMobileArchiveProjectChats}
+          onNewChatInProject={handleMobileNewChatInProject}
+          canCreateChat={statusViewWritable}
           onChatArchive={handleMobileChatArchive}
           onChatSetParentConversation={handleMobileSetParentConversation}
           onChatAddToToday={

@@ -5,7 +5,13 @@ import {
 import { getSessionGitHubState } from '../src/lib/session-github-state';
 import { describe, expect, test } from 'vitest';
 
-import { planPullRequestLifecycle, type MachineId, type SessionId, type SessionMeta, type SessionStatus } from '@lody/shared';
+import {
+  planPullRequestLifecycle,
+  type MachineId,
+  type SessionId,
+  type SessionMeta,
+  type SessionStatus,
+} from '@lody/shared';
 
 import {
   buildChildSessionsByParent,
@@ -286,7 +292,15 @@ describe('getEffectiveSessionActivitySummary child-status aggregation', () => {
     });
 
     const rows = buildSessionListRows(
-      [failed, recovered, parent, seenFailedParent, closedFailedParent, closedFailedTabParent, refailed],
+      [
+        failed,
+        recovered,
+        parent,
+        seenFailedParent,
+        closedFailedParent,
+        closedFailedTabParent,
+        refailed,
+      ],
       { scope: 'my', currentUserId: 'user-1', defaultTitle: 'Untitled' },
       [
         failed,
@@ -593,7 +607,6 @@ describe('planSidebarMarkAllRead', () => {
         { sessionId: bothUnreadChild.id, lastMessageAt: 6_000 },
         { sessionId: bothUnreadParent.id, lastMessageAt: 7_500 },
       ],
-      [{ sessionId: wokenSnooze.id, lastMessageAt: 8_000 }],
       [{ sessionId: futureSnoozeWithNewReply.id, lastMessageAt: 3_500 }],
     ]);
   });
@@ -702,11 +715,7 @@ describe('partitionRepoSessionsByMachine', () => {
       ],
       (id) => groupedMachines.has(id)
     );
-    expect(ids(byMachine.get(cloud))).toEqual([
-      'cloud-opener',
-      'laptop-child',
-      'cloud-grandchild',
-    ]);
+    expect(ids(byMachine.get(cloud))).toEqual(['cloud-opener', 'laptop-child', 'cloud-grandchild']);
     expect(ids(rest)).toEqual(['laptop-opener', 'cloud-child']);
   });
 

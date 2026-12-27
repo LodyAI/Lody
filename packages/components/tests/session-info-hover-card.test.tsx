@@ -5,7 +5,8 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SessionInfoHoverCard } from '../src/components/session-info-hover-card';
+import { SessionInfoCard, SessionInfoHoverCard } from '../src/components/session-info-hover-card';
+import { initI18n } from '../src/i18n';
 
 const TITLE = 'Synthetic session title';
 
@@ -140,5 +141,118 @@ describe('SessionInfoHoverCard', () => {
       vi.advanceTimersByTime(200);
     });
     expect(cardIsOpen()).toBe(false);
+  });
+});
+
+describe('SessionInfoCard status row', () => {
+  const NOW = new Date('2026-07-13T12:00:00Z');
+  const HOUR = 60 * 60_000;
+  const DAY = 24 * HOUR;
+
+  beforeEach(async () => {
+    await initI18n('en');
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    act(() => root?.unmount());
+    root = null;
+    container?.remove();
+    document.body.innerHTML = '';
+    vi.unstubAllGlobals();
+    await initI18n('en');
+  });
+
+  function renderCard(props: Partial<React.ComponentProps<typeof SessionInfoCard>>) {
+    act(() => {
+      root!.render(
+        <SessionInfoCard
+          title={TITLE}
+          latestMessageAt={NOW.getTime() - HOUR}
+          now={NOW}
+          {...props}
+        />
+      );
+    });
+    return container!.querySelector<HTMLElement>('[data-session-info-status]');
+  }
+
+  it('shows Snoozed for same-day and future-date wake-up times', () => {
+    const sameDayTarget = NOW.getTime() + 2 * HOUR;
+    const sameDay = renderCard({ snoozedUntil: sameDayTarget });
+    expect(sameDay?.getAttribute('data-session-info-status')).toBe('snoozed');
+    expect(sameDay?.textContent).toContain('Snoozed');
+    expect(sameDay?.textContent).toContain('until ');
+    const shortSameDay = sameDay?.querySelector('[title]')?.textContent ?? '';
+
+    const futureTarget = NOW.getTime() + 3 * DAY;
+    const future = renderCard({ snoozedUntil: futureTarget });
+    expect(future?.getAttribute('data-session-info-status')).toBe('snoozed');
+    expect(future?.textContent).toContain('Snoozed');
+    const shortFuture = future?.querySelector('[title]')?.textContent ?? '';
+    expect(shortFuture).not.toBe(shortSameDay);
+    expect(shortFuture).toContain('16');
+  });
+
+  it('shows Settled with localized relative time when no newer message supersedes it', () => {
+    const settled = renderCard({
+      latestMessageAt: NOW.getTime() - 5 * HOUR,
+      settledAt: NOW.getTime() - 2 * HOUR,
+    });
+    expect(settled?.getAttribute('data-session-info-status')).toBe('settled');
+    expect(settled?.textContent).toContain('Settled');
+    expect(settled?.textContent).toContain('2h ago');
+    expect(settled?.querySelector('[title]')?.getAttribute('title')).toBeTruthy();
+  });
+
+  it('shows woken status for an active expired snooze and omits it once read, faded, restored, superseded, or waiting', () => {
+    const woken = renderCard({ snoozedUntil: NOW.getTime() - 1_000 });
+    expect(woken?.getAttribute('data-session-info-status')).toBe('woken');
+    expect(woken?.textContent).toContain('Returned from snooze');
+    expect(
+      renderCard({
+        snoozedUntil: NOW.getTime() - 1_000,
+        lastReadAt: NOW.getTime() - 1_000,
+      })
+    ).toBeNull();
+    expect(
+      renderCard({
+        snoozedUntil: NOW.getTime() - 1_000,
+        focusRestoredAt: NOW.getTime() - 1_000,
+      })
+    ).toBeNull();
+    expect(renderCard({ snoozedUntil: NOW.getTime() - 24 * HOUR })).toBeNull();
+    expect(
+      renderCard({
+        latestMessageAt: NOW.getTime() - HOUR,
+        settledAt: NOW.getTime() - 2 * HOUR,
+      })
+    ).toBeNull();
+    expect(
+      renderCard({
+        snoozedUntil: NOW.getTime() + 2 * HOUR,
+        isWaitingPermission: true,
+      })
+    ).toBeNull();
+  });
+
+  it('localizes Snoozed, Woken, and Settled copy in zh_CN', async () => {
+    await initI18n('zh_CN');
+    const snoozed = renderCard({ snoozedUntil: NOW.getTime() + 2 * HOUR });
+    expect(snoozed?.textContent).toContain('已延后');
+    expect(snoozed?.textContent).toContain('至 ');
+
+    const woken = renderCard({ snoozedUntil: NOW.getTime() - HOUR });
+    expect(woken?.textContent).toContain('延后已到期');
+
+    const settled = renderCard({
+      latestMessageAt: NOW.getTime() - 5 * HOUR,
+      settledAt: NOW.getTime() - 2 * HOUR,
+    });
+    expect(settled?.textContent).toContain('已完成');
+    expect(settled?.textContent).toContain('2 小时前');
   });
 });

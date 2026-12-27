@@ -74,6 +74,81 @@ export const truncateUtf8Tail = (
   return { text: value.slice(start), truncated: true };
 };
 
+const COMMAND_PREVIEW_BYTES = 128;
+
+// Terminal blocks and exit statuses are open to provider-specific fields.
+const hasExtraFields = (block: object, known: readonly string[]): boolean =>
+  Object.keys(block).some((key) => !known.includes(key));
+
+/** Display only. Long environment setup often hides the actual command. */
+const commandPreview = (command: string): string => {
+  const body = command.replace(/^(?:export [A-Za-z_]\w*=[^;&\n]*(?:;|&&|\n)\s*)+/, '');
+  const line = (body && body !== command ? `… ${body}` : command).replace(/[\r\n]+/g, ' ');
+  if (!exceedsUtf8Bytes(line, COMMAND_PREVIEW_BYTES)) return line;
+  const marker = ' … ';
+  const head = utf8Head(line, 80);
+  const tail = utf8Tail(line, COMMAND_PREVIEW_BYTES - head.bytes - utf8ByteLength(marker));
+  return line.slice(0, head.end) + marker + line.slice(tail.start);
+};
+
+/**
+ * Only ordinary, confirmed successes can lose their terminal detail. Run after
+ * sparse patches have been merged, before inserting any output into the oplog.
+ */
+export function compactSuccessfulCommand(
+  tool: ToolCallMessage,
+  previous?: ToolCallMessage
+): ToolCallMessage {
+  if (
+    tool.toolName !== 'exec_command' ||
+    tool.kind !== 'execute' ||
+    tool.status !== 'completed' ||
+    !tool.title ||
+    tool.permissionRequest ||
+    tool._meta ||
+    tool.activityKind ||
+    tool.rawInput ||
+    tool.rawOutput ||
+    tool.locations?.length ||
+    !tool.content?.length ||
+    tool.content.length > 2 ||
+    // Never prune diagnostics or previously stored detail on a replay.
+    previous?.status === 'failed' ||
+    (previous?.status === 'completed' && previous.content?.length)
+  )
+    return tool;
+
+  const command = tool.content.find((block) => block.type === 'terminal_command');
+  const result = tool.content.find((block) => block.type === 'terminal_output');
+  if (
+    command &&
+    (command.args?.length ||
+      hasExtraFields(command, ['type', 'command', 'args', 'cwd', 'truncated']))
+  )
+    return tool;
+  if (
+    result &&
+    (result.exitStatus?.exitCode !== 0 ||
+      result.exitStatus.signal ||
+      hasExtraFields(result.exitStatus, ['exitCode', 'signal']) ||
+      hasExtraFields(result, ['type', 'output', 'stream', 'truncated', 'exitStatus']))
+  )
+    return tool;
+
+  // A fresh success needs both blocks. An adapter can replay either half
+  // separately, including a start after the completed preview was synced.
+  const title = command ? commandPreview(command.command) : tool.title;
+  const retry =
+    previous?.status === 'completed' &&
+    previous.title === title &&
+    previous.kind === tool.kind &&
+    previous.toolName === tool.toolName;
+  const repeatedBlock = retry && tool.content.length === 1 && (command || result);
+  if (!(command && result) && !repeatedBlock) return tool;
+  if (tool.title !== command?.command && !(retry && tool.title === title)) return tool;
+  return { ...tool, title, content: undefined };
+}
+
 /**
  * Merge snapshot-style terminal output updates by bounded suffix/prefix overlap.
  * `maxWindow` caps overlap scanning so large terminal buffers never incur O(N^2) slicing.

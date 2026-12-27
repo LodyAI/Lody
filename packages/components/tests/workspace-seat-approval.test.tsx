@@ -6,6 +6,7 @@ import type { CloudApi, PlatformProvider } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
 import { TEST_CLOUD_PLATFORM, TestOrdinaryWorkspaceProvider } from './test-platform';
 import { WorkspaceJoinRequestsSettings } from '../src/components/settings/workspace-join-requests-settings';
+import { InviteMemberDialog } from '../src/components/settings/invite-member-dialog';
 import { initI18n } from '../src/i18n';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT =
@@ -165,4 +166,78 @@ it('refreshes again when membership changes during an older roster read', async 
   refreshRosterGate = undefined;
   await act(async () => pending.resolve());
   expect(memberList()).toBe('Owner, Approved during the old read');
+});
+
+it('delays email validation until blur or submit and blocks invalid emails from submitting', async () => {
+  const onInvite = vi.fn();
+  await act(async () =>
+    root.render(
+      <InviteMemberDialog
+        open
+        onOpenChange={() => {}}
+        workspaceName="Acme"
+        seatPreview={{ status: 'not_billed', reason: 'free' }}
+        onInvite={onInvite}
+      />
+    )
+  );
+
+  const input = document.querySelector<HTMLInputElement>('#invite-email')!;
+  expect(input.getAttribute('aria-invalid')).toBeNull();
+  expect(document.querySelector('[role="alert"]')).toBeNull();
+
+  const setInputValue = (value: string) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    setter.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+
+  await act(async () => setInputValue('abc'));
+  const inviteButton = [...document.querySelectorAll<HTMLButtonElement>('button')].find(
+    (b) => b.textContent === 'Invite'
+  )!;
+  await act(async () => inviteButton.click());
+  expect(onInvite).not.toHaveBeenCalled();
+  expect(input.getAttribute('aria-invalid')).toBe('true');
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain('valid email');
+  expect(document.activeElement).toBe(input);
+
+  await act(async () => setInputValue('alice@example.com'));
+  expect(input.getAttribute('aria-invalid')).toBeNull();
+  expect(document.querySelector('[role="alert"]')).toBeNull();
+  await act(async () => inviteButton.click());
+  expect(onInvite).toHaveBeenCalledWith('alice@example.com', 'member');
+});
+
+it('formats SeatCostNotice amounts with narrow currency symbol in zh_CN', async () => {
+  await initI18n('zh_CN');
+  try {
+    await act(async () =>
+      root.render(
+        <InviteMemberDialog
+          open
+          onOpenChange={() => {}}
+          workspaceName="Acme"
+          seatPreview={{
+            status: 'billed',
+            interval: 'year',
+            addedSeats: 1,
+            unitAmount: 9600,
+            proratedAmount: 5741,
+            currentPeriodEnd: Date.UTC(2027, 8, 24),
+            seatCount: 1,
+            nextSeatCount: 2,
+            nextRenewalAmount: 19200,
+            currency: 'usd',
+          }}
+          onInvite={() => {}}
+        />
+      )
+    );
+
+    expect(document.body.textContent).toContain('$57.41');
+    expect(document.body.textContent).not.toContain('US$');
+  } finally {
+    await initI18n('en');
+  }
 });

@@ -64,6 +64,8 @@ export interface AppServerWorkspace {
   /** Serves one `nativeWorkspaceMeta.*` call. */
   invoke(channel: string, input: unknown): Promise<unknown>
   on(channel: string, listener: Listener): () => void
+  /** Stops reopen retries and forgets tracked observations for a closed workspace. */
+  forgetWorkspace(workspaceId: string): void
   /** Resolves once this window has a working connection, or rejects after a while without one. */
   whenConnected(): Promise<void>
 }
@@ -101,6 +103,16 @@ function readCells(reply: unknown): unknown {
 const isDisconnect = (error: unknown): boolean =>
   error instanceof BridgePortClosedError ||
   (error instanceof BridgeRpcClientError && error.code === WINDOW_CONNECTION_LOST)
+
+/** Canonical reasons that mean access for this account or device is permanently gone. */
+const PERMANENT_REOPEN_REASON_RE =
+  /\b(?:e2ee[_-])?account[_-]mismatch\b|\b(?:e2ee[_-])?(?:device[_-]revoked|member[_-]removed)\b|\brevoked:|\b(?:e2ee[_-])?pending[_-]wipe(?::|_active\b|\b)|\b(?:e2ee[_-])?wiped\b|\b(?:(?:e2ee|unauthorized)[_-])?(?:machine[_-])?not(?:[_-]a)?[_-]member\b|\bnot a member\b/i
+
+const isPermanentReopenError = (error: unknown): boolean => {
+  if (isDisconnect(error)) return false
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  return PERMANENT_REOPEN_REASON_RE.test(message)
+}
 
 /**
  * The workspace data a page shows and edits, served by `lody-app-server` over this window's own
@@ -219,6 +231,22 @@ export function createAppServerWorkspace(options: {
     }
   }
 
+  const dropWorkspace = (workspaceId: string, emitLost: boolean): void => {
+    if (!workspaceId) return
+    workspaces.delete(workspaceId)
+    reopening.delete(workspaceId)
+    for (const [observationId, obs] of [...observations]) {
+      if (obs.input.workspaceId !== workspaceId) continue
+      if (emitLost) {
+        lose(observationId, obs.method)
+      } else {
+        observations.delete(observationId)
+      }
+    }
+  }
+
+  const forgetWorkspace = (workspaceId: string): void => dropWorkspace(workspaceId, false)
+
   const reopen = async (workspaceId: string, on: number, opened: () => void): Promise<void> => {
     while (on === connection && workspaces.has(workspaceId)) {
       try {
@@ -234,6 +262,10 @@ export function createAppServerWorkspace(options: {
         // Calls made meanwhile go ahead and report the workspace's own error.
         opened()
         if (isDisconnect(error)) return
+        if (isPermanentReopenError(error)) {
+          dropWorkspace(workspaceId, true)
+          return
+        }
         await new Promise((resolve) => setTimeout(resolve, REOPEN_RETRY_MS))
       }
     }
@@ -255,17 +287,30 @@ export function createAppServerWorkspace(options: {
   client.onNotification(({ method, params }) => {
     if (method !== EVENT_METHOD) return
     const { channel, payload } = params as { channel: string; payload: unknown }
+    if (channel === 'e2ee') return
     emit(channel, decodeBytes(payload))
   })
 
   return {
+    forgetWorkspace,
     whenConnected,
     async invoke(channel, rawInput) {
       const method = channel.slice(WORKSPACE_CHANNEL_PREFIX.length)
       const input = (rawInput ?? {}) as Input
       if (method in NO_OLD_DATA) return NO_OLD_DATA[method]
       if (method === 'release') {
+        const released = input.observationId ? observations.get(input.observationId) : undefined
         if (input.observationId) observations.delete(input.observationId)
+        if (released?.method === 'open' && released.input.workspaceId) {
+          const wsId = released.input.workspaceId
+          const stillObserved = [...observations.values()].some(
+            (obs) => obs.input.workspaceId === wsId
+          )
+          if (!stillObserved) {
+            workspaces.delete(wsId)
+            reopening.delete(wsId)
+          }
+        }
         if (connected) await send(method, input).catch(() => {})
         return undefined
       }

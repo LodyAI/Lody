@@ -4,8 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use lody_mobile_projection::roost_history::{
-    RawRoostTurn, RoostProjectionOptions, merge_loro_and_roost_entries,
-    reconstruct_roost_entries_with_options,
+    RawRoostTurn, RoostProjectionOptions, reconstruct_roost_entries_with_options,
 };
 use lody_mobile_projection::session::session_presence_with_expiry;
 use lody_mobile_projection::{
@@ -59,6 +58,8 @@ pub(crate) const MAX_BACKGROUND_SESSION_SYNCS: usize = 3;
 pub(crate) const STREAM_COALESCE_MS: u64 = 120;
 const BACKGROUND_COALESCE_MS: u64 = 500;
 
+#[path = "session_sync_history.rs"]
+mod history;
 #[path = "session_sync_store.rs"]
 mod store;
 use store::{TrackedSession, WorkspaceSessionStore};
@@ -478,6 +479,7 @@ impl WorkspaceSessionCoordinator {
             for (sid, st) in &mut store.sessions {
                 handles.extend(st.take_tasks());
                 st.last_applied_roost_watermark = None;
+                st.display.room = None;
                 if !ws_halted && !st.e2ee_halted {
                     rebind.push(sid.clone());
                     if remote_configured {
@@ -661,8 +663,9 @@ impl WorkspaceSessionCoordinator {
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
 
-        let output: SessionProjectionOutput = project_session_snapshot(
+        let (output, serialized, narrowed) = history::render_window(
             &mut st.tracker,
+            &st.display,
             SessionProjectionInput {
                 doc: st.doc_value.as_ref(),
                 roost_turns: &st.roost_turns,
@@ -685,14 +688,25 @@ impl WorkspaceSessionCoordinator {
                 model_id,
                 model_label,
             },
-        );
+        )
+        .ok()?;
+        if narrowed {
+            st.display.clipped = true;
+            st.history_start = output.history_start;
+            st.history_anchor_id = output.history_anchor_id.clone();
+            st.release_older_rows();
+        }
 
         st.is_working = output.is_working;
-        if st.history_anchor_id.is_none() {
-            st.history_anchor_id = output.history_anchor_id.clone();
-        }
-        if st.roost_has_more.is_none() && st.history_start.is_none() {
-            st.history_start = output.history_start;
+        // Empty local snapshots can precede the first remote pull. Pinning
+        // their zero offset would expand the incoming history to the whole doc.
+        if st.synced && (st.has_loro_history() || !st.roost_turns.is_empty()) {
+            if st.history_anchor_id.is_none() {
+                st.history_anchor_id = output.history_anchor_id.clone();
+            }
+            if st.roost_has_more.is_none() && st.history_start.is_none() {
+                st.history_start = output.history_start;
+            }
         }
 
         let new_edge = EmissionEdgeSignature {
@@ -720,15 +734,14 @@ impl WorkspaceSessionCoordinator {
         st.last_publish_ms = Some(now_ms);
         st.has_published = true;
 
-        let serialized = serde_json::to_string(&output.envelope).ok()?;
-        let envelope = if is_current {
+        let mut envelope = if is_current {
             session_event_envelope(
                 generation,
                 Some(ws_name),
                 Some(now_ms),
                 &SessionEventPayload {
                     session_id: session_id.0.clone(),
-                    session: serialized,
+                    session: String::new(),
                     synced: output.synced,
                     history_start: output.history_start,
                     history_anchor_id: output.history_anchor_id,
@@ -743,7 +756,7 @@ impl WorkspaceSessionCoordinator {
                 Some(now_ms),
                 &SessionCacheEventPayload {
                     session_id: session_id.0.clone(),
-                    session: Some(serialized),
+                    session: None,
                     synced: Some(output.synced),
                     background_work: output.background_work,
                 },
@@ -751,6 +764,9 @@ impl WorkspaceSessionCoordinator {
             .ok()?
         };
 
+        // Move the already serialized window into the outer event. Sending it
+        // through serde_json::to_value again would copy every visible byte.
+        envelope.payload["session"] = Value::String(serialized);
         Some((envelope, edge_changed, Some(new_edge)))
     }
 
@@ -859,30 +875,6 @@ impl WorkspaceSessionCoordinator {
         }
     }
 
-    async fn read_doc_snapshot(
-        &self,
-        session_id: &SessionId,
-        read_mode: ReadMode,
-    ) -> Result<Option<Value>, RoostReadError> {
-        let root_path = wire_path_from_segments(&[])?.0;
-        let ns = self.namespace();
-        let handle = session_doc(&ns, session_id);
-        match handle.read(root_path, read_mode).await {
-            Ok(snap) => Ok(Some(json_from_wire_value(WireValue(snap.value))?)),
-            Err(ClientError::Rpc(RepoError::ReceiveHalted { .. })) => {
-                Err(RoostReadError::ReceiveHalted)
-            }
-            Err(err) => {
-                let mapped = map_client_err(err);
-                if mapped.kind == PortErrorKind::NotFound {
-                    Ok(None)
-                } else {
-                    Err(RoostReadError::Port(mapped))
-                }
-            }
-        }
-    }
-
     async fn read_roost_page(
         &self,
         session_id: &SessionId,
@@ -929,6 +921,8 @@ impl WorkspaceSessionCoordinator {
         st.roost_loading = false;
         if purge_decrypted_cache {
             st.doc_value = None;
+            st.display = Default::default();
+            st.tracker = Default::default();
             st.roost_turns.clear();
             st.roost_oldest_cursor = None;
             st.roost_has_more = None;
@@ -1378,10 +1372,7 @@ impl WorkspaceSessionCoordinator {
         // Online pulls already ran strictly via `pull_session_rooms_with_catchup` above (which
         // ensures both rooms exist in local SQLite before `sync_rooms(..., pull_only: true)`).
         // Always read `LocalOnly` here so `ReadMode::PullOnce` never swallows HTTP 403/503 (`INV-2`).
-        let doc_opt = match self
-            .read_doc_snapshot(session_id, ReadMode::LocalOnly)
-            .await
-        {
+        let doc_opt = match history::read_baseline(&session_doc(&ns, session_id)).await {
             Ok(doc) => doc,
             Err(RoostReadError::ReceiveHalted) => {
                 return Err(self.handle_receive_halted(session_id, immediate).await);
@@ -1511,7 +1502,9 @@ impl WorkspaceSessionCoordinator {
                     || !st.roost_turns.is_empty()
             });
             in_mem
-                || doc_opt.as_ref().is_some_and(doc_has_meaningful_data)
+                || doc_opt
+                    .as_ref()
+                    .is_some_and(|(_, doc)| doc_has_meaningful_data(doc))
                 || (roost_page.non_empty && !roost_page.turns.is_empty())
         };
         if !has_local_data && let Some(err) = remote_sync_err {
@@ -1600,7 +1593,7 @@ impl WorkspaceSessionCoordinator {
             return Err(PortError::new(PortErrorKind::Forbidden, reason));
         }
 
-        let (was_halted, schedule_epoch_catchup, sibling_halted_ids) = {
+        let (was_halted, schedule_epoch_catchup, sibling_halted_ids, defer_roost) = {
             let mut store = self.store.lock();
             let ws_was_halted = store.workspace_e2ee_halt.is_some();
             let Some(st) = store.sessions.get_mut(session_id) else {
@@ -1615,15 +1608,26 @@ impl WorkspaceSessionCoordinator {
                     .unwrap_or_else(|| "e2ee_workspace_locked".to_string());
                 return Err(PortError::new(PortErrorKind::Forbidden, reason));
             }
-            if let Some(doc_val) = doc_opt {
-                st.doc_value = Some(doc_val);
-            } else if st.doc_value.is_none() {
-                st.doc_value = Some(Value::Object(Map::new()));
-            }
-            if st.merge_roost_head(roost_page, roost_cursor_watermark)
+            // The first Roost page needs unabridged Loro rows. If a local
+            // observation won the race, leave the indexed display intact and
+            // defer only the merge. The local retry cannot establish remote
+            // readiness or record a remote failure on behalf of this pull.
+            let defer_roost = roost_page.non_empty
+                && st.display.indexed
+                && st.has_loro_history()
+                && st.display.room > doc_opt.as_ref().map(|(tx, _)| *tx);
+            if !defer_roost
+                && st.merge_roost_head(roost_page, roost_cursor_watermark)
                 && let Some(mcp_override) = fallback_user_mcp_ids
             {
                 st.last_known_user_mcp_server_ids = mcp_override;
+            }
+            if let Some((room, doc_val)) = doc_opt {
+                if st.display.room <= Some(room) {
+                    st.install_display(doc_val, Some(room));
+                }
+            } else if st.doc_value.is_none() {
+                st.doc_value = Some(Value::Object(Map::new()));
             }
             let prev_halted = st.e2ee_halted || ws_was_halted;
             st.e2ee_halted = false;
@@ -1663,9 +1667,12 @@ impl WorkspaceSessionCoordinator {
                 } else {
                     Vec::new()
                 };
-            (prev_halted, epoch_catchup, sibling_halted)
+            (prev_halted, epoch_catchup, sibling_halted, defer_roost)
         };
 
+        if defer_roost {
+            self.session_refresh_gate(session_id).mark_dirty(false);
+        }
         if was_halted {
             self.spawn_remote_status_observer();
             self.spawn_session_observers(session_id);
@@ -1708,99 +1715,14 @@ impl WorkspaceSessionCoordinator {
         let cancel = self.current_namespace_cancel();
 
         // 1. Session Doc observer (`session-{sid}`)
-        let doc_coord = Arc::clone(self);
-        let doc_sid = session_id.clone();
-        let doc_cancel = cancel.clone();
-        let mut doc_obs = session_doc(&ns, session_id).observe_paths();
-        spawned.push(tokio::spawn(async move {
-            let mut last_tx = TxId::ZERO;
-            loop {
-                let next_ev = tokio::select! {
-                    () = doc_cancel.cancelled() => break,
-                    ev = doc_obs.next() => ev,
-                };
-                let Some(ev) = next_ev else {
-                    break;
-                };
-                let mut should_refresh = false;
-                match ev {
-                    Observed::Snapshot(tx_id) => {
-                        if tx_id > last_tx {
-                            last_tx = tx_id;
-                            should_refresh = true;
-                        }
-                    }
-                    Observed::Delta(delta) => {
-                        if delta.tx_id > last_tx {
-                            last_tx = delta.tx_id;
-                            should_refresh = true;
-                        }
-                    }
-                    Observed::Invalidated => {
-                        should_refresh = true;
-                    }
-                }
-                if should_refresh {
-                    let obs_gen = {
-                        let s = doc_coord.store.lock();
-                        if s.workspace_e2ee_halt.is_some() {
-                            None
-                        } else {
-                            s.sessions
-                                .get(&doc_sid)
-                                .filter(|st| !st.e2ee_halted)
-                                .map(|st| {
-                                    (
-                                        doc_coord.workspace_halt_gen.load(Ordering::Acquire),
-                                        st.halt_gen,
-                                    )
-                                })
-                        }
-                    };
-                    let Some((obs_ws_gen, obs_st_gen)) = obs_gen else {
-                        continue;
-                    };
-                    match doc_coord
-                        .read_doc_snapshot(&doc_sid, ReadMode::LocalOnly)
-                        .await
-                    {
-                        Ok(Some(doc_val)) => {
-                            let applied = {
-                                let mut s = doc_coord.store.lock();
-                                if s.workspace_e2ee_halt.is_none()
-                                    && let Some(st) = s.sessions.get_mut(&doc_sid)
-                                    && !st.e2ee_halted
-                                    && doc_coord.workspace_halt_gen.load(Ordering::Acquire)
-                                        == obs_ws_gen
-                                    && st.halt_gen == obs_st_gen
-                                {
-                                    let roost_opts =
-                                        doc_coord.roost_projection_options_for_state(st);
-                                    let prev_working = st.is_working;
-                                    st.doc_value = Some(doc_val);
-                                    let next_working = doc_or_roost_is_working_quick(
-                                        st.doc_value.as_ref(),
-                                        &st.roost_turns,
-                                        &roost_opts,
-                                    );
-                                    Some(prev_working && !next_working)
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some(edge_flip) = applied {
-                                doc_coord.schedule_session_emit(&doc_sid, edge_flip);
-                            }
-                        }
-                        Err(RoostReadError::ReceiveHalted) => {
-                            drop(doc_coord.handle_receive_halted(&doc_sid, true).await);
-                            break;
-                        }
-                        Ok(None) | Err(RoostReadError::Port(_)) => {}
-                    }
-                }
-            }
-        }));
+        let handle = session_doc(&ns, session_id);
+        let events = handle.observe_paths();
+        spawned.push(tokio::spawn(Arc::clone(self).observe_display(
+            session_id.clone(),
+            handle,
+            events,
+            cancel.clone(),
+        )));
 
         // 2. Roost History observer (`{ws}:sh:{sid}`): watermark-based (NEVER drops initial
         // `Observed::Snapshot`, `REQ-SYNC-03`).
@@ -1868,6 +1790,19 @@ impl WorkspaceSessionCoordinator {
                     .await
                 {
                     Ok(page) => {
+                        // The first Roost page can replace or reorder Loro rows.
+                        // Rebuild both inputs locally before projecting mixed history.
+                        if page.non_empty
+                            && roost_coord
+                                .store
+                                .lock()
+                                .sessions
+                                .get(&roost_sid)
+                                .is_some_and(|st| st.display.indexed && st.has_loro_history())
+                        {
+                            drop(roost_coord.refresh_session(&roost_sid, false, true).await);
+                            continue;
+                        }
                         let applied = {
                             let mut s = roost_coord.store.lock();
                             if s.workspace_e2ee_halt.is_none()
@@ -2261,11 +2196,6 @@ impl WorkspaceSessionCoordinator {
                 seeded_superseded: HashSet<String>,
                 seeded_business_ids: HashSet<String>,
             },
-            LoroStep {
-                merged: Vec<Value>,
-                current_start: Option<u64>,
-                current_anchor: Option<String>,
-            },
         }
 
         let is_roost_meta = self
@@ -2298,6 +2228,8 @@ impl WorkspaceSessionCoordinator {
             let roost_options = self.roost_projection_options_for_state(st);
             if !st.synced {
                 Mode::NotReady
+            } else if !is_roost && st.display.clipped {
+                Mode::NoOp
             } else if params.history_start.is_some()
                 || (!is_roost && params.history_anchor_id.is_some())
             {
@@ -2329,18 +2261,31 @@ impl WorkspaceSessionCoordinator {
             } else {
                 let empty_doc = Value::Object(Map::new());
                 let doc = st.doc_value.as_ref().unwrap_or(&empty_doc);
-                let loro_history = doc
-                    .get("history")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
                 let roost_entries =
                     reconstruct_roost_entries_with_options(&st.roost_turns, &roost_options);
-                let merged = merge_loro_and_roost_entries(&loro_history, &roost_entries);
-                Mode::LoroStep {
-                    merged,
-                    current_start: st.history_start,
-                    current_anchor: st.history_anchor_id.clone(),
+                let merged =
+                    lody_mobile_projection::session::history_for_projection(doc, &roost_entries);
+                let effective_start = st
+                    .history_anchor_id
+                    .as_deref()
+                    .and_then(|aid| {
+                        merged
+                            .iter()
+                            .rposition(|e| e.get("id").and_then(Value::as_str) == Some(aid))
+                    })
+                    .or_else(|| st.history_start.map(|s| (s as usize).min(merged.len())))
+                    .unwrap_or(0);
+                if effective_start == 0 {
+                    return Ok(());
+                }
+                let next = next_older_window_start(&merged, effective_start);
+                Mode::ExplicitPosition {
+                    start: Some(next as u64),
+                    anchor: merged
+                        .get(next)
+                        .and_then(|e| e.get("id"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
                 }
             }
         };
@@ -2349,46 +2294,7 @@ impl WorkspaceSessionCoordinator {
             Mode::NoOp => Ok(()),
             Mode::NotReady => Err(PortError::new(PortErrorKind::Conflict, "session_not_ready")),
             Mode::ExplicitPosition { start, anchor } => {
-                {
-                    let mut store = self.store.lock();
-                    if let Some(st) = store.sessions.get_mut(&sid) {
-                        st.history_start = start;
-                        st.history_anchor_id = anchor;
-                    }
-                }
-                self.flush_session_now(&sid);
-                Ok(())
-            }
-            Mode::LoroStep {
-                merged,
-                current_start,
-                current_anchor,
-            } => {
-                let effective_start = current_anchor
-                    .as_deref()
-                    .and_then(|aid| {
-                        merged
-                            .iter()
-                            .rposition(|e| e.get("id").and_then(Value::as_str) == Some(aid))
-                    })
-                    .or_else(|| current_start.map(|s| (s as usize).min(merged.len())))
-                    .unwrap_or(0);
-                if effective_start == 0 {
-                    return Ok(());
-                }
-                let next = next_older_window_start(&merged, effective_start);
-                let next_anchor = merged
-                    .get(next)
-                    .and_then(|e| e.get("id"))
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                {
-                    let mut store = self.store.lock();
-                    if let Some(st) = store.sessions.get_mut(&sid) {
-                        st.history_start = Some(next as u64);
-                        st.history_anchor_id = next_anchor;
-                    }
-                }
+                self.load_display_window(&sid, start, anchor).await?;
                 self.flush_session_now(&sid);
                 Ok(())
             }
@@ -2581,26 +2487,6 @@ impl WorkspaceSessionCoordinator {
         Ok(())
     }
 
-    pub(crate) fn item_detail(&self, params: &ItemDetailParams) -> PortResult<ItemDetailResult> {
-        let sid = SessionId(params.session_id.clone());
-        let store = self.store.lock();
-        let Some(st) = store.sessions.get(&sid) else {
-            return Err(PortError::new(PortErrorKind::Conflict, "session_not_ready"));
-        };
-        if !st.synced {
-            return Err(PortError::new(PortErrorKind::Conflict, "session_not_ready"));
-        }
-        let roost_options = self.roost_projection_options_for_state(st);
-        build_item_detail_with_options(
-            st.doc_value.as_ref(),
-            &st.roost_turns,
-            &roost_options,
-            &st.tracker,
-            params,
-        )
-        .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "item_not_found"))
-    }
-
     pub(crate) fn inspect_live_status(
         &self,
         params: &SessionLiveStatusParams,
@@ -2721,7 +2607,7 @@ impl WorkspaceSessionCoordinator {
             .map(|st| (st.synced, st.doc_value.clone(), st.roost_turns.clone()))
     }
 
-    /// Returns `(remote_synced, doc_value, roost_turns)` for authoritative RPC consumers (`INV-2`).
+    /// Returns `(remote_synced, roost_turns)` for authoritative RPC consumers (`INV-2`).
     ///
     /// Unlike `st.synced` (which tracks local UI hydration), `remote_synced` is `false` whenever
     /// an online workspace session is still in `"retrying"`, `"refused"`, or `"loading"` (or
@@ -2730,12 +2616,12 @@ impl WorkspaceSessionCoordinator {
     pub(crate) fn session_remote_synced_snapshot(
         &self,
         session_id: &SessionId,
-    ) -> Option<(bool, Option<Value>, Vec<RawRoostTurn>)> {
+    ) -> Option<(bool, Vec<RawRoostTurn>)> {
         let remote = self.remote_configured.load(Ordering::Acquire);
         self.store.lock().sessions.get(session_id).map(|st| {
             let remote_synced =
                 st.synced && !st.e2ee_halted && (!remote || st.roost_sync_state.phase == "ready");
-            (remote_synced, st.doc_value.clone(), st.roost_turns.clone())
+            (remote_synced, st.roost_turns.clone())
         })
     }
 
@@ -2746,8 +2632,11 @@ impl WorkspaceSessionCoordinator {
     ) {
         let present = {
             let mut store = self.store.lock();
-            if let Some(st) = store.sessions.get_mut(session_id) {
-                st.doc_value = Some(doc_value);
+            if store.workspace_e2ee_halt.is_none()
+                && let Some(st) = store.sessions.get_mut(session_id)
+                && !st.e2ee_halted
+            {
+                st.install_display(doc_value, None);
                 st.dirty = true;
                 true
             } else {

@@ -1216,6 +1216,15 @@ fn merge_latest_roost_turns_distinguishes_subsumed_from_discontinuous_reset() {
 
 #[tokio::test]
 async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
+    exercise_remote_refresh(false).await;
+}
+
+#[tokio::test]
+async fn first_pull_becomes_ready_when_a_loro_observation_precedes_the_first_roost_page() {
+    exercise_remote_refresh(true).await;
+}
+
+async fn exercise_remote_refresh(race: bool) {
     use lody_ports::VirtualClock;
     use loro_repo_client::loro_repo_types::{
         ClientEnvelope, ClientRequest, RemoteHealthState, RemoteStatus, RepoError, RpcResult,
@@ -1227,7 +1236,10 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
 
     let ws = WorkspaceId("ws-recover".to_string());
     let sid = SessionId("s-recover".to_string());
-    let healthy = Arc::new(AtomicBool::new(false));
+    let healthy = Arc::new(AtomicBool::new(race));
+    let observer = Arc::new(Mutex::new(None::<Arc<WorkspaceSessionCoordinator>>));
+    let observer_srv = observer.clone();
+    let sid_srv = sid.clone();
     let healthy_srv = Arc::clone(&healthy);
     let subscribed = Arc::new(Notify::new());
     let subscribed_srv = Arc::clone(&subscribed);
@@ -1248,6 +1260,9 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
             }
         });
 
+        let mut pulled = false;
+        let mut version = TxId(1);
+        let mut doc = serde_json::json!({"history":[]});
         let mut index_tables: std::collections::HashMap<(String, Vec<u8>), Vec<u8>> =
             std::collections::HashMap::new();
         let mut len_buf = [0u8; 4];
@@ -1305,6 +1320,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                     },
                 },
                 ClientRequest::SyncRooms { .. } => {
+                    pulled = true;
                     if healthy_srv.load(Ordering::SeqCst) {
                         ServerMessage::Ok {
                             req_id,
@@ -1326,10 +1342,9 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                 ClientRequest::DocRead { .. } => ServerMessage::Ok {
                     req_id,
                     data: RpcResult::DocSnapshot {
-                        tx_id: TxId(1),
-                        room_tx_id: TxId(1),
-                        value: serde_json::from_value(serde_json::json!({ "history": [] }))
-                            .expect("doc"),
+                        tx_id: version,
+                        room_tx_id: version,
+                        value: serde_json::from_value(doc.clone()).expect("doc"),
                     },
                 },
                 ClientRequest::RoostCompareAndWriteIndex {
@@ -1372,12 +1387,27 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                     use base64::engine::general_purpose::STANDARD;
                     let turn_id = "00000000000000000000000000000001";
                     let val = match query {
-                        RoostQuery::Headers { .. } => serde_json::json!({
-                            "data": {
-                                "headers": [{ "header": { "turn_id": turn_id } }],
-                                "has_more": false
+                        RoostQuery::Headers { .. } => {
+                            // Headers are read after the baseline. Deliver one newer
+                            // local observation before allowing the page to commit.
+                            if pulled && let Some(coord) = observer_srv.lock().take() {
+                                version = TxId(2);
+                                doc = serde_json::json!({"history":[{"role":"user","id":"loro","items":[{"type":"text","text":"new"}]}]});
+                                coord
+                                    .store
+                                    .lock()
+                                    .sessions
+                                    .get_mut(&sid_srv)
+                                    .unwrap()
+                                    .install_display(doc.clone(), Some(version));
                             }
-                        }),
+                            serde_json::json!({
+                                "data": {
+                                    "headers": [{ "header": { "turn_id": turn_id } }],
+                                    "has_more": false
+                                }
+                            })
+                        }
                         RoostQuery::Events { after, .. } => {
                             let after_u = after.parse::<u64>().unwrap_or(0);
                             let events = if after_u == 0 {
@@ -1522,6 +1552,35 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
     let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
     let coord = hub.ensure_workspace(&ws, ns, None, true);
     subscribed.notified().await;
+
+    if race {
+        coord
+            .store
+            .lock()
+            .sessions
+            .insert(sid.clone(), TrackedSession::new(1, None, None, false));
+        *observer.lock() = Some(coord.clone());
+        coord.refresh_session(&sid, true, true).await.unwrap();
+        assert!(observer.lock().is_none());
+        {
+            let store = coord.store.lock();
+            let st = &store.sessions[&sid];
+            assert!(
+                st.synced,
+                "a newer local observation must not discard remote readiness"
+            );
+            assert_eq!(st.status, "live");
+            assert_eq!(st.roost_sync_state.phase, "ready");
+            assert_eq!(st.doc_value.as_ref().unwrap()["history"][0]["id"], "loro");
+            assert!(
+                st.roost_has_more.is_some(),
+                "the first Roost page must be applied"
+            );
+        }
+        hub.stop_all();
+        srv_task.abort();
+        return;
+    }
 
     // 1. Initial open fails remote sync -> serves local cached Roost turn in `retrying` with `sendReady=false`.
     coord

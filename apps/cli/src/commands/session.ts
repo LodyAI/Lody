@@ -2334,22 +2334,43 @@ export function validateTurnConfigOptionValues(
    * them here would reject values that are valid for the target model.
    */
   skipIds?: ReadonlySet<string>,
-  freshness: MachineFlockFreshness = { confirmed: true }
+  freshness: MachineFlockFreshness = { confirmed: true },
+  options?: { skipModelValidation?: boolean }
 ): void {
   const entries = Object.entries(values ?? {}).filter(([id]) => !skipIds?.has(id));
   if (entries.length === 0) {
+    return;
+  }
+  const optionsById = new Map(
+    (capability?.configOptions ?? []).map((option) => [option.id, option])
+  );
+  const isModelSelectorEntry = (id: string, option?: AcpConfigOptionSummary) =>
+    option?.category === 'model' || (!option && id === 'model');
+  if (options?.skipModelValidation) {
+    for (const [id, value] of entries) {
+      if (isModelSelectorEntry(id, optionsById.get(id)) && typeof value !== 'string') {
+        throw new SessionRunConfigValidationError(
+          `Config option "${id}" expects a select value.`,
+          'agent_config'
+        );
+      }
+    }
+  }
+  const checkedEntries = options?.skipModelValidation
+    ? entries.filter(([id]) => !isModelSelectorEntry(id, optionsById.get(id)))
+    : entries;
+  if (checkedEntries.length === 0) {
     return;
   }
   if (!capability?.configOptions) {
     assertMachineFlockCacheSufficient(
       freshness,
       'ACP config options are unavailable in the local replica.',
-      { kind: 'ACP option', id: entries[0]?.[0] }
+      { kind: 'ACP option', id: checkedEntries[0]?.[0] }
     );
     throw new Error('ACP config options are unavailable for the selected agent.');
   }
-  const optionsById = new Map(capability.configOptions.map((option) => [option.id, option]));
-  for (const [id, value] of entries) {
+  for (const [id, value] of checkedEntries) {
     const option = optionsById.get(id);
     if (!option) {
       assertMachineFlockCacheSufficient(
@@ -2620,7 +2641,8 @@ function getSupportedTurnSelectorIds(
 export function validateTurnModeAndModel(
   config: Pick<ResolvedTurnDispatchConfig, 'modeId' | 'modelId'>,
   capability: AcpCapabilityCacheEntry | undefined,
-  freshness: MachineFlockFreshness = { confirmed: true }
+  freshness: MachineFlockFreshness = { confirmed: true },
+  options?: { skipModelValidation?: boolean }
 ): void {
   if (config.modeId && !getSupportedTurnSelectorIds(capability, 'mode').has(config.modeId)) {
     assertMachineFlockCacheSufficient(
@@ -2632,7 +2654,11 @@ export function validateTurnModeAndModel(
     if (capability) throw new SessionRunConfigValidationError(message, 'permission');
     throw new Error(message);
   }
-  if (config.modelId && !getSupportedTurnSelectorIds(capability, 'model').has(config.modelId)) {
+  if (
+    !options?.skipModelValidation &&
+    config.modelId &&
+    !getSupportedTurnSelectorIds(capability, 'model').has(config.modelId)
+  ) {
     assertMachineFlockCacheSufficient(
       freshness,
       `ACP model is absent from the local replica: ${config.modelId}.`,
@@ -4716,7 +4742,9 @@ export async function resolveEffectiveSessionCreateDispatchConfig(args: {
     freshness,
     inheritedModelId
   );
-  validateTurnModeAndModel(requested.config, capability, freshness);
+  validateTurnModeAndModel(requested.config, capability, freshness, {
+    skipModelValidation: Boolean(args.agentRoleId),
+  });
   const requestedModelId =
     requested.config.modelId ??
     getTurnSelectorConfigOptionValue(requested.config.configOptionValues, capability, 'model');
@@ -4768,7 +4796,8 @@ export async function resolveEffectiveSessionCreateDispatchConfig(args: {
     requested.config.configOptionValues,
     capability && withAcpConfigOptionsForModel(capability, targetModelId),
     validatedConfigIds,
-    freshness
+    freshness,
+    { skipModelValidation: Boolean(args.agentRoleId) }
   );
   const inheritedSnapshot = {
     ...(requested.config.modeId === undefined && inherited?.modeId !== undefined
