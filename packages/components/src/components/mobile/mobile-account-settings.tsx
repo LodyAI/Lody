@@ -1,5 +1,5 @@
 import { useConfirmedForm } from '@/hooks/use-confirmed-form';
-import { control } from '@lody/ui/tokens/scales.stylex';
+import { control, text } from '@lody/ui/tokens/scales.stylex';
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
@@ -261,7 +261,7 @@ const styles = stylex.create({
   /** The "(you)" beside the current user's own name. */
   listYou: {
     marginLeft: themeSpace[1.5],
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: themeFontWeight.normal,
     color: themeColors.mutedForeground,
   },

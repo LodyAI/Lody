@@ -270,7 +270,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '15px',
+    fontSize: textScale.calloutSize,
     fontWeight: themeFontWeight.medium,
     lineHeight: 1.375,
     color: themeColors.foreground,
@@ -287,7 +287,7 @@ const styles = stylex.create({
   /** The line-diff numbers. */
   rowDiff: {
     flexShrink: 0,
-    fontSize: '11px',
+    fontSize: textScale.captionSize,
     lineHeight: 1,
     letterSpacing: '-0.025em',
     fontVariantNumeric: 'tabular-nums',

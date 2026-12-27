@@ -1,4 +1,4 @@
-import { control, radius as sharedRadius } from '@lody/ui/tokens/scales.stylex';
+import { control, radius as sharedRadius, text } from '@lody/ui/tokens/scales.stylex';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -551,16 +551,16 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '15px',
-    lineHeight: '20px',
+    fontSize: text.calloutSize,
+    lineHeight: text.calloutLeading,
     color: themeColors.foreground,
   },
   rowDescription: {
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: themeColors.mutedForeground,
   },
   rowCheck: {
@@ -574,8 +574,8 @@ const styles = stylex.create({
     paddingInline: '8px',
     paddingBottom: '4px',
     paddingTop: '12px',
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     fontWeight: 600,
     overflowWrap: 'anywhere',
     color: themeColors.mutedForeground,
@@ -597,7 +597,12 @@ const styles = stylex.create({
     justifyContent: 'center',
     paddingInline: '48px',
   },
-  title: { userSelect: 'none', fontSize: '17px', fontWeight: 600, lineHeight: '24px' },
+  title: {
+    userSelect: 'none',
+    fontSize: text.headlineSize,
+    fontWeight: 600,
+    lineHeight: text.headlineLeading,
+  },
   closeButton: {
     position: 'absolute',
     insetInlineEnd: '8px',
@@ -638,14 +643,14 @@ const styles = stylex.create({
     gap: '10px',
     paddingInline: '12px',
     textAlign: 'left',
-    fontSize: '14px',
-    lineHeight: '20px',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
   },
   machineLabel: {
     width: '56px',
     flexShrink: 0,
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     fontWeight: 600,
     color: themeColors.mutedForeground,
   },
@@ -674,8 +679,8 @@ const styles = stylex.create({
   disabledReason: {
     maxWidth: '50%',
     overflowWrap: 'anywhere',
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: themeColors.mutedForeground,
   },
   searchWrap: { paddingTop: '10px' },
@@ -691,8 +696,8 @@ const styles = stylex.create({
     paddingInline: '8px',
     paddingBlock: '40px',
     textAlign: 'center',
-    fontSize: '14px',
-    lineHeight: '20px',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     color: themeColors.mutedForeground,
   },
   footer: {
@@ -713,7 +718,7 @@ const styles = stylex.create({
     paddingInline: '8px',
     paddingBlock: '10px',
     textAlign: 'left',
-    fontSize: '15px',
+    fontSize: text.calloutSize,
     transitionProperty:
       'color,background-color,border-color,outline-color,text-decoration-color,fill,stroke',
     transitionDuration: '150ms',
@@ -735,8 +740,8 @@ const styles = stylex.create({
     paddingInline: '10px',
     paddingBlock: '8px',
     textAlign: 'left',
-    fontSize: '14px',
-    lineHeight: '20px',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     backgroundColor: {
       default: 'transparent',
       ':active': `color-mix(in oklab,${themeColors.muted} 70%,transparent)`,
@@ -759,8 +764,8 @@ const styles = stylex.create({
   },
   machineRowMeta: {
     paddingInlineStart: '26px',
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
     color: themeColors.mutedForeground,
   },
   machineRowMetrics: {
@@ -776,8 +781,8 @@ const styles = stylex.create({
     paddingInline: '8px',
     paddingBlock: '10px',
     textAlign: 'left',
-    fontSize: '14px',
-    lineHeight: '20px',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     backgroundColor: {
       default: 'transparent',
       ':active': `color-mix(in oklab,${themeColors.muted} 70%,transparent)`,

@@ -89,7 +89,7 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     flexShrink: 0,
-    fontSize: 12,
+    fontSize: text.footnoteSize,
     lineHeight: 1,
   },
   coordinatorRowAgentName: {

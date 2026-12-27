@@ -1,4 +1,5 @@
 import { Archive } from 'lucide-react';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import {
   forwardRef,
   useCallback,
@@ -53,7 +54,7 @@ const styles = stylex.create({
     },
     backgroundColor: themeColors.sidebar,
     paddingInline: themeSpace[2],
-    fontSize: '11px',
+    fontSize: text.captionSize,
     fontWeight: themeFontWeight.medium,
     lineHeight: 1.4,
     color: themeColors.destructive,

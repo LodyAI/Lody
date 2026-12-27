@@ -57,10 +57,7 @@ export interface SchemaDrivenChannelConnectFormProps {
   readonly onDispatchAction: (
     action: BotTriggerAction
   ) => Promise<SessionBotTriggersResponse | null>;
-  readonly onConnected: (
-    connectionId: string,
-    info?: { readonly remoteBotName?: string }
-  ) => void;
+  readonly onConnected: (connectionId: string, info?: { readonly remoteBotName?: string }) => void;
   readonly onCancel: () => void;
 }
 
@@ -81,10 +78,7 @@ export interface ChannelConnectionDetailViewProps {
   readonly onRefreshStatus: () => Promise<void>;
   readonly onEditCredentials: () => void;
   readonly onOpenSession?: (sessionId: SessionId) => void;
-  readonly onPaired?: (
-    connectionId: string,
-    info?: { readonly remoteBotName?: string }
-  ) => void;
+  readonly onPaired?: (connectionId: string, info?: { readonly remoteBotName?: string }) => void;
   readonly onDeleted: () => void;
 }
 
@@ -112,7 +106,7 @@ const styles = stylex.create({
   },
   guideCode: {
     fontFamily: 'var(--font-mono, ui-monospace, monospace)',
-    fontSize: 11,
+    fontSize: text.captionSize,
     paddingInline: space[1],
     paddingBlock: 1,
     borderRadius: 4,
@@ -224,7 +218,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
   },
   identitySub: {
-    fontSize: 11,
+    fontSize: text.captionSize,
     fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
   },
@@ -331,7 +325,8 @@ export function ChannelConnectionDetailView({
   const effectiveError = status.detail ?? runtimeStatus?.lastError ?? connection.lastError;
   const boundIdentityCount = getBotConnectionBoundIdentityCount(connection);
   const accountFieldLabel = manifest?.channelUi?.accountFieldLabel ?? 'Account';
-  const currentGroupScope: BotChannelGroupSessionScope = connection.config.channel.groupSessionScope;
+  const currentGroupScope: BotChannelGroupSessionScope =
+    connection.config.channel.groupSessionScope;
   const supportsThreads = manifest?.channelUi?.supportsThreads !== false;
 
   const handleToggleEnabled = (enabled: boolean) =>
@@ -372,9 +367,13 @@ export function ChannelConnectionDetailView({
     const cleaned = pairingCode.replace(/\s+/g, '').trim();
     if (!/^\d{6}$/.test(cleaned)) {
       toast.error(
-        t('bot.triggers.channel.invalidCode', 'Enter the 6-digit pairing code shown in {{provider}}.', {
-          provider: providerLabel,
-        })
+        t(
+          'bot.triggers.channel.invalidCode',
+          'Enter the 6-digit pairing code shown in {{provider}}.',
+          {
+            provider: providerLabel,
+          }
+        )
       );
       return;
     }
@@ -451,7 +450,12 @@ export function ChannelConnectionDetailView({
   }> = [
     { value: 'per_chat', label: t('bot.triggers.channel.scopePerChat', 'Per channel') },
     ...(supportsThreads
-      ? [{ value: 'per_thread' as const, label: t('bot.triggers.channel.scopePerThread', 'Per thread') }]
+      ? [
+          {
+            value: 'per_thread' as const,
+            label: t('bot.triggers.channel.scopePerThread', 'Per thread'),
+          },
+        ]
       : []),
     { value: 'per_user', label: t('bot.triggers.channel.scopePerUser', 'Per member') },
   ];
@@ -680,7 +684,9 @@ export function ChannelConnectionDetailView({
                     label={opt.label}
                     active={currentGroupScope === opt.value}
                     disabled={saving}
-                    onClick={() => void handleUpdateChannelSetting({ groupSessionScope: opt.value })}
+                    onClick={() =>
+                      void handleUpdateChannelSetting({ groupSessionScope: opt.value })
+                    }
                   />
                 ))}
               </div>
@@ -831,13 +837,10 @@ function buildInitialFieldValues(
         break;
       case 'select':
         initial[field.key] =
-          typeof stored === 'string'
-            ? stored
-            : (field.defaultValue ?? field.options[0]!.value);
+          typeof stored === 'string' ? stored : (field.defaultValue ?? field.options[0]!.value);
         break;
       case 'text':
-        initial[field.key] =
-          typeof stored === 'string' ? stored : (field.defaultValue ?? '');
+        initial[field.key] = typeof stored === 'string' ? stored : (field.defaultValue ?? '');
         break;
     }
   }
