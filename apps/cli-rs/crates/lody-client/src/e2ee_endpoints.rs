@@ -55,6 +55,13 @@ pub enum E2eeConvexEndpoint {
         from_index: u64,
         limit: Option<u64>,
     },
+    E2eeWorkspacesHistoryAudit {
+        workspace_id: String,
+        credential: Option<Zeroizing<String>>,
+        checkpoint_length: u64,
+        checkpoint_head_hash: String,
+        cursor: Option<String>,
+    },
     E2eeWorkspacesDeleteWorkspace {
         workspace_id: String,
     },
@@ -341,6 +348,7 @@ impl E2eeConvexEndpoint {
             Self::E2eeWorkspacesCreate { .. }
             | Self::E2eeWorkspacesAppendRecord { .. }
             | Self::E2eeWorkspacesHistory { .. }
+            | Self::E2eeWorkspacesHistoryAudit { .. }
             | Self::E2eeWorkspacesDeleteWorkspace { .. }
             | Self::E2eeContentStreamsToken { .. }
             | Self::E2eeMachineSharingReadHead { .. }
@@ -355,7 +363,9 @@ impl E2eeConvexEndpoint {
             Self::E2eeWorkspacesDescribe { .. } => "e2eeWorkspaces:describe",
             Self::E2eeWorkspacesCreate { .. } => "e2eeWorkspaces:create",
             Self::E2eeWorkspacesAppendRecord { .. } => "e2eeWorkspaces:appendRecord",
-            Self::E2eeWorkspacesHistory { .. } => "e2eeWorkspaces:history",
+            Self::E2eeWorkspacesHistory { .. } | Self::E2eeWorkspacesHistoryAudit { .. } => {
+                "e2eeWorkspaces:history"
+            }
             Self::E2eeWorkspacesDeleteWorkspace { .. } => "e2eeWorkspaces:deleteWorkspace",
             Self::PrivateRead { .. } => "e2eePrivateKeys:read",
             Self::PrivatePut { .. } => "e2eePrivateKeys:put",
@@ -424,6 +434,7 @@ impl E2eeConvexEndpoint {
             Self::E2eeWorkspacesDescribe { workspace_id }
             | Self::E2eeWorkspacesAppendRecord { workspace_id, .. }
             | Self::E2eeWorkspacesHistory { workspace_id, .. }
+            | Self::E2eeWorkspacesHistoryAudit { workspace_id, .. }
             | Self::E2eeWorkspacesDeleteWorkspace { workspace_id }
             | Self::PrivateRead { workspace_id, .. }
             | Self::PrivatePut { workspace_id, .. }
@@ -536,6 +547,30 @@ impl E2eeConvexEndpoint {
                     && let Some(obj) = args.as_object_mut()
                 {
                     obj.insert("limit".to_string(), json!(lim));
+                }
+                args
+            }
+            Self::E2eeWorkspacesHistoryAudit {
+                workspace_id,
+                credential,
+                checkpoint_length,
+                checkpoint_head_hash,
+                cursor,
+            } => {
+                let mut args = json!({
+                    "workspaceId": workspace_id,
+                    "checkpoint": {
+                        "length": checkpoint_length,
+                        "headHash": checkpoint_head_hash,
+                    },
+                });
+                if let Some(obj) = args.as_object_mut() {
+                    if let Some(cred) = credential {
+                        obj.insert("credential".to_string(), json!(cred.as_str()));
+                    }
+                    if let Some(cur) = cursor {
+                        obj.insert("cursor".to_string(), json!(cur));
+                    }
                 }
                 args
             }

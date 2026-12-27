@@ -10564,5 +10564,9 @@
   "bot.triggers.plugins.discord.description": "通过本地 Gateway WebSocket 长连接，在 Discord 私聊、频道与线程中与 Bot 对话。",
   "bot.triggers.plugins.discord.title": "Discord",
   "bot.triggers.channel.connectTitle": "连接 {{provider}}",
-  "bot.triggers.channel.editTitle": "编辑 {{provider}} 连接"
+  "bot.triggers.channel.editTitle": "编辑 {{provider}} 连接",
+  "e2ee.control.omittedRecords": "本地未保存更早的 {{count}} 条记录（此设备从已验证快照加入）",
+  "e2ee.control.loadFullHistory": "加载完整历史",
+  "e2ee.control.loadingFullHistory": "正在加载…",
+  "e2ee.control.loadFullHistoryFailed": "无法加载更早的记录，请检查网络后重试。"
 }
