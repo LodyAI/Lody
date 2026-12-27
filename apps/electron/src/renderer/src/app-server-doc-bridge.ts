@@ -1,64 +1,10 @@
 import { formatE2eeDeviceLabel } from '@lody/shared/e2ee-device-notes'
-import {
-  METHOD_CLIENT_EXECUTE,
-  METHOD_CLIENT_SUBSCRIBE_EVENTS,
-  METHOD_CLIENT_UNSUBSCRIBE_EVENTS
-} from '../../shared/app-server-wire'
+import { METHOD_CLIENT_EXECUTE } from '../../shared/app-server-wire'
 import { AppServerBridgeClient, type BridgeNotificationEvent } from './app-server-bridge-client'
 import { createAppServerTerminalAndFilesBridge } from './app-server-terminal-files'
 import { createAppServerWorkspace, WORKSPACE_CHANNEL_PREFIX } from './app-server-workspace'
 
 export type AppServerClientCommand =
-  | { readonly domain: 'auth'; readonly action: string; readonly payload?: unknown }
-  | {
-      readonly domain: 'workspace'
-      readonly action: string
-      readonly workspace_id?: string
-      readonly payload?: unknown
-    }
-  | {
-      readonly domain: 'session'
-      readonly action: string
-      readonly workspace_id: string
-      readonly session_id?: string
-      readonly turn_id?: string
-      readonly payload?: unknown
-    }
-  | {
-      readonly domain: 'history'
-      readonly action: string
-      readonly workspace_id: string
-      readonly session_id: string
-      readonly payload?: unknown
-    }
-  | {
-      readonly domain: 'project'
-      readonly action: string
-      readonly workspace_id: string
-      readonly local_project_id?: string
-      readonly payload?: unknown
-    }
-  | {
-      readonly domain: 'schedule'
-      readonly action: string
-      readonly workspace_id: string
-      readonly schedule_id?: string
-      readonly payload?: unknown
-    }
-  | {
-      readonly domain: 'automation'
-      readonly action: string
-      readonly workspace_id: string
-      readonly automation_id?: string
-      readonly payload?: unknown
-    }
-  | {
-      readonly domain: 'machine'
-      readonly action: string
-      readonly workspace_id?: string
-      readonly machine_id?: string
-      readonly payload?: unknown
-    }
   | {
       readonly domain: 'e2ee'
       readonly action: string
@@ -67,7 +13,7 @@ export type AppServerClientCommand =
     }
   | {
       readonly domain: 'extended'
-      readonly namespace: string
+      readonly namespace: 'desktopWorkspace'
       readonly action: string
       readonly schema_version: number
       readonly payload: unknown
@@ -100,7 +46,6 @@ export class AppServerDocBridgeAdapter {
   private readonly isModeActive: () => boolean
   private readonly eventListeners = new Set<(event: BridgeNotificationEvent) => void>()
   private stopNotifications: (() => void) | null = null
-  private stopReadyResubscribe: (() => void) | null = null
 
   constructor(options: AppServerDocBridgeAdapterOptions) {
     this.client = options.client
@@ -134,25 +79,12 @@ export class AppServerDocBridgeAdapter {
           sub(event)
         }
       })
-      this.stopReadyResubscribe = this.client.onReady(() => {
-        if (this.eventListeners.size > 0) {
-          void this.client.request(METHOD_CLIENT_SUBSCRIBE_EVENTS, {}).catch(() => {})
-        }
-      })
-      if (this.isBridgeActive) {
-        void this.client.request(METHOD_CLIENT_SUBSCRIBE_EVENTS, {}).catch(() => {})
-      }
     }
     return () => {
       this.eventListeners.delete(listener)
       if (this.eventListeners.size === 0) {
         this.stopNotifications?.()
         this.stopNotifications = null
-        this.stopReadyResubscribe?.()
-        this.stopReadyResubscribe = null
-        if (this.isBridgeActive) {
-          void this.client.request(METHOD_CLIENT_UNSUBSCRIBE_EVENTS, {}).catch(() => {})
-        }
       }
     }
   }
@@ -375,32 +307,18 @@ function translateE2eePushNotification(event: BridgeNotificationEvent): {
   channel: typeof E2EE_ACCESS_LOST_CHANNEL | typeof E2EE_SEALING_HELD_CHANNEL
   payload: Record<string, unknown>
 } | null {
-  if (event.method !== 'client/event') return null
-  const params = event.params as Record<string, unknown> | null | undefined
-  const kind = params?.kind as Record<string, unknown> | null | undefined
-  if (!kind || typeof kind !== 'object') return null
-  if (kind.category !== 'e2ee' && kind.type !== 'e2ee') return null
-  const state =
-    typeof kind.kind === 'string' ? kind.kind : typeof kind.state === 'string' ? kind.state : ''
-  const workspaceId =
-    typeof kind.workspace_id === 'string'
-      ? kind.workspace_id
-      : typeof kind.workspaceId === 'string'
-        ? kind.workspaceId
-        : ''
+  if (event.method !== 'desktop-workspace/event') return null
+  const params = event.params as { channel?: unknown; payload?: unknown } | null | undefined
+  if (params?.channel !== 'e2ee') return null
+  const payload = params.payload as Record<string, unknown> | null | undefined
+  if (!payload || typeof payload !== 'object') return null
+  const workspaceId = typeof payload.workspaceId === 'string' ? payload.workspaceId : ''
   if (!workspaceId) return null
-  if (state === 'pin_rejected') {
-    const reason = typeof kind.reason === 'string' ? kind.reason : ''
-    if (reason.startsWith('revoked:') || reason.startsWith('pending_wipe:')) {
-      return { channel: E2EE_ACCESS_LOST_CHANNEL, payload: { workspaceId } }
-    }
-    if (reason.startsWith('sealing_held:') || reason.startsWith('awaiting_keys:')) {
-      return { channel: E2EE_SEALING_HELD_CHANNEL, payload: { workspaceId, held: true } }
-    }
-    return null
+  if (payload.kind === 'accessLost') {
+    return { channel: E2EE_ACCESS_LOST_CHANNEL, payload: { workspaceId } }
   }
-  if (state === 'unlocked') {
-    return { channel: E2EE_SEALING_HELD_CHANNEL, payload: { workspaceId, held: false } }
+  if (payload.kind === 'sealingHeld' && typeof payload.held === 'boolean') {
+    return { channel: E2EE_SEALING_HELD_CHANNEL, payload: { workspaceId, held: payload.held } }
   }
   return null
 }
@@ -572,6 +490,7 @@ export function createAppServerIpcRouter(options: {
         const workspaceId = extractWorkspaceIdArg(args[0])
         if (!workspaceId) throw new Error('e2ee_invalid-input')
         openedE2ee.delete(workspaceId)
+        workspace.forgetWorkspace(workspaceId)
         await executeE2ee('desktop_close', workspaceId, {
           ...(typeof args[1] === 'string' ? { expectedAccountId: args[1] } : {}),
           ...(typeof args[2] === 'string' ? { readerOwner: args[2] } : {})

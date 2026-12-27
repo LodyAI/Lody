@@ -450,7 +450,7 @@ async fn pre_handshake_out_of_order_business_frames_rejected_over_socket() {
         1,
     ));
     let bin_frame = WireFrame::new(
-        WireFrameKind::DocLocalUpdate,
+        WireFrameKind::EncryptedAttachmentChunk,
         0,
         2,
         0,

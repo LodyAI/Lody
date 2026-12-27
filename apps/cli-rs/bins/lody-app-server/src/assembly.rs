@@ -1,7 +1,3 @@
-#[path = "assembly_client.rs"]
-mod assembly_client;
-pub use assembly_client::AssembledLodyClientPort;
-
 use crate::auth::{DesktopHostCoordinator, TokenRegistry};
 use crate::cas::CasStore;
 #[cfg(feature = "connected")]
@@ -33,8 +29,8 @@ use lody_client::BlindE2eeBackendFactory;
 #[cfg(feature = "connected")]
 use lody_client::room_sync::{OwnedEngineRooms, SharedEngineRooms};
 use lody_client::{
-    AtRestKeyRing, ClientE2eeEngine, ClientHostBridge, LocalAgentE2eeControlPort, LodyClientPort,
-    LodyClientRuntime, LoroE2eeRuntimeEngine,
+    AtRestKeyRing, ClientE2eeEngine, ClientHostBridge, E2eeCloudRpcPort, LocalAgentE2eeControlPort,
+    LodyClientPort, LodyClientRuntime, LoroE2eeRuntimeEngine,
 };
 use lody_core::{
     AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, E2eeControlPort,
@@ -2125,6 +2121,7 @@ pub struct AppServerAssemblyConfig {
     pub control_backend: Option<Arc<dyn LodyControlBackend>>,
     pub e2ee_store: Option<Arc<dyn E2eeStore>>,
     pub e2ee_blind_backend: Option<Arc<dyn E2eeBackend>>,
+    pub e2ee_cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
     pub e2ee_verifier: Option<Arc<dyn LedgerVerifier>>,
     pub initial_agent_subsystem_enabled: bool,
     pub desktop_host_managed: bool,
@@ -2155,6 +2152,7 @@ impl AppServerAssemblyConfig {
             control_backend: None,
             e2ee_store: None,
             e2ee_blind_backend: None,
+            e2ee_cloud_rpc: None,
             e2ee_verifier: None,
             initial_agent_subsystem_enabled: true,
             desktop_host_managed: false,
@@ -2251,6 +2249,7 @@ pub fn build_client_runtime_with_e2ee(
         host_bridge,
         e2ee_store,
         e2ee_blind_backend,
+        e2ee_cloud_rpc: None,
         e2ee_verifier,
         at_rest_keys: None,
         personal_keyring: None,
@@ -2265,6 +2264,7 @@ struct LocalClientRuntimeConfig {
     host_bridge: Arc<dyn ClientHostBridge>,
     e2ee_store: Arc<dyn E2eeStore>,
     e2ee_blind_backend: Option<Arc<dyn E2eeBackend>>,
+    e2ee_cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
     e2ee_verifier: Option<Arc<dyn LedgerVerifier>>,
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
     personal_keyring: Option<Arc<PersonalHubKeyringSync>>,
@@ -2283,6 +2283,9 @@ fn build_local_client_runtime(
     );
     if let Some(blind) = cfg.e2ee_blind_backend {
         engine = engine.with_blind_backend(blind);
+    }
+    if let Some(cloud_rpc) = cfg.e2ee_cloud_rpc {
+        engine = engine.with_cloud_rpc(cloud_rpc);
     }
     if let Some(verifier) = cfg.e2ee_verifier {
         engine = engine.with_verifier(verifier);
@@ -2359,6 +2362,7 @@ struct ConnectedClientRuntimeConfig {
     control_backend: Arc<dyn LodyControlBackend>,
     host_bridge: Arc<dyn ClientHostBridge>,
     e2ee_store: Arc<dyn E2eeStore>,
+    e2ee_cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
     e2ee_verifier: Option<Arc<dyn LedgerVerifier>>,
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
     personal_keyring: Option<Arc<PersonalHubKeyringSync>>,
@@ -2377,6 +2381,7 @@ fn build_connected_client_runtime(
         control_backend,
         host_bridge,
         e2ee_store,
+        e2ee_cloud_rpc,
         e2ee_verifier,
         at_rest_keys,
         personal_keyring,
@@ -2384,22 +2389,26 @@ fn build_connected_client_runtime(
         bearer_token,
         clock,
     } = cfg;
-    let cloud_rpc = host_rpc.clone().or_else(|| {
-        ProfileE2eeCloudRpc::new(
-            &profile,
-            bearer_token.clone(),
-            Arc::clone(&host_bridge),
-            Arc::clone(&clock),
-        )
-        .map(Arc::new)
-        .map_err(|err| {
-            lody_telemetry::tracing::warn!(
-                error = %err,
-                "E2EE cloud RPC unavailable for this server profile"
-            );
-        })
-        .ok()
-    });
+    let cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>> = host_rpc
+        .clone()
+        .map(|rpc| rpc as Arc<dyn E2eeCloudRpcPort>)
+        .or(e2ee_cloud_rpc)
+        .or_else(|| {
+            ProfileE2eeCloudRpc::new(
+                &profile,
+                bearer_token.clone(),
+                Arc::clone(&host_bridge),
+                Arc::clone(&clock),
+            )
+            .map(|rpc| Arc::new(rpc) as Arc<dyn E2eeCloudRpcPort>)
+            .map_err(|err| {
+                lody_telemetry::tracing::warn!(
+                    error = %err,
+                    "E2EE cloud RPC unavailable for this server profile"
+                );
+            })
+            .ok()
+        });
     let engine: Arc<LoroE2eeRuntimeEngine> = Arc::new_cyclic(|weak_engine| {
         let resolver: Arc<dyn lody_backend::DeviceCredentialResolver> =
             Arc::new(RuntimeDeviceCredentialResolver {
@@ -2762,7 +2771,6 @@ pub async fn build_assembled_server_state(
         }
     };
 
-    let today_repo_client = Arc::clone(&repo_client);
     // Only a hub opened here reads the ring; injected clients and hubs keep their own keys.
     let at_rest_keys = owned_engine_hub.as_ref().map(|_| at_rest_keys);
     let personal_keyring = shared_engine_hub.map(|hub| Arc::new(PersonalHubKeyringSync::new(hub)));
@@ -2786,6 +2794,7 @@ pub async fn build_assembled_server_state(
                 control_backend: Arc::clone(&control_backend),
                 host_bridge,
                 e2ee_store,
+                e2ee_cloud_rpc: config.e2ee_cloud_rpc,
                 e2ee_verifier: config.e2ee_verifier,
                 at_rest_keys,
                 personal_keyring,
@@ -2809,6 +2818,7 @@ pub async fn build_assembled_server_state(
             host_bridge,
             e2ee_store,
             e2ee_blind_backend: config.e2ee_blind_backend,
+            e2ee_cloud_rpc: config.e2ee_cloud_rpc,
             e2ee_verifier: config.e2ee_verifier,
             at_rest_keys,
             personal_keyring,
@@ -2822,6 +2832,7 @@ pub async fn build_assembled_server_state(
         host_bridge,
         e2ee_store,
         e2ee_blind_backend: config.e2ee_blind_backend,
+        e2ee_cloud_rpc: config.e2ee_cloud_rpc,
         e2ee_verifier: config.e2ee_verifier,
         at_rest_keys,
         personal_keyring,
@@ -2854,11 +2865,7 @@ pub async fn build_assembled_server_state(
             switched_daemon_profile: Arc::clone(&switched_daemon_profile),
         }));
     }
-    let client_port: Arc<dyn LodyClientPort> = Arc::new(AssembledLodyClientPort::with_repo_client(
-        client_runtime,
-        today_repo_client,
-        Arc::clone(&config.clock),
-    ));
+    let client_port: Arc<dyn LodyClientPort> = client_runtime;
     let host_control = Arc::new(
         DefaultHostControlPort::new(config.data_dir.clone(), Arc::clone(&client_port))
             .with_profile(resolved_profile)

@@ -369,13 +369,11 @@ pub struct ConnectionSession {
     pub(crate) runner_scope: Option<RunnerInvocationScope>,
     desktop_epoch: Option<u64>,
     doctor_readonly: bool,
-    cas_refs_enabled: bool,
     graceful_closed: Arc<AtomicBool>,
     pending_replay: Vec<ReplayedLogicalMessage>,
     outbound: Arc<OutboundQueue>,
     subscriptions: Arc<ConnectionSubscriptions>,
     conn_scope: Option<TaskScope>,
-    conn_spawner: TaskSpawner,
     business_cancel: CancellationToken,
     business_sem: Arc<Semaphore>,
     control_sem: Arc<Semaphore>,
@@ -394,7 +392,6 @@ impl ConnectionSession {
         let connected_at_ms = server.ports.clock.now_epoch_ms().as_i64();
         let conn_scope =
             TaskScope::child_from_token(server.shutdown.spawner().token(), "app_server_connection");
-        let conn_spawner = conn_scope.spawner();
         let business_cancel = conn_scope.token().child_token();
         let business_limit = server.dispatch_config.effective_business_limit();
         let control_limit = server.dispatch_config.effective_control_limit();
@@ -408,13 +405,11 @@ impl ConnectionSession {
             runner_scope: None,
             desktop_epoch: None,
             doctor_readonly: false,
-            cas_refs_enabled: false,
             graceful_closed: Arc::new(AtomicBool::new(false)),
             pending_replay: Vec::new(),
             outbound,
             subscriptions: Arc::new(ConnectionSubscriptions::new()),
             conn_scope: Some(conn_scope),
-            conn_spawner,
             business_cancel,
             business_sem: Arc::new(Semaphore::new(business_limit)),
             control_sem: Arc::new(Semaphore::new(control_limit)),
@@ -439,9 +434,6 @@ impl ConnectionSession {
                 );
             }
         }
-        self.subscriptions
-            .release_docs(self.server.ports.client_port.doc_bridge())
-            .await;
     }
 
     /// Cleans up per-connection subscriptions, cancels any remaining connection-scoped tasks,
@@ -823,21 +815,22 @@ impl ConnectionSession {
                     );
                 }
             }
-            self.ready_ctx = Some(Arc::new(ReadySessionContext {
+            let ctx = Arc::new(ReadySessionContext {
                 server: Arc::clone(&self.server),
                 connection_id: self.connection_id.clone(),
-                supports_binary: self.supports_binary,
                 role,
                 runner_scope: self.runner_scope.clone(),
                 desktop_epoch: self.desktop_epoch,
-                cas_refs_enabled: self.cas_refs_enabled,
                 outbound: Arc::clone(&self.outbound),
                 graceful_closed: Arc::clone(&self.graceful_closed),
                 subscriptions: Arc::clone(&self.subscriptions),
-                conn_spawner: self.conn_spawner.clone(),
                 business_cancel: self.business_cancel.clone(),
                 host_preempted: self.host_preempted.clone(),
-            }));
+            });
+            if role == ClientRole::UiClient {
+                ctx.init_desktop_window();
+            }
+            self.ready_ctx = Some(ctx);
             if !self.doctor_readonly {
                 lody_telemetry::tracing::info!(
                     conn_id = %self.connection_id,
@@ -948,32 +941,6 @@ impl ConnectionSession {
                 return DispatchOutcome::Done(ConnectionDirective::CloseSilently);
             };
 
-            let is_doctor_cap = init_params
-                .capabilities
-                .iter()
-                .any(|c| c == "doctor_readonly");
-            if !matches!(self.server.shutdown.phase(), ServerPhase::Serving) && !is_doctor_cap {
-                self.record_rpc_error(
-                    Some(init_params.role),
-                    &req_id_str,
-                    METHOD_INITIALIZE,
-                    None,
-                    req_start_ms,
-                    error_codes::BUSY,
-                    "server is draining; retry against replacement instance",
-                );
-                self.send_response_with_priority(
-                    WirePriority::P0,
-                    JsonRpcResponse::err(
-                        req.id,
-                        error_codes::BUSY,
-                        "server is draining; retry against replacement instance",
-                        Some(json!({ "code": "server_draining", "retryable": true })),
-                    ),
-                );
-                return DispatchOutcome::Done(ConnectionDirective::Continue);
-            }
-
             let Some(peer) = self
                 .server
                 .tokens
@@ -1004,6 +971,34 @@ impl ConnectionSession {
                 // Anti-probing: disconnect immediately without echoing role or token hints.
                 return DispatchOutcome::Done(ConnectionDirective::CloseSilently);
             };
+
+            let is_doctor_readonly = peer.role == ClientRole::DesktopHost
+                && init_params
+                    .capabilities
+                    .iter()
+                    .any(|c| c == "doctor-readonly");
+            if !matches!(self.server.shutdown.phase(), ServerPhase::Serving) && !is_doctor_readonly
+            {
+                self.record_rpc_error(
+                    Some(peer.role),
+                    &req_id_str,
+                    METHOD_INITIALIZE,
+                    None,
+                    req_start_ms,
+                    error_codes::BUSY,
+                    "server is draining; retry against replacement instance",
+                );
+                self.send_response_with_priority(
+                    WirePriority::P0,
+                    JsonRpcResponse::err(
+                        req.id,
+                        error_codes::BUSY,
+                        "server is draining; retry against replacement instance",
+                        Some(json!({ "code": "server_draining", "retryable": true })),
+                    ),
+                );
+                return DispatchOutcome::Done(ConnectionDirective::Continue);
+            }
 
             let mut resumed = false;
             let mut replayed_frames_count = 0u32;
@@ -1088,11 +1083,6 @@ impl ConnectionSession {
                 resumed = true;
             }
 
-            let is_doctor_readonly = peer.role == ClientRole::DesktopHost
-                && init_params
-                    .capabilities
-                    .iter()
-                    .any(|c| c == "doctor-readonly");
             let epoch = if is_doctor_readonly {
                 0
             } else {
@@ -1130,8 +1120,6 @@ impl ConnectionSession {
                     self.client_instance_id =
                         Some(init_params.client_instance_id.trim().to_string());
                     self.doctor_readonly = is_doctor_readonly;
-                    self.cas_refs_enabled =
-                        init_params.capabilities.iter().any(|c| c == "cas-refs");
                     self.runner_scope = peer.runner_scope;
                     self.pending_replay = pending_replay;
                     if peer.role == ClientRole::DesktopHost && !is_doctor_readonly {
