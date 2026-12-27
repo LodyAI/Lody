@@ -96,7 +96,8 @@ const styles = stylex.create({
     paddingInline: button.paddingXSmall,
     fontFamily: 'inherit',
     fontSize: button.text,
-    lineHeight: 1,
+    lineHeight: 1.35,
+    fontVariantNumeric: 'tabular-nums',
     textAlign: 'start',
     userSelect: 'none',
     color: colors.secondaryLabel,
@@ -112,7 +113,6 @@ const styles = stylex.create({
   headerText: {
     display: 'inline-flex',
     alignItems: 'center',
-    lineHeight: 1,
   },
   listCollapsed: {
     minWidth: 0,
@@ -205,7 +205,7 @@ const styles = stylex.create({
     width: '100%',
     color: colors.secondaryLabel,
     fontWeight: 400,
-    lineHeight: 1,
+    lineHeight: 1.35,
   },
   footerChevron: {
     width: '14px',
@@ -216,7 +216,6 @@ const styles = stylex.create({
   footerText: {
     display: 'inline-flex',
     alignItems: 'center',
-    lineHeight: 1,
   },
   // Inline dashed notice — mirrors `session_fork_origin` in `view.tsx`.
   noticeRow: {
