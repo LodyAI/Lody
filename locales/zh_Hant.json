@@ -10963,5 +10963,8 @@
   "bot.navigation.idle": "沒有進行中的任務",
   "bot.navigation.emptyTitle": "建立你的主 Bot",
   "bot.navigation.emptyBody": "把事情交給它，它會推進每個對話。",
-  "bot.navigation.emptyAction": "建立 Bot"
+  "bot.navigation.emptyAction": "建立 Bot",
+  "bot.board.createdByYou": "你建立的",
+  "bot.navigation.following": "{{name}} 正在跟進",
+  "bot.triggers.channel.conversations": "對話"
 }

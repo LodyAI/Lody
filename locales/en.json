@@ -10963,5 +10963,8 @@
   "bot.navigation.idle": "Nothing in progress",
   "bot.navigation.emptyTitle": "Create your main Bot",
   "bot.navigation.emptyBody": "Hand it work and it keeps every conversation moving.",
-  "bot.navigation.emptyAction": "Create Bot"
+  "bot.navigation.emptyAction": "Create Bot",
+  "bot.board.createdByYou": "Created by you",
+  "bot.navigation.following": "{{name}} is following",
+  "bot.triggers.channel.conversations": "Conversations"
 }

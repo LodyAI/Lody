@@ -11134,5 +11134,8 @@
   "bot.navigation.idle": "Нет текущих задач",
   "bot.navigation.emptyTitle": "Создайте основного бота",
   "bot.navigation.emptyBody": "Поручите ему работу, и он продвинет каждую беседу.",
-  "bot.navigation.emptyAction": "Создать бота"
+  "bot.navigation.emptyAction": "Создать бота",
+  "bot.board.createdByYou": "Создано вами",
+  "bot.navigation.following": "{{name}} следит",
+  "bot.triggers.channel.conversations": "Диалоги"
 }

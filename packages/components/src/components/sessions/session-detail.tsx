@@ -209,7 +209,7 @@ import {
 } from '@/atoms/doc-meta';
 import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
 import { sessionProjectMemberSelectionAtomFamily } from '@/atoms/session-project-member-selection';
-import { BotHostCrumb, useHostBotId } from '@/components/bot/bot-hosted-session';
+import { BotFollowingButton, BotHostCrumb, useHostBotId } from '@/components/bot/bot-hosted-session';
 import { SessionTabBar, type ViewerTabItem } from './session-tab-bar';
 import {
   getSideChatLauncherState,
@@ -9169,6 +9169,7 @@ const SessionDetail = ({
 
   const desktopHeaderToolbar = (
     <>
+      <BotFollowingButton session={activeSession} />
       <div ref={setDesktopToolbarContainer} />
       {currentWorkspaceId && (
         <PluginSessionActions session={eventRefs(currentWorkspaceId, activeSession).session} />

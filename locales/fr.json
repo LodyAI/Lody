@@ -10966,5 +10966,8 @@
   "bot.navigation.idle": "Rien en cours",
   "bot.navigation.emptyTitle": "Créez votre Bot principal",
   "bot.navigation.emptyBody": "Confiez-lui du travail : il fait avancer chaque conversation.",
-  "bot.navigation.emptyAction": "Créer un Bot"
+  "bot.navigation.emptyAction": "Créer un Bot",
+  "bot.board.createdByYou": "Créée par vous",
+  "bot.navigation.following": "{{name}} assure le suivi",
+  "bot.triggers.channel.conversations": "Conversations"
 }

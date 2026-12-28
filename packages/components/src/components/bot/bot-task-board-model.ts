@@ -332,6 +332,8 @@ export type BotTaskBoardSessionMember = {
 
 export type BotTaskBoardRow = {
   workItemId: string;
+  /** The user's own conversation that this Bot follows; it also stays in the Session list. */
+  isHandedOver?: boolean;
   workItemTitle: string | null;
   stage: BotWorkItemStage;
   summary: string | null;
@@ -746,12 +748,15 @@ export function buildBotTaskBoard(options: {
     }
 
     const workItemTitle = workItemDoc?.title?.trim() || lead.session.title?.trim() || null;
+    const isHandedOver =
+      options.hostedSessionIds !== undefined && !options.hostedSessionIds.has(lead.session.id);
     const isIgnored =
       bucket === 'needsYou' && isSessionBackedWorkItemIgnored(workItemDoc, latestMessageAt);
     const targetList = isIgnored ? board.ignored : board[bucket];
 
     targetList.push({
       workItemId,
+      ...(isHandedOver ? { isHandedOver } : {}),
       workItemTitle,
       stage,
       summary: workItemDoc?.summary?.trim() || null,
