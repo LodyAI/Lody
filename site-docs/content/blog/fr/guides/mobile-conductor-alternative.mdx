@@ -1,0 +1,152 @@
+---
+title: "Une alternative mobile à Conductor pour les worktrees Git en parallèle"
+date: 2026-12-28
+description: "Comparez Lody, T3 Code, Orca et Claude Code Remote Control comme alternatives à Conductor pour exécuter des worktrees Git en parallèle sur macOS, Windows et Linux avec contrôle depuis iOS et Android."
+image: /_docs-assets/conductor-alternative/cover.jpg
+imageAlt: "Branches de worktree Git en parallèle reliées par des lignes pointillées à un smartphone."
+tag: Guide
+---
+
+Si vous cherchez une alternative à Conductor qui exécute des worktrees Git en parallèle **et** vous permet de les débloquer depuis un téléphone, voici la répartition directe :
+
+- **[Lody](https://github.com/LodyAI/Lody)** (notre client ; applications Apache 2.0 + synchronisation hébergée) : idéal si vous voulez une Dynamic Island iOS native et des widgets de progression/quota sur l'écran d'accueil sans VPN, les Live Updates d'Android 16, la revue de diff mobile avec commentaires par ligne, la gestion intégrée des PR/CI et plus de 40 agents sur macOS, Windows et Linux.
+- **[T3 Code](https://github.com/pingdotgg/t3code)** (MIT) : idéal si vous voulez une pile entièrement open source avec accès direct LAN/Tailscale (ou T3 Connect sans configuration), des vues mobiles natives de diff et d'approbation, et le changement d'agent en cours de fil entre bureau, web et mobile.
+- **[Orca](https://github.com/stablyai/orca)** (MIT) : idéal si vous voulez un IDE de bureau complet avec un sélecteur DOM Chromium intégré et la mise en miroir de terminal sur mobile sans relais hébergé.
+- **Claude Code Remote Control (`claude remote-control --spawn worktree`)** : idéal si vous utilisez uniquement Claude Code avec un abonnement payant et ne voulez aucun outil supplémentaire.
+
+Une contrainte d'architecture s'applique aux quatre alternatives sur hôte local : contrairement aux VM cloud gérées de Conductor Cloud, **vos agents tournent sur votre propre Mac, PC Windows ou serveur Linux**, cet hôte doit donc rester éveillé et en ligne. En pratique, les développeurs Linux, Windows et Android résolvent les exécutions ordinateur fermé en associant une machine de bureau toujours allumée ou un petit VPS Linux (avec `loginctl enable-linger`), ou en se rabattant sur des sandboxes cloud comme Codex Cloud et Claude Code sur le web. (Conductor reste actif sous Meta après son acquisition du 4 au 12 novembre 2026 et l'annulation de sa fermeture après huit jours, et son offre Cloud à ~50 $/mois finance des VM distantes gérées, pas uniquement l'affichage sur téléphone.)
+
+## Pourquoi les worktrees limités au bureau bloquent loin de votre poste
+
+Donner à chaque exécution de Claude Code, Codex ou Antigravity son propre worktree Git évite les collisions sur `.git/index.lock` et empêche un agent d'exécuter `git checkout` sous la suite de tests d'un autre agent. Cela semble fluide tant que vous êtes devant votre clavier.
+
+Dans un vrai monorepo, trois branches parallèles aboutissent rarement de bout en bout sans une décision humaine : un agent s'arrête pour clarifier un compromis de schéma, termine une branche et attend une relecture, ou atteint un quota de 5 heures en pleine tâche. Si votre gestionnaire de worktrees ne vit que dans une fenêtre de bureau, ces branches restent en attente jusqu'à votre retour devant votre clavier.
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/conductor-alternative/ios-session-and-diff-en.webp"
+    width="2560"
+    height="1840"
+    alt="Deux écrans d'iPhone : à gauche, une véritable session Lody iOS sur la branche fix/windows-startup avec Codex ; à droite, la mise en page du visualiseur de diff mobile avec un commentaire en ligne sur la ligne 15 et le statut de la PR."
+  />
+  <figcaption>
+    À gauche : session Lody iOS sur une branche worktree active (capture iOS). À droite : mise en page du visualiseur de diff mobile avec commentaires par ligne et statut de la PR.
+  </figcaption>
+</figure>
+
+## Conductor vs Orca vs T3 Code vs Lody
+
+Les outils de worktree orientés terminal ou limités au bureau comme **[Claude Squad](https://github.com/smtg-ai/claude-squad)** (TUI Go/tmux) et **[Paradev](https://github.com/paradevai/paradev)** (anciennement Superset, centre de commande bureau avec MCP) sont solides si vous restez à votre bureau, mais font l'impasse sur les clients mobiles natifs. Le tableau ci-dessous compare les outils qui couvrent réellement les flux sur téléphone :
+
+| | [**Conductor**](https://conductor.build) | [**Orca**](https://github.com/stablyai/orca) | [**T3 Code**](https://github.com/pingdotgg/t3code) | [**Lody**](https://github.com/LodyAI/Lody) |
+| --- | --- | --- | --- | --- |
+| **Licence** | Propriétaire (Meta) | MIT | MIT | Clients et CLI Apache 2.0 ; synchronisation hébergée |
+| **OS hôte** | macOS uniquement (+ VM Cloud) | macOS, Windows, Linux, hôte distant | macOS, Windows, Linux, web | macOS, Windows, Linux, web, CLI headless |
+| **Ordinateur fermé** | Oui (microVM Cloud) | Nécessite un hôte en ligne | Nécessite un hôte en ligne | Nécessite un hôte en ligne |
+| **Transport mobile** | iOS via Conductor Cloud (pas d'Android) | iOS et Android (bureau appairé) | iOS, Android, `app.t3.codes` via LAN, Tailscale ou T3 Connect | iOS et Android natifs via relais TLS sortant |
+| **UX mobile** | Suivre les exécutions cloud, approuver, relire | Mise en miroir de terminal (pas de commentaires de diff structurés par ligne) | Visualiseur de diff en ligne, approbations, actions PR/merge | Dynamic Island et widgets iOS de progression/quota, Live Updates Android 16, diffs avec commentaires par ligne, lancer de nouveaux worktrees, vérifications PR/CI |
+| **Worktrees** | Par espace de travail | Par tâche | Par fil ou checkout courant | Automatique sur GitHub/GitLab ; optionnel sur les dossiers locaux |
+| **Agents** | Claude Code, Codex, Antigravity, Cursor, OpenCode | Claude Code, Codex, OpenCode, Grok, Gemini CLI | Claude Code, Codex, Cursor, Copilot, Antigravity (changement en cours de fil) | Claude Code, Codex, Antigravity, 40+ [agents ACP](/fr/docs/ai-providers/) (changement en cours de session) |
+| **Sync / confidentialité** | Meta / Conductor Cloud | Direct / autogéré | LAN/Tailscale direct (privé) ; T3 Connect utilise Cloudflare Tunnels (non E2EE) | Relais TLS hébergé (lisible par le serveur ; pas d'entraînement de modèles) |
+| **Tarifs** | Mac local gratuit ; Pro (~50 $/mois) pour VM Cloud et iOS | Gratuit (BYOK) | Gratuit (BYOK) | Gratuit (jusqu'à 200 sessions/espace de travail, mobile) ; Plus 8 $/mois annuel ou 10 $/mois |
+
+### Qu'en est-il de Claude Code Remote Control (`--spawn worktree`) ?
+
+Si vous utilisez exclusivement Claude Code avec un abonnement payant `claude.ai`, la commande intégrée d'Anthropic `claude remote-control --spawn worktree` isole déjà chaque session lancée depuis le téléphone dans son propre worktree Git et se connecte à l'application officielle Claude iOS/Android. Vous ne la dépassez que lorsque vous exécutez aussi Codex ou Antigravity, utilisez des clés API (que `/rc` refuse), ou souhaitez un tableau de bord multi-worktree bureau + mobile avec suivi de progression dans la Dynamic Island, widgets de quota et commentaires de diff en ligne.
+
+### Quand choisir un autre outil que Lody
+
+- **Choisissez T3 Code** si vous voulez une pile complète sous licence MIT avec connexions directes LAN/Tailscale (aucun proxy tiers) et diffs/approbations mobiles intégrés. Notez le compromis de transport : la couche sans configuration **T3 Connect** de T3 Code passe par Cloudflare Tunnels (`cloudflared`), où le TLS se termine à la périphérie de Cloudflare (non E2EE) ; les utilisateurs stricts sur la confidentialité préfèrent donc associer T3 Code directement sur **Tailscale**.
+- **Choisissez Orca** si vous voulez un IDE de bureau complet avec une vue Chromium intégrée pour cliquer des éléments DOM dans vos prompts et préférez la mise en miroir de terminal sur téléphone sans service de synchronisation hébergé au milieu.
+- **Restez sur Conductor** si vous êtes uniquement sur Mac et voulez des microVM Cloud gérées qui continuent de s'exécuter pendant que votre MacBook est fermé dans un sac à dos.
+
+### Le compromis du relais de Lody (énoncé clairement)
+
+Dans Lody, votre code, vos checkouts Git, vos clés API fournisseur et vos jetons OAuth restent sur votre propre machine, et le daemon local exécute directement les CLI des agents. Pour fournir des diffs structurés, des alertes push et des Live Activities dans la Dynamic Island derrière un NAT domestique ou un Wi-Fi de bureau sans Tailscale, l'état de la conversation est synchronisé sur TLS et stocké **lisible par le serveur** sur les serveurs hébergés de Lody (non auto-hébergeable aujourd'hui). Lody **n'utilise pas vos conversations, votre code ni vos sorties pour entraîner des modèles** ([Politique de confidentialité](/fr/privacy/)). Si votre politique de sécurité interdit tout relais lisible par le serveur, choisissez **T3 Code sur Tailscale** ou **Orca**.
+
+## Débloquer des branches depuis iOS et Android
+
+Avant de créer des applications mobiles natives, nous avons essayé Blink et Mosh vers `tmux` sur téléphone. Lutter avec le mode copie de `tmux` sur un écran tactile pendant que le TUI d'un agent se reformatait sur 48 colonnes a rendu le vrai besoin évident : personne ne relit un refactoring de 1 000 lignes sur un écran de 6 pouces, et personne ne veut non plus de fenêtres contextuelles incessantes pour approuver des commandes. Loin de votre bureau, vous voulez jeter un œil aux branches parallèles en cours ou terminées, répondre à une rapide question de conception, laisser un commentaire précis sur un diff, vérifier les limites restantes des agents ou lancer un nouveau worktree.
+
+<div className="guide-media-grid">
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/conductor-alternative/dynamic-island-compact.webp"
+      width="1600"
+      height="950"
+      alt="Aperçu de mise en page UI de la pilule compacte Dynamic Island de Lody montrant 3 worktrees actifs à côté du widget d'écran d'accueil iOS Conversation progress."
+    />
+    <figcaption>Aperçu de mise en page UI : pilule compacte Dynamic Island (3 fils) et widget iOS Conversation progress.</figcaption>
+  </figure>
+  <figure className="guide-media">
+    <img
+      src="/_docs-assets/conductor-alternative/dynamic-island-parallel.webp"
+      width="1600"
+      height="950"
+      alt="Aperçu de mise en page UI de la Dynamic Island étendue sur iPhone montrant trois fils worktree Lody entre Claude Code, Codex et Antigravity."
+    />
+    <figcaption>Aperçu de mise en page UI : Dynamic Island étendue suivant les worktrees Question, Running et Completed.</figcaption>
+  </figure>
+</div>
+
+- **Widgets iOS, Dynamic Island et Live Updates Android :** Sur iOS, les worktrees actifs restent discrètement dans la pilule compacte de la Dynamic Island, s'étendent d'un toucher pour afficher les lignes **Question**, **Running** et **Completed**, et s'associent aux widgets de l'écran d'accueil **Conversation progress** et **Agent limits** (quotas restants sur 5 h/7 j pour Codex, Claude et d'autres fournisseurs). Sur Android 16, ils utilisent les Live Updates ; Android 14 et 15 reçoivent des notifications standard ([Accès mobile](/fr/docs/mobile/)).
+- **Lancer de nouveaux worktrees parallèles depuis votre téléphone :** Vous n'êtes pas limité à l'approbation de sessions existantes : appuyez sur **+ New** dans l'application iOS ou Android, choisissez votre hôte Mac/Windows/Linux en ligne, le dépôt et l'agent, et Lody crée automatiquement une branche worktree isolée.
+- **Commentaires par ligne et relais en cours de session :** Ouvrez n'importe quel fichier modifié dans le [visualiseur de diff](/fr/docs/diff-viewer/) mobile pour commenter directement sur une ligne et renvoyer le tout à l'agent. Si Claude Code atteint son plafond de 5 heures en plein correctif, [basculez le fil vers Codex ou Antigravity](/fr/blog/guides/switch-claude-code-codex-antigravity/) sur la même machine. Lody transmet un extrait de votre demande, les tours récents et les chemins touchés tout en conservant les fichiers non validés sur le disque — pratique pour terminer un test qui échoue, mais moins adapté au milieu d'un refactoring architectural de 20 tours où Claude a déjà cartographié tout le dépôt.
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/conductor-alternative/ios-android-live-updates.webp"
+    width="2400"
+    height="688"
+    alt="Aperçu de mise en page UI de l'écran verrouillé iOS et des Live Updates Android 16 de Lody à gauche montrant les worktrees Question, Running et Completed, et du widget iOS Agent limits à droite montrant les quotas restants de 5 h et 7 j pour Codex, Claude et Kimi."
+  />
+  <figcaption>Aperçu de mise en page UI : écran verrouillé et Live Updates Android 16 (à gauche) et le widget iOS Agent limits suivant les quotas 5h/7d (à droite).</figcaption>
+</figure>
+
+## Les worktrees en pratique : ports, bases de données, PR et nettoyage
+
+Les dépôts connectés via l'intégration [GitHub](/fr/docs/github/) ou [GitLab](/fr/docs/gitlab/) de Lody extraient automatiquement une branche isolée (`session/<shortSessionId>` par défaut, renommable à tout moment) sous `~/.lody/repos/<repoId>/worktrees/<sessionId>`, laissant votre checkout principal intact. Les dossiers locaux ouverts via **Settings → Projects** ou `lody app .` modifient sur place par défaut : activez donc **Worktree** dans le compositeur lorsque vous voulez des branches parallèles en local.
+
+Les worktrees Git isolent les fichiers, pas les ports localhost ni les bases de données. Sous **Settings → Projects**, un hook **Worktree setup** s'exécute juste après le checkout avec `$LODY_SESSION_ID` et `$LODY_WORKTREE_PATH` dans l'environnement. Ce hook Bash (macOS/Linux/WSL) attribue à chaque worktree son propre port et sa base SQLite :
+
+```bash
+[ -f ~/.secrets/myapp.env ] || { echo "missing ~/.secrets/myapp.env" >&2; exit 1; }
+grep -vE '^(PORT|DATABASE_URL)=' ~/.secrets/myapp.env > .env || [ $? -eq 1 ]
+PORT=$((4100 + $(printf '%s' "$LODY_SESSION_ID" | cksum | awk '{print $1 % 900}')))
+printf '\nPORT=%s\n' "$PORT" >> .env
+printf 'DATABASE_URL="file:%s/dev.db"\n' "$LODY_WORKTREE_PATH" >> .env
+pnpm install --frozen-lockfile && pnpm db:push
+```
+
+Sous Windows natif (hors WSL), **Worktree setup** s'exécute dans PowerShell avec `$env:LODY_SESSION_ID` et `$env:LODY_WORKTREE_PATH` (par exemple en copiant `~\.secrets\myapp.env` et en ajoutant `PORT` et `DATABASE_URL` avec `Add-Content .env`).
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/readme-demos/side-panel.poster.jpg"
+    width="1440"
+    height="922"
+    alt="Lody bureau affichant une branche worktree isolée, un terminal intégré exécutant git diff --stat et un panneau de diff structuré côte à côte."
+  />
+  <figcaption>De retour à votre bureau : une branche worktree isolée (ici renommée) avec son terminal intégré et son panneau de diff structuré côte à côte.</figcaption>
+</figure>
+
+### Boucler la boucle : PR, vérifications CI, merge et nettoyage disque
+
+Les worktrees en parallèle ne font gagner du temps que si la livraison et le nettoyage restent sans friction :
+
+- **PR, commentaires de revue et merge (bureau et mobile) :** Pour les dépôts connectés à GitHub ou GitLab, ouvrez le panneau **Pull Requests** depuis le bureau ou le mobile pour créer une PR/MR, synchroniser vos commentaires de diff Lody en ligne (**Sync to GitHub**), suivre les vérifications CI et l'état de la Merge Queue, marquer les brouillons comme prêts et fusionner les PR éligibles — avec suppression optionnelle de la branche distante ([Intégration GitHub](/fr/docs/github/)).
+- **Archivage et démontage (GitHub, GitLab et worktrees locaux) :** Placez le nettoyage externe (comme supprimer un schéma Postgres par branche ou arrêter un conteneur) dans **Worktree cleanup**. Archiver une session valide les modifications en attente non ignorées sur la branche locale et supprime le dossier du worktree.
+- **Récupération automatique d'espace disque :** Les worktrees oubliés remplis de caches `node_modules`, `.next` ou `target/` Rust saturent vite le SSD. La [récupération des worktrees inactifs](/fr/docs/worktrees/) libère automatiquement les checkouts propres inactifs sur les worktrees connectés à distance comme sur les projets locaux après trois jours — en supprimant les caches de build, en conservant les petits fichiers ignorés comme `.env` (jusqu'à 20 Mo) et en restaurant automatiquement le worktree si vous envoyez de nouveau un message à la session.
+
+## Migrer depuis Conductor ou des onglets de terminal
+
+Vos abonnements existants Claude Code, Codex et Antigravity restent sur votre machine sans majoration sur les jetons, et `CLAUDE.md`, `AGENTS.md`, `.agents/skills` et `.claude/skills` sont repris tels quels ([Démarrage rapide](/fr/docs/quickstart/)).
+
+- **Scripts `conductor.json` :** copiez `setup` dans **Settings → Projects → Worktree setup**, copiez `archive` dans **Worktree cleanup** et remplacez `$CONDUCTOR_WORKSPACE_PATH` par `$LODY_WORKTREE_PATH`. Il n'existe pas de variable `$CONDUCTOR_ROOT_PATH` dans Lody : référencez donc les fichiers `.env` partagés par un chemin absolu ; les commandes `run` peuvent être lancées dans le terminal intégré de Lody ou enregistrées comme commandes de projet.
+- **Fichiers `.worktreeinclude` :** si votre dépôt s'appuie sur `.worktreeinclude` pour copier des fichiers `.env` ou secrets non suivis dans les nouveaux worktrees, ajoutez une ligne `cp` pour ces fichiers dans **Worktree setup**.
+- **Worktrees Conductor en cours :** terminez ou validez les worktrees Conductor non commités avant de les retirer — ou pointez `lody app .` directement sur un dossier worktree Conductor existant pour continuer sur place, puis [importez d'anciens fils Claude Code ou Codex CLI](/fr/docs/local-project/#synchroniser-lhistorique-dagent-existant) depuis l'onglet **Conversations** du projet.
+- **Hôtes Linux headless :** exécutez `loginctl enable-linger "$USER"` afin que la fermeture de SSH ne tue pas `lody daemon` ni les exécutions d'agents actives ([Machines et connexions](/fr/docs/machines/)).
+
+Les machines et dossiers locaux démarrent en mode privé sur l'offre Free (**jusqu'à 200 sessions existantes par espace de travail**, tours illimités par session, jusqu'à 2 espaces de travail gratuits, mobile inclus ; Plus est à 8 $/siège/mois en annuel ou 10 $/siège/mois en mensuel pour des sessions illimitées), avec [transfert de session en direct](/fr/docs/session-handoff/) disponible ensuite si vous souhaitez qu'un coéquipier inspecte le même worktree.
+
+Téléchargez les applications bureau et mobile sur la [page de téléchargement](/fr/download/), ou ouvrez une issue sur [GitHub](https://github.com/LodyAI/Lody) si quelque chose ne fonctionne pas sur votre configuration.
