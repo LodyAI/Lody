@@ -3193,8 +3193,8 @@ async fn failed_initial_agent_subsystem_enable_closes_storage_handles_and_releas
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn disable_honors_drain_timeout_ms_for_active_turns_and_hanging_ipc() {
-    // 1. Active turns: disable waits in "draining" state and unblocks immediately when turns drop to 0.
+async fn disable_honors_drain_timeout_ms_for_active_turns_and_starts_immediately_when_omitted() {
+    // 1. Active turns with explicit drainTimeoutMs: waits in "draining" and unblocks when turns drop to 0.
     let controller = Arc::new(AgentSubsystemController::stub(false));
     let enabled = controller
         .enable(AgentSubsystemEnableParams::default(), 1)
@@ -3237,7 +3237,7 @@ async fn disable_honors_drain_timeout_ms_for_active_turns_and_hanging_ipc() {
     assert!(!disabled.enabled);
     assert_eq!(disabled.state, "stopped");
 
-    // 2. Active turns never finish: disable completes at caller's drain_timeout_ms (not 3000ms).
+    // 2. Active turns never finish with explicit drainTimeoutMs: wait expires at caller's budget.
     controller
         .enable(AgentSubsystemEnableParams::default(), 2)
         .await
@@ -3259,86 +3259,163 @@ async fn disable_honors_drain_timeout_ms_for_active_turns_and_hanging_ipc() {
     assert_eq!(timed_out.state, "stopped");
     controller.set_test_active_agent_turns(0);
 
-    // 3. Hanging IPC task: disable aborts IPC at caller's drain_timeout_ms.
-    struct HangingIpcFactory {
-        data_dir: PathBuf,
-        clock: Arc<dyn ClockPort>,
-        ids: Arc<dyn IdGeneratorPort>,
-        aborted: Arc<AtomicBool>,
-    }
-
-    struct AbortFlagOnDrop(Arc<AtomicBool>);
-    impl Drop for AbortFlagOnDrop {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-
-    #[async_trait]
-    impl DaemonSubsystemFactory for HangingIpcFactory {
-        async fn start_daemon(&self) -> PortResult<StartedDaemonSubsystem> {
-            let mut cfg = DaemonSubsystemConfig::new(
-                self.data_dir.clone(),
-                Arc::clone(&self.clock),
-                Arc::clone(&self.ids),
-            );
-            cfg.enable_local_ipc = false;
-            cfg.use_storage_lease = false;
-            let mut started = LocalDaemonSubsystemFactory::new(cfg).start_daemon().await?;
-            let flag = Arc::clone(&self.aborted);
-            let ipc_shutdown = tokio_util::sync::CancellationToken::new();
-            let hanging_task = tokio::spawn(async move {
-                let _guard = AbortFlagOnDrop(flag);
-                std::future::pending::<PortResult<()>>().await
-            });
-            started.ipc_handle = Some(EmbeddedDaemonIpcHandle::for_test(
-                ipc_shutdown,
-                hanging_task,
-                None,
-            ));
-            Ok(started)
-        }
-    }
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let aborted = Arc::new(AtomicBool::new(false));
-    let factory = Arc::new(HangingIpcFactory {
-        data_dir: dir.path().to_path_buf(),
-        clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
-        ids: Arc::new(SequentialIdGenerator::new(1)),
-        aborted: Arc::clone(&aborted),
-    });
-    let ipc_ctrl = AgentSubsystemController::with_factory(factory);
-    ipc_ctrl
+    // 3. Omitted drainTimeoutMs (None): teardown starts immediately even while turns are active.
+    controller
         .enable(AgentSubsystemEnableParams::default(), 3)
         .await
-        .expect("enable hanging ipc factory");
-    let weak_rt = Arc::downgrade(&ipc_ctrl.active_runtime().expect("active runtime"));
-
-    let res = tokio::time::timeout(
-        Duration::from_millis(200),
-        ipc_ctrl.disable(
-            AgentSubsystemDisableParams {
-                drain_timeout_ms: Some(100),
-            },
-            3,
-        ),
+        .expect("re-enable");
+    controller.set_test_active_agent_turns(2);
+    let immediate = tokio::time::timeout(
+        Duration::from_millis(50),
+        controller.disable(AgentSubsystemDisableParams::default(), 3),
     )
     .await
-    .expect("disable must abort hanging IPC within 100ms drainTimeoutMs")
-    .expect("disable result");
-    assert!(!res.enabled);
-    assert_eq!(res.state, "stopped");
-    tokio::task::yield_now().await;
+    .expect("disable without drainTimeoutMs must start teardown immediately")
+    .expect("disable ok");
+    assert!(!immediate.enabled);
+    assert_eq!(immediate.state, "stopped");
+    controller.set_test_active_agent_turns(0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn disable_with_active_turn_and_inflight_project_control_cleans_up_daemon_json_and_sockets() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixStream;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("d");
+    let locks_dir = dir.path().join("locks");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+    std::fs::create_dir_all(&locks_dir).expect("mkdir locks");
+
+    let data_dir_lock = lody_runtime::lock::DataDirLock::try_acquire_with_locks_dir(
+        &data_dir,
+        &locks_dir,
+        crate::APP_SERVER_VERSION,
+        lody_app_protocol::APP_PROTOCOL_VERSION,
+    )
+    .expect("outer app-server DataDirLock");
+
+    let host_env = HostEnv::from_lookup(|key| match key {
+        lody_env::keys::LODY_DATA_DIR => Some(data_dir.to_string_lossy().into_owned()),
+        lody_env::keys::LODY_LOCKS_DIR => Some(locks_dir.to_string_lossy().into_owned()),
+        lody_env::keys::HOME => Some(dir.path().to_string_lossy().into_owned()),
+        lody_env::keys::USER => Some("tester".to_string()),
+        lody_env::keys::LODY_MCP_HTTP_DISABLED => Some("1".to_string()),
+        _ => None,
+    })
+    .expect("host env");
+
+    let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+    let mut cfg = AppServerAssemblyConfig::new(
+        data_dir.clone(),
+        "host-disable-inflight-http".to_string(),
+        None,
+        Arc::clone(&clock),
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = true;
+    cfg.daemon_config.use_storage_lease = true;
+    cfg.daemon_config.storage_lease_mode = StorageLeaseMode::OnlineHost;
+    cfg.daemon_config.host_env = Some(host_env);
+
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("assembled server state");
+
+    let run_file = data_dir.join("run").join("daemon.json");
+
+    async fn open_unfinished_project_control(run_file: &Path) -> (UnixStream, PathBuf) {
+        let raw_meta = std::fs::read_to_string(run_file).expect("read daemon.json");
+        let meta: serde_json::Value = serde_json::from_str(&raw_meta).expect("parse daemon.json");
+        let token = meta["token"].as_str().expect("daemon.json token");
+        let control_sock = PathBuf::from(
+            meta["controlSocketPath"]
+                .as_str()
+                .expect("daemon.json controlSocketPath"),
+        );
+        let mut stream = UnixStream::connect(&control_sock)
+            .await
+            .expect("connect control socket");
+        // Keep Content-Length larger than the sent prefix so the server holds an in-flight request.
+        let req_head = format!(
+            "POST /project-control HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n{}: 1\r\n{}: {token}\r\n\r\n{{\"action\":\"list\"",
+            lody_entry::ipc::LOCAL_CONTROL_HEADER,
+            lody_entry::ipc::IPC_TOKEN_HEADER,
+        );
+        stream
+            .write_all(req_head.as_bytes())
+            .await
+            .expect("write partial request");
+        stream.flush().await.expect("flush partial request");
+        (stream, control_sock)
+    }
+
+    // 1. Omitted drainTimeoutMs + active turn + unfinished /project-control:
+    //    must not burn 3s waiting on turns, and must give IPC its full budget to clean up files.
+    let (_inflight_default, control_sock_1) = open_unfinished_project_control(&run_file).await;
+    state.agent_subsystem.set_test_active_agent_turns(1);
+    let t0 = clock.now_epoch_ms().as_i64();
+    let disabled_default = state
+        .agent_subsystem
+        .disable(AgentSubsystemDisableParams::default(), 1)
+        .await
+        .expect("disable default");
+    let elapsed_default_ms = clock.now_epoch_ms().as_i64().saturating_sub(t0);
+    assert!(!disabled_default.enabled);
+    assert_eq!(disabled_default.state, "stopped");
     assert!(
-        aborted.load(Ordering::SeqCst),
-        "hanging IPC task must be aborted when drainTimeoutMs expires"
+        elapsed_default_ms < 2_500,
+        "omitted drainTimeoutMs must not wait 3s on active turn before teardown (took {elapsed_default_ms}ms)"
     );
-    assert_eq!(
-        weak_rt.strong_count(),
-        0,
-        "DaemonRuntime must be dropped after disable"
+    assert!(
+        !run_file.exists(),
+        "run/daemon.json must be removed after disable with in-flight HTTP request"
     );
+    assert!(
+        !control_sock_1.exists(),
+        "control socket must be removed after disable with in-flight HTTP request"
+    );
+    state.agent_subsystem.set_test_active_agent_turns(0);
+
+    // 2. Explicit short drainTimeoutMs (80ms) that expires while turn is still active + unfinished
+    //    /project-control: turn-drain expiry must not shrink IPC's cleanup budget below main's 3s.
+    let reenabled = state
+        .agent_subsystem
+        .enable(AgentSubsystemEnableParams::default(), 2)
+        .await
+        .expect("re-enable");
+    assert!(reenabled.enabled);
+    let (_inflight_timed, control_sock_2) = open_unfinished_project_control(&run_file).await;
+    state.agent_subsystem.set_test_active_agent_turns(1);
+    let disabled_timed = state
+        .agent_subsystem
+        .disable(
+            AgentSubsystemDisableParams {
+                drain_timeout_ms: Some(80),
+            },
+            2,
+        )
+        .await
+        .expect("disable with drainTimeoutMs=80");
+    assert!(!disabled_timed.enabled);
+    assert_eq!(disabled_timed.state, "stopped");
+    assert!(
+        !run_file.exists(),
+        "run/daemon.json must still be removed after turn-drain timeout expires"
+    );
+    assert!(
+        !control_sock_2.exists(),
+        "control socket must still be removed after turn-drain timeout expires"
+    );
+    state.agent_subsystem.set_test_active_agent_turns(0);
+
+    state.agent_subsystem.shutdown().await;
+    state.shutdown_storage().await;
+    drop(state);
+    drop(data_dir_lock);
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -3393,7 +3470,7 @@ async fn cancelled_enable_and_shutdown_interrupting_disable_never_leak_state_or_
         c_disable
             .disable(
                 AgentSubsystemDisableParams {
-                    drain_timeout_ms: Some(10_000),
+                    drain_timeout_ms: Some(30_000),
                 },
                 2,
             )
@@ -3401,9 +3478,9 @@ async fn cancelled_enable_and_shutdown_interrupting_disable_never_leak_state_or_
     });
     tokio::task::yield_now().await;
 
-    tokio::time::timeout(Duration::from_millis(200), controller.shutdown())
+    tokio::time::timeout(Duration::from_secs(6), controller.shutdown())
         .await
-        .expect("shutdown must preempt long disable turn-drain wait immediately");
+        .expect("shutdown must preempt 30s disable turn-drain wait and complete cleanup within 6s");
     let disable_res = disable_task
         .await
         .expect("disable join")

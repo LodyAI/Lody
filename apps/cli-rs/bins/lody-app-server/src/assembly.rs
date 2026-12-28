@@ -132,21 +132,6 @@ pub struct EmbeddedDaemonIpcHandle {
 }
 
 impl EmbeddedDaemonIpcHandle {
-    #[cfg(test)]
-    pub(crate) fn for_test(
-        shutdown: tokio_util::sync::CancellationToken,
-        task: tokio::task::JoinHandle<PortResult<()>>,
-        e2ee_rpc_task: Option<tokio::task::JoinHandle<()>>,
-    ) -> Self {
-        Self {
-            shutdown,
-            task: Some(task),
-            e2ee_rpc_task,
-            #[cfg(feature = "connected")]
-            remote_automation: None,
-        }
-    }
-
     /// Cancels the embedded local daemon IPC server and awaits bounded teardown so
     /// `run/daemon.json` and local sockets are removed cleanly.
     ///
@@ -1162,18 +1147,21 @@ impl AgentSubsystemController {
     }
 
     /// Disables and drains the local `lody-daemon` subsystem in-place without affecting `UiClient`.
+    ///
+    /// When `params.drain_timeout_ms` is `Some(ms)` (`ms > 0`), active turns are waited on for up
+    /// to `ms` milliseconds before teardown begins; when `None` (or `0`), teardown starts
+    /// immediately. IPC and runtime cleanup always retain their full bounded shutdown budgets.
     pub async fn disable(
         &self,
         params: AgentSubsystemDisableParams,
         epoch: u64,
     ) -> PortResult<AgentSubsystemStatusResult> {
         let _guard = self.transition_lock.lock().await;
-        let drain_budget = Duration::from_millis(
-            params
-                .drain_timeout_ms
-                .unwrap_or(DEFAULT_AGENT_SUBSYSTEM_DRAIN_MS),
-        );
-        self.disable_locked(false, Some(drain_budget)).await;
+        let turn_drain_budget = params
+            .drain_timeout_ms
+            .filter(|&ms| ms > 0)
+            .map(Duration::from_millis);
+        self.disable_locked(false, turn_drain_budget).await;
         let active_turns = self.active_agent_turns().await;
         self.status_snapshot(epoch, active_turns)
     }
@@ -1208,52 +1196,37 @@ impl AgentSubsystemController {
         };
 
         let mut transition_guard = StateTransitionGuard::arm(self, false, mark_closed);
-        match turn_drain_budget {
-            Some(budget) => {
-                let drained_in_time = tokio::select! {
-                    _ = self.shutdown_token.cancelled() => false,
-                    res = tokio::time::timeout(
-                        budget,
-                        self.wait_for_active_turns_drain(entry.runtime.as_ref()),
-                    ) => res.is_ok(),
-                };
-                let closing = mark_closed || self.closed.load(Ordering::SeqCst);
-                let ipc_budget = if closing {
-                    Duration::ZERO
-                } else if drained_in_time {
-                    budget
-                } else {
-                    budget.min(Duration::from_millis(50))
-                };
-                let ipc_completed = match entry.ipc_handle {
-                    Some(ipc_handle) => ipc_handle.shutdown(ipc_budget).await,
-                    None => true,
-                };
-                let rt_budget = if closing || !ipc_completed {
-                    Duration::ZERO
-                } else if drained_in_time {
-                    budget
-                } else {
-                    budget.min(Duration::from_millis(50))
-                };
-                if let Some(runtime) = entry.runtime {
-                    runtime.shutdown_with_budget(rt_budget).await;
+        if let Some(budget) = turn_drain_budget
+            && !mark_closed
+            && !self.closed.load(Ordering::SeqCst)
+        {
+            tokio::select! {
+                _ = self.shutdown_token.cancelled() => {}
+                res = tokio::time::timeout(
+                    budget,
+                    self.wait_for_active_turns_drain(entry.runtime.as_ref()),
+                ) => {
+                    if res.is_err() {
+                        lody_telemetry::tracing::debug!(
+                            drain_timeout_ms = budget.as_millis() as u64,
+                            "agentSubsystem active-turn drain budget expired; proceeding with teardown"
+                        );
+                    }
                 }
             }
-            None => {
-                let budget = Duration::from_millis(DEFAULT_AGENT_SUBSYSTEM_DRAIN_MS);
-                if let Some(ipc_handle) = entry.ipc_handle
-                    && !ipc_handle.shutdown(budget).await
-                {
-                    lody_telemetry::tracing::debug!(
-                        budget_ms = budget.as_millis() as u64,
-                        "agentSubsystem IPC handle shutdown exceeded default drain budget"
-                    );
-                }
-                if let Some(runtime) = entry.runtime {
-                    runtime.shutdown_with_budget(budget).await;
-                }
-            }
+        }
+
+        let ipc_budget = Duration::from_millis(DEFAULT_AGENT_SUBSYSTEM_DRAIN_MS);
+        if let Some(ipc_handle) = entry.ipc_handle
+            && !ipc_handle.shutdown(ipc_budget).await
+        {
+            lody_telemetry::tracing::debug!(
+                budget_ms = ipc_budget.as_millis() as u64,
+                "agentSubsystem IPC handle shutdown exceeded default drain budget"
+            );
+        }
+        if let Some(runtime) = entry.runtime {
+            runtime.shutdown().await;
         }
         #[cfg(feature = "connected")]
         sync_control_backend_credentials(entry.convex_control.as_ref(), None);
