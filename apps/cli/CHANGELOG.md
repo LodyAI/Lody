@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.126.0](https://github.com/LodyAI/Lody/compare/lody-cli-v0.125.1...lody-cli-v0.126.0) (2026-12-28)
+
+
+### Features
+
+* **bot:** support switching Bot host machines ([#5448](https://github.com/LodyAI/Lody/issues/5448)) ([94a8886](https://github.com/LodyAI/Lody/commit/94a8886708d244e764a6f5f66225613f00f02e74))
+* **connectors:** plugin-owned GenUI setup kits and native setup dialog ([#5332](https://github.com/LodyAI/Lody/issues/5332)) ([1ea8ed7](https://github.com/LodyAI/Lody/commit/1ea8ed7ecccfd21f9286a586f8cbd393020a7540))
+* **connectors:** pluginize IM channels and add Discord Bot integration ([#5289](https://github.com/LodyAI/Lody/issues/5289)) ([27e971d](https://github.com/LodyAI/Lody/commit/27e971d8628eb96406ebb23cd69a33e0c3027b4b))
+* **mcp:** add lody_bot_manage and target botId connector setup ([#5441](https://github.com/LodyAI/Lody/issues/5441)) ([08a4eca](https://github.com/LodyAI/Lody/commit/08a4ecac80dbf9a6a9cfaed1b0d98fbdc5f5376e))
+* **memory:** wire thin CloudFS proxy, Drive9 adapter, and direct UI access ([#5170](https://github.com/LodyAI/Lody/issues/5170)) ([febfa19](https://github.com/LodyAI/Lody/commit/febfa19fa65774817a12a7def1422649971c92cb))
+* **sessions:** add Fork to new session for non-worktree sessions ([#5216](https://github.com/LodyAI/Lody/issues/5216)) ([c79e337](https://github.com/LodyAI/Lody/commit/c79e337c9dfa0aaae45ccad6e35732ea33ab3ae5))
+* **status-view:** extract Snoozed section, quiet snooze wake-up, and cross-platform list parity ([#5421](https://github.com/LodyAI/Lody/issues/5421)) ([2d7c6f0](https://github.com/LodyAI/Lody/commit/2d7c6f08b1f13703fb1264ea272520cca1955d56))
+
+
+### Bug Fixes
+
+* **antigravity:** preserve lody MCP across restarts and drop legacy compat ([#5233](https://github.com/LodyAI/Lody/issues/5233)) ([eb1b62c](https://github.com/LodyAI/Lody/commit/eb1b62c99ad3b4615474395544f0575c506c9f11))
+* **auth:** prevent duplicate provider sign-in browser popups ([#5337](https://github.com/LodyAI/Lody/issues/5337)) ([a4a40d0](https://github.com/LodyAI/Lody/commit/a4a40d0b536725acf46916a89818af3dfe8496a0))
+* **bot:** keep Bot silent on direct child turns and relay user prompts verbatim ([#5282](https://github.com/LodyAI/Lody/issues/5282)) ([2a38173](https://github.com/LodyAI/Lody/commit/2a381733c2b3728a87e84bbbffdd85107dd43416))
+* **cli,cli-rs:** enforce steer config policy on model and config changes ([#5198](https://github.com/LodyAI/Lody/issues/5198)) ([6762f95](https://github.com/LodyAI/Lody/commit/6762f95ad495cb7c00520f7973d77c5bc1e4b2c9))
+* **cli,cli-rs:** isolate degraded ACP startups and guard capability cache ([#5390](https://github.com/LodyAI/Lody/issues/5390)) ([f1b1a18](https://github.com/LodyAI/Lody/commit/f1b1a18144f8b2bd7f2b2e52c35f9d13b119074a))
+* **cli,components:** remove default 20-minute permission timeout and surface agent-cancelled turns ([#5299](https://github.com/LodyAI/Lody/issues/5299)) ([ec607f8](https://github.com/LodyAI/Lody/commit/ec607f88b0587a8dc0265ea2f7bca417f48b68d1))
+* **cli:** avoid redundant non-git code-collab scans and harden auxiliary Pi lifecycle ([#5278](https://github.com/LodyAI/Lody/issues/5278)) ([0aea637](https://github.com/LodyAI/Lody/commit/0aea637ef258e97f9c89155ba6db52e46a8db22a))
+* **cli:** handle errors on operation store fs.watch ([#5292](https://github.com/LodyAI/Lody/issues/5292)) ([4db93a1](https://github.com/LodyAI/Lody/commit/4db93a1baa1bf30e8ea3f3522a437133c1c11fe7))
+* **cli:** keep short previews for successful shell commands in session history [risk:medium] ([#5395](https://github.com/LodyAI/Lody/issues/5395)) ([7e2964c](https://github.com/LodyAI/Lody/commit/7e2964c0eaaf89bae4ebfaa117a9a782ee2c6ff2))
+* **cli:** settle idle compaction across inbox continuations and passive waits ([#4811](https://github.com/LodyAI/Lody/issues/4811)) ([de339bb](https://github.com/LodyAI/Lody/commit/de339bb5b705a6d0bc658b21f7d635a7a1bd2f2f))
+* declare Magpie model capabilities to DeepSeek Harness ([#3566](https://github.com/LodyAI/Lody/issues/3566)) ([c8d5092](https://github.com/LodyAI/Lody/commit/c8d5092cf050fc45c98c7a1807b9151eee688f0b))
+* **e2ee:** honor queue withdrawals and preserve sessions across engine switches ([#5334](https://github.com/LodyAI/Lody/issues/5334)) ([ae565d1](https://github.com/LodyAI/Lody/commit/ae565d19c76e894bd9a2920b30c2109e783fbd72))
+* **e2ee:** remove size limits that only made encrypted workspaces fail ([#5249](https://github.com/LodyAI/Lody/issues/5249)) ([79025ef](https://github.com/LodyAI/Lody/commit/79025ef8eb75a82b56fe8fe09040565ac4d3ec0e))
+* **gitlab:** resolve SSH discovery against existing instances before defaulting to HTTPS ([#5335](https://github.com/LodyAI/Lody/issues/5335)) ([864db4f](https://github.com/LodyAI/Lody/commit/864db4f3ecd4e5515434a47bee9fa61ec1d2d304))
+* localize preset connector cards in the client language ([#5440](https://github.com/LodyAI/Lody/issues/5440)) ([0d56d49](https://github.com/LodyAI/Lody/commit/0d56d49f67965f257aa5511ef5998f928108767b))
+* **roles,acp:** allow unlisted Role models and fall back to default at runtime ([#5413](https://github.com/LodyAI/Lody/issues/5413)) ([9afc845](https://github.com/LodyAI/Lody/commit/9afc84599bf78703a19439d3a423eadbac1556f9))
+* **roles,acp:** fix Pi Role permission_mode mismatch across capability cache, daemon defaults, and editor ([#5234](https://github.com/LodyAI/Lody/issues/5234)) ([b9d459a](https://github.com/LodyAI/Lody/commit/b9d459af3374a8b764ef0c5e7eef295b6e54c5fb))
+
+
+### Refactors
+
+* **lody-agent:** remove Tools settings tab and hostSettings.tools RPC ([#5269](https://github.com/LodyAI/Lody/issues/5269)) ([d914868](https://github.com/LodyAI/Lody/commit/d914868dfb992ffdae035588d6bcbbd1f22477ee))
+
 ## [0.125.1](https://github.com/LodyAI/Lody/compare/lody-cli-v0.125.0...lody-cli-v0.125.1) (2026-12-25)
 
 
