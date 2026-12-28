@@ -13,9 +13,9 @@ import { useTranslation } from 'react-i18next';
 import { ChevronDown, Plus } from 'lucide-react';
 import {
   AGENT_ROLE_ALIAS_MAX_LENGTH,
+  AGENT_ROLE_DESCRIPTION_MAX_LENGTH,
   AGENT_ROLE_NAME_MAX_LENGTH,
   getAgentRoleTargetMentionSlug,
-  normalizeAgentRoleDescription,
   DEFAULT_AGENT_ROLE_EMOJI,
   type AgentConfigId,
   type MachineId,
@@ -33,6 +33,7 @@ import {
   type AgentRoleTargetFormValue,
 } from '@/lib/agent-role-form';
 import { withClassName } from '@/lib/stylex';
+import { filterTextareaInsertions } from '@/lib/textarea-input';
 import { Button } from '@lody/ui/button';
 import { Dialog } from '@lody/ui/dialog';
 import { Input } from '@lody/ui/input';
@@ -174,6 +175,32 @@ const styles = stylex.create({
     listStyleType: 'disc',
   },
 });
+
+const limitDescription = (text: string, retained: string) => {
+  if (text.length + retained.length <= AGENT_ROLE_DESCRIPTION_MAX_LENGTH) return text;
+  let remaining = AGENT_ROLE_DESCRIPTION_MAX_LENGTH - Array.from(retained).length;
+  let accepted = '';
+  for (const point of text) {
+    if (remaining <= 0) break;
+    accepted += point;
+    remaining -= 1;
+  }
+  return accepted;
+};
+
+const filterDescriptionInput = filterTextareaInsertions(limitDescription);
+
+const commitDescription = (field: HTMLTextAreaElement): string => {
+  const { value, selectionEnd } = field;
+  const prefix = value.slice(0, selectionEnd);
+  const suffix = value.slice(selectionEnd);
+  const kept = limitDescription(prefix, suffix);
+  if (kept !== prefix) {
+    field.value = kept + suffix;
+    field.setSelectionRange(kept.length, kept.length);
+  }
+  return field.value;
+};
 
 export type AgentRoleMachineOption = {
   machineId: MachineId;
@@ -827,11 +854,19 @@ export function AgentRoleForm({
           >
             <Textarea
               id={`${fieldId}-description`}
+              ref={filterDescriptionInput}
               rows={2}
               resize="none"
               value={value.description}
               onChange={(event) =>
-                update({ description: normalizeAgentRoleDescription(event.target.value) })
+                update({
+                  description: (event.nativeEvent as InputEvent).isComposing
+                    ? event.target.value
+                    : commitDescription(event.target),
+                })
+              }
+              onCompositionEnd={(event) =>
+                update({ description: commitDescription(event.currentTarget) })
               }
             />
           </Field>

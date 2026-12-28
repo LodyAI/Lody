@@ -17,6 +17,7 @@ import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
 import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
+import { filterTextareaInsertions } from '@/lib/textarea-input';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import {
   formatAiTitleCatchError,
@@ -119,6 +120,19 @@ const styles = stylex.create({
 
 const MAX_VISIBLE_TITLE_LINES = 4;
 
+const joinTitleLines = (value: string) => value.replace(/[\r\n]+/g, ' ');
+const filterTitleInput = filterTextareaInsertions(joinTitleLines);
+
+const joinFieldTitleLines = (field: HTMLTextAreaElement): string => {
+  const title = joinTitleLines(field.value);
+  if (title !== field.value) {
+    const caret = joinTitleLines(field.value.slice(0, field.selectionEnd)).length;
+    field.value = title;
+    field.setSelectionRange(caret, caret);
+  }
+  return title;
+};
+
 const resizeTitleTextarea = (textarea: HTMLTextAreaElement) => {
   const computed = window.getComputedStyle(textarea);
   const lineHeight = Number.parseFloat(computed.lineHeight) || 20;
@@ -196,6 +210,8 @@ export function RenameSessionDialogView({
       generateRequestIdRef.current += 1;
     };
   }, []);
+
+  useLayoutEffect(() => filterTitleInput(titleField), [titleField]);
 
   useLayoutEffect(() => {
     resizeTitle(titleField);
@@ -298,7 +314,7 @@ export function RenameSessionDialogView({
               ]}
               onChange={(e) => {
                 generateRequestIdRef.current += 1;
-                setDraft(e.target.value.replace(/[\r\n]+/g, ' '));
+                setDraft(joinFieldTitleLines(e.target));
               }}
               onFocus={(e) => e.currentTarget.select()}
               onKeyDown={(e) => {

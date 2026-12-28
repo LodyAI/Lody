@@ -13,6 +13,7 @@ import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import { BotDecisionOptionsList } from '@/components/bot/bot-action-bar';
 import type { PendingBotDecisionItem } from '@/components/bot/bot-action-engine';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
+import { measureTextareaScrollHeight } from '../../components/chat/textarea-measurement';
 
 const NARROW = '@media (max-width: 599px), (max-height: 479px)';
 const FIELD_FOCUS_RING = `inset 0 0 0 ${field.ringWidth} ${field.ring}`;
@@ -175,10 +176,7 @@ export function ActiveBotDecisionDetailView({
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = 'auto';
-    if (el.scrollHeight > 0) {
-      el.style.height = `${Math.min(el.scrollHeight, COMPOSER_MAX_HEIGHT)}px`;
-    }
+    el.style.height = draft ? `${measureTextareaScrollHeight(el, getComputedStyle(el))}px` : '';
   }, [draft, itemKey]);
 
   const handleSelectAction = (action: BotActionSpec) => {

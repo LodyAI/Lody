@@ -55,6 +55,7 @@ import {
   useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
 import { CachedAvatarImage } from '@/components/cached-avatar-img';
+import { measureTextareaScrollHeight } from '@/components/chat/textarea-measurement';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import {
   derivePrDisplayStatusFromDetails,
@@ -2179,31 +2180,26 @@ function Composer({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const canSubmit = value.trim().length > 0 && !isPending;
 
-  // Grow the textarea with its content up to COMPOSER_MAX_ROWS, then scroll.
-  // No manual resize handle — height tracks the text.
   const autosize = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = 'auto';
     const computed = window.getComputedStyle(el);
     const lineHeight = parseFloat(computed.lineHeight) || 20;
     const paddingY = parseFloat(computed.paddingTop) + parseFloat(computed.paddingBottom);
     const borderY = parseFloat(computed.borderTopWidth) + parseFloat(computed.borderBottomWidth);
+    const minHeight = lineHeight * el.rows + paddingY + borderY;
     const maxHeight = lineHeight * COMPOSER_MAX_ROWS + paddingY + borderY;
-    const next = Math.min(el.scrollHeight + borderY, maxHeight);
-    el.style.height = `${next}px`;
-    el.style.overflowY = el.scrollHeight + borderY > maxHeight ? 'auto' : 'hidden';
+    const contentHeight = el.value
+      ? measureTextareaScrollHeight(el, computed) + borderY
+      : minHeight;
+    el.style.height = `${Math.max(minHeight, Math.min(contentHeight, maxHeight))}px`;
+    el.style.overflowY = contentHeight > maxHeight ? 'auto' : 'hidden';
   }, []);
 
   useEffect(() => {
     autosize();
   }, [autosize, value]);
 
-  // Re-measure when the width changes. The desktop side panel keeps this tab
-  // mounted while collapsed, so the first measure can happen at ~0 width: the
-  // wrapped placeholder pins the box at the max height, and without this the
-  // stale height survives the panel expanding. Height-only changes come from
-  // autosize itself or typing and must not retrigger the observer.
   const lastWidthRef = useRef(-1);
   useEffect(() => {
     const el = textareaRef.current;
