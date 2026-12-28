@@ -9884,7 +9884,7 @@
   "bot.board.statusPermission": "等你核准一個權限請求",
   "bot.board.statusProposed": "已提議，確認後開始",
   "bot.board.taskCardsTitle": "任務卡片",
-  "bot.board.title": "任務卡片",
+  "bot.board.title": "任務",
   "bot.board.working": "進行中",
   "bot.board.linkedConversation": "關聯對話",
   "bot.board.linkedConversationsCount": "關聯對話（{{count}}）",

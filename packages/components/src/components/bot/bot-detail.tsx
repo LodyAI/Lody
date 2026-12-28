@@ -101,44 +101,31 @@ import { resolveBotAgentConfig } from './bot-run-config';
 import { createBotSession, useResetBotConversation } from './bot-session-lifecycle';
 import { readBotReplyDraft, writeBotReplyDraft } from './bot-composer-draft';
 import { BotConversationProvider } from './bot-conversation';
+import { formatExternalUrlTabLabel, OwnedUrlViewer, usePanelSessionMetas } from './bot-side-panel';
 import {
-  formatExternalUrlTabLabel,
-  OwnedUrlViewer,
-  BOT_TASK_BOARD_PANEL_TAB_ID,
   BOT_CONNECTORS_PANEL_TAB_ID,
   BOT_MEMORY_PANEL_TAB_ID,
-  usePanelSessionMetas,
-} from './bot-side-panel';
+  BOT_TASK_BOARD_PANEL_TAB_ID,
+  botSidePanelKey,
+  botSidePanelsAtom,
+  closeBotPanelTab,
+  getPanelSessionTabId,
+  openBotPanelSession,
+  openBotPanelThread,
+  openBotPanelViewer,
+  parsePanelSessionTabId,
+  renameBotPanelViewer,
+  resolveBotSidePanelState,
+  updateBotSidePanelAtom,
+  type BotSidePanelState,
+  type BotViewerTab,
+} from './bot-side-panel-state';
 import { getBotThreadPanelTabId, parseBotThreadPanelTabId } from './bot-thread-model';
 import { ConnectedBotThreadPanel } from './bot-thread-panel';
 import { BotConnectorsPanel } from './bot-triggers-panel';
 import { BotSessionTopBar, LodyBotMascot } from './lody-bot-icon';
 import { BotTaskBoard } from './bot-task-board';
 import { SpecialistBotDialog } from './specialist-bot-dialog';
-
-const SESSION_PANEL_TAB_PREFIX = 'session:';
-const getPanelSessionTabId = (sessionId: SessionId): string =>
-  `${SESSION_PANEL_TAB_PREFIX}${sessionId}`;
-const parsePanelSessionTabId = (tabId: string | null): SessionId | null =>
-  tabId && tabId.startsWith(SESSION_PANEL_TAB_PREFIX)
-    ? (tabId.slice(SESSION_PANEL_TAB_PREFIX.length) as SessionId)
-    : null;
-
-type BotViewerTab =
-  | {
-      id: string;
-      type: 'pr';
-      repoFullName: string;
-      prNumber: number;
-      ownerSessionId: SessionId | null;
-      label: string;
-    }
-  | {
-      id: string;
-      type: 'url';
-      url: string;
-      label: string;
-    };
 
 const styles = stylex.create({
   rootFill: {
@@ -499,15 +486,43 @@ export function BotDetail({ botId }: BotDetailProps) {
   const [toolbarContainer, setToolbarContainer] = useState<HTMLElement | null>(null);
   const [specialistSettingsOpen, setSpecialistSettingsOpen] = useState(false);
 
-  // Right side panel state (desktop split pane / mobile drawer)
-  const [isPanelOpen, setIsPanelOpen] = useState(!isMobile);
+  // Right side panel: each Bot keeps its own tabs. The mobile drawer always starts closed.
+  const panelKey = botSidePanelKey(currentWorkspaceId ?? '', bot?.id ?? botId);
+  const storedPanel = useAtomValue(botSidePanelsAtom).get(panelKey);
+  const {
+    activeTabId: activePanelTabId,
+    open: isDesktopPanelOpen,
+    sessionIds: panelSessionIds,
+    threads: openedThreadTabs,
+    viewers: viewerTabs,
+  } = useMemo(
+    () => resolveBotSidePanelState(storedPanel, botSessionId),
+    [botSessionId, storedPanel]
+  );
+  const updateStoredPanel = useSetAtom(updateBotSidePanelAtom);
+  const updatePanel = useCallback(
+    (update: (state: BotSidePanelState) => BotSidePanelState) =>
+      updateStoredPanel({ key: panelKey, conversationId: botSessionId, update }),
+    [botSessionId, panelKey, updateStoredPanel]
+  );
+  const [isMobilePanelOpen, setIsMobilePanelOpen] = useState(false);
+  const isPanelOpen = isMobile ? isMobilePanelOpen : isDesktopPanelOpen;
+  const setActivePanelTabId = useCallback(
+    (activeTabId: string) => updatePanel((state) => ({ ...state, activeTabId, open: true })),
+    [updatePanel]
+  );
   const [panelRestoreSeq, setPanelRestoreSeq] = useState(0);
-  const [activePanelTabId, setActivePanelTabId] = useState<string>(BOT_TASK_BOARD_PANEL_TAB_ID);
-  const [panelSessionIds, setPanelSessionIds] = useState<SessionId[]>([]);
-  const [openedThreadTabs, setOpenedThreadTabs] = useState<
-    Array<{ threadRootId: string; previewHint?: string }>
-  >([]);
-  const [viewerTabs, setViewerTabs] = useState<BotViewerTab[]>([]);
+  // Remembered tabs load when first shown, not all at once on entering the Bot.
+  const [shownPanel, setShownPanel] = useState<{ key: string; tabIds: ReadonlySet<string> }>(
+    () => ({ key: panelKey, tabIds: new Set([activePanelTabId]) })
+  );
+  if (shownPanel.key !== panelKey) {
+    setShownPanel({ key: panelKey, tabIds: new Set([activePanelTabId]) });
+    setPanelRestoreSeq((seq) => seq + 1);
+    setIsMobilePanelOpen(false);
+  } else if (!shownPanel.tabIds.has(activePanelTabId)) {
+    setShownPanel({ key: panelKey, tabIds: new Set([...shownPanel.tabIds, activePanelTabId]) });
+  }
 
   // Reply draft + thread host state
   const replyScope =
@@ -518,21 +533,13 @@ export function BotDetail({ botId }: BotDetailProps) {
   const [hydratedReplyScope, setHydratedReplyScope] = useState<string | null>(replyScope);
   const [threadHostState, setThreadHostState] = useState<BotThreadHostState | null>(null);
 
-  // Reset per-bot local panel state when switching between Bots
+  // Reset per-conversation local state when switching between Bots
   const [stateBotId, setStateBotId] = useState<SessionId>(botSessionId);
   if (stateBotId !== botSessionId) {
     setStateBotId(botSessionId);
-    setActivePanelTabId(BOT_TASK_BOARD_PANEL_TAB_ID);
-    setPanelSessionIds([]);
-    setOpenedThreadTabs([]);
-    setViewerTabs([]);
     setThreadHostState(null);
     setHydratedReplyScope(replyScope);
     setReplyDraft(botSessionId ? readBotReplyDraft(currentWorkspaceId, botSessionId) : null);
-    if (!isMobile && !isPanelOpen) {
-      setIsPanelOpen(true);
-      setPanelRestoreSeq((seq) => seq + 1);
-    }
   } else if (replyScope && hydratedReplyScope !== replyScope) {
     setHydratedReplyScope(replyScope);
     if (!replyDraft && botSessionId) {
@@ -583,11 +590,9 @@ export function BotDetail({ botId }: BotDetailProps) {
         }
         return;
       }
-      setPanelSessionIds((current) => (current.includes(id) ? current : [...current, id]));
-      setActivePanelTabId(getPanelSessionTabId(id));
-      setIsPanelOpen(true);
+      updatePanel((state) => openBotPanelSession(state, id));
     },
-    [isMobile, router, workspaceSlug]
+    [isMobile, router, updatePanel, workspaceSlug]
   );
 
   const handleNavigateFullSession = useCallback(
@@ -602,7 +607,8 @@ export function BotDetail({ botId }: BotDetailProps) {
     [router, workspaceSlug]
   );
 
-  const handleCoordinatorNavigateSession = useCallback(
+  // Links between conversations stay beside the Bot; only "Open as a full conversation" leaves it.
+  const handleNavigatePanelSession = useCallback(
     (target: SessionNavigationTarget) => {
       const targetId = (target.tabSessionId ?? target.sessionId) as SessionId;
       if (!targetId || targetId === botSessionId) return;
@@ -627,23 +633,13 @@ export function BotDetail({ botId }: BotDetailProps) {
     setReplyDraft(null);
   }, [botSessionId, currentWorkspaceId]);
 
-  const handleOpenThread = useCallback((threadRootId: string, previewHint?: string) => {
-    const tabId = getBotThreadPanelTabId(threadRootId);
-    setOpenedThreadTabs((current) => {
-      const existingIdx = current.findIndex((item) => item.threadRootId === threadRootId);
-      if (existingIdx !== -1) {
-        if (previewHint && !current[existingIdx]?.previewHint) {
-          const next = [...current];
-          next[existingIdx] = { ...current[existingIdx]!, previewHint };
-          return next;
-        }
-        return current;
-      }
-      return [...current, { threadRootId, previewHint }];
-    });
-    setActivePanelTabId(tabId);
-    setIsPanelOpen(true);
-  }, []);
+  const handleOpenThread = useCallback(
+    (threadRootId: string, previewHint?: string) => {
+      updatePanel((state) => openBotPanelThread(state, threadRootId, previewHint));
+      setIsMobilePanelOpen(true);
+    },
+    [updatePanel]
+  );
 
   const handleSendThreadReply = useCallback(
     async (prompt: string, replyTo: BotReplyRef): Promise<boolean> => {
@@ -686,15 +682,10 @@ export function BotDetail({ botId }: BotDetailProps) {
     [handleOpenPanelSession]
   );
 
-  const upsertViewerTab = useCallback((tab: BotViewerTab) => {
-    setViewerTabs((current) => {
-      const idx = current.findIndex((item) => item.id === tab.id);
-      if (idx !== -1) return current;
-      return [...current, tab];
-    });
-    setActivePanelTabId(tab.id);
-    setIsPanelOpen(true);
-  }, []);
+  const upsertViewerTab = useCallback(
+    (tab: BotViewerTab) => updatePanel((state) => openBotPanelViewer(state, tab)),
+    [updatePanel]
+  );
 
   const handleOpenOwnedPrTab = useCallback(
     (
@@ -776,19 +767,11 @@ export function BotDetail({ botId }: BotDetailProps) {
     ]
   );
 
-  const handleViewerUrlTabTitleChange = useCallback((tabId: string, title: string) => {
-    const trimmed = title.trim();
-    if (!trimmed) return;
-    setViewerTabs((current) => {
-      const idx = current.findIndex((tab) => tab.id === tabId && tab.type === 'url');
-      if (idx === -1 || current[idx]?.label === trimmed) return current;
-      const next = [...current];
-      const existing = next[idx];
-      if (!existing || existing.type !== 'url') return current;
-      next[idx] = { ...existing, label: trimmed };
-      return next;
-    });
-  }, []);
+  const handleViewerUrlTabTitleChange = useCallback(
+    (tabId: string, title: string) =>
+      updatePanel((state) => renameBotPanelViewer(state, tabId, title)),
+    [updatePanel]
+  );
 
   const autoHealedMemberBotKeyRef = useRef<string | null>(null);
 
@@ -921,9 +904,10 @@ export function BotDetail({ botId }: BotDetailProps) {
     return [
       {
         id: BOT_TASK_BOARD_PANEL_TAB_ID,
-        label: t('bot.board.title', 'All conversations'),
+        label: t('bot.board.title', 'Tasks'),
         kind: 'board',
         closeable: false,
+        pinned: true,
       },
       ...(isOwner
         ? [
@@ -932,6 +916,7 @@ export function BotDetail({ botId }: BotDetailProps) {
               label: t('bot.triggers.headerLabel', 'Connectors'),
               kind: 'connectors' as const,
               closeable: false,
+              pinned: true,
             },
           ]
         : []),
@@ -942,6 +927,7 @@ export function BotDetail({ botId }: BotDetailProps) {
               label: t('bot.memory.tabLabel', 'Memory'),
               kind: 'memory' as const,
               closeable: false,
+              pinned: true,
             },
           ]
         : []),
@@ -972,37 +958,14 @@ export function BotDetail({ botId }: BotDetailProps) {
   }, [isOwner, openedThreadTabs, panelSessions, showMemoryTab, t, viewerTabs]);
 
   const handleCloseSidePanelTab = useCallback(
-    (tabId: string) => {
-      if (
-        tabId === BOT_TASK_BOARD_PANEL_TAB_ID ||
-        tabId === BOT_CONNECTORS_PANEL_TAB_ID ||
-        tabId === BOT_MEMORY_PANEL_TAB_ID
-      ) {
-        return;
-      }
-      const threadRoot = parseBotThreadPanelTabId(tabId);
-      if (threadRoot) {
-        setOpenedThreadTabs((current) =>
-          current.filter((item) => item.threadRootId !== threadRoot)
-        );
-      } else {
-        const panelSid = parsePanelSessionTabId(tabId);
-        if (panelSid) {
-          setPanelSessionIds((current) => current.filter((id) => id !== panelSid));
-        } else {
-          setViewerTabs((current) => current.filter((tab) => tab.id !== tabId));
-        }
-      }
-      if (activePanelTabId === tabId) {
-        setActivePanelTabId(BOT_TASK_BOARD_PANEL_TAB_ID);
-      }
-    },
-    [activePanelTabId]
+    (tabId: string) => updatePanel((state) => closeBotPanelTab(state, tabId)),
+    [updatePanel]
   );
 
   const handleTogglePanel = useCallback(() => {
-    setIsPanelOpen((open) => !open);
-  }, []);
+    if (isMobile) setIsMobilePanelOpen((open) => !open);
+    else updatePanel((state) => ({ ...state, open: !state.open }));
+  }, [isMobile, updatePanel]);
 
   const handleRestoreBotSession = useCallback(async () => {
     if (!activeSession) return;
@@ -1012,12 +975,14 @@ export function BotDetail({ botId }: BotDetailProps) {
   // Keep panel tabs clean if the underlying session disappears or Connectors is hidden
   useEffect(() => {
     if (
+      botsCatalogLoaded &&
+      metaCacheReady &&
       activePanelTabId !== BOT_TASK_BOARD_PANEL_TAB_ID &&
       !sidePanelTabs.some((tab) => tab.id === activePanelTabId)
     ) {
-      setActivePanelTabId(BOT_TASK_BOARD_PANEL_TAB_ID);
+      updatePanel((state) => ({ ...state, activeTabId: BOT_TASK_BOARD_PANEL_TAB_ID }));
     }
-  }, [activePanelTabId, sidePanelTabs]);
+  }, [activePanelTabId, botsCatalogLoaded, metaCacheReady, sidePanelTabs, updatePanel]);
 
   const sharedOwnerLabel =
     !isOwner && ownerDisplayName
@@ -1292,7 +1257,7 @@ export function BotDetail({ botId }: BotDetailProps) {
       replyDraft={replyDraft}
       onClearReplyDraft={handleClearReplyDraft}
       onOpenThread={handleOpenThread}
-      onNavigateSession={handleCoordinatorNavigateSession}
+      onNavigateSession={handleNavigatePanelSession}
       onRestoreSession={handleRestoreBotSession}
       onThreadHostStateChange={setThreadHostState}
       toolbarContainer={toolbarContainer}
@@ -1417,7 +1382,7 @@ export function BotDetail({ botId }: BotDetailProps) {
                 handleOpenOwnedPrTab(ownerId as SessionId, pr);
               }}
               onOpenExternalLink={handleOpenExternalLink}
-              onNavigateSession={handleCoordinatorNavigateSession}
+              onNavigateSession={handleNavigatePanelSession}
               onSendReply={handleSendThreadReply}
               onPrefillChildSession={handlePrefillChildSession}
               agentActivityLabel={threadHostState?.agentActivityLabel ?? null}
@@ -1430,6 +1395,7 @@ export function BotDetail({ botId }: BotDetailProps) {
 
       {!isMobile &&
         panelSessions.map((panelSession) => {
+          if (!shownPanel.tabIds.has(getPanelSessionTabId(panelSession.id))) return null;
           const isChildActive = activePanelSessionId === panelSession.id;
           return (
             <div
@@ -1449,7 +1415,7 @@ export function BotDetail({ botId }: BotDetailProps) {
                 syncEnabled={isChildActive && visible}
                 isVisible={isChildActive && visible}
                 isChildTab
-                onNavigateSession={handleNavigateFullSession}
+                onNavigateSession={handleNavigatePanelSession}
                 className={stylex.props(styles.rootFill).className}
               />
             </div>
@@ -1458,6 +1424,7 @@ export function BotDetail({ botId }: BotDetailProps) {
 
       {!isMobile &&
         viewerTabs.map((tab) => {
+          if (!shownPanel.tabIds.has(tab.id)) return null;
           const isViewerActive = activeViewerTab?.id === tab.id;
           return (
             <div
@@ -1499,10 +1466,7 @@ export function BotDetail({ botId }: BotDetailProps) {
         scopeKey={botId}
         tabs={sidePanelTabs}
         activeTabId={activePanelTabId}
-        onTabSelect={(tabId) => {
-          setActivePanelTabId(tabId);
-          setIsPanelOpen(true);
-        }}
+        onTabSelect={setActivePanelTabId}
         onTabClose={handleCloseSidePanelTab}
         closeTabLabel={(tabLabel) =>
           t('sessions.fileViewer.closeTab', 'Close {{fileName}}', { fileName: tabLabel })
@@ -1576,7 +1540,7 @@ export function BotDetail({ botId }: BotDetailProps) {
           <div {...stylex.props(styles.mobileShell)}>
             {topBar}
             <div {...stylex.props(styles.mobileBody)}>{chatSurface}</div>
-            <Drawer.Root open={isPanelOpen} onOpenChange={setIsPanelOpen}>
+            <Drawer.Root open={isPanelOpen} onOpenChange={setIsMobilePanelOpen}>
               <Drawer.Content side="bottom" xstyle={styles.mobileDrawerContent}>
                 <div {...stylex.props(styles.mobileDrawerTabs)}>
                   <Button
@@ -1584,7 +1548,7 @@ export function BotDetail({ botId }: BotDetailProps) {
                     variant={activePanelTabId === BOT_TASK_BOARD_PANEL_TAB_ID ? 'primary' : 'ghost'}
                     onClick={() => setActivePanelTabId(BOT_TASK_BOARD_PANEL_TAB_ID)}
                   >
-                    {t('bot.board.title', 'All conversations')}
+                    {t('bot.board.title', 'Tasks')}
                   </Button>
                   {isOwner ? (
                     <Button

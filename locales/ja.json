@@ -9884,7 +9884,7 @@
   "bot.board.statusPermission": "リクエストの承認待ち",
   "bot.board.statusProposed": "提案済み — 確認すると開始します",
   "bot.board.taskCardsTitle": "タスクカード",
-  "bot.board.title": "タスクカード",
+  "bot.board.title": "タスク",
   "bot.board.working": "進行中",
   "bot.board.linkedConversation": "関連する会話",
   "bot.board.linkedConversationsCount": "関連する会話（{{count}}）",

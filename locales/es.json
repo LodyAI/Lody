@@ -9884,7 +9884,7 @@
   "bot.board.statusPermission": "Esperando que apruebes una solicitud",
   "bot.board.statusProposed": "Propuesta: confirma para empezar",
   "bot.board.taskCardsTitle": "Tarjetas de tareas",
-  "bot.board.title": "Tarjetas de tareas",
+  "bot.board.title": "Tareas",
   "bot.board.working": "En curso",
   "bot.board.linkedConversation": "Conversación vinculada",
   "bot.board.linkedConversationsCount": "Conversaciones vinculadas ({{count}})",

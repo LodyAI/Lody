@@ -73,6 +73,11 @@ export type SessionSidePanelTabItem = {
   kind: SidePanelKind;
   filePath?: string;
   closeable?: boolean;
+  /**
+   * A fixed view of its owner: it stays left of the scrolling tabs, outside drag
+   * and split, and shows only its icon once other tabs need the room.
+   */
+  pinned?: boolean;
   dirty?: boolean;
   saving?: boolean;
   conflict?: boolean;
@@ -303,6 +308,19 @@ const styles = stylex.create({
   },
   tabCompact: {
     paddingInline: '9px',
+  },
+  tabIconOnly: {
+    minWidth: '28px',
+    width: '28px',
+    justifyContent: 'center',
+    paddingInline: 0,
+  },
+  pinnedList: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: space[1],
+    paddingInlineStart: '4px',
   },
   tabBusy: {
     cursor: 'wait',
@@ -689,6 +707,7 @@ type CachedDragGeometry = {
 type SidePanelTabProps = {
   tab: SessionSidePanelTabItem;
   active: boolean;
+  iconOnly?: boolean;
   /** Member styling inside a split group; null for a standalone tab. */
   groupRole: 'focused' | 'background' | 'idle' | null;
   draggable: boolean;
@@ -717,6 +736,7 @@ type SidePanelTabProps = {
 function SidePanelTab({
   tab,
   active,
+  iconOnly = false,
   groupRole,
   draggable,
   dragging,
@@ -788,6 +808,7 @@ function SidePanelTab({
           stylex.defaultMarker(),
           styles.tab,
           tab.closeable ? styles.tabPadded : styles.tabCompact,
+          iconOnly && styles.tabIconOnly,
           pillStyle,
           draggable && styles.tabDraggable,
           dragging && styles.tabDragging,
@@ -823,11 +844,16 @@ function SidePanelTab({
           aria-hidden="true"
         />
       ) : null}
-      <span
-        {...stylex.props(styles.tabLabel, tab.closeable && tab.kind === 'file' && styles.monoLabel)}
-      >
-        {tab.label}
-      </span>
+      {iconOnly ? null : (
+        <span
+          {...stylex.props(
+            styles.tabLabel,
+            tab.closeable && tab.kind === 'file' && styles.monoLabel
+          )}
+        >
+          {tab.label}
+        </span>
+      )}
       {tab.closeable ? (
         <button
           type="button"
@@ -923,7 +949,7 @@ type SidePanelTabStripProps = Omit<
 
 function SidePanelTabStrip({
   barRef,
-  tabs,
+  tabs: allTabs,
   activeTabId,
   availablePanels = [],
   onTabSelect,
@@ -941,6 +967,8 @@ function SidePanelTabStrip({
   closeOtherTabsLabel = 'Close other tabs',
   duplicatePanelLabel,
 }: SidePanelTabStripProps) {
+  const pinnedTabs = useMemo(() => allTabs.filter((tab) => tab.pinned), [allTabs]);
+  const tabs = useMemo(() => allTabs.filter((tab) => !tab.pinned), [allTabs]);
   const layoutGroupId = useId();
   const mountedRef = useRef(false);
   useEffect(() => {
@@ -1303,6 +1331,19 @@ function SidePanelTabStrip({
 
   return (
     <>
+      {pinnedTabs.length > 0 ? (
+        <div role="tablist" {...stylex.props(styles.pinnedList)}>
+          {pinnedTabs.map((tab) => (
+            <SidePanelTab
+              key={tab.id}
+              {...getTabProps(tab)}
+              draggable={false}
+              iconOnly={tabs.length > 0}
+              groupRole={null}
+            />
+          ))}
+        </div>
+      ) : null}
       <ScrollArea
         axis="horizontal"
         compact

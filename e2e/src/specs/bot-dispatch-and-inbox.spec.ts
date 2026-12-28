@@ -318,7 +318,7 @@ test(
       timeout: 20_000,
     });
 
-    await desktop.page.getByRole('tab', { name: 'Task cards', exact: true }).click();
+    await desktop.page.getByRole('tab', { name: 'Tasks', exact: true }).click();
     const reviewBucket = desktop.page.locator('[data-bot-task-board-bucket="review"]');
     const workItemCard = reviewBucket.locator(`[data-project-task-card="${WORK_ITEM_ID}"]`);
     await expect(workItemCard).toBeVisible({ timeout: 15_000 });
@@ -331,6 +331,20 @@ test(
       .filter({ hasText: CHILD_TASK_TITLE })
       .first();
     await expect(childCard).toBeVisible({ timeout: 30_000 });
+
+    // The child opens beside the Bot and is still there after visiting another page.
+    await childCard.getByText(CHILD_TASK_TITLE).first().click();
+    const childTab = desktop.page.getByRole('tab', { name: CHILD_TASK_TITLE, exact: true });
+    await expect(childTab).toHaveAttribute('aria-selected', 'true', { timeout: 10_000 });
+    await desktop.navigate('/$workspaceName/chat', { workspaceName: 'local' });
+    await expect(childTab).toHaveCount(0);
+    await openBotRoute(desktop, bot.id);
+    await expect(childTab).toHaveAttribute('aria-selected', 'true', { timeout: 10_000 });
+    await desktop.page.getByRole('tab', { name: 'Tasks', exact: true }).click();
+    await childCard.getByText(CHILD_TASK_TITLE).first().click();
+    await expect(childTab).toHaveCount(1);
+    await expect(childTab).toHaveAttribute('aria-selected', 'true');
+    await desktop.page.getByRole('tab', { name: 'Tasks', exact: true }).click();
     await childCard.getByRole('button', { name: 'Accept', exact: true }).click();
     await expect(childCard).toHaveCount(0, { timeout: 15_000 });
 
