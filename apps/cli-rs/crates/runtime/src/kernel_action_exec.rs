@@ -4,6 +4,7 @@ use crate::acp_helpers::{PromptFailureDisposition, prompt_failure_kernel_events}
 use crate::loro_prompt_blocks::{
     build_loro_prompt_blocks_with_decorations, prepend_agent_switch_replay_block,
 };
+use crate::loro_session_runner::steer_config::ActiveTurnConfig;
 use crate::session_history_sink::{
     LoroHistorySink, PendingPermMeta, SessionHistorySink, ToolCallDetailInput,
     execute_native_completion_sink, map_native_activity,
@@ -144,6 +145,7 @@ pub(crate) struct SessionSlot {
     pub absorbed_turn_ids: Vec<String>,
     pub turn_cancel: CancellationToken,
     pub settling_mutex: Arc<tokio::sync::Mutex<()>>,
+    pub steer_config_mutex: Arc<tokio::sync::Mutex<()>>,
     pub drain_wake: Arc<Notify>,
     pub history_sync_tx: watch::Sender<u64>,
     pub drain_active_tx: watch::Sender<bool>,
@@ -168,6 +170,7 @@ pub(crate) struct SessionSlot {
         Option<tokio::sync::oneshot::Receiver<(lody_ports::TurnDiffBaseline, bool)>>,
     pub turn_file_evidence: crate::turn_file_evidence::TurnFileEvidenceCollector,
     pub cancel_drain_deadline_ms: Option<u64>,
+    pub active_turn_config: Option<ActiveTurnConfig>,
     pub turn_input_configs: BTreeMap<String, Value>,
     pub tonbo_hold: Option<Arc<crate::tonbo_hold::TonboHoldManager>>,
     pub active_work_hold_id: Option<String>,
@@ -200,6 +203,7 @@ impl SessionSlot {
             absorbed_turn_ids: Vec::new(),
             turn_cancel: CancellationToken::new(),
             settling_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            steer_config_mutex: Arc::new(tokio::sync::Mutex::new(())),
             drain_wake: Arc::new(Notify::new()),
             history_sync_tx,
             drain_active_tx,
@@ -222,6 +226,7 @@ impl SessionSlot {
             turn_diff_baseline_rx: None,
             turn_file_evidence: crate::turn_file_evidence::TurnFileEvidenceCollector::default(),
             cancel_drain_deadline_ms: None,
+            active_turn_config: None,
             turn_input_configs: BTreeMap::new(),
             tonbo_hold: None,
             active_work_hold_id: None,
@@ -830,6 +835,7 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
                 )
                 .await;
             }
+            slot.lock().active_turn_config = Some(ActiveTurnConfig::from_turn(turn));
             let port_send = Arc::clone(&port);
             let goal_control_owned = goal_control.cloned();
             tokio::task::spawn_blocking(move || match goal_control_owned.as_ref() {

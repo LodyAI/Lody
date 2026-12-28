@@ -47,3 +47,7 @@ authentication flows, and launch resolution for Rust Lody.
 - On `session/new`, `session/resume`, `session/load`, or `session/fork`, if the agent rejects
   initial model/config (`AcpFailure::is_initial_session_config_rejection`, never auth/verification),
   retry once omitting initial config while preserving non-config `_meta` (provider quirks and `forkAtTurn`).
+- ACP v2 steering fails closed to `SteerConfigPolicy::Active` unless
+  `ai.lody/steering` or `lody.steering` explicitly advertises `apply`;
+  `current_config_options()` returns normalized `AcpLiveConfigOption` values so
+  V1/V2 wire keys (`id`/`configId`) never leak across `AcpSessionPort`.
