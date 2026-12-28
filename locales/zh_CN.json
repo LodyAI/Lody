@@ -8814,7 +8814,7 @@
   "harness.providers.groupTokens": "API 密钥",
   "harness.providers.groupTokensHint": "使用官方 API 密钥直连；若提供方区分地区或套餐，请选择与密钥匹配的入口。",
   "harness.providers.groupLocal": "本地运行时与网关",
-  "harness.providers.groupLocalHint": "运行在所选设备上的本地模型与代理网关（Ollama、LM Studio、Magpie、CLIProxy、LiteLLM 等）。",
+  "harness.providers.groupLocalHint": "所选设备上的本地模型与代理网关。",
   "harness.providers.groupCustom": "自定义网关",
   "harness.providers.groupCustomHint": "支持任意兼容 OpenAI 或 Anthropic 协议的 API 地址。",
   "harness.providers.subtitle.openai": "密钥或订阅，OpenAI 后端。列出全部 OpenAI 模型；有密钥或要非 Codex 模型用这行。",

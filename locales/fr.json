@@ -8818,7 +8818,7 @@
   "harness.providers.groupTokens": "Clés API",
   "harness.providers.groupTokensHint": "Clés officielles. Choisissez le fournisseur correspondant à votre clé.",
   "harness.providers.groupLocal": "Exécutions et passerelles locales",
-  "harness.providers.groupLocalHint": "Modèles et passerelles locaux sur l’appareil associé (Ollama, LM Studio, Magpie, CLIProxy, LiteLLM).",
+  "harness.providers.groupLocalHint": "Modèles et passerelles locaux sur cet appareil.",
   "harness.providers.groupCustom": "Points de terminaison personnalisés",
   "harness.providers.groupCustomHint": "Toute URL de base compatible OpenAI ou Anthropic.",
   "harness.providers.subtitle.openai": "Clé ou abonnement, backend OpenAI. Liste tous les modèles OpenAI ; utilisez cette ligne pour une clé ou des modèles hors Codex.",
