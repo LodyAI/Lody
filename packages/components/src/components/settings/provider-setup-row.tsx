@@ -189,6 +189,7 @@ export function ProviderSetupRow({
       case 'verifying':
         if (
           runtimeProgress &&
+          (runtimeProgress.configId === undefined || runtimeProgress.configId === config.id) &&
           (runtimeProgress.status === 'downloading' ||
             runtimeProgress.status === 'verifying' ||
             runtimeProgress.status === 'extracting' ||

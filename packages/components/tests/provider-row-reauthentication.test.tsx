@@ -487,4 +487,130 @@ describe('ProviderRow model option refresh', () => {
     await act(async () => finish());
     expect(statusText()).toBe('');
   });
+
+  it('does not render duplicate download status or Download required on a managed ProviderRow during refresh', async () => {
+    let reportBinaryProgress!: (progress: MachineAcpBinaryProgressMessage) => void;
+    let finish!: () => void;
+    const onRefresh = vi.fn(
+      (
+        _config: AgentConfigMeta,
+        options?: { onBinaryProgress?: (progress: MachineAcpBinaryProgressMessage) => void }
+      ) =>
+        new Promise<{ success: boolean }>((resolve) => {
+          reportBinaryProgress = (progress) => options?.onBinaryProgress?.(progress);
+          finish = () => resolve({ success: true });
+        })
+    );
+    await act(async () => {
+      root.render(
+        <>
+          <ProviderRow
+            config={makeConfig({
+              cliType: 'builtin',
+              agentType: 'claude',
+              name: 'Claude',
+              usesManagedRuntime: true,
+            })}
+            machine={machine}
+            onEdit={vi.fn()}
+            onRefresh={onRefresh}
+            onCheckBinaryStatus={vi.fn(async () => ({
+              type: 'machine/acp-binary-status_response' as const,
+              machineId,
+              agentType: 'claude',
+              success: true,
+              status: 'not-installed' as const,
+              runtimeUpdate: { targetVersion: '2.0.0', phase: 'downloading' as const, percent: 42 },
+            }))}
+          />
+          <Toast.Provider manager={toastManager} timeout={0} />
+        </>
+      );
+    });
+    await refreshModels();
+
+    for (const status of [
+      'not-installed',
+      'downloading',
+      'unsupported-platform',
+      'incompatible-host',
+      'installed',
+    ] as const) {
+      await act(async () =>
+        reportBinaryProgress({
+          type: 'machine/acp-binary-progress',
+          machineId,
+          agentType: 'claude',
+          status,
+          ...(status === 'downloading' ? { percent: 42 } : {}),
+        })
+      );
+      const statusTexts = [...container.querySelectorAll('[role="status"]')]
+        .map((node) => node.textContent?.trim() ?? '')
+        .filter(Boolean);
+      const joined = statusTexts.join(' | ');
+      expect(statusTexts.filter((text) => text.includes('Downloading'))).toEqual([
+        '2.0.0 · Downloading 42%',
+      ]);
+      expect(joined).not.toContain('Download required');
+      expect(joined).not.toContain('Checking');
+      expect(joined).not.toContain('Probing');
+    }
+
+    await act(async () => finish());
+  });
+
+  it('ignores non-transfer runtime statuses in unmanaged ProviderRow refresh progress', async () => {
+    let reportBinaryProgress!: (progress: MachineAcpBinaryProgressMessage) => void;
+    let finish!: () => void;
+    const onRefresh = vi.fn(
+      (
+        _config: AgentConfigMeta,
+        options?: { onBinaryProgress?: (progress: MachineAcpBinaryProgressMessage) => void }
+      ) =>
+        new Promise<{ success: boolean }>((resolve) => {
+          reportBinaryProgress = (progress) => options?.onBinaryProgress?.(progress);
+          finish = () => resolve({ success: true });
+        })
+    );
+    await act(async () => {
+      root.render(
+        <>
+          <ProviderRow
+            config={makeConfig({
+              cliType: 'builtin',
+              agentType: 'deepseek',
+              name: 'DeepSeek Harness',
+            })}
+            machine={machine}
+            onEdit={vi.fn()}
+            onRefresh={onRefresh}
+          />
+          <Toast.Provider manager={toastManager} timeout={0} />
+        </>
+      );
+    });
+    await refreshModels();
+
+    for (const status of [
+      'not-installed',
+      'unsupported-platform',
+      'incompatible-host',
+      'error',
+      'checking',
+    ] as const) {
+      await act(async () =>
+        reportBinaryProgress({
+          type: 'machine/acp-binary-progress',
+          machineId,
+          agentType: 'deepseek',
+          configId: 'cfg-1' as AgentConfigId,
+          status,
+        })
+      );
+      expect(container.querySelectorAll('[role="status"]')).toHaveLength(0);
+    }
+
+    await act(async () => finish());
+  });
 });

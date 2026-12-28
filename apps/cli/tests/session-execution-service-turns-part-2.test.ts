@@ -1564,6 +1564,149 @@ describe('SessionExecutionService', () => {
     expect(secondProgress).toEqual(expected);
   });
 
+  it('emits terminal error progress when a cold npx refresh fails so snapshots do not stay stuck at downloading', async () => {
+    const fetchAcpCapabilities = vi.fn(
+      async (...args: Parameters<SessionExecutionServiceDeps['fetchAcpCapabilities']>) => {
+        args[5]?.onNpxRuntimeProgress?.({
+          phase: 'downloading',
+          packageName: '@deepseek-ai/dsh',
+          version: '0.3.0-rc.4',
+          attempt: 1,
+          maxAttempts: 3,
+        });
+        throw new Error('npm error code ENOTFOUND');
+      }
+    );
+    const deps = createBaseDeps({
+      workspaceDocument: {
+        repo: {
+          upsertDocMeta: vi.fn(async () => {}),
+          getDocMeta: vi.fn(async () => undefined),
+        },
+        getOrCreateSessionDoc: vi.fn(),
+        updateAcpCapabilities: vi.fn(),
+        getAgentConfigForMachineLaunch: vi.fn(async () =>
+          createLaunchConfig({ cliType: 'builtin', agentType: 'deepseek' })
+        ),
+      } as unknown as LoroDocumentManager,
+      fetchAcpCapabilities,
+    });
+    const progress: unknown[] = [];
+
+    const response = await new SessionExecutionService(deps).refreshMachineAcpCapabilities(
+      {
+        type: 'machine/acp-capabilities-refresh',
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        configId: capabilityConfigId,
+        force: true,
+      },
+      { onAcpBinaryProgress: (event) => progress.push(event) }
+    );
+
+    expect(response.success).toBe(false);
+    expect(progress).toEqual([
+      {
+        type: 'machine/acp-binary-progress',
+        machineId: 'machine-1',
+        agentType: 'deepseek',
+        configId: capabilityConfigId,
+        status: 'downloading',
+        version: '0.3.0-rc.4',
+      },
+      {
+        type: 'machine/acp-binary-progress',
+        machineId: 'machine-1',
+        agentType: 'deepseek',
+        configId: capabilityConfigId,
+        status: 'error',
+        version: '0.3.0-rc.4',
+        error: 'npm error code ENOTFOUND',
+      },
+    ]);
+  });
+
+  it('isolates throwing progress sinks during fan-out and replay without leaking consumers or blocking abort', async () => {
+    let releaseProbe!: () => void;
+    const probeEntered = new Promise<void>((resolve) => {
+      releaseProbe = resolve;
+    });
+    let sharedSignal: AbortSignal | undefined;
+    const fetchAcpCapabilities = vi.fn(
+      async (...args: Parameters<SessionExecutionServiceDeps['fetchAcpCapabilities']>) => {
+        sharedSignal = args[5]?.signal;
+        args[5]?.onNpxRuntimeProgress?.({
+          phase: 'downloading',
+          packageName: '@deepseek-ai/dsh',
+          version: '0.3.0-rc.4',
+          attempt: 1,
+          maxAttempts: 3,
+        });
+        releaseProbe();
+        await new Promise<void>((_resolve, reject) => {
+          sharedSignal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('aborted', 'AbortError')),
+            { once: true }
+          );
+        });
+        throw new Error('unreachable');
+      }
+    );
+    const deps = createBaseDeps({
+      workspaceDocument: {
+        repo: {
+          upsertDocMeta: vi.fn(async () => {}),
+          getDocMeta: vi.fn(async () => undefined),
+        },
+        getOrCreateSessionDoc: vi.fn(),
+        updateAcpCapabilities: vi.fn(),
+        getAgentConfigForMachineLaunch: vi.fn(async () =>
+          createLaunchConfig({ cliType: 'builtin', agentType: 'deepseek' })
+        ),
+      } as unknown as LoroDocumentManager,
+      fetchAcpCapabilities,
+    });
+    const service = new SessionExecutionService(deps);
+    const request = {
+      type: 'machine/acp-capabilities-refresh' as const,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      configId: capabilityConfigId,
+      force: true,
+    };
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const healthyProgress: unknown[] = [];
+
+    const first = service.refreshMachineAcpCapabilities(request, {
+      signal: c1.signal,
+      onAcpBinaryProgress: (event) => healthyProgress.push(event),
+    });
+    await probeEntered;
+
+    // Late-joining consumer throws synchronously during lastProgress replay.
+    const second = service.refreshMachineAcpCapabilities(request, {
+      signal: c2.signal,
+      onAcpBinaryProgress: () => {
+        throw new Error('broken progress listener');
+      },
+    });
+
+    expect(healthyProgress).toHaveLength(1);
+    expect(sharedSignal?.aborted).toBe(false);
+
+    // Cancelling both consumers must abort the shared probe (no leaked consumer).
+    c2.abort();
+    await expect(second).rejects.toMatchObject({ name: 'AbortError' });
+    expect(sharedSignal?.aborted).toBe(false);
+
+    c1.abort();
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+    expect(sharedSignal?.aborted).toBe(true);
+  });
+
   describe('ACP capability refresh cache', () => {
     const sourceVersion = 'opencode@1.0.0';
     const secretToken = 'sk-test-9f3a-low-entropy-token';

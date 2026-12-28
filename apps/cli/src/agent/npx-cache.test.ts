@@ -830,6 +830,142 @@ describe('runNpxStartupWithRecovery', () => {
       },
     ]);
   });
+
+  it('does not purge or retry a healthy cold npx install when an upstream API ECONNRESET happens after initialize', async () => {
+    const cache = getLodyNpmCacheDir();
+    const npxRoot = join(cache, '_npx');
+    const hashDir = join(npxRoot, 'dsh9999');
+    const packageDir = join(hashDir, 'node_modules', '@deepseek-ai/dsh');
+    const io = makeIo({
+      dirs: { [npxRoot]: [] },
+    });
+    const progress: NpxRuntimeProgressEvent[] = [];
+    let attempts = 0;
+
+    await expect(
+      runNpxStartupWithRecovery({
+        command: 'npx',
+        args: [
+          '--prefer-offline',
+          '-y',
+          '--package',
+          '@deepseek-ai/dsh@0.3.0-rc.4',
+          'node',
+          '-e',
+          '',
+        ],
+        env: { npm_config_cache: cache },
+        logger,
+        logPrefix: '[test]',
+        npxCacheIo: io,
+        npxCacheRoots: [npxRoot],
+        onRuntimeProgress: (event) => progress.push(event),
+        getStderrTail: () => 'upstream API failed: read ECONNRESET',
+        attempt: async ({ markRuntimeReady }) => {
+          attempts += 1;
+          // Simulate npx finishing installation and the ACP agent completing initialize.
+          markRuntimeReady();
+          throw new Error(`session/new failed: read ECONNRESET (in ${packageDir})`);
+        },
+      })
+    ).rejects.toThrow('read ECONNRESET');
+
+    expect(attempts).toBe(1);
+    expect(io.removed).toEqual([]);
+    expect(progress).toEqual([
+      {
+        phase: 'downloading',
+        packageName: '@deepseek-ai/dsh',
+        version: '0.3.0-rc.4',
+        attempt: 1,
+        maxAttempts: DEFAULT_NPX_STARTUP_MAX_ATTEMPTS,
+      },
+      {
+        phase: 'installed',
+        packageName: '@deepseek-ai/dsh',
+        version: '0.3.0-rc.4',
+      },
+    ]);
+  });
+
+  it('bails out immediately without purging or retrying on AbortError even when stderr contains ECONNRESET', async () => {
+    const cache = getLodyNpmCacheDir();
+    const npxRoot = join(cache, '_npx');
+    const partialDir = join(npxRoot, 'dsh1234');
+    const io = makeIo({
+      dirs: { [npxRoot]: ['dsh1234'], [partialDir]: [] },
+    });
+    const controller = new AbortController();
+    let attempts = 0;
+
+    await expect(
+      runNpxStartupWithRecovery({
+        command: 'npx',
+        args: [
+          '--prefer-offline',
+          '-y',
+          '--package',
+          '@deepseek-ai/dsh@0.3.0-rc.4',
+          'node',
+          '-e',
+          '',
+        ],
+        env: { npm_config_cache: cache },
+        logger,
+        logPrefix: '[test]',
+        signal: controller.signal,
+        npxCacheIo: io,
+        npxCacheRoots: [npxRoot],
+        getStderrTail: () => `npm error code ECONNRESET\n${partialDir}`,
+        attempt: async () => {
+          attempts += 1;
+          controller.abort();
+          throw new DOMException('ACP startup was cancelled', 'AbortError');
+        },
+      })
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(attempts).toBe(1);
+    expect(io.removed).toEqual([]);
+  });
+
+  it('does not treat a local child write EPIPE crash as a transient npm network error', async () => {
+    expect(isLikelyTransientNpxNetworkError('Error: write EPIPE')).toBe(false);
+    expect(isLikelyTransientNpxNetworkError('npm error code EPIPE')).toBe(true);
+
+    const cache = getLodyNpmCacheDir();
+    const npxRoot = join(cache, '_npx');
+    const io = makeIo({ dirs: { [npxRoot]: [] } });
+    let attempts = 0;
+
+    await expect(
+      runNpxStartupWithRecovery({
+        command: 'npx',
+        args: [
+          '--prefer-offline',
+          '-y',
+          '--package',
+          '@deepseek-ai/dsh@0.3.0-rc.4',
+          'node',
+          '-e',
+          '',
+        ],
+        env: { npm_config_cache: cache },
+        logger,
+        logPrefix: '[test]',
+        npxCacheIo: io,
+        npxCacheRoots: [npxRoot],
+        getStderrTail: () => 'invalid flag --bad',
+        attempt: async () => {
+          attempts += 1;
+          throw new Error('write EPIPE');
+        },
+      })
+    ).rejects.toThrow('write EPIPE');
+
+    expect(attempts).toBe(1);
+    expect(io.removed).toEqual([]);
+  });
 });
 
 describe('withLodyNpmCacheForNpx', () => {

@@ -43,6 +43,12 @@ export type NpxStartupAttemptInput = {
   startupTimeouts?: AcpStartupTimeoutOptions;
   installWasCold?: boolean;
   packageSpec?: NpxPackageSpec;
+  /**
+   * Signal that `npx` finished installing and the ACP agent has booted /
+   * initialized. Failures after this point belong to the agent or upstream API,
+   * never to a cold `npx` install.
+   */
+  markRuntimeReady: () => void;
 };
 
 export type RunNpxStartupWithRecoveryOptions<T> = {
@@ -55,6 +61,7 @@ export type RunNpxStartupWithRecoveryOptions<T> = {
   getStderrTail(): string;
   cleanupFailedAttempt?: () => Promise<void>;
   onRuntimeProgress?: NpxRuntimeProgressCallback;
+  signal?: AbortSignal;
   startupTimeouts?: AcpStartupTimeoutOptions;
   coldInitTimeoutMs?: number;
   maxAttempts?: number;
@@ -107,8 +114,21 @@ function isLikelyStaleNpxPackageMetadata(text: string): boolean {
   );
 }
 
+function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof Error && error.name === 'AbortError') ||
+    (typeof DOMException !== 'undefined' &&
+      error instanceof DOMException &&
+      error.name === 'AbortError')
+  );
+}
+
+// Bare `EPIPE` is excluded because a newly installed child crashing on bad
+// flags or auth emits `write EPIPE` on stdin; only explicit npm error codes
+// (`npm error code EPIPE` / `E429` / `E502` / `E503` / `E504`) or registry
+// transport failures match here.
 const TRANSIENT_NPX_NETWORK_ERROR_RE =
-  /\b(?:ECONNRESET|ETIMEDOUT|EPIPE|ECONNABORTED|EAI_AGAIN|FETCH_ERROR|ERR_SOCKET_CLOSED)\b|socket hang up|network timeout|npm (?:error|ERR!) code E(?:429|502|503|504)\b/i;
+  /\b(?:ECONNRESET|ETIMEDOUT|ECONNABORTED|EAI_AGAIN|FETCH_ERROR|ERR_SOCKET_CLOSED)\b|socket hang up|network timeout|npm (?:error|ERR!) code E(?:PIPE|429|502|503|504)\b/i;
 
 /**
  * Matches transient registry/transport failures during a cold `npx` download
@@ -138,6 +158,7 @@ export async function runNpxStartupWithRecovery<T>(
       attempt: 1,
       args: options.args,
       startupTimeouts: options.startupTimeouts,
+      markRuntimeReady: () => {},
     });
   }
 
@@ -152,6 +173,7 @@ export async function runNpxStartupWithRecovery<T>(
 
   const attemptLimit = maxAttempts + (options.canRetryOfflineAfterFailure ? 1 : 0);
   for (let attempt = 1; attempt <= attemptLimit; attempt++) {
+    options.signal?.throwIfAborted();
     let installState = inspectNpxInstallState(npxSpec.name, npxSpec.version, {
       env: options.env,
       roots,
@@ -186,6 +208,19 @@ export async function runNpxStartupWithRecovery<T>(
         : options.args;
     refreshMetadataOnNextAttempt = false;
 
+    let runtimeReadyInAttempt = !installWasCold;
+    const markRuntimeReady = (): void => {
+      if (runtimeReadyInAttempt) return;
+      runtimeReadyInAttempt = true;
+      if (!options.signal?.aborted) {
+        options.onRuntimeProgress?.({
+          phase: 'installed',
+          packageName: npxSpec.name,
+          version: npxSpec.version,
+        });
+      }
+    };
+
     if (installWasCold) {
       options.onRuntimeProgress?.({
         phase: 'downloading',
@@ -211,8 +246,12 @@ export async function runNpxStartupWithRecovery<T>(
         startupTimeouts,
         installWasCold,
         packageSpec: npxSpec,
+        markRuntimeReady,
       });
     } catch (error) {
+      if (options.signal?.aborted || isAbortError(error)) {
+        throw error;
+      }
       const hintText = describeStartupError(error, options.getStderrTail());
       if (
         !offlineFallback &&
@@ -235,6 +274,7 @@ export async function runNpxStartupWithRecovery<T>(
 
       const shouldRefreshPackageMetadata =
         installWasCold &&
+        !runtimeReadyInAttempt &&
         !metadataRefreshAttempted &&
         options.args.includes('--prefer-offline') &&
         EXACT_SEMVER_RE.test(npxSpec.version) &&
@@ -276,7 +316,7 @@ export async function runNpxStartupWithRecovery<T>(
         continue;
       }
 
-      if (installWasCold && isLikelyTransientNpxNetworkError(hintText)) {
+      if (installWasCold && !runtimeReadyInAttempt && isLikelyTransientNpxNetworkError(hintText)) {
         const purged = purgeBrokenNpxCache({
           packageName: npxSpec.name,
           version: npxSpec.version,

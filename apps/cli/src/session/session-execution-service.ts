@@ -11304,6 +11304,20 @@ export class SessionExecutionService {
       }
     }
 
+    const invokeProgressSink = (
+      sink: AcpBinaryProgressSink | undefined,
+      progress: MachineAcpBinaryProgressMessage
+    ): void => {
+      if (!sink) return;
+      try {
+        sink(progress);
+      } catch (error) {
+        this.deps.logger.debug(
+          `[acp-capabilities] Ignoring failing progress listener: ${formatErrorMessage(error)}`
+        );
+      }
+    };
+
     let entry = this.inFlightAcpRefresh.get(dedupeKey);
     if (entry?.controller.signal.aborted) {
       if (this.inFlightAcpRefresh.get(dedupeKey) === entry) {
@@ -11321,8 +11335,8 @@ export class SessionExecutionService {
         onAcpBinaryProgress: (progress) => {
           lastProgress = progress;
           if (nextEntry) nextEntry.lastProgress = progress;
-          for (const sink of consumers.values()) {
-            sink?.(progress);
+          for (const sink of Array.from(consumers.values())) {
+            invokeProgressSink(sink, progress);
           }
         },
       }).finally(() => {
@@ -11342,13 +11356,9 @@ export class SessionExecutionService {
       entry = nextEntry;
     }
 
-    const consumer = {};
-    entry.consumers.set(consumer, options.onAcpBinaryProgress);
-    if (entry.lastProgress && !options.signal?.aborted) {
-      options.onAcpBinaryProgress?.(entry.lastProgress);
-    }
     return await new Promise<MachineAcpCapabilitiesRefreshResponse>((resolve, reject) => {
       let finished = false;
+      const consumer = {};
       const release = (): void => {
         options.signal?.removeEventListener('abort', handleAbort);
         entry.consumers.delete(consumer);
@@ -11364,7 +11374,15 @@ export class SessionExecutionService {
       };
       const handleAbort = (): void => finish(() => reject(createAcpRefreshAbortError()));
 
+      if (options.signal?.aborted) {
+        reject(createAcpRefreshAbortError());
+        return;
+      }
+      entry.consumers.set(consumer, options.onAcpBinaryProgress);
       options.signal?.addEventListener('abort', handleAbort, { once: true });
+      if (entry.lastProgress) {
+        invokeProgressSink(options.onAcpBinaryProgress, entry.lastProgress);
+      }
       if (options.signal?.aborted) {
         handleAbort();
         return;
@@ -11432,6 +11450,7 @@ export class SessionExecutionService {
     message: ResolvedMachineAcpCapabilitiesRefreshRequest,
     options: AcpBinaryProgressOptions = {}
   ): Promise<MachineAcpCapabilitiesRefreshResponse> {
+    let activeNpxDownload: { version: string } | undefined;
     try {
       options.signal?.throwIfAborted();
       let managedProfile: ResolvedManagedProfile | undefined;
@@ -11505,6 +11524,8 @@ export class SessionExecutionService {
           },
           onNpxRuntimeProgress: (event) => {
             if (options.signal?.aborted) return;
+            activeNpxDownload =
+              event.phase === 'downloading' ? { version: event.version } : undefined;
             options.onAcpBinaryProgress?.({
               type: 'machine/acp-binary-progress',
               machineId: this.deps.machineId,
@@ -11629,6 +11650,19 @@ export class SessionExecutionService {
         ...(advertisedAuthMethods ? { authMethods: advertisedAuthMethods } : {}),
       };
     } catch (error) {
+      if (activeNpxDownload) {
+        const errorMessage = formatErrorMessage(error);
+        options.onAcpBinaryProgress?.({
+          type: 'machine/acp-binary-progress',
+          machineId: this.deps.machineId,
+          agentType: message.agentType,
+          configId: message.configId,
+          status: 'error',
+          version: activeNpxDownload.version,
+          error: errorMessage,
+        });
+        activeNpxDownload = undefined;
+      }
       return this.buildFailedAcpRefreshResponse(message, error);
     }
   }

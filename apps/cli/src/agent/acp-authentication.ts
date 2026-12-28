@@ -1258,6 +1258,7 @@ export class AcpAuthenticationManager {
           env: suppressedBaseEnv,
           logger: this.logger,
           logPrefix: '[acp-auth]',
+          signal: running.abortController.signal,
           getStderrTail: () => lastStderrTail,
           attempt: async ({ args }) => {
             let attemptLaunch: PreparedProfileLaunch | undefined;

@@ -808,14 +808,11 @@ async function startLocalAcpProtocol<T>(
   const attemptStart = async (
     attemptArgs: readonly string[],
     startupTimeouts?: AcpStartupTimeoutOptions,
-    npxAttemptContext?: {
-      installWasCold?: boolean;
-      packageSpec?: { name: string; version: string };
-    }
+    markRuntimeReady?: () => void
   ) => {
-    options.signal?.throwIfAborted();
     lastStderrTail = '';
     safeOfflineFailure = false;
+    options.signal?.throwIfAborted();
     if (shouldUseWorkdirCodexHome) {
       fs.mkdirSync(env.CODEX_HOME!, { recursive: true });
       if (isTitleAgentCodexRun && localConfigPath && fs.existsSync(defaultConfigPath)) {
@@ -895,11 +892,13 @@ async function startLocalAcpProtocol<T>(
     );
 
     let sawProtocolOutput = false;
-    if (safeOfflineBeforeInitialization) {
-      agentProcess.stdout?.on('data', () => {
-        sawProtocolOutput = true;
-      });
-    }
+    agentProcess.stdout?.on('data', (chunk: Buffer | string) => {
+      sawProtocolOutput = true;
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      if (text.includes('"jsonrpc"')) {
+        markRuntimeReady?.();
+      }
+    });
     const stderrStream = agentProcess.stderr;
     let stderrTail = '';
     if (stderrStream) {
@@ -968,21 +967,9 @@ async function startLocalAcpProtocol<T>(
     try {
       options.signal?.throwIfAborted();
       options.logger.debug('[acp-startup] creating ACP client');
-      let reportedNpxInstalled = false;
       const onStartupStage: CreateAcpClientOptions['onStartupStage'] = (event) => {
-        if (
-          event.type === 'initialize_end' &&
-          !reportedNpxInstalled &&
-          npxAttemptContext?.installWasCold &&
-          npxAttemptContext.packageSpec &&
-          !options.signal?.aborted
-        ) {
-          reportedNpxInstalled = true;
-          options.onNpxRuntimeProgress?.({
-            phase: 'installed',
-            packageName: npxAttemptContext.packageSpec.name,
-            version: npxAttemptContext.packageSpec.version,
-          });
+        if (event.type === 'initialize_end') {
+          markRuntimeReady?.();
         }
         options.onStartupStage?.(event);
       };
@@ -1071,6 +1058,7 @@ async function startLocalAcpProtocol<T>(
         env: envWithAcpStartup,
         logger: options.logger,
         logPrefix: '[acp-startup]',
+        signal: options.signal,
         onRuntimeProgress: options.onNpxRuntimeProgress
           ? (event) => {
               if (!options.signal?.aborted) {
@@ -1078,8 +1066,8 @@ async function startLocalAcpProtocol<T>(
               }
             }
           : undefined,
-        attempt: ({ args, startupTimeouts, installWasCold, packageSpec }) =>
-          attemptStart(args, startupTimeouts, { installWasCold, packageSpec }),
+        attempt: ({ args, startupTimeouts, markRuntimeReady }) =>
+          attemptStart(args, startupTimeouts, markRuntimeReady),
         getStderrTail: () => lastStderrTail,
       })
   );

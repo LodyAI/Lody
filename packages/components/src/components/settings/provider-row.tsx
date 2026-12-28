@@ -287,11 +287,17 @@ export function ProviderRow({
     refreshing && !managed ? (machine?.id ?? null) : null,
     config.agentType
   );
-  const activeRefreshProgress = runtimeProgress ?? binaryProgress;
+  const matchingBinaryProgress =
+    binaryProgress &&
+    (binaryProgress.configId === undefined || binaryProgress.configId === config.id)
+      ? binaryProgress
+      : null;
+  // Managed builtin rows already render download/verify/extract/publish status
+  // via useAgentBinaryStatus in styles.runtime; keep styles.progress scoped to
+  // unmanaged runtimes (such as cold npx installs) and per-model option reads.
+  const activeRefreshProgress = !managed ? (runtimeProgress ?? matchingBinaryProgress) : null;
   const binaryProgressText = activeRefreshProgress
-    ? activeRefreshProgress.status === 'installed'
-      ? t('settings.agent.dialog.probing', 'Probing…')
-      : formatBinaryProgressText(t, activeRefreshProgress)
+    ? formatRefreshRuntimeProgressText(t, activeRefreshProgress)
     : null;
 
   const handleDelete = async () => {
@@ -551,6 +557,24 @@ export function ProviderRow({
       </AlertDialog.Root>
     </div>
   );
+}
+
+function formatRefreshRuntimeProgressText(
+  t: ReturnType<typeof useTranslation>['t'],
+  progress: Pick<MachineAcpBinaryProgressMessage, 'status' | 'percent'>
+): string | null {
+  if (
+    progress.status === 'downloading' ||
+    progress.status === 'verifying' ||
+    progress.status === 'extracting' ||
+    progress.status === 'publishing'
+  ) {
+    return formatBinaryProgressText(t, progress);
+  }
+  if (progress.status === 'installed') {
+    return t('settings.agent.dialog.probing', 'Probing…');
+  }
+  return null;
 }
 
 function formatBinaryProgressText(
