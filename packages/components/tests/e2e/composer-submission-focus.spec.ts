@@ -1,4 +1,4 @@
-import { expectComposerText, composerText } from './composer-text';
+import { COMPOSER_INPUT, expectComposerText, composerText } from './composer-text';
 import { expect, test } from '@playwright/test';
 
 test.describe('permission option wrapping', () => {
@@ -342,11 +342,50 @@ test.describe('model search on touch', () => {
 test('editing a sent message focuses its input with the caret at the end', async ({ page }) => {
   await page.goto('/iframe.html?id=ai-gui-usermessageeditor--from-message-edit&viewMode=story');
   await page.getByRole('button', { name: 'Edit message', exact: true }).click();
-  const input = page.getByRole('textbox', { name: 'Edit message', exact: true });
+  const input = page.locator(COMPOSER_INPUT);
   await expect(input).toBeFocused();
   await page.keyboard.type(' with more detail');
-  await expect(input).toHaveValue('Clarify this instruction with more detail');
+  await expectComposerText(input, 'Clarify this instruction with more detail');
 });
+
+for (const [action, expected] of [
+  ['insert', 'rexwrite'],
+  ['replace', 'x'],
+  ['paste', '修改'],
+] as const) {
+  test(`editing a long sent message keeps the visible line in place on ${action}`, async ({
+    page,
+    context,
+    browserName,
+  }) => {
+    if (action === 'paste') {
+      test.skip(browserName !== 'chromium', 'Clipboard permissions require Chromium');
+      await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    }
+    await page.goto('/iframe.html?id=ai-gui-usermessageeditor--long-message&viewMode=story');
+    const input = page.locator(COMPOSER_INPUT);
+    await expect(input).toBeFocused();
+    await expect.poll(() => input.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+    const original = await composerText(input);
+    const line = input.getByText(/^Line 10: /);
+    await expect(line).toBeInViewport();
+    await line.evaluate((element, action) => {
+      const text = element.firstChild!;
+      const start = text.textContent!.indexOf('rewrite');
+      if (action === 'insert') getSelection()!.collapse(text, start + 2);
+      else getSelection()!.setBaseAndExtent(text, start, text, start + 'rewrite'.length);
+    }, action);
+    const top = await input.evaluate((el) => el.scrollTop);
+    if (action === 'paste') {
+      await page.evaluate(() => navigator.clipboard.writeText('修改'));
+      await page.keyboard.press('ControlOrMeta+v');
+    } else {
+      await page.keyboard.type('x');
+    }
+    await expectComposerText(input, original.replace('Line 10: rewrite', `Line 10: ${expected}`));
+    await expect(input).toHaveJSProperty('scrollTop', top);
+  });
+}
 
 test('full-width editing keeps the editor aligned with the message metadata', async ({ page }) => {
   await page.setViewportSize({ width: 1800, height: 900 });
@@ -354,15 +393,15 @@ test('full-width editing keeps the editor aligned with the message metadata', as
     '/iframe.html?id=ai-gui-usermessageeditor--full-width-from-message-edit&viewMode=story'
   );
   await page.getByRole('button', { name: 'Edit message', exact: true }).click();
-  await expect(page.locator('[aria-label="Edit message"]').first()).toBeVisible();
+  const input = page.locator(COMPOSER_INPUT);
+  await expect(input).toBeVisible();
 
   for (const width of [1800, 900]) {
     await page.setViewportSize({ width, height: 900 });
     await expect
       .poll(() =>
-        page.evaluate(() => {
-          const input = document.querySelector('[aria-label="Edit message"]');
-          const card = input?.closest('.rounded-2xl');
+        input.evaluate((element) => {
+          const card = element.closest('div:has(button)');
           const metadata = document.querySelector('[data-testid="user-message-metadata"]');
           if (!card || !metadata) return Number.POSITIVE_INFINITY;
           return Math.abs(
