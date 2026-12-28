@@ -92,8 +92,8 @@ Someone who is shown a picture has to see whose it is without being told.
 - Hours are the person's own. What agents and schedules opened at night does not count.
 - The words may only claim what made the pick. A night owl's usual hour can be three in the
   afternoon, so nights and dawns are told by how many there were, on the card too.
-- Nights, dawns, branches and ribbons were set by replaying 46,142 starts in 277 workspaces in
-  December 2026. The thresholds of the other three are estimates.
+- The thresholds of nights, dawns, branches and ribbons were set by a replay of real use. Those
+  of the other three are estimates.
 
 ## The painting
 
