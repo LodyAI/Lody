@@ -70,6 +70,45 @@ pub trait DeviceCredentialResolver: Send + Sync {
     ) -> Result<SecretString, BackendError>;
 }
 
+/// Closure-backed [`DeviceCredentialResolver`] adapter for L3 composition roots.
+pub struct FnDeviceCredentialResolver<F> {
+    resolve: F,
+}
+
+impl<F> FnDeviceCredentialResolver<F> {
+    /// Wraps an async credential lookup closure as a [`DeviceCredentialResolver`].
+    pub fn new(resolve: F) -> Self {
+        Self { resolve }
+    }
+}
+
+#[async_trait]
+impl<F, Fut> DeviceCredentialResolver for FnDeviceCredentialResolver<F>
+where
+    F: Fn(String, Option<String>) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<SecretString, BackendError>> + Send,
+{
+    async fn resolve_device_credential(
+        &self,
+        workspace_id: &str,
+        genesis_hash: Option<&str>,
+    ) -> Result<SecretString, BackendError> {
+        (self.resolve)(workspace_id.to_owned(), genesis_hash.map(ToOwned::to_owned)).await
+    }
+}
+
+/// Maps a [`PortError`] from runtime device-credential resolution into a fail-closed
+/// [`BackendError`] matching the [`DeviceCredentialResolver`] contract.
+pub fn device_credential_port_error_to_backend_error(err: PortError) -> BackendError {
+    match err.kind {
+        PortErrorKind::NotFound | PortErrorKind::Unavailable => BackendError::NotFound,
+        PortErrorKind::Unauthorized | PortErrorKind::Forbidden => {
+            BackendError::Unauthorized(err.message)
+        }
+        _ => BackendError::Protocol(err.message),
+    }
+}
+
 /// Configuration for [`ConvexE2eeBackend`].
 #[derive(Clone)]
 pub struct ConvexE2eeBackendConfig {
