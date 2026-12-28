@@ -137,9 +137,9 @@ describe('agent-account-mode policy', () => {
     expect(
       effectiveRuntimeOverridesForAccountMode(true, { codexPath: '/custom/codex' })
     ).toBeUndefined();
-    expect(
-      effectiveRuntimeOverridesForAccountMode(false, { codexPath: '/custom/codex' })
-    ).toEqual({ codexPath: '/custom/codex' });
+    expect(effectiveRuntimeOverridesForAccountMode(false, { codexPath: '/custom/codex' })).toEqual({
+      codexPath: '/custom/codex',
+    });
   });
 
   it('keeps restricted ToS agents on machine-default auth with localized single and multi-add messages', () => {
@@ -169,11 +169,25 @@ describe('agent-account-mode policy', () => {
 
   it('counts only native builtin configs and setups on the target machine', () => {
     const configs: Array<
-      Pick<AgentConfigMeta, 'id' | 'machineId' | 'cliType' | 'agentType' | 'brandId' | 'magpieGatewayUrl'>
+      Pick<
+        AgentConfigMeta,
+        'id' | 'machineId' | 'cliType' | 'agentType' | 'brandId' | 'magpieGatewayUrl'
+      >
     > = [
       { id: 'c1' as AgentConfigId, machineId, cliType: 'builtin', agentType: 'claude' },
-      { id: 'c2' as AgentConfigId, machineId, cliType: 'builtin', agentType: 'claude', brandId: 'deepseek' },
-      { id: 'c3' as AgentConfigId, machineId: 'other' as MachineId, cliType: 'builtin', agentType: 'claude' },
+      {
+        id: 'c2' as AgentConfigId,
+        machineId,
+        cliType: 'builtin',
+        agentType: 'claude',
+        brandId: 'deepseek',
+      },
+      {
+        id: 'c3' as AgentConfigId,
+        machineId: 'other' as MachineId,
+        cliType: 'builtin',
+        agentType: 'claude',
+      },
     ];
     const setups = [
       {

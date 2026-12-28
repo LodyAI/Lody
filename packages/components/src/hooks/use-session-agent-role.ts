@@ -325,9 +325,7 @@ export function useSessionAgentRole({
         leftId === modelConfigId ? -1 : rightId === modelConfigId ? 1 : 0
       );
       for (const [configId, value] of filteredEntries) {
-        const selector = configOptionSelectors.find(
-          (candidate) => candidate.configId === configId
-        );
+        const selector = configOptionSelectors.find((candidate) => candidate.configId === configId);
         onConfigOptionChange?.(
           configId,
           value,
@@ -356,7 +354,12 @@ export function useSessionAgentRole({
   );
 
   if (!enabled) {
-    return { items: [], selectedRoleId: null, turnSelection: undefined, onSelect: NOOP_ROLE_SELECT };
+    return {
+      items: [],
+      selectedRoleId: null,
+      turnSelection: undefined,
+      onSelect: NOOP_ROLE_SELECT,
+    };
   }
   return { items, selectedRoleId, turnSelection, onSelect };
 }

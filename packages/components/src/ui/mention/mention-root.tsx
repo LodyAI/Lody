@@ -807,7 +807,8 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
       if (requests.length === 0) return;
       const input = inputRef.current;
       const shouldFocus = requests.every((entry) => entry.focus !== false);
-      const historyMode = requests.length === 1 && requests[0]?.history === 'merge' ? 'merge' : 'push';
+      const historyMode =
+        requests.length === 1 && requests[0]?.history === 'merge' ? 'merge' : 'push';
 
       const edits: ComposerSpliceEdit[] = requests.map((entry) => ({
         replaceStart: entry.at,
@@ -931,7 +932,11 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
   );
 
   const onHydrateMentions = React.useCallback(
-    (expectedText: string, hydratedMentions: readonly Mention[], hydratedValues: readonly string[]) => {
+    (
+      expectedText: string,
+      hydratedMentions: readonly Mention[],
+      hydratedValues: readonly string[]
+    ) => {
       if (hydratedMentions.length === 0) return true;
       if (transactionDispatcherRef.current) {
         return transactionDispatcherRef.current(

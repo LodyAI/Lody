@@ -91,9 +91,7 @@ function serializeDirtyState(
   }
 }
 
-export function createGenuiStateTracker(
-  options: GenuiStateTrackerOptions = {}
-): GenuiStateTracker {
+export function createGenuiStateTracker(options: GenuiStateTrackerOptions = {}): GenuiStateTracker {
   const maxSurfaces = options.maxSurfaces ?? DEFAULT_MAX_SURFACES;
   const maxKeys = options.maxKeysPerSurface ?? DEFAULT_MAX_KEYS_PER_SURFACE;
   const maxValueChars = options.maxValueChars ?? DEFAULT_MAX_VALUE_CHARS;

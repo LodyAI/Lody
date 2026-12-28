@@ -141,18 +141,13 @@ export function renderAttachmentMentionIcon(
 ): React.ReactNode {
   if (!item || item.kind === 'image') {
     if (item?.previewUrl) {
-      return (
-        <img
-          src={item.previewUrl}
-          alt=""
-          draggable={false}
-          {...stylex.props(styles.thumb)}
-        />
-      );
+      return <img src={item.previewUrl} alt="" draggable={false} {...stylex.props(styles.thumb)} />;
     }
     return <ImageIcon className={MENTION_ICON_CLASS_NAME} aria-hidden="true" />;
   }
-  return <MonochromeFileIcon filePath={item.name || fallbackName} className={MENTION_ICON_CLASS_NAME} />;
+  return (
+    <MonochromeFileIcon filePath={item.name || fallbackName} className={MENTION_ICON_CLASS_NAME} />
+  );
 }
 
 export function buildAttachmentMentionChip(
@@ -162,11 +157,7 @@ export function buildAttachmentMentionChip(
   chipDetail: ComposerInlineAttachmentChipDetail
 ): MentionChip {
   const padded = text.startsWith('\u2007');
-  const rawName =
-    item?.name ??
-    text
-      .replace(/^\u2007?\[/, '')
-      .replace(/\]\u2007?$/, '');
+  const rawName = item?.name ?? text.replace(/^\u2007?\[/, '').replace(/\]\u2007?$/, '');
   const trailingText = item
     ? resolveAttachmentChipTrailingLabel(item, allItems, chipDetail)
     : undefined;
@@ -424,7 +415,9 @@ export function selectAttachmentMentionCandidates({
     }
     const nameScore = scoreMentionMatch(query, item.name);
     const ordinalMatch =
-      normalizedNumberQuery.length > 0 && String(item.ordinal) === normalizedNumberQuery ? 100 : null;
+      normalizedNumberQuery.length > 0 && String(item.ordinal) === normalizedNumberQuery
+        ? 100
+        : null;
     const bestScore =
       nameScore !== null && ordinalMatch !== null
         ? Math.max(nameScore, ordinalMatch)
@@ -436,7 +429,9 @@ export function selectAttachmentMentionCandidates({
 
   scored.sort((left, right) => {
     if (!query) {
-      return Number(left.referenced) - Number(right.referenced) || left.item.ordinal - right.item.ordinal;
+      return (
+        Number(left.referenced) - Number(right.referenced) || left.item.ordinal - right.item.ordinal
+      );
     }
     return (
       right.score - left.score ||

@@ -395,7 +395,9 @@ describe('Explanatory visual and layout primitives', () => {
   <Flow:Node title="Step 1" />
   <Flow:Arrow />
   <Flow:Node title="Step 2`;
-    const html = renderToStaticMarkup(createElement(GenuiSurface, { code: partial, streaming: true }));
+    const html = renderToStaticMarkup(
+      createElement(GenuiSurface, { code: partial, streaming: true })
+    );
     expect(html).toContain('Streaming Flow');
     expect(html).toContain('Step 1');
     expect(html).not.toContain('Step 2');

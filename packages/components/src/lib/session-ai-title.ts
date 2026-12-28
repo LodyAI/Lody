@@ -12,7 +12,10 @@ import type { MachineOnlineStatus } from '@/atoms/presence';
 export const MAX_SESSION_TITLE_LENGTH = 200;
 
 export function normalizeSessionTitle(value: string): string {
-  return value.replace(/[\r\n]+/g, ' ').trim().slice(0, MAX_SESSION_TITLE_LENGTH);
+  return value
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .slice(0, MAX_SESSION_TITLE_LENGTH);
 }
 
 export function formatGenerateTitleError(
@@ -45,8 +48,7 @@ export function formatGenerateTitleError(
 export function formatAiTitleCatchError(error: unknown, t: TFunction): string {
   const message = error instanceof Error ? error.message.trim() : '';
   return (
-    message ||
-    t('sidebar.renameChat.aiGenerateFailed', 'Could not generate a title for this chat.')
+    message || t('sidebar.renameChat.aiGenerateFailed', 'Could not generate a title for this chat.')
   );
 }
 
