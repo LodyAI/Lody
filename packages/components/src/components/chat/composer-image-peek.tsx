@@ -1,6 +1,7 @@
 import { useState, type CSSProperties, type ReactElement } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Popover } from '@lody/ui/popover';
+import { useDesktopPreviewCloser } from '@/lib/desktop-tab-or-window-close';
 import { springLinear } from '@/lib/motion';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontSize, themeSpace } from '../../style/theme-scale.stylex';
@@ -80,8 +81,10 @@ interface ComposerImagePeekProps {
  */
 export function ComposerImagePeek({ src, name, alt, trigger }: ComposerImagePeekProps) {
   const [size, setSize] = useState<{ width: number; height: number } | null>(null);
+  const [open, setOpen] = useState(false);
+  useDesktopPreviewCloser(() => setOpen(false), open);
   return (
-    <Popover.Root>
+    <Popover.Root open={open} onOpenChange={setOpen}>
       <Popover.Trigger render={trigger} />
       <Popover.Content
         side="top"

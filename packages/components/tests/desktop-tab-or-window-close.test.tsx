@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, useRef, useState } from 'react';
+import { act, useRef, useState, type ReactNode } from 'react';
 import { createStore, Provider, useAtomValue } from 'jotai';
 import {
   createSemanticActionRouter,
@@ -14,6 +14,13 @@ import {
   semanticShortcutsFeatureEnabledAtom,
 } from '../src/atoms/settings';
 import { createRoot, type Root } from 'react-dom/client';
+import { MermaidDiagramViewer } from '../src/components/ai-gui/mermaid-diagram-viewer';
+import { SessionFilePreviewDialog } from '../src/components/ai-gui/session-file-preview-dialog';
+import { ComposerImagePeek } from '../src/components/chat/composer-image-peek';
+import { PendingImageMarkupDialog } from '../src/components/sessions/pending-image-markup-dialog';
+import { ZoomableImageViewer } from '../src/components/shared/zoomable-image-viewer';
+import { initI18n } from '../src/i18n';
+import { PopupWindowContext, createWindowClipboard } from '../src/lib/popup-window-context';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   closeCurrentTabOrWindow,
@@ -434,5 +441,179 @@ describe('semantic close developer gate lifecycle', () => {
     render('two');
     close();
     expect(container.querySelector('output')!.textContent).toBe('conversation');
+  });
+});
+
+describe('close shortcut over an open media preview', () => {
+  const images = [{ key: 'image', src: 'blob:lody/image' }];
+  const file = new File(['image'], 'image.png', { type: 'image/png' });
+  let container: HTMLDivElement;
+  let root: Root;
+  let tabs: number;
+
+  function Conversation({ pointerAware = false }: { pointerAware?: boolean }) {
+    const rootRef = useRef<HTMLDivElement>(null);
+    const closeTab = () => {
+      tabs -= 1;
+      return 'handled' as const;
+    };
+    const router = useSemanticActionRouter({
+      rootRef,
+      enabled: pointerAware,
+      resetKey: 'one',
+      defaultScopeId: 'conversation',
+      scopes: { conversation: { close: closeTab } },
+    });
+    useDesktopTabCloser(() =>
+      pointerAware ? (router.current?.dispatch('close') ?? 'handled') : closeTab()
+    );
+    return (
+      <div ref={rootRef}>
+        <div data-lody-action-scope="conversation">conversation</div>
+      </div>
+    );
+  }
+  const close = () => act(async () => closeCurrentTabOrWindow());
+
+  beforeEach(async () => {
+    __resetDesktopTabClosersForTests();
+    await initI18n('en');
+    vi.stubGlobal('matchMedia', () => ({
+      matches: false,
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    vi.spyOn(HTMLElement.prototype, 'getClientRects').mockReturnValue([
+      { width: 100 },
+    ] as unknown as DOMRectList);
+    tabs = 2;
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    __resetDesktopTabClosersForTests();
+  });
+
+  const previews = {
+    image: (open: boolean, onClose: () => void) => (
+      <ZoomableImageViewer open={open} onClose={onClose} images={images} index={0} />
+    ),
+    diagram: (open: boolean, onClose: () => void) => (
+      <MermaidDiagramViewer
+        selection={
+          open
+            ? {
+                svg: document.createElementNS('http://www.w3.org/2000/svg', 'svg'),
+                naturalWidth: 10,
+                naturalHeight: 10,
+              }
+            : null
+        }
+        onClose={onClose}
+      />
+    ),
+    markup: (open: boolean, onClose: () => void) =>
+      open ? <PendingImageMarkupDialog file={file} onClose={onClose} onAdd={() => true} /> : null,
+    attachment: (open: boolean, onClose: () => void) => (
+      <SessionFilePreviewDialog
+        open={open}
+        onOpenChange={onClose}
+        file={{
+          type: 'file',
+          fileId: 'file',
+          fileName: 'notes.txt',
+          mimeType: 'text/plain',
+          sizeBytes: 5,
+          sha256: '',
+          textPreview: true,
+        }}
+        status={{ kind: 'loaded', text: 'notes', truncated: false }}
+      />
+    ),
+  };
+
+  function Preview({ kind }: { kind: keyof typeof previews }) {
+    const [open, setOpen] = useState(true);
+    return previews[kind](open, () => setOpen(false));
+  }
+
+  const dialog = () => document.querySelector('[role="dialog"]');
+  const renderBehind = async (preview: ReactNode, pointerAware = false) => {
+    await act(async () => root.render(<Conversation pointerAware={pointerAware} />));
+    await act(async () =>
+      root.render(
+        <>
+          <Conversation pointerAware={pointerAware} />
+          {preview}
+        </>
+      )
+    );
+  };
+
+  it.each(['image', 'diagram', 'markup', 'attachment'] as const)(
+    'closes the %s preview before the conversation tab',
+    async (kind) => {
+      await renderBehind(<Preview kind={kind} />);
+      expect(dialog()).not.toBeNull();
+
+      await close();
+      expect(dialog()).toBeNull();
+      expect(tabs).toBe(2);
+
+      await close();
+      expect(tabs).toBe(1);
+    }
+  );
+
+  it('closes the preview with pointer-aware targeting', async () => {
+    await renderBehind(<Preview kind="image" />, true);
+    await close();
+    expect(dialog()).toBeNull();
+    expect(tabs).toBe(2);
+
+    await close();
+    expect(tabs).toBe(1);
+  });
+
+  it('closes the composer image card before the conversation tab', async () => {
+    await renderBehind(
+      <ComposerImagePeek
+        src="blob:lody/image"
+        name="image.png"
+        alt="image"
+        trigger={<button type="button">thumbnail</button>}
+      />
+    );
+    await close();
+    expect(tabs).toBe(1);
+
+    await act(async () => container.querySelector('button')!.click());
+    expect(dialog()).not.toBeNull();
+    await close();
+    expect(dialog()).toBeNull();
+    expect(tabs).toBe(1);
+  });
+
+  it('leaves a preview in a detached window alone', async () => {
+    await renderBehind(
+      <PopupWindowContext.Provider
+        value={{
+          host: 'browser',
+          ownerWindow: window,
+          ownerDocument: document,
+          clipboard: createWindowClipboard(window),
+        }}
+      >
+        <Preview kind="image" />
+      </PopupWindowContext.Provider>
+    );
+    await close();
+    expect(dialog()).not.toBeNull();
+    expect(tabs).toBe(1);
   });
 });

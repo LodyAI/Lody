@@ -11,6 +11,7 @@ import { dialog } from '@lody/ui/dialog/dialog.tokens.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { control, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { useDesktopPreviewCloser } from '@/lib/desktop-tab-or-window-close';
 import { Button } from '@lody/ui/button';
 import { Tabs } from '@lody/ui/tabs';
 import { ReadOnlyHtmlPreview } from '../sessions/read-only-html-preview';
@@ -368,6 +369,7 @@ export function SessionFilePreviewDialog({
   // Re-key the panel per file so the rendered/raw toggle resets between files.
   const isMobile = useIsMobile();
   const panelKey = useMemo(() => panelProps.file.fileId, [panelProps.file.fileId]);
+  useDesktopPreviewCloser(() => onOpenChange(false), open);
   if (isMobile) {
     return (
       <Drawer.Root side="bottom" open={open} onOpenChange={onOpenChange}>

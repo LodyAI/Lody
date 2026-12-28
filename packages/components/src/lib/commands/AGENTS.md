@@ -97,7 +97,8 @@ only tells global dispatch to yield for events originating in its subtree.
   `closeFocusedTabOrWindow` closes DevTools, then broadcasts
   `close-current-tab-or-window` to the main window. The shell
   (`desktop-tab-or-window-close.ts`) asks the top tab closer; session-detail
-  registers one. No closer (Chat Landing and other surfaces) closes the
+  registers one, and an open media preview in the main window registers above it
+  with `useDesktopPreviewCloser`, so the chord closes the preview first. No closer (Chat Landing and other surfaces) closes the
   BrowserWindow. The main-process `close` handler still hides on macOS instead of
   quitting. The chord is not listed or rebindable in keyboard settings.
 - Developer Mode's pointer-aware close beta defaults off. When enabled,
