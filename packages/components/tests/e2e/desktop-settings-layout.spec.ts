@@ -287,6 +287,58 @@ test('keeps Role editor header actions inside its scroll container without horiz
   expect(buttonBox!.x + buttonBox!.width).toBeLessThanOrEqual(layout.clientRight);
 });
 
+const roleDescription = '/iframe.html?id=settings-agentroleform--configured&viewMode=story';
+const prefix = 'left\n'.repeat(12);
+const suffix = '\ntail'.repeat(14) + 'suffix';
+
+test('keeps the suffix and caret when a Role description replacement exceeds 140 code points', async ({
+  page,
+}) => {
+  await page.goto(roleDescription);
+  const field = page.locator('textarea[id$="-description"]');
+  await field.fill(prefix + 'word' + suffix);
+  const top = await field.evaluate((el: HTMLTextAreaElement, start) => {
+    el.setSelectionRange(start, start + 4);
+    el.scrollTop = (el.scrollHeight - el.clientHeight) / 2;
+    return el.scrollTop;
+  }, prefix.length);
+  expect(top).toBeGreaterThan(0);
+  await page.keyboard.insertText('𠮷中文ab');
+  await expect(field).toHaveValue(prefix + '𠮷中文a' + suffix);
+  await page.keyboard.type('XX');
+  await expect(field).toHaveValue(prefix + '𠮷中文a' + suffix);
+  expect(
+    await field.evaluate((el: HTMLTextAreaElement) => [
+      el.selectionStart,
+      el.selectionEnd,
+      el.scrollTop,
+    ])
+  ).toEqual([prefix.length + 5, prefix.length + 5, top]);
+});
+
+test('applies the Role description limit after Chinese composition commits', async ({
+  page,
+  browserName,
+}) => {
+  test.skip(browserName !== 'chromium', 'IME composition uses the Chromium DevTools Protocol');
+  await page.goto(roleDescription);
+  const field = page.locator('textarea[id$="-description"]');
+  await field.fill(prefix + suffix);
+  await field.evaluate(
+    (el: HTMLTextAreaElement, start) => el.setSelectionRange(start, start),
+    prefix.length
+  );
+  const ime = await page.context().newCDPSession(page);
+  await ime.send('Input.imeSetComposition', { text: 'nihao', selectionStart: 5, selectionEnd: 5 });
+  await expect(field).toHaveValue(prefix + 'nihao' + suffix);
+  await ime.send('Input.insertText', { text: '你好' });
+  await ime.detach();
+  await expect(field).toHaveValue(prefix + '你好' + suffix);
+  expect(await field.evaluate((el: HTMLTextAreaElement) => el.selectionStart)).toBe(
+    prefix.length + 2
+  );
+});
+
 test('fits translated header actions in a narrow dark settings panel', async ({ page }) => {
   await page.setViewportSize({ width: 500, height: 800 });
   await page.goto(`${rolesStory}&globals=locale:zh_CN;theme:dark`);

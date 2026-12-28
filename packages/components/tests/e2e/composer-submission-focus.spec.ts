@@ -976,6 +976,82 @@ test('wide native landing applies the keyboard offset once', async ({ page }) =>
   await expect.poll(async () => Math.round(before.y - (await draft.boundingBox())!.y)).toBe(300);
 });
 
+test('keeps typing at the insertion point after a multiline session title edit', async ({
+  page,
+  browserName,
+}) => {
+  await page.goto('/iframe.html?id=components-renamesessiondialog--overflow-title&viewMode=story');
+  const title = page.getByRole('textbox');
+  const before = '春夏秋冬'.repeat(22);
+  const after = '明月清风'.repeat(22);
+  const original = before + 'target' + after;
+  await title.fill(original);
+  await page.evaluate(() => document.fonts.ready);
+  const top = await title.evaluate((el: HTMLTextAreaElement, start) => {
+    el.setSelectionRange(start, start + 6);
+    el.scrollTop = (el.scrollHeight - el.clientHeight) / 2;
+    return el.scrollTop;
+  }, before.length);
+  expect(top).toBeGreaterThan(0);
+  const text = '甲\n\n乙';
+  if (browserName === 'chromium') {
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await page.evaluate((value) => navigator.clipboard.writeText(value), text);
+    await page.keyboard.press('ControlOrMeta+v');
+  } else {
+    await page.keyboard.insertText(text);
+  }
+  await expect(title).toHaveValue(before + '甲 乙' + after);
+  expect(await title.evaluate((el) => el.scrollTop)).toBe(top);
+  if (browserName === 'chromium') {
+    await page.keyboard.press('ControlOrMeta+z');
+    await expect(title).toHaveValue(original);
+    await page.keyboard.press('ControlOrMeta+Shift+z');
+  }
+  await page.keyboard.type('z');
+  await expect(title).toHaveValue(before + '甲 乙z' + after);
+});
+
+for (const [story, scroller] of [
+  [
+    'sessions-prtabview--open-ci-passed',
+    '[data-pr-content-scroll-area] [data-scroll-area-viewport]',
+  ],
+  ['inbox-botdecisiondetail--long-request', 'div:has(> [data-coordinator-island-quote])'],
+] as const) {
+  test(`keeps the last message visible while editing a long reply in ${story}`, async ({
+    page,
+  }) => {
+    await page.route('https://avatars.githubusercontent.com/**', (route) => route.abort());
+    await page.goto(`/iframe.html?id=${story}&viewMode=story`);
+    const reply = page.locator('textarea');
+    await expect(reply).toBeVisible({ timeout: 30_000 });
+    await page.evaluate(() => document.fonts.ready);
+    const height = () => reply.evaluate((el) => el.clientHeight);
+    const empty = await height();
+    const body = page.locator(scroller);
+    const text = 'Review this change.\n'.repeat(30);
+    await reply.fill(text);
+    await expect.poll(height).toBeGreaterThan(empty);
+    const top = await body.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+      return el.scrollTop;
+    });
+    expect(top).toBeGreaterThan(0);
+    await page.keyboard.type('X');
+    await expect(reply).toHaveValue(text + 'X');
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+        )
+    );
+    expect(await body.evaluate((el) => el.scrollTop)).toBe(top);
+    await reply.clear();
+    await expect.poll(height).toBe(empty);
+  });
+}
+
 test('ordinary native iPhone PR drawer keeps an unsent comment above repeated keyboard changes', async ({
   page,
 }) => {
