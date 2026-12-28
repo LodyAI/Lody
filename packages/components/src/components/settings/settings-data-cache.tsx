@@ -1,6 +1,5 @@
-import { userAtom } from '@/atoms';
-import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { useGithubWorkspaceQuery, useGithubWorkspaceStatus } from '@/hooks/use-github-workspace';
+import { useUsageWorkspaceId } from '@/hooks/use-usage-workspace-id';
 import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
 import {
   createContext,
@@ -14,7 +13,7 @@ import {
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import type { WorktreeCleanupScriptConfig, WorktreeSetupScriptConfig } from '@lody/shared';
-import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
+import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import {
   setWorkspaceReposCacheAtom,
   workspaceReposCacheAtomFamily,
@@ -145,31 +144,15 @@ type SettingsDataCacheContextValue = {
 const SettingsDataCacheContext = createContext<SettingsDataCacheContextValue | null>(null);
 
 export function SettingsDataCacheProvider({ children }: { children: ReactNode }) {
-  const { activeOrganization, hasAdminPermission } = useOrganization();
+  const { hasAdminPermission } = useOrganization();
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
   const { isAuthenticated: isConvexAuthenticated, isLoading: isConvexAuthLoading } =
     useAuthenticatedConvex();
-  // Removal clears the atom before Better Auth drops its stale active organization.
   const legacyQueryStatus = useLegacyWorkspaceQueryStatus(currentWorkspaceId);
-  const mode = useAtomValue(workspaceContentModeAtom);
-  const accountId = useAtomValue(userAtom)?.id;
-  const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
-  const encryptedUsageEnabled =
-    Boolean(accountId) &&
-    mode?.descriptor &&
-    mode?.accountId === accountId &&
-    mode?.workspaceId === currentWorkspaceId &&
-    mode?.workspaceSlug === workspaceSlug &&
-    mode?.descriptor?.workspaceId === currentWorkspaceId &&
-    'contentMode' in mode.descriptor &&
-    mode.descriptor.contentMode === 'e2ee';
   const legacyQueriesEnabled = legacyQueryStatus === 'allowed';
   const githubStatus = useGithubWorkspaceStatus(currentWorkspaceId);
   const githubManageStatus = useGithubWorkspaceStatus(currentWorkspaceId, true);
-  const workspaceId =
-    (legacyQueriesEnabled || encryptedUsageEnabled) && activeOrganization?.id === currentWorkspaceId
-      ? currentWorkspaceId
-      : null;
+  const workspaceId = useUsageWorkspaceId();
   const githubWorkspaceId = githubStatus === 'allowed' ? workspaceId : null;
   const canManageGithub =
     Boolean(githubWorkspaceId) &&

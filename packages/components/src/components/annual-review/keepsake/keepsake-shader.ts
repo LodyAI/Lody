@@ -16,13 +16,25 @@ float plate(vec2 p,vec2 b,float r){vec2 q=abs(p)-b+r;return length(max(q,0.))+mi
 /* What stands around the card: a window with six panes, a lamp, and a dim room.
    "aside" moves all of it, as a photographer turns a glossy thing away from the window.
    "glare" puts out the window and the lamp, and leaves the room. */
-vec3 room(vec3 d){vec2 q=d.xy/max(d.z,.25)+aside;
+vec3 dim(vec2 q){return vec3(.36,.43,.52)*(.5-.35*q.y);}
+vec3 crisp(vec2 q){
  vec2 w=(q-vec2(-.36,-.34))/vec2(.21,.29);w.x+=w.y*.10;
  float glass=smoothstep(1.05,.95,abs(w.x))*smoothstep(1.04,.96,abs(w.y));
  glass*=smoothstep(.035,.075,abs(w.x))*smoothstep(.03,.06,abs(w.y-.34))*smoothstep(.03,.06,abs(w.y+.34));
  float around=exp(-dot(w,w)*.55);
  vec2 l=(q-vec2(.56,.10))/vec2(.055,.50);float lamp=smoothstep(1.,.55,length(vec2(l.x,max(0.,abs(l.y)-.85)*7.)))*smoothstep(1.02,.8,abs(l.y));
- return (vec3(1.,.97,.90)*glass*(5.4-1.1*w.y)*gleam+vec3(.80,.90,1.)*around*.55+vec3(1.,.83,.62)*lamp*2.6)*glare+vec3(.36,.43,.52)*(.5-.35*q.y);}
+ return (vec3(1.,.97,.90)*glass*(5.4-1.1*w.y)*gleam+vec3(.80,.90,1.)*around*.55+vec3(1.,.83,.62)*lamp*2.6)*glare+dim(q);}
+/* The same room scattered by droplets: each light keeps its strength and loses its shape. */
+float spread(float x,float reach,float s){return .5*(tanh((x+reach)/s)-tanh((x-reach)/s));}
+vec3 scattered(vec2 q,float s){vec2 w=(q-vec2(-.36,-.34))/vec2(.21,.29),l=(q-vec2(.56,.10))/vec2(.055,.50);w.x+=w.y*.10;
+ float glass=.90*spread(w.x,1.,s/.21)*spread(w.y,1.,s/.29);
+ vec2 wide=1.+1.1*vec2(s*s)/vec2(.0441,.0841);float around=exp(-dot(w*w,.55/wide))/sqrt(wide.x*wide.y);
+ float lamp=spread(l.x,.78,s/.055)*spread(l.y,.92,s/.50);
+ return (vec3(1.,.97,.90)*glass*(5.4-1.1*clamp(w.y,-1.,1.))*gleam+vec3(.80,.90,1.)*around*.55+vec3(1.,.83,.62)*lamp*2.6)*glare+dim(q);}
+/* How clouded the front sheet is here. Whatever shines on or through it is seen this softly. */
+float clouded=0.;
+vec3 room(vec3 d,float cloud){vec2 q=d.xy/max(d.z,.25)+aside;float soft=smoothstep(0.,.30,cloud);
+ if(soft<=0.)return crisp(q);vec3 l=scattered(q,.05+.17*cloud);return soft<1.?mix(crisp(q),l,soft):l;}
 
 float fresnel(vec3 d,vec3 m){return .042+.958*pow(1.-clamp(dot(-d,m),0.,1.),5.);}
 /* No sheet is perfectly flat, so each one bends the same window a little differently. */
@@ -42,7 +54,7 @@ void sheet(inout vec4 c,vec2 p,vec3 d,float aa,float shine,float bend,float seed
  float lit=.30+.70*pow(max(0.,dot(e,normalize(vec2(-.62,-.78)))),2.)+.35*pow(max(0.,dot(e,normalize(vec2(.7,.7)))),6.);
  float rim=smoothstep(-.0085-aa,-.0045,s)*in_,inner=smoothstep(-.021,-.010,s)*(1.-rim)*in_;
  light(c,tint*(rim*.42+inner*.08)*lit);
- vec3 m=bent(p,bend,seed);light(c,room(R*reflect(d,m))*fresnel(d,m)*shine*in_);}
+ vec3 m=bent(p,bend,seed);light(c,room(R*reflect(d,m),clouded)*fresnel(d,m)*shine*in_);}
 
 vec2 swim(vec2 v){float t=T*1.9,ph=sin(t),rim=.26;vec2 u=vec2((v.x-.5)*1.5+.5,(v.y-.18)*1.5+.12);
  float s=max(0.,u.y-rim),in_=smoothstep(rim+.02,rim-.06,u.y);
@@ -66,7 +78,7 @@ void main(){
  vec4 bead=texture(Water,u)*front;float wet=smoothstep(.35,.75,bead.a);vec2 lens=(bead.rg*2.-1.)*wet;
  float f=texture(Breath,u).r;vec2 st=vec2(1./128.,1./182.);
  vec2 slope=vec2(texture(Breath,u+vec2(st.x,0.)).r-texture(Breath,u-vec2(st.x,0.)).r,texture(Breath,u+vec2(0.,st.y)).r-texture(Breath,u-vec2(0.,st.y)).r);
- f*=(.80+.32*n(p*7.)-.10*n(p*46.))*front*(1.-wet);f=clamp(f,0.,1.);
+ f*=(.80+.32*n(p*7.)-.10*n(p*46.))*front*(1.-wet);f=clamp(f,0.,1.);clouded=f;
  float b=f*4.8;vec2 k=-lens*.085+slope*.006*(1.-f);
 
  vec4 c=vec4(0.);
@@ -87,13 +99,13 @@ void main(){
   float facing=.5+.5*dot(normalize(beyond+1e-5),normalize(vec2(-.6,-.8)));
   vec3 wall=mix(g,tint*.8,.7)*mix(.55,1.15,facing)*(.95+.05*sin(length(beyond)*420.));
   g=mix(g,wall,side);
-  over(c,vec4(g*a,a));vec3 m=bent(q,.16,3.);light(c,room(R*reflect(d,m))*fresnel(d,m)*.30*a);}
+  over(c,vec4(g*a,a));vec3 m=bent(q,.16,3.);light(c,room(R*reflect(d,m),clouded)*fresnel(d,m)*.30*a);}
 
  /* The days, in foil that turns with the light. */
  {vec2 q=AT(-.112);sheet(c,q,d,aa,.34,.20,5.);vec2 r=q+k*1.1;float a=texture(Days,onCard(r),b).a;
   vec3 m=bent(q,.30,5.),w=R*reflect(d,m);float at=w.x*1.5+w.y*1.1+r.x*.55-r.y*.35+n(r*2.3)*.30;
   vec3 film=.5+.5*cos(6.2832*(at+vec3(.0,.33,.62)));vec3 foil=mix(vec3(.90,.93,.96),film*vec3(.86,1.,1.05)+.12,.32);
-  foil*=.80+.16*n(r*vec2(5.,60.))+dot(room(w),vec3(.33))*.10;
+  foil*=.80+.16*n(r*vec2(5.,60.))+dot(room(w,clouded),vec3(.33))*.10;
   float bevel=texture(Days,onCard(r)+vec2(.0022,.0024),b).a-texture(Days,onCard(r)-vec2(.0022,.0024),b).a;foil+=clamp(bevel,-.5,.6)*.42;
   a*=.94-.34*jelly(r-vec2(.012,.03),3.4+b).a;over(c,vec4(clamp(foil,0.,1.2)*a,a));}
 
@@ -106,7 +118,7 @@ void main(){
 
  /* The front sheet: its print, the breath on it, the beads, and the clearest reflection. */
  {vec4 w=texture(Words,onCard(p+k*.12),b*.8);over(c,w*front);}
- {vec3 m=bent(p,.36,13.);vec3 seen=room(R*reflect(d,m));float day=dot(room(R*reflect(d,bent(p,.9,1.))),vec3(.2));
+ {vec3 m=bent(p,.36,13.);vec3 seen=room(R*reflect(d,m),clouded);float day=dot(room(R*reflect(d,bent(p,.9,1.)),1.),vec3(.2));
   float mist=f*(.54+.10*(n(p*330.)-.5)+.06*(n(p*150.)-.5)+.10*(n(p*3.+4.)-.5));vec3 pale=vec3(.84,.91,.96)*(.86+.24*day+.12*(.5-u.y));
   over(c,vec4(pale*mist,mist));
   float ridge=length(slope)*(1.-f)*front;light(c,vec3(.86,.95,1.)*ridge*.13*max(0.,dot(normalize(slope+1e-5),normalize(vec2(.5,.85)))));
