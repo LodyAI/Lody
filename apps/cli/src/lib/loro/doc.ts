@@ -73,6 +73,7 @@ import {
   getSessionIdFromRoomId,
   SESSION_DOC_PREFIX,
   AgentConfigId,
+  AutoRegisteredBuiltinAgentType,
   MachineId,
   ManagedBuiltinAgentType,
   SessionHistoryInput,
@@ -4642,8 +4643,8 @@ export class LoroDocumentManager {
     );
   }
 
-  /** Managed builtin provider types the user removed on this machine, so they must not be auto-registered at startup. */
-  async getBuiltinAgentOptOuts(machineId: MachineId): Promise<Set<ManagedBuiltinAgentType>> {
+  /** Auto-registered builtin provider types the user removed on this machine, so they must not be auto-registered at startup. */
+  async getBuiltinAgentOptOuts(machineId: MachineId): Promise<Set<AutoRegisteredBuiltinAgentType>> {
     return await readMachineBuiltinAgentOptOuts(this.repo, this.workspaceId, machineId);
   }
 

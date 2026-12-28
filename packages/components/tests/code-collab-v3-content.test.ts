@@ -1414,4 +1414,57 @@ describe('Code Collab v3 Stage 2 content engine & provider integration', () => {
     expect(diffA2.status).toBe('ready-parsed');
     expect(singleDiffCalls).toEqual(['cmp-2:src/a.ts']);
   });
+
+  it('routes absolute and home-rooted paths through File Preview v3 instead of v3 workspace-relative file queries', async () => {
+    const v3Bytes = new TextEncoder().encode('from-v3\n');
+    const client = new CodeCollabV3ContextClient({
+      plane: 'local',
+      sessionId: SESSION_ID,
+      initialContext: makeFullContext(),
+      transport: {
+        requestContext: async () => makeFullContext(),
+        query: async (params): Promise<CodeCollabV3QueryResponse> => {
+          if (params.kind !== 'file' || params.path !== 'src/main.ts') {
+            return { status: 'error', code: 'invalid_request' };
+          }
+          return {
+            status: 'ok',
+            file: {
+              handle: 'h-main',
+              version: 'v1',
+              rawBytes: v3Bytes.byteLength,
+              kind: 'text',
+              format: { encoding: 'utf8', bom: false, eol: 'lf' },
+              digest: sha256(v3Bytes),
+              blockBytes: 65536,
+            },
+            inlineBlocks: [makeRawBlock(v3Bytes, 0, v3Bytes.byteLength, 'v1')],
+            nextOffset: null,
+          };
+        },
+        read: async () => ({ status: 'ok', blocks: [], nextOffset: null }),
+        diff: async () => ({ status: 'error', code: 'unavailable' }),
+      },
+    });
+    const provider = new CodeCollabSessionFileProvider({
+      runtime: {
+        ...createCodeCollabRuntime({ sessionId: SESSION_ID }),
+        v3: { client, mounts: EMPTY_SESSION_FILE_ROOT_MOUNTS },
+      },
+    });
+
+    const signal = new AbortController().signal;
+    for (const externalPath of ['D:/work/models/scene.txt', '/tmp/exported.txt', '~/notes.md']) {
+      const opened = await provider.openFile(externalPath, { previewSignal: signal });
+      expect(opened.status).toBe('ready');
+      if (opened.status === 'ready') {
+        expect(opened.snapshot).toEqual({ kind: 'text', text: 'one\n', eol: 'lf' });
+      }
+    }
+    const relative = await provider.openFile('src/main.ts', { previewSignal: signal });
+    expect(relative.status).toBe('ready');
+    if (relative.status === 'ready') {
+      expect(relative.snapshot).toEqual({ kind: 'text', text: 'from-v3\n', eol: 'lf' });
+    }
+  });
 });

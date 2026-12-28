@@ -131,6 +131,7 @@ impl<'a> LogoutFenceGuard<'a> {
         engine.logout_in_progress.fetch_add(1, Ordering::SeqCst);
         engine.logout_gen.fetch_add(1, Ordering::SeqCst);
         engine.private_rings.lock().clear();
+        engine.unsealed_deks.write().clear();
         Self { engine }
     }
 

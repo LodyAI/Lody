@@ -129,7 +129,7 @@ export class Jellyfish {
     this.element.style.opacity = String(body.opacity);
     this.element.style.visibility = body.opacity > 0.01 ? 'visible' : 'hidden';
     this.element.style.transform = `translate(${body.x - size * 0.75}px,${body.y + bob - size * 0.45}px) rotate(${turn}rad) scale(${size / 600})`;
-    if (now - this.drawnAt <= 24) return;
+    if (now - this.drawnAt <= 12) return;
     this.drawnAt = now;
     paint?.({
       seconds: this.still ? 1.2 : seconds,

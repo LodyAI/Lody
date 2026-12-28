@@ -164,7 +164,10 @@ import { WINDOW_DRAG_EXEMPT_CLASS } from '@/ui/window-drag-region';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { matchesKeyboardEvent } from '@/lib/commands/key-matcher';
 import { isPreviewFocusCaptured } from '@/lib/commands/preview-focus-capture';
-import { isSessionContextCompacting, canStopAgentEnabled } from '@/lib/session-context-compaction';
+import {
+  isSessionContextCompacting,
+  resolveSessionStopAction,
+} from '@/lib/session-context-compaction';
 import { hasFileTransfer, readDroppedTransfer } from '@/lib/file-drop';
 import { resolveProgrammaticTurnAgentRole } from '@/lib/composer-agent-roles';
 import { mergeDropZoneHandlers, useDropZone } from '@/hooks/use-drop-zone';
@@ -5190,11 +5193,26 @@ export const SessionChatInterface = memo(
       lastMessageAt: session.lastMessageAt,
       peekStore: peekSessionStore,
     });
-    const canStopAgent = canStopAgentEnabled({
-      activeAssistantTurnId: activeAssistantTurnId ?? null,
-      isGoalActive,
-      canPauseGoal,
-    });
+    const stopAction = useMemo(
+      () =>
+        resolveSessionStopAction({
+          activeAssistantTurnId,
+          isSessionActive,
+          pausableGoal: isGoalActive && canPauseGoal ? latestGoal : null,
+          history: sessionHistory,
+          fallbackSessionId: session.id,
+        }),
+      [
+        activeAssistantTurnId,
+        canPauseGoal,
+        isGoalActive,
+        isSessionActive,
+        latestGoal,
+        session.id,
+        sessionHistory,
+      ]
+    );
+    const canStopAgent = stopAction !== null;
     const latestCompletedProposedPlan = useMemo(
       () => latestProposedPlanFromFacts(turnFacts.ordered),
       [turnFacts.ordered]
@@ -7544,23 +7562,7 @@ export const SessionChatInterface = memo(
         return;
       }
 
-      const goalToPause = isGoalActive && canPauseGoal ? latestGoal : null;
-      const goalTurnId = goalToPause?.turnId?.trim() || null;
-      const turnIdToCancel = activeAssistantTurnId ?? goalTurnId;
-
-      if (goalToPause) {
-        setInputActionState('ready');
-        captureSessionEvent('session/goal_pause_requested', {
-          goal_thread_id: goalToPause.threadId,
-          cancel_turn_id: turnIdToCancel,
-        });
-      }
-
-      if (!turnIdToCancel) {
-        if (goalToPause) {
-          await handleGoalCommand('pause', goalToPause, { showPending: false });
-          return;
-        }
+      if (!stopAction) {
         captureSessionEvent('session/stop_blocked', {
           reason: 'missing_active_turn',
         });
@@ -7568,6 +7570,21 @@ export const SessionChatInterface = memo(
         return;
       }
 
+      const goalToPause = stopAction.pauseGoal;
+      if (goalToPause) {
+        setInputActionState('ready');
+        captureSessionEvent('session/goal_pause_requested', {
+          goal_thread_id: goalToPause.threadId,
+          cancel_turn_id: stopAction.kind === 'cancel' ? stopAction.cancelTurnId : null,
+        });
+      }
+
+      if (stopAction.kind === 'pause_goal') {
+        await handleGoalCommand('pause', stopAction.pauseGoal, { showPending: false });
+        return;
+      }
+
+      const turnIdToCancel = stopAction.cancelTurnId;
       setInputActionState('ready');
       pendingUserInterruptRef.current = true;
       const stopAnalyticsProperties = {
@@ -7603,13 +7620,11 @@ export const SessionChatInterface = memo(
       }
     }, [
       activeAssistantTurnId,
-      canPauseGoal,
       captureSessionEvent,
       handleGoalCommand,
-      isGoalActive,
-      latestGoal,
       requestSessionCancel,
       session.id,
+      stopAction,
       t,
       workspaceId,
     ]);

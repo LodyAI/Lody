@@ -467,8 +467,12 @@ impl LoroE2eeRuntimeEngine {
         match resolution {
             AccountResolution::Confirmed(current) => {
                 if container.user_id != Self::account_user_id_bytes(current) {
-                    self.desktop_readers.write().remove(workspace_id);
+                    let removed = self.desktop_readers.write().remove(workspace_id);
+                    self.unsealed_deks.write().evict_workspace(workspace_id);
                     self.open_key_rounds.cancel_workspace(workspace_id);
+                    if removed.is_some_and(|m| !m.is_empty()) {
+                        self.notify_desktop_readers_closed(workspace_id);
+                    }
                     return Err(PortError::new(
                         PortErrorKind::NotFound,
                         "e2ee_missing-binding",
@@ -1249,18 +1253,29 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         reader_owner: Option<&str>,
     ) {
-        let mut readers_map = self.desktop_readers.write();
-        if let Some(entries) = readers_map.get_mut(workspace_id) {
-            if let Some(owner) = reader_owner {
-                entries.remove(owner);
+        let closed = {
+            let mut readers_map = self.desktop_readers.write();
+            if let Some(entries) = readers_map.get_mut(workspace_id) {
+                if let Some(owner) = reader_owner {
+                    entries.remove(owner);
+                } else {
+                    entries.clear();
+                }
+                if entries.is_empty() {
+                    readers_map.remove(workspace_id);
+                    true
+                } else {
+                    false
+                }
             } else {
-                entries.clear();
+                false
             }
-            if entries.is_empty() {
-                readers_map.remove(workspace_id);
-                drop(readers_map);
-                self.open_key_rounds.cancel_workspace(workspace_id);
-            }
+        };
+        if closed {
+            self.unsealed_deks.write().evict_workspace(workspace_id);
+            self.open_key_rounds.cancel_workspace(workspace_id);
+            self.prune_expired_feature_originals(workspace_id);
+            self.notify_desktop_readers_closed(workspace_id);
         }
     }
 
@@ -1290,23 +1305,30 @@ impl LoroE2eeRuntimeEngine {
         expected_account: Option<&str>,
         acct_res: &AccountResolution,
     ) -> bool {
-        let mut readers_map = self.desktop_readers.write();
-        if let Some(entries) = readers_map.get_mut(workspace_id) {
-            if let AccountResolution::Confirmed(ref curr) = *acct_res {
-                entries.retain(|_, acct| acct.as_deref().is_none_or(|a| a == curr));
+        let (matched, closed) = {
+            let mut readers_map = self.desktop_readers.write();
+            if let Some(entries) = readers_map.get_mut(workspace_id) {
+                if let AccountResolution::Confirmed(ref curr) = *acct_res {
+                    entries.retain(|_, acct| acct.as_deref().is_none_or(|a| a == curr));
+                }
+                if let Some(exp) = expected_account.map(str::trim).filter(|s| !s.is_empty()) {
+                    entries.retain(|_, acct| acct.as_deref().is_none_or(|a| a == exp));
+                }
+                let matched = !entries.is_empty();
+                if !matched {
+                    readers_map.remove(workspace_id);
+                }
+                (matched, !matched)
+            } else {
+                (false, false)
             }
-            if let Some(exp) = expected_account.map(str::trim).filter(|s| !s.is_empty()) {
-                entries.retain(|_, acct| acct.as_deref().is_none_or(|a| a == exp));
-            }
-            let matched = !entries.is_empty();
-            if !matched {
-                readers_map.remove(workspace_id);
-                self.open_key_rounds.cancel_workspace(workspace_id);
-            }
-            matched
-        } else {
-            false
+        };
+        if closed {
+            self.unsealed_deks.write().evict_workspace(workspace_id);
+            self.open_key_rounds.cancel_workspace(workspace_id);
+            self.notify_desktop_readers_closed(workspace_id);
         }
+        matched
     }
 
     pub(super) async fn handle_desktop_status(
@@ -1407,8 +1429,11 @@ impl LoroE2eeRuntimeEngine {
                 drop(self.refresh_and_emit_status(workspace_id).await);
             }
             Err(err @ RuntimeError::PendingWipe { .. }) => {
-                self.desktop_readers.write().remove(workspace_id);
+                let removed = self.desktop_readers.write().remove(workspace_id);
                 self.open_key_rounds.cancel_workspace(workspace_id);
+                if removed.is_some_and(|m| !m.is_empty()) {
+                    self.notify_desktop_readers_closed(workspace_id);
+                }
                 let mapped = map_desktop_runtime_err(&err);
                 drop(self.handle_runtime_err(workspace_id, err));
                 return Err(mapped);
@@ -1437,8 +1462,11 @@ impl LoroE2eeRuntimeEngine {
                     drop(self.refresh_and_emit_status(workspace_id).await);
                 }
                 Err(err @ RuntimeError::PendingWipe { .. }) => {
-                    self.desktop_readers.write().remove(workspace_id);
+                    let removed = self.desktop_readers.write().remove(workspace_id);
                     self.open_key_rounds.cancel_workspace(workspace_id);
+                    if removed.is_some_and(|m| !m.is_empty()) {
+                        self.notify_desktop_readers_closed(workspace_id);
+                    }
                     let mapped = map_desktop_runtime_err(&err);
                     drop(self.handle_runtime_err(workspace_id, err));
                     return Err(mapped);

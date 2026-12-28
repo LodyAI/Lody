@@ -1,9 +1,10 @@
+import { stripLeadingSlashWindowsDrivePath } from '@lody/shared';
 import { normalizeWorktreePath } from './worktree-path';
 
 const normalizePathSeparators = (value: string): string => value.replace(/\\/g, '/');
 const FILE_URI_PREFIX_PATTERN = /^file:\/\//i;
 const FILE_URI_LOCALHOST_PREFIX_PATTERN = /^localhost\//i;
-const FILE_URI_WINDOWS_DRIVE_PATTERN = /^\/([a-z])(?::|%3a)\//i;
+const LEADING_SLASH_WINDOWS_DRIVE_PATTERN = /^\/([a-z])(?::|%3a)\//i;
 const HIERARCHICAL_URI_PATTERN = /^[a-z][a-z\d+.-]*:\/\//i;
 const SPECIAL_URI_SCHEME_PATTERN = /^(?:mailto|tel|data|blob|file):/i;
 const WINDOWS_ABSOLUTE_PATH_PATTERN = /^[a-z]:[\\/]/i;
@@ -13,6 +14,12 @@ const FILE_LIKE_PATH_PATTERN = /(?:^|[\\/])(?:\.[^/\\]+|[^/\\]+\.[^/\\]+)$/;
 const GITHUB_LINE_SUFFIX_PATTERN = /#L(\d+)(?:C(\d+))?(?:-L?(\d+)(?:C(\d+))?)?$/i;
 const VSCODE_LINE_SUFFIX_PATTERN = /:L(\d+)(?:C(\d+))?$/i;
 const COLON_LINE_SUFFIX_PATTERN = /:(\d+)(?::(\d+))?$/;
+
+// Markdown hrefs may percent-encode `:` as `%3A` before URL decoding.
+const stripLeadingSlashEncodedWindowsDrivePath = (value: string): string => {
+  const match = value.match(LEADING_SLASH_WINDOWS_DRIVE_PATTERN);
+  return match ? `${match[1]}:/${value.slice(match[0].length)}` : value;
+};
 
 const extractLocalFileUriPath = (value: string): string | null => {
   if (!FILE_URI_PREFIX_PATTERN.test(value)) {
@@ -33,12 +40,7 @@ const extractLocalFileUriPath = (value: string): string | null => {
     return null;
   }
 
-  const windowsDriveMatch = rawPath.match(FILE_URI_WINDOWS_DRIVE_PATTERN);
-  if (windowsDriveMatch) {
-    return `${windowsDriveMatch[1]}:/${rawPath.slice(windowsDriveMatch[0].length)}`;
-  }
-
-  return rawPath;
+  return stripLeadingSlashEncodedWindowsDrivePath(rawPath);
 };
 
 const trimTrailingPathSlash = (value: string): string => {
@@ -140,7 +142,7 @@ export function parseMarkdownAgentFileHref(
   }
 
   const fileUriPath = extractLocalFileUriPath(basePath);
-  const resolvedBasePath = fileUriPath ?? basePath;
+  const resolvedBasePath = fileUriPath ?? stripLeadingSlashEncodedWindowsDrivePath(basePath);
 
   if (fileUriPath == null && !isFileLikeMarkdownHref(basePath, isWindowsUncPath)) {
     return null;
@@ -211,7 +213,10 @@ export function getMarkdownAgentFileCopyPath(href: string): string {
   if (!target) {
     return href;
   }
-  if (FILE_URI_PREFIX_PATTERN.test(trimmedHref)) {
+  if (
+    FILE_URI_PREFIX_PATTERN.test(trimmedHref) ||
+    LEADING_SLASH_WINDOWS_DRIVE_PATTERN.test(normalizePathSeparators(trimmedHref))
+  ) {
     const decoded = decodeMarkdownFilePath(target.filePath);
     const hasControlChar = Array.from(decoded).some(
       (char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127
@@ -227,8 +232,8 @@ export function normalizeMarkdownAgentFilePath(
   preserveWorktreePath = false
 ): string {
   const parsedTarget = parseMarkdownAgentFileHref(href);
-  const normalizedHref = decodeMarkdownFilePath(
-    normalizePathSeparators(parsedTarget?.filePath ?? href)
+  const normalizedHref = stripLeadingSlashWindowsDrivePath(
+    decodeMarkdownFilePath(normalizePathSeparators(parsedTarget?.filePath ?? href))
   );
   const localRoot = localProjectRootPath?.trim();
 

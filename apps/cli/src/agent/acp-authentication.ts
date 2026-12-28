@@ -1258,8 +1258,10 @@ export class AcpAuthenticationManager {
           env: suppressedBaseEnv,
           logger: this.logger,
           logPrefix: '[acp-auth]',
+          signal: running.abortController.signal,
           getStderrTail: () => lastStderrTail,
-          attempt: async ({ args }) => {
+          attempt: async ({ args, markRuntimeReady }) => {
+            lastStderrTail = '';
             let attemptLaunch: PreparedProfileLaunch | undefined;
             try {
               let attemptEnv = suppressedBaseEnv;
@@ -1274,7 +1276,6 @@ export class AcpAuthenticationManager {
                 attemptArgs = [...attemptLaunch.prependArgs, ...args];
               }
               running.abortController.signal.throwIfAborted();
-              lastStderrTail = '';
               options.onProgress?.({ status: 'starting' });
               const child = spawnAcpProcess({
                 cliType: options.cliType,
@@ -1525,6 +1526,7 @@ export class AcpAuthenticationManager {
                       `${options.agentType} ACP initialization failed. Check the agent configuration and try again.`
                     );
                   });
+                  markRuntimeReady();
 
                   try {
                     const advertisedMethods: AuthMethod[] =

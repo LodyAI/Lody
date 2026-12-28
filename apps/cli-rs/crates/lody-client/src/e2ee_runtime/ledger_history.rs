@@ -570,8 +570,9 @@ pub(super) async fn s5_ledger_history(
         let cloud = engine.require_cloud_rpc()?;
         // A device audit must not silently switch to account-only access on custody failure.
         let credential = engine
-            .resolve_active_device_credential_hex(&ws, Some(&genesis_hash))
-            .await?;
+            .unseal_workspace_custody_checked_uncached(&ws, Some(&genesis_hash), false)
+            .await?
+            .credential_hex;
         let mut cursor: Option<String> = None;
         let mut all_records: Vec<(u64, Vec<u8>, String)> = Vec::new();
 

@@ -554,6 +554,53 @@ describe('Lody.registerAgent', () => {
     // bail out of the whole loop.
     expect(createAgentConfig).toHaveBeenCalledWith('builtin', 'codex', 'machine-1', 'Codex');
   });
+
+  it('registers DeepSeek Harness on startup and skips it when opted out', async () => {
+    const createAgentConfig = vi.fn(async () => 'agent-config-id');
+    const optOuts = new Set<'deepseek'>();
+    const documentManager = {
+      getMachineAgentStore: () => undefined,
+      hasCompletedInitialMetaSync: vi.fn(() => true),
+      waitForInitialMetaSync: vi.fn(async () => true),
+      syncMachineFlockDoc: vi.fn(async () => true),
+      getBuiltinAgentOptOuts: vi.fn(async () => new Set(optOuts)),
+      hasAgentConfig: vi.fn(async () => false),
+      createAgentConfig,
+      getAcpCapabilities: vi.fn(async () => null),
+      updateAcpCapabilities: vi.fn(async () => {}),
+    } as unknown as LoroDocumentManager;
+
+    const { Lody } = await import('../src/lib/lody');
+    const lody = new Lody(
+      {
+        logger: createSilentLogger(),
+        workspaceId: 'workspace-1',
+        token: 'token',
+        userId: 'user-1',
+        machineId: 'machine-1',
+        machineName: 'machine-name',
+      },
+      documentManager
+    );
+
+    await lody.registerAgent(['deepseek']);
+    await flushMicrotasks();
+
+    expect(createAgentConfig).toHaveBeenCalledWith(
+      'builtin',
+      'deepseek',
+      'machine-1',
+      'DeepSeek Harness'
+    );
+
+    createAgentConfig.mockClear();
+    optOuts.add('deepseek');
+
+    await lody.registerAgent(['deepseek']);
+    await flushMicrotasks();
+
+    expect(createAgentConfig).not.toHaveBeenCalled();
+  });
 });
 
 describe('Lody workspace cloud-port composition', () => {

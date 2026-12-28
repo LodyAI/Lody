@@ -18,6 +18,28 @@ export type PaintOptions = {
   readonly transparent?: boolean;
 };
 
+/** Part of the sheet in canvas pixels, counted from the bottom left as WebGL does. */
+type Patch = { readonly x: number; readonly y: number; readonly w: number; readonly h: number };
+
+const around = (a: Patch | null, b: Patch | null): Patch | null => {
+  if (!a || !b) return a ?? b;
+  const x = Math.min(a.x, b.x);
+  const y = Math.min(a.y, b.y);
+  return {
+    x,
+    y,
+    w: Math.max(a.x + a.w, b.x + b.w) - x,
+    h: Math.max(a.y + a.h, b.y + b.h) - y,
+  };
+};
+
+/** The largest piece developed at once; larger ones are put together from several. */
+const MOST_PATCH = 2048;
+/** Pixels laid, or developed, in one frame while nobody is looking. */
+const UNSEEN_PIXELS = 1_000_000;
+/** A frame that took longer than this has nothing to spare. */
+const BUSY_FRAME_MS = 24;
+
 /** Answers which wash is on top at a canvas pixel, or -1. */
 export type StrokeMap = {
   readonly width: number;
@@ -28,6 +50,8 @@ export type StrokeMap = {
 export type LivePainting = {
   /** Ask for the first `count` washes. Close gaps bleed in one by one, wide ones catch up. */
   readonly show: (count: number) => void;
+  /** Have the first `count` washes there, a few at a time, while nobody can see this canvas. */
+  readonly ready: (count: number) => void;
   /** Paint on at an even pace until `count`. */
   readonly paintTo: (count: number, durationMs: number) => void;
   /** Start again from blank paper. */
@@ -49,6 +73,9 @@ const channels = (hex: string): [number, number, number] => [
 /** Pigment is stored as absorbance, so layers add up the way glazes do. */
 const absorbance = (hex: string) =>
   channels(hex).map((v) => -Math.log(Math.max(v, 0.02))) as [number, number, number];
+
+/** Whether this device was seen to hold paint at the precision it needs. */
+let mixesPrecisely = false;
 
 type Layer = { readonly buffer: WebGLFramebuffer; readonly textures: readonly WebGLTexture[] };
 
@@ -96,6 +123,10 @@ export class WatercolorPainter {
       throw new Error('This device cannot paint a sheet that large');
     }
     this.clear(canvas.width, canvas.height);
+    /* Put together from a few pieces costs less than waiting for another size. */
+    if (this.surface.width * this.surface.height * 8 < canvas.width * canvas.height) {
+      this.fitSurface(canvas.width, canvas.height);
+    }
     for (let i = 0; i < washes.length; i += 1) {
       if (this.disposed || abandoned()) return false;
       this.lay(washes[i]!, options);
@@ -118,6 +149,11 @@ export class WatercolorPainter {
   ): LivePainting {
     this.context();
     this.clear(canvas.width, canvas.height);
+    const patches = washes.map((wash) => this.patchOf(wash));
+    this.fitSurface(
+      Math.max(1, ...patches.map((patch) => patch?.w ?? 0)),
+      Math.max(1, ...patches.map((patch) => patch?.h ?? 0))
+    );
     let transparent = options.transparent ?? false;
     let done = 0;
     let wanted = 0;
@@ -125,11 +161,39 @@ export class WatercolorPainter {
     let pace = 0;
     let catchingUp = false;
     let stopped = false;
+    let unseen = false;
     let map: StrokeMap | null = null;
     let last = performance.now();
     let frame = 0;
-    const look = () => ({ ...options, transparent });
-    const develop = () => this.develop(canvas, look());
+    /* Only what changed is drawn again. A whole sheet for one dab is what makes scrolling stutter. */
+    const sheet: Patch = { x: 0, y: 0, w: canvas.width, h: canvas.height };
+    let painted: Patch | null = null;
+    let stale: Patch | null = null;
+    let blank = true;
+    const lay = (wash: Wash, growth?: number): number => {
+      const patch = this.lay(wash, options, growth);
+      painted = around(painted, patch);
+      stale = around(stale, patch);
+      return patch ? patch.w * patch.h : 0;
+    };
+    const wipe = () => {
+      this.clear(canvas.width, canvas.height);
+      done = 0;
+      painted = stale = map = null;
+      blank = true;
+    };
+    const develop = () => {
+      if (blank) {
+        blank = false;
+        canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+        stale = transparent ? painted : sheet;
+      }
+      if (!stale) return;
+      const rows = unseen ? Math.max(1, Math.floor(UNSEEN_PIXELS / stale.w)) : stale.h;
+      const now: Patch = { ...stale, h: Math.min(rows, stale.h) };
+      stale = now.h < stale.h ? { ...stale, y: stale.y + now.h, h: stale.h - now.h } : null;
+      this.develop(canvas, { ...options, transparent }, now);
+    };
     develop();
 
     const step = (now: number) => {
@@ -137,60 +201,65 @@ export class WatercolorPainter {
       frame = requestAnimationFrame(step);
       const elapsed = Math.min(120, now - last);
       last = now;
+      if (unseen && bleeding) {
+        lay(washes[done++]!);
+        bleeding = 0;
+      }
       if (wanted < done && !bleeding) {
-        this.clear(canvas.width, canvas.height);
-        done = 0;
+        wipe();
         catchingUp = true;
+      }
+      if (done < wanted || bleeding) {
         map = null;
-      }
-      if (done >= wanted && !bleeding) {
-        if (catchingUp) {
-          catchingUp = false;
-          develop();
+        const gap = wanted - done;
+        if (unseen) {
+          let room = elapsed > BUSY_FRAME_MS ? 0 : UNSEEN_PIXELS;
+          do room -= lay(washes[done++]!);
+          while (done < wanted && room > 0);
+          if (done < wanted) return;
+        } else if (!pace && (gap > 6 || catchingUp)) {
+          for (let i = 0; i < 10 && done < wanted; i += 1) lay(washes[done++]!);
+          if (done < wanted && catchingUp) return;
+        } else {
+          const wash = washes[done]!;
+          const duration = pace || (wash.peak ? 1700 : done === 0 ? 2800 : gap > 2 ? 190 : 430);
+          bleeding += elapsed / duration;
+          if (bleeding >= 1) {
+            lay(wash);
+            done += 1;
+            bleeding = 0;
+            onWash?.(wash);
+          } else {
+            lay(wash, Math.min(0.999, 1 - (1 - bleeding) ** 2.6));
+          }
         }
-        return;
       }
-      map = null;
-      const gap = wanted - done;
-      if (!pace && (gap > 6 || catchingUp)) {
-        for (let i = 0; i < 10 && done < wanted; i += 1) this.lay(washes[done++]!, options);
-        bleeding = 0;
-        if (done >= wanted || !catchingUp) {
-          catchingUp = false;
-          develop();
-        }
-        return;
-      }
-      const wash = washes[done]!;
-      const duration = pace || (wash.peak ? 1700 : done === 0 ? 2800 : gap > 2 ? 190 : 430);
-      bleeding += elapsed / duration;
-      if (bleeding >= 1) {
-        this.lay(wash, options);
-        done += 1;
-        bleeding = 0;
-        onWash?.(wash);
-      } else {
-        this.lay(wash, options, Math.min(0.999, 1 - (1 - bleeding) ** 2.6));
-      }
+      catchingUp = false;
       develop();
     };
     frame = requestAnimationFrame(step);
 
     return {
       show: (count) => {
+        unseen = false;
         if (!pace) wanted = Math.min(count, washes.length);
       },
+      ready: (count) => {
+        unseen = true;
+        pace = 0;
+        wanted = Math.min(count, washes.length);
+      },
       paintTo: (count, durationMs) => {
+        unseen = false;
         pace = durationMs / Math.max(1, count - done);
         wanted = Math.min(count, washes.length);
       },
       replay: (durationMs) => {
+        unseen = false;
         pace = durationMs / Math.max(1, washes.length);
-        this.clear(canvas.width, canvas.height);
-        done = 0;
+        wipe();
         bleeding = 0;
         wanted = washes.length;
-        map = null;
       },
       settle: () => {
         pace = 0;
@@ -198,7 +267,7 @@ export class WatercolorPainter {
       setTransparent: (next) => {
         if (next === transparent) return;
         transparent = next;
-        if (!stopped && this.gl) develop();
+        blank = true;
       },
       painted: () => done,
       isDone: () => done >= washes.length && !bleeding,
@@ -252,8 +321,8 @@ export class WatercolorPainter {
         for (const texture of layer.textures) gl.deleteTexture(texture);
         gl.deleteFramebuffer(layer.buffer);
       }
-      this.width = this.surface.width = width;
-      this.height = this.surface.height = height;
+      this.width = width;
+      this.height = height;
       this.layers = [0, 1].map(() => {
         const buffer = gl.createFramebuffer();
         gl.bindFramebuffer(gl.FRAMEBUFFER, buffer);
@@ -274,8 +343,12 @@ export class WatercolorPainter {
         });
         return { buffer, textures };
       });
-      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
-        throw new Error('This device cannot mix paint precisely enough');
+      /* The answer waits for everything drawn so far, and is the same for every painter. */
+      if (!mixesPrecisely) {
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+          throw new Error('This device cannot mix paint precisely enough');
+        }
+        mixesPrecisely = true;
       }
     }
     gl.disable(gl.SCISSOR_TEST);
@@ -301,26 +374,37 @@ export class WatercolorPainter {
     });
   }
 
-  /** `growth` below 1 is water still spreading: it stays on the draft layer. */
-  private lay(wash: Wash, options: PaintOptions, growth = 1): void {
-    const gl = this.gl!;
+  /** The part of the sheet a wash can reach. */
+  private patchOf(wash: Wash): Patch | null {
     const unit = paintUnit(this.width, this.height);
     const [cx, cy, zoom] = wash.cam ?? [0, 0, 1];
     const reach = (wash.r * 1.9 * unit) / zoom;
     const px = this.width / 2 + ((wash.x - cx) / zoom) * unit;
     const py = this.height / 2 - ((wash.y - cy) / zoom) * unit;
-    const x0 = Math.max(0, Math.floor(px - reach));
-    const y0 = Math.max(0, Math.floor(py - reach));
-    const x1 = Math.min(this.width, Math.ceil(px + reach));
-    const y1 = Math.min(this.height, Math.ceil(py + reach));
-    if (x1 <= x0 || y1 <= y0) return;
+    const x = Math.max(0, Math.floor(px - reach));
+    const y = Math.max(0, Math.floor(py - reach));
+    const w = Math.min(this.width, Math.ceil(px + reach)) - x;
+    const h = Math.min(this.height, Math.ceil(py + reach)) - y;
+    return w > 0 && h > 0 ? { x, y, w, h } : null;
+  }
+
+  /**
+   * `growth` below 1 is water still spreading: it stays on the draft layer.
+   * Answers what it may have touched.
+   */
+  private lay(wash: Wash, options: PaintOptions, growth = 1): Patch | null {
+    const gl = this.gl!;
+    const patch = this.patchOf(wash);
+    if (!patch) return null;
+    const { x, y, w, h } = patch;
+    const [cx, cy, zoom] = wash.cam ?? [0, 0, 1];
 
     this.use(this.washProgram, options, 0);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.layers[1]!.buffer);
     gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
     gl.viewport(0, 0, this.width, this.height);
     gl.enable(gl.SCISSOR_TEST);
-    gl.scissor(x0, y0, x1 - x0, y1 - y0);
+    gl.scissor(x, y, w, h);
     const at = this.washProgram.at;
     gl.uniform4f(at('a'), wash.x, wash.y, wash.r, wash.load);
     gl.uniform4f(at('b'), ...absorbance(wash.c1), wash.rot);
@@ -331,30 +415,58 @@ export class WatercolorPainter {
     gl.uniform1f(at('idx'), wash.n);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.disable(gl.SCISSOR_TEST);
-    if (growth < 1) return;
+    if (growth < 1) return patch;
 
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.layers[1]!.buffer);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.layers[0]!.buffer);
     for (const index of [0, 1]) {
       gl.readBuffer(gl.COLOR_ATTACHMENT0 + index);
       gl.drawBuffers(index ? [gl.NONE, gl.COLOR_ATTACHMENT1] : [gl.COLOR_ATTACHMENT0, gl.NONE]);
-      gl.blitFramebuffer(x0, y0, x1, y1, x0, y0, x1, y1, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.blitFramebuffer(x, y, x + w, y + h, x, y, x + w, y + h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
     }
+    return patch;
   }
 
-  private develop(canvas: HTMLCanvasElement, options: PaintOptions): void {
+  /** Turns the paint on `patch` into light and puts it on the canvas. The rest stays as it is. */
+  private develop(
+    canvas: HTMLCanvasElement,
+    options: PaintOptions,
+    patch: Patch = { x: 0, y: 0, w: this.width, h: this.height }
+  ): void {
     const gl = this.gl!;
+    const { surface } = this;
     this.use(this.viewProgram, options, 1);
     const at = this.viewProgram.at;
     gl.uniform3f(at('paper'), ...channels(options.dark ? PAPER_DARK : PAPER_LIGHT));
     gl.uniform1f(at('dk'), options.dark ? 1 : 0);
     gl.uniform1f(at('clr'), options.transparent ? 1 : 0);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, this.width, this.height);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
     const context = canvas.getContext('2d');
-    context?.clearRect(0, 0, this.width, this.height);
-    context?.drawImage(this.surface, 0, 0);
+    for (let y = patch.y; y < patch.y + patch.h; y += surface.height) {
+      const h = Math.min(surface.height, patch.y + patch.h - y);
+      for (let x = patch.x; x < patch.x + patch.w; x += surface.width) {
+        const w = Math.min(surface.width, patch.x + patch.w - x);
+        gl.uniform2f(at('off'), x, y);
+        gl.viewport(0, 0, w, h);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        const top = this.height - y - h;
+        context?.clearRect(x, top, w, h);
+        context?.drawImage(surface, 0, surface.height - h, w, h, x, top, w, h);
+      }
+    }
+  }
+
+  /**
+   * Browsers copy all of a WebGL canvas however little of it is drawn, so it is only as large as
+   * the largest piece developed at once. Resizing waits for the graphics card, so it is done once
+   * for a sheet and never while painting.
+   */
+  private fitSurface(width: number, height: number): void {
+    const fit = (size: number) => Math.ceil(size / Math.ceil(size / MOST_PATCH));
+    const { surface } = this;
+    if (surface.width === fit(width) && surface.height === fit(height)) return;
+    surface.width = fit(width);
+    surface.height = fit(height);
   }
 
   private readStrokes(): StrokeMap {

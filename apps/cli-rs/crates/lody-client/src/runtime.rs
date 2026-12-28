@@ -273,6 +273,7 @@ pub struct LodyClientRuntime {
     /// Per-workspace locks so concurrent callers for the same workspace share one connect while
     /// different workspaces connect concurrently.
     connecting: Mutex<HashMap<WorkspaceId, Weak<tokio::sync::Mutex<()>>>>,
+    cached_engine_info: tokio::sync::OnceCell<loro_repo_client::loro_repo_types::EngineIdentity>,
 }
 
 const LOCAL_EDITS_CAPACITY: usize = 256;
@@ -423,6 +424,7 @@ impl LodyClientRuntime {
             provider_auth_flows: Arc::default(),
             local_edits: broadcast::channel(LOCAL_EDITS_CAPACITY).0,
             connecting: Mutex::new(HashMap::new()),
+            cached_engine_info: tokio::sync::OnceCell::new(),
         };
         let bus_for_e2ee = Arc::clone(&runtime.event_bus);
         let clock_for_e2ee = Arc::clone(&runtime.clock);
@@ -991,6 +993,17 @@ impl LodyClientRuntime {
 
     pub(crate) fn repo_client(&self) -> &Arc<RepoClient> {
         &self.repo_client
+    }
+
+    /// Returns the engine identity cached after the first successful RPC. Errors are never
+    /// cached so callers retain exact error semantics and transient failures remain retryable.
+    pub(crate) async fn cached_engine_info(
+        &self,
+    ) -> Result<&loro_repo_client::loro_repo_types::EngineIdentity, loro_repo_client::ClientError>
+    {
+        self.cached_engine_info
+            .get_or_try_init(|| self.repo_client.engine_info())
+            .await
     }
 
     pub(crate) fn workspace_encryption_policy(

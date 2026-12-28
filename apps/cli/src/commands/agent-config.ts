@@ -17,6 +17,7 @@ import {
   type AgentConfigMeta,
   type TitleGenerationConfig,
   type LocalSessionControlResponse,
+  type MachineAcpBinaryProgressMessage,
   type MachineId,
   type MachineMeta,
   type MagpieImportedProvider,
@@ -460,6 +461,39 @@ function extractRefreshResponse(
   return MachineAcpCapabilitiesRefreshResponseSchema.parse(target);
 }
 
+export function formatHumanRefreshProgress(
+  agentType: string,
+  progress: Pick<
+    MachineAcpBinaryProgressMessage,
+    'status' | 'version' | 'percent' | 'modelId' | 'modelName' | 'modelIndex' | 'modelCount'
+  >
+): string | null {
+  const versionSuffix = progress.version ? ` (${progress.version})` : '';
+  switch (progress.status) {
+    case 'downloading': {
+      const percentSuffix =
+        typeof progress.percent === 'number' ? ` ${Math.round(progress.percent)}%` : '';
+      return `Downloading ${agentType} runtime${versionSuffix}${percentSuffix}...`;
+    }
+    case 'verifying':
+      return `Verifying ${agentType} runtime${versionSuffix}...`;
+    case 'extracting':
+      return `Extracting ${agentType} runtime${versionSuffix}...`;
+    case 'publishing':
+      return `Installing ${agentType} runtime${versionSuffix}...`;
+    case 'installed':
+      return `Runtime ready; probing capabilities for ${agentType}...`;
+    case 'reading-model-options':
+      if (progress.modelIndex !== undefined && progress.modelCount !== undefined) {
+        const modelLabel = progress.modelName ?? progress.modelId ?? 'model';
+        return `Reading model options (${progress.modelIndex}/${progress.modelCount}: ${modelLabel})...`;
+      }
+      return 'Reading model options...';
+    default:
+      return null;
+  }
+}
+
 function collectListOption(value: string, previous: string[] = []): string[] {
   previous.push(value);
   return previous;
@@ -562,18 +596,41 @@ const agentConfigRefreshCapabilitiesCommand = new Command('refresh-capabilities'
           throw new Error(`Machine ${machine.id} appears offline. Run \`lody start\` first.`);
         }
 
+        let lastProgressLine: string | undefined;
         const response = extractRefreshResponse(
-          await dispatchLocalControl({
-            type: 'machine/acp-capabilities-refresh',
-            machineId: machine.id,
-            workspaceId: workspace.id as WorkspaceId,
-            configId: config.id,
-            // This command exists to pick up changes Lody cannot see in the launch
-            // inputs, so it must start the agent instead of accepting the stored
-            // entry. Negotiated because the CLI binary can be newer than the
-            // running daemon, which would reject an unknown field outright.
-            ...negotiatedAcpCapabilitiesRefreshForce(machine, true),
-          })
+          await dispatchLocalControl(
+            {
+              type: 'machine/acp-capabilities-refresh',
+              machineId: machine.id,
+              workspaceId: workspace.id as WorkspaceId,
+              configId: config.id,
+              // This command exists to pick up changes Lody cannot see in the launch
+              // inputs, so it must start the agent instead of accepting the stored
+              // entry. Negotiated because the CLI binary can be newer than the
+              // running daemon, which would reject an unknown field outright.
+              ...negotiatedAcpCapabilitiesRefreshForce(machine, true),
+            },
+            {
+              onResponse: (item) => {
+                if (item.type !== 'machine/acp-binary-progress') return;
+                if (outputMode === 'jsonl') {
+                  printJson({
+                    event: 'progress',
+                    workspaceId: workspace.id,
+                    agentConfigId: config.id,
+                    ...item,
+                  });
+                  return;
+                }
+                if (outputMode !== 'human') return;
+                const line = formatHumanRefreshProgress(config.agentType, item);
+                if (line && line !== lastProgressLine) {
+                  lastProgressLine = line;
+                  process.stderr.write(`${line}\n`);
+                }
+              },
+            }
+          )
         );
 
         if (!response.success) {

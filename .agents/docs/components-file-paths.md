@@ -60,6 +60,24 @@ checks/reopens miss their cached entry. Refreshing only one key after save leave
 the other holding the old digest and makes the next check report our own write as
 an external edit.
 
+## Leading-slash Windows drive paths and v3 file-read routing
+
+External links and citations can arrive in URL-style Windows drive form
+(`/D:/...` or `\D:\...`). One shared helper (`stripLeadingSlashWindowsDrivePath`
+in `packages/shared/src/project-path.ts`, mirrored in `lody-ports` for Rust)
+strips a single leading slash before `[A-Za-z]:[\\/]`, never touching UNC
+`//`/`\\` paths. Host/Node boundaries (`file-preview-path-policy.ts`,
+`local-path-launcher-core.ts`, and `cli-rs`) gate this stripping on `win32` so
+Unix hosts still treat `/D:/...` as an ordinary POSIX path, and normalize before
+sensitive-path checks so denylists cannot be bypassed. Percent-encoded `%3A`
+drive colons are decoded only inside `markdown-agent-file-link.ts` so literal
+filesystem directory names are never rewritten.
+
+Code Collab v3 `files` queries accept only workspace-relative, non-home paths
+(`CodeCollabV3RelativePathSchema` plus an explicit `~` guard). Absolute paths
+(including normalized Windows drive paths) and `~/...` paths bypass v3 file
+reads and route through File Preview v3.
+
 ## Known gaps
 
 These are existing inspection notes, not newly reproduced findings:

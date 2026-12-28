@@ -23,6 +23,12 @@ describe('session-local-file-path', () => {
       expect(resolveLocalWorkspaceFilePath('/workspace', 'C:/build/Lody.zip', true)).toBe(
         'C:/build/Lody.zip'
       );
+      expect(resolveLocalWorkspaceFilePath('D:\\work', '/D:/work/scene.blend', true)).toBe(
+        'D:/work/scene.blend'
+      );
+      expect(resolveLocalWorkspaceFilePath('D:\\work', '\\D:\\work\\scene.blend', true)).toBe(
+        'D:\\work\\scene.blend'
+      );
       expect(resolveLocalWorkspaceFilePath('/workspace', '../Lody.zip', true)).toBe(
         '/workspace/../Lody.zip'
       );
@@ -38,6 +44,7 @@ describe('session-local-file-path', () => {
       expect(
         resolveLocalWorkspaceFilePath('/Users/dev/project', 'C:\\Windows\\notepad.exe')
       ).toBeNull();
+      expect(resolveLocalWorkspaceFilePath('D:\\work', '/D:/work/scene.blend')).toBeNull();
     });
 
     it('never joins a home-rooted path onto the workspace root', () => {

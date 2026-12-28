@@ -51,6 +51,19 @@ export function decodeSessionFilePath(value: string): SessionFilePath | undefine
 export type SessionFileRoot = { id: string; absolutePath: string };
 export type SessionFilePath = { rootId: string; relativePath: string };
 
+const LEADING_SLASH_WINDOWS_DRIVE_RE = /^[\\/]([A-Za-z]:[\\/])/u;
+
+/**
+ * Strip a single leading `/` or `\` from URL-style Windows drive paths
+ * (`/D:/...`, `\D:\...`) while leaving UNC (`//...`, `\\...`) and POSIX paths
+ * unchanged. Pass `platform` on host/Node callers so Unix hosts treat `/D:/...`
+ * as an ordinary POSIX path.
+ */
+export function stripLeadingSlashWindowsDrivePath(input: string, platform?: string): string {
+  if (platform !== undefined && platform !== 'win32') return input;
+  return LEADING_SLASH_WINDOWS_DRIVE_RE.test(input) ? input.slice(1) : input;
+}
+
 function normalizeAbsolutePath(input: string): string | undefined {
   if (Array.from(input).some((char) => char.charCodeAt(0) < 32)) return undefined;
   const windows =
