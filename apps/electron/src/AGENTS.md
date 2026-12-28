@@ -130,7 +130,8 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
   cross-origin readers can inspect `Accept-Ranges` and `Content-Range`.
   Raster header dimensions bound decode cost.
   The scheme never bypasses CSP, executes file content, or authorizes a remote RPC.
-- Direct HTML preview (`local-html-preview.ts`) is the one exception: after user
-  consent it serves local regular files from a random per-preview
-  `lody-html-preview://` origin. Scripts run only when the user allowed them. Preview frames
-  cannot navigate off that scheme and receive no permissions, and tokens share the resource owner's lifetime.
+- Direct HTML preview (`local-html-preview.ts`) is the one exception: when opened,
+  it serves local regular files from a random per-preview `lody-html-preview://`
+  origin (scripts run when `allowScripts` is set). Preview frames cannot navigate
+  off that scheme and receive no permissions, and tokens share the resource owner's
+  lifetime.
