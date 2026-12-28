@@ -81,7 +81,7 @@ before main can terminate. Quit diagnostics name phases, never credentials or ca
 
 ## Auto-update
 
-- Sparkle load failure falls back to electron-updater. Sparkle UI stays silent; progress and ready state flow through `ElectronUpdaterState`. While a Sparkle update awaits restart, manual `checkForUpdates()` and periodic feed polls cancel it and re-check so long-running macOS sessions skip intermediate versions. Packaging rules live in [Electron guide](../../../AGENTS.md).
+- Sparkle load failure falls back to electron-updater. Sparkle UI stays silent; progress and ready state flow through `ElectronUpdaterState`. While a Sparkle update awaits restart, manual `checkForUpdates()` cancels it and re-checks, and the periodic feed poll does the same only when a newer release appears so long-running macOS sessions skip intermediate versions. Packaging rules live in [Electron guide](../../../AGENTS.md).
 - Linux `.deb` installs use `app-updater-linux-install.ts`, never electron-updater's `DebUpdater`, whose `spawnSync` blocks main during the polkit prompt. Spawn asynchronously, quit only after exit zero, and treat signalled exits as failures. On success, arm `relaunch-intent.ts` with `/opt/<productName>/<executableName>` when executable (else default relaunch). AppImage stays on electron-updater.
 - A downloaded package outlives a failed check or install. While
   `downloadedFile` is set, `recordError` keeps `phase: 'downloaded'`; dropping
