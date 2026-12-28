@@ -27,6 +27,9 @@ be warm for someone who arrived a week ago.
   workspace through a gap. One that is slow throughout is hurried along, and a lost context
   fades out. Neither is cut.
 - Opening again while it closes turns it round from where it is.
+- A procedural ambient pad (`use-annual-review-audio.ts`, ported from the Wrapped 2026 prototype)
+  fades in automatically when the sheet opens, waits for the first gesture when autoplay is
+  suspended, can be muted beside the close button, and fades out when it closes.
 - Little may happen at the press. The water is prepared when the pointer or focus reaches the
   invitation (`opening/water.ts`). The story is put together once the page is under water, and
   what the first scene does not show waits until the dive is over or the reader scrolls

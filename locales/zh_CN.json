@@ -10624,6 +10624,8 @@
   "annualReview.export.failed": "没存成，再试一次",
   "annualReview.prompt.dismiss": "先不看",
   "annualReview.entry": "从你来的那天起",
+  "annualReview.audio.mute": "静音",
+  "annualReview.audio.unmute": "开启声音",
   "annualReview.prompt.body": "{{days}}，{{sessions}}，画成了一张画",
   "annualReview.prompt.open": "看看",
   "annualReview.postcard.to": "寄给一年后的你",

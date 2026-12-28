@@ -10777,6 +10777,8 @@
   "annualReview.export.failed": "Не получилось. Ещё раз",
   "annualReview.prompt.dismiss": "Не сейчас",
   "annualReview.entry": "С того дня, как вы пришли",
+  "annualReview.audio.mute": "Выключить звук",
+  "annualReview.audio.unmute": "Включить звук",
   "annualReview.prompt.body": "{{days}}, {{sessions}} — и получилась картина",
   "annualReview.prompt.open": "Посмотреть",
   "annualReview.postcard.to": "Вам, через год",

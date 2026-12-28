@@ -10629,6 +10629,8 @@
   "annualReview.export.failed": "保存できませんでした。もう一度",
   "annualReview.prompt.dismiss": "あとで",
   "annualReview.entry": "あなたが来た日から",
+  "annualReview.audio.mute": "サウンドをミュート",
+  "annualReview.audio.unmute": "サウンドのミュートを解除",
   "annualReview.prompt.body": "{{days}}、{{sessions}}。一枚の絵になりました",
   "annualReview.prompt.open": "見てみる",
   "annualReview.postcard.to": "一年後のあなたへ",
