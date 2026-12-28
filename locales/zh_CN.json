@@ -6188,7 +6188,7 @@
   "sessions.turnConfig.cacheDetail": "读取 {{read}} · 写入 {{write}}",
   "sessions.turnConfig.outputSpeed": "输出速率",
   "sessions.turnConfig.outputSpeedValue": "{{rate}} tok/s",
-  "sessions.turnConfig.outputSpeedHint": "按整轮有效用时计算的每秒输出 token 数，包含推理和工具调用耗时。",
+  "sessions.turnConfig.outputSpeedHint": "{{tokens}} 个输出 token（含推理）÷ {{seconds}} 秒。估算时扣除可确认的工具执行时间、重试等待和审批等待，仍包含每步的首 token 延迟。",
   "sessions.turnConfig.costEstimate": "花费预估",
   "sessions.turnConfig.costHint": "根据提供方上报的用量估算，并非账单。",
   "sessions.turnTiming.title": "时间",

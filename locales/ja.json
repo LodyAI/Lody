@@ -5899,7 +5899,7 @@
   "sessions.turnConfig.cacheDetail": "読み取り {{read}} · 書き込み {{write}}",
   "sessions.turnConfig.outputSpeed": "出力速度",
   "sessions.turnConfig.outputSpeedValue": "{{rate}} tok/s",
-  "sessions.turnConfig.outputSpeedHint": "推論やツール呼び出しを含むターンの有効所要時間に基づく1秒あたりの平均出力トークン数です。",
+  "sessions.turnConfig.outputSpeedHint": "出力トークン数（推論を含む）{{tokens}} ÷ {{seconds}} 秒。確認できたツール実行時間、再試行や承認の待ち時間を除き、各ステップの最初のトークンまでの時間を含めた推定値です。",
   "sessions.turnConfig.costEstimate": "推定コスト",
   "sessions.turnConfig.costHint": "プロバイダーから報告された使用量に基づく概算であり、実際の請求額ではありません。",
   "sessions.turnTiming.title": "タイミング",
