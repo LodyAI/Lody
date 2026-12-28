@@ -1568,26 +1568,20 @@ async fn observe_plaintext_rpc_response(
 mod tests {
     use super::*;
     use crate::desktop_workspace::DesktopEvent;
-    use crate::desktop_workspace::test_support::TestAccess;
+    use crate::desktop_workspace::test_support::{
+        StubControlBackend, TestAccess, spawn_duplex_repo_server, test_server_profile,
+    };
     use crate::e2ee::ClientE2eeEngine;
     use crate::host_bridge::ClientHostBridge;
     use crate::port::{ClientStartConfig, LodyClientPort};
     use async_trait::async_trait;
-    use lody_core::{
-        AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
-        ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
-    };
-    use lody_ports::{
-        MachineAccessCheck, MachineAccessDecision, StreamsSyncToken, UserId, VirtualClock,
-    };
+    use lody_core::{LodyControlBackend, ServerId, ServerProfile};
+    use lody_ports::VirtualClock;
     use loro_repo_client::loro_repo_types::{
-        ClientEnvelope, ClientRequest, EngineIdentity, RpcResult, ServerMessage, TxId,
-        decode_json_body, encode_length_prefixed,
+        ClientRequest, EngineIdentity, RpcResult, ServerMessage, TxId,
     };
-    use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
     use std::collections::{HashSet, VecDeque};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
     use tokio::sync::Notify;
     use tokio::task::JoinHandle;
 
@@ -1750,43 +1744,20 @@ mod tests {
     }
 
     struct FakeBackend {
-        profile: ServerProfile,
+        inner: StubControlBackend,
         plain_token: Mutex<String>,
         plain_host_calls: Mutex<Vec<String>>,
         plain_direct_calls: AtomicU64,
     }
 
     #[async_trait]
-    impl AuthAndAccessPort for FakeBackend {
-        async fn verify_machine_access(
-            &self,
-            _check: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        async fn verify_delegated_machine_access(
-            &self,
-            _check: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        async fn register_machine(
+    impl lody_core::StreamsTokenPort for FakeBackend {
+        async fn mint_streams_sync_token(
             &self,
             _ws: &WorkspaceId,
-            _m: &lody_ports::MachineId,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
-            Ok(Some(UserId("user-1".to_owned())))
-        }
-    }
-
-    #[async_trait]
-    impl StreamsTokenPort for FakeBackend {
-        async fn mint_streams_sync_token(&self, _ws: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+        ) -> PortResult<lody_ports::StreamsSyncToken> {
             self.plain_direct_calls.fetch_add(1, Ordering::Relaxed);
-            Ok(StreamsSyncToken {
+            Ok(lody_ports::StreamsSyncToken {
                 token: self.plain_token.lock().clone(),
                 sync_url: "https://streams.example".to_owned(),
                 expires_at_epoch_ms: 1_760_000_600_000,
@@ -1796,7 +1767,7 @@ mod tests {
             &self,
             _ws: &WorkspaceId,
             host_auth_token: &str,
-        ) -> PortResult<StreamsSyncToken> {
+        ) -> PortResult<lody_ports::StreamsSyncToken> {
             self.plain_host_calls
                 .lock()
                 .push(host_auth_token.to_owned());
@@ -1805,7 +1776,7 @@ mod tests {
             } else {
                 self.plain_token.lock().clone()
             };
-            Ok(StreamsSyncToken {
+            Ok(lody_ports::StreamsSyncToken {
                 token,
                 sync_url: String::new(),
                 expires_at_epoch_ms: 1_760_000_600_000,
@@ -1815,12 +1786,12 @@ mod tests {
 
     impl LodyControlBackend for FakeBackend {
         fn profile(&self) -> &ServerProfile {
-            &self.profile
+            self.inner.profile()
         }
-        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
-            self
+        fn auth_and_access(&self) -> &dyn lody_core::AuthAndAccessPort {
+            self.inner.auth_and_access()
         }
-        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+        fn streams_tokens(&self) -> &dyn lody_core::StreamsTokenPort {
             self
         }
     }
@@ -1988,41 +1959,22 @@ mod tests {
                 std::env::temp_dir().join(format!("lody-rpc-test-{}-{id}", std::process::id()));
             drop(std::fs::create_dir_all(&dir));
 
-            let (client_io, server_io) = duplex(128 * 1024);
-            let server = tokio::spawn(async move {
-                let (mut reader, mut writer) = tokio::io::split(server_io);
-                let mut len_buf = [0u8; 4];
-                loop {
-                    if reader.read_exact(&mut len_buf).await.is_err() {
-                        break;
-                    }
-                    let len = u32::from_be_bytes(len_buf) as usize;
-                    let mut body = vec![0u8; len];
-                    if reader.read_exact(&mut body).await.is_err() {
-                        break;
-                    }
-                    let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
-                        continue;
-                    };
-                    let data = match env.request {
-                        ClientRequest::EngineInfo => RpcResult::EngineInfo {
-                            identity: EngineIdentity {
-                                protocol_version: 1,
-                                version: "0.1.0-test".to_owned(),
-                                build: "test".to_owned(),
-                                capabilities: Vec::new(),
-                            },
+            let duplex_srv = spawn_duplex_repo_server(128 * 1024, |env, out_tx| {
+                let data = match env.request {
+                    ClientRequest::EngineInfo => RpcResult::EngineInfo {
+                        identity: EngineIdentity {
+                            protocol_version: 1,
+                            version: "0.1.0-test".to_owned(),
+                            build: "test".to_owned(),
+                            capabilities: Vec::new(),
                         },
-                        _ => RpcResult::ack(TxId::ZERO, TxId::ZERO),
-                    };
-                    let reply = ServerMessage::Ok {
-                        req_id: env.req_id,
-                        data,
-                    };
-                    if let Ok(frame) = encode_length_prefixed(&reply) {
-                        drop(writer.write_all(&frame).await);
-                    }
-                }
+                    },
+                    _ => RpcResult::ack(TxId::ZERO, TxId::ZERO),
+                };
+                drop(out_tx.send(ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data,
+                }));
             });
 
             let http = Arc::new(FakeHttp::new());
@@ -2033,27 +1985,10 @@ mod tests {
                 auth_token_entered: Arc::new(Notify::new()),
                 auth_token_release: Arc::new(Notify::new()),
             });
-            let profile = ServerProfile {
-                server_id: ServerId::official_cloud(),
-                server_origin: "https://api.lody.ai".to_owned(),
-                discovery: WellKnownDiscoveryDoc {
-                    schema_version: 1,
-                    instance_id: "inst-rpc-tests".to_owned(),
-                    control_api_url: "https://api.lody.ai/api".to_owned(),
-                    auth_issuer_url: "https://api.lody.ai".to_owned(),
-                    site_origin: None,
-                    auth_methods: Vec::new(),
-                    streams_sync_url: Some("https://profile-streams.example".to_owned()),
-                    blob_service_url: None,
-                    artifact_mirror_url: None,
-                    preview_tunnel_url: None,
-                    iroh_relays: None,
-                    capabilities: BackendCapabilities::local_only(),
-                },
-                network: BackendNetworkPolicy::default(),
-            };
+            let profile =
+                test_server_profile("inst-rpc-tests", Some("https://profile-streams.example"));
             let backend = Arc::new(FakeBackend {
-                profile: profile.clone(),
+                inner: StubControlBackend::new(profile.clone(), "user-1"),
                 plain_token: Mutex::new("plain-tok-1".to_owned()),
                 plain_host_calls: Mutex::new(Vec::new()),
                 plain_direct_calls: AtomicU64::new(0),
@@ -2061,10 +1996,7 @@ mod tests {
             let e2ee = Arc::new(FakeE2ee::new(mode.clone()));
             let ws = WorkspaceId(ws_id.to_owned());
             let runtime = Arc::new(LodyClientRuntime::new(
-                RepoClient::new(
-                    Box::new(FramedStreamTransport::new(client_io)),
-                    ClientOptions::default(),
-                ),
+                duplex_srv.repo_client,
                 Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
                 Arc::clone(&bridge) as Arc<dyn ClientHostBridge>,
                 Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
@@ -2092,7 +2024,7 @@ mod tests {
                 profile,
                 dir,
                 ws,
-                _server: server,
+                _server: duplex_srv.server_task,
             }
         }
 
@@ -2691,7 +2623,7 @@ mod tests {
         assert!(h1.runtime.plaintext_rpc_tokens.lock().is_empty());
         h1.runtime
             .start(ClientStartConfig {
-                server_profile: h1.backend.profile.clone(),
+                server_profile: h1.backend.profile().clone(),
                 base_data_dir: std::env::temp_dir().join(format!(
                     "lody-rpc-restart-{}-{}",
                     std::process::id(),

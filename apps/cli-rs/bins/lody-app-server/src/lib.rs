@@ -11,6 +11,9 @@ pub mod cli;
 #[cfg(feature = "connected")]
 mod connected_rpc;
 pub mod diagnostics;
+#[cfg(test)]
+#[path = "mock_convex_server.rs"]
+mod mock_convex_server;
 pub mod ports;
 pub mod queue;
 #[cfg(feature = "connected")]

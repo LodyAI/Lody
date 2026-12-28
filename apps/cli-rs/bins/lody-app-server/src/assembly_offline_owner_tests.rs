@@ -126,24 +126,11 @@ async fn desktop_offline_cold_start_knows_owner_isolates_other_users_and_clears_
     assert_ne!(cached.as_ref().map(|u| u.0.as_str()), None);
 
     // 2. Backend reachable and rejects with Unauthorized: must NOT keep expected_user_id.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let reject_origin = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        loop {
-            let Ok((mut s, _)) = listener.accept().await else {
-                break;
-            };
-            let mut buf = [0u8; 4096];
-            drop(s.read(&mut buf).await);
-            let body = r#"{"status":"success","value":{"valid":false}}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            drop(s.write_all(resp.as_bytes()).await);
-        }
-    });
+    let server = crate::mock_convex_server::MockConvexServer::fixed_convex_success(
+        serde_json::json!({"valid": false}),
+    )
+    .await;
+    let reject_origin = server.url().to_string();
     let reject_profile = make_profile(&reject_origin);
     let reject_rpc = Arc::new(
         ProfileE2eeCloudRpc::new(
@@ -188,5 +175,4 @@ async fn desktop_offline_cold_start_knows_owner_isolates_other_users_and_clears_
         None,
         "server rejection (Unauthorized) must clear expected_user_id"
     );
-    server.abort();
 }
