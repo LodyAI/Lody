@@ -17,11 +17,14 @@ import { isBotBackgroundContextSession, isBotSession, readSessionBotId } from '.
 
 export const WORKSPACE_BOT_VERSION = 1 as const;
 export const DEFAULT_BOT_NAME = 'Lody';
-const BOT_NAME_MAX_CHARS = 120;
+export const BOT_NAME_MAX_CHARS = 120;
 export const BOT_DESCRIPTION_MAX_CHARS = 280;
 export const BOT_AVATAR_URL_MAX_CHARS = 24_000;
 export const BOT_AVATAR_REV_MAX_CHARS = 64;
-const BOT_LIST_MAX_ITEMS = 64;
+export const BOT_LIST_MAX_ITEMS = 64;
+export const BOT_RUN_CONFIG_MODEL_ID_MAX_CHARS = 240;
+export const BOT_RUN_CONFIG_OPTION_VALUE_MAX_CHARS = 120;
+export const BOT_RUN_CONFIG_MAX_OPTIONS = 16;
 
 type BotKind = 'primary' | 'specialist';
 export type BotVisibility = 'private' | 'workspace';
@@ -166,6 +169,7 @@ export const verifyWorkspaceBotOwnership = (
 
 declare const VERIFIED_WORKSPACE_BOT: unique symbol;
 export type VerifiedWorkspaceBot = WorkspaceBot & { readonly [VERIFIED_WORKSPACE_BOT]: true };
+export type VerifiedSpecialistBot = VerifiedWorkspaceBot & { readonly kind: 'specialist' };
 
 export function verifyWorkspaceBot(
   bot: WorkspaceBot | null | undefined,
@@ -175,6 +179,37 @@ export function verifyWorkspaceBot(
     ? (bot as VerifiedWorkspaceBot)
     : null;
 }
+
+export function isVerifiedSpecialistBot(
+  bot: VerifiedWorkspaceBot | null | undefined
+): bot is VerifiedSpecialistBot {
+  return Boolean(bot && bot.kind === 'specialist');
+}
+
+/**
+ * Resolves an active, ownership-verified Bot managed by `userId`.
+ * Fails closed when `workspaceId`, `userId`, or `botId` is absent, archived,
+ * unverified, or owned by another user.
+ */
+export function findManagedActiveWorkspaceBot(
+  bots: readonly WorkspaceBot[],
+  botId: string | null | undefined,
+  workspaceId: WorkspaceId | null | undefined,
+  userId: string | null | undefined
+): VerifiedWorkspaceBot | null {
+  const normalizedId = botId?.trim();
+  if (!normalizedId || !workspaceId || !userId) return null;
+  const found = bots.find((entry) => entry.id === normalizedId);
+  if (!found || found.isArchived) return null;
+  const verified = verifyWorkspaceBot(found, workspaceId);
+  if (!verified || !canManageWorkspaceBot(verified, userId)) return null;
+  return verified;
+}
+
+export const normalizeBotSkillNames = (
+  raw: unknown,
+  maxCount = BOT_LIST_MAX_ITEMS
+): string[] | undefined => normalizeStringList(raw, maxCount);
 
 const normalizeStringList = (raw: unknown, maxCount = BOT_LIST_MAX_ITEMS): string[] | undefined => {
   if (!Array.isArray(raw)) return undefined;
@@ -210,7 +245,10 @@ export const isBotRunConfigOptionKey = (key: string): key is BotRunConfigOptionK
 export const normalizeBotRunConfig = (raw: unknown): BotRunConfig | undefined => {
   if (!isPlainRecord(raw)) return undefined;
   const rawModelId = typeof raw.modelId === 'string' ? raw.modelId.trim() : '';
-  const modelId = rawModelId.length > 0 && rawModelId.length <= 240 ? rawModelId : undefined;
+  const modelId =
+    rawModelId.length > 0 && rawModelId.length <= BOT_RUN_CONFIG_MODEL_ID_MAX_CHARS
+      ? rawModelId
+      : undefined;
   let configOptionValues: Partial<Record<BotRunConfigOptionKey, AcpConfigOptionValue>> | undefined;
   if (isPlainRecord(raw.configOptionValues)) {
     const normalized: Partial<Record<BotRunConfigOptionKey, AcpConfigOptionValue>> = {};
@@ -221,7 +259,7 @@ export const normalizeBotRunConfig = (raw: unknown): BotRunConfig | undefined =>
         normalized[trimmedKey] = value;
       } else if (typeof value === 'string') {
         const trimmedVal = value.trim();
-        if (trimmedVal.length > 0 && trimmedVal.length <= 120) {
+        if (trimmedVal.length > 0 && trimmedVal.length <= BOT_RUN_CONFIG_OPTION_VALUE_MAX_CHARS) {
           normalized[trimmedKey] = trimmedVal;
         }
       }

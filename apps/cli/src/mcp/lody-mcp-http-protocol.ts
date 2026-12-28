@@ -25,9 +25,9 @@ export const MCP_HTTP_MEMORY_HEADER = 'x-lody-mcp-memory';
 /**
  * Controls which Bot-specific MCP tools are exposed to a session:
  * - `'none'` / `undefined`: ordinary session (no `lody_bot_*` tools)
- * - `'owner_primary'`: interactive owner Primary Bot chat (all `lody_bot_*` tools, including `lody_bot_request`)
+ * - `'owner_primary'`: interactive owner Primary Bot chat (all `lody_bot_*` tools, including `lody_bot_manage` and `lody_bot_request`)
  * - `'owner_specialist'`: interactive owner Specialist Bot chat (all `lody_bot_*` tools except `lody_bot_request`)
- * - `'member'`: teammate's independent chat with a shared Specialist Bot (omits owner-only `lody_bot_trigger`, `lody_bot_connector`, and `lody_bot_request`)
+ * - `'member'`: teammate's independent chat with a shared Specialist Bot (omits owner-only `lody_bot_trigger`, `lody_bot_connector`, `lody_bot_manage`, and `lody_bot_request`)
  * - `'trigger'`: lean headless trigger context (`lody_bot_send_message` + `lody_bot_work_item` only)
  * - `'channel'`: persistent external IM channel context (`lody_bot_send_message` + `lody_bot_work_item` + standard delegation/session tools)
  * - `'collab_request'`: isolated read-only context for an owner-approved cross-member request (read-only lookup tools only; zero delegation/mutation tools)

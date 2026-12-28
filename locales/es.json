@@ -10701,6 +10701,7 @@
   "e2ee.control.loadingFullHistory": "Cargando…",
   "e2ee.control.loadFullHistoryFailed": "No se pudieron cargar los registros anteriores. Comprueba tu conexión e inténtalo de nuevo.",
   "bot.triggers.ownerOnly": "Solo el propietario del Bot puede configurar conectores",
+  "bot.triggers.targetBotUnavailable": "El Bot de destino no está disponible o no te pertenece",
   "bot.triggers.channel.pairTitle": "Vincular propietario de {{provider}}",
   "bot.triggers.channel.manageTitle": "Administrar {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",

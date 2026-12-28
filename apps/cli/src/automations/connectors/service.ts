@@ -640,6 +640,8 @@ export class BotTriggerService {
       readonly pluginId: ConnectorPluginId;
       readonly stepId: string;
       readonly connectionId?: string;
+      readonly targetBotId?: BotId;
+      readonly targetBotName?: string;
     }
   ): Promise<{
     readonly genuiFence: string;
@@ -708,6 +710,8 @@ export class BotTriggerService {
               : undefined,
             pendingPairingsCount,
             knownGroups: connSnapshot.knownGroups,
+            ...(args.targetBotId ? { targetBotId: args.targetBotId } : {}),
+            ...(args.targetBotName ? { targetBotName: args.targetBotName } : {}),
           });
           return { genuiFence: renderConnectorSetupStepGenui(step, ctx), ctx };
         }
@@ -718,6 +722,8 @@ export class BotTriggerService {
           plugin,
           pluginStatus: statusSummary.plugins[args.pluginId],
           triggers,
+          ...(args.targetBotId ? { targetBotId: args.targetBotId } : {}),
+          ...(args.targetBotName ? { targetBotName: args.targetBotName } : {}),
         });
         return { genuiFence: renderConnectorSetupStepGenui(step, ctx), ctx };
       })()

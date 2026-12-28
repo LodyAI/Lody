@@ -10699,6 +10699,7 @@
   "e2ee.control.loadingFullHistory": "불러오는 중…",
   "e2ee.control.loadFullHistoryFailed": "이전 기록을 불러오지 못했습니다. 연결을 확인하고 다시 시도하세요.",
   "bot.triggers.ownerOnly": "Bot 소유자만 커넥터를 구성할 수 있습니다",
+  "bot.triggers.targetBotUnavailable": "대상 Bot을 사용할 수 없거나 소유자가 아닙니다",
   "bot.triggers.channel.pairTitle": "{{provider}} 소유자 페어링",
   "bot.triggers.channel.manageTitle": "{{provider}} 관리",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",

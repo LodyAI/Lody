@@ -3236,6 +3236,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_work_item',
             'lody_bot_trigger',
             'lody_bot_connector',
+            'lody_bot_manage',
             'lody_bot_request',
           ],
         },
@@ -3248,6 +3249,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_work_item',
             'lody_bot_trigger',
             'lody_bot_connector',
+            'lody_bot_manage',
             'lody_bot_request',
           ],
           exclude: [],
@@ -3261,6 +3263,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_work_item',
             'lody_bot_trigger',
             'lody_bot_connector',
+            'lody_bot_manage',
           ],
           exclude: ['lody_bot_request'],
         },
@@ -3272,7 +3275,12 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_react',
             'lody_bot_work_item',
           ],
-          exclude: ['lody_bot_trigger', 'lody_bot_connector', 'lody_bot_request'],
+          exclude: [
+            'lody_bot_trigger',
+            'lody_bot_connector',
+            'lody_bot_manage',
+            'lody_bot_request',
+          ],
         },
         {
           exposure: 'trigger',
@@ -3282,6 +3290,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_react',
             'lody_bot_trigger',
             'lody_bot_connector',
+            'lody_bot_manage',
             'lody_bot_request',
           ],
         },
@@ -3293,6 +3302,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_react',
             'lody_bot_trigger',
             'lody_bot_connector',
+            'lody_bot_manage',
             'lody_bot_request',
           ],
         },
@@ -4064,6 +4074,144 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         await expect(
           call('lody_bot_connector', { action: 'inspect', pluginId: 'discord' }, nonOwnerDaemon)
         ).rejects.toThrow(/not permitted in this session context/);
+
+        // 7. Targeting another owned Specialist Bot via botId routes connector inspection & setup card to that Bot,
+        //    while archived, foreign-owned, and remote-machine Bots fail closed.
+        const specialistBotId = `bot:specialist:${ownerUserId}:discord-ops` as BotId;
+        const specialistSessionId = 'sess-specialist-connector-target' as SessionId;
+        const archivedBotId = `bot:specialist:${ownerUserId}:archived-ops` as BotId;
+        const remoteBotId = `bot:specialist:${ownerUserId}:remote-ops` as BotId;
+        const foreignBotId = 'bot:specialist:other-user:foreign-ops' as BotId;
+        const workspaceFlock = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+        for (const botRow of [
+          {
+            v: WORKSPACE_BOT_VERSION,
+            id: specialistBotId,
+            kind: 'specialist' as const,
+            ownerUserId,
+            visibility: 'workspace' as const,
+            name: 'Discord Ops',
+            machineId,
+            activeSessionId: specialistSessionId,
+            createdAt: 1,
+            updatedAt: 1,
+            revision: 1,
+          },
+          {
+            v: WORKSPACE_BOT_VERSION,
+            id: archivedBotId,
+            kind: 'specialist' as const,
+            ownerUserId,
+            visibility: 'private' as const,
+            name: 'Archived Ops',
+            machineId,
+            activeSessionId: 'sess-archived-target' as SessionId,
+            isArchived: true,
+            createdAt: 1,
+            updatedAt: 1,
+            revision: 1,
+          },
+          {
+            v: WORKSPACE_BOT_VERSION,
+            id: remoteBotId,
+            kind: 'specialist' as const,
+            ownerUserId,
+            visibility: 'private' as const,
+            name: 'Remote Ops',
+            machineId: 'machine-other' as MachineId,
+            activeSessionId: 'sess-remote-target' as SessionId,
+            createdAt: 1,
+            updatedAt: 1,
+            revision: 1,
+          },
+          {
+            v: WORKSPACE_BOT_VERSION,
+            id: foreignBotId,
+            kind: 'specialist' as const,
+            ownerUserId: 'other-user',
+            visibility: 'workspace' as const,
+            name: 'Foreign Ops',
+            machineId,
+            activeSessionId: 'sess-foreign-target' as SessionId,
+            createdAt: 1,
+            updatedAt: 1,
+            revision: 1,
+          },
+        ]) {
+          writeWorkspaceBotToFlock(workspaceFlock.flock, botRow);
+        }
+        await manager.repo.upsertDocMeta(getSessionRoomId(specialistSessionId), {
+          id: specialistSessionId,
+          machineId,
+          userId: ownerUserId,
+          status: { type: 'idle' },
+          isArchived: false,
+          createdAt: '2026-12-06T00:00:00.000Z',
+          bot: { version: 1, botId: specialistBotId },
+        });
+
+        const inspectTarget = await call(
+          'lody_bot_connector',
+          { action: 'inspect', botId: specialistBotId, pluginId: 'discord' },
+          connDaemon
+        );
+        expect(inspectTarget.isError, JSON.stringify(inspectTarget.content)).not.toBe(true);
+        expect(JSON.parse((inspectTarget.content[0] as { text: string }).text)).toMatchObject({
+          ok: true,
+          botId: specialistBotId,
+          botName: 'Discord Ops',
+          connections: [],
+        });
+
+        const presentTarget = await call(
+          'lody_bot_connector',
+          {
+            action: 'present_setup_step',
+            botId: specialistBotId,
+            pluginId: 'discord',
+            stepId: 'portal',
+          },
+          connDaemon
+        );
+        expect(presentTarget.isError, JSON.stringify(presentTarget.content)).not.toBe(true);
+        expect(JSON.parse((presentTarget.content[0] as { text: string }).text)).toMatchObject({
+          ok: true,
+          botId: specialistBotId,
+          botName: 'Discord Ops',
+          pluginId: 'discord',
+          stepId: 'portal',
+        });
+
+        for (const badBotId of [archivedBotId, remoteBotId, foreignBotId]) {
+          const rejected = await call(
+            'lody_bot_connector',
+            { action: 'inspect', botId: badBotId, pluginId: 'discord' },
+            connDaemon
+          );
+          expect(rejected.isError).toBe(true);
+        }
+
+        // 8. Member sessions are blocked from calling lody_bot_manage at the daemon IPC gate.
+        const memberChatId = 'sess-member-bot-manage-gate' as SessionId;
+        await manager.repo.upsertDocMeta(getSessionRoomId(memberChatId), {
+          id: memberChatId,
+          machineId,
+          userId: 'non-owner-user',
+          status: { type: 'idle' },
+          isArchived: false,
+          createdAt: '2026-12-06T00:00:00.000Z',
+          bot: { version: 1, botId: specialistBotId },
+        });
+        await expect(
+          call(
+            'lody_bot_manage',
+            { action: 'create', name: 'Blocked' },
+            nonOwnerDaemon,
+            memberChatId
+          )
+        ).rejects.toThrow(
+          'Tool "lody_bot_manage" is not permitted in this session context (member)'
+        );
       } finally {
         await triggerService.dispose();
       }
@@ -5315,6 +5463,25 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
     expect(sharedSpecialist.sessionId).toBeUndefined();
     expect(colleaguePrimary.sessionId).toBeUndefined();
+
+    // Single-row botId lookup returns full owner config for owner and hides private config from teammates.
+    const ownById = await callBots({ botId: 'bot:specialist:synthetic-owner:rel' });
+    expect(ownById.total).toBe(1);
+    expect(ownById.items[0]).toMatchObject({
+      botId: 'bot:specialist:synthetic-owner:rel',
+      isOwner: true,
+      sessionId: releaseSessionId,
+    });
+    const sharedById = await callBots({ botId: 'bot:specialist:user-b:1' });
+    expect(sharedById.total).toBe(1);
+    expect(sharedById.items[0]).toMatchObject({
+      botId: 'bot:specialist:user-b:1',
+      isOwner: false,
+      canDirectChat: true,
+    });
+    expect(sharedById.items[0].sessionId).toBeUndefined();
+    expect(sharedById.items[0].memory).toBeUndefined();
+    expect(sharedById.items[0].mcpServerIds).toBeUndefined();
 
     const daemonWithNames: DaemonWorkspace = {
       ...daemon,

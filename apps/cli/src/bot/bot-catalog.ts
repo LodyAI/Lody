@@ -3,6 +3,7 @@ import {
   BOT_GENERAL_WORK_ITEMS_RETENTION_LIMIT,
   BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT,
   canAccessBotSessionForUser,
+  canManageWorkspaceBot,
   deleteBotRequestFromFlock,
   deleteBotWorkItemFromBotFlock,
   findWorkspaceBotBySessionId,
@@ -13,6 +14,7 @@ import {
   isBotSession,
   isLodyMemoryBinding,
   isSupportedBotAgentConfig,
+  isVerifiedSpecialistBot,
   normalizeBotWorkItemsMap,
   readAllBotRequestsFromFlock,
   readBotRequestFromFlock,
@@ -26,10 +28,12 @@ import {
   selectPrunableCollabRequestIds,
   selectPrunableGeneralWorkItemIds,
   selectPrunableTriggerWorkItemIds,
+  serializeWorkspaceBotRow,
   toBotProfile,
   verifyWorkspaceBot,
   writeBotRequestToFlock,
   writeBotWorkItemToBotFlock,
+  writeWorkspaceBotToFlock,
   type BotCollabRequestDoc,
   type BotFlockReadable,
   type BotFlockWritable,
@@ -42,6 +46,7 @@ import {
   type MemoryBinding,
   type SessionId,
   type SessionMeta,
+  type VerifiedSpecialistBot,
   type VerifiedWorkspaceBot,
   type WorkspaceBot,
   type WorkspaceFlockReadableFlock,
@@ -50,6 +55,7 @@ import {
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { getAliveDocMeta } from '@/lib/loro/repo-existence';
 import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
+import { commitWorkspaceFlockChange, type McpCatalogWriteResult } from '@/lib/workspace-mcp-store';
 import type { BotToolsExposure } from '@/mcp/lody-mcp-http-protocol';
 import { resolveBotSystemPrompt, type MemoryPromptBootstrap } from './bot-system-prompt';
 import { resolveBotToolsExposureForSession } from './bot-tools-policy';
@@ -95,6 +101,18 @@ const ORDINARY_SESSION_BOOTSTRAP: BotSessionBootstrap = Object.freeze({
 export type StrictWorkspaceBotReadResult =
   | { readonly ok: true; readonly bot: WorkspaceBot | null }
   | { readonly ok: false; readonly error: unknown };
+
+export type StrictVerifiedWorkspaceBotReadResult =
+  | { readonly status: 'ok'; readonly bot: VerifiedWorkspaceBot }
+  | { readonly status: 'not_found' }
+  | { readonly status: 'unverified' }
+  | { readonly status: 'read_error'; readonly error: unknown };
+
+export type StrictSessionBotReadResult =
+  | { readonly status: 'ok'; readonly bot: VerifiedWorkspaceBot | null }
+  | { readonly status: 'missing_explicit' }
+  | { readonly status: 'unverified' }
+  | { readonly status: 'read_error'; readonly error: unknown };
 
 async function withFlockDocRead<T>(
   repo: WorkspaceFlockRepoLike | null | undefined,
@@ -191,6 +209,135 @@ export async function readWorkspaceBotByIdStrict(
     reportIfWasmFault(error);
     return { ok: false, error };
   }
+}
+
+/** Reads every ownership-verified `WorkspaceBot` entity from the workspace Flock catalog. */
+export async function readVerifiedWorkspaceBotsFromRepo(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId | null | undefined
+): Promise<VerifiedWorkspaceBot[]> {
+  if (!workspaceId) return [];
+  const raw = await readWorkspaceBotsFromRepo(repo, workspaceId);
+  const verified: VerifiedWorkspaceBot[] = [];
+  for (const bot of raw) {
+    const checked = verifyWorkspaceBot(bot, workspaceId);
+    if (checked) verified.push(checked);
+  }
+  return verified;
+}
+
+/**
+ * Fail-closed single-row read + ownership verification by `botId`.
+ * Distinguishes absent rows, failed ownership verification, and repository read errors.
+ */
+export async function readVerifiedWorkspaceBotByIdStrict(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId | null | undefined,
+  botId: BotId
+): Promise<StrictVerifiedWorkspaceBotReadResult> {
+  const read = await readWorkspaceBotByIdStrict(repo, workspaceId, botId);
+  if (!read.ok) return { status: 'read_error', error: read.error };
+  if (!read.bot) return { status: 'not_found' };
+  const verified = workspaceId ? verifyWorkspaceBot(read.bot, workspaceId) : null;
+  if (!verified) return { status: 'unverified' };
+  return { status: 'ok', bot: verified };
+}
+
+/**
+ * Resolves and verifies the `WorkspaceBot` backing `meta`.
+ * Explicit `meta.bot.botId` pointers use single-row fail-closed lookup;
+ * legacy `botId`-less sessions fall back to scanning by `activeSessionId`.
+ */
+export async function readVerifiedWorkspaceBotForSessionStrict(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId | null | undefined,
+  meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined
+): Promise<StrictSessionBotReadResult> {
+  if (!meta) return { status: 'ok', bot: null };
+  const botId = readSessionBotId(meta);
+  if (botId) {
+    const read = await readVerifiedWorkspaceBotByIdStrict(repo, workspaceId, botId);
+    switch (read.status) {
+      case 'ok':
+        return { status: 'ok', bot: read.bot };
+      case 'not_found':
+        return { status: 'missing_explicit' };
+      case 'unverified':
+        return { status: 'unverified' };
+      case 'read_error':
+        return { status: 'read_error', error: read.error };
+    }
+  }
+  const rawBot = await readWorkspaceBotForSession(repo, workspaceId, meta);
+  if (!rawBot) return { status: 'ok', bot: null };
+  const verified = workspaceId ? verifyWorkspaceBot(rawBot, workspaceId) : null;
+  if (!verified) return { status: 'unverified' };
+  return { status: 'ok', bot: verified };
+}
+
+/** Reads an ownership-verified Bot owned by `requesterUserId`, failing closed on every check. */
+export async function readOwnedWorkspaceBotStrict(args: {
+  readonly repo: WorkspaceFlockRepoLike | null | undefined;
+  readonly workspaceId: WorkspaceId;
+  readonly botId: BotId;
+  readonly requesterUserId: string;
+  readonly kind: 'specialist';
+  readonly allowArchived?: boolean;
+}): Promise<VerifiedSpecialistBot>;
+export async function readOwnedWorkspaceBotStrict(args: {
+  readonly repo: WorkspaceFlockRepoLike | null | undefined;
+  readonly workspaceId: WorkspaceId;
+  readonly botId: BotId;
+  readonly requesterUserId: string;
+  readonly kind?: 'any';
+  readonly allowArchived?: boolean;
+}): Promise<VerifiedWorkspaceBot>;
+export async function readOwnedWorkspaceBotStrict(args: {
+  readonly repo: WorkspaceFlockRepoLike | null | undefined;
+  readonly workspaceId: WorkspaceId;
+  readonly botId: BotId;
+  readonly requesterUserId: string;
+  readonly kind?: 'any' | 'specialist';
+  readonly allowArchived?: boolean;
+}): Promise<VerifiedWorkspaceBot> {
+  const { repo, workspaceId, botId, requesterUserId, kind = 'any', allowArchived = false } = args;
+  const read = await readVerifiedWorkspaceBotByIdStrict(repo, workspaceId, botId);
+  if (read.status === 'read_error') {
+    throw new Error('Unable to read Bot from workspace catalog');
+  }
+  if (read.status !== 'ok' || !canManageWorkspaceBot(read.bot, requesterUserId)) {
+    throw new Error(
+      kind === 'specialist'
+        ? `Specialist Bot not found or not managed by you: ${botId}`
+        : `Target Bot not found or not owned by you: ${botId}`
+    );
+  }
+  if (kind === 'specialist' && !isVerifiedSpecialistBot(read.bot)) {
+    throw new Error(
+      'Only Specialist Bots can be modified, reset, or archived with lody_bot_manage'
+    );
+  }
+  if (!allowArchived && read.bot.isArchived) {
+    throw new Error(
+      kind === 'specialist'
+        ? `Specialist Bot is already archived: ${botId}`
+        : `Target Bot not found or not owned by you: ${botId}`
+    );
+  }
+  return read.bot;
+}
+
+/** Persists a verified `WorkspaceBot` row into Workspace Flock with local durability and best-effort sync. */
+export async function writeVerifiedWorkspaceBot(
+  repo: Parameters<typeof commitWorkspaceFlockChange>[0],
+  workspaceId: WorkspaceId,
+  bot: VerifiedWorkspaceBot,
+  options: { readonly sync?: boolean } = {}
+): Promise<McpCatalogWriteResult> {
+  const serialized = serializeWorkspaceBotRow(bot);
+  return await commitWorkspaceFlockChange(repo, workspaceId, options, (flock) =>
+    writeWorkspaceBotToFlock(flock, serialized)
+  );
 }
 
 /** Reads a single `WorkspaceBot` entity by `botId` from Workspace Flock. */
@@ -326,32 +473,20 @@ export async function assertBotSessionExecutionAccess(
   agent?: Partial<Pick<SessionMeta, 'cliType' | 'agentType'>>
 ): Promise<VerifiedWorkspaceBot | null> {
   if (!meta || !isBotSession(meta)) return null;
-  const botId = readSessionBotId(meta);
+  const botRead = await readVerifiedWorkspaceBotForSessionStrict(repo, workspaceId, meta);
   let verifiedBot: VerifiedWorkspaceBot | null;
-  if (botId) {
-    const read = await readWorkspaceBotByIdStrict(repo, workspaceId, botId);
-    if (!read.ok) {
+  switch (botRead.status) {
+    case 'ok':
+      verifiedBot = botRead.bot;
+      break;
+    case 'read_error':
       throw new Error(
         '[BOT_ACCESS_REVOKED] Unable to verify Bot access from the workspace catalog.'
       );
-    }
-    if (!read.bot) {
+    case 'missing_explicit':
       throw new Error('[BOT_ACCESS_REVOKED] This Bot is no longer present in the workspace.');
-    }
-    verifiedBot = workspaceId ? verifyWorkspaceBot(read.bot, workspaceId) : null;
-    if (!verifiedBot) {
+    case 'unverified':
       throw new Error('[BOT_ACCESS_REVOKED] Bot ownership verification failed.');
-    }
-  } else {
-    const rawBot = await readWorkspaceBotForSession(repo, workspaceId, meta);
-    if (rawBot) {
-      verifiedBot = workspaceId ? verifyWorkspaceBot(rawBot, workspaceId) : null;
-      if (!verifiedBot) {
-        throw new Error('[BOT_ACCESS_REVOKED] Bot ownership verification failed.');
-      }
-    } else {
-      verifiedBot = null;
-    }
   }
   const verdict = canAccessBotSessionForUser(verifiedBot, meta, requesterUserId);
   if (!verdict.allowed) {
@@ -550,21 +685,11 @@ export async function resolveBotSessionBootstrap(
   if (botKind === 'unsupported') {
     resolveBotSystemPrompt('unsupported', null);
   }
-  const botId = readSessionBotId(meta);
   const contextKind = readSessionBotContextKind(meta);
   const isCollabRequest = contextKind === 'collab_request';
   const includeChannels = !isCollabRequest && contextKind !== 'channel';
-  const bot = await withWorkspaceFlockRead<VerifiedWorkspaceBot | null>(
-    repo,
-    workspaceId,
-    (flock) => {
-      const candidate = botId
-        ? (readWorkspaceBotFromFlock(flock, botId) ?? null)
-        : readWorkspaceBotForSessionFromFlock(flock, meta);
-      return candidate && workspaceId ? verifyWorkspaceBot(candidate, workspaceId) : null;
-    },
-    null
-  );
+  const botRead = await readVerifiedWorkspaceBotForSessionStrict(repo, workspaceId, meta);
+  const bot = botRead.status === 'ok' ? botRead.bot : null;
   const profile = bot ? toBotProfile(bot) : null;
   const connectedChannels =
     bot && includeChannels && options?.listConnectedChannels

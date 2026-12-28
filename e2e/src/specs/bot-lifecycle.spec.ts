@@ -192,8 +192,11 @@ test(
         { timeout: 15_000, intervals: [50, 100, 200] }
       )
       .toEqual({ providerId: 'lody-memory', memoryId: expect.any(String) });
-    const memoryId = (await desktop.getBridgeState()).bots.find((bot) => bot.id === primaryBot.id)
-      ?.memory?.memoryId;
+    const bridgeState = await desktop.getBridgeState();
+    const workspaceId = bridgeState.workspaceId;
+    expect(workspaceId).toBeTruthy();
+    if (!workspaceId) throw new Error('Expected active workspaceId on E2E bridge state');
+    const memoryId = bridgeState.bots.find((bot) => bot.id === primaryBot.id)?.memory?.memoryId;
     expect(memoryId).toBeTruthy();
     if (!memoryId) throw new Error('Expected Lody Memory binding on seeded primary Bot');
     const dataDir = harness.dataDir;
@@ -241,7 +244,7 @@ test(
         name: updatedName,
         memory: { providerId: 'lody-memory', memoryId },
       });
-    const soulPath = join(dataDir, 'memories', memoryId, 'SOUL.md');
+    const soulPath = join(dataDir, 'memories', workspaceId, memoryId, 'SOUL.md');
     await expect
       .poll(() => readFileSync(soulPath, 'utf8'), { timeout: 15_000, intervals: [50, 100, 200] })
       .toBe(updatedSoul);

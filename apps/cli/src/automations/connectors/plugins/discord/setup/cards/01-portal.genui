@@ -74,6 +74,7 @@ const [needMessageContent, setNeedMessageContent] = useState(false)
             pluginId: 'discord',
             mode: 'credentials',
             ...(CTX.connectionId ? { connectionId: CTX.connectionId } : {}),
+            ...(CTX.targetBotId ? { botId: CTX.targetBotId } : {}),
           })
         }
       >

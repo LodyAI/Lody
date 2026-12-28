@@ -10698,6 +10698,7 @@
   "e2ee.control.loadingFullHistory": "載入中…",
   "e2ee.control.loadFullHistoryFailed": "無法載入更早的記錄，請檢查網路後重試。",
   "bot.triggers.ownerOnly": "僅 Bot 擁有者可設定連接器",
+  "bot.triggers.targetBotUnavailable": "目標 Bot 無法使用或不屬於你",
   "bot.triggers.channel.pairTitle": "配對 {{provider}} 擁有者",
   "bot.triggers.channel.manageTitle": "管理 {{provider}}",
   "bot.triggers.channel.setupDialogSubtitle": "{{bot}} · {{machine}}",

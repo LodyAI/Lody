@@ -1210,16 +1210,21 @@ describe('BotTriggerService & pluggable connectors', () => {
           lastSeenAt: 20,
         },
       ],
+      targetBotId: 'bot:specialist:u1:discord' as import('@lody/shared').BotId,
+      targetBotName: 'Discord Ops ```</script>',
     });
 
     expect(ctx.pluginKind).toBe('channel');
     if (ctx.pluginKind !== 'channel') throw new Error('expected channel context');
+    expect(ctx.targetBotId).toBe('bot:specialist:u1:discord');
+    expect(ctx.targetBotName).toBe('Discord Ops ```</script>');
     expect(ctx.settings).toEqual({ applicationId: '123456789012345678' });
     expect(ctx.knownGroups).toEqual([{ chatId: 'ch_1', title: 'eng ```</script>', allowed: true }]);
     const inviteStep = getConnectorSetupStep(discord, 'invite')!;
     const fenced = renderConnectorSetupStepGenui(inviteStep, ctx);
     expect(fenced.startsWith('```genui\nconst CTX = ')).toBe(true);
     expect(fenced.endsWith('\n```')).toBe(true);
+    expect(fenced).toContain('"targetBotId":"bot:specialist:u1:discord"');
     expect(fenced).not.toContain('MUST_NEVER_LEAK');
     expect(fenced).not.toContain('SHOULD_BE_STRIPPED');
     // Untrusted group title backticks/brackets are escaped so they cannot break out of the fence.

@@ -32,8 +32,9 @@ const toggleGroup = (chatId, checked) => {
 }
 
 const canApply = Boolean(CTX.connectionId)
+const targetBotSuffix = CTX.targetBotId ? `, botId=${CTX.targetBotId}` : ''
 const applyPrompt =
-  `${copy.apply || 'Apply Channel Policy'} (${CTX.displayName}, connectionId=${CTX.connectionId}): ` +
+  `${copy.apply || 'Apply Channel Policy'} (${CTX.displayName}, connectionId=${CTX.connectionId}${targetBotSuffix}): ` +
   `enableDm=${enableDm}, enableGroupAt=${enableGroupAt}, replyToMessage=${replyToMessage}, ` +
   `groupSessionScope=${scope}, allowedGroupIds=${JSON.stringify(selectedIds)}.`
 
@@ -98,6 +99,7 @@ const applyPrompt =
             pluginId: CTX.pluginId,
             mode: 'manage',
             ...(CTX.connectionId ? { connectionId: CTX.connectionId } : {}),
+            ...(CTX.targetBotId ? { botId: CTX.targetBotId } : {}),
           })
         }
       >
