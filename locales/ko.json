@@ -10629,6 +10629,8 @@
   "annualReview.export.failed": "저장하지 못했어요. 다시 시도",
   "annualReview.prompt.dismiss": "나중에",
   "annualReview.entry": "당신이 온 날부터",
+  "annualReview.audio.mute": "소리 끄기",
+  "annualReview.audio.unmute": "소리 켜기",
   "annualReview.prompt.body": "{{days}}, {{sessions}}이 그림 한 장이 되었어요",
   "annualReview.prompt.open": "보러 가기",
   "annualReview.postcard.to": "일 년 뒤의 당신에게",

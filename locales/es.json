@@ -10629,6 +10629,8 @@
   "annualReview.export.failed": "No ha funcionado. Inténtalo de nuevo",
   "annualReview.prompt.dismiss": "Ahora no",
   "annualReview.entry": "Desde que llegaste",
+  "annualReview.audio.mute": "Silenciar sonido",
+  "annualReview.audio.unmute": "Activar sonido",
   "annualReview.prompt.body": "{{days}} y {{sessions}}, hechos pintura",
   "annualReview.prompt.open": "Echar un vistazo",
   "annualReview.postcard.to": "Para ti, dentro de un año",
