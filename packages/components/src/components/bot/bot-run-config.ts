@@ -4,6 +4,7 @@ import {
   isSupportedBotAgentConfig,
   normalizeBotRunConfig,
   resolveSessionDefaultConfigOptionValues,
+  selectBotAgentConfig,
   updateBotRunConfig,
   type AcpCommandSummary,
   type AgentConfigId,
@@ -77,27 +78,9 @@ export function resolveBotAgentConfig(
   readonly agentConfig: AgentConfigMeta | undefined;
   readonly fallbackAgentConfigId: AgentConfigId | undefined;
 } {
-  const onMachine = target.machineId
-    ? configs.filter((cfg) => cfg.machineId === target.machineId)
-    : configs;
-  let rejectedBoundId = false;
-  if (target.agentConfigId) {
-    const exact = onMachine.find((cfg) => cfg.id === target.agentConfigId);
-    if (exact) {
-      if (isBotBoundAgentConfigAllowed(exact)) {
-        return { agentConfig: exact, fallbackAgentConfigId: exact.id };
-      }
-      rejectedBoundId = true;
-    }
-  }
-  const fallbackSorbet = onMachine.find((cfg) => isSupportedBotAgentConfig(cfg));
-  if (fallbackSorbet) {
-    return { agentConfig: fallbackSorbet, fallbackAgentConfigId: fallbackSorbet.id };
-  }
-  return {
-    agentConfig: undefined,
-    fallbackAgentConfigId: rejectedBoundId ? undefined : (target.agentConfigId ?? undefined),
-  };
+  return selectBotAgentConfig(configs, target, {
+    allowE2eScripted: typeof window !== 'undefined' && window.__LODY_E2E__ === true,
+  });
 }
 
 /**

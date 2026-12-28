@@ -336,6 +336,8 @@ describe('SchemaDrivenChannelConnectForm', () => {
           pluginKind: 'channel',
           pluginId: 'discord',
           displayName: 'Discord',
+          targetBotId: 'bot:specialist:u1:discord',
+          targetBotName: 'Discord Ops',
           supportsThreads: true,
           defaultGroupSessionScope: 'per_thread',
           setupStepCodes: [],
@@ -475,7 +477,12 @@ describe('SchemaDrivenChannelConnectForm', () => {
           expect(primaryBtn).toBeDefined();
           await click(primaryBtn!);
           expect(setupRequests).toEqual([
-            { pluginId: 'discord', mode: 'credentials', connectionId: 'conn_dc_1' },
+            {
+              pluginId: 'discord',
+              mode: 'credentials',
+              connectionId: 'conn_dc_1',
+              botId: 'bot:specialist:u1:discord',
+            },
           ]);
         }
 

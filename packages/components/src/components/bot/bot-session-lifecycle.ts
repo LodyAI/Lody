@@ -1,4 +1,5 @@
 import {
+  buildBotSessionAgentFields,
   createSessionBotMarker,
   getServerNow,
   getSessionRoomId,
@@ -53,12 +54,7 @@ export function buildBotSessionCreateParams({
   return {
     userId,
     machineId,
-    agentConfigId: agentConfig?.id ?? fallbackAgentConfigId,
-    cliType: agentConfig?.cliType ?? 'builtin',
-    agentType: agentConfig?.agentType ?? 'sorbet',
-    ...(agentConfig?.customAcp ? { customAcp: agentConfig.customAcp } : {}),
-    ...(agentConfig?.runtimeOverrides ? { runtimeOverrides: agentConfig.runtimeOverrides } : {}),
-    ...(agentConfig?.env ? { env: agentConfig.env } : {}),
+    ...buildBotSessionAgentFields(agentConfig, fallbackAgentConfigId),
     title,
     bot: createSessionBotMarker({ botId, ...(contextKey ? { contextKey } : {}) }),
   };

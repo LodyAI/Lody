@@ -2,11 +2,11 @@ import * as stylex from '@stylexjs/stylex';
 import {
   canManageWorkspaceBot,
   extractPromptPreviewFromInputBlocks,
+  findManagedActiveWorkspaceBot,
   normalizeSessionInputBlocks,
   resolveActiveAssistantTurnId,
   resolveSessionConversationConfig,
   toBotProfile,
-  verifyWorkspaceBotOwnership,
   type BotCollabRequestKind,
   type BotId,
   type BotReplyRef,
@@ -1006,19 +1006,16 @@ export const BotChatSurface = memo(
     const showInitialSkeleton =
       contentSyncState === 'cold' && sessionHistoryLength === 0 && !sessionDocSynced;
 
-    const connectorTargetBot = useMemo(() => {
-      if (!connectorSetupRequest?.botId) return null;
-      const found = workspaceBots.find((entry) => entry.id === connectorSetupRequest.botId);
-      if (
-        !found ||
-        found.isArchived ||
-        !verifyWorkspaceBotOwnership(found, workspaceId) ||
-        !canManageWorkspaceBot(found, currentUserId)
-      ) {
-        return null;
-      }
-      return found;
-    }, [connectorSetupRequest?.botId, currentUserId, workspaceBots, workspaceId]);
+    const connectorTargetBot = useMemo(
+      () =>
+        findManagedActiveWorkspaceBot(
+          workspaceBots,
+          connectorSetupRequest?.botId,
+          workspaceId as WorkspaceId | undefined,
+          currentUserId
+        ),
+      [connectorSetupRequest?.botId, currentUserId, workspaceBots, workspaceId]
+    );
     const connectorTargetMachine = useAtomValue(
       getMachineMetaByIdAtomFamily(connectorTargetBot?.machineId ?? undefined)
     );
@@ -1059,19 +1056,19 @@ export const BotChatSurface = memo(
           toast.error(t('bot.triggers.ownerOnly', 'Only the Bot owner can configure connectors'));
           return;
         }
-        if (request.botId) {
-          const found = workspaceBots.find((entry) => entry.id === request.botId);
-          if (
-            !found ||
-            found.isArchived ||
-            !verifyWorkspaceBotOwnership(found, workspaceId) ||
-            !canManageWorkspaceBot(found, currentUserId)
-          ) {
-            toast.error(
-              t('bot.triggers.targetBotUnavailable', 'Target Bot is not available or not owned by you')
-            );
-            return;
-          }
+        if (
+          request.botId &&
+          !findManagedActiveWorkspaceBot(
+            workspaceBots,
+            request.botId,
+            workspaceId as WorkspaceId | undefined,
+            currentUserId
+          )
+        ) {
+          toast.error(
+            t('bot.triggers.targetBotUnavailable', 'Target Bot is not available or not owned by you')
+          );
+          return;
         }
         setConnectorSetupRequest(request);
       },

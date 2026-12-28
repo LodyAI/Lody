@@ -3,7 +3,7 @@ import {
   readSessionBotId,
   readSessionBotKind,
   type SessionMeta,
-  type WorkspaceBot,
+  type VerifiedWorkspaceBot,
 } from '@lody/shared';
 import type { BotToolsExposure } from '@/mcp/lody-mcp-http-protocol';
 
@@ -120,7 +120,7 @@ export function isToolAllowedForBotExposure(exposure: BotToolsExposure, toolName
  */
 export function resolveBotToolsExposureForSession(
   meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined,
-  bot: Pick<WorkspaceBot, 'id' | 'kind' | 'ownerUserId' | 'isArchived'> | null | undefined,
+  bot: VerifiedWorkspaceBot | null | undefined,
   userId?: string | null
 ): BotToolsExposure {
   if (!meta || readSessionBotKind(meta) !== 'v1') return 'none';

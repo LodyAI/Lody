@@ -1,9 +1,6 @@
-import { randomUUID } from 'node:crypto';
 import {
   SESSION_FILE_MAX_COUNT,
   SESSION_IMAGE_MAX_COUNT,
-  SessionStatusFactory,
-  createSessionBotMarker,
   getSessionRoomId,
   isLoroRepoDocDeleted,
   type BotId,
@@ -26,6 +23,8 @@ import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import type { OrchestrationConnection } from '@/orchestration/platform/database';
 import { createSessionBackend } from '@/session/session-backend';
+import { archiveSessionBestEffort, createBotSessionDoc } from '@/bot/bot-lifecycle';
+import { withKeyedLock } from '@/utils/keyed-lock';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import type {
@@ -136,25 +135,7 @@ export class LifecycleController {
   }
 }
 
-export function withKeyedLock<T>(
-  locks: Map<string, Promise<void>>,
-  key: string,
-  task: () => Promise<T>
-): Promise<T> {
-  const prev = locks.get(key) ?? Promise.resolve();
-  const next = prev.catch(() => undefined).then(task);
-  const tail = next.then(
-    () => undefined,
-    () => undefined
-  );
-  locks.set(key, tail);
-  void tail.finally(() => {
-    if (locks.get(key) === tail) {
-      locks.delete(key);
-    }
-  });
-  return next;
-}
+export { archiveSessionBestEffort, withKeyedLock };
 
 export interface BotTurnOutcomeInput {
   readonly sessionId: SessionId;
@@ -326,52 +307,25 @@ export async function createHiddenBotContextSession(args: {
 }): Promise<{ sessionId: SessionId; meta: SessionMeta }> {
   const { manager, machineId, ownerUserId, primaryMeta, botId, contextKind, contextKey, now } =
     args;
-  const sessionId = randomUUID() as SessionId;
-  const meta: SessionMeta = {
-    id: sessionId,
+  return await createBotSessionDoc({
+    manager,
     machineId,
-    createdAt: new Date(now).toISOString(),
-    userId: ownerUserId || primaryMeta.userId,
-    status: SessionStatusFactory.idle(),
-    isArchived: false,
-    title: args.title.slice(0, 140),
-    titleSource: 'user',
+    ownerUserId: ownerUserId || primaryMeta.userId || '',
+    botId,
+    title: args.title,
+    now,
     cliType: primaryMeta.cliType,
     agentType: primaryMeta.agentType,
-    ...(primaryMeta.agentConfigId ? { agentConfigId: primaryMeta.agentConfigId } : {}),
-    ...(primaryMeta.historyBackend ? { historyBackend: primaryMeta.historyBackend } : {}),
-    ...(primaryMeta.project ? { project: primaryMeta.project } : {}),
-    ...(primaryMeta.repoFullName ? { repoFullName: primaryMeta.repoFullName } : {}),
-    ...(primaryMeta.baseBranch ? { baseBranch: primaryMeta.baseBranch } : {}),
-    unreadMessageAt: null,
-    bot: createSessionBotMarker({
-      ...(botId ? { botId } : {}),
-      contextKind,
-      contextKey,
-    }),
-  };
-
-  await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), meta);
-  await manager.getOrCreateSessionDoc(sessionId);
-  return { sessionId, meta };
-}
-
-export async function archiveSessionBestEffort(
-  manager: LoroDocumentManager,
-  sessionId: SessionId | null | undefined,
-  logger?: Logger,
-  tag?: string
-): Promise<void> {
-  if (!sessionId) return;
-  try {
-    const meta = await readAliveSessionMeta(manager, sessionId);
-    if (!meta) return;
-    await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), { isArchived: true });
-  } catch (error) {
-    logger?.debug(
-      `[${tag ?? 'bot-connectors'}] Failed to archive session ${sessionId}: ${formatErrorMessage(error)}`
-    );
-  }
+    fallbackAgentConfigId: primaryMeta.agentConfigId,
+    contextKind,
+    contextKey,
+    extraMeta: {
+      ...(primaryMeta.historyBackend ? { historyBackend: primaryMeta.historyBackend } : {}),
+      ...(primaryMeta.project ? { project: primaryMeta.project } : {}),
+      ...(primaryMeta.repoFullName ? { repoFullName: primaryMeta.repoFullName } : {}),
+      ...(primaryMeta.baseBranch ? { baseBranch: primaryMeta.baseBranch } : {}),
+    },
+  });
 }
 
 export async function upsertBotWorkItemBestEffort(args: {

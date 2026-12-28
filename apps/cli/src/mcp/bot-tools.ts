@@ -35,8 +35,6 @@ import {
   WORK_ITEM_ROLE_MAX_CHARS,
   WORK_ITEM_SUMMARY_MAX_CHARS,
   WORK_ITEM_TITLE_MAX_CHARS,
-  canDirectChatWorkspaceBot,
-  canManageWorkspaceBot,
   canReadWorkspaceBot,
   extractActionLinkedSessionIds,
   extractLinkedSessionIdsFromText,
@@ -57,7 +55,6 @@ import {
   resolveGitHubTriggerRepos,
   toRequesterVisibleCollabStatus,
   validateScheduleTrigger,
-  verifyWorkspaceBotOwnership,
   type BotCollabRequestDoc,
   type BotId,
   type BotProactiveCardSpec,
@@ -69,7 +66,7 @@ import {
   type SessionId,
   type SessionImagePayload,
   type SessionMeta,
-  type WorkspaceBot,
+  type VerifiedWorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
 import { resolveSessionLinkId } from '@lody/shared/session-link';
@@ -78,10 +75,10 @@ import {
   readAllBotCollabRequestsFromRepo,
   readBotCollabRequestsFromRepo,
   readBotWorkItemsFromRepo,
-  readWorkspaceBotByIdFromRepo,
-  readWorkspaceBotByIdStrict,
-  readWorkspaceBotForSession,
-  readWorkspaceBotsFromRepo,
+  readOwnedWorkspaceBotStrict,
+  readVerifiedWorkspaceBotByIdStrict,
+  readVerifiedWorkspaceBotForSessionStrict,
+  readVerifiedWorkspaceBotsFromRepo,
   upsertBotWorkItemInRepo,
   writeBotCollabRequestInRepo,
 } from '@/bot/bot-catalog';
@@ -105,7 +102,7 @@ import {
 import type { SessionAttachmentTransfer } from '@/lib/session-attachment-transfer';
 import { getDaemonWorkspace, type DaemonWorkspace } from '@/lib/session-command-environment';
 import { createSessionBackend } from '@/session/session-backend';
-import { registerBotManageTool } from './bot-manage';
+import { formatWorkspaceBotForMcp, registerBotManageTool } from './bot-manage';
 import type { BotToolsExposure } from './lody-mcp-http-protocol';
 import type { McpSessionContext } from './lody-mcp-server';
 import type { createSessionToolRegistrar } from './session-tool-router';
@@ -764,20 +761,29 @@ interface BotToolContextOptions {
   toolName?: string;
   requireBotSession?: boolean;
   requireInteractive?: boolean;
+  requireOwner?: boolean;
   requireOwnPrimaryBot?: boolean;
   requireWorkspaceScope?: boolean;
   resolveCallerBot?: boolean;
 }
 
-interface BotToolContext<TOwnPrimary extends boolean = false> {
+interface BotToolContext<TOwnPrimary extends boolean = false, TOwner extends boolean = false> {
   ctx: McpSessionContext;
   daemon: DaemonWorkspace;
   workspaceId: WorkspaceId;
   sessionId: SessionId;
   meta: SessionMeta;
-  callerUserId: TOwnPrimary extends true ? string : string | undefined;
-  requesterUserId: TOwnPrimary extends true ? string : string | undefined;
-  callerBot: TOwnPrimary extends true ? WorkspaceBot : WorkspaceBot | null;
+  callerUserId: TOwnPrimary extends true
+    ? string
+    : TOwner extends true
+      ? string
+      : string | undefined;
+  requesterUserId: TOwnPrimary extends true
+    ? string
+    : TOwner extends true
+      ? string
+      : string | undefined;
+  callerBot: TOwnPrimary extends true ? VerifiedWorkspaceBot : VerifiedWorkspaceBot | null;
   isOwnPrimaryBot: TOwnPrimary extends true ? true : boolean;
 }
 
@@ -831,27 +837,19 @@ const formatCollabRequestSummary = (req: BotCollabRequestDoc) => ({
 async function resolveVerifiedSessionBot(
   daemon: DaemonWorkspace,
   meta: SessionMeta
-): Promise<WorkspaceBot | null> {
-  const explicitBotId = readSessionBotId(meta);
-  if (explicitBotId) {
-    const botRead = await readWorkspaceBotByIdStrict(
-      daemon.manager.repo,
-      daemon.workspaceId,
-      explicitBotId
-    );
-    if (!botRead.ok) {
-      throw new Error('Unable to verify Bot ownership from the workspace catalog');
-    }
-    if (!botRead.bot || !verifyWorkspaceBotOwnership(botRead.bot, daemon.workspaceId)) {
-      throw new Error('Bot not found or ownership verification failed');
-    }
-    return botRead.bot;
+): Promise<VerifiedWorkspaceBot | null> {
+  const read = await readVerifiedWorkspaceBotForSessionStrict(
+    daemon.manager.repo,
+    daemon.workspaceId,
+    meta
+  );
+  if (read.status === 'read_error') {
+    throw new Error('Unable to verify Bot ownership from the workspace catalog');
   }
-  const owningBot = await readWorkspaceBotForSession(daemon.manager.repo, daemon.workspaceId, meta);
-  if (owningBot && !verifyWorkspaceBotOwnership(owningBot, daemon.workspaceId)) {
-    throw new Error('Bot ownership verification failed');
+  if (read.status !== 'ok') {
+    throw new Error('Bot not found or ownership verification failed');
   }
-  return owningBot;
+  return read.bot;
 }
 
 /** Registers coordinator/Bot MCP tools using the server's scoped session registrar. */
@@ -870,13 +868,16 @@ export function registerBotTools(deps: BotToolsDeps): void {
 
   async function resolveBotToolContext(
     options: BotToolContextOptions & { requireOwnPrimaryBot: true }
-  ): Promise<BotToolContext<true>>;
+  ): Promise<BotToolContext<true, true>>;
+  async function resolveBotToolContext(
+    options: BotToolContextOptions & { requireOwner: true }
+  ): Promise<BotToolContext<false, true>>;
   async function resolveBotToolContext(
     options?: BotToolContextOptions
-  ): Promise<BotToolContext<false>>;
+  ): Promise<BotToolContext<false, false>>;
   async function resolveBotToolContext(
     options: BotToolContextOptions = {}
-  ): Promise<BotToolContext<boolean>> {
+  ): Promise<BotToolContext<boolean, boolean>> {
     const ctx = getSessionContext();
     const daemon = getDaemonWorkspace();
     const requireWorkspaceScope = options.requireWorkspaceScope ?? true;
@@ -893,7 +894,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
       );
     }
     const requesterUserId = ctx.frozenInvocation?.requesterUserId?.trim() || undefined;
-    if (options.requireOwnPrimaryBot && !requesterUserId) {
+    if ((options.requireOwnPrimaryBot || options.requireOwner) && !requesterUserId) {
       throw new Error(`${toolLabel ?? BOT_REQUEST_TOOL_NAME} requires an authenticated Turn user`);
     }
     const sessionId = ctx.sessionId;
@@ -919,9 +920,14 @@ export function registerBotTools(deps: BotToolsDeps): void {
 
     const callerUserId = requesterUserId || meta.userId;
     const callerBot =
-      options.resolveCallerBot || options.requireOwnPrimaryBot
+      options.resolveCallerBot || options.requireOwner || options.requireOwnPrimaryBot
         ? await resolveVerifiedSessionBot(daemon, meta)
         : null;
+    if (options.requireOwner && callerBot && callerBot.ownerUserId !== requesterUserId) {
+      throw new Error(
+        `${toolLabel ?? BOT_TRIGGER_TOOL_NAME} is only available to the owner of this Bot`
+      );
+    }
     const isOwnPrimaryBot = Boolean(
       callerBot &&
       !callerBot.isArchived &&
@@ -1405,24 +1411,13 @@ export function registerBotTools(deps: BotToolsDeps): void {
       }
     );
 
-    const resolveOwnerInteractiveBotContext = async (toolName: string) => {
-      const ctx = await resolveBotToolContext({
+    const resolveOwnerInteractiveBotContext = (toolName: string) =>
+      resolveBotToolContext({
         toolName,
         requireBotSession: true,
         requireInteractive: true,
-        resolveCallerBot: true,
+        requireOwner: true,
       });
-      if (!ctx.requesterUserId) {
-        throw new Error(`${toolName} requires an authenticated Turn user`);
-      }
-      if (ctx.callerBot && ctx.callerBot.ownerUserId !== ctx.requesterUserId) {
-        throw new Error(`${toolName} is only available to the owner of this Bot`);
-      }
-      return {
-        ...ctx,
-        requesterUserId: ctx.requesterUserId,
-      };
-    };
 
     const resolveOwnerBotTriggerContext = async (toolName: string) => {
       const ctx = await resolveOwnerInteractiveBotContext(toolName);
@@ -1608,31 +1603,21 @@ export function registerBotTools(deps: BotToolsDeps): void {
               await resolveOwnerBotTriggerContext(BOT_CONNECTOR_TOOL_NAME);
 
             let targetSessionId = sessionId;
-            let explicitTargetBot: WorkspaceBot | null = null;
+            let explicitTargetBot: VerifiedWorkspaceBot | null = null;
             if (args.botId) {
-              const read = await readWorkspaceBotByIdStrict(
-                daemon.manager.repo,
+              const targetBot = await readOwnedWorkspaceBotStrict({
+                repo: daemon.manager.repo,
                 workspaceId,
-                args.botId as BotId
-              );
-              if (!read.ok) {
-                throw new Error('Unable to verify target Bot from the workspace catalog');
-              }
-              if (
-                !read.bot ||
-                read.bot.isArchived ||
-                !verifyWorkspaceBotOwnership(read.bot, workspaceId) ||
-                !canManageWorkspaceBot(read.bot, requesterUserId)
-              ) {
-                throw new Error(`Target Bot not found or not owned by you: ${args.botId}`);
-              }
-              if (read.bot.machineId !== daemon.machineId) {
+                botId: args.botId as BotId,
+                requesterUserId,
+              });
+              if (targetBot.machineId !== daemon.machineId) {
                 throw new Error(
-                  `Bot "${read.bot.name}" (${read.bot.id}) runs on machine ${read.bot.machineId}, not this machine (${daemon.machineId}). Open that Bot directly to configure its connectors.`
+                  `Bot "${targetBot.name}" (${targetBot.id}) runs on machine ${targetBot.machineId}, not this machine (${daemon.machineId}). Open that Bot directly to configure its connectors.`
                 );
               }
-              explicitTargetBot = read.bot;
-              targetSessionId = read.bot.activeSessionId;
+              explicitTargetBot = targetBot;
+              targetSessionId = targetBot.activeSessionId;
             }
             const targetBotMeta = explicitTargetBot
               ? { botId: explicitTargetBot.id, botName: explicitTargetBot.name }
@@ -1732,21 +1717,25 @@ export function registerBotTools(deps: BotToolsDeps): void {
             if (!args.targetBotId || !args.prompt) {
               throw new Error('targetBotId and prompt are required for action="send"');
             }
-            const targetBot = await readWorkspaceBotByIdFromRepo(
+            const targetRead = await readVerifiedWorkspaceBotByIdStrict(
               daemon.manager.repo,
               workspaceId,
               args.targetBotId as BotId
             );
+            if (targetRead.status === 'read_error') {
+              throw new Error('Unable to verify target Bot from the workspace catalog');
+            }
+            if (targetRead.status === 'unverified') {
+              throw new Error(`Target Bot ownership verification failed: ${args.targetBotId}`);
+            }
             if (
-              !targetBot ||
-              targetBot.isArchived ||
-              !canReadWorkspaceBot(targetBot, requesterUserId)
+              targetRead.status !== 'ok' ||
+              targetRead.bot.isArchived ||
+              !canReadWorkspaceBot(targetRead.bot, requesterUserId)
             ) {
               throw new Error(`Target Bot not found or not accessible: ${args.targetBotId}`);
             }
-            if (!verifyWorkspaceBotOwnership(targetBot, workspaceId)) {
-              throw new Error(`Target Bot ownership verification failed: ${args.targetBotId}`);
-            }
+            const targetBot = targetRead.bot;
             if (targetBot.ownerUserId === requesterUserId) {
               throw new Error(
                 'Target Bot belongs to the current user; use lody_session_chat with its sessionId instead.'
@@ -1869,20 +1858,30 @@ export function registerBotTools(deps: BotToolsDeps): void {
 
           const candidates = await (async (): Promise<BotCollabRequestDoc[]> => {
             if (args.targetBotId) {
-              const targetBot = await readWorkspaceBotByIdFromRepo(
+              const targetRead = await readVerifiedWorkspaceBotByIdStrict(
                 daemon.manager.repo,
                 workspaceId,
                 args.targetBotId as BotId
               );
-              if (!targetBot || !canReadWorkspaceBot(targetBot, requesterUserId)) {
+              if (targetRead.status === 'read_error') {
+                throw new Error('Unable to verify target Bot from the workspace catalog');
+              }
+              if (
+                targetRead.status !== 'ok' ||
+                !canReadWorkspaceBot(targetRead.bot, requesterUserId)
+              ) {
                 return [];
               }
               return Object.values(
-                await readBotCollabRequestsFromRepo(daemon.manager.repo, workspaceId, targetBot.id)
+                await readBotCollabRequestsFromRepo(
+                  daemon.manager.repo,
+                  workspaceId,
+                  targetRead.bot.id
+                )
               );
             }
             const [allBots, allRequests] = await Promise.all([
-              readWorkspaceBotsFromRepo(daemon.manager.repo, workspaceId),
+              readVerifiedWorkspaceBotsFromRepo(daemon.manager.repo, workspaceId),
               readAllBotCollabRequestsFromRepo(daemon.manager.repo, workspaceId),
             ]);
             const readableBotIds = new Set(
@@ -1932,8 +1931,21 @@ export async function handleCatalogBots(
     'mcp-bots-catalog',
     async ({ ctx, requesterUserId, workspaceId, manager }) => {
       try {
-        const allBots = await readWorkspaceBotsFromRepo(manager.repo, workspaceId);
-        const targetBotId = args.botId?.trim();
+        const targetBotId = args.botId?.trim() as BotId | undefined;
+        let allBots: VerifiedWorkspaceBot[];
+        if (targetBotId) {
+          const read = await readVerifiedWorkspaceBotByIdStrict(
+            manager.repo,
+            workspaceId,
+            targetBotId
+          );
+          if (read.status === 'read_error') {
+            throw new Error('Unable to read Bot from workspace catalog');
+          }
+          allBots = read.status === 'ok' ? [read.bot] : [];
+        } else {
+          allBots = await readVerifiedWorkspaceBotsFromRepo(manager.repo, workspaceId);
+        }
         const queryLower = args.query?.toLowerCase();
         const kindFilter = args.kind ?? 'all';
         const scope = args.scope ?? (targetBotId ? 'all' : 'mine');
@@ -1942,8 +1954,6 @@ export async function handleCatalogBots(
 
         const matching = allBots
           .filter((bot) => {
-            if (!verifyWorkspaceBotOwnership(bot, workspaceId)) return false;
-            if (targetBotId && bot.id !== targetBotId) return false;
             const isOwn = bot.ownerUserId === requesterUserId;
             if (scope === 'mine' && !isOwn) return false;
             if (scope === 'shared') {
@@ -1978,37 +1988,13 @@ export async function handleCatalogBots(
             return a.createdAt - b.createdAt;
           });
 
-        const items = matching.slice(0, limit).map((bot) => {
-          const isOwner = bot.ownerUserId === requesterUserId;
-          const directChat = canDirectChatWorkspaceBot(bot, requesterUserId);
-          return {
-            botId: bot.id,
-            botKind: bot.kind,
-            ownerUserId: bot.ownerUserId,
-            isOwner,
-            canDirectChat: directChat,
-            requiresApproval: !isOwner && bot.kind === 'primary',
-            ...(isOwner && bot.activeSessionId ? { sessionId: bot.activeSessionId } : {}),
-            name: bot.name,
-            ...(bot.description ? { description: bot.description } : {}),
-            visibility: bot.visibility,
-            ...(bot.machineId ? { machineId: bot.machineId } : {}),
-            ...(isOwner && bot.agentConfigId ? { agentConfigId: bot.agentConfigId } : {}),
-            ...(isOwner && bot.runConfig ? { runConfig: bot.runConfig } : {}),
-            ...(isOwner && bot.memory ? { memory: bot.memory } : {}),
-            ...(isOwner && bot.mcpServerIds !== undefined
-              ? { mcpServerIds: bot.mcpServerIds }
-              : {}),
-            ...(isOwner && bot.skillNames ? { skillNames: bot.skillNames } : {}),
-            isCurrent: Boolean(
-              isOwner && bot.activeSessionId && bot.activeSessionId === ctx.sessionId
-            ),
-            isArchived: Boolean(bot.isArchived),
-            ...(isOwner ? { revision: bot.revision } : {}),
-            createdAt: new Date(bot.createdAt).toISOString(),
-            ...(isOwner ? { updatedAt: new Date(bot.updatedAt).toISOString() } : {}),
-          };
-        });
+        const items = matching.slice(0, limit).map((bot) =>
+          formatWorkspaceBotForMcp(bot, {
+            requesterUserId,
+            currentSessionId: ctx.sessionId,
+            includeCatalogFlags: true,
+          })
+        );
 
         return {
           content: [

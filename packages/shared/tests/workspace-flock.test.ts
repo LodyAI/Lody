@@ -98,6 +98,7 @@ import {
   createSpecialistBotId,
   derivePrimaryBotId,
   findBotMemberChatSession,
+  findManagedActiveWorkspaceBot,
   findPrimaryWorkspaceBot,
   listColleaguePrimaryWorkspaceBots,
   listMentionableWorkspaceBots,
@@ -110,7 +111,8 @@ import {
   toBotProfile,
   type WorkspaceBot,
 } from '../src/workspace-bot';
-import type { SessionMeta } from '../src/schema';
+import { selectBotAgentConfig } from '../src/bot-session';
+import type { AgentConfigMeta, SessionMeta } from '../src/schema';
 import {
   buildGitHubNoreplyEmail,
   resolveConfiguredLodyGitIdentity,
@@ -1161,5 +1163,72 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(deleteMemoryRepoFromFlock(flock, 'ops-runbook')).toBe(false);
     expect(deleteMemoryRepoFromFlock(flock, '../bad')).toBe(false);
     expect(readMemoryReposFromFlock(flock)).toEqual([repoB]);
+  });
+
+  it('fails closed in findManagedActiveWorkspaceBot and drops retired agents in selectBotAgentConfig', () => {
+    const wsId = 'ws-verify-1' as WorkspaceId;
+    const ownedSpecId = createSpecialistBotId('user-1', 'discord');
+    const archivedSpecId = createSpecialistBotId('user-1', 'old');
+    const forgedSpecId = 'bot:spec:user-2:forged' as BotId;
+    const bots = [
+      makeBot({ id: ownedSpecId, ownerUserId: 'user-1', name: 'Discord Ops' }),
+      makeBot({ id: archivedSpecId, ownerUserId: 'user-1', name: 'Old Ops', isArchived: true }),
+      makeBot({ id: forgedSpecId, ownerUserId: 'user-1', name: 'Forged' }),
+    ];
+
+    expect(findManagedActiveWorkspaceBot(bots, ownedSpecId, wsId, 'user-1')?.id).toBe(ownedSpecId);
+    expect(findManagedActiveWorkspaceBot(bots, ownedSpecId, undefined, 'user-1')).toBeNull();
+    expect(findManagedActiveWorkspaceBot(bots, ownedSpecId, wsId, 'user-2')).toBeNull();
+    expect(findManagedActiveWorkspaceBot(bots, archivedSpecId, wsId, 'user-1')).toBeNull();
+    expect(findManagedActiveWorkspaceBot(bots, forgedSpecId, wsId, 'user-1')).toBeNull();
+
+    const m1 = 'machine-1' as MachineId;
+    const sorbet: AgentConfigMeta = {
+      id: 'cfg-sorbet' as AgentConfigId,
+      machineId: m1,
+      name: 'Lody Agent',
+      description: '',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      env: {},
+    };
+    const retiredPi: AgentConfigMeta = {
+      id: 'cfg-pi' as AgentConfigId,
+      machineId: m1,
+      name: 'Pi',
+      description: '',
+      cliType: 'builtin',
+      agentType: 'pi',
+      env: {},
+    };
+    const e2eAgent: AgentConfigMeta = {
+      id: 'cfg-e2e' as AgentConfigId,
+      machineId: m1,
+      name: 'E2E',
+      description: '',
+      cliType: 'custom',
+      agentType: 'custom-e2e-bot',
+      env: {},
+    };
+
+    expect(selectBotAgentConfig([retiredPi, sorbet], { machineId: m1, agentConfigId: retiredPi.id })).toEqual({
+      agentConfig: sorbet,
+      fallbackAgentConfigId: sorbet.id,
+    });
+    // When only a retired config is present, its ID is explicitly dropped instead of carried forward.
+    expect(selectBotAgentConfig([retiredPi], { machineId: m1, agentConfigId: retiredPi.id })).toEqual({
+      agentConfig: undefined,
+      fallbackAgentConfigId: undefined,
+    });
+    expect(selectBotAgentConfig([e2eAgent], { machineId: m1, agentConfigId: e2eAgent.id })).toEqual({
+      agentConfig: undefined,
+      fallbackAgentConfigId: undefined,
+    });
+    expect(
+      selectBotAgentConfig([e2eAgent], { machineId: m1, agentConfigId: e2eAgent.id }, { allowE2eScripted: true })
+    ).toEqual({
+      agentConfig: e2eAgent,
+      fallbackAgentConfigId: e2eAgent.id,
+    });
   });
 });

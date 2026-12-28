@@ -9,13 +9,11 @@ import {
   isBotSession,
   isLodyMemoryBinding,
   isLoroRepoDocDeleted,
-  readSessionBotId,
   SessionToolResultSchema,
-  verifyWorkspaceBotOwnership,
   type SessionMeta,
-  type WorkspaceBot,
+  type VerifiedWorkspaceBot,
 } from '@lody/shared';
-import { readWorkspaceBotByIdStrict, readWorkspaceBotForSession } from '@/bot/bot-catalog';
+import { readVerifiedWorkspaceBotForSessionStrict } from '@/bot/bot-catalog';
 import {
   isToolAllowedForBotExposure,
   resolveBotToolsExposureForSession,
@@ -67,23 +65,15 @@ export async function executeDaemonSessionTool(
   )
     throw new Error('Requester Session does not belong to this machine');
   const meta = row.meta as SessionMeta;
-  let verifiedBot: WorkspaceBot | null = null;
+  let verifiedBot: VerifiedWorkspaceBot | null = null;
   if (isBotSession(meta)) {
-    const botId = readSessionBotId(meta);
-    if (botId) {
-      const read = await readWorkspaceBotByIdStrict(daemon.manager.repo, daemon.workspaceId, botId);
-      if (read.ok && read.bot && verifyWorkspaceBotOwnership(read.bot, daemon.workspaceId)) {
-        verifiedBot = read.bot;
-      }
-    } else {
-      const candidate = await readWorkspaceBotForSession(
-        daemon.manager.repo,
-        daemon.workspaceId,
-        meta
-      );
-      if (candidate && verifyWorkspaceBotOwnership(candidate, daemon.workspaceId)) {
-        verifiedBot = candidate;
-      }
+    const read = await readVerifiedWorkspaceBotForSessionStrict(
+      daemon.manager.repo,
+      daemon.workspaceId,
+      meta
+    );
+    if (read.status === 'ok') {
+      verifiedBot = read.bot;
     }
   }
   const exposure = resolveBotToolsExposureForSession(meta, verifiedBot, frozenRequesterUserId);
