@@ -4060,11 +4060,6 @@ export const SessionChatStreamView = forwardRef<
       },
       [resolvePendingAnchor]
     );
-    const scrollToBottom = useCallback(() => {
-      pendingAnchorMessageIdRef.current = null;
-      anchoredMessageIdRef.current = null;
-      scrollStreamToBottom();
-    }, [scrollStreamToBottom]);
     const nativeTextSelection = useConversationTextSelection({
       sessionId,
       view: conversationView,
@@ -4102,6 +4097,13 @@ export const SessionChatStreamView = forwardRef<
           )
         ),
     });
+    const { clearSelection: clearNativeTextSelection } = nativeTextSelection;
+    const scrollToBottom = useCallback(() => {
+      pendingAnchorMessageIdRef.current = null;
+      anchoredMessageIdRef.current = null;
+      clearNativeTextSelection();
+      scrollStreamToBottom();
+    }, [clearNativeTextSelection, scrollStreamToBottom]);
     // Every row reads this context. `holds` is a fresh Map per render, so key the
     // held set by its ids: a new set per render re-rendered every row, ~10 times
     // per session switch.
