@@ -122,6 +122,21 @@ every day, the total, the estimated cost and the heaviest day (`tokens-section.t
 - Cost stays on this page and in the copied text. The ending and the pictures are made to be
   sent on, so they say tokens at most.
 
+## Keeping it smooth
+
+What makes the film stutter is how many pixels the graphics card is given, hardly ever the script.
+
+- A live painting develops and copies only the part that changed. Developing the whole sheet for
+  one dab costs a hundred times as much.
+- What nobody can see is laid with `ready`, a few washes a frame, and developed once. `show` is for
+  paint the reader watches. The whole painting is made ready while the page is under water.
+- Creating, resizing and releasing a WebGL canvas wait for everything drawn before. Do it before
+  painting starts, not during a scroll.
+- Browsers copy all of a WebGL canvas however little of it is drawn, so the window and the jellyfish
+  have one each, and none is larger than what it draws.
+- The window follows the display up to about 60 frames a second. It gives up sharpness first, and
+  only then frames.
+
 ## The ending
 
 The last scene is one screen that sums the days up (`ending/`): the card, and around it
@@ -143,6 +158,8 @@ The card (`keepsake/`) is cast from clear sheets, to wipe, tilt and save.
 
 - One shader traces a ray per pixel through every sheet, so parallax, the edges and the
   reflected window follow from the same tilt. Moving a sheet means changing its depth.
+- Fog scatters light. Whatever is reflected on or behind a fogged spot loses its shape there and
+  is sharp again where it was wiped, so new light on the card goes through `room(d, clouded)`.
 - The painting runs to the edge and dyes the sides of the block. There is no white rim.
 - The back sheet is always the night painting: light and breath do not show on pale paper.
 - `fog.ts` holds the breath and the beads and knows nothing about drawing. The card is

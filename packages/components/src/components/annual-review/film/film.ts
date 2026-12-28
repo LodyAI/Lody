@@ -66,6 +66,14 @@ export const toPaintingInput = (story: SinceYouCameStory): PaintingInput => ({
 
 /** How long the light takes to change from one look out of the window to the next. */
 const LIGHT_TURNS_MS = 950;
+/** The window is painted in 1248 pixels. Drawn much finer it costs more and shows no more. */
+const MOST_WINDOW = 1900;
+/** Least time between two drawings of what moves by itself: every frame, but 60 a second is plenty. */
+const DRAW_EVERY_MS = 12;
+/** The whole painting is painted while the page is under water, long before it is seen. */
+const PAINTING_FROM = 2.35;
+/** Scrolling back, it stays until the first stroke is wanted alone again. */
+const PAINTING_UNTIL = 1.6;
 /** The boats are met up close until here; then the camera pulls back to the whole painting. */
 const CLOSE_UP_ENDS = 10.9;
 
@@ -183,8 +191,7 @@ export class Film {
   private readonly painter = new WatercolorPainter();
   private readonly calendarPainter = new WatercolorPainter();
   private readonly floodPainter = new WatercolorPainter();
-  private readonly studioPainter = new WatercolorPainter();
-  private scene: SceneRenderer | null = null;
+  private readonly scenes: SceneRenderer[] = [];
   private paintWindow: ((canvas: HTMLCanvasElement, frame: WindowFrame) => void) | null = null;
   private paintJellyfish: ((frame: JellyfishFrame) => void) | null = null;
 
@@ -203,9 +210,16 @@ export class Film {
   private calendarStarted = false;
   private job = 0;
   private disposed = false;
+  /** The whole painting is on the paper, not only its first stroke. */
+  private whole = false;
   private moveOn = () => {};
   private readonly movedOn = new Promise<void>((resolve) => {
     this.moveOn = resolve;
+  });
+  private approachWindow = () => {};
+  /** The first scenes are ready, or the reader is on the way to the window already. */
+  private readonly windowNear = new Promise<void>((resolve) => {
+    this.approachWindow = resolve;
   });
   private replaying = false;
   private raf = 0;
@@ -226,7 +240,11 @@ export class Film {
   private inkDrawnAt = 0;
   private picked = -1;
   private sharpness = Math.min(devicePixelRatio || 1, 1.5);
-  private frameTime = 16;
+  private windowDensity = 1;
+  private windowEvery = DRAW_EVERY_MS;
+  private frameTime = 33;
+  /** What this display and machine manage when nothing much is drawn. */
+  private bestFrameTime = 33;
 
   constructor(private readonly input: FilmInput) {
     this.parts = this.collectParts();
@@ -276,6 +294,7 @@ export class Film {
   dispose(): void {
     this.disposed = true;
     this.moveOn();
+    this.approachWindow();
     cancelAnimationFrame(this.raf);
     window.clearTimeout(this.resizeTimer);
     this.listeners.abort();
@@ -286,8 +305,7 @@ export class Film {
     this.painter.dispose();
     this.calendarPainter.dispose();
     this.floodPainter.dispose();
-    this.studioPainter.dispose();
-    this.scene?.dispose();
+    for (const scene of this.scenes) scene.dispose();
   }
 
   /** Nothing is moving any more, so what lies further down can be got ready. */
@@ -381,8 +399,11 @@ export class Film {
 
   private sizeWindow(): void {
     const { stage, window: canvas } = this.parts;
-    canvas.width = Math.round(stage.clientWidth * this.sharpness);
-    canvas.height = Math.round(stage.clientHeight * this.sharpness);
+    const long = Math.max(stage.clientWidth, stage.clientHeight);
+    this.windowDensity = Math.min(this.sharpness, MOST_WINDOW / long);
+    canvas.width = Math.round(stage.clientWidth * this.windowDensity);
+    canvas.height = Math.round(stage.clientHeight * this.windowDensity);
+    this.windowDrawnAt = 0;
   }
 
   /* ---------------------------------------------------------------- layout */
@@ -567,6 +588,7 @@ export class Film {
     this.floodPainting?.stop();
     this.painting = this.calendarPainting = this.floodPainting = null;
     this.calendarStarted = false;
+    this.whole = false;
     this.pick(-1);
     const g = (this.geometry = this.measure());
     const options: PaintOptions = {
@@ -590,7 +612,11 @@ export class Film {
       orPlainly();
       return;
     }
-    void this.paintRest(g, options, stale).catch(orPlainly);
+    void this.paintRest(g, options, stale)
+      .catch(orPlainly)
+      .then(() => {
+        if (!stale()) this.approachWindow();
+      });
   }
 
   /** Everything further down the page. */
@@ -604,7 +630,7 @@ export class Film {
     parts.dabs.width = Math.round(parts.dabs.offsetWidth * q);
     parts.dabs.height = Math.round(parts.dabs.offsetHeight * q);
     this.calendarPainting = this.calendarPainter.live(parts.dabs, g.dabs, options);
-    this.calendarPainting.show(1);
+    this.calendarPainting.ready(1);
 
     await breath();
     if (stale()) return;
@@ -621,9 +647,24 @@ export class Film {
       if (this.replaying) input.onReplay({ from: wash.from, to: wash.to });
     });
 
-    await breath();
+    /* The rest is further down and waits for the water, whose painter is free after that. */
+    const patience = performance.now() + 10_000;
+    do await breath();
+    while (!stale() && !this.floodPainting?.isDone() && performance.now() < patience);
     if (stale()) return;
-    await this.studioPainter.prepare();
+    this.floodPainting?.stop();
+    this.floodPainting = null;
+    const painter = this.floodPainter;
+    if (g.coral) {
+      parts.coral.width = Math.round(g.vw * q);
+      parts.coral.height = Math.round(g.vh * q);
+      const aimed = aimAt(
+        { ...g.coral, peak: true },
+        { width: g.vw, height: g.vh },
+        { x: g.coralPoint[0], y: g.coralPoint[1], radius: g.coralRadius }
+      );
+      if (!(await painter.paint(parts.coral, [aimed], options, stale))) return;
+    }
     const look = { portrait: g.portrait, dark: input.dark };
     for (const canvas of parts.legend) {
       const pigment = Number(canvas.dataset.pigment) as 0 | 1 | 2 | 3;
@@ -632,17 +673,8 @@ export class Film {
         look
       );
       const aimed = aimAt(dab!, canvas, { x: 33, y: 33, radius: 25 });
-      if (stale() || !(await this.studioPainter.paint(canvas, [aimed], options, stale))) return;
+      if (stale() || !(await painter.paint(canvas, [aimed], options, stale))) return;
     }
-    if (!g.coral) return;
-    parts.coral.width = Math.round(g.vw * q);
-    parts.coral.height = Math.round(g.vh * q);
-    const aimed = aimAt(
-      { ...g.coral, peak: true },
-      { width: g.vw, height: g.vh },
-      { x: g.coralPoint[0], y: g.coralPoint[1], radius: g.coralRadius }
-    );
-    await this.studioPainter.paint(parts.coral, [aimed], options, stale);
   }
 
   /** Without WebGL: the same places and colors, laid with plain canvas layers. */
@@ -681,13 +713,15 @@ export class Film {
       stain(parts.coral, [aimAt(g.coral, { width: g.vw, height: g.vh }, point)], g.vw, g.vh);
     }
     let shown = -1;
+    const show = (count: number) => {
+      if (count === shown) return;
+      shown = count;
+      const washes = count === 1 ? [g.firstWash] : g.washes;
+      stain(parts.painting, washes, g.paperWidth, g.paperHeight);
+    };
     this.painting = {
-      show: (count) => {
-        if (count === shown) return;
-        shown = count;
-        const washes = count === 1 ? [g.firstWash] : g.washes;
-        stain(parts.painting, washes, g.paperWidth, g.paperHeight);
-      },
+      show,
+      ready: show,
       paintTo: () => {},
       replay: () => {},
       settle: () => {},
@@ -704,15 +738,19 @@ export class Film {
   private async startScene(): Promise<void> {
     const { art } = this.input;
     try {
-      const scene = (this.scene = new SceneRenderer());
+      const scene = new SceneRenderer();
+      this.scenes.push(scene);
       const jellyfish = await scene.loadJellyfish(art.jellyfish);
       if (this.disposed) return;
       this.paintJellyfish = (frame) => jellyfish(this.parts.jellyfishCanvas, frame);
       /* Until it is there, and if it never is, the sky images stand in for the window. */
-      void this.movedOn
+      void this.windowNear
         .then(() => {
+          if (this.disposed) throw new Error('The film was put away');
           this.sizeWindow();
-          return scene.loadWindow({ skies: art.skies, wall: art.wall });
+          const outside = new SceneRenderer();
+          this.scenes.push(outside);
+          return outside.loadWindow({ skies: art.skies, wall: art.wall });
         })
         .then(
           (view) => {
@@ -758,18 +796,25 @@ export class Film {
     const { scroller, still } = this.input;
 
     /* The window covers the whole stage; on a slow machine it gives up sharpness, not frames. */
-    if (raw < 1000 && world.style.visibility === 'visible') {
+    if (raw < 1000) {
       this.frameTime = this.frameTime * 0.94 + raw * 0.06;
-      if (this.frameTime > 38 && this.sharpness > 0.55) {
-        this.sharpness *= 0.75;
-        this.frameTime = 16;
-        this.sizeWindow();
+      if (world.style.visibility !== 'visible') {
+        this.bestFrameTime = Math.min(this.bestFrameTime, this.frameTime);
+      } else if (this.frameTime > clamp(this.bestFrameTime * 1.45, 24, 38)) {
+        this.frameTime = this.bestFrameTime;
+        if (this.windowDensity > 0.55) {
+          this.sharpness = this.windowDensity * 0.75;
+          this.sizeWindow();
+        } else {
+          this.windowEvery = 30;
+        }
       }
     }
 
     const reach = this.geometry.vh * SCROLL_PER_UNIT;
     const wanted = clamp((scroller.scrollTop - film.offsetTop) / reach, 0, this.reel.length);
     if (wanted > 0.02) this.moveOn();
+    if (wanted > PAINTING_FROM) this.approachWindow();
     if (this.replaying && (this.painting?.isDone() || wanted < this.reel.length - 0.4)) {
       this.replaying = false;
       this.painting?.settle();
@@ -802,10 +847,12 @@ export class Film {
 
     const paper = this.movePaper(c, onWater);
     if (this.painting && !this.replaying) {
-      const whole = u >= 4.7;
-      this.painting.setTransparent(!whole);
-      this.painting.show(whole ? g.washes.length : 1);
-      parts.paper.dataset.dry = String(!whole);
+      this.whole = u >= PAINTING_FROM || (this.whole && u > PAINTING_UNTIL);
+      const count = this.whole ? g.washes.length : 1;
+      this.painting.setTransparent(!this.whole);
+      if (onWater) this.painting.show(count);
+      else this.painting.ready(count);
+      parts.paper.dataset.dry = String(!this.whole);
     }
 
     const zoomIn = ease(c, 1.75, 2.2);
@@ -885,6 +932,7 @@ export class Film {
       parts.flood.style.opacity = String(wet * (this.input.dark ? FLOOD_AT_NIGHT : 1));
       parts.flood.style.setProperty('--dry', String(clamp((1 - away) * 8)));
       parts.flood.style.visibility = wet > 0 ? 'visible' : 'hidden';
+      if (wet <= 0) this.floodPainting?.ready(g.flood.length);
       parts.flood.style.transform = `translate(${x - g.floodPoint[0] * away}px,${y - g.floodPoint[1] * away}px) scale(${away})`;
       parts.painting.style.opacity = String(ease(t, 0.05, 0.3));
       view = {
@@ -947,8 +995,7 @@ export class Film {
     const count = this.geometry.dabs.length;
     if (u < 0.7 && this.calendarStarted) {
       this.calendarStarted = false;
-      live.settle();
-      live.show(1);
+      live.ready(1);
     }
     if (u >= 0.85 && !this.calendarStarted) {
       this.calendarStarted = true;
@@ -1049,13 +1096,14 @@ export class Film {
         const hour = this.skyHour % 24;
         const sky = hour < 5 || hour >= 21 ? 3 : hour < 8 ? 0 : hour < 17 ? 1 : 2;
         parts.skies.forEach((image, i) => (image.style.opacity = i === sky ? '1' : '0'));
-      } else if (now - this.windowDrawnAt > 30) {
+      } else if (now - this.windowDrawnAt > this.windowEvery) {
         this.windowDrawnAt = now;
         this.paintWindow(parts.window, {
           seconds: still ? 0 : now / 1000,
           hour: this.skyHour,
           camera,
           softness: ease(c, 6.8, 7.2) * 0.8,
+          grain: this.windowDensity / Math.min(devicePixelRatio || 1, 1.5),
         });
       }
     }
@@ -1126,7 +1174,7 @@ export class Film {
 
   private stirTea(c: number, mugSize: number, now: number): void {
     const { tea } = this.parts;
-    if (c <= 7 || !this.paintJellyfish || now - this.teaDrawnAt <= 33) return;
+    if (c <= 7 || !this.paintJellyfish || now - this.teaDrawnAt <= DRAW_EVERY_MS) return;
     this.teaDrawnAt = now;
     drawJellyfish(this.jellyfish.canvas, tea);
     const angle = this.input.still ? 1 : (now / 1000) * 0.42;
@@ -1195,7 +1243,7 @@ export class Film {
     });
 
     /* It is printed on the paper and reads along, from the first page to the second. */
-    if (here <= 0 || !this.paintJellyfish || now - this.inkDrawnAt <= 33) return;
+    if (here <= 0 || !this.paintJellyfish || now - this.inkDrawnAt <= DRAW_EVERY_MS) return;
     this.inkDrawnAt = now;
     drawJellyfish(this.jellyfish.canvas, letterJellyfish);
     const width = sheet.offsetWidth * (g.portrait ? 0.44 : 0.29);
