@@ -10714,5 +10714,22 @@
   "sessions.infoCard.snoozedUntil": "jusqu'à {{time}}",
   "sessions.infoCard.status": "Statut",
   "sessions.infoCard.woken": "Report arrivé à échéance",
-  "sidebar.status.woken": "Report arrivé à échéance"
+  "sidebar.status.woken": "Report arrivé à échéance",
+  "bot.shared.machineSwitchedToast": "{{name}} a été déplacé vers une autre machine. Une nouvelle conversation a commencé ici.",
+  "bot.switchMachine.action": "Changer de machine",
+  "bot.switchMachine.title": "Changer de machine",
+  "bot.switchMachine.currentMachine": "Actuelle : {{name}}",
+  "bot.switchMachine.noTargets": "Aucune autre machine en ligne compatible avec Lody Agent et la mémoire n’est disponible.",
+  "bot.switchMachine.memoryLabel": "Mémoire",
+  "bot.switchMachine.upgradeCloudTitle": "Passer à la mémoire cloud",
+  "bot.switchMachine.upgradeCloudMeta": "Synchronisation automatique sur tous vos appareils",
+  "bot.switchMachine.moveLocalTitle": "Déplacer la copie locale vers la nouvelle machine",
+  "bot.switchMachine.moveLocalMeta": "Copie tous les fichiers Markdown directement sur la nouvelle machine",
+  "bot.switchMachine.createFreshTitle": "Créer une nouvelle mémoire",
+  "bot.switchMachine.createFreshMeta": "Repart à zéro sur la nouvelle machine ; les fichiers sur l’ancienne restent intacts",
+  "bot.switchMachine.sourceOfflineWarning": "La machine hôte actuelle est hors ligne ; la mémoire locale ne peut pas être transférée pour le moment.",
+  "bot.switchMachine.switching": "Changement…",
+  "bot.switchMachine.confirm": "Changer de machine",
+  "bot.switchMachine.successToast": "« {{name}} » a été déplacé vers {{machine}}",
+  "bot.switchMachine.failedToast": "Impossible de changer de machine."
 }

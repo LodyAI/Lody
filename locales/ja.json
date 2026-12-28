@@ -10712,5 +10712,22 @@
   "sessions.infoCard.snoozedUntil": "{{time}} まで",
   "sessions.infoCard.status": "ステータス",
   "sessions.infoCard.woken": "スヌーズが終了",
-  "sidebar.status.woken": "スヌーズが終了"
+  "sidebar.status.woken": "スヌーズが終了",
+  "bot.shared.machineSwitchedToast": "{{name}} は別のマシンに移動しました。新しいチャットを開始しました。",
+  "bot.switchMachine.action": "マシンを変更",
+  "bot.switchMachine.title": "マシンを切り替え",
+  "bot.switchMachine.currentMachine": "現在: {{name}}",
+  "bot.switchMachine.noTargets": "Lody Agent とメモリに対応した他のオンラインマシンがありません。",
+  "bot.switchMachine.memoryLabel": "メモリ",
+  "bot.switchMachine.upgradeCloudTitle": "クラウドメモリにアップグレード",
+  "bot.switchMachine.upgradeCloudMeta": "すべてのデバイス間で自動同期",
+  "bot.switchMachine.moveLocalTitle": "ローカルコピーを新しいマシンへ移動",
+  "bot.switchMachine.moveLocalMeta": "すべての Markdown ファイルを新しいマシンへ直接コピー",
+  "bot.switchMachine.createFreshTitle": "新しいメモリを作成",
+  "bot.switchMachine.createFreshMeta": "新しいマシンで新規作成します。元のマシンのファイルは残ります",
+  "bot.switchMachine.sourceOfflineWarning": "現在のホストマシンがオフラインのため、ローカルメモリを転送できません。",
+  "bot.switchMachine.switching": "切り替え中…",
+  "bot.switchMachine.confirm": "マシンを切り替え",
+  "bot.switchMachine.successToast": "「{{name}}」を {{machine}} に切り替えました",
+  "bot.switchMachine.failedToast": "マシンを切り替えられませんでした。"
 }

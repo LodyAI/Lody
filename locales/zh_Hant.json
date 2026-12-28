@@ -10711,5 +10711,22 @@
   "sessions.infoCard.snoozedUntil": "至 {{time}}",
   "sessions.infoCard.status": "狀態",
   "sessions.infoCard.woken": "延後已到期",
-  "sidebar.status.woken": "延後已到期"
+  "sidebar.status.woken": "延後已到期",
+  "bot.shared.machineSwitchedToast": "{{name}} 已切換至新裝置，已為你開啟新對話。",
+  "bot.switchMachine.action": "切換裝置",
+  "bot.switchMachine.title": "切換執行裝置",
+  "bot.switchMachine.currentMachine": "目前裝置：{{name}}",
+  "bot.switchMachine.noTargets": "暫無其他支援 Lody Agent 與記憶能力的線上裝置。",
+  "bot.switchMachine.memoryLabel": "記憶",
+  "bot.switchMachine.upgradeCloudTitle": "升級至雲端記憶",
+  "bot.switchMachine.upgradeCloudMeta": "跨所有裝置自動同步",
+  "bot.switchMachine.moveLocalTitle": "將本機副本遷移至新裝置",
+  "bot.switchMachine.moveLocalMeta": "直接將所有 Markdown 記憶檔案複製至新裝置",
+  "bot.switchMachine.createFreshTitle": "建立新的記憶庫",
+  "bot.switchMachine.createFreshMeta": "在新裝置重新開始；舊裝置上的檔案將保留",
+  "bot.switchMachine.sourceOfflineWarning": "目前宿主裝置離線，暫時無法遷移本機記憶。",
+  "bot.switchMachine.switching": "正在切換…",
+  "bot.switchMachine.confirm": "切換裝置",
+  "bot.switchMachine.successToast": "已將「{{name}}」切換至 {{machine}}",
+  "bot.switchMachine.failedToast": "切換裝置失敗。"
 }

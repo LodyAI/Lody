@@ -42,6 +42,7 @@ import {
   type BotRequestsFlockKey,
   type BotStateWorkItemKey,
   type BotWorkItemDoc,
+  type MachineId,
   type McpServerId,
   type MemoryBinding,
   type SessionId,
@@ -338,6 +339,93 @@ export async function writeVerifiedWorkspaceBot(
   return await commitWorkspaceFlockChange(repo, workspaceId, options, (flock) =>
     writeWorkspaceBotToFlock(flock, serialized)
   );
+}
+
+export type FlockChangeBatch = {
+  readonly events?: ReadonlyArray<{ readonly key?: readonly unknown[] }>;
+};
+
+export interface FlockPrefixWatcher {
+  readonly dispose: () => void;
+}
+
+/** Opens `docId`, coalesces `keyPrefix` changes on a microtask, and disposes idempotently. */
+export async function watchFlockKeyPrefix(options: {
+  readonly repo: WorkspaceFlockRepoLike | null | undefined;
+  readonly docId: string;
+  readonly keyPrefix: 'bot' | 'request';
+  readonly isDisposed: () => boolean;
+  readonly onChange: () => void;
+}): Promise<FlockPrefixWatcher> {
+  if (typeof options.repo?.openFlockDoc !== 'function') return { dispose: () => {} };
+  const handle = await options.repo.openFlockDoc(options.docId);
+  if (options.isDisposed()) return { dispose: () => {} };
+
+  const subscribe = (
+    handle.flock as ReadableFlockDoc & {
+      readonly subscribe?: (listener: (batch?: FlockChangeBatch) => void) => () => void;
+    }
+  ).subscribe;
+  let disposed = false;
+  let scheduled = false;
+  const rawUnsub =
+    typeof subscribe === 'function'
+      ? subscribe.call(handle.flock, (batch) => {
+          if (disposed || options.isDisposed()) return;
+          const events = batch?.events;
+          if (
+            Array.isArray(events) &&
+            events.length > 0 &&
+            events.every((e) => Array.isArray(e?.key) && e.key[0] !== options.keyPrefix)
+          ) {
+            return;
+          }
+          if (scheduled) return;
+          scheduled = true;
+          queueMicrotask(() => {
+            scheduled = false;
+            if (!disposed && !options.isDisposed()) options.onChange();
+          });
+        })
+      : null;
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    scheduled = false;
+    if (typeof rawUnsub === 'function') {
+      try {
+        rawUnsub();
+      } catch (error) {
+        reportIfWasmFault(error);
+      }
+    }
+  };
+  if (options.isDisposed()) dispose();
+  return { dispose };
+}
+
+export type BotHostStatus =
+  | { readonly kind: 'hosted'; readonly bot: VerifiedWorkspaceBot | null }
+  | { readonly kind: 'moved'; readonly bot: VerifiedWorkspaceBot }
+  | { readonly kind: 'unavailable'; readonly transient: boolean };
+
+/** Authoritative, fail-closed host check for a `WorkspaceBot` on `machineId`. */
+export async function resolveBotHostStatus(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  machineId: MachineId,
+  botId: BotId | null | undefined
+): Promise<BotHostStatus> {
+  if (!botId) return { kind: 'hosted', bot: null };
+  const read = await readVerifiedWorkspaceBotByIdStrict(repo, workspaceId, botId);
+  if (read.status === 'read_error') return { kind: 'unavailable', transient: true };
+  if (read.status !== 'ok' || read.bot.isArchived) {
+    return { kind: 'unavailable', transient: false };
+  }
+  return read.bot.machineId === machineId
+    ? { kind: 'hosted', bot: read.bot }
+    : { kind: 'moved', bot: read.bot };
 }
 
 /** Reads a single `WorkspaceBot` entity by `botId` from Workspace Flock. */

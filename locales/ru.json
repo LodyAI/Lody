@@ -10860,5 +10860,22 @@
   "sessions.infoCard.snoozedUntil": "до {{time}}",
   "sessions.infoCard.status": "Статус",
   "sessions.infoCard.woken": "Отложенное вернулось",
-  "sidebar.status.woken": "Отложенное вернулось"
+  "sidebar.status.woken": "Отложенное вернулось",
+  "bot.shared.machineSwitchedToast": "{{name}} перенесён на другую машину. Здесь начат новый чат.",
+  "bot.switchMachine.action": "Сменить машину",
+  "bot.switchMachine.title": "Сменить машину",
+  "bot.switchMachine.currentMachine": "Текущая: {{name}}",
+  "bot.switchMachine.noTargets": "Нет другой машины в сети с поддержкой Lody Agent и памяти.",
+  "bot.switchMachine.memoryLabel": "Память",
+  "bot.switchMachine.upgradeCloudTitle": "Перейти на облачную память",
+  "bot.switchMachine.upgradeCloudMeta": "Автоматическая синхронизация на всех устройствах",
+  "bot.switchMachine.moveLocalTitle": "Перенести локальную копию на новую машину",
+  "bot.switchMachine.moveLocalMeta": "Скопировать все Markdown-файлы напрямую на новую машину",
+  "bot.switchMachine.createFreshTitle": "Создать новую память",
+  "bot.switchMachine.createFreshMeta": "Начать с нуля на новой машине; файлы на прежней машине сохранятся",
+  "bot.switchMachine.sourceOfflineWarning": "Текущая машина не в сети, поэтому локальную память сейчас перенести нельзя.",
+  "bot.switchMachine.switching": "Переключение…",
+  "bot.switchMachine.confirm": "Сменить машину",
+  "bot.switchMachine.successToast": "Бот «{{name}}» перенесён на {{machine}}",
+  "bot.switchMachine.failedToast": "Не удалось сменить машину."
 }

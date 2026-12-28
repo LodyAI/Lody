@@ -1,14 +1,18 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   formatConnectorTriggerSummary,
+  getWorkspaceFlockDocId,
   isBotBackgroundContextSession,
   parseBotTriggerWakePrompt,
   readBotWorkItemsFromBotFlock,
   readSessionPendingDecision,
+  readWorkspaceBotFromFlock,
   resolveGitHubTriggerRepos,
   schedulePolicyTriggerId,
   writeBotWorkItemToBotFlock,
+  writeWorkspaceBotToFlock,
   type BotTriggerReceiptMeta,
+  type MachineId,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
@@ -1231,5 +1235,60 @@ describe('BotTriggerService & pluggable connectors', () => {
     const inner = fenced.slice('```genui\n'.length, -'\n```'.length);
     expect(inner).not.toContain('```');
     expect(inner).not.toContain('</script>');
+  });
+
+  it('fences due trigger polls without spinning when the Bot moves or is archived', async () => {
+    const h = await createTriggerHarness({
+      workspaceId: 'ws-trg-fence' as WorkspaceId,
+      machineId: 'machine-old' as MachineId,
+      project: { kind: 'github', repoFullName: 'LodyAI/Lody', branch: 'main' },
+    });
+    let pollCalls = 0;
+    h.responses.set('/repos/LodyAI/Lody/issues', () => {
+      pollCalls += 1;
+      return json([]);
+    });
+
+    await h.service.handleAction(h.coordinatorId, {
+      kind: 'upsert',
+      payload: {
+        triggerId: 'trg_fence_1',
+        title: 'Issue Watch',
+        enabled: true,
+        config: { ...SAMPLE_GITHUB_TRIGGER_CONFIG, pollIntervalSec: 60 },
+        instruction: 'Watch issues',
+        policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 1 },
+      },
+    });
+    pollCalls = 0;
+
+    // Move Bot away: due poll must NOT call GitHub and must advance next_poll_at (no spin-loop).
+    const flockHandle = await h.manager.repo.openFlockDoc!(
+      getWorkspaceFlockDocId('ws-trg-fence' as WorkspaceId)
+    );
+    const bot = readWorkspaceBotFromFlock(flockHandle.flock, h.botId)!;
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      ...bot,
+      machineId: 'machine-new' as MachineId,
+      revision: bot.revision + 1,
+    });
+    h.advanceBy(120_000);
+    await h.service.runPass();
+    expect(pollCalls).toBe(0);
+
+    // Archive Bot: next due pass disables the trigger cleanly instead of spinning.
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      ...bot,
+      machineId: 'machine-old' as MachineId,
+      isArchived: true,
+      revision: bot.revision + 2,
+    });
+    h.advanceBy(120_000);
+    await h.service.runPass();
+    expect(pollCalls).toBe(0);
+    expect(
+      h.service.listForSession(h.coordinatorId, h.botId).find((t) => t.id === 'trg_fence_1')
+        ?.enabled
+    ).toBe(false);
   });
 });

@@ -37,13 +37,14 @@ import {
   type SessionBotTriggersResponse,
   type SessionId,
   type SessionMeta,
-  type WorkspaceBot,
+  type VerifiedWorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   pruneCompletedTriggerWorkItemsInRepo,
   readWorkspaceBotByIdFromRepo,
+  resolveBotHostStatus,
 } from '@/bot/bot-catalog';
 import { enqueueBotSessionTurn } from '@/bot/bot-turn-enqueue';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
@@ -431,6 +432,9 @@ export class BotTriggerService {
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
       ...(deps.enqueueSessionCheck ? { enqueueSessionCheck: deps.enqueueSessionCheck } : {}),
       ...(deps.mediaStore ? { mediaStore: deps.mediaStore } : {}),
+      onBotCatalogChanged: () => {
+        if (this.lifecycle.isRunning) this.scheduleNextTick(250);
+      },
     });
   }
 
@@ -1355,6 +1359,24 @@ export class BotTriggerService {
 
     const now = this.now();
     const backoffPollMs = runtime.getPollIntervalMs?.(config) ?? DEFAULT_POLL_INTERVAL_MS;
+    const hostStatus = await resolveBotHostStatus(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      this.deps.machineId,
+      (row.bot_id as BotId | null) ?? null
+    );
+    if (hostStatus.kind !== 'hosted') {
+      if (hostStatus.kind === 'moved' || hostStatus.transient) {
+        this.connection.withImmediate(() => {
+          this.connection.raw
+            .prepare(`UPDATE bot_triggers SET next_poll_at = ? WHERE id = ?`)
+            .run(row.enabled ? now + backoffPollMs : 0, row.id);
+        });
+      } else {
+        this.disableUnavailableTrigger(row.id, now);
+      }
+      return 0;
+    }
     const prevCursor = parseCursorJson(row.cursor_json, this.deps.logger, row.id);
 
     try {
@@ -1609,6 +1631,18 @@ export class BotTriggerService {
     }
   }
 
+  private disableUnavailableTrigger(triggerId: string, now: number): void {
+    this.connection.withImmediate(() => {
+      this.connection.raw
+        .prepare(
+          `UPDATE bot_triggers
+           SET enabled = 0, next_poll_at = 0, coalesce_due_at = 0, last_error = 'Bot archived or unavailable', updated_at = ?
+           WHERE id = ?`
+        )
+        .run(now, triggerId);
+    });
+  }
+
   private async flushPendingBatch(row: StoredTriggerRow): Promise<void> {
     const pending = parsePendingEvents(row.pending_events_json);
     if (pending.length === 0) {
@@ -1620,37 +1654,42 @@ export class BotTriggerService {
       return;
     }
 
-    let primarySessionId = row.bot_session_id as SessionId;
     const botId = (row.bot_id as BotId | null) ?? null;
-    let resolvedBot: WorkspaceBot | null = null;
-    if (botId) {
-      const bot = await readWorkspaceBotByIdFromRepo(
-        this.deps.manager.repo,
-        this.deps.workspaceId,
-        botId
-      );
-      if (!bot || bot.isArchived) {
-        const now = this.now();
+    const hostStatus = await resolveBotHostStatus(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      this.deps.machineId,
+      botId
+    );
+    if (hostStatus.kind !== 'hosted') {
+      if (hostStatus.kind === 'moved') {
         this.connection.withImmediate(() => {
           this.connection.raw
             .prepare(
-              `UPDATE bot_triggers
-               SET enabled = 0, next_poll_at = 0, coalesce_due_at = 0, last_error = 'Bot archived or unavailable', updated_at = ?
-               WHERE id = ?`
+              `UPDATE bot_triggers SET pending_events_json = '[]', coalesce_due_at = 0 WHERE id = ?`
             )
-            .run(now, row.id);
+            .run(row.id);
         });
-        return;
-      }
-      resolvedBot = bot;
-      primarySessionId = bot.activeSessionId;
-      if (primarySessionId !== row.bot_session_id) {
+      } else if (hostStatus.transient) {
         this.connection.withImmediate(() => {
           this.connection.raw
-            .prepare(`UPDATE bot_triggers SET bot_session_id = ? WHERE id = ?`)
-            .run(primarySessionId, row.id);
+            .prepare(`UPDATE bot_triggers SET coalesce_due_at = ? WHERE id = ?`)
+            .run(this.now() + 15_000, row.id);
         });
+      } else {
+        this.disableUnavailableTrigger(row.id, this.now());
       }
+      return;
+    }
+    const resolvedVerifiedBot: VerifiedWorkspaceBot | null = hostStatus.bot;
+    const primarySessionId =
+      resolvedVerifiedBot?.activeSessionId ?? (row.bot_session_id as SessionId);
+    if (primarySessionId !== row.bot_session_id) {
+      this.connection.withImmediate(() => {
+        this.connection.raw
+          .prepare(`UPDATE bot_triggers SET bot_session_id = ? WHERE id = ?`)
+          .run(primarySessionId, row.id);
+      });
     }
 
     const primary = await resolveActivePrimaryBotSession(this.deps.manager, primarySessionId);
@@ -1683,16 +1722,18 @@ export class BotTriggerService {
     const effectiveBotId =
       botId ??
       (await resolveBotIdForSession(this.deps.manager, this.deps.workspaceId, primarySessionId));
-    const effectiveBot =
-      resolvedBot ??
+    const verifiedBot =
+      resolvedVerifiedBot ??
       (effectiveBotId
-        ? await readWorkspaceBotByIdFromRepo(
-            this.deps.manager.repo,
-            this.deps.workspaceId,
-            effectiveBotId
+        ? verifyWorkspaceBot(
+            await readWorkspaceBotByIdFromRepo(
+              this.deps.manager.repo,
+              this.deps.workspaceId,
+              effectiveBotId
+            ),
+            this.deps.workspaceId
           )
         : null);
-    const verifiedBot = verifyWorkspaceBot(effectiveBot, this.deps.workspaceId);
     const botMemory = verifiedBot && !verifiedBot.isArchived ? verifiedBot.memory : undefined;
     const policy = parsePolicy(row.policy_json);
     const config = parseTriggerConfig(row.config_json, this.deps.logger, row.id);
