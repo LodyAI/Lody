@@ -1,3 +1,4 @@
+const copy = lody.connectorCopy || {}
 const [appIdOverride, setAppIdOverride] = useState(CTX.remoteBotId || (CTX.settings && CTX.settings.applicationId) || '')
 const [permThreads, setPermThreads] = useState(true)
 const [permMedia, setPermMedia] = useState(true)
@@ -17,50 +18,46 @@ const inviteUrl = validAppId
   : ''
 
 <Card
-  title="Step 2 · Invite Bot to Server & Pair Owner"
-  subtitle={
-    CTX.remoteBotName
-      ? `Connected as ${CTX.remoteBotName}. Add the Bot to your Discord server, then DM it to get a 6-digit pairing code.`
-      : 'Generate a 1-click invite link for your Discord server, then DM the Bot to pair your account.'
-  }
+  title={copy.discordInvite || "Step 2 · Invite Bot to Server & Pair Owner"}
+  subtitle={`${CTX.remoteBotName ? CTX.remoteBotName + " · " : ""}${copy.inviteHint || "Add the Bot to your Discord server using the invite link, then DM it to pair your account."}`}
 >
   <Column gap={10}>
     <Row justify="between" align="center" gap={8}>
-      <Text muted>Gateway status</Text>
+      <Text muted>{copy.gateway || "Gateway status"}</Text>
       <Badge tone={CTX.state === 'connected' ? 'success' : CTX.state === 'error' ? 'danger' : 'warning'}>
-        {CTX.state}
+        {copy[CTX.state] || CTX.state}
       </Badge>
     </Row>
 
     {CTX.lastError ? (
-      <Alert tone="danger" title="Connection error">
+      <Alert tone="danger" title={copy.connectionError || "Connection error"}>
         {CTX.lastError}
       </Alert>
     ) : null}
 
     {!CTX.remoteBotId ? (
       <Input
-        label="Discord Application ID"
+        label={"Discord Application ID"}
         value={appIdOverride}
-        placeholder="18–19 digit numeric Application ID"
+        placeholder={copy.appIdHint || "18–19 digit numeric Application ID"}
         onChange={setAppIdOverride}
       />
     ) : null}
 
     <Box variant="subtle" padding={10} radius="md">
       <Column gap={6}>
-        <Text weight="medium">Bot permissions in server</Text>
+        <Text weight="medium">{copy.permissions || "Bot permissions in server"}</Text>
         <Text muted size="sm">
-          Base included: View Channels, Send Messages, Read Message History
+          {copy.basePermissions || "Base included: View Channels, Send Messages, Read Message History"}
         </Text>
         <Checkbox checked={permThreads} onChange={setPermThreads}>
-          Send Messages in Threads (recommended for thread isolation)
+          {copy.threads || "Send Messages in Threads (recommended for thread isolation)"}
         </Checkbox>
         <Checkbox checked={permMedia} onChange={setPermMedia}>
-          Embed Links & Attach Files (rich cards & media replies)
+          {copy.media || "Embed Links & Attach Files (rich cards & media replies)"}
         </Checkbox>
         <Checkbox checked={permReactions} onChange={setPermReactions}>
-          Add Reactions (acknowledge incoming messages)
+          {copy.reactions || "Add Reactions (acknowledge incoming messages)"}
         </Checkbox>
       </Column>
     </Box>
@@ -69,28 +66,28 @@ const inviteUrl = validAppId
       <Box variant="outlined" padding={10} radius="md">
         <Column gap={6}>
           <Row justify="between" align="center" gap={8}>
-            <Text weight="medium">1-Click Server Invite</Text>
-            <Link href={inviteUrl}>Add Bot to Discord Server</Link>
+            <Text weight="medium">{copy.invite || "1-Click Server Invite"}</Text>
+            <Link href={inviteUrl}>{copy.addBot || "Add Bot to Discord Server"}</Link>
           </Row>
           <Row justify="between" align="center" gap={8}>
             <Text muted size="sm" tabular>
-              Permissions bitmask: {permissions}
+              {copy.mask || 'Permissions bitmask'}: {permissions}
             </Text>
             <Button variant="secondary" size="small" onClick={() => lody.copy(inviteUrl)}>
-              Copy Invite Link
+              {copy.copyInvite || "Copy Invite Link"}
             </Button>
           </Row>
         </Column>
       </Box>
     ) : (
-      <Alert tone="info" title="Application ID needed">
-        Connect your Bot Token first or paste the numeric Application ID above to generate the invite link.
+      <Alert tone="info" title={copy.idNeeded || "Application ID needed"}>
+        {copy.idPrompt || "Connect your Bot Token first or paste the numeric Application ID above to generate the invite link."}
       </Alert>
     )}
 
     <Text muted size="sm">
-      After adding the Bot, send it any Direct Message in Discord to receive a 6-digit pairing code, then approve it below.
-      {CTX.pendingPairingsCount > 0 ? ` (${CTX.pendingPairingsCount} pending pairing request ready)` : ''}
+      {copy.discordPair || "After adding the Bot, send it any Direct Message in Discord to receive a 6-digit pairing code, then approve it below."}
+      {CTX.pendingPairingsCount > 0 ? ` (${copy.pending || 'Pending pairing requests'}: ${CTX.pendingPairingsCount})` : ''}
     </Text>
 
     <Divider />
@@ -98,9 +95,9 @@ const inviteUrl = validAppId
       <Button
         variant="ghost"
         size="small"
-        onClick={() => lody.sendPrompt('The Discord bot is not responding to my DM or invite link failed. Can you troubleshoot?')}
+        onClick={() => lody.sendPrompt(copy.discordTrouble || "The Discord bot is not responding to my DM or invite link failed. Can you troubleshoot?")}
       >
-        Troubleshoot
+        {copy.troubleshoot || "Troubleshoot"}
       </Button>
       <Button
         variant="primary"
@@ -115,7 +112,7 @@ const inviteUrl = validAppId
           })
         }
       >
-        Open Pairing Approval
+        {copy.approve || "Open Pairing Approval"}
       </Button>
     </Row>
   </Column>
