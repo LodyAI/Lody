@@ -31,6 +31,8 @@ the reasoning behind those rules.
 | Typography              | [`conversation-font-size-classes.ts`](conversation-font-size-classes.ts), `markdown-renderer.tsx` | Shared text roles; explicit preview size and compact tool prose without nested scaling. |
 | Spacing and surfaces    | [`conversation.tokens.stylex.ts`](conversation.tokens.stylex.ts), [`surface.ts`](surface.ts)      | Themeable conversation anatomy, activity rows and user bubbles.                         |
 
+- The [inline editor](user-message-editor.tsx) uses the composer's [mention and quote support](../../../../../.agents/notes/implemented/feature/2026-09-28-edit-resend-mentions.md).
+  Its content grows up to 320px, then scrolls within the editor.
 - `conversation-outline-rail.tsx` renders one tick per round (a user turn plus its
   work) and a hover preview; `conversation-outline-arrival-intent.ts` decides when
   a pointer heading for a tick counts as arrival.

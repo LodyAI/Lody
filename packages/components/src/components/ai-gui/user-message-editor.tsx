@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { Dialog } from '@/ui/dialog';
 import {
   readPastedTextMentionMeta,
@@ -78,6 +78,8 @@ const styles = stylex.create({
     transitionTimingFunction: ease.standard,
   },
   input: {
+    height: 'auto',
+    maxHeight: '320px',
     fontSize: textScale.bodySize,
     lineHeight: textScale.bodyLeading,
     fontWeight: 400,
@@ -114,9 +116,6 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
 });
-
-/** Grows with the text instead of reserving a fixed empty block. */
-const MAX_TEXTAREA_HEIGHT_PX = 320;
 
 export type UserMessageEditorProps = {
   value: string;
@@ -188,17 +187,6 @@ function UserMessageEditorContent({
     currentSessionId,
     botMentionScope: 'direct',
   });
-
-  // Auto-size to the content: reset first so the box can also shrink when text
-  // is deleted, then cap it and let the textarea scroll past the cap.
-  useLayoutEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    const next = Math.min(el.scrollHeight, MAX_TEXTAREA_HEIGHT_PX);
-    el.style.height = `${next}px`;
-    el.style.overflowY = el.scrollHeight > MAX_TEXTAREA_HEIGHT_PX ? 'auto' : 'hidden';
-  }, [value]);
 
   // Put the caret at the end rather than selecting everything, so the common
   // case (appending a clarification) needs no extra click.
