@@ -34,7 +34,7 @@ const phraseSpace = (text: string) => (CJK.test(text) && !/[\uac00-\ud7af]/.test
 /** Words that must not be broken across lines. Scripts with spaces already keep theirs. */
 export function splitWords(text: string): string[] {
   if (!CJK.test(text) || typeof Intl.Segmenter !== 'function') {
-    return text.split(/(?<=[^\S\u00a0])/);
+    return text.match(/(?:\S|\u00a0)*[^\S\u00a0]|(?:\S|\u00a0)+/g) ?? [''];
   }
   const words: string[] = [];
   for (const { segment, isWordLike } of new Intl.Segmenter(undefined, {
